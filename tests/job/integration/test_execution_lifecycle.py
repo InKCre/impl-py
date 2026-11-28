@@ -99,6 +99,8 @@ def test_abort_is_durable_but_running_work_closes_after_cleanup(
 
     observer = Core(os.environ["INKCRE_TEST_DATABASE_URL"])
     try:
+      with observer.bind():
+        JobManager.start()
       job = await JobManager.create(job_type, {})
       assert job.id is not None
       quiet_poll = ENABLE_LOG_BACKEND.set(False)
@@ -117,7 +119,26 @@ def test_abort_is_durable_but_running_work_closes_after_cleanup(
           assert requested.closed_at is None
         await JobManager.check_abort_requests()
         await cleaning.wait()
+        # Make the persisted deadline overdue while the executor is still in its
+        # cancellation cleanup. The observer's scan compares against database time.
+        with TestSession() as session:
+          session.connection().execute(
+            sa.text(
+              "UPDATE inkcre.jobs "
+              "SET started_at = statement_timestamp() "
+              "- (timeout_seconds + 1) * interval '1 second' WHERE id = :id"
+            ),
+            {"id": job.id},
+          )
+          session.commit()
         with observer.bind():
+          await JobManager.check()
+          during_cleanup = await JobManager.get(job.id)
+          assert during_cleanup is not None
+          assert (during_cleanup.status, during_cleanup.closed_at) == (
+            JobStatus.RUNNING,
+            None,
+          )
           repeated = await JobManager.abort(job.id)
           assert repeated is not None and repeated.status == JobStatus.RUNNING
         await JobManager.check_abort_requests()
