@@ -45,18 +45,15 @@ def initialize(
     seed_development()
 
 
-def reset_development(
-  confirmation: str,
-  *,
-  secrets: RoleSecrets | None = None,
-) -> None:
+def reset_development(confirmation: str) -> None:
   """Restore the deterministic development baseline after a double guard."""
   if confirmation != RESET_CONFIRMATION:
     raise ValueError(f"confirmation must be exactly {RESET_CONFIRMATION}")
 
+  role_secrets = RoleSecrets.from_environment()
   truncate_development()
   migrate()
-  provision_roles(secrets or RoleSecrets.from_environment())
+  provision_roles(role_secrets)
   reconcile_builtins()
   seed_development()
 

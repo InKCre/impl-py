@@ -94,6 +94,10 @@ PYTHON
     expect_reset_refusal "$MIGRATION_DATABASE_URL" wrong-confirmation \
       "confirmation must be exactly reset-development-data"
     test "$(snapshot)" = "$seeded"
+    POSTGREST_DATABASE_PASSWORD= expect_reset_refusal \
+      "$MIGRATION_DATABASE_URL" reset-development-data \
+      "missing runtime database secret: POSTGREST_DATABASE_PASSWORD"
+    test "$(snapshot)" = "$seeded"
     for _ in 1 2; do
       docker run --rm --network host --env CORE_DATABASE_PASSWORD \
         --env MIGRATION_DATABASE_URL --env POSTGREST_DATABASE_PASSWORD "$IMAGE_TAG" \
