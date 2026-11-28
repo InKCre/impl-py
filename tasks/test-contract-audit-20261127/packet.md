@@ -2,6 +2,8 @@
 
 在独立 worktree 和 `feat/test-contract-audit-20261127` 分支审计并实际改进 impl-py 的测试与验收体系，提交、推送和创建中文 PR，不合并。用户已授权完整交付；旧审计现场只读保留。
 
+用户已恢复审计授权。第三轮从 `e1490c2` 出发完成测试和验收入口的删除优先复核，删项、剩余证明和验证见 [pruning.md](pruning.md)。普通子代理按全局模型规则使用 GPT-6.2 Sol，Astra 仅用于 advisor。
+
 基点为 `origin/main` 的 `9f75cbb`。以关键用户行为、内部不变式和独立契约判断价值，保留跨层独立风险，不追求删行或数量。应用公开 prune-tests、OpenClaw test-audit（含 CAMPAIGN 与适用 references）及 abyss 425a286 的 test-hygiene / test-adequacy；不声称取得其他原版技能。
 
 本机 PDM 2.28.0、Python 3.12。svc CLI 不识别仓库 schema 4，验证使用仓库既有命令，不修改共享运行态。本任务创建远程 Docker 一次性 PostgreSQL，并经专用本机端口转发；各责任区使用独立数据库。任何破坏性验证不连接共享环境；重型构建用 agent-build。禁止 LiteLLM。
