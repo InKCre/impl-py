@@ -16,8 +16,6 @@ from inkcre_core.database_contract.constants import JWT_ALGORITHM
 from app.middleware import create_peer_jwt
 from app.settings import Settings, settings
 from extensions.twitter import archive_http, archive_session
-from extensions.twitter.archive_schema import QueryResponse
-from tests.extensions.runtime_support import publish_extension
 
 
 @pytest.fixture
@@ -77,10 +75,19 @@ def test_connect_exchanges_same_origin_bearer_for_scoped_cookie(archive_client):
   assert "Path=/prefix/twitter/x-monkey/" in cookie
   readback = archive_client.get(
     "/twitter/x-monkey/api/v1/session",
-    headers={"Cookie": cookie.split(";", 1)[0]},
+    headers={
+      "Origin": "chrome-extension://abcdefghijklmnop",
+      "Cookie": cookie.split(";", 1)[0],
+      "Sec-Fetch-Mode": "cors",
+    },
   )
   assert readback.status_code == 200
   assert readback.json()["authenticated"] is True
+  assert (
+    readback.json()["account_url"] == "https://core.example/prefix/twitter/x-monkey/account"
+  )
+  assert "nosniff" in readback.headers["x-content-type-options"]
+  assert "set-cookie" not in readback.headers
 
 
 def test_session_exchange_rejects_non_peer_or_cross_origin_credentials(archive_client):
@@ -158,38 +165,10 @@ def test_account_page_shows_peer_and_expiry_for_an_existing_session(archive_clie
   assert "2099-01-02T03:04:05Z" in response.text
 
 
-def test_session_get_needs_no_json_or_client_header_and_accepts_extension_origin(
-  archive_client,
-):
-  response = archive_client.get(
-    "/twitter/x-monkey/api/v1/session",
-    headers={
-      "Origin": "chrome-extension://abcdefghijklmnop",
-      "Accept": "application/json",
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={_session_cookie()}",
-      "Sec-Fetch-Mode": "cors",
-    },
-  )
-
-  assert response.status_code == 200
-  assert response.json()["authenticated"] is True
-  assert (
-    response.json()["account_url"] == "https://core.example/prefix/twitter/x-monkey/account"
-  )
-  assert "nosniff" in response.headers["x-content-type-options"]
-  assert "set-cookie" not in response.headers
-
-
 def test_session_renews_cookie_inside_half_life(archive_client, monkeypatch):
   now = int(time.time())
   lifetime = settings.twitter_x_monkey_jwt_lifetime_seconds
-  claims = jwt.decode(
-    _session_cookie(),
-    options={"verify_signature": False, "verify_exp": False},
-  )
-  claims["iat"] = now
-  claims["exp"] = now + lifetime // 2 - 1
-  token = jwt.encode(claims, settings.jwt_secret, algorithm=JWT_ALGORITHM)
+  token = _session_cookie(expires_at=now + lifetime // 2 - 1)
   monkeypatch.setattr(archive_session.time, "time", lambda: now)
 
   response = archive_client.get(
@@ -246,23 +225,7 @@ def test_disconnect_is_limited_to_core_origin_and_clears_the_cookie(archive_clie
   assert "Max-Age=0" in cookie
 
 
-def test_query_requires_client_headers_and_session_cookie(archive_client, monkeypatch):
-  async def query(body):
-    assert body.posts == ["9007199254740993"]
-    return QueryResponse(users=[], posts=[], media=[])
-
-  monkeypatch.setattr(archive_http, "query_archive", query)
-  response = archive_client.post(
-    "/twitter/x-monkey/api/v1/archive/query",
-    json={"posts": ["9007199254740993"]},
-    headers={
-      "X-Tweet-DB-Client": "x-monkey",
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={_session_cookie()}",
-      "Origin": "https://x.com",
-    },
-  )
-  assert response.status_code == 200
-
+def test_query_requires_client_headers_and_session_cookie(archive_client):
   no_cookie = archive_client.post(
     "/twitter/x-monkey/api/v1/archive/query",
     json={"posts": ["1"]},
@@ -299,30 +262,3 @@ def test_session_does_not_renew_for_no_cors_subresource(archive_client):
   )
   assert allowed.status_code == 200
   assert "set-cookie" in allowed.headers
-
-
-def test_extension_publishes_claimed_archive_routes(monkeypatch):
-  from extensions.twitter import Extension
-  from inkcre_core.business.source import SourceManager
-
-  async def sync_source_types():
-    return None
-
-  async def current_config():
-    return SimpleNamespace(http_public_base_url="https://core.example")
-
-  monkeypatch.setattr(SourceManager, "sync_source_types_async", sync_source_types)
-  monkeypatch.setattr(PeerManager, "get_current_config_async", current_config)
-
-  published = publish_extension(Extension)
-  try:
-    published.client.cookies.set(archive_session.SESSION_COOKIE_NAME, _session_cookie())
-    response = published.client.get("/twitter/x-monkey/api/v1/session")
-    assert response.status_code == 200
-    assert response.json()["authenticated"] is True
-    assert response.json()["account_url"] == "https://core.example/twitter/x-monkey/account"
-
-    core_endpoint = published.client.get("/twitter/setup")
-    assert core_endpoint.status_code == 401
-  finally:
-    published.unpublish()

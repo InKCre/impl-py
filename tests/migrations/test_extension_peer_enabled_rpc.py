@@ -18,19 +18,18 @@ import sqlalchemy
 import sqlalchemy.exc
 import sqlmodel
 
-from scripts.automation.production_preflight import collect_database_inventory
+from scripts.automation.production_preflight import (
+  collect_database_inventory,
+  quiescence_conflicts,
+)
 from app.database_contract.connection import psycopg_database_url
 from tests.database import temporary_database
 from inkcre_core import Core
-from inkcre_core.business.cron import CronManager
+from app.business.extension.main import ExtensionHost
 from app.business.extension.errors import ExtensionStateConflictError
 from app.business.extension.state import ExtensionStateService
-from inkcre_core.business.job import JobManager
-from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
 from inkcre_core.schemas.peer import PeerModel
-from inkcre_core.schemas.cron import CronForm
-from extensions.twitter.bookmark import Source as BookmarkSource
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -200,7 +199,18 @@ def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
     "distribution": None,
     "enabled": True,
   }
-  before = inventory()
+  # The writer stays visible to the preflight inventory until this transaction ends.
+  with psycopg.connect(**{**info, "dbname": database}) as writer:
+    writer.execute("SELECT 1")
+    before = inventory()
+  [session] = before["database_sessions"]
+  assert session["backend_type"] == "client backend"
+  assert session["state"] == "idle in transaction"
+  assert session["transaction_started_at"] is not None
+  assert (
+    "database sessions remain after the configured apps were stopped"
+    in quiescence_conflicts(before, peer_id)
+  )
   assert before["extension_selection_source"] == "legacy_extension_snapshot"
   assert before["extension_selections"] == [expected_pin]
   assert [(job["id"], job["status"]) for job in before["active_jobs"]] == [
@@ -394,11 +404,13 @@ def test_v2_acl_and_state_guards(setup_domain_engine, domain_runtime):
       "UPDATE inkcre.extensions SET state = '{\"shared\":true}'::jsonb WHERE name = %s",
       (name,),
     )
-    with pytest.raises(sqlalchemy.exc.IntegrityError, match="extensions_state_object"):
+    with pytest.raises(sqlalchemy.exc.IntegrityError) as invalid_state:
       connection.exec_driver_sql(
         "UPDATE inkcre.extensions SET state = '[]'::jsonb WHERE name = %s",
         (name,),
       )
+    assert isinstance(invalid_state.value.orig, psycopg.errors.CheckViolation)
+    assert invalid_state.value.orig.diag.constraint_name == "extensions_state_object"
     with pytest.raises(
       sqlalchemy.exc.ProgrammingError, match="permission denied"
     ) as denied:
@@ -442,17 +454,29 @@ def test_v2_acl_and_state_guards(setup_domain_engine, domain_runtime):
 def test_peer_can_persist_its_own_distribution_format(setup_domain_engine, domain_runtime):
   peer_id = uuid.uuid4()
   name = f"inkcre/native-{peer_id.hex}"
+  host = ExtensionHost()
+  before = domain_runtime.run(host.status(peer_id, name))
+  assert before.peer_id == peer_id
+  assert before.supported_distributions == ("python",) and before.extensions == ()
+
   with sqlmodel.Session(setup_domain_engine) as session:
     session.add(PeerModel(id=peer_id, name="native-peer"))
     session.add(ExtensionModel(name=name))
     session.commit()
 
   async def scenario():
-    store = ExtensionStateService()
-    await store.select_participation(peer_id, name, "kotlin_apk", "0.1.0")
-    await store.set_participation_enabled(peer_id, name, True)
-    row = await store.get_participation(peer_id, name)
-    assert row is not None and row.distribution == "kotlin_apk" and row.enabled
+    (unselected,) = (await host.status(peer_id, name)).extensions
+    assert unselected.name == name and unselected.distribution is unselected.version is None
+    assert not unselected.enabled and not unselected.running
+    await host.store.select_participation(peer_id, name, "kotlin_apk", "0.1.0")
+    await host.store.set_participation_enabled(peer_id, name, True)
+    (selected,) = (await host.status(peer_id, name)).extensions
+    assert (
+      selected.distribution,
+      selected.version,
+      selected.enabled,
+      selected.running,
+    ) == ("kotlin_apk", "0.1.0", True, False)
 
   domain_runtime.run(scenario())
 
@@ -501,38 +525,5 @@ def test_selection_change_clears_schema_and_rejects_late_old_callback(
       "2.0.0",
       None,
     )
-
-  domain_runtime.run(scenario())
-
-
-def test_source_cron_persists_distinct_collection_jobs_and_disabled_schedule(
-  domain_runtime,
-):
-  async def scenario():
-    source_type = f"{BookmarkSource.__module__}.{BookmarkSource.__qualname__}"
-    await SourceManager.sync_source_types_async({source_type: BookmarkSource})
-    await JobManager.sync_job_types()
-    source = await SourceManager.create(source_type, nickname="Twitter Bookmarks")
-    assert source.id is not None
-    form = CronForm(
-      schedule="0 6 * * *",
-      job_type=SOURCE_COLLECT_JOB_TYPE,
-      job_parameters={"source": source.id, "config": {"full": True}},
-    )
-    cron = await CronManager.create(form)
-    assert cron.id is not None
-    first = await CronManager.run_now(cron.id)
-    second = await CronManager.run_now(cron.id)
-    assert first.id is not None and second.id is not None and first.id != second.id
-    for job_id in (first.id, second.id):
-      persisted = await JobManager.get(job_id)
-      assert persisted is not None and persisted.type == "core.source.collect.v1"
-      assert persisted.parameters == {
-        "source": source.id,
-        "config": {"full": True, "result_limit": 40},
-      }
-    await CronManager.update(cron.id, form.model_copy(update={"enabled": False}))
-    stored = await CronManager.get(cron.id)
-    assert stored is not None and stored.enabled is False
 
   domain_runtime.run(scenario())

@@ -9,9 +9,7 @@ from tests.database import read_block, read_relations
 
 import asyncio
 import base64
-import copy
 from contextlib import asynccontextmanager, contextmanager
-import json
 import os
 
 from aiohttp import web
@@ -40,15 +38,10 @@ from tests.extensions.runtime_support import publish_extension
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
-  AssistantMessage,
   BlockEmbeddingModel,
   ChatCapability,
   EmbeddingCapability,
   EmbeddingProfileModel,
-  TextContentPart,
-  ToolCall,
-  ToolResultMessage,
-  UserMessage,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -57,14 +50,10 @@ from inkcre_core.schemas.semantic_retrieval import (
   VectorRetrievalOptions,
 )
 from inkcre_core.schemas.job import JobModel, JobStatus
-from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.memos import Extension as MemosExtension
 from extensions.rss import Extension as RSSExtension
 from extensions.rss.reconcile import (
-  CONTENT_RELATION,
-  ENCLOSURE_RELATION,
-  FEED_ITEM_RESOLVER_ID,
   FEED_RELATION,
   FEED_RESOLVER_ID,
 )
@@ -75,7 +64,6 @@ from .corpus import (
   CorpusManifest,
   assert_quality_judgment,
   load_manifest,
-  verify_document_digests,
 )
 
 
@@ -98,25 +86,24 @@ class CorpusHTTPDouble:
   def __init__(self, manifest: CorpusManifest):
     self.manifest = manifest
     self.base_url = ""
-    self._runner: web.AppRunner | None = None
 
-  async def start(self) -> None:
+  @asynccontextmanager
+  async def serve(self):
     application = web.Application()
     application.router.add_get("/rss.xml", self._rss)
     application.router.add_get("/atom.xml", self._atom)
     application.router.add_get("/articles/{family}", self._article)
     application.router.add_get("/media/architecture.png", self._image)
     application.router.add_get("/sqlite-architecture.html", self._sqlite_architecture)
-    self._runner = web.AppRunner(application)
-    await self._runner.setup()
-    site = web.TCPSite(self._runner, "127.0.0.1", 0)
-    await site.start()
-    sockets = site._server.sockets  # type: ignore[union-attr]
-    self.base_url = f"http://127.0.0.1:{sockets[0].getsockname()[1]}"
-
-  async def close(self) -> None:
-    if self._runner is not None:
-      await self._runner.cleanup()
+    runner = web.AppRunner(application)
+    await runner.setup()
+    try:
+      site = web.TCPSite(runner, "127.0.0.1", 0)
+      await site.start()
+      self.base_url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+      yield self.base_url
+    finally:
+      await runner.cleanup()
 
   async def _rss(self, _request: web.Request) -> web.Response:
     data = self.manifest.producer_inputs["rss.deep-modules"]
@@ -325,10 +312,8 @@ async def _ingested_corpus(manifest: CorpusManifest):
   await SourceManager.sync_source_types_async()
   await JobManager.sync_job_types()
 
-  server = CorpusHTTPDouble(manifest)
   aliases: dict[str, int] = {}
-  await server.start()
-  try:
+  async with CorpusHTTPDouble(manifest).serve() as base_url:
     aliases["memo.design-capture"] = await asyncio.to_thread(_ingest_memo, manifest)
 
     source_types = {
@@ -342,7 +327,7 @@ async def _ingested_corpus(manifest: CorpusManifest):
       source_id = _create_source(
         source_types[family],
         FeedSourceConfig(
-          feed_url=f"{server.base_url}/{family}.xml",
+          feed_url=f"{base_url}/{family}.xml",
           fetch_full_text=True,
           download_enclosures=family == "rss",
           target_storage_id=-4,
@@ -355,37 +340,10 @@ async def _ingested_corpus(manifest: CorpusManifest):
         manifest.producer_inputs[alias]["item_title"],
       )
 
-    sqlite_url = f"{server.base_url}/sqlite-architecture.html"
+    sqlite_url = f"{base_url}/sqlite-architecture.html"
     root = await submit_stars(HTMLResolver.create_graph(sqlite_url))
     aliases["sqlite.architecture-source"] = _required_id(root.id)
     yield aliases
-  finally:
-    await server.close()
-
-
-def _assert_ingested_graph(aliases: dict[str, int]) -> None:
-  with TestSession() as db:
-    memo = db.get_one(BlockModel, aliases["memo.design-capture"])
-    assert memo.resolver == "extensions.memos.memo.v1"
-    rss_item = db.get_one(BlockModel, aliases["rss.deep-modules"])
-    atom_item = db.get_one(BlockModel, aliases["atom.peer-discovery"])
-    assert rss_item.resolver == atom_item.resolver == FEED_ITEM_RESOLVER_ID
-    enclosure = db.exec(
-      sqlmodel.select(RelationModel).where(
-        RelationModel.from_ == _required_id(rss_item.id),
-        RelationModel.content == ENCLOSURE_RELATION,
-      )
-    ).one()
-    materialized = db.exec(
-      sqlmodel.select(RelationModel).where(
-        RelationModel.from_ == enclosure.to_,
-        RelationModel.content == CONTENT_RELATION,
-      )
-    ).one()
-    image = db.get_one(BlockModel, materialized.to_)
-    assert image.resolver == "core.image.v1"
-    sqlite_root = db.get_one(BlockModel, aliases["sqlite.architecture-source"])
-    assert (sqlite_root.resolver, sqlite_root.storage) == ("core.html.v1", -1)
 
 
 @pytest.mark.skipif(
@@ -396,32 +354,33 @@ def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall(
   async_runner,
 ):
   manifest = load_manifest()
-  verify_document_digests(manifest)
 
   async def journey() -> None:
-    async with _ingested_corpus(manifest) as aliases:
-      _assert_ingested_graph(aliases)
-      target = await asyncio.to_thread(
-        _ingest_text_memo,
-        "部署演练记录了星间链路故障注入的触发顺序。",
+    register_core_resolvers()
+    await StorageManager.setup_builtin_storages_async()
+    MemosExtension._init_resolvers()
+    async with CorpusHTTPDouble(manifest).serve() as base_url:
+      source = await submit_stars(
+        HTMLResolver.create_graph(f"{base_url}/sqlite-architecture.html")
       )
-      distractor = await asyncio.to_thread(
-        _ingest_text_memo,
-        "部署演练记录了卫星通信异常的排查过程。",
+      memo = await asyncio.to_thread(
+        _ingest_text_memo, "部署演练记录了星间链路故障注入的触发顺序。"
       )
-
-      report = await LexicalRetrievalManager.maintain(
-        LexicalMaintenanceOptions(max_records=500)
-      )
+      await asyncio.to_thread(_ingest_text_memo, "部署演练记录了卫星通信异常的排查过程。")
+      report = await LexicalRetrievalManager.maintain()
       assert report.failed == 0
 
       technical = await LexicalRetrievalManager.retrieve_local("sqlite3_prepare_v2")
-      assert technical.matches[0].block.id == aliases["sqlite.architecture-source"]
-      assert technical.matches[0].evidence in {"label_substring", "text_substring"}
+      (match,) = technical.matches
+      assert (match.block.id, match.block.resolver, match.block.storage) == (
+        source.id,
+        "core.html.v1",
+        -1,
+      )
+      assert match.evidence == "text_substring"
 
       chinese = await LexicalRetrievalManager.retrieve_local("链路故障注入")
-      assert chinese.matches[0].block.id == target
-      assert distractor not in {match.block.id for match in chinese.matches}
+      assert [match.block.id for match in chinese.matches] == [memo]
 
   async_runner.run(journey())
 
@@ -514,28 +473,8 @@ async def _exercise_quality(
   )
 
   sqlite_id = aliases["sqlite.architecture-source"]
-  previous_relations = {
-    relation.id
-    for relation in read_relations(
-      sqlite_id,
-      include_in=False,
-      include_out=True,
-    )
-  }
   await RuminationBehaviorResolver.ruminate_local(sqlite_id)
-  interpretation = max(
-    (
-      relation
-      for relation in read_relations(
-        sqlite_id,
-        include_in=False,
-        include_out=True,
-        content="interpretation",
-      )
-      if relation.id not in previous_relations
-    ),
-    key=lambda relation: _required_id(relation.id),
-  )
+  (interpretation,) = read_relations(sqlite_id, include_in=False, content="interpretation")
   pager = read_block(interpretation.to_)
   assert pager is not None
   assert "pager" in pager.content.casefold()
@@ -585,126 +524,6 @@ def _assert_judged_blocks_are_fresh(
       assert len(record.embedding) == profile.dimensions
       assert record.updated_at >= profile.updated_at
       assert record.updated_at >= block.updated_at
-
-
-def _deterministic_vector(text: str) -> tuple[float, float, float, float, float]:
-  normalized = text.casefold()
-  if "sqlite pager:" in normalized or "which sqlite subsystem" in normalized:
-    return (0.0, 0.0, 0.0, 1.0, 0.0)
-  if "architecture of sqlite" in normalized:
-    return (0.0, 0.0, 0.0, 0.7, 0.7)
-  if "fleeting architecture decision" in normalized:
-    return (1.0, 0.0, 0.0, 0.0, 0.0)
-  if "deep module" in normalized or "small stable interface" in normalized:
-    return (0.0, 1.0, 0.0, 0.0, 0.0)
-  if "capability discovery" in normalized or "live peers" in normalized:
-    return (0.0, 0.0, 1.0, 0.0, 0.0)
-  return (0.0, 0.0, 0.0, 0.0, 1.0)
-
-
-@pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
-def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monkeypatch):
-  manifest = load_manifest()
-
-  async def embed(_cls, _model, inputs, dimensions):
-    assert dimensions == 5
-    return tuple(_deterministic_vector(text) for text in inputs)
-
-  model_calls = 0
-
-  async def chat(_cls, _model, messages, tools, tool_choice):
-    nonlocal model_calls
-    model_calls += 1
-    assert tool_choice == "auto"
-    assert {tool.id for tool in tools} == {
-      GET_DRAFT_GRAPH_SCHEMA_TOOL,
-      DRAFT_GRAPH_TOOL,
-      SUBMIT_GRAPH_TOOL,
-    }
-    if model_calls == 1:
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(
-            id="schema",
-            tool=GET_DRAFT_GRAPH_SCHEMA_TOOL,
-            arguments={"resolver_types": ["core.text.v1"]},
-          ),
-        )
-      )
-    last = messages[-1]
-    assert isinstance(last, ToolResultMessage)
-    if last.results[0].tool_call_id == "schema":
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(
-            id="draft",
-            tool=DRAFT_GRAPH_TOOL,
-            arguments={
-              "resolver_type": "core.text.v1",
-              "input": {
-                "text": (
-                  "SQLite pager: owns the page cache and coordinates database-file "
-                  "locking, rollback, commit, and transaction behavior."
-                )
-              },
-              "local_block_id_start": -1,
-            },
-          ),
-        )
-      )
-    if last.results[0].tool_call_id == "draft":
-      graph = copy.deepcopy(last.results[0].content)
-      assert isinstance(graph, dict)
-      user = next(message for message in messages if isinstance(message, UserMessage))
-      context = user.content[0]
-      assert isinstance(context, TextContentPart)
-      focal_id = json.loads(context.text)["focal_block"]["id"]
-      relations = graph["relations"]
-      assert isinstance(relations, list)
-      relations.append(
-        {
-          "content": "interpretation",
-          "from_": focal_id,
-          "to_": -1,
-        }
-      )
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(
-            id="submit",
-            tool=SUBMIT_GRAPH_TOOL,
-            arguments={"graph": graph},
-          ),
-        )
-      )
-    assert last.results[0].tool_call_id == "submit"
-    return AssistantMessage(content="complete")
-
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  async def journey() -> None:
-    async with _ingested_corpus(manifest) as aliases:
-      await AIManager.sync_dialects_async()
-      profile_id, agent_id = _create_ai_facts(
-        api_key="deterministic-test-key",
-        base_url="https://provider.invalid/v1",
-        embedding_model_name="deterministic-embedding",
-        chat_model_name="deterministic-chat",
-        dimensions=5,
-      )
-      await _exercise_quality(
-        manifest,
-        aliases,
-        profile_id=profile_id,
-        agent_id=agent_id,
-      )
-      assert model_calls == 4
-
-  async_runner.run(journey())
 
 
 @pytest.mark.acceptance

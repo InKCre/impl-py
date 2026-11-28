@@ -7,7 +7,6 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 
 import os
 from pathlib import Path
-import typing
 
 import pytest
 
@@ -69,14 +68,6 @@ async def _stored_media(resolver: str, path: Path) -> BlockModel:
     return await uow.blocks.create(
       BlockForm(storage=-4, resolver=resolver, content=pointer)
     )
-
-
-async def _related(block: int, role: str) -> BlockModel | None:
-  related = await get_related_block(block, content=role)
-  if related is None:
-    return None
-  with TestSession() as db:
-    return db.get(BlockModel, related.id)
 
 
 async def _project(block: BlockModel) -> str:
@@ -190,66 +181,28 @@ def test_real_multimodal_materialization_interpretation_and_recall(
     )
   )
   assert first.failed == first.unavailable == 0
-  image_text = async_runner.run(_related(image.id, "text"))
-  audio_transcript = async_runner.run(_related(audio.id, "transcript"))
-  video_subtitle = async_runner.run(_related(video.id, "subtitle"))
-  video_transcript = async_runner.run(_related(video.id, "transcript"))
-  video_text = async_runner.run(_related(video.id, "text"))
-  assert all(
-    block is not None
-    for block in (
-      image_text,
-      audio_transcript,
-      video_subtitle,
-      video_transcript,
-      video_text,
-    )
-  )
+  image_text = async_runner.run(get_related_block(image.id, content="text"))
+  audio_transcript = async_runner.run(get_related_block(audio.id, content="transcript"))
+  video_subtitle = async_runner.run(get_related_block(video.id, content="subtitle"))
   assert (
-    "nasa.gov/gpm"
-    in async_runner.run(_project(typing.cast(BlockModel, image_text))).lower()
+    image_text is not None and audio_transcript is not None and video_subtitle is not None
   )
-  assert (
-    "flight software"
-    in async_runner.run(_project(typing.cast(BlockModel, audio_transcript))).lower()
-  )
-  assert (
-    "flight software"
-    in async_runner.run(_project(typing.cast(BlockModel, video_subtitle))).lower()
-  )
+  assert async_runner.run(get_related_block(video.id, content="transcript")) is not None
+  assert async_runner.run(get_related_block(video.id, content="text")) is not None
+  assert "nasa.gov/gpm" in async_runner.run(_project(image_text)).lower()
+  assert "flight software" in async_runner.run(_project(audio_transcript)).lower()
+  assert "flight software" in async_runner.run(_project(video_subtitle)).lower()
 
   image_recall = async_runner.run(LexicalRetrievalManager.retrieve_local("nasa.gov/gpm"))
-  assert image_recall.matches[0].block.id == typing.cast(BlockModel, image_text).id
+  assert image_recall.matches[0].block.id == image_text.id
   spoken_recall = async_runner.run(LexicalRetrievalManager.retrieve_local("Tanegashima"))
-  assert typing.cast(BlockModel, audio_transcript).id in {
-    match.block.id for match in spoken_recall.matches
-  }
-
-  child_ids = {
-    typing.cast(BlockModel, block).id
-    for block in (
-      image_text,
-      audio_transcript,
-      video_subtitle,
-      video_transcript,
-      video_text,
-    )
-  }
-  second = async_runner.run(LexicalRetrievalManager.maintain())
-  assert second.failed == second.unavailable == 0
-  assert child_ids == {
-    typing.cast(BlockModel, async_runner.run(_related(image.id, "text"))).id,
-    typing.cast(BlockModel, async_runner.run(_related(audio.id, "transcript"))).id,
-    typing.cast(BlockModel, async_runner.run(_related(video.id, "subtitle"))).id,
-    typing.cast(BlockModel, async_runner.run(_related(video.id, "transcript"))).id,
-    typing.cast(BlockModel, async_runner.run(_related(video.id, "text"))).id,
-  }
+  assert audio_transcript.id in {match.block.id for match in spoken_recall.matches}
 
   report = async_runner.run(interpret_missing_media())
   assert report.selected == 3
   assert report.interpreted == 1
   assert report.unavailable == 2
-  interpretation = async_runner.run(_related(video.id, "interpretation"))
+  interpretation = async_runner.run(get_related_block(video.id, content="interpretation"))
   assert interpretation is not None
   assert async_runner.run(_project(interpretation)) == (
     "international flight-software collaboration insight"

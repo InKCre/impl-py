@@ -71,35 +71,23 @@ def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(asy
         {"local_id": -5, "id": mapping[-5]},
       )
     }
+    repeated = async_runner.run(submit_graph(graph))
+    repeated_ids = [item.id for item in repeated.blocks]
+    persisted.extend(repeated_ids)
+    assert set(mapping.values()).isdisjoint(repeated_ids)
     with TestSession() as db:
-      blocks = tuple(db.get(BlockModel, block_id) for block_id in persisted)
+      blocks = tuple(db.get_one(BlockModel, block_id) for block_id in persisted)
       relations = db.exec(
-        sqlmodel.select(RelationModel).where(RelationModel.from_.in_(persisted))  # pyrefly: ignore[missing-attribute]
+        sqlmodel.select(RelationModel).where(
+          sqlmodel.col(RelationModel.from_).in_(mapping.values())
+        )
       ).all()
-    assert [block.content for block in blocks if block is not None] == [
-      "first",
-      "second",
-    ]
+    assert [block.content for block in blocks] == ["first", "second", "first", "second"]
     assert {(item.from_, item.content, item.to_) for item in relations} == {
       (mapping[-4], "next", mapping[-5]),
       (mapping[-5], "reference", mapping[-4]),
     }
-  finally:
-    _cleanup(persisted)
 
-
-def test_repeating_negative_ids_requests_new_blocks_each_time(async_runner):
-  persisted: list[int] = []
-  graph = GraphForm(
-    blocks=(GraphBlockForm(id=-1, resolver="core.text.v1", content="repeat"),)
-  )
-
-  try:
-    first = async_runner.run(submit_graph(graph)).blocks[0].id
-    second = async_runner.run(submit_graph(graph)).blocks[0].id
-    persisted.extend((first, second))
-
-    assert first != second
   finally:
     _cleanup(persisted)
 

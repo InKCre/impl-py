@@ -66,7 +66,6 @@ from .runtime import (
 )
 from .state import (
   ExtensionParticipation,
-  ExtensionStore,
   InstalledExtension,
   ExtensionStateService,
 )
@@ -119,7 +118,7 @@ class _ActiveExtensionModel:
 
   name: str
   config: dict[str, typing.Any]
-  store: ExtensionStore
+  store: ExtensionStateService
   peer_id: typing.Any
   distribution: str
   version: str
@@ -177,12 +176,8 @@ class RunningExtension:
 class ExtensionHost:
   """Core’s Python-only runtime over shared identities and Peer selections."""
 
-  def __init__(
-    self,
-    *,
-    store: ExtensionStore | None = None,
-  ) -> None:
-    self.store = store or ExtensionStateService()
+  def __init__(self) -> None:
+    self.store = ExtensionStateService()
     self.running: dict[str, RunningExtension] = {}
     self.fastapi_app: fastapi.FastAPI | None = None
     self._loaded_versions: dict[str, str] = {}

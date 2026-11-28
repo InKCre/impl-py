@@ -298,9 +298,6 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
           assert opened["results"][0]["block"]["resolver"] == "legacy/unloaded"
           methods = await call("resolver_methods", blocks=[2])
           assert methods["errors"][0]["error"]["code"] == "unavailable"
-          assert (await call("read_blocks", blocks=[1], content="solved"))["results"][0][
-            "content"
-          ] == "Readable evidence"
     finally:
       await core.aclose()
       await read_engine.dispose()

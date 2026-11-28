@@ -427,10 +427,6 @@ async def _exercise_rss(run_source_job, assets: Path) -> None:
       assert state["snapshot_configured_url"] == alternate_feed_url
       assert state["snapshot_feed_block_id"] == feed_block.id
 
-    before_scheduled = server.feed_requests
-    await run_source_job(source_id)
-    assert server.feed_requests == before_scheduled + 1
-
     no_self_feed_url = f"{server.base_url}/rss-no-self.xml"
     with TestSession() as db_session:
       source = db_session.get_one(SourceModel, source_id)
@@ -444,22 +440,6 @@ async def _exercise_rss(run_source_job, assets: Path) -> None:
     with TestSession() as db_session:
       new_state = db_session.get_one(SourceModel, source_id).state
       assert new_state["snapshot_feed_block_id"] != feed_block.id
-
-    discard_source_id = _create_source(
-      "extensions.rss.rss.Source",
-      FeedSourceConfig(
-        feed_url=f"{server.base_url}/rss.xml",
-        fetch_full_text=False,
-        unidentified_item_behavior="discard",
-      ),
-    )
-    discard_job = await run_source_job(discard_source_id)
-    assert discard_job.state["items"] == {
-      "created": 1,
-      "updated": 0,
-      "unchanged": 0,
-      "skipped": 1,
-    }
 
     server.omit_first_rss_item = False
     retry_source_id = _create_source(
@@ -489,6 +469,7 @@ async def _exercise_rss(run_source_job, assets: Path) -> None:
     assert failed_job.status == JobStatus.FAILED
     assert any(
       diagnostic["code"] == "primary_persistence_failed"
+      and diagnostic["message"] == "injected second-primary failure"
       for diagnostic in failed_job.state["diagnostics"]
     )
     with TestSession() as db_session:

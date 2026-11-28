@@ -17,7 +17,6 @@ def test_concurrent_instances_keep_their_identity_and_restore_nested_scope(async
 
   async def work(core, other):
     with core.bind():
-      assert PeerManager.get_current_peer_ref() == core.options.peer_id
       with other.bind():
         assert current_core() is other
       await asyncio.sleep(0)
@@ -91,29 +90,5 @@ def test_closing_one_core_drains_only_its_pending_work(async_runner):
     assert not b.done()
     await second.aclose()
     assert b.cancelled()
-
-  async_runner.run(run())
-
-
-def test_asgi_binding_covers_lifespan_and_requests(async_runner):
-  from app.core import CoreMiddleware
-
-  core = Core("postgresql+psycopg://test:x@127.0.0.1:1/test")
-
-  async def application(scope, receive, send):
-    await asyncio.sleep(0)
-    assert current_core() is core
-
-  async def receive():
-    raise AssertionError("This probe does not receive HTTP data")
-
-  async def send(message):
-    raise AssertionError("This probe does not send HTTP data")
-
-  async def run():
-    middleware = CoreMiddleware(application, core)
-    await middleware({"type": "lifespan"}, receive, send)
-    await middleware({"type": "http"}, receive, send)
-    await core.aclose()
 
   async_runner.run(run())

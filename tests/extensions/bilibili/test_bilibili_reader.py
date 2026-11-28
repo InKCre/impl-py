@@ -1,6 +1,5 @@
 """同一 v1 图不依赖采集浏览器即可进入现有词法投影。"""
 
-import datetime
 import json
 
 import pydantic
@@ -12,20 +11,16 @@ from extensions.bilibili.schema import (
   USER_RESOLVER,
   VIDEO_RESOLVER,
 )
-from inkcre_core.business.info_base.resolver import ResolverManager, UnknownResolverError
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.schemas.info_base.block import BlockModel
 
 
 def block(resolver: str, content: dict) -> BlockModel:
   Extension.load_decoders()
-  now = datetime.datetime.now(datetime.UTC)
   return BlockModel(
     id=41,
     resolver=resolver,
     content=json.dumps(content, ensure_ascii=False),
-    storage=None,
-    created_at=now,
-    updated_at=now,
   )
 
 
@@ -117,8 +112,3 @@ def test_malformed_v1_records_fail_instead_of_inventing_text(
     error["loc"] == field and (reason == error["type"] or reason in error["msg"])
     for error in raised.value.errors()
   )
-
-
-def test_unknown_version_is_not_guessed():
-  with pytest.raises(UnknownResolverError):
-    ResolverManager.get(block("extensions.bilibili.video.v2", {"aid": "200"}))

@@ -68,10 +68,7 @@ class CorpusManifest(pydantic.BaseModel):
 
 
 def load_manifest() -> CorpusManifest:
-  return CorpusManifest.model_validate_json(MANIFEST_PATH.read_text(encoding="utf-8"))
-
-
-def verify_document_digests(manifest: CorpusManifest) -> None:
+  manifest = CorpusManifest.model_validate_json(MANIFEST_PATH.read_text(encoding="utf-8"))
   for document in manifest.documents.values():
     digest = hashlib.sha256((CORPUS_DIRECTORY / document.artifact).read_bytes()).hexdigest()
     if digest != document.sha256:
@@ -79,6 +76,7 @@ def verify_document_digests(manifest: CorpusManifest) -> None:
         f"corpus artifact {document.artifact!r} has digest {digest}, "
         f"expected {document.sha256}"
       )
+  return manifest
 
 
 def assert_quality_judgment(

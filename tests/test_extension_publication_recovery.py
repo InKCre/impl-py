@@ -123,20 +123,19 @@ def test_candidate_recovery_uses_saved_bytes_after_original_inputs_disappear(
   recovery = run("restore-candidate")
   assert recovery.returncode == 0, recovery.stderr
   values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
-  assert values["selected"] == str(selected).lower()
   if not selected:
     assert values == {"selected": "false"}
     return
+  assert values["selected"] == "true"
   recovered_wheel = Path(values["wheel"])
   assert recovered_wheel.read_bytes() == wheel_bytes
   assert json.loads(Path(values["metadata"]).read_text())["prepare"]["python"] == {
     "source_revision": "a" * 40,
     "build_id": "41",
   }
-  # Same valid inputs, with only saved bytes changed: rejection must come from
-  # the integrity check. Restoring the bytes is an independent positive control.
-  recovered_wheel.write_bytes(b"replaced candidate")
-  assert run("restore-candidate").returncode != 0
+  # The successful recovery above used the same inputs except for the wheel bytes.
+  recovered_wheel.write_bytes(b"!" + wheel_bytes[1:])
+  rejected = run("restore-candidate")
+  assert rejected.returncode != 0
+  assert "Saved wheel SHA-256 does not match the candidate manifest" in rejected.stderr
   assert "wheel=" not in outputs.read_text()
-  recovered_wheel.write_bytes(wheel_bytes)
-  assert run("restore-candidate").returncode == 0

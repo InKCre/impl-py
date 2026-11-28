@@ -1,6 +1,6 @@
 """Real PostgreSQL journey across exact Organization graph effects."""
 
-from tests.database import seed_block, seed_blocks, seed_relation
+from tests.database import seed_blocks
 
 
 import os
@@ -209,42 +209,22 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
       old,
     }
     assert len(duplicate_components.proof_graph.relations) == 2
-  finally:
-    _cleanup(persisted)
 
-
-def test_connected_component_reports_missing_and_bounded_incomplete_proof(
-  async_runner,
-) -> None:
-  marker = uuid.uuid4().hex
-  persisted: list[int] = []
-  try:
-    blocks = [
-      seed_block(BlockForm(resolver="core.text.v1", content=f"{marker}:{index}"))
-      for index in range(3)
-    ]
-    ids = tuple(block.id for block in blocks if block.id is not None)
-    assert len(ids) == 3
-    persisted.extend(ids)
-    left, bridge, right = ids
-
-    seed_relation(left, bridge, "duplicates assertion")
-    seed_relation(bridge, right, "duplicates assertion")
-
-    result = async_runner.run(
+    missing = max(persisted) + 1_000_000
+    bounded = async_runner.run(
       GraphNavigationRetrievalManager.get_connected_components(
-        (left, right, max(ids) + 1_000_000),
+        (copied, old, missing),
         contents=("duplicates assertion",),
         max_explored_blocks=3,
         max_explored_relations=1,
       )
     )
-    assert result.truncated
-    assert result.missing_seed_block_ids == (max(ids) + 1_000_000,)
-    (edge,) = result.proof_graph.relations
+    assert bounded.truncated
+    assert bounded.missing_seed_block_ids == (missing,)
+    (edge,) = bounded.proof_graph.relations
     assert (edge.from_, edge.content, edge.to_) in {
-      (left, "duplicates assertion", bridge),
-      (bridge, "duplicates assertion", right),
+      (copied, "duplicates assertion", relayed),
+      (old, "duplicates assertion", relayed),
     }
   finally:
     _cleanup(persisted)

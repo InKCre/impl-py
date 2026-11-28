@@ -32,13 +32,15 @@ from extensions.caldav.schema import (
 )
 from tests.database import TestSession
 from scripts.tests.caldav.test_dav_graph import (  # noqa: F401
-  PHOTO_BASE64,
   dav,
   pytestmark,
   create_calendar,
 )
 
-PHOTO = base64.b64decode(PHOTO_BASE64)
+PHOTO = base64.b64decode(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQXpAH"
+  "AAIbATIqos84AAAAAElFTkSuQmCC"
+)
 
 
 def card(uid, phones=(("CELL", "+8613800000000"), ("WORK", "+8613900000000")), photo=PHOTO):
@@ -118,10 +120,12 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
   before = dav.get(path)
   dav.portal.call(peer_update)
   updated = dav.get(path)
-  assert (
-    "+8613800000001" in updated.text and updated.headers["etag"] != before.headers["etag"]
-  )
-  assert vobject.readOne(updated.text).photo.value == PHOTO + b"updated"
+  assert updated.headers["etag"] != before.headers["etag"]
+  contact = vobject.readOne(updated.text)
+  assert contact.note.value == "Shared note"
+  assert {tel.value for tel in contact.tel_list} == {"+8613800000001", "+8613900000000"}
+  assert "X-UNKNOWN;X-PARAM=kept:retained" in updated.text
+  assert contact.photo.value == PHOTO + b"updated"
   assert (
     dav.put(
       path, content=reordered, headers={"If-Match": before.headers["etag"]}
@@ -186,38 +190,33 @@ def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav)
   path = create_calendar(dav)
   child_uid, parent_uid = uuid4().hex, uuid4().hex
   child_path, parent_path = path + "child.ics", path + "parent.ics"
-  try:
-    assert (
-      dav.put(
-        child_path, content=task(child_uid, parent_uid), headers={"If-None-Match": "*"}
-      ).status_code
-      == 201
-    )
-    child, fields, blocks = dav.portal.call(resource_graph, child_path)
-    reference = next(p for p in fields if p.field.link.name == "RELATED-TO")
-    assert blocks[reference.relation.to_].resolver == "core.text.v1"
-    assert (
-      dav.put(
-        parent_path, content=task(parent_uid), headers={"If-None-Match": "*"}
-      ).status_code
-      == 201
-    )
-    parent, _, _ = dav.portal.call(resource_graph, parent_path)
-    child, fields, _ = dav.portal.call(resource_graph, child_path)
-    assert (
-      next(p.relation.to_ for p in fields if p.field.link.name == "RELATED-TO") == parent.id
-    )
-    assert "RELATED-TO" not in GraphContent.model_validate_json(child.content).remainder
-    assert dav.delete(parent_path).is_success
-    assert parent_uid in dav.get(child_path).text
-    _, retained_fields, retained_blocks = dav.portal.call(resource_graph, child_path)
-    retained_reference = next(
-      p for p in retained_fields if p.field.link.name == "RELATED-TO"
-    )
-    assert retained_reference.relation.to_ == parent.id
-    assert retained_blocks[parent.id].resolver == parent.resolver
-  finally:
-    dav.delete(path)
+  assert (
+    dav.put(
+      child_path, content=task(child_uid, parent_uid), headers={"If-None-Match": "*"}
+    ).status_code
+    == 201
+  )
+  child, fields, blocks = dav.portal.call(resource_graph, child_path)
+  reference = next(p for p in fields if p.field.link.name == "RELATED-TO")
+  assert blocks[reference.relation.to_].resolver == "core.text.v1"
+  assert (
+    dav.put(
+      parent_path, content=task(parent_uid), headers={"If-None-Match": "*"}
+    ).status_code
+    == 201
+  )
+  parent, _, _ = dav.portal.call(resource_graph, parent_path)
+  child, fields, _ = dav.portal.call(resource_graph, child_path)
+  assert (
+    next(p.relation.to_ for p in fields if p.field.link.name == "RELATED-TO") == parent.id
+  )
+  assert "RELATED-TO" not in GraphContent.model_validate_json(child.content).remainder
+  assert dav.delete(parent_path).is_success
+  assert parent_uid in dav.get(child_path).text
+  _, retained_fields, retained_blocks = dav.portal.call(resource_graph, child_path)
+  retained_reference = next(p for p in retained_fields if p.field.link.name == "RELATED-TO")
+  assert retained_reference.relation.to_ == parent.id
+  assert retained_blocks[parent.id].resolver == parent.resolver
 
 
 @pytest.mark.parametrize("target", ["phone", "blob"])
@@ -239,36 +238,31 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
       await anyio.to_thread.run_sync(resume.wait)
 
   monkeypatch.setattr(DAVGraph, "load", pause)
-  try:
-    with ThreadPoolExecutor(max_workers=1) as pool:
-      write = pool.submit(dav.put, path, content=card(uid), headers={"If-Match": etag})
+  with ThreadPoolExecutor(max_workers=1) as pool:
+    write = pool.submit(dav.put, path, content=card(uid), headers={"If-Match": etag})
+    try:
       assert loaded.wait(10)
-      try:
-        with TestSession() as session:
-          session.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '150ms'"))
-          with pytest.raises(OperationalError) as error:
-            if target == "phone":
-              session.connection().execute(
-                sqlalchemy.update(BlockModel)
-                .where(BlockModel.id == phone)
-                .values(content="concurrent")
-              )
-            else:
-              pointer = PostgreSQLBlobPointer.model_validate_json(photo.content)
-              session.connection().execute(
-                sqlalchemy.update(StorageBlobModel)
-                .where(sqlmodel.col(StorageBlobModel.id) == pointer.blob_id)
-                .values(data=b"concurrent")
-              )
-          assert getattr(error.value.orig, "sqlstate", None) == "55P03"
-          session.rollback()
-      finally:
-        resume.set()
-      assert write.result(10).status_code == 204
-  finally:
-    resume.set()
-    monkeypatch.setattr(DAVGraph, "load", original_load)
-    dav.delete(path)
+      with TestSession() as session:
+        session.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '150ms'"))
+        with pytest.raises(OperationalError) as error:
+          if target == "phone":
+            session.connection().execute(
+              sqlalchemy.update(BlockModel)
+              .where(BlockModel.id == phone)
+              .values(content="concurrent")
+            )
+          else:
+            pointer = PostgreSQLBlobPointer.model_validate_json(photo.content)
+            session.connection().execute(
+              sqlalchemy.update(StorageBlobModel)
+              .where(sqlmodel.col(StorageBlobModel.id) == pointer.blob_id)
+              .values(data=b"concurrent")
+            )
+        assert getattr(error.value.orig, "sqlstate", None) == "55P03"
+        session.rollback()
+    finally:
+      resume.set()
+    assert write.result(10).status_code == 204
 
 
 def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkeypatch):
@@ -322,4 +316,3 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkey
   result = dav.get("/caldav/" + collection_path + "/legacy.vcf")
   assert result.status_code == 200 and "X-UNKNOWN;X-PARAM=kept:retained" in result.text
   assert vobject.readOne(result.text).photo.value == PHOTO
-  dav.delete("/caldav/" + collection_path + "/")

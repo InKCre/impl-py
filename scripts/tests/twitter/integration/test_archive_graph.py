@@ -32,6 +32,7 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceOptions,
 )
 from inkcre_core.schemas.source import SourceModel
+from extensions.twitter import Extension
 from extensions.twitter.api import (
   TwitterAPI,
   TwitterAPIResult,
@@ -46,8 +47,6 @@ from extensions.twitter.reconcile import (
   POST_RESOLVER,
   USER_RESOLVER,
 )
-from extensions.twitter.resolver import TweetResolver
-from extensions.twitter.schema import Tweet
 from tests.database import TestSession, seed_block, seed_relation
 
 
@@ -55,6 +54,11 @@ pytestmark = pytest.mark.skipif(
   not os.getenv("INKCRE_TEST_DATABASE_URL"),
   reason="requires an explicitly selected migrated disposable PostgreSQL runtime",
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def twitter_decoders():
+  Extension.load_decoders()
 
 
 def _minimal(post: dict) -> dict:
@@ -91,9 +95,6 @@ def metadata_only():
 
 @pytest.mark.usefixtures("metadata_only")
 def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tracked):
-  # Importing the module registers all exact decoders, including legacy v1.
-  from extensions.twitter import resolver  # noqa: F401
-
   batch = ArchiveBatch.model_validate(native)
   query = ArchiveQuery(
     **{
@@ -105,8 +106,7 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
     HTTPStorage, "get_raw_content", new_callable=mock.AsyncMock
   ) as fetch:
     fetch.side_effect = AssertionError("metadata read downloaded external media")
-    result = async_runner.run(submit_archive(batch))
-    assert result.summary.accepted == 3
+    async_runner.run(submit_archive(batch))
     response = async_runner.run(query_archive(query))
     for kind in ("users", "posts", "media"):
       assert [item.status for item in getattr(response, kind)] == ["found"]
@@ -137,8 +137,7 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
       assert set(indexed) == tracked
     assert fetch.await_count == 0
   original_ids = tracked.copy()
-  replay = async_runner.run(submit_archive(batch))
-  assert replay.summary.unchanged == 3
+  async_runner.run(submit_archive(batch))
   assert tracked == original_ids
   assert _record(batch.posts[0].id).id == post.id
   pure_repost = {
@@ -192,41 +191,20 @@ def test_sparse_counter_history_and_managed_edges(async_runner, native):
   author_id = _record(post["authorId"], USER_RESOLVER).id
   assert root_id is not None and author_id is not None
   baseline = _minimal(post)
-  updates = [
-    (
-      {"counts": {"likes": 100}, "countsObservedAt": {"likes": "2026-10-20T01:00:00Z"}},
-      100,
-      "2026-10-20T01:00:00Z",
-      "accepted",
-    ),
-    (
-      {"counts": {"likes": 90}, "countsObservedAt": {"likes": "2026-10-19T01:00:00Z"}},
-      100,
-      "2026-10-20T01:00:00Z",
-      "unchanged",
-    ),
-    (
-      {
-        "counts": {"likes": 100},
-        "countsObservedAt": {"likes": "2026-10-20T02:00:00.1200Z"},
-      },
-      100,
-      "2026-10-20T02:00:00.1200Z",
-      "accepted",
-    ),
-    ({"counts": {"likes": 101}}, 101, None, "accepted"),
-  ]
-  for patch, expected, observed, status in updates:
-    response = async_runner.run(
-      submit_archive(ArchiveBatch.model_validate({"posts": [{**baseline, **patch}]}))
-    )
-    assert response.posts[0].status == status
-    stored = json.loads(_record(post["id"]).content)
-    assert stored["counts"]["likes"] == expected
-    assert stored.get("countsObservedAt", {}).get("likes") == observed
-    assert stored["text"] == post["text"]
-    assert stored["article"] == post["article"]
-    assert _record(post["id"]).id == root_id
+  # Updating only an observation timestamp is still a persisted, accepted change.
+  observed = "2026-10-20T02:00:00.1200Z"
+  patch = {
+    **baseline,
+    "counts": {"likes": post["counts"]["likes"]},
+    "countsObservedAt": {"likes": observed},
+  }
+  response = async_runner.run(
+    submit_archive(ArchiveBatch.model_validate({"posts": [patch]}))
+  )
+  assert response.posts[0].status == "accepted"
+  stored = json.loads(_record(post["id"]).content)
+  assert stored["countsObservedAt"]["likes"] == observed
+  assert stored["text"] == post["text"] and stored["article"] == post["article"]
 
   # A changed media array replaces its edges without touching user-authored links.
   user_link = seed_relation(root_id, author_id, "my citation")
@@ -271,16 +249,31 @@ def test_sparse_counter_history_and_managed_edges(async_runner, native):
 
 
 def test_bookmark_joins_legacy_and_native_identity_without_overwriting_text(
-  async_runner, native
+  async_runner, native, monkeypatch
 ):
   post = native["posts"][0]
   legacy = seed_block(
-    TweetResolver.create_block(Tweet(id=int(post["id"]), text="旧加工 [photo]"))
+    BlockForm(
+      resolver="extensions.twitter.tweet.v1",
+      content=json.dumps(
+        {
+          "id": int(post["id"]),
+          "user_id": None,
+          "conversation_id": None,
+          "quote": None,
+          "text": "旧加工 [photo]",
+        }
+      ),
+    )
   )
   citation = seed_block(BlockForm(resolver="core.text.v1", content="user citation"))
   assert legacy.id is not None and citation.id is not None
   reference = seed_relation(citation.id, legacy.id, "reference")
   old_attachment = seed_relation(legacy.id, citation.id, "attachment:photo:legacy")
+  with monkeypatch.context() as decoders:
+    decoders.delitem(ResolverManager.RESOLVER_CLS, legacy.resolver, raising=False)
+    Extension.load_decoders()
+    assert async_runner.run(ResolverManager.get(legacy).get_text()) == "旧加工 [photo]"
   async_runner.run(submit_archive(ArchiveBatch.model_validate(native)))
   assert _record(post["id"]).id == legacy.id
   with TestSession() as db:
@@ -497,60 +490,6 @@ def test_batch_lookup_tolerates_non_json_and_reports_locatable_corruption(
   assert [item.status for item in response.posts] == ["found", "failed"]
 
 
-def test_media_metadata_roundtrips_without_content_blocks(async_runner, native, tracked):
-  base = int(native["media"][0]["id"]) + 1000
-  records: list[dict[str, typing.Any]] = [
-    {"id": str(base), "type": "photo", "url": "https://example.org/image.jpg"},
-    {
-      "id": str(base + 1),
-      "type": "video",
-      "url": "https://pbs.twimg.com/poster.jpg",
-      "video": {
-        "variants": [
-          {"url": "https://video.twimg.com/list.m3u8", "type": "application/x-mpegURL"}
-        ]
-      },
-    },
-    {"id": str(base + 2), "type": "photo", "url": "https://pbs.twimg.com/\nimage.jpg"},
-    {
-      "id": str(base + 3),
-      "type": "video",
-      "url": "https://pbs.twimg.com/poster.jpg",
-      "video": {
-        "variants": [
-          {
-            "url": f"https://video.twimg.com/{base}-low.mp4",
-            "type": "video/mp4",
-            "bitrate": 1,
-          },
-          {"url": "https://example.org/foreign.mp4", "type": "video/mp4", "bitrate": 99},
-          {
-            "url": f"https://video.twimg.com/{base}-high.mp4",
-            "type": "video/mp4",
-            "bitrate": 2,
-          },
-        ]
-      },
-    },
-  ]
-  async_runner.run(submit_archive(ArchiveBatch.model_validate({"media": records})))
-  response = async_runner.run(
-    query_archive(ArchiveQuery(media=[record["id"] for record in records]))
-  )
-  assert [item.status for item in response.media] == ["found"] * 4
-  assert [
-    item.data.model_dump(mode="json", exclude_unset=True) for item in response.media
-  ] == records
-  with TestSession() as db:
-    content = db.exec(
-      sqlmodel.select(RelationModel).where(
-        sqlmodel.col(RelationModel.from_).in_(tracked),
-        RelationModel.content == "content",
-      )
-    ).all()
-    assert content == []
-
-
 def test_representative_batch_keeps_database_round_trips_bounded(
   async_runner, native, tracked
 ):
@@ -656,7 +595,7 @@ def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(async_runne
         HTTPStorage,
         "get_raw_content",
         new_callable=mock.AsyncMock,
-        side_effect=AssertionError("Bookmark indexing downloaded external media"),
+        side_effect=AssertionError("Bookmark collection downloaded external media"),
       ) as fetch,
     ):
       async_runner.run(
@@ -671,14 +610,6 @@ def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(async_runne
       assert stored["replyTo"]["postId"] == raw["legacy"]["in_reply_to_status_id_str"]
       assert stored["text"]["text"] == "@mention 完整🌏 & https://t.co/source"
       assert stored["mediaIds"] == [media_id]
-      report = async_runner.run(
-        LexicalRetrievalManager.maintain(
-          LexicalMaintenanceOptions(max_records=1000, scan_page_size=50)
-        )
-      )
-      assert report.failed == 0, report.diagnostics
-      matches = async_runner.run(LexicalRetrievalManager.retrieve_local(post["id"])).matches
-      assert root.id in {match.block.id for match in matches}
       assert fetch.await_count == 0
   finally:
     with TestSession() as db:

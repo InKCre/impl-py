@@ -169,9 +169,7 @@ authority.
 不能连接共享开发库、Preview 或生产。迁移测试建立独立历史数据库并在结束后删除，不回退业务测试库；
 角色凭证必须与初始化一致。执行全库索引或维护的知识验收还需要上述管理员连接和两项角色密码，借此在同一可丢弃集群中迁移一次模板，为每个场景克隆私有信息库，结束后删除。
 
-数据库入口也执行 CalDAV/Twitter 持久化、Bilibili 词法投影、Mail newsletter 图回放和使用本地
-HTTP/确定性 AI 的语义纵向场景；最后一类与真实模型质量验收分开。CI 在自身临时 PostgreSQL
-service 上初始化后运行。未执行、跳过或失败都必须分别报告，不能将整组 skip 记作通过。
+数据库入口也执行 CalDAV/Twitter 持久化、Mail newsletter 图回放、Memos 与 HTTP 文档的词法召回，以及确定性向量的语义排序。CI 在自己的临时 PostgreSQL service 上初始化后运行。未执行、跳过或失败都必须分别报告，不能将整组 skip 记作通过。
 
 ## Database Branch Workflow In CI
 

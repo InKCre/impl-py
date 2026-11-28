@@ -351,7 +351,7 @@
     {
       "id": "41",
       "type": "video",
-      "url": "https://pbs.twimg.com/cover.jpg",
+      "url": "https://example.org/cover.jpg",
       "width": 1920,
       "height": 1080,
       "alt": "演示视频",
@@ -386,7 +386,7 @@
             "bitrate": 256000
           },
           {
-            "url": "https://video.twimg.com/a.m3u8",
+            "url": "https://example.org/\nlist.m3u8",
             "type": "application/x-mpegURL"
           }
         ]

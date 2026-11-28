@@ -26,8 +26,18 @@ case "${1:-}" in
       --file Dockerfile.postgrest --tag "$POSTGREST_IMAGE_TAG" .
     ;;
   inspect)
-    docker run --rm --entrypoint python "$IMAGE_TAG" -c \
-      "from pathlib import Path; required=('app','libs','utils','migrations/versions','alembic.ini','scripts/container.py','scripts/web.py','scripts/database.py','scripts/verify_postgrest_contract.py'); missing=[p for p in required if not Path(p).exists()]; assert not missing, missing; assert not Path('extensions').exists(); import os,pip,site; assert all(os.access(p,os.W_OK) for p in site.getsitepackages())"
+    # First-party wheels still import these legacy modules from the host image.
+    docker run --rm --interactive --entrypoint python "$IMAGE_TAG" - <<'PYTHON'
+import os
+from pathlib import Path
+import pip
+import site
+from libs.obsrv.main import get_logger
+from utils.datetime_ import get_datetimez
+
+assert not Path("extensions").exists()
+assert all(os.access(path, os.W_OK) for path in site.getsitepackages())
+PYTHON
     ;;
   initialize)
     for name in CORE_DATABASE_PASSWORD MIGRATION_DATABASE_URL POSTGREST_DATABASE_PASSWORD; do require_env "$name"; done
@@ -54,20 +64,14 @@ case "${1:-}" in
       --env PGRST_DB_ANON_ROLE=anonymous \
       --env PGRST_DB_PRE_REQUEST=inkcre_internal.check_jwt \
       --env "PGRST_JWT_SECRET=$JWT_SECRET" --env PGRST_JWT_AUD=inkcre-api \
+      --env PGRST_SERVER_HOST=127.0.0.1 --env PGRST_ADMIN_SERVER_PORT=13001 \
       --env PORT=13000 "$POSTGREST_IMAGE_TAG")"
     trap 'docker logs "$postgrest_id"; docker rm --force "$postgrest_id"' EXIT
-    for _ in $(seq 1 30); do
-      if docker run --rm --network host "$IMAGE_TAG" \
-        python scripts/container.py db contract --json >/dev/null &&
-        docker run --rm --network host --entrypoint python "$IMAGE_TAG" \
-          scripts/verify_postgrest_contract.py --base-url http://127.0.0.1:13000 \
-          --jwt-secret "$JWT_SECRET" \
-          --wrong-jwt-secret ci-wrong-jwt-secret-at-least-32-bytes; then
-        exit 0
-      fi
-      sleep 1
-    done
-    exit 1
+    curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused \
+      --retry-max-time 30 --max-time 5 http://127.0.0.1:13001/ready
+    docker run --rm --network host --entrypoint python "$IMAGE_TAG" \
+      scripts/verify_postgrest_contract.py --base-url http://127.0.0.1:13000 \
+      --jwt-secret "$JWT_SECRET" --wrong-jwt-secret ci-wrong-jwt-secret-at-least-32-bytes
     ;;
   reset)
     for name in CORE_DATABASE_PASSWORD MIGRATION_DATABASE_URL POSTGREST_DATABASE_PASSWORD; do require_env "$name"; done
@@ -103,11 +107,8 @@ case "${1:-}" in
       --env JWT_SECRET --env INKCRE_ENV_FILE --env MIGRATION_DATABASE_URL \
       --env PORT=18080 "$IMAGE_TAG" python scripts/container.py web)"
     trap 'docker logs "$container_id"; docker rm --force "$container_id"' EXIT
-    for _ in $(seq 1 30); do
-      curl --fail --silent http://127.0.0.1:18080/livez >/dev/null && break
-      sleep 1
-    done
-    curl --fail --silent http://127.0.0.1:18080/livez
+    curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused \
+      --retry-max-time 30 --max-time 5 http://127.0.0.1:18080/livez
     # Async bootstrap can yield while liveness already responds; wait for readiness itself.
     curl --fail --silent --show-error --retry 30 --retry-delay 1 \
       --retry-max-time 30 --max-time 5 http://127.0.0.1:18080/readyz

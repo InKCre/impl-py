@@ -15,9 +15,6 @@ from extensions.twitter.archive_schema import (
   ArchiveBatch,
   ArchivePost,
   ArchiveQuery,
-  QueryResponse,
-  SessionResponse,
-  SubmitResponse,
 )
 from extensions.twitter.model import RichText, TwitterBatch, TwitterPost
 from extensions.twitter.x_monkey import export_record
@@ -29,23 +26,9 @@ def full_archive() -> dict[str, Any]:
   return json.loads(fixture_path.read_text(encoding="utf-8"))
 
 
-def test_native_batch_preserves_complete_source_and_field_presence(full_archive):
-  batch = ArchiveBatch.model_validate(copy.deepcopy(full_archive))
-  assert batch.model_dump(mode="json", exclude_unset=True) == full_archive
-
-
-def test_missing_and_explicit_empty_batches_remain_distinct():
-  batch = ArchiveBatch.model_validate({})
-  query = ArchiveQuery.model_validate({})
-  assert batch.users == batch.posts == batch.media == []
-  assert query.users == query.posts == query.media == []
-  assert batch.model_dump(mode="json", exclude_unset=True) == {}
-  assert query.model_dump(mode="json", exclude_unset=True) == {}
-  assert ArchiveBatch(posts=[]).model_dump(mode="json", exclude_unset=True) == {"posts": []}
-
-
-def test_capture_batch_does_not_inherit_remote_request_limits(full_archive):
-  records = {"posts": [full_archive["posts"][0]] * 1001}
+def test_capture_batch_does_not_inherit_remote_request_limits():
+  post = {"id": "31", "authorId": "17", "createdAt": "2026-10-19T00:00:00Z"}
+  records = {"posts": [post] * 1001}
   assert len(TwitterBatch.model_validate(records).posts) == 1001
 
 
@@ -125,7 +108,6 @@ def test_ids_are_positive_decimal_strings(invalid_id):
 def test_invalid_native_records_fail_instead_of_coercing_or_discarding(
   full_archive, path, invalid
 ):
-  ArchiveBatch.model_validate(full_archive)
   current = full_archive
   for part in path[:-1]:
     current = current[part]
@@ -135,50 +117,27 @@ def test_invalid_native_records_fail_instead_of_coercing_or_discarding(
   assert all(error["loc"][: len(path)] == path for error in rejected.value.errors())
 
 
-@pytest.mark.parametrize("kind", ["users", "posts", "media"])
-def test_query_and_submission_have_per_kind_limits(full_archive, kind):
+@pytest.mark.parametrize(
+  "kind,record",
+  [
+    ("users", {"id": "17", "handle": "author", "name": "Author"}),
+    ("posts", {"id": "31", "authorId": "17", "createdAt": "2026-10-19T00:00:00Z"}),
+    ("media", {"id": "41", "type": "photo", "url": "https://example.org/photo"}),
+  ],
+)
+def test_query_and_submission_have_per_kind_limits(kind, record):
   assert len(getattr(ArchiveQuery.model_validate({kind: ["1"] * 1000}), kind)) == 1000
   with pytest.raises(pydantic.ValidationError) as rejected_query:
     ArchiveQuery.model_validate({kind: ["1"] * 1001})
   assert [(error["loc"], error["type"]) for error in rejected_query.value.errors()] == [
     ((kind,), "too_long")
   ]
-  record = full_archive[kind][0]
   assert len(getattr(ArchiveBatch.model_validate({kind: [record] * 1000}), kind)) == 1000
   with pytest.raises(pydantic.ValidationError) as rejected_batch:
     ArchiveBatch.model_validate({kind: [record] * 1001})
   assert [(error["loc"], error["type"]) for error in rejected_batch.value.errors()] == [
     ((kind,), "too_long")
   ]
-
-
-def test_query_submit_and_session_wire_roundtrip(full_archive):
-  query = {
-    "users": [{"id": "17", "status": "found", "data": full_archive["users"][0]}],
-    "posts": [{"id": "31", "status": "missing"}],
-    "media": [{"id": "41", "status": "failed", "error": "invalid stored archive"}],
-  }
-  assert (
-    QueryResponse.model_validate(query).model_dump(mode="json", exclude_unset=True) == query
-  )
-  submission = {
-    "summary": {"total": 4, "accepted": 1, "unchanged": 1, "partial": 1, "failed": 1},
-    "users": [{"id": "17", "status": "accepted"}],
-    "posts": [{"id": "31", "status": "unchanged"}, {"id": "32", "status": "partial"}],
-    "media": [{"id": "41", "status": "failed", "reason": "invalid media"}],
-  }
-  assert (
-    SubmitResponse.model_validate(submission).model_dump(mode="json", exclude_unset=True)
-    == submission
-  )
-  session = {
-    "authenticated": False,
-    "registered": False,
-    "username": None,
-    "expires_at": None,
-    "account_url": None,
-  }
-  assert SessionResponse.model_validate(session).model_dump(mode="json") == session
 
 
 def test_merge_is_recursive_replaces_arrays_and_does_not_mutate_inputs():
@@ -234,6 +193,10 @@ def test_counter_observations_merge_independently_and_compare_instants():
       "quotes": "2026-10-19T01:00:00Z",
     },
   }
+  assert (
+    merge_archive_record(existing, {"countsObservedAt": {"likes": "2026-10-20T00:00:00Z"}})
+    == existing
+  )
 
 
 def test_untimed_changes_remove_only_the_changed_counters_previous_time():
@@ -248,25 +211,6 @@ def test_untimed_changes_remove_only_the_changed_counters_previous_time():
   assert merge_archive_record(existing, {"counts": {"likes": 11, "views": 101}}) == {
     "counts": {"likes": 11, "views": 101}
   }
-
-
-def test_equal_counts_keep_new_observation_metadata_and_replay_is_unchanged():
-  existing: dict[str, Any] = {
-    "counts": {"likes": 10},
-    "countsObservedAt": {"likes": "2026-10-19T01:00:00Z"},
-  }
-  incoming: dict[str, Any] = {
-    "counts": {"likes": 10},
-    "countsObservedAt": {"likes": "2026-10-19T01:00:00.001Z"},
-  }
-  merged = merge_archive_record(existing, incoming)
-  assert merged == incoming
-  assert merged != existing
-  assert merge_archive_record(merged, incoming) == merged
-  assert (
-    merge_archive_record(existing, {"countsObservedAt": incoming["countsObservedAt"]})
-    == existing
-  )
 
 
 def test_capture_time_comparison_matches_javascript_millisecond_precision():

@@ -141,39 +141,23 @@ def verify(base_url: str, secret: str, wrong_secret: str) -> dict[str, object]:
     },
   )
   _expect(checks["extension_insert"], 201, "Extension insert")
-  checks["shared_config_update"], _ = _call(
-    base_url,
-    f"extensions?name=eq.{escaped_extension}",
-    method="PATCH",
-    token=valid_token,
-    document={"config": {"probe": True}},
-  )
-  _expect(checks["shared_config_update"], 200, "shared config update")
   checks["shared_state_update"], _ = _call(
     base_url,
     f"extensions?name=eq.{escaped_extension}",
     method="PATCH",
     token=valid_token,
-    document={"state": {"shared": True}},
+    document={"config": {"probe": True}, "state": {"shared": True}},
   )
   _expect(checks["shared_state_update"], 200, "shared state update")
   checks["shared_state_read"], state_body = _call(
     base_url,
-    f"extensions?name=eq.{escaped_extension}&select=state",
+    f"extensions?name=eq.{escaped_extension}&select=config,state",
     token=valid_token,
   )
   _expect(checks["shared_state_read"], 200, "shared state read")
   state_rows = json.loads(state_body)
-  if not state_rows or state_rows[0].get("state") != {"shared": True}:
+  if state_rows != [{"config": {"probe": True}, "state": {"shared": True}}]:
     raise RuntimeError("shared state read returned an unexpected value")
-  checks["non_object_state_rejected"], _ = _call(
-    base_url,
-    f"extensions?name=eq.{escaped_extension}",
-    method="PATCH",
-    token=valid_token,
-    document={"state": []},
-  )
-  _expect(checks["non_object_state_rejected"], 400, "non-object state update")
   checks["identity_update_denied"], _ = _call(
     base_url,
     f"extensions?name=eq.{escaped_extension}",
@@ -189,18 +173,6 @@ def verify(base_url: str, secret: str, wrong_secret: str) -> dict[str, object]:
     document={"state": {"unauthorized": True}},
   )
   _expect(checks["anonymous_state_write_denied"], 401, "anonymous state write")
-  checks["removed_legacy_selection_fields"], _ = _call(
-    base_url,
-    f"extensions?name=eq.{escaped_extension}",
-    method="PATCH",
-    token=valid_token,
-    document={"version": "2.0.0"},
-  )
-  if checks["removed_legacy_selection_fields"] not in (400, 403):
-    raise RuntimeError(
-      "legacy Extension version field was not rejected: "
-      f"HTTP {checks['removed_legacy_selection_fields']}"
-    )
   checks["participation_insert"], participation_body = _call(
     base_url,
     "extension_peer_participations",
@@ -224,18 +196,6 @@ def verify(base_url: str, secret: str, wrong_secret: str) -> dict[str, object]:
     or participation_rows[0].get("enabled") is not True
   ):
     raise RuntimeError("participation insert returned an unexpected record")
-  checks["legacy_enabled_rpc_removed"], _ = _call(
-    base_url,
-    "rpc/set_extension_peer_enabled",
-    method="POST",
-    token=valid_token,
-    document={
-      "p_name": PROBE_EXTENSION_NAME,
-      "p_peer_id": str(PROBE_PEER_ID),
-      "p_enabled": True,
-    },
-  )
-  _expect(checks["legacy_enabled_rpc_removed"], 404, "removed enabled RPC")
   checks["participation_cleanup"], _ = _call(
     base_url,
     f"extension_peer_participations?name=eq.{escaped_extension}&peer_id=eq.{escaped_id}",

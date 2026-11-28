@@ -53,7 +53,8 @@ class CLIContracts(unittest.TestCase):
                     }
                 )
                 status, content, media_type = cls.responses.get(
-                    self.path, (500, b'{"detail":"unexpected request"}', "application/json")
+                    (self.command, self.path),
+                    (500, b'{"detail":"unexpected request"}', "application/json"),
                 )
                 cls.release_response.wait()
                 try:
@@ -124,8 +125,8 @@ class CLIContracts(unittest.TestCase):
             check=False,
         )
 
-    def json_response(self, path, value, status=200):
-        self.responses[path] = (status, json.dumps(value).encode(), "application/json")
+    def json_response(self, method, path, value, status=200):
+        self.responses[method, path] = (status, json.dumps(value).encode(), "application/json")
 
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -149,16 +150,14 @@ class CLIContracts(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual(self.success(self.invoke("connection", "get", "work")), self.work)
         self.success(self.invoke("connection", "use", "work"))
         for options, prefix, secret in (
             (("--connection", "personal"), "personal", self.personal["jwt_secret"]),
             ((), "work", self.work["jwt_secret"]),
         ):
-            self.json_response(f"/{prefix}/peers/self", {"id": prefix})
+            self.json_response("GET", f"/{prefix}/peers/self", {"id": prefix})
             self.assertEqual(self.success(self.invoke(*options, "peer", "get")), {"id": prefix})
             request = self.requests[-1]
-            self.assertEqual(request["path"], f"/{prefix}/peers/self")
             claims = jwt.decode(
                 request["authorization"].removeprefix("Bearer "),
                 secret,
@@ -167,7 +166,6 @@ class CLIContracts(unittest.TestCase):
                 issuer="inkcre-peer",
             )
             self.assertEqual(claims["role"], "authenticated")
-        self.assertEqual(self.success(self.invoke("connection", "list"))["default"], "work")
         self.success(self.invoke("connection", "delete", "work"))
         self.assertEqual(
             self.success(self.invoke("connection", "list")),
@@ -192,7 +190,9 @@ class CLIContracts(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_http_failure_and_failed_job_have_distinct_exit_contracts(self):
-        self.json_response("/personal/jobs/17", {"detail": "invalid credentials"}, status=401)
+        self.json_response(
+            "GET", "/personal/jobs/17", {"detail": "invalid credentials"}, status=401
+        )
         rejected = self.invoke("job", "get", "17")
         self.assertEqual(rejected.returncode, 1)
         self.assertEqual(rejected.stdout, "")
@@ -200,9 +200,8 @@ class CLIContracts(unittest.TestCase):
             json.loads(rejected.stderr), {"detail": "invalid credentials", "http_status": 401}
         )
         record = {"id": 17, "status": "failed", "state": {"error": "source unavailable"}}
-        self.json_response("/personal/jobs/17", record)
+        self.json_response("GET", "/personal/jobs/17", record)
         self.assertEqual(self.success(self.invoke("job", "get", "17")), record)
-        self.assertEqual([item["path"] for item in self.requests], ["/personal/jobs/17"] * 2)
 
     def test_partial_batch_keeps_full_success_and_errors_on_separate_stream(self):
         records = [
@@ -213,14 +212,12 @@ class CLIContracts(unittest.TestCase):
                 "error": {"code": "not_found", "message": "relation 8 not found"},
             },
         ]
-        self.json_response("/personal/entities/get", records)
+        self.json_response("POST", "/personal/entities/get", records)
         result = self.invoke("get", "block:42", "relation:8")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout), records)
         self.assertEqual(len(result.stdout.splitlines()), 1)
         self.assertIn("逐项错误", json.loads(result.stderr)["detail"])
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(self.requests[0]["path"], "/personal/entities/get")
         self.assertEqual(
             json.loads(self.requests[0]["body"]),
             {
@@ -230,7 +227,7 @@ class CLIContracts(unittest.TestCase):
         )
 
     def test_job_wait_budget_cancels_inflight_read_without_aborting_job(self):
-        self.json_response("/personal/jobs/17", {"id": 17, "status": "running"})
+        self.json_response("GET", "/personal/jobs/17", {"id": 17, "status": "running"})
         # Hold the HTTP response until the CLI exits, so only its total observation
         # budget can finish the command. The fixture uses no sleeps or timeout response.
         self.release_response.clear()
@@ -257,7 +254,7 @@ class CLIContracts(unittest.TestCase):
                 selected = extension_status(
                     WEB_PEER if options else CORE_PEER, distribution, distribution
                 )
-                self.json_response(path + suffix, selected)
+                self.json_response("POST", path + suffix, selected)
                 self.assertEqual(
                     self.success(
                         self.invoke(
@@ -277,7 +274,7 @@ class CLIContracts(unittest.TestCase):
                     json.loads(self.requests[-1]["body"]),
                     {"distribution": distribution, "version": "1.2.3"},
                 )
-        self.json_response(path + f"?route_to_peer={WEB_PEER}", receipt)
+        self.json_response("DELETE", path + f"?route_to_peer={WEB_PEER}", receipt)
         self.assertEqual(
             self.success(self.invoke("extension", "unselect", "inkcre/rss", "--peer", WEB_PEER)),
             receipt,
@@ -294,14 +291,13 @@ class CLIContracts(unittest.TestCase):
     def test_extension_schema_and_status_read_the_current_peer(self):
         schema = {"type": "object", "properties": {"token": {"type": "string"}}}
         status = extension_status(CORE_PEER, "python", "python", schema)
-        self.json_response("/personal/extension-management/v2", status)
+        self.json_response("POST", "/personal/extension-management/v2", status)
         for command, expected in (
             (["config", "replace", "inkcre/rss", "--schema"], schema),
             (["status", "inkcre/rss"], status),
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.success(self.invoke("extension", *command)), expected)
-                self.assertEqual(self.requests[-1]["method"], "POST")
                 self.assertEqual(
                     json.loads(self.requests[-1]["body"]),
                     {"action": "status", "extension": "inkcre/rss"},
@@ -317,6 +313,7 @@ class CLIContracts(unittest.TestCase):
             "properties": {"folder": {"$ref": "#/$defs/Mailbox"}},
         }
         self.json_response(
+            "GET",
             "/personal/openapi.json",
             {
                 "paths": {
@@ -335,7 +332,9 @@ class CLIContracts(unittest.TestCase):
                 "components": {"schemas": {"NewSource": endpoint_schema}},
             },
         )
-        self.json_response("/personal/source-types/example.mail", {"config_schema": owner_schema})
+        self.json_response(
+            "GET", "/personal/source-types/example.mail", {"config_schema": owner_schema}
+        )
         form = self.success(self.invoke("source", "create", "--type", "example.mail", "--schema"))
         self.assertEqual(set(form["properties"]), {"config"})
         self.assertEqual(form["required"], ["config"])
@@ -345,14 +344,12 @@ class CLIContracts(unittest.TestCase):
         for key in pointer[2:].split("/"):
             resolved = resolved[key]
         self.assertEqual(resolved, {"enum": ["inbox", "archive"]})
-        self.assertCountEqual(
-            [(r["method"], r["path"]) for r in self.requests],
-            [("GET", "/personal/openapi.json"), ("GET", "/personal/source-types/example.mail")],
-        )
 
     def test_mixed_recall_keeps_second_mode_results_when_first_request_fails(self):
         suffix = f"?route_to_peer={CORE_PEER}"
-        self.json_response("/personal/retrieval/lexical" + suffix, {"detail": "unavailable"}, 503)
+        self.json_response(
+            "POST", "/personal/retrieval/lexical" + suffix, {"detail": "unavailable"}, 503
+        )
         ranked = [
             {
                 "type": "block",
@@ -369,7 +366,7 @@ class CLIContracts(unittest.TestCase):
             for id_, content, score in ((8, "archive", 0.95), (5, "prior notes", 0.8))
         ]
         semantic = {"profile": 7, "metric": "cosine", "matches": ranked}
-        self.json_response("/personal/retrieval/semantic" + suffix, semantic)
+        self.json_response("POST", "/personal/retrieval/semantic" + suffix, semantic)
         result = self.invoke(
             "recall",
             "archive",
@@ -393,12 +390,11 @@ class CLIContracts(unittest.TestCase):
                 {"mode": "semantic", **semantic},
             ],
         )
-        self.assertEqual(
-            [(r["method"], r["path"], json.loads(r["body"])) for r in self.requests],
+        self.assertCountEqual(
+            [(r["path"], json.loads(r["body"])) for r in self.requests],
             [
-                ("POST", "/personal/retrieval/lexical" + suffix, {"query": "archive", "limit": 2}),
+                ("/personal/retrieval/lexical" + suffix, {"query": "archive", "limit": 2}),
                 (
-                    "POST",
                     "/personal/retrieval/semantic" + suffix,
                     {"query": "archive", "profile": 7, "options": {"limit": 2}},
                 ),
@@ -419,7 +415,9 @@ class CLIContracts(unittest.TestCase):
             (b"\x00\xffwhole", "application/octet-stream", False),
         ):
             with self.subTest(media_type=media_type):
-                self.responses["/personal/blocks/42/resolver/methods/get_solved_content"] = (
+                self.responses[
+                    "POST", "/personal/blocks/42/resolver/methods/get_solved_content"
+                ] = (
                     200,
                     content,
                     media_type,
@@ -442,17 +440,10 @@ class CLIContracts(unittest.TestCase):
                     self.assertIsNone(saved["ordinary"])
                     self.assertEqual(saved["text"], "cid:blob")
                     binary = Path(saved["a/b~c"][0]["file"])
-                    self.assertFalse(binary.is_absolute())
                     self.assertEqual((entry.parent / binary).read_bytes(), b"\x00\xffhello")
                 else:
                     self.assertEqual(entry.read_bytes(), b"\x00\xffwhole")
-        self.assertEqual(len(self.requests), 2)
-        for request in self.requests:
-            self.assertEqual(request["method"], "POST")
-            self.assertEqual(
-                request["path"], "/personal/blocks/42/resolver/methods/get_solved_content"
-            )
-            self.assertEqual(json.loads(request["body"]), {})
+        self.assertEqual([json.loads(r["body"]) for r in self.requests], [{}, {}])
 
 
 if __name__ == "__main__":

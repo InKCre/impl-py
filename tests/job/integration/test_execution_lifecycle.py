@@ -155,9 +155,8 @@ def test_cron_serializes_occurrences_and_waits_for_outstanding_job(
 
   async def scenario():
     nonlocal minute
-    cron = await CronManager.create(
-      CronForm(schedule="* * * * *", job_type=job_type, job_parameters={})
-    )
+    form = CronForm(schedule="* * * * *", job_type=job_type, job_parameters={})
+    cron = await CronManager.create(form)
     assert cron.id is not None
     assert sum(await asyncio.gather(CronManager.check(), CronManager.check())) == 1
     first = await CronManager.get(cron.id)
@@ -181,6 +180,9 @@ def test_cron_serializes_occurrences_and_waits_for_outstanding_job(
     assert current is not None
     assert current.last_scheduled_for == second.last_scheduled_for
     assert current.last_job == second.last_job and manual.id != second.last_job
+    assert (await CronManager.run_now(cron.id)).id != manual.id
+    await CronManager.update(cron.id, form.model_copy(update={"enabled": False}))
+    assert await CronManager.check() == 0
 
   execution_runtime.run(scenario())
 

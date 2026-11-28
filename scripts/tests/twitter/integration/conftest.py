@@ -26,8 +26,6 @@ def native() -> dict[str, typing.Any]:
     if isinstance(item, str):
       if item.isascii() and item.isdecimal():
         return str(int(item) + offset)
-      if item.startswith(("https://pbs.twimg.com/", "https://video.twimg.com/")):
-        return f"{item}{'&' if '?' in item else '?'}twitter_test={offset}"
     if isinstance(item, list):
       return [distinct(child) for child in item]
     if isinstance(item, dict):

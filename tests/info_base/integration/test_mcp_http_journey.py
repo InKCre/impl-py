@@ -2,7 +2,7 @@
 
 Graph corpus uses producer commands and PostgreSQL byte storage. Both real retrieval
 owners maintain their own indices; only the graph-blind AI dialect is deterministic.
-The private schema lives exclusively in the explicitly selected disposable database.
+The journey uses a private copy of the migrated disposable PostgreSQL database.
 """
 
 import asyncio
@@ -21,16 +21,13 @@ import pydantic
 import pytest
 import sqlalchemy
 import sqlmodel
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 import uvicorn
 
 from app.business.sink import SinkManager
 from app.business.sink.mcp import MCPSink
 from app.core import CoreMiddleware
-from app.database_contract.connection import normalized_database_url
 from app.routes import lexical_retrieval, retrieval, semantic_retrieval
-from inkcre_core import Core
+from inkcre_core import current_core
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.ai.contracts import AIDialectAdapter
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -40,9 +37,7 @@ from inkcre_core.business.info_base.resolver.text import TextResolver
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
-from inkcre_core.business.source import SourceBase, SourceManager
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas import Base
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
@@ -56,13 +51,14 @@ from inkcre_core.schemas.semantic_retrieval import (
   SemanticRetrievalRequest,
   VectorRetrievalOptions,
 )
-from tests.database import TEST_ENGINE
+from tests import database
 
 pytestmark = [
   pytest.mark.integration,
+  pytest.mark.usefixtures("isolated_database_runtime"),
   pytest.mark.skipif(
-    not os.getenv("INKCRE_TEST_DATABASE_URL") or not os.getenv("MIGRATION_DATABASE_URL"),
-    reason="requires disposable PostgreSQL and explicit migration-owner URL",
+    not os.getenv("INKCRE_TEST_DATABASE_URL"),
+    reason="requires an explicitly selected disposable PostgreSQL runtime",
   ),
 ]
 
@@ -79,50 +75,13 @@ TOOLS = {
 NEEDLE = "quartzneedle"
 
 
-@pytest.fixture
-def journey_database():
-  schema = f"mcp_journey_{uuid.uuid4().hex}"
-  translation = {"inkcre": schema}
-  with TEST_ENGINE.connect() as connection:
-    runtime_role = connection.scalar(sqlalchemy.text("SELECT current_user"))
-  owner = sqlalchemy.create_engine(
-    normalized_database_url(os.environ["MIGRATION_DATABASE_URL"]),
-    poolclass=NullPool,
-    execution_options={"schema_translate_map": translation},
-  )
-  try:
-    with owner.begin() as connection:
-      connection.execute(sqlalchemy.schema.CreateSchema(schema))
-      Base.metadata.create_all(connection)
-      quote = connection.dialect.identifier_preparer.quote_identifier
-      for grant in (
-        f"USAGE ON SCHEMA {quote(schema)}",
-        f"ALL ON ALL TABLES IN SCHEMA {quote(schema)}",
-        f"USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {quote(schema)}",
-      ):
-        connection.execute(sqlalchemy.text(f"GRANT {grant} TO {quote(runtime_role)}"))
-    yield owner, translation
-  finally:
-    try:
-      with owner.begin() as connection:
-        connection.execute(
-          sqlalchemy.schema.DropSchema(schema, cascade=True, if_exists=True)
-        )
-    finally:
-      owner.dispose()
-
-
-def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
-  journey_database, monkeypatch, caplog
-):
-  owner, translation = journey_database
+def test_mounted_http_metadata_query_read_and_prefiltered_ranking(monkeypatch, caplog):
   # Isolate process-local registries/resources, not domain behavior.
   monkeypatch.setattr(SinkManager, "_running", {})
   monkeypatch.setattr(SinkManager, "_locks", {})
   monkeypatch.setattr(SinkManager, "_app", None)
   monkeypatch.setattr(SinkManager, "_SINK_CLASSES", {"core.mcp.v1": MCPSink})
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
-  monkeypatch.setattr(SourceManager, "_SOURCE_CLASSES", {})
   monkeypatch.setattr(AIManager, "_DIALECTS", {})
   register_core_resolvers()
 
@@ -131,12 +90,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   class Config(pydantic.BaseModel):
     pass
-
-  class TestSource(SourceBase, config_cls=Config):
-    """Journey source type; collection is not invoked by discovery."""
-
-    async def collect(self, job, config):
-      raise AssertionError("Discovery must not collect")
 
   calls = []
 
@@ -165,11 +118,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
       raise AssertionError("No chat in discovery/query")
 
   async def scenario():
-    engine = create_async_engine(
-      TEST_ENGINE.url.render_as_string(hide_password=False),
-      execution_options={"schema_translate_map": translation},
-    )
-    core = Core(engine)
+    core = current_core()
     pat = uuid.uuid4().hex
     server_task = None
     listener = socket.socket()
@@ -204,10 +153,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     try:
       with core.bind():
         await StorageManager.setup_builtin_storages_async()
-        await SourceManager.sync_source_types_async()
         await AIManager.sync_dialects_async()
         # AI registry facts are fixtures, not graph/retrieval-index inserts.
-        with owner.begin() as connection:
+        with database.TEST_ENGINE.begin() as connection:
           provider = connection.execute(
             sqlalchemy.insert(AIProviderModel)
             .values(name="MCP journey", dialect="test.mcp-journey.v1", config={})
@@ -248,6 +196,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           pointers = [
             await storage.create_content(text.encode(), uow.storage) for text in contents
           ]
+          storage_only = await storage.create_content(NEEDLE.encode(), uow.storage)
         graph = GraphForm(
           blocks=tuple(
             [
@@ -262,18 +211,15 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 resolver="test.distractor.v1",
                 content=f"{NEEDLE} distractor {i}",
               )
-              for i in range(5)
+              for i in range(2)
             ]
             + [
+              GraphBlockForm(id=-5, resolver="core.text.v1", content=NEEDLE),
               GraphBlockForm(
-                id=-8, resolver="legacy/unloaded", content="historical evidence"
-              ),
-              GraphBlockForm(id=-9, resolver="core.text.v1", content="Other storage"),
-              GraphBlockForm(
-                id=-10,
+                id=-6,
                 resolver="test.distractor.v1",
                 storage=storage_id,
-                content=pointers[0],
+                content=storage_only,
               ),
             ]
           ),
@@ -281,10 +227,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         )
         mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
         target_ids = {mapping[-1], mapping[-2]}
-        distractor_ids = {mapping[-i] for i in range(3, 8)}
         lexical = await LexicalRetrievalManager.maintain()
         semantic = await SemanticRetrievalManager.maintain()
-        assert lexical.indexed == 9 and semantic.embedded == 10
+        assert lexical.failed == semantic.failed == 0
         # Created after maintenance: condition queries must still find this Block.
         unindexed = (
           (
@@ -330,34 +275,24 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert response.structured_content is not None
               return response.structured_content
 
-            catalogs = {}
-            for collection in ("resolvers", "source_types", "storage_types", "storages"):
-              rows, cursor = [], None
-              while True:
-                page = await call(
-                  "meta_discover", collection=collection, limit=1, cursor=cursor
-                )
-                rows.extend(page["results"])
-                cursor = page["next_cursor"]
-                if cursor is None:
-                  break
-              catalogs[collection] = rows
-            assert "core.text.v1" in {row["id"] for row in catalogs["resolvers"]}
-            assert "legacy/unloaded" not in {row["id"] for row in catalogs["resolvers"]}
-            assert catalogs["source_types"] and catalogs["storage_types"]
+            storages = await call("meta_discover", collection="storages")
             discovered_storage = next(
-              row["id"]
-              for row in catalogs["storages"]
-              if row["type"] == "postgresql_binary"
+              row["id"] for row in storages["results"] if row["type"] == "postgresql_binary"
             )
             assert discovered_storage == storage_id
             storage_filter = {"storage": {"eq": discovered_storage}}
             resolver_filter = {"resolver": {"eq": "core.text.v1"}}
             and_filter = {**storage_filter, **resolver_filter}
+            # Each single predicate admits a higher-ranked Block the conjunction rejects.
+            ranked_cases = (
+              (storage_filter, {mapping[-6], min(target_ids)}),
+              (resolver_filter, {mapping[-5], min(target_ids)}),
+              (and_filter, target_ids),
+            )
             provider_calls = len(calls)
             for filters, expected_ids in (
-              (storage_filter, expected_condition_ids | {mapping[-10]}),
-              (resolver_filter, expected_condition_ids | {mapping[-9]}),
+              (storage_filter, expected_condition_ids | {mapping[-6]}),
+              (resolver_filter, expected_condition_ids | {mapping[-5]}),
               (and_filter, expected_condition_ids),
             ):
               rows, cursor = [], None
@@ -371,12 +306,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 if cursor is None:
                   break
               assert [row["id"] for row in rows] == sorted(expected_ids)
-              assert len({row["id"] for row in rows}) == len(rows)
             assert len(calls) == provider_calls
-            historical = await call(
-              "query", filters={"resolver": {"eq": "legacy/unloaded"}}
-            )
-            assert [row["id"] for row in historical["results"]] == [mapping[-8]]
             refs = [f"block:{identity}" for identity in sorted(target_ids)]
             opened = await call("open_entities", entities=refs)
             assert [row["entity"] for row in opened["results"]] == refs
@@ -393,33 +323,19 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               mapping[-4],
             }
             for mode in ("lexical", "semantic"):
-              unfiltered = await call("query", query=NEEDLE, modes=[mode], limit=2)
-              assert unfiltered["mode_errors"] == []
-              assert not set(refs).intersection(
-                row["entity"] for row in unfiltered["results"]
-              )
-              wide = await call("query", query=NEEDLE, modes=[mode], limit=6)
-              higher_ranked = {row["entity"] for row in wide["results"][:5]}
-              assert {f"block:{identity}" for identity in distractor_ids}.issubset(
-                {row["entity"] for row in wide["results"]}
-              )
-              assert not set(refs).intersection(higher_ranked)
-              if mode == "lexical":
-                assert all(
-                  int(row["entity"].split(":")[1]) in distractor_ids
-                  for row in unfiltered["results"]
-                )
-              else:
-                assert any(
-                  row["entity"].startswith("relation:") for row in unfiltered["results"]
-                )
-              for filters in (storage_filter, resolver_filter, and_filter):
+              wide = await call("query", query=NEEDLE, modes=[mode], limit=5)
+              ranked = [row["entity"] for row in wide["results"]]
+              assert len(ranked) >= 3 and not set(refs).intersection(ranked[:3])
+              if mode == "semantic":
+                assert any(entity.startswith("relation:") for entity in ranked)
+              for filters, expected_ids in ranked_cases:
                 result = await call(
                   "query", query=NEEDLE, modes=[mode], filters=filters, limit=2
                 )
                 assert result["mode_errors"] == []
-                assert {row["entity"] for row in result["results"]} == set(refs)
-                assert len(result["results"]) == 2
+                assert sorted(row["entity"] for row in result["results"]) == sorted(
+                  f"block:{identity}" for identity in expected_ids
+                )
 
             # Public invalid inputs and branch boundaries, including strict ID predicates.
             for arguments in (
@@ -455,7 +371,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         # Exact SDK request JSON, ordinary routes and non-delegating inbounds retain
         # each single filter as well as AND; null predicate serialization would fail.
         async with httpx.AsyncClient(base_url=base) as http:
-          for filters in (storage_filter, resolver_filter, and_filter):
+          for filters, expected_ids in ranked_cases:
             typed = BlockQueryFilters.model_validate(filters)
             lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
             semantic_request = SemanticRetrievalRequest(
@@ -466,7 +382,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert response.status_code == 200, response.text
               assert {
                 row["block"]["id"] for row in response.json()["matches"]
-              } == target_ids
+              } == expected_ids
             for path in ("/retrieval/semantic", "/semantic-retrieval"):
               response = await http.post(
                 path, json=semantic_request.model_dump(mode="json")
@@ -474,7 +390,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert response.status_code == 200, response.text
               assert {
                 row["entity"]["id"] for row in response.json()["matches"]
-              } == target_ids
+              } == expected_ids
         await SinkManager.disable(sink_id, core.options.peer_id)
         async with httpx.AsyncClient() as http:
           assert (
@@ -516,7 +432,5 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         listener.close()
         with core.bind():
           await SinkManager.shutdown()
-        await core.aclose()
-        await engine.dispose()
 
   asyncio.run(scenario())

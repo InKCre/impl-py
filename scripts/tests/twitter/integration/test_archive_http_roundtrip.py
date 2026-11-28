@@ -50,7 +50,17 @@ def test_real_http_submit_query_preserves_native_wire_payload(monkeypatch, nativ
   published = publish_extension(Extension)
   try:
     with published.client as client:
+      session = client.get("/twitter/x-monkey/api/v1/session")
+      assert session.status_code == 200
+      assert session.json() == {
+        "authenticated": False,
+        "registered": False,
+        "username": None,
+        "expires_at": None,
+        "account_url": "https://core.example/twitter/x-monkey/account",
+      }
       client.cookies.set(SESSION_COOKIE_NAME, token)
+      assert client.get("/twitter/setup").status_code == 401
       headers = {"Origin": "https://x.com", "X-Tweet-DB-Client": "x-monkey"}
       empty = client.post(
         "/twitter/x-monkey/api/v1/archive/submit",

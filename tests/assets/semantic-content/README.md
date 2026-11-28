@@ -6,4 +6,4 @@
 pdm run python tests/assets/semantic-content/generate_assets.py
 ```
 
-RSS 和 Memos 集成用例各自定义输入媒体类型及预期 resolver。媒体解释用例使用同一组字节验证字幕、PDF 正文和派生文本检索。
+RSS 集成用例用这些文件验证 enclosure 下载和媒体类型选择。媒体解释用例使用同一组字节验证字幕、PDF 正文和派生文本检索。

@@ -116,13 +116,14 @@ materialize；相关工具不虚假声明绝对无副作用。
 
 ## Acceptance And Skill
 
-`tests/info_base/integration/test_mcp_http_journey.py` 使用 disposable PostgreSQL、正常 Core/SinkManager 生命周期、
-真实 TCP Streamable HTTP/PAT 与独立 MCP Client，验证 initialize/tools/list、四类 meta → storage/resolver/AND query →
-跨 HTTP 分页 → open → solved content，以及历史 Resolver、无/错 PAT。生命周期只观察公开行为：disable 后 endpoint 404、
-普通 Core API 可用，re-enable 后新独立 Client 在同 URL initialize/tools/list 成功；shutdown 后外部 TCP 连接失败且
-普通 transport/Sink 日志无关闭错误，不检查 private running/session/mount flags。语料通过 graph commands 与字节 Storage
-建立；real lexical/semantic maintain 创建索引，确定性 AI dialect 提供 vectors。每种模式都有超过 K 个排名更高的
-不匹配 Block 和高分 Relation，断言过滤后确实返回目标数量/ID。另保留只读角色、SQL 白名单与不构造 handler 的低层回归。
+TCP 验收使用已迁移的私有 PostgreSQL 数据库，通过真实 MCP 客户端验证 SinkManager 启停及 PAT 授权。
+客户端从 `meta_discover` 取得 Storage ID，用它筛选、翻页、打开 Block 并读取已解析的正文。
+停用后 MCP 端点返回 404，普通 Core API 仍可用；重新启用后，新客户端能在原 URL 列出工具。
+关闭服务后，TCP 连接失败，服务日志没有关闭错误。
+
+语料经图提交与字节存储写入，两种检索分别维护索引。排名高于目标的候选中，有的只满足 resolver，有的只满足 storage。
+TCP 用例按结果 ID 区分单条件和两个条件的交集，并检查过滤发生在 top-K 之前。
+只读角色用例逐页读取四类 metadata、查询未加载的历史 Resolver ID，检查 SQL 只选择允许的列，且未构造 handler。
 
 Server 实现 bounded `io.modelcontextprotocol/skills` extension：`skills/list`、`skills/get` 与静态
 `skill://inkcre/use-inkcre/SKILL.md` Resource。Skill 建立 Block/Relation/Resolver/Storage 心智模型，不规定固定 Tool recipe。

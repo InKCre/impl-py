@@ -43,11 +43,11 @@ def capture(monkeypatch):
 
   monkeypatch.setattr(bookmark, "source_uow", uow)
   monkeypatch.setattr(bookmark, "persist_twitter", persist)
-  return api, saved, source, repository
+  return api, saved, source
 
 
 def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
-  api, saved, source, _ = capture
+  api, saved, source = capture
   api.get_bookmarks.side_effect = [
     page(range(1, 6), "a"),
     page(range(6, 11), "b"),
@@ -71,31 +71,17 @@ def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
 
 
 def test_backfill_reports_exhaustion_before_requested_range(capture):
-  api, saved, _, _ = capture
-  api.get_bookmarks.return_value = page([1, 2])
+  api, saved, _ = capture
+  # Twikit can signal exhaustion with an empty cursor.
+  api.get_bookmarks.side_effect = [page([1, 2], "a"), page([], "")]
   job = JobModel(type="source.backfill", timeout_seconds=60)
   asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(skip=200)))
   assert saved == []
   assert job.state["scanned"] == 2
   assert job.state["saved"] == 0
+  assert job.state["pages"] == api.get_bookmarks.await_count == 2
   assert job.state["exhausted"] is True
-  api.get_bookmarks.assert_awaited_once()
-
-
-def test_backfill_treats_empty_cursor_as_exhausted(capture):
-  api, saved, _, _ = capture
-  api.get_bookmarks.return_value = page([], "")
-  job = JobModel(type="source.backfill", timeout_seconds=60)
-  asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
-  assert saved == []
-  assert job.state == {
-    "scanned": 0,
-    "saved": 0,
-    "pages": 1,
-    "exhausted": True,
-    "next_page": None,
-  }
-  api.get_bookmarks.assert_awaited_once()
+  assert job.state["next_page"] is None
 
 
 @pytest.mark.parametrize(
@@ -107,7 +93,7 @@ def test_backfill_treats_empty_cursor_as_exhausted(capture):
   ],
 )
 def test_backfill_stops_on_ambiguous_provider_continuation(capture, second, error):
-  api, saved, _, _ = capture
+  api, saved, _ = capture
   api.get_bookmarks.side_effect = [page([1, 2], "a"), second]
   job = JobModel(type="source.backfill", timeout_seconds=60)
   with pytest.raises(ValueError, match=error):
@@ -126,7 +112,7 @@ def test_backfill_stops_on_ambiguous_provider_continuation(capture, second, erro
 def test_collect_selects_one_page_and_its_referenced_context(
   capture, full, expected_posts, expected_marker, expected_job
 ):
-  api, saved, source, _ = capture
+  api, saved, source = capture
   source.state = {"latest_tweet_id": 42, "keep": "source-owned value"}
   response = page([43, 42, 41, 7, 9], "continue")
   response.primary_post_ids = ("43", "42", "41")

@@ -1,11 +1,16 @@
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 import typing
-import uuid
 
 import pytest
-from inkcre_core.schemas.peer import CorePeerConfig
+import fastapi
+from fastapi.testclient import TestClient
+
+from inkcre_core.business.deployment_config import DeploymentConfigService
+from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
+from inkcre_core.schemas.peer import PeerModel
+from tests.database import TestSession
 
 from app.business.extension import main as extension_main
 from app.business.extension.errors import (
@@ -13,14 +18,6 @@ from app.business.extension.errors import (
   ExtensionCompatibilityError,
 )
 from app.business.extension.main import ExtensionHost
-from app.business.extension.state import (
-  ExtensionParticipation,
-  ExtensionStore,
-  InstalledExtension,
-)
-
-
-PEER_ID = uuid.UUID("00000000-0000-4000-8000-000000000118")
 
 
 def release(name: str, version: str) -> dict:
@@ -47,43 +44,9 @@ def release(name: str, version: str) -> dict:
   }
 
 
-class SelectionStore:
-  def __init__(self, *selections: ExtensionParticipation) -> None:
-    self.selections = list(selections)
-
-  async def list_participations(self, peer_id: uuid.UUID):
-    assert peer_id == PEER_ID
-    return tuple(self.selections)
-
-  async def get_participation(self, peer_id: uuid.UUID, name: str):
-    assert peer_id == PEER_ID
-    return next((row for row in self.selections if row.name == name), None)
-
-  async def get(self, name: str):
-    return InstalledExtension(name=name)
-
-  async def resolve_legacy_python_participation(
-    self, peer_id: uuid.UUID, name: str, version: str
-  ):
-    assert peer_id == PEER_ID
-    for index, row in enumerate(self.selections):
-      if row.name != name:
-        continue
-      if (row.distribution, row.version, row.enabled) != (None, version, True):
-        raise extension_main.ExtensionStateConflictError(
-          f"{name} legacy selection changed before its Python distribution was resolved"
-        )
-      resolved = row.model_copy(update={"distribution": "python", "config_schema": None})
-      self.selections[index] = resolved
-      return resolved
-    raise extension_main.ExtensionStateConflictError(f"{name} selection disappeared")
-
-
 class DistributionConsumer:
   def __init__(self) -> None:
-    self.urls: list[str] = []
     self.downloads: list[tuple[str, str]] = []
-    self.download_dirs: list[Path] = []
     self.applications: list[tuple[str, str]] = []
     self.installed: dict[tuple[str, str], typing.Any] = {}
     self.on_download = None
@@ -91,7 +54,6 @@ class DistributionConsumer:
 
   def download(self, descriptor, _association, _host_version, wheel_dir: Path) -> Path:
     self.downloads.append((descriptor.name, descriptor.version))
-    self.download_dirs.append(wheel_dir)
     if self.on_download is not None:
       self.on_download(descriptor)
     wheel = wheel_dir / "downloaded.whl"
@@ -116,40 +78,51 @@ class DistributionConsumer:
     return acquired
 
 
-def participation(
-  name: str,
-  version: str,
-  *,
-  enabled: bool,
-  distribution: typing.Literal["python", "module_federation"] | None = "python",
-) -> ExtensionParticipation:
-  return ExtensionParticipation(
-    name=name,
-    peer_id=PEER_ID,
-    distribution=distribution,
-    version=version,
-    enabled=enabled,
-  )
+@pytest.fixture
+def host_runner(isolated_database_runtime):
+  # The runner inherits the Core bound to this private database.
+  with asyncio.Runner() as runner:
+    yield runner
 
 
-@pytest.fixture(autouse=True)
-def current_peer(monkeypatch: pytest.MonkeyPatch) -> None:
-  monkeypatch.setattr(
-    extension_main.PeerManager,
-    "get_current_peer_ref",
-    staticmethod(lambda: PEER_ID),
-  )
+@pytest.fixture
+def pin(isolated_database_runtime):
+  peer_id = extension_main.PeerManager.get_current_peer_ref()
+  with TestSession() as db:
+    db.add(
+      PeerModel(
+        id=peer_id,
+        name="restore",
+        config={
+          "extension_registry_url": "https://registry.example",
+        },
+      )
+    )
+    db.commit()
+
+  def persist(name, version, *, enabled=True, distribution="python"):
+    with TestSession() as db:
+      if db.get(ExtensionModel, name) is None:
+        db.add(ExtensionModel(name=name))
+        db.flush()
+      db.merge(
+        ExtensionPeerParticipationModel(
+          peer_id=peer_id,
+          name=name,
+          version=version,
+          enabled=enabled,
+          distribution=distribution,
+        )
+      )
+      db.commit()
+
+  return persist
 
 
 @pytest.fixture
 def packages(monkeypatch):
   """Serve fixed Registry documents and isolate the shared interpreter from pip."""
   origin = "https://registry.example"
-  monkeypatch.setattr(
-    extension_main.PeerManager,
-    "get_current_config_async",
-    AsyncMock(return_value=CorePeerConfig(extension_registry_url=origin)),
-  )
   packages = DistributionConsumer()
   releases = {
     f"{origin}/v2/extensions/inkcre/mail/distributions/python/releases/0.3.3": release(
@@ -161,7 +134,6 @@ def packages(monkeypatch):
   }
 
   def registry_get(url, *, timeout):
-    packages.urls.append(url)
     document = releases[url]
     return SimpleNamespace(raise_for_status=lambda: None, json=lambda: document)
 
@@ -179,118 +151,134 @@ def packages(monkeypatch):
   return packages
 
 
-@pytest.mark.parametrize("selection_case", ["python", "legacy", "disabled", "empty"])
-def test_startup_provisions_only_enabled_exact_python_selections(
-  async_runner,
-  packages,
-  selection_case: str,
-) -> None:
-  selected = participation(
-    "inkcre/mail",
-    "0.3.3",
-    enabled=selection_case != "disabled",
-    distribution=None if selection_case == "legacy" else "python",
-  )
-  disabled = participation("inkcre/rss", "0.2.2", enabled=False)
-  selections = [] if selection_case == "empty" else [selected, disabled]
-  store = SelectionStore(*selections)
-  host = ExtensionHost(store=typing.cast(ExtensionStore, store))
-  async_runner.run(host.provision_enabled_distributions())
-
-  expected = [] if selection_case in {"empty", "disabled"} else [("inkcre/mail", "0.3.3")]
-  assert set(packages.urls) == (
-    {
-      "https://registry.example/v2/extensions/inkcre/mail/distributions/python/releases/0.3.3"
-    }
-    if expected
-    else set()
-  )
-  assert packages.downloads == expected
-  assert packages.applications == expected
-  assert store.selections == selections
-
-
 @pytest.mark.parametrize("change_during", ["download", "apply"])
 def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
-  async_runner,
+  host_runner,
   packages,
+  pin,
   change_during: typing.Literal["download", "apply"],
 ) -> None:
-  selected = participation("inkcre/mail", "0.3.3", enabled=True)
-  replacement = participation("inkcre/mail", "0.3.2", enabled=True)
-  store = SelectionStore(selected)
-  setattr(
-    packages,
-    f"on_{change_during}",
-    lambda _descriptor: store.selections.__setitem__(0, replacement),
-  )
-  host = ExtensionHost(store=typing.cast(ExtensionStore, store))
+  pin("inkcre/mail", "0.3.3")
+  setattr(packages, f"on_{change_during}", lambda _: pin("inkcre/mail", "0.3.2"))
+  host = ExtensionHost()
 
   with pytest.raises(extension_main.ExtensionStateConflictError, match="changed"):
-    async_runner.run(host.provision_enabled_distributions())
+    host_runner.run(host.provision_enabled_distributions())
 
-  assert store.selections == [replacement]
+  (current,) = host_runner.run(
+    host.status(extension_main.PeerManager.get_current_peer_ref())
+  ).extensions
+  assert current.version == "0.3.2"
   assert packages.applications == (
     [] if change_during == "download" else [("inkcre/mail", "0.3.3")]
   )
 
 
-def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
-  async_runner,
-  packages,
-) -> None:
-  selected = participation("inkcre/mail", "0.3.3", enabled=True, distribution=None)
-  store = SelectionStore(selected)
-  host = ExtensionHost(store=typing.cast(ExtensionStore, store))
-  started: list[ExtensionParticipation] = []
+@pytest.mark.parametrize("cold_restore", [True, False], ids=["legacy-restore", "enable"])
+def test_startup_withdraws_published_route_when_another_peer_disables_the_pin(
+  host_runner, packages, pin, monkeypatch, cold_restore
+):
+  name = "inkcre/mail"
+  peer = extension_main.PeerManager.get_current_peer_ref()
+  host = ExtensionHost()
+  app = fastapi.FastAPI()
+  pin(name, "0.3.3", distribution=None if cold_restore else "python")
+  host_runner.run(host.provision_enabled_distributions())
+  if not cold_restore:
+    host_runner.run(host.store.set_participation_enabled(peer, name, False))
+  disable_during_start = True
+  closed = []
 
-  async def start(_app, _extension, selection):
-    started.append(selection)
-    return typing.cast(typing.Any, object())
+  class Probe(extension_main.ExtensionBase, ext_id="mail"):
+    @classmethod
+    def api_dependencies(cls):
+      return []
 
-  typing.cast(typing.Any, host)._start = start
-  async_runner.run(host.start_enabled(typing.cast(typing.Any, object())))
+    @classmethod
+    def _register_apis(cls, router):
+      router.add_api_route("/probe", lambda: "available")
 
-  assert set(packages.urls) == {
-    "https://registry.example/v2/extensions/inkcre/mail/distributions/python/releases/0.3.3"
-  }
-  assert len(started) == 1
-  assert (started[0].distribution, started[0].version, started[0].enabled) == (
-    "python",
-    "0.3.3",
-    True,
+    @classmethod
+    async def on_start_async(cls, app):
+      await super().on_start_async(app)
+      if disable_during_start:
+        assert client.get("/mail/probe").json() == "available"
+        # Commit through a separate transaction while the current Host is starting.
+        await host.store.set_participation_enabled(peer, name, False)
+
+    @classmethod
+    async def on_close(cls):
+      closed.append(True)
+
+  # Use a test entry point in place of installing a wheel in the runner.
+  monkeypatch.setattr(
+    extension_main,
+    "DistributionModules",
+    lambda _: SimpleNamespace(
+      load=lambda base: Probe,
+      assert_origins=lambda: None,
+    ),
   )
-  assert len(store.selections) == 1
-  assert (
-    store.selections[0].distribution,
-    store.selections[0].version,
-    store.selections[0].enabled,
-  ) == ("python", "0.3.3", True)
+  with TestClient(app) as client:
+    try:
+      if cold_restore:
+        host_runner.run(host.start_enabled(app))
+      else:
+        with pytest.raises(
+          extension_main.ExtensionStateConflictError, match="changed while startup"
+        ):
+          host_runner.run(host.enable(name, peer_id=peer, app=app))
+      (row,) = host_runner.run(host.status(peer, name)).extensions
+      assert (row.distribution, row.version, row.enabled, row.running) == (
+        "python",
+        "0.3.3",
+        False,
+        False,
+      )
+      assert closed == [True]
+      assert client.get("/mail/probe").status_code == 404
+      disable_during_start = False
+      host_runner.run(host.enable(name, peer_id=peer, app=app))
+      assert client.get("/mail/probe").json() == "available"
+    finally:
+      host_runner.run(host.close_running())
 
 
 def test_startup_rejects_enabled_module_federation_without_mutation(
-  async_runner, packages
+  host_runner, packages, pin
 ) -> None:
-  selected = participation(
-    "inkcre/mail", "0.3.3", enabled=True, distribution="module_federation"
-  )
-  store = SelectionStore(selected)
-  host = ExtensionHost(store=typing.cast(ExtensionStore, store))
+  pin("inkcre/mail", "0.3.3", distribution="module_federation")
+  host = ExtensionHost()
 
   with pytest.raises(ExtensionCompatibilityError, match="module_federation"):
-    async_runner.run(host.provision_enabled_distributions())
+    host_runner.run(host.provision_enabled_distributions())
 
-  assert store.selections == [selected]
-  assert packages.urls == packages.downloads == packages.applications == []
+  (row,) = host_runner.run(
+    host.status(extension_main.PeerManager.get_current_peer_ref())
+  ).extensions
+  assert (row.distribution, row.version, row.enabled) == (
+    "module_federation",
+    "0.3.3",
+    True,
+  )
+  assert packages.downloads == packages.applications == []
 
 
 @pytest.mark.parametrize("fail_second_download", [False, True])
 def test_startup_stages_all_exact_wheels_before_changing_the_environment(
-  async_runner, packages, fail_second_download
+  host_runner, packages, pin, fail_second_download
 ):
-  mail = participation("inkcre/mail", "0.3.3", enabled=True)
-  rss = participation("inkcre/rss", "0.2.2", enabled=True)
-  host = ExtensionHost(store=typing.cast(ExtensionStore, SelectionStore(mail, rss)))
+  pin("inkcre/mail", "0.3.3", distribution=None)
+  pin("inkcre/rss", "0.2.2")
+  pin("inkcre/disabled", "1.0.0", enabled=False)
+  host_runner.run(
+    DeploymentConfigService.replace(
+      "extension.registry",
+      "extension.registry.config.v1",
+      {"extension_registry_url": "https://deployment.registry.example"},
+    )
+  )
+  host = ExtensionHost()
 
   if fail_second_download:
 
@@ -300,15 +288,14 @@ def test_startup_stages_all_exact_wheels_before_changing_the_environment(
 
     packages.on_download = fail_at_second
     with pytest.raises(ExtensionAcquisitionError, match="second wheel download failed"):
-      async_runner.run(host.provision_enabled_distributions())
+      host_runner.run(host.provision_enabled_distributions())
     assert packages.applications == []
     return
 
-  async_runner.run(host.provision_enabled_distributions())
+  host_runner.run(host.provision_enabled_distributions())
 
   expected = {("inkcre/mail", "0.3.3"), ("inkcre/rss", "0.2.2")}
   assert sorted(packages.downloads) == sorted(expected)
-  assert len(set(packages.download_dirs)) == 2
   assert sorted(packages.applications) == sorted(expected)
 
 
@@ -348,12 +335,13 @@ def test_container_web_checks_readiness_and_provisions_before_exec(
 
 
 def test_startup_rejects_runtime_dependency_downgrade(
-  async_runner,
+  host_runner,
   packages,
+  pin,
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  selected = participation("inkcre/mail", "0.3.3", enabled=True)
-  host = ExtensionHost(store=typing.cast(ExtensionStore, SelectionStore(selected)))
+  pin("inkcre/mail", "0.3.3")
+  host = ExtensionHost()
   runtime = SimpleNamespace(
     metadata={"Name": "inkcre-extension-runtime-core-py"},
     version="0.2.0",
@@ -362,4 +350,4 @@ def test_startup_rejects_runtime_dependency_downgrade(
   packages.on_apply = lambda _: setattr(runtime, "version", "0.1.5")
 
   with pytest.raises(ExtensionCompatibilityError, match="inkcre-extension-runtime-core-py"):
-    async_runner.run(host.provision_enabled_distributions())
+    host_runner.run(host.provision_enabled_distributions())

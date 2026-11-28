@@ -83,8 +83,8 @@ The checked-in acceptance corpus is owned by
 and enclosure paths, PostgreSQL binary storage, and a pinned public-domain SQLite Architecture HTML snapshot. Readable
 aliases exist only in the manifest/harness and are resolved to actual database IDs after producer execution.
 
-The deterministic vertical proves producer graph creation, rumination Tool/GraphForm control flow, global ranking gates
-and complete cleanup. It is not semantic-quality authority. Real quality requires an explicit credentialed run:
+确定性集成用例使用 PostgreSQL 验证混合 Block / Relation 排序、失效和修复；整理用例通过真实 Agent 工具提交草稿，再读回持久化的图。
+完整语料的质量判断使用显式配置的真实模型。运行命令如下。
 
 ```bash
 INKCRE_TEST_DATABASE_URL=... \

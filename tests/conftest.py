@@ -30,14 +30,7 @@ os.environ.update(
 def semantic_content_assets() -> Path:
   """Generate ignored real-format samples only when a test module needs them."""
   asset_directory = Path(__file__).parent / "assets" / "semantic-content"
-  namespace = runpy.run_path(
-    str(asset_directory / "generate_assets.py"),
-    run_name="semantic_content_asset_generator",
-  )
-  generate = namespace["main"]
-  if not callable(generate):
-    raise RuntimeError("semantic-content asset generator has no callable main")
-  generate()
+  runpy.run_path(str(asset_directory / "generate_assets.py"), run_name="__main__")
   return asset_directory
 
 

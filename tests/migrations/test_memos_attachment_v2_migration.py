@@ -29,8 +29,8 @@ from extensions.memos.family import AttachmentApplicationService, CanonicalAttac
 
 
 pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
+  not os.getenv("INKCRE_TEST_POSTGRES_ADMIN_URL"),
+  reason="requires an explicitly selected disposable PostgreSQL admin URL",
 )
 
 PROJECT_ROOT = Path(__file__).parents[2]
@@ -43,7 +43,7 @@ PREVIOUS_REVISION = "d0e3f4a5b6c7"
 @pytest.fixture
 def attachment_database(monkeypatch):
   """Own a legacy schema instead of downgrading the shared current-contract fixture."""
-  owner_url = normalized_database_url(os.environ["MIGRATION_DATABASE_URL"])
+  owner_url = normalized_database_url(os.environ["INKCRE_TEST_POSTGRES_ADMIN_URL"])
   with temporary_database(owner_url) as database:
     database_url = (
       sqlalchemy.engine.make_url(owner_url)

@@ -13,7 +13,6 @@ import pytest
 
 import inkcre_core.business.organization_job  # noqa: F401  # exact Job registration
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.cron import CronManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.info_base.resolver.audio import (
   AUDIO_RESOLVER_CONFIG_KEY,
@@ -51,7 +50,6 @@ from inkcre_core.schemas.ai import (
   UserMessage,
   VideoContentPart,
 )
-from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
@@ -299,19 +297,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
       assert len(_related(parent, role)) == 1
 
   async_runner.run(JobManager.sync_job_types())
-  with TestSession() as db:
-    cron = CronModel(
-      schedule="* * * * *",
-      job_type=MEDIA_INTERPRETATION_JOB_TYPE,
-      job_parameters={},
-    )
-    db.add(cron)
-    db.commit()
-    db.refresh(cron)
-    assert cron.id is not None
-    cron_id = cron.id
-
-  job = async_runner.run(CronManager.run_now(cron_id))
+  job = async_runner.run(JobManager.create(MEDIA_INTERPRETATION_JOB_TYPE, {}))
   assert job.id is not None
   assert async_runner.run(JobManager.run(job.id))
   with TestSession() as db:
