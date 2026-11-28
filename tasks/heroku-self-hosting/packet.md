@@ -1,7 +1,0 @@
-# heroku-self-hosting
-
-- **Objective**: A fork owner can manually converge the selected commit to two Heroku Eco apps backed by the Neon default branch, with the same observable Core and PostgREST contract as the existing Render self-host profile.
-- **Guardrails**: Keep Render unchanged and canonical production defaults unchanged. Never persist the Neon owner URL in Heroku, print JWT/database passwords, rotate role passwords on rerun, adopt an app owned by another self-host profile, or infer cleanup authority.
-- **Verification**: Shell syntax, workflow YAML parsing, `git diff --check`, `pdm run check`, and release checks pass. Two credentialed runs from `xiaoland/core-py` converged exact commit `c6e1d45`: [first run](https://github.com/xiaoland/core-py/actions/runs/35494310828) and [rerun](https://github.com/xiaoland/core-py/actions/runs/35494557546). Direct probes returned Core `/livez` 200, `/readyz` 200, and anonymous PostgREST 401; both Eco web dynos were up.
-- **当时交付的行为**: The dedicated Heroku workflow builds the selected commit, reuses the existing Heroku delivery mechanics with production-preserving defaults, binds app ownership to the selected Neon project, and documents five secrets plus two variables. First deployment and same-input convergence are proven against the deployment owner's real Heroku and Neon accounts. Render remains unchanged.
-- **交付状态**：2026-09-21 [PR #110](https://github.com/InKCre/impl-py/pull/110) 已合并（`94d7f11`）。上述验收针对列出的提交。当前操作步骤见[Heroku 自托管](../../docs/40-deployment/heroku-neon-self-host.md)。
