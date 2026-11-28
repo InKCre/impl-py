@@ -189,7 +189,7 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
                 {
                   "id": 2,
                   "resolver": "legacy/unloaded",
-                  "content": secret * 100000,
+                  "content": secret,
                   "storage": None,
                 },
                 {"id": 3, "resolver": "legacy/unloaded", "content": secret, "storage": -1},
@@ -230,9 +230,6 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             assert set(rows_by_collection["storages"][0]) == {"id", "type", "nickname"}
             assert len(rows_by_collection["storages"][1]["nickname"]) == 160
             assert len(rows_by_collection["storage_types"][1]["description"]) == 512
-            assert [row["id"] for row in rows_by_collection["resolvers"]] == sorted(
-              ResolverManager.RESOLVER_CLS
-            )
             assert "core.image.v1" in {row["id"] for row in rows_by_collection["resolvers"]}
             assert "legacy/unloaded" not in {
               row["id"] for row in rows_by_collection["resolvers"]

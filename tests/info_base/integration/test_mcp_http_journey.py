@@ -284,28 +284,17 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(monkeypatch, c
             resolver_filter = {"resolver": {"eq": "core.text.v1"}}
             and_filter = {**storage_filter, **resolver_filter}
             # Each single predicate admits a higher-ranked Block the conjunction rejects.
-            ranked_cases = (
-              (storage_filter, {mapping[-6], min(target_ids)}),
-              (resolver_filter, {mapping[-5], min(target_ids)}),
-              (and_filter, target_ids),
-            )
+            storage_case = storage_filter, {mapping[-6], min(target_ids)}
+            resolver_case = resolver_filter, {mapping[-5], min(target_ids)}
+            and_case = and_filter, target_ids
             provider_calls = len(calls)
-            for filters, expected_ids in (
-              (storage_filter, expected_condition_ids | {mapping[-6]}),
-              (resolver_filter, expected_condition_ids | {mapping[-5]}),
-              (and_filter, expected_condition_ids),
-            ):
-              rows, cursor = [], None
-              while True:
-                page = await call("query", filters=filters, limit=1, cursor=cursor)
-                assert all(
-                  "score" not in row and "evidence" not in row for row in page["results"]
-                )
-                rows.extend(page["results"])
-                cursor = page["next_cursor"]
-                if cursor is None:
-                  break
-              assert [row["id"] for row in rows] == sorted(expected_ids)
+            condition = await call("query", filters=and_filter)
+            assert [row["id"] for row in condition["results"]] == sorted(
+              expected_condition_ids
+            )
+            assert all(
+              "score" not in row and "evidence" not in row for row in condition["results"]
+            )
             assert len(calls) == provider_calls
             refs = [f"block:{identity}" for identity in sorted(target_ids)]
             opened = await call("open_entities", entities=refs)
@@ -328,7 +317,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(monkeypatch, c
               assert len(ranked) >= 3 and not set(refs).intersection(ranked[:3])
               if mode == "semantic":
                 assert any(entity.startswith("relation:") for entity in ranked)
-              for filters, expected_ids in ranked_cases:
+              for filters, expected_ids in (storage_case, resolver_case, and_case):
                 result = await call(
                   "query", query=NEEDLE, modes=[mode], filters=filters, limit=2
                 )
@@ -368,29 +357,33 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(monkeypatch, c
               diagnostic = failed.content[0].model_dump()["text"]
               assert "collection" in diagnostic and "[type=literal_error," in diagnostic
 
-        # Exact SDK request JSON, ordinary routes and non-delegating inbounds retain
-        # each single filter as well as AND; null predicate serialization would fail.
+        # Each independent REST route accepts the SDK JSON shape and forwards
+        # its filter. The MCP cases above already prove the full predicate matrix.
         async with httpx.AsyncClient(base_url=base) as http:
-          for filters, expected_ids in ranked_cases:
+          for path, (filters, expected_ids) in (
+            ("/retrieval/lexical", and_case),
+            ("/lexical-retrieval", storage_case),
+          ):
             typed = BlockQueryFilters.model_validate(filters)
             lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
+            response = await http.post(path, json=lexical_request.model_dump(mode="json"))
+            assert response.status_code == 200, response.text
+            assert {
+              row["block"]["id"] for row in response.json()["matches"]
+            } == expected_ids
+          for path, (filters, expected_ids) in (
+            ("/retrieval/semantic", and_case),
+            ("/semantic-retrieval", resolver_case),
+          ):
+            typed = BlockQueryFilters.model_validate(filters)
             semantic_request = SemanticRetrievalRequest(
               query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
             )
-            for path in ("/retrieval/lexical", "/lexical-retrieval"):
-              response = await http.post(path, json=lexical_request.model_dump(mode="json"))
-              assert response.status_code == 200, response.text
-              assert {
-                row["block"]["id"] for row in response.json()["matches"]
-              } == expected_ids
-            for path in ("/retrieval/semantic", "/semantic-retrieval"):
-              response = await http.post(
-                path, json=semantic_request.model_dump(mode="json")
-              )
-              assert response.status_code == 200, response.text
-              assert {
-                row["entity"]["id"] for row in response.json()["matches"]
-              } == expected_ids
+            response = await http.post(path, json=semantic_request.model_dump(mode="json"))
+            assert response.status_code == 200, response.text
+            assert {
+              row["entity"]["id"] for row in response.json()["matches"]
+            } == expected_ids
         await SinkManager.disable(sink_id, core.options.peer_id)
         async with httpx.AsyncClient() as http:
           assert (

@@ -126,3 +126,20 @@ R=保留；F=保留契约、修复证明；C=先迁移至指定 keeper 再收敛
 - 当前 head 修改前本组 26 passed / 3 deselected，20.89s。最终本组加两个复用建库工具的迁移模块 **34 passed / 3 credentialed deselected，250.04s**。执行记录为 `knowledge-redo-final.log` 及 JUnit；远程共享测试集群中 PostgreSQL DROP DATABASE 等待 checkpoint，单次最慢知识用例 teardown 30.84s。本次为隔离真实迁移、FK 与时钟保留成本，没有设统一时间阈值。外层 PG 的 218 号 sentinel 在整组和负对照之后值相同，集群中的本次临时库均已退场，随后只删 sentinel；见 `knowledge-redo-isolation.log`。
 - `knowledge-redo-mutations.log` 的 6 个红灯分别命中：旧缓存正文、倒序 relation_path、写反的 refines、空的截断 proof、多一条未知 resolver 诊断、与真实错误 mode 同时丢失的成功候选。控制只在独立 Python 进程替换 owner，未写工作树，正常运行全绿。对未实际提供凭证的三个现场入口单独核实标记与明确 skip；`knowledge-redo-live-gates.log` 记录 3 skipped，无法据此判断现场模型或人工质量。
 - 14 个知识测试模块代码行（含文件内 fixture/helper）为 `9f75cbb` 的 4693、`6096624` 的 4864、目前 4349；本域独立 Python/JSON fixture、manifest 和 generator 从 793 到 718 行。共用的 `tests/conftest.py` 和 `tests/database.py` 另外增加了 75 行数据库生命周期工具；本轮知识产品代码净加 9 行。17 个相关 Python 文件通过 Ruff 检查、格式和 Pyrefly（0 errors，4 个既有 suppression）。本地凭证型验收及真实模型质量仍由显式现场流程判定。
+
+## 39f4d18 后独立复审
+
+按同一口径统计信息库、组织、词法、语义、MCP recall：`tests/{info_base,organization,lexical_retrieval,semantic_retrieval}` 与 `tests/test_mcp_recall.py` 下的已跟踪文件。测试模块包含文件内夹具，支撑列包含这些目录下其他非语料文件，语料列包含 `corpus/` 的原始资料与说明。共享 fixture 和素材生成器由根任务另计。
+
+| 审计点 | 测试模块行数 | 独立支撑行数 | 语料行数 |
+| --- | ---: | ---: | ---: |
+| 原始基线 `9f75cbb` | 4693 | 469 | 621 |
+| 全仓二次审计 `e1490c2` | 4349 | 467 | 621 |
+| 本轮前 `39f4d18` | 3931 | 465 | 621 |
+| 当前 | 3803 | 451 | 614 |
+
+- 图导航的真实数据库分页、端点闭合、关系顺序和密集平行边反例，分别由导航 manager 用例承担。MCP 仅观察真实服务公开工具、transport 返回、auth、mount 生命周期和 SQL 前置过滤的可见效果。TCP 纯条件查询保留一个 AND 请求、未索引候选与无 embedding 调用；游标分页、历史 Resolver 和 SQL 选列继续由更直接的只读角色用例承担。四个 HTTP 路由各保留一次不同形态的 SDK 请求验证，删去一一重跑 MCP 两套检索的完整矩阵。只读发现删除直接用被测 registry 生成期望的对比和不影响证明的巨量重复 secret，保留固定注册/历史 ID 及真实 SQL、handler 隔离和游标反例。
+- 组织精准行为仍在真实图事务验证边向、关联和回滚。显式 rumination 用例真的改部署级 Agent 配置，因此改用已有私有信息库，删去并发不安全的配置快照回写、人工删定义和按内容搜索生成 Block 的清理逻辑。新 session 仍按每次工具返回的 ID 检查正文，并确认 focal 恰有两条对应关系；保持已提交 ID、负局部 ID 与两次结果可加。组织人工报告继续保留双轮 Job、输入演进和同一信息库的新读取，只移除加载 manifest 时预读且随后正常读取的受版本控制文件。
+- 媒体确定性用例继续拥有正式 Job、故意缺少能力的诊断、重复执行不产生额外模型调用，以及持久化后回读；真实模型用例保留独立 NASA 原文 OCR/ASR、视频及真实工具提交和召回，删掉复述确定性用例的候选和缺能力数量。独立语义评分保留真实 Memos、RSS、Atom、HTML 四路输入及四项人工定义查询。删除不会被评分或读回的 Memos 评论/附件和 RSS 1×1 占位图片；RSS/Memos 自己的真实收集、协议和持久化用例拥有这些风险。共享一个 Memos 写入入口、同一次发布写入正向和中文干扰笔记。删掉只存在于 manifest、实际没有读取的 derived 属性。
+- 原 real-provider 验收把 SQLite pager、page cache、locking、rollback、commit 和 transaction 等答案写进了给 Agent 的指令。改为要求从源文识别组件、解释职责并给出源文点名的主实现文件。可见断言核对源文中的 `pager.c`、实际持久化的 interpretation 方向和语义排名；rank 查询和 Agent 指令均不给出文件名。独立本地对照运行四路真实生产者和 Agent 入参路径，在 provider I/O 前截断：实际 SQLite Resolved 正文有文件名；缺少正文时没有发起模型调用；把只有旧提示词的候选材料化时在新证据断言失败。该对照见 `knowledge-recheck-corpus-control.log`，只能说明来源、隔离与拒绝原因，真实模型仍可能根据预训练知识得出正确答案，不能由此证明模型质量。
+- 专属 PostgreSQL 上运行本域与 RSS/Memos 剩余证明：`knowledge-recheck-final.log` 的 **33 passed / 3 credentialed skipped，8.59s**。变更文件 Ruff、Pyrefly（0 diagnostics，3 个已有 suppression）、数据库 import boundary 和 diff 检查通过。现场提供方与人工评审依赖凭证，三例跳过。当前清理未使任何生产接口失去调用方，领域生产代码无变更。

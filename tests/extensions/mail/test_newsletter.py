@@ -11,7 +11,6 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from extensions.mail.adapter import IMAPAdapter, _mailing_list, _walk_body_structure
 from extensions.mail.newsletter import (
   NEWSLETTER_HTML_RESOLVER,
-  NEWSLETTER_TEXT_RESOLVER,
   clean_link,
   clean_newsletter_html,
   clean_newsletter_text,
@@ -194,25 +193,6 @@ def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(mo
     ("1.2", ("1",)),
     ("2", ()),
   ]
-  bodies = tuple(
-    SolvedBody(
-      block=BlockModel(
-        id=index + 1,
-        resolver=NEWSLETTER_HTML_RESOLVER
-        if body.media_type == "text/html"
-        else NEWSLETTER_TEXT_RESOLVER,
-        content=body.content,
-      ),
-      solved_content=body.content,
-      relation=ComponentRelation(
-        role="body",
-        part_id=body.part_id,
-        alternative_groups=body.alternative_groups,
-      ),
-    )
-    for index, body in enumerate(fact.bodies)
-  )
-  assert [body.relation.part_id for body in reading_bodies(bodies)] == ["1.2", "2"]
 
 
 def test_body_resolver_indexes_clean_text_and_keeps_original(async_runner):

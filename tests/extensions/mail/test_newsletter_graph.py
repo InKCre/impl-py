@@ -22,7 +22,6 @@ from extensions.mail.schema import (
 )
 from extensions.mail import Extension
 from extensions.mail.source import Source
-from tests.extensions.mail.test_newsletter import HTML
 
 
 pytestmark = [
@@ -67,6 +66,7 @@ def test_publication_grouping_replay_and_historical_body_upgrade(
 ):
   source, owned_blocks = newsletter_source
   identity = uuid4().hex
+  original_html = "<p>Research &amp; results</p>\n"
 
   async def journey():
     publication = CanonicalMailingList(
@@ -81,7 +81,7 @@ def test_publication_grouping_replay_and_historical_body_upgrade(
         authored_at=datetime.datetime(2026, 10, 20, tzinfo=datetime.timezone.utc),
       ),
       mailing_list=publication,
-      bodies=(BodyFact(part_id="1", media_type="text/html", content=HTML),),
+      bodies=(BodyFact(part_id="1", media_type="text/html", content=original_html),),
     )
     async with source_uow() as uow:
       reconciler = await MailGraphReconciler.for_source(uow, source)
@@ -126,25 +126,11 @@ def test_publication_grouping_replay_and_historical_body_upgrade(
       await reconciler.reconcile_message(
         mailbox, legacy_fact.model_copy(update={"mailing_list": publication})
       )
-      upgraded = await uow.graph.blocks.get(old_body_id)
-      assert upgraded is not None
-      assert upgraded.resolver == NEWSLETTER_HTML_RESOLVER
-      assert upgraded.content == HTML
       publications = await uow.graph.blocks.find_json_field(
         MAILING_LIST_RESOLVER, "list_id", publication.list_id
       )
       assert len(publications) == 1
-      assert publications[0].id is not None
-      published = await uow.graph.relations.get(
-        publications[0].id, include_in=False, content="publishes"
-      )
-      assert {item.to_ for item in published} == {
-        first.id,
-        second.id,
-        duplicate.id,
-        legacy.id,
-      }
-      assert len(published) == 4
+      (primary_publication,) = publications
       duplicate_publication = await uow.graph.blocks.create(
         BlockForm(resolver=MAILING_LIST_RESOLVER, content=publication.model_dump_json())
       )
@@ -160,15 +146,6 @@ def test_publication_grouping_replay_and_historical_body_upgrade(
       await uow.graph.relations.create(
         duplicate_publication.id, historical_issue.id, "publishes"
       )
-      await reconciler.reconcile_message(mailbox, message)
-      assert (
-        len(
-          await uow.graph.blocks.find_json_field(
-            MAILING_LIST_RESOLVER, "list_id", publication.list_id
-          )
-        )
-        == 2
-      )
       roots = (mailbox, first, second, duplicate, legacy, historical_issue)
       owned_blocks.update(block.id for block in (*roots, *publications))
       owned_blocks.add(duplicate_publication.id)
@@ -179,7 +156,6 @@ def test_publication_grouping_replay_and_historical_body_upgrade(
           for relation in await uow.graph.relations.get(root.id, include_in=False)
         )
 
-    # Replay after commit with a fresh reconciler, not an in-transaction object copy.
     async with source_uow() as uow:
       reconciler = await MailGraphReconciler.for_source(uow, source)
       saved_mailbox = await uow.graph.blocks.get(mailbox.id)
@@ -187,12 +163,47 @@ def test_publication_grouping_replay_and_historical_body_upgrade(
       replayed = await reconciler.reconcile_message(saved_mailbox, message)
       assert replayed.id == first.id
 
+    async with source_uow() as uow:
+      upgraded = await uow.graph.blocks.get(old_body_id)
+      assert upgraded is not None
+      assert (upgraded.resolver, upgraded.content) == (
+        NEWSLETTER_HTML_RESOLVER,
+        original_html,
+      )
+      persisted_publications = await uow.graph.blocks.find_json_field(
+        MAILING_LIST_RESOLVER, "list_id", publication.list_id
+      )
+      assert {block.id for block in persisted_publications} == {
+        primary_publication.id,
+        duplicate_publication.id,
+      }
+      assert primary_publication.id is not None
+      primary_links = await uow.graph.relations.get(
+        primary_publication.id, include_in=False, content="publishes"
+      )
+      assert len(primary_links) == 4
+      assert {link.to_ for link in primary_links} == {
+        first.id,
+        second.id,
+        duplicate.id,
+        legacy.id,
+      }
+      historical_links = await uow.graph.relations.get(
+        duplicate_publication.id, include_in=False, content="publishes"
+      )
+      assert [link.to_ for link in historical_links] == [historical_issue.id]
+
     solved = await ResolverManager.get(first).get_solved_content(materialize_missing=False)
     assert solved.mailing_lists[0].solved_content.list_id == publication.list_id
-    assert "Preview noise" not in solved.bodies[0].solved_content
-    archive = await ResolverManager.get(publications[0]).get_solved_content(
+    archive = await ResolverManager.get(primary_publication).get_solved_content(
       materialize_missing=False
     )
-    assert len(archive.emails) == 5
+    assert {item.block.id for item in archive.emails} == {
+      first.id,
+      second.id,
+      duplicate.id,
+      legacy.id,
+      historical_issue.id,
+    }
 
   async_runner.run(journey())

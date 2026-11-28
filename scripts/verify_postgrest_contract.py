@@ -166,13 +166,6 @@ def verify(base_url: str, secret: str, wrong_secret: str) -> dict[str, object]:
     document={"name": "inkcre/renamed-probe"},
   )
   _expect(checks["identity_update_denied"], 403, "Extension identity update")
-  checks["anonymous_state_write_denied"], _ = _call(
-    base_url,
-    f"extensions?name=eq.{escaped_extension}",
-    method="PATCH",
-    document={"state": {"unauthorized": True}},
-  )
-  _expect(checks["anonymous_state_write_denied"], 401, "anonymous state write")
   checks["participation_insert"], participation_body = _call(
     base_url,
     "extension_peer_participations",

@@ -8,8 +8,7 @@ from tests.database import read_block, read_relations
 
 
 import asyncio
-import base64
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 import os
 
 from aiohttp import web
@@ -70,9 +69,6 @@ from .corpus import (
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_database_runtime")]
 
 PAT = "memos_pat_" + "A" * 32
-TINY_PNG = base64.b64decode(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
 PROVIDER_ENVIRONMENT = (
   "INKCRE_ACCEPTANCE_AI_API_KEY",
   "INKCRE_ACCEPTANCE_EMBEDDING_MODEL",
@@ -81,7 +77,7 @@ PROVIDER_ENVIRONMENT = (
 
 
 class CorpusHTTPDouble:
-  """Serve approved RSS/Atom/article/media/HTML inputs over real HTTP."""
+  """Serve RSS/Atom, the linked articles, and the pinned HTML input over HTTP."""
 
   def __init__(self, manifest: CorpusManifest):
     self.manifest = manifest
@@ -93,7 +89,6 @@ class CorpusHTTPDouble:
     application.router.add_get("/rss.xml", self._rss)
     application.router.add_get("/atom.xml", self._atom)
     application.router.add_get("/articles/{family}", self._article)
-    application.router.add_get("/media/architecture.png", self._image)
     application.router.add_get("/sqlite-architecture.html", self._sqlite_architecture)
     runner = web.AppRunner(application)
     await runner.setup()
@@ -120,8 +115,6 @@ class CorpusHTTPDouble:
           <link>{self.base_url}/articles/rss</link>
           <description>{data["summary"]}</description>
           <pubDate>Fri, 07 Aug 2026 08:00:00 +0000</pubDate>
-          <enclosure url="{self.base_url}/media/architecture.png"
-                     type="image/png" length="{len(TINY_PNG)}"/>
         </item>
       </channel>
     </rss>"""
@@ -156,9 +149,6 @@ class CorpusHTTPDouble:
     </article></main></body></html>"""
     return web.Response(text=body, content_type="text/html")
 
-  async def _image(self, _request: web.Request) -> web.Response:
-    return web.Response(body=TINY_PNG, content_type="image/png")
-
   async def _sqlite_architecture(self, _request: web.Request) -> web.Response:
     document = self.manifest.documents["sqlite.architecture-source"]
     return web.Response(
@@ -173,77 +163,29 @@ def _required_id(value: int | None) -> int:
   return value
 
 
-def _resource_id(name: str) -> int:
-  return int(name.rpartition("/")[2])
-
-
-@contextmanager
-def _memos_client():
+def _ingest_text_memos(*contents: str) -> list[int]:
   publication = publish_extension(
     MemosExtension, {"personal_access_token": PAT}, persist_config=True
   )
   try:
+    ids = []
     with publication.client as client:
-      yield client
+      for content in contents:
+        response = client.post(
+          "/memos/api/v1/memos",
+          headers={"Authorization": f"Bearer {PAT}"},
+          json={
+            "content": content,
+            "visibility": "PRIVATE",
+            "createTime": "2026-08-07T08:02:00Z",
+            "attachments": [],
+          },
+        )
+        assert response.status_code == 200, response.text
+        ids.append(int(response.json()["name"].rpartition("/")[2]))
+    return ids
   finally:
     publication.unpublish()
-
-
-def _ingest_memo(manifest: CorpusManifest) -> int:
-  data = manifest.producer_inputs["memo.design-capture"]
-  headers = {"Authorization": f"Bearer {PAT}"}
-  with _memos_client() as client:
-    attachment = client.post(
-      "/memos/api/v1/attachments",
-      headers=headers,
-      json={
-        "filename": "architecture-context.png",
-        "type": "image/png",
-        "content": base64.b64encode(TINY_PNG).decode(),
-      },
-    )
-    assert attachment.status_code == 200, attachment.text
-    attachment_name = attachment.json()["name"]
-    memo = client.post(
-      "/memos/api/v1/memos",
-      headers=headers,
-      json={
-        "content": data["body"],
-        "visibility": "PRIVATE",
-        "createTime": "2026-08-07T08:00:00Z",
-        "attachments": [{"name": attachment_name}],
-      },
-    )
-    assert memo.status_code == 200, memo.text
-    memo_id = _resource_id(memo.json()["name"])
-    comment = client.post(
-      f"/memos/api/v1/memos/{memo_id}/comments",
-      headers=headers,
-      json={
-        "content": data["comment"],
-        "visibility": "PRIVATE",
-        "createTime": "2026-08-07T08:01:00Z",
-        "attachments": [],
-      },
-    )
-    assert comment.status_code == 200, comment.text
-    return memo_id
-
-
-def _ingest_text_memo(content: str) -> int:
-  with _memos_client() as client:
-    response = client.post(
-      "/memos/api/v1/memos",
-      headers={"Authorization": f"Bearer {PAT}"},
-      json={
-        "content": content,
-        "visibility": "PRIVATE",
-        "createTime": "2026-08-07T08:02:00Z",
-        "attachments": [],
-      },
-    )
-  assert response.status_code == 200, response.text
-  return _resource_id(response.json()["name"])
 
 
 def _create_source(source_type: str, config: FeedSourceConfig) -> int:
@@ -314,7 +256,9 @@ async def _ingested_corpus(manifest: CorpusManifest):
 
   aliases: dict[str, int] = {}
   async with CorpusHTTPDouble(manifest).serve() as base_url:
-    aliases["memo.design-capture"] = await asyncio.to_thread(_ingest_memo, manifest)
+    (aliases["memo.design-capture"],) = await asyncio.to_thread(
+      _ingest_text_memos, manifest.producer_inputs["memo.design-capture"]["body"]
+    )
 
     source_types = {
       "rss": "extensions.rss.rss.Source",
@@ -329,7 +273,6 @@ async def _ingested_corpus(manifest: CorpusManifest):
         FeedSourceConfig(
           feed_url=f"{base_url}/{family}.xml",
           fetch_full_text=True,
-          download_enclosures=family == "rss",
           target_storage_id=-4,
           user_agent="InKCre semantic-retrieval acceptance/1",
         ),
@@ -363,10 +306,11 @@ def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall(
       source = await submit_stars(
         HTMLResolver.create_graph(f"{base_url}/sqlite-architecture.html")
       )
-      memo = await asyncio.to_thread(
-        _ingest_text_memo, "部署演练记录了星间链路故障注入的触发顺序。"
+      memo, _ = await asyncio.to_thread(
+        _ingest_text_memos,
+        "部署演练记录了星间链路故障注入的触发顺序。",
+        "部署演练记录了卫星通信异常的排查过程。",
       )
-      await asyncio.to_thread(_ingest_text_memo, "部署演练记录了卫星通信异常的排查过程。")
       report = await LexicalRetrievalManager.maintain()
       assert report.failed == 0
 
@@ -443,12 +387,13 @@ def _create_ai_facts(
     agent = AgentDefinitionModel(
       name="SQLite architecture rumination acceptance Agent",
       system_prompt=(
-        "Ruminate the focal SQLite Architecture document into one focused semantic block. "
-        "First request the core.text.v1 draft schema. Then draft exactly one concise block "
-        "beginning with 'SQLite pager:' that explains the pager's page cache, locking, "
-        "rollback, commit, and transaction responsibilities. Add an 'interpretation' "
-        "relation from the positive focal block ID in the user context to the drafted "
-        "negative block ID, submit that graph exactly once, and finish after success."
+        "Using only the supplied document, identify the subsystem responsible for "
+        "coordinating access to the database file. Draft one reusable core.text.v1 "
+        "Block naming it, explaining its responsibilities in your own words, "
+        "and citing the primary implementation file named in the source. "
+        "Request the draft schema first. Link the positive focal Block ID to the "
+        "drafted negative Block ID with an 'interpretation' relation, submit once, "
+        "and finish after success."
       ),
       tools=(GET_DRAFT_GRAPH_SCHEMA_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL),
       tool_choice="auto",
@@ -477,7 +422,9 @@ async def _exercise_quality(
   (interpretation,) = read_relations(sqlite_id, include_in=False, content="interpretation")
   pager = read_block(interpretation.to_)
   assert pager is not None
-  assert "pager" in pager.content.casefold()
+  # The source names the implementation file. Neither the Agent instructions
+  # nor the later ranking query supply its name.
+  assert "pager.c" in pager.content.casefold(), pager.content
   aliases["sqlite.pager"] = _required_id(pager.id)
 
   report = await SemanticRetrievalManager.maintain(

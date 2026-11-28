@@ -1,6 +1,6 @@
 # 语义内容验收素材
 
-共享 pytest fixture 运行 `generate_assets.py`，用仓库自有数据生成 PNG、WAV、MP4、带字幕的 MKV、PDF、EPUB、ZIP 和通用二进制文件。生成的文件由 Git 忽略。需要单独生成时运行：
+共享 pytest fixture 调用 `generate_assets.py`，用仓库自有数据为每个 pytest 进程生成独立的 PNG、WAV、MP4、带字幕的 MKV、PDF、EPUB、ZIP 和通用二进制文件。手工运行生成器时，文件写入此目录并由 Git 忽略。
 
 ```shell
 pdm run python tests/assets/semantic-content/generate_assets.py

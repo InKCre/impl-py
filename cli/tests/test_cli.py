@@ -2,8 +2,9 @@
 
 import json
 import os
+import shutil
 import subprocess
-import sys
+import sysconfig
 import tempfile
 import threading
 import unittest
@@ -42,6 +43,10 @@ def extension_status(peer, supported, selected=None, schema=None):
 class CLIContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.command = shutil.which("inkcre-cli", path=sysconfig.get_path("scripts"))
+        if cls.command is None:
+            raise FileNotFoundError("Install the CLI project with pdm install -p cli")
+
         class Handler(BaseHTTPRequestHandler):
             def respond(self):
                 cls.requests.append(
@@ -109,9 +114,7 @@ class CLIContracts(unittest.TestCase):
         env["NO_PROXY"] = "127.0.0.1,localhost"
         return subprocess.run(
             [
-                sys.executable,
-                "-m",
-                "inkcre_cli.main",
+                self.command,
                 "--connections-file",
                 str(self.connections_file),
                 "--json",

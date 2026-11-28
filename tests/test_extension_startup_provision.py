@@ -1,4 +1,3 @@
-import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 import typing
@@ -79,13 +78,6 @@ class DistributionConsumer:
 
 
 @pytest.fixture
-def host_runner(isolated_database_runtime):
-  # The runner inherits the Core bound to this private database.
-  with asyncio.Runner() as runner:
-    yield runner
-
-
-@pytest.fixture
 def pin(isolated_database_runtime):
   peer_id = extension_main.PeerManager.get_current_peer_ref()
   with TestSession() as db:
@@ -153,9 +145,9 @@ def packages(monkeypatch):
 
 @pytest.mark.parametrize("change_during", ["download", "apply"])
 def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
-  host_runner,
-  packages,
   pin,
+  async_runner,
+  packages,
   change_during: typing.Literal["download", "apply"],
 ) -> None:
   pin("inkcre/mail", "0.3.3")
@@ -163,9 +155,9 @@ def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
   host = ExtensionHost()
 
   with pytest.raises(extension_main.ExtensionStateConflictError, match="changed"):
-    host_runner.run(host.provision_enabled_distributions())
+    async_runner.run(host.provision_enabled_distributions())
 
-  (current,) = host_runner.run(
+  (current,) = async_runner.run(
     host.status(extension_main.PeerManager.get_current_peer_ref())
   ).extensions
   assert current.version == "0.3.2"
@@ -176,16 +168,16 @@ def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
 
 @pytest.mark.parametrize("cold_restore", [True, False], ids=["legacy-restore", "enable"])
 def test_startup_withdraws_published_route_when_another_peer_disables_the_pin(
-  host_runner, packages, pin, monkeypatch, cold_restore
+  pin, async_runner, packages, monkeypatch, cold_restore
 ):
   name = "inkcre/mail"
   peer = extension_main.PeerManager.get_current_peer_ref()
   host = ExtensionHost()
   app = fastapi.FastAPI()
   pin(name, "0.3.3", distribution=None if cold_restore else "python")
-  host_runner.run(host.provision_enabled_distributions())
+  async_runner.run(host.provision_enabled_distributions())
   if not cold_restore:
-    host_runner.run(host.store.set_participation_enabled(peer, name, False))
+    async_runner.run(host.store.set_participation_enabled(peer, name, False))
   disable_during_start = True
   closed = []
 
@@ -222,13 +214,13 @@ def test_startup_withdraws_published_route_when_another_peer_disables_the_pin(
   with TestClient(app) as client:
     try:
       if cold_restore:
-        host_runner.run(host.start_enabled(app))
+        async_runner.run(host.start_enabled(app))
       else:
         with pytest.raises(
           extension_main.ExtensionStateConflictError, match="changed while startup"
         ):
-          host_runner.run(host.enable(name, peer_id=peer, app=app))
-      (row,) = host_runner.run(host.status(peer, name)).extensions
+          async_runner.run(host.enable(name, peer_id=peer, app=app))
+      (row,) = async_runner.run(host.status(peer, name)).extensions
       assert (row.distribution, row.version, row.enabled, row.running) == (
         "python",
         "0.3.3",
@@ -238,22 +230,22 @@ def test_startup_withdraws_published_route_when_another_peer_disables_the_pin(
       assert closed == [True]
       assert client.get("/mail/probe").status_code == 404
       disable_during_start = False
-      host_runner.run(host.enable(name, peer_id=peer, app=app))
+      async_runner.run(host.enable(name, peer_id=peer, app=app))
       assert client.get("/mail/probe").json() == "available"
     finally:
-      host_runner.run(host.close_running())
+      async_runner.run(host.close_running())
 
 
 def test_startup_rejects_enabled_module_federation_without_mutation(
-  host_runner, packages, pin
+  pin, async_runner, packages
 ) -> None:
   pin("inkcre/mail", "0.3.3", distribution="module_federation")
   host = ExtensionHost()
 
   with pytest.raises(ExtensionCompatibilityError, match="module_federation"):
-    host_runner.run(host.provision_enabled_distributions())
+    async_runner.run(host.provision_enabled_distributions())
 
-  (row,) = host_runner.run(
+  (row,) = async_runner.run(
     host.status(extension_main.PeerManager.get_current_peer_ref())
   ).extensions
   assert (row.distribution, row.version, row.enabled) == (
@@ -266,12 +258,12 @@ def test_startup_rejects_enabled_module_federation_without_mutation(
 
 @pytest.mark.parametrize("fail_second_download", [False, True])
 def test_startup_stages_all_exact_wheels_before_changing_the_environment(
-  host_runner, packages, pin, fail_second_download
+  pin, async_runner, packages, fail_second_download
 ):
   pin("inkcre/mail", "0.3.3", distribution=None)
   pin("inkcre/rss", "0.2.2")
   pin("inkcre/disabled", "1.0.0", enabled=False)
-  host_runner.run(
+  async_runner.run(
     DeploymentConfigService.replace(
       "extension.registry",
       "extension.registry.config.v1",
@@ -288,11 +280,11 @@ def test_startup_stages_all_exact_wheels_before_changing_the_environment(
 
     packages.on_download = fail_at_second
     with pytest.raises(ExtensionAcquisitionError, match="second wheel download failed"):
-      host_runner.run(host.provision_enabled_distributions())
+      async_runner.run(host.provision_enabled_distributions())
     assert packages.applications == []
     return
 
-  host_runner.run(host.provision_enabled_distributions())
+  async_runner.run(host.provision_enabled_distributions())
 
   expected = {("inkcre/mail", "0.3.3"), ("inkcre/rss", "0.2.2")}
   assert sorted(packages.downloads) == sorted(expected)
@@ -335,9 +327,9 @@ def test_container_web_checks_readiness_and_provisions_before_exec(
 
 
 def test_startup_rejects_runtime_dependency_downgrade(
-  host_runner,
-  packages,
   pin,
+  async_runner,
+  packages,
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   pin("inkcre/mail", "0.3.3")
@@ -350,4 +342,4 @@ def test_startup_rejects_runtime_dependency_downgrade(
   packages.on_apply = lambda _: setattr(runtime, "version", "0.1.5")
 
   with pytest.raises(ExtensionCompatibilityError, match="inkcre-extension-runtime-core-py"):
-    host_runner.run(host.provision_enabled_distributions())
+    async_runner.run(host.provision_enabled_distributions())

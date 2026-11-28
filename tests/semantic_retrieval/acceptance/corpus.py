@@ -24,14 +24,6 @@ class DocumentEntry(pydantic.BaseModel):
   provenance_url: str
 
 
-class DerivedAlias(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  source: str
-  approach: str
-  relation: str
-
-
 class QualityQuery(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -48,15 +40,12 @@ class CorpusManifest(pydantic.BaseModel):
   version: typing.Literal[1]
   documents: dict[str, DocumentEntry]
   producer_inputs: dict[str, dict[str, str]]
-  derived_aliases: dict[str, DerivedAlias]
+  derived_aliases: tuple[str, ...]
   quality_queries: tuple[QualityQuery, ...]
 
   @pydantic.model_validator(mode="after")
   def references_known_aliases(self) -> typing.Self:
     aliases = set(self.documents) | set(self.producer_inputs) | set(self.derived_aliases)
-    for derived, definition in self.derived_aliases.items():
-      if definition.source not in aliases:
-        raise ValueError(f"derived alias {derived!r} references an unknown source")
     for judgment in self.quality_queries:
       referenced = set(judgment.primary + judgment.distractors + judgment.must_outrank)
       unknown = referenced - aliases

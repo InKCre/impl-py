@@ -116,3 +116,14 @@ PR #201 的首轮 CI（`45998528255`，实现提交 `d60bc6c`）通过仓库、c
 
 - 开发重置有两道独立保护。一次性 PostgreSQL 17 的 development 库收到错误确认词后返回确认词错误，含哨兵的完整摘要保持一致。恢复出来的 runtime 库收到正确确认词后返回身份错误，重连仍可读到哨兵。两个变异分别移除确认词判断和清空前的身份判断。前者让错误请求成功，后者清空数据之后仍因 seed 的身份检查返回相同错误。拒绝原因和事后读回都进入镜像验收。恢复原实现后，两次合法重置均回到初始摘要。
 - 用两个只监听临时 Unix socket 的 PG17 集群完成中性 runtime 制品导出及新库导入。一次扩大 data-only 导出的表选择，带入 `inkcre.job_types` 行。另一次在导出前写入过时的 contract revision。原有导入、角色对比、Alembic、init、ready 对两份制品全部成功。新增的初始化前只读 SQL 分别指出首个含数据的协议表和错误的合同状态。干净制品通过同一 SQL，初始化后 ready 成功。两套临时集群已停止并回收。本地日志为 `redo-delivery-preservation.log`，Docker 命令封装由 PR 制品 CI 验证。
+
+### 第四轮独立核对
+
+对比原基线 9f75cbb、第二轮 e1490c2 和第三轮 39f4d18。继续保留分发与制品的独立入口。仓库测试运行工作树代码，镜像验收验证安装后宿主依赖、启动和外部 HTTP；冷恢复向另一空 PostgreSQL 集群真正导入角色、schema 和元数据，先于 init 判断，运行库就绪单独验证重新配置的能力。旧工作流结构测试只覆盖 GitHub 的重新调度条件与 artifact ID 路由，恢复测试实际读取下载副本的磁盘字节并检查损坏拒绝。开发 SSH 测试覆盖远程构建 context 打包和可见错误脱敏；本地镜像 context 入口不能证明这两点。Render 两条验证分别捕获第二页用户配置被整体 PUT 丢掉，以及首轮自动部署不能收敛到请求的 commit，和 Heroku 的进程传输或身份路由无重复。ChatGPT 三个生命周期测试覆盖就绪前不启动 companion、companion 崩溃重启而 Core 持续和 Core 崩溃时回收 companion。测试观察两个直接子进程；第三方 Tunnel 实际子进程树和个人插件需独立真实环境证据。
+
+- 缺角色密码会导致一次性开发数据库被清空后才返回错误。在真实开发库通过 `pdm run db:reset-dev` 重现，修前 exit 1 且重连后哨兵 1→0，修后同一缺密钥错误 exit 1 且哨兵 1→1，正常重置 1→0，随后 readiness 成功。先解析角色密码再执行 truncate。删除了 `reset_development(secrets=…)` 接缝，唯一传参者是历史提交 57bab5a 删除的故障验收脚本。Render 的 `initialize(secrets=…)` 仍有实际部署调用，保留。
+- 在现有镜像重置阶段使用同一个已污染快照检查缺密钥拒绝，无新增 pytest 设施。原样执行 reset Bash，Docker 外壳映射至本机进程，内层是实际仓库 CLI 和独立 PostgreSQL。错误确认与缺密码均因指定诊断被拒，错误后快照一致，两次合法重置通过。镜像封装本身由精确提交 CI 验证。日志为 `delivery-recheck-reset-before.log`、`delivery-recheck-reset-after.log` 和 `delivery-recheck-reset-stage.log`。
+- 预检多冲突用例给活跃连接提供生产库存形状，删除重复单项 active case 和已有事务起始时刻就必然拒绝的 aborted case。保留真实库存的 idle in transaction case 与分别拒绝非客户端、空闲但留有事务、未知状态三种独立决策。未知状态具备其余允许字段，确保命中状态判断。预检及历史迁移发现 16 项，全部通过。
+- 移除 PostgREST 验收对扩展状态再做一次匿名 PATCH 的重复拒绝探测。各部署入口走同一全局 JWT pre-request。保留同一个 Peer GET URL 上正确 JWT 200、匿名 401 与错签名 401 的对照，真实认证后的扩展更新及其持久值重读，以及 readiness 对完整协议表的 PUBLIC/anonymous/authenticator ACL 拒绝核对。
+- Preview 失败摘要、GitHub 发布恢复、文档发布、Heroku 配置和镜像传输、自部署确认、Render、开发 SSH 和 ChatGPT 聚焦集共 41 项通过（11.20 秒）。Ruff 检查及格式、Shell 语法与 diff 检查通过。Heroku、Neon、Render、Registry 与 ChatGPT 个人插件真实验收没有在此轮执行。
+- WSL 一次性 Docker 网络以 CI 固定 digest 的 PostgreSQL 17 与原生 PostgREST v14.15 运行当前探测脚本。初始化与 runtime readiness ACL 均通过，两次完整 probe 都报告匿名 GET 401、错签名 GET 401、合法同路径 GET 200、共享状态写后重读 200、不可改身份 403、非空状态删除 400 和清理 204。第一次探测准备过早启动，未到达运行时契约，重新按 CI 的先初始化后启动顺序取得结果。容器、网络与转发均已回收。日志为 `delivery-recheck-native-postgrest-after.log`。

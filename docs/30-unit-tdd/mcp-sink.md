@@ -117,13 +117,13 @@ materialize；相关工具不虚假声明绝对无副作用。
 ## Acceptance And Skill
 
 TCP 验收使用已迁移的私有 PostgreSQL 数据库，通过真实 MCP 客户端验证 SinkManager 启停及 PAT 授权。
-客户端从 `meta_discover` 取得 Storage ID，用它筛选、翻页、打开 Block 并读取已解析的正文。
+客户端从 `meta_discover` 取得 Storage ID，用它筛选、打开 Block 并读取已解析的正文。
 停用后 MCP 端点返回 404，普通 Core API 仍可用；重新启用后，新客户端能在原 URL 列出工具。
 关闭服务后，TCP 连接失败，服务日志没有关闭错误。
 
 语料经图提交与字节存储写入，两种检索分别维护索引。排名高于目标的候选中，有的只满足 resolver，有的只满足 storage。
 TCP 用例按结果 ID 区分单条件和两个条件的交集，并检查过滤发生在 top-K 之前。
-只读角色用例逐页读取四类 metadata、查询未加载的历史 Resolver ID，检查 SQL 只选择允许的列，且未构造 handler。
+只读角色用例逐页读取四类 metadata 和未加载历史 Resolver 的 Block，检查游标作用域、SQL 选列及 handler 未构造。
 
 Server 实现 bounded `io.modelcontextprotocol/skills` extension：`skills/list`、`skills/get` 与静态
 `skill://inkcre/use-inkcre/SKILL.md` Resource。Skill 建立 Block/Relation/Resolver/Storage 心智模型，不规定固定 Tool recipe。

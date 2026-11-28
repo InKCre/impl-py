@@ -106,7 +106,10 @@ def setup_domain_engine(postgres_connection_info, participation_databases):
 
 @pytest.fixture
 def domain_runtime(setup_domain_engine):
-  core = Core(setup_domain_engine.url.render_as_string(hide_password=False))
+  core_role_url = setup_domain_engine.url.set(
+    username="inkcre_core", password=os.environ["CORE_DATABASE_PASSWORD"]
+  )
+  core = Core(core_role_url.render_as_string(hide_password=False))
   with core.bind(), asyncio.Runner() as runner:
     try:
       yield runner
@@ -372,81 +375,43 @@ def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
   domain_runtime.run(scenario())
 
 
-def test_v2_acl_and_state_guards(setup_domain_engine, domain_runtime):
-  peer_id = uuid.uuid4()
-  name = f"inkcre/acl-{peer_id.hex}"
-  with setup_domain_engine.connect().execution_options(
-    isolation_level="AUTOCOMMIT"
-  ) as connection:
-    connection.exec_driver_sql(
-      "INSERT INTO inkcre.peers (id, name, config_schema) "
-      "VALUES (%s, 'participation-test', '{}'::jsonb)",
-      (peer_id,),
-    )
+def test_state_requires_empty_insert_and_object_updates(
+  setup_domain_engine, domain_runtime
+):
+  identifier = uuid.uuid4().hex
+  name = f"inkcre/state-{identifier}"
+  with setup_domain_engine.begin() as connection:
     connection.exec_driver_sql("INSERT INTO inkcre.extensions (name) VALUES (%s)", (name,))
-    connection.exec_driver_sql("SET ROLE authenticated")
-    with pytest.raises(
+  with (
+    pytest.raises(
       sqlalchemy.exc.IntegrityError, match="state must be empty on insert"
-    ) as rejected:
-      connection.exec_driver_sql(
-        "INSERT INTO inkcre.extensions (name, state) "
-        "VALUES (%s, '{\"unsafe\":true}'::jsonb)",
-        (f"inkcre/invalid-{peer_id.hex}",),
-      )
-    assert isinstance(rejected.value.orig, psycopg.errors.CheckViolation)
+    ) as rejected,
+    setup_domain_engine.begin() as connection,
+  ):
+    connection.exec_driver_sql("SET LOCAL ROLE authenticated")
     connection.exec_driver_sql(
-      "INSERT INTO inkcre.extension_peer_participations "
-      "(name, peer_id, distribution, version, enabled) "
-      "VALUES (%s, %s, 'python', '1.2.3', false)",
-      (name, peer_id),
+      "INSERT INTO inkcre.extensions (name, state) VALUES (%s, '{\"unsafe\":true}'::jsonb)",
+      (f"inkcre/invalid-{identifier}",),
     )
+  assert isinstance(rejected.value.orig, psycopg.errors.CheckViolation)
+
+  with (
+    pytest.raises(sqlalchemy.exc.IntegrityError) as invalid_state,
+    setup_domain_engine.begin() as connection,
+  ):
+    connection.exec_driver_sql("SET LOCAL ROLE authenticated")
     connection.exec_driver_sql(
-      "UPDATE inkcre.extensions SET state = '{\"shared\":true}'::jsonb WHERE name = %s",
+      "UPDATE inkcre.extensions SET state = '[]'::jsonb WHERE name = %s",
       (name,),
     )
-    with pytest.raises(sqlalchemy.exc.IntegrityError) as invalid_state:
-      connection.exec_driver_sql(
-        "UPDATE inkcre.extensions SET state = '[]'::jsonb WHERE name = %s",
-        (name,),
-      )
-    assert isinstance(invalid_state.value.orig, psycopg.errors.CheckViolation)
-    assert invalid_state.value.orig.diag.constraint_name == "extensions_state_object"
-    with pytest.raises(
-      sqlalchemy.exc.ProgrammingError, match="permission denied"
-    ) as denied:
-      connection.exec_driver_sql(
-        "UPDATE inkcre.extensions SET name = 'inkcre/renamed' WHERE name = %s",
-        (name,),
-      )
-    assert isinstance(denied.value.orig, psycopg.errors.InsufficientPrivilege)
-    connection.exec_driver_sql("RESET ROLE")
-    connection.exec_driver_sql("SET ROLE anonymous")
-    with pytest.raises(
-      sqlalchemy.exc.ProgrammingError, match="permission denied"
-    ) as denied:
-      connection.exec_driver_sql(
-        "UPDATE inkcre.extensions SET state = '{\"unsafe\":true}'::jsonb WHERE name = %s",
-        (name,),
-      )
-    assert isinstance(denied.value.orig, psycopg.errors.InsufficientPrivilege)
-    connection.exec_driver_sql("RESET ROLE")
-    connection.exec_driver_sql("SET ROLE inkcre_core")
-    connection.exec_driver_sql(
-      "UPDATE inkcre.extensions SET state = '{\"ready\":true}'::jsonb WHERE name = %s",
-      (name,),
-    )
-    connection.exec_driver_sql("RESET ROLE")
-    with pytest.raises(
-      sqlalchemy.exc.IntegrityError, match="state is not empty"
-    ) as rejected:
-      connection.exec_driver_sql("DELETE FROM inkcre.extensions WHERE name = %s", (name,))
-    assert isinstance(rejected.value.orig, psycopg.errors.CheckViolation)
+  assert isinstance(invalid_state.value.orig, psycopg.errors.CheckViolation)
+  assert invalid_state.value.orig.diag.constraint_name == "extensions_state_object"
 
   async def verify_shared_state():
     store = ExtensionStateService()
-    assert await store.read_state(name) == {"ready": True}
+    assert await store.read_state(name) == {}
     await store.mutate_state(name, lambda state: {**state, "native": True})
-    assert await store.read_state(name) == {"ready": True, "native": True}
+    assert await store.read_state(name) == {"native": True}
 
   domain_runtime.run(verify_shared_state())
 

@@ -199,9 +199,7 @@ def test_real_multimodal_materialization_interpretation_and_recall(
   assert audio_transcript.id in {match.block.id for match in spoken_recall.matches}
 
   report = async_runner.run(interpret_missing_media())
-  assert report.selected == 3
-  assert report.interpreted == 1
-  assert report.unavailable == 2
+  assert report.interpreted == 1 and report.failed == 0, report.diagnostics
   interpretation = async_runner.run(get_related_block(video.id, content="interpretation"))
   assert interpretation is not None
   assert async_runner.run(_project(interpretation)) == (

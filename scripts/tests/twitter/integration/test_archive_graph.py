@@ -96,20 +96,13 @@ def metadata_only():
 @pytest.mark.usefixtures("metadata_only")
 def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tracked):
   batch = ArchiveBatch.model_validate(native)
-  query = ArchiveQuery(
-    **{
-      kind: [record.id for record in getattr(batch, kind)]
-      for kind in ("users", "posts", "media")
-    }
-  )
   with mock.patch.object(
     HTTPStorage, "get_raw_content", new_callable=mock.AsyncMock
   ) as fetch:
     fetch.side_effect = AssertionError("metadata read downloaded external media")
     async_runner.run(submit_archive(batch))
-    response = async_runner.run(query_archive(query))
-    for kind in ("users", "posts", "media"):
-      assert [item.status for item in getattr(response, kind)] == ["found"]
+    media = async_runner.run(query_archive(ArchiveQuery(media=[batch.media[0].id])))
+    assert media.media[0].status == "found"
     post = _record(batch.posts[0].id)
     text = async_runner.run(ResolverManager.get(post).get_text(materialize_missing=False))
     assert native["posts"][0]["article"]["title"] in text
@@ -334,23 +327,17 @@ def test_real_transaction_lock_preserves_concurrent_supplements_and_rollback(
         locked.set()
         await release.wait()
 
+    async def write(patch, reached_lock):
+      await submit_archive(ArchiveBatch.model_validate({"posts": [{**baseline, **patch}]}))
+      assert reached_lock.is_set(), "write completed without reaching the transaction lock"
+
     with mock.patch.object(BlockRepository, "acquire_transaction_lock", coordinated):
-      first = asyncio.create_task(
-        submit_archive(
-          ArchiveBatch.model_validate({"posts": [{**baseline, "source": "client"}]})
-        ),
-        name="first",
-      )
-      await locked.wait()
-      second = asyncio.create_task(
-        submit_archive(
-          ArchiveBatch.model_validate({"posts": [{**baseline, "lang": "zh"}]})
-        ),
-        name="second",
-      )
-      await attempted.wait()
-      release.set()
-      await asyncio.gather(first, second)
+      async with asyncio.timeout(10), asyncio.TaskGroup() as writes:
+        writes.create_task(write({"source": "client"}, locked), name="first")
+        await locked.wait()
+        writes.create_task(write({"lang": "zh"}, attempted), name="second")
+        await attempted.wait()
+        release.set()
     async with graph_uow() as uow:
       roots = await uow.blocks.find_json_field_many(
         (POST_RESOLVER, USER_RESOLVER), "id", (baseline["id"], baseline["authorId"])

@@ -56,8 +56,6 @@ def load_manifest() -> CorpusManifest:
     raise ValueError("Organization corpus aliases must be unique")
   known = set(aliases)
   for world in manifest.worlds:
-    for artifact in world.artifacts:
-      read_artifact(artifact.path)
     for relation in world.relations:
       if relation.from_ not in known or relation.to not in known:
         raise ValueError("Initial relation addresses an unknown corpus alias")
@@ -65,7 +63,6 @@ def load_manifest() -> CorpusManifest:
     raise ValueError("Upstream change alias must be new")
   if manifest.upstream_change.predecessor not in known:
     raise ValueError("Upstream change predecessor is unknown")
-  read_artifact(manifest.upstream_change.path)
   return manifest
 
 

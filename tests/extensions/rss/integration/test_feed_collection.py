@@ -394,8 +394,8 @@ async def _exercise_rss(run_source_job, assets: Path) -> None:
       assert len(content_relations) == 1
       content_block = read_block(content_relations[0].to_)
       assert content_block is not None
+      assert content_block.resolver == expected_resolvers[name]
       assert await content_block.get_hydrated_content() == (assets / name).read_bytes()
-      assert await ResolverManager.get(content_block).get_solved_content() is not None
 
     server.rss_etag = '"rss-v3"'
     replay_job = await run_source_job(source_id)

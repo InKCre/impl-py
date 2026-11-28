@@ -25,7 +25,9 @@ def test_quiescence_gate_rejects_observed_peers_jobs_and_sessions() -> None:
       {"id": str(uuid.uuid4()), "lease_active": True},
     ],
     "active_jobs": [{"status": "running"}],
-    "database_sessions": [{"user": "authenticator"}],
+    "database_sessions": [
+      {"backend_type": "client backend", "state": "active", "transaction_started_at": None}
+    ],
   }
 
   assert set(quiescence_conflicts(inventory, CORE_PEER_ID)) == {
@@ -57,16 +59,6 @@ def test_quiescence_gate_allows_core_lease_and_pending_jobs(sessions) -> None:
   [
     {
       "backend_type": "client backend",
-      "state": "active",
-      "transaction_started_at": None,
-    },
-    {
-      "backend_type": "client backend",
-      "state": "idle in transaction (aborted)",
-      "transaction_started_at": "2026-10-14T05:00:00Z",
-    },
-    {
-      "backend_type": "client backend",
       "state": "idle",
       "transaction_started_at": "2026-10-14T05:00:00Z",
     },
@@ -75,7 +67,11 @@ def test_quiescence_gate_allows_core_lease_and_pending_jobs(sessions) -> None:
       "state": "idle",
       "transaction_started_at": None,
     },
-    {"state": "disabled"},
+    {
+      "backend_type": "client backend",
+      "state": "disabled",
+      "transaction_started_at": None,
+    },
   ],
 )
 def test_quiescence_gate_rejects_non_idle_or_unknown_database_sessions(

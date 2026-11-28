@@ -27,22 +27,24 @@ os.environ.update(
 
 
 @pytest.fixture(scope="session")
-def semantic_content_assets() -> Path:
-  """Generate ignored real-format samples only when a test module needs them."""
-  asset_directory = Path(__file__).parent / "assets" / "semantic-content"
-  runpy.run_path(str(asset_directory / "generate_assets.py"), run_name="__main__")
-  return asset_directory
+def semantic_content_assets(tmp_path_factory: pytest.TempPathFactory) -> Path:
+  """Give each pytest process its own real-format samples."""
+  generator = Path(__file__).parent / "assets" / "semantic-content" / "generate_assets.py"
+  directory = tmp_path_factory.mktemp("semantic-content")
+  runpy.run_path(str(generator))["generate_assets"](directory)
+  return directory
 
 
 @pytest.fixture
 def async_runner():
   from app.engine import ASYNC_DB_ENGINE
 
-  # Keep the pooled connections on their owning loop, including disposal.
-  with asyncio.Runner() as runner:
-    try:
-      yield runner
-    finally:
+  # Bind the context on first use, after any private database fixture is active.
+  runner = asyncio.Runner()
+  try:
+    yield runner
+  finally:
+    with runner:
       runner.run(ASYNC_DB_ENGINE.dispose())
 
 

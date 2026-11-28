@@ -190,14 +190,18 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
       AttachmentApplicationService.download(first.block_id, "first.bin")
     ) == ("image/png", b"first")
 
-    reordered = async_runner.run(
+    async_runner.run(
       MemoApplicationService.update(
         memo.block_id,
         CanonicalMemoPatch(body="attachment proof updated"),
         attachment_ids=(second.block_id, first.block_id),
       )
     )
-    assert reordered.attachment_ids == (second.block_id, first.block_id)
+    assert {
+      (relation.content, relation.to_)
+      for relation in read_relations(memo.block_id, include_in=False)
+      if relation.content.startswith("attachment:")
+    } == {("attachment:0", second.block_id), ("attachment:1", first.block_id)}
 
     reduced = async_runner.run(
       MemoApplicationService.update(
@@ -247,8 +251,8 @@ def test_recursive_delete_preserves_shared_targets_and_their_attachments(
       media_type="image/png",
       content=content,
     )
-    _track_attachment(solved, tracked_block_ids, tracked_blob_ids)
-    return solved
+    blob_id = _track_attachment(solved, tracked_block_ids, tracked_blob_ids)
+    return solved, blob_id
 
   def canonical(body: str):
     return CanonicalMemo(
@@ -258,18 +262,11 @@ def test_recursive_delete_preserves_shared_targets_and_their_attachments(
     )
 
   try:
-    exclusive = async_runner.run(attachment("exclusive.png", b"exclusive"))
-    shared = async_runner.run(attachment("shared.png", b"shared"))
-    comment_owned = async_runner.run(attachment("comment.png", b"comment"))
-    exclusive_blob_id = PostgreSQLBlobPointer.model_validate_json(
-      read_block(exclusive.content_block_id).content  # type: ignore[union-attr]
-    ).blob_id
-    shared_blob_id = PostgreSQLBlobPointer.model_validate_json(
-      read_block(shared.content_block_id).content  # type: ignore[union-attr]
-    ).blob_id
-    comment_blob_id = PostgreSQLBlobPointer.model_validate_json(
-      read_block(comment_owned.content_block_id).content  # type: ignore[union-attr]
-    ).blob_id
+    exclusive, exclusive_blob_id = async_runner.run(
+      attachment("exclusive.png", b"exclusive")
+    )
+    shared, shared_blob_id = async_runner.run(attachment("shared.png", b"shared"))
+    comment_owned, comment_blob_id = async_runner.run(attachment("comment.png", b"comment"))
 
     target = async_runner.run(MemoApplicationService.create(canonical("target")))
     tracked_block_ids.add(target.block_id)

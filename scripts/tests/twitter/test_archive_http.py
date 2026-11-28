@@ -165,18 +165,27 @@ def test_account_page_shows_peer_and_expiry_for_an_existing_session(archive_clie
   assert "2099-01-02T03:04:05Z" in response.text
 
 
-def test_session_renews_cookie_inside_half_life(archive_client, monkeypatch):
+def test_session_renews_inside_half_life_only_for_allowed_request(
+  archive_client, monkeypatch
+):
   now = int(time.time())
-  lifetime = settings.twitter_x_monkey_jwt_lifetime_seconds
+  lifetime = 3600
+  monkeypatch.setattr(settings, "twitter_x_monkey_jwt_lifetime_seconds", lifetime)
   token = _session_cookie(expires_at=now + lifetime // 2 - 1)
   monkeypatch.setattr(archive_session.time, "time", lambda: now)
+  headers = {"Cookie": f"{archive_session.SESSION_COOKIE_NAME}={token}"}
+
+  blocked = archive_client.get(
+    "/twitter/x-monkey/api/v1/session",
+    headers={**headers, "Sec-Fetch-Mode": "no-cors"},
+  )
+  assert blocked.status_code == 403
+  assert blocked.json() == {"error": "request source is not allowed"}
+  assert "set-cookie" not in blocked.headers
 
   response = archive_client.get(
     "/twitter/x-monkey/api/v1/session",
-    headers={
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={token}",
-      "Sec-Fetch-Mode": "cors",
-    },
+    headers={**headers, "Sec-Fetch-Mode": "cors"},
   )
 
   assert response.status_code == 200
@@ -239,26 +248,3 @@ def test_query_requires_client_headers_and_session_cookie(archive_client):
     headers={"Cookie": f"{archive_session.SESSION_COOKIE_NAME}={_session_cookie()}"},
   )
   assert no_client_header.status_code == 400
-
-
-def test_session_does_not_renew_for_no_cors_subresource(archive_client):
-  token = _session_cookie(expires_at=int(time.time()) + 60)
-  response = archive_client.get(
-    "/twitter/x-monkey/api/v1/session",
-    headers={
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={token}",
-      "Sec-Fetch-Mode": "no-cors",
-    },
-  )
-  assert response.status_code == 403
-  assert response.json() == {"error": "request source is not allowed"}
-  assert "set-cookie" not in response.headers
-  allowed = archive_client.get(
-    "/twitter/x-monkey/api/v1/session",
-    headers={
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={token}",
-      "Sec-Fetch-Mode": "cors",
-    },
-  )
-  assert allowed.status_code == 200
-  assert "set-cookie" in allowed.headers
