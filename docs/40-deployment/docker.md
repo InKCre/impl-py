@@ -21,7 +21,7 @@ operational helpers:
 The service has no entry point and defaults to `python scripts/container.py web`, which keeps
 Heroku's shell-based `CMD` behavior explicit. Call other supported commands with the full prefix:
 
-- `python scripts/container.py web`: start Uvicorn on `0.0.0.0:$PORT`
+- `python scripts/container.py web`: restore enabled Extensions, then run `run.py --host 0.0.0.0 --port "$PORT"`
 - `python scripts/container.py db <command>`: run the explicit lifecycle surface documented in
   [database-contract.md](database-contract.md)
 - `python scripts/container.py ready`: compatibility entry point for runtime-profile readiness

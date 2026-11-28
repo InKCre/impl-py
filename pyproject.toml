@@ -48,7 +48,6 @@ app = [
     "semantic-version (>=2.10.0,<3.0.0)",
     "uvicorn (>=0.35.0,<0.36.0)",
     "apscheduler>=3.11.0",
-    "logtail-python>=0.3.0",
     "python-telegram-bot==22.8",
     "alembic>=1.16.4",
     "alembic-utils>=0.8.8",
