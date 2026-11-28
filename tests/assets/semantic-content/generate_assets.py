@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from io import BytesIO
 from pathlib import Path
 import wave
@@ -14,24 +13,21 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 
-ASSET_DIRECTORY = Path(__file__).parent
-
-
-def _write_image() -> None:
+def _write_image(path: Path) -> None:
   image = Image.new("RGB", (3, 2), color=(32, 96, 160))
-  image.save(ASSET_DIRECTORY / "image.png", format="PNG")
+  image.save(path, format="PNG")
 
 
-def _write_audio() -> None:
-  with wave.open(str(ASSET_DIRECTORY / "audio.wav"), "wb") as audio:
+def _write_audio(path: Path) -> None:
+  with wave.open(str(path), "wb") as audio:
     audio.setnchannels(1)
     audio.setsampwidth(2)
     audio.setframerate(8_000)
     audio.writeframes(b"\x00\x00" * 800)
 
 
-def _write_video() -> None:
-  with av.open(str(ASSET_DIRECTORY / "video.mp4"), mode="w") as container:
+def _write_video(path: Path) -> None:
+  with av.open(str(path), mode="w") as container:
     stream = container.add_stream("mpeg4", rate=1)
     stream.width = 16
     stream.height = 16
@@ -46,13 +42,13 @@ def _write_video() -> None:
       container.mux(packet)
 
 
-def _write_subtitled_video() -> None:
+def _write_subtitled_video(path: Path) -> None:
   subtitle_source = BytesIO(
     b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nFlight software integration rehearsal\n"
   )
   with (
     av.open(subtitle_source, mode="r", format="webvtt") as subtitle_container,
-    av.open(str(ASSET_DIRECTORY / "video-subtitled.mkv"), mode="w") as container,
+    av.open(str(path), mode="w") as container,
   ):
     video = container.add_stream("mpeg4", rate=1)
     video.width = 16
@@ -75,7 +71,7 @@ def _write_subtitled_video() -> None:
       container.mux(packet)
 
 
-def _write_pdf() -> None:
+def _write_pdf(path: Path) -> None:
   writer = PdfWriter()
   page = writer.add_blank_page(width=420, height=240)
   font = DictionaryObject(
@@ -99,12 +95,12 @@ def _write_pdf() -> None:
   )
   page[NameObject("/Contents")] = writer._add_object(content)  # pyrefly: ignore[missing-attribute]
   writer.add_metadata({"/Title": "InKCre semantic content"})
-  with (ASSET_DIRECTORY / "document.pdf").open("wb") as output:
+  with path.open("wb") as output:
     writer.write(output)
 
 
-def _write_epub() -> None:
-  with zipfile.ZipFile(ASSET_DIRECTORY / "book.epub", "w") as epub:
+def _write_epub(path: Path) -> None:
+  with zipfile.ZipFile(path, "w") as epub:
     epub.writestr(
       "mimetype",
       "application/epub+zip",
@@ -148,44 +144,21 @@ def _write_epub() -> None:
     )
 
 
-def _write_zip() -> None:
-  with zipfile.ZipFile(ASSET_DIRECTORY / "archive.zip", "w") as archive:
+def _write_zip(path: Path) -> None:
+  with zipfile.ZipFile(path, "w") as archive:
     archive.writestr("hello.txt", "InKCre semantic content\n")
 
 
-def _write_textual_and_generic_files() -> None:
-  (ASSET_DIRECTORY / "plain.txt").write_text(
-    "InKCre semantic content\n",
-    encoding="utf-8",
-  )
-  (ASSET_DIRECTORY / "document.html").write_text(
-    "<!doctype html><html><head><title>InKCre</title></head>"
-    "<body><main>Semantic content</main></body></html>\n",
-    encoding="utf-8",
-  )
-  (ASSET_DIRECTORY / "unknown.bin").write_bytes(b"InKCre\x00semantic-content\n")
-
-
-def _verify_case_table() -> None:
-  cases = json.loads((ASSET_DIRECTORY / "cases.json").read_text(encoding="utf-8"))
-  missing = [
-    case["file"] for case in cases if not (ASSET_DIRECTORY / case["file"]).is_file()
-  ]
-  if missing:
-    raise RuntimeError(f"semantic-content assets missing after generation: {missing}")
-
-
-def main() -> None:
-  _write_image()
-  _write_audio()
-  _write_video()
-  _write_subtitled_video()
-  _write_pdf()
-  _write_epub()
-  _write_zip()
-  _write_textual_and_generic_files()
-  _verify_case_table()
+def generate_assets(directory: Path) -> None:
+  _write_image(directory / "image.png")
+  _write_audio(directory / "audio.wav")
+  _write_video(directory / "video.mp4")
+  _write_subtitled_video(directory / "video-subtitled.mkv")
+  _write_pdf(directory / "document.pdf")
+  _write_epub(directory / "book.epub")
+  _write_zip(directory / "archive.zip")
+  (directory / "unknown.bin").write_bytes(b"InKCre\x00semantic-content\n")
 
 
 if __name__ == "__main__":
-  main()
+  generate_assets(Path(__file__).parent)

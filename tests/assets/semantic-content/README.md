@@ -1,17 +1,9 @@
-# Semantic-content acceptance assets
+# 语义内容验收素材
 
-Every binary and textual sample in this directory is generated locally by
-`generate_assets.py` from original, minimal InKCre test data. Generated samples are ignored by Git and rebuilt by the
-shared pytest fixture before a test module uses them. No third-party media or document payload is copied into the
-repository.
-
-`cases.json` is the exact resolver-ID/media-family table used by semantic-content acceptance tests. Regenerate the
-assets with:
+共享 pytest fixture 调用 `generate_assets.py`，用仓库自有数据为每个 pytest 进程生成独立的 PNG、WAV、MP4、带字幕的 MKV、PDF、EPUB、ZIP 和通用二进制文件。手工运行生成器时，文件写入此目录并由 Git 忽略。
 
 ```shell
 pdm run python tests/assets/semantic-content/generate_assets.py
 ```
 
-The samples are deliberately tiny but are real files parsed through the selected production libraries; they are not
-mock parser results. Only this README, the generator, the exact case table, and the local `.gitignore` are source
-artifacts.
+RSS 集成用例用这些文件验证 enclosure 下载和媒体类型选择。媒体解释用例使用同一组字节验证字幕、PDF 正文和派生文本检索。

@@ -12,8 +12,7 @@
   },
   "producer_inputs": {
     "memo.design-capture": {
-      "body": "Capture a fleeting architecture decision at the moment it appears. Preserve the original note as authority, then connect later interpretations instead of rewriting the source.",
-      "comment": "A useful follow-up records why the decision matters and what evidence could make us revisit it."
+      "body": "Capture a fleeting architecture decision at the moment it appears. Preserve the original note as authority, then connect later interpretations instead of rewriting the source."
     },
     "rss.deep-modules": {
       "feed_title": "Sustainable Software Notes",
@@ -30,13 +29,7 @@
       "article": "Service discovery answers which live peer claims an exact capability. Invocation remains a separate protocol operation. A routing layer can select an eligible peer without teaching the generic peer subsystem the business meaning of the capability payload."
     }
   },
-  "derived_aliases": {
-    "sqlite.pager": {
-      "source": "sqlite.architecture-source",
-      "approach": "rumination",
-      "relation": "interpretation"
-    }
-  },
+  "derived_aliases": ["sqlite.pager"],
   "quality_queries": [
     {
       "id": "capture-a-fleeting-decision",

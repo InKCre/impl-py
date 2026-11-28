@@ -79,15 +79,18 @@ stops.
 ## Acceptance
 
 The checked-in acceptance corpus is owned by
-`tests/semantic_retrieval/acceptance/corpus/manifest.json`. It uses the real Memos API, RSS/Atom source jobs, HTTP full-text
-and enclosure paths, PostgreSQL binary storage, and a pinned public-domain SQLite Architecture HTML snapshot. Readable
+`tests/semantic_retrieval/acceptance/corpus/manifest.json`. It uses the real Memos API, RSS/Atom source jobs with HTTP full-text,
+and a pinned public-domain SQLite Architecture HTML snapshot. Readable
 aliases exist only in the manifest/harness and are resolved to actual database IDs after producer execution.
 
-The deterministic vertical proves producer graph creation, rumination Tool/GraphForm control flow, global ranking gates
-and complete cleanup. It is not semantic-quality authority. Real quality requires an explicit credentialed run:
+确定性集成用例使用 PostgreSQL 验证混合 Block / Relation 排序、失效和修复；整理用例通过真实 Agent 工具提交草稿，再读回持久化的图。
+完整语料的质量判断使用显式配置的真实模型。运行命令如下。
 
 ```bash
 INKCRE_TEST_DATABASE_URL=... \
+INKCRE_TEST_POSTGRES_ADMIN_URL=... \
+CORE_DATABASE_PASSWORD=... \
+POSTGREST_DATABASE_PASSWORD=... \
 INKCRE_ACCEPTANCE_AI_API_KEY=... \
 INKCRE_ACCEPTANCE_AI_BASE_URL=... \
 INKCRE_ACCEPTANCE_EMBEDDING_MODEL=... \
@@ -96,7 +99,8 @@ pdm run test:acceptance
 ```
 
 Each judged query requires a primary Block in the global top three and above every explicit distractor. The rumination
-query additionally requires the specific derived Pager Block to outrank its coarse source document. Provider responses,
+query additionally requires the derived Pager Block to cite the implementation file named in the source and outrank its
+coarse source document. Provider responses,
 vectors, and generated graph rows are never committed as authority.
 
 ## Explicit Non-Goals
