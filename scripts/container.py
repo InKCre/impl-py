@@ -39,7 +39,7 @@ def _web() -> int:
 
   asyncio.run(provision())
 
-  os.execv(
+  os.execvp(
     sys.executable,
     [sys.executable, "run.py", "--host", "0.0.0.0", "--port", port],
   )
