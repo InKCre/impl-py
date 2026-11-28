@@ -791,9 +791,9 @@ class ExtensionHost:
     extension_class: type[ExtensionBase] | None = None
     try:
       extension_class = typing.cast(type[ExtensionBase], modules.load(ExtensionBase))
-      if extension_class.__extid__ != association.entry_point.name:
+      if extension_class.__extid__ != state.name.partition("/")[2]:
         raise ExtensionCompatibilityError(
-          "ExtensionBase identity differs from the declared entry point"
+          "ExtensionBase identity differs from the Registry name"
         )
       extension_class.bind(
         _ActiveExtensionModel(

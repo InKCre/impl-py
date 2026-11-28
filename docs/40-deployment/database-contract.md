@@ -166,13 +166,11 @@ Block 保存相对于实例地址的 UUID 指针。轮换凭据可编辑原实�
   管理。连接中断可能留下 `.inkcre-stage-*` 或 `.inkcre-delete-*` 目录，确认对应传输结束后可清理。
   备份需覆盖数据库和附件目录。
 
-## IPFS 归档和 Google Drive 存储
+## IPFS 归档
 
-运行 `db reconcile-builtins` 登记 `ipfs` 和 `google_drive`。通过 `/storages?select=id` 创建实例，
-再把返回的 ID 填入 Source 存储配置。Python Peer 需要可以访问配置的 Kubo RPC 或 Google Drive。
-两者的单次 HTTP 请求 `timeout` 默认 30 秒，`max_bytes` 默认 64 MiB。
-
-### IPFS
+运行 `db reconcile-builtins` 登记 `ipfs`。通过 `/storages?select=id` 创建实例，
+再把返回的 ID 填入 Source 存储配置。Python Peer 需要可以访问配置的 Kubo RPC。
+单次 HTTP 请求的 `timeout` 默认 30 秒，`max_bytes` 默认 64 MiB。
 
 ```json
 {
@@ -191,11 +189,16 @@ Block 保存相对于实例地址的 UUID 指针。轮换凭据可编辑原实�
 - 支持创建、读取和释放本次写入的 pin。内容变更需要写入新对象并更新 Block 指针。对象原地更新会返回
   不支持的错误。
 
-### Google Drive
+## Google Drive 扩展存储
+
+在执行采集或读取相应 Block 的 Python Peer 上，选择并启用 `inkcre/google-drive` 的 Python 分发。
+该分发要求 Core Host SDK 0.3.5 或更高的 `0.3.x` 版本。扩展启用时登记可写类型
+`extensions.google_drive.files`。通过 `/storages?select=id` 创建实例，再把返回的 ID 填入
+Source 的存储配置。会领取这些 Source 作业的 Python Peer 均需启用扩展。
 
 ```json
 {
-  "type": "google_drive",
+  "type": "extensions.google_drive.files",
   "nickname": "Google Drive 附件",
   "config": {
     "folder_id": "<authorized folder ID>",
@@ -211,6 +214,8 @@ Block 保存相对于实例地址的 UUID 指针。轮换凭据可编辑原实�
 - 使用 Drive 文件 ID 读写文件。驱动核对文件的应用私有标记和目录归属，移动出配置目录会影响存储读取。
   删除已管理文件需要该账号具备永久删除权限。凭据撤销后需重新授权并更新实例配置。
 - 更新保持 Drive 文件 ID。并发替换由 Drive 处理，应用层可以按稳定 ID 重新读取结果。
+- 单次 HTTP 请求的 `timeout` 默认 30 秒，`max_bytes` 默认 64 MiB。停用扩展后，该 Peer
+  无法继续解析此类型。已有存储实例和 Block 指针留在数据库中，重新启用即可恢复访问。
 
 ## Peer Discovery Protocol
 

@@ -40,6 +40,22 @@ class StorageManager:
     cls._STORAGE_CLASSES[storage_cls.__stgtype__] = storage_cls
 
   @classmethod
+  async def enable_extension_storage_async(cls, storage_cls: type["Storage"]) -> None:
+    """Publish one extension type before making its handler available on this Peer."""
+    from inkcre_core.persistence.info_base.uow import graph_uow
+
+    async with graph_uow() as uow:
+      await uow.storage.sync_types([cls._type_record(storage_cls)])
+    cls.register_storage(storage_cls)
+
+  @classmethod
+  def disable_extension_storage(cls, storage_cls: type["Storage"]) -> None:
+    """Withdraw this Peer's handler and keep the shared Storage catalog."""
+    type_id = storage_cls.__stgtype__
+    if cls._STORAGE_CLASSES.get(type_id) is storage_cls:
+      del cls._STORAGE_CLASSES[type_id]
+
+  @classmethod
   async def get_storage_async(cls, storage_id: StorageID) -> "Storage":
     from inkcre_core.persistence.info_base.uow import graph_uow
 
@@ -67,31 +83,36 @@ class StorageManager:
   def from_record(cls, record: StorageModel) -> "Storage":
     storage_class = cls._STORAGE_CLASSES.get(record.type)
     if storage_class is None:
-      module_path, class_name = record.type.rsplit(".", 1)
-      storage_class = getattr(importlib.import_module(module_path), class_name)
+      try:
+        module_path, class_name = record.type.rsplit(".", 1)
+        storage_class = getattr(importlib.import_module(module_path), class_name)
+      except (ValueError, ImportError, AttributeError) as error:
+        raise LookupError(
+          f"Storage type {record.type!r} is unavailable on this Peer"
+        ) from error
     return storage_class(record)
+
+  @staticmethod
+  def _type_record(storage_cls: type["Storage"]) -> dict:
+    type_id = storage_cls.__stgtype__
+    builtin = BUILTIN_STORAGE_TYPES_BY_ID.get(type_id)
+    return {
+      "id": type_id,
+      "description": builtin.description
+      if builtin
+      else storage_cls.__doc__ or "No description.",
+      "config_schema": builtin.config_schema if builtin else storage_cls.__configschema__,
+      "writable": issubclass(storage_cls, WritableStorage),
+    }
 
   @classmethod
   async def setup_builtin_storages_async(cls) -> None:
     from inkcre_core.persistence.info_base.uow import graph_uow
 
-    records = []
-    for storage_cls in cls._STORAGE_CLASSES.values():
-      builtin = BUILTIN_STORAGE_TYPES_BY_ID.get(storage_cls.__stgtype__)
-      records.append(
-        {
-          "id": storage_cls.__stgtype__,
-          "description": builtin.description
-          if builtin
-          else storage_cls.__doc__ or "No description.",
-          "config_schema": builtin.config_schema
-          if builtin
-          else storage_cls.__configschema__,
-          "writable": issubclass(storage_cls, WritableStorage),
-        }
-      )
     async with graph_uow() as uow:
-      await uow.storage.sync_types(records)
+      await uow.storage.sync_types(
+        [cls._type_record(storage_cls) for storage_cls in cls._STORAGE_CLASSES.values()]
+      )
       await uow.storage.sync_builtins(
         [
           {"id": row.id, "type": row.type, "nickname": row.nickname, "config": row.config}
@@ -119,18 +140,21 @@ class Storage(abc.ABC, typing.Generic[ConfigTV, ContentTV]):
     cls,
     stg_type: StorageTypeID | None = None,
     config_cls: type[ConfigTV] = _EmptyConfig,
+    register: bool = True,
     **kwargs,
   ) -> None:
     """
     :param stg_type: Unique storage type string
     :param config_cls: Configuration class for the storage
+    :param register: Register on import rather than on explicit extension enablement
     """
     # ConfigTV is bound by the concrete storage subclass.
     if stg_type is not None:
       cls.__configcls__ = config_cls  # pyrefly: ignore[no-access]
       cls.__configschema__ = config_cls.model_json_schema()
       cls.__stgtype__ = stg_type
-      StorageManager.register_storage(cls)
+      if register:
+        StorageManager.register_storage(cls)
     return super().__init_subclass__(**kwargs)
 
   def __init__(self, storage_record: StorageModel):

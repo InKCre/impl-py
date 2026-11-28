@@ -3,15 +3,28 @@
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
+from importlib.metadata import EntryPoint
+from pathlib import Path
 from secrets import token_urlsafe
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 from aiohttp import BodyPartReader, web
+from fastapi import FastAPI
 import pytest
 from yarl import URL
 
+from app.business.extension.main import ExtensionHost
+from app.business.extension.state import (
+  ExtensionParticipation,
+  ExtensionStore,
+  InstalledExtension,
+)
+from extensions.google_drive import Extension, storage as google_drive
 from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.business.info_base.storage import google_drive
 from inkcre_core.business.info_base.storage.http import StorageContentTooLargeError
+from inkcre_core.business.source import SourceManager
 from inkcre_core.schemas.info_base.storage import StorageModel
 
 
@@ -183,12 +196,74 @@ async def _serve_drive(monkeypatch):
     await runner.cleanup()
 
 
-def _storage(config: dict, storage_id: int = 41) -> google_drive.GoogleDriveStorage:
-  handler = StorageManager.from_record(
-    StorageModel(id=storage_id, type="google_drive", config=config)
+def _storage_record(config: dict, storage_id: int = 41) -> StorageModel:
+  return StorageModel(
+    id=storage_id, type=google_drive.GoogleDriveStorage.__stgtype__, config=config
   )
-  assert isinstance(handler, google_drive.GoogleDriveStorage)
-  return handler
+
+
+def _storage(config: dict, storage_id: int = 41) -> google_drive.GoogleDriveStorage:
+  return google_drive.GoogleDriveStorage(_storage_record(config, storage_id))
+
+
+def test_drive_extension_publishes_storage_only_while_enabled(monkeypatch, async_runner):
+  storage_class = google_drive.GoogleDriveStorage
+  record = _storage_record(_DriveFixture().config)
+  assert record.type == "extensions.google_drive.files"
+  sync_types = AsyncMock()
+  extension = InstalledExtension(name="inkcre/google-drive")
+  selection = ExtensionParticipation(
+    name=extension.name,
+    peer_id=uuid4(),
+    distribution="python",
+    version="0.1.0",
+    enabled=True,
+  )
+  entry_point = EntryPoint(
+    "google_drive", "extensions.google_drive:Extension", "inkcre.core.extensions"
+  )
+  assert google_drive.__file__ is not None
+  storage_path = Path(google_drive.__file__)
+  distribution = Mock(files=(storage_path.with_name("__init__.py"), storage_path))
+  distribution.locate_file.side_effect = Path
+  acquired = Mock(entry_point=entry_point, distribution=distribution)
+  association = Mock(entry_point=entry_point)
+  host = ExtensionHost(store=Mock(spec=ExtensionStore))
+
+  @asynccontextmanager
+  async def graph_uow():
+    yield SimpleNamespace(storage=SimpleNamespace(sync_types=sync_types))
+
+  monkeypatch.setattr("inkcre_core.persistence.info_base.uow.graph_uow", graph_uow)
+  monkeypatch.setattr(SourceManager, "sync_source_types_async", AsyncMock())
+
+  async def run():
+    with pytest.raises(LookupError):
+      StorageManager.from_record(record)
+    sync_types.assert_not_awaited()
+
+    app = FastAPI()
+    for _ in range(2):
+      try:
+        started = await host._start_acquired(
+          app, extension, selection, association, acquired
+        )
+        assert started.extension_class is Extension
+        assert isinstance(StorageManager.from_record(record), storage_class)
+        sync_types.assert_awaited_once()
+        (published,) = sync_types.await_args_list[0].args[0]
+        assert published["id"] == record.type
+        assert published["writable"] is True
+        assert published["config_schema"] == storage_class.__configschema__
+      finally:
+        await host.close_running()
+
+      with pytest.raises(LookupError):
+        StorageManager.from_record(record)
+      sync_types.assert_awaited_once()
+      sync_types.reset_mock()
+
+  async_runner.run(run())
 
 
 def test_drive_round_trip_including_large_and_empty_objects(monkeypatch, async_runner):

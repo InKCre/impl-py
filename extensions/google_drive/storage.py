@@ -12,15 +12,17 @@ import pydantic
 import sqlmodel
 from yarl import URL
 
-from inkcre_core.persistence.info_base.storage import StorageRepository
-from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
-
-from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import (
+from inkcre_core.business.info_base.storage.external import (
+  ExternalWritableStorage,
+  serialize_uuid_pointer,
+)
+from inkcre_core.business.info_base.storage.http import (
   DEFAULT_MAX_RESPONSE_BYTES,
   StorageContentTooLargeError,
   read_response_bytes,
 )
+from inkcre_core.persistence.info_base.storage import StorageRepository
+from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 
 _TOKEN_URL = URL("https://oauth2.googleapis.com/token")
@@ -36,9 +38,13 @@ _STORAGE_PROPERTY = "inkcre_storage_id"
 
 
 class GoogleDriveStorageConfig(sqlmodel.SQLModel):
+  """A Drive folder and OAuth credentials with offline access."""
+
   model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-  folder_id: str = pydantic.Field(pattern=_FILE_ID_PATTERN)
+  folder_id: str = pydantic.Field(
+    pattern=_FILE_ID_PATTERN, json_schema_extra={"not": {"const": "root"}}
+  )
   client_id: str = pydantic.Field(min_length=1)
   client_secret: pydantic.SecretStr = pydantic.Field(min_length=1)
   refresh_token: pydantic.SecretStr = pydantic.Field(min_length=1)
@@ -111,8 +117,9 @@ def _upload_location(response: aiohttp.ClientResponse, target: URL) -> URL:
 
 class GoogleDriveStorage(
   ExternalWritableStorage[GoogleDriveStorageConfig],
-  stg_type="google_drive",
+  stg_type="extensions.google_drive.files",
   config_cls=GoogleDriveStorageConfig,
+  register=False,
 ):
   """Google Drive folder for deployment-owned binary content."""
 

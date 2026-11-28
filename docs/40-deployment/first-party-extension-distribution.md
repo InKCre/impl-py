@@ -159,6 +159,9 @@ Host SDK 0.3.3 adds optional PostgreSQL blob row locks to shared graph namespace
 graph scopes. Existing consumers retain their defaults. The CalDAV Distribution requires
 `>=0.3.3 <0.4.0` because its conditional writes depend on these capabilities.
 
+Host SDK 0.3.5 lets an Extension register a writable Storage type on enablement and withdraw
+its local handler on disable. The Google Drive Distribution requires `>=0.3.5 <0.4.0`.
+
 GitHub, Learn English, Mail, RSS, and Telegram retain their SDK 0.2 lower bound and support
 SDK 0.3 through `>=0.2.0 <0.4.0`. Memos uses the new HTTP address API and requires
 `>=0.3.0 <0.4.0`. Compatibility metadata changes require new immutable Extension

@@ -124,8 +124,10 @@ Storage handlers turn their opaque pointer into bytes；they do not classify con
 serialization and byte C/R/U/D。Application/source code calls the common create seam and persists the returned pointer，
 without hard-coding PostgreSQL/S3/Nextcloud pointer grammar。
 
-Current built-ins are generic HTTP read (`-1`) and PostgreSQL binary C/R/U/D (`-4`)。Do not recreate media-specific
-HTTP storage types。
+Built-in instances provide generic HTTP read (`-1`) and PostgreSQL binary C/R/U/D (`-4`)。Do not recreate
+media-specific HTTP storage types。Extension types use IDs in the `extensions.<extension_id>.<type>` namespace。
+Use `register=False` on the Storage subclass, `StorageManager.enable_extension_storage_async()` on startup,
+and `StorageManager.disable_extension_storage()` on close。The type catalog remains shared after disable。
 
 ## Reference Units
 

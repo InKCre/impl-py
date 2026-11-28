@@ -151,24 +151,6 @@ IPFS_STORAGE_SCHEMA = _object_schema(
   },
   required=("endpoint",),
 )
-GOOGLE_DRIVE_STORAGE_SCHEMA = _object_schema(
-  "GoogleDriveStorageConfig",
-  "A Drive folder and OAuth credentials with offline access.",
-  {
-    "folder_id": {
-      **_NONEMPTY_STRING,
-      "pattern": "^[A-Za-z0-9_-]+$",
-      "not": {"const": "root"},
-    },
-    "client_id": _NONEMPTY_STRING,
-    "client_secret": _SECRET_STRING,
-    "refresh_token": _SECRET_STRING,
-    "timeout": _positive_integer(30),
-    "max_bytes": _positive_integer(64 * 1024 * 1024),
-  },
-  required=("folder_id", "client_id", "client_secret", "refresh_token"),
-)
-
 OPENAI_COMPATIBLE_DIALECT_SCHEMA = {
   "additionalProperties": False,
   "description": "Connection values for one OpenAI-compatible provider instance.",
@@ -223,12 +205,6 @@ BUILTIN_STORAGE_TYPES += (
       "Configuration for PostgreSQL binary storage.",
       {},
     ),
-    True,
-  ),
-  StorageTypeProfile(
-    "google_drive",
-    "Google Drive folder for deployment-owned binary content.",
-    GOOGLE_DRIVE_STORAGE_SCHEMA,
     True,
   ),
   StorageTypeProfile(

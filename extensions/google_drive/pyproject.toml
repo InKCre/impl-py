@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=80,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkcre-ext-google-drive"
+version = "0.1.0"
+description = "Google Drive storage for InKCre content"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+dependencies = [
+  "aiohttp>=3.14.1,<4.0.0",
+  "pydantic>=2.11.7,<3.0.0",
+  "sqlmodel>=0.0.24,<0.0.25",
+  "yarl>=1.17,<2",
+]
+
+[project.entry-points."inkcre.core.extensions"]
+google_drive = "extensions.google_drive:Extension"
+
+[tool.inkcre-extension]
+name = "inkcre/google-drive"
+nickname = "Google Drive"
+host-sdk = "core-py"
+host-sdk-version = ">=0.3.5 <0.4.0"
+
+[tool.setuptools]
+packages = ["extensions.google_drive"]
+
+[tool.setuptools.package-dir]
+"extensions.google_drive" = "."
