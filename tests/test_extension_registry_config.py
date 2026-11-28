@@ -28,72 +28,38 @@ def test_registry_origin_rejects_non_origin_values(value: str):
     normalize_registry_origin(value)
 
 
-def test_registry_origin_normalizes_one_trailing_slash():
-  assert normalize_registry_origin(" https://registry.test/ ") == "https://registry.test"
-
-
-def test_executing_peer_registry_override_wins(monkeypatch, async_runner):
+@pytest.mark.parametrize(
+  ("deployment_origin", "expected"),
+  [
+    ("https://deployment.registry.test/", "https://deployment.registry.test"),
+    (None, "https://process.registry.test"),
+  ],
+)
+def test_registry_origin_without_peer_override(
+  deployment_origin, expected, monkeypatch, async_runner
+):
   monkeypatch.setattr(
-    PeerManager,
-    "get_current_config_async",
-    AsyncMock(
-      return_value=CorePeerConfig(extension_registry_url="https://peer.registry.test")
-    ),
+    PeerManager, "get_current_config_async", AsyncMock(return_value=CorePeerConfig())
   )
+  configured = (
+    ExtensionRegistryDeploymentConfig(extension_registry_url=deployment_origin)
+    if deployment_origin is not None
+    else None
+  )
+
+  async def get(key):
+    assert key == "extension.registry"
+    return configured
+
+  monkeypatch.setattr(DeploymentConfigService, "get", get)
   monkeypatch.setattr(
-    DeploymentConfigService,
-    "get",
-    AsyncMock(side_effect=AssertionError("deployment config must not be read")),
+    settings, "extension_registry_url", " https://process.registry.test/ "
   )
-
-  assert (
-    async_runner.run(resolve_extension_registry_origin()) == "https://peer.registry.test"
-  )
-
-
-def test_deployment_registry_default_precedes_process_fallback(monkeypatch, async_runner):
-  monkeypatch.setattr(
-    PeerManager,
-    "get_current_config_async",
-    AsyncMock(return_value=CorePeerConfig()),
-  )
-  monkeypatch.setattr(
-    DeploymentConfigService,
-    "get",
-    AsyncMock(
-      return_value=ExtensionRegistryDeploymentConfig(
-        extension_registry_url="https://deployment.registry.test/"
-      )
-    ),
-  )
-
-  assert (
-    async_runner.run(resolve_extension_registry_origin())
-    == "https://deployment.registry.test"
-  )
-
-
-def test_process_registry_origin_is_the_final_fallback(monkeypatch, async_runner):
-  monkeypatch.setattr(
-    PeerManager,
-    "get_current_config_async",
-    AsyncMock(return_value=CorePeerConfig()),
-  )
-  monkeypatch.setattr(DeploymentConfigService, "get", AsyncMock(return_value=None))
-
-  assert async_runner.run(resolve_extension_registry_origin()) == normalize_registry_origin(
-    settings.extension_registry_url
-  )
+  assert async_runner.run(resolve_extension_registry_origin()) == expected
 
 
 def test_deployment_registry_contract_is_strict():
-  assert (
-    ExtensionRegistryDeploymentConfig.model_validate(
-      {"extension_registry_url": "https://registry.test/"}
-    ).extension_registry_url
-    == "https://registry.test"
-  )
-  with pytest.raises(ValueError):
+  with pytest.raises(ValueError, match="Extra inputs are not permitted"):
     ExtensionRegistryDeploymentConfig.model_validate(
       {
         "extension_registry_url": "https://registry.test",

@@ -1,14 +1,11 @@
 import json
 import typing
-from typing import Optional as Opt
 
 import pydantic
 
 from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
 from app.business.info_base.resolver.label import format_label
 from app.business.info_base.services import BlockService
-from app.schemas.info_base.block import BlockForm
-from app.schemas.info_base.main import StarsGraphForm
 from .schema import Tweet
 from .model import TwitterIdentity, TwitterMedia, TwitterPost, TwitterUser
 from .reconcile import MEDIA_RESOLVER, POST_RESOLVER, REFERENCE_SCHEMA, USER_RESOLVER
@@ -83,28 +80,6 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
       "tweet",
       root.text or str(root.id),
       first_line=True,
-    )
-
-  @classmethod
-  def create_block(cls, content: Tweet, storage: Opt[int] = None) -> BlockForm:
-    """Create a BlockForm from Tweet."""
-    # Remove attachments from the dict for storage
-    tweet_dict = content.model_dump()
-    tweet_dict.pop("attachments", None)
-    tweet_dict.pop("links", None)
-    return BlockForm(
-      resolver=cls.__rsotype__,
-      content=json.dumps(tweet_dict),
-      storage=storage,
-    )
-
-  @classmethod
-  def create_graph(cls, content: Tweet) -> StarsGraphForm:
-    """Create a StarsGraphForm from Tweet."""
-    block = cls.create_block(content)
-    return StarsGraphForm(
-      block=block,
-      out_arcs=(),
     )
 
 

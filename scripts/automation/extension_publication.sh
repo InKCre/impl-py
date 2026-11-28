@@ -116,7 +116,6 @@ PY
     cp "$METADATA" "$CANDIDATE_ROOT/metadata.json"
     cp "$WHEEL" "$CANDIDATE_ROOT/$wheel_name"
     wheel_sha256="$(shasum -a 256 "$CANDIDATE_ROOT/$wheel_name" | cut -d ' ' -f 1)"
-    printf '%s\n' "$wheel_sha256" > "$CANDIDATE_ROOT/wheel.sha256"
     jq -n --arg extension "$EXTENSION" --arg run_id "$GITHUB_RUN_ID" \
       --arg source_revision "$source_revision" --arg wheel "$wheel_name" \
       --arg wheel_sha256 "$wheel_sha256" \
@@ -165,7 +164,10 @@ PY
     test -f "$CANDIDATE_ROOT/$wheel_name"
     test -f "$CANDIDATE_ROOT/$metadata_name"
     actual_sha256="$(shasum -a 256 "$CANDIDATE_ROOT/$wheel_name" | cut -d ' ' -f 1)"
-    test "$actual_sha256" = "$expected_sha256"
+    if [ "$actual_sha256" != "$expected_sha256" ]; then
+      echo "Saved wheel SHA-256 does not match the candidate manifest" >&2
+      exit 1
+    fi
     metadata_revision="$(jq -er '.prepare.python.source_revision' "$CANDIDATE_ROOT/$metadata_name")"
     metadata_build_id="$(jq -er '.prepare.python.build_id' "$CANDIDATE_ROOT/$metadata_name")"
     test "$metadata_revision" = "$GITHUB_SHA"

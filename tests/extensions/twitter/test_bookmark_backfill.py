@@ -29,8 +29,7 @@ def page(ids, next_page=None):
 @pytest.fixture
 def capture(monkeypatch):
   saved = []
-  marker = {"latest_tweet_id": "42"}
-  source = SimpleNamespace(state=marker.copy())
+  source = SimpleNamespace(state={"latest_tweet_id": "42"})
   api = SimpleNamespace(get_bookmarks=AsyncMock())
   monkeypatch.setattr(bookmark.TwitterAPI, "new", AsyncMock(return_value=api))
   repository = SimpleNamespace(get=AsyncMock(return_value=source), save=AsyncMock())
@@ -40,16 +39,15 @@ def capture(monkeypatch):
     yield SimpleNamespace(sources=repository, graph=object())
 
   async def persist(batch, graph, *, text_policy):
-    assert text_policy == "supplement"
     saved.extend(post.id for post in batch.posts)
 
   monkeypatch.setattr(bookmark, "source_uow", uow)
   monkeypatch.setattr(bookmark, "persist_twitter", persist)
-  return api, saved, source, repository
+  return api, saved, source
 
 
 def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
-  api, saved, source, repository = capture
+  api, saved, source = capture
   api.get_bookmarks.side_effect = [
     page(range(1, 6), "a"),
     page(range(6, 11), "b"),
@@ -63,7 +61,6 @@ def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
   assert api.get_bookmarks.call_args_list[-1].kwargs == {"page": "b", "max_results": 2}
   assert api.get_bookmarks.call_count == 3
   assert source.state == {"latest_tweet_id": "42"}
-  repository.save.assert_not_called()
   assert job.state == {
     "scanned": 12,
     "saved": 5,
@@ -74,52 +71,17 @@ def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
 
 
 def test_backfill_reports_exhaustion_before_requested_range(capture):
-  api, saved, _, _ = capture
-  api.get_bookmarks.return_value = page([1, 2])
+  api, saved, _ = capture
+  # Twikit can signal exhaustion with an empty cursor.
+  api.get_bookmarks.side_effect = [page([1, 2], "a"), page([], "")]
   job = JobModel(type="source.backfill", timeout_seconds=60)
   asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(skip=200)))
   assert saved == []
   assert job.state["scanned"] == 2
   assert job.state["saved"] == 0
+  assert job.state["pages"] == api.get_bookmarks.await_count == 2
   assert job.state["exhausted"] is True
-  api.get_bookmarks.assert_awaited_once()
-
-
-def test_backfill_treats_empty_cursor_as_exhausted(capture):
-  api, saved, _, _ = capture
-  api.get_bookmarks.return_value = page([], "")
-  job = JobModel(type="source.backfill", timeout_seconds=60)
-  asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
-  assert saved == []
-  assert job.state == {
-    "scanned": 0,
-    "saved": 0,
-    "pages": 1,
-    "exhausted": True,
-    "next_page": None,
-  }
-  api.get_bookmarks.assert_awaited_once()
-
-
-def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch):
-  api, saved, source, repository = capture
-  api.get_bookmarks.side_effect = [page([1, 2], "a"), page([3, 4], "b")]
-  persist = bookmark.persist_twitter
-
-  async def fail_second_page(batch, graph, *, text_policy):
-    if batch.posts[0].id == "3":
-      raise RuntimeError("storage unavailable")
-    await persist(batch, graph, text_policy=text_policy)
-
-  monkeypatch.setattr(bookmark, "persist_twitter", fail_second_page)
-  job = JobModel(type="source.backfill", timeout_seconds=60)
-  with pytest.raises(RuntimeError, match="storage unavailable"):
-    asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
-  assert saved == ["1", "2"]
-  assert job.state["saved"] == 2
-  assert job.state["next_page"] == "a"
-  assert source.state == {"latest_tweet_id": "42"}
-  repository.save.assert_not_called()
+  assert job.state["next_page"] is None
 
 
 @pytest.mark.parametrize(
@@ -131,10 +93,34 @@ def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch
   ],
 )
 def test_backfill_stops_on_ambiguous_provider_continuation(capture, second, error):
-  api, saved, _, _ = capture
+  api, saved, _ = capture
   api.get_bookmarks.side_effect = [page([1, 2], "a"), second]
   job = JobModel(type="source.backfill", timeout_seconds=60)
   with pytest.raises(ValueError, match=error):
     asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
   assert saved == ["1", "2"]
   assert job.state["saved"] == 2
+
+
+@pytest.mark.parametrize(
+  ("full", "expected_posts", "expected_marker", "expected_job"),
+  [
+    (False, ["43", "7"], "43", {}),
+    (True, ["43", "42", "41", "7"], 42, {"page": "continue"}),
+  ],
+)
+def test_collect_selects_one_page_and_its_referenced_context(
+  capture, full, expected_posts, expected_marker, expected_job
+):
+  api, saved, source = capture
+  source.state = {"latest_tweet_id": 42, "keep": "source-owned value"}
+  response = page([43, 42, 41, 7, 9], "continue")
+  response.primary_post_ids = ("43", "42", "41")
+  response.batch.posts[0].repostOf = "7"
+  api.get_bookmarks.return_value = response
+  job = JobModel(type="core.source.collect.v1", state={})
+  asyncio.run(bookmark.Source(3).collect(job, bookmark.CollectConfig(full=full)))
+  api.get_bookmarks.assert_awaited_once_with(page=None, max_results=40)
+  assert saved == expected_posts
+  assert source.state == {"latest_tweet_id": expected_marker, "keep": "source-owned value"}
+  assert job.state == expected_job

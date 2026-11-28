@@ -46,69 +46,6 @@ ConfigStateMutation: typing.TypeAlias = Callable[
 ]
 
 
-class ExtensionStore(typing.Protocol):
-  async def list(self) -> tuple[InstalledExtension, ...]: ...
-
-  async def get(self, name: str) -> InstalledExtension | None: ...
-
-  async def ensure(self, name: str, nickname: str) -> InstalledExtension: ...
-
-  async def uninstall(self, name: str) -> None: ...
-
-  async def read_config(self, name: str) -> dict[str, typing.Any]: ...
-
-  async def update_config(
-    self, name: str, config: dict[str, typing.Any]
-  ) -> InstalledExtension: ...
-
-  async def read_state(self, name: str) -> dict[str, typing.Any]: ...
-
-  async def mutate_state(
-    self, name: str, transform: StateMutation
-  ) -> dict[str, typing.Any]: ...
-
-  async def mutate_config_and_state(
-    self,
-    name: str,
-    transform: ConfigStateMutation,
-  ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]: ...
-
-  async def list_participations(
-    self, peer_id: uuid.UUID
-  ) -> tuple[ExtensionParticipation, ...]: ...
-
-  async def get_participation(
-    self, peer_id: uuid.UUID, name: str
-  ) -> ExtensionParticipation | None: ...
-
-  async def select_participation(
-    self,
-    peer_id: uuid.UUID,
-    name: str,
-    distribution: str,
-    version: str,
-  ) -> ExtensionParticipation: ...
-
-  async def resolve_legacy_python_participation(
-    self, peer_id: uuid.UUID, name: str, version: str
-  ) -> ExtensionParticipation: ...
-
-  async def set_participation_enabled(
-    self, peer_id: uuid.UUID, name: str, enabled: bool
-  ) -> ExtensionParticipation: ...
-
-  async def remove_participation(self, peer_id: uuid.UUID, name: str) -> None: ...
-
-  async def update_participation_config_schema(
-    self,
-    peer_id: uuid.UUID,
-    name: str,
-    distribution: str,
-    version: str,
-    schema: dict[str, typing.Any],
-  ) -> ExtensionParticipation: ...
-
-
 class ExtensionStateService:
   """Transactional adapter over shared identity and Peer-scoped state."""
 
