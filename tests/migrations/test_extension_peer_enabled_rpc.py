@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from types import SimpleNamespace
 import uuid
 
 import psycopg
@@ -22,10 +23,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from inkcre_core import Core
 from inkcre_core.business.cron import CronManager
 from app.business.extension.errors import ExtensionStateConflictError
+from app.business.extension.main import ExtensionHost
 from app.business.extension.state import ExtensionStateService
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.persistence.extension import uow as extension_uow
+from inkcre_core.persistence.extension.repository import ExtensionRepository
 from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
 from inkcre_core.schemas.peer import PeerModel
 from inkcre_core.schemas.cron import CronForm
@@ -398,6 +401,114 @@ def test_peer_can_persist_its_own_distribution_format(setup_domain_engine, monke
 
   try:
     asyncio.run(scenario())
+  finally:
+    asyncio.run(engine.dispose())
+
+
+def test_install_reuses_identity_created_concurrently_by_another_peer(
+  setup_domain_engine, monkeypatch
+):
+  name = f"inkcre/identity-{uuid.uuid4().hex}"
+  web_peer, python_peer = uuid.uuid4(), uuid.uuid4()
+  with sqlmodel.Session(setup_domain_engine) as session:
+    session.add_all(
+      [
+        PeerModel(id=web_peer, name="web-peer"),
+        PeerModel(id=python_peer, name="python-peer"),
+      ]
+    )
+    session.commit()
+  engine = create_async_engine(setup_domain_engine.url)
+  sessions = async_sessionmaker(engine)
+  core = Core(engine)
+
+  async def scenario():
+    store = ExtensionStateService()
+    host = ExtensionHost(store=store)
+    repository_url = "https://github.com/InKCre/impl-py"
+    read_miss = asyncio.Event()
+    get = ExtensionRepository.get
+
+    async def observe_get(repository, extension_name, *, lock=False):
+      row = await get(repository, extension_name, lock=lock)
+      if extension_name == name and row is None:
+        read_miss.set()
+      return row
+
+    monkeypatch.setattr(ExtensionRepository, "get", observe_get)
+
+    async def prepare_python(pin, directory, *, restore):
+      assert pin.source_repository == repository_url
+      return SimpleNamespace(
+        release=SimpleNamespace(nickname="Forge short name"), wheel=None
+      )
+
+    monkeypatch.setattr(host, "_prepare_python", prepare_python)
+
+    async def select():
+      return await host.select(
+        name, "python", "1.2.3", peer_id=python_peer, source_repository=repository_url
+      )
+
+    async with sessions() as writer:
+      async with writer.begin():
+        writer.add(
+          ExtensionModel(
+            name=name,
+            nickname="已登记的展示名",
+            config={"language": "zh"},
+            state={"cursor": 12},
+          )
+        )
+        await writer.flush()
+        writer.add(
+          ExtensionPeerParticipationModel(
+            name=name,
+            peer_id=web_peer,
+            distribution="module_federation",
+            version="3.0.0",
+            enabled=True,
+          )
+        )
+        pending = asyncio.create_task(select())
+        try:
+          await asyncio.wait_for(read_miss.wait(), timeout=5)
+        except BaseException:
+          pending.cancel()
+          await asyncio.gather(pending, return_exceptions=True)
+          raise
+    selected = await asyncio.wait_for(pending, timeout=5)
+    installed = await host.get(name)
+    assert (installed.nickname, installed.config, installed.state) == (
+      "已登记的展示名",
+      {"language": "zh"},
+      {"cursor": 12},
+    )
+
+    assert await select() == selected
+    assert await store.ensure(name, initial_nickname="another release") == installed
+    assert await store.get(name) == installed
+    assert (await store.list()).count(installed) == 1
+    web = await store.get_participation(web_peer, name)
+    python = await store.get_participation(python_peer, name)
+    assert web is not None and (web.distribution, web.version, web.enabled) == (
+      "module_federation",
+      "3.0.0",
+      True,
+    )
+    assert python is not None and (
+      python.distribution,
+      python.version,
+      python.source_repository,
+    ) == ("python", "1.2.3", repository_url)
+
+    new_name = f"{name}-new"
+    created = await store.ensure(new_name, initial_nickname="first release")
+    assert (created.nickname, created.config, created.state) == ("first release", {}, {})
+
+  try:
+    with core.bind(), asyncio.Runner() as runner:
+      runner.run(scenario())
   finally:
     asyncio.run(engine.dispose())
 

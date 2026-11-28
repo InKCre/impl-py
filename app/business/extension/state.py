@@ -52,7 +52,7 @@ class ExtensionStore(typing.Protocol):
 
   async def get(self, name: str) -> InstalledExtension | None: ...
 
-  async def ensure(self, name: str, nickname: str) -> InstalledExtension: ...
+  async def ensure(self, name: str, *, initial_nickname: str) -> InstalledExtension: ...
 
   async def uninstall(self, name: str) -> None: ...
 
@@ -146,19 +146,9 @@ class ExtensionStateService:
       row = await repository.get(name)
       return self._extension(row) if row is not None else None
 
-  async def ensure(self, name: str, nickname: str) -> InstalledExtension:
+  async def ensure(self, name: str, *, initial_nickname: str) -> InstalledExtension:
     async with extension_uow() as repository:
-      locked = await repository.try_install_lock(name)
-      if not locked:
-        raise ExtensionStateConflictError(
-          f"Another Extension identity operation for {name} is in progress"
-        )
-      row = await repository.get(name, lock=True)
-      if row is None:
-        row = ExtensionModel(name=name, nickname=nickname, config={}, state={})
-      else:
-        row.nickname = nickname
-      await repository.save(row)
+      row = await repository.ensure(name, initial_nickname=initial_nickname)
       return self._extension(row)
 
   async def uninstall(self, name: str) -> None:

@@ -2,8 +2,8 @@
 
 import uuid
 
-import sqlalchemy
 import sqlmodel
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
@@ -25,12 +25,21 @@ class ExtensionRepository:
       statement = statement.with_for_update()
     return (await self._session.scalars(statement)).one_or_none()
 
-  async def try_install_lock(self, name: str) -> bool:
-    result = await self._session.execute(
-      sqlalchemy.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
-      {"name": name},
+  async def ensure(self, name: str, *, initial_nickname: str) -> ExtensionModel:
+    existing = await self.get(name)
+    if existing is not None:
+      return existing
+    await self._session.execute(
+      insert(ExtensionModel)
+      .values(name=name, nickname=initial_nickname)
+      .on_conflict_do_nothing(index_elements=[ExtensionModel.name])
     )
-    return bool(result.scalar_one())
+    # A competing insert may have committed while this insert waited on the unique key.
+    return (
+      await self._session.scalars(
+        sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
+      )
+    ).one()
 
   async def save(self, row: ExtensionModel) -> None:
     self._session.add(row)

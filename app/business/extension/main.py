@@ -438,7 +438,7 @@ class ExtensionHost:
             f"Applying {name}@{version} failed; the Peer remains paused: {error}"
           ) from error
     try:
-      await self.store.ensure(name, prepared.release.nickname)
+      await self.store.ensure(name, initial_nickname=prepared.release.nickname)
       selected = await self.store.select_participation(
         peer_id, name, "python", version, source_repository=source_repository
       )
