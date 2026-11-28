@@ -4,7 +4,7 @@ import typing
 
 import pydantic
 
-from inkcre_core.business.agent import AgentManager
+from inkcre_core.business.agent.contracts import AgentToolRegistration
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.schemas.ai import JSONValue
@@ -143,11 +143,6 @@ def _resolver_input_model() -> type[pydantic.BaseModel]:
   return BoundResolverInput
 
 
-@AgentManager.tool(
-  RESOLVER_TOOL,
-  input_model_factory=_resolver_input_model,
-  description="Describe or invoke public typed read methods on exact Block Resolvers.",
-)
 async def resolver(input: ResolverMetaToolInput) -> JSONValue:
   request = input.root
   if request.action == "describe":
@@ -275,3 +270,13 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
         }
       )
   return typing.cast(JSONValue, {"results": results})
+
+
+AGENT_TOOLS = (
+  AgentToolRegistration.from_handler(
+    resolver,
+    RESOLVER_TOOL,
+    input_model_factory=_resolver_input_model,
+    description="Describe or invoke public typed read methods on exact Block Resolvers.",
+  ),
+)

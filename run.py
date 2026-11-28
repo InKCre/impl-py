@@ -143,7 +143,7 @@ def bootstrap_step(step: str):
 async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   """Initialize database-backed runtime services after migrations are ready."""
   from inkcre_core.business.info_base.resolver import register_core_resolvers
-  from inkcre_core.business.agent import register_core_agent_tools
+  from app.business.sink.agent_query import register_agent_query_tool
   from inkcre_core.business.organization import register_core_organization_behaviors
   from inkcre_core.business.info_base.storage import StorageManager
 
@@ -163,7 +163,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("core_registration"):
     register_core_resolvers()
     register_core_organization_behaviors()
-    register_core_agent_tools()
+    register_agent_query_tool()
 
   # Setup built-in storage instances
   with bootstrap_step("storages"):

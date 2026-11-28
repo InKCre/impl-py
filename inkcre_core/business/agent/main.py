@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import inspect
 import typing
-
-import pydantic
 
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.schemas import AgentDefinitionModel
@@ -15,11 +11,12 @@ from inkcre_core.schemas.ai import FunctionTool, SystemMessage, UserMessage
 
 from inkcre_core.persistence.agent.uow import agent_uow
 
+from .bootstrap import core_agent_tools
 from .contracts import (
   AgentNotFoundError,
   AgentToolBindingError,
-  AgentToolHandler,
   AgentToolInputModelFactory,
+  AgentToolRegistration,
   BoundAgentTool,
   DuplicateAgentToolRegistrationError,
   MissingAgentToolError,
@@ -36,39 +33,10 @@ from .debug import trace
 HandlerT = typing.TypeVar("HandlerT", bound=typing.Callable[..., typing.Any])
 
 
-@dataclass(frozen=True)
-class _ToolRegistration:
-  handler: AgentToolHandler
-  original_handler: typing.Callable[..., typing.Any]
-  description: str
-  input_model: type[pydantic.BaseModel]
-  input_model_factory: AgentToolInputModelFactory | None
-
-  def bind(self, tool_id: str) -> BoundAgentTool:
-    input_model = (
-      self.input_model_factory()
-      if self.input_model_factory is not None
-      else self.input_model
-    )
-    if not isinstance(input_model, type) or not issubclass(input_model, pydantic.BaseModel):
-      raise AgentToolBindingError(
-        f"Agent Tool {tool_id!r} did not produce a Pydantic input model"
-      )
-    return BoundAgentTool(
-      definition=FunctionTool(
-        id=tool_id,
-        description=self.description,
-        input_schema=input_model.model_json_schema(),
-      ),
-      input_model=input_model,
-      handler=self.handler,
-    )
-
-
 class AgentManager:
   """Agent-definition execution and peer-local exact Tool registry."""
 
-  _TOOLS: dict[str, _ToolRegistration] = {}
+  _TOOLS: dict[str, AgentToolRegistration] = {}
   _persistence: ThreadPersistenceBackend = InMemoryThreadPersistenceBackend()
 
   @classmethod
@@ -119,19 +87,20 @@ class AgentManager:
   def list_tools(
     cls, *, limit: int | None = None, cursor: str | None = None
   ) -> tuple[list[dict[str, str]], str | None]:
-    ids = sorted(key for key in cls._TOOLS if cursor is None or key > cursor)
+    catalog = {**core_agent_tools(), **cls._TOOLS}
+    ids = sorted(key for key in catalog if cursor is None or key > cursor)
     more = limit is not None and len(ids) > limit
     ids = ids[:limit]
-    return [{"id": key, "description": cls._TOOLS[key].description} for key in ids], ids[
+    return [{"id": key, "description": catalog[key].description} for key in ids], ids[
       -1
     ] if more else None
 
   @classmethod
   def get_tool(cls, tool_id: str) -> FunctionTool:
-    registration = cls._TOOLS.get(tool_id)
+    registration = cls._tool_registration(tool_id)
     if registration is None:
       raise MissingAgentToolError(f"Agent Tool {tool_id!r} is not registered")
-    return registration.bind(tool_id).definition
+    return registration.bind().definition
 
   @classmethod
   async def can_execute(cls, agent_id: AgentID, input_modality: str) -> bool:
@@ -168,23 +137,13 @@ class AgentManager:
       raise AgentToolBindingError("Agent Tool ID must not be empty")
 
     def decorator(handler: HandlerT) -> HandlerT:
-      signature = inspect.signature(handler)
-      parameters = tuple(signature.parameters.values())
-      if len(parameters) != 1:
-        raise AgentToolBindingError(
-          f"Agent Tool {tool_id!r} handler must accept exactly one input model"
-        )
-      hints = typing.get_type_hints(handler)
-      annotation = hints.get(parameters[0].name)
-      if not isinstance(annotation, type) or not issubclass(annotation, pydantic.BaseModel):
-        raise AgentToolBindingError(
-          f"Agent Tool {tool_id!r} input must be annotated with a Pydantic model"
-        )
-
-      existing = cls._TOOLS.get(tool_id)
+      registration = AgentToolRegistration.from_handler(
+        handler, tool_id, description=description, input_model_factory=input_model_factory
+      )
+      existing = cls._tool_registration(tool_id)
       if existing is not None:
         if (
-          existing.original_handler is handler
+          existing.handler is handler
           and existing.description == description
           and existing.input_model_factory is input_model_factory
         ):
@@ -193,13 +152,7 @@ class AgentManager:
           f"Agent Tool {tool_id!r} is already registered"
         )
 
-      cls._TOOLS[tool_id] = _ToolRegistration(
-        handler=typing.cast(AgentToolHandler, handler),
-        original_handler=handler,
-        description=description,
-        input_model=annotation,
-        input_model_factory=input_model_factory,
-      )
+      cls._TOOLS[tool_id] = registration
       return handler
 
     return decorator
@@ -232,13 +185,17 @@ class AgentManager:
     return thread
 
   @classmethod
+  def _tool_registration(cls, tool_id: str) -> AgentToolRegistration | None:
+    return cls._TOOLS.get(tool_id) or core_agent_tools().get(tool_id)
+
+  @classmethod
   def _bind_tools(cls, tool_ids: tuple[str, ...]) -> tuple[BoundAgentTool, ...]:
     bound: list[BoundAgentTool] = []
     for tool_id in tool_ids:
-      registration = cls._TOOLS.get(tool_id)
+      registration = cls._tool_registration(tool_id)
       if registration is None:
         raise MissingAgentToolError(
           f"Agent definition references unavailable Tool {tool_id!r}"
         )
-      bound.append(registration.bind(tool_id))
+      bound.append(registration.bind())
     return tuple(bound)

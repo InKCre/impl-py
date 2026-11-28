@@ -6,7 +6,8 @@ import typing
 
 import pydantic
 
-from inkcre_core.business.agent import AgentManager, ToolExecutionError
+from inkcre_core.business.agent import ToolExecutionError
+from inkcre_core.business.agent.contracts import AgentToolRegistration
 from inkcre_core.business.info_base import InfoBaseManager
 from inkcre_core.business.info_base.commands import submit_graph as persist_submitted_graph
 from inkcre_core.business.info_base.resolver import (
@@ -128,11 +129,6 @@ def _draft_graph_input_model() -> type[pydantic.BaseModel]:
   return BoundDraftGraphInput
 
 
-@AgentManager.tool(
-  GET_DRAFT_GRAPH_SCHEMA_TOOL,
-  description="Describe graph-drafting inputs for selected Resolver types.",
-  input_model_factory=_schema_discovery_input_model,
-)
 async def get_draft_graph_schema(input: GetDraftGraphSchemaInput) -> JSONValue:
   snapshot = _draft_capability_snapshot()
   return {
@@ -150,11 +146,6 @@ async def get_draft_graph_schema(input: GetDraftGraphSchemaInput) -> JSONValue:
   }
 
 
-@AgentManager.tool(
-  DRAFT_GRAPH_TOOL,
-  description="Draft one rooted GraphForm through an exact Resolver without persistence.",
-  input_model_factory=_draft_graph_input_model,
-)
 async def draft_graph(input: DraftGraphInput) -> JSONValue:
   capability = ResolverManager.get_draft_capability(input.resolver_type)
   resolver_input = typing.cast(pydantic.BaseModel, getattr(input, "_resolver_input"))
@@ -163,10 +154,6 @@ async def draft_graph(input: DraftGraphInput) -> JSONValue:
   return typing.cast(JSONValue, graph.model_dump(mode="json"))
 
 
-@AgentManager.tool(
-  SUBMIT_GRAPH_TOOL,
-  description="Persist one complete GraphForm and return local-to-persisted Block IDs.",
-)
 async def submit_graph(input: SubmitGraphInput) -> JSONValue:
   result = await persist_submitted_graph(input.graph)
   return typing.cast(JSONValue, result.model_dump(mode="json"))
@@ -217,13 +204,6 @@ async def _exact_result(operation: typing.Awaitable[pydantic.BaseModel]) -> JSON
   return typing.cast(JSONValue, result.model_dump(mode="json"))
 
 
-@AgentManager.tool(
-  RECORD_SUPERSESSION_TOOL,
-  description=(
-    f"Record {SUPERSEDES_RELATION!r}: the successor is authorized to replace "
-    "the predecessor across its entire scope on the same subject."
-  ),
-)
 async def record_supersession(input: SupersessionProposal) -> JSONValue:
   return await _exact_result(
     SupersessionBehaviorResolver.record_supersession(
@@ -233,14 +213,6 @@ async def record_supersession(input: SupersessionProposal) -> JSONValue:
   )
 
 
-@AgentManager.tool(
-  RECORD_REFINEMENT_TOOL,
-  description=(
-    f"Record {REFINES_RELATION!r}: new compatible detail at equal or narrower scope "
-    "on the same subject, not mere extraction or rewording. The predecessor "
-    "remains independently usable as a coarser description."
-  ),
-)
 async def record_refinement(input: RefinementProposal) -> JSONValue:
   return await _exact_result(
     RefinementBehaviorResolver.record_refinement(
@@ -250,17 +222,6 @@ async def record_refinement(input: RefinementProposal) -> JSONValue:
   )
 
 
-@AgentManager.tool(
-  RECORD_EVIDENCE_STANCE_TOOL,
-  description=(
-    "Record attributable evidence supporting or challenging a whole "
-    "assertion in comparable scope, without declaring it true or false. "
-    "Merely establishing that derived content faithfully restates its source is "
-    "not evidence stance, regardless of source authority. Shared provenance is "
-    "allowed when observation or reasoning "
-    "contributes reasons beyond restatement."
-  ),
-)
 async def record_evidence_stance(input: EvidenceStanceProposal) -> JSONValue:
   return await _exact_result(
     EvidenceStanceBehaviorResolver.record_evidence_stance(
@@ -271,14 +232,6 @@ async def record_evidence_stance(input: EvidenceStanceProposal) -> JSONValue:
   )
 
 
-@AgentManager.tool(
-  CREATE_SYNTHESIS_TOOL,
-  description=(
-    "Create reusable multi-source information preserving provenance, "
-    "disagreement, uncertainty and speaker attribution; copies do not "
-    "multiply corroboration."
-  ),
-)
 async def create_synthesis(input: SynthesisProposal) -> JSONValue:
   return await _exact_result(
     SynthesisBehaviorResolver.create_synthesis(
@@ -289,13 +242,6 @@ async def create_synthesis(input: SynthesisProposal) -> JSONValue:
   )
 
 
-@AgentManager.tool(
-  ANCHOR_EXISTING_REFERENT_TOOL,
-  description=(
-    "Link a source's referring fragment to an existing identity-bearing "
-    "referent, without creating a new referent."
-  ),
-)
 async def anchor_existing_referent(
   input: ExistingReferentAnchorProposal,
 ) -> JSONValue:
@@ -308,15 +254,6 @@ async def anchor_existing_referent(
   )
 
 
-@AgentManager.tool(
-  RECORD_DUPLICATE_ASSERTION_TOOL,
-  description=(
-    f"Record {DUPLICATES_ASSERTION_RELATION!r}: whole assertions from the same "
-    "provenance occurrence with no "
-    "independent evidence, reasoning, decision or material gain; matching "
-    "words alone are insufficient."
-  ),
-)
 async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONValue:
   return await _exact_result(
     DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
@@ -326,11 +263,6 @@ async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONV
   )
 
 
-@AgentManager.tool(
-  RECORD_ORGANIZATION_CANDIDATE_TOOL,
-  description="Mark an organization candidate without executing the behavior.",
-  input_model_factory=_candidate_input_model,
-)
 async def record_organization_candidate(
   input: RecordOrganizationCandidateInput,
 ) -> JSONValue:
@@ -340,3 +272,86 @@ async def record_organization_candidate(
   return await _exact_result(
     typing.cast(typing.Any, behavior).record_candidate(input.block_id)
   )
+
+
+AGENT_TOOLS = (
+  AgentToolRegistration.from_handler(
+    get_draft_graph_schema,
+    GET_DRAFT_GRAPH_SCHEMA_TOOL,
+    description="Describe graph-drafting inputs for selected Resolver types.",
+    input_model_factory=_schema_discovery_input_model,
+  ),
+  AgentToolRegistration.from_handler(
+    draft_graph,
+    DRAFT_GRAPH_TOOL,
+    description="Draft one rooted GraphForm through an exact Resolver without persistence.",
+    input_model_factory=_draft_graph_input_model,
+  ),
+  AgentToolRegistration.from_handler(
+    submit_graph,
+    SUBMIT_GRAPH_TOOL,
+    description="Persist one complete GraphForm and return local-to-persisted Block IDs.",
+  ),
+  AgentToolRegistration.from_handler(
+    record_supersession,
+    RECORD_SUPERSESSION_TOOL,
+    description=(
+      f"Record {SUPERSEDES_RELATION!r}: the successor is authorized to replace "
+      "the predecessor across its entire scope on the same subject."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    record_refinement,
+    RECORD_REFINEMENT_TOOL,
+    description=(
+      f"Record {REFINES_RELATION!r}: new compatible detail at equal or narrower scope "
+      "on the same subject, not mere extraction or rewording. The predecessor "
+      "remains independently usable as a coarser description."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    record_evidence_stance,
+    RECORD_EVIDENCE_STANCE_TOOL,
+    description=(
+      "Record attributable evidence supporting or challenging a whole "
+      "assertion in comparable scope, without declaring it true or false. "
+      "Merely establishing that derived content faithfully restates its source is "
+      "not evidence stance, regardless of source authority. Shared provenance is "
+      "allowed when observation or reasoning "
+      "contributes reasons beyond restatement."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    create_synthesis,
+    CREATE_SYNTHESIS_TOOL,
+    description=(
+      "Create reusable multi-source information preserving provenance, "
+      "disagreement, uncertainty and speaker attribution; copies do not "
+      "multiply corroboration."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    anchor_existing_referent,
+    ANCHOR_EXISTING_REFERENT_TOOL,
+    description=(
+      "Link a source's referring fragment to an existing identity-bearing "
+      "referent, without creating a new referent."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    record_duplicate_assertion,
+    RECORD_DUPLICATE_ASSERTION_TOOL,
+    description=(
+      f"Record {DUPLICATES_ASSERTION_RELATION!r}: whole assertions from the same "
+      "provenance occurrence with no "
+      "independent evidence, reasoning, decision or material gain; matching "
+      "words alone are insufficient."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    record_organization_candidate,
+    RECORD_ORGANIZATION_CANDIDATE_TOOL,
+    description="Mark an organization candidate without executing the behavior.",
+    input_model_factory=_candidate_input_model,
+  ),
+)

@@ -71,12 +71,15 @@ class AgentQueryResultMissingError(RuntimeError):
   """A normal Agent Turn ended without delivering its required result."""
 
 
-@AgentManager.tool(
-  SUBMIT_QUERY_RESULT_TOOL,
-  description="Submit the answer to this information need and its supporting entities.",
-)
 async def submit_query_result(input: AgentQueryResult) -> JSONValue:
   return typing.cast(JSONValue, input.model_dump(mode="json"))
+
+
+def register_agent_query_tool() -> None:
+  AgentManager.tool(
+    SUBMIT_QUERY_RESULT_TOOL,
+    description="Submit the answer to this information need and its supporting entities.",
+  )(submit_query_result)
 
 
 class AgentQuerySink(

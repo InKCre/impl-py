@@ -4,7 +4,7 @@ import typing
 
 import pydantic
 
-from inkcre_core.business.agent import AgentManager
+from inkcre_core.business.agent.contracts import AgentToolRegistration
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -55,10 +55,6 @@ class GetEntitiesInput(pydantic.BaseModel):
     return self
 
 
-@AgentManager.tool(
-  RETRIEVE_TOOL,
-  description="Retrieve lexical, semantic, or separate hybrid results for one query.",
-)
 async def retrieve(input: RetrieveInput) -> JSONValue:
   branches = await InfoBaseManager.retrieve(input.query, input.mode, input.limit)
   payload: dict[str, JSONValue] = {}
@@ -120,13 +116,6 @@ async def retrieve(input: RetrieveInput) -> JSONValue:
   return payload
 
 
-@AgentManager.tool(
-  GET_ENTITIES_TOOL,
-  description=(
-    "Read persisted Blocks or Relations without resolving content. "
-    "Null may indicate an incorrect entity type."
-  ),
-)
 async def get_entities(input: GetEntitiesInput) -> JSONValue:
   result = await InfoBaseManager.get_entities(
     tuple((reference.type, reference.id) for reference in input.entities),
@@ -150,3 +139,20 @@ async def get_entities(input: GetEntitiesInput) -> JSONValue:
     },
   )
   return project_json(result)
+
+
+AGENT_TOOLS = (
+  AgentToolRegistration.from_handler(
+    retrieve,
+    RETRIEVE_TOOL,
+    description="Retrieve lexical, semantic, or separate hybrid results for one query.",
+  ),
+  AgentToolRegistration.from_handler(
+    get_entities,
+    GET_ENTITIES_TOOL,
+    description=(
+      "Read persisted Blocks or Relations without resolving content. "
+      "Null may indicate an incorrect entity type."
+    ),
+  ),
+)

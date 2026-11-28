@@ -12,8 +12,9 @@ transport policy.
   ToolCall message together with its complete ToolResult message in one backend append.
 - Runtime validates Tool inputs once with the bound Pydantic model. Use Pydantic's validation detail directly. Tool return
   shape is a static type-checking contract, not a second runtime schema.
-- Tool registration is decorator-owned. Exact persisted Tool IDs have set semantics and are bound once per new Thread;
-  later registry changes do not rewrite existing Thread schemas or handlers.
+- Tool owners export value definitions for the SDK catalog. Application-owned tools register during runtime startup.
+  Exact persisted Tool IDs have set semantics and are bound once per new Thread. Later registry changes do not rewrite
+  existing Thread schemas or handlers.
 - Tool handlers are owner-local controllers: they own Agent input/result projection and call ordinary domain services.
   Do not move domain behavior into this subtree or create a central `agent_tools` business package. The durable boundary is
   documented in `docs/30-unit-tdd/business-pipeline-and-authority.md`.

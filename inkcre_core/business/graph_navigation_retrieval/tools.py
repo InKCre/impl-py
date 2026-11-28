@@ -4,7 +4,8 @@ import typing
 
 import pydantic
 
-from inkcre_core.business.agent import AgentManager, ToolExecutionError
+from inkcre_core.business.agent import ToolExecutionError
+from inkcre_core.business.agent.contracts import AgentToolRegistration
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.graph_navigation_retrieval import (
@@ -89,13 +90,6 @@ class ConnectedComponentsInput(pydantic.BaseModel):
   max_explored_relations: int = pydantic.Field(default=DEFAULT_MAX_EXPLORED_RELATIONS, ge=1)
 
 
-@AgentManager.tool(
-  GET_ENTITY_NEIGHBORHOOD_TOOL,
-  description=(
-    "Read a Block's direct neighborhood or a Relation with its endpoints. "
-    "Null may indicate an incorrect entity type."
-  ),
-)
 async def get_entity_neighborhood(input: EntityNeighborhoodInput) -> JSONValue:
   request = input.root
   if request.entity_type == "block":
@@ -113,10 +107,6 @@ async def get_entity_neighborhood(input: EntityNeighborhoodInput) -> JSONValue:
   return project_json(result)
 
 
-@AgentManager.tool(
-  FIND_PATH_TOOL,
-  description="Find a bounded graph path; an exploration limit is not proof of absence.",
-)
 async def find_path(input: FindPathInput) -> JSONValue:
   return project_json(
     await GraphNavigationRetrievalManager.find_path(
@@ -130,12 +120,6 @@ async def find_path(input: FindPathInput) -> JSONValue:
   )
 
 
-@AgentManager.tool(
-  GET_CONNECTED_COMPONENTS_TOOL,
-  description=(
-    "Partition seeds by bounded undirected reachability through exact Relation contents."
-  ),
-)
 async def get_connected_components(input: ConnectedComponentsInput) -> JSONValue:
   try:
     result = await GraphNavigationRetrievalManager.get_connected_components(
@@ -146,3 +130,27 @@ async def get_connected_components(input: ConnectedComponentsInput) -> JSONValue
       {"error": type(error).__name__, "message": str(error)}
     ) from error
   return project_json(result)
+
+
+AGENT_TOOLS = (
+  AgentToolRegistration.from_handler(
+    get_entity_neighborhood,
+    GET_ENTITY_NEIGHBORHOOD_TOOL,
+    description=(
+      "Read a Block's direct neighborhood or a Relation with its endpoints. "
+      "Null may indicate an incorrect entity type."
+    ),
+  ),
+  AgentToolRegistration.from_handler(
+    find_path,
+    FIND_PATH_TOOL,
+    description="Find a bounded graph path; an exploration limit is not proof of absence.",
+  ),
+  AgentToolRegistration.from_handler(
+    get_connected_components,
+    GET_CONNECTED_COMPONENTS_TOOL,
+    description=(
+      "Partition seeds by bounded undirected reachability through exact Relation contents."
+    ),
+  ),
+)

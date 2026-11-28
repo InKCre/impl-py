@@ -22,10 +22,17 @@ class NoApplication(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoApplication())
 from inkcre_core import Core
+from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.info_base import BlockService, submit_graph
 from inkcre_core.schemas.info_base.main import GraphForm
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.job import JobManager
+
+tools, _ = AgentManager.list_tools()
+tool_ids = {tool['id'] for tool in tools}
+assert {'retrieve', 'resolver', 'find_path', 'draft_graph'} <= tool_ids
+assert 'submit_query_result' not in tool_ids
+assert AgentManager.get_tool('retrieve').id == 'retrieve'
 
 async def main():
   core = Core('postgresql+psycopg://unused:x@127.0.0.1:1/unused')
