@@ -38,29 +38,28 @@ case "${1:-}" in
     emit_output selected "$selected"
     ;;
   build)
-    for name in EXTENSION GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_SERVER_URL; do
+    for name in EXTENSION GITHUB_RUN_ID; do
       require_env "$name"
     done
     output="$(mktemp -d "${RUNNER_TEMP:-/tmp}/$EXTENSION.XXXXXX")"
-    mkdir --parents "$output/raw" "$output/finalized"
+    mkdir -p "$output/raw" "$output/finalized"
     pdm run python -m build --wheel --no-isolation --outdir "$output/raw" \
       "extensions/$EXTENSION"
     wheel="$(find "$output/raw" -maxdepth 1 -type f -name '*.whl')"
     test -n "$wheel"
-    test "$(find "$output/raw" -maxdepth 1 -type f -name '*.whl' | wc -l)" = 1
+    test "$(find "$output/raw" -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
     # The runtime reads the Toolkit manifest inside .dist-info, not registry metadata.
     # Match the preview path before verification and upload; never publish the raw wheel.
     pdm run inkcre-ext python wheel finalize \
       --project "extensions/$EXTENSION/pyproject.toml" --wheel "$wheel" \
       --output-dir "$output/finalized"
     wheel="$(find "$output/finalized" -maxdepth 1 -type f -name '*.whl')"
-    test "$(find "$output/finalized" -maxdepth 1 -type f -name '*.whl' | wc -l)" = 1
+    test "$(find "$output/finalized" -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
     metadata="${RUNNER_TEMP:-/tmp}/$EXTENSION-metadata.json"
     pdm run python scripts/extension_distribution.py verify-wheel \
       --project "extensions/$EXTENSION" --wheel "$wheel"
-    pdm run python scripts/extension_distribution.py metadata \
+    pdm run python scripts/extension_distribution.py forge-metadata \
       --project "extensions/$EXTENSION" \
-      --source-repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
       --source-revision "$(git rev-parse HEAD)" --build-id "$GITHUB_RUN_ID" > "$metadata"
     emit_output metadata "$metadata"
     emit_output wheel "$wheel"
@@ -84,8 +83,8 @@ case "${1:-}" in
     for name in METADATA WHEEL; do require_env "$name"; done
     test -f "$METADATA"
     test -f "$WHEEL"
-    source_revision="$(jq -er '.prepare.python.source_revision' "$METADATA")"
-    build_id="$(jq -er '.prepare.python.build_id' "$METADATA")"
+    source_revision="$(jq -er '.source_revision' "$METADATA")"
+    build_id="$(jq -er '.build_id' "$METADATA")"
     test "$source_revision" = "$GITHUB_SHA"
     test "$build_id" = "$GITHUB_RUN_ID"
     wheel_name="$(basename "$WHEEL")"
@@ -142,8 +141,8 @@ case "${1:-}" in
     test -f "$CANDIDATE_ROOT/$metadata_name"
     actual_sha256="$(shasum -a 256 "$CANDIDATE_ROOT/$wheel_name" | cut -d ' ' -f 1)"
     test "$actual_sha256" = "$expected_sha256"
-    metadata_revision="$(jq -er '.prepare.python.source_revision' "$CANDIDATE_ROOT/$metadata_name")"
-    metadata_build_id="$(jq -er '.prepare.python.build_id' "$CANDIDATE_ROOT/$metadata_name")"
+    metadata_revision="$(jq -er '.source_revision' "$CANDIDATE_ROOT/$metadata_name")"
+    metadata_build_id="$(jq -er '.build_id' "$CANDIDATE_ROOT/$metadata_name")"
     test "$metadata_revision" = "$GITHUB_SHA"
     test "$metadata_build_id" = "$GITHUB_RUN_ID"
     test "$(jq -er '.distribution' "$CANDIDATE_ROOT/$metadata_name")" = python
@@ -161,7 +160,7 @@ case "${1:-}" in
     for name in EXTENSION METADATA; do require_env "$name"; done
     printf '<!-- inkcre-release\n'
     jq -ce --arg source_path "extensions/$EXTENSION" '
-      .prepare.python | {schema_version:1, $source_path, host_sdk, host_sdk_version}
+      {schema_version:1, $source_path, host_sdk, host_sdk_version}
     ' "$METADATA"
     printf '%s\n' '-->'
     ;;

@@ -27,7 +27,6 @@ _NAME_PATTERN = re.compile(
 
 class ProducerProject(typing.NamedTuple):
   coordinate: str
-  nickname: str
   version: str
   project: str
   host_sdk: str
@@ -36,40 +35,13 @@ class ProducerProject(typing.NamedTuple):
   entry_object: str
   dependencies: tuple[str, ...]
 
-  def prepare_document(
-    self,
-    *,
-    source_repository: str,
-    source_revision: str,
-    build_id: str,
-  ) -> dict[str, object]:
-    return {
-      "nickname": self.nickname,
-      "version": self.version,
-      "python": {
-        "project": self.project,
-        "host_sdk": self.host_sdk,
-        "host_sdk_version": self.host_sdk_version,
-        "entry_point": {
-          "group": ENTRY_POINT_GROUP,
-          "name": self.entry_name,
-          "object": self.entry_object,
-        },
-        "source_repository": source_repository,
-        "source_revision": source_revision,
-        "build_id": build_id,
-      },
-    }
-
 
 class CaseSensitiveConfigParser(configparser.ConfigParser):
   def optionxform(self, optionstr: str) -> str:
     return optionstr
 
 
-def read_project(project_directory: Path) -> ProducerProject:
-  pyproject = project_directory / "pyproject.toml"
-  value = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+def parse_project(pyproject: Path, value: dict[str, typing.Any]) -> ProducerProject:
   project = value.get("project")
   producer = value.get("tool", {}).get("inkcre-extension")
   if not isinstance(project, dict) or not isinstance(producer, dict):
@@ -81,7 +53,6 @@ def read_project(project_directory: Path) -> ProducerProject:
   entry_name, entry_object = next(iter(entries.items()))
   required_strings = {
     "coordinate": producer.get("name"),
-    "nickname": producer.get("nickname"),
     "version": project.get("version"),
     "project": project.get("name"),
     "host_sdk": producer.get("host-sdk"),
@@ -109,6 +80,39 @@ def read_project(project_directory: Path) -> ProducerProject:
     **typing.cast(dict[str, str], required_strings),
     dependencies=tuple(dependencies),
   )
+
+
+def registry_metadata(
+  project: ProducerProject,
+  *,
+  nickname: str,
+  source_repository: str,
+  source_revision: str,
+  build_id: str,
+) -> dict[str, object]:
+  return {
+    "coordinate": project.coordinate,
+    "distribution": "python",
+    "version": project.version,
+    "project": project.project,
+    "prepare": {
+      "nickname": nickname,
+      "version": project.version,
+      "python": {
+        "project": project.project,
+        "host_sdk": project.host_sdk,
+        "host_sdk_version": project.host_sdk_version,
+        "entry_point": {
+          "group": ENTRY_POINT_GROUP,
+          "name": project.entry_name,
+          "object": project.entry_object,
+        },
+        "source_repository": source_repository,
+        "source_revision": source_revision,
+        "build_id": build_id,
+      },
+    },
+  }
 
 
 def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
@@ -153,37 +157,53 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
 def main() -> int:
   parser = argparse.ArgumentParser()
   subparsers = parser.add_subparsers(dest="command", required=True)
-  metadata_parser = subparsers.add_parser("metadata")
-  metadata_parser.add_argument("--project", type=Path, required=True)
+  metadata_parser = subparsers.add_parser(
+    "metadata", help="Generate a legacy Registry request"
+  )
   metadata_parser.add_argument("--source-repository", required=True)
-  metadata_parser.add_argument("--source-revision", required=True)
-  metadata_parser.add_argument("--build-id", required=True)
+  forge_parser = subparsers.add_parser(
+    "forge-metadata", help="Describe a Forge Release candidate"
+  )
+  for metadata_command in (metadata_parser, forge_parser):
+    metadata_command.add_argument("--project", type=Path, required=True)
+    metadata_command.add_argument("--source-revision", required=True)
+    metadata_command.add_argument("--build-id", required=True)
   verify_parser = subparsers.add_parser("verify-wheel")
   verify_parser.add_argument("--project", type=Path, required=True)
   verify_parser.add_argument("--wheel", type=Path, required=True)
   args = parser.parse_args()
 
-  project = read_project(args.project)
+  pyproject = args.project / "pyproject.toml"
+  value = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+  project = parse_project(pyproject, value)
+  if args.command == "verify-wheel":
+    verify_wheel(project, args.wheel)
+    return 0
+
   if args.command == "metadata":
-    print(
-      json.dumps(
-        {
-          "coordinate": project.coordinate,
-          "distribution": "python",
-          "version": project.version,
-          "project": project.project,
-          "prepare": project.prepare_document(
-            source_repository=args.source_repository,
-            source_revision=args.source_revision,
-            build_id=args.build_id,
-          ),
-        },
-        separators=(",", ":"),
-        sort_keys=True,
+    nickname = value["tool"]["inkcre-extension"].get("nickname")
+    if not isinstance(nickname, str) or not nickname:
+      raise ValueError(
+        f"{pyproject} requires tool.inkcre-extension.nickname for Registry metadata"
       )
+    metadata = registry_metadata(
+      project,
+      nickname=nickname,
+      source_repository=args.source_repository,
+      source_revision=args.source_revision,
+      build_id=args.build_id,
     )
   else:
-    verify_wheel(project, args.wheel)
+    metadata = {
+      "coordinate": project.coordinate,
+      "distribution": "python",
+      "version": project.version,
+      "host_sdk": project.host_sdk,
+      "host_sdk_version": project.host_sdk_version,
+      "source_revision": args.source_revision,
+      "build_id": args.build_id,
+    }
+  print(json.dumps(metadata, separators=(",", ":"), sort_keys=True))
   return 0
 
 
