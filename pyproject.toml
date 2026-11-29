@@ -88,6 +88,7 @@ dev = [
 distribution = true
 
 [tool.pdm.scripts]
+"core:candidate" = "bash scripts/automation/runtime_artifact.sh build-local"
 dev = "python run.py"
 doctor = "python scripts/doctor.py"
 lint = "ruff check --no-cache ."
