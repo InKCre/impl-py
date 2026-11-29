@@ -40,6 +40,13 @@ case "${1:-}" in
   build-local)
     # Read the same Git snapshot in both build stages. Staged additions are
     # included without importing ignored credentials or unrelated files.
+    paths="$(python3 -c 'from scripts.dev_database_provider import BUILD_CONTEXT_PATHS; print(*BUILD_CONTEXT_PATHS)')"
+    read -r -a source_paths <<< "$paths"
+    untracked="$(git ls-files --others --exclude-standard -- "${source_paths[@]}")"
+    if [ -n "$untracked" ]; then
+      printf 'Stage new Core candidate inputs before building:\n%s\n' "$untracked" >&2
+      exit 2
+    fi
     scratch="$(mktemp -d)"
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 130' INT

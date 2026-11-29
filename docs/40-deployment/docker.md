@@ -54,7 +54,8 @@ inputs.
 
 Run `pdm run core:candidate` in the Python worktree to build the same schema-bearing
 service used by artifact publication. The build snapshots Git-tracked files, including dirty
-edits and staged additions. Stage new source files explicitly. The command writes build logs
+edits and staged additions. If a source file would be omitted because it is untracked, the
+command lists it and stops. The command writes build logs
 to stderr and one JSON receipt to stdout. The receipt identifies the immutable image, Docker
 daemon, source snapshot and embedded database contract. For a dirty worktree the source
 identifier is a local Git snapshot object.
