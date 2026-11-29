@@ -10,7 +10,7 @@ class LocalFilesConfig(pydantic.BaseModel):
 
 
 class Extension(
-  ExtensionBase[LocalFilesConfig], ext_id="local-files", config_cls=LocalFilesConfig
+  ExtensionBase[LocalFilesConfig], ext_id="local_files", config_cls=LocalFilesConfig
 ):
   @classmethod
   def _init_resolvers(cls) -> None:

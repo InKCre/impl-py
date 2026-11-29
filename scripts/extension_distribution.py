@@ -135,7 +135,13 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
       archive.read(f"{dist_info_directory}/entry_points.txt").decode("utf-8")
     )
     module, _, class_name = project.entry_object.partition(":")
-    module_path = "/".join(module.split("."))
+    module_parts = module.split(".")
+    if module_parts[:2] != ["extensions", project.entry_name]:
+      raise ValueError(
+        f"wheel entry point {project.entry_name!r} must live in "
+        f"extensions.{project.entry_name}, got {module!r}"
+      )
+    module_path = "/".join(module_parts)
     sources = [
       path for path in (f"{module_path}.py", f"{module_path}/__init__.py") if path in names
     ]

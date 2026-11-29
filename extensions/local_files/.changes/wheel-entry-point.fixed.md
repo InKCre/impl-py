@@ -1,1 +1,1 @@
-修复 Local Files wheel 的入口点身份，使其与宿主加载的扩展类一致。
+使 Local Files 的扩展类身份与 wheel 入口点及 Python 包一致，恢复安装后的启用。

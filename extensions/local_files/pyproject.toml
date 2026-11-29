@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.entry-points."inkcre.core.extensions"]
-local-files = "extensions.local_files:Extension"
+local_files = "extensions.local_files:Extension"
 
 [tool.inkcre-extension]
 name = "inkcre/local-files"
