@@ -5,6 +5,7 @@ import uuid
 
 from alembic import command
 import psycopg
+from psycopg import sql
 import pytest
 
 from app.business.extension.errors import ExtensionStateConflictError
@@ -18,6 +19,29 @@ from tests.database import TestSession
 
 
 pytestmark = pytest.mark.database
+
+
+def _read_preflight_inventory(url: str, peer: uuid.UUID) -> dict:
+  settings = []
+
+  class SnapshotCursor(psycopg.Cursor):
+    def execute(self, query, params=None, *, prepare=None, binary=None):
+      statement = query.lstrip().upper()
+      assert statement.startswith(("SET TRANSACTION", "SELECT")), statement
+      if not settings and statement.startswith("SELECT"):
+        with psycopg.Cursor(self.connection) as inspection:
+          settings.append(
+            inspection.execute(
+              "SELECT current_setting('transaction_read_only'), "
+              "current_setting('transaction_isolation')"
+            ).fetchone()
+          )
+      return super().execute(query, params, prepare=prepare, binary=binary)
+
+  with psycopg.connect(url, autocommit=True, cursor_factory=SnapshotCursor) as connection:
+    inventory = collect_database_inventory(connection, peer)
+  assert settings == [("on", "repeatable read")]
+  return inventory
 
 
 def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
@@ -52,8 +76,7 @@ def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
       "VALUES ('inkcre/disabled', '0.2.0', '{}'::uuid[])"
     )
 
-  with psycopg.connect(url, autocommit=True) as connection:
-    before = collect_database_inventory(connection, peer)
+  before = _read_preflight_inventory(url, peer)
   assert before["extension_selection_source"] == "legacy_extension_snapshot"
   assert before["extension_selections"] == [
     {
@@ -67,10 +90,11 @@ def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
 
   command.upgrade(config, "head")
 
+  after = _read_preflight_inventory(url, peer)
+  assert after["extension_selection_source"] == "peer_participations"
+  assert after["extension_selections"] == before["extension_selections"]
+
   with psycopg.connect(url, autocommit=True) as connection:
-    after = collect_database_inventory(connection, peer)
-    assert after["extension_selection_source"] == "peer_participations"
-    assert after["extension_selections"] == before["extension_selections"]
     assert connection.execute(
       "SELECT distribution, version, enabled, config_schema "
       "FROM inkcre.extension_peer_participations "
@@ -177,10 +201,26 @@ def test_peer_roles_enforce_shared_extension_identity_and_state(
       connection.execute(
         "UPDATE inkcre.extensions SET state = '[]'::jsonb WHERE name = %s", (name,)
       )
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-      connection.execute(
-        "UPDATE inkcre.extensions SET name = 'inkcre/renamed' WHERE name = %s", (name,)
-      )
+    for role in ("authenticated", "inkcre_core"):
+      connection.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+      with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute(
+          "UPDATE inkcre.extensions SET name = 'inkcre/renamed' WHERE name = %s", (name,)
+        )
+      with pytest.raises(psycopg.errors.UndefinedColumn, match="version"):
+        connection.execute(
+          "UPDATE inkcre.extensions SET version = '2.0.0' WHERE name = %s", (name,)
+        )
+    assert connection.execute(
+      """UPDATE inkcre.extensions SET state = state || '{"core":true}'::jsonb """
+      "WHERE name = %s RETURNING state",
+      (name,),
+    ).fetchone() == ({"shared": True, "core": True},)
+    assert connection.execute(
+      "SELECT version FROM inkcre.extension_peer_participations WHERE name = %s",
+      (name,),
+    ).fetchone() == ("1.2.3",)
+
     connection.execute("SET ROLE anonymous")
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
       connection.execute(
@@ -188,12 +228,13 @@ def test_peer_roles_enforce_shared_extension_identity_and_state(
       )
 
   store = ExtensionStateService()
-  assert async_runner.run(store.read_state(name)) == {"shared": True}
+  original_state = {"shared": True, "core": True}
+  assert async_runner.run(store.read_state(name)) == original_state
   async_runner.run(store.mutate_state(name, lambda state: {**state, "native": True}))
   async_runner.run(store.remove_participation(peer, name))
   with pytest.raises(ExtensionStateConflictError, match="state is not empty"):
     async_runner.run(store.uninstall(name))
-  assert async_runner.run(store.read_state(name)) == {"shared": True, "native": True}
+  assert async_runner.run(store.read_state(name)) == {**original_state, "native": True}
 
 
 def test_peer_can_persist_its_own_distribution_format(extension_identity, async_runner):
