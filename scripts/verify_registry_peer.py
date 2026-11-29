@@ -19,11 +19,6 @@ import httpx
 from app.middleware import create_peer_jwt
 
 
-EXTENSION = "inkcre/local-files"
-RESOLVER_METHODS = "/resolvers/extensions.local_files.file.v2/methods"
-EXTENSION_PATH = f"/extensions/{EXTENSION}"
-
-
 def require(condition: bool, message: str) -> None:
   if not condition:
     raise RuntimeError(message)
@@ -35,7 +30,7 @@ def installed_wheel_sha256(project: str) -> str | None:
   return origin.get("archive_info", {}).get("hashes", {}).get("sha256")
 
 
-def install_runtime(wheel: Path, expected: str) -> None:
+def install_runtime(wheel: Path, expected: str, extension_project: str) -> None:
   require(
     sha256(wheel.read_bytes()).hexdigest() == expected, "Runtime wheel digest mismatch"
   )
@@ -49,7 +44,7 @@ def install_runtime(wheel: Path, expected: str) -> None:
     "Peer interpreter did not install the supplied Runtime wheel",
   )
   try:
-    distribution("inkcre-ext-local-files")
+    distribution(extension_project)
   except PackageNotFoundError:
     return
   raise RuntimeError("Peer already has the extension before selection")
@@ -94,32 +89,33 @@ def wait_for_boot(
 
 
 def response(client: httpx.Client, method: str, path: str, **kwargs: Any) -> httpx.Response:
-  result = client.request(
+  return client.request(
     method,
     path,
     headers={"Authorization": f"Bearer {create_peer_jwt(os.environ['JWT_SECRET'])}"},
     **kwargs,
   )
-  if result.status_code >= 400 and path != RESOLVER_METHODS:
-    raise RuntimeError(f"{method} {path} returned {result.status_code}: {result.text}")
-  return result
 
 
-def extension_status(result: httpx.Response) -> dict[str, Any]:
-  row = next((row for row in result.json()["extensions"] if row["name"] == EXTENSION), None)
+def extension_status(result: httpx.Response, extension: str) -> dict[str, Any]:
+  if result.status_code >= 400:
+    raise RuntimeError(
+      f"{result.request.url.path} returned {result.status_code}: {result.text}"
+    )
+  row = next((row for row in result.json()["extensions"] if row["name"] == extension), None)
   if row is None:
-    raise RuntimeError(f"Peer did not report {EXTENSION} in management status")
+    raise RuntimeError(f"Peer did not report {extension} in management status")
   return row
 
 
-def check_resolver(client: httpx.Client, expected: int) -> None:
-  actual = response(client, "GET", RESOLVER_METHODS)
+def check_resolver(client: httpx.Client, resolver: str, expected: int) -> None:
+  actual = response(client, "GET", f"/resolvers/{resolver}/methods")
   require(
     actual.status_code == expected,
     f"Resolver returned HTTP {actual.status_code}, expected {expected}",
   )
   if expected == 200:
-    require(bool(actual.json()["methods"]), "Enabled resolver has no callable methods")
+    require(actual.json()["resolver"] == resolver, "Peer returned an unexpected resolver")
 
 
 def main() -> None:
@@ -128,8 +124,12 @@ def main() -> None:
   parser.add_argument("runtime_sha256")
   parser.add_argument("release_version")
   parser.add_argument("extension_sha256")
+  parser.add_argument("extension")
+  parser.add_argument("extension_project")
+  parser.add_argument("resolver")
   args = parser.parse_args()
-  install_runtime(args.runtime_wheel, args.runtime_sha256)
+  install_runtime(args.runtime_wheel, args.runtime_sha256, args.extension_project)
+  extension_path = f"/extensions/{args.extension}"
 
   with (
     TemporaryDirectory(prefix="inkcre-registry-peer-") as directory,
@@ -138,14 +138,15 @@ def main() -> None:
     first_log = Path(directory) / "first.log"
     with peer(first_log) as process:
       wait_for_boot(client, process, first_log, 1)
-      check_resolver(client, 404)
+      check_resolver(client, args.resolver, 404)
       selected = extension_status(
         response(
           client,
           "POST",
-          EXTENSION_PATH + "/selection",
+          extension_path + "/selection",
           json={"distribution": "python", "version": args.release_version},
-        )
+        ),
+        args.extension,
       )
       require(
         selected["distribution"] == "python"
@@ -155,28 +156,30 @@ def main() -> None:
       )
       wait_for_boot(client, process, first_log, 2)
       require(
-        installed_wheel_sha256("inkcre-ext-local-files") == args.extension_sha256,
+        installed_wheel_sha256(args.extension_project) == args.extension_sha256,
         "Peer interpreter did not acquire the exact published wheel",
       )
-      check_resolver(client, 404)
-      enabled = extension_status(response(client, "POST", EXTENSION_PATH + "/enable"))
+      check_resolver(client, args.resolver, 404)
+      enabled = extension_status(
+        response(client, "POST", extension_path + "/enable"), args.extension
+      )
       require(
         enabled["enabled"]
         and enabled["running"]
         and enabled["loaded_version"] == args.release_version,
         "Peer did not load and run the selected release",
       )
-      check_resolver(client, 200)
+      check_resolver(client, args.resolver, 200)
 
     reopened_log = Path(directory) / "reopened.log"
     with peer(reopened_log) as process:
       wait_for_boot(client, process, reopened_log, 1)
-      check_resolver(client, 200)
+      check_resolver(client, args.resolver, 200)
 
   print(
     json.dumps(
       {
-        "extension": EXTENSION,
+        "extension": args.extension,
         "release_version": args.release_version,
         "runtime_sha256": args.runtime_sha256,
         "wheel_sha256": args.extension_sha256,
