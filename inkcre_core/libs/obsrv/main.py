@@ -50,14 +50,3 @@ def get_logger() -> logging.Logger:
   """
   global LOGGER
   return LOGGER
-
-
-def start_obsrv() -> None:
-  """Compatibility entry; the App starts its bound runtime after config admission."""
-
-
-async def close_obsrv() -> None:
-  from .telemetry import close_telemetry
-
-  await close_telemetry()
-  # Core.aclose owns its selected backend and drains it before closing the DB.

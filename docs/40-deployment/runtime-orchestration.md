@@ -98,10 +98,11 @@ starts from an image without Extension wheels and its writable environment is no
 distribution that cannot be resolved, downloaded, applied, or verified prevents that dyno from starting. The separate
 `ready` command and HTTP `/readyz` remain read-only and never provision packages.
 
-The web process starts only after pre-start restoration succeeds. The `scripts/web.py` runner waits for Uvicorn’s graceful
-shutdown and resource cleanup, then replaces itself with a fresh Python process after an environment application.
-The new process reimports installed packages, restores exact enabled selections, and publishes readiness only after
-bootstrap succeeds. If pip application fails, Core keeps the Peer paused, reports the failure in management status,
+Once pre-start restoration succeeds, the container replaces its bootstrap process with `run.py`, the same Uvicorn runner
+used locally. The container binds to `0.0.0.0:$PORT`, defaulting to port 8000. Local runs use the application settings by
+default and accept the same `--host` and `--port` overrides. After an environment application, the runner waits for
+graceful shutdown and replaces itself with the same command line. The new process reimports the installed packages,
+starts the exact enabled selections, and publishes readiness after bootstrap succeeds. If pip application fails, Core keeps the Peer paused, reports the failure in management status,
 and does not claim that dependencies were restored. An operator must repair the environment and restart the process.
 
 Active Agent Turns are ordinary caller-owned asyncio Tasks，not scheduler jobs or deployment work records。The MVP Thread
