@@ -31,21 +31,6 @@ jobs:
   deploy:
     name: Converge Heroku and Neon deployment
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: >-
-          pgvector/pgvector:pg17@sha256:d2ef61f42ef767baa5a1475393303cc235bcd92febd9d7014eddb48b41f3bad0
-        env:
-          POSTGRES_DB: inkcre
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d inkcre"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
       - name: Checkout exact selected commit
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

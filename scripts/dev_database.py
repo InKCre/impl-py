@@ -107,8 +107,11 @@ def _refresh_artifact_state(state: dict[str, Any]) -> None:
   state["contract_revision"] = CONTRACT_REVISION
   state["migration_head"] = get_repository_heads()[0]
   state["source_revision"] = source_revision
-  state["source_fingerprint"] = _source_fingerprint()
-  state["core_image"] = f"inkcre-core-py-development:{source_revision[:12]}"
+  source_fingerprint = _source_fingerprint()
+  state["source_fingerprint"] = source_fingerprint
+  state["core_image"] = (
+    f"inkcre-core-py-development:{state['identity']}-{source_revision[:12]}-{source_fingerprint}"
+  )
 
 
 def _provider_from_state(state: Mapping[str, Any]) -> DatabaseProvider:
@@ -224,7 +227,6 @@ def _new_state(
     "core": available_port(),
     "postgrest": available_port(),
   }
-  source_revision = _source_revision()
   state: dict[str, Any] = {
     "format": STATE_FORMAT,
     "identity": instance,
@@ -232,12 +234,7 @@ def _new_state(
     "project": _project_name(instance),
     "provider": provider.as_dict(),
     "docker": diagnostics.as_dict(),
-    "contract_revision": CONTRACT_REVISION,
-    "migration_head": get_repository_heads()[0],
-    "source_revision": source_revision,
-    "source_fingerprint": _source_fingerprint(),
     "converging": False,
-    "core_image": f"inkcre-core-py-development:{source_revision[:12]}",
     "profile": "development",
     "local_ports": local_ports,
     "remote_ports": None,
@@ -247,6 +244,7 @@ def _new_state(
     },
     "tunnel": {"control_socket": None},
   }
+  _refresh_artifact_state(state)
   credentials: dict[str, str | int] = {
     "format": 1,
     "JWT_SECRET": _local_secret(instance, "jwt"),
