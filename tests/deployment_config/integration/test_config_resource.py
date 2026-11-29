@@ -3,7 +3,6 @@
 from inkcre_core.business.deployment_config import DeploymentConfigService
 
 
-import os
 from contextlib import asynccontextmanager
 import time
 import typing
@@ -24,10 +23,7 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 class ProbeConfig(pydantic.BaseModel):

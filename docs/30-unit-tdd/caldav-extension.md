@@ -89,7 +89,7 @@ Radicale 要求返回 `Last-Modified`，当前使用 DAV 根记录的时间；�
 
 ## 验证依据
 
-`scripts/tests/caldav/` 保留 codec、图适配与事务排查脚本，不纳入默认测试收集或 CI 门槛，也不替代真机验收。按需运行 `pdm run python -m pytest -q scripts/tests/caldav`；数据库脚本要求通过 `INKCRE_TEST_DATABASE_URL` 显式指定已迁移的隔离 PostgreSQL。该目录的 `conftest.py` 复用既有隔离进程环境，禁止加载开发或 preview 的隐式连接。
+`tests/extensions/caldav/` 的离线 codec 用例验证固定格式。发布路由、图适配、条件写入、事务回滚和并发由独占 PostgreSQL 用例验证，可运行 `pdm run test:database tests/extensions/caldav`。macOS／iOS 原生客户端互操作仍按真机验收执行。
 
 这些脚本可辅助检查字段往返、Resolver 读取、ETag 冲突、提交回滚、MOVE、成员并发、凭据撤销，以及共享内容、迁移和引用保留。
 

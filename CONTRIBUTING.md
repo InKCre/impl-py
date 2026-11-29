@@ -28,20 +28,9 @@ Git hook 需要在每个本地 checkout 安装；提交前会执行与 CI 相同
 移动仓库目录后，需要重建含旧绝对路径的虚拟环境入口并重新安装 hook；CI 的完整
 `check` 仍是交付检查依据。
 
-`check` is the same hermetic repository gate used by CI. It verifies the lock and
-requirements export, migration configuration and append-only baseline, Ruff formatting,
-repository lint, static types, and the repository test suite. Use narrower commands while iterating:
+`pdm run check` 与 CI 使用同一套离线门禁，覆盖依赖锁、迁移记录、静态检查、SDK wheel 和离线测试。涉及持久化、迁移或数据库协议的变更，还需执行独占 PostgreSQL 回归。命令、权限和专项验收见 [开发环境](docs/40-deployment/development-environment.md#独占-postgresql-回归)。
 
-```bash
-pdm run format:check
-pdm run lint
-pdm run check:foundation
-```
-
-Verification follows the organization-wide
-[Verification and Test Policy](https://github.com/InKCre/.github/blob/main/TESTING.md). The remaining
-migration, integration, and acceptance suites are repository-local admitted exceptions; they do not
-authorize new unit, schema, helper, mocked-manager, or route tests by analogy.
+测试选择遵循组织的 [验证与测试政策](https://github.com/InKCre/.github/blob/main/TESTING.md)。能够由类型、数据库约束或构建验证直接保证的事实，优先交给对应的机械检查。新增测试应说明它能捕获的可信回归及已有证据留下的缺口。
 
 ## Release intent
 

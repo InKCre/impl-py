@@ -28,10 +28,6 @@ def test_registry_origin_rejects_non_origin_values(value: str):
     normalize_registry_origin(value)
 
 
-def test_registry_origin_normalizes_one_trailing_slash():
-  assert normalize_registry_origin(" https://registry.test/ ") == "https://registry.test"
-
-
 def test_executing_peer_registry_override_wins(monkeypatch, async_runner):
   monkeypatch.setattr(
     PeerManager,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 import uuid
@@ -23,10 +22,7 @@ from extensions.twitter.reconcile import MEDIA_RESOLVER, POST_RESOLVER, USER_RES
 from tests.database import TestSession
 from tests.extensions.runtime_support import publish_extension
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated disposable PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 def _distinct_fixture() -> dict:
@@ -154,8 +150,30 @@ def test_real_http_submit_query_preserves_native_wire_payload(monkeypatch):
   shared_author_survived_cleanup = False
   try:
     with published.client as client:
-      client.cookies.set(SESSION_COOKIE_NAME, token)
       headers = {"Origin": "https://x.com", "X-Tweet-DB-Client": "x-monkey"}
+      query_url = "/twitter/x-monkey/api/v1/archive/query"
+      missing_cookie = client.post(
+        query_url, json={"posts": [simple_post_id]}, headers=headers
+      )
+      assert missing_cookie.status_code == 401
+      client.cookies.set(SESSION_COOKIE_NAME, token)
+      missing_client_header = client.post(
+        query_url, json={"posts": [simple_post_id]}, headers={"Origin": "https://x.com"}
+      )
+      assert missing_client_header.status_code == 400
+      session = client.get("/twitter/x-monkey/api/v1/session")
+      assert session.status_code == 200
+      assert session.json()["authenticated"] is True
+      assert (
+        session.json()["account_url"] == "https://core.example/twitter/x-monkey/account"
+      )
+      assert client.get("/twitter/setup").status_code == 401
+
+      empty_submit = client.post(
+        "/twitter/x-monkey/api/v1/archive/submit", json={"posts": []}, headers=headers
+      )
+      assert empty_submit.status_code == 200, empty_submit.text
+      assert empty_submit.json()["summary"]["total"] == 0
       simple_post = {
         "id": simple_post_id,
         "authorId": shared_author_id,

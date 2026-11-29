@@ -1,7 +1,6 @@
 """Real PostgreSQL proof for shared AI facts and database-owned invariants."""
 
 import datetime
-import os
 import time
 
 import pytest
@@ -19,10 +18,7 @@ from inkcre_core.schemas.ai import (
 )
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 def _cleanup(provider_id: int | None) -> None:

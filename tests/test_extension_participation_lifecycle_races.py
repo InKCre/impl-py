@@ -1,133 +1,148 @@
-"""Intent changes during Extension startup must discard stale runtime candidates."""
+"""A persisted intent change during startup withdraws the real Extension endpoint."""
 
+import asyncio
+from dataclasses import replace
 import uuid
-import typing
 
 import fastapi
+import httpx
 import pytest
 
+from app.business.extension import main as extension_main
+from app.business.extension.distribution import PipDistributionConsumer
 from app.business.extension.errors import ExtensionStateConflictError
-from app.business.extension.main import ExtensionHost
-from app.business.extension.state import (
-  ExtensionParticipation,
-  ExtensionStore,
-  InstalledExtension,
+from app.business.extension.main import ExtensionBase, ExtensionHost
+from app.business.extension.state import ExtensionStateService
+from app.core import CoreMiddleware
+from app.settings import settings
+from inkcre_core import Core, current_core
+from inkcre_core.schemas.peer import PeerModel
+from tests.database import TestSession
+from tests.test_extension_startup_provision import (
+  acquired_distribution,
+  release,
+  ReleaseReader,
 )
 
 
-class ParticipationStore:
-  def __init__(self, participation: ExtensionParticipation) -> None:
-    self.participation = participation
-    self.extension = InstalledExtension(name=participation.name, nickname="Race test")
-
-  async def get(self, _name: str) -> InstalledExtension:
-    return self.extension
-
-  async def get_participation(
-    self, _peer_id: uuid.UUID, _name: str
-  ) -> ExtensionParticipation:
-    return self.participation
-
-  async def list_participations(
-    self, _peer_id: uuid.UUID
-  ) -> tuple[ExtensionParticipation, ...]:
-    return (self.participation,)
-
-  async def set_participation_enabled(
-    self, _peer_id: uuid.UUID, _name: str, enabled: bool
-  ) -> ExtensionParticipation:
-    self.participation = self.participation.model_copy(update={"enabled": enabled})
-    return self.participation
-
-
-class RuntimeCandidate:
-  def __init__(self) -> None:
-    self.closed = False
-    self.released = False
-
-  async def on_close(self) -> None:
-    self.closed = True
-
-  def unpublish(self) -> None:
-    pass
-
-  def unbind(self) -> None:
-    pass
-
-  def release_runtime(self) -> None:
-    self.released = True
-
-  def peer_inbounds(self) -> bool:
-    return False
-
-
-class RuntimeClaim:
-  def __init__(self) -> None:
-    self.released = False
-
-  def release(self) -> None:
-    self.released = True
-
-
-def _participation(peer_id: uuid.UUID) -> ExtensionParticipation:
-  return ExtensionParticipation(
-    name="inkcre/race-test",
-    peer_id=peer_id,
-    distribution="python",
-    version="1.2.3",
-    enabled=False,
-  )
-
-
-@pytest.mark.parametrize("startup_restore", [False, True])
+@pytest.mark.database
+@pytest.mark.parametrize("startup_restore", [False, True], ids=["enable", "restore"])
 def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
   async_runner, monkeypatch, startup_restore: bool
 ):
-  peer_id = uuid.uuid4()
-  store = ParticipationStore(_participation(peer_id))
-  host = ExtensionHost(store=typing.cast(ExtensionStore, store))
-  candidate = RuntimeCandidate()
-  claim = RuntimeClaim()
-  running = type(
-    "RunningCandidate",
-    (),
-    {
-      "name": store.participation.name,
-      "version": "1.2.3",
-      "extension_class": candidate,
-      "claim": claim,
-    },
-  )()
-  start_observed_enabled = False
+  peer = uuid.uuid4()
+  extension_id = f"race{peer.hex}"
+  name = f"inkcre/{extension_id}"
+  probe = f"/{extension_id}/probe"
+  version = "1.2.3"
+  candidate_release = release(name, version)
+  acquired = acquired_distribution(candidate_release)
+  host = ExtensionHost(
+    release_client=ReleaseReader({(name, version): candidate_release}),
+    distribution_consumer=PipDistributionConsumer("https://registry.example"),
+  )
+  store = ExtensionStateService()
+  core = Core(settings.database_url, options=replace(current_core().options, peer_id=peer))
+  app = fastapi.FastAPI()
+  app.add_middleware(CoreMiddleware, core=core)
 
-  async def start(_app, _extension, selection):
-    nonlocal start_observed_enabled
-    start_observed_enabled = store.participation.enabled
-    host.running[selection.name] = running
-    host._loaded_versions[selection.name] = selection.version
-    # Model a concurrent disable while Extension initialization is awaiting.
-    store.participation = store.participation.model_copy(update={"enabled": False})
-    return running
+  async def scenario():
+    published, finish_startup = asyncio.Event(), asyncio.Event()
 
-  typing.cast(typing.Any, host)._start = start
+    class Candidate(ExtensionBase, ext_id=extension_id):
+      @classmethod
+      def api_dependencies(cls) -> list:
+        return []
 
-  if startup_restore:
-    store.participation = store.participation.model_copy(update={"enabled": True})
+      @classmethod
+      def _register_apis(cls, router: fastapi.APIRouter) -> None:
+        @router.get("/probe")
+        async def get_probe():
+          return {"ready": True}
+
+      @classmethod
+      async def on_start_async(cls, app) -> None:
+        await super().on_start_async(app)
+        published.set()
+        await finish_startup.wait()
+
+    class LocalDistributionModules:
+      def __init__(self, installed) -> None:
+        assert installed is acquired
+
+      def load(self, _base):
+        return Candidate
+
+      def assert_origins(self) -> None:
+        pass
+
+    # Replace Registry and installed-module discovery; keep Host startup, Core
+    # transactions, runtime resource claims and route publication real.
     monkeypatch.setattr(
-      "app.business.extension.main.PeerManager.get_current_peer_ref",
-      lambda: peer_id,
+      extension_main.AcquiredDistribution, "discover", lambda *_: acquired
     )
-    async_runner.run(host.start_enabled(fastapi.FastAPI()))
-  else:
-    with pytest.raises(ExtensionStateConflictError, match="changed while startup"):
-      async_runner.run(
-        host.enable(store.participation.name, peer_id=peer_id, app=fastapi.FastAPI())
-      )
+    monkeypatch.setattr(extension_main, "DistributionModules", LocalDistributionModules)
 
-  assert start_observed_enabled
-  assert not store.participation.enabled
-  assert store.participation.version == "1.2.3"
-  assert host.running == {}
-  assert candidate.closed is True
-  assert candidate.released is True
-  assert claim.released is True
+    with core.bind():
+      before_install = await host.status(peer, name)
+      assert before_install.peer_id == peer
+      assert before_install.supported_distributions == ("python",)
+      assert before_install.extensions == ()
+      await store.ensure(name, "Race test")
+      (installed,) = (await host.status(peer, name)).extensions
+      assert installed.name == name
+      assert installed.distribution is None and installed.version is None
+      assert not installed.enabled and not installed.running
+
+      await store.select_participation(peer, name, "python", version)
+      if startup_restore:
+        await store.set_participation_enabled(peer, name, True)
+      try:
+        async with httpx.AsyncClient(
+          transport=httpx.ASGITransport(app=app), base_url="http://race.test"
+        ) as client:
+          assert (await client.get(probe)).status_code == 404
+          startup = asyncio.create_task(
+            host.start_enabled(app)
+            if startup_restore
+            else host.enable(name, peer_id=peer, app=app)
+          )
+          try:
+            await asyncio.wait_for(published.wait(), 5)
+            assert (await client.get(probe)).json() == {"ready": True}
+            # An independent DB operation commits the intent while this task is waiting.
+            await store.set_participation_enabled(peer, name, False)
+          finally:
+            finish_startup.set()
+            if startup_restore:
+              await startup
+            else:
+              with pytest.raises(
+                ExtensionStateConflictError, match="changed while startup"
+              ):
+                await startup
+          assert (await client.get(probe)).status_code == 404
+          selection = await store.get_participation(peer, name)
+          assert (
+            selection is not None and not selection.enabled and selection.version == version
+          )
+          # A later enable must acquire the same runtime claim and publish again.
+          await host.enable(name, peer_id=peer, app=app)
+          assert (await client.get(probe)).json() == {"ready": True}
+      finally:
+        await host.disable(name, peer_id=peer)
+        await store.remove_participation(peer, name)
+        await store.uninstall(name)
+
+  with TestSession() as session:
+    session.add(PeerModel(id=peer, name="startup-race-test"))
+    session.commit()
+  try:
+    async_runner.run(scenario())
+  finally:
+    async_runner.run(core.aclose())
+    with TestSession() as session:
+      row = session.get(PeerModel, peer)
+      if row is not None:
+        session.delete(row)
+      session.commit()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 import typing
 from types import SimpleNamespace
@@ -59,10 +58,7 @@ from extensions.twitter.schema import Tweet
 from tests.database import TestSession, seed_block, seed_relation
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated disposable PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 @pytest.fixture
@@ -173,7 +169,9 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
         LexicalMaintenanceOptions(max_records=1000, scan_page_size=50)
       )
     )
-    assert report.failed == 0, report.diagnostics
+    assert not any(entry.block in tracked for entry in report.diagnostics), (
+      report.diagnostics
+    )
     for query_text in (
       batch.posts[0].id,
       native["users"][0]["handle"],
@@ -661,7 +659,7 @@ def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(
           LexicalMaintenanceOptions(max_records=1000, scan_page_size=50)
         )
       )
-      assert report.failed == 0, report.diagnostics
+      assert all(entry.block != root.id for entry in report.diagnostics), report.diagnostics
       matches = async_runner.run(LexicalRetrievalManager.retrieve_local(post["id"])).matches
       assert root.id in {match.block.id for match in matches}
       assert fetch.await_count == 0

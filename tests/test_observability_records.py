@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,14 +10,15 @@ import fastapi
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy.dialects import postgresql
+from sqlalchemy import delete
 
-from inkcre_core import Core
+from inkcre_core import Core, current_core
 from inkcre_core.libs.obsrv.backends import (
   LokiBackend,
   PostgreSQLBackend,
   ObservabilityUnavailable,
 )
+from inkcre_core.libs.obsrv.log_record import LogModel
 from inkcre_core.libs.obsrv.records import (
   ObservationQuery,
   ObservationRecord,
@@ -179,44 +181,74 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
   async_runner.run(scenario())
 
 
+@pytest.mark.database
 def test_postgresql_preserves_legacy_job_association_and_filters_before_limit(async_runner):
-  session = MagicMock()
-  session.execute = AsyncMock(return_value=MagicMock())
-  session.execute.return_value.scalars.return_value.all.return_value = [
-    SimpleNamespace(
-      id=8,
-      timestamp=NOW,
-      severity_number=17,
-      severity_text="ERROR",
-      body="historical body",
-      trace_id="job.12",
-      span_id=None,
-      attributes={"legacy": {"nested": True}},
-    )
-  ]
-  sessions = MagicMock()
-  sessions.return_value.__aenter__.return_value = session
+  job = (uuid.uuid4().int % 10**12) + 1
+  trace = f"job.{job}"
+  marker = f"observability-{uuid.uuid4().hex}"
+  historical_attributes = {"legacy": {"nested": True}}
 
   async def scenario():
+    sessions = current_core().sessions
     backend = PostgreSQLBackend(sessions)
-    page = await backend.query(
-      ObservationQuery(
-        since=NOW - timedelta(seconds=1),
-        until=NOW + timedelta(seconds=1),
-        job_id=12,
-        text="100%",
-        severity_min=13,
-        limit=1,
+    async with sessions.begin() as session:
+      legacy = LogModel(
+        timestamp=NOW,
+        severity_number=17,
+        severity_text="ERROR",
+        body=f"{marker} 100% transferred",
+        trace_id=trace,
+        attributes=historical_attributes,
       )
-    )
-    statement = session.execute.call_args.args[0]
-    compiled = statement.compile(dialect=postgresql.dialect())
-    assert "job.12" in compiled.params.values()
-    assert "%100\\%%" in compiled.params.values()
-    assert str(compiled).index("WHERE") < str(compiled).index("LIMIT")
-    assert page.records[0].id == "pg.8"
-    assert page.records[0].kind == "log" and page.records[0].event_name is None
-    assert page.records[0].attributes == {"legacy": {"nested": True}}
+      session.add(legacy)
+      await session.flush()
+      legacy_id = legacy.id
+    try:
+      # Each newer event violates a different predicate. Taking the top row first
+      # would hide a historical hit; a LIKE wildcard would admit the wrong body.
+      await backend.write(
+        [
+          ObservationRecord(
+            timestamp=NOW + timedelta(microseconds=offset),
+            severity_number=severity,
+            body=f"{marker} {body}",
+            trace_id=marker,
+            attributes={"inkcre.job.id": candidate_job},
+          )
+          for offset, (candidate_job, body, severity) in enumerate(
+            (
+              (job + 1, "100% wrong job", 17),
+              (job, "1000 wrong text", 17),
+              (job, "100% wrong severity", 9),
+            ),
+            start=1,
+          )
+        ]
+      )
+      page = await backend.query(
+        ObservationQuery(
+          since=NOW - timedelta(seconds=1),
+          until=NOW + timedelta(seconds=1),
+          job_id=job,
+          text=f"{marker} 100%",
+          severity_min=13,
+          limit=1,
+        )
+      )
+      assert [(row.id, row.body) for row in page.records] == [
+        (f"pg.{legacy_id}", f"{marker} 100% transferred")
+      ]
+      assert not page.truncated
+      record = page.records[0]
+      assert record.kind == "log" and record.event_name is None
+      assert record.attributes == historical_attributes
+    finally:
+      from sqlmodel import col
+
+      async with sessions.begin() as session:
+        await session.execute(
+          delete(LogModel).where(col(LogModel.trace_id).in_((trace, marker)))
+        )
 
   async_runner.run(scenario())
 

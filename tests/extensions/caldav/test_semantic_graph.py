@@ -31,7 +31,9 @@ from extensions.caldav.schema import (
   ResourceContent,
 )
 from tests.database import TestSession
-from scripts.tests.caldav.test_dav_graph import dav, pytestmark, create_calendar  # noqa: F401
+from tests.extensions.caldav.test_dav_graph import create_calendar, dav  # noqa: F401
+
+pytestmark = pytest.mark.database
 
 PHOTO = base64.b64decode(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQXpAHAAIbATIqos84AAAAAElFTkSuQmCC"

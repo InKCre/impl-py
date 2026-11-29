@@ -1,7 +1,6 @@
 """HTTP/graph integration protects conditional writes and native DAV round trips."""
 
 from concurrent.futures import ThreadPoolExecutor
-import os
 from threading import Barrier
 from uuid import uuid4
 import xml.etree.ElementTree as ET
@@ -17,10 +16,7 @@ from extensions.caldav import Extension
 from extensions.caldav.schema import CALENDAR, GraphContent
 from tests.extensions.runtime_support import publish_extension
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 PASSWORD = "caldav-integration-test-" + uuid4().hex
 

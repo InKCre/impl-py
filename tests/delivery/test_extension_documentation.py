@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 
-AUTOMATION = Path(__file__).parents[1] / "automation"
+AUTOMATION = Path(__file__).parents[2] / "scripts/automation"
 
 
 @pytest.mark.parametrize("distribution", ["python", "module_federation"])
