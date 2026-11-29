@@ -135,6 +135,12 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
       archive.read(f"{dist_info_directory}/entry_points.txt").decode("utf-8")
     )
     module, _, class_name = project.entry_object.partition(":")
+    runtime_id = project.coordinate.partition("/")[2]
+    if project.entry_name.replace("_", "-") != runtime_id:
+      raise ValueError(
+        f"wheel entry point {project.entry_name!r} does not represent "
+        f"the runtime identity {runtime_id!r}"
+      )
     module_parts = module.split(".")
     if module_parts[:2] != ["extensions", project.entry_name]:
       raise ValueError(
@@ -160,10 +166,10 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
       raise ValueError(
         f"{project.entry_object} must declare its literal ExtensionBase ext_id"
       )
-    if declared_id.value != project.entry_name:
+    if declared_id.value != runtime_id:
       raise ValueError(
         f"{project.entry_object} declares ext_id {declared_id.value!r}, "
-        f"but the wheel entry point is {project.entry_name!r}"
+        f"but {project.coordinate!r} requires {runtime_id!r}"
       )
 
   if canonicalize_name(metadata["Name"]) != canonicalize_name(project.project):
