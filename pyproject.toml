@@ -98,6 +98,16 @@ format = "ruff format ."
 "format:check" = "ruff format --check ."
 typecheck = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no"
 test = "python -m pytest -q"
+"test:s3" = { shell = """
+set -eu
+version=v1.3.0
+directory="$PWD/.runtime/gofakes3/$version"
+if [ ! -x "$directory/gofakes3" ]; then
+  command -v go >/dev/null || { printf '%s\\n' 'Go 1.24+ is required to build gofakes3 on the first run.' >&2; exit 1; }
+  GOBIN="$directory" go install "github.com/johannesboyne/gofakes3/cmd/gofakes3@$version"
+fi
+INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
+""" }
 "test:database" = "bash scripts/automation/repository_check.sh database-tests"
 "test:acceptance" = "python -m pytest -q -m acceptance tests/semantic_retrieval/acceptance"
 "test:organization-acceptance" = "python -m pytest -q -s tests/organization/acceptance/test_black_box.py"

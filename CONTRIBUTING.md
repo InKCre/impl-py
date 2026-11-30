@@ -43,6 +43,14 @@ Verification follows the organization-wide
 migration, integration, and acceptance suites are repository-local admitted exceptions; they do not
 authorize new unit, schema, helper, mocked-manager, or route tests by analogy.
 
+### 本地 S3 回归
+
+```bash
+pdm run test:s3
+```
+
+首次运行用 Go 1.24 或更新版本安装锁定的 [gofakes3](https://github.com/johannesboyne/gofakes3)，随后复用工作树下 `.runtime/gofakes3/` 中的可执行文件。测试会启动一个只监听回环地址的内存 bucket，结束时关闭。它验证 S3 驱动的读写、轮换 ETag 后拒绝覆盖和删除，无需 PostgreSQL 或云端凭据。SigV4 签名校验和浏览器跨域由实际 S3 兼容服务的联调覆盖。
+
 ## Release intent
 
 Core, `cli/`, and each first-party Extension are independent release projects. A feature pull request that
