@@ -1,5 +1,6 @@
 """Run API Service."""
 
+import argparse
 import asyncio
 import contextlib
 import datetime
@@ -12,9 +13,10 @@ import uvicorn
 from fastapi.responses import JSONResponse
 
 # Setup logging
-from inkcre_core.libs.obsrv.main import close_obsrv, setup_obsrv, start_obsrv
+from inkcre_core.libs.obsrv.main import setup_obsrv
 
 from app.settings import settings
+from app.access_log import access_log_config
 
 logger = setup_obsrv(settings.obsrv)
 # Setup logging end
@@ -94,18 +96,9 @@ from app.runtime import (
 from app.scheduler import drain_scheduler, scheduler, start_scheduler, with_trace_id
 
 
-_CURRENT_SERVER: uvicorn.Server | None = None
 _REQUEST_CONDITION = asyncio.Condition()
 _PEER_EXECUTION_OPEN = True
 _ACTIVE_PEER_REQUESTS = 0
-
-
-def _request_uvicorn_exit() -> None:
-  if _CURRENT_SERVER is not None:
-    _CURRENT_SERVER.should_exit = True
-
-
-configure_process_restart(_request_uvicorn_exit)
 
 
 async def pause_peer_execution() -> None:
@@ -259,7 +252,6 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: fastapi.FastAPI):
-  start_obsrv()
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   bootstrap_task = asyncio.create_task(bootstrap_when_database_is_ready(app))
@@ -285,10 +277,7 @@ async def lifespan(app: fastapi.FastAPI):
       if runtime_was_ready:
         await PeerManager.clear_self_lease()
     finally:
-      try:
-        await close_obsrv()
-      finally:
-        await CORE.aclose()
+      await CORE.aclose()
 
 
 api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)
@@ -393,14 +382,28 @@ core_router.include_router(telemetry_router)
 core_router.include_router(observability_router)
 api_app.include_router(core_router)
 
+
+async def serve(host: str, port: int) -> None:
+  server = uvicorn.Server(
+    uvicorn.Config(api_app, host=host, port=port, log_config=access_log_config())
+  )
+
+  def request_exit() -> None:
+    server.should_exit = True
+
+  configure_process_restart(request_exit)
+  await server.serve()
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--host", default=settings.host)
+  parser.add_argument("--port", type=int, default=settings.port)
+  args = parser.parse_args()
+  asyncio.run(serve(args.host, args.port))
+  if process_restart_requested():
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 if __name__ == "__main__":
-
-  async def serve() -> None:
-    global _CURRENT_SERVER
-    config = uvicorn.Config(api_app, host=settings.host, port=settings.port)
-    _CURRENT_SERVER = uvicorn.Server(config)
-    await _CURRENT_SERVER.serve()
-    if process_restart_requested():
-      os.execv(sys.executable, [sys.executable, *sys.argv])
-
-  asyncio.run(serve())
+  main()

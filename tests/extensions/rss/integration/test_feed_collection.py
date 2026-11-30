@@ -7,7 +7,6 @@ from tests.database import read_block, read_relations
 
 
 import asyncio
-import os
 from pathlib import Path
 from unittest import mock
 
@@ -47,10 +46,7 @@ from extensions.rss.schema import (
 )
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 ASSETS = Path(__file__).parents[3] / "assets" / "semantic-content"
 

@@ -99,25 +99,26 @@ pdm run check
 pdm run dev
 ```
 
-`doctor` and `check` do not start the application or connect to a database. The full
-repository contract checks tool versions, lock/export consistency, migration integrity,
-formatting, lint, settings isolation, and the complete unit-test suite.
+`pdm run check` 是本地与 CI 共用的离线入口。它检查锁文件、迁移完整性、格式、lint、类型、SDK wheel 隔离导入及离线用例，不启动应用或连接数据库。测试进程在导入应用前禁用 dotenv。
 
-格式与 lint 的范围由 `ruff.toml` 拥有，覆盖正式源码、测试与脚本。`tasks/` 是临时实验材料，`.agents/` 是独立维护的技能；二者不参与产品门禁。成为正式验证步骤的实验应迁入 `scripts/` 或 `tests/`。已发布迁移保持不可变；独立 CLI 使用 `pdm run --project cli check` 及自己的 CI。pre-commit 的格式与 lint 钩子复用 `pdm run format:check` 和 `pdm run lint`，CI 的完整入口仍为 `pdm run check`。
-
-Use narrower read-only checks while iterating:
+格式与 lint 的范围由 `ruff.toml` 拥有，覆盖正式源码、测试与脚本。成为正式验证步骤的实验应迁入 `scripts/` 或 `tests/`。独立 CLI 使用 `pdm run --project cli check`。pre-commit 的格式、lint、类型与自动化脚本钩子复用 PDM 入口。可以执行下列命令缩小反馈范围。
 
 ```bash
 pdm run check:foundation
 pdm run format:check
 pdm run lint
-pdm run test
-svc dev status database --repo . --json
-pdm run dev:database ready
+pdm run typecheck
+pdm run test path/to/test_file.py
+pdm run check:extension-wheels
 ```
 
-The test harness disables dotenv before application imports. Repository checks do not read a
-developer `.env` or use its database and API credentials.
+### 独占 PostgreSQL 回归
+
+`pdm run test:database` 使用用例上的 `pytest.mark.database` 选择无需真实 AI、IMAP 或其他外部服务的 PostgreSQL 场景。CI 先在临时 pgvector 服务上运行 `pdm run db:init --profile development`，再执行同一个入口。入口要求同时提供 `INKCRE_TEST_DATABASE_URL`（`inkcre_core` 角色）与 `MIGRATION_DATABASE_URL`（同一集群的迁移所有者，需有建库权限），缺少任一立即报错。
+
+仅使用已迁移且可以丢弃的集群。场景会清空表，并借助随机命名的临时数据库验证已保留的历史迁移与回退。需要聚焦某个边界时，在入口后加测试路径，例如 `pdm run test:database tests/extensions/twitter/archive`。
+
+依赖真实 AI、IMAP 或公开 Feed 的验收由 `pytest.mark.acceptance` 标记，按对应能力的专项说明运行。用例依赖独占 PostgreSQL 或真实外部资源时，应在其所在模块或函数标明要求，避免由 CI 的路径清单维护两份选择逻辑。
 
 ## Required Environment Variables
 
@@ -154,14 +155,6 @@ Credentialed semantic-quality acceptance is explicit and separate from the ordin
 `INKCRE_ACCEPTANCE_AI_API_KEY`, optional `INKCRE_ACCEPTANCE_AI_BASE_URL`, exact embedding/chat model IDs and an explicitly
 selected migrated `INKCRE_TEST_DATABASE_URL`; see the local Semantic Retrieval Unit TDD for the command and pass/fail
 authority.
-
-`pdm run test:database` 是无需真实 AI／IMAP 服务的 PostgreSQL 业务回归入口，具体场景清单由
-`scripts/automation/repository_check.sh` 拥有。它要求显式 `INKCRE_TEST_DATABASE_URL`；未设置时直接失败，
-不会将整组 skip 当作通过。数据库必须已经迁移且可丢弃：场景包含清空数据、事务回滚和迁移往返验证，
-不能连接共享开发库、Preview 或生产。Memos 迁移场景还要求该独占 PostgreSQL 的 `MIGRATION_DATABASE_URL`
-具有创建数据库权限；它建立随机命名的历史数据库，只往返附件所属 revision，并在结束后删除该数据库。
-这保留实际 migration 编排和应用下载读回，不会回退当前业务测试库或声称验证了整条历史 downgrade 链。
-CI 在自身临时 PostgreSQL service 上先初始化再执行这一组；外部服务和真实凭据验收继续由各自专项入口负责。
 
 ## Database Branch Workflow In CI
 

@@ -1,6 +1,5 @@
 """在明确选择的开发数据库验证既有词法维护与检索，无源站访问。"""
 
-import os
 from uuid import uuid4
 
 import pytest
@@ -13,10 +12,7 @@ from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected disposable PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 def test_existing_maintenance_indexes_saved_bilibili_text(async_runner):

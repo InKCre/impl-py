@@ -106,7 +106,7 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
     (["tests/a.py", "tests/b.py"], 2, None, "false"),
     (["tests/a.py", "app/main.py"], 2, None, "true"),
     (["tests/a.py"], 1, "rename-from-app", "true"),
-    (["scripts/tests/a.py"], 1, None, "true"),
+    (["scripts/source.py"], 1, None, "true"),
     (["tests/a.py"], 3001, None, "true"),
     (["tests/a.py"], 1, "head", "true"),
     (["tests/a.py"], 1, "base", "true"),

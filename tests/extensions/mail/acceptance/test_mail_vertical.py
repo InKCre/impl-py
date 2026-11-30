@@ -54,7 +54,7 @@ from extensions.mail.source import Source
 from .imap_harness import DovecotHarness
 
 
-pytestmark = [pytest.mark.acceptance, pytest.mark.integration]
+pytestmark = [pytest.mark.acceptance, pytest.mark.usefixtures("job_execution")]
 
 CORPUS = Path(__file__).parent / "corpus"
 MAIL_SOURCE_TYPE = f"{Source.__module__}.{Source.__qualname__}"
@@ -86,7 +86,7 @@ def _reset_acceptance_database() -> None:
         "TRUNCATE TABLE "
         "inkcre.crons, inkcre.jobs, inkcre.relation_embeddings, "
         "inkcre.block_embeddings, inkcre.relations, inkcre.sources, "
-        "inkcre.storage_blobs, inkcre.blocks RESTART IDENTITY CASCADE"
+        "inkcre.storage_blobs, inkcre.blocks CASCADE"
       )
     )
     extension = db.get(ExtensionModel, "inkcre/mail")

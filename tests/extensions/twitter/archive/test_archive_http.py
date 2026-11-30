@@ -14,9 +14,7 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.database_contract.constants import JWT_ALGORITHM
 from app.middleware import create_peer_jwt
 from app.settings import Settings, settings
-from extensions.twitter import archive_http, archive_session
-from extensions.twitter.archive_schema import QueryResponse, SubmitResponse, SubmitSummary
-from tests.extensions.runtime_support import publish_extension
+from extensions.twitter import archive_session
 
 
 @pytest.fixture
@@ -27,7 +25,6 @@ def archive_client(monkeypatch):
   monkeypatch.setattr(PeerManager, "get_current_config_async", current_config)
   app = FastAPI()
   app.include_router(archive_session.router, prefix="/twitter/x-monkey")
-  app.include_router(archive_http.router, prefix="/twitter/x-monkey")
   return TestClient(app, base_url="https://core.example")
 
 
@@ -233,62 +230,6 @@ def test_disconnect_is_limited_to_core_origin_and_clears_the_cookie(archive_clie
   assert "Max-Age=0" in cookie
 
 
-def test_query_requires_client_headers_and_session_cookie(archive_client, monkeypatch):
-  async def query(body):
-    assert body.posts == ["9007199254740993"]
-    return QueryResponse(users=[], posts=[], media=[])
-
-  monkeypatch.setattr(archive_http, "query_archive", query)
-  response = archive_client.post(
-    "/twitter/x-monkey/api/v1/archive/query",
-    json={"posts": ["9007199254740993"]},
-    headers={
-      "X-Tweet-DB-Client": "x-monkey",
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={_session_cookie()}",
-      "Origin": "https://x.com",
-    },
-  )
-  assert response.status_code == 200
-
-  no_cookie = archive_client.post(
-    "/twitter/x-monkey/api/v1/archive/query",
-    json={"posts": ["1"]},
-    headers={"X-Tweet-DB-Client": "x-monkey", "Origin": "https://x.com"},
-  )
-  assert no_cookie.status_code == 401
-
-  no_client_header = archive_client.post(
-    "/twitter/x-monkey/api/v1/archive/query",
-    json={"posts": ["1"]},
-    headers={"Cookie": f"{archive_session.SESSION_COOKIE_NAME}={_session_cookie()}"},
-  )
-  assert no_client_header.status_code == 400
-
-
-def test_submit_passes_validated_batch_to_native_protocol(archive_client, monkeypatch):
-  async def submit(batch):
-    assert batch.model_dump(exclude_unset=True) == {"posts": []}
-    return SubmitResponse(
-      summary=SubmitSummary(accepted=0, unchanged=0, partial=0, failed=0, total=0),
-      users=[],
-      posts=[],
-      media=[],
-    )
-
-  monkeypatch.setattr(archive_http, "submit_archive", submit)
-  response = archive_client.post(
-    "/twitter/x-monkey/api/v1/archive/submit",
-    json={"posts": []},
-    headers={
-      "X-Tweet-DB-Client": "x-monkey",
-      "Cookie": f"{archive_session.SESSION_COOKIE_NAME}={_session_cookie()}",
-      "Origin": "chrome-extension://abcdefghijklmnop",
-    },
-  )
-  assert response.status_code == 200
-  assert response.json()["summary"]["total"] == 0
-
-
 def test_session_does_not_renew_for_no_cors_subresource(archive_client):
   response = archive_client.get(
     "/twitter/x-monkey/api/v1/session",
@@ -299,30 +240,3 @@ def test_session_does_not_renew_for_no_cors_subresource(archive_client):
   )
   assert response.status_code == 403
   assert "set-cookie" not in response.headers
-
-
-def test_extension_publishes_claimed_archive_routes(monkeypatch):
-  from extensions.twitter import Extension
-  from inkcre_core.business.source import SourceManager
-
-  async def sync_source_types():
-    return None
-
-  async def current_config():
-    return SimpleNamespace(http_public_base_url="https://core.example")
-
-  monkeypatch.setattr(SourceManager, "sync_source_types_async", sync_source_types)
-  monkeypatch.setattr(PeerManager, "get_current_config_async", current_config)
-
-  published = publish_extension(Extension)
-  try:
-    published.client.cookies.set(archive_session.SESSION_COOKIE_NAME, _session_cookie())
-    response = published.client.get("/twitter/x-monkey/api/v1/session")
-    assert response.status_code == 200
-    assert response.json()["authenticated"] is True
-    assert response.json()["account_url"] == "https://core.example/twitter/x-monkey/account"
-
-    core_endpoint = published.client.get("/twitter/setup")
-    assert core_endpoint.status_code == 401
-  finally:
-    published.unpublish()

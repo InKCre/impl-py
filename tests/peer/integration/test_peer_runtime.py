@@ -3,7 +3,6 @@
 from dataclasses import replace
 from inkcre_core import current_core
 import datetime
-import os
 import time
 import uuid
 
@@ -16,10 +15,7 @@ from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, PeerModel
 from app.version import APPLICATION_VERSION
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 CAPABILITY = "core.peer.integration.v1"
 

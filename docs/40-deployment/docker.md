@@ -21,7 +21,7 @@ operational helpers:
 The service has no entry point and defaults to `python scripts/container.py web`, which keeps
 Heroku's shell-based `CMD` behavior explicit. Call other supported commands with the full prefix:
 
-- `python scripts/container.py web`: start Uvicorn on `0.0.0.0:$PORT`
+- `python scripts/container.py web`: restore enabled Extensions, then run `run.py --host 0.0.0.0 --port "$PORT"`
 - `python scripts/container.py db <command>`: run the explicit lifecycle surface documented in
   [database-contract.md](database-contract.md)
 - `python scripts/container.py ready`: compatibility entry point for runtime-profile readiness
@@ -50,6 +50,20 @@ copies one static BusyBox executable from a separately digest-pinned official im
 uses it only as the entry-point interpreter. JWT and database configuration remain runtime
 inputs.
 
+## Local candidate image
+
+Run `pdm run core:candidate` in the Python worktree to build the same schema-bearing
+service used by artifact publication. The build snapshots Git-tracked files, including dirty
+edits and staged additions. If a source file would be omitted because it is untracked, the
+command lists it and stops. The command writes build logs
+to stderr and one JSON receipt to stdout. The receipt identifies the immutable image, Docker
+daemon, source snapshot and embedded database contract. For a dirty worktree the source
+identifier is a local Git snapshot object.
+
+The command owns its schema-export database and Docker network. It leaves the candidate on the
+selected Docker daemon for consumers to run. From `impl-ts`, use
+`pnpm test:e2e:core <path-to-impl-py-worktree>` to build and consume it in one command.
+
 ## Local Compose
 
 `docker-compose.yml` defines the canonical local and SSH-transported topology:
@@ -65,7 +79,9 @@ Start the stack:
 docker compose up --build
 ```
 
-The canonical agent-friendly entry point is `svc dev ensure database --repo . --json`.
+The canonical entry point is `svc dev ensure database --repo . --json`. Its image tag includes
+the worktree instance and source fingerprint, so parallel worktrees at the same Git commit
+have independent images as well as independent networks and volumes.
 Override direct-Compose ports with `POSTGRES_PORT`, `CORE_PORT`, and `POSTGREST_PORT`. Set
 `INKCRE_COMPOSE_PROJECT_NAME` to give each worktree or agent a separate network and volume:
 
@@ -92,6 +108,12 @@ secrets.
   readiness before sending traffic
 
 ## CI Evidence
+
+Core pull requests that change the shared database delivery path run Web and WebExt against
+the exact Core PR head. The [browser consumer pin](../../release/browser-consumer.ref) selects
+the TypeScript checkout. Update that pin in the Core PR for a coordinated change. The job
+summary identifies both commits, so a follow-up TypeScript change needs a new pin to qualify
+the new pair.
 
 The artifact job in `.github/workflows/ci.yml` builds the source image and PostgREST, then proves
 the full fresh-database chain: duplicate init, JSON readiness, negative drift cases, the

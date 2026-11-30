@@ -1,1 +1,0 @@
-"""Isolated asynchronous telemetry persistence."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import configparser
 from email.parser import BytesParser
 import json
@@ -133,6 +134,43 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
     entry_points.read_string(
       archive.read(f"{dist_info_directory}/entry_points.txt").decode("utf-8")
     )
+    module, _, class_name = project.entry_object.partition(":")
+    runtime_id = project.coordinate.partition("/")[2]
+    if project.entry_name.replace("_", "-") != runtime_id:
+      raise ValueError(
+        f"wheel entry point {project.entry_name!r} does not represent "
+        f"the runtime identity {runtime_id!r}"
+      )
+    module_parts = module.split(".")
+    if module_parts[:2] != ["extensions", project.entry_name]:
+      raise ValueError(
+        f"wheel entry point {project.entry_name!r} must live in "
+        f"extensions.{project.entry_name}, got {module!r}"
+      )
+    module_path = "/".join(module_parts)
+    sources = [
+      path for path in (f"{module_path}.py", f"{module_path}/__init__.py") if path in names
+    ]
+    if len(sources) != 1:
+      raise ValueError(f"expected one wheel module for {project.entry_object}")
+    tree = ast.parse(archive.read(sources[0]), filename=sources[0])
+    declarations = [
+      keyword.value
+      for definition in tree.body
+      if isinstance(definition, ast.ClassDef) and definition.name == class_name
+      for keyword in definition.keywords
+      if keyword.arg == "ext_id"
+    ]
+    declared_id = declarations[0] if len(declarations) == 1 else None
+    if not isinstance(declared_id, ast.Constant) or not isinstance(declared_id.value, str):
+      raise ValueError(
+        f"{project.entry_object} must declare its literal ExtensionBase ext_id"
+      )
+    if declared_id.value != runtime_id:
+      raise ValueError(
+        f"{project.entry_object} declares ext_id {declared_id.value!r}, "
+        f"but {project.coordinate!r} requires {runtime_id!r}"
+      )
 
   if canonicalize_name(metadata["Name"]) != canonicalize_name(project.project):
     raise ValueError("wheel Project Name differs from pyproject")
