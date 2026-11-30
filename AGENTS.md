@@ -1,58 +1,31 @@
 # InKCre Python Implementation
 
-The InKCre implemented in Python. Owns the authoritative database schema and migrations, hosts `inkcre-cli`, and ships Python-implemented first-party extensions.
+本仓交付 Python SDK、HTTP Peer、CLI 及第一方 Python 扩展，拥有数据库 schema 与迁移。
 
 ## Mental Model
 
-InKCre is a system of heterogeneous peers sharing one info-base. Peers differ in runtime capability, not in authority: no fixed frontend/backend hierarchy exists.
+所有已准入的 Peer 共用一个信息库和数据库协议。Peer 可以提交 Job，也可以领取自己有能力执行的工作。采集、整理和应用各有职责；共享信息和业务状态在执行者停机后仍然存在。
 
-A single admitted database protocol carries both deployment state and persisted information. Every authenticated peer can operate the full protocol surface, submit jobs, and claim work it can execute. `impl-py` owns the authoritative database schema and migrations; that does not make it a controller of other peers.
-
-Collection, organization, and application are three distinct activities around shared information. Information and business state do not belong to any executing node and do not disappear when a node stops.
-
-Extensions add capabilities to the peer they run on. Different Distributions of the same extension participate in the shared system under one business and data contract; no Distribution is the "central" implementation.
-
-Before choosing a design, identify shared state, business contracts, and each participant's capability. Then pick direct read/write, job execution, or peer delegation. The authoritative model is in [unit topology](docs/_shared/20-product-tdd/unit-topology.md), [system state and authority](docs/_shared/20-product-tdd/system-state-and-authority.md), and the [knowledge capability contract](docs/_shared/20-product-tdd/knowledge-capability-contract.md).
+设计时先找出共享状态、业务合同和各方可执行的能力，再决定直接读写、提交 Job 或委派 Peer。称呼可运行产品时用 App，讨论在线身份与能力时用 Peer；HTTP 等协议的 client 保持协议含义。同一扩展的不同 Distribution 共享业务与数据合同。见[拓扑](docs/_shared/20-product-tdd/unit-topology.md)、[状态与权限](docs/_shared/20-product-tdd/system-state-and-authority.md)、[知识能力](docs/_shared/20-product-tdd/knowledge-capability-contract.md)与 [Core/App 边界](docs/_shared/20-product-tdd/core-app-boundary.md)。
 
 ## Knowledge Owners
 
-`impl-py` is an SVC Spoke. Shared Hub truth is mounted read-only at `docs/_shared/` (git submodule → `InKCre/docs`).
-
-- Product behavior and language: `docs/_shared/10-prd/`
-- Cross-unit contracts and topology: `docs/_shared/20-product-tdd/`
-- `impl-py` internal design: `docs/30-unit-tdd/`
-- Runtime, packaging, migration, observability, and recovery: `docs/40-deployment/`
-- Shared security model: `docs/_shared/20-product-tdd/security-boundary-model.md`; vulnerability reporting: `SECURITY.md`; runtime realization: `docs/30-unit-tdd/security-model.md`
-- Volatile task state: `tasks/`
-- Mechanically enforceable facts: code, configuration, schemas, tests, and CI
-- Subtree-specific hazards: the nearest local `AGENTS.md`
+[文档索引](docs/index.md)按读者路由到产品需求、跨实现合同、本仓设计与部署。共享 Hub 只读挂载在 `docs/_shared/`；修改合同走[共享文档工作流](.agents/skills/edit-svc-shared-docs/SKILL.md)。查可执行事实直接读源文件、配置和测试，修改子树前读最近的 `AGENTS.md`。验收、特定操作授权与阶段性决策归[任务记录](tasks/README.md)。
 
 ## Repository Map
 
-- `run.py`: FastAPI bootstrap
-- `inkcre_core/`: independently consumable SDK, models, domain operations, persistence and execution
-- `app/`: service routes, configuration, extension/sink composition and legacy import shims
-- `cli/`: `inkcre-cli` implementation
-- `extensions/`: built-in first-party extension packages
-- `libs/`, `utils/`: legacy imports; implementations live under `inkcre_core/`
-- `migrations/`: Alembic revisions and integrity baseline (append-only after deployment)
-- `tests/`: migration integrity and mature integration/acceptance checks
-- `docs/30-unit-tdd/`: `impl-py` internal design
-- `docs/40-deployment/`: runtime, packaging, migration, observability, recovery
+[SDK](inkcre_core/README.md) 拥有模型、领域操作和持久化。`app/` 组合服务、Sink 和扩展，[run.py](run.py) 启动 HTTP Peer。服务保留 `app.business.*`、`app.schemas.*`、`libs.*`、`utils.*` 兼容导入，wheel 只交付 SDK。[CLI](cli/README.md) 和[扩展](extensions/README.md)独立发行。[迁移](migrations/README.md)由本仓追加维护。
 
 ## Development Constraints
 
-- Package management: PDM. Run Python through `pdm run`.
-- `.env` files are dotenv data, not shell scripts. Load them through the application because values may contain shell metacharacters.
-- Tests that create or destroy database roles, schemas, or databases require a disposable PostgreSQL runtime; never point them at a shared development or preview database.
-- Prefer preview for end-to-end acceptance that depends on real third-party credentials, external protocol behavior, or production-shaped persistence/routing; use local development runtimes for fast deterministic iteration.
-- Extract logic after the third occurrence. Export frequently used package items from `__init__.py`.
+- Python 使用 PDM，经 `pdm run` 执行。`.env` 是 dotenv 数据，交给应用读取。
+- 开发运行时、跨仓联调和按风险选择验证见[贡献指南](CONTRIBUTING.md#验证改动)。破坏性数据库测试只用可丢弃的独占环境；真实第三方凭据、协议与交付路由优先使用合适的 Preview。
+- 运行之前看当前 checkout 的 `AGENTS.local.md` 与 `svc.local.json`。Git 忽略这两个文件；在新工作树找不到时，可从 `git worktree list` 定位主 checkout 查看本机指引。运行描述与凭据属于各自工作树。
+- 同一逻辑出现第三次再提取；常用包入口由 `__init__.py` 导出。
 
 ## Governance And Workflow
 
-- Git and GitHub workflow: [Git and GitHub Governance](https://github.com/InKCre/.github/blob/main/GOVERNANCE.md) and [Contributing](https://github.com/InKCre/.github/blob/main/CONTRIBUTING.md)
-- Verification and test selection: [Verification and Test Policy](https://github.com/InKCre/.github/blob/main/TESTING.md)
-- Hub-Spoke shared-doc workflow: `.agents/skills/edit-svc-shared-docs/`
+独立任务、堆叠 PR、测试和发布遵循[本仓贡献指南](CONTRIBUTING.md)、[组织 Git 治理](https://github.com/InKCre/.github/blob/main/GOVERNANCE.md)与[组织验证政策](https://github.com/InKCre/.github/blob/main/TESTING.md)。疑似安全问题走[私下报告](SECURITY.md)。
 
 <!-- svc:begin -->
 ## SVC

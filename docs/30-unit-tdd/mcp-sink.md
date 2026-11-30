@@ -1,6 +1,6 @@
 # MCP Sink
 
-本文拥有 core-py 的 persisted Sink lifecycle 与 `core.mcp.v1` 实现合同。共享 Sink 产品语义不在此重定义。
+修改 Python MCP Sink 的生命周期、查询或内容读取时，从这里检查实现边界。连接和发布方式见 [MCP 部署指南](../40-deployment/mcp-sink.md)。
 
 ## Topology And Lifecycle
 
@@ -24,19 +24,7 @@ instance 接收已经验证的完整 config。Delete 要求所有 Peer intent �
 
 ## MCP Protocol Projection
 
-恰好八个工具，无 `inkcre_` 前缀或旧名 alias：
-
-- `meta_discover`
-- `query`
-- `open_entities`
-- `read_blocks`
-- `expand_entities`
-- `find_path`
-- `resolver_methods`
-- `invoke_resolver_methods`
-
-这是尚未合并接口的统一更名：`inkcre_recall` 由 `query` 取代、`inkcre_discover` 由 `meta_discover` 取代，其余工具去前缀。
-Sink type、endpoint 与 Resource URI 不变。Batch 按输入关联；自然 payload 表示成功，仅失败 atom 包含浅层 error。
+[`app/business/sink/mcp.py`](../../app/business/sink/mcp.py) 注册对外工具及其输入 schema。批量返回按输入关联；自然 payload 表示成功，单项失败带浅层 `error`。
 
 ## Metadata Discovery
 
@@ -116,7 +104,7 @@ materialize；相关工具不虚假声明绝对无副作用。
 
 ## Acceptance And Skill
 
-`tests/info_base/integration/test_mcp_http_journey.py` 使用 disposable PostgreSQL、正常 Core/SinkManager 生命周期、
+[MCP HTTP journey](../../tests/info_base/integration/test_mcp_http_journey.py) 使用 disposable PostgreSQL、正常 Core/SinkManager 生命周期、
 真实 TCP Streamable HTTP/PAT 与独立 MCP Client，验证 initialize/tools/list、四类 meta → storage/resolver/AND query →
 跨 HTTP 分页 → open → solved content，以及历史 Resolver、无/错 PAT。生命周期只观察公开行为：disable 后 endpoint 404、
 普通 Core API 可用，re-enable 后新独立 Client 在同 URL initialize/tools/list 成功；shutdown 后外部 TCP 连接失败且

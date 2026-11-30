@@ -13,9 +13,8 @@
 
 ## 关键文件
 
-- `main.py`：`InfoBaseManager`，StarsGraphForm normalization 与 GraphForm persistence；
-- `block.py`：block CRUD/fetchsert；
-- `relation.py`：relation CRUD/fetchsert、direct direction query 与 endpoint-label dynamic-property projection；
+- [`main.py`](main.py) 协调图形状归一与跨检索模式的读取。
+- [`commands.py`](commands.py) 拥有图提交和事务内写图操作，[`services.py`](services.py) 拥有 Block/Relation CRUD、方向查询与关系文本。
 - `resolver/`：exact decoder registry 与 use projection；
 - `storage/`：opaque pointer → actual bytes；
 - `inkcre_core/schemas/info_base/block.py`：persisted block 与 instance-local hydration cache。
@@ -39,9 +38,9 @@
 - Draft-capable Resolver 仍只产生 rooted `StarsGraphForm`；Agent-facing `draft_graph` 是 Resolver create +
   `InfoBaseManager.normalize_graph` 的 thin wrapper，`submit_graph` 才进入 persistence。
 - `persist_graph` 批量先落 Blocks 再落 Relations；relation identity 当前是 `from_ + to_ + content`。
-- Caller 传入 session 时，manager/helper 不得擅自 commit。
+- 组合调用传入 GraphUnitOfWork，由外层用例结束事务。
 - Helper transaction boundary 不自动成为产品级 complete-graph guarantee；owning command 声明 partial effects。
-- 默认 `Resolver.get_existing()` 仍按 `resolver + content` exact match；source-specific identity ladder 可在其
+- 默认 `Resolver.get_existing_async()` 仍按 `resolver + content` exact match；source-specific identity ladder 可在其
   repository/resolver 中拥有更强规则，不能在 route 层 fuzzy overwrite。
 
 ## Block Hydration
@@ -55,7 +54,7 @@
 ## Resolver Boundary
 
 - `ResolverManager` 只按 exact ID select/register；unknown ID 明确失败，不存在 default decoder fallback。
-- Core bootstrap 独立于 extension loading，注册十个 `core.<kind>.v1` semantic resolver。
+- Core bootstrap 独立于 extension loading，注册 [内置 Resolver](resolver/bootstrap.py)。
 - Duplicate registration：同 class 重复注册 idempotent，不同 class 抢同 ID 抛错。
 - `get_text()` 的 unsupported、supported-null 与 authored-empty 必须保持可区分；不要添加 use-specific
   `get_*_for_embedding()` projection。
