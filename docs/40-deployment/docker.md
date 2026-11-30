@@ -109,6 +109,12 @@ secrets.
 
 ## CI Evidence
 
+Core pull requests that change the shared database delivery path run Web and WebExt against
+the exact Core PR head. The [browser consumer pin](../../release/browser-consumer.ref) selects
+the TypeScript checkout. Update that pin in the Core PR for a coordinated change. The job
+summary identifies both commits, so a follow-up TypeScript change needs a new pin to qualify
+the new pair.
+
 The artifact job in `.github/workflows/ci.yml` builds the source image and PostgREST, then proves
 the full fresh-database chain: duplicate init, JSON readiness, negative drift cases, the
 production PostgREST wrapper binding from `$PORT`, JWT read/write and denial behavior,
