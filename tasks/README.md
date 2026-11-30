@@ -1,64 +1,7 @@
 # Tasks
 
-This directory is the Spoke-local, agent-owned task workspace of the repository.
+按任务在 `tasks/<task>/packet.md` 记录目标、范围、当前结论、未决事项和下一步。新任务可以直接建这一个文件。交付、协作或恢复确实需要独立查阅时，再拆出设计、计划或验收记录。SVC 方法见本机已安装的 `svc-task-packet` 技能。
 
-Every non-trivial task starts with one `packet.md`. Keep its compact,
-Human-facing control surface sufficient to recover:
+**查决定和证据时看任务发生的时间与对象。** 指定账号、PR、环境或一次操作的授权只在原范围内使用。记录验证过的提交、环境、实际操作与可观察结果，并区分通过、跳过、受阻、已合并、实际部署和成功的空操作。凭据原值不进入记录。
 
-- the outcome and material guardrails
-- the terminal claim and how it will be verified
-- consequential current truth, decisions, and uncertainty
-- the current front or next step at useful resolution
-- one Human attention item, only when one exists
-
-Use the installed v14 corpus when guidance is needed:
-
-```bash
-svc lookup --path index.md
-svc lookup --path task-packet/index.md
-svc task init <task-id>
-svc task grow <task-id>
-```
-
-`svc task init` creates only `packet.md`. `svc task grow` is read-only and
-reports shape; it does not decide topology or edit files.
-
-Use this directory for:
-
-- local exploration before durable promotion
-- diagnostics before bug fixes
-- transient artifacts and one-off execution notes
-- temporary reasoning that should not pollute durable docs
-- evidence and human-agent collaboration state
-- local-pressure capture before promoting a missing shared rule into the Hub repo
-
-Do not treat files here as permanent truth. A Task Packet owns only task-local
-state whose persistence, recovery, or sharing lowers coordination cost; it does
-not own durable project truth, Working Methods, acceptance, or a runtime work
-graph.
-
-A task packet may start as one file. Split adjacent Plans, Cells, Inquiries,
-Designs, Decisions, Diagnostic Matrices, or Verification material only when a
-distinct owner and real topology, retrieval, or coordination pressure make the
-package cheaper to control. Supporting files are opt-in, not mandatory
-scaffolding or a completed-work log.
-
-Exclude `tasks/` from ordinary source and durable-doc search unless the active question targets task state or evidence.
-
-Update the semantic information owner first, then task work-control state, then
-the short Human projection. Promote only stable, reusable,
-expensive-to-rediscover knowledge into durable docs, and keep the owning layer
-explicit. At close, check for stranded deltas and material residual; do not
-perform an archive or deletion-time promotion ceremony.
-
-Maintain `packet.md` as the current state, not an append-only progress log. After a phase
-finishes, a blocker clears or authorization changes, replace the affected current-state and
-next-step text in the same update. If a plan or inventory owns detailed status, update that
-owner first and keep the packet's projection consistent. Do not leave “pending migration”
-beside a later completion entry and expect readers to reconcile them.
-
-Keep dated history only when it explains a decision or verification result; label it as history
-and link to it from the current state when useful. Distinguish implementation complete,
-checks pending, merged and production delivered. For delivery evidence, identify the verified
-commit and run, and distinguish actual deployment from a successful no-op workflow.
-These are editing rules for the task owner, not a new task schema or keyword lint gate.
+情况有变时先更新拥有事实的文件，再改 packet 的当前结论，保留能解释决定的历史证据。可复用的产品合同、实现边界与部署步骤分别归入[项目文档](../docs/index.md)。查今天的行为先从那些入口和当前实现开始；通常的源码或文档搜索排除 `tasks/`。

@@ -2,7 +2,7 @@
 
 ## 目标与授权
 
-Sir 已授权全量数据库迁移及长期治理，并允许本任务自由提交、推送、创建 PR 和修改 ext-reg；已批准合并 ext-reg PR，Core #105 仍不得合并。正式 SDK release 依赖上游 main 的既有自动流程，不能通过从任务分支发布绕过该边界。
+Sir 已授权全量数据库迁移及长期治理，并允许本任务自由提交、推送、创建 PR 和修改 ext-reg；已批准合并 ext-reg PR，当时的授权未包含合并 Core #105。正式 SDK release 依赖上游 main 的既有自动流程，不能通过从任务分支发布绕过该边界。
 
 分支 `refactor/async-database-boundaries` 从 fetch 后 `origin/main`（`66ce59f`）建立，目录 `/Volumes/WorkSSD/Development/InKCre/.worktrees/core-py-async-database`。原 checkout 的其他任务修改未动。
 
@@ -16,7 +16,7 @@ Sir 明确先只涉及数据库相关工作。两条主线是：（1）database 
 
 全 runtime Ruff 数据库能力限制、AST ownership 检查及长期文档已交付；按需 benchmark 已实现并测量，无旧版对照，不声称性能提升倍数。ext-reg #38、#39 已合并并正式发布，Core 锁定 SDK 0.1.5；Host 0.2 兼容窗口已落实。
 
-Core [PR #105](https://github.com/InKCre/core-py/pull/105) 尚未合并。`0585d24` 的远端 repository/artifact、portable runtime 和 preview database 检查已通过，preview application 部署仍在运行；完成后通过 PR 描述记录最终结果并移出 draft。不得合并 Core PR，父任务关闭前保留此 packet。
+Core [PR #105](https://github.com/InKCre/impl-py/pull/105) 于 2026-09-19 合并为 `5b8dbf8`。下方保留评审前 `0585d24` 的检查与预览证据；合并状态可从默认分支核对。
 
 [设计基线](design.md) 记录已确认原则；[线性实现计划与预演](plan.md) 拥有 01 → 11 的顺序；[迁移清单](inventory.md) 投影最终迁移状态。下方按日期保留的阶段证据描述当时状态，不代表仍有待迁移 API。
 

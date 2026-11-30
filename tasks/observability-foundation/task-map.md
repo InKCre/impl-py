@@ -59,8 +59,8 @@ Job 页当前及历史 `job.<id>` 查询、分页与排序继续使用 PG 路径
 | --- | --- | --- |
 | core-py / 进程内 extensions | 共用 Python SDK 出口，HTTP、Peer、Job、Cron；Source/Sink/Organization/Resolver/Storage 在业务边界补语义 | 源码已定位；G2 首批实际运行 |
 | client-web 共用 core + Web app | Peer/Job/DBAPIClient、浏览器 context、Job UI | 实际 TS/PostgREST 旧消费者仅在 Node 验证；浏览器仍须验收 |
-| 独立 client-webext | [root.ts](../../../client-webext/logic/root.ts)、[block.ts](../../../client-webext/logic/block.ts) 的旧直连 HTTP 路径单独接入 | 没有证据它消费当前共用 core；不能称 Web 接入自动覆盖它，也不借本任务迁移其业务协议 |
-| client-ios | [APIClient](../../../client-ios/InKCre/APIClient.swift)、[NetworkService](../../../client-ios/InKCre/NetworkService.swift) 的 URLSession 边界 | 活跃发布和现行协议待盘点；采用环境适配的标准传播/导出，不先强加 Job 执行身份 |
+| 独立 client-webext | [root.ts](https://github.com/InKCre/client-webext/blob/bb27ac6f14ddf2bbf68a84f8207c28b25332d538/logic/root.ts)、[block.ts](https://github.com/InKCre/client-webext/blob/bb27ac6f14ddf2bbf68a84f8207c28b25332d538/logic/block.ts) 的旧直连 HTTP 路径单独接入 | 没有证据它消费当前共用 core；不能称 Web 接入自动覆盖它，也不借本任务迁移其业务协议 |
+| client-ios | 旧 `InKCre/APIClient.swift`、`InKCre/NetworkService.swift`（在保留旧 iOS 历史的 checkout 中用 `git show d569cab6:InKCre/APIClient.swift` 或同一提交的 `NetworkService.swift` 复核） 的 URLSession 边界 | 活跃发布和现行协议待盘点；采用环境适配的标准传播/导出，不先强加 Job 执行身份 |
 | rokid-studio-client | 相机/OkHttp 上传边界，默认只采元数据 | 旧业务 endpoint/OSS 路径的原生应用；活跃部署待盘点，不采图像或签名地址 |
 | PostgreSQL / PostgREST / 主机 | 部署 owner 使用已有免费指标/日志出口；有内容的数据库日志单独启用 | 客户端 span 不算 DB server span；不改变 SVC 数据库生命周期 |
 | 官方 ext-reg | Worker 与 D1/R2 的现有边界，由该服务运营 owner 采集 | 单独部署/数据归属；选 Worker 兼容标准出口或平台原生采集，不盲装 Node SDK；现成 OTLP 导出仅 logs/traces，metrics 缺口单独验收，不把各用户部署合并为一个 owner |

@@ -1,7 +1,12 @@
 # inkcre-cli
 
-InKCre 的独立命令行界面，通过 Core REST API 检索信息、读取 Resolver 内容和管理部署。
-它不安装 Core、不访问数据库，也不是执行 Job 的 Peer。
+使用 `inkcre-cli` 通过 InKCre Python App 的 REST API 检索信息、读取 Resolver 内容或管理部署。准备目标部署的 REST 基址和用于 Peer JWT 签名的 `JWT_SECRET`，CLI 通过接入的 Peer 读取信息与提交 Job。
+
+先将连接信息保存在只有自己可读的 `connection.json`，例如：
+
+```json
+{"base_url":"https://core.example.org","jwt_secret":"替换为部署的 JWT_SECRET"}
+```
 
 ```sh
 python -m pip install inkcre-cli
@@ -12,9 +17,9 @@ inkcre-cli get block:42 relation:8 --json
 inkcre-cli resolver invoke block:42 --method get_solved_content
 ```
 
-connection.json 包含 `base_url` 与 `jwt_secret`。默认连接文件是
+默认连接文件是
 `~/.inkcre/cli/connections.json`；可用 `--connections-file` 指定隔离文件。
-这里的地址是 Core REST 入口，不是 PostgREST 或 MCP endpoint。
+请使用 Python App 的 REST 基址。
 首个连接自动成为默认连接；`connection use personal` 修改默认值，`--connection NAME` 只选择本次接入。
 
 `--help` 离线可用；有结构化输入的命令提供 `--schema`，从当前 Core 发现准确合同。
@@ -47,21 +52,26 @@ inkcre-cli config schemas --json
 `connection` 只管理本机连接，`config` 管理远端 deployment config；Agent definition 由 `agent` 管理，
 模型目录由 `ai` 发现。Extension 配置和运行目标使用 `extension`，不混入 connection。
 
-Extension management v2 uses `extension select COORDINATE --distribution python --version VERSION`
-to select an exact version for the connected Peer, then `extension enable COORDINATE` to enable it.
-Both commands accept `--peer PEER_ID` to target another Peer. A Web Peer's Distribution is
-`module_federation`; it cannot run as a Python package on Core. Disable the Extension before
-`extension unselect COORDINATE` to remove that Peer's selection. Shared configuration and collected
-information remain. `extension status [COORDINATE]` reads the connected Peer's selection and runtime
-state; `extension get` reads shared identity and configuration. Configuration `--schema` also comes
-from the connected Peer, rather than the shared Extension row. These commands replace
-`install/uninstall` and require the current Core v2 API, with no automatic fallback.
+## 管理扩展
+
+从部署的 Registry 取得确切的发行版版本，把以下示例中的 `VERSION` 替换为该值：
+
+```sh
+inkcre-cli extension select inkcre/rss --distribution python --version VERSION
+inkcre-cli extension status inkcre/rss --json
+inkcre-cli extension enable inkcre/rss
+inkcre-cli extension status inkcre/rss --json
+```
+
+首次选择尚未安装的 Python wheel 会触发进程重启，等同一接入地址恢复后再继续启用。观察 `status` 中的精确选择、启用意图和运行状态。`select`、`enable`、`disable` 和 `unselect` 支持 `--peer PEER_ID` 指定目标；观察状态时须连接要检查的 Peer。Web Peer 使用 `module_federation` 分发。
+
+`extension get` 读取共享标识和配置。`extension config update COORDINATE --schema` 读取接入 Peer 发布的配置 schema；如果刚选择的版本还没有发布 schema，先启用一次再查询。取消当前 Peer 的选择时先执行 `extension disable`，再执行 `extension unselect`；共享配置与已采集信息会保留。需要支持 Extension v2 的 REST 接入端，旧 `install/uninstall` 接口已退出 CLI。
 
 ## Agent Query
 
 Agent Query Sink 用 AI 组合已有 info-base 检索、Resolver 读取和图导航，并通过异步 Job 交付答案。先从
 `ai models` 取得模型 ID，再采用
-[推荐 Agent definition](../docs/30-unit-tdd/agent-query-sink.md#definition-and-result-contract) 创建 Agent：
+[推荐 Agent definition](https://github.com/InKCre/impl-py/blob/main/docs/30-unit-tdd/agent-query-sink.md#definition-and-result-contract) 创建 Agent：
 
 ```sh
 inkcre-cli agent create --input agent-query-agent.json --json
@@ -91,6 +101,4 @@ inkcre-cli job wait 1 --for 10s --json
 二进制自动保存为文件；显式 `--output-dir DIR` 导出的入口 JSON 使用相对文件引用，整个子目录可以搬移。
 这些是同一次 HTTP 响应的本地文件，不是新下载会话，也不会再次调用 Resolver。
 
-开发使用独立 PDM 项目：`pdm install -p cli`、`pdm run -p cli check`、`pdm build -p cli`。
-The repository Release PR prepares versions and changelogs; feature PRs record release intent in
-`cli/.changes/`.
+源码开发、验证与发布见 [CLI 开发指南](https://github.com/InKCre/impl-py/blob/main/cli/docs/development.md)。

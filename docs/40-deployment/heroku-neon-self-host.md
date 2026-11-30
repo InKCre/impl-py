@@ -2,17 +2,17 @@
 
 ## Purpose And Boundary
 
-The checked-in `Deploy self-hosted InKCre to Heroku` workflow gives a repository owner a
+The checked-in [`Deploy self-hosted InKCre to Heroku` workflow](../../.github/workflows/self-host-heroku-neon.yml) gives a repository owner a
 browser-only path from a public `impl-py` fork to two Heroku Container Stack apps backed by
 the owner's Neon default branch:
 
 - `HEROKU_APP_PREFIX-core` runs the complete `impl-py` Peer;
 - `HEROKU_APP_PREFIX-postgrest` exposes the executable peer database contract.
 
-The workflow builds the selected commit as `linux/amd64` images, creates missing apps in the
-Heroku US region, and runs one Eco web dyno for each app. Heroku charges and Eco sleep behavior
-remain the deployment owner's responsibility. This deployment is independent from InKCre's
-canonical production environment.
+The workflow builds the selected commit and runs each service independently on Eco. The owner pays
+for compute and owns the quota. When the Python App sleeps, wake its `/readyz` URL and wait for
+readiness; a PostgREST request or an expired lease cannot wake it. Scheduled work is unavailable while
+it sleeps. See [official Heroku runtime behavior](heroku.md#migration-constraint) and [Neon compute](neon.md#scale-to-zero-compatibility).
 
 The `JWT_SECRET` grants full admitted-Peer authority. Keep it private. The two database-role
 passwords are also persistent deployment credentials: reruns must use the same values unless the
@@ -24,7 +24,7 @@ database roles and both app configurations are rotated together.
 2. Create a Neon project and an API key that can access it. Its default branch must retain the
    standard `neondb` database and `neondb_owner` role. Copy the project ID.
 3. Create a Heroku account with billing enabled and an API key.
-4. In **Settings → Secrets and variables → Actions**, add these repository settings.
+4. In **Settings → Secrets and variables → Actions**, add the repository settings used by the [workflow and its validation](../../scripts/automation/self_host.sh).
 
 | Kind | Exact name | Meaning |
 | --- | --- | --- |
@@ -53,17 +53,9 @@ key or another password as the JWT secret.
 
 ## Convergence And Safety
 
-The workflow validates the explicit database-change confirmation and all settings before provider
-mutation, builds the exact selected commit, resolves the Neon default branch owner coordinates,
-creates missing Heroku apps, and refuses an existing app unless its deployment profile matches the
-same Neon project. It transfers the exact process images before database initialization, then
-initializes the database contract, stores only role-specific URLs in Heroku config, releases the
-transferred images, converges the Core Peer's public address, and verifies Core
-readiness plus the authenticated PostgREST read/write/deny contract.
+The [workflow](../../.github/workflows/self-host-heroku-neon.yml) applies the selected commit to the exact Neon default branch and the two managed apps. An existing application must match the deployment profile. Database initialization precedes release; if any stage fails, inspect the recorded SHA, app releases and database state before retrying. Readiness and authenticated PostgREST probes confirm the two transports are usable.
 
-The Neon owner URL exists only in the GitHub Actions job. It is never placed in either Heroku app.
-Workflow output contains no JWT, database password, or database URL. Rerunning the workflow is a
-convergence operation and does not infer credential rotation or cleanup authority.
+Only the GitHub job receives the Neon owner URL. Each app receives its own runtime-role URL. A rerun converges declared settings and uses the same role passwords. Rotate credentials explicitly in the database and update the associated app configuration together.
 
 Heroku's [Container Registry documentation](https://devcenter.heroku.com/articles/container-registry-and-runtime)
 defines the image release and `linux/amd64` requirements. Its

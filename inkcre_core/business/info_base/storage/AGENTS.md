@@ -15,7 +15,7 @@
 - `main.py`：registry、catalog sync、base/writable interfaces；
 - `http.py`：bounded HTTP(S) byte retrieval；
 - `postgresql.py`：deployment-owned PostgreSQL byte CRUD；
-- `app/database_contract/profile.py`：built-in catalog authority。
+- [数据库 profile](../../../database_contract/profile.py) 定义内置 catalog。
 
 ## Stable Contract
 
@@ -39,11 +39,6 @@ representation。Shared/domain prose 使用 `actual bytes` 与 `hydrated content
   只服务真正使用 dotted class path 的 custom type。
 
 ## Current Built-Ins
-
-| Storage ID | Type | Capability |
-| --- | --- | --- |
-| `-1` | `http` | read-only bounded HTTP(S) bytes |
-| `-4` | `postgresql_binary` | deployment-owned byte C/R/U/D |
 
 Retired `-2/-3` catalog rows可能存在于历史数据库，但当前 code/profile 不注册或产生 semantic HTTP storage。
 不要重新增加 `http_image`、`http_video`、`http_html`；semantic interpretation 属于 exact resolver。

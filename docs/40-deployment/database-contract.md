@@ -1,8 +1,6 @@
 # Executable Database Contract
 
-Shared Peer, capability, and wire semantics are owned by `../_shared/20-product-tdd/`. This document
-owns how impl-py's database roles, lifecycle commands, readiness, and deployed profiles realize those
-contracts. A cross-unit semantic change must update the Hub owner before this runtime projection.
+跨实现的权限、Peer 和传输语义见[共享数据库合同](../_shared/20-product-tdd/peer-database-runtime-contract.md)。本页供初始化、升级和核验 PostgreSQL 的操作者使用。
 
 ## Authority Boundary
 
@@ -24,7 +22,7 @@ restoring the password-free role definitions from a release artifact.
 
 ## Lifecycle
 
-The OCI artifact exposes one ordered initializer and independently callable primitives：
+在 OCI 镜像中以 `python scripts/container.py db` 调用生命周期命令。以下为 `db` 起的参数，完整语法见[命令解析器](../../scripts/database.py)。
 
 ```text
 db init --profile runtime --environment preview|production
@@ -39,9 +37,7 @@ db contract --json
 db schema --json
 ```
 
-`init` is the only command consumers need to know for a fresh database. Every command is
-safe to repeat. Catalog reconciliation is import-safe and does not start FastAPI,
-APScheduler, or extensions.
+新数据库使用 `init` 收敛角色、迁移、目录和环境基线；已有库用 `ready` 只读核验。目录收敛不启动 App 或扩展。`reset-dev` 会删除开发数据，重试它仍是删除操作。[生命周期实现](../../app/database_contract/lifecycle.py)
 
 `reset-dev` 同时要求 exact confirmation 与 database-owned `environment=development` identity；runtime、preview、
 production、missing/unknown identity 均拒绝。Development seed只含 fixed protocol state，绝不复制 production rows。
@@ -69,7 +65,7 @@ Participation writes use the authenticated peer role under the same JWT boundary
 
 ## PostgreSQL Binary Storage Protocol
 
-`peer-database-runtime-v3` retains the bytes-only operations required by equivalent peers：
+原生与 PostgREST Peer 共用同一组二进制存储操作，当前 SQL 形状由[数据库协议投影](../../app/database_contract/protocol.py)维护。
 
 - `create_storage_blob(bytea) -> uuid`：raw `application/octet-stream` request；
 - `read_storage_blob(uuid) -> inkcre."application/octet-stream"`：raw bytes response；
@@ -128,10 +124,7 @@ future iat tolerance: 60 seconds
 PostgREST exposes only `inkcre`，connects as `authenticator`，uses denied `anonymous` fallback，and invokes
 `inkcre_internal.check_jwt` before every admitted request。FastAPI peer middleware validates the same vectors。
 
-JWT 没有强制最大寿命。`JWT_DEFAULT_LIFETIME_SECONDS` 是 Core 签发器的默认值（60 秒），
-`TWITTER_X_MONKEY_JWT_LIFETIME_SECONDS` 是 Twitter x-monkey 会话初次签发及续签的默认值（604800 秒，7 天）；
-二者必须为正整数，不参与 token admission。调整默认值影响后续签发，不会撤销已签发的有效 token。
-普通 Web Peer 仍默认签发 24 小时 token。有效期、签名、必需 claims 和未来 iat 容差仍参与验证。
+JWT 准入继续验证签名、声明和有效期，允许在容差内的未来 `iat`。Core 和 x-monkey 的[默认签发期限](../../app/settings.py)只影响随后签出的 token；调整这些值不会撤销已有 token。数据库当前不再强制签发时长上限，见[准入迁移](../../migrations/versions/09a921a95314_remove_peer_jwt_lifetime_cap.py)。
 
 ## Canonical Production Profile
 
@@ -139,8 +132,7 @@ JWT 没有强制最大寿命。`JWT_DEFAULT_LIFETIME_SECONDS` 是 Core 签发器
 它发布 environment URLs、Peer IDs、contract revision、currently delivered migration head、protocol schema、
 anonymous policy 与 JWT claims；不包含 credential、database URL 或 mutable image tag。
 
-Profile 的 migration head 是 delivery truth，不自动等于当前 dirty worktree/newest local migration。RSS/Memos
-implementation 或 migration verification 不授权修改 production profile 或执行 production migration。
+Profile 描述已交付环境。准备中的迁移可能有更新的 head；正式变更走[生产维护入口](heroku.md#canonical-production)。
 
 ## Versioning
 
