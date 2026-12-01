@@ -3,8 +3,8 @@
 import asyncio
 import os
 from pathlib import Path
+import socket
 import sys
-import time
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -12,37 +12,34 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 
 def _web() -> int:
-  port = os.getenv("PORT", "8000")
-  if not port.isdigit():
-    raise SystemExit("PORT must be an integer")
+  raw_port = os.getenv("PORT", "8000")
+  if not raw_port.isascii() or not raw_port.isdigit() or int(raw_port) > 65535:
+    raise SystemExit("PORT must be a valid TCP port")
 
-  from app.database_contract.readiness import check_database_contract
+  with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", int(raw_port)))
+    listener.listen()
+    listener.set_inheritable(True)
+    os.execvp(
+      sys.executable,
+      [sys.executable, "run.py", "--fd", str(listener.fileno()), "--prepare-extensions"],
+    )
+  return 0
 
-  retry_seconds = float(os.getenv("RUNTIME_BOOTSTRAP_RETRY_SECONDS", "5"))
-  while True:
-    readiness = check_database_contract()
-    if readiness.ready:
-      break
-    print(f"Waiting for database contract: {readiness.reason}", flush=True)
-    time.sleep(retry_seconds)
 
+def _provision_extensions() -> int:
   from app.business.extension.main import EXTENSION_HOST
-
-  from app.core import create_core
+  from app.core import CORE
 
   async def provision() -> None:
-    with create_core().bind() as core:
+    with CORE.bind():
       try:
         await EXTENSION_HOST.provision_enabled_distributions()
       finally:
-        await core.aclose()
+        await CORE.aclose()
 
   asyncio.run(provision())
-
-  os.execvp(
-    sys.executable,
-    [sys.executable, "run.py", "--host", "0.0.0.0", "--port", port],
-  )
   return 0
 
 
@@ -76,6 +73,8 @@ def _resolve_command(args: list[str]) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
   args = argv if argv is not None else sys.argv[1:]
+  if args == ["_provision_extensions"]:
+    return _provision_extensions()
   command = _resolve_command(args)
   if command is None:
     available = ", ".join([*sorted(COMMANDS), "db <command>"])

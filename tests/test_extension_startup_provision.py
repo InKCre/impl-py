@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import socket
 import typing
 import uuid
 
@@ -318,39 +320,26 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
   assert consumer.applications == consumer.downloads
 
 
-def test_container_web_provisions_before_exec_and_keeps_ready_read_only(
+def test_container_web_hands_listening_socket_to_runner_with_preparation_enabled(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  import app.database_contract.readiness as readiness
   import scripts.container as container
-  from app.business.extension.main import EXTENSION_HOST
 
-  events: list[str] = []
-
-  class Ready:
-    ready = True
-    reason = "ready"
-
-  async def provision() -> None:
-    events.append("provision")
-
-  def exec_process(_executable: str, _arguments: list[str]) -> None:
-    events.append("exec")
+  def exec_process(_executable: str, arguments: list[str]) -> None:
+    assert arguments[1:3] == ["run.py", "--fd"]
+    assert arguments[4:] == ["--prepare-extensions"]
+    fd = int(arguments[3])
+    assert os.get_inheritable(fd)
+    with socket.socket(fileno=os.dup(fd)) as listener:
+      address = ("127.0.0.1", listener.getsockname()[1])
+      with socket.create_connection(address, timeout=1):
+        pass
     raise RuntimeError("process replaced")
 
-  def check_ready() -> Ready:
-    events.append("ready")
-    return Ready()
-
-  monkeypatch.setattr(readiness, "check_database_contract", check_ready)
-  monkeypatch.setattr(EXTENSION_HOST, "provision_enabled_distributions", provision)
   monkeypatch.setattr(container.os, "execvp", exec_process)
-  monkeypatch.setenv("PORT", "8000")
-
+  monkeypatch.setenv("PORT", "0")
   with pytest.raises(RuntimeError, match="process replaced"):
     container._web()
-
-  assert events == ["ready", "provision", "exec"]
 
 
 def test_environment_application_rejects_core_runtime_or_base_downgrade(
