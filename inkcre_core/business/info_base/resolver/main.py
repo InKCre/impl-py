@@ -1,5 +1,5 @@
 import abc
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 import inspect
 import typing
@@ -46,6 +46,14 @@ class ResolverMethodContract:
   @property
   def input_schema(self) -> dict[str, typing.Any]:
     return self.input_model.model_json_schema()
+
+
+@dataclass(frozen=True)
+class ExternalResolverMethod(ResolverMethodContract):
+  """An instance-bound external read, available only through explicit calls."""
+
+  invoke: Callable[[pydantic.BaseModel], Awaitable[typing.Any]]
+  accepts_text_query: bool = False
 
 
 class ResolverManager:
@@ -177,6 +185,29 @@ class ResolverManager:
     )
 
   @classmethod
+  async def get_external_methods(
+    cls, block: BlockModel
+  ) -> tuple[ExternalResolverMethod, ...]:
+    resolver_cls = cls.RESOLVER_CLS.get(block.resolver)
+    if resolver_cls is None or not resolver_cls.has_external_methods:
+      return ()
+    return await resolver_cls(block).external_methods()
+
+  @classmethod
+  async def invoke_external_method(
+    cls,
+    block: BlockModel,
+    name: str,
+    arguments: dict[str, typing.Any],
+    *,
+    require_text_query: bool = False,
+  ) -> typing.Any:
+    for method in await cls.get_external_methods(block):
+      if method.name == name and (not require_text_query or method.accepts_text_query):
+        return await method.invoke(method.input_model.model_validate(arguments))
+    raise UnknownResolverMethodError(f"Block has no available external method {name!r}")
+
+  @classmethod
   async def invoke_method(
     cls,
     block: BlockModel,
@@ -261,6 +292,11 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
 
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
+  has_external_methods: typing.ClassVar[bool] = False
+
+  async def external_methods(self) -> tuple[ExternalResolverMethod, ...]:
+    """Describe explicit external reads without contacting an external provider."""
+    return ()
 
   def __init_subclass__(cls, rso_type: str, **kwargs) -> None:
     cls.__rsotype__ = rso_type

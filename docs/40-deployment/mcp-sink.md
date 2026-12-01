@@ -75,6 +75,26 @@ its previous tool surface; additive indexes may remain or be downgraded independ
 
 本地协议验收见[真实 TCP/PAT 用例](../../tests/info_base/integration/test_mcp_http_journey.py)，运行条件见[数据库业务回归](../../CONTRIBUTING.md#验证改动)。实际 ChatGPT 验收需要从目标工作区通过插件读取一条已知数据；数据库测试、服务就绪或 Tunnel 在线各自只覆盖链路的一部分。
 
+## 搜索选定的 Source
+
+应用迁移 `f47ccfed5bc1` 后，使用 `query` 按 Resolver `core.source.v1` 查找来源锚点。用 `resolver_methods`
+检查具体 Block 的 `external_reads`，再用 `invoke_resolver_methods` 调用其 Source 检索。MCP 依照当前 Sink 的
+Bearer PAT 接受调用。执行 Peer 需要加载对应 Source 扩展。
+
+如果某个 Mail Source 的 anchor ID 是 42，可以在一次词法检索中额外搜索其 INBOX。
+
+```json
+{
+  "query": "Postgres",
+  "modes": ["lexical"],
+  "source_scopes": [{"block": 42, "options": {"mailbox": "INBOX"}}],
+  "limit": 10
+}
+```
+
+库外命中在 `source_results` 中返回预览和来源定位。要只查选定来源，传入 `"include_info_base": false`。
+调用立即查询来源，收集和写入 info-base 仍走各自的流程。
+
 ## Diagnostics
 
 - `401` at the MCP path means the Sink endpoint is mounted but the PAT is absent or mismatched.
