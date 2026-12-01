@@ -2,72 +2,19 @@
 
 ## Artifact Contract
 
-The multi-stage `Dockerfile` builds one canonical provider-neutral service image plus two
-operational helpers:
+从仓库的 [`Dockerfile`](../../Dockerfile) 构建 `service` 获取 provider-neutral Python App 镜像。Dockerfile 和根 [`pdm.lock`](../../pdm.lock)定义精确环境、依赖与内容。标准镜像以非 root 身份运行并提供可写的 Core Python 环境，Extension wheel 通过 [Host 恢复与环境应用](first-party-extension-distribution.md#环境应用与冷启动)加载。
 
-- `service`: the canonical core code image published to GHCR and transferred unchanged to Heroku;
-- `artifact` and `heroku-web`: compatibility aliases of `service` for local and preview builds;
-- `heroku-release`: a lightweight no-op release guard containing no core code;
-- `Dockerfile.postgrest`: the separately pinned PostgREST transport.
+默认命令 `python scripts/container.py web` 恢复准确启用的 wheel，随后以 `run.py --host 0.0.0.0 --port "$PORT"` 接管进程。显式 [数据库 lifecycle](database-contract.md)走同一[命令入口](../../scripts/container.py)的 `db` 子命令。Heroku 使用 `heroku-release` 作为无操作 guard，将数据库 owner URL 限制在受保护 GitHub job。独立的 [`Dockerfile.postgrest`](../../Dockerfile.postgrest)只封装 PostgREST 的动态 `$PORT`；静态 shell、PostgREST 版本和 digest 由 Dockerfile 声明。
 
-- Python and PDM versions are pinned by `.python-version` and the Docker build argument
-- production dependencies come only from the frozen root `pdm.lock`
-- the final image contains Core code, shared libraries, prompts, Alembic configuration, every
-  migration revision, and a writable Core virtual environment with native `pip`
-- checked-in Extension source, custom ZIP bundles, catalogs, and Extension-local environments
-  are not image inputs
-- the final process runs as the non-root `inkcre` user
+## Local candidate image
 
-The service has no entry point and defaults to `python scripts/container.py web`, which keeps
-Heroku's shell-based `CMD` behavior explicit. Call other supported commands with the full prefix:
+在 Python 工作树运行 `pdm run core:candidate`，按正式制品的 schema-bearing 路径构建候选。构建快照包含已跟踪的工作树改动及暂存新增项；若发现会漏进制品的未跟踪源码，命令列出文件并停止。stdout 的 JSON receipt 标识不可变镜像、Docker daemon、源码快照和内嵌数据库合同，构建日志写 stderr。存在未提交改动时，源码标识是本机 Git 快照对象。
 
-- `python scripts/container.py web`: start Uvicorn on `0.0.0.0:$PORT`
-- `python scripts/container.py db <command>`: run the explicit lifecycle surface documented in
-  [database-contract.md](database-contract.md)
-- `python scripts/container.py ready`: compatibility entry point for runtime-profile readiness
-
-The image never embeds Extension code. Before a web process starts, Core resolves each enabled
-Peer selection at its exact Registry version and restores missing Python wheels through the same
-Runtime consumer used by extension management. This startup provisioning does not change a pin or
-install disabled releases. The separate readiness command and `/readyz` remain read-only and never
-install packages.
-
-An explicit Extension selection may install the user's chosen Python release while the Peer is
-paused. Core validates the wheel through the same-origin Simple index and protects Core-owned
-Distributions, then restarts the whole process because installation can change shared dependencies.
-At cold startup, Core only discovers and verifies the exact enabled packages after provisioning; it
-does not perform an implicit install from `start_enabled`. Entry points are discovered through
-`importlib.metadata`; there is no target overlay or `sys.path` mutation.
-
-The canonical service contains `curl` for Heroku release logging and uses the same full default
-command in Docker and Heroku. The separate release guard is deliberately harmless: Heroku config
-vars are shared by every dyno in an app, so putting a migration owner URL there would also expose
-it to the web process.
-
-`Dockerfile.postgrest` wraps the digest-pinned upstream PostgREST image only to bind its
-server port to Heroku's runtime `$PORT`. The upstream image has no shell, so the wrapper
-copies one static BusyBox executable from a separately digest-pinned official image and
-uses it only as the entry-point interpreter. JWT and database configuration remain runtime
-inputs.
+[候选构建脚本](../../scripts/automation/runtime_artifact.sh)管理并释放自己的 schema 导出数据库和网络，保留选定 daemon 上的候选镜像。可从 impl-ts 运行 `pnpm test:e2e:core <path-to-impl-py-worktree>` 在同一命令内构建并从消费者验证。
 
 ## Local Compose
 
-`docker-compose.yml` defines the canonical local and SSH-transported topology:
-
-- `postgres`: digest-pinned PostgreSQL 17 with pgvector and a health check
-- `init`: a one-shot development-profile lifecycle initializer
-- `core`: the same image using the unprivileged `inkcre_core` login
-- `postgrest`: digest-pinned PostgREST using the unprivileged `authenticator` login
-
-Start the stack:
-
-```bash
-docker compose up --build
-```
-
-The canonical agent-friendly entry point is `svc dev ensure database --repo . --json`.
-Override direct-Compose ports with `POSTGRES_PORT`, `CORE_PORT`, and `POSTGREST_PORT`. Set
-`INKCRE_COMPOSE_PROJECT_NAME` to give each worktree or agent a separate network and volume:
+先按[开发环境](development-environment.md#local-startup)确认 SVC 能读取当前工作树的声明，再执行 `svc dev ensure database --repo . --json`。支持直接使用本机 Docker 的场合，从仓库运行 `docker compose up --build`。[`docker-compose.yml`](../../docker-compose.yml)拥有 PostgreSQL、一次性 init、Python App 和 PostgREST 的服务定义、开发凭据与端口。使用具体 project 名隔离不同 checkout 的网络和 volume，端口可覆盖：
 
 ```bash
 INKCRE_COMPOSE_PROJECT_NAME=inkcre-agent-a \
@@ -75,45 +22,15 @@ POSTGRES_PORT=55432 CORE_PORT=58000 POSTGREST_PORT=53000 \
 docker compose up --build
 ```
 
-Cleanup is bounded by the same project identity:
-
-```bash
-docker compose -p inkcre-agent-a down --volumes
-```
-
-Compose defaults are development-only; production credentials come from protected runtime
-secrets.
+确认专属数据可删除后，用 `docker compose -p inkcre-agent-a down --volumes` 回收该 project。机器没有本地 Docker daemon 时，SVC 可以通过本机配置选择[远端 Compose provider](../../scripts/dev_database_provider.py)，仍运行同一 Compose 文件并管理实例端口与清理。生产使用受保护的 runtime 凭据。
 
 ## Health Semantics
 
-- `/livez` is process-only
-- `/readyz` requires a migrated database and completed runtime bootstrap
-- the Compose health check deliberately uses liveness; routing platforms should use
-  readiness before sending traffic
+`/livez` 只观察进程。`/readyz` 需要已迁移数据库和完成的 runtime bootstrap。Compose 用 liveness 标记进程健康；需要向业务路由发起请求时等待 readiness。只读 readiness 无安装 wheel 的副作用。
 
 ## CI Evidence
 
-The artifact job in `.github/workflows/ci.yml` builds the source image and PostgREST, then proves
-the full fresh-database chain: duplicate init, JSON readiness, negative drift cases, the
-production PostgREST wrapper binding from `$PORT`, JWT read/write and denial behavior,
-duplicate deterministic reset, Alembic metadata, and web liveness/readiness. It uses no Neon
-or Heroku state.
+涉及共享数据库交付路径时，[PR CI](../../.github/workflows/ci.yml)让 Web 与 WebExt 消费精确 Core PR head。[浏览器消费者 pin](../../release/browser-consumer.ref)选择 TypeScript 提交；跨仓协调改动应更新此 pin。以作业摘要中的两方提交为证据，后续 TypeScript 提交需用新 pin 验证。
 
-PR CI initializes a separate neutral runtime database, exports password-free role SQL and a
-PostgreSQL 17 whole-database schema dump, and restores it as candidate validation. After strict
-required checks admit that tree to protected `main`, `artifact-publish.yml` independently repeats
-that export in the release workflow,
-embeds its same-run schema, builds the canonical service image, and publishes the image commit tag
-and immutable digest. First-party wheels are independently
-built and published by `extension-publish.yml` only for changed Extension directories from the
-same protected-main push. Application image promotion is not coupled to Extension publication.
-The production controller is admitted by the successful exact-main artifact run and rechecks that
-its source is still current `main`; it does not wait for duplicate checks on the merge commit.
-Production pulls that digest and transfers the same image content to Heroku; it does not rebuild
-core code. Only a successful production probe moves the mutable `stable` discovery channel.
 
-When no local Docker-compatible runtime is installed, `svc.local.json` may select the
-checked-in SSH provider implemented by `scripts/dev_database_provider.py` and
-`scripts/remote-compose.sh`. It executes this same Compose file, records the remote daemon
-identity, allocates dynamic loopback ports, and keeps cleanup instance-bounded. CI remains
-the authoritative clean-environment container proof.
+[PR CI](../../.github/workflows/ci.yml)拥有 fresh database 验证与 schema 恢复检查，使用隔离本地容器并验证 JWT 与动态端口行为。受保护主线的[制品发布](../../.github/workflows/artifact-publish.yml)独立生成并验证同一次构建的 schema 证据，与服务镜像一同交付。标签和 digest 由发布作业记录。生产从精确镜像转运至 Heroku，不重建 App；通过公开探测才更新 `stable`。详见 [Heroku 常规交付](heroku.md#canonical-production)。扩展 wheel 独立走[发布流程](first-party-extension-distribution.md#第一方-wheel-交付)。

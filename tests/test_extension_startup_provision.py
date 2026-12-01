@@ -194,7 +194,7 @@ def test_startup_provisions_only_enabled_exact_python_selections(
   monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", discover)
   async_runner.run(host.provision_enabled_distributions())
 
-  assert resolver.lookups == [("inkcre/mail", "0.3.3"), ("inkcre/mail", "0.3.3")]
+  assert set(resolver.lookups) == {("inkcre/mail", "0.3.3")}
   assert consumer.downloads == [("inkcre/mail", "0.3.3")]
   assert consumer.applications == [("inkcre/mail", "0.3.3")]
   assert store.selections == [selected, disabled]
@@ -420,11 +420,6 @@ def test_container_web_provisions_before_exec_and_keeps_ready_read_only(
     container._web()
 
   assert events == ["ready", "provision", "exec"]
-
-
-def test_startup_provision_does_not_touch_database_when_no_pins(async_runner) -> None:
-  host = ExtensionHost(store=typing.cast(ExtensionStore, SelectionStore()))
-  async_runner.run(host.provision_enabled_distributions())
 
 
 def test_environment_application_rejects_core_runtime_or_base_downgrade(

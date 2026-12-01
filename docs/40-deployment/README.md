@@ -1,48 +1,27 @@
 # Deployment And Runtime Docs
 
-This layer stores operational truth: how the service starts, how environments are configured, and which checked-in files or workflows define deployment behavior.
+按要处理的运行问题进入。可执行步骤以所在版本的工作流和它调用的脚本为准。
 
-GitHub workflow and composite-action YAML owns only GitHub event selection, permissions, concurrency, environments, job/step wiring, platform Actions, and invocation of checked-in commands. Repeatable repository checks, artifact construction, publication, provider reconciliation, polling, and deployment convergence live under `scripts/` so the same command can be run and diagnosed outside GitHub Actions. `scripts/automation/` contains the thin CI/CD command adapters; domain scripts remain the deeper implementation owners they invoke.
+<a id="documents"></a>
+## 启动、联调与排障
 
-## Documents
+| 问题 | 入口 |
+| --- | --- |
+| 如何启动自己的工作树？Web App 怎样连到同一库？ | [开发环境、profile 与清理](development-environment.md) |
+| Docker 镜像装了什么？如何直接运行 Compose？ | [容器与镜像](docker.md) |
+| 为什么进程存活，Peer 还没就绪？服务休眠时 Job、Cron、租约会怎样？ | [Python 运行生命周期](runtime-orchestration.md) |
+| Job 日志写到哪里？怎样接入 Grafana 或调试一次 Agent 工具调用？ | [基础记录和 OTLP](observability.md) · [Agent 调试](agent-debug.md) |
+| 如何连接 MCP、检查 PAT 或从 ChatGPT 读回内容？ | [MCP Sink](mcp-sink.md) · [ChatGPT 自部署集成](../../deploy/integrations/chatgpt/README.md) |
 
-- [development-environment.md](development-environment.md)
-- [agent-debug.md](agent-debug.md)
-- [observability.md](observability.md)
-- [database-contract.md](database-contract.md)
-- [docker.md](docker.md)
-- [first-party-extension-distribution.md](first-party-extension-distribution.md)
-- [heroku.md](heroku.md)
-- [neon.md](neon.md)
-- [runtime-orchestration.md](runtime-orchestration.md)
-- [mcp-sink.md](mcp-sink.md)
-- [render-neon-self-host.md](render-neon-self-host.md)
-- [heroku-neon-self-host.md](heroku-neon-self-host.md)
+## 自部署、发布与恢复
 
-## Checked-In Runtime Anchors
+| 问题 | 入口 |
+| --- | --- |
+| 如何在自己的账号部署并验证？ | [Heroku + Neon](heroku-neon-self-host.md) · [Render + Neon](render-neon-self-host.md) |
+| 如何判断 PR Preview 或正式 Heroku 部署到了哪个版本？ | [交付、探测与恢复](heroku.md) |
+| 如何创建和升级库、核对角色、JWT、迁移 head 和就绪状态？ | [数据库可执行合同](database-contract.md) |
+| Preview 从哪条 Neon 分支创建？怎样备份和恢复生产分支？ | [Neon 分支和恢复](neon.md) |
+| Python 扩展从哪里安装？发布中断如何重试？ | [扩展发行与宿主恢复](first-party-extension-distribution.md) |
 
-- `run.py`
-- `.python-version`
-- `.env.example`
-- `Dockerfile`
-- `Dockerfile.postgrest`
-- `docker-compose.yml`
-- `svc.json`
-- `scripts/dev_database.py`
-- `scripts/dev_database_provider.py`
-- `scripts/remote-compose.sh`
-- `.github/workflows/branching-database.yml`
-- `.github/workflows/ci.yml`
-- `.github/workflows/artifact-publish.yml`
-- `scripts/extension_distribution.py`
-- `.github/workflows/release-pr.yml`
-- `.github/workflows/extension-publish.yml`
-- `.github/actions/preview-verify/action.yml`
-- `.github/actions/preview-delivery/action.yml`
-- `.github/workflows/preview-deploy.yml`
-- `.github/workflows/production-deploy.yml`
-- `.github/workflows/self-host-render-neon.yml`
-- `.github/workflows/self-host-heroku-neon.yml`
-- `scripts/deploy_render_neon.py`
-- `scripts/generate-openapi.py`
-- `docs/openapi.json`
+<a id="checked-in-runtime-anchors"></a>
+GitHub 事件、权限、并发、环境和作业依赖定义在[工作流](../../.github/workflows/)；复现发布、探测或交付中的单一步骤时，使用该作业实际调用的[自动化入口](../../scripts/automation/)。

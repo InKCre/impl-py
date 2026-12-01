@@ -1,34 +1,19 @@
 # Business Pipeline And Authority
 
-Shared Product and cross-unit contracts are owned by `../_shared/10-prd/` and
-`../_shared/20-product-tdd/`. This document owns only core-py's internal unit boundaries and
-implementation direction; it must not redefine Peer wire behavior or shared capability semantics.
+<a id="purpose"></a>
+<a id="何时阅读"></a>
 
-## Purpose
+修改跨业务子树的写入、事务、能力组合或 Peer 委派时，按这里的责任边界选择实现入口。共享的产品行为及跨 Peer 合同见 [Hub](../_shared/20-product-tdd/)。独立消费和 App 装配从 [Python SDK](../../inkcre_core/README.md) 进入。
 
-本文件记录 `core-py` 内部一条慢变量结构：
+<a id="structure"></a>
 
-`extension -> source/protocol + resolver/storage -> info_base -> application/use`
-
-它不是局部目录 hazard，而是跨多个 business subtree 的 unit-local architecture。
-
-## 何时阅读
-
-在以下情况先读这里：
-
-- 修改 `app/business/extension/`
-- 修改 `inkcre_core/business/source/`
-- 修改 `inkcre_core/business/info_base/`
-- 修改 `inkcre_core/business/ai/` 或 application/use capability
-- 修改这些子树之间的 ownership / dependency / authority
-
-## Structure
+## 业务边界
 
 ### 1. Extension Is The Runtime Expansion Entry
 
 - extension 是 runtime 扩展入口。
 - extension startup 会发布 extension-owned API route、Peer inbound、public claim，并登记其 source、resolver、sink
-  等 Python capability types。close/disable 只撤销 exact active effects；已 import 的 type registration 在当前进程
+  等 Python capability types。扩展作者入口见[分发指南](../../extensions/README.md)，安装与运行策略见[交付指南](../40-deployment/first-party-extension-distribution.md)。close/disable 只撤销 exact active effects；已 import 的 type registration 在当前进程
   单调保留，exact package version replacement 以 restart 为边界。
 - extension API 默认继承 core peer JWT dependency；需要 public 或 external-protocol auth 的
   extension 通过 `api_dependencies()` 显式使用 auth-neutral root，再在自己的 child routers 上组合
@@ -82,7 +67,7 @@ AI 调用前释放读取 scope，返回后重新检查已有派生，再在一�
 语义，不构成跨并发调用的唯一性承诺。
 
 配置 HTTP 使用 DeploymentConfigService，AI、Agent 定义和 Peer 的数据库入口各自使用所属 UoW。
-AI provider 调用和 Peer outbound 执行前结束数据库作用域；Peer 的内存 capability 注册仍是同步函数。
+AI provider 调用和 Peer outbound 执行前结束数据库作用域。
 `inkcre_core.Core` 每实例拥有异步 factory；`app/core.py` 只负责服务装配与 ASGI 绑定。lifespan 在业务运行资源退出后 await Core.aclose()，外部借用的 engine 不由 Core dispose。
 UoW 不跨并发任务共享。应用操作不接受可选 session；共同原子提交必须组合事务内操作，而不调用
 独立提交入口。`expire_on_commit=False` 允许已提交的已加载字段在 scope 外读取，不授权隐式延迟查询。
@@ -105,17 +90,9 @@ Lexical、Semantic 的 SQL 与批量 upsert 归各自 persistence；候选读取
 结果写入分为不同作用域。Graph navigation、Organization、MCP 与 Agent Tool 原生 await 业务入口。
 组织行为的多个图写入同事务，外部 Agent 执行不持有 session。并发 Tool 各自打开 UoW。
 
-运行时不存在旧同步 SessionLocal、可选 session CRUD 或双轨 Storage API。同步测试数据准备只在
-`tests/database.py` 中，通过独立 NullPool engine 直接插入／读取 fixture，不复制业务身份协调逻辑；
-业务验收调用生产异步入口。Alembic／CLI 与 readiness 共用的 `app/database_contract` 保留独立同步
-连接，HTTP readiness 在线程中执行，详见 Runtime Orchestration。日志使用独立异步 batch 事务。
+同步连接的例外是 [数据库准入与迁移](../40-deployment/database-contract.md) 及 [测试夹具](../../tests/database.py)。readiness 在线程中调用同步准入，详见[运行时装配](../40-deployment/runtime-orchestration.md)。运行时日志使用独立异步 batch 事务。
 
-`pdm run lint:database-boundaries` 是 `pdm run check` 的组成部分：`ruff.database.toml` 在全部
-runtime 路径禁止同步 session、scoped session 和直接驱动连接；`scripts/check_database_boundaries.py`
-检查 engine/factory 归属、route 到 business 的方向、persistence 不反向依赖 business，以及 repository
-不能结束绑定 session 的生命周期。结构检查带合法／违规样例，包含 import alias 与相对导入。
-根 Ruff 配置只拥有通用规则。新增用例必须说明事务的原子集合、外部 I/O 所在作用域及 task 所有权；
-静态 lint 不能证明并发 task 未共享 UoW，这仍需代码审查和具体风险的验收。
+[`pyproject.toml`](../../pyproject.toml) 的 `lint:database-boundaries` 组合[数据库导入约束](../../ruff.database.toml)和[事务所有权检查](../../scripts/check_database_boundaries.py)。评审用例时还需确认原子集合、外部 I/O 的位置和每个并发任务的 UoW 所有权。
 
 ### 4. Resolver And Storage Form The Interpretation Boundary
 
@@ -266,20 +243,11 @@ HTTP 422。普通 REST 的请求输入、错误位置和内容表示见 [rest-in
 - Agent definition 是 shared database fact；Thread state、bound Tool handlers 与正在执行的 Turn 是 peer-local
   runtime fact。Agent definition 更新不会改写已经创建的 Thread snapshot。
 
-## Non-Goals
+<a id="non-goals"></a>
 
-本文件不承接以下内容：
+## 相关设计
 
-- source 调度实现细节
-- 某个 extension 的 native API、relation grammar 或 canonical schema
-- storage 的 built-in ID、表或 migration 约定
-- application 某个 retrieve mode 的算法细节
-- deployment / scheduler / runtime topology
-
-这些要么属于 local `AGENTS.md`，要么属于 `docs/40-deployment/`。
-Memos 的已验证实现合同由 [memos-extension.md](memos-extension.md) 负责。
-RSS/Atom source vertical 由 [rss-extension.md](rss-extension.md) 负责。
-Semantic retrieval、embedding records 与 rumination 的内部合同由
-[semantic-retrieval.md](semantic-retrieval.md) 负责。
-Lexical feature retrieval、media textualization/interpretation boundary 与 lexical records 由
-[lexical-retrieval.md](lexical-retrieval.md) 负责。
+- 检索的投影与维护分别由[语义检索](semantic-retrieval.md)、[词法检索](lexical-retrieval.md)和[图导航](graph-navigation-retrieval.md)维护。
+- 整理行为的图合同与自动执行见 [Organization](organization.md)。
+- Sink 的传输和交付行为见 [MCP Sink](mcp-sink.md)、[Agent Query Sink](agent-query-sink.md)。
+- 扩展专有的协议、身份和事务问题从 [Python 实现设计](README.md)进入；部署与调度见[运行时装配](../40-deployment/runtime-orchestration.md)。

@@ -1,7 +1,6 @@
 """Real PostgreSQL proof for Agent definitions and AgentManager snapshots."""
 
 import datetime
-import os
 import time
 
 import pydantic
@@ -28,10 +27,7 @@ from inkcre_core.schemas.ai import (
 )
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 class _ProbeInput(pydantic.BaseModel):

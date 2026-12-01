@@ -1,139 +1,62 @@
 # Contributing
 
-The organization-wide Git and pull-request policy lives in
-[InKCre Git and GitHub Governance](https://github.com/InKCre/.github/blob/main/GOVERNANCE.md).
-This guide adds the `impl-py` setup, validation, migration, and delivery details required by that
-policy; it does not weaken the organization baseline.
+独立改动从最新默认分支建任务工作树。只有依赖另一项未合并改动时，才从直接父分支开始。分支、堆叠 PR 和合并遵循[组织 Git 治理](https://github.com/InKCre/.github/blob/main/GOVERNANCE.md)。
 
-## Security Reports
-
-Do not disclose suspected vulnerabilities in a public issue or pull request. Follow
-[SECURITY.md](SECURITY.md) to report them privately. Use ordinary issues for functional
-bugs that do not cross a security boundary.
-
-## Development Setup
+<a id="development-setup"></a>
+## 开始开发
 
 ```bash
 git submodule update --init --recursive
 pdm install -G app -G dev --frozen-lockfile
 pdm run pre-commit install
 pdm run doctor
-pdm run check
 ```
 
-`.python-version` is the shared Python runtime anchor. CI installs PDM 2.28.0, and
-`doctor` reports a mismatch when the local toolchain does not match that contract.
+每个 checkout 安装自己的 hook。搬动 checkout 后重建含旧绝对路径的虚拟环境并重装 hook。工具链版本见 [Python 选择器](.python-version)和 [doctor](scripts/doctor.py)。要启动服务或让另一仓的 App 接入本工作树，请看[开发环境](docs/40-deployment/development-environment.md)。
 
-Git hook 需要在每个本地 checkout 安装；提交前会执行与 CI 相同的格式和 lint 入口。
-移动仓库目录后，需要重建含旧绝对路径的虚拟环境入口并重新安装 hook；CI 的完整
-`check` 仍是交付检查依据。
+## 验证改动
 
-`check` is the same hermetic repository gate used by CI. It verifies the lock and
-requirements export, migration configuration and append-only baseline, Ruff formatting,
-repository lint, static types, and the repository test suite. Use narrower commands while iterating:
+| 想回答的问题 | 操作与判据 |
+| --- | --- |
+| 不依赖外部服务的仓库检查能否通过？ | 根目录运行 `pdm run check`。组合命令由 [pyproject.toml](pyproject.toml) 定义。CLI 有自己的[开发与验证入口](cli/docs/development.md)。 |
+| S3 对象读写和条件更新是否正确？ | 运行 `pdm run test:s3`。首次用 Go 1.24 或更新版本构建固定版本的 [gofakes3](https://github.com/johannesboyne/gofakes3)，随后复用工作树内的缓存。每次启动独立的回环内存服务，验证字节读写、冲突处理和删除。SigV4 校验和浏览器跨域由实际 S3 兼容服务的联调覆盖。 |
+| PostgreSQL 上的业务场景是否成立？ | `pdm run test:database`。使用已迁移、**可独占丢弃**的 PostgreSQL，并同时提供业务角色和有建库权限的迁移角色连接。准备方式和测试标记见[独占 PostgreSQL 回归](docs/40-deployment/development-environment.md#独占-postgresql-回归)。 |
+| Python Peer 与另一 App 真能协作吗？ | 用[同一工作树的 profile 和就绪记录](docs/40-deployment/development-environment.md#shared-runtime-boundary-diagnostics)连接双方，按业务路径从一个 Peer 写入、由实际消费者读回。 |
+| 真实第三方、凭据或交付路由是否可用？ | 选已获授权且适合该场景的 [PR Preview](docs/40-deployment/heroku.md#pull-request-previews) 或指定自部署。核对候选 SHA、数据库分支、实际加载的 Distribution 与所测动作。环境不可用时在任务记录留下已验证范围和恢复条件。 |
 
-```bash
-pdm run format:check
-pdm run lint
-pdm run check:foundation
-```
+完整 CI 还包括制品、独立 CLI、数据库等作业。某个本地检查通过、测试被跳过、发布流程成功或 `/readyz` 返回 200 各有不同含义。优先用类型、约束或构建检查保证可直接执行的事实。新增测试应针对可信回归与当前证据缺口。选择测试和新增测试的条件遵循[组织验证政策](https://github.com/InKCre/.github/blob/main/TESTING.md)。
 
-Verification follows the organization-wide
-[Verification and Test Policy](https://github.com/InKCre/.github/blob/main/TESTING.md). The remaining
-migration, integration, and acceptance suites are repository-local admitted exceptions; they do not
-authorize new unit, schema, helper, mocked-manager, or route tests by analogy.
+<a id="database-migrations"></a>
+## 修改数据库
 
-## Release intent
+模型变更后的生成、DDL 审阅、摘要登记、显式升级及不可改写的历史见[迁移作者指南](migrations/README.md)。环境初始化、回收与角色权限见[数据库生命周期](docs/40-deployment/database-contract.md)。
 
-Core, `cli/`, and each first-party Extension are independent release projects. A feature pull request that
-changes delivered project behavior adds at least one non-empty project-local Towncrier fragment;
-it does not change a version or generated changelog:
+<a id="release-intent"></a>
+## 交付行为变更
+
+Core、CLI 和各第一方 Extension 分别发行。每个行为受影响的项目在自己的 `.changes/` 加入非空 [Towncrier fragment](towncrier.toml)，PR 正文列出这些项目。标题按主要项目或扩展 ID 取 scope。包的 README 也是分发输入。具体哪些路径需要 fragment 由[发行变更判定](scripts/release.py)维护；只动普通贡献文档或纯发布工具时无需编造发行新闻。
 
 ```bash
 pdm run towncrier create --config towncrier.toml --dir extensions/<extension-id> +.<type>.md
 pdm run check:releases --base origin/main
 ```
 
-Core fragments live in `.changes/`; CLI fragments live in `cli/.changes/`; Extension fragments live in
-`extensions/<extension-id>/.changes/`. Valid types are `added`, `changed`, `deprecated`, `removed`,
-`fixed`, and `security`. Pure release-tooling or contributor-documentation changes do not invent
-project news.
+功能 PR 保留现有版本号和生成的 changelog。合入后由 [Release PR 工作流](.github/workflows/release-pr.yml)集中消费片段、更新版本和 changelog；准备 PR 本身不会发布。需要独立发行单个项目时，可从最新主线运行 `pdm run release:prepare <project>`，从同仓 `release/project/<project>` 分支发起 Release PR。正式交付及失败重试见[扩展发行](docs/40-deployment/first-party-extension-distribution.md)和[生产交付](docs/40-deployment/heroku.md#canonical-production)。
 
-Use the primary project or implementation area as the `type(scope): summary` scope: `core`, `cli`,
-or an Extension ID such as `mail`. Use `extensions` for one coherent change spanning several
-Extensions and `release` for release tooling. The title is a navigation aid, not a version plan; list
-every affected release project in the pull-request body and add a fragment under each affected
-project. Examples: `fix(core): preserve extension state on restart`, `feat(mail): collect newsletter
-issues`, and `ref(extensions): share distribution validation`.
+<a id="container-contract"></a>
+## 运行镜像
 
-After feature fragments merge, the checked-main controller updates the independent `release/next`
-pull request. Only that pull request runs `pdm run release:prepare`, consumes fragments, applies the
-maturity-aware SemVer bump, and renders changelogs. It publishes nothing. Merging the prepared pull
-request lets protected-main delivery publish changed Extensions; a prepared Core version change
-selects normal Core production delivery. `workflow_dispatch` remains recovery.
+本地 Compose、镜像的 web/数据库/就绪命令及部署角色见[容器手册](docs/40-deployment/docker.md)。生产只应用已登记迁移。
 
-## Database Migrations
+<a id="shared-docs-and-skill-discovery"></a>
+<a id="shared-doc-update-order"></a>
+## 修改共享文档
 
-Generate a candidate revision only after changing model metadata:
+共享合同由 `InKCre/docs` 维护，本仓只读挂载 `docs/_shared`。走[共享文档更新入口](.agents/skills/edit-svc-shared-docs/SKILL.md)先交付 Hub 的改动，再单独更新 Spoke 引用。本实现的设计、部署和本机信息见[文档索引](docs/index.md)。
 
-```bash
-pdm run db:generate "describe the schema change"
-```
+<a id="security-reports"></a>
+## 向项目报告问题
 
-Review and commit the generated file before applying it. Generation never upgrades a
-database. After review, append its digest to the integrity baseline:
+普通问题和建议使用本仓的 [GitHub Issue 表单](https://github.com/InKCre/impl-py/issues/new/choose)。标题与正文、原生 Issue 类型、Project 优先级和少量 label 的分工见[组织贡献指南](https://github.com/InKCre/.github/blob/main/CONTRIBUTING.md)。跨仓工作由一个追踪 issue 串起各仓 PR、发布依赖和实际验收。
 
-```bash
-pdm run db:record
-```
-
-Apply checked-in revisions explicitly:
-
-```bash
-pdm run db:migrate
-```
-
-Deployment release processes may run `db:migrate`; they must never run `db:generate`.
-Pull-request CI also rejects modifications, deletions, and renames of revisions that already
-exist on the base branch; migration history is append-only.
-
-## Container Contract
-
-The OCI artifact has three provider-neutral commands:
-
-```bash
-python scripts/container.py web
-python scripts/container.py migrate
-python scripts/container.py ready
-```
-
-`web` honors `$PORT`; `migrate` only applies checked-in revisions; `ready` performs a
-read-only connectivity and Alembic-head check. The Core image owns the supported dependency
-baseline and excludes first-party Extension source. The Extension Host acquires only exact
-published wheels. Applying a selected Python Distribution runs pip dependency resolution in
-the shared Host environment and can install or upgrade dependencies before a managed restart.
-The [native distribution contract](docs/40-deployment/first-party-extension-distribution.md)
-owns admission, environment application, and restart behavior.
-
-## Shared Docs And Skill Discovery
-
-`impl-py` is a Spoke repo and consumes shared Hub truth from `docs/_shared/`.
-
-The canonical shared-doc editing skill lives in:
-
-- `docs/_shared/00-meta/skills/edit-svc-shared-docs/`
-
-Because Codex auto-loads repo-root `.agents/skills`, this repo also carries a thin discovery wrapper at:
-
-- `.agents/skills/edit-svc-shared-docs/SKILL.md`
-
-Use the repo-root wrapper only to discover the canonical skill. Do not fork the workflow into the wrapper.
-
-## Shared-Doc Update Order
-
-1. Capture the local pressure in the active Spoke task packet.
-2. Edit shared docs in `InKCre/docs`.
-3. Push the shared Hub commit first.
-4. Bump `impl-py/docs/_shared` to that pushed commit.
-5. Keep Spoke-local runtime and implementation docs outside `docs/_shared`.
-6. Do not mix shared-doc edits, ref bumps, and local implementation changes in one commit.
+疑似越过权限边界的问题请使用[私下报告渠道](SECURITY.md)。

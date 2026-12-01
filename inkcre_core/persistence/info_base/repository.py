@@ -35,19 +35,18 @@ class BlockRepository:
       await self._session.flush()
     return blocks
 
-  async def get_many(self, block_ids: typing.Collection[BlockID]) -> tuple[BlockModel, ...]:
-    """Return the existing Blocks from a bounded identity set."""
+  async def get_many(
+    self, block_ids: typing.Collection[BlockID], *, lock: bool = False
+  ) -> tuple[BlockModel, ...]:
+    """Return existing Blocks, acquiring requested row locks in identity order."""
     if not block_ids:
       return ()
-    return tuple(
-      (
-        await self._session.scalars(
-          sqlmodel.select(BlockModel).where(
-            sqlmodel.col(BlockModel.id).in_(tuple(block_ids))
-          )
-        )
-      ).all()
+    statement = sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.id).in_(tuple(block_ids))
     )
+    if lock:
+      statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
+    return tuple(await self._session.scalars(statement))
 
   async def query_blocks(
     self,

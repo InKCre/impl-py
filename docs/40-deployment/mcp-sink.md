@@ -13,6 +13,8 @@ Peer advertisement. Rotating config updates the running instance without changin
 
 ## ChatGPT Developer Mode
 
+在 Heroku 自部署上，可让同一 web dyno 内的客户端随服务启动。配置、Eco 休眠后如何唤醒、怎样从 ChatGPT 读回已知数据，见 [ChatGPT 部署集成](../../deploy/integrations/chatgpt/README.md)。自行运维客户端时按下例配置；同一条 Tunnel 只运行一个客户端。
+
 Use a Secure MCP Tunnel when the Core endpoint should not be exposed directly. The tunnel owns public reachability and PAT
 injection; core-py does not contain tunnel-specific branches. Connect the tunnel URL in ChatGPT Developer Mode, then use
 **Scan Tools** to import the server's `use-inkcre` Skill snapshot.
@@ -71,10 +73,7 @@ Deploy migrations `0ab4b22c6d3b` and `bb5dcb562587` before use at scale. They cr
 AND queries can use one index and check the other predicate; costs still depend on selectivity. Reverting the app restores
 its previous tool surface; additive indexes may remain or be downgraded independently without deleting rows.
 
-Automated disposable-database acceptance is part of `pdm run test:database`: mounted TCP HTTP/PAT with normal
-Core/SinkManager lifecycle, real graph producers and retrieval maintenance, deterministic embedding dialect, metadata →
-query → open → read, adversarial pre-top-K filters, PAT rejection and shutdown cleanup. A skipped E2E is not acceptance;
-ChatGPT/tunnel remains separate manual verification.
+本地协议验收见[真实 TCP/PAT 用例](../../tests/info_base/integration/test_mcp_http_journey.py)，运行条件见[数据库业务回归](../../CONTRIBUTING.md#验证改动)。实际 ChatGPT 验收需要从目标工作区通过插件读取一条已知数据；数据库测试、服务就绪或 Tunnel 在线各自只覆盖链路的一部分。
 
 ## Diagnostics
 

@@ -22,10 +22,7 @@ RUN pdm install -G app --prod --no-editable --frozen-lockfile
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
-ARG SOURCE_REVISION
-LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
 ENV INKCRE_ENV_FILE="" \
-    INKCRE_SOURCE_REVISION="${SOURCE_REVISION}" \
     PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -49,6 +46,10 @@ COPY --chown=inkcre:inkcre \
     pyproject.toml \
     run.py \
     ./
+
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
+ENV INKCRE_SOURCE_REVISION="${SOURCE_REVISION}"
 
 USER inkcre
 

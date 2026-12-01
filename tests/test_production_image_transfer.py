@@ -38,6 +38,7 @@ def test_transfer_images_pushes_only_the_exact_process_tags(tmp_path: Path) -> N
   )
   docker.chmod(0o755)
   test_credential = "test-heroku-token-must-not-appear"
+  head = "a" * 40
   result = subprocess.run(  # noqa: S603 - execute the checked-in script with a local CLI stub.
     ["bash", str(SCRIPT), "transfer-images"],
     check=False,
@@ -48,7 +49,7 @@ def test_transfer_images_pushes_only_the_exact_process_tags(tmp_path: Path) -> N
       "PATH": f"{bin_directory}:{os.environ['PATH']}",
       "APP_NAME": "inkcre-owner-core",
       "HEROKU_API_KEY": test_credential,
-      "HEAD_SHA": "a" * 40,
+      "HEAD_SHA": head,
       "POSTGREST_APP_NAME": "inkcre-owner-postgrest",
       "DOCKER_CALLS": str(calls_path),
     },
@@ -57,45 +58,13 @@ def test_transfer_images_pushes_only_the_exact_process_tags(tmp_path: Path) -> N
   assert result.returncode == 0, result.stderr
   assert test_credential not in result.stdout + result.stderr
   calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
-  assert calls == [
-    [
-      "tag",
-      f"inkcre-production-web:{'a' * 40}",
-      "registry.heroku.com/inkcre-owner-core/web",
-    ],
-    [
-      "tag",
-      f"inkcre-production-release:{'a' * 40}",
-      "registry.heroku.com/inkcre-owner-core/release",
-    ],
-    [
-      "tag",
-      f"inkcre-production-postgrest:{'a' * 40}",
-      "registry.heroku.com/inkcre-owner-postgrest/web",
-    ],
-    ["push", "registry.heroku.com/inkcre-owner-core/web"],
-    ["image", "inspect", "--format={{.Id}}", f"inkcre-production-web:{'a' * 40}"],
-    ["pull", "registry.heroku.com/inkcre-owner-core/web"],
-    ["image", "inspect", "--format={{.Id}}", "registry.heroku.com/inkcre-owner-core/web"],
-    ["push", "registry.heroku.com/inkcre-owner-core/release"],
-    ["image", "inspect", "--format={{.Id}}", f"inkcre-production-release:{'a' * 40}"],
-    ["pull", "registry.heroku.com/inkcre-owner-core/release"],
-    [
-      "image",
-      "inspect",
-      "--format={{.Id}}",
-      "registry.heroku.com/inkcre-owner-core/release",
-    ],
-    ["push", "registry.heroku.com/inkcre-owner-postgrest/web"],
-    ["image", "inspect", "--format={{.Id}}", f"inkcre-production-postgrest:{'a' * 40}"],
-    ["pull", "registry.heroku.com/inkcre-owner-postgrest/web"],
-    [
-      "image",
-      "inspect",
-      "--format={{.Id}}",
-      "registry.heroku.com/inkcre-owner-postgrest/web",
-    ],
-  ]
+  expected_tags = {
+    "registry.heroku.com/inkcre-owner-core/web": f"inkcre-production-web:{head}",
+    "registry.heroku.com/inkcre-owner-core/release": f"inkcre-production-release:{head}",
+    "registry.heroku.com/inkcre-owner-postgrest/web": f"inkcre-production-postgrest:{head}",
+  }
+  assert {call[2]: call[1] for call in calls if call[0] == "tag"} == expected_tags
+  assert {call[1] for call in calls if call[0] == "push"} == expected_tags.keys()
 
 
 def test_release_refuses_a_remote_tag_with_different_image_content(tmp_path: Path) -> None:

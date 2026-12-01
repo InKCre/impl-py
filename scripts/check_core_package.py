@@ -41,10 +41,25 @@ print('Independent wheel import and lifecycle passed; no database contacted')
 
 
 def main() -> None:
-  wheels = list((ROOT / "dist").glob("inkcre_core-*.whl"))
-  if len(wheels) != 1:
-    raise SystemExit("Build exactly one current SDK wheel in dist/ first")
   with tempfile.TemporaryDirectory(prefix="inkcre-sdk-consumer-") as directory:
+    wheel_directory = Path(directory) / "wheels"
+    consumer = Path(directory) / "consumer"
+    subprocess.run(  # noqa: S603 - build checkout using locked PDM interpreter.
+      [
+        sys.executable,
+        "-m",
+        "build",
+        "--wheel",
+        "--no-isolation",
+        "--outdir",
+        str(wheel_directory),
+      ],
+      cwd=ROOT,
+      check=True,
+    )
+    wheels = list(wheel_directory.glob("inkcre_core-*.whl"))
+    if len(wheels) != 1:
+      raise SystemExit("Expected exactly one freshly built SDK wheel")
     with zipfile.ZipFile(wheels[0]) as wheel:
       assert all(
         name.startswith(("inkcre_core/", "inkcre_core-")) for name in wheel.namelist()
@@ -62,14 +77,14 @@ def main() -> None:
             module.split(".")[0] in {"app", "fastapi", "starlette", "apscheduler"}
             for module in modules
           ), f"Application dependency in SDK: {name}"
-      wheel.extractall(directory)
+      wheel.extractall(consumer)
     environment = {
       key: value
       for key, value in os.environ.items()
       if key not in {"PYTHONPATH", "DATABASE_URL", "JWT_SECRET", "INKCRE_ENV_FILE"}
     }
     subprocess.run(  # noqa: S603 - fixed probe in the current Python environment.
-      [sys.executable, "-c", PROBE], cwd=directory, env=environment, check=True
+      [sys.executable, "-c", PROBE], cwd=consumer, env=environment, check=True
     )
 
 

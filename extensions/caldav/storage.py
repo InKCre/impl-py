@@ -19,11 +19,15 @@ from .schema import (
   CONTACT,
   Collection,
   CollectionContent,
+  NextcloudResource,
   Resource,
   ResourceContent,
 )
 
 move_etag: ContextVar[str | None] = ContextVar("caldav_move_etag", default=None)
+writeback_collections: ContextVar[dict[str, str]] = ContextVar(
+  "caldav_nextcloud_collections", default={}
+)
 
 
 class DAVPreconditionError(RuntimeError):
@@ -78,11 +82,26 @@ class DAVCollection(storage.BaseCollection):
   def upload(self, href, item):
     item.prepare()
     old = self.value.items.get(href)
-    self.value.items[href] = Resource(
+    resource = Resource(
       ResourceContent(href=href, text=normalize(item.serialize())),
       CONTACT if self.tag == "VADDRESSBOOK" else CALENDAR,
       block_id=old.block_id if old else None,
+      nextcloud=old.nextcloud if old else None,
     )
+    self.value.items[href] = resource
+    target = writeback_collections.get().get(self.path)
+    if self.tag == "VCALENDAR" and target and (not old or old.content != resource.content):
+      if old is None:
+        resource.nextcloud = NextcloudResource(
+          collection_path=self.path, collection_url=target, href=href
+        )
+      binding = resource.nextcloud
+      if (
+        binding
+        and binding.collection_path == self.path
+        and binding.collection_url == target
+      ):
+        self.graph.writeback.append((self.value, resource))
     self.value.modified = datetime.now(UTC)
     return self._item(self.value.items[href]), self._item(old) if old else None
 
@@ -121,7 +140,9 @@ class Storage(storage.BaseStorage):
   def acquire_lock(self, mode, user="", *args, **kwargs):
     if mode not in ("r", "w"):
       raise ValueError("Invalid DAV storage lock mode")
-    transaction = dav_transaction(mode)
+    transaction = dav_transaction(
+      mode, writeback_enabled=mode == "w" and bool(writeback_collections.get())
+    )
     self._local.graph = anyio.from_thread.run(transaction.__aenter__)
     try:
       if kwargs.get("request") == "MOVE":
@@ -135,6 +156,10 @@ class Storage(storage.BaseStorage):
       raise
     else:
       anyio.from_thread.run(transaction.__aexit__, None, None, None)
+      if self.graph.enqueued_writeback:
+        from inkcre_core.business.job import JobManager
+
+        anyio.from_thread.run(JobManager.notify_worker)
     finally:
       del self._local.graph
 

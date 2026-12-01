@@ -41,7 +41,7 @@ def _web() -> int:
 
   os.execvp(
     sys.executable,
-    [sys.executable, "scripts/web.py", "--port", port],
+    [sys.executable, "run.py", "--host", "0.0.0.0", "--port", port],
   )
   return 0
 

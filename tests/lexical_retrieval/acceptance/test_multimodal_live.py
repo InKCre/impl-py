@@ -58,10 +58,13 @@ CONFIG_KEYS = (
 )
 
 
-pytestmark = pytest.mark.skipif(
-  not all(os.getenv(name) for name in REQUIRED_ENVIRONMENT),
-  reason="requires an explicit database and real multimodal Model Studio model",
-)
+pytestmark = [
+  pytest.mark.acceptance,
+  pytest.mark.skipif(
+    not all(os.getenv(name) for name in REQUIRED_ENVIRONMENT),
+    reason="requires an explicit database and real multimodal Model Studio model",
+  ),
+]
 
 
 def _reset_runtime_rows() -> None:
@@ -69,7 +72,7 @@ def _reset_runtime_rows() -> None:
     db.connection().execute(
       sqlalchemy.text(
         "TRUNCATE TABLE inkcre.block_lexical_records, inkcre.jobs, inkcre.crons, "
-        "inkcre.relations, inkcre.blocks, inkcre.storage_blobs RESTART IDENTITY CASCADE"
+        "inkcre.relations, inkcre.blocks, inkcre.storage_blobs CASCADE"
       )
     )
     db.commit()

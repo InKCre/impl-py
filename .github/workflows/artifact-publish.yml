@@ -17,21 +17,6 @@ jobs:
   publish:
     name: Publish exact main image
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: >-
-          pgvector/pgvector:pg17@sha256:d2ef61f42ef767baa5a1475393303cc235bcd92febd9d7014eddb48b41f3bad0
-        env:
-          POSTGRES_DB: inkcre
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d inkcre"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     env:
       CORE_DATABASE_PASSWORD: release-core-database-password-at-least-32-bytes
       IMAGE_TAG: inkcre-core-release:${{ github.sha }}
