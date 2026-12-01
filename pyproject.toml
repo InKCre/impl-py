@@ -37,6 +37,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http==1.45.0",
     "anyio<5,>=4",
     "botocore<2,>=1.40",
+    "alibabacloud-oss-v2>=1.4.1,<2",
     "yarl<2,>=1.17",
     "asyncssh[bcrypt]<3,>=2.24",
 ]
