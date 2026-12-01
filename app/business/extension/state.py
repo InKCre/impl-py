@@ -267,7 +267,9 @@ class ExtensionStateService:
           version=version,
           enabled=False,
         )
-      elif row.enabled and (row.distribution, row.version) != (distribution, version):
+      elif (row.distribution, row.version) == (distribution, version):
+        return self._participation(row)
+      elif row.enabled:
         raise ExtensionStateConflictError(
           f"Cannot change {name} selection while it is enabled on this Peer"
         )
