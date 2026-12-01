@@ -45,8 +45,10 @@ curl --fail-with-body "$CORE_URL/caldav/connection" \
 
 反向代理必须转发 PROPFIND、REPORT、MKCOL、MKCALENDAR、PROPPATCH、MOVE、
 PUT 和 DELETE 等 DAV 方法，保留 Depth、If-Match、If-None-Match、Destination、
-Overwrite 头。有路径前缀时正确设置 ASGI root_path。客户端应填写完整服务地址；
-部署根目录的 `.well-known/caldav` 和 `.well-known/carddav` 重定向由部署方按需配置。
+Overwrite 头。有路径前缀时正确设置 ASGI root_path。Python Peer 启用 CalDAV 后，
+其 `/.well-known/caldav` 会保持请求方法并跳转到 `/caldav/`。如果代理只向 Peer
+转发某个子路径，部署方需要在域名根转发此发现请求，或重定向到该 Peer 的 DAV 服务地址。
+部署方可按需设置域名根的 `/.well-known/carddav` 重定向。
 
 请求体上限为 16 MiB，单个资源上限为 8 MiB。修改已有资源必须使用当前 ETag。
 集合整体 PUT 覆盖被禁止，以避免错误导入覆盖整个集合。集合删除仍可通过标准 DAV

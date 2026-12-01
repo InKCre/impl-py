@@ -10,7 +10,7 @@ import time
 
 import fastapi
 import uvicorn
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 # Setup logging
 from inkcre_core.libs.obsrv.main import setup_obsrv
@@ -330,6 +330,20 @@ api_app.add_middleware(CoreMiddleware, core=CORE)
 
 
 # Set up routes
+@api_app.api_route(
+  "/.well-known/caldav",
+  methods=["GET", "HEAD", "OPTIONS", "PROPFIND"],
+  include_in_schema=False,
+)
+async def discover_caldav(request: fastapi.Request) -> RedirectResponse:
+  if "inkcre/caldav" not in EXTENSION_HOST.running:
+    raise fastapi.HTTPException(status_code=404)
+  root_path = request.scope.get("root_path", "").rstrip("/")
+  return RedirectResponse(
+    f"{root_path}/caldav/", status_code=307, headers={"Cache-Control": "no-cache"}
+  )
+
+
 @api_app.get("/livez")
 def liveness() -> dict[str, str]:
   """Report process liveness without checking dependencies."""
