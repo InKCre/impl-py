@@ -112,6 +112,25 @@ S3_STORAGE_SCHEMA = _object_schema(
   },
   required=("endpoint", "region", "access_key_id", "secret_access_key"),
 )
+ALIYUN_OSS_STORAGE_SCHEMA = _object_schema(
+  "AliyunOSSStorageConfig",
+  "An unversioned Alibaba Cloud OSS bucket, private prefix, and RAM credentials.",
+  {
+    "bucket": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"},
+    "region": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"},
+    "prefix": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$",
+      "maxLength": 986,
+    },
+    "access_key_id": _NONEMPTY_STRING,
+    "secret_access_key": _SECRET_STRING,
+    "session_token": {"anyOf": [_SECRET_STRING, {"type": "null"}], "default": None},
+    "timeout": _positive_integer(30),
+    "max_bytes": _positive_integer(64 * 1024 * 1024),
+  },
+  required=("bucket", "region", "prefix", "access_key_id", "secret_access_key"),
+)
 SFTP_STORAGE_SCHEMA = _object_schema(
   "SFTPStorageConfig",
   "An existing SFTP directory, trusted OpenSSH host keys, and SSH credentials.",
@@ -197,6 +216,12 @@ BUILTIN_STORAGE_TYPES = (
 )
 
 BUILTIN_STORAGE_TYPES += (
+  StorageTypeProfile(
+    "aliyun_oss",
+    "Immutable Alibaba Cloud OSS objects in a deployment-owned prefix.",
+    ALIYUN_OSS_STORAGE_SCHEMA,
+    True,
+  ),
   StorageTypeProfile(
     "postgresql_binary",
     "PostgreSQL storage for deployment-owned binary content.",

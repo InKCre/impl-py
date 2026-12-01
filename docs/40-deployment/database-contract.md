@@ -162,6 +162,34 @@ Block 保存相对于实例地址的 UUID 指针。轮换凭据可编辑原实�
   管理。连接中断可能留下 `.inkcre-stage-*` 或 `.inkcre-delete-*` 目录，确认对应传输结束后可清理。
   备份需覆盖数据库和附件目录。
 
+## 阿里云 OSS 对象存储
+
+切换到含此驱动的服务版本前，用该版本运行 `db reconcile-builtins` 登记 `aliyun_oss`。通过已认证的
+`/storages?select=id` 创建实例，再把返回的 ID 填入 Source 的存储配置。
+
+```json
+{
+  "type": "aliyun_oss",
+  "nickname": "OSS 附件",
+  "config": {
+    "bucket": "my-private-bucket",
+    "region": "cn-hongkong",
+    "prefix": "inkcre/attachments",
+    "access_key_id": "<RAM AccessKey ID>",
+    "secret_access_key": "<RAM AccessKey Secret>"
+  }
+}
+```
+
+- 使用从未开启版本控制的私有 bucket，并为这个存储实例分配专用前缀。给 RAM
+  身份授予该前缀下的 `oss:PutObject`、`oss:GetObject` 和 `oss:DeleteObject`。
+  通过 STS 获取的临时凭据还需填 `session_token`。
+- Python Peer 通过 OSS 区域公网 HTTPS 端点和 OSS V4 签名访问。默认每次请求
+  限时 30 秒，单个对象读写上限 64 MiB，可用 `timeout`、`max_bytes` 配置。
+- 每次写入分配独立的 UUID 对象键，并携带 OSS 的防覆盖请求头。对象写入后保持
+  不可变。替换内容时创建新对象并更新 Block 指针。备份和恢复需同时保留
+  数据库指针和 OSS 对象。
+
 ## IPFS 归档
 
 运行 `db reconcile-builtins` 登记 `ipfs`。通过 `/storages?select=id` 创建实例，
