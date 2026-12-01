@@ -8,7 +8,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
-import asyncio
 
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
@@ -71,8 +70,7 @@ class Core:
     self.sources: dict[int, SourceBase] = {}
     self.inbounds: dict[str, PeerInbound] = {}
     self.outbounds: dict[str, PeerOutboundFactory] = {}
-    self.active_jobs: dict[int, _Execution] = {}
-    self.pending_jobs: dict[int, asyncio.Task[bool]] = {}
+    self.job_executions: dict[int, _Execution] = {}
     self.accepting_jobs = False
     self.observability: ObservationRuntime | None = None
     self.telemetry: _Runtime | None = None
@@ -94,7 +92,7 @@ class Core:
     if self._closed:
       return
     with self.bind():
-      if self.pending_jobs or self.active_jobs:
+      if self.job_executions:
         from .business.job import JobManager
 
         await JobManager.shutdown()

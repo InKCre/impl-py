@@ -24,7 +24,7 @@ def test_concurrent_instances_keep_their_identity_and_restore_nested_scope(async
       await asyncio.sleep(0)
       assert current_core() is core
       assert core.sources is not other.sources
-      assert core.active_jobs is not other.active_jobs
+      assert core.job_executions is not other.job_executions
       return PeerManager.get_current_peer_ref()
 
   async def run():
@@ -73,26 +73,37 @@ def test_legacy_imports_share_model_and_service_identity():
   assert LegacyManager is InfoBaseManager
 
 
-def test_closing_one_core_drains_only_its_pending_work(async_runner):
+def test_closing_one_core_drains_only_its_pending_work(async_runner, monkeypatch):
+  from inkcre_core.business.job import JobManager
+
   first = Core("postgresql+psycopg://one:x@127.0.0.1:1/one")
   second = Core("postgresql+psycopg://two:x@127.0.0.1:1/two")
+  started = {core: asyncio.Event() for core in (first, second)}
+  stopped = {core: asyncio.Event() for core in (first, second)}
 
-  async def wait():
-    await asyncio.Event().wait()
-    return True
+  async def get(job_id):
+    core = current_core()
+    started[core].set()
+    try:
+      await asyncio.Event().wait()
+    finally:
+      stopped[core].set()
+
+  monkeypatch.setattr(JobManager, "get", get)
 
   async def run():
-    with first.bind():
-      a = asyncio.create_task(wait())
-      first.pending_jobs[1] = a
-    with second.bind():
-      b = asyncio.create_task(wait())
-      second.pending_jobs[2] = b
+    calls = []
+    for core in (first, second):
+      with core.bind():
+        JobManager.start()
+        calls.append(asyncio.create_task(JobManager.run(1)))
+        await started[core].wait()
     await first.aclose()
-    assert a.cancelled()
-    assert not b.done()
+    assert stopped[first].is_set()
+    assert not stopped[second].is_set()
     await second.aclose()
-    assert b.cancelled()
+    assert stopped[second].is_set()
+    await asyncio.gather(*calls, return_exceptions=True)
 
   async_runner.run(run())
 
@@ -125,20 +136,24 @@ def test_job_execution_keeps_logging_when_woken_by_a_quiet_poll(async_runner, mo
   from inkcre_core.business.job import JobManager
   from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 
-  async def execute(job_id):
+  async def get(job_id):
     assert job_id == 42
     assert ENABLE_LOG_BACKEND.get()
     assert TRACE_ID.get() == "job.42"
-    return True
+    return None
 
-  monkeypatch.setattr(JobManager, "run", execute)
+  monkeypatch.setattr(JobManager, "get", get)
 
   async def run():
+    JobManager.start()
     token = ENABLE_LOG_BACKEND.set(False)
     try:
-      assert await JobManager._run_traced(42)
+      execution = JobManager._schedule(42, traced=True)
+      assert execution is not None
+      assert not await execution.task
       assert not ENABLE_LOG_BACKEND.get()
     finally:
       ENABLE_LOG_BACKEND.reset(token)
+      await JobManager.shutdown()
 
   async_runner.run(run())

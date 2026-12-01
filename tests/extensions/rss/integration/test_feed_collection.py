@@ -1,7 +1,7 @@
 """Real RSS/Atom HTTP doubles collected through PostgreSQL source jobs."""
 
 from __future__ import annotations
-from inkcre_core import current_core
+from inkcre_core import Core, current_core
 
 from tests.database import read_block, read_relations
 
@@ -340,9 +340,19 @@ async def _exercise_rss() -> None:
       {"source": source_id, "config": {}},
     )
     assert first_job.id is not None
+
+    async def compete_from_another_peer(job_id: int) -> bool:
+      peer = Core(current_core().engine)
+      try:
+        with peer.bind():
+          JobManager.start()
+          return await JobManager.run(job_id)
+      finally:
+        await peer.aclose()
+
     claims = await asyncio.gather(
       JobManager.run(first_job.id),
-      JobManager.run(first_job.id),
+      compete_from_another_peer(first_job.id),
     )
     assert sorted(claims) == [False, True]
     first_job = _reload_job(first_job.id)
