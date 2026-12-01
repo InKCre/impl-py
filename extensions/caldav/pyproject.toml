@@ -23,7 +23,7 @@ caldav = "extensions.caldav:Extension"
 name = "inkcre/caldav"
 nickname = "CalDAV"
 host-sdk = "core-py"
-host-sdk-version = ">=0.3.3 <0.4.0"
+host-sdk-version = ">=0.3.5 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.caldav"]

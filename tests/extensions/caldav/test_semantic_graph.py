@@ -10,6 +10,7 @@ import pytest
 import sqlalchemy
 import sqlmodel
 import vobject  # pyrefly: ignore[untyped-import]
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
 from inkcre_core.business.info_base.resolver import ResolverManager
@@ -211,6 +212,64 @@ def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav)
     assert parent_uid in dav.get(child_path).text
   finally:
     dav.delete(path)
+
+
+@pytest.mark.parametrize("lock", [False, True])
+def test_dependency_reads_are_batched_and_write_locks_are_ordered(
+  dav, application_core_scope, lock
+):
+  collection_path = create_calendar(dav)
+  parent_uid, child_uid, contact_uid = (uuid4().hex for _ in range(3))
+  contact_path = f"/caldav/inkcre/contacts/{contact_uid}.vcf"
+  try:
+    for path, content in (
+      (collection_path + "parent.ics", task(parent_uid)),
+      (collection_path + "child.ics", task(child_uid, parent_uid)),
+      (contact_path, card(contact_uid)),
+    ):
+      assert (
+        dav.put(path, content=content, headers={"If-None-Match": "*"}).status_code == 201
+      )
+
+    block_queries = []
+
+    def record_query(  # noqa: PLR0913 - SQLAlchemy event callback signature
+      connection, cursor, statement, parameters, context, executemany
+    ):
+      if statement.startswith("SELECT ") and "FROM inkcre.blocks" in statement:
+        block_queries.append(" ".join(statement.split()))
+
+    async def load():
+      async with graph_uow(repeatable_read=not lock) as uow:
+        graph = DAVGraph(uow)
+        await graph.load(lock=lock)
+        return graph
+
+    engine = application_core_scope.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+      graph = dav.portal.call(load)
+    finally:
+      event.remove(engine, "before_cursor_execute", record_query)
+
+    # Two root queries and one dependency query, regardless of property count.
+    assert len(block_queries) == 3
+    assert "WHERE inkcre.blocks.id IN (" in block_queries[-1]
+    assert ("ORDER BY inkcre.blocks.id FOR UPDATE" in block_queries[-1]) == lock
+    collection = graph.collections[collection_path.removeprefix("/caldav/").rstrip("/")]
+    parent, child = collection.items["parent.ics"], collection.items["child.ics"]
+    reference = next(
+      p for p in graph.properties[child.block_id] if p.field.link.name == "RELATED-TO"
+    )
+    assert reference.relation.to_ == parent.block_id
+    assert reference.field.value == parent_uid
+    contact = graph.collections["inkcre/contacts"].items[f"{contact_uid}.vcf"]
+    parsed = vobject.readOne(contact.content.text)
+    assert parsed.photo.value == PHOTO
+    assert {p.value for p in parsed.tel_list} == {"+8613800000000", "+8613900000000"}
+  finally:
+    dav.delete(collection_path)
+    dav.delete(contact_path)
 
 
 @pytest.mark.parametrize("target", ["phone", "blob"])
