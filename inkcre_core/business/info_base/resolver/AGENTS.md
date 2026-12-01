@@ -14,7 +14,7 @@
 ## 关键文件
 
 - `main.py`：exact registry、resolver instance、relation/solved caches；
-- `contracts.py`：十个 core IDs 与 typed failures；
+- [`contracts.py`](contracts.py) 拥有精确内置 ID 与 typed failures。
 - `bootstrap.py`：core decoder registration；
 - `inspection.py`：bounded byte inspection helpers；
 - `label.py`：shared whitespace normalization and 96-code-point identifier bound；
@@ -30,7 +30,7 @@
   使 persisted Block decoder 在 active Extension route/resource 关闭后仍可用；exact version replacement 仍以进程
   restart 为边界。
 - `register_core_resolvers()` 独立于 extension sync/start；extension disabled 不能让 core decoder 消失。
-- Resolver ID 必须 namespaced + versioned。共享 semantic IDs 固定为十个 `core.<kind>.v1`；不保留 bare alias。
+- Resolver ID 必须 namespaced + versioned。共享 semantic IDs 通过 `contracts.py` 的精确 ID 注册。
 - Agent graph drafting 是 opt-in capability：subclass 同时声明 `draft_description`、`draft_input_model` 并实现
   `create_graph(input) -> StarsGraphForm`。普通 decode-capable Resolver 不会因此自动成为 draft-capable。
 
@@ -53,8 +53,7 @@ Concrete resolver 必须实现：
 `UnsupportedResolverCapability` 表示 exact contract 没有该能力；`None` 表示能力存在但当前 block 没有有意义的
 result；empty string 只能来自真实 authored/derived empty。`UnknownResolverError` 是另一类 registry failure。
 
-十个 core semantic resolvers 中，text/HTML/Markdown 提供 text；image/audio/video/PDF/EPUB/ZIP/file 在没有真实
-OCR/STT/extraction 能力前显式 unsupported，不用 metadata 伪装正文。Embedding/retrieval owner 只消费这个
+按各 [内置 Resolver](bootstrap.py) 的实现判断正文能力。没有正文能力的实现用 `UnsupportedResolverCapability` 表达，避免拿 metadata 代替正文。Embedding/retrieval owner 只消费这个
 通用 projection，不要求 resolver 理解 AI model/profile。
 
 `get_label()` 是 required、concise、Block-local 的 resolver-qualified reference。它不得遍历 Relation、调用 AI 或

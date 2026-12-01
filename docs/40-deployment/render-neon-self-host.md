@@ -2,11 +2,11 @@
 
 ## Purpose And Boundary
 
-The checked-in `Deploy self-hosted InKCre` workflow gives a repository owner a browser-only
-path from a public `core-py` fork to their own InKCre deployment. It creates or converges
+The checked-in [`Deploy self-hosted InKCre` workflow](../../.github/workflows/self-host-render-neon.yml) gives a repository owner a browser-only
+path from a public `impl-py` fork to their own InKCre deployment. It creates or converges
 two Render Docker web services against the owner's Neon project:
 
-- `RENDER_SERVICE_PREFIX-core` runs the complete `core-py` Peer;
+- `RENDER_SERVICE_PREFIX-core` runs the Python App as a Peer;
 - `RENDER_SERVICE_PREFIX-postgrest` exposes the executable peer database contract.
 
 Forking is only the distribution and onboarding mechanism. It does not make the resulting
@@ -14,7 +14,7 @@ deployment a projection of InKCre's canonical production environment, and busine
 does not branch on whether a deployment is self-hosted. This profile currently selects
 Render Free instances, whose sleep behavior means scheduled work and Peer leases are not
 continuously available. Wake the core URL and wait for `/readyz` before an interactive
-session. A stronger hosting plan can improve availability without changing domain behavior.
+session. The deployment owner manages provider quotas and any paid plan. Neon compute can sleep separately. See [Neon](neon.md#scale-to-zero-compatibility).
 
 The current HS256 `JWT_SECRET` grants full admitted-Peer authority. Keep it private. Do not
 put it in a repository variable, README, deployment profile, App build, issue, log, or
@@ -48,37 +48,17 @@ A password manager can generate the JWT value; it does not need to be derived fr
 deployment secret. Do not reuse a provider API key or database password as the JWT secret.
 
 5. Open **Actions → Deploy self-hosted InKCre → Run workflow** and select the commit/branch to
-   deploy.
+   deploy. For an existing populated branch, preserve a backup and quiesce writers before a
+   contract-changing deployment. This workflow runs database convergence before either app release.
 6. Read the workflow summary for the non-secret core URL, PostgREST URL, Peer ID, and exact
    commit. Keep using the repository's private `JWT_SECRET` when an admitted Peer asks for
    the signing key.
 
 ## What The Controller Owns
 
-[`scripts/deploy_render_neon.py`](../../scripts/deploy_render_neon.py) is the deployment
-controller for this exact provider profile. The workflow resolves the Neon default branch's
-direct and pooled owner URLs, then invokes that controller. In order, it:
+The [controller](../../scripts/deploy_render_neon.py) applies the exact commit to the two managed services and converges the Neon contract first. It recovers the database role credentials from managed service URLs or generates them for a new deployment. Only GitHub Actions receives the database owner URL. The workflow reports non-secret service coordinates after checking readiness and the PostgREST admission contract.
 
-1. validates all owner inputs before a provider mutation;
-2. finds the two exact service names;
-3. generates database-role passwords on first deployment, or recovers them from the
-   owner-authorized Render environment on later runs;
-4. migrates and converges the executable database contract before deploying either runtime;
-5. creates or updates two auto-deploy-disabled Render Free Docker services without replacing
-   unrelated owner-authored environment variables;
-6. waits for an exact-commit deployment of each service;
-7. probes core readiness, then waits until an anonymous PostgREST request reaches the runtime
-   and returns the expected `401` admission boundary;
-8. converges the core Peer's public inbound advertisement and runs the authenticated
-   PostgREST read/write/deny contract once.
-
-The database owner URL and standalone role passwords are never placed in a Render service.
-Only role-specific runtime URLs are retained there. Workflow output and summaries contain
-only public service coordinates and source identity.
-
-The PostgREST availability probe is safe to retry while Render is still routing a new
-hostname. The complete verifier remains one-shot because an interrupted read/write contract
-may already have produced partial writes.
+The anonymous PostgREST availability probe can retry while the new hostname starts routing. The complete authenticated probe remains one-shot because a lost response can follow a partial write.
 
 Rerunning the workflow is convergence, not credential rotation. If an existing managed
 service has lost its role-specific URL, the controller stops instead of silently changing

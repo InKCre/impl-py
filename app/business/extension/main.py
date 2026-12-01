@@ -779,22 +779,19 @@ class ExtensionHost:
     association: PythonReleaseDescriptor,
     acquired: AcquiredDistribution,
   ) -> RunningExtension:
+    runtime_id = state.name.partition("/")[2]
+    if association.entry_point.name.replace("_", "-") != runtime_id:
+      raise ExtensionCompatibilityError(
+        "Python entry point does not represent the installed Extension identity"
+      )
+    modules = DistributionModules(acquired)
     try:
-      claim = ExtensionRuntimeClaim.acquire(association.entry_point.name)
+      claim = ExtensionRuntimeClaim.acquire(runtime_id)
     except ExtensionRuntimeClaimConflictError as error:
       raise ExtensionStateConflictError(str(error)) from error
-    try:
-      modules = DistributionModules(acquired)
-    except Exception:
-      claim.release()
-      raise
     extension_class: type[ExtensionBase] | None = None
     try:
       extension_class = typing.cast(type[ExtensionBase], modules.load(ExtensionBase))
-      if extension_class.__extid__ != state.name.partition("/")[2]:
-        raise ExtensionCompatibilityError(
-          "ExtensionBase identity differs from the Registry name"
-        )
       extension_class.bind(
         _ActiveExtensionModel(
           name=state.name,

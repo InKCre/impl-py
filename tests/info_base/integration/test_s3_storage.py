@@ -17,9 +17,6 @@ from inkcre_core.persistence.info_base.storage import StorageRepository
 from inkcre_core.schemas.info_base.storage import StorageModel
 
 
-pytestmark = pytest.mark.integration
-
-
 @pytest.fixture(scope="session")
 def s3_endpoint(tmp_path_factory):
   binary = os.getenv("INKCRE_TEST_GOFAKES3")

@@ -22,7 +22,7 @@ google_drive = "extensions.google_drive:Extension"
 name = "inkcre/google-drive"
 nickname = "Google Drive"
 host-sdk = "core-py"
-host-sdk-version = ">=0.3.5 <0.4.0"
+host-sdk-version = ">=0.3.7 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.google_drive"]

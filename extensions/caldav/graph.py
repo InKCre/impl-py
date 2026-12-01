@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import batched
 
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
@@ -64,6 +65,8 @@ class DAVGraph:
     self.collection_content: dict[int, CollectionContent] = {}
     self.members: dict[tuple[int, int], int] = {}
     self.properties: dict[int, list[BoundProperty]] = {}
+    self.writeback: list[tuple[Collection, Resource]] = []
+    self.enqueued_writeback = False
 
   async def load(self, *, lock: bool = False) -> None:
     # Root locks also block new FK references; lock dependent values before reading them.
@@ -74,12 +77,14 @@ class DAVGraph:
     roots = {block.id: block for block in (*collections, *objects) if block.id is not None}
     relations = await self.uow.relations.get_outgoing_many(tuple(roots), lock=lock)
     property_relations = [r for r in relations if r.content.startswith(PROPERTY_PREFIX)]
-    dependencies = {}
-    for target_id in sorted({r.to_ for r in property_relations} - roots.keys()):
-      block = await self.uow.blocks.get(target_id, lock=lock)
-      if block is None:
-        raise ValueError("DAV property target is missing")
-      dependencies[target_id] = block
+    target_ids = sorted({r.to_ for r in property_relations} - roots.keys())
+    dependencies = {
+      block.id: block
+      for page in batched(target_ids, 1000)
+      for block in await self.uow.blocks.get_many(page, lock=lock)
+    }
+    if len(dependencies) != len(target_ids):
+      raise ValueError("DAV property target is missing")
     values = {}
     for target_id in sorted({r.to_ for r in property_relations}):
       block = roots.get(target_id) or dependencies[target_id]
@@ -106,10 +111,12 @@ class DAVGraph:
         self.collections[content.path] = collection
         by_id[block.id] = collection
       else:
+        nextcloud = None
         if block.resolver in (LEGACY_CALENDAR, LEGACY_CONTACT):
           content = ResourceContent.model_validate_json(block.content)
         else:
           canonical = GraphContent.model_validate_json(block.content)
+          nextcloud = canonical.nextcloud
           content = ResourceContent(
             href=canonical.href,
             text=compose(
@@ -121,6 +128,7 @@ class DAVGraph:
           CONTACT if block.resolver in (CONTACT, LEGACY_CONTACT) else CALENDAR,
           block.id,
           block.updated_at,
+          nextcloud,
         )
     assigned: set[int] = set()
     for relation in relations:
@@ -158,7 +166,9 @@ class DAVGraph:
         resource.block_id = await self._save_block(
           resource.block_id,
           resource.resolver,
-          GraphContent(href=resource.content.href, remainder=remainder).model_dump_json(),
+          GraphContent(
+            href=resource.content.href, remainder=remainder, nextcloud=resource.nextcloud
+          ).model_dump_json(exclude_none=True),
         )
         resources[resource.block_id] = resource
         memberships.add((collection.block_id, resource.block_id))
@@ -179,7 +189,9 @@ class DAVGraph:
       await self._save_block(
         block_id,
         resource.resolver,
-        GraphContent(href=resource.content.href, remainder=remainder).model_dump_json(),
+        GraphContent(
+          href=resource.content.href, remainder=remainder, nextcloud=resource.nextcloud
+        ).model_dump_json(exclude_none=True),
       )
       await self._save_properties(block_id, properties, scopes.get(block_id, {}))
 
@@ -198,6 +210,13 @@ class DAVGraph:
           COLLECTION,
           content.model_copy(update={"published": False}).model_dump_json(),
         )
+
+    if self.writeback:
+      from .writeback import enqueue_writeback
+
+      for collection, resource in self.writeback:
+        await enqueue_writeback(self.uow, collection, resource)
+      self.enqueued_writeback = True
 
   async def _save_properties(self, root_id, properties, uids):
     old = list(self.properties.get(root_id, []))
@@ -268,8 +287,13 @@ class DAVGraph:
 
 
 @asynccontextmanager
-async def dav_transaction(mode: str):
-  async with graph_uow(repeatable_read=mode == "r") as uow:
+async def dav_transaction(mode: str, *, writeback_enabled: bool = False):
+  scope = (
+    graph_uow(admit_jobs=True)
+    if writeback_enabled
+    else graph_uow(repeatable_read=mode == "r")
+  )
+  async with scope as uow:
     await uow.blocks.acquire_transaction_lock("extensions.caldav.v1", shared=mode == "r")
     graph = DAVGraph(uow)
     await graph.load(lock=mode == "w")

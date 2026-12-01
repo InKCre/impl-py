@@ -30,13 +30,7 @@ from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.schemas.source import SourceTypesModel
 from tests.database import TEST_ENGINE
 
-pytestmark = [
-  pytest.mark.integration,
-  pytest.mark.skipif(
-    not os.getenv("INKCRE_TEST_DATABASE_URL") or not os.getenv("MIGRATION_DATABASE_URL"),
-    reason="requires disposable PostgreSQL and explicit migration-owner URL",
-  ),
-]
+pytestmark = pytest.mark.database
 
 
 @pytest.fixture

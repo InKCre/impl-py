@@ -1,175 +1,35 @@
 # First-Party Extension Distribution
 
-Core stores one shared Extension identity in `inkcre.extensions`: `name`, `nickname`, `config`,
-and producer-owned `state`. Each Peer stores its exact native selection and enabled intent in
-`inkcre.extension_peer_participations`, keyed by `(name, peer_id)`. A participation includes the
-distribution, exact version, enabled intent, and the config schema published by that exact release.
-Selection, enablement, and actual process runtime remain distinct states. No first-party rows are
-seeded or synchronized.
+## 选择来源、准确版本和目标 Peer
 
-For a new install or version change, Core requires an exact published Registry Release. Enabling
-or cold-restoring an already-selected exact Release may consume a yanked Release, but missing or
-blocked bytes leave that Peer’s enabled intent unchanged.
+Python Host 通过 Registry 消费第一方或第三方发布的精确 Python Distribution。单次操作按执行 Peer 的 `extension_registry_url` override、共享 `extension.registry` 配置、App 的 `EXTENSION_REGISTRY_URL` fallback 解析一次 Registry 地址。Release 和 wheel 下载共用这个地址快照。共享目录与每 Peer 来源分别适用于部署默认和受控验收；设置 preview fallback 后仍需检查上层是否有覆盖。字段和优先级见 [Registry 配置实现](../../app/business/extension/config.py)。
 
-Python acquisition uses the Release's same-origin `/simple/<normalized-project>/` association.
-Every enable or cold restore first reads the exact Registry Release, checks its lifecycle state and
-Host SDK association, then discovers the exact record already installed in the Core interpreter.
-Core reuses that Distribution only when its Project, entry point and Host SDK match the current
-Registry association. A damaged or conflicting installed record fails; it is not silently replaced.
-A missing record enters the independently released Runtime SDK acquisition path.
+同一 Extension 的 identity、配置和业务 state 由部署共享。`extension_peer_participations` 逐 Peer 保存精确 Distribution、版本、启用意图及该版本发布的配置 schema。第一方身份也通过选择建立，部署不会预种或同步目录。安装选择、loaded version 与 running 分别查看；另一个 Peer 可以运行同一 Extension 的不同版本或不同分发。原生分发版本独立；格式范围和跨分发合同见 [Hub](../_shared/20-product-tdd/extension-release-and-installation.md)。操作命令见 [CLI 扩展管理](../../cli/README.md#管理扩展)。
 
-When the exact Distribution is absent, Core first downloads and validates its wheel without changing
-the interpreter. It then closes Peer execution, drains jobs and scheduled callbacks, closes running
-extensions, and applies the wheel with ordinary `sys.executable -m pip install` to the shared Core
-environment. Pip may resolve dependencies from its configured package index and may change packages
-used by other Extensions. After apply, Core replaces the process with a fresh one so Python imports
-cannot continue using modules loaded before the environment change. An apply failure is reported and
-leaves the Peer paused; Core does not claim package rollback. Exact installed-record reuse avoids
-this lifecycle only when the installed project, entry point, and Host SDK match the Registry record.
-The standard `inkcre.core.extensions` entry point is discovered globally and every loaded Extension
-module is verified against the installed wheel file record. There is no per-Extension target
-directory, custom ZIP loader or module search-path rewrite. Registry failure or a blocked Release
-still prevents restoration even when its Distribution is installed; installed yanked Releases retain
-their existing warning and admission behavior.
+新选择要求精确 published Release。已经选中的 exact yanked Release 可启用或冷恢复，并记录告警；Registry 不可达、blocked 或产物缺失会保留持久启用意图并报告失败。已安装 wheel 仍需通过当前精确 Registry 记录，项目、标准 entry point 和 Host SDK 都须匹配。用 Registry 名称的 slug 作为运行时身份，Python 入口点名按下划线归一为连字符后须与 slug 匹配。损坏或冲突的安装记录明确失败。旧参与记录只尝试解析其原始精确版本。选择、卸载选择和运行路径见 [Host](../../app/business/extension/main.py)。
 
-Peers may select different versions of the same shared Extension. Changing one Peer’s exact
-selection is rejected while that Peer has the Extension enabled; other Peers’ selections do not
-block it. A changed pin clears its config schema until the selected release starts and provides a
-new schema. A process that already imported another version must restart; Core does not hot-load the
-new class. `running` and `loaded_version` report observed runtime facts and are never inferred from
-the durable enabled intent.
+## 环境应用与冷启动
 
-V2 management commands select or remove a Peer’s exact pin, enable or disable that Peer’s intent,
-and report actual runtime status. A disabled pin may be removed; an enabled participation must first
-be disabled. A legacy enabled member migrates to its exact prior version with an unresolved
-distribution. Cold restore resolves only that exact Registry version and never substitutes the
-latest release. Failed resolution preserves the old intent and reports the error.
+缺少已选的精确版本时，Host 先下载并验证 wheel，然后暂停 Peer、排空 Job 和调度回调并关闭 Extension，再通过 Runtime SDK 把 wheel 应用至同一 Python 环境。下载遵循同源的 PEP 503 Simple index；应用使用该解释器的标准 pip，依赖可能从配置的包索引解析，并改变其他 Extension 共用的包。应用阶段失败时保留暂停状态，不能凭报错确认环境已回滚。请按状态和日志确认实际安装结果。成功后通过新进程重载类，停用不卸载已经 import 的类。
 
-The first-party Extensions are independent PEP 420 wheels with the standard entry-point group
-and producer metadata in their `pyproject.toml`. That project version is the Python association's
-Release authority and must equal the Extension Release Version shared by its Distribution
-associations. Feature pull requests carry project-local Towncrier fragments and leave versions and
-changelogs unchanged. After checked `main`, one generated Release PR consumes pending fragments,
-applies each project's independent SemVer bump, and renders its changelog without publishing.
-Repository orchestration owns project impact and next-version calculation；Towncrier owns fragment
-validation and rendering。
+更换选择之前先停用该 Peer 的参与；其他 Peer 不阻挡其更换。版本变化使旧配置 schema 失效，新版本实际启动后发布新 schema。冷启动只恢复该 Peer 启用的精确选择。运行时入口是[容器命令](../../scripts/container.py)，宿主行为与网络路径由 [Host](../../app/business/extension/main.py)、[分发 consumer](../../app/business/extension/distribution.py)和根依赖清单中固定的 [Runtime SDK](../../pyproject.toml)落实。
 
-The initial feature merge also wakes the publisher, but no project version has changed yet, so its
-selection is a no-op. The Release PR merge runs repository checks against the generated release
-state; only that checked `main` revision gives the existing publisher a new version to select and
-publish. Leaving the Release PR open defers publication while later fragments update the same plan。
+## 第一方 wheel 交付
 
-Repository CI discovers the producer set and rejects missing or invalid project intent。Publication
-never runs from the Release PR。
+[扩展作者入口](../../extensions/README.md)提供 wheel 与发布意图示例。项目的 `pyproject.toml` 拥有 Python 分发版本，Host SDK 版本从 [`app/version.py`](../../app/version.py)读取。功能 PR 提交 project-local fragment，独立 [Release PR](../../.github/workflows/release-pr.yml)准备版本和 changelog。该 PR 合并后，[官方 wheel 工作流](../../.github/workflows/extension-publish.yml)根据版本变化独立发布 Python 分发；与 App 镜像发布和其他原生分发各自推进。
 
-The trusted pull-request preview controller reuses that same discovered producer set. Its dedicated
-PDM `extension-preview` tooling group builds and verifies all discovered wheels, then the released
-`inkcre-extension-toolkit` projects one explicit Python inventory into a static sibling Registry.
-The exact-head workflow run deploys that tree directly to the dedicated Cloudflare Pages project;
-required checks neither upload nor hand off wheels or deployable Registry output. The facade exposes
-only exact Release reads, PEP 503 Simple HTML, wheels, and PEP 658 metadata. It adds no Registry
-runtime, mutable lifecycle, token, or Core-hosted static route.
+生产与 Preview 都验证发现到的 producer 并先 finalize wheel。`.dist-info/inkcre-extension.json` 是已安装记录的一部分，Registry association 不能替代它。受信 PR 发布的是隔离的静态 Registry facade，提供精确读取、Simple index、wheel 和 metadata，候选构建先于凭据注入。交付命令成功表示已交付，边缘读取与业务验收另行确认。详见 [Preview](heroku.md#pull-request-previews)、[构建检查](../../scripts/extension_distribution.py)和[发布脚本](../../scripts/automation/extension_publication.sh)。
 
-Preview delivery treats a successful Pages deployment command as sufficient delivery evidence. It
-passes the deterministic PR alias to Core without downloading every published file, comparing
-bytes, bypassing caches, or waiting for edge convergence. Consumer acceptance remains a separate
-manual or black-box activity and does not block the Heroku preview from starting.
+生产工作流捕获准确 wheel、源码、元数据和 digest 前，确认该 producer 的 artifact inputs 未被后续 `main` 改动。捕获后的重试复用原候选。手动 dispatch 仅用于尚不存在的精确版本；恢复已保存的发布候选须重跑原执行失败的 publish job，沿用同一 build identity。候选无法取得时，需要核对 Registry 已保存的 Release 和本次素材；修复已发布产物要发新版本。发布准入仍要求官方仓库和受保护主线，fork 使用自部署工作流。
 
-`.github/workflows/extension-publish.yml` prepares the exact Python Distribution Release at
-`/v2/extensions/{namespace}/{name}/distributions/python/releases` with source provenance,
-finalizes the newly built wheel using the pinned Toolkit's `python wheel finalize` command,
-uploads through `/legacy/`, and publishes that Python Release. Automatic runs obtain `before_sha`
-from the protected-main push and select only new projects or changed project versions;
-unchanged matrix entries are explicit no-ops. The matrix and repository wheel checks consume the
-same discovery result rather than separate project lists. An unprovable lineage or immutable
-prepare conflict fails the job.
+## 发布已有版本的使用文档
 
-Preview and production both finalize before delivering the wheel. The installed runtime manifest belongs inside
-`.dist-info/inkcre-extension.json`; Registry association metadata is not a replacement. The raw build output remains separate
-from the finalized upload. Repairing a published wheel requires a new project version, not overwriting an old Release.
+从 Registry 发现准确的原生发行版和 scope。[文档发布工作流](../../.github/workflows/extension-documentation-publish.yml)以已发布分发为目标。Python 可发布该 producer 下的 scopes，面向 Module Federation 的操作只从本仓发布 `global`。要让两种参与的扩展卡片都发现同一 `global` 指南，需分别对两个准确原生坐标发布。静态站不进入 wheel 或 Core 路由；根据 Registry 返回的入口访问，别用管理 origin 拼接。scope 与恢复语义见 [Hub 文档合同](../_shared/20-product-tdd/extension-documentation-hosting.md)。
 
-A checked commit may be older than current `main` only while it remains an ancestor. Before saving a
-candidate, the capture job fetches `main` again and requires that Extension's artifact-input surface
-to be unchanged across `HEAD..origin/main`. A generated changelog-only or different-Extension commit
-therefore does not discard a valid build; a later change to the same artifact input stops the older
-job before it records bytes for publication. Once capture succeeds, Registry retries use the saved
-wheel, prepare metadata, source revision, and digest without consulting moving `main` again.
-
-`workflow_dispatch` selects one exact discovered producer and is an `INITIAL_ONLY` lane for a
-version that does not yet exist. Because public descriptors intentionally omit private producer
-provenance, a new workflow run cannot safely resume an existing version: recovery must rerun the
-original Extension publication run so its stable `github.run_id` build identity is preserved. The
-capture job stores the complete candidate before the publisher receives Registry credentials.
-Recovery reruns only the failed publish job, which locates and restores that run's unique artifact;
-the artifact's source revision and wheel digest are checked before any Registry call. A full-workflow
-rerun enters capture and fails explicitly at `Reject candidate reconstruction`, while publish is
-skipped because capture did not succeed. This prevents a green run that silently does no work. If the
-artifact is missing or expired, recovery stops and requires investigation rather than rebuilding
-different bytes under the same version. Candidate artifacts are retained for 90 days.
-
-First-party global and Python documentation are static publication artifacts for the same exact
-Release, not Core HTTP routes or wheel contents. Producer tooling obtains documentation addresses
-from Registry and must not construct snapshot hosts from the Registry origin. The public deployment
-currently routes a broad `*.inkcre.dev` wildcard to Registry so Heroku ACM's wildcard certificate can
-serve `registry-docs-{snapshot}.inkcre.dev`; Registry then enforces the exact Host template and
-returns 421 for other wildcard matches. Core deployment and Extension packages must not encode that
-production DNS compromise or treat DNS/TLS success as proof that a documentation set exists.
-
-`.github/workflows/extension-documentation-publish.yml` is the protected manual publication lane
-for first-party producer documentation. The operator selects the producer, native Distribution and
-exact published version; a Module Federation version is never inferred from the Python producer.
-Python publication builds every scope under the selected producer; Module Federation publication
-builds only the shared `global` scope. The pinned shared VitePress toolchain reads the selected
-native Release's scope ETags and saves
-complete Toolkit candidates before any Registry write. The publish job restores those exact
-candidates, revalidates their source against current `main`, publishes them, and checks their public
-snapshot origins.
-Each native Release owns its documentation records. A shared guide must be published for both
-native coordinates to be discoverable from either participation's Extension card.
-Recovery reruns only the failed publish job; rerunning all jobs is rejected because it would create
-new snapshot identities. Candidate artifacts are retained for 90 days.
-
-Official production publication and deployment jobs require
-`github.repository == 'InKCre/impl-py'`. A fork may build and test normally, but it cannot enter the
-official production environment merely because its `main` branch published an artifact. Fork
-owners deploy through the explicit Render or Heroku self-host workflow instead.
-
+先保留已验证的上传候选，失败后重跑原 publish job，避免重新生成 snapshot identity。发布流程与候选保留时限见[工作流](../../.github/workflows/extension-documentation-publish.yml)。线上文档托管依赖 Registry 管理的相应域名与 Host 校验；DNS/TLS 成功不足以确认某个版本的 scope 已发布。
 
 ## Async Host compatibility window
 
-Core Host 0.2 uses Runtime SDK async startup and persistence capabilities. Host operations and
-Extension config/state mutations must be awaited; in-memory config projection and typed mutation
-callbacks remain synchronous. ExtensionStateService owns each short business transaction;
-app/persistence/extension owns SQL and session creation. Row locks serialize state transforms. A
-participation row owns only one Peer’s exact selection, enabled intent, and version-scoped config
-schema; shared Extension config and state remain deployment-wide.
+升级时对照准确 wheel 的 Host SDK 范围和 [App 当前提供的版本](../../app/version.py)。异步 Host 要求 await 配置与状态操作；行锁内 transform 保持同步，数据库责任见 [Extension Host 目录指南](../../app/business/extension/AGENTS.md)。Registry 读取和 wheel 下载在数据库作用域之外。更改 wheel 声明的兼容范围需要新发行版，不能修改已发布记录。
 
-Registry-origin database reads finish before Registry HTTP and wheel acquisition. The existing
-blocking artifact clients run in a worker without a database session. Startup failure or cancellation
-withdraws the current publication and releases its runtime claim.
-
-Core Host SDK 0.3 adds `app.http.get_public_http_base_url()` without changing the async lifecycle
-or persistence API. Its authority is `app/version.py`, independently of the Core service package
-version in `pyproject.toml`; preparing a service Release PR does not change the Host SDK version.
-
-Core Host SDK 0.3.1 adds batched JSON identity lookup and transaction advisory locking to the
-existing Graph repository. Twitter archive reconciliation requires `>=0.3.1 <0.4.0`.
-
-Host SDK 0.3.3 adds optional PostgreSQL blob row locks to shared graph namespace locks, Block/Relation row locks and repeatable-read
-graph scopes. Existing consumers retain their defaults. The CalDAV Distribution requires
-`>=0.3.3 <0.4.0` because its conditional writes depend on these capabilities.
-
-Host SDK 0.3.5 lets an Extension register a writable Storage type on enablement and withdraw
-its local handler on disable. The Google Drive Distribution requires `>=0.3.5 <0.4.0`.
-
-GitHub, Learn English, Mail, RSS, and Telegram retain their SDK 0.2 lower bound and support
-SDK 0.3 through `>=0.2.0 <0.4.0`. Memos uses the new HTTP address API and requires
-`>=0.3.0 <0.4.0`. Compatibility metadata changes require new immutable Extension
-releases; an old wheel's range must not be widened. Before upgrading a deployment, disable affected
-old Extensions, adopt the matching Core/Extension releases, restart where a loaded wheel was replaced,
-and then enable them. A migrated exact-version legacy intent is not silently removed on failed cold restore.
-Python and Module Federation Releases are versioned independently for the same Extension identity.
-Publish a new version only for the Distribution whose artifact or compatibility contract changed;
-documentation is also attached to the exact native Distribution Release. A Peer selects the
-Distribution and version it can execute, so availability of another Distribution does not imply
-that the selected one exists.
+Host SDK 0.3.7 支持扩展在启用和停用时登记及撤回本 Peer 的 Storage handler。Google Drive 分发要求 `>=0.3.7 <0.4.0`。

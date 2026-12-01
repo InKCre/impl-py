@@ -73,7 +73,6 @@ def kubo_binary() -> str:
   return binary
 
 
-@pytest.mark.integration
 def test_ipfs_pins_keep_duplicate_payloads_independently(
   tmp_path, async_runner, kubo_binary
 ):

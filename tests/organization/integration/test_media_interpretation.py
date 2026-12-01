@@ -6,7 +6,6 @@ from tests.database import read_relations
 
 
 import json
-import os
 from pathlib import Path
 import typing
 
@@ -60,10 +59,7 @@ from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 ASSETS = Path(__file__).parents[2] / "assets" / "semantic-content"
 CONFIG_KEYS = (
@@ -72,15 +68,6 @@ CONFIG_KEYS = (
   VIDEO_RESOLVER_CONFIG_KEY,
   MEDIA_INTERPRETATION_CONFIG_KEY,
 )
-
-
-@pytest.fixture
-def job_execution(async_runner):
-  JobManager.start()
-  try:
-    yield
-  finally:
-    async_runner.run(JobManager.shutdown())
 
 
 def _reset_runtime_rows() -> None:
