@@ -40,7 +40,7 @@ pdm run towncrier create --config towncrier.toml --dir extensions/<extension-id>
 pdm run check:releases --base origin/main
 ```
 
-功能 PR 保留现有版本号和生成的 changelog。合入后由 [Release PR 工作流](.github/workflows/release-pr.yml)集中消费片段、更新版本和 changelog；准备 PR 本身不会发布。正式交付及失败重试见[扩展发行](docs/40-deployment/first-party-extension-distribution.md)和[生产交付](docs/40-deployment/heroku.md#canonical-production)。
+功能 PR 保留现有版本号和生成的 changelog。合入后由 [Release PR 工作流](.github/workflows/release-pr.yml)集中消费片段、更新版本和 changelog；准备 PR 本身不会发布。需要独立发行单个项目时，可从最新主线运行 `pdm run release:prepare <project>`，从同仓 `release/project/<project>` 分支发起 Release PR。正式交付及失败重试见[扩展发行](docs/40-deployment/first-party-extension-distribution.md)和[生产交付](docs/40-deployment/heroku.md#canonical-production)。
 
 <a id="container-contract"></a>
 ## 运行镜像
