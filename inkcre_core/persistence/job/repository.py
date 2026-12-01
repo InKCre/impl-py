@@ -132,9 +132,13 @@ class JobRepository:
     )
     return typing.cast(typing.Any, result).rowcount or 0
 
-  async def pending(self):
+  async def pending_ids(self, handled_types: tuple[str, ...]) -> tuple[int, ...]:
+    job_id = sqlmodel.col(JobModel.id)
     return tuple(
       await self._session.scalars(
-        sqlmodel.select(JobModel).where(JobModel.status == JobStatus.PENDING)
+        sqlmodel.select(typing.cast(sqlalchemy.Column[int], job_id)).where(
+          JobModel.status == JobStatus.PENDING,
+          sqlmodel.col(JobModel.type).in_(handled_types),
+        )
       )
     )

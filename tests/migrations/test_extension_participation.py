@@ -4,11 +4,15 @@ import os
 import uuid
 
 from alembic import command
+import jsonschema  # pyrefly: ignore[untyped-import]
 import psycopg
 from psycopg import sql
 import pytest
 
+from app.business.extension import main as extension_main
+from app.business.extension.distribution import PipDistributionConsumer
 from app.business.extension.errors import ExtensionStateConflictError
+from app.business.extension.main import ExtensionHost
 from app.business.extension.state import ExtensionStateService
 from app.database_contract.connection import psycopg_database_url
 from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
@@ -16,6 +20,11 @@ from inkcre_core.schemas.extension.main import SelectExtensionCommand
 from inkcre_core.schemas.peer import PeerModel
 from scripts.automation.production_preflight import collect_database_inventory
 from tests.database import TestSession
+from tests.test_extension_startup_provision import (
+  acquired_distribution,
+  release,
+  ReleaseReader,
+)
 
 
 pytestmark = pytest.mark.database
@@ -258,8 +267,58 @@ def test_peer_can_persist_its_own_distribution_format(extension_identity, async_
   assert row is not None and row.distribution == "kotlin_apk" and row.enabled
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
+def test_host_reselects_exact_distribution_with_existing_schema(
+  extension_identity, async_runner, monkeypatch, enabled
+):
+  peer, name = extension_identity
+  version = "1.0.0"
+  schema = {"type": "object", "required": ["shared"]}
+  descriptor = release(name, version)
+  installed = acquired_distribution(descriptor)
+  reader = ReleaseReader({(name, version): descriptor})
+  host = ExtensionHost(
+    release_client=reader,
+    distribution_consumer=PipDistributionConsumer("https://registry.example"),
+  )
+
+  def discover(extension_name, extension_version, _core_version):
+    assert (extension_name, extension_version) == (name, version)
+    return installed
+
+  monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", discover)
+
+  async def scenario():
+    store = host.store
+    await store.select_participation(peer, name, "python", version)
+    await store.set_participation_enabled(peer, name, enabled)
+    await store.update_participation_config_schema(peer, name, "python", version, schema)
+
+    selected = await host.select(name, "python", version, peer_id=peer)
+    assert selected.enabled is enabled
+    assert selected.config_schema == schema
+    assert reader.lookups == [(name, version)]
+    if not enabled:
+      with pytest.raises(
+        jsonschema.ValidationError, match="'shared' is a required property"
+      ):
+        await host.update_config(name, {}, peer_id=peer)
+    assert (await host.get(name)).config == {"shared": True}
+
+  async_runner.run(scenario())
+  with TestSession() as session:
+    row = session.get(ExtensionPeerParticipationModel, (name, peer))
+    assert row is not None
+    assert row.config_schema == schema
+
+
+@pytest.mark.parametrize(
+  ("old_distribution", "old_version"),
+  [("python", "1.0.0"), ("module_federation", "2.0.0"), (None, "2.0.0")],
+  ids=["version", "distribution", "legacy"],
+)
 def test_selection_change_clears_schema_and_rejects_late_old_callback(
-  extension_identity, async_runner
+  extension_identity, async_runner, old_distribution, old_version
 ):
   peer, name = extension_identity
   with TestSession() as session:
@@ -267,10 +326,10 @@ def test_selection_change_clears_schema_and_rejects_late_old_callback(
       ExtensionPeerParticipationModel(
         name=name,
         peer_id=peer,
-        distribution="python",
-        version="1.0.0",
+        distribution=old_distribution,
+        version=old_version,
         enabled=False,
-        config_schema={"title": "old"},
+        config_schema={"title": "old"} if old_distribution is not None else None,
       )
     )
     session.commit()
@@ -278,10 +337,11 @@ def test_selection_change_clears_schema_and_rejects_late_old_callback(
   async def scenario():
     store = ExtensionStateService()
     await store.select_participation(peer, name, "python", "2.0.0")
-    with pytest.raises(ExtensionStateConflictError, match="selection changed"):
-      await store.update_participation_config_schema(
-        peer, name, "python", "1.0.0", {"title": "late old schema"}
-      )
+    if old_distribution is not None:
+      with pytest.raises(ExtensionStateConflictError, match="selection changed"):
+        await store.update_participation_config_schema(
+          peer, name, old_distribution, old_version, {"title": "late old schema"}
+        )
 
   async_runner.run(scenario())
   with TestSession() as session:

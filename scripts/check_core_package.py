@@ -32,7 +32,7 @@ async def main():
   with core.bind():
     assert PeerManager.get_current_peer_ref() == core.options.peer_id
     assert not core.accepting_jobs
-    assert not core.pending_jobs
+    assert not core.job_executions
   await core.aclose()
 
 asyncio.run(main())
