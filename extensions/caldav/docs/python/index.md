@@ -4,8 +4,8 @@ description: 安装和运行 CalDAV Python Distribution。
 
 # 在 Python Peer 上运行
 
-选择 `inkcre/caldav` 的 Python Distribution，并在目标 Peer 上启用。该分发需要
-Core Host SDK `>=0.3.5 <0.4.0`，使用此版本提供的批量 Block 行锁与一致性读取能力。
+选择 `inkcre/caldav` 的 Python Distribution，并在目标 Peer 上启用。CalDAV 0.4.0 需要
+Core Host SDK `>=0.3.6 <0.4.0`。回写 Job 与 DAV 图修改在同一事务提交。
 扩展按标准 wheel 安装，直接依赖固定的 Radicale 3.8.3 和 vobject；不启动独立
 Radicale 进程，不创建文件存储。
 
@@ -14,14 +14,14 @@ Radicale 进程，不创建文件存储。
 共享配置，因此密码轮换无需重启。密码不是 Peer JWT，也不应放入 URL 或日志。
 
 使用 Core REST 管理接口时，可以按下面的顺序选择准确版本并启用。`CORE_URL` 是
-目标 Peer 的 HTTPS 基址，`PEER_JWT` 是管理该部署的有效凭据；版本必须存在于该 Peer
-配置的 Registry。首次下载 wheel 会暂停执行并重启 Python 进程，待 `/readyz` 恢复后
-再执行后续步骤。
+目标 Peer 的 HTTPS 基址，`PEER_JWT` 是管理该部署的有效凭据，`CALDAV_VERSION` 是
+该 Peer 的 Registry 上已发布的准确版本。首次下载 wheel 会暂停执行并重启 Python 进程，
+待 `/readyz` 恢复后再执行后续步骤。
 
 ```sh
 curl --fail-with-body "$CORE_URL/extensions/inkcre/caldav/selection" \
   -H "Authorization: Bearer $PEER_JWT" -H 'Content-Type: application/json' \
-  -d '{"distribution":"python","version":"0.3.0"}'
+  -d "{\"distribution\":\"python\",\"version\":\"$CALDAV_VERSION\"}"
 
 curl --fail-with-body -X POST "$CORE_URL/extensions/inkcre/caldav/enable" \
   -H "Authorization: Bearer $PEER_JWT"
