@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import format_datetime
+from functools import partial
 import threading
 from typing import overload
 from uuid import uuid4
@@ -45,7 +46,8 @@ class DAVCollection(storage.BaseCollection):
 
   @property
   def last_modified(self):
-    return format_datetime(self.value.modified.astimezone(UTC), usegmt=True)
+    modified = anyio.from_thread.run(self.graph.last_modified, self.value)
+    return format_datetime(modified.astimezone(UTC), usegmt=True)
 
   @overload
   def get_meta(self, key: None = None) -> dict[str, str]: ...
@@ -58,6 +60,7 @@ class DAVCollection(storage.BaseCollection):
     return dict(props) if key is None else props.get(key)
 
   def set_meta(self, props):
+    self.graph.changed = True
     self.value.content.props = dict(props)
     self.value.modified = datetime.now(UTC)
 
@@ -71,16 +74,23 @@ class DAVCollection(storage.BaseCollection):
     )
 
   def get_multi(self, hrefs):
-    for href in dict.fromkeys(hrefs):
+    requested = tuple(dict.fromkeys(hrefs))
+    missing = tuple(href for href in requested if href not in self.value.items)
+    anyio.from_thread.run(self.graph.get_items, (self.value,), missing)
+    for href in requested:
       value = self.value.items.get(href)
       yield href, self._item(value) if value else None
 
   def get_all(self):
+    anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     for href in sorted(self.value.items):
       yield self._item(self.value.items[href])
 
   def upload(self, href, item):
     item.prepare()
+    # Reconcile RELATED-TO against the final membership of the affected collection.
+    anyio.from_thread.run(self.graph.get_items, (self.value,), None)
+    self.graph.changed = True
     old = self.value.items.get(href)
     resource = Resource(
       ResourceContent(href=href, text=normalize(item.serialize())),
@@ -107,11 +117,14 @@ class DAVCollection(storage.BaseCollection):
 
   def delete(self, href=None):
     if href is not None:
+      anyio.from_thread.run(self.graph.get_items, (self.value,), None)
       if href not in self.value.items:
         raise storage.ComponentNotFoundError(href)
+      self.graph.changed = True
       del self.value.items[href]
       self.value.modified = datetime.now(UTC)
       return
+    self.graph.changed = True
     for path in tuple(self.graph.collections):
       if path == self.path or path.startswith(self.path + "/"):
         del self.graph.collections[path]
@@ -145,6 +158,13 @@ class Storage(storage.BaseStorage):
     )
     self._local.graph = anyio.from_thread.run(transaction.__aenter__)
     try:
+      if mode == "w":
+        anyio.from_thread.run(
+          self.graph.prepare_write,
+          kwargs.get("request"),
+          kwargs.get("path", "").strip("/"),
+          kwargs.get("to_path", "").strip("/"),
+        )
       if kwargs.get("request") == "MOVE":
         current = next(iter(self.discover(kwargs["path"])), None)
         expected = move_etag.get()
@@ -165,26 +185,31 @@ class Storage(storage.BaseStorage):
 
   def discover(self, path, depth="0", child_context_manager=None, user_groups=None):
     path = path.strip("/")
+    parent, _, href = path.rpartition("/")
+    anyio.from_thread.run(self.graph.get_collections, (path, parent))
     value = self.graph.collections.get(path)
     if not path:
       value = Collection(CollectionContent(path="", props={}))
     if value is None:
-      parent, _, href = path.rpartition("/")
       collection = self.graph.collections.get(parent)
-      if collection and href in collection.items:
-        yield DAVCollection(self.graph, collection)._item(collection.items[href])
+      if collection is not None:
+        for _, item in DAVCollection(self.graph, collection).get_multi((href,)):
+          if item is not None:
+            yield item
       return
     result = DAVCollection(self.graph, value)
     yield result
     if depth == "0":
       return
     yield from result.get_all()
+    anyio.from_thread.run(self.graph.get_child_collections, path)
     for name, collection in sorted(self.graph.collections.items()):
       if name.rpartition("/")[0] == path and name != path:
         yield DAVCollection(self.graph, collection)
 
   def create_collection(self, href, items=None, props=None):
     path = href.strip("/")
+    anyio.from_thread.run(self.graph.get_collections, (path,))
     previous = self.graph.collections.get(path)
     if previous is not None and items is None and props is None:
       return DAVCollection(self.graph, previous), {}, []
@@ -207,12 +232,15 @@ class Storage(storage.BaseStorage):
       if previous
       else {}
     )
+    self.graph.changed = True
     self.graph.collections[path] = value
     return collection, replaced, list(value.items)
 
   def move(self, item, to_collection, to_href):
     source = self.graph.collections[item.collection.path]
     target = self.graph.collections[to_collection.path]
+    anyio.from_thread.run(self.graph.get_items, (source, target), None)
+    self.graph.changed = True
     resource = source.items.pop(item.href)
     resource.content.href = to_href
     resource.modified = datetime.now(UTC)
@@ -221,6 +249,7 @@ class Storage(storage.BaseStorage):
 
   def verify(self):
     with self.acquire_lock("r"):
+      anyio.from_thread.run(partial(self.graph.load, lock=False))
       for collection in self.graph.collections.values():
         for item in DAVCollection(self.graph, collection).get_all():
           item.prepare()
