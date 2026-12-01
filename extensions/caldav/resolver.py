@@ -4,6 +4,8 @@ import vobject  # pyrefly: ignore[untyped-import]
 
 from app.business.info_base.resolver import Resolver, TextProjectionContext
 from app.business.info_base.resolver.label import format_label
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
+from inkcre_core.schemas.info_base.block import BlockModel
 from .schema import (
   CALENDAR,
   COLLECTION,
@@ -86,27 +88,33 @@ class CollectionResolver(LegacyCollectionResolver, rso_type=COLLECTION):
 
 async def solve_resource(block_id: int) -> ResourceContent:
   from app.persistence.info_base.uow import graph_uow
-  from .codec import PropertyValue, compose
-  from .graph import semantic_value
 
   async with graph_uow(repeatable_read=True) as uow:
     block = await uow.blocks.get(block_id)
     if block is None:
       raise LookupError("DAV resource is missing")
-    content = GraphContent.model_validate_json(block.content)
-    properties = []
-    for relation in await uow.relations.get(block_id, include_in=False):
-      if not relation.content.startswith(PROPERTY_PREFIX):
-        continue
-      target = await uow.blocks.get(relation.to_)
-      if target is None:
-        raise LookupError("DAV property target is missing")
-      properties.append(
-        PropertyValue(
-          PropertyLink.from_relation(relation.content), await semantic_value(target, uow)
-        )
+    return await compose_resource(block, uow)
+
+
+async def compose_resource(block: BlockModel, uow: GraphUnitOfWork) -> ResourceContent:
+  from .codec import PropertyValue, compose
+  from .graph import semantic_value
+
+  assert block.id is not None
+  content = GraphContent.model_validate_json(block.content)
+  properties = []
+  for relation in await uow.relations.get(block.id, include_in=False):
+    if not relation.content.startswith(PROPERTY_PREFIX):
+      continue
+    target = await uow.blocks.get(relation.to_)
+    if target is None:
+      raise LookupError("DAV property target is missing")
+    properties.append(
+      PropertyValue(
+        PropertyLink.from_relation(relation.content), await semantic_value(target, uow)
       )
-    return ResourceContent(href=content.href, text=compose(content.remainder, properties))
+    )
+  return ResourceContent(href=content.href, text=compose(content.remainder, properties))
 
 
 class CalendarResolver(LegacyCalendarResolver, rso_type=CALENDAR):

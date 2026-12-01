@@ -30,6 +30,10 @@ class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav", config_cls=CalDAVC
   @classmethod
   async def on_start_async(cls, app):
     await super().on_start_async(app)
+    from inkcre_core.business.job import JobManager
+
     from .graph import migrate_legacy_graph
+    from . import writeback  # noqa: F401
 
     await migrate_legacy_graph()
+    await JobManager.sync_job_types()

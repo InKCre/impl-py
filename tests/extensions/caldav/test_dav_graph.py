@@ -1,7 +1,9 @@
 """HTTP/graph integration protects conditional writes and native DAV round trips."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from typing import Any
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
@@ -382,3 +384,295 @@ def test_collection_delete_serializes_direct_peer_membership_writes(
     monkeypatch.setattr(DAVGraph, "load", original_load)
     dav.delete(path)
     dav.delete(other)
+
+
+@pytest.fixture
+def nextcloud(dav, monkeypatch, job_execution):
+  from types import SimpleNamespace
+  from unittest.mock import AsyncMock
+
+  import httpx
+
+  from app.business.extension import EXTENSION_HOST
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.schemas.extension import ExtensionModel
+  from extensions.caldav.writeback import NextcloudWriteback
+  from tests.database import TestSession
+
+  monkeypatch.setitem(EXTENSION_HOST.running, "inkcre/caldav", object())
+  monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_USERNAME", "nextcloud-test")
+  monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_PASSWORD", "nextcloud-test-only")
+  monkeypatch.setattr(JobManager, "notify_worker", AsyncMock())
+  remote = "https://nextcloud.invalid/remote.php/dav/calendars/test/original/"
+  calls = []
+  responses: list[tuple[int, str | None] | Callable[[httpx.Request], httpx.Response]] = []
+
+  def respond(request: httpx.Request) -> httpx.Response:
+    calls.append(request)
+    assert responses, "An unexpected HTTP request reached Nextcloud"
+    response = responses.pop(0)
+    if callable(response):
+      return response(request)
+    status, etag = response
+    return httpx.Response(status, headers={"ETag": etag} if etag else {})
+
+  async_client = httpx.AsyncClient
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    lambda **kwargs: async_client(transport=httpx.MockTransport(respond), **kwargs),
+  )
+
+  def configure(local=None):
+    with TestSession() as session:
+      extension = session.get(ExtensionModel, "inkcre/caldav")
+      assert extension is not None
+      config: dict[str, Any] = {"password": PASSWORD}
+      if local:
+        config["nextcloud_writeback"] = {"collections": {local: remote}}
+      extension.config = config
+      session.commit()
+
+  def jobs():
+    assert dav.portal is not None
+    rows, _ = dav.portal.call(
+      lambda: JobManager.list_jobs(limit=100, type_=NextcloudWriteback.type)
+    )
+    return rows
+
+  def run(job):
+    assert dav.portal is not None and job.id is not None
+    assert dav.portal.call(JobManager.run, job.id)
+    result = dav.portal.call(JobManager.get, job.id)
+    assert result is not None
+    return result
+
+  return SimpleNamespace(
+    remote=remote, configure=configure, calls=calls, responses=responses, jobs=jobs, run=run
+  )
+
+
+def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextcloud):
+  from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
+  from extensions.caldav.schema import NextcloudResource
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  local = path.removeprefix("/caldav/").strip("/")
+  href = "original@nextcloud.ics"
+  resource = path + href
+  try:
+    count = len(nextcloud.jobs())
+    assert (
+      dav.put(resource, content=calendar(), headers={"If-None-Match": "*"}).status_code
+      == 201
+    )
+    assert len(nextcloud.jobs()) == count
+    assert not nextcloud.calls
+
+    async def seed():
+      async with graph_uow() as uow:
+        graph = DAVGraph(uow)
+        await graph.load()
+        block_id = graph.collections[local].items[href].block_id
+        assert block_id is not None
+        root = await uow.blocks.get(block_id)
+        assert root is not None
+        envelope = GraphContent.model_validate_json(root.content)
+        envelope.nextcloud = NextcloudResource(
+          collection_path=local, collection_url=nextcloud.remote, href=href, etag='"origin"'
+        )
+        await uow.blocks.edit_block(
+          block_id, content=envelope.model_dump_json(exclude_none=True)
+        )
+
+    assert dav.portal is not None
+    dav.portal.call(seed)
+    nextcloud.configure(local)
+    dav.portal.call(migrate_legacy_graph)
+    assert len(nextcloud.jobs()) == count
+
+    def edit(summary):
+      response = dav.put(
+        resource,
+        content=calendar(summary),
+        headers={"If-Match": dav.get(resource).headers["etag"]},
+      )
+      assert response.status_code == 204, response.text
+      job = nextcloud.jobs()[0]
+      assert job.status == JobStatus.PENDING
+      return job
+
+    first = edit("first")
+    nextcloud.responses.append((204, '"after-first"'))
+    result = nextcloud.run(first)
+    assert result.status == JobStatus.FINISHED
+    assert result.state == {"result": "applied", "etag": '"after-first"'}
+    assert nextcloud.calls[0].url.raw_path.endswith(b"/original/original@nextcloud.ics")
+    assert nextcloud.calls[0].headers["if-match"] == '"origin"'
+    assert "UID:inkcre-roundtrip" in nextcloud.calls[0].content.decode()
+
+    count = len(nextcloud.jobs())
+    renamed = path + "renamed.ics"
+    moved = dav.request(
+      "MOVE",
+      resource,
+      headers={"Destination": renamed, "If-Match": dav.get(resource).headers["etag"]},
+    )
+    assert moved.is_success, moved.text
+    assert dav.get(resource).status_code == 404
+    assert len(nextcloud.jobs()) == count
+    resource = renamed
+    intermediate = edit("intermediate")
+    final = edit("final")
+    assert len(nextcloud.calls) == 1
+    assert nextcloud.run(intermediate).state == {
+      "result": "superseded",
+      "etag": '"after-first"',
+    }
+    nextcloud.responses.append((412, None))
+    conflict = nextcloud.run(final)
+    assert conflict.status == JobStatus.FAILED
+    assert conflict.state["result"] == "conflict"
+    assert nextcloud.calls[1].headers["if-match"] == '"after-first"'
+    assert nextcloud.calls[1].url == nextcloud.calls[0].url
+    assert "SUMMARY:final" in nextcloud.calls[1].content.decode()
+    assert "SUMMARY:final" in dav.get(resource).text
+
+    blocked = nextcloud.run(edit("local after conflict"))
+    assert blocked.status == JobStatus.FAILED
+    assert blocked.state["result"] == "blocked"
+    assert len(nextcloud.calls) == 2
+    count = len(nextcloud.jobs())
+    assert dav.delete(
+      resource, headers={"If-Match": dav.get(resource).headers["etag"]}
+    ).is_success
+    assert len(nextcloud.jobs()) == count
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_creates_conditionally_after_atomic_dav_commit(dav, nextcloud):
+  path = create_calendar(dav)
+  local = path.removeprefix("/caldav/").strip("/")
+  resource = path + "new.ics"
+  nextcloud.configure(local)
+  try:
+    count = len(nextcloud.jobs())
+
+    def fail_after_flush(session, _flush_context):
+      session.info["writeback_dirty"] = True
+
+    def fail_commit(session):
+      if session.info.get("writeback_dirty"):
+        raise RuntimeError("injected failure after flushing graph and writeback")
+
+    event.listen(Session, "after_flush", fail_after_flush)
+    event.listen(Session, "before_commit", fail_commit)
+    try:
+      failed = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+      assert failed.status_code == 500
+    finally:
+      event.remove(Session, "after_flush", fail_after_flush)
+      event.remove(Session, "before_commit", fail_commit)
+    assert dav.get(resource).status_code == 404
+    assert len(nextcloud.jobs()) == count
+    assert not nextcloud.calls
+
+    created = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+    assert created.status_code == 201
+    assert len(nextcloud.jobs()) == count + 1
+    assert not nextcloud.calls
+    nextcloud.responses.append((201, '"new-remote"'))
+    result = nextcloud.run(nextcloud.jobs()[0])
+    assert result.state == {"result": "applied", "etag": '"new-remote"'}
+    assert nextcloud.calls[0].headers["if-none-match"] == "*"
+    assert "if-match" not in nextcloud.calls[0].headers
+    repeated = dav.put(
+      resource, content=calendar(), headers={"If-Match": created.headers["etag"]}
+    )
+    assert repeated.status_code == 204
+    assert len(nextcloud.jobs()) == count + 1
+    assert len(nextcloud.calls) == 1
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_missing_put_etag_requires_verified_readback(dav, nextcloud):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "verify.ics"
+  try:
+
+    def readback(request):
+      assert request.method == "GET"
+      return httpx.Response(
+        200, headers={"ETag": '"verified"'}, content=nextcloud.calls[0].content
+      )
+
+    assert (
+      dav.put(resource, content=calendar(), headers={"If-None-Match": "*"}).status_code
+      == 201
+    )
+    nextcloud.responses.extend([(201, None), readback])
+    assert nextcloud.run(nextcloud.jobs()[0]).state == {
+      "result": "applied",
+      "etag": '"verified"',
+    }
+    assert nextcloud.calls[0].url == nextcloud.calls[1].url
+    assert [request.method for request in nextcloud.calls] == ["PUT", "GET"]
+
+    assert (
+      dav.put(
+        resource,
+        content=calendar("next version"),
+        headers={"If-Match": dav.get(resource).headers["etag"]},
+      ).status_code
+      == 204
+    )
+    nextcloud.responses.extend(
+      [
+        (204, None),
+        lambda _: httpx.Response(200, headers={"ETag": '"someone-else"'}, content=b"other"),
+      ]
+    )
+    failed = nextcloud.run(nextcloud.jobs()[0])
+    assert failed.status == JobStatus.FAILED
+    assert failed.state["result"] == "missing_etag"
+    assert nextcloud.calls[2].headers["if-match"] == '"verified"'
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_never_forwards_source_credentials_on_redirect(dav, nextcloud):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "redirect.ics"
+  try:
+    assert (
+      dav.put(resource, content=calendar(), headers={"If-None-Match": "*"}).status_code
+      == 201
+    )
+    nextcloud.responses.append(
+      lambda _: httpx.Response(
+        307, headers={"Location": "https://unbound.invalid/other.ics"}
+      )
+    )
+    failed = nextcloud.run(nextcloud.jobs()[0])
+    assert failed.status == JobStatus.FAILED
+    assert failed.state["result"] == "http_error"
+    assert failed.state["http_status"] == 307
+    assert len(nextcloud.calls) == 1
+    request = nextcloud.calls[0]
+    assert request.url.host == "nextcloud.invalid"
+    assert request.headers["authorization"].startswith("Basic ")
+  finally:
+    dav.delete(path)
