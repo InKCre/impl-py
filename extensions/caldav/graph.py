@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import batched
 
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
@@ -74,12 +75,14 @@ class DAVGraph:
     roots = {block.id: block for block in (*collections, *objects) if block.id is not None}
     relations = await self.uow.relations.get_outgoing_many(tuple(roots), lock=lock)
     property_relations = [r for r in relations if r.content.startswith(PROPERTY_PREFIX)]
-    dependencies = {}
-    for target_id in sorted({r.to_ for r in property_relations} - roots.keys()):
-      block = await self.uow.blocks.get(target_id, lock=lock)
-      if block is None:
-        raise ValueError("DAV property target is missing")
-      dependencies[target_id] = block
+    target_ids = sorted({r.to_ for r in property_relations} - roots.keys())
+    dependencies = {
+      block.id: block
+      for page in batched(target_ids, 1000)
+      for block in await self.uow.blocks.get_many(page, lock=lock)
+    }
+    if len(dependencies) != len(target_ids):
+      raise ValueError("DAV property target is missing")
     values = {}
     for target_id in sorted({r.to_ for r in property_relations}):
       block = roots.get(target_id) or dependencies[target_id]
