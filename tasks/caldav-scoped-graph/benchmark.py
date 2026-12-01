@@ -235,7 +235,8 @@ def measure(meter, selected_cases):
         flush=True,
       )
     dav.portal.call(ASYNC_DB_ENGINE.dispose)
-  published.unpublish()
+  with CORE.bind():
+    published.unpublish()
 
 
 def main():
