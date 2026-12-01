@@ -153,6 +153,9 @@ class Storage(storage.BaseStorage):
   def acquire_lock(self, mode, user="", *args, **kwargs):
     if mode not in ("r", "w"):
       raise ValueError("Invalid DAV storage lock mode")
+    if mode == "r" and getattr(self._local, "graph", None) is not None:
+      yield
+      return
     transaction = dav_transaction(
       mode, writeback_enabled=mode == "w" and bool(writeback_collections.get())
     )

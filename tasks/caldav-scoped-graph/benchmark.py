@@ -27,7 +27,7 @@ MULTIGET = (
 QUERY = (
   '<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
   '<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR">'
-  '<C:comp-filter name="VEVENT"/></C:comp-filter></C:comp-filter></C:filter>'
+  '<C:comp-filter name="VEVENT"/></C:comp-filter></C:filter>'
   "</C:calendar-query>"
 )
 SYNC = (
@@ -165,7 +165,7 @@ def seed():
       session.execute(insert(RelationModel), relations)
 
 
-def measure(meter):
+def measure(meter, selected_cases):
   from app.core import CORE
   from app.engine import ASYNC_DB_ENGINE
   from extensions.caldav import Extension
@@ -203,7 +203,10 @@ def measure(meter):
         204,
       ),
     }
+    assert set(selected_cases) <= cases.keys(), "Unknown DAV case"
     for name, (method, path, content, headers, status) in cases.items():
+      if selected_cases and name not in selected_cases:
+        continue
       samples = []
       for _ in range(3):
         before = meter.read()
@@ -241,6 +244,7 @@ def main():
   parser.add_argument(
     "--seed", action="store_true", help="insert fixture into a fresh database"
   )
+  parser.add_argument("--case", action="append", default=[], help="measure only this case")
   args = parser.parse_args()
   sys.path.insert(0, str(args.source.resolve()))
   from sqlalchemy.engine import make_url
@@ -263,7 +267,7 @@ def main():
       if args.seed:
         seed()
       else:
-        measure(meter)
+        measure(meter, args.case)
     finally:
       meter.shutdown()
       thread.join()

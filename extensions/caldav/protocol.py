@@ -69,6 +69,11 @@ def unauthorized() -> HTTPException:
 
 
 class DAVApplication(Application):
+  def do_PROPFIND(self, environ, base_prefix, path, user, request_info):
+    # Radicale renders collection properties after its discovery lock exits.
+    with self._storage.acquire_lock("r", user):
+      return super().do_PROPFIND(environ, base_prefix, path, user, request_info)
+
   def do_MOVE(self, environ, base_prefix, path, user, request_info):
     token = move_etag.set(environ.get("HTTP_IF_MATCH"))
     try:

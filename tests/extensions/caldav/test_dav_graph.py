@@ -759,3 +759,52 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
   finally:
     for path in (source, destination, unrelated):
       dav.delete(path)
+
+
+def test_propfind_renders_sync_token_in_discovery_snapshot(dav, monkeypatch):
+  import radicale.app.propfind
+  import sqlmodel
+
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  uid = uuid4().hex
+  initial_text = calendar("before-snapshot").replace("UID:inkcre-roundtrip", f"UID:{uid}")
+  try:
+    created = dav.put(
+      path + "event.ics", content=initial_text, headers={"If-None-Match": "*"}
+    )
+    assert created.status_code == 201, created.text
+    request = '<D:propfind xmlns:D="DAV:"><D:prop><D:sync-token/></D:prop></D:propfind>'
+    original = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert original.status_code == 207
+    token = ET.fromstring(original.content).findtext(".//{DAV:}sync-token")
+    assert token
+    render = radicale.app.propfind.xml_propfind
+
+    def edit_before_render(*args, **kwargs):
+      with TestSession() as session, session.begin():
+        block = session.exec(
+          sqlmodel.select(BlockModel).where(
+            BlockModel.resolver == CALENDAR, sqlmodel.col(BlockModel.content).contains(uid)
+          )
+        ).one()
+        content = GraphContent.model_validate_json(block.content)
+        content.remainder = content.remainder.replace("before-snapshot", "after-snapshot")
+        block.content = content.model_dump_json(exclude_none=True)
+        session.add(block)
+      return render(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+      patch.setattr(radicale.app.propfind, "xml_propfind", edit_before_render)
+      response = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert response.status_code == 207, response.text
+    assert ET.fromstring(response.content).findtext(".//{DAV:}sync-token") == token
+
+    refreshed = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert refreshed.status_code == 207
+    current = ET.fromstring(refreshed.content).findtext(".//{DAV:}sync-token")
+    assert current and current != token
+  finally:
+    dav.delete(path)
