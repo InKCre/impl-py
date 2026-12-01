@@ -5,6 +5,8 @@ from .main import ResolverManager
 
 def register_core_resolvers() -> None:
   """Register built-in decoders independently of extension loading."""
+  from inkcre_core.business.source.resolver import SourceResolver
+
   from .audio import AudioResolver
   from .epub import EPUBResolver
   from .file import FileResolver
@@ -27,5 +29,6 @@ def register_core_resolvers() -> None:
     EPUBResolver,
     ZIPResolver,
     FileResolver,
+    SourceResolver,
   ):
     ResolverManager.register_resolver(resolver_class)

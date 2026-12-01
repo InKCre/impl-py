@@ -10,10 +10,24 @@ from .job import (
   SourceBackfillJobHandler,
   SourceCollectJobHandler,
 )
+from .search import (
+  SearchableSource,
+  SourceSearchError,
+  SourceSearchHit,
+  SourceSearchInput,
+  SourceSearchPage,
+  SourceTextSearchInput,
+)
 
 __all__ = [
   "SourceBase",
   "SourceManager",
+  "SearchableSource",
+  "SourceSearchError",
+  "SourceSearchHit",
+  "SourceSearchInput",
+  "SourceSearchPage",
+  "SourceTextSearchInput",
   "SOURCE_COLLECT_JOB_TYPE",
   "SOURCE_BACKFILL_JOB_TYPE",
   "SourceCollectJobHandler",

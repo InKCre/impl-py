@@ -106,8 +106,12 @@ Email root 只保存 `{message_id,email_id,subject,authored_at}`。Mailbox root 
 Relation，因为它同时表达 MIME-tree location/order 与 exact remote fetch locator。Participants、membership、flags、
 references、attachments 与 materialized bytes 不复制进 Email content。
 
-Source anchor 是 Source authority 的 lazy graph projection；`sources.block` nullable unique，projection content 只为
-use-time label/text 与 historical readability 服务。
+Source anchor 是 Source authority 的图投影，新建 Source 时同行为事务建立。绑定字段 `sources.block` 保持 nullable
+unique，兼容历史记录和删除后的阅读。显式远端检索通过当前绑定选定 Mail Source。
+
+Mail 的 Source 检索使用 IMAP 的 `TEXT` 匹配一个邮箱，默认 INBOX，并应用该 Source 的邮箱排除规则与访问绑定。
+适配器以只读方式选择邮箱，按 UID 倒序取有界匹配，使用 PEEK 读取有界头部，返回主题、寄件人、接收时间和
+`(mailbox, UIDVALIDITY, UID)`。命中仍由外部邮箱拥有。调用不推进 Source 进度，也不更改邮件标记。
 
 ## Identity And Reconciliation
 
