@@ -64,7 +64,7 @@ Peer 之间串行化 DAV 写入，并保护还没有行可锁的新集合／资�
 
 读事务采用 REPEATABLE READ，防止分次读取 Block 和 Relation 时看到不同的已提交状态。
 事务内的图快照只负责协议执行，退出写事务时提交差量，不是第二份持久权威。
-不增加按资源的事务或后台同步队列；ETag 检查和最终写入在同一个锁范围内。
+本地 ETag 检查和最终写入在同一个锁范围内。
 
 Radicale 的 PUT 校验当前 ETag；扩展另外在 MOVE 的写锁内校验源 ETag，过期或缺失时返回
 412。首次并发发现可能重复请求默认集合创建，Storage 拒绝替换已存在集合，防止覆盖数据。
@@ -86,6 +86,16 @@ principal 通过 WSGI `REMOTE_USER` 传入，客户端不能提供此身份或�
 停用不删除图，重新启用不重建已有集合。
 
 Radicale 要求返回 `Last-Modified`，当前使用 DAV 根记录的时间；普通 Peer 编辑关联文本、关系或 blob 不一定改变该时间。它不是完整组合内容的准确修改时间。同步与条件写入必须使用从完整内容计算的 ETag；只依赖日期的客户端未验收，可能漏判共享内容变化。若后续需要支持此类客户端，应先为所有共享依赖建立可可靠聚合的修改时间，不能以读取时刻代替。
+
+## Nextcloud 异步回写
+
+CalDAV 默认只读写 InKCre。写入迁移元数据前，先升级使用同一信息库的全部 CalDAV Peer，包括只读 Peer。旧扩展会拒绝包含该元数据的图。升级到支持图事务入队的 Core 后，按集合显式配置 `nextcloud_writeback.collections`。键是本地集合路径（例如 `inkcre/example`），值是以 `/` 结尾的原始 Nextcloud HTTPS 集合 URL。指定的执行 Peer 需通过 `INKCRE_NEXTCLOUD_CALDAV_USERNAME`、`INKCRE_NEXTCLOUD_CALDAV_PASSWORD` 提供源账号和应用密码。凭据只用于该绑定的 URL，客户端关闭重定向。
+
+迁移时保留成功导入对象的本地 `href` 与内容 UID，在 `GraphContent.nextcloud` 记录 `collection_path`、`collection_url`、原始 `href` 和带引号的源强 `etag`。批量导入和 v1 图规范化只写入信息库。新建于已启用集合的 DAV 项目无需预先有源 ETag。已有本地资源需要显式迁移基线才能参与。绑定按来源固定。同一集合内更名后，后续内容编辑仍写入原 URI。重配 URL 不会改写旧资源的回写目标。
+
+对已绑定日历或任务的 DAV PUT，CalDAV 在写入图的同一事务提交 `inkcre.caldav.nextcloud-writeback.v1` Job。执行器等提交后读取当前资源，核对提交时的内容摘要，再在事务外发出 PUT。连续本地编辑可合并原先尚未发出的版本，后续 PUT 使用前一个已完成任务确立的远端强 ETag。新建使用 `If-None-Match: *`，已存在项使用 `If-Match`。对相同内容的重复 DAV PUT 没有新任务。DAV MOVE、DELETE、CardDAV、直接图编辑和正常导入都不会触发回写。源拉取或删除同步不属于该功能。
+
+Job 的 `state.result` 记录 `applied`、`conflict`、`transport_error` 等结果。在远端确认 PUT 成功却没返回强 ETag 时，执行器仅在同一个 URI 读到完全相同的字节且响应带强 ETag 时接纳新基线。412、无法核验结果或 HTTP 失败保留本地编辑，并阻断该资源后续任务。恢复需要先停用受影响绑定、确认在途任务已结束，从源核对内容、原 URI 和当前强 ETag，再按已确认的内容重新建立该资源的基线。新建需要确认原路径空缺。下一次实际 DAV 内容改动才产生新任务。只需停止回写时，保留可读取该元数据的新扩展并撤销集合绑定。若需降级到旧扩展，先停止回写并清除图中的回写元数据。
 
 ## 验证依据
 

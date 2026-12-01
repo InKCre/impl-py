@@ -1,6 +1,48 @@
 """Deployment-scoped DAV credentials; null revokes protocol access."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def nextcloud_collection_url(value: str) -> str:
+  if not value.isascii() or any(ord(char) <= 32 or char == "\\" for char in value):
+    raise ValueError("Nextcloud collection URL must be ASCII with URL-encoded paths")
+  url = urlsplit(value)
+  if (
+    url.scheme != "https"
+    or not url.netloc
+    or not url.hostname
+    or url.username is not None
+    or url.password is not None
+    or url.query
+    or url.fragment
+    or not url.path.endswith("/")
+    or url.path == "/"
+    or value != urlunsplit(url)
+  ):
+    raise ValueError("Nextcloud collection requires an HTTPS collection URL ending in /")
+  try:
+    canonical = httpx.URL(value)
+  except httpx.InvalidURL:
+    raise ValueError("Invalid Nextcloud collection URL") from None
+  if not canonical.host or canonical.raw_path.decode() != url.path:
+    raise ValueError("Nextcloud collection requires a canonical path")
+  return str(canonical)
+
+
+class NextcloudWritebackConfig(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  collections: dict[str, str]
+
+  @field_validator("collections")
+  @classmethod
+  def validate_collections(cls, value: dict[str, str]) -> dict[str, str]:
+    normalized = {path: nextcloud_collection_url(url) for path, url in value.items()}
+    if len(set(normalized.values())) != len(normalized):
+      raise ValueError("A Nextcloud collection must have one local collection")
+    return normalized
 
 
 class CalDAVConfig(BaseModel):
@@ -13,3 +55,5 @@ class CalDAVConfig(BaseModel):
     json_schema_extra={"format": "password"},
     description="DAV 专用密码（至少 32 字符）。用户名固定为 inkcre；清空密码撤销访问。",
   )
+
+  nextcloud_writeback: NextcloudWritebackConfig | None = None
