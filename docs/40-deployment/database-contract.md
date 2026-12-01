@@ -207,11 +207,31 @@ Source 的存储配置。会领取这些 Source 作业的 Python Peer 均需启�
 
 - 使用同一个 OAuth 客户端和账号取得允许后台访问的 `drive.file` refresh token。目标文件夹需由该应用
   创建或通过 Google Picker 等方式授权给该应用。填入文件夹 ID 本身不会授予权限。
+- Google OAuth 外部应用处于 Testing 状态时，`drive.file` 的 refresh token 会在七天后过期。仅创建者本人使用时，
+  可以用新建的 Personal mode 项目避开七天测试期限。既有 External 项目可在切换到 In production 后为同一客户端
+  重新授权，并更新存储实例里的 refresh token。[Google OAuth 应用受众及发布状态](https://support.google.com/cloud/answer/15549945)
 - 使用 Drive 文件 ID 读写文件。驱动核对文件的应用私有标记和目录归属，移动出配置目录会影响存储读取。
   删除已管理文件需要该账号具备永久删除权限。凭据撤销后需重新授权并更新实例配置。
 - 更新保持 Drive 文件 ID。并发替换由 Drive 处理，应用层可以按稳定 ID 重新读取结果。
 - 单次 HTTP 请求的 `timeout` 默认 30 秒，`max_bytes` 默认 64 MiB。停用扩展后，该 Peer
   无法继续解析此类型。已有存储实例和 Block 指针留在数据库中，重新启用即可恢复访问。
+- Mail 和 Telegram 附件物化读取 Source 的存储选择。RSS 正文物化使用自己的 `target_storage_id`。
+  [Memos 附件](../30-unit-tdd/memos-extension.md#attachment-storage)当前写入固定的 PostgreSQL 二进制存储（`-4`）。
+
+### 验收上传与重启续用
+
+1. 在隔离数据库和同一 OAuth 应用创建的专用 Drive 文件夹中验收。通过 Registry 选择并启用拟验收的
+   Google Drive Python 分发。记录 Host SDK 版本、扩展版本和 Peer ID，并在扩展的 Peer 状态中确认
+   `running=true`、`loaded_version` 为所选版本。
+2. 用一次性 Source 把小型二进制样本写入 Drive 存储实例，例如运行
+   [Telegram 的附件物化](../../extensions/telegram/README.md#saved-content)。核对生成的 Block 指向该实例，
+   再在已启用扩展的 Python Peer 上重新查询该 Block、读取字节，比较读回与原始样本的 SHA-256。
+3. 保留数据库、`PEER_ID`、存储实例和扩展的启用状态，退出 Host 进程后用相同配置启动新进程。确认新进程
+   自动恢复同一扩展版本，再按原 Block ID 读取并核对 SHA-256。驱动每次操作都会使用存储实例中的 refresh
+   token 向 Google 换取 access token。
+4. 通过该实例的 `WritableStorage.update_content` 覆盖原指针，重新读取并比较新样本的 SHA-256。
+   用 `WritableStorage.delete_content` 清理专用样本，确认原指针无法读回。随后清理本次验收创建的
+   Block、Source、存储实例和 Drive 文件夹。
 
 ## Peer Discovery Protocol
 
