@@ -6,7 +6,7 @@
 
 Python Host 通过 Registry 消费第一方或第三方发布的精确 Python Distribution。单次操作按执行 Peer 的 `extension_registry_url` override、共享 `extension.registry` 配置、App 的 `EXTENSION_REGISTRY_URL` fallback 解析一次 Registry 地址。Release 和 wheel 下载共用这个地址快照。共享目录与每 Peer 来源分别适用于部署默认和受控验收；设置 preview fallback 后仍需检查上层是否有覆盖。字段和优先级见 [Registry 配置实现](../../app/business/extension/config.py)。
 
-同一 Extension 的 identity、配置和业务 state 由部署共享。`extension_peer_participations` 逐 Peer 保存精确 Distribution、版本、启用意图及该版本发布的配置 schema。第一方身份也通过选择建立，部署不会预种或同步目录。安装选择、loaded version 与 running 分别查看；另一个 Peer 可以运行同一 Extension 的不同版本或不同分发。原生分发版本独立；格式范围和跨分发合同见 [Hub](../_shared/20-product-tdd/extension-release-and-installation.md)。操作命令见 [CLI 扩展管理](../../cli/README.md#管理扩展)。
+同一 Extension 在 `extensions` 中有一行，持有共享配置和业务状态。该行的 `installations` 保存各 Peer 自己选择的分发、版本、来源、启用意图及所选发行的配置 schema。第一方身份也通过选择建立。安装选择、已加载版本与运行状态分别查看。另一个 Peer 可以运行同一 Extension 的不同版本或不同分发。格式和协议见 [Hub](../_shared/20-product-tdd/extension-release-and-installation.md)。操作命令见 [CLI 扩展管理](../../cli/README.md#管理扩展)。
 
 新选择要求精确 published Release。已经选中的 exact yanked Release 可启用或冷恢复，并记录告警；Registry 不可达、blocked 或产物缺失会保留持久启用意图并报告失败。已安装 wheel 仍需通过当前精确 Registry 记录，项目、标准 entry point 和 Host SDK 都须匹配。用 Registry 名称的 slug 作为运行时身份，Python 入口点名按下划线归一为连字符后须与 slug 匹配。损坏或冲突的安装记录明确失败。旧参与记录只尝试解析其原始精确版本。选择、卸载选择和运行路径见 [Host](../../app/business/extension/main.py)。
 
