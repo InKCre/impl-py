@@ -1,5 +1,6 @@
 """DAV publication and semantic properties in one graph transaction."""
 
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from itertools import batched
@@ -29,6 +30,7 @@ from .schema import (
   ResourceContent,
 )
 
+COLLECTION_RESOLVERS = (COLLECTION, LEGACY_COLLECTION)
 RESOURCE_RESOLVERS = (CALENDAR, CONTACT, LEGACY_CALENDAR, LEGACY_CONTACT)
 
 
@@ -57,8 +59,10 @@ async def semantic_value(block: BlockModel, uow: GraphUnitOfWork, *, lock=False)
 
 
 class DAVGraph:
-  def __init__(self, uow: GraphUnitOfWork):
+  def __init__(self, uow: GraphUnitOfWork, *, writable: bool = False):
     self.uow = uow
+    self.writable = writable
+    self.changed = False
     self.collections: dict[str, Collection] = {}
     self.resources: dict[int, Resource] = {}
     self.original: dict[int, tuple[str, str]] = {}
@@ -67,16 +71,122 @@ class DAVGraph:
     self.properties: dict[int, list[BoundProperty]] = {}
     self.writeback: list[tuple[Collection, Resource]] = []
     self.enqueued_writeback = False
+    self._known_paths: set[str] = set()
+    self._complete_members: set[int] = set()
+    self._owners: dict[int, int] = {}
 
   async def load(self, *, lock: bool = False) -> None:
-    # Root locks also block new FK references; lock dependent values before reading them.
-    collections = await self.uow.blocks.get_by_resolvers(
-      (COLLECTION, LEGACY_COLLECTION), lock=lock
-    )
+    # Startup promotion also covers withdrawn and never-published records.
+    collections = await self.uow.blocks.get_by_resolvers(COLLECTION_RESOLVERS, lock=lock)
+    self._add_collections(collections)
     objects = await self.uow.blocks.get_by_resolvers(RESOURCE_RESOLVERS, lock=lock)
-    roots = {block.id: block for block in (*collections, *objects) if block.id is not None}
-    relations = await self.uow.relations.get_outgoing_many(tuple(roots), lock=lock)
-    property_relations = [r for r in relations if r.content.startswith(PROPERTY_PREFIX)]
+    relations = await self.uow.relations.get_outgoing_many(
+      tuple(self.collection_content), content=MEMBER, lock=lock
+    )
+    await self._load_resources(objects, lock=lock)
+    self._attach_members(relations)
+    self._complete_members.update(self.collection_content)
+
+  async def get_collections(
+    self, paths: Iterable[str] = (), *, prefix: str | None = None
+  ) -> None:
+    paths = {path for path in paths if path and path not in self._known_paths}
+    self._add_collections(
+      await self.uow.blocks.find_json_field_many(
+        COLLECTION_RESOLVERS, "path", values=paths, prefix=prefix, lock=self.writable
+      )
+    )
+    self._known_paths.update(paths)
+
+  async def get_child_collections(self, path: str) -> None:
+    await self.get_collections(prefix=path + "/" if path else "")
+
+  def _add_collections(self, blocks: Iterable[BlockModel]) -> None:
+    for block in blocks:
+      block_id = block.id
+      if block_id is None or block.storage is not None:
+        raise ValueError("DAV roots require persisted inline blocks")
+      if block_id in self.collection_content:
+        continue
+      content = CollectionContent.model_validate_json(block.content)
+      self.original[block_id] = (block.resolver, block.content)
+      self.collection_content[block_id] = content
+      self._known_paths.add(content.path)
+      if not content.published:
+        continue
+      if content.path in self.collections:
+        raise ValueError("Duplicate DAV collection path")
+      self.collections[content.path] = Collection(
+        content, block_id, modified=block.updated_at
+      )
+
+  async def prepare_write(self, method: str | None, path: str, destination: str) -> None:
+    parent = path.rpartition("/")[0]
+    target_parent = destination.rpartition("/")[0]
+    await self.get_collections(
+      (path, parent, destination, target_parent),
+      prefix=path + "/" if method == "DELETE" and path else None,
+    )
+    if method == "DELETE" and path in self.collections:
+      await self.get_items(
+        collection
+        for name, collection in self.collections.items()
+        if name == path or name.startswith(path + "/")
+      )
+    elif method in ("PUT", "DELETE", "MOVE"):
+      paths = (path, destination) if method == "MOVE" else (path,)
+      members = [
+        (self.collections[parent], href)
+        for item_path in paths
+        if item_path not in self.collections
+        for parent, _, href in (item_path.rpartition("/"),)
+        if parent in self.collections
+      ]
+      await self.get_items(
+        (collection for collection, _ in members), tuple({href for _, href in members})
+      )
+
+  async def get_items(
+    self, collections: Iterable[Collection], hrefs: tuple[str, ...] | None = None
+  ) -> None:
+    ids = {
+      collection.block_id
+      for collection in collections
+      if collection.block_id is not None
+      and collection.block_id not in self._complete_members
+    }
+    if not ids or hrefs == ():
+      return
+    rows = await self.uow.relations.get_outgoing_blocks(
+      ids,
+      MEMBER,
+      target_field=(RESOURCE_RESOLVERS, "href", hrefs) if hrefs is not None else None,
+      lock=self.writable,
+    )
+    await self._load_resources((block for _, block in rows), lock=self.writable)
+    self._attach_members(link for link, _ in rows)
+    if hrefs is None:
+      self._complete_members.update(ids)
+
+  async def _load_resources(self, objects: Iterable[BlockModel], *, lock: bool) -> None:
+    roots = {}
+    for block in objects:
+      if (
+        block.id is None
+        or block.storage is not None
+        or block.resolver not in RESOURCE_RESOLVERS
+      ):
+        raise ValueError("DAV resource roots require persisted inline blocks")
+      if block.id not in self.resources:
+        roots[block.id] = block
+    # A peer can turn an existing outgoing relation into a property without
+    # changing its endpoints. Lock those rows too when checking a write.
+    relations = await self.uow.relations.get_outgoing_many(
+      tuple(roots), content_prefix=None if lock else PROPERTY_PREFIX, lock=lock
+    )
+    property_relations = [
+      link for link in relations if link.content.startswith(PROPERTY_PREFIX)
+    ]
     target_ids = sorted({r.to_ for r in property_relations} - roots.keys())
     dependencies = {
       block.id: block
@@ -95,48 +205,41 @@ class DAVGraph:
       )
       self.properties.setdefault(relation.from_, []).append(BoundProperty(relation, field))
 
-    by_id = {}
-    for block in roots.values():
-      if block.id is None or block.storage is not None:
-        raise ValueError("DAV roots require persisted inline blocks")
-      self.original[block.id] = (block.resolver, block.content)
-      if block.resolver in (COLLECTION, LEGACY_COLLECTION):
-        content = CollectionContent.model_validate_json(block.content)
-        self.collection_content[block.id] = content
-        if not content.published:
-          continue
-        if content.path in self.collections:
-          raise ValueError("Duplicate DAV collection path")
-        collection = Collection(content, block.id, modified=block.updated_at)
-        self.collections[content.path] = collection
-        by_id[block.id] = collection
+    for block_id, block in roots.items():
+      self.original[block_id] = (block.resolver, block.content)
+      nextcloud = None
+      if block.resolver in (LEGACY_CALENDAR, LEGACY_CONTACT):
+        content = ResourceContent.model_validate_json(block.content)
       else:
-        nextcloud = None
-        if block.resolver in (LEGACY_CALENDAR, LEGACY_CONTACT):
-          content = ResourceContent.model_validate_json(block.content)
-        else:
-          canonical = GraphContent.model_validate_json(block.content)
-          nextcloud = canonical.nextcloud
-          content = ResourceContent(
-            href=canonical.href,
-            text=compose(
-              canonical.remainder, [p.field for p in self.properties.get(block.id, [])]
-            ),
-          )
-        self.resources[block.id] = Resource(
-          content,
-          CONTACT if block.resolver in (CONTACT, LEGACY_CONTACT) else CALENDAR,
-          block.id,
-          block.updated_at,
-          nextcloud,
+        canonical = GraphContent.model_validate_json(block.content)
+        nextcloud = canonical.nextcloud
+        content = ResourceContent(
+          href=canonical.href,
+          text=compose(
+            canonical.remainder, [p.field for p in self.properties.get(block_id, [])]
+          ),
         )
-    assigned: set[int] = set()
+      self.resources[block_id] = Resource(
+        content,
+        CONTACT if block.resolver in (CONTACT, LEGACY_CONTACT) else CALENDAR,
+        block_id,
+        block.updated_at,
+        nextcloud,
+      )
+
+  def _attach_members(self, relations: Iterable[RelationModel]) -> None:
+    by_id = {collection.block_id: collection for collection in self.collections.values()}
     for relation in relations:
-      if relation.content != MEMBER or relation.from_ not in by_id:
+      pair = (relation.from_, relation.to_)
+      collection = by_id.get(relation.from_)
+      if collection is None:
+        continue
+      if pair in self.members:
+        if self.members[pair] != relation.id:
+          raise ValueError("Duplicate DAV membership")
         continue
       resource = self.resources.get(relation.to_)
-      collection = by_id[relation.from_]
-      if resource is None or relation.to_ in assigned:
+      if resource is None or relation.to_ in self._owners:
         raise ValueError("DAV published resource must have one collection owner")
       if resource.content.href in collection.items:
         raise ValueError("Duplicate DAV resource href")
@@ -147,9 +250,16 @@ class DAVGraph:
         raise ValueError("DAV resource type differs from collection")
       collection.items[resource.content.href] = resource
       collection.modified = max(collection.modified, resource.modified)
-      assigned.add(relation.to_)
+      self._owners[relation.to_] = relation.from_
       assert relation.id is not None
-      self.members[(relation.from_, relation.to_)] = relation.id
+      self.members[pair] = relation.id
+
+  async def last_modified(self, collection: Collection):
+    block_id = collection.block_id
+    if block_id is None or block_id in self._complete_members:
+      return collection.modified
+    latest = await self.uow.relations.max_outgoing_block_update(block_id, MEMBER)
+    return max(latest, collection.modified) if latest is not None else collection.modified
 
   async def save(self) -> None:
     memberships = set()
@@ -295,14 +405,14 @@ async def dav_transaction(mode: str, *, writeback_enabled: bool = False):
   )
   async with scope as uow:
     await uow.blocks.acquire_transaction_lock("extensions.caldav.v1", shared=mode == "r")
-    graph = DAVGraph(uow)
-    await graph.load(lock=mode == "w")
+    graph = DAVGraph(uow, writable=mode == "w")
     yield graph
-    if mode == "w":
+    if graph.changed:
       await graph.save()
 
 
 async def migrate_legacy_graph() -> None:
   """Atomically promote existing resources, keeping root IDs and external relations."""
-  async with dav_transaction("w"):
-    pass
+  async with dav_transaction("w") as graph:
+    await graph.load(lock=True)
+    await graph.save()

@@ -282,15 +282,15 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
   photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
   etag = dav.get(path).headers["etag"]
   loaded, resume = Event(), Event()
-  original_load = DAVGraph.load
+  prepare_write = DAVGraph.prepare_write
 
-  async def pause(self, *, lock=False):
-    await original_load(self, lock=lock)
-    if lock:
+  async def pause(self, method, path, destination):
+    await prepare_write(self, method, path, destination)
+    if method == "PUT":
       loaded.set()
       await anyio.to_thread.run_sync(resume.wait)
 
-  monkeypatch.setattr(DAVGraph, "load", pause)
+  monkeypatch.setattr(DAVGraph, "prepare_write", pause)
   try:
     with ThreadPoolExecutor(max_workers=1) as pool:
       write = pool.submit(dav.put, path, content=card(uid), headers={"If-Match": etag})
@@ -319,7 +319,7 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
       assert write.result(10).status_code == 204
   finally:
     resume.set()
-    monkeypatch.setattr(DAVGraph, "load", original_load)
+    monkeypatch.setattr(DAVGraph, "prepare_write", prepare_write)
     dav.delete(path)
 
 

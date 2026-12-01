@@ -5,7 +5,7 @@ description: 安装和运行 CalDAV Python Distribution。
 # 在 Python Peer 上运行
 
 选择 `inkcre/caldav` 的 Python Distribution，并在目标 Peer 上启用。CalDAV 0.4.0 需要
-Core Host SDK `>=0.3.6 <0.4.0`。回写 Job 与 DAV 图修改在同一事务提交。
+Core Host SDK `>=0.3.9 <0.4.0`。回写 Job 与 DAV 图修改在同一事务提交。
 扩展按标准 wheel 安装，直接依赖固定的 Radicale 3.8.3 和 vobject；不启动独立
 Radicale 进程，不创建文件存储。
 
