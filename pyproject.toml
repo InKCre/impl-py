@@ -36,6 +36,9 @@ dependencies = [
     "opentelemetry-sdk==1.45.0",
     "opentelemetry-exporter-otlp-proto-http==1.45.0",
     "anyio<5,>=4",
+    "botocore<2,>=1.40",
+    "yarl<2,>=1.17",
+    "asyncssh[bcrypt]<3,>=2.24",
 ]
 
 [project.optional-dependencies]
@@ -98,6 +101,16 @@ format = "ruff format ."
 typecheck = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no"
 test = "python -m pytest -q {args}"
 "test:offline" = "python -m pytest -q -m 'not database and not acceptance'"
+"test:s3" = { shell = """
+set -eu
+version=v1.3.0
+directory="$PWD/.runtime/gofakes3/$version"
+if [ ! -x "$directory/gofakes3" ]; then
+  command -v go >/dev/null || { printf '%s\\n' 'Go 1.24+ is required to build gofakes3 on the first run.' >&2; exit 1; }
+  GOBIN="$directory" go install "github.com/johannesboyne/gofakes3/cmd/gofakes3@$version"
+fi
+INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
+""" }
 "test:database" = "bash scripts/automation/repository_check.sh database-tests {args}"
 "test:acceptance" = "python -m pytest -q -m acceptance tests/semantic_retrieval/acceptance"
 "test:organization-acceptance" = "python -m pytest -q -s tests/organization/acceptance/test_black_box.py"

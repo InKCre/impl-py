@@ -31,3 +31,5 @@ Python Host 通过 Registry 消费第一方或第三方发布的精确 Python Di
 ## Async Host compatibility window
 
 升级时对照准确 wheel 的 Host SDK 范围和 [App 当前提供的版本](../../app/version.py)。异步 Host 要求 await 配置与状态操作；行锁内 transform 保持同步，数据库责任见 [Extension Host 目录指南](../../app/business/extension/AGENTS.md)。Registry 读取和 wheel 下载在数据库作用域之外。更改 wheel 声明的兼容范围需要新发行版，不能修改已发布记录。
+
+Host SDK 0.3.7 支持扩展在启用和停用时登记及撤回本 Peer 的 Storage handler。Google Drive 分发要求 `>=0.3.7 <0.4.0`。

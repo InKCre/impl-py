@@ -134,4 +134,6 @@ without hard-coding PostgreSQL/S3/Nextcloud pointer grammar。
 
 复用已有 [HTTP Storage](../inkcre_core/business/info_base/storage/http.py) 或 [PostgreSQL 字节 Storage](../inkcre_core/business/info_base/storage/postgresql.py)；媒体语义由 Resolver 解释。
 
+扩展自有 Storage 使用 `extensions.<extension_id>.<type>` 类型 ID。Storage 子类声明 `register=False`，启用时调用 `StorageManager.enable_extension_storage_async()`，停用时调用 `StorageManager.disable_extension_storage()`。停用仅撤回当前 Peer 的 handler，共享目录记录继续支持其他已启用的 Peer。
+
 各扩展的事务、身份和失败边界见 [Python 实现设计](../docs/30-unit-tdd/README.md)。

@@ -19,6 +19,7 @@ pdm run doctor
 | 想回答的问题 | 操作与判据 |
 | --- | --- |
 | 不依赖外部服务的仓库检查能否通过？ | 根目录运行 `pdm run check`。组合命令由 [pyproject.toml](pyproject.toml) 定义。CLI 有自己的[开发与验证入口](cli/docs/development.md)。 |
+| S3 对象读写和条件更新是否正确？ | 运行 `pdm run test:s3`。首次用 Go 1.24 或更新版本构建固定版本的 [gofakes3](https://github.com/johannesboyne/gofakes3)，随后复用工作树内的缓存。每次启动独立的回环内存服务，验证字节读写、冲突处理和删除。SigV4 校验和浏览器跨域由实际 S3 兼容服务的联调覆盖。 |
 | PostgreSQL 上的业务场景是否成立？ | `pdm run test:database`。使用已迁移、**可独占丢弃**的 PostgreSQL，并同时提供业务角色和有建库权限的迁移角色连接。准备方式和测试标记见[独占 PostgreSQL 回归](docs/40-deployment/development-environment.md#独占-postgresql-回归)。 |
 | Python Peer 与另一 App 真能协作吗？ | 用[同一工作树的 profile 和就绪记录](docs/40-deployment/development-environment.md#shared-runtime-boundary-diagnostics)连接双方，按业务路径从一个 Peer 写入、由实际消费者读回。 |
 | 真实第三方、凭据或交付路由是否可用？ | 选已获授权且适合该场景的 [PR Preview](docs/40-deployment/heroku.md#pull-request-previews) 或指定自部署。核对候选 SHA、数据库分支、实际加载的 Distribution 与所测动作。环境不可用时在任务记录留下已验证范围和恢复条件。 |
