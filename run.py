@@ -186,17 +186,19 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   RUNTIME_STATUS.step = "scheduler"
   start_scheduler()
 
+  if settings.peer_lease_renew_interval_seconds > 0:
+    scheduler.add_job(
+      with_trace_id(
+        "PeerManager.refresh_self", PeerManager.refresh_self, enable_backend=False
+      ),
+      "interval",
+      seconds=settings.peer_lease_renew_interval_seconds,
+      args=[settings.peer_lease_ttl_seconds],
+      id="peer.refresh_self",
+      replace_existing=True,
+    )
+
   # Peer-local timers only wake the database-owned Cron and Job lifecycles.
-  scheduler.add_job(
-    with_trace_id(
-      "PeerManager.refresh_self", PeerManager.refresh_self, enable_backend=False
-    ),
-    "interval",
-    seconds=settings.peer_lease_renew_interval_seconds,
-    args=[settings.peer_lease_ttl_seconds],
-    id="peer.refresh_self",
-    replace_existing=True,
-  )
   scheduler.add_job(
     with_trace_id("JobManager.check", JobManager.check, enable_backend=False),
     "interval",
