@@ -124,8 +124,18 @@ ExtensionManagementCommand: typing.TypeAlias = typing.Annotated[
 ]
 
 
+class ExtensionInstallation(typing.TypedDict):
+  """The persisted selection and intent for one Peer."""
+
+  distribution: str | None
+  version: str
+  enabled: bool
+  config_schema: dict[str, typing.Any] | None
+  source_repository: str | None
+
+
 class ExtensionModel(sqlmodel.SQLModel, table=True):
-  """Shared Extension identity, configuration, and producer-owned state."""
+  """Shared Extension identity, configuration, state, and Peer installations."""
 
   __tablename__: str = "extensions"  # type: ignore
   __table_args__ = (
@@ -136,6 +146,10 @@ class ExtensionModel(sqlmodel.SQLModel, table=True):
     sqlalchemy.CheckConstraint(
       "jsonb_typeof(state) = 'object'",
       name="extensions_state_object",
+    ),
+    sqlalchemy.CheckConstraint(
+      "jsonb_typeof(installations) = 'object'",
+      name="extensions_installations_object",
     ),
   )
 
@@ -162,66 +176,11 @@ class ExtensionModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     ),
   )
-
-
-class ExtensionPeerParticipationModel(sqlmodel.SQLModel, table=True):
-  """One Peer’s exact native distribution selection and enable intent."""
-
-  __tablename__: str = "extension_peer_participations"  # type: ignore
-  __table_args__ = (
-    sqlalchemy.CheckConstraint(
-      f"name ~ '{EXTENSION_NAME_PATTERN}'",
-      name="extension_peer_participations_name_canonical",
-    ),
-    sqlalchemy.CheckConstraint(
-      f"version ~ '{EXTENSION_SEMVER_PATTERN}'",
-      name="extension_peer_participations_version_canonical",
-    ),
-    sqlalchemy.CheckConstraint(
-      "config_schema IS NULL OR jsonb_typeof(config_schema) = 'object'",
-      name="extension_peer_participations_config_schema_object",
-    ),
-    sqlalchemy.CheckConstraint(
-      "distribution IS NOT NULL OR config_schema IS NULL",
-      name="extension_peer_participations_unresolved_schema_null",
-    ),
-    sqlalchemy.ForeignKeyConstraint(
-      ["name"], ["inkcre.extensions.name"], ondelete="CASCADE"
-    ),
-    sqlalchemy.ForeignKeyConstraint(["peer_id"], ["inkcre.peers.id"], ondelete="CASCADE"),
-    sqlalchemy.PrimaryKeyConstraint(
-      "name", "peer_id", name="extension_peer_participations_pkey"
-    ),
-  )
-
-  name: ExtensionName = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  peer_id: uuid.UUID = sqlmodel.Field(
+  installations: dict[str, ExtensionInstallation] = sqlmodel.Field(
+    default_factory=dict,
     sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.UUID(as_uuid=True), nullable=False
-    )
-  )
-  distribution: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  version: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  source_repository: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  enabled: bool = sqlmodel.Field(
-    default=False,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()
-    ),
-  )
-  config_schema: dict | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB(none_as_null=True), nullable=True
+      sqlalchemy.dialects.postgresql.JSONB,
+      server_default=sqlalchemy.text("'{}'::jsonb"),
+      nullable=False,
     ),
   )

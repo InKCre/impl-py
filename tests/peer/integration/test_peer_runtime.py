@@ -144,13 +144,16 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       db.commit()
 
 
-def test_failed_cold_restore_preserves_intent_and_reports_not_ready(monkeypatch):
+def test_failed_cold_restore_preserves_intent_and_reports_not_ready(
+  monkeypatch, async_runner
+):
   """A real Registry failure must not publish an executable Peer lease."""
   from fastapi.testclient import TestClient
 
   import run
-  from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
+  from inkcre_core.schemas.extension import ExtensionModel
 
+  from app.business.extension.state import ExtensionStateService
   from app.core import create_core
 
   peer = uuid.uuid4()
@@ -173,19 +176,12 @@ def test_failed_cold_restore_preserves_intent_and_reports_not_ready(monkeypatch)
         config={"extension_registry_url": "http://127.0.0.1:1"},
       )
     )
-    db.flush()
-    db.add(ExtensionModel(name=name))
-    db.add(
-      ExtensionPeerParticipationModel(
-        name=name,
-        peer_id=peer,
-        distribution="python",
-        version="0.0.0",
-        enabled=True,
-      )
-    )
     db.commit()
+  store = ExtensionStateService()
   try:
+    async_runner.run(store.ensure(name, "Failed restore test"))
+    async_runner.run(store.select_participation(peer, name, "python", "0.0.0"))
+    async_runner.run(store.set_participation_enabled(peer, name, True))
     with TestClient(run.api_app) as client:
       deadline = time.monotonic() + 10
       while True:
@@ -203,17 +199,17 @@ def test_failed_cold_restore_preserves_intent_and_reports_not_ready(monkeypatch)
       }
       assert client.get("/livez").status_code == 200
       with TestSession() as db:
-        participation = db.get(ExtensionPeerParticipationModel, (name, peer))
-        assert participation is not None and participation.enabled
+        extension = db.get(ExtensionModel, name)
+        assert extension is not None and extension.installations[str(peer)]["enabled"]
         registered = db.get(PeerModel, peer)
         assert registered is not None and registered.lease_expires_at is None
   finally:
     with TestSession() as db:
       db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.extensions WHERE name = :name"),
-        {"name": name},
+        sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": peer}
       )
       db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": peer}
+        sqlalchemy.text("DELETE FROM inkcre.extensions WHERE name = :name"),
+        {"name": name},
       )
       db.commit()
