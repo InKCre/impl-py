@@ -1,17 +1,19 @@
-"""Historical Extension upgrade and current Peer participation on disposable PostgreSQL."""
+"""Extension upgrades and per-Peer installation choices on disposable PostgreSQL."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import uuid
 
 from alembic import command
 import psycopg
 from psycopg import sql
+from psycopg.types.json import Jsonb
 import pytest
 
 from app.business.extension.errors import ExtensionStateConflictError
 from app.business.extension.state import ExtensionStateService
 from app.database_contract.connection import psycopg_database_url
-from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
+from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.extension.main import SelectExtensionCommand
 from inkcre_core.schemas.peer import PeerModel
 from scripts.automation.production_preflight import collect_database_inventory
@@ -85,22 +87,32 @@ def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
       "version": "0.7.4",
       "distribution": None,
       "enabled": True,
+      "source_repository": None,
     }
   ]
 
   command.upgrade(config, "head")
 
   after = _read_preflight_inventory(url, peer)
-  assert after["extension_selection_source"] == "peer_participations"
+  assert after["extension_selection_source"] == "extension_installations"
   assert after["extension_selections"] == before["extension_selections"]
 
   with psycopg.connect(url, autocommit=True) as connection:
     assert connection.execute(
-      "SELECT distribution, version, enabled, config_schema "
-      "FROM inkcre.extension_peer_participations "
-      "WHERE name = 'inkcre/legacy' AND peer_id = %s",
-      (peer,),
-    ).fetchone() == (None, "0.7.4", True, None)
+      "SELECT installations -> %s FROM inkcre.extensions WHERE name = 'inkcre/legacy'",
+      (str(peer),),
+    ).fetchone() == (
+      {
+        "distribution": None,
+        "version": "0.7.4",
+        "enabled": True,
+        "config_schema": None,
+        "source_repository": None,
+      },
+    )
+    assert connection.execute(
+      "SELECT to_regclass('inkcre.extension_peer_participations')"
+    ).fetchone() == (None,)
     assert connection.execute(
       "SELECT version, enabled, config_schema "
       "FROM inkcre_internal.extension_legacy_snapshots WHERE name = 'inkcre/legacy'"
@@ -108,17 +120,15 @@ def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
     assert connection.execute(
       "SELECT config, state FROM inkcre.extensions WHERE name = 'inkcre/legacy'"
     ).fetchone() == ({"shared": True}, {"progress": 4})
-    assert (
+    assert connection.execute(
+      "SELECT installations FROM inkcre.extensions WHERE name = 'inkcre/disabled'"
+    ).fetchone() == ({},)
+    with pytest.raises(
+      psycopg.errors.CheckViolation, match="invalid Extension installation"
+    ):
       connection.execute(
-        "SELECT 1 FROM inkcre.extension_peer_participations WHERE name = 'inkcre/disabled'"
-      ).fetchone()
-      is None
-    )
-    with pytest.raises(psycopg.errors.CheckViolation, match="unresolved_schema_null"):
-      connection.execute(
-        "UPDATE inkcre.extension_peer_participations "
-        """SET config_schema = '{"type":"object"}'::jsonb """
-        "WHERE name = 'inkcre/legacy' AND peer_id = %s",
+        "SELECT inkcre.patch_extension_installation('inkcre/legacy', %s, "
+        """'{"config_schema":{"type":"object"}}'::jsonb, '{}'::jsonb)""",
         (peer,),
       )
 
@@ -135,14 +145,15 @@ def extension_identity():
     yield peer, name
   finally:
     with TestSession() as session:
+      row = session.get(PeerModel, peer)
+      if row is not None:
+        session.delete(row)
+        session.flush()
       extension = session.get(ExtensionModel, name)
       if extension is not None:
         extension.state = {}
         session.flush()
         session.delete(extension)
-      row = session.get(PeerModel, peer)
-      if row is not None:
-        session.delete(row)
       session.commit()
 
 
@@ -150,13 +161,26 @@ def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
   extension_identity, async_runner
 ):
   peer, name = extension_identity
-  with TestSession() as session:
-    session.add(
-      ExtensionPeerParticipationModel(
-        name=name, peer_id=peer, distribution=None, version="0.7.4", enabled=True
-      )
+  with psycopg.connect(
+    psycopg_database_url(os.environ["MIGRATION_DATABASE_URL"])
+  ) as connection:
+    connection.execute(
+      "UPDATE inkcre.extensions SET installations = %s WHERE name = %s",
+      (
+        Jsonb(
+          {
+            str(peer): {
+              "distribution": None,
+              "version": "0.7.4",
+              "enabled": True,
+              "config_schema": None,
+              "source_repository": None,
+            }
+          }
+        ),
+        name,
+      ),
     )
-    session.commit()
 
   async def scenario():
     store = ExtensionStateService()
@@ -168,16 +192,15 @@ def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
 
   async_runner.run(scenario())
   with TestSession() as session:
-    row = session.get(ExtensionPeerParticipationModel, (name, peer))
-    assert row is not None
-    assert (row.distribution, row.version, row.enabled, row.config_schema) == (
-      "python",
-      "0.7.4",
-      True,
-      None,
-    )
     extension = session.get(ExtensionModel, name)
     assert extension is not None and extension.config == {"shared": True}
+    assert extension.installations[str(peer)] == {
+      "distribution": "python",
+      "version": "0.7.4",
+      "enabled": True,
+      "config_schema": None,
+      "source_repository": None,
+    }
 
 
 def test_peer_roles_enforce_shared_extension_identity_and_state(
@@ -188,9 +211,8 @@ def test_peer_roles_enforce_shared_extension_identity_and_state(
   with psycopg.connect(owner_url, autocommit=True) as connection:
     connection.execute("SET ROLE authenticated")
     connection.execute(
-      "INSERT INTO inkcre.extension_peer_participations "
-      "(name, peer_id, distribution, version, enabled) "
-      "VALUES (%s, %s, 'python', '1.2.3', false)",
+      "SELECT inkcre.patch_extension_installation(%s, %s, "
+      """'{"distribution":"python","version":"1.2.3","enabled":false}'::jsonb)""",
       (name, peer),
     )
     connection.execute(
@@ -211,14 +233,18 @@ def test_peer_roles_enforce_shared_extension_identity_and_state(
         connection.execute(
           "UPDATE inkcre.extensions SET version = '2.0.0' WHERE name = %s", (name,)
         )
+      with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute(
+          "UPDATE inkcre.extensions SET installations = '{}' WHERE name = %s", (name,)
+        )
     assert connection.execute(
       """UPDATE inkcre.extensions SET state = state || '{"core":true}'::jsonb """
       "WHERE name = %s RETURNING state",
       (name,),
     ).fetchone() == ({"shared": True, "core": True},)
     assert connection.execute(
-      "SELECT version FROM inkcre.extension_peer_participations WHERE name = %s",
-      (name,),
+      "SELECT installations -> %s ->> 'version' FROM inkcre.extensions WHERE name = %s",
+      (str(peer), name),
     ).fetchone() == ("1.2.3",)
 
     connection.execute("SET ROLE anonymous")
@@ -258,33 +284,92 @@ def test_peer_can_persist_its_own_distribution_format(extension_identity, async_
   assert row is not None and row.distribution == "kotlin_apk" and row.enabled
 
 
+def test_single_table_cutover_keeps_versions_and_independent_writes(historical_database):
+  config, database_url = historical_database
+  url = psycopg_database_url(database_url)
+  command.upgrade(config, "6fa473d9fc44")
+  peer_a, peer_b = uuid.uuid4(), uuid.uuid4()
+  name = "inkcre/mail"
+  source = "https://github.com/InKCre/impl-py"
+  with psycopg.connect(url) as connection:
+    for peer in (peer_a, peer_b):
+      connection.execute(
+        "INSERT INTO inkcre.peers (id, name, config_schema) VALUES (%s, 'Mail', '{}')",
+        (peer,),
+      )
+    connection.execute(
+      "INSERT INTO inkcre.extensions (name, config) VALUES (%s, %s)",
+      (name, Jsonb({"account": "shared"})),
+    )
+    connection.execute(
+      "UPDATE inkcre.extensions SET state = %s WHERE name = %s",
+      (Jsonb({"cursor": 1}), name),
+    )
+    for peer, version, repository in ((peer_a, "0.3.3", source), (peer_b, "0.3.2", None)):
+      connection.execute(
+        "INSERT INTO inkcre.extension_peer_participations "
+        "(name, peer_id, distribution, version, enabled, source_repository) "
+        "VALUES (%s, %s, 'python', %s, true, %s)",
+        (name, peer, version, repository),
+      )
+
+  command.upgrade(config, "head")
+
+  def patch_choice(peer, patch, expected):
+    with psycopg.connect(url) as connection:
+      row = connection.execute(
+        "SELECT inkcre.patch_extension_installation(%s, %s, %s, %s)",
+        (name, peer, Jsonb(patch), Jsonb(expected)),
+      ).fetchone()
+      assert row is not None
+      return row[0]
+
+  with ThreadPoolExecutor(max_workers=2) as executor:
+    upgraded = executor.submit(
+      patch_choice, peer_a, {"version": "0.3.4"}, {"version": "0.3.3"}
+    )
+    disabled = executor.submit(
+      patch_choice, peer_b, {"enabled": False}, {"version": "0.3.2"}
+    )
+    assert upgraded.result()["source_repository"] == source
+    assert disabled.result()["version"] == "0.3.2"
+  assert patch_choice(peer_a, {"version": "0.3.5"}, {"version": "0.3.3"}) is None
+
+  with psycopg.connect(url) as connection:
+    row = connection.execute(
+      "SELECT config, state, installations FROM inkcre.extensions WHERE name = %s", (name,)
+    ).fetchone()
+  assert row is not None
+  settings, state, installations = row
+  assert settings == {"account": "shared"} and state == {"cursor": 1}
+  assert installations[str(peer_a)]["version"] == "0.3.4"
+  assert installations[str(peer_a)]["enabled"] is True
+  assert installations[str(peer_b)]["version"] == "0.3.2"
+  assert installations[str(peer_b)]["enabled"] is False
+
+  command.downgrade(config, "6fa473d9fc44")
+  with psycopg.connect(url) as connection:
+    assert connection.execute(
+      "SELECT version, enabled FROM inkcre.extension_peer_participations "
+      "WHERE name = %s ORDER BY version",
+      (name,),
+    ).fetchall() == [("0.3.2", False), ("0.3.4", True)]
+
+
 def test_selection_change_clears_schema_and_rejects_late_old_callback(
   extension_identity, async_runner
 ):
   peer, name = extension_identity
-  with TestSession() as session:
-    session.add(
-      ExtensionPeerParticipationModel(
-        name=name,
-        peer_id=peer,
-        distribution="python",
-        version="1.0.0",
-        enabled=False,
-        config_schema={"title": "old"},
-      )
-    )
-    session.commit()
 
   async def scenario():
     store = ExtensionStateService()
+    old = await store.select_participation(peer, name, "python", "1.0.0")
+    await store.update_participation_config_schema(old, {"title": "old"})
     await store.select_participation(peer, name, "python", "2.0.0")
     with pytest.raises(ExtensionStateConflictError, match="selection changed"):
-      await store.update_participation_config_schema(
-        peer, name, "python", "1.0.0", {"title": "late old schema"}
-      )
-
-  async_runner.run(scenario())
-  with TestSession() as session:
-    row = session.get(ExtensionPeerParticipationModel, (name, peer))
+      await store.update_participation_config_schema(old, {"title": "late old schema"})
+    row = await store.get_participation(peer, name)
     assert row is not None
     assert (row.distribution, row.version, row.config_schema) == ("python", "2.0.0", None)
+
+  async_runner.run(scenario())

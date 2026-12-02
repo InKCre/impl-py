@@ -76,7 +76,11 @@ class Settings(BaseSettings):
     description="Human-readable name for this Peer instance",
   )
   peer_lease_ttl_seconds: int = Field(default=90, gt=0)
-  peer_lease_renew_interval_seconds: int = Field(default=30, gt=0)
+  peer_lease_renew_interval_seconds: int = Field(
+    default=30,
+    ge=0,
+    description="Seconds between automatic Peer lease renewals. Use 0 to disable them.",
+  )
   peer_http_timeout_seconds: float = Field(default=30, gt=0)
 
   # Peer-local semantic retrieval maintenance settings

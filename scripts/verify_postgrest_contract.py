@@ -192,29 +192,57 @@ def verify(base_url: str, secret: str, wrong_secret: str) -> dict[str, object]:
       "legacy Extension version field was not rejected: "
       f"HTTP {checks['removed_legacy_selection_fields']}"
     )
-  checks["participation_insert"], participation_body = _call(
+  installation = {
+    "distribution": "python",
+    "version": "1.0.0",
+    "source_repository": None,
+    "config_schema": None,
+    "enabled": True,
+  }
+  installation_rpc = "rpc/patch_extension_installation"
+  installation_key = {"p_name": PROBE_EXTENSION_NAME, "p_peer_id": str(PROBE_PEER_ID)}
+  checks["installation_insert"], installation_body = _call(
     base_url,
-    "extension_peer_participations",
+    installation_rpc,
+    method="POST",
+    token=valid_token,
+    document={**installation_key, "p_patch": installation},
+  )
+  _expect(checks["installation_insert"], 200, "Peer installation insert")
+  if json.loads(installation_body) != installation:
+    raise RuntimeError("installation insert returned an unexpected value")
+  checks["stale_installation_patch_rejected"], stale_body = _call(
+    base_url,
+    installation_rpc,
     method="POST",
     token=valid_token,
     document={
-      "name": PROBE_EXTENSION_NAME,
-      "peer_id": str(PROBE_PEER_ID),
-      "distribution": "python",
-      "version": "1.0.0",
-      "enabled": True,
+      **installation_key,
+      "p_patch": {"enabled": False},
+      "p_expected": {"version": "2.0.0"},
     },
   )
-  _expect(checks["participation_insert"], 201, "Peer participation insert")
-  participation_rows = json.loads(participation_body)
-  if (
-    not participation_rows
-    or participation_rows[0].get("peer_id") != str(PROBE_PEER_ID)
-    or participation_rows[0].get("distribution") != "python"
-    or participation_rows[0].get("version") != "1.0.0"
-    or participation_rows[0].get("enabled") is not True
-  ):
-    raise RuntimeError("participation insert returned an unexpected record")
+  _expect(checks["stale_installation_patch_rejected"], 200, "stale installation patch")
+  if json.loads(stale_body) is not None:
+    raise RuntimeError("stale installation patch unexpectedly changed the entry")
+  checks["installation_map_update_denied"], _ = _call(
+    base_url,
+    f"extensions?name=eq.{escaped_extension}",
+    method="PATCH",
+    token=valid_token,
+    document={"installations": {}},
+  )
+  _expect(checks["installation_map_update_denied"], 403, "whole installation map update")
+  checks["installation_read"], installation_rows_body = _call(
+    base_url,
+    f"extensions?name=eq.{escaped_extension}&select=installations",
+    token=valid_token,
+  )
+  _expect(checks["installation_read"], 200, "Peer installation read")
+  if json.loads(installation_rows_body) != [
+    {"installations": {str(PROBE_PEER_ID): installation}}
+  ]:
+    raise RuntimeError("shared Extension row returned unexpected installations")
   checks["legacy_enabled_rpc_removed"], _ = _call(
     base_url,
     "rpc/set_extension_peer_enabled",
@@ -227,13 +255,22 @@ def verify(base_url: str, secret: str, wrong_secret: str) -> dict[str, object]:
     },
   )
   _expect(checks["legacy_enabled_rpc_removed"], 404, "removed enabled RPC")
-  checks["participation_cleanup"], _ = _call(
+  checks["legacy_participation_table_removed"], _ = _call(
     base_url,
-    f"extension_peer_participations?name=eq.{escaped_extension}&peer_id=eq.{escaped_id}",
-    method="DELETE",
+    "extension_peer_participations?limit=1",
     token=valid_token,
   )
-  _expect(checks["participation_cleanup"], 204, "participation cleanup")
+  _expect(checks["legacy_participation_table_removed"], 404, "removed participation table")
+  checks["installation_cleanup"], removed_body = _call(
+    base_url,
+    installation_rpc,
+    method="POST",
+    token=valid_token,
+    document={**installation_key, "p_patch": None, "p_expected": {}},
+  )
+  _expect(checks["installation_cleanup"], 200, "Peer installation cleanup")
+  if json.loads(removed_body) != installation:
+    raise RuntimeError("installation cleanup returned an unexpected value")
   checks["extension_cleanup"], _ = _call(
     base_url,
     f"extensions?name=eq.{escaped_extension}",

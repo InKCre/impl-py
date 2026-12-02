@@ -16,6 +16,7 @@ from app.business.extension.state import ExtensionStateService
 from app.core import CoreMiddleware
 from app.settings import settings
 from inkcre_core import Core, current_core
+from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
 from tests.database import TestSession
 from tests.test_extension_startup_provision import (
@@ -23,6 +24,57 @@ from tests.test_extension_startup_provision import (
   release,
   ReleaseReader,
 )
+
+
+@pytest.mark.database
+def test_concurrent_peer_selections_preserve_each_others_installation(async_runner):
+  python_peer, native_peer = uuid.uuid4(), uuid.uuid4()
+  name = f"inkcre/concurrent-{python_peer.hex}"
+  source = "https://github.com/InKCre/impl-py"
+  store = ExtensionStateService()
+
+  async def scenario():
+    await store.ensure(name, "Concurrent selections test")
+    python, native = await asyncio.gather(
+      store.select_participation(
+        python_peer, name, "python", "1.2.3", source_repository=source
+      ),
+      store.select_participation(native_peer, name, "kotlin_apk", "4.5.6"),
+    )
+    assert await store.list_participations(python_peer) == (python,)
+    assert await store.list_participations(native_peer) == (native,)
+    assert python.source_repository == source
+    assert native.source_repository is None
+
+    enabled, configured = await asyncio.gather(
+      store.set_participation_enabled(python_peer, name, True),
+      store.update_participation_config_schema(native, {"type": "object"}),
+    )
+    assert enabled.enabled and enabled.source_repository == source
+    assert configured.config_schema == {"type": "object"}
+    with pytest.raises(ExtensionStateConflictError, match="Cannot change"):
+      await store.select_participation(python_peer, name, "python", "1.2.3")
+    await store.remove_participation(native_peer, name)
+    assert await store.list_participations(native_peer) == ()
+    assert await store.list_participations(python_peer) == (enabled,)
+
+  with TestSession() as session:
+    for peer in (python_peer, native_peer):
+      session.add(PeerModel(id=peer, name="concurrent-selection-test"))
+    session.commit()
+  try:
+    async_runner.run(scenario())
+  finally:
+    with TestSession() as session:
+      for peer in (python_peer, native_peer):
+        row = session.get(PeerModel, peer)
+        if row is not None:
+          session.delete(row)
+      session.flush()
+      extension = session.get(ExtensionModel, name)
+      if extension is not None:
+        session.delete(extension)
+      session.commit()
 
 
 @pytest.mark.database

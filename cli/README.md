@@ -54,7 +54,7 @@ inkcre-cli config schemas --json
 
 ## 管理扩展
 
-从部署的 Registry 取得确切的发行版版本，把以下示例中的 `VERSION` 替换为该值：
+从部署的 Registry 或发布者的 GitHub Release 取得发行版本，把以下示例中的 `VERSION` 替换为该值：
 
 ```sh
 inkcre-cli extension select inkcre/rss --distribution python --version VERSION
@@ -64,6 +64,8 @@ inkcre-cli extension status inkcre/rss --json
 ```
 
 首次选择尚未安装的 Python wheel 会触发进程重启，等同一接入地址恢复后再继续启用。观察 `status` 中的精确选择、启用意图和运行状态。`select`、`enable`、`disable` 和 `unselect` 支持 `--peer PEER_ID` 指定目标；观察状态时须连接要检查的 Peer。Web Peer 使用 `module_federation` 分发。
+
+GitHub 发行通过 `--source-repository https://github.com/OWNER/REPO` 指定。省略来源沿用当前选择，`--registry` 指定部署的 Registry。
 
 `extension get` 读取共享标识和配置。`extension config update COORDINATE --schema` 读取接入 Peer 发布的配置 schema；如果刚选择的版本还没有发布 schema，先启用一次再查询。取消当前 Peer 的选择时先执行 `extension disable`，再执行 `extension unselect`；共享配置与已采集信息会保留。需要支持 Extension v2 的 REST 接入端，旧 `install/uninstall` 接口已退出 CLI。
 

@@ -6,7 +6,7 @@
 ## 稳定边界
 
 - `extensions` 表示共享的 Extension identity/config/state；
-  `extension_peer_participations(name, peer_id)` 保存每个 Peer 的精确分发、版本、enabled intent 与该版本的 config schema。
+  `installations[peer_id]` 保存每个 Peer 的精确分发、版本、来源、enabled intent 与该版本的 config schema。
   Selection、enabled intent、loaded version、running 必须分别报告。
 - `ExtensionBase` 保持配置校验、`on_start_async`、`on_close` 与 active-effect publication。Route、Peer inbound
   和 public claim 可逆；已 import 的 Source/Resolver/Sink class registration 在当前进程内单调保留。
@@ -36,6 +36,6 @@
 
 `state.py` 拥有异步持久化用例与 shared state/config 规则；SQL 和 session-bound repository 位于
 `inkcre_core/persistence/extension/`，UoW 工厂使用原生异步事务。`extensions.state` 是 deployment-wide Extension-produced state；
-`extension_peer_participations` 保存 Peer-local selection、enabled intent 与精确版本 config schema。SQLModel 不应泄露成 Host 的稳定接口。
+安装条目经 `patch_extension_installation` 原子更新。SQLModel 不应泄露成 Host 的稳定接口。
 
 Extension authoring 与 wheel metadata 规则见 `extensions/AGENTS.md`。
