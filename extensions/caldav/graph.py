@@ -1,5 +1,6 @@
 """DAV publication and semantic properties in one graph transaction."""
 
+from collections import Counter
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -40,6 +41,19 @@ RESOURCE_RESOLVERS = (CALENDAR, CONTACT, *LEGACY_RESOURCES)
 class BoundProperty:
   relation: RelationModel
   field: PropertyValue
+
+
+def _property_identity(field: PropertyValue):
+  link = field.link
+  return link.component, link.name, field.value, link.representation
+
+
+def _reference_counts(properties: Iterable[PropertyValue]):
+  return Counter(
+    _property_identity(field)
+    for field in properties
+    if field.link.representation == "reference"
+  )
 
 
 def resource_text(block: BlockModel) -> str:
@@ -364,15 +378,16 @@ class DAVGraph:
       collection.block_id, COLLECTION, collection.content.model_dump_json()
     )
     remainder, incoming = extract(resource.content.text)
-    original = (
-      self.original.get(resource.block_id) if resource.block_id is not None else None
-    )
-    # Radicale rejects UID changes for existing resources. With known v2 members
-    # and links resolved within the collection, only the edited properties change.
+    # Radicale rejects UID changes for existing resources. If incoming references
+    # can reuse their bound edges and the collection needs no repair, only the
+    # edited resource and its properties can change.
     if (
-      original is not None
-      and original[0] in (CALENDAR, CONTACT)
-      and not any(prop.link.representation == "reference" for prop in incoming)
+      resource.block_id is not None
+      and self.original[resource.block_id][0] in (CALENDAR, CONTACT)
+      and _reference_counts(incoming)
+      <= _reference_counts(
+        prop.field for prop in self.properties.get(resource.block_id, [])
+      )
       and not await self.uow.relations.has_member_migration_or_external_link(
         collection.block_id,
         MEMBER,
@@ -454,17 +469,8 @@ class DAVGraph:
     old = list(self.properties.get(root_id, []))
     for field in properties:
       link = field.link
-      match = next(
-        (
-          p
-          for p in old
-          if p.field.link.component == link.component
-          and p.field.link.name == link.name
-          and p.field.value == field.value
-          and p.field.link.representation == link.representation
-        ),
-        None,
-      )
+      identity = _property_identity(field)
+      match = next((p for p in old if _property_identity(p.field) == identity), None)
       target_id = match.relation.to_ if match else None
       if link.representation == "reference":
         targets = uids.get(field.value, [])

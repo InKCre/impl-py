@@ -313,7 +313,8 @@ def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
     dav.delete(path)
 
 
-def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch):
+@pytest.mark.parametrize("linked", [False, True], ids=["standalone", "subtask"])
+def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch, linked):
   path = create_calendar(dav)
   parent_uid, child_uid, own_uid = (uuid4().hex for _ in range(3))
   own_path = path + "complete.ics"
@@ -328,34 +329,92 @@ def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch
       dav.put(child_path, content=task(child_uid, parent_uid), headers=create).status_code
       == 201
     )
-    old = dav.put(own_path, content=task(own_uid), headers=create)
+    original = task(own_uid, parent_uid if linked else None)
+    old = dav.put(own_path, content=original, headers=create)
     assert old.status_code == 201
-    _, child_fields, _ = dav.portal.call(resource_graph, child_path)
-    reference = next(p.relation for p in child_fields if p.field.link.name == "RELATED-TO")
+    parent, _, _ = dav.portal.call(resource_graph, path + "parent.ics")
+    reference_paths = (child_path, own_path) if linked else (child_path,)
 
-    async def reject_collection_read(*args):
-      pytest.fail("Completing an existing task loaded the whole membership")
+    def references():
+      edges = []
+      for reference_path in reference_paths:
+        _, fields, _ = dav.portal.call(resource_graph, reference_path)
+        (edge,) = (p.relation for p in fields if p.field.link.name == "RELATED-TO")
+        assert edge.to_ == parent.id
+        edges.append(edge.id)
+      return edges
+
+    original_references = references()
+    membership_reads = []
+    read_members = DAVGraph._put_member_roots
+
+    async def record_collection_read(self, collection):
+      membership_reads.append(collection.content.path)
+      return await read_members(self, collection)
 
     with monkeypatch.context() as patch:
-      patch.setattr(DAVGraph, "_put_member_roots", reject_collection_read)
-      completed = task(own_uid).replace(
+      patch.setattr(DAVGraph, "_put_member_roots", record_collection_read)
+      completed = original.replace(
         "END:VTODO", "STATUS:COMPLETED\r\nCOMPLETED:20261202T101307Z\r\nEND:VTODO"
       )
       response = dav.put(
         own_path, content=completed, headers={"If-Match": old.headers["etag"]}
       )
       assert response.status_code == 204
+      assert (
+        dav.put(
+          own_path, content=original, headers={"If-Match": old.headers["etag"]}
+        ).status_code
+        == 412
+      )
+      downloaded = dav.get(own_path)
+      assert downloaded.status_code == 200
+      assert downloaded.headers["etag"] == response.headers["etag"]
+      assert downloaded.headers["etag"] != old.headers["etag"]
+      assert "STATUS:COMPLETED" in downloaded.text
+      assert references() == original_references
 
+      undone = dav.put(
+        own_path, content=original, headers={"If-Match": downloaded.headers["etag"]}
+      )
+      assert undone.status_code == 204
+
+    assert membership_reads == []
     downloaded = dav.get(own_path)
     assert downloaded.status_code == 200
-    assert downloaded.headers["etag"] == response.headers["etag"]
-    assert downloaded.headers["etag"] != old.headers["etag"]
-    assert "STATUS:COMPLETED" in downloaded.text
-    _, fields_after, _ = dav.portal.call(resource_graph, child_path)
-    reference_after = next(
-      p.relation for p in fields_after if p.field.link.name == "RELATED-TO"
+    assert downloaded.headers["etag"] == undone.headers["etag"]
+    assert "STATUS:COMPLETED" not in downloaded.text
+    assert references() == original_references
+  finally:
+    dav.delete(path)
+
+
+def test_adding_another_reference_to_same_uid_resolves_both_edges(dav):
+  path = create_calendar(dav)
+  parent_uid, child_uid = uuid4().hex, uuid4().hex
+  parent_path, child_path = path + "parent.ics", path + "child.ics"
+  create = {"If-None-Match": "*"}
+  try:
+    assert dav.put(parent_path, content=task(parent_uid), headers=create).status_code == 201
+    original = task(child_uid, parent_uid)
+    before = dav.put(child_path, content=original, headers=create)
+    assert before.status_code == 201
+    parent, _, _ = dav.portal.call(resource_graph, parent_path)
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    (old_edge,) = (p.relation for p in fields if p.field.link.name == "RELATED-TO")
+
+    expanded = original.replace(
+      "END:VTODO", f"RELATED-TO;RELTYPE=SIBLING:{parent_uid}\r\nEND:VTODO"
     )
-    assert (reference_after.id, reference_after.to_) == (reference.id, reference.to_)
+    response = dav.put(
+      child_path, content=expanded, headers={"If-Match": before.headers["etag"]}
+    )
+    assert response.status_code == 204
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    references = [p.relation for p in fields if p.field.link.name == "RELATED-TO"]
+    assert len(references) == 2
+    assert old_edge.id in {edge.id for edge in references}
+    assert {edge.to_ for edge in references} == {parent.id}
   finally:
     dav.delete(path)
 
