@@ -22,12 +22,15 @@ from inkcre_core.business.info_base.storage.postgresql import (
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
+from extensions.caldav import graph as dav_graph
 from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
 from extensions.caldav.resolver import solve_resource
 from extensions.caldav.schema import (
+  CALENDAR,
   CONTACT,
   LEGACY_CONTACT,
   LEGACY_COLLECTION,
+  MEMBER,
   GraphContent,
   ResourceContent,
 )
@@ -214,6 +217,102 @@ def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav)
     dav.delete(path)
 
 
+def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
+  dav, monkeypatch
+):
+  path = create_calendar(dav)
+  child_uid, parent_uid, edit_uid = (uuid4().hex for _ in range(3))
+  child_path, edit_path = path + "child.ics", path + "edit.ics"
+  child_text = task(child_uid, parent_uid).replace(
+    "END:VTODO", "DESCRIPTION:Keep\r\nEND:VTODO"
+  )
+  create = {"If-None-Match": "*"}
+
+  async def add_parent():
+    async with graph_uow() as uow:
+      (collection,) = await uow.blocks.find_json_field_many(
+        dav_graph.COLLECTION_RESOLVERS,
+        "path",
+        values={path.removeprefix("/caldav/").rstrip("/")},
+      )
+      parent = await uow.blocks.create(
+        BlockForm(
+          resolver=CALENDAR,
+          content=GraphContent(
+            href="parent.ics", remainder=task(parent_uid)
+          ).model_dump_json(),
+        )
+      )
+      assert collection.id is not None and parent.id is not None
+      membership = await uow.relations.create(collection.id, parent.id, MEMBER)
+      return parent.id, membership.id
+
+  async def withdraw_parent(membership_id):
+    async with graph_uow() as uow:
+      await uow.relations.delete_many((membership_id,))
+
+  full_reads, semantic_reads = set(), set()
+  load_resources = DAVGraph._load_resources
+  semantic_value = dav_graph.semantic_value
+
+  async def record_roots(self, objects, *, lock):
+    blocks = tuple(objects)
+    full_reads.update(block.id for block in blocks)
+    await load_resources(self, blocks, lock=lock)
+
+  async def record_semantic_value(block, uow, *, lock=False):
+    semantic_reads.add(block.id)
+    return await semantic_value(block, uow, lock=lock)
+
+  try:
+    assert dav.put(child_path, content=child_text, headers=create).status_code == 201
+    before = dav.put(edit_path, content=task(edit_uid), headers=create)
+    assert before.status_code == 201
+    edit, _, _ = dav.portal.call(resource_graph, edit_path)
+    _, original, _ = dav.portal.call(resource_graph, child_path)
+    parent_id, membership_id = dav.portal.call(add_parent)
+    description_id = next(
+      p.relation.to_ for p in original if p.field.link.name == "DESCRIPTION"
+    )
+    old_reference = next(p.relation for p in original if p.field.link.name == "RELATED-TO")
+
+    with monkeypatch.context() as patch:
+      patch.setattr(DAVGraph, "_load_resources", record_roots)
+      patch.setattr(dav_graph, "semantic_value", record_semantic_value)
+      duplicate = dav.put(path + "duplicate.ics", content=task(parent_uid), headers=create)
+      assert duplicate.status_code == 409 and "no-uid-conflict" in duplicate.text
+      after = dav.put(
+        edit_path,
+        content=task(edit_uid).replace("Graph task", "Edited task"),
+        headers={"If-Match": before.headers["etag"]},
+      )
+      assert after.status_code == 204
+      unique = dav.put(path + "unique.ics", content=task(uuid4().hex), headers=create)
+      assert unique.status_code == 201
+
+    assert full_reads == {edit.id}
+    assert semantic_reads == {old_reference.to_}
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    assert (
+      next(p.relation.to_ for p in fields if p.field.link.name == "DESCRIPTION")
+      == description_id
+    )
+    reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
+    assert reference.id == old_reference.id and reference.to_ == parent_id
+
+    dav.portal.call(withdraw_parent, membership_id)
+    updated = dav.put(
+      edit_path, content=task(edit_uid), headers={"If-Match": after.headers["etag"]}
+    )
+    assert updated.status_code == 204
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
+    assert reference.id == old_reference.id and reference.to_ == parent_id
+    assert parent_uid in dav.get(child_path).text
+  finally:
+    dav.delete(path)
+
+
 @pytest.mark.parametrize("lock", [False, True])
 def test_dependency_reads_are_batched_and_write_locks_are_ordered(
   dav, application_core_scope, lock
@@ -323,8 +422,13 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
     dav.delete(path)
 
 
-def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkeypatch):
+@pytest.mark.parametrize("trigger", ["startup", "put"])
+def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(
+  dav, monkeypatch, trigger
+):
   uid, collection_path = uuid4().hex, "inkcre/legacy-" + uuid4().hex
+  path = f"/caldav/{collection_path}/"
+  new_uid = uuid4().hex
 
   async def seed():
     async with graph_uow() as uow:
@@ -357,8 +461,15 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkey
     raise RuntimeError("injected migration failure")
 
   monkeypatch.setattr(DAVGraph, "_create_value", fail)
-  with pytest.raises(RuntimeError, match="injected"):
-    dav.portal.call(migrate_legacy_graph)
+  if trigger == "startup":
+    with pytest.raises(RuntimeError, match="injected"):
+      dav.portal.call(migrate_legacy_graph)
+  else:
+    result = dav.put(
+      path + "new.vcf", content=card(new_uid), headers={"If-None-Match": "*"}
+    )
+    assert result.status_code == 500
+    assert dav.get(path + "new.vcf").status_code == 404
 
   async def read():
     async with graph_uow() as uow:
@@ -368,10 +479,16 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkey
 
   assert dav.portal.call(read).resolver == LEGACY_CONTACT
   monkeypatch.setattr(DAVGraph, "_create_value", original)
-  dav.portal.call(migrate_legacy_graph)
+  if trigger == "startup":
+    dav.portal.call(migrate_legacy_graph)
+  else:
+    result = dav.put(
+      path + "new.vcf", content=card(new_uid), headers={"If-None-Match": "*"}
+    )
+    assert result.status_code == 201
   root = dav.portal.call(read)
   assert root.resolver == CONTACT
-  result = dav.get("/caldav/" + collection_path + "/legacy.vcf")
+  result = dav.get(path + "legacy.vcf")
   assert result.status_code == 200 and "X-UNKNOWN;X-PARAM=kept:retained" in result.text
   assert vobject.readOne(result.text).photo.value == PHOTO
-  dav.delete("/caldav/" + collection_path + "/")
+  dav.delete(path)
