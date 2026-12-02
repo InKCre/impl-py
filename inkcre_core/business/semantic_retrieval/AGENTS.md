@@ -12,5 +12,5 @@ records, maintenance/rebuild, exact cosine ranking, and the public Block/Relatio
   through one short atomic upsert transaction.
 - `maintain` scans past unavailable entities. `rebuild` uses its start timestamp as the cutoff. Neither creates a job,
   lease, dirty flag, retry, rollback, or compensation lifecycle.
-- `retrieve_local` is the non-delegating provider path. `retrieve` is the domain facade that later Peer routing may wrap;
+- `retrieve_local` is the non-delegating provider path. `retrieve` is the domain facade that handles explicit Peer routing;
   fixed HTTP inbound code must call the local path to avoid delegation loops.

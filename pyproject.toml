@@ -1,6 +1,6 @@
 [project]
 name = "inkcre-core"
-version = "0.10.0"
+version = "0.11.0"
 description = "InKCre Python SDK for information-base operations and Peer capabilities."
 authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 readme = "README.md"
@@ -9,7 +9,7 @@ dependencies = [
     "pydantic (>=2.11.7,<3.0.0)",
     "pydantic-settings (>=2.14.2,<3.0.0)",
     "sqlalchemy[asyncio]<3.0.0,>=2.0.41",
-    "aiohttp (>=3.14.1,<4.0.0)",
+    "aiohttp (>=3.14.4,<4.0.0)",
     "tencentcloud-sdk-python-lke (>=3.0.1427,<4.0.0)",
     "psycopg[binary] (>=3.2.0,<4.0.0)",
     "openai (>=1.97.1,<2.0.0)",
@@ -17,6 +17,8 @@ dependencies = [
     "pgvector (>=0.4.1,<0.5.0)",
     "requests (>=2.33.0,<3.0.0)",
     "httpx>=0.28.1,<0.29.0",
+    "certifi>=2026.10.19",
+    "urllib3>=2.8,<3",
     "sqlmodel (>=0.0.24,<0.0.25)",
     "datadot (>=1.0.0,<2.0.0)",
     "html2text>=2025.4.15",
@@ -27,13 +29,17 @@ dependencies = [
     "readability-lxml>=0.8.0,<1.0.0",
     "pillow>=12.3.0,<13.0.0",
     "av>=18.0.0,<19.0.0",
-    "pypdf>=6.14.2,<7.0.0",
+    "pypdf>=6.21.4,<7.0.0",
     "puremagic>=2.2.0,<3.0.0",
     "jsonschema<5,>=4.25",
     "croniter<7,>=6",
     "opentelemetry-sdk==1.45.0",
     "opentelemetry-exporter-otlp-proto-http==1.45.0",
     "anyio<5,>=4",
+    "botocore<2,>=1.40",
+    "alibabacloud-oss-v2>=1.4.1,<2",
+    "yarl<2,>=1.17",
+    "asyncssh[bcrypt]<3,>=2.24",
 ]
 
 [project.optional-dependencies]
@@ -46,7 +52,6 @@ app = [
     "semantic-version (>=2.10.0,<3.0.0)",
     "uvicorn (>=0.35.0,<0.36.0)",
     "apscheduler>=3.11.0",
-    "logtail-python>=0.3.0",
     "python-telegram-bot==22.8",
     "alembic>=1.16.4",
     "alembic-utils>=0.8.8",
@@ -88,31 +93,44 @@ dev = [
 distribution = true
 
 [tool.pdm.scripts]
+"core:candidate" = "bash scripts/automation/runtime_artifact.sh build-local"
 dev = "python run.py"
 doctor = "python scripts/doctor.py"
 lint = "ruff check --no-cache ."
 format = "ruff format ."
 "format:check" = "ruff format --check ."
 typecheck = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no"
-test = "python -m pytest -q"
-"test:database" = "bash scripts/automation/repository_check.sh database-tests"
+test = "python -m pytest -q {args}"
+"test:offline" = "python -m pytest -q -m 'not database and not acceptance'"
+"test:s3" = { shell = """
+set -eu
+version=v1.3.0
+directory="$PWD/.runtime/gofakes3/$version"
+if [ ! -x "$directory/gofakes3" ]; then
+  command -v go >/dev/null || { printf '%s\\n' 'Go 1.24+ is required to build gofakes3 on the first run.' >&2; exit 1; }
+  GOBIN="$directory" go install "github.com/johannesboyne/gofakes3/cmd/gofakes3@$version"
+fi
+INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
+""" }
+"test:database" = "bash scripts/automation/repository_check.sh database-tests {args}"
 "test:acceptance" = "python -m pytest -q -m acceptance tests/semantic_retrieval/acceptance"
 "test:organization-acceptance" = "python -m pytest -q -s tests/organization/acceptance/test_black_box.py"
 "check:lock" = "python scripts/check_lock.py"
 "lint:migrations" = "ruff check --no-cache migrations/env.py migrations/metadata.py migrations/settings.py scripts/_tooling.py scripts/doctor.py scripts/check_lock.py scripts/check_migration_history.py scripts/database_manifest.py scripts/sanitize_preview_base.py tests/migrations"
 "test:migrations" = "python -m pytest -q tests/migrations"
 "check:migrations" = { composite = ["lint:migrations", "check:migration-history"] }
-"check:automation" = { shell = "bash -n scripts/automation/*.sh" }
+"check:automation" = { shell = 'for script in scripts/automation/*.sh; do bash -n "$script" || exit; done' }
 "check:migration-history" = "python scripts/check_migration_history.py {args}"
 "check:releases" = "python scripts/release.py check {args}"
 "build:extension-preview" = "python scripts/build_extension_preview.py {args}"
 "release:prepare" = "python scripts/release.py prepare {args}"
-"check:core-package" = { composite = ["python -m build --wheel --no-isolation", "python scripts/check_core_package.py"] }
+"check:core-package" = "python scripts/check_core_package.py"
+"check:extension-wheels" = "bash scripts/automation/repository_check.sh extension-wheels"
 "check:foundation" = { composite = ["doctor", "check:lock", "check:migrations", "check:automation"] }
 "lint:database-imports" = "ruff check --config ruff.database.toml ."
 "lint:database-ownership" = "python scripts/check_database_boundaries.py"
 "lint:database-boundaries" = { composite = ["lint:database-imports", "lint:database-ownership"] }
-"check" = { composite = ["check:foundation", "format:check", "lint", "lint:database-boundaries", "typecheck", "check:core-package", "test"] }
+"check" = { composite = ["check:foundation", "format:check", "lint", "lint:database-boundaries", "typecheck", "check:core-package", "test:offline"] }
 "db:revision" = "alembic revision -m {args}"
 "db:generate" = "alembic revision --autogenerate -m {args}"
 "db:record" = "python scripts/check_migration_history.py --record-new"
@@ -151,14 +169,15 @@ search-path = [".", "scripts"]
 python-version = "3.12"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "deploy/integrations/chatgpt/tests"]
+addopts = "--strict-markers"
 pythonpath = ["."]
 filterwarnings = [
     "ignore:co_lnotab is deprecated, use co_lines instead\\.:DeprecationWarning:js2py_\\.utils\\.injector",
 ]
 markers = [
     "acceptance: explicit credentialed Human-reviewed acceptance",
-    "integration: requires external services or a disposable database",
+    "database: runs on the explicitly selected disposable PostgreSQL cluster",
 ]
 
 [build-system]

@@ -9,7 +9,7 @@ import uuid
 import pydantic
 
 from inkcre_core.persistence.extension.uow import extension_uow
-from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
+from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 
 from .errors import ExtensionNotInstalledError, ExtensionStateConflictError
 
@@ -36,6 +36,7 @@ class ExtensionParticipation(pydantic.BaseModel):
   distribution: str | None
   version: str
   enabled: bool
+  source_repository: str | None = None
   config_schema: dict[str, typing.Any] | None = None
 
 
@@ -87,6 +88,8 @@ class ExtensionStore(typing.Protocol):
     name: str,
     distribution: str,
     version: str,
+    *,
+    source_repository: str | None = None,
   ) -> ExtensionParticipation: ...
 
   async def resolve_legacy_python_participation(
@@ -101,10 +104,7 @@ class ExtensionStore(typing.Protocol):
 
   async def update_participation_config_schema(
     self,
-    peer_id: uuid.UUID,
-    name: str,
-    distribution: str,
-    version: str,
+    selection: ExtensionParticipation,
     schema: dict[str, typing.Any],
   ) -> ExtensionParticipation: ...
 
@@ -123,18 +123,9 @@ class ExtensionStateService:
 
   @staticmethod
   def _participation(
-    model: ExtensionPeerParticipationModel,
+    name: str, peer_id: uuid.UUID, installation: ExtensionInstallation
   ) -> ExtensionParticipation:
-    return ExtensionParticipation(
-      name=model.name,
-      peer_id=model.peer_id,
-      distribution=model.distribution,
-      version=model.version,
-      enabled=model.enabled,
-      config_schema=(
-        dict(model.config_schema) if model.config_schema is not None else None
-      ),
-    )
+    return ExtensionParticipation(name=name, peer_id=peer_id, **installation)
 
   async def list(self) -> tuple[InstalledExtension, ...]:
     async with extension_uow() as repository:
@@ -172,8 +163,7 @@ class ExtensionStateService:
       row = await repository.get(name, lock=True)
       if row is None:
         raise ExtensionNotInstalledError(f"{name} is not installed")
-      participations = await repository.list_participations_for_extension(name)
-      if participations:
+      if row.installations:
         raise ExtensionStateConflictError(
           f"Cannot uninstall {name} while Peer selections remain"
         )
@@ -244,15 +234,21 @@ class ExtensionStateService:
     self, peer_id: uuid.UUID, *, names: tuple[str, ...] | None = None
   ) -> tuple[ExtensionParticipation, ...]:
     async with extension_uow() as repository:
-      rows = await repository.list_participations(peer_id, names)
-      return tuple(self._participation(row) for row in rows)
+      rows = await repository.list_participations(peer_id, names=names)
+      return tuple(
+        self._participation(name, peer_id, installation) for name, installation in rows
+      )
 
   async def get_participation(
     self, peer_id: uuid.UUID, name: str
   ) -> ExtensionParticipation | None:
     async with extension_uow() as repository:
-      row = await repository.get_participation(name, peer_id)
-      return self._participation(row) if row is not None else None
+      installation = await repository.get_participation(name, peer_id)
+      return (
+        self._participation(name, peer_id, installation)
+        if installation is not None
+        else None
+      )
 
   async def select_participation(
     self,
@@ -260,90 +256,109 @@ class ExtensionStateService:
     name: str,
     distribution: str,
     version: str,
+    *,
+    source_repository: str | None = None,
   ) -> ExtensionParticipation:
     async with extension_uow() as repository:
-      extension = await repository.get(name)
+      await repository.lock_peer_for_selection(peer_id)
+      extension = await repository.get(name, lock=True)
       if extension is None:
         raise ExtensionNotInstalledError(f"{name} is not installed")
-      row = await repository.get_participation(name, peer_id, lock=True)
-      if row is None:
-        row = ExtensionPeerParticipationModel(
-          name=name,
-          peer_id=peer_id,
-          distribution=distribution,
-          version=version,
-          enabled=False,
+      current = extension.installations.get(str(peer_id))
+      if (
+        current is not None
+        and current["enabled"]
+        and (
+          current["distribution"] != distribution
+          or current["version"] != version
+          or current["source_repository"] != source_repository
         )
-      elif row.enabled and (row.distribution, row.version) != (distribution, version):
+      ):
         raise ExtensionStateConflictError(
           f"Cannot change {name} selection while it is enabled on this Peer"
         )
-      else:
-        row.distribution = distribution
-        row.version = version
-        row.config_schema = None
-      await repository.save_participation(row)
-      return self._participation(row)
+      patch: dict[str, typing.Any] = {
+        "distribution": distribution,
+        "version": version,
+        "source_repository": source_repository,
+        "config_schema": None,
+      }
+      if current is None:
+        patch["enabled"] = False
+      installation = await repository.patch_participation(
+        name, peer_id, patch, expected=None if current is None else {}
+      )
+      assert installation is not None  # The Extension row is locked.
+      return self._participation(name, peer_id, installation)
 
   async def resolve_legacy_python_participation(
     self, peer_id: uuid.UUID, name: str, version: str
   ) -> ExtensionParticipation:
     """Resolve an enabled legacy pin after its exact Python release was verified."""
     async with extension_uow() as repository:
-      row = await repository.get_participation(name, peer_id, lock=True)
-      if row is None or (row.distribution, row.version, row.enabled) != (
-        None,
-        version,
-        True,
-      ):
+      installation = await repository.patch_participation(
+        name,
+        peer_id,
+        {"distribution": "python", "config_schema": None},
+        expected={
+          "distribution": None,
+          "version": version,
+          "source_repository": None,
+          "enabled": True,
+        },
+      )
+      if installation is None:
         raise ExtensionStateConflictError(
           f"{name} legacy selection changed before its Python distribution was resolved"
         )
-      row.distribution = "python"
-      row.config_schema = None
-      await repository.save_participation(row)
-      return self._participation(row)
+      return self._participation(name, peer_id, installation)
 
   async def set_participation_enabled(
     self, peer_id: uuid.UUID, name: str, enabled: bool
   ) -> ExtensionParticipation:
     async with extension_uow() as repository:
-      row = await repository.get_participation(name, peer_id, lock=True)
-      if row is None:
+      current = await repository.get_participation(name, peer_id, lock=True)
+      if current is None:
         raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if row.distribution is None:
+      if current["distribution"] is None:
         raise ExtensionStateConflictError(
           f"{name} has unresolved legacy distribution; select its exact distribution first"
         )
-      row.enabled = enabled
-      await repository.save_participation(row)
-      return self._participation(row)
+      installation = await repository.patch_participation(
+        name, peer_id, {"enabled": enabled}, expected={}
+      )
+      assert installation is not None  # The Extension row is locked.
+      return self._participation(name, peer_id, installation)
 
   async def remove_participation(self, peer_id: uuid.UUID, name: str) -> None:
     async with extension_uow() as repository:
-      row = await repository.get_participation(name, peer_id, lock=True)
-      if row is None:
+      current = await repository.get_participation(name, peer_id, lock=True)
+      if current is None:
         raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if row.enabled:
+      if current["enabled"]:
         raise ExtensionStateConflictError(
           f"Disable {name} on this Peer before removing its selection"
         )
-      await repository.delete_participation(row)
+      await repository.patch_participation(name, peer_id, None, expected={"enabled": False})
 
   async def update_participation_config_schema(
     self,
-    peer_id: uuid.UUID,
-    name: str,
-    distribution: str,
-    version: str,
+    selection: ExtensionParticipation,
     schema: dict[str, typing.Any],
   ) -> ExtensionParticipation:
     async with extension_uow() as repository:
-      row = await repository.get_participation(name, peer_id, lock=True)
-      if row is None or (row.distribution, row.version) != (distribution, version):
+      installation = await repository.patch_participation(
+        selection.name,
+        selection.peer_id,
+        {"config_schema": schema},
+        expected={
+          "distribution": selection.distribution,
+          "version": selection.version,
+          "source_repository": selection.source_repository,
+        },
+      )
+      if installation is None:
         raise ExtensionStateConflictError(
-          f"{name} selection changed while its configuration schema was loading"
+          f"{selection.name} selection changed while its configuration schema was loading"
         )
-      row.config_schema = schema
-      await repository.save_participation(row)
-      return self._participation(row)
+      return self._participation(selection.name, selection.peer_id, installation)

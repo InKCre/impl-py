@@ -19,6 +19,7 @@ from inkcre_core.schemas.source import (
 )
 from inkcre_core.validation import input_path
 from .resolver import SOURCE_RESOLVER_ID, SourceContent
+from .search import SearchableSource
 
 ConfigTV = typing.TypeVar("ConfigTV", bound=pydantic.BaseModel)
 
@@ -239,6 +240,21 @@ class SourceManager:
   async def get(cls, source_id: SourceID) -> SourceModel | None:
     async with source_uow() as uow:
       return await uow.sources.get(source_id)
+
+  @classmethod
+  async def search_target(
+    cls, block_id: int
+  ) -> tuple[SourceModel, SearchableSource] | None:
+    """Resolve a live anchor against the loaded Source registry."""
+    async with source_uow() as uow:
+      source = await uow.sources.get_by_block(block_id)
+    if source is None or source.id is None:
+      return None
+    source_class = cls._SOURCE_CLASSES.get(source.type)
+    if source_class is None or not issubclass(source_class, SearchableSource):
+      return None
+    handler = typing.cast(type[SourceBase], source_class)(_id=source.id)
+    return source, typing.cast(SearchableSource, handler)
 
   @classmethod
   async def get_type(cls, type_: str) -> SourceTypesModel | None:

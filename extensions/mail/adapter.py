@@ -10,6 +10,7 @@ import email
 import email.header
 import email.policy
 import email.utils
+from heapq import nlargest
 import quopri
 import re
 import typing
@@ -19,6 +20,8 @@ from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientError
 from imapclient.imapclient import SocketTimeout
 import pydantic
+
+from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
 
 from .schema import (
   BodyFact,
@@ -329,7 +332,7 @@ def _walk_body_structure(
 class IMAPAdapter:
   """One short-lived, serialized async facade over IMAPClient."""
 
-  def __init__(self, parameters: IMAPParameters):
+  def __init__(self, parameters: IMAPParameters, *, timeout_seconds: int | None = None):
     self.parameters = parameters
     self.binding = MailAccessBinding(
       protocol="imap",
@@ -341,6 +344,9 @@ class IMAPAdapter:
     self._client: IMAPClient | None = None
     self._qresync_enabled = False
     self._lock = asyncio.Lock()
+    self._socket_timeout = SocketTimeout(
+      connect=timeout_seconds or 15, read=timeout_seconds or 30
+    )
 
   async def __aenter__(self) -> "IMAPAdapter":
     try:
@@ -387,7 +393,7 @@ class IMAPAdapter:
       port=self.parameters.port,
       ssl=use_tls,
       # IMAPClient supports its own SocketTimeout despite its narrower annotation.
-      timeout=SocketTimeout(connect=15, read=30),  # pyrefly: ignore[bad-argument-type]
+      timeout=self._socket_timeout,  # pyrefly: ignore[bad-argument-type]
     )
     try:
       if self.parameters.security == "starttls":
@@ -424,12 +430,18 @@ class IMAPAdapter:
   def _discover_mailboxes(
     self,
     excluded: MailboxExclusionPolicy,
+    only_mailbox: str | None = None,
   ) -> tuple[MailboxFact, ...]:
     client = self._connected()
     capabilities = {(_text(item) or "").upper() for item in client.capabilities()}
     discovered: list[MailboxFact] = []
     for attributes, _delimiter, name in client.list_folders():
       normalized_name = str(name)
+      if only_mailbox is not None and not (
+        only_mailbox == normalized_name
+        or only_mailbox.casefold() == normalized_name.casefold() == "inbox"
+      ):
+        continue
       if normalized_name.casefold() in {name.casefold() for name in excluded.names}:
         continue
       rendered_attributes = {
@@ -464,6 +476,55 @@ class IMAPAdapter:
         )
       )
     return tuple(discovered)
+
+  async def search_mailbox(
+    self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
+  ) -> SourceSearchPage:
+    return await self._run(self._search_mailbox, mailbox, query, limit, exclusions)
+
+  def _search_mailbox(
+    self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
+  ) -> SourceSearchPage:
+    matches = self._discover_mailboxes(exclusions, mailbox)
+    if not matches:
+      raise SourceSearchError("unavailable", "Mailbox is unavailable within this Source")
+    (selected,) = matches
+    client = self._connected()
+    uids = nlargest(
+      limit + 1,
+      client.search(["TEXT", query], charset=None if query.isascii() else "UTF-8"),
+    )
+    hits = []
+    if uids:
+      client.normalise_times = False
+      headers = "HEADER.FIELDS (SUBJECT FROM)"
+      rows = client.fetch(uids[:limit], [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"])
+      for uid in uids[:limit]:
+        row = rows.get(uid)
+        if row is None:
+          continue  # Expunged after SEARCH.
+        raw = row.get(f"BODY[{headers}]<0>".encode(), b"")
+        message = email.message_from_bytes(raw or b"", policy=email.policy.default)
+        subject = str(message.get("Subject") or "")[:512] or None
+        sender = str(message.get("From") or "")[:512] or None
+        internal_date = row.get(b"INTERNALDATE")
+        hits.append(
+          SourceSearchHit(
+            locator={
+              "mailbox": selected.mailbox.name,
+              "uid_validity": selected.uid_validity,
+              "uid": uid,
+            },
+            label=subject,
+            excerpt=sender,
+            timestamp=_normalized_internal_date(internal_date) if internal_date else None,
+          )
+        )
+    return SourceSearchPage(
+      hits=tuple(hits),
+      coverage="partial" if len(uids) > limit or len(hits) < len(uids) else "complete",
+      scope=selected.mailbox.name,
+    )
 
   async def read_ordinary_changes(
     self,
@@ -783,8 +844,10 @@ class IMAPAdapter:
 def create_mail_adapter(
   protocol: MailProtocol,
   parameters: IMAPParameters,
+  *,
+  timeout_seconds: int | None = None,
 ) -> IMAPAdapter:
   """Construct the shallow adapter selected by a public protocol value."""
   if protocol != "imap":  # pragma: no cover - closed Literal today
     raise ValueError(f"Unsupported Mail protocol: {protocol}")
-  return IMAPAdapter(parameters)
+  return IMAPAdapter(parameters, timeout_seconds=timeout_seconds)

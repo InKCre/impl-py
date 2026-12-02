@@ -97,7 +97,7 @@ from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from .corpus import CorpusManifest, load_manifest, read_artifact
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.acceptance]
+pytestmark = [pytest.mark.acceptance, pytest.mark.usefixtures("job_execution")]
 
 _REQUIRED_ENVIRONMENT = (
   "INKCRE_TEST_DATABASE_URL",

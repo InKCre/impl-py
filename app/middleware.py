@@ -15,19 +15,6 @@ from inkcre_core.libs.obsrv.log_record import TRACE_ID
 from inkcre_core.libs.obsrv.main import get_logger
 
 
-SENSITIVE_QUERY_PARAMETERS = frozenset(
-  {"access_token", "client_secret", "code", "refresh_token", "state", "token"}
-)
-
-
-def logged_query_params(request: Request) -> str:
-  """Render query diagnostics without persisting OAuth or credential material."""
-  return "&".join(
-    f"{key}={'<redacted>' if key.lower() in SENSITIVE_QUERY_PARAMETERS else value}"
-    for key, value in request.query_params.multi_items()
-  )
-
-
 def create_peer_jwt(
   secret: str, *, now: float | None = None, lifetime_seconds: int | None = None
 ) -> str:
@@ -97,7 +84,6 @@ class LoggingMiddleware(BaseHTTPMiddleware):
       extra={
         "method": request.method,
         "path": request.url.path,
-        "query_params": logged_query_params(request),
       },
     )
 

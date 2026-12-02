@@ -41,7 +41,7 @@ DAV DELETE 只撤销 `member` 发布；删除集合将其 `published` 设为 fal
 也不把撤下同步等同于彻底删除个人信息；需要彻底删除时应由信息库删除命令明确选择对象。
 
 v1 解码器保留。扩展启用时在一个事务内将已有资源提升到 v2，保留根 Block ID、外部关系、路径与
-凭据；失败整体回滚。随后新出现的 v1 记录在下一次 DAV 写事务中提升。升级后导出格式可能规范化、
+凭据；失败整体回滚。随后新出现的 v1 资源在 DAV 写入加载并改变其集合成员时提升。升级后导出格式可能规范化、
 ETag 可能改变，客户端重新扫描；不承诺原始输入字节不变。降级到只理解 v1 的旧分发不受支持。
 
 路径相对于 `/caldav/`，principal 固定为 `inkcre`。集合 token 从当前合成资源及集合属性计算。
@@ -57,22 +57,28 @@ FastAPI 在认证和有界读取请求后，使用 AnyIO 工作线程调用 WSGI
 
 命名空间 `extensions.caldav.v1` 的 PostgreSQL 事务 advisory lock 在不同 Python
 Peer 之间串行化 DAV 写入，并保护还没有行可锁的新集合／资源身份。写事务依次锁定
-集合与资源根、相关 Relation、语义 Block 和实际 PostgreSQL blob，并在锁定后读取值。
-根与语义 Block 的 FOR UPDATE 阻止并发外键引用插入；Relation 和 blob 行锁覆盖普通 Peer
+受影响的集合根、成员关系及资源根、属性关系、语义 Block 和实际 PostgreSQL blob，并在锁定后读取值。
+根与语义 Block 的 FOR UPDATE 阻止并发外键引用插入。Relation 和 blob 行锁覆盖普通 Peer
 直接修改关系与字节的路径。ETag 由本次合成的完整协议内容计算，不以根时间戳代表媒体新鲜度。新增集合以及路径／UID 唯一性的
 写入仍须遵守该扩展契约和命名空间锁，不能靠任意原始图写入绕过业务校验。
 
-读事务采用 REPEATABLE READ，防止分次读取 Block 和 Relation 时看到不同的已提交状态。
-事务内的图快照只负责协议执行，退出写事务时提交差量，不是第二份持久权威。
-不增加按资源的事务或后台同步队列；ETag 检查和最终写入在同一个锁范围内。
+读事务采用 REPEATABLE READ，通过同一个已提交快照分次读取 Block 和 Relation，无需获取命名空间锁。
+PROPFIND 使用同一快照发现资源并渲染属性。事务内的图快照只负责协议执行，退出写事务时提交差量，不是第二份持久权威。
+本地 ETag 检查和最终写入在同一个锁范围内。
 
 Radicale 的 PUT 校验当前 ETag；扩展另外在 MOVE 的写锁内校验源 ETag，过期或缺失时返回
 412。首次并发发现可能重复请求默认集合创建，Storage 拒绝替换已存在集合，防止覆盖数据。
 集合整体覆盖 PUT 被关闭；普通集合属性修改和单资源替换仍受支持。
 
-当前每次事务读取所有 DAV 集合与资源及其属性，包含已撤下发布的对象，写事务锁住这些依赖。对于个人规模，这使事务、
-故障恢复和直接图编辑的行为清晰；需要大型通讯录时再引入按集合加载和增量历史，
-必须同时保留跨集合移动与删除的并发保证。
+集合发现按路径读取发布元数据。单资源读取和 REPORT multiget 按成员关系及 href 查询资源，
+然后读取这些资源引用的属性。集合查询、集合 ETag 和同步 token 读取目标集合的成员及属性。
+普通集合 Last-Modified 在数据库聚合成员根的更新时间。
+
+写请求在条件判断前锁定对应的集合、对象和语义依赖。单资源 PUT 以成员根检查 UID 冲突，
+以现有属性关系识别集合中的 RELATED-TO，只读取这些引用指向的 UID 值。
+写入目标资源及需要重绑的引用时保留其他成员的属性和附件，集合中仍存在的 v1 成员按旧格式读取并提升。
+资源 DELETE 会遍历受影响的集合，MOVE 会遍历来源和目标集合，集合 DELETE 锁定并撤下所选集合及其子集合。
+扩展启动仍会扫描全部 DAV 根，以提升旧版本记录。
 
 ## 路由与配置
 
@@ -87,30 +93,20 @@ principal 通过 WSGI `REMOTE_USER` 传入，客户端不能提供此身份或�
 
 Radicale 要求返回 `Last-Modified`，当前使用 DAV 根记录的时间；普通 Peer 编辑关联文本、关系或 blob 不一定改变该时间。它不是完整组合内容的准确修改时间。同步与条件写入必须使用从完整内容计算的 ETag；只依赖日期的客户端未验收，可能漏判共享内容变化。若后续需要支持此类客户端，应先为所有共享依赖建立可可靠聚合的修改时间，不能以读取时刻代替。
 
+## Nextcloud 异步回写
+
+CalDAV 默认只读写 InKCre。写入迁移元数据前，先升级使用同一信息库的全部 CalDAV Peer，包括只读 Peer。旧扩展会拒绝包含该元数据的图。升级到支持图事务入队的 Core 后，按集合显式配置 `nextcloud_writeback.collections`。键是本地集合路径（例如 `inkcre/example`），值是以 `/` 结尾的原始 Nextcloud HTTPS 集合 URL。指定的执行 Peer 需通过 `INKCRE_NEXTCLOUD_CALDAV_USERNAME`、`INKCRE_NEXTCLOUD_CALDAV_PASSWORD` 提供源账号和应用密码。凭据只用于该绑定的 URL，客户端关闭重定向。
+
+迁移时保留成功导入对象的本地 `href` 与内容 UID，在 `GraphContent.nextcloud` 记录 `collection_path`、`collection_url`、原始 `href` 和带引号的源强 `etag`。批量导入和 v1 图规范化只写入信息库。新建于已启用集合的 DAV 项目无需预先有源 ETag。已有本地资源需要显式迁移基线才能参与。绑定按来源固定。同一集合内更名后，后续内容编辑仍写入原 URI。重配 URL 不会改写旧资源的回写目标。
+
+对已绑定日历或任务的 DAV PUT，CalDAV 在写入图的同一事务提交 `inkcre.caldav.nextcloud-writeback.v1` Job。执行器等提交后读取当前资源，核对提交时的内容摘要，再在事务外发出 PUT。连续本地编辑可合并原先尚未发出的版本，后续 PUT 使用前一个已完成任务确立的远端强 ETag。新建使用 `If-None-Match: *`，已存在项使用 `If-Match`。对相同内容的重复 DAV PUT 没有新任务。DAV MOVE、DELETE、CardDAV、直接图编辑和正常导入都不会触发回写。源拉取或删除同步不属于该功能。
+
+Job 的 `state.result` 记录 `applied`、`conflict`、`transport_error` 等结果。在远端确认 PUT 成功却没返回强 ETag 时，执行器仅在同一个 URI 读到完全相同的字节且响应带强 ETag 时接纳新基线。412、无法核验结果或 HTTP 失败保留本地编辑，并阻断该资源后续任务。恢复需要先停用受影响绑定、确认在途任务已结束，从源核对内容、原 URI 和当前强 ETag，再按已确认的内容重新建立该资源的基线。新建需要确认原路径空缺。下一次实际 DAV 内容改动才产生新任务。只需停止回写时，保留可读取该元数据的新扩展并撤销集合绑定。若需降级到旧扩展，先停止回写并清除图中的回写元数据。
+
 ## 验证依据
 
-`scripts/tests/caldav/` 保留 codec、图适配与事务排查脚本，不纳入默认测试收集或 CI 门槛，也不替代真机验收。按需运行 `pdm run python -m pytest -q scripts/tests/caldav`；数据库脚本要求通过 `INKCRE_TEST_DATABASE_URL` 显式指定已迁移的隔离 PostgreSQL。该目录的 `conftest.py` 复用既有隔离进程环境，禁止加载开发或 preview 的隐式连接。
+`tests/extensions/caldav/` 的离线 codec 用例验证固定格式。发布路由、图适配、条件写入、事务回滚和并发由独占 PostgreSQL 用例验证，可运行 `pdm run test:database tests/extensions/caldav`。macOS／iOS 原生客户端互操作仍按真机验收执行。
 
 这些脚本可辅助检查字段往返、Resolver 读取、ETag 冲突、提交回滚、MOVE、成员并发、凭据撤销，以及共享内容、迁移和引用保留。
 
-2026-10-20 在华为 JKM-AL00a（Android 9）上使用 DAVx⁵ 4.5.14-ose、Tasks.org 15.3
-及系统日历／通讯录完成了真实同步验证：重复事件与提醒、离线修改单次例外、任务完成与
-恢复、手机新建父子任务、服务端删除、联系人双向修改及照片往返。DAVx⁵ 在旧 token
-失效后能够重新同步。服务重启后原生内容和集合 ETag 保持一致。该记录不代表其他客户端
-版本或大型集合已经验收；协议集成检查也不能替代 Android 字段映射证据。
-
-同日 PR #146 的 HTTPS preview 通过独立 Registry wheel 选择、进程重启和正常启用流程，
-再次验证了上述双向同步、父子引用、照片往返和旧 ETag 的 412 响应。停用返回 404，
-重新启用后内容不变；撤销密码返回 401，恢复密码后恢复访问。PostgREST 能读取同一批
-原生资源 Block。手机当前网络的域名解析异常，验收使用 DAVx⁵ 应用内 HTTP 代理和
-仅允许该 preview 主机的 CONNECT 隧道；TLS 仍由手机与 Heroku 终止。
-
-华为 JKM-AL00a 的系统日历在两种新建流程中都将全天事件的 `eventTimezone` 写成
-`java.util.SimpleTimeZone[...]`。DAVx⁵ 因无效 ZoneId 在上传前失败，服务端无法修复
-尚未发出的请求。Etar 1.0.57 使用同一 Android 日历存储写入 `UTC`，全天事件已成功
-上传为 DATE 类型，并保留正确的排他结束日期。此设备的全天事件创建以 Etar 为验收
-基线；系统日历的重复事件显示、单次例外编辑仍有独立通过证据。
-
-2026-10-21 的共享图升级验收使用 Python `342ae9a`（0.2.0）和 Web `fc07fe7`。14 项 DAV 脚本检查覆盖电话重排、共享内容写入、blob 行锁、迁移回滚和删除保留；两分发共用 fixture 检查原生参数、时区、例外与二进制附件。旧 preview 的 9 个根 ID 和 5 份资源内容迁移后不变，共享扩展配置摘要不变。
-
-通过 PostgREST 修改电话 Block #18 和图片 #17 的 blob 后，DAV 正文／ETag 改变，旧 ETag PUT 返回 412；华为联系人显示新号码和头像。手机改名上传时保留电话 #18，将重新编码的照片关联到新图片 #25，原图片 #17 的独立引用和字节摘要不变。Tasks.org 删除测试任务 #22 并同步后 DAV 返回 404，成员关系消失，但根、描述 #23 和外部引用 #24 保留；Web 可继续读取原任务和描述。Web 还实际验证了父任务跳转、独立图片与电话视图、390px 内容阅读及正常向导，截图在两分发教程目录。
+需要核验 Android 字段映射、离线同步或端侧拒绝上传时，走[手机用户指南](../../extensions/caldav/docs/global/android.md)。脚本通过不能覆盖设备的日历／联系人实现，也不能证明大型集合的行为。复查当时已验证的设备、PR 和版本时看[验收记录](../../tasks/documentation-entry-audit/historical-evidence.md#caldav-真机与共享图验收)。

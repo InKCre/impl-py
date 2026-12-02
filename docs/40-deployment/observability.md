@@ -19,9 +19,9 @@ URL 不带凭据、query 或 fragment；私密 headers 不进入共享 value、�
 
 `core.observability.v1` 通过已有 Peer HTTP 协议公告 `POST /observability`，复用 Peer JWT；调用方不能传上游 URL 或认证头。请求 action 为 `status`、`query`、`ingest`。外部委派携带 `expected_backend`，与提供方实例不符返回 409，防止选择改变后误写其它后端。内置消费者可直接通过数据库协议读取，不以 Python Peer 在线为前提。
 
-查询时间窗为 `[since, until)`，最长 31 天、每次 1–500 条。所有 severity、kind、Job、Trace、Peer、operation、文本过滤在后端截断之前执行；文本按字面匹配，不是 LogQL。返回 records、truncated、时间窗及当前 backend，按时间倒序。截断时缩小时间或过滤范围；没有会跳过同刻记录的虚假 cursor。旧 PG 日志保留原 body/attributes 和 `job.<id>` 关联，未产生的历史事件不会补写。
+查询按 `[since, until)` 选窗，按 Job、Trace、Peer、操作或文本过滤后再截断。文本是字面匹配。出现 `truncated` 时缩小时间窗或增加过滤。字段、条数及时间窗上限见[查询模型](../../inkcre_core/schemas/observability.py)。旧 PG 记录可继续按 `job.<id>` 查找，历史缺失的事件不会补写。
 
-每个 Core 实例最多四个 HTTP 能力请求、15 秒总预算；query 最多四个并发、10 秒预算。摄取最多 100 条/256 KiB，记录说明最多 8192 字符、64 项标量元数据、每项文本最多 1024 字符。状态中的 configured/queryable 代表已具备配置/能力，不是健康探测；dropped 是本实例已知损失，不是部署总数。接受摄取只表示进入队列，不保证持久化。外部错误返回固定诊断，不回显上游响应或密钥。
+`configured`/`queryable` 说明配置或能力可用，`dropped` 只计本实例观察到的损失。摄取成功表示入队；要确认持久化，需在选定后端独立读回。并发、超时、批量上限与失败返回见[能力路由](../../app/routes/observability.py)和[写入运行时](../../inkcre_core/libs/obsrv/runtime.py)。
 
 标准记录 kind 为 log/event/span；span 是耗时/结果操作摘要，不冒充完整 Trace 树。severity_number 继续使用 OTEL 1–24（INFO 9、WARNING 13、ERROR 17）。Job 只有领取成功才记开始，数据库实际关闭后才记终态；失败/超时及失败操作记录 ERROR，取消为 INFO。AI 用量缺失与真零分别保留。选择 Loki 不自动扩大原文权限：默认只保留声明元数据，普通日志 body 替换为固定 `application.log`；显式启用内容另受 owner 的访问和保留政策约束。
 
@@ -47,7 +47,7 @@ OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic%20YOUR_ENCODED_VALUE"
 
 Python 在数据库准入、Peer 注册之后读取一次共享配置，读取限时五秒；基础 backend 选择和额外 OTLP 初始化分别报告失败，不影响业务 readiness。单信号初始化失败只报告不含原始配置的本地诊断，不改变业务 readiness 或 PG 生命周期。配置恢复后需要重启，不自动轮询重试。
 
-Grafana Cloud Free 是当前首个部署目标。`Authorization` 的 Basic 值必须是 `base64(instance ID:token)`，不能在 `Basic%20` 后直接拼原始 `glc_` token。Cloud Portal 的 stack 页面中，使用 OpenTelemetry 的 Configure 获取基础 endpoint 和认证变量；per-signal 地址应追加各自的 `/v1/traces`、`/v1/logs`、`/v1/metrics`，Python 的 Basic 空格使用 `%20`。[Grafana 官方说明](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/)。账号准入、实际免费额度和查询读回必须在目标 stack 单独验收；配置示例不证明云端已通过。不要为本接入启用付费计划或依赖试用专属功能。
+接入 Grafana Cloud 时复用部署所有者选择的 stack。`Authorization` 的 Basic 值必须是 `base64(instance ID:token)`，不能在 `Basic%20` 后直接拼原始 `glc_` token。Cloud Portal 的 stack 页面中，使用 OpenTelemetry 的 Configure 获取基础 endpoint 和认证变量；per-signal 地址应追加各自的 `/v1/traces`、`/v1/logs`、`/v1/metrics`，Python 的 Basic 空格使用 `%20`。[Grafana 官方说明](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/)。账号准入、实际免费额度和查询读回必须在目标 stack 单独验收；配置示例不证明云端已通过。不要为本接入启用付费计划或依赖试用专属功能。
 
 ## 浏览器转发
 
@@ -55,7 +55,7 @@ Grafana Cloud Free 是当前首个部署目标。`Authorization` 的 Basic 值�
 
 core-py 的 `POST /telemetry/v1/{traces,logs,metrics}` 复用普通 Peer JWT 认证，仅向自身已成功启用的对应信号出口发送。调用方不能指定目标或转发认证头；接收 Peer 使用本地私密认证。它仅接受标准 OTLP/HTTP protobuf，直接使用标准 protobuf 请求与响应；JSON 返回 415。上游的 200 或 204 视为接收成功，204 的空响应映射为空 protobuf 成功响应；仍须独立查询验证持久化。Web App 使用官方 protobuf exporter，避免应用自行实现 OTLP JSON 的十六进制 Trace/Span ID 规则。不增加持久队列、后台重试或任意 URL 代理。
 
-每个请求最多 256 KiB；每个进程最多四个转发请求同时进行，上游 HTTP 使用对应信号的 timeout；请求读取和发送的总预算为该 timeout 加两秒（最多三十二秒），不跟随重定向。不支持压缩请求。关闭或目的地不可用返回 503，满额返回 429，超大返回 413，格式错误返回 400，转发失败返回固定的 502，不回显上游错误体。转发会唤醒其宿主并消耗按请求资源，因此必须由部署显式选择；它不承诺遥测零额外运行费用。
+relay 运行可能唤醒休眠的 Python Peer 并消耗额度。压缩、超额、超时与上游不可用的处理以[转发路由](../../app/routes/telemetry.py)为准。
 
 ## 首批采集与查询
 
@@ -88,9 +88,9 @@ GenAI 映射固定到 `semantic-conventions-genai` 修订 `e07f4ebacb08f56db8c4c
 
 需要队列丢弃及导出观测值时，在进程环境设置 `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED=true`；Compose 默认值为 true，允许显式覆盖。原生启动用 `export` 或 dotenv 启动器注入，单由应用 Pydantic 读取 `.env` 不会改变 SDK 读取的进程环境。此变量不自动启用遥测。配置 metrics 出口后，原生 SDK 内部指标只保留组件类型、错误类型与 HTTP 状态；不导出 endpoint、组件随机名称。未配置 metrics 或显式关闭内部指标时只有本地固定 warning，没有 SDK 丢弃计数。SDK 队列并发检查可使计数与真正损失存在误差，指标本身也可能丢失；它们用于诊断，不是精确损失账本，缺少样本不能推断零丢弃。
 
-Span 和 log 各使用 SDK 的 256 条有界队列、最多 256 条一批、五秒周期；metric 为三十秒 push，不增加 scrape 或唤醒归零实例的采集轮询。HTTP 导出 timeout 采用标准 `OTEL_EXPORTER_OTLP_TIMEOUT`，缺省十秒；按信号的 `OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_TIMEOUT` 优先，允许有限正数且不超过三十秒。真实 Cloud 首次 TLS 往返超过一秒，固定一秒会误丢弃可用出口的数据；故障实验使用显式一秒配置。源端 SDK warning/导出失败只输出固定本地诊断，不转发 SDK 错误体或凭据。
+原生 SDK 批量发送，metrics 由运行中的进程推送，无需持续唤醒归零实例。网络超时可用 `OTEL_EXPORTER_OTLP_TIMEOUT` 或优先级更高的每信号设置覆盖；默认值、队列和批量限制见[Python 遥测实现](../../inkcre_core/libs/obsrv/telemetry.py)。故障时仅输出不含凭据的本地诊断。
 
-正常关闭先完成业务资源，并发关闭额外 trace/log SDK，最后关闭 metrics；Core 随后停止接受基础记录，最多五秒排空有界队列、两秒关闭后端，再释放数据库。SDK 1.45 的 trace/log worker 等待窗口为三十秒，metrics shutdown 等待参数为对应信号 timeout 加两秒（缺省十二秒）；这些不是网络总时限或交付保证。不先执行一次会忽略 timeout 的 force_flush。平台提前杀进程、请求后冻结或断网时允许丢失尾部记录；使用该平台前需要验证实际终止宽限期，不能延长每个业务请求来掩盖此限制。
+正常关闭先完成业务资源，再收束额外导出与基础队列，最后释放数据库。SDK 等待窗口不同于端到端交付时限。平台提前杀进程、断网或冻结可能丢失尾部记录；在目标平台按实际终止宽限期验证。[应用生命周期](../../run.py)
 
 更换后端只调整标准出口和服务端认证，重新验证 ID、Links、AI unknown/zero 与聚合；Grafana 的查询、datasource、面板及诊断链接留在部署/消费侧。历史数据、查询和面板不承诺无成本迁移。关闭本地 OTLP 开关只关闭额外出口，不改变基础存储。基础存储切回 PostgreSQL 必须显式修改公共选择并重建实例，不能把外部读取失败当作空结果；历史记录不自动迁移。
 

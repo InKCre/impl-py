@@ -4,8 +4,6 @@ from inkcre_core.business.info_base.services import BlockService
 from tests.database import seed_block
 
 
-import os
-
 import pytest
 import sqlalchemy
 
@@ -19,24 +17,12 @@ from inkcre_core.business.lexical_retrieval import (
 )
 from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockForm
-from inkcre_core.schemas.cron import CronModel
+from inkcre_core.schemas.cron import CronForm
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
-
-
-@pytest.fixture
-def job_execution(async_runner):
-  JobManager.start()
-  try:
-    yield
-  finally:
-    async_runner.run(JobManager.shutdown())
+pytestmark = pytest.mark.database
 
 
 def _reset() -> None:
@@ -153,18 +139,20 @@ def test_direct_and_cron_created_jobs_share_exact_handler_path(
     assert persisted.status == JobStatus.FINISHED
     assert persisted.state["indexed"] == 1
 
-    cron = CronModel(
-      schedule="* * * * *",
-      job_type=LEXICAL_REBUILD_JOB_TYPE,
-      job_parameters={"options": {"max_records": 10}},
-    )
-    db.add(cron)
-    db.commit()
-    db.refresh(cron)
-    assert cron.id is not None
-    cron_id = cron.id
-
-  scheduled = async_runner.run(CronManager.run_now(cron_id))
+  form = CronForm(
+    schedule="* * * * *",
+    job_type=LEXICAL_REBUILD_JOB_TYPE,
+    job_parameters={"options": {"max_records": 10}},
+  )
+  cron = async_runner.run(CronManager.create(form))
+  assert cron.id is not None
+  scheduled = async_runner.run(CronManager.run_now(cron.id))
+  repeated = async_runner.run(CronManager.run_now(cron.id))
+  assert repeated.id != scheduled.id
+  rebound = async_runner.run(
+    CronManager.update(cron.id, form.model_copy(update={"enabled": False}))
+  )
+  assert not rebound.enabled
   assert scheduled.type == LEXICAL_REBUILD_JOB_TYPE
   assert scheduled.id is not None
   assert async_runner.run(JobManager.run(scheduled.id))

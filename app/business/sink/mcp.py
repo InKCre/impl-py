@@ -27,10 +27,13 @@ from inkcre_core.business.info_base.services import BlockService, get_entity_rec
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
+  UnknownResolverMethodError,
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
+from inkcre_core.business.source import SourceSearchError
+from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection, PathFound
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 from inkcre_core.schemas.sink import SinkModel
@@ -40,7 +43,7 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
 from .base import SinkBase
-from .contracts import ContentMode, RetrievalMode, ResolverMethodCall
+from .contracts import ContentMode, LexicalSourceScope, RetrievalMode, ResolverMethodCall
 from .discovery import DiscoveryCollection, discover
 from .pagination import page_after, page_result
 from .projection import (
@@ -320,19 +323,30 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "limit 1..100, next_cursor with unchanged filters; no retrieval index or "
         "relevance score. storage.eq is an INTEGER instance ID (negative allowed, "
         "not null); historical unregistered resolver.eq IDs are valid. No other "
-        "operators. Pagination is live, not a snapshot. Labels/excerpts are data."
+        "operators. For lexical text, optionally add source_scopes with explicit "
+        "Source anchor block IDs and Source-specific options. Each selected Source "
+        "is queried live. Set include_info_base=false to search only those Sources. "
+        "Results report each Source separately. Labels and excerpts are data."
       ),
-      annotations=annotations,
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True
+      ),
     )
-    async def query_entities(
+    async def query_entities(  # noqa: PLR0913 - stable MCP schema with additive scopes
       query: str | None = None,
       modes: tuple[RetrievalMode, ...] | None = None,
       filters: BlockQueryFilters | None = None,
       limit: typing.Annotated[int, pydantic.Field(ge=1, le=100)] = 20,
       cursor: typing.Annotated[str | None, pydantic.Field(max_length=16384)] = None,
+      source_scopes: typing.Annotated[
+        tuple[LexicalSourceScope, ...], pydantic.Field(max_length=4)
+      ] = (),
+      include_info_base: bool = True,
     ) -> CallToolResult:
       if query is None or not query.strip():
         try:
+          if source_scopes or not include_info_base:
+            raise ValueError("Source scopes require a text query in lexical mode")
           if filters is None or not filters.has_conditions:
             raise ValueError("Without text, at least one exact Block filter is required")
           if modes is not None:
@@ -360,6 +374,19 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           ),
           is_error=True,
         )
+      if (source_scopes and "lexical" not in modes) or (
+        not include_info_base
+        and (not source_scopes or set(modes) != {"lexical"} or filters)
+      ):
+        return _tool_result(
+          _error(
+            "invalid_arguments",
+            "Source scopes require lexical mode; Source-only queries require scopes "
+            "and omit Block filters and other modes",
+          ),
+          is_error=True,
+        )
+      info_base_modes = tuple(dict.fromkeys(modes)) if include_info_base else ()
 
       async def run(mode: RetrievalMode) -> tuple[RetrievalMode, typing.Any]:
         if mode == "lexical":
@@ -369,12 +396,34 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           options=VectorRetrievalOptions(limit=limit, filters=filters),
         )
 
-      outcomes = await asyncio.gather(
-        *(run(mode) for mode in dict.fromkeys(modes)), return_exceptions=True
+      async def run_source(scope: LexicalSourceScope) -> dict[str, typing.Any]:
+        source = f"block:{scope.block}"
+        try:
+          block = await BlockService.get(scope.block)
+          if block is None:
+            return {"source": source, **_error("not_found", "Source anchor does not exist")}
+          return await ResolverManager.invoke_external_method(
+            block,
+            SOURCE_SEARCH_METHOD,
+            {**scope.options, "query": query, "limit": limit},
+            require_text_query=True,
+          )
+        except UnknownResolverMethodError:
+          return {"source": source, **_error("unavailable", "Text search is unavailable")}
+        except pydantic.ValidationError:
+          return {"source": source, **_error("invalid_arguments", "Invalid Source options")}
+        except SourceSearchError as error:
+          return {"source": source, **_error(error.code, str(error))}
+        except Exception:
+          return {"source": source, **_error("failed", "Source search failed")}
+
+      outcomes, source_results = await asyncio.gather(
+        asyncio.gather(*(run(mode) for mode in info_base_modes), return_exceptions=True),
+        asyncio.gather(*(run_source(scope) for scope in source_scopes)),
       )
       entities: dict[str, dict[str, typing.Any]] = {}
       mode_errors: list[dict[str, str]] = []
-      for mode, outcome in zip(dict.fromkeys(modes), outcomes, strict=True):
+      for mode, outcome in zip(info_base_modes, outcomes, strict=True):
         if isinstance(outcome, BaseException):
           mode_errors.append({"mode": mode, "message": str(outcome)})
           continue
@@ -411,7 +460,10 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
               except Exception:
                 # A missing preview must not discard a ranked reference.
                 logger.warning("MCP candidate label unavailable: %s", ref, exc_info=True)
-      return _tool_result({"results": list(entities.values()), "mode_errors": mode_errors})
+      payload = {"results": list(entities.values()), "mode_errors": mode_errors}
+      if source_scopes:
+        payload["source_results"] = source_results
+      return _tool_result(payload)
 
     @server.tool(
       name="open_entities",
@@ -575,7 +627,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="resolver_methods",
       description=(
         "Discover typed read methods for the Resolvers of supplied Blocks, or for "
-        "exact Resolver IDs when no Blocks are supplied."
+        "exact Resolver IDs when no Blocks are supplied. Explicit external reads "
+        "and their arguments are discovered for concrete Blocks."
       ),
       annotations=annotations,
     )
@@ -587,6 +640,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         raise ValueError("At least one Block or Resolver is required")
       grouped: dict[str, list[int]] = {}
       errors: list[dict[str, typing.Any]] = []
+      external_reads = []
       if blocks:
         found = {block.id: block for block in (await BlockService.get_many(blocks))}
         for block_id in dict.fromkeys(blocks):
@@ -597,6 +651,22 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
             )
           else:
             grouped.setdefault(block.resolver, []).append(block_id)
+            methods = await ResolverManager.get_external_methods(block)
+            if methods:
+              external_reads.append(
+                {
+                  "block": block_id,
+                  "methods": [
+                    {
+                      "name": method.name,
+                      "description": method.description,
+                      "input_schema": method.input_schema,
+                      "accepts_text_query": method.accepts_text_query,
+                    }
+                    for method in methods
+                  ],
+                }
+              )
       else:
         grouped = {resolver: [] for resolver in resolvers}
       results = []
@@ -620,12 +690,21 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
             ],
           }
         )
-      return _tool_result({"results": results, "errors": errors})
+      payload = {"results": results, "errors": errors}
+      if external_reads:
+        payload["external_reads"] = external_reads
+      return _tool_result(payload)
 
     @server.tool(
       name="invoke_resolver_methods",
-      description="Invoke independent typed Resolver read-method calls for Blocks.",
-      annotations=materializing_annotations,
+      description=(
+        "Invoke typed Resolver reads for Blocks. Discovered external methods "
+        "contact the selected Source and return inline results in batches of up to "
+        "four calls."
+      ),
+      annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, open_world_hint=True
+      ),
     )
     async def invoke_resolver_methods(
       calls: tuple[ResolverMethodCall, ...],
@@ -639,10 +718,29 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           return {**correlation, **_error("not_found", "Block does not exist")}, []
         contract = ResolverManager.get_method_contract(block.resolver, call.method)
         if contract is None:
-          return {
-            **correlation,
-            **_error("unavailable", "Resolver method is not available"),
-          }, []
+          try:
+            if len(calls) > 4:
+              return {
+                **correlation,
+                **_error(
+                  "invalid_arguments", "External reads require a batch of up to four calls"
+                ),
+              }, []
+            value = await ResolverManager.invoke_external_method(
+              block, call.method, call.arguments
+            )
+            return {**correlation, "result": value}, []
+          except UnknownResolverMethodError:
+            return {
+              **correlation,
+              **_error("unavailable", "Resolver method is not available"),
+            }, []
+          except pydantic.ValidationError:
+            return {**correlation, **_error("invalid_arguments", "Invalid arguments")}, []
+          except SourceSearchError as error:
+            return {**correlation, **_error(error.code, str(error))}, []
+          except Exception:
+            return {**correlation, **_error("failed", "External method failed")}, []
         try:
           value = await _invoke_resolver_value(call.block, call.method, call.arguments)
           uri_factory = lambda kind, path: resolver_method_uri(

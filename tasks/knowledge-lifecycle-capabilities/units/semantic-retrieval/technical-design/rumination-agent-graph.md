@@ -176,6 +176,8 @@ This does not make AIManager graph-aware。A separate AgentManager is justified 
 typed tool dispatch have reuse across organization approaches and a stable caller-supplied-tool boundary；it does not own
 provider/model registry or graph semantics。
 
+<a id="rumination-selection"></a>
+
 ### Rumination selection（approved through D-180）
 
 Rumination remains one function on the enclosing organization domain，`OrganizationManager.ruminate(...)`；the current

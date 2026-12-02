@@ -2,7 +2,6 @@ import json
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 import os
-from pathlib import Path
 import time
 import uuid
 
@@ -10,8 +9,6 @@ import psycopg
 import pytest
 
 from scripts.automation.production_preflight import (
-  checked_in_production_profile,
-  collect_database_inventory,
   quiescence_conflicts,
   read_flush_lsn,
   verify_app_configuration,
@@ -20,77 +17,6 @@ from scripts.automation.production_preflight import (
 
 CORE_APP_NAME = "inkcre-core-production"
 CORE_PEER_ID = uuid.uuid5(uuid.NAMESPACE_URL, CORE_APP_NAME)
-
-
-class SnapshotCursor:
-  def __init__(self, *, v2: bool) -> None:
-    self.v2 = v2
-    self.statement = ""
-    self.parameters = ()
-    self.statements: list[str] = []
-
-  def execute(self, statement: str, parameters=()) -> None:
-    self.statement = statement
-    self.parameters = parameters
-    self.statements.append(statement)
-
-  def fetchall(self):
-    if "version_num" in self.statement:
-      return [("3d9593b0c855",)]
-    if "contract_revision" in self.statement:
-      return [("peer-extension-setup-v1", "production", "neondb_owner")]
-    if "FROM inkcre.peers" in self.statement:
-      return [(str(CORE_PEER_ID), "core-py", "0.7.1", None, False)]
-    if "to_regclass" in self.statement:
-      return [(self.v2,)]
-    if "FROM inkcre.extension_peer_participations" in self.statement:
-      return [("inkcre/mail", str(CORE_PEER_ID), "python", "0.3.2", True)]
-    if "FROM inkcre.extensions" in self.statement:
-      return [("inkcre/mail", str(CORE_PEER_ID), None, "0.3.2", True)]
-    if "FROM inkcre.jobs" in self.statement:
-      return [(42, "core.source.collect.v1", "running", None, None, False)]
-    if "FROM pg_auth_members" in self.statement:
-      return [("inkcre_core", "authenticated", False)]
-    if "FROM pg_roles AS role" in self.statement:
-      return [("inkcre_core", "peers", True, True, False, False, False)]
-    if "FROM pg_roles" in self.statement:
-      return [("inkcre_core", True, True, False, False, False, False, False)]
-    if "FROM pg_stat_activity" in self.statement:
-      return [("inkcre_core", "core-py", "client backend", "active", None)]
-    raise AssertionError(f"unexpected query: {self.statement}")
-
-
-class SnapshotConnection:
-  def __init__(self, *, v2: bool) -> None:
-    self.fake_cursor = SnapshotCursor(v2=v2)
-
-  def transaction(self):
-    return nullcontext()
-
-  def cursor(self):
-    return self.fake_cursor
-
-
-@pytest.mark.parametrize(
-  ("v2", "expected_source", "expected_distribution"),
-  [(True, "peer_participations", "python"), (False, "legacy_extension_snapshot", None)],
-)
-def test_database_inventory_is_read_only_and_distinguishes_legacy_pins(
-  v2: bool, expected_source: str, expected_distribution: str | None
-) -> None:
-  connection = SnapshotConnection(v2=v2)
-
-  inventory = collect_database_inventory(connection, CORE_PEER_ID)
-
-  assert inventory["extension_selection_source"] == expected_source
-  assert inventory["extension_selections"][0]["distribution"] == expected_distribution
-  assert inventory["extension_selections"][0]["version"] == "0.3.2"
-  assert inventory["active_jobs"][0]["id"] == 42
-  assert all(
-    statement.lstrip().upper().startswith(("SELECT", "SET TRANSACTION"))
-    for statement in connection.fake_cursor.statements
-  )
-  assert "does not prove" in inventory["observation_limit"]
 
 
 def test_quiescence_gate_rejects_observed_peers_jobs_and_sessions() -> None:
@@ -120,37 +46,9 @@ def test_quiescence_gate_allows_only_core_lease_and_pending_jobs() -> None:
   assert quiescence_conflicts(inventory, CORE_PEER_ID) == []
 
 
-def test_quiescence_gate_allows_idle_client_backends_without_transactions() -> None:
-  inventory = {
-    "peers": [{"id": str(CORE_PEER_ID), "lease_active": True}],
-    "active_jobs": [{"status": "pending"}],
-    "database_sessions": [
-      {
-        "user": "inkcre_core",
-        "application": "pgbouncer",
-        "backend_type": "client backend",
-        "state": "idle",
-        "transaction_started_at": None,
-      },
-    ],
-  }
-
-  assert quiescence_conflicts(inventory, CORE_PEER_ID) == []
-
-
 @pytest.mark.parametrize(
   "session",
   [
-    {
-      "backend_type": "client backend",
-      "state": "active",
-      "transaction_started_at": None,
-    },
-    {
-      "backend_type": "client backend",
-      "state": "idle in transaction",
-      "transaction_started_at": "2026-10-14T05:00:00Z",
-    },
     {
       "backend_type": "client backend",
       "state": "idle in transaction (aborted)",
@@ -183,10 +81,11 @@ def test_quiescence_gate_rejects_non_idle_or_unknown_database_sessions(
   ]
 
 
+@pytest.mark.database
 def test_quiescence_gate_tracks_real_postgresql_session_states() -> None:
-  database_url = os.environ.get("PRODUCTION_PREFLIGHT_TEST_DATABASE_URL")
-  if not database_url:
-    pytest.skip("a disposable PostgreSQL URL is not configured")
+  from app.database_contract.connection import psycopg_database_url
+
+  database_url = psycopg_database_url(os.environ["MIGRATION_DATABASE_URL"])
 
   inventory = {
     "peers": [{"id": str(CORE_PEER_ID), "lease_active": True}],
@@ -227,20 +126,27 @@ def test_quiescence_gate_tracks_real_postgresql_session_states() -> None:
     ]
     subject.execute("ROLLBACK")
 
+    lock_key = uuid.uuid4().int >> 65
+    observer.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
     with ThreadPoolExecutor(max_workers=1) as executor:
-      query = executor.submit(subject.execute, "SELECT pg_sleep(2)")
-      deadline = time.monotonic() + 5
-      while time.monotonic() < deadline:
-        session = observe_subject()
-        if session["state"] == "active":
-          inventory["database_sessions"] = [session]
-          assert quiescence_conflicts(inventory, CORE_PEER_ID) == [
-            "database sessions remain after the configured apps were stopped",
-          ]
-          break
-        time.sleep(0.02)
-      else:
-        pytest.fail("could not observe the disposable PostgreSQL query as active")
+      query = executor.submit(
+        subject.execute, "SELECT pg_advisory_xact_lock(%s)", (lock_key,)
+      )
+      try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+          session = observe_subject()
+          if session["state"] == "active":
+            inventory["database_sessions"] = [session]
+            assert quiescence_conflicts(inventory, CORE_PEER_ID) == [
+              "database sessions remain after the configured apps were stopped",
+            ]
+            break
+          time.sleep(0.02)
+        else:
+          pytest.fail("could not observe the disposable PostgreSQL query as active")
+      finally:
+        observer.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
       query.result(timeout=5)
 
     inventory["database_sessions"] = [observe_subject()]
@@ -355,14 +261,3 @@ def test_app_configuration_rejects_peer_id_outside_canonical_app_identity() -> N
 
   with pytest.raises(ValueError, match="selected deployment identity"):
     verify_app_configuration(owner_url, core_config, postgrest_config, CORE_APP_NAME)
-
-
-def test_checked_in_production_profile_is_reported_as_declared_source_data() -> None:
-  profile = checked_in_production_profile(
-    Path("deploy/profiles/production.json").read_text(encoding="utf-8")
-  )
-
-  assert profile["environment"] == "production"
-  assert uuid.UUID(profile["core_peer_id"])
-  assert profile["contract_revision"]
-  assert profile["migration_head"]

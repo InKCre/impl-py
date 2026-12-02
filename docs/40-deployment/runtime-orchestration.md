@@ -1,175 +1,47 @@
 # Runtime Orchestration
 
-## Why This Doc Exists
+<a id="why-this-doc-exists"></a>
+<a id="runtime-truths"></a>
+<a id="1-application-bootstrap-has-an-explicit-order"></a>
+<a id="7-health-probes-have-separate-semantics"></a>
+## 进程已启动，为什么 Peer 还不能工作？
 
-Startup and background execution span application bootstrap, scheduler setup, extension lifecycle, source collection, and AI dialect registration. These interactions are easy to misunderstand from one file at a time.
+`/livez`（兼容路径 `/heartbeat`）在等待数据库时即可回答。`/readyz` 同时要求数据库的角色、权限、目录、迁移合同通过，并且 App 完成启动。响应中的 `runtime.step` 标识当前操作，启动失败时保留失败步骤。探测只读，无需 JWT；不会安装扩展或返回底层连接错误。数据库检查在线程内使用独立同步连接，与 CLI 共用判断规则。取消等待不会中断已开始的检查。见[健康探测](../../app/health.py)和[生命周期入口](../../run.py)。
 
-## Runtime Truths
+数据库未就绪时会重试。通过检查后，App 先注册 Peer 与内置行为，再恢复该 Peer 启用的扩展，发布 Source、Sink、Job、AI 能力，最后发布完整公告与租约。扩展启动才能提供其 Source schema；数据库初始化不替停用的扩展注册类型。`SKIP_EXTENSION_START=1` 可跳过进程内扩展启动。冷启动会尝试所有已启用项，聚合失败并保留已成功实例以供关闭；部分初始化失败时保持未就绪，避免隐式重做已经产生的副作用。完整次序见 [bootstrap_runtime](../../run.py)。
 
-### 0. Prepared Core versions select normal production
+<a id="2-cron-and-job-are-the-one-durable-background-work-path"></a>
+<a id="3-pending-work-is-drained-by-periodic-checks"></a>
+<a id="9-each-peer-may-own-a-scheduler"></a>
+## 休眠、掉线或取消后，谁继续执行？
 
-Successful checked-main commits continue to produce immutable SHA/digest evidence and the mutable
-`main` image candidate. Normal production delivery and `stable` promotion run only when the root
-Core version changed in that protected-main commit. An Extension-only Release is therefore a Core
-deployment no-op. The selected artifact remains identified by exact source SHA/digest; explicit
-`workflow_dispatch` is the recovery lane for redeploying a current artifact.
+Job 和 Cron 存在共享数据库中。每个运行的 Python App 有自己的调度器。Cron 使用数据库时间，只处理当前分钟的匹配项；数据库串行化同一触发，休眠后不会补齐错过的分钟。已提交的 pending Job 在启动时和之后的周期检查中可被发现。只有注册了对应 Handler、通过 `can_handle` 且成功原子领取的 Peer 才执行；已领取的尝试在 Peer 消失后不会自动重领或重试。来源可以保存自己的采集进度。[Cron](../../inkcre_core/business/cron.py) · [Job](../../inkcre_core/business/job.py)
 
-### 1. Application bootstrap has an explicit order
+取消请求是持久意图。pending Job 可立即结束；运行中的 Job 要等处理任务退出并释放资源才进入终态。检索维护也走显式的 Job/Cron，写入 Block 本身不触发词法或向量维护。一次采集可以独立提交；是否长期设定 Cron，由部署使用者决定。
 
-Current bootstrap flow in `run.py`:
+Python App 启动时发布公告和初始路由租约。将 `PEER_LEASE_RENEW_INTERVAL_SECONDS` 设为 `0` 可关闭自动续租。初始租约到期后，其他 Peer 无法再选择该 App 执行委派，运行中的 App 仍可接受直接 HTTP 请求并处理 Job 和 Cron。正数指定定期刷新公告和租约的秒数，App 默认 30 秒，本地 Compose 默认 1 秒。
 
-1. expose process-only liveness and report readiness as false
-2. wait asynchronously until the complete runtime database contract is ready
-3. register the current Peer identity and the built-in Peer HTTP outbound/business inbounds
-4. persist registered storage types and set up built-in storage instances
-5. cold-restore this Peer's exact enabled native selections through installed-record
-   verification and standard entry-point discovery unless `SKIP_EXTENSION_START=1`
-6. start restored extensions, which registers process-monotonic Source/Resolver/Sink types and publishes reversible routes、
-   Peer inbounds and public claims
-7. persist registered source types
-8. persist registered Sink types and start this Peer's enabled Sink instances
-9. persist the complete locally registered Job Handler catalog
-10. persist peer-local registered AI dialect contracts
-11. publish the complete config-derived capability snapshot and renew the database-time Peer lease
-12. start the scheduler and register Peer refresh、Cron materialization and pending-Job checks
-13. report readiness as true
+休眠的计算实例无法执行调度或续租，过期租约也无法唤醒它。评估归零部署时，把定时采集、续租和另一 Peer 发起的请求算入可能的唤醒来源，先唤醒所需服务并读回就绪与实际能力。调度和间隔见 [App 启动代码](../../run.py)及[设置](../../app/settings.py)。本地与交付各自验证的能力见[跨仓联调](development-environment.md#shared-runtime-boundary-diagnostics)。
 
-Source classes are the sole schema authority for Extension-contributed Source types。Database initialization does not seed
-disabled Extension Source schemas；Extension startup publishes them before step 7 persists the complete runtime registry。
+<a id="4-shutdown-must-close-long-lived-runtime-resources"></a>
+<a id="5-applying-a-python-extension-changes-the-whole-peer-environment"></a>
+## 停止服务或安装扩展时怎样收束工作？
 
-Database waiting is retryable and does not block `/livez`. A failure after the database
-preflight moves runtime state to `failed`; it is observable through `/readyz` and is not
-silently retried because extension startup can have partial effects. Cold restore attempts every enabled Extension,
-then reports any failures together; durable per-Peer enabled intent remains unchanged and successful instances remain owned
-by normal lifespan shutdown. Failed restore does not publish a new Peer lease or report ready.
+App 暂停新工作，取消并等待活动 Job 及跟踪的回调完成，先关闭 Sink，再关闭 Extension、调度器和基础资源。曾经就绪的进程主动清除租约，崩溃则靠到期。Agent Turn 属于发起者的异步任务；进程内 Thread 无法跨重启恢复，已完成的外部操作也不会随取消回滚。[关闭入口](../../run.py) · [调度资源](../../app/scheduler.py)
 
-### 2. Cron and Job are the one durable background-work path
+Python 扩展共享解释器。缺少所选 wheel 时，先下载验证，再暂停、排空、应用依赖并在新进程恢复。安装失败保留暂停状态，需要修复环境。容器预启动与进程内冷恢复的区别、已安装或 yanked 版本的复用条件见[扩展发行与恢复](first-party-extension-distribution.md)。Heroku 各 dyno 的可写环境彼此独立。容器启动先绑定监听端口，再通过 `run.py` 提供健康响应。数据库合同通过后，独立进程准备准确的 Python 环境，然后 Web 进程通过 `exec` 在同一监听端口启动新解释器。环境准备失败时，运行状态报告失败、业务保持未就绪，修复依赖后可重启。运行中的环境更新仍先排空再重启。本地 `pdm run dev` 使用同一个 runner，取 App 默认设置并支持 `--host`/`--port` 覆盖。见[容器入口](../../scripts/container.py)与[进程入口](../../run.py)。
 
-- `CronManager.check()` evaluates only the current database-time minute，serializes each Cron and materializes at most one
-  typed Job for the matching occurrence；it does not catch up missed occurrences。
-- `JobManager.check()` selects pending Jobs with a registered Handler. `run()` restores parameters and checks `can_handle()`
-  before an atomic database claim. Only the winning Peer executes; each run conditionally closes once to a terminal status.
-- `abort_requested` is durable intent, not evidence of completion. A pending Job can close immediately; a running Job
-  remains running until its execution task has exited and released its resources. Repeating abort preserves terminal state.
-- source ordinary collect/backfill、lexical maintain/rebuild、semantic maintain/rebuild and media interpretation are exact Job
-  types。Their domain Managers do not acquire Cron semantics merely because a Handler calls them。
+<a id="6-openapi-generation-is-import-only"></a>
+## 只生成 HTTP 合同
 
-Job has no implicit retry。A source may persist checkpoints as useful progress，but Job does not require or interpret them。
+在已有开发依赖的 checkout 运行 `pdm run python scripts/generate-openapi.py` 更新 [OpenAPI](../openapi.json)。导入构建路由与进程内注册表，生成过程中不进入应用 lifespan。见[生成脚本](../../scripts/generate-openapi.py)。
 
-### 3. Pending work is drained by periodic checks
+<a id="8-core-owns-a-bounded-observability-lifecycle"></a>
+## 可观测性
 
-- Cron occurrence and pending Job checks run every 30 seconds. Pending Job discovery also runs immediately after
-  bootstrap, so commands accepted before this Peer became executable do not wait for the first interval.
-- the process checks abort intent for its active Job IDs every 2 seconds; the domain handler does not poll the Job table
-- Peer advertisement/lease refresh uses owner-supplied TTL and renewal interval settings；it republishes config-derived
-  inbound URLs before renewing liveness
-- retrieval maintenance is scheduled only through persisted Cron + exact typed Job parameters。There is no separate
-  peer-local semantic-maintenance timer or implicit default-Profile loop。Collection and Block writes do not update lexical
-  or embedding records implicitly。
+Core 持有每个实例的写入队列和所选后端；App 装配私密配置，生命周期关闭时先排空观测写入，关闭 OTLP 导出器，再释放自建数据库连接。HTTP DEBUG 访问记录省略 query string，格式见[访问日志配置](../../app/access_log.py)。借用的连接仍由调用方关闭。查询后端与额外 OTLP 出口见[运维指引](observability.md)。
 
-Deployment tooling, not a second environment setting, owns the public HTTP URL projection. It writes
-`config.http_public_base_url` on the exact registered Peer and waits until the running process republishes all four fixed
-inbounds plus a live lease. Preview/production delivery uses `scripts/configure_peer_runtime.py`; local development uses the
-same database-owned config semantics through its runtime owner.
-
-### 4. Shutdown must close long-lived runtime resources
-
-- scheduler admission is paused first; JobManager stops admitting work, cancels active handlers and awaits their terminal database writes without cancelling a close already in progress
-- remaining tracked callbacks are cancelled and awaited before Sink/Extension resources close
-- running Sink instances close before Extension teardown, so an external endpoint cannot observe disappearing
-  Extension-delivered behavior while it is still published
-- running extensions are closed asynchronously so they can release resources
-- APScheduler shuts down after those resources close; its `wait=True` does not itself await async cleanup, so callbacks are tracked and drained before resource teardown
-- a runtime that reached ready clears its Peer lease after scheduler/extension shutdown；abrupt loss relies on expiry
-- PostgreSQL logging drains after business resources close; the shared async database pool is disposed last
-
-### 5. Applying a Python Extension changes the whole Peer environment
-
-`select` stores one Peer’s exact distribution and version. If its Python wheel is missing, Core first downloads and
-validates the wheel while the Peer can still serve work. It then closes admission to new work, drains active requests,
-pauses the scheduler, drains Jobs, and closes Sinks and running Extensions before applying the wheel to the shared Core
-interpreter. Python dependencies may change, so Core does not resume in the same process or hot-load the new module.
-
-The production entrypoint `scripts/container.py web` first waits for the read-only database contract check, then reads
-this Peer’s enabled exact selections and restores any missing Python distributions through the same Registry resolver,
-wheel validator, and consumer used by `select`. This pre-start step never changes the selected version or enabled intent,
-and never installs disabled or newer releases. It must finish before the web process starts because each Heroku dyno
-starts from an image without Extension wheels and its writable environment is not shared with another dyno. An enabled
-distribution that cannot be resolved, downloaded, applied, or verified prevents that dyno from starting. The separate
-`ready` command and HTTP `/readyz` remain read-only and never provision packages.
-
-The web process starts only after pre-start restoration succeeds. The `scripts/web.py` runner waits for Uvicorn’s graceful
-shutdown and resource cleanup, then replaces itself with a fresh Python process after an environment application.
-The new process reimports installed packages, restores exact enabled selections, and publishes readiness only after
-bootstrap succeeds. If pip application fails, Core keeps the Peer paused, reports the failure in management status,
-and does not claim that dependencies were restored. An operator must repair the environment and restart the process.
-
-Active Agent Turns are ordinary caller-owned asyncio Tasks，not scheduler jobs or deployment work records。The MVP Thread
-persistence backend is process-local memory，so process shutdown does not promise Thread resume。Cancelling an awaiting
-caller propagates to unfinished Tool tasks；already completed external/graph effects are not rolled back or compensated。
-
-### 6. OpenAPI generation is import-only
-
-- `pdm run python scripts/generate-openapi.py` generates `docs/openapi.json` locally
-- application lifespan does not run during schema generation, so extension synchronization
-  and database-backed bootstrap are not required
-- hosted API documentation is not currently published by this repository
-
-Application module import constructs routes and in-memory registries only. Database
-registration and extension synchronization begin inside lifespan startup, never during
-module import.
-
-### 7. Health probes have separate semantics
-
-- `/livez` and compatibility alias `/heartbeat` only prove that the web process can answer
-- `/readyz` is read-only and requires the complete role/ACL/catalog/migration contract plus
-  completed runtime bootstrap
-- readiness runtime `step` names the current bootstrap operation while starting and retains the failed operation when
-  bootstrap fails; ready and stopping use `null`. Startup logs record each operation's elapsed seconds, without returning
-  configuration values or underlying exception text through the public health surface
-- health routes do not require JWT credentials and never include connection errors or
-  database URLs in their payloads
-
-Readiness 复用 `app/database_contract` 的同步 psycopg 检查，在 `asyncio.to_thread` 内创建、使用并关闭
-独立连接，不使用业务 Session。它与 CLI 共用完整判断规则，是明确保留的隔离同步适配边界；
-取消 HTTP 等待不会中断已经运行的 worker，但连接仍由该 worker 的 context manager 关闭。
-业务数据库访问与日志写入均使用原生 async，不把这个例外推广到业务查询。
-
-### 8. Core owns a bounded observability lifecycle
-
-同步 logging 和结构化采集都捕获当前 Core 的关联与后端，放入本实例的 1024 条队列；每批最多 100 条，独立于业务事务写入选定 PostgreSQL 或 Loki。失败丢弃并记录无敏感信息的状态，不重试业务、不回退其它存储。只有 App 完成公共选择与私密配置装配后才启动 writer。
-
-关闭时先停止接受新记录，最多五秒排空，再限时关闭拥有的后端，随后释放数据库。借用的 session factory/HTTP client 不由后端释放。导入模块不启动 writer、不连接数据库，额外 OTLP 仍独立按需启用。具体配置、查询与历史边界见[可观测性配置](observability.md)。
-
-### 9. Each Peer may own a scheduler
-
-APScheduler belongs to each web process. Cron row serialization, occurrence identity and the conditional pending-Job
-claim coordinate multiple Peers through PostgreSQL; a single-replica recommendation is not the concurrency mechanism.
-An attempt is not reclaimed or retried when its Peer disappears. Expiry and the next independently scheduled occurrence
-retain their existing meanings.
-
-## Authoritative Code Anchors
-
-- `run.py`
-- `app/health.py`
-- `app/runtime.py`
-- `app/scheduler.py`
-- `app/business/source/main.py`
-- `app/business/source/job.py`
-- `app/business/ai/main.py`
-- `app/business/agent/main.py`
-- `app/business/agent/thread.py`
-- `app/business/semantic_retrieval/main.py`
-- `app/business/lexical_retrieval/main.py`
-- `app/business/job.py`
-- `app/business/cron.py`
-- `app/business/peer/main.py`
-- `app/business/peer/http.py`
-- `app/business/sink/main.py`
-- `scripts/generate-openapi.py`
-
-## What Does Not Belong Here
-
-- specific cron choices for one source
-- one-off debugging notes
-- backlog items about future scheduler redesign
+<a id="0-prepared-core-versions-select-normal-production"></a>
+<a id="authoritative-code-anchors"></a>
+<a id="what-does-not-belong-here"></a>
+生产如何选择已准备的 Core 版本、识别无部署的成功运行与恢复交付，见[正式生产](heroku.md#canonical-production)。

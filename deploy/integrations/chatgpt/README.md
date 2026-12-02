@@ -9,10 +9,10 @@
 
 ## Heroku 自部署
 
-1. 按正常流程创建 MCP Sink、个人 OpenAI Tunnel 和 ChatGPT 插件，取得运行时 Key。
+1. 按 [MCP 接入指南](../../../docs/40-deployment/mcp-sink.md)创建 MCP Sink、个人 OpenAI Tunnel 和 ChatGPT 插件，取得运行时 Key。
 2. 在 Core app 的 Heroku Config Vars 中配置下列值；不要放进镜像或构建参数。
 3. 在 fork 的 Actions Variables 设置 `CHATGPT_TUNNEL_ENABLED=true`。
-4. 继续运行原 `Deploy self-hosted InKCre to Heroku` 工作流。每次部署都会组合当前选定的
+4. 按 [Heroku 自部署](../../../docs/40-deployment/heroku-neon-self-host.md)运行原工作流。每次部署都会组合当前选定的
    Core 镜像并分别检查 Core 与 ChatGPT 接入，不需要维护个人 Dockerfile。
 
 | Heroku Config Var | 内容 |
@@ -42,7 +42,7 @@ pdm run python -m deploy.integrations.chatgpt.heroku verify --app APP_NAME
 ```
 
 Heroku 检查读取 `HEROKU_API_KEY`，本机未设置时使用已登录 Heroku CLI 的 token。
-构建固定下载官方 Tunnel Client 0.0.19，校验固定 SHA256，保留许可证和配套文件。
+[集成 Dockerfile](Dockerfile)固定官方 Tunnel Client 版本与 SHA256，并保留许可证和配套文件。
 发布组合镜像时记录 Core 引用、集成源码提交和镜像摘要；不将候选镜像冒充标准 Core。
 标准 Core 发布本身不发布此组合；Heroku 自部署工作流是其交付入口。
 
@@ -50,8 +50,7 @@ Heroku 检查读取 `HEROKU_API_KEY`，本机未设置时使用已登录 Heroku 
 
 启动器先执行原 Core 命令，等待 localhost `/readyz` 成功，再连接
 `http://127.0.0.1:$PORT/sinks/$INKCRE_MCP_SINK_ID/mcp`。Core 自身 exec 重启流程不变。
-Tunnel 退出仅重试自身（10–60秒退避）；Core 退出则结束组合；SIGTERM/SIGINT 回收两个
-进程组。客户端本地 `/readyz` 状态改变时输出 `Tunnel ready` / `Tunnel not ready`。
+Tunnel 退出仅重试自身，Core 退出则结束组合，停止信号回收两个进程组。精确命令与退避见 [launcher](launcher.py)。客户端 readiness 状态改变时输出 `Tunnel ready` / `Tunnel not ready`。
 
 CD 验证运行命令、当前 dyno 启动后的客户端就绪记录，并用 PAT 对目标 Sink 做 MCP
 initialize。无本轮就绪记录会失败，不会用旧 dyno 的记录判定成功。这证明客户端就绪与

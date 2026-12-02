@@ -1,10 +1,12 @@
 """Graph persistence within a caller-owned asynchronous transaction."""
 
 from collections.abc import Iterable
+from datetime import datetime
 import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 import sqlmodel
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
@@ -18,6 +20,21 @@ from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationM
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+
+
+def _inline_json_text(resolvers: typing.Collection[str], field: str):
+  content = sqlmodel.col(BlockModel.content)
+  # Only interpret inline content belonging to the requested resolver contract.
+  return sqlalchemy.case(
+    (
+      sqlalchemy.and_(
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+        sqlmodel.col(BlockModel.storage).is_(None),
+        sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
+      ),
+      sqlalchemy.cast(content, JSONB)[field].astext,
+    )
+  )
 
 
 class BlockRepository:
@@ -35,19 +52,18 @@ class BlockRepository:
       await self._session.flush()
     return blocks
 
-  async def get_many(self, block_ids: typing.Collection[BlockID]) -> tuple[BlockModel, ...]:
-    """Return the existing Blocks from a bounded identity set."""
+  async def get_many(
+    self, block_ids: typing.Collection[BlockID], *, lock: bool = False
+  ) -> tuple[BlockModel, ...]:
+    """Return existing Blocks, acquiring requested row locks in identity order."""
     if not block_ids:
       return ()
-    return tuple(
-      (
-        await self._session.scalars(
-          sqlmodel.select(BlockModel).where(
-            sqlmodel.col(BlockModel.id).in_(tuple(block_ids))
-          )
-        )
-      ).all()
+    statement = sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.id).in_(tuple(block_ids))
     )
+    if lock:
+      statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
+    return tuple(await self._session.scalars(statement))
 
   async def query_blocks(
     self,
@@ -199,29 +215,30 @@ class BlockRepository:
     self,
     resolvers: typing.Collection[str],
     field: str,
-    values: typing.Collection[str],
+    values: typing.Collection[str] = (),
+    *,
+    prefix: str | None = None,
+    lock: bool = False,
   ) -> tuple[BlockModel, ...]:
-    """Find inline JSON records in a bounded native-identity set."""
-    from sqlalchemy.dialects.postgresql import JSONB
-
-    if not resolvers or not values:
+    """Match exact values or a literal prefix in resolver-owned inline JSON."""
+    if not resolvers or (not values and prefix is None):
       return ()
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(BlockModel)
-        .where(
-          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
-          sqlalchemy.case(
-            (
-              sqlalchemy.func.pg_input_is_valid(BlockModel.content, "jsonb"),
-              sqlalchemy.cast(BlockModel.content, JSONB)[field].astext,
-            )
-          ).in_(tuple(values)),
-          sqlmodel.col(BlockModel.storage).is_(None),
-        )
-        .order_by(sqlmodel.col(BlockModel.id))
-      )
+    value = _inline_json_text(resolvers, field)
+    matches: list[sqlalchemy.ColumnElement[bool]] = (
+      [value.in_(tuple(values))] if values else []
     )
+    if prefix is not None:
+      matches.append(value.startswith(prefix, autoescape=True))
+    statement = (
+      sqlmodel.select(BlockModel)
+      .where(
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), sqlalchemy.or_(*matches)
+      )
+      .order_by(sqlmodel.col(BlockModel.id))
+    )
+    if lock:
+      statement = statement.with_for_update()
+    return tuple(await self._session.scalars(statement))
 
   async def acquire_transaction_lock(self, namespace: str, *, shared: bool = False) -> None:
     """Serialize an owning use case until its surrounding transaction ends."""
@@ -360,6 +377,7 @@ class RelationRepository:
     *,
     to_ids: typing.Collection[BlockID] | None = None,
     content: str | None = None,
+    content_prefix: str | None = None,
     lock: bool = False,
   ) -> tuple[RelationModel, ...]:
     if not block_ids:
@@ -371,9 +389,59 @@ class RelationRepository:
       statement = statement.where(sqlmodel.col(RelationModel.to_).in_(tuple(to_ids)))
     if content is not None:
       statement = statement.where(RelationModel.content == content)
+    if content_prefix is not None:
+      statement = statement.where(
+        sqlmodel.col(RelationModel.content).startswith(content_prefix, autoescape=True)
+      )
     if lock:
       statement = statement.order_by(sqlmodel.col(RelationModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
+
+  async def get_outgoing_blocks(
+    self,
+    from_ids: typing.Collection[BlockID],
+    content: str,
+    *,
+    target_field: tuple[typing.Collection[str], str, typing.Collection[str]] | None = None,
+    lock: bool = False,
+  ) -> tuple[tuple[RelationModel, BlockModel], ...]:
+    """Read outgoing edges with their targets, optionally matching inline JSON values."""
+    if not from_ids:
+      return ()
+    statement = (
+      sqlmodel.select(BlockModel, RelationModel)
+      .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
+      .where(
+        sqlmodel.col(RelationModel.from_).in_(tuple(from_ids)),
+        RelationModel.content == content,
+      )
+    )
+    if target_field is not None:
+      resolvers, field, values = target_field
+      # Large multiget requests still use a single bind parameter for their hrefs.
+      target_values = sqlalchemy.literal(list(values), type_=ARRAY(sqlalchemy.Text()))
+      statement = statement.where(
+        _inline_json_text(resolvers, field) == sqlalchemy.any_(target_values)
+      )
+    if lock:
+      statement = statement.order_by(
+        sqlmodel.col(BlockModel.id), sqlmodel.col(RelationModel.id)
+      ).with_for_update()
+    return tuple((link, block) for block, link in await self._session.execute(statement))
+
+  async def max_outgoing_block_update(
+    self, from_id: BlockID, content: str
+  ) -> datetime | None:
+    """Return the latest target update without transferring any target content."""
+    statement = (
+      sqlalchemy.select(sqlalchemy.func.max(sqlmodel.col(BlockModel.updated_at)))
+      .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
+      .where(
+        sqlmodel.col(RelationModel.from_) == from_id,
+        sqlmodel.col(RelationModel.content) == content,
+      )
+    )
+    return await self._session.scalar(statement)
 
   async def save(self, relation: RelationModel) -> None:
     self._session.add(relation)

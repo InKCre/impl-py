@@ -4,7 +4,6 @@ from tests.database import read_block, read_relations, seed_block, seed_relation
 
 
 import datetime
-import os
 from pathlib import Path
 
 import pytest
@@ -29,10 +28,7 @@ from extensions.memos.family.attachment import AttachmentGraph
 from tests.extensions.runtime_support import publish_extension
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 SEMANTIC_ASSETS = Path(__file__).parents[3] / "assets" / "semantic-content"
 

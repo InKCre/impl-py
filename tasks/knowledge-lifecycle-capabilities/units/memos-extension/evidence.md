@@ -61,7 +61,7 @@ Memos v0.29.1 本身提供 `GET/POST /api/v1/memos/{memo}/comments`；comment re
 
 - Current JWT authenticates InKCre peer deployments; request state has no Memos terminal-user
   principal or PAT owner ([JWT contract](../../../../app/middleware.py#L24-L64)、[middleware gate](../../../../app/middleware.py#L141-L181))。
-  `ClientModel` is a peer deployment, not a Memos user ([model](../../../../app/schemas/client/main.py#L13-L18))。
+  `ClientModel` is a peer deployment, not a Memos user ([model](https://github.com/InKCre/impl-py/blob/304a5c81e2e1086e2d2802a89aa48d74bcdf6d6e/app/schemas/client/main.py#L13-L18))。
 - Blocks and relations have no owner/tenant field ([block](../../../../app/schemas/info_base/block.py#L18-L53)、
   [relation](../../../../app/schemas/info_base/relation.py#L10-L41))。Multi-user Memos therefore needs
   separate identity, token, ownership, visibility and ACL authority; adding endpoints alone is insufficient.
@@ -115,7 +115,7 @@ Memos v0.29.1 本身提供 `GET/POST /api/v1/memos/{memo}/comments`；comment re
 
 ### Graph, resolver and storage
 
-- [`BlockManager.fetchsert`](../../../../app/business/info_base/block.py) uses resolver equality and then
+- [`BlockManager.fetchsert`](https://github.com/InKCre/impl-py/blob/304a5c81e2e1086e2d2802a89aa48d74bcdf6d6e/app/business/info_base/block.py) uses resolver equality and then
   performs synchronous embedding work in the caller's session。Default resolver equality is
   `(resolver, content)`，which would merge two independently-created identical memos；backend create
   must not use content dedup as identity。

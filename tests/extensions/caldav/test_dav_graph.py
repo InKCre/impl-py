@@ -1,0 +1,859 @@
+"""HTTP/graph integration protects conditional writes and native DAV round trips."""
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from typing import Any
+from uuid import uuid4
+import xml.etree.ElementTree as ET
+
+import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+
+from app.engine import ASYNC_DB_ENGINE
+from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.business.info_base.resolver import ResolverManager
+from extensions.caldav import Extension
+from extensions.caldav.schema import CALENDAR, GraphContent
+from tests.extensions.runtime_support import publish_extension
+
+pytestmark = pytest.mark.database
+
+PASSWORD = "caldav-integration-test-" + uuid4().hex
+
+
+@pytest.fixture
+def dav():
+  published = publish_extension(
+    Extension, {"password": PASSWORD}, persist_config=True, raise_server_exceptions=False
+  )
+  with published.client as client:
+    client.auth = ("inkcre", PASSWORD)
+    try:
+      yield client
+    finally:
+      assert client.portal is not None
+      client.portal.call(ASYNC_DB_ENGINE.dispose)
+      published.unpublish()
+
+
+def calendar(summary="InKCre 测试"):
+  return "\r\n".join(
+    [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//InKCre//DAV integration//EN",
+      "BEGIN:VEVENT",
+      "UID:inkcre-roundtrip",
+      "DTSTAMP:20261020T000000Z",
+      "DTSTART:20261020T010000Z",
+      "DTEND:20261020T020000Z",
+      "RRULE:FREQ=DAILY;COUNT=3",
+      f"SUMMARY:{summary}",
+      "X-INKCRE-TEST:preserved",
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:-PT15M",
+      "DESCRIPTION:提醒",
+      "END:VALARM",
+      "END:VEVENT",
+      "BEGIN:VEVENT",
+      "UID:inkcre-roundtrip",
+      "DTSTAMP:20261020T000000Z",
+      "RECURRENCE-ID:20261021T010000Z",
+      "DTSTART:20261021T030000Z",
+      "DTEND:20261021T040000Z",
+      "SUMMARY:单次例外",
+      "END:VEVENT",
+      "END:VCALENDAR",
+      "",
+    ]
+  )
+
+
+def create_calendar(client):
+  path = f"/caldav/inkcre/test-{uuid4().hex}/"
+  response = client.request("MKCALENDAR", path)
+  assert response.status_code == 201, response.text
+  return path
+
+
+def test_native_roundtrip_graph_conflicts_and_sync_recovery(dav):
+  response = dav.request("PROPFIND", "/caldav/", headers={"Depth": "1"})
+  assert response.status_code == 207, response.text
+  path = create_calendar(dav)
+  resource = path + "event.ics"
+  try:
+    response = dav.put(
+      resource, content=calendar().encode(), headers={"If-None-Match": "*"}
+    )
+    assert response.status_code == 201, response.text
+    old_etag = response.headers["etag"]
+    stored = dav.get(resource)
+    assert stored.status_code == 200
+    for fact in (
+      "RRULE:FREQ=DAILY;COUNT=3",
+      "RECURRENCE-ID:",
+      "BEGIN:VALARM",
+      "X-INKCRE-TEST:preserved",
+      "单次例外",
+    ):
+      assert fact in stored.text
+
+    async def read_info_base():
+      from extensions.caldav.graph import DAVGraph
+
+      async with graph_uow() as uow:
+        graph = DAVGraph(uow)
+        await graph.load()
+        root_id = (
+          graph.collections[path.removeprefix("/caldav/").strip("/")]
+          .items["event.ics"]
+          .block_id
+        )
+        assert root_id is not None
+        root = await uow.blocks.get(root_id)
+        assert root is not None
+        resolver = ResolverManager.get(root)
+        return await resolver.get_label(), await resolver.get_text()
+
+    assert dav.portal is not None
+    label, text = dav.portal.call(read_info_base)
+    assert "InKCre 测试" in label and "X-INKCRE-TEST:preserved" in text
+
+    barrier = Barrier(2)
+
+    def update(summary):
+      barrier.wait()
+      return dav.put(
+        resource, content=calendar(summary).encode(), headers={"If-Match": old_etag}
+      ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+      statuses = list(pool.map(update, ("并发甲", "并发乙")))
+    assert sorted(statuses) == [204, 412]
+    assert dav.put(resource, content=calendar().encode()).status_code == 412
+
+    report = (
+      '<D:sync-collection xmlns:D="DAV:"><D:sync-token/>'
+      "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+      "</D:sync-collection>"
+    )
+    initial = dav.request("REPORT", path, content=report)
+    assert initial.status_code == 207
+    token = ET.fromstring(initial.content).findtext("{DAV:}sync-token")
+    assert token
+    same_report = report.replace("<D:sync-token/>", f"<D:sync-token>{token}</D:sync-token>")
+    same = dav.request("REPORT", path, content=same_report)
+    assert not ET.fromstring(same.content).findall("{DAV:}response")
+    assert dav.delete(
+      resource, headers={"If-Match": dav.get(resource).headers["etag"]}
+    ).is_success
+    expired = dav.request("REPORT", path, content=same_report)
+    assert expired.status_code == 403 and "valid-sync-token" in expired.text
+    rescan = dav.request("PROPFIND", path, headers={"Depth": "1"})
+    assert "event.ics" not in rescan.text
+    assert dav.get(resource).status_code == 404
+  finally:
+    dav.delete(path)
+
+
+def test_commit_failure_rolls_back_and_never_reports_success(dav):
+  path = create_calendar(dav)
+  resource = path + "rollback.ics"
+  try:
+    assert (
+      dav.put(
+        resource, content=calendar().encode(), headers={"If-None-Match": "*"}
+      ).status_code
+      == 201
+    )
+    original = dav.get(resource)
+
+    def fail_commit(session):
+      # Only fail the mutation transaction, after it has flushed changed content.
+      if session.info.get("caldav_test_mutated"):
+        raise RuntimeError("injected commit failure")
+
+    def record_write(session, flush_context):
+      session.info["caldav_test_mutated"] = True
+
+    event.listen(Session, "after_flush", record_write)
+    event.listen(Session, "before_commit", fail_commit)
+    try:
+      failed = dav.put(
+        resource,
+        content=calendar("不应保存").encode(),
+        headers={"If-Match": original.headers["etag"]},
+      )
+      assert failed.status_code == 500
+    finally:
+      event.remove(Session, "after_flush", record_write)
+      event.remove(Session, "before_commit", fail_commit)
+    restored = dav.get(resource)
+    assert restored.text == original.text
+    assert restored.headers["etag"] == original.headers["etag"]
+  finally:
+    dav.delete(path)
+
+
+def test_tasks_contacts_and_credential_revocation(dav):
+  from inkcre_core.schemas.extension import ExtensionModel
+  from tests.database import TestSession
+
+  task_path = f"/caldav/inkcre/tasks/{uuid4().hex}.ics"
+  contact_path = f"/caldav/inkcre/contacts/{uuid4().hex}.vcf"
+  task = "\r\n".join(
+    [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//InKCre//test//EN",
+      "BEGIN:VTODO",
+      f"UID:{uuid4()}",
+      "DTSTAMP:20261020T000000Z",
+      "SUMMARY:测试子任务",
+      "DUE:20261021T080000Z",
+      "RELATED-TO;RELTYPE=PARENT:test-parent",
+      "STATUS:COMPLETED",
+      "PERCENT-COMPLETE:100",
+      "COMPLETED:20261020T090000Z",
+      "X-APPLE-SORT-ORDER:42",
+      "END:VTODO",
+      "END:VCALENDAR",
+      "",
+    ]
+  )
+  contact = "\r\n".join(
+    [
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      f"UID:{uuid4()}",
+      "FN:InKCre 测试联系人",
+      "N:测试;联系人;;;",
+      "TEL;TYPE=CELL:+8613800000000",
+      "TEL;TYPE=WORK:+8613900000000",
+      "EMAIL:caldav-test@example.invalid",
+      "ADR;TYPE=HOME:;;测试地址;上海;;;中国",
+      "NOTE:保留备注",
+      "PHOTO;ENCODING=b;TYPE=PNG:aGVsbG8=",
+      "X-INKCRE-TEST:kept",
+      "END:VCARD",
+      "",
+    ]
+  )
+  try:
+    for path, text in ((task_path, task), (contact_path, contact)):
+      response = dav.put(path, content=text.encode(), headers={"If-None-Match": "*"})
+      assert response.status_code == 201, response.text
+    saved_task = dav.get(task_path).text
+    assert (
+      "STATUS:COMPLETED" in saved_task
+      and "RELATED-TO;RELTYPE=PARENT:test-parent" in saved_task
+    )
+    assert "X-APPLE-SORT-ORDER:42" in saved_task
+    saved_contact = dav.get(contact_path).text
+    for value in ("+8613800000000", "+8613900000000", "保留备注", "PHOTO", "X-INKCRE-TEST"):
+      assert value in saved_contact
+    with TestSession() as session:
+      installed = session.get(ExtensionModel, "inkcre/caldav")
+      assert installed
+      installed.config = {"password": None}
+      session.add(installed)
+      session.commit()
+    assert dav.get(task_path).status_code == 401
+  finally:
+    with TestSession() as session:
+      installed = session.get(ExtensionModel, "inkcre/caldav")
+      assert installed
+      installed.config = {"password": PASSWORD}
+      session.add(installed)
+      session.commit()
+    dav.delete(task_path)
+    dav.delete(contact_path)
+  Extension.unpublish()
+  assert dav.get("/caldav/").status_code == 404
+
+
+def test_move_rejects_stale_source_and_retains_graph_identity(dav):
+  path = create_calendar(dav)
+  source, target = path + "source.ics", path + "target.ics"
+  try:
+    created = dav.put(source, content=calendar().encode(), headers={"If-None-Match": "*"})
+    assert created.status_code == 201
+    changed = dav.put(
+      source,
+      content=calendar("新版本").encode(),
+      headers={"If-Match": created.headers["etag"]},
+    )
+    assert changed.status_code == 204
+    headers = {
+      "Destination": "http://testserver" + target,
+      "If-Match": created.headers["etag"],
+    }
+    assert dav.request("MOVE", source, headers=headers).status_code == 412
+    headers["If-Match"] = changed.headers["etag"]
+    assert dav.request("MOVE", source, headers=headers).status_code == 201
+    assert dav.get(source).status_code == 404
+    assert "新版本" in dav.get(target).text
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("change", ["move", "insert"])
+def test_collection_delete_serializes_direct_peer_membership_writes(
+  dav, monkeypatch, change
+):
+  """Direct graph writes cannot move/add a member under an in-flight DAV deletion."""
+  from threading import Event
+  import anyio
+  import sqlalchemy
+  import sqlmodel
+  from sqlalchemy.exc import OperationalError
+
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from inkcre_core.schemas.info_base.relation import RelationModel
+  from extensions.caldav.graph import DAVGraph
+  from extensions.caldav.schema import COLLECTION, CollectionContent
+  from tests.database import TestSession
+
+  path, other = create_calendar(dav), create_calendar(dav)
+  resource = path + "member.ics"
+  assert (
+    dav.put(
+      resource, content=calendar().encode(), headers={"If-None-Match": "*"}
+    ).status_code
+    == 201
+  )
+  loaded, resume = Event(), Event()
+  prepare_write = DAVGraph.prepare_write
+
+  async def pause_delete(self, method, path, destination):
+    await prepare_write(self, method, path, destination)
+    if method == "DELETE":
+      loaded.set()
+      await anyio.to_thread.run_sync(resume.wait)
+
+  monkeypatch.setattr(DAVGraph, "prepare_write", pause_delete)
+  try:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+      deletion = pool.submit(dav.delete, path)
+      assert loaded.wait(10)
+      try:
+        with TestSession() as session:
+          collections = {
+            CollectionContent.model_validate_json(b.content).path: b.id
+            for b in session.exec(
+              sqlmodel.select(BlockModel).where(BlockModel.resolver == COLLECTION)
+            ).all()
+          }
+          source_id = collections[path.removeprefix("/caldav/").strip("/")]
+          target_id = collections[other.removeprefix("/caldav/").strip("/")]
+          assert source_id is not None and target_id is not None
+          member = session.exec(
+            sqlmodel.select(RelationModel).where(
+              RelationModel.from_ == source_id, RelationModel.content == "member"
+            )
+          ).one()
+          session.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '150ms'"))
+          with pytest.raises(OperationalError) as failed:
+            if change == "move":
+              member.from_ = target_id
+              session.add(member)
+            else:
+              item = BlockModel(
+                resolver=CALENDAR,
+                content=GraphContent(
+                  href="new.ics", remainder=calendar("并发新增")
+                ).model_dump_json(),
+              )
+              session.add(item)
+              session.flush()
+              session.add(RelationModel(from_=source_id, to_=item.id, content="member"))
+            session.flush()
+          assert getattr(failed.value.orig, "sqlstate", None) == "55P03"
+          session.rollback()
+      finally:
+        resume.set()
+      assert deletion.result(10).is_success
+    assert (
+      dav.request("PROPFIND", "/caldav/inkcre/", headers={"Depth": "1"}).status_code == 207
+    )
+  finally:
+    resume.set()
+    monkeypatch.setattr(DAVGraph, "prepare_write", prepare_write)
+    dav.delete(path)
+    dav.delete(other)
+
+
+@pytest.fixture
+def nextcloud(dav, monkeypatch, job_execution):
+  from types import SimpleNamespace
+  from unittest.mock import AsyncMock
+
+  import httpx
+
+  from app.business.extension import EXTENSION_HOST
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.schemas.extension import ExtensionModel
+  from extensions.caldav.writeback import NextcloudWriteback
+  from tests.database import TestSession
+
+  monkeypatch.setitem(EXTENSION_HOST.running, "inkcre/caldav", object())
+  monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_USERNAME", "nextcloud-test")
+  monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_PASSWORD", "nextcloud-test-only")
+  monkeypatch.setattr(JobManager, "notify_worker", AsyncMock())
+  remote = "https://nextcloud.invalid/remote.php/dav/calendars/test/original/"
+  calls = []
+  responses: list[tuple[int, str | None] | Callable[[httpx.Request], httpx.Response]] = []
+
+  def respond(request: httpx.Request) -> httpx.Response:
+    calls.append(request)
+    assert responses, "An unexpected HTTP request reached Nextcloud"
+    response = responses.pop(0)
+    if callable(response):
+      return response(request)
+    status, etag = response
+    return httpx.Response(status, headers={"ETag": etag} if etag else {})
+
+  async_client = httpx.AsyncClient
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    lambda **kwargs: async_client(transport=httpx.MockTransport(respond), **kwargs),
+  )
+
+  def configure(local=None):
+    with TestSession() as session:
+      extension = session.get(ExtensionModel, "inkcre/caldav")
+      assert extension is not None
+      config: dict[str, Any] = {"password": PASSWORD}
+      if local:
+        config["nextcloud_writeback"] = {"collections": {local: remote}}
+      extension.config = config
+      session.commit()
+
+  def jobs():
+    assert dav.portal is not None
+    rows, _ = dav.portal.call(
+      lambda: JobManager.list_jobs(limit=100, type_=NextcloudWriteback.type)
+    )
+    return rows
+
+  def run(job):
+    assert dav.portal is not None and job.id is not None
+    assert dav.portal.call(JobManager.run, job.id)
+    result = dav.portal.call(JobManager.get, job.id)
+    assert result is not None
+    return result
+
+  return SimpleNamespace(
+    remote=remote, configure=configure, calls=calls, responses=responses, jobs=jobs, run=run
+  )
+
+
+def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextcloud):
+  from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
+  from extensions.caldav.schema import NextcloudResource
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  local = path.removeprefix("/caldav/").strip("/")
+  href = "original@nextcloud.ics"
+  resource = path + href
+  try:
+    count = len(nextcloud.jobs())
+    assert (
+      dav.put(resource, content=calendar(), headers={"If-None-Match": "*"}).status_code
+      == 201
+    )
+    assert len(nextcloud.jobs()) == count
+    assert not nextcloud.calls
+
+    async def seed():
+      async with graph_uow() as uow:
+        graph = DAVGraph(uow)
+        await graph.load()
+        block_id = graph.collections[local].items[href].block_id
+        assert block_id is not None
+        root = await uow.blocks.get(block_id)
+        assert root is not None
+        envelope = GraphContent.model_validate_json(root.content)
+        envelope.nextcloud = NextcloudResource(
+          collection_path=local, collection_url=nextcloud.remote, href=href, etag='"origin"'
+        )
+        await uow.blocks.edit_block(
+          block_id, content=envelope.model_dump_json(exclude_none=True)
+        )
+
+    assert dav.portal is not None
+    dav.portal.call(seed)
+    nextcloud.configure(local)
+    dav.portal.call(migrate_legacy_graph)
+    assert len(nextcloud.jobs()) == count
+
+    def edit(summary):
+      response = dav.put(
+        resource,
+        content=calendar(summary),
+        headers={"If-Match": dav.get(resource).headers["etag"]},
+      )
+      assert response.status_code == 204, response.text
+      job = nextcloud.jobs()[0]
+      assert job.status == JobStatus.PENDING
+      return job
+
+    first = edit("first")
+    nextcloud.responses.append((204, '"after-first"'))
+    result = nextcloud.run(first)
+    assert result.status == JobStatus.FINISHED
+    assert result.state == {"result": "applied", "etag": '"after-first"'}
+    assert nextcloud.calls[0].url.raw_path.endswith(b"/original/original@nextcloud.ics")
+    assert nextcloud.calls[0].headers["if-match"] == '"origin"'
+    assert "UID:inkcre-roundtrip" in nextcloud.calls[0].content.decode()
+
+    count = len(nextcloud.jobs())
+    renamed = path + "renamed.ics"
+    moved = dav.request(
+      "MOVE",
+      resource,
+      headers={"Destination": renamed, "If-Match": dav.get(resource).headers["etag"]},
+    )
+    assert moved.is_success, moved.text
+    assert dav.get(resource).status_code == 404
+    assert len(nextcloud.jobs()) == count
+    resource = renamed
+    intermediate = edit("intermediate")
+    final = edit("final")
+    assert len(nextcloud.calls) == 1
+    assert nextcloud.run(intermediate).state == {
+      "result": "superseded",
+      "etag": '"after-first"',
+    }
+    nextcloud.responses.append((412, None))
+    conflict = nextcloud.run(final)
+    assert conflict.status == JobStatus.FAILED
+    assert conflict.state["result"] == "conflict"
+    assert nextcloud.calls[1].headers["if-match"] == '"after-first"'
+    assert nextcloud.calls[1].url == nextcloud.calls[0].url
+    assert "SUMMARY:final" in nextcloud.calls[1].content.decode()
+    assert "SUMMARY:final" in dav.get(resource).text
+
+    blocked = nextcloud.run(edit("local after conflict"))
+    assert blocked.status == JobStatus.FAILED
+    assert blocked.state["result"] == "blocked"
+    assert len(nextcloud.calls) == 2
+    count = len(nextcloud.jobs())
+    assert dav.delete(
+      resource, headers={"If-Match": dav.get(resource).headers["etag"]}
+    ).is_success
+    assert len(nextcloud.jobs()) == count
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_creates_conditionally_after_atomic_dav_commit(dav, nextcloud):
+  path = create_calendar(dav)
+  local = path.removeprefix("/caldav/").strip("/")
+  resource = path + "new.ics"
+  nextcloud.configure(local)
+  try:
+    count = len(nextcloud.jobs())
+
+    def fail_after_flush(session, _flush_context):
+      session.info["writeback_dirty"] = True
+
+    def fail_commit(session):
+      if session.info.get("writeback_dirty"):
+        raise RuntimeError("injected failure after flushing graph and writeback")
+
+    event.listen(Session, "after_flush", fail_after_flush)
+    event.listen(Session, "before_commit", fail_commit)
+    try:
+      failed = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+      assert failed.status_code == 500
+    finally:
+      event.remove(Session, "after_flush", fail_after_flush)
+      event.remove(Session, "before_commit", fail_commit)
+    assert dav.get(resource).status_code == 404
+    assert len(nextcloud.jobs()) == count
+    assert not nextcloud.calls
+
+    created = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+    assert created.status_code == 201
+    assert len(nextcloud.jobs()) == count + 1
+    assert not nextcloud.calls
+    nextcloud.responses.append((201, '"new-remote"'))
+    result = nextcloud.run(nextcloud.jobs()[0])
+    assert result.state == {"result": "applied", "etag": '"new-remote"'}
+    assert nextcloud.calls[0].headers["if-none-match"] == "*"
+    assert "if-match" not in nextcloud.calls[0].headers
+    repeated = dav.put(
+      resource, content=calendar(), headers={"If-Match": created.headers["etag"]}
+    )
+    assert repeated.status_code == 204
+    assert len(nextcloud.jobs()) == count + 1
+    assert len(nextcloud.calls) == 1
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_missing_put_etag_requires_verified_readback(dav, nextcloud):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "verify.ics"
+  try:
+
+    def readback(request):
+      assert request.method == "GET"
+      return httpx.Response(
+        200, headers={"ETag": '"verified"'}, content=nextcloud.calls[0].content
+      )
+
+    assert (
+      dav.put(resource, content=calendar(), headers={"If-None-Match": "*"}).status_code
+      == 201
+    )
+    nextcloud.responses.extend([(201, None), readback])
+    assert nextcloud.run(nextcloud.jobs()[0]).state == {
+      "result": "applied",
+      "etag": '"verified"',
+    }
+    assert nextcloud.calls[0].url == nextcloud.calls[1].url
+    assert [request.method for request in nextcloud.calls] == ["PUT", "GET"]
+
+    assert (
+      dav.put(
+        resource,
+        content=calendar("next version"),
+        headers={"If-Match": dav.get(resource).headers["etag"]},
+      ).status_code
+      == 204
+    )
+    nextcloud.responses.extend(
+      [
+        (204, None),
+        lambda _: httpx.Response(200, headers={"ETag": '"someone-else"'}, content=b"other"),
+      ]
+    )
+    failed = nextcloud.run(nextcloud.jobs()[0])
+    assert failed.status == JobStatus.FAILED
+    assert failed.state["result"] == "missing_etag"
+    assert nextcloud.calls[2].headers["if-match"] == '"verified"'
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_never_forwards_source_credentials_on_redirect(dav, nextcloud):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "redirect.ics"
+  try:
+    assert (
+      dav.put(resource, content=calendar(), headers={"If-None-Match": "*"}).status_code
+      == 201
+    )
+    nextcloud.responses.append(
+      lambda _: httpx.Response(
+        307, headers={"Location": "https://unbound.invalid/other.ics"}
+      )
+    )
+    failed = nextcloud.run(nextcloud.jobs()[0])
+    assert failed.status == JobStatus.FAILED
+    assert failed.state["result"] == "http_error"
+    assert failed.state["http_status"] == 307
+    assert len(nextcloud.calls) == 1
+    request = nextcloud.calls[0]
+    assert request.url.host == "nextcloud.invalid"
+    assert request.headers["authorization"].startswith("Basic ")
+  finally:
+    dav.delete(path)
+
+
+def test_reports_and_sync_follow_cross_collection_move(dav):
+  source, destination, unrelated = (create_calendar(dav) for _ in range(3))
+  source_item = source + "same.ics"
+  destination_item = destination + "same.ics"
+  unrelated_item = unrelated + "same.ics"
+
+  def sync(path, token=""):
+    return dav.request(
+      "REPORT",
+      path,
+      content=(
+        '<D:sync-collection xmlns:D="DAV:">'
+        f"<D:sync-token>{token}</D:sync-token>"
+        "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+        "</D:sync-collection>"
+      ),
+    )
+
+  try:
+    for path, summary in (
+      (source_item, "moving"),
+      (destination_item, "overwritten"),
+      (unrelated_item, "unrelated"),
+    ):
+      response = dav.put(path, content=calendar(summary), headers={"If-None-Match": "*"})
+      assert response.status_code == 201, response.text
+    token_by_path = {}
+    for path in (source, destination, unrelated):
+      initial = sync(path)
+      assert initial.status_code == 207, initial.text
+      token_by_path[path] = ET.fromstring(initial.content).findtext("{DAV:}sync-token")
+      assert token_by_path[path]
+    etag = dav.get(source_item).headers["etag"]
+    moved = dav.request(
+      "MOVE",
+      source_item,
+      headers={
+        "Destination": "http://testserver" + destination_item,
+        "If-Match": etag,
+        "Overwrite": "T",
+      },
+    )
+    assert moved.status_code == 204, moved.text
+    assert dav.get(source_item).status_code == 404
+    assert dav.get(destination_item).headers["etag"] == etag
+    assert "unrelated" in dav.get(unrelated_item).text
+
+    for path in (source, destination):
+      stale = sync(path, token_by_path[path])
+      assert stale.status_code == 403 and "valid-sync-token" in stale.text
+    unchanged = sync(unrelated, token_by_path[unrelated])
+    assert unchanged.status_code == 207
+    assert not ET.fromstring(unchanged.content).findall("{DAV:}response")
+
+    multiget = dav.request(
+      "REPORT",
+      destination,
+      content=(
+        '<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+        "<D:prop><D:getetag/><C:calendar-data/></D:prop>"
+        f"<D:href>{destination_item}</D:href>"
+        f"<D:href>{destination}missing.ics</D:href>"
+        f"<D:href>{unrelated_item}</D:href>"
+        "</C:calendar-multiget>"
+      ),
+    )
+    assert multiget.status_code == 207, multiget.text
+    root = ET.fromstring(multiget.content)
+    for item in root.findall("{DAV:}response"):
+      href = item.findtext("{DAV:}href")
+      if href == destination_item:
+        assert item.findtext(".//{DAV:}getetag") == etag
+        data = item.findtext(".//{urn:ietf:params:xml:ns:caldav}calendar-data")
+        assert data and "moving" in data
+      else:
+        assert item.findtext(".//{DAV:}getetag") is None
+    assert root.findtext(".//{DAV:}getetag") == etag
+    assert "unrelated" not in multiget.text
+  finally:
+    for path in (source, destination, unrelated):
+      dav.delete(path)
+
+
+def test_reads_use_committed_snapshot_while_put_is_uncommitted(dav, monkeypatch):
+  from threading import Event
+  import anyio
+
+  from extensions.caldav.graph import DAVGraph
+
+  path, other = create_calendar(dav), create_calendar(dav)
+  resource = path + "event.ics"
+  saved, commit = Event(), Event()
+  original_save = DAVGraph.save
+
+  async def pause_before_commit(self):
+    await original_save(self)
+    saved.set()
+    assert await anyio.to_thread.run_sync(commit.wait, 20)
+
+  try:
+    created = dav.put(
+      resource, content=calendar("committed"), headers={"If-None-Match": "*"}
+    )
+    assert created.status_code == 201, created.text
+    etag = created.headers["etag"]
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+      patch.setattr(DAVGraph, "save", pause_before_commit)
+      writer = pool.submit(
+        dav.put, resource, content=calendar("pending"), headers={"If-Match": etag}
+      )
+      try:
+        assert saved.wait(10)
+        discovery = pool.submit(dav.request, "PROPFIND", other, headers={"Depth": "1"})
+        assert discovery.result(5).status_code == 207
+        response = pool.submit(dav.get, resource).result(5)
+        assert response.status_code == 200
+        assert response.headers["etag"] == etag
+        assert "SUMMARY:committed" in response.text
+      finally:
+        commit.set()
+      updated = writer.result(10)
+    assert updated.status_code == 204, updated.text
+    current = dav.get(resource)
+    assert current.status_code == 200
+    assert etag != current.headers["etag"] == updated.headers["etag"]
+    assert "SUMMARY:pending" in current.text
+  finally:
+    dav.delete(path)
+    dav.delete(other)
+
+
+def test_propfind_renders_sync_token_in_discovery_snapshot(dav, monkeypatch):
+  import radicale.app.propfind
+  import sqlmodel
+
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  uid = uuid4().hex
+  initial_text = calendar("before-snapshot").replace("UID:inkcre-roundtrip", f"UID:{uid}")
+  try:
+    created = dav.put(
+      path + "event.ics", content=initial_text, headers={"If-None-Match": "*"}
+    )
+    assert created.status_code == 201, created.text
+    request = '<D:propfind xmlns:D="DAV:"><D:prop><D:sync-token/></D:prop></D:propfind>'
+    original = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert original.status_code == 207
+    token = ET.fromstring(original.content).findtext(".//{DAV:}sync-token")
+    assert token
+    render = radicale.app.propfind.xml_propfind
+
+    def edit_before_render(*args, **kwargs):
+      with TestSession() as session, session.begin():
+        block = session.exec(
+          sqlmodel.select(BlockModel).where(
+            BlockModel.resolver == CALENDAR, sqlmodel.col(BlockModel.content).contains(uid)
+          )
+        ).one()
+        content = GraphContent.model_validate_json(block.content)
+        content.remainder = content.remainder.replace("before-snapshot", "after-snapshot")
+        block.content = content.model_dump_json(exclude_none=True)
+        session.add(block)
+      return render(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+      patch.setattr(radicale.app.propfind, "xml_propfind", edit_before_render)
+      response = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert response.status_code == 207, response.text
+    assert ET.fromstring(response.content).findtext(".//{DAV:}sync-token") == token
+
+    refreshed = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert refreshed.status_code == 207
+    current = ET.fromstring(refreshed.content).findtext(".//{DAV:}sync-token")
+    assert current and current != token
+  finally:
+    dav.delete(path)

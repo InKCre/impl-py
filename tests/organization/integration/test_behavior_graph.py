@@ -3,7 +3,6 @@
 from tests.database import seed_block, seed_blocks, seed_relation
 
 
-import os
 import uuid
 
 import pytest
@@ -24,10 +23,7 @@ from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockForm
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 
 def _cleanup(block_ids: list[int]) -> None:
