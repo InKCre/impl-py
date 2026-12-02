@@ -13,7 +13,7 @@
 ## 三层对象
 
 - `source type`：registered class/capability identity；
-- `source instance`：持久 config、long-lived state、optional Storage 与 lazy Block anchor；
+- `source instance`：持久 config、long-lived state、optional Storage 与创建时绑定的 Block anchor；
 - `Job`：global one-shot command envelope；Source handlers 只拥有 collect/backfill parameters 与 execution。
 
 不要把配置、cursor 或 execution progress 混到同一层。
@@ -49,7 +49,8 @@ manual path 一致。
 
 - Source 负责 native fetch/adapter/policy，可以产生 graph form 或调用 owning repository/application service。
 - 新采集用例组合 SourceUnitOfWork 的 graph、sources、configuration；source 不复制通用 persistence。
-- ensure_block_async／resolve_writable_storage_async 接受必需的 SourceUnitOfWork；anchor、graph 与 cursor 按用例共同提交，不接受 raw session。
+- 需要 Source 关系的用例通过 `ensure_block_async` 取用锚点。关系用途见[共享 Source 合同](../../../docs/_shared/20-product-tdd/knowledge-capability-contract.md#source-identity-state-and-jobs)。
+- `ensure_block_async` 和 `resolve_writable_storage_async` 接受 `SourceUnitOfWork`。锚点变更、图写入与 cursor 按用例共同提交。
 - `collect()` 不吞异常或假装成功。Unit 自己定义 per-item transaction、accepted partial effects 与 state advance。
 - Collection 不调用 organization hook。Organization 是独立 lifecycle，不得重新塞回 Source command。
 
