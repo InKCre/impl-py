@@ -761,6 +761,55 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
       dav.delete(path)
 
 
+def test_reads_use_committed_snapshot_while_put_is_uncommitted(dav, monkeypatch):
+  from threading import Event
+  import anyio
+
+  from extensions.caldav.graph import DAVGraph
+
+  path, other = create_calendar(dav), create_calendar(dav)
+  resource = path + "event.ics"
+  saved, commit = Event(), Event()
+  original_save = DAVGraph.save
+
+  async def pause_before_commit(self):
+    await original_save(self)
+    saved.set()
+    assert await anyio.to_thread.run_sync(commit.wait, 20)
+
+  try:
+    created = dav.put(
+      resource, content=calendar("committed"), headers={"If-None-Match": "*"}
+    )
+    assert created.status_code == 201, created.text
+    etag = created.headers["etag"]
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+      patch.setattr(DAVGraph, "save", pause_before_commit)
+      writer = pool.submit(
+        dav.put, resource, content=calendar("pending"), headers={"If-Match": etag}
+      )
+      try:
+        assert saved.wait(10)
+        discovery = pool.submit(dav.request, "PROPFIND", other, headers={"Depth": "1"})
+        assert discovery.result(5).status_code == 207
+        response = pool.submit(dav.get, resource).result(5)
+        assert response.status_code == 200
+        assert response.headers["etag"] == etag
+        assert "SUMMARY:committed" in response.text
+      finally:
+        commit.set()
+      updated = writer.result(10)
+    assert updated.status_code == 204, updated.text
+    current = dav.get(resource)
+    assert current.status_code == 200
+    assert etag != current.headers["etag"] == updated.headers["etag"]
+    assert "SUMMARY:pending" in current.text
+  finally:
+    dav.delete(path)
+    dav.delete(other)
+
+
 def test_propfind_renders_sync_token_in_discovery_snapshot(dav, monkeypatch):
   import radicale.app.propfind
   import sqlmodel
