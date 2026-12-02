@@ -404,7 +404,8 @@ async def dav_transaction(mode: str, *, writeback_enabled: bool = False):
     else graph_uow(repeatable_read=mode == "r")
   )
   async with scope as uow:
-    await uow.blocks.acquire_transaction_lock("extensions.caldav.v1", shared=mode == "r")
+    if mode == "w":
+      await uow.blocks.acquire_transaction_lock("extensions.caldav.v1")
     graph = DAVGraph(uow, writable=mode == "w")
     yield graph
     if graph.changed:
