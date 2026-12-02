@@ -4,6 +4,18 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.12.0 - 2026-12-02
+
+### Added
+
+- 图关系读取支持在 PostgreSQL 内检查成员的旧格式和指向集合外的引用。 (#dav-member-repair-probe)
+- 支持从发布者的 GitHub Release 安装并恢复选定的 Python 扩展，同时保留已有 Registry 选择。 (#github-extension-distribution)
+
+### Changed
+
+- Source 开发指南对齐当前锚点创建时机及采集扩展按用途写入 Source 关系的合同。 (#source-anchor-guide)
+
+
 ## 0.11.0 - 2026-12-02
 
 ### Added
