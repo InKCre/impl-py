@@ -363,6 +363,28 @@ class DAVGraph:
     await self._save_block(
       collection.block_id, COLLECTION, collection.content.model_dump_json()
     )
+    remainder, incoming = extract(resource.content.text)
+    original = (
+      self.original.get(resource.block_id) if resource.block_id is not None else None
+    )
+    # Radicale rejects UID changes for existing resources. With known v2 members
+    # and links resolved within the collection, only the edited properties change.
+    if (
+      original is not None
+      and original[0] in (CALENDAR, CONTACT)
+      and not any(prop.link.representation == "reference" for prop in incoming)
+      and not await self.uow.relations.has_member_migration_or_external_link(
+        collection.block_id,
+        MEMBER,
+        legacy_resolvers=LEGACY_RESOURCES,
+        link_prefix=PROPERTY_PREFIX,
+        link_match=("representation", "reference"),
+      )
+    ):
+      block_id = await self._save_resource_root(resource, remainder)
+      await self._save_properties(block_id, incoming, {})
+      return
+
     members = await self._put_member_roots(collection)
     legacy = [
       (link, block)
@@ -388,8 +410,10 @@ class DAVGraph:
     fields = []
     new_resource = resource.block_id is None
     for item in resources:
-      remainder, properties = extract(item.content.text)
-      item.block_id = await self._save_resource_root(item, remainder)
+      item_remainder, properties = (
+        (remainder, incoming) if item is resource else extract(item.content.text)
+      )
+      item.block_id = await self._save_resource_root(item, item_remainder)
       fields.append((item.block_id, properties))
 
     uids: dict[str, list[int]] = {}

@@ -313,6 +313,53 @@ def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
     dav.delete(path)
 
 
+def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch):
+  path = create_calendar(dav)
+  parent_uid, child_uid, own_uid = (uuid4().hex for _ in range(3))
+  own_path = path + "complete.ics"
+  create = {"If-None-Match": "*"}
+  try:
+    assert (
+      dav.put(path + "parent.ics", content=task(parent_uid), headers=create).status_code
+      == 201
+    )
+    child_path = path + "child.ics"
+    assert (
+      dav.put(child_path, content=task(child_uid, parent_uid), headers=create).status_code
+      == 201
+    )
+    old = dav.put(own_path, content=task(own_uid), headers=create)
+    assert old.status_code == 201
+    _, child_fields, _ = dav.portal.call(resource_graph, child_path)
+    reference = next(p.relation for p in child_fields if p.field.link.name == "RELATED-TO")
+
+    async def reject_collection_read(*args):
+      pytest.fail("Completing an existing task loaded the whole membership")
+
+    with monkeypatch.context() as patch:
+      patch.setattr(DAVGraph, "_put_member_roots", reject_collection_read)
+      completed = task(own_uid).replace(
+        "END:VTODO", "STATUS:COMPLETED\r\nCOMPLETED:20261202T101307Z\r\nEND:VTODO"
+      )
+      response = dav.put(
+        own_path, content=completed, headers={"If-Match": old.headers["etag"]}
+      )
+      assert response.status_code == 204
+
+    downloaded = dav.get(own_path)
+    assert downloaded.status_code == 200
+    assert downloaded.headers["etag"] == response.headers["etag"]
+    assert downloaded.headers["etag"] != old.headers["etag"]
+    assert "STATUS:COMPLETED" in downloaded.text
+    _, fields_after, _ = dav.portal.call(resource_graph, child_path)
+    reference_after = next(
+      p.relation for p in fields_after if p.field.link.name == "RELATED-TO"
+    )
+    assert (reference_after.id, reference_after.to_) == (reference.id, reference.to_)
+  finally:
+    dav.delete(path)
+
+
 @pytest.mark.parametrize("lock", [False, True])
 def test_dependency_reads_are_batched_and_write_locks_are_ordered(
   dav, application_core_scope, lock

@@ -443,6 +443,45 @@ class RelationRepository:
     )
     return await self._session.scalar(statement)
 
+  async def has_member_migration_or_external_link(
+    self,
+    from_id: BlockID,
+    membership: str,
+    *,
+    legacy_resolvers: typing.Collection[str],
+    link_prefix: str,
+    link_match: tuple[str, str],
+  ) -> bool:
+    """Check for legacy members or matching links that point outside the membership."""
+    members = (
+      sqlmodel.select(sqlmodel.col(RelationModel.to_).label("id"))
+      .where(RelationModel.from_ == from_id, RelationModel.content == membership)
+      .cte("members")
+    )
+    member_ids = sqlalchemy.select(members.c.id)
+    legacy = sqlmodel.select(BlockModel.id).where(
+      sqlmodel.col(BlockModel.id).in_(member_ids),
+      sqlmodel.col(BlockModel.resolver).in_(tuple(legacy_resolvers)),
+    )
+    content = sqlmodel.col(RelationModel.content)
+    payload = sqlalchemy.case(
+      (
+        content.startswith(link_prefix, autoescape=True),
+        sqlalchemy.func.substr(content, len(link_prefix) + 1),
+      )
+    )
+    field, value = link_match
+    external = sqlmodel.select(RelationModel.id).where(
+      sqlmodel.col(RelationModel.from_).in_(member_ids),
+      sqlmodel.col(RelationModel.to_).not_in(member_ids),
+      sqlalchemy.cast(payload, JSONB)[field].astext == value,
+    )
+    return bool(
+      await self._session.scalar(
+        sqlalchemy.select(sqlalchemy.or_(legacy.exists(), external.exists()))
+      )
+    )
+
   async def save(self, relation: RelationModel) -> None:
     self._session.add(relation)
     await self._session.flush()
