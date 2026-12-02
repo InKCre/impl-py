@@ -88,6 +88,23 @@ Opaque cursor 绑定严格版本、工具/分支、完整有效 collection/filte
 另一个条件，不承诺所有数据分布的恒定成本。新增索引采用普通事务内构建，可能阻塞 Block 写入；大库需维护窗口。
 降级只删索引，不删业务数据。
 
+## Source 检索
+
+通过 `query(filters={"resolver":{"eq":"core.source.v1"}})` 找到 Source anchor。新建 Source 的数据库事务自动建立锚点。
+部署迁移同时补齐现存 Source 缺少的锚点，有效绑定保持原 ID。数据库直连调用者可在插入后读回 Source 获得 anchor。
+
+`resolver_methods(blocks=[id])` 在 `external_reads` 中返回具体 Block 的方法和输入 schema。扩展通过注册实现
+`SearchableSource` 的 Source 类型公开参数和行为。首个提供方是 Mail。Resolver 核对实际 `sources.block` 绑定，
+使用当前 Peer 已加载的 Source 能力。PAT 复用 Sink 原有准入；能力发现只访问本地元数据。
+
+`invoke_resolver_methods` 用发现的方法名和参数执行，外部结果直接内联提供。此操作不产生可重放的 Resource URI。
+调用者一次最多选择四个外部读取。普通 Block 读取、索引更新和 Resource 重读不会调用此方法。
+
+在 `query` 的文本分支可同时指定 `modes=["lexical"]` 和最多四个 `source_scopes`。
+每个 scope 含 `block`（anchor ID）和可选 `options`（扩展参数）。`query`、`limit` 由这次调用统一提供。
+默认也查 info-base，`include_info_base=false` 只查选定的 Source。结果在 `source_results` 中按输入顺序返回，
+每个 Source 保留自己的排序、覆盖与错误。普通 `results`、Block filters 和词法排名继续对应 info-base。
+
 ## Content And Resolver Methods
 
 `open_entities` 接收 `block:<id>` / `relation:<id>` 读取 previews。

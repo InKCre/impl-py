@@ -326,15 +326,15 @@ def test_collection_delete_serializes_direct_peer_membership_writes(
     == 201
   )
   loaded, resume = Event(), Event()
-  original_load = DAVGraph.load
+  prepare_write = DAVGraph.prepare_write
 
-  async def pause_delete(self, *, lock=False):
-    await original_load(self, lock=lock)
-    if lock:
+  async def pause_delete(self, method, path, destination):
+    await prepare_write(self, method, path, destination)
+    if method == "DELETE":
       loaded.set()
       await anyio.to_thread.run_sync(resume.wait)
 
-  monkeypatch.setattr(DAVGraph, "load", pause_delete)
+  monkeypatch.setattr(DAVGraph, "prepare_write", pause_delete)
   try:
     with ThreadPoolExecutor(max_workers=1) as pool:
       deletion = pool.submit(dav.delete, path)
@@ -381,7 +381,7 @@ def test_collection_delete_serializes_direct_peer_membership_writes(
     )
   finally:
     resume.set()
-    monkeypatch.setattr(DAVGraph, "load", original_load)
+    monkeypatch.setattr(DAVGraph, "prepare_write", prepare_write)
     dav.delete(path)
     dav.delete(other)
 
@@ -674,5 +674,137 @@ def test_nextcloud_never_forwards_source_credentials_on_redirect(dav, nextcloud)
     request = nextcloud.calls[0]
     assert request.url.host == "nextcloud.invalid"
     assert request.headers["authorization"].startswith("Basic ")
+  finally:
+    dav.delete(path)
+
+
+def test_reports_and_sync_follow_cross_collection_move(dav):
+  source, destination, unrelated = (create_calendar(dav) for _ in range(3))
+  source_item = source + "same.ics"
+  destination_item = destination + "same.ics"
+  unrelated_item = unrelated + "same.ics"
+
+  def sync(path, token=""):
+    return dav.request(
+      "REPORT",
+      path,
+      content=(
+        '<D:sync-collection xmlns:D="DAV:">'
+        f"<D:sync-token>{token}</D:sync-token>"
+        "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+        "</D:sync-collection>"
+      ),
+    )
+
+  try:
+    for path, summary in (
+      (source_item, "moving"),
+      (destination_item, "overwritten"),
+      (unrelated_item, "unrelated"),
+    ):
+      response = dav.put(path, content=calendar(summary), headers={"If-None-Match": "*"})
+      assert response.status_code == 201, response.text
+    token_by_path = {}
+    for path in (source, destination, unrelated):
+      initial = sync(path)
+      assert initial.status_code == 207, initial.text
+      token_by_path[path] = ET.fromstring(initial.content).findtext("{DAV:}sync-token")
+      assert token_by_path[path]
+    etag = dav.get(source_item).headers["etag"]
+    moved = dav.request(
+      "MOVE",
+      source_item,
+      headers={
+        "Destination": "http://testserver" + destination_item,
+        "If-Match": etag,
+        "Overwrite": "T",
+      },
+    )
+    assert moved.status_code == 204, moved.text
+    assert dav.get(source_item).status_code == 404
+    assert dav.get(destination_item).headers["etag"] == etag
+    assert "unrelated" in dav.get(unrelated_item).text
+
+    for path in (source, destination):
+      stale = sync(path, token_by_path[path])
+      assert stale.status_code == 403 and "valid-sync-token" in stale.text
+    unchanged = sync(unrelated, token_by_path[unrelated])
+    assert unchanged.status_code == 207
+    assert not ET.fromstring(unchanged.content).findall("{DAV:}response")
+
+    multiget = dav.request(
+      "REPORT",
+      destination,
+      content=(
+        '<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+        "<D:prop><D:getetag/><C:calendar-data/></D:prop>"
+        f"<D:href>{destination_item}</D:href>"
+        f"<D:href>{destination}missing.ics</D:href>"
+        f"<D:href>{unrelated_item}</D:href>"
+        "</C:calendar-multiget>"
+      ),
+    )
+    assert multiget.status_code == 207, multiget.text
+    root = ET.fromstring(multiget.content)
+    for item in root.findall("{DAV:}response"):
+      href = item.findtext("{DAV:}href")
+      if href == destination_item:
+        assert item.findtext(".//{DAV:}getetag") == etag
+        data = item.findtext(".//{urn:ietf:params:xml:ns:caldav}calendar-data")
+        assert data and "moving" in data
+      else:
+        assert item.findtext(".//{DAV:}getetag") is None
+    assert root.findtext(".//{DAV:}getetag") == etag
+    assert "unrelated" not in multiget.text
+  finally:
+    for path in (source, destination, unrelated):
+      dav.delete(path)
+
+
+def test_propfind_renders_sync_token_in_discovery_snapshot(dav, monkeypatch):
+  import radicale.app.propfind
+  import sqlmodel
+
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  uid = uuid4().hex
+  initial_text = calendar("before-snapshot").replace("UID:inkcre-roundtrip", f"UID:{uid}")
+  try:
+    created = dav.put(
+      path + "event.ics", content=initial_text, headers={"If-None-Match": "*"}
+    )
+    assert created.status_code == 201, created.text
+    request = '<D:propfind xmlns:D="DAV:"><D:prop><D:sync-token/></D:prop></D:propfind>'
+    original = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert original.status_code == 207
+    token = ET.fromstring(original.content).findtext(".//{DAV:}sync-token")
+    assert token
+    render = radicale.app.propfind.xml_propfind
+
+    def edit_before_render(*args, **kwargs):
+      with TestSession() as session, session.begin():
+        block = session.exec(
+          sqlmodel.select(BlockModel).where(
+            BlockModel.resolver == CALENDAR, sqlmodel.col(BlockModel.content).contains(uid)
+          )
+        ).one()
+        content = GraphContent.model_validate_json(block.content)
+        content.remainder = content.remainder.replace("before-snapshot", "after-snapshot")
+        block.content = content.model_dump_json(exclude_none=True)
+        session.add(block)
+      return render(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+      patch.setattr(radicale.app.propfind, "xml_propfind", edit_before_render)
+      response = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert response.status_code == 207, response.text
+    assert ET.fromstring(response.content).findtext(".//{DAV:}sync-token") == token
+
+    refreshed = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})
+    assert refreshed.status_code == 207
+    current = ET.fromstring(refreshed.content).findtext(".//{DAV:}sync-token")
+    assert current and current != token
   finally:
     dav.delete(path)
