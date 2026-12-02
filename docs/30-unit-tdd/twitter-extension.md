@@ -20,7 +20,7 @@ actor 由实际执行本次 Bookmark fetch 的 client 提供。Official 的请�
 
 普通 collect 在 Source 行锁内判断选择范围；若选中主帖但尚无 actor，先退出事务且不写 archive/marker，再解析身份，随后重新加锁并按最新 marker 重算范围。身份等待期间其他 collect 可以推进 marker；最终范围缩为空时不创建账号根或关系。一次页面最多执行一次身份解析。backfill 的 skip/limit 范围不依赖普通 marker，在进入页事务前确定是否需要身份解析。
 
-Core 在创建 Source 时建立 `core.source.v1` anchor。Bookmark collect/backfill 沿用已有绑定，保留历史关系，不补建或刷新 anchor，也不写 Source provenance。SourceModel、Job、行锁、cursor 和诊断承担运行职责。此取舍落实 Twitter 的账号收藏合同，跨 Source 原则由独立议题跟踪。 [Twitter #184](https://github.com/InKCre/impl-py/issues/184) · [Source 创建 #219](https://github.com/InKCre/impl-py/issues/219) · [Source provenance #196](https://github.com/InKCre/impl-py/issues/196)
+Core 在创建 Source 时建立 `core.source.v1` anchor。Bookmark collect/backfill 仅写入账号级书签证据和原生归档数据。已有 Source 绑定与历史关系保持原状。SourceModel、Job、行锁、cursor 和诊断承担运行职责。 [共享 Source 合同](../_shared/20-product-tdd/knowledge-capability-contract.md#source-identity-state-and-jobs) · [Twitter #184](https://github.com/InKCre/impl-py/issues/184)
 
 账号使用 `extensions.twitter.user.v1` 原生根；`persist_twitter` 的显式 `user_identities` 在同一 advisory lock 下协调 identity-only `{id}`，不伪造 handle/name，不放宽完整 User 或 Resolver 合同。已有完整资料保留，后续普通 archive submit 可以原地补齐身份根。
 
