@@ -26,6 +26,19 @@ instance 接收已经验证的完整 config。Delete 要求所有 Peer intent �
 
 [`app/business/sink/mcp.py`](../../app/business/sink/mcp.py) 注册对外工具及其输入 schema。批量返回按输入关联；自然 payload 表示成功，单项失败带浅层 `error`。
 
+`system_resources` 通过 owning managers 分页读系统配置实例与运行事实。输出采用字段白名单，
+例如 Telegram Source 的 bot ID/cursor、Job 的生命周期、结果计数和结构化诊断；不转发原始配置、
+任意状态字典、provider 异常文本或敏感值。精确读取使用字符串 ID；Jobs 按 ID 降序，可按 Source、类型和状态过滤。
+`lexical_index_status` 返回全库投影覆盖情况（`coverage.missing`、`coverage.stale`）及手动维护、
+重建和自动维护各自的最新、待执行、运行中 Job。缺失可能来自不支持词法投影的 Resolver。空的本地词法
+查询附上同一过滤范围的 `lexical_index_coverage`。覆盖检查失败时该字段为 `null`。查询和状态读取均不触发维护。
+
+`submit_lexical_maintenance` 由当前 Sink 的 Bearer PAT 授权。单所有者部署接受升级后既有 PAT 获得此工具的有界 Job 提交能力。
+维护和重建可通过 Resolver 读取外部内容或生成缺失内容。
+工具只创建现有 typed 维护或重建 Job，返回持久化的待执行记录；可用 `system_resources` 读取同一 Job 的
+终态、报告和安全诊断。批内失败计入报告，执行失败、超时与取消由 Job 终态标识。原始异常只在运维日志中
+查询。续跑从同种已完成 Job 的报告取得下一个 Block ID，重建沿用首次记录的截止时间。
+
 ## Metadata Discovery
 
 `meta_discover(collection, limit=20, cursor=null)` 返回 `{collection, results, next_cursor}`。

@@ -23,6 +23,16 @@ class ExtensionRepository:
     )
     return tuple(rows)
 
+  async def page(
+    self, limit: int, cursor: str | None
+  ) -> tuple[typing.Sequence[ExtensionModel], str | None]:
+    key = sqlmodel.col(ExtensionModel.name)
+    statement = sqlmodel.select(ExtensionModel).order_by(key).limit(limit + 1)
+    if cursor is not None:
+      statement = statement.where(key > cursor)
+    rows = list(await self._session.scalars(statement))
+    return rows[:limit], rows[limit - 1].name if len(rows) > limit else None
+
   async def get(self, name: str, *, lock: bool = False):
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
     if lock:
@@ -52,16 +62,19 @@ class ExtensionRepository:
     await self._session.delete(row)
 
   async def list_participations(
-    self, peer_id: uuid.UUID
+    self, peer_id: uuid.UUID, *, names: tuple[str, ...] | None = None
   ) -> tuple[tuple[str, ExtensionInstallation], ...]:
     name_column = sqlmodel.col(ExtensionModel.name)
     installations = sqlmodel.col(ExtensionModel.installations)
     key = str(peer_id)
-    rows = await self._session.execute(
+    statement = (
       sqlalchemy.select(name_column, installations[key])
       .where(installations.bool_op("?")(key))
       .order_by(name_column)
     )
+    if names is not None:
+      statement = statement.where(name_column.in_(names))
+    rows = await self._session.execute(statement)
     return tuple((name, installation) for name, installation in rows)
 
   async def get_participation(
