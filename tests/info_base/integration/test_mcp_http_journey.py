@@ -440,9 +440,19 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
           ).status_code == 404
         await SinkManager.enable(sink_id, core.options.peer_id)
+        maintenance_request = {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "method": "tools/call",
+          "params": {
+            "name": "submit_lexical_maintenance",
+            "arguments": {"operation": "maintain"},
+          },
+        }
         async with httpx.AsyncClient() as http:
           for headers in ({}, {"Authorization": "Bearer wrong"}):
-            assert (await http.post(url, headers=headers, json={})).status_code == 401
+            response = await http.post(url, headers=headers, json=maintenance_request)
+            assert response.status_code == 401
         async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as http:
           async with Client(
             streamable_http_client(url, http_client=http), mode="legacy"
@@ -518,15 +528,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             status = await call("lexical_index_status")
             assert status["has_missing_or_stale_projection"] is True
             assert status["coverage"] == {"missing": True, "stale": False}
-            assert status["submission_allowed"] is False
             assert status["maintain"]["job_type_installed"] is True
             assert status["maintain"]["latest"] is None
-            forbidden = await client.call_tool(
-              "submit_lexical_maintenance", {"operation": "maintain"}
-            )
-            assert forbidden.is_error
-            assert forbidden.structured_content["error"]["code"] == "forbidden"
-            assert (await call("lexical_index_status"))["maintain"]["latest"] is None
 
             catalogs = {}
             for collection in ("resolvers", "source_types", "storage_types", "storages"):
@@ -738,26 +741,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert {
                 row["entity"]["id"] for row in response.json()["matches"]
               } == target_ids
-        # A dedicated Sink gives out a different PAT for maintenance.
-        maintainer_pat = uuid.uuid4().hex
-        maintainer = await SinkManager.create(
-          "core.mcp.v1",
-          config={"pat": maintainer_pat, "allow_lexical_maintenance": True},
-        )
-        assert maintainer.id is not None
-        await SinkManager.enable(maintainer.id, core.options.peer_id)
-        maintainer_url = f"{base}/sinks/{maintainer.id}/mcp"
-        async with httpx.AsyncClient() as http:
-          assert (
-            await http.post(
-              maintainer_url, headers={"Authorization": f"Bearer {pat}"}, json={}
-            )
-          ).status_code == 401
-        async with httpx2.AsyncClient(
-          headers={"Authorization": f"Bearer {maintainer_pat}"}
-        ) as http:
+        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as http:
           async with Client(
-            streamable_http_client(maintainer_url, http_client=http), mode="legacy"
+            streamable_http_client(url, http_client=http), mode="legacy"
           ) as client:
 
             async def call(tool, **arguments):
@@ -787,7 +773,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 )
               )
             status = await call("lexical_index_status")
-            assert status["submission_allowed"] is True
             assert status["rebuild"]["job_type_installed"] is False
             unavailable = await client.call_tool(
               "submit_lexical_maintenance", {"operation": "rebuild"}

@@ -33,7 +33,7 @@ instance 接收已经验证的完整 config。Delete 要求所有 Peer intent �
 重建和自动维护各自的最新、待执行、运行中 Job。缺失可能来自不支持词法投影的 Resolver。空的本地词法
 查询附上同一过滤范围的 `lexical_index_coverage`。覆盖检查失败时该字段为 `null`。查询和状态读取均不触发维护。
 
-`submit_lexical_maintenance` 需要在持有相应 PAT 的 Sink 上显式设置 `allow_lexical_maintenance`。
+`submit_lexical_maintenance` 由当前 Sink 的 Bearer PAT 授权。
 工具只创建现有 typed 维护或重建 Job，返回持久化的待执行记录；可用 `system_resources` 读取同一 Job 的
 终态、报告和安全诊断。批内失败计入报告，执行失败、超时与取消由 Job 终态标识。原始异常只在运维日志中
 查询。续跑从同种已完成 Job 的报告取得下一个 Block ID，重建沿用首次记录的截止时间。

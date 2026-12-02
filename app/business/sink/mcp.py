@@ -78,7 +78,6 @@ class MCPSinkConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   pat: str = pydantic.Field(min_length=1)
-  allow_lexical_maintenance: bool = False
 
 
 class _BearerPAT:
@@ -829,8 +828,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     @server.tool(
       name="lexical_index_status",
       description=(
-        "Read global lexical index coverage, this Sink's submission permission, "
-        "and the latest, pending and running maintenance, rebuild and automatic Jobs. "
+        "Read global lexical index coverage and the latest, pending and running "
+        "maintenance, rebuild and automatic Jobs. "
         "Missing projections can include Blocks whose Resolver cannot index them. "
         "Counts describe individual batches. An installed Job type can be queued; "
         "a capable Core worker still has to claim it."
@@ -838,9 +837,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       annotations=_read_annotations(),
     )
     async def lexical_index_status() -> CallToolResult:
-      status = await lexical_job_status()
-      status["submission_allowed"] = self.config.allow_lexical_maintenance
-      return _tool_result(status)
+      return _tool_result(await lexical_job_status())
 
     @server.tool(
       name="submit_lexical_maintenance",
@@ -848,9 +845,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "Submit one bounded lexical index Job. Maintain processes missing or stale "
         "records; rebuild also refreshes existing records and can require external "
         "content reads. Pass continue_from_job to resume a finished batch of the same "
-        "operation. Requires allow_lexical_maintenance on this Sink. Submission only "
-        "creates a pending Job. Inspect its lifecycle, report and diagnostics with "
-        "system_resources collection=jobs and the returned ID."
+        "operation. Submission creates a pending Job. Inspect its lifecycle, report "
+        "and diagnostics with system_resources collection=jobs and the returned ID."
       ),
       annotations=ToolAnnotations(
         read_only_hint=False, idempotent_hint=False, open_world_hint=True
@@ -860,10 +856,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       operation: typing.Literal["maintain", "rebuild"],
       continue_from_job: BigIntID | None = None,
     ) -> CallToolResult:
-      if not self.config.allow_lexical_maintenance:
-        return _tool_result(
-          _error("forbidden", "Lexical maintenance is disabled"), is_error=True
-        )
       job_type = LEXICAL_JOB_TYPES[operation]
       options: dict = {}
       if continue_from_job is not None:

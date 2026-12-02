@@ -119,12 +119,11 @@ An empty local lexical search reports `lexical_index_coverage` for the same Bloc
 global coverage and the most recent, pending and running Jobs for manual maintenance, rebuild and automatic
 maintenance. Some Resolvers cannot produce a projection. The queries only report coverage and Job state.
 
-To let a trusted MCP client submit work, configure a dedicated Sink with its own `pat` and
-`"allow_lexical_maintenance": true`. The default is false. `submit_lexical_maintenance(operation="maintain")`
-queues a bounded batch for missing or stale records. `operation="rebuild"` also refreshes existing records and
-may fetch external content. The returned Job starts as pending. `job_type_installed` confirms that the type
-exists in the database. If it is installed and the Job stays pending, check that a capable Core worker is
-online. When it is missing, check Core bootstrap before resubmitting.
+Clients with the existing Sink PAT can submit bounded batches. Use
+`submit_lexical_maintenance(operation="maintain")` for missing or stale records. `operation="rebuild"` also
+refreshes existing records. Both operations may fetch external content. The returned Job starts as pending.
+`job_type_installed` confirms that the type exists in the database. If it is installed and the Job stays
+pending, check that a capable Core worker is online. When it is missing, check Core bootstrap before resubmitting.
 
 Poll `system_resources` with the returned Job ID. A finished Job's counters and diagnostics describe that
 batch, including failed or unavailable projections. A failed, timed-out or aborted Job reports a separate
