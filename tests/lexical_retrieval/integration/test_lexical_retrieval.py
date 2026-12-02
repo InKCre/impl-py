@@ -1,7 +1,10 @@
 """Real PostgreSQL proof for lexical projection, freshness, and ranking."""
 
+import asyncio
+import datetime
+
 from inkcre_core.business.info_base.services import BlockService
-from tests.database import seed_block
+from tests.database import seed_block, seed_blocks
 
 
 import pytest
@@ -15,11 +18,15 @@ from inkcre_core.business.lexical_retrieval import (
   LEXICAL_REBUILD_JOB_TYPE,
   LexicalRetrievalManager,
 )
+from inkcre_core.business.lexical_retrieval import job as lexical_job
 from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.cron import CronForm
 from inkcre_core.schemas.job import JobModel, JobStatus
-from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
+from inkcre_core.schemas.lexical_retrieval import (
+  LexicalMaintenanceOptions,
+  LexicalProjectionCoverage,
+)
 
 
 pytestmark = pytest.mark.database
@@ -30,7 +37,7 @@ def _reset() -> None:
     db.connection().execute(
       sqlalchemy.text(
         "TRUNCATE TABLE inkcre.block_lexical_records, inkcre.relations, "
-        "inkcre.blocks CASCADE"
+        "inkcre.blocks, inkcre.jobs, inkcre.crons CASCADE"
       )
     )
     db.commit()
@@ -146,6 +153,9 @@ def test_direct_and_cron_created_jobs_share_exact_handler_path(
   )
   cron = async_runner.run(CronManager.create(form))
   assert cron.id is not None
+  assert async_runner.run(CronManager.check()) == 1
+  cron = async_runner.run(CronManager.get(cron.id))
+  assert cron is not None and cron.last_job is not None
   scheduled = async_runner.run(CronManager.run_now(cron.id))
   repeated = async_runner.run(CronManager.run_now(cron.id))
   assert repeated.id != scheduled.id
@@ -161,3 +171,134 @@ def test_direct_and_cron_created_jobs_share_exact_handler_path(
     assert persisted is not None
     assert persisted.status == JobStatus.FINISHED
     assert persisted.state["indexed"] == 1
+
+
+async def _finish_automatic_batch(job_id: int) -> JobModel:
+  async with asyncio.timeout(10):
+    while True:
+      job = await JobManager.get(job_id)
+      assert job is not None
+      if job.status not in (JobStatus.PENDING, JobStatus.RUNNING):
+        assert job.status == JobStatus.FINISHED, job.state
+        return job
+      await asyncio.sleep(0.01)
+
+
+def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
+  async_runner,
+  job_execution,
+  monkeypatch,
+):
+  _reset()
+  register_core_resolvers()
+  monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
+  with TestSession() as db, db.begin():
+    unavailable = seed_blocks(
+      [
+        BlockForm(resolver="unknown.lexical.v1", content="not indexable")
+        for _ in range(101)
+      ],
+      db,
+    )
+  first_unavailable = unavailable[0].id
+  assert first_unavailable is not None
+
+  async def exercise() -> None:
+    await JobManager.sync_job_types()
+    block = await BlockService.create(
+      BlockForm(resolver="core.text.v1", content="ordinary lexical sweep example")
+    )
+    assert not (await LexicalRetrievalManager.retrieve_local("ordinary lexical")).matches
+    assert (await LexicalRetrievalManager.projection_coverage()).missing
+    pending = [
+      job
+      for job in await asyncio.gather(
+        lexical_job.schedule_automatic_lexical_maintenance(),
+        lexical_job.schedule_automatic_lexical_maintenance(),
+      )
+      if job is not None
+    ]
+    assert len(pending) == 1 and pending[0].id is not None
+    first = await _finish_automatic_batch(pending[0].id)
+    assert first.state["unavailable"] == 100
+    assert first.state["next_after_block"] == unavailable[99].id
+
+    followup = await lexical_job.schedule_automatic_lexical_maintenance()
+    assert followup is not None and followup.id is not None
+    finished = await _finish_automatic_batch(followup.id)
+    assert finished.state["next_after_block"] is None
+    assert finished.state["indexed"] == finished.state["unavailable"] == 1
+    indexed = await LexicalRetrievalManager.retrieve_local("ordinary lexical sweep")
+    assert [match.block.id for match in indexed.matches] == [block.id]
+
+    assert block.id is not None
+    await BlockService.edit_block(block.id, content="edited ordinary lexical response")
+    await BlockService.edit_block(
+      first_unavailable, resolver="core.text.v1", content="recoverable lexical text"
+    )
+    assert await LexicalRetrievalManager.projection_coverage() == (
+      LexicalProjectionCoverage(missing=True, stale=True)
+    )
+    restarted = await lexical_job.schedule_automatic_lexical_maintenance()
+    assert restarted is not None and restarted.id is not None
+    await _finish_automatic_batch(restarted.id)
+    updated = await lexical_job.schedule_automatic_lexical_maintenance()
+    assert updated is not None and updated.id is not None
+    await _finish_automatic_batch(updated.id)
+    assert (await LexicalRetrievalManager.retrieve_local("edited ordinary")).matches
+    assert (await LexicalRetrievalManager.retrieve_local("recoverable lexical")).matches
+    assert not (await LexicalRetrievalManager.projection_coverage()).stale
+
+  async_runner.run(exercise())
+
+
+def test_obsolete_projection_does_not_overwrite_concurrent_edit(async_runner, monkeypatch):
+  _reset()
+  register_core_resolvers()
+  block_id = _text("old contents during projection")
+  project = LexicalRetrievalManager._project
+
+  async def project_while_editing(block, *, materialize_missing):
+    projection = await project(block, materialize_missing=materialize_missing)
+    await BlockService.edit_block(block_id, content="current lexical contents")
+    return projection
+
+  with monkeypatch.context() as patch:
+    patch.setattr(LexicalRetrievalManager, "_project", staticmethod(project_while_editing))
+    report = async_runner.run(LexicalRetrievalManager.maintain())
+  assert report.indexed == 0 and report.deferred == 1
+  assert not async_runner.run(
+    LexicalRetrievalManager.retrieve_local("old contents")
+  ).matches
+  assert async_runner.run(LexicalRetrievalManager.maintain()).indexed == 1
+  assert async_runner.run(
+    LexicalRetrievalManager.retrieve_local("current lexical contents")
+  ).matches
+
+
+def test_bounded_rebuild_reuses_cutoff_and_finishes_at_exact_limit(async_runner):
+  _reset()
+  register_core_resolvers()
+  first, second = _text("first existing"), _text("second existing")
+  assert async_runner.run(LexicalRetrievalManager.maintain()).indexed == 2
+  options = LexicalMaintenanceOptions(max_records=1)
+  first_batch = async_runner.run(LexicalRetrievalManager.rebuild(options))
+  assert first_batch.next_after_block == first
+  assert first_batch.rebuild_cutoff is not None
+  _text("created after cutoff")
+  second_batch = async_runner.run(
+    LexicalRetrievalManager.rebuild(
+      options.model_copy(
+        update={
+          "after_block": first,
+          "rebuild_cutoff": first_batch.rebuild_cutoff,
+        }
+      )
+    )
+  )
+  assert second > first
+  assert second_batch.indexed == 1 and second_batch.next_after_block is None
+  assert second_batch.rebuild_cutoff == first_batch.rebuild_cutoff
+  assert not async_runner.run(
+    LexicalRetrievalManager.retrieve_local("created after cutoff")
+  ).matches

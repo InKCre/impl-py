@@ -286,6 +286,13 @@ LEXICAL_MAINTENANCE_PARAMETERS_SCHEMA = {
     "LexicalMaintenanceOptions": {
       "additionalProperties": False,
       "properties": {
+        "after_block": {
+          "default": 0,
+          "minimum": 0,
+          "maximum": 2147483647,
+          "title": "After Block",
+          "type": "integer",
+        },
         "diagnostic_limit": {
           "default": 20,
           "minimum": 0,
@@ -297,6 +304,11 @@ LEXICAL_MAINTENANCE_PARAMETERS_SCHEMA = {
           "minimum": 1,
           "title": "Max Records",
           "type": "integer",
+        },
+        "rebuild_cutoff": {
+          "anyOf": [{"format": "date-time", "type": "string"}, {"type": "null"}],
+          "default": None,
+          "title": "Rebuild Cutoff",
         },
         "scan_page_size": {
           "default": 100,
@@ -411,6 +423,12 @@ BUILTIN_JOB_TYPES = (
     "Rebuild Block lexical records present before invocation.",
     LEXICAL_MAINTENANCE_PARAMETERS_SCHEMA,
     1800,
+  ),
+  JobTypeProfile(
+    "core.feature_retrieval.lexical.maintain_automatic.v1",
+    "Index existing Block content as part of the automatic lexical sweep.",
+    LEXICAL_MAINTENANCE_PARAMETERS_SCHEMA,
+    900,
   ),
   JobTypeProfile(
     "core.semantic_retrieval.maintain.v1",

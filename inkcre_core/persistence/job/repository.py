@@ -1,5 +1,6 @@
 """Session-bound durable Job catalog, claim and terminal writes."""
 
+import datetime
 import typing
 
 import sqlalchemy
@@ -33,6 +34,19 @@ class JobRepository:
 
   async def get_type(self, type_: str) -> JobTypeModel | None:
     return await self._session.get(JobTypeModel, type_)
+
+  async def try_admission_lock(self, name: str) -> bool:
+    return bool(
+      await self._session.scalar(
+        sqlalchemy.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
+        {"name": name},
+      )
+    )
+
+  async def database_now(self) -> datetime.datetime:
+    return (
+      await self._session.execute(sqlmodel.select(sqlalchemy.func.current_timestamp()))
+    ).scalar_one()
 
   async def create(self, job: JobModel) -> JobModel:
     self._session.add(job)

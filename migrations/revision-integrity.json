@@ -17,6 +17,7 @@
     "a1b2c3d4e5f6_add_clients_modify_extensions_enabled.py": "15292a9fcf834474c8453e3d1d9db962962fb5d729bc0b80053615cf71315b96",
     "a8b9c0d1e2f3_add_ai_registry_and_profiles.py": "4c9346dac54e797ba8cb6fa7dfa8604482a114905bea88d3ff71b32fb9da5246",
     "ab95bd82a1c4_embed_extension_installations.py": "4ef09a2bf7bc6ee22a25ae229e997f9091de4bd29e5f45ee8994536cf02ab814",
+    "b59a17259db2_record_source_block_version_for_lexical_.py": "1becc435b71519d40d112230d9cd15fff9593b3e5480b95829f1559046b19060",
     "b8c1d2e3f4a5_native_extension_distribution_cutover.py": "c0527edff210a9646c69de2da01c2877bce4acbc05af969c5bfb8d1a3fd0d3c8",
     "b8f1c2d3e4a5_add_storage_hydration_protocol.py": "87162d8376aaaac7ceb56bbfc1e03eb3e893607b0d51c4a2fd235d9f6201f395",
     "b9c0d1e2f3a4_add_agent_definitions.py": "59529e759610193da3427c5b18e0c9be25e46e5e2419a3237bcf9ef88c263fa3",
