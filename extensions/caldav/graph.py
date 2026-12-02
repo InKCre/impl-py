@@ -1,5 +1,6 @@
 """DAV publication and semantic properties in one graph transaction."""
 
+from collections import Counter
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -40,6 +41,19 @@ RESOURCE_RESOLVERS = (CALENDAR, CONTACT, *LEGACY_RESOURCES)
 class BoundProperty:
   relation: RelationModel
   field: PropertyValue
+
+
+def _property_identity(field: PropertyValue):
+  link = field.link
+  return link.component, link.name, field.value, link.representation
+
+
+def _reference_counts(properties: Iterable[PropertyValue]):
+  return Counter(
+    _property_identity(field)
+    for field in properties
+    if field.link.representation == "reference"
+  )
 
 
 def resource_text(block: BlockModel) -> str:
@@ -363,6 +377,29 @@ class DAVGraph:
     await self._save_block(
       collection.block_id, COLLECTION, collection.content.model_dump_json()
     )
+    remainder, incoming = extract(resource.content.text)
+    # Radicale rejects UID changes for existing resources. If incoming references
+    # can reuse their bound edges and the collection needs no repair, only the
+    # edited resource and its properties can change.
+    if (
+      resource.block_id is not None
+      and self.original[resource.block_id][0] in (CALENDAR, CONTACT)
+      and _reference_counts(incoming)
+      <= _reference_counts(
+        prop.field for prop in self.properties.get(resource.block_id, [])
+      )
+      and not await self.uow.relations.has_member_migration_or_external_link(
+        collection.block_id,
+        MEMBER,
+        legacy_resolvers=LEGACY_RESOURCES,
+        link_prefix=PROPERTY_PREFIX,
+        link_match=("representation", "reference"),
+      )
+    ):
+      block_id = await self._save_resource_root(resource, remainder)
+      await self._save_properties(block_id, incoming, {})
+      return
+
     members = await self._put_member_roots(collection)
     legacy = [
       (link, block)
@@ -388,8 +425,10 @@ class DAVGraph:
     fields = []
     new_resource = resource.block_id is None
     for item in resources:
-      remainder, properties = extract(item.content.text)
-      item.block_id = await self._save_resource_root(item, remainder)
+      item_remainder, properties = (
+        (remainder, incoming) if item is resource else extract(item.content.text)
+      )
+      item.block_id = await self._save_resource_root(item, item_remainder)
       fields.append((item.block_id, properties))
 
     uids: dict[str, list[int]] = {}
@@ -430,17 +469,8 @@ class DAVGraph:
     old = list(self.properties.get(root_id, []))
     for field in properties:
       link = field.link
-      match = next(
-        (
-          p
-          for p in old
-          if p.field.link.component == link.component
-          and p.field.link.name == link.name
-          and p.field.value == field.value
-          and p.field.link.representation == link.representation
-        ),
-        None,
-      )
+      identity = _property_identity(field)
+      match = next((p for p in old if _property_identity(p.field) == identity), None)
       target_id = match.relation.to_ if match else None
       if link.representation == "reference":
         targets = uids.get(field.value, [])
