@@ -86,11 +86,16 @@ class DAVCollection(storage.BaseCollection):
     for href in sorted(self.value.items):
       yield self._item(self.value.items[href])
 
+  def has_uid(self, uid):
+    if self.graph.is_resource_put(self.value):
+      return anyio.from_thread.run(self.graph.has_put_uid, self.value, uid)
+    return super().has_uid(uid)
+
   def upload(self, href, item):
     item.prepare()
-    # Reconcile RELATED-TO against the final membership of the affected collection.
-    anyio.from_thread.run(self.graph.get_items, (self.value,), None)
-    self.graph.changed = True
+    single_put = self.graph.is_resource_put(self.value, href)
+    if not single_put:
+      anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     old = self.value.items.get(href)
     resource = Resource(
       ResourceContent(href=href, text=normalize(item.serialize())),
@@ -98,7 +103,6 @@ class DAVCollection(storage.BaseCollection):
       block_id=old.block_id if old else None,
       nextcloud=old.nextcloud if old else None,
     )
-    self.value.items[href] = resource
     target = writeback_collections.get().get(self.path)
     if self.tag == "VCALENDAR" and target and (not old or old.content != resource.content):
       if old is None:
@@ -112,6 +116,10 @@ class DAVCollection(storage.BaseCollection):
         and binding.collection_url == target
       ):
         self.graph.writeback.append((self.value, resource))
+    self.graph.changed = True
+    self.value.items[href] = resource
+    if single_put:
+      self.graph.put_resource = self.value, resource
     self.value.modified = datetime.now(UTC)
     return self._item(self.value.items[href]), self._item(old) if old else None
 

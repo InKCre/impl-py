@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from itertools import batched
+import json
 
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
@@ -31,7 +32,8 @@ from .schema import (
 )
 
 COLLECTION_RESOLVERS = (COLLECTION, LEGACY_COLLECTION)
-RESOURCE_RESOLVERS = (CALENDAR, CONTACT, LEGACY_CALENDAR, LEGACY_CONTACT)
+LEGACY_RESOURCES = (LEGACY_CALENDAR, LEGACY_CONTACT)
+RESOURCE_RESOLVERS = (CALENDAR, CONTACT, *LEGACY_RESOURCES)
 
 
 @dataclass
@@ -40,14 +42,15 @@ class BoundProperty:
   field: PropertyValue
 
 
+def resource_text(block: BlockModel) -> str:
+  if block.resolver in LEGACY_RESOURCES:
+    return ResourceContent.model_validate_json(block.content).text
+  return GraphContent.model_validate_json(block.content).remainder
+
+
 async def semantic_value(block: BlockModel, uow: GraphUnitOfWork, *, lock=False):
   if block.resolver in RESOURCE_RESOLVERS:
-    text = (
-      ResourceContent.model_validate_json(block.content).text
-      if block.resolver in (LEGACY_CALENDAR, LEGACY_CONTACT)
-      else GraphContent.model_validate_json(block.content).remainder
-    )
-    return resource_uid(text)
+    return resource_uid(resource_text(block))
   if block.storage is None:
     if block.resolver != "core.text.v1":
       raise ValueError("DAV inline property must use the text resolver")
@@ -74,6 +77,10 @@ class DAVGraph:
     self._known_paths: set[str] = set()
     self._complete_members: set[int] = set()
     self._owners: dict[int, int] = {}
+    self._put_path: str | None = None
+    self.put_resource: tuple[Collection, Resource] | None = None
+    self._put_members: tuple[tuple[RelationModel, BlockModel], ...] | None = None
+    self._put_uids: dict[int, str] | None = None
 
   async def load(self, *, lock: bool = False) -> None:
     # Startup promotion also covers withdrawn and never-published records.
@@ -127,6 +134,8 @@ class DAVGraph:
       (path, parent, destination, target_parent),
       prefix=path + "/" if method == "DELETE" and path else None,
     )
+    if method == "PUT" and path not in self.collections:
+      self._put_path = path
     if method == "DELETE" and path in self.collections:
       await self.get_items(
         collection
@@ -145,6 +154,33 @@ class DAVGraph:
       await self.get_items(
         (collection for collection, _ in members), tuple({href for _, href in members})
       )
+
+  def is_resource_put(self, collection: Collection, href: str | None = None) -> bool:
+    if self._put_path is None or not collection.content.props.get("tag"):
+      return False
+    parent, _, basename = self._put_path.rpartition("/")
+    return parent == collection.content.path and (href is None or href == basename)
+
+  async def has_put_uid(self, collection: Collection, uid: str) -> bool:
+    return uid in (await self._put_member_uids(collection)).values()
+
+  async def _put_member_roots(
+    self, collection: Collection
+  ) -> tuple[tuple[RelationModel, BlockModel], ...]:
+    assert collection.block_id is not None
+    if self._put_members is None:
+      self._put_members = await self.uow.relations.get_outgoing_blocks(
+        (collection.block_id,), MEMBER, lock=True
+      )
+    return self._put_members
+
+  async def _put_member_uids(self, collection: Collection) -> dict[int, str]:
+    if self._put_uids is None:
+      self._put_uids = {}
+      for _, block in await self._put_member_roots(collection):
+        assert block.id is not None
+        self._put_uids[block.id] = resource_uid(resource_text(block))
+    return self._put_uids
 
   async def get_items(
     self, collections: Iterable[Collection], hrefs: tuple[str, ...] | None = None
@@ -208,7 +244,7 @@ class DAVGraph:
     for block_id, block in roots.items():
       self.original[block_id] = (block.resolver, block.content)
       nextcloud = None
-      if block.resolver in (LEGACY_CALENDAR, LEGACY_CONTACT):
+      if block.resolver in LEGACY_RESOURCES:
         content = ResourceContent.model_validate_json(block.content)
       else:
         canonical = GraphContent.model_validate_json(block.content)
@@ -262,6 +298,19 @@ class DAVGraph:
     return max(latest, collection.modified) if latest is not None else collection.modified
 
   async def save(self) -> None:
+    if self.put_resource is not None:
+      await self._save_resource_put(*self.put_resource)
+    else:
+      await self._save_collections()
+
+    if self.writeback:
+      from .writeback import enqueue_writeback
+
+      for collection, resource in self.writeback:
+        await enqueue_writeback(self.uow, collection, resource)
+      self.enqueued_writeback = True
+
+  async def _save_collections(self) -> None:
     memberships = set()
     active_collections = set()
     resources = dict(self.resources)
@@ -273,13 +322,7 @@ class DAVGraph:
       active_collections.add(collection.block_id)
       for resource in collection.items.values():
         remainder, _ = extract(resource.content.text)
-        resource.block_id = await self._save_block(
-          resource.block_id,
-          resource.resolver,
-          GraphContent(
-            href=resource.content.href, remainder=remainder, nextcloud=resource.nextcloud
-          ).model_dump_json(exclude_none=True),
-        )
+        resource.block_id = await self._save_resource_root(resource, remainder)
         resources[resource.block_id] = resource
         memberships.add((collection.block_id, resource.block_id))
 
@@ -296,13 +339,7 @@ class DAVGraph:
         scopes[resource.block_id] = uids
     for block_id, resource in resources.items():
       remainder, properties = extract(resource.content.text)
-      await self._save_block(
-        block_id,
-        resource.resolver,
-        GraphContent(
-          href=resource.content.href, remainder=remainder, nextcloud=resource.nextcloud
-        ).model_dump_json(exclude_none=True),
-      )
+      await self._save_resource_root(resource, remainder)
       await self._save_properties(block_id, properties, scopes.get(block_id, {}))
 
     await self.uow.relations.delete_many(
@@ -321,12 +358,73 @@ class DAVGraph:
           content.model_copy(update={"published": False}).model_dump_json(),
         )
 
-    if self.writeback:
-      from .writeback import enqueue_writeback
+  async def _save_resource_put(self, collection: Collection, resource: Resource) -> None:
+    assert collection.block_id is not None
+    await self._save_block(
+      collection.block_id, COLLECTION, collection.content.model_dump_json()
+    )
+    members = await self._put_member_roots(collection)
+    legacy = [
+      (link, block)
+      for link, block in members
+      if block.resolver in LEGACY_RESOURCES and block.id != resource.block_id
+    ]
+    await self._load_resources((block for _, block in legacy), lock=True)
+    # Legacy inline data still needs extraction. Canonical siblings already own
+    # their properties in the graph; only reference endpoints can need an edit.
+    resources = [resource, *(self.resources[link.to_] for link, _ in legacy)]
+    dirty_ids = {item.block_id for item in resources}
+    reference_links = [
+      link
+      for page in batched(
+        (link.to_ for link, _ in members if link.to_ not in dirty_ids), 1000
+      )
+      for link in await self.uow.relations.get_outgoing_many(
+        page, content_prefix=PROPERTY_PREFIX, lock=True
+      )
+      if json.loads(link.content[len(PROPERTY_PREFIX) :]).get("representation")
+      == "reference"
+    ]
+    fields = []
+    new_resource = resource.block_id is None
+    for item in resources:
+      remainder, properties = extract(item.content.text)
+      item.block_id = await self._save_resource_root(item, remainder)
+      fields.append((item.block_id, properties))
 
-      for collection, resource in self.writeback:
-        await enqueue_writeback(self.uow, collection, resource)
-      self.enqueued_writeback = True
+    uids: dict[str, list[int]] = {}
+    if reference_links or any(
+      prop.link.representation == "reference" for _, props in fields for prop in props
+    ):
+      by_id = await self._put_member_uids(collection)
+      assert resource.block_id is not None
+      by_id[resource.block_id] = resource_uid(resource.content.text)
+      for block_id, uid in by_id.items():
+        if uid:
+          uids.setdefault(uid, []).append(block_id)
+      await self._rebind_put_references(reference_links, by_id, uids)
+
+    for block_id, properties in fields:
+      await self._save_properties(block_id, properties, uids)
+    if new_resource:
+      assert resource.block_id is not None
+      await self.uow.relations.create(collection.block_id, resource.block_id, MEMBER)
+
+  async def _rebind_put_references(
+    self, links: list[RelationModel], by_id: dict[int, str], uids: dict[str, list[int]]
+  ) -> None:
+    external_ids = sorted({link.to_ for link in links} - by_id.keys())
+    for page in batched(external_ids, 1000):
+      for block in await self.uow.blocks.get_many(page, lock=True):
+        value = await semantic_value(block, self.uow, lock=True)
+        if not isinstance(value, str) or block.id is None:
+          raise ValueError("DAV reference requires a UID value")
+        by_id[block.id] = value
+    for link in links:
+      candidates = uids.get(by_id[link.to_], ())
+      if len(candidates) == 1 and candidates[0] != link.to_:
+        assert link.id is not None
+        await self.uow.relations.update(link.id, to_=candidates[0])
 
   async def _save_properties(self, root_id, properties, uids):
     old = list(self.properties.get(root_id, []))
@@ -394,6 +492,12 @@ class DAVGraph:
       await self.uow.blocks.edit_block(block_id, content=content, resolver=resolver)
       self.original[block_id] = (resolver, content)
     return block_id
+
+  async def _save_resource_root(self, resource: Resource, remainder: str) -> int:
+    content = GraphContent(
+      href=resource.content.href, remainder=remainder, nextcloud=resource.nextcloud
+    ).model_dump_json(exclude_none=True)
+    return await self._save_block(resource.block_id, resource.resolver, content)
 
 
 @asynccontextmanager
