@@ -79,6 +79,10 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
       server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
     ),
   )
+  projected_block_updated_at: datetime.datetime | None = sqlmodel.Field(
+    default=None,
+    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
+  )
 
 
 class LexicalRetrievalRequest(pydantic.BaseModel):
@@ -153,9 +157,15 @@ class LexicalMaintenanceReport(pydantic.BaseModel):
   indexed: int = 0
   unavailable: int = 0
   failed: int = 0
+  deferred: int = 0
   diagnostics: tuple[LexicalMaintenanceDiagnostic, ...] = ()
   next_after_block: int | None = None
   rebuild_cutoff: pydantic.AwareDatetime | None = None
+
+
+class LexicalProjectionCoverage(pydantic.BaseModel):
+  missing: bool
+  stale: bool
 
 
 class LexicalMaintenanceJobParameters(pydantic.BaseModel):

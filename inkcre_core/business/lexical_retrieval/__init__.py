@@ -7,6 +7,7 @@ from .main import (
   LexicalRetrievalManager,
 )
 from .job import (
+  LEXICAL_AUTO_MAINTAIN_JOB_TYPE,
   LEXICAL_MAINTAIN_JOB_TYPE,
   LEXICAL_REBUILD_JOB_TYPE,
   LexicalMaintainJobHandler,
@@ -18,6 +19,7 @@ __all__ = [
   "LexicalRetrievalDelegationError",
   "LexicalRetrievalError",
   "LexicalRetrievalManager",
+  "LEXICAL_AUTO_MAINTAIN_JOB_TYPE",
   "LEXICAL_MAINTAIN_JOB_TYPE",
   "LEXICAL_REBUILD_JOB_TYPE",
   "LexicalMaintainJobHandler",

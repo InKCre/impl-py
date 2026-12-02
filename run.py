@@ -64,6 +64,9 @@ from app.routes.observability import (
 from inkcre_core.business.source import SourceManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
+from inkcre_core.business.lexical_retrieval.job import (
+  schedule_automatic_lexical_maintenance,
+)
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.ai import AIManager
@@ -229,6 +232,19 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     id="crons.check",
     replace_existing=True,
   )
+  if settings.lexical_maintenance_interval_seconds:
+    scheduler.add_job(
+      with_trace_id(
+        "lexical.maintain_automatic",
+        schedule_automatic_lexical_maintenance,
+        enable_backend=False,
+      ),
+      "interval",
+      seconds=settings.lexical_maintenance_interval_seconds,
+      next_run_time=datetime.datetime.now(datetime.timezone.utc),
+      id="lexical.maintain_automatic",
+      replace_existing=True,
+    )
 
 
 async def prepare_extension_environment() -> None:

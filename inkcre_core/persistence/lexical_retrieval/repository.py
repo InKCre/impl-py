@@ -11,7 +11,10 @@ import sqlmodel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.filters import block_predicates
-from inkcre_core.schemas.lexical_retrieval import BlockLexicalRecordModel
+from inkcre_core.schemas.lexical_retrieval import (
+  BlockLexicalRecordModel,
+  LexicalProjectionCoverage,
+)
 
 
 class LexicalRepository:
@@ -59,7 +62,10 @@ class LexicalRepository:
       )
       .where(
         *block_predicates(filters),
-        record_columns.updated_at >= block_columns.updated_at,
+        sqlalchemy.func.coalesce(
+          record_columns.projected_block_updated_at == block_columns.updated_at,
+          record_columns.updated_at >= block_columns.updated_at,
+        ),
         sqlalchemy.or_(
           label_exact,
           label_substring,
@@ -91,9 +97,32 @@ class LexicalRepository:
     next_cursor = typing.cast(int, blocks[-1].id) if blocks else cursor
     return blocks, next_cursor, len(candidates) <= page_size
 
+  async def projection_coverage(
+    self, filters: BlockQueryFilters | None = None
+  ) -> LexicalProjectionCoverage:
+    block = sqlmodel.col(BlockModel.id)
+    record = sqlmodel.col(BlockLexicalRecordModel.block)
+    version = sqlmodel.col(BlockLexicalRecordModel.projected_block_updated_at)
+    updated = sqlmodel.col(BlockModel.updated_at)
+    candidates = (
+      sqlmodel.select(block)
+      .outerjoin(BlockLexicalRecordModel, record == block)
+      .where(*block_predicates(filters))
+    )
+    row = (
+      await self._session.execute(
+        sqlalchemy.select(
+          candidates.where(record.is_(None)).exists(),
+          candidates.where(record.is_not(None), version.is_distinct_from(updated)).exists(),
+        )
+      )
+    ).one()
+    return LexicalProjectionCoverage(missing=row[0], stale=row[1])
+
   async def has_missing_or_stale_projection(self) -> bool:
-    statement = self._candidates(None).with_only_columns(sqlmodel.col(BlockModel.id))
-    return bool(await self._session.scalar(sqlalchemy.select(statement.exists())))
+    return bool(
+      await self._session.scalar(sqlalchemy.select(self._candidates(None).exists()))
+    )
 
   @staticmethod
   def _candidates(rebuild_cutoff: datetime.datetime | None):
@@ -107,7 +136,7 @@ class LexicalRepository:
     )
     needs_projection = sqlalchemy.or_(
       record_columns.block.is_(None),
-      record_columns.updated_at < block_columns.updated_at,
+      record_columns.projected_block_updated_at.is_distinct_from(block_columns.updated_at),
     )
     if rebuild_cutoff is not None:
       needs_projection = sqlalchemy.or_(
@@ -131,11 +160,24 @@ class LexicalRepository:
       await self._session.execute(sqlmodel.select(sqlalchemy.func.current_timestamp()))
     ).scalar_one()
 
-  async def upsert(self, projections: list[dict[str, typing.Any]]) -> None:
-    if not projections:
-      return
+  async def upsert(
+    self, projections: list[dict[str, typing.Any]], *, replace_current: bool
+  ) -> int:
+    block_id = sqlmodel.col(BlockModel.id)
+    updated_at = sqlmodel.col(BlockModel.updated_at)
+    # A projection is computed outside the database transaction. Lock and recheck
+    # the input version before writing so obsolete work cannot replace current text.
+    version_rows = await self._session.execute(
+      sqlmodel.select(block_id, updated_at)
+      .where(block_id.in_([projection["block"] for projection in projections]))
+      .order_by(block_id)
+      .with_for_update()
+    )
+    versions = {row["id"]: row["updated_at"] for row in version_rows.mappings()}
     rows = []
     for projection in projections:
+      if versions.get(projection["block"]) != projection["projected_block_updated_at"]:
+        continue
       label_vector = sqlalchemy.func.setweight(
         sqlalchemy.func.to_tsvector("simple", projection["label"]),
         sqlalchemy.literal_column("'A'::\"char\""),
@@ -145,18 +187,31 @@ class LexicalRepository:
         sqlalchemy.literal_column("'D'::\"char\""),
       )
       rows.append({**projection, "search_vector": label_vector.op("||")(text_vector)})
+    if not rows:
+      return 0
     statement = insert(BlockLexicalRecordModel).values(rows)
-    await self._session.execute(
-      statement.on_conflict_do_update(
-        index_elements=["block"],
-        set_={
-          "label": statement.excluded.label,
-          "text": statement.excluded.text,
-          "search_vector": statement.excluded.search_vector,
-          "updated_at": sqlalchemy.func.current_timestamp(),
-        },
-      )
+    recorded_version = sqlmodel.col(BlockLexicalRecordModel.projected_block_updated_at)
+    write = statement.on_conflict_do_update(
+      index_elements=["block"],
+      set_={
+        "label": statement.excluded.label,
+        "text": statement.excluded.text,
+        "search_vector": statement.excluded.search_vector,
+        "projected_block_updated_at": statement.excluded.projected_block_updated_at,
+        "updated_at": sqlalchemy.func.current_timestamp(),
+      },
+      where=(
+        None
+        if replace_current
+        else recorded_version.is_distinct_from(
+          statement.excluded.projected_block_updated_at
+        )
+      ),
     )
+    written = await self._session.scalars(
+      write.returning(sqlmodel.col(BlockLexicalRecordModel.block))
+    )
+    return len(written.all())
 
   @staticmethod
   def _escape_like(value: str) -> str:

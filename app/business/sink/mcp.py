@@ -8,7 +8,7 @@ import logging
 import typing
 
 import fastapi
-import jsonschema
+import jsonschema  # pyrefly: ignore[untyped-import]
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
