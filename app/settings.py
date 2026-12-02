@@ -89,6 +89,12 @@ class Settings(BaseSettings):
   semantic_retrieval_maintenance_batch_size: int = Field(default=20, gt=0)
   semantic_retrieval_maintenance_scan_page_size: int = Field(default=100, gt=0)
 
+  lexical_maintenance_interval_seconds: int = Field(
+    default=60,
+    ge=0,
+    description="Seconds between automatic lexical sweeps. Use 0 to disable.",
+  )
+
   # Public Extension Registry and native Python Distribution consumer
   extension_registry_url: str = Field(
     default="https://registry.inkcre.dev",
