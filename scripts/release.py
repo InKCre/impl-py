@@ -160,6 +160,8 @@ def _fragment_files(project: ReleaseProject) -> tuple[Path, ...]:
 
 
 def validate_fragments(project: ReleaseProject) -> list[str]:
+  if not project.changelog.is_file():
+    return [f"{project.key}: missing {CHANGELOG_NAME}"]
   problems: list[str] = []
   for path in _fragment_files(project):
     match = _FRAGMENT_PATTERN.fullmatch(path.name)
@@ -310,10 +312,13 @@ def check_release_contract(
       previous = _version_at(project, base)
       version_changed = previous not in {None, project.version}
       changelog_changed = previous is not None and _file_changed(project.changelog, base)
+      existing_changelog_changed = (
+        changelog_changed and _show(base, project.changelog) is not None
+      )
       fragment_changed = _fragment_changed(project, changed_paths)
       if not release_pr and project.key in affected and not fragment_changed:
         problems.append(f"{project.key}: delivered behavior changed without a fragment")
-      if not release_pr and (version_changed or changelog_changed):
+      if not release_pr and (version_changed or existing_changelog_changed):
         problems.append(f"{project.key}: feature changes cannot prepare a release")
       if not release_pr and project.key not in affected and fragment_changed:
         problems.append(f"{project.key}: fragment has no delivered project change")
