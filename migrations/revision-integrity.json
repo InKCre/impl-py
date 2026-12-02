@@ -6,14 +6,17 @@
     "09a921a95314_remove_peer_jwt_lifetime_cap.py": "c0b62fc9fbf7b2c6ec9c6c3c27c3e80dbbd6022b55e7ccdf5ba9910169dddec3",
     "0ab4b22c6d3b_add_block_discovery_index.py": "69efb9509bc5a92b415f645e947f6deb63290223246c94c16cfd9c3443e7411a",
     "143c4f4adc85_add_sink_catalog_and_instances.py": "dc5151df7c73ec84077f7698cfb1e7fdd5596978270055de2812da539d02043d",
+    "1b7ce2f8145a_merge_source_anchors_and_extension_installations.py": "fdc3cbfdf8a0c2b0698c02ba87b5c155e102c2a3857088f674d847b19beda2e6",
     "1e4c7a9b2d5f_add_block_lexical_records.py": "20cd7c361b0f822811d52beb692a255078e3842fd64d74287ee0c13d0bc8df26",
     "3d9593b0c855_add_job_submission_trace_context.py": "60d61b798da850ea24d301db3f97cb07e0d8d9695a6c5a9763b9ef4f990d0845",
     "3f7a9c2d5e1b_merge_extension_registry_feature_retrieval.py": "a12ebb2f37a00dcc13b6dea6b7f9be0f6870d57530e8d234eb934c080d027c07",
     "50b2c08dd267_add_relation_endpoint_indexes.py": "56a0dbfd5e032fa57b125e478940ff89254c167b38fe0a7a98046498577d13e5",
+    "6fa473d9fc44_add_extension_source_repository.py": "67adf2bded7366c316941f57442340355569b8a5e60a09ea76a5a69c804fc360",
     "77cd53ad8080_add_global_jobs_crons_and_source_runtime.py": "8eda54520a7099c957ee6a1b5e6e48d5ee2b3dbe18b0dea4b6a5246dbef04bd2",
     "a0465e3b028f_add_peer_application_version.py": "6ba72a21e6361cd92c5977856602105498be0f4ea6e6454330dfdb89e3b50253",
     "a1b2c3d4e5f6_add_clients_modify_extensions_enabled.py": "15292a9fcf834474c8453e3d1d9db962962fb5d729bc0b80053615cf71315b96",
     "a8b9c0d1e2f3_add_ai_registry_and_profiles.py": "4c9346dac54e797ba8cb6fa7dfa8604482a114905bea88d3ff71b32fb9da5246",
+    "ab95bd82a1c4_embed_extension_installations.py": "4ef09a2bf7bc6ee22a25ae229e997f9091de4bd29e5f45ee8994536cf02ab814",
     "b8c1d2e3f4a5_native_extension_distribution_cutover.py": "c0527edff210a9646c69de2da01c2877bce4acbc05af969c5bfb8d1a3fd0d3c8",
     "b8f1c2d3e4a5_add_storage_hydration_protocol.py": "87162d8376aaaac7ceb56bbfc1e03eb3e893607b0d51c4a2fd235d9f6201f395",
     "b9c0d1e2f3a4_add_agent_definitions.py": "59529e759610193da3427c5b18e0c9be25e46e5e2419a3237bcf9ef88c263fa3",
@@ -32,6 +35,7 @@
     "e6a1b2c3d4f5_extension_peer_participation_v2.py": "bf71d955b1e3e27015f412815d020666157eda6af78ed0472ca2b7d38ada872f",
     "f2a6c8e4b1d7_add_extension_registry_deployment_state.py": "a2cf3059f87e17292baf9fd10a1acb8b26ccb928845dbe4bec95b374164cd46d",
     "f2c8a6d1e4b7_add_postgresql_binary_storage.py": "1137323490b324da3f1672cf5a3a8b5edb1e6a258cc10129926bf6e8d232a111",
+    "f47ccfed5bc1_create_source_anchors.py": "84432937209014efb739fd18d9609489e26b3df071688ca1386011d280a6d882",
     "f7a8b9c0d1e2_add_deployment_configs.py": "9bb58b1d22dccef5817e28df8bcb88ab6edfff70a6823d80b3637752899188fe"
   }
 }

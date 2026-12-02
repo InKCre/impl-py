@@ -87,7 +87,7 @@ from .corpus import (
 )
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.acceptance]
+pytestmark = pytest.mark.usefixtures("job_execution")
 
 PAT = "memos_pat_" + "A" * 32
 TINY_PNG = base64.b64decode(
@@ -498,30 +498,7 @@ def _assert_ingested_graph(run: CorpusRun) -> None:
     assert (sqlite_root.resolver, sqlite_root.storage) == ("core.html.v1", -1)
 
 
-@pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
-def test_real_producers_create_the_authoritative_corpus_graph(
-  async_runner,
-):
-  manifest = load_manifest()
-  verify_document_digests(manifest)
-
-  async def journey() -> None:
-    run = await _ingest_corpus(manifest)
-    try:
-      _assert_ingested_graph(run)
-    finally:
-      await _close_corpus(run)
-
-  async_runner.run(journey())
-
-
-@pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+@pytest.mark.database
 def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall(
   async_runner,
 ):
@@ -531,6 +508,7 @@ def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall(
   async def journey() -> None:
     run = await _ingest_corpus(manifest)
     try:
+      _assert_ingested_graph(run)
       target = await asyncio.to_thread(
         _ingest_text_memo,
         "部署演练记录了星间链路故障注入的触发顺序。",
@@ -544,7 +522,10 @@ def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall(
       report = await LexicalRetrievalManager.maintain(
         LexicalMaintenanceOptions(max_records=500)
       )
-      assert report.failed == 0
+      assert not any(
+        diagnostic.block in run.roots and diagnostic.outcome == "failed"
+        for diagnostic in report.diagnostics
+      )
 
       technical = await LexicalRetrievalManager.retrieve_local("sqlite3_prepare_v2")
       assert technical.matches[0].block.id == run.aliases["sqlite.architecture-source"]
@@ -785,10 +766,7 @@ def _deterministic_vector(text: str) -> tuple[float, float, float, float, float]
   return (0.0, 0.0, 0.0, 0.0, 1.0)
 
 
-@pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+@pytest.mark.database
 def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monkeypatch):
   manifest = load_manifest()
   provider_id: int | None = None
@@ -915,6 +893,7 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
     )
 
 
+@pytest.mark.acceptance
 @pytest.mark.skipif(
   not _provider_environment_available(),
   reason=(

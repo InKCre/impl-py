@@ -10,7 +10,7 @@ class LearnEnglishState(sqlmodel.SQLModel): ...
 
 class Extension(
   ExtensionBase[LearnEnglishConfig],
-  ext_id="learn_english",
+  ext_id="learn-english",
   config_cls=LearnEnglishConfig,
 ):
   @classmethod

@@ -6,7 +6,14 @@ import typing
 
 import pydantic
 
-from app.business.source import SourceBase
+from inkcre_core.business.source import (
+  SearchableSource,
+  SourceBase,
+  SourceSearchError,
+  SourceSearchInput,
+  SourceSearchPage,
+  SourceTextSearchInput,
+)
 from app.persistence.source.uow import source_uow
 from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
@@ -31,6 +38,16 @@ class MailSourceBindingError(RuntimeError):
   """A configured Source no longer points at its accepted access context."""
 
 
+class MailSearchInput(SourceTextSearchInput):
+  query: typing.Annotated[
+    str,
+    pydantic.StringConstraints(
+      strip_whitespace=True, min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$"
+    ),
+  ]
+  mailbox: str = pydantic.Field(default="INBOX", min_length=1, max_length=512)
+
+
 async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
   """Read current extension defaults without requiring a running API mount."""
   from app.business.extension import EXTENSION_HOST
@@ -47,11 +64,31 @@ async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
 
 class Source(
   SourceBase[MailSourceConfig],
+  SearchableSource,
   config_cls=MailSourceConfig,
   collect_config_cls=MailCollectConfig,
   backfill_config_cls=MailBackfillConfig,
 ):
   """Collect Mail through one configured public protocol access context."""
+
+  search_input = MailSearchInput
+
+  async def search(
+    self, source: SourceModel, arguments: SourceSearchInput
+  ) -> SourceSearchPage:
+    options = typing.cast(MailSearchInput, arguments)
+    setup = MailSourceConfig.model_validate(source.config)
+    state = MailSourceState.model_validate(source.state or {})
+    exclusions = setup.excluded_mailboxes
+    if exclusions is None:
+      exclusions = await _mail_extension_default_exclusions()
+    adapter = create_mail_adapter(setup.protocol, setup.parameters, timeout_seconds=4)
+    if state.binding is not None and state.binding != adapter.binding:
+      raise SourceSearchError("unavailable", "Mail Source access binding changed")
+    async with adapter:
+      return await adapter.search_mailbox(
+        options.mailbox, options.query, options.limit, exclusions
+      )
 
   async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
     source, setup = await self._load_effective_source()

@@ -52,8 +52,23 @@ def async_runner():
 
 
 @pytest.fixture(autouse=True)
-def application_core_scope():
+def application_core_scope(request: pytest.FixtureRequest):
+  if request.node.get_closest_marker("database") and not (
+    os.getenv("INKCRE_TEST_DATABASE_URL") and os.getenv("MIGRATION_DATABASE_URL")
+  ):
+    pytest.skip("requires explicit runtime and owner URLs for disposable PostgreSQL")
   from app.core import CORE
 
   with CORE.bind():
     yield CORE
+
+
+@pytest.fixture
+def job_execution(async_runner):
+  from inkcre_core.business.job import JobManager
+
+  JobManager.start()
+  try:
+    yield
+  finally:
+    async_runner.run(JobManager.shutdown())

@@ -4,15 +4,10 @@ source "$(dirname "$0")/_common.sh"
 
 case "${1:-}" in
   database-tests)
+    shift
     require_env INKCRE_TEST_DATABASE_URL
-    # This admitted suite needs migrated, disposable PostgreSQL, but no live AI or IMAP service.
-    pdm run python -m pytest -q -rs \
-      tests/agent/integration tests/ai/integration tests/deployment_config/integration \
-      tests/info_base/integration tests/lexical_retrieval/integration \
-      tests/organization/integration tests/peer/integration tests/semantic_retrieval/integration \
-      tests/extensions/memos/integration tests/extensions/rss/integration/test_feed_collection.py \
-      tests/extensions/twitter/integration \
-      tests/migrations/test_memos_attachment_v2_migration.py
+    require_env MIGRATION_DATABASE_URL
+    pdm run python -m pytest -q -rs -m database "$@"
     ;;
   release-intent)
     arguments=()
@@ -25,16 +20,21 @@ case "${1:-}" in
     pdm run check:releases "${arguments[@]}"
     ;;
   extension-wheels)
-    for extension in $(pdm run python scripts/release.py projects --extensions-only); do
-      output="${RUNNER_TEMP:-/tmp}/wheels/$extension"
-      mkdir --parents "$output"
+    projects="$(pdm run python scripts/release.py projects --extensions-only)"
+    test -n "$projects"
+    build_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/inkcre-extension-wheels.XXXXXXXX")"
+    trap 'rm -rf -- "$build_root"' EXIT
+    while IFS= read -r extension; do
+      output="$build_root/$extension"
+      mkdir -p "$output"
       pdm run python -m build --wheel --no-isolation --outdir "$output" \
         "extensions/$extension"
-      wheel="$(find "$output" -maxdepth 1 -type f -name '*.whl')"
-      test "$(find "$output" -maxdepth 1 -type f -name '*.whl' | wc -l)" = 1
+      wheels=("$output"/*.whl)
+      test "${#wheels[@]}" = 1
+      test -f "${wheels[0]}"
       pdm run python scripts/extension_distribution.py verify-wheel \
-        --project "extensions/$extension" --wheel "$wheel"
-    done
+        --project "extensions/$extension" --wheel "${wheels[0]}"
+    done <<< "$projects"
     ;;
   *) echo "usage: $0 database-tests|release-intent|extension-wheels" >&2; exit 2 ;;
 esac

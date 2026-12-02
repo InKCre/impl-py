@@ -106,8 +106,12 @@ Email root 只保存 `{message_id,email_id,subject,authored_at}`。Mailbox root 
 Relation，因为它同时表达 MIME-tree location/order 与 exact remote fetch locator。Participants、membership、flags、
 references、attachments 与 materialized bytes 不复制进 Email content。
 
-Source anchor 是 Source authority 的 lazy graph projection；`sources.block` nullable unique，projection content 只为
-use-time label/text 与 historical readability 服务。
+Source anchor 是 Source authority 的图投影，新建 Source 时同行为事务建立。绑定字段 `sources.block` 保持 nullable
+unique，兼容历史记录和删除后的阅读。显式远端检索通过当前绑定选定 Mail Source。
+
+Mail 的 Source 检索使用 IMAP 的 `TEXT` 匹配一个邮箱，默认 INBOX，并应用该 Source 的邮箱排除规则与访问绑定。
+适配器以只读方式选择邮箱，按 UID 倒序取有界匹配，使用 PEEK 读取有界头部，返回主题、寄件人、接收时间和
+`(mailbox, UIDVALIDITY, UID)`。命中仍由外部邮箱拥有。调用不推进 Source 进度，也不更改邮件标记。
 
 ## Identity And Reconciliation
 
@@ -200,7 +204,8 @@ singular `content` relation 返回任意 existing child；只有缺失且 `mater
 2. 验证 live Source binding；
 3. 通过 fresh adapter 读取 exact `part_id` 并 decode transfer encoding；
 4. 以 declared media type → byte signature → `core.file.v1` 选择 core Resolver；
-5. lock/recheck 后使用 Source effective writable Storage 写 bytes，并提交 child Block + single `content` Relation。
+5. 选定 Source 的有效 Storage。外部存储先上传 bytes，再加锁复查并提交 child Block 与唯一 `content`
+   Relation。使用 PostgreSQL 时，bytes 和图在同一事务内写入。
 
 Effective Storage 顺序是 `sources.storage` → deployment `core.source` default → built-in PostgreSQL binary `-4`。
 Catalog constraint 保证 explicit Source Storage 类型可写；runtime error 仍可以表达具体 instance unavailable。

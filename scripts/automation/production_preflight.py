@@ -151,17 +151,38 @@ def collect_database_inventory(connection, core_peer_id: uuid.UUID) -> dict:
     if not any(row["id"] == str(core_peer_id) for row in peers):
       raise RuntimeError("configured Core Peer ID is not registered in the database")
 
-    has_participations = _query(
+    has_installations, has_participations = _query(
       cursor,
-      "SELECT to_regclass(%s) IS NOT NULL",
-      (f"{PROTOCOL_SCHEMA}.extension_peer_participations",),
-    )[0][0]
-    if has_participations:
+      """
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = 'extensions'
+          AND column_name = 'installations'
+      ), to_regclass(%s) IS NOT NULL
+      """,
+      (PROTOCOL_SCHEMA, f"{PROTOCOL_SCHEMA}.extension_peer_participations"),
+    )[0]
+    if has_installations:
       selection_rows = _query(
         cursor,
         f"""
-        SELECT name, peer_id::text, distribution, version, enabled
-        FROM {PROTOCOL_SCHEMA}.extension_peer_participations
+        SELECT extension.name, installation.peer_id, installation.data ->> 'distribution',
+               installation.data ->> 'version', (installation.data ->> 'enabled')::boolean,
+               installation.data ->> 'source_repository'
+        FROM {PROTOCOL_SCHEMA}.extensions AS extension
+        CROSS JOIN LATERAL
+          jsonb_each(extension.installations) AS installation(peer_id, data)
+        ORDER BY installation.peer_id, extension.name
+        """,
+      )
+      selection_source = "extension_installations"
+    elif has_participations:
+      selection_rows = _query(
+        cursor,
+        f"""
+        SELECT name, peer_id::text, distribution, version, enabled,
+               to_jsonb(participation) ->> 'source_repository'
+        FROM {PROTOCOL_SCHEMA}.extension_peer_participations AS participation
         ORDER BY peer_id, name
         """,
       )
@@ -170,7 +191,8 @@ def collect_database_inventory(connection, core_peer_id: uuid.UUID) -> dict:
       selection_rows = _query(
         cursor,
         f"""
-        SELECT extension.name, peer_id::text, NULL::text, extension.version, true
+        SELECT extension.name, peer_id::text, NULL::text, extension.version, true,
+               NULL::text
         FROM {PROTOCOL_SCHEMA}.extensions AS extension
         CROSS JOIN LATERAL unnest(extension.enabled) AS peer_id
         ORDER BY peer_id, extension.name
@@ -184,6 +206,7 @@ def collect_database_inventory(connection, core_peer_id: uuid.UUID) -> dict:
         "distribution": row[2],
         "version": row[3],
         "enabled": row[4],
+        "source_repository": row[5],
       }
       for row in selection_rows
     ]

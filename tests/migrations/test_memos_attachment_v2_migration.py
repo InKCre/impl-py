@@ -6,24 +6,16 @@ from tests.database import read_block, read_relations
 import asyncio
 import datetime
 import json
-import os
-from pathlib import Path
-import uuid
 
 from alembic import command
-from alembic.config import Config
-import psycopg
-from psycopg import sql
 import pytest
 import sqlalchemy
 import sqlmodel
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.database_contract.connection import normalized_database_url, psycopg_database_url
 from inkcre_core import Core
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
-from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
@@ -31,12 +23,8 @@ from extensions.memos import Extension
 from extensions.memos.family import AttachmentApplicationService, CanonicalAttachment
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
-PROJECT_ROOT = Path(__file__).parents[2]
 V1 = "extensions.memos.attachment.v1"
 V2 = "extensions.memos.attachment.v2"
 ATTACHMENT_REVISION = "e1f4a5b6c7d8"
@@ -44,25 +32,12 @@ PREVIOUS_REVISION = "d0e3f4a5b6c7"
 
 
 @pytest.fixture
-def attachment_database(monkeypatch):
-  """Own a legacy schema instead of downgrading the shared current-contract fixture."""
-  owner_url = normalized_database_url(os.environ["MIGRATION_DATABASE_URL"])
-  database = f"memos_migration_{uuid.uuid4().hex}"
-  database_url = (
-    sqlalchemy.engine.make_url(owner_url)
-    .set(database=database)
-    .render_as_string(hide_password=False)
-  )
+def attachment_database(historical_database):
+  config, database_url = historical_database
   engine = sqlalchemy.create_engine(database_url, poolclass=NullPool)
   async_engine = create_async_engine(database_url, poolclass=NullPool)
   core = Core(async_engine)
-  config = Config(PROJECT_ROOT / "alembic.ini")
-  config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
-  with psycopg.connect(psycopg_database_url(owner_url), autocommit=True) as owner:
-    owner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
   try:
-    monkeypatch.setenv("MIGRATION_DATABASE_URL", database_url)
-    monkeypatch.setattr("tests.database.TEST_ENGINE", engine)
     command.upgrade(config, ATTACHMENT_REVISION)
     with engine.begin() as connection:
       connection.execute(
@@ -78,22 +53,20 @@ def attachment_database(monkeypatch):
         )
       )
     with core.bind():
-      yield config
+      yield config, engine
   finally:
     asyncio.run(core.aclose())
     engine.dispose()
     asyncio.run(async_engine.dispose())
-    with psycopg.connect(psycopg_database_url(owner_url), autocommit=True) as owner:
-      owner.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
 
 
 def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
   attachment_database,
 ):
-  config = attachment_database
+  config, engine = attachment_database
   command.downgrade(config, PREVIOUS_REVISION)
 
-  with TestSession() as db_session:
+  with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     blob = StorageBlobModel(data=b"migration bytes")
     db_session.add(blob)
     db_session.flush()
@@ -128,7 +101,7 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
 
   command.upgrade(config, ATTACHMENT_REVISION)
   Extension._init_resolvers()
-  with TestSession() as db_session:
+  with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     metadata = read_block(attachment_id, db_session)
     assert metadata is not None
     assert metadata.resolver == V2
@@ -162,7 +135,7 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
   ) == ("image/png", b"migration bytes")
 
   command.downgrade(config, PREVIOUS_REVISION)
-  with TestSession() as db_session:
+  with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     metadata = read_block(attachment_id, db_session)
     assert metadata is not None
     assert metadata.resolver == V1
@@ -192,9 +165,9 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
 
 
 def test_failed_downgrade_preserves_shared_semantic_content(attachment_database):
-  config = attachment_database
+  config, engine = attachment_database
 
-  with TestSession() as db_session:
+  with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     blob = StorageBlobModel(data=b"shared")
     db_session.add(blob)
     db_session.flush()
@@ -223,7 +196,7 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
     db_session.commit()
     metadata_ids = tuple(item.id for item in metadata if item.id is not None)
 
-  with TestSession() as db_session:
+  with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     original_blocks = []
     for block_id in (semantic.id, *metadata_ids):
       block = db_session.get(BlockModel, block_id)
@@ -243,7 +216,7 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
   with pytest.raises(RuntimeError, match="post-upgrade information"):
     command.downgrade(config, PREVIOUS_REVISION)
 
-  with TestSession() as db_session:
+  with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     for block_id, original in zip(
       (semantic.id, *metadata_ids), original_blocks, strict=True
     ):

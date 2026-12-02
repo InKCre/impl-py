@@ -414,6 +414,8 @@ The earlier rejected shape was:
 It remains here only as failure evidence：query/body are not exclusive，and `media_type` needlessly renamed an existing
 HTTP concept。
 
+<a id="exact-target-delegation-and-extension-management-approved-through-d-192"></a>
+
 ### Exact-target delegation and Extension management（approved through D-192）
 
 The legacy client-web Extension domain is an evidenced consumer of `Client.request()`：remote config update、enable and

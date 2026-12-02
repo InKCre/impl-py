@@ -7,6 +7,7 @@ The private schema lives exclusively in the explicitly selected disposable datab
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import logging
 import os
 import socket
@@ -40,8 +41,16 @@ from inkcre_core.business.info_base.resolver.text import TextResolver
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
-from inkcre_core.business.source import SourceBase, SourceManager
+from inkcre_core.business.source import (
+  SearchableSource,
+  SourceBase,
+  SourceManager,
+  SourceSearchHit,
+  SourceSearchPage,
+  SourceTextSearchInput,
+)
 from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas import Base
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -58,13 +67,7 @@ from inkcre_core.schemas.semantic_retrieval import (
 )
 from tests.database import TEST_ENGINE
 
-pytestmark = [
-  pytest.mark.integration,
-  pytest.mark.skipif(
-    not os.getenv("INKCRE_TEST_DATABASE_URL") or not os.getenv("MIGRATION_DATABASE_URL"),
-    reason="requires disposable PostgreSQL and explicit migration-owner URL",
-  ),
-]
+pytestmark = pytest.mark.database
 
 TOOLS = {
   "meta_discover",
@@ -126,17 +129,38 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
   monkeypatch.setattr(AIManager, "_DIALECTS", {})
   register_core_resolvers()
 
+  unavailable_label: int | None = None
+
   class DistractorResolver(TextResolver, rso_type="test.distractor.v1"):
-    """A second text identity with highly ranked nonmatching Blocks."""
+    """A highly ranked alternative whose preview can fail after indexing."""
+
+    async def get_label(self, *, refresh: bool = False) -> str:
+      if self.block_id == unavailable_label:
+        raise RuntimeError("label disappeared after indexing")
+      return await super().get_label(refresh=refresh)
 
   class Config(pydantic.BaseModel):
     pass
 
-  class TestSource(SourceBase, config_cls=Config):
-    """Journey source type; collection is not invoked by discovery."""
+  class RepositorySearch(SourceTextSearchInput):
+    organization: str
+
+  class TestSource(SourceBase, SearchableSource, config_cls=Config):
+    """An independent Source with repository-shaped arguments and locators."""
+
+    search_input = RepositorySearch
 
     async def collect(self, job, config):
       raise AssertionError("Discovery must not collect")
+
+    async def search(self, source, arguments):
+      scope = arguments.organization
+      if arguments.query != NEEDLE:
+        return SourceSearchPage(scope=scope, hits=())
+      return SourceSearchPage(
+        scope=scope,
+        hits=(SourceSearchHit(label="External repository", locator={"repository": 42}),),
+      )
 
   calls = []
 
@@ -165,6 +189,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
       raise AssertionError("No chat in discovery/query")
 
   async def scenario():
+    nonlocal unavailable_label
     engine = create_async_engine(
       TEST_ENGINE.url.render_as_string(hide_password=False),
       execution_options={"schema_translate_map": translation},
@@ -285,6 +310,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         lexical = await LexicalRetrievalManager.maintain()
         semantic = await SemanticRetrievalManager.maintain()
         assert lexical.indexed == 9 and semantic.embedded == 10
+        unavailable_label = mapping[-3]
         # Created after maintenance: condition queries must still find this Block.
         unindexed = (
           (
@@ -302,6 +328,12 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           .id
         )
         expected_condition_ids = target_ids | {unindexed}
+        test_source = await SourceManager.create(
+          f"{TestSource.__module__}.{TestSource.__qualname__}", nickname="Test repositories"
+        )
+        async with source_uow() as uow:
+          # This schema fixture installs table metadata, not protocol migrations.
+          anchor = await SourceManager.ensure_block_async(test_source, uow)
 
         server_task = asyncio.create_task(server.serve(sockets=[listener]))
         await asyncio.wait_for(ready.wait(), timeout=10)
@@ -328,6 +360,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               response = await client.call_tool(tool, arguments)
               assert not response.is_error, response
               assert response.structured_content is not None
+              if tool == "query":
+                assert (
+                  json.loads(response.content[0].model_dump()["text"])
+                  == response.structured_content
+                )
               return response.structured_content
 
             catalogs = {}
@@ -345,6 +382,49 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert "core.text.v1" in {row["id"] for row in catalogs["resolvers"]}
             assert "legacy/unloaded" not in {row["id"] for row in catalogs["resolvers"]}
             assert catalogs["source_types"] and catalogs["storage_types"]
+            anchor_page = await call(
+              "query", filters={"resolver": {"eq": "core.source.v1"}}
+            )
+            assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
+            methods = await call("resolver_methods", blocks=[anchor.id])
+            (method,) = methods["external_reads"][0]["methods"]
+            assert method["accepts_text_query"]
+            assert "organization" in method["input_schema"]["required"]
+            options = {"organization": "example"}
+            direct = await call(
+              "invoke_resolver_methods",
+              calls=[
+                {
+                  "block": anchor.id,
+                  "method": method["name"],
+                  "arguments": {**options, "query": NEEDLE},
+                }
+              ],
+            )
+            (native,) = direct["results"]
+            assert "resource" not in native
+            assert native["result"]["hits"][0]["locator"] == {"repository": 42}
+            scope = {"block": anchor.id, "options": options}
+            remote = await call(
+              "query",
+              query=NEEDLE,
+              modes=["lexical"],
+              source_scopes=[scope],
+              include_info_base=False,
+            )
+            assert remote["results"] == []
+            assert remote["source_results"] == [native["result"]]
+            combined = await call(
+              "query",
+              query=NEEDLE,
+              modes=["lexical"],
+              source_scopes=[scope, {"block": -1}],
+            )
+            assert combined["results"]
+            assert combined["source_results"][0] == native["result"]
+            assert combined["source_results"][1]["error"]["code"] == "not_found"
+            local = await call("query", query=NEEDLE, modes=["lexical"])
+            assert "source_results" not in local
             discovered_storage = next(
               row["id"]
               for row in catalogs["storages"]
@@ -400,9 +480,19 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                   for row in unfiltered["results"]
                 )
               else:
-                assert any(
-                  row["entity"].startswith("relation:") for row in unfiltered["results"]
+                alternatives = {row["entity"]: row for row in wide["results"]}
+                relation = next(
+                  row for ref, row in alternatives.items() if ref.startswith("relation:")
                 )
+                assert (
+                  relation["label"]
+                  == f"block:{mapping[-3]} → supports → block:{mapping[-4]}"
+                )
+                missing = alternatives[f"block:{unavailable_label}"]
+                assert missing["label"] is None
+                assert missing["evidence"][0]["mode"] == "semantic"
+                assert "score" in missing["evidence"][0]
+                assert "distractor" in alternatives[f"block:{mapping[-4]}"]["label"]
               for filters in (storage_filter, resolver_filter, and_filter):
                 result = await call(
                   "query", query=NEEDLE, modes=[mode], filters=filters, limit=2
@@ -410,6 +500,20 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 assert result["mode_errors"] == []
                 assert {row["entity"] for row in result["results"]} == set(refs)
                 assert len(result["results"]) == 2
+
+            combined = await call(
+              "query",
+              query=NEEDLE,
+              modes=["lexical", "semantic"],
+              filters=and_filter,
+              limit=2,
+            )
+            assert combined["mode_errors"] == []
+            assert {row["entity"] for row in combined["results"]} == set(refs)
+            assert len(combined["results"]) == len(refs)
+            for row in combined["results"]:
+              assert "Target evidence" in row["label"]
+              assert {part["mode"] for part in row["evidence"]} == {"lexical", "semantic"}
 
             # Public invalid inputs and branch boundaries, including strict ID predicates.
             for arguments in (

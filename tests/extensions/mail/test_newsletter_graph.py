@@ -28,7 +28,7 @@ from tests.extensions.mail.test_newsletter import HTML
 
 
 pytestmark = [
-  pytest.mark.integration,
+  pytest.mark.acceptance,
   pytest.mark.skipif(
     "mail_acceptance" not in os.getenv("INKCRE_TEST_DATABASE_URL", ""),
     reason="requires a disposable mail_acceptance database",

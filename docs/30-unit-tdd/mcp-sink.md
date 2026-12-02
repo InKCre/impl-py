@@ -1,6 +1,6 @@
 # MCP Sink
 
-本文拥有 core-py 的 persisted Sink lifecycle 与 `core.mcp.v1` 实现合同。共享 Sink 产品语义不在此重定义。
+修改 Python MCP Sink 的生命周期、查询或内容读取时，从这里检查实现边界。连接和发布方式见 [MCP 部署指南](../40-deployment/mcp-sink.md)。
 
 ## Topology And Lifecycle
 
@@ -24,19 +24,7 @@ instance 接收已经验证的完整 config。Delete 要求所有 Peer intent �
 
 ## MCP Protocol Projection
 
-恰好八个工具，无 `inkcre_` 前缀或旧名 alias：
-
-- `meta_discover`
-- `query`
-- `open_entities`
-- `read_blocks`
-- `expand_entities`
-- `find_path`
-- `resolver_methods`
-- `invoke_resolver_methods`
-
-这是尚未合并接口的统一更名：`inkcre_recall` 由 `query` 取代、`inkcre_discover` 由 `meta_discover` 取代，其余工具去前缀。
-Sink type、endpoint 与 Resource URI 不变。Batch 按输入关联；自然 payload 表示成功，仅失败 atom 包含浅层 error。
+[`app/business/sink/mcp.py`](../../app/business/sink/mcp.py) 注册对外工具及其输入 schema。批量返回按输入关联；自然 payload 表示成功，单项失败带浅层 `error`。
 
 ## Metadata Discovery
 
@@ -100,6 +88,23 @@ Opaque cursor 绑定严格版本、工具/分支、完整有效 collection/filte
 另一个条件，不承诺所有数据分布的恒定成本。新增索引采用普通事务内构建，可能阻塞 Block 写入；大库需维护窗口。
 降级只删索引，不删业务数据。
 
+## Source 检索
+
+通过 `query(filters={"resolver":{"eq":"core.source.v1"}})` 找到 Source anchor。新建 Source 的数据库事务自动建立锚点。
+部署迁移同时补齐现存 Source 缺少的锚点，有效绑定保持原 ID。数据库直连调用者可在插入后读回 Source 获得 anchor。
+
+`resolver_methods(blocks=[id])` 在 `external_reads` 中返回具体 Block 的方法和输入 schema。扩展通过注册实现
+`SearchableSource` 的 Source 类型公开参数和行为。首个提供方是 Mail。Resolver 核对实际 `sources.block` 绑定，
+使用当前 Peer 已加载的 Source 能力。PAT 复用 Sink 原有准入；能力发现只访问本地元数据。
+
+`invoke_resolver_methods` 用发现的方法名和参数执行，外部结果直接内联提供。此操作不产生可重放的 Resource URI。
+调用者一次最多选择四个外部读取。普通 Block 读取、索引更新和 Resource 重读不会调用此方法。
+
+在 `query` 的文本分支可同时指定 `modes=["lexical"]` 和最多四个 `source_scopes`。
+每个 scope 含 `block`（anchor ID）和可选 `options`（扩展参数）。`query`、`limit` 由这次调用统一提供。
+默认也查 info-base，`include_info_base=false` 只查选定的 Source。结果在 `source_results` 中按输入顺序返回，
+每个 Source 保留自己的排序、覆盖与错误。普通 `results`、Block filters 和词法排名继续对应 info-base。
+
 ## Content And Resolver Methods
 
 `open_entities` 接收 `block:<id>` / `relation:<id>` 读取 previews。
@@ -116,7 +121,7 @@ materialize；相关工具不虚假声明绝对无副作用。
 
 ## Acceptance And Skill
 
-`tests/info_base/integration/test_mcp_http_journey.py` 使用 disposable PostgreSQL、正常 Core/SinkManager 生命周期、
+[MCP HTTP journey](../../tests/info_base/integration/test_mcp_http_journey.py) 使用 disposable PostgreSQL、正常 Core/SinkManager 生命周期、
 真实 TCP Streamable HTTP/PAT 与独立 MCP Client，验证 initialize/tools/list、四类 meta → storage/resolver/AND query →
 跨 HTTP 分页 → open → solved content，以及历史 Resolver、无/错 PAT。生命周期只观察公开行为：disable 后 endpoint 404、
 普通 Core API 可用，re-enable 后新独立 Client 在同 URL initialize/tools/list 成功；shutdown 后外部 TCP 连接失败且

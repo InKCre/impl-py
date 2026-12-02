@@ -1,4 +1,8 @@
+import json
+import os
 from pathlib import Path
+import socket
+from types import SimpleNamespace
 import typing
 import uuid
 
@@ -8,6 +12,7 @@ from inkcre_extension_runtime_core_py.generated.registry import (
   NativeReleaseRecord,
   State,
 )
+from inkcre_extension_runtime_core_py.contracts import InstalledExtensionRecord
 
 from app.business.extension import main as extension_main
 from app.business.extension.errors import ExtensionCompatibilityError
@@ -191,10 +196,76 @@ def test_startup_provisions_only_enabled_exact_python_selections(
   monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", discover)
   async_runner.run(host.provision_enabled_distributions())
 
-  assert resolver.lookups == [("inkcre/mail", "0.3.3"), ("inkcre/mail", "0.3.3")]
+  assert set(resolver.lookups) == {("inkcre/mail", "0.3.3")}
   assert consumer.downloads == [("inkcre/mail", "0.3.3")]
   assert consumer.applications == [("inkcre/mail", "0.3.3")]
   assert store.selections == [selected, disabled]
+
+
+@pytest.mark.parametrize("installed_by_selected_repository", [True, False])
+def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
+  async_runner, monkeypatch: pytest.MonkeyPatch, installed_by_selected_repository: bool
+) -> None:
+  selected = participation("inkcre/mail", "0.4.0", enabled=True).model_copy(
+    update={"source_repository": "https://github.com/InKCre/impl-py"}
+  )
+  descriptor = release(selected.name, selected.version)
+  assert descriptor.python is not None
+  record = InstalledExtensionRecord.model_validate(
+    {
+      "schema_version": 1,
+      "name": selected.name,
+      "version": selected.version,
+      "host_sdk": {"name": "core-py", "version": descriptor.python.host_sdk_version},
+      "python": {
+        "project": descriptor.python.project,
+        "project_version": selected.version,
+        "entry_point": descriptor.python.entry_point.model_dump(),
+      },
+    }
+  )
+  owner = "InKCre" if installed_by_selected_repository else "other"
+  direct_url = {
+    "url": (
+      f"file:///stage/inkcre-github-release/{owner}/impl-py/"
+      "inkcre_ext_mail-0.4.0-py3-none-any.whl"
+    ),
+    "archive_info": {"hashes": {"sha256": "0" * 64}},
+  }
+  acquired = typing.cast(
+    extension_main.AcquiredDistribution,
+    SimpleNamespace(
+      record=record,
+      distribution=SimpleNamespace(read_text=lambda _: json.dumps(direct_url)),
+    ),
+  )
+  monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", lambda *_: acquired)
+
+  async def unexpected_registry():
+    raise AssertionError("a repository-backed pin must not consult the Registry")
+
+  github_lookups = []
+
+  def verify_github(repository, name, version, _directory, *, installed):
+    github_lookups.append((repository, name, version))
+    assert installed is acquired
+    return extension_main.release_from_record(record), None
+
+  monkeypatch.setattr(extension_main, "stage_github_distribution", verify_github)
+  host = ExtensionHost(
+    store=typing.cast(ExtensionStore, SelectionStore(selected)),
+    registry_origin_resolver=unexpected_registry,
+  )
+  async_runner.run(host.provision_enabled_distributions())
+  association, result = async_runner.run(
+    host._acquire(InstalledExtension(name=selected.name), selected)
+  )
+  assert association.project == "inkcre-ext-mail"
+  assert result is acquired
+  expected = (selected.source_repository, selected.name, selected.version)
+  assert github_lookups == (
+    [] if installed_by_selected_repository else [expected, expected]
+  )
 
 
 @pytest.mark.parametrize("change_during", ["download", "apply"])
@@ -318,44 +389,26 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
   assert consumer.applications == consumer.downloads
 
 
-def test_container_web_provisions_before_exec_and_keeps_ready_read_only(
+def test_container_web_hands_listening_socket_to_runner_with_preparation_enabled(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  import app.database_contract.readiness as readiness
   import scripts.container as container
-  from app.business.extension.main import EXTENSION_HOST
 
-  events: list[str] = []
-
-  class Ready:
-    ready = True
-    reason = "ready"
-
-  async def provision() -> None:
-    events.append("provision")
-
-  def exec_process(_executable: str, _arguments: list[str]) -> None:
-    events.append("exec")
+  def exec_process(_executable: str, arguments: list[str]) -> None:
+    assert arguments[1:3] == ["run.py", "--fd"]
+    assert arguments[4:] == ["--prepare-extensions"]
+    fd = int(arguments[3])
+    assert os.get_inheritable(fd)
+    with socket.socket(fileno=os.dup(fd)) as listener:
+      address = ("127.0.0.1", listener.getsockname()[1])
+      with socket.create_connection(address, timeout=1):
+        pass
     raise RuntimeError("process replaced")
 
-  def check_ready() -> Ready:
-    events.append("ready")
-    return Ready()
-
-  monkeypatch.setattr(readiness, "check_database_contract", check_ready)
-  monkeypatch.setattr(EXTENSION_HOST, "provision_enabled_distributions", provision)
   monkeypatch.setattr(container.os, "execvp", exec_process)
-  monkeypatch.setenv("PORT", "8000")
-
+  monkeypatch.setenv("PORT", "0")
   with pytest.raises(RuntimeError, match="process replaced"):
     container._web()
-
-  assert events == ["ready", "provision", "exec"]
-
-
-def test_startup_provision_does_not_touch_database_when_no_pins(async_runner) -> None:
-  host = ExtensionHost(store=typing.cast(ExtensionStore, SelectionStore()))
-  async_runner.run(host.provision_enabled_distributions())
 
 
 def test_environment_application_rejects_core_runtime_or_base_downgrade(

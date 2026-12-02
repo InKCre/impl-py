@@ -8,7 +8,7 @@
 - **Program owner**: [knowledge lifecycle capabilities](../../packet.md) remains the only program control authority；this
   file is the GitHub unit's design、preflight、implementation and acceptance record。
 - **Blocking predecessor**:
-  [`extension-ownership-correction`](../../../extension-ownership-correction/packet.md) has merged through Hub PR #18 and
+  [`extension-ownership-correction`](https://github.com/InKCre/impl-py/blob/c12112611a1adbbf7ed79f93606f10c136ffd299/tasks/extension-ownership-correction/packet.md) has merged through Hub PR #18 and
   core-py PR #82，but its exact-main production delivery is blocked by a manifest-verifier execution-boundary regression。
   Resume only after that delivery closes。
 - **Resume point**: correct symmetric graph batch persistence and replace the handwritten GitHub transport with the retained

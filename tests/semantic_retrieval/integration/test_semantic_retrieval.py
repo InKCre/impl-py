@@ -4,7 +4,6 @@ from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.services import RelationService
 
 
-import os
 import time
 
 import pytest
@@ -34,10 +33,7 @@ from inkcre_core.schemas.semantic_retrieval import (
 )
 
 
-pytestmark = pytest.mark.skipif(
-  not os.getenv("INKCRE_TEST_DATABASE_URL"),
-  reason="requires an explicitly selected migrated PostgreSQL runtime",
-)
+pytestmark = pytest.mark.database
 
 ALPHA = "semantic-alpha-019fad3c"
 BETA = "semantic-beta-019fad3c"

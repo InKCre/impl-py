@@ -17,7 +17,7 @@ from radicale.config import load
 
 from app.business.extension import EXTENSION_HOST
 from .config import CalDAVConfig
-from .storage import DAVPreconditionError, move_etag
+from .storage import DAVPreconditionError, move_etag, writeback_collections
 
 MAX_BODY = 16 * 1024 * 1024
 METHODS = [
@@ -35,7 +35,7 @@ METHODS = [
 ]
 
 
-async def authenticate(request: Request) -> None:
+async def authenticate(request: Request) -> CalDAVConfig:
   authorization = request.headers.get("authorization", "")
   try:
     scheme, encoded = authorization.split(" ", 1)
@@ -48,15 +48,16 @@ async def authenticate(request: Request) -> None:
     raise unauthorized() from None
   installed = await EXTENSION_HOST.get("inkcre/caldav")
   try:
-    configured = CalDAVConfig.model_validate(installed.config).password
+    config = CalDAVConfig.model_validate(installed.config)
   except ValidationError:
     raise unauthorized() from None
   if (
     username != "inkcre"
-    or configured is None
-    or not secrets.compare_digest(password.encode(), configured.encode())
+    or config.password is None
+    or not secrets.compare_digest(password.encode(), config.password.encode())
   ):
     raise unauthorized()
+  return config
 
 
 def unauthorized() -> HTTPException:
@@ -68,6 +69,11 @@ def unauthorized() -> HTTPException:
 
 
 class DAVApplication(Application):
+  def do_PROPFIND(self, environ, base_prefix, path, user, request_info):
+    # Radicale renders collection properties after its discovery lock exits.
+    with self._storage.acquire_lock("r", user):
+      return super().do_PROPFIND(environ, base_prefix, path, user, request_info)
+
   def do_MOVE(self, environ, base_prefix, path, user, request_info):
     token = move_etag.set(environ.get("HTTP_IF_MATCH"))
     try:
@@ -151,7 +157,7 @@ def register_protocol(router: APIRouter) -> None:
   application = create_application()
 
   async def dispatch(request: Request, dav_path: str = "") -> Response:
-    await authenticate(request)
+    config = await authenticate(request)
     body = bytearray()
     async for chunk in request.stream():
       if len(body) + len(chunk) > MAX_BODY:
@@ -193,7 +199,15 @@ def register_protocol(router: APIRouter) -> None:
     ):
       if name in request.headers:
         environ["HTTP_" + name.upper().replace("-", "_")] = request.headers[name]
-    return await anyio.to_thread.run_sync(partial(invoke, application, environ))
+    token = writeback_collections.set(
+      config.nextcloud_writeback.collections
+      if request.method == "PUT" and config.nextcloud_writeback is not None
+      else {}
+    )
+    try:
+      return await anyio.to_thread.run_sync(partial(invoke, application, environ))
+    finally:
+      writeback_collections.reset(token)
 
   router.add_api_route("", dispatch, methods=METHODS, include_in_schema=False)
   router.add_api_route(

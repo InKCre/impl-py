@@ -2,74 +2,25 @@
 
 ## Why This Doc Exists
 
-Neon is part of the repository's operational model, both for runtime compatibility and for branch-based CI workflows.
+按部署的运行计划和数据保留要求选择 Neon 配置。官方生产、预览、自托管各自有明确的数据库分支和角色边界。
 
 ## Scale-To-Zero Compatibility
 
-If the database can scale to zero when idle, set:
+Neon 计算可休眠时设置 `DATABASE_SCALE_0=true`。[App 配置](../../app/settings.py)读取该值，[`app/core.py`](../../app/core.py)据此启用 SQLAlchemy `pool_pre_ping`，在取出池连接时检查连接，让首个数据库访问处理计算恢复后的旧连接。数据库唤醒可能增加首个请求的延迟；用 `/readyz` 确认目标 App 最终可用。
 
-```bash
-DATABASE_SCALE_0=true
-```
-
-Current checked-in behavior:
-
-- `app/settings.py` exposes `database_scale_0`
-- `app/engine.py` enables `pool_pre_ping` when it is true
-
-This exists to reduce stale-connection failures when the database has gone idle.
+计算休眠与 Heroku/Render Web 进程休眠是两件事。访问数据库可以唤醒 Neon 计算，不能续约离线的 Python Peer 或补跑 Cron。启用计算休眠会改变延迟与资源使用，实际计划的计算费用和配额由部署所有者承担。
 
 ## Branching Workflow
 
-Neon branch automation is defined in `.github/workflows/branching-database.yml`.
+[Neon 分支工作流](../../.github/workflows/branching-database.yml)从隔离的 `preview-base` 创建/复用精确 PR 分支，关闭时只删除该身份。分支期限与 provider 配置见[分支脚本](../../scripts/automation/preview_database.sh)。普通 push 验证不分配 Neon 分支。
 
-Trusted pull requests use one data-free branch named `preview/core-py/pr-<number>`:
+重建 `preview-base` 的前提是根 `production` 的准确身份。由于旧 web `authenticated` 角色使 schema-only 分支不适用，一次性 bootstrap 从普通子分支开始，用[受限净化脚本](../../scripts/sanitize_preview_base.py)清空全部已知应用表并保留 `alembic_version`，将数据库身份由 `production` 重置为 `runtime`，验证当前 head、零应用行后才允许创建 PR 子分支。生产数据不得进入 PR 分支。精确候选负责后续角色归一、迁移、catalog 对齐和 readiness。
 
-1. branch the durable `preview-base` from canonical `production`, then run the guarded
-   sanitizer once to remove every allowlisted application row while preserving
-   `alembic_version`
-2. create or reuse the deterministic branch with a seven-day TTL
-3. let the exact PR artifact own role normalization, migration, catalog reconciliation, and
-   readiness during trusted preview delivery
-4. delete the same deterministic branch when the PR closes
-
-The workflow pins Neon CLI 2.36.0. Connection URLs are consumed only through masked action
-outputs and are never written to logs or artifacts.
-
-`preview-base` is a normal Neon branch because schema-only branching is incompatible with
-the legacy `authenticated` web role on the current runtime branch. Its one-time bootstrap
-copies the source branch internally, immediately truncates every known application table,
-resets the cloned database identity from `production` to `runtime`, and verifies the database
-remains at the repository head. The identity reset is limited to this guarded, data-free
-baseline; canonical production remains immutable.
-Production is not mutated, and production rows never enter a PR-owned branch.
-
-The current Neon free-v3 plan has a protected-branch quota of zero, so provider protection
-cannot be enabled on `preview-base`. The sanitizer requires the exact branch name, and the
-PR cleanup workflow only targets the exact repository-qualified PR identity. Upgrade the Neon plan
-or revisit branch protection before broadening administrative access.
-
-The same plan currently permits ten branches. Keep disposable test branches short-lived
-and delete them as soon as no active session depends on them. Ordinary push validation does
-not allocate a database branch.
-
-Application bootstrap may create its required runtime records after preview deployment, but
-production data is never treated as seed data. Canonical `production` is the required parent
-whenever `preview-base` is replaced. Sanitization must finish and prove zero application rows
-before any PR child is created.
+分支保护能力和额度由目标 Neon 计划决定；仓库约束通过精确父分支、基线名称、子分支身份和到期实现。扩大管理权限前先核实 provider 保护设置。维护和测试都要留出足够分支容量，并清理已结束用途的临时分支。
 
 ## Manual Recovery Evidence
 
-Production schema maintenance uses a native Neon branch as its recovery point. After both
-application services are stopped and the database inventory has no active Peer lease, running
-Job, or database session other than idle client backends without open transactions,
-the protected workflow reads `pg_current_wal_flush_lsn()` in a read-only transaction. It creates
-a child of the exact configured production branch at that LSN, with no compute endpoint and no
-expiration, and verifies the parent, LSN, branch identity, default mapping, and absence of an
-endpoint before allowing migration. The branch quota check reserves one slot for this backup
-and one more for a preserved recovery branch. If the provider reports less capacity, maintenance
-stops before migration. Neon documents [`parent_id` and `parent_lsn` for branch creation](https://api-docs.neon.tech/reference/createprojectbranch)
-and requires `preserve_under_name` when [restoring a branch that has children](https://api-docs.neon.tech/reference/restoreprojectbranch).
+[生产维护](heroku.md#canonical-production)停机并检查写入会话后，按[维护脚本](../../scripts/automation/production_maintenance.sh)在准确生产分支的已刷盘 WAL LSN 创建无 compute、无到期时间的恢复分支。脚本同时检查 backup 与保留失败现场所需的分支额度，核对分支关系和 endpoint 后才允许迁移。备份分支由操作人员保留到恢复窗口结束。
 
 The recovery branch captures database data and SQL-level roles, memberships, and grants at the
 chosen LSN. Neon role passwords are control-plane state: restoring branch data does not restore
@@ -81,7 +32,7 @@ If migration has changed production and recovery is required, stop both services
 existing production branch from the confirmed backup branch at its current head. Production
 already has child branches, including retained previews and backups, so Neon requires
 `preserve_under_name`; this saves the failed current state under a new branch and moves its
-children there. Verify the production branch ID, default status, endpoint IDs, parent relationship,
+children there. See the provider [restore API contract](https://api-docs.neon.tech/reference/restoreprojectbranch). Verify the production branch ID, default status, endpoint IDs, parent relationship,
 and preserved child list after restore. Do not start an old image until the schema has been
 verified compatible with it. Keep both the recovery branch and preserved failed-state branch
 until the recovery window is closed.
@@ -96,14 +47,6 @@ source. Omit `source_lsn` to restore the backup branch's current head, and provi
   "preserve_under_name": "core-py-failed-state-<run-id>"
 }
 ```
-
-The isolated recovery qualification exercised a branch created at a fixed parent LSN, then restored
-its parent while preserving a child-bearing target. The restored target returned to the backup data
-point, while the preserved branch retained the later data point. Role names, membership, table
-ACLs, and SELECT behavior matched across source, restored target, and preserved state. The separate
-3d-to-e6 migration qualification preserved all 23 pre-existing application-table hashes, the
-legacy selection snapshot, and the role/membership manifest. These checks do not claim password
-rollback; credentials remain a separate control-plane invariant.
 
 For other operator-led backup/restore or branch cutovers that need portable archive evidence：
 
@@ -162,35 +105,14 @@ it neither applies nor verifies the schema transition.
 
 ## Production Branch
 
-The canonical production branch is named `production`. Since the 2026-08-13 project-root
-migration it is the no-TTL root and default branch of the active Neon project. It was restored
-from a directly encrypted custom archive whose value-free source and target manifests and
-normalized schema dumps matched exactly. GitHub stores the expected parent identity as the
-literal value `null` so the delivery guard can distinguish this topology from a missing value.
+官方生产的 `production` 是活动 Neon 项目的根、默认和无 TTL 分支，期望 parent 值显式为 `null`。具体生产目标见[部署 profile](../../deploy/profiles/production.json)及[交付脚本](../../scripts/automation/production_delivery.sh)。常规交付验证现有数据库已符合候选合同；初始化和升级由单独维护入口执行。
 
-Native runtime and PostgREST use role-specific URLs derived from the pooled branch
-coordinate. The protected GitHub lifecycle process alone receives the direct owner
-`MIGRATION_DATABASE_URL`; Heroku config never contains that URL. Both coordinates are
-resolved from the same exact guarded branch during each delivery.
-
-Ordinary production delivery resolves both owner coordinates directly from the configured branch ID，then lets database
-convergence and readiness expose unavailable or incompatible state。Operator-led backups and restore drills remain separate
-operations rather than mandatory proof gates on every deployment。
+Native App 与 PostgREST 从同一精确分支获得角色专用的 pooled URL；受保护的 lifecycle 作业独占 direct owner `MIGRATION_DATABASE_URL`。Heroku config 无 owner URL。
 
 ## Current Topology And Retired Project
 
-There is no active Neon staging or develop environment. The active topology is intentionally
-small:
-
-- root/default `production` is the sole canonical runtime branch;
-- `preview-base` is the sanitized no-TTL child of production;
-- only open, trusted pull requests own seven-day `preview/core-py/pr-<number>` children.
-
-The former project, including its provider-required `master` root and historical staging
-lineage, was soft-deleted after production and all open-PR consumers were proven on the new
-project. Its GitHub API keys were revoked. Neon retains the deleted project for its provider
-recovery window only; no runtime, workflow, or credential may address it.
+活动拓扑为 `production`、净化后无 TTL 的 `preview-base` 子分支、合格未关闭 PR 的到期子分支。旧项目保留期由 provider 管理，活动运行、工作流和凭据只指向活动项目。
 
 ## Operational Implication
 
-Neon branch lifecycle and scale-to-zero behavior are deployment truths. They should stay documented here rather than mixed into product docs or task notes.
+从 PR 预览、生产维护或自托管入口认领准确分支。移除分支前确认已无运行、回退或证据用途。

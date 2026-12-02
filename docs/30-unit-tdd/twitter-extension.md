@@ -20,7 +20,7 @@ actor 由实际执行本次 Bookmark fetch 的 client 提供。Official 的请�
 
 普通 collect 在 Source 行锁内判断选择范围；若选中主帖但尚无 actor，先退出事务且不写 archive/marker，再解析身份，随后重新加锁并按最新 marker 重算范围。身份等待期间其他 collect 可以推进 marker；最终范围缩为空时不创建账号根或关系。一次页面最多执行一次身份解析。backfill 的 skip/limit 范围不依赖普通 marker，在进入页事务前确定是否需要身份解析。
 
-Bookmark collect/backfill 不调用 `SourceManager.ensure_block_async`，不创建或刷新 `core.source.v1` anchor，也不写任何 Source provenance 关系。新建的纯 Bookmark Source 成功采集后，`sources.block` 仍为 `NULL`；已有 anchor 和历史关系保持原样。SourceModel、Job、Source 行锁、cursor 和诊断继续承担运行职责，不自动成为知识关系。此取舍落实 [Issue #184](https://github.com/InKCre/impl-py/issues/184) 的 Twitter 合同；跨 Source 原则修订在 [Issue #196](https://github.com/InKCre/impl-py/issues/196) 待评审，不在这里改变 Mail、GitHub 或通用 lazy anchor 行为。
+Core 在创建 Source 时建立 `core.source.v1` anchor。Bookmark collect/backfill 沿用已有绑定，保留历史关系，不补建或刷新 anchor，也不写 Source provenance。SourceModel、Job、行锁、cursor 和诊断承担运行职责。此取舍落实 Twitter 的账号收藏合同，跨 Source 原则由独立议题跟踪。 [Twitter #184](https://github.com/InKCre/impl-py/issues/184) · [Source 创建 #219](https://github.com/InKCre/impl-py/issues/219) · [Source provenance #196](https://github.com/InKCre/impl-py/issues/196)
 
 账号使用 `extensions.twitter.user.v1` 原生根；`persist_twitter` 的显式 `user_identities` 在同一 advisory lock 下协调 identity-only `{id}`，不伪造 handle/name，不放宽完整 User 或 Resolver 合同。已有完整资料保留，后续普通 archive submit 可以原地补齐身份根。
 
@@ -56,8 +56,8 @@ Python Twitter 在 `/twitter/x-monkey/account` 自托管连接页面。用户只
 
 连接不要求 Web 或 MF 分发。`setup.x_monkey_base_url` 继续供用户复制，Web Setup 只提供通向该 Core 账户页的普通链接，不持有此连接流程的密钥、JWT 签发或凭据传输逻辑。账户页显示 Peer 与到期时间，脚本通过会话检测确认连接。七天 Cookie 默认期限与协议续签仍由 Python Twitter 拥有。
 
-Bookmark 归属回归在 `tests/extensions/twitter/integration/test_bookmark_membership.py`，通过生产 collect/backfill 入口与独立数据库会话读取，验证账号/作者区分、主收藏/上下文、跨 Source 同账号去重与多账号共用 Post、身份根补齐、历史重观察、Source 删除及页事务回滚，并检查新 Source 不生成 anchor（含未绑定的孤立 anchor）、旧 anchor 不刷新且历史 Source 关系不变；由 `pdm run test:database` 在可丢弃 PostgreSQL 上执行。无显式数据库时默认 pytest 跳过这些集成场景。
+`tests/extensions/twitter/archive/` 的离线用例验证 x-monkey wire 合同与 session。挂载后的 HTTP 请求、Reconciliation、持久化读回和并发锁由独占 PostgreSQL 用例验证，可运行 `pdm run test:database tests/extensions/twitter/archive`。
 
-其他候选验证脚本与 fixture 放在 `scripts/tests/twitter`，默认 pytest 与 CI 不收集。离线合同与 HTTP 边界验证入口为 `pdm run python -m pytest -q scripts/tests/twitter/test_archive_contract.py scripts/tests/twitter/test_archive_http.py`；显式运行整个目录可用 `pdm run python -m pytest -q scripts/tests/twitter`。
+Bookmark 归属回归通过生产 collect/backfill 入口写入，再用独立数据库会话读回结果。验证主帖与上下文的区分、账号级去重、历史重观察、Source 删除和页事务回滚，也核对 Core 已建锚点和历史关系不会被采集改写。可运行 `pdm run test:database tests/extensions/twitter/integration`。
 
 真实数据库场景要求显式提供 `INKCRE_TEST_DATABASE_URL`，使用已迁移的可丢弃 PostgreSQL runtime；测试只清理自己创建的精确 IDs，不重置开发库。原生 roundtrip 与真实 Twikit Bookmark 验证执行 `LexicalRetrievalManager.maintain` 的实际扫描、投影和检索链，在 HTTP Storage 字节边界断言零调用；同时检查归档不额外创建内容块、blob 或 Job。固定 fixture 同时用于原生 roundtrip 和独立上游合同验证，真实 userscript、HTTP 会话及 Web 消费仍需要各自的纵向验收。

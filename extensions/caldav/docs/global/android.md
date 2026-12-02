@@ -9,7 +9,7 @@ description: 使用 DAVx⁵、Tasks.org 和 Android 系统应用同步 InKCre。
 由 DAVx⁵ 负责同步，日常操作在系统日历、Tasks.org 和联系人应用中完成。
 
 本文截图来自华为 JKM-AL00a（Android 9）、DAVx⁵ 4.5.14-ose 和 Tasks.org 15.3。
-全天事件的创建另用 [Etar 1.0.57](https://f-droid.org/packages/ws.xsoh.etar/) 验证。
+若系统日历创建的全天事件无法同步，可用 [Etar](https://f-droid.org/packages/ws.xsoh.etar/) 打开同一日历。
 截图中的账号和内容均为教程测试数据。preview 地址只在该 PR 的预览环境存续期间有效；
 实际使用时填写自己的部署地址。
 
@@ -22,7 +22,7 @@ description: 使用 DAVx⁵、Tasks.org 和 Android 系统应用同步 InKCre。
 填写完整服务地址，例如 `https://你的部署域名/caldav/`，用户名填写 `inkcre`，
 密码填写 DAV 专用密码。地址末尾包含 `/caldav/`；管理 InKCre 使用的 Peer JWT
 不应填写到这里。点击登录后，按 DAVx⁵ 提示使用自己的邮箱作为账户显示名。
-下面的 `preview146@example.invalid` 是本次测试专用名字。
+截图中的邮箱是示例账户显示名。
 
 <img src="./images/davx5-credentials.png" alt="填写完整服务地址、inkcre 用户名与专用密码" width="320">
 <img src="./images/davx5-account-name.png" alt="设置测试账户的显示名" width="320">
@@ -50,9 +50,9 @@ Tasks.org 的任务访问权限与 Android 日历权限不同。如果任务列�
 
 这台华为的系统日历在创建全天事件时会把 `eventTimezone` 写成
 `java.util.SimpleTimeZone[...]`，导致 DAVx⁵ 在上传前报 `Invalid ID for region-based ZoneId`。
-普通界面创建也能复现。遇到这个错误时，先在日历中删除尚未同步的测试事件，
+遇到这个错误时，先在日历中删除尚未同步的测试事件，
 再使用 Etar 创建；不要直接改数据库来掩盖客户端问题。Etar 中选择同一 InKCre 账户，
-打开「全天」并保存即可。此限制来自本次真机观察，不代表其他华为型号或系统版本。
+打开「全天」并保存即可。该症状已知出现在上述型号和系统版本。
 
 <img src="./images/calendar-all-day.png" alt="Etar 在同一 InKCre 账户中创建全天事件" width="320">
 
@@ -98,10 +98,7 @@ Tasks.org 的任务访问权限与 Android 日历权限不同。如果任务列�
 | 保存后其他客户端看不到 | 对象是否保存到了 InKCre 集合；DAVx⁵ 是否有同步错误；网络是否已经恢复 |
 | 仅后台同步不及时 | 手机是否限制了 DAVx⁵ 的后台运行；手动同步是否成功 |
 
-本次 preview 验收遇到手机网络将 Heroku 域名解析到错误地址的问题，使用 DAVx⁵ 的
-HTTP 代理设置，经本机临时 CONNECT 隧道完成 HTTPS 连接。连接目标和证书仍是 preview；
-代理没有终止 TLS。正常可访问部署的网络无需这一步。若出现连接超时，应先确认网络和
-域名解析，而不是反复修改密码。
+若出现连接超时，先确认手机能访问目标 HTTPS 地址、域名解析正确，再检查 DAV 凭据。
 
 同一部署的 DAV 客户端共享全部 DAV 信息。需要撤销某个已泄露密码时，请管理员轮换
 扩展密码，并在仍需访问的客户端更新密码。

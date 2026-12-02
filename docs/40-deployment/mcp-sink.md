@@ -13,6 +13,8 @@ Peer advertisement. Rotating config updates the running instance without changin
 
 ## ChatGPT Developer Mode
 
+在 Heroku 自部署上，可让同一 web dyno 内的客户端随服务启动。配置、Eco 休眠后如何唤醒、怎样从 ChatGPT 读回已知数据，见 [ChatGPT 部署集成](../../deploy/integrations/chatgpt/README.md)。自行运维客户端时按下例配置；同一条 Tunnel 只运行一个客户端。
+
 Use a Secure MCP Tunnel when the Core endpoint should not be exposed directly. The tunnel owns public reachability and PAT
 injection; core-py does not contain tunnel-specific branches. Connect the tunnel URL in ChatGPT Developer Mode, then use
 **Scan Tools** to import the server's `use-inkcre` Skill snapshot.
@@ -71,10 +73,27 @@ Deploy migrations `0ab4b22c6d3b` and `bb5dcb562587` before use at scale. They cr
 AND queries can use one index and check the other predicate; costs still depend on selectivity. Reverting the app restores
 its previous tool surface; additive indexes may remain or be downgraded independently without deleting rows.
 
-Automated disposable-database acceptance is part of `pdm run test:database`: mounted TCP HTTP/PAT with normal
-Core/SinkManager lifecycle, real graph producers and retrieval maintenance, deterministic embedding dialect, metadata →
-query → open → read, adversarial pre-top-K filters, PAT rejection and shutdown cleanup. A skipped E2E is not acceptance;
-ChatGPT/tunnel remains separate manual verification.
+本地协议验收见[真实 TCP/PAT 用例](../../tests/info_base/integration/test_mcp_http_journey.py)，运行条件见[数据库业务回归](../../CONTRIBUTING.md#验证改动)。实际 ChatGPT 验收需要从目标工作区通过插件读取一条已知数据；数据库测试、服务就绪或 Tunnel 在线各自只覆盖链路的一部分。
+
+## 搜索选定的 Source
+
+应用迁移 `f47ccfed5bc1` 后，使用 `query` 按 Resolver `core.source.v1` 查找来源锚点。用 `resolver_methods`
+检查具体 Block 的 `external_reads`，再用 `invoke_resolver_methods` 调用其 Source 检索。MCP 依照当前 Sink 的
+Bearer PAT 接受调用。执行 Peer 需要加载对应 Source 扩展。
+
+如果某个 Mail Source 的 anchor ID 是 42，可以在一次词法检索中额外搜索其 INBOX。
+
+```json
+{
+  "query": "Postgres",
+  "modes": ["lexical"],
+  "source_scopes": [{"block": 42, "options": {"mailbox": "INBOX"}}],
+  "limit": 10
+}
+```
+
+库外命中在 `source_results` 中返回预览和来源定位。要只查选定来源，传入 `"include_info_base": false`。
+调用立即查询来源，收集和写入 info-base 仍走各自的流程。
 
 ## Diagnostics
 
