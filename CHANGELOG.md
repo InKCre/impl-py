@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.13.0 - 2026-12-03
+
+### Added
+
+- MCP Sink 增加系统资源只读诊断和词法索引任务状态。现有 Sink PAT 可提交分批维护或重建任务。词法任务报告返回分批续跑位置，重建续跑沿用首批的时间截点。 (#mcp-resource-and-index-maintenance)
+
+### Fixed
+
+- 词法索引可在 Python Peer 启动后自动分批推进。维护与重建报告续跑位置和覆盖情况，并以 Block 版本避免把并发编辑前的旧内容索引为当前文本。 (#lexical-lifecycle)
+
+
 ## 0.12.0 - 2026-12-02
 
 ### Added
