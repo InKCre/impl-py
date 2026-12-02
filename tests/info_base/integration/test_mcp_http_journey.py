@@ -66,8 +66,9 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base import GraphBlockForm, GraphForm, GraphRelationForm
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalRequest
 from inkcre_core.schemas.semantic_retrieval import (
   SemanticRetrievalRequest,
@@ -92,6 +93,7 @@ TOOLS = {
   "submit_lexical_maintenance",
 }
 NEEDLE = "quartzneedle"
+UNINDEXED_NEEDLE = "mcpmaintenanceonly"
 
 
 @pytest.fixture
@@ -156,6 +158,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     async def get_label(self, *, refresh: bool = False) -> str:
       if self.block_id == unavailable_label:
         raise RuntimeError("label disappeared after indexing")
+      return await super().get_label(refresh=refresh)
+
+  class SlowResolver(TextResolver, rso_type="test.mcp-slow.v1"):
+    async def get_label(self, *, refresh: bool = False) -> str:
+      await asyncio.Event().wait()
       return await super().get_label(refresh=refresh)
 
   class Config(pydantic.BaseModel):
@@ -284,6 +291,15 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               nickname="Telegram fixture",
               config={"token": source_secret},
               state={"private": source_secret},
+              installations={
+                str(core.options.peer_id): {
+                  "distribution": "python",
+                  "version": "1.0.0",
+                  "enabled": True,
+                  "config_schema": {"private": source_secret},
+                  "source_repository": None,
+                },
+              },
             )
           )
           telegram_type = "extensions.telegram.source.Source"
@@ -382,13 +398,20 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         assert lexical.indexed == 9 and semantic.embedded == 10
         unavailable_label = mapping[-3]
         # Created after maintenance: condition queries must still find this Block.
+        async with graph_uow() as uow:
+          unindexed_pointer = await storage.create_content(
+            UNINDEXED_NEEDLE.encode(), uow.storage
+          )
         unindexed = (
           (
             await submit_graph(
               GraphForm(
                 blocks=(
                   GraphBlockForm(
-                    id=-1, resolver="core.text.v1", storage=storage_id, content=pointers[0]
+                    id=-1,
+                    resolver="core.text.v1",
+                    storage=storage_id,
+                    content=unindexed_pointer,
                   ),
                 )
               )
@@ -438,7 +461,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               return response.structured_content
 
             sources = await call("system_resources", collection="sources")
-            assert [row["id"] for row in sources["results"]] == [source_id]
+            assert [row["id"] for row in sources["results"]] == [source_id, test_source.id]
             (telegram,) = (
               await call("system_resources", collection="sources", id=str(source_id))
             )["results"]
@@ -471,7 +494,12 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               {
                 "id": "test/telegram",
                 "nickname": "Telegram fixture",
-                "local_selection": None,
+                "local_selection": {
+                  "peer_id": str(core.options.peer_id),
+                  "distribution": "python",
+                  "version": "1.0.0",
+                  "enabled": True,
+                },
                 "running_version_locally": None,
               }
             ]
@@ -489,11 +517,15 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert "results" in await call("system_resources", collection=collection)
             status = await call("lexical_index_status")
             assert status["has_missing_or_stale_projection"] is True
+            assert status["coverage"] == {"missing": True, "stale": False}
+            assert status["submission_allowed"] is False
+            assert status["maintain"]["job_type_installed"] is True
             assert status["maintain"]["latest"] is None
             forbidden = await client.call_tool(
               "submit_lexical_maintenance", {"operation": "maintain"}
             )
             assert forbidden.is_error
+            assert forbidden.structured_content["error"]["code"] == "forbidden"
             assert (await call("lexical_index_status"))["maintain"]["latest"] is None
 
             catalogs = {}
@@ -542,6 +574,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               include_info_base=False,
             )
             assert remote["results"] == []
+            assert "lexical_index_coverage" not in remote
             assert remote["source_results"] == [native["result"]]
             combined = await call(
               "query",
@@ -563,6 +596,23 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             storage_filter = {"storage": {"eq": discovered_storage}}
             resolver_filter = {"resolver": {"eq": "core.text.v1"}}
             and_filter = {**storage_filter, **resolver_filter}
+            missing = await call(
+              "query", query=UNINDEXED_NEEDLE, modes=["lexical"], filters=and_filter
+            )
+            assert missing == {
+              "results": [],
+              "mode_errors": [],
+              "lexical_index_coverage": {"missing": True, "stale": False},
+            }
+            covered = await call(
+              "query",
+              query=UNINDEXED_NEEDLE,
+              modes=["lexical"],
+              filters={"resolver": {"eq": "test.distractor.v1"}},
+            )
+            assert covered["results"] == []
+            assert covered["lexical_index_coverage"] == {"missing": False, "stale": False}
+            assert (await call("lexical_index_status"))["maintain"]["latest"] is None
             provider_calls = len(calls)
             for filters, expected_ids in (
               (storage_filter, expected_condition_ids | {mapping[-10]}),
@@ -688,9 +738,26 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert {
                 row["entity"]["id"] for row in response.json()["matches"]
               } == target_ids
-        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as http:
+        # A dedicated Sink gives out a different PAT for maintenance.
+        maintainer_pat = uuid.uuid4().hex
+        maintainer = await SinkManager.create(
+          "core.mcp.v1",
+          config={"pat": maintainer_pat, "allow_lexical_maintenance": True},
+        )
+        assert maintainer.id is not None
+        await SinkManager.enable(maintainer.id, core.options.peer_id)
+        maintainer_url = f"{base}/sinks/{maintainer.id}/mcp"
+        async with httpx.AsyncClient() as http:
+          assert (
+            await http.post(
+              maintainer_url, headers={"Authorization": f"Bearer {pat}"}, json={}
+            )
+          ).status_code == 401
+        async with httpx2.AsyncClient(
+          headers={"Authorization": f"Bearer {maintainer_pat}"}
+        ) as http:
           async with Client(
-            streamable_http_client(url, http_client=http), mode="legacy"
+            streamable_http_client(maintainer_url, http_client=http), mode="legacy"
           ) as client:
 
             async def call(tool, **arguments):
@@ -699,15 +766,70 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert response.structured_content is not None
               return response.structured_content
 
-            await SinkManager.update_config(
-              sink_id, {"pat": pat, "allow_lexical_maintenance": True}
+            async def read_job(job_id):
+              (job,) = (await call("system_resources", collection="jobs", id=str(job_id)))[
+                "results"
+              ]
+              return job
+
+            async def wait_for_terminal(job_id):
+              async with asyncio.timeout(5):
+                while True:
+                  job = await read_job(job_id)
+                  if job["status"] not in ("pending", "running"):
+                    return job
+                  await asyncio.sleep(0.02)
+
+            with owner.begin() as connection:
+              connection.execute(
+                sqlalchemy.delete(JobTypeModel).where(
+                  sqlmodel.col(JobTypeModel.id) == LEXICAL_REBUILD_JOB_TYPE
+                )
+              )
+            status = await call("lexical_index_status")
+            assert status["submission_allowed"] is True
+            assert status["rebuild"]["job_type_installed"] is False
+            unavailable = await client.call_tool(
+              "submit_lexical_maintenance", {"operation": "rebuild"}
             )
-            previous = await JobManager.create(
-              LEXICAL_REBUILD_JOB_TYPE, {"options": {"max_records": 1}}
-            )
-            assert previous.id is not None
+            assert unavailable.is_error
+            assert unavailable.structured_content["error"]["code"] == "unavailable"
+            await JobManager.sync_job_types()
+
+            with owner.begin() as connection:
+              connection.execute(
+                sqlalchemy.update(BlockModel)
+                .where(sqlmodel.col(BlockModel.id) == unavailable_label)
+                .values(content="updated distractor", updated_at=sqlalchemy.func.now())
+              )
+            response = await call("submit_lexical_maintenance", operation="maintain")
+            created = response["job"]
+            assert created["status"] == "pending"
+            assert (await read_job(created["id"]))["status"] == "pending"
+            assert (await call("lexical_index_status"))["maintain"]["pending"] == created
             JobManager.start()
             try:
+              assert await JobManager.run(created["id"])
+              executed = await wait_for_terminal(created["id"])
+              assert executed["status"] == "finished"
+              assert executed["state"]["indexed"] >= 1
+              assert executed["state"]["unavailable"] >= 1
+              assert executed["state"]["failed"] == 1
+              assert {
+                "block": unavailable_label,
+                "outcome": "failed",
+                "reason": "projection_failed",
+              } in executed["state"]["diagnostics"]
+
+              recovered = await call("query", query=UNINDEXED_NEEDLE, modes=["lexical"])
+              assert [row["entity"] for row in recovered["results"]] == [
+                f"block:{unindexed}"
+              ]
+
+              previous = await JobManager.create(
+                LEXICAL_REBUILD_JOB_TYPE, {"options": {"max_records": 1}}
+              )
+              assert previous.id is not None
               assert await JobManager.run(previous.id)
               response = await call(
                 "submit_lexical_maintenance",
@@ -716,17 +838,53 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               )
               created = response["job"]
               assert created["status"] == "pending"
-              async with asyncio.timeout(5):
-                while True:
-                  (executed,) = (
-                    await call("system_resources", collection="jobs", id=str(created["id"]))
-                  )["results"]
-                  if executed["status"] not in ("pending", "running"):
-                    break
-                  await asyncio.sleep(0.02)
+              executed = await wait_for_terminal(created["id"])
               assert executed["status"] == "finished"
               assert executed["state"]["indexed"] > 0
               assert executed["parameters"]["options"]["after_block"] > 0
+            finally:
+              await JobManager.shutdown()
+
+            await submit_graph(
+              GraphForm(
+                blocks=(GraphBlockForm(id=-1, resolver="test.mcp-slow.v1", content="slow"),)
+              )
+            )
+            timed_job = (await call("submit_lexical_maintenance", operation="maintain"))[
+              "job"
+            ]
+            invalid_job = (await call("submit_lexical_maintenance", operation="maintain"))[
+              "job"
+            ]
+            with owner.begin() as connection:
+              connection.execute(
+                sqlalchemy.update(JobModel)
+                .where(sqlmodel.col(JobModel.id) == timed_job["id"])
+                .values(timeout_seconds=1)
+              )
+              connection.execute(
+                sqlalchemy.update(JobModel)
+                .where(sqlmodel.col(JobModel.id) == invalid_job["id"])
+                .values(parameters={"options": {"max_records": source_secret}})
+              )
+            JobManager.start()
+            try:
+              await JobManager.check()
+              failed = await wait_for_terminal(invalid_job["id"])
+              assert failed["status"] == "failed"
+              assert failed["failure"]["code"] == "invalid_parameters"
+              assert failed["failure_details_recorded"] is True
+              assert source_secret not in json.dumps(failed)
+              timed_out = await wait_for_terminal(timed_job["id"])
+              assert timed_out["status"] == "timed_out"
+              assert timed_out["failure"]["code"] == "timed_out"
+              assert timed_out["timeout_seconds"] == 1
+              status = await call("lexical_index_status")
+              assert status["maintain"]["latest"]["id"] == invalid_job["id"]
+              assert status["maintain"]["latest"]["failure"]["code"] == "invalid_parameters"
+              assert status["coverage"]["missing"] is True
+              assert status["maintain"]["pending"] is None
+              assert status["maintain"]["running"] is None
             finally:
               await JobManager.shutdown()
 

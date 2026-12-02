@@ -29,11 +29,14 @@ instance 接收已经验证的完整 config。Delete 要求所有 Peer intent �
 `system_resources` 通过 owning managers 分页读系统配置实例与运行事实。输出采用字段白名单，
 例如 Telegram Source 的 bot ID/cursor、Job 的生命周期、结果计数和结构化诊断；不转发原始配置、
 任意状态字典、provider 异常文本或敏感值。精确读取使用字符串 ID；Jobs 按 ID 降序，可按 Source、类型和状态过滤。
-`lexical_index_status` 读取缺失或过期投影的存在性和维护 Job 记录。
+`lexical_index_status` 返回全库投影覆盖情况（`coverage.missing`、`coverage.stale`）及手动维护、
+重建和自动维护各自的最新、待执行、运行中 Job。缺失可能来自不支持词法投影的 Resolver。空的本地词法
+查询附上同一过滤范围的 `lexical_index_coverage`。覆盖检查失败时该字段为 `null`。查询和状态读取均不触发维护。
 
-`submit_lexical_maintenance` 需要 Sink 配置显式授权（`allow_lexical_maintenance`），只能提交现有的
-词法维护或重建 Job。返回已持久化的 Job；worker 执行并写入报告。续跑从同种已完成 Job 的报告取得下个
-Block ID，重建沿用原 cutoff。报告表示单批成果，遗漏或失败记录可在后续新的一轮维护中再尝试。
+`submit_lexical_maintenance` 需要在持有相应 PAT 的 Sink 上显式设置 `allow_lexical_maintenance`。
+工具只创建现有 typed 维护或重建 Job，返回持久化的待执行记录；可用 `system_resources` 读取同一 Job 的
+终态、报告和安全诊断。批内失败计入报告，执行失败、超时与取消由 Job 终态标识。原始异常只在运维日志中
+查询。续跑从同种已完成 Job 的报告取得下一个 Block ID，重建沿用首次记录的截止时间。
 
 ## Metadata Discovery
 

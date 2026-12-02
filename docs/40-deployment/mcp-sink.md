@@ -114,17 +114,24 @@ Resource reads work with the existing PAT. They expose allowlisted operational f
 payload/state, free-text provider errors, and credentials are omitted. For Telegram, Job counts and diagnostic scopes
 are available. Use the deployment's administrative diagnostics for full logs.
 
-Call `lexical_index_status` to see whether any Block has a missing or outdated projection and to read recent,
-pending and running jobs. Some Resolver types cannot produce a projection. Each Job's counters describe that batch.
+An empty local lexical search reports `lexical_index_coverage` for the same Block filters. Its `missing` and
+`stale` indicate potential gaps, or `null` means the check was unavailable. Call `lexical_index_status` for
+global coverage and the most recent, pending and running Jobs for manual maintenance, rebuild and automatic
+maintenance. Some Resolvers cannot produce a projection. The queries only report coverage and Job state.
 
-To let a trusted MCP client submit work, add `"allow_lexical_maintenance": true` beside its Sink's `pat`. It is
-false by default. `submit_lexical_maintenance(operation="maintain")` queues a bounded batch for missing or stale
-records. `operation="rebuild"` also refreshes existing records and may fetch external content. The tool returns a
-Job ID. A capable Core worker must claim it. Poll `system_resources` to read the true lifecycle and report. If
-`next_after_block` is present, submit the same operation with `continue_from_job` set to the completed Job's ID.
-Upgrade every Core worker that executes lexical Jobs before submitting continuation batches.
-Starting a fresh maintenance pass gives previously unavailable records another chance after their underlying
-problem is addressed.
+To let a trusted MCP client submit work, configure a dedicated Sink with its own `pat` and
+`"allow_lexical_maintenance": true`. The default is false. `submit_lexical_maintenance(operation="maintain")`
+queues a bounded batch for missing or stale records. `operation="rebuild"` also refreshes existing records and
+may fetch external content. The returned Job starts as pending. `job_type_installed` confirms that the type
+exists in the database. If it is installed and the Job stays pending, check that a capable Core worker is
+online. When it is missing, check Core bootstrap before resubmitting.
+
+Poll `system_resources` with the returned Job ID. A finished Job's counters and diagnostics describe that
+batch, including failed or unavailable projections. A failed, timed-out or aborted Job reports a separate
+failure code. Use its ID in the worker logs for full diagnostics. If the finished report contains an integer
+`next_after_block`, submit the same operation with `continue_from_job` set to that Job's ID. Upgrade every
+Core worker that executes lexical Jobs before submitting continuation batches. Start a fresh maintenance pass
+to retry previously unavailable records after addressing the underlying problem.
 
 ## Diagnostics
 

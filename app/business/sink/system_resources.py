@@ -17,6 +17,7 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import (
+  LEXICAL_AUTO_MAINTAIN_JOB_TYPE,
   LEXICAL_MAINTAIN_JOB_TYPE,
   LEXICAL_REBUILD_JOB_TYPE,
   LexicalRetrievalManager,
@@ -54,6 +55,7 @@ LEXICAL_JOB_TYPES = {
   "maintain": LEXICAL_MAINTAIN_JOB_TYPE,
   "rebuild": LEXICAL_REBUILD_JOB_TYPE,
 }
+_LEXICAL_JOB_TYPES = {*LEXICAL_JOB_TYPES.values(), LEXICAL_AUTO_MAINTAIN_JOB_TYPE}
 _SOURCE_JOB_TYPES = {SOURCE_COLLECT_JOB_TYPE, SOURCE_BACKFILL_JOB_TYPE}
 _TELEGRAM_SOURCE = "extensions.telegram.source.Source"
 
@@ -93,7 +95,7 @@ def _source(row: SourceModel) -> dict:
 def _parameters(job_type: str, value: dict) -> dict:
   if job_type in _SOURCE_JOB_TYPES:
     return _ints(value, "source")
-  if job_type in LEXICAL_JOB_TYPES.values():
+  if job_type in _LEXICAL_JOB_TYPES:
     return {
       "options": _ints(
         value.get("options"),
@@ -147,13 +149,35 @@ def job_view(row: JobModel) -> dict:
   )
   result["parameters"] = _parameters(row.type, row.parameters)
   state = row.state
-  if row.type in LEXICAL_JOB_TYPES.values():
-    report = _ints(state, "indexed", "unavailable", "failed", "next_after_block")
+  if row.type in _LEXICAL_JOB_TYPES:
+    report = _ints(
+      state, "indexed", "unavailable", "failed", "deferred", "next_after_block"
+    )
     if "next_after_block" in state and state["next_after_block"] is None:
       report["next_after_block"] = None
     if "indexed" in report:
       report["diagnostics"] = _diagnostics(state.get("diagnostics"), lexical=True)
     result["state"] = report
+    if row.status == JobStatus.FAILED:
+      code = state.get("failure_code")
+      if code == "invalid_parameters":
+        failure = {
+          "code": "invalid_parameters",
+          "message": "The worker rejected the stored parameters for this Job.",
+        }
+      else:
+        failure = {
+          "code": "job_failed",
+          "message": "Inspect the Core worker logs with this Job ID.",
+        }
+      result["failure"] = failure
+    elif row.status == JobStatus.TIMED_OUT:
+      result["failure"] = {
+        "code": "timed_out",
+        "message": "The Job did not complete within its execution time limit.",
+      }
+    elif row.status == JobStatus.ABORTED:
+      result["failure"] = {"code": "aborted", "message": "Job execution was cancelled."}
   elif row.type in _SOURCE_JOB_TYPES:
     result["state"] = {
       "counts": _ints(
@@ -341,20 +365,29 @@ async def lexical_job_status() -> dict:
     return job_view(rows[0]) if rows else None
 
   async def by_operation(job_type: str) -> dict:
-    newest, pending, running = await asyncio.gather(
+    newest, pending, running, installed = await asyncio.gather(
       latest(job_type),
       latest(job_type, JobStatus.PENDING),
       latest(job_type, JobStatus.RUNNING),
+      JobManager.get_type(job_type),
     )
-    return {"latest": newest, "pending": pending, "running": running}
+    return {
+      "latest": newest,
+      "pending": pending,
+      "running": running,
+      "job_type_installed": installed is not None,
+    }
 
-  maintain, rebuild, missing_or_stale = await asyncio.gather(
+  maintain, rebuild, automatic, coverage = await asyncio.gather(
     by_operation(LEXICAL_MAINTAIN_JOB_TYPE),
     by_operation(LEXICAL_REBUILD_JOB_TYPE),
-    LexicalRetrievalManager.has_missing_or_stale_projection(),
+    by_operation(LEXICAL_AUTO_MAINTAIN_JOB_TYPE),
+    LexicalRetrievalManager.projection_coverage(),
   )
   return {
     "maintain": maintain,
     "rebuild": rebuild,
-    "has_missing_or_stale_projection": missing_or_stale,
+    "automatic": automatic,
+    "coverage": coverage.model_dump(mode="json"),
+    "has_missing_or_stale_projection": coverage.missing or coverage.stale,
   }

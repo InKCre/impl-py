@@ -334,7 +334,11 @@ class JobManager:
       claimed = await cls._claim(job_id)
       if claimed is None:
         return False
-      claimed.state = {**claimed.state, "error": str(error)}
+      claimed.state = {
+        **claimed.state,
+        "error": str(error),
+        "failure_code": "invalid_parameters",
+      }
       await cls._close(claimed, JobStatus.FAILED)
       return True
     if prepared is None:
