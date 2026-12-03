@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.14.1 - 2026-12-03
+
+### Fixed
+
+- 读取 PostgreSQL 流量计数时跳过已断开的驱动连接，保留连接池原有的失效和恢复行为。 (#database-traffic-disconnect)
+
+
 ## 0.14.0 - 2026-12-03
 
 ### Added
