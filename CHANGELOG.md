@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.15.0 - 2026-12-03
+
+### Added
+
+- Host SDK 0.3.11 支持在同一图事务内批量读取发布关系及其 PostgreSQL 内容依赖的摘要，供 CalDAV 检查集合是否变化。 (#publication-graph-digests)
+
+
 ## 0.14.1 - 2026-12-03
 
 ### Fixed
