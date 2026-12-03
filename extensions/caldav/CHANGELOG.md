@@ -1,3 +1,10 @@
+## 0.4.6 - 2026-12-04
+
+### Fixed
+
+- 按集合 ETag 复用 CalDAV 与 CardDAV 的导出，减少全属性发现和重复导出时的数据库流量。 (#collection-export-cache)
+
+
 ## 0.4.5 - 2026-12-03
 
 ### Fixed
