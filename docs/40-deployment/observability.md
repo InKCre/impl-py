@@ -90,6 +90,12 @@ GenAI 映射固定到 `semantic-conventions-genai` 修订 `e07f4ebacb08f56db8c4c
 
 原生 SDK 批量发送，metrics 由运行中的进程推送，无需持续唤醒归零实例。网络超时可用 `OTEL_EXPORTER_OTLP_TIMEOUT` 或优先级更高的每信号设置覆盖；默认值、队列和批量限制见[Python 遥测实现](../../inkcre_core/libs/obsrv/telemetry.py)。故障时仅输出不含凭据的本地诊断。
 
+### PostgreSQL 下行流量
+
+Linux 上启用 OTLP metrics 后，`inkcre.database.received` 累加 Python Core 的 PostgreSQL TCP 接收字节。按 `origin`、`operation` 聚合可追查 HTTP 路由组与方法（如 `caldav.REPORT`、`caldav.PUT`）、Job 类型（如 Nextcloud 写回）以及运行时任务。连接建立、池内检查以及两次租用之间的流量计入 `runtime / database_pool`。`readyz` 使用的短连接计入对应 HTTP 分组。
+
+该计数包含 TLS 等 TCP 载荷开销。它通过现有连接读取内核计数，不执行额外 SQL 或采集 SQL、查询参数、返回值及完整 HTTP 路径。取值时按部署筛选 Core 的实例，再以相同时间窗和数据库提供方的出站计数对账。PostgREST、外部直连客户端、启动时早于指标初始化的请求，以及取不到 TCP 计数的连接都留在差额中。掉线、进程重启和导出失败也可能留下计量缺口。Unix socket 和非 Linux 平台不产生该字节计数。
+
 正常关闭先完成业务资源，再收束额外导出与基础队列，最后释放数据库。SDK 等待窗口不同于端到端交付时限。平台提前杀进程、断网或冻结可能丢失尾部记录；在目标平台按实际终止宽限期验证。[应用生命周期](../../run.py)
 
 更换后端只调整标准出口和服务端认证，重新验证 ID、Links、AI unknown/zero 与聚合；Grafana 的查询、datasource、面板及诊断链接留在部署/消费侧。历史数据、查询和面板不承诺无成本迁移。关闭本地 OTLP 开关只关闭额外出口，不改变基础存储。基础存储切回 PostgreSQL 必须显式修改公共选择并重建实例，不能把外部读取失败当作空结果；历史记录不自动迁移。

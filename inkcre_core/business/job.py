@@ -12,6 +12,7 @@ from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
 from inkcre_core.persistence.job.uow import JobUnitOfWork, job_uow
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.schemas.job import JobID, JobModel, JobStatus, JobTypeID, JobTypeModel
 from inkcre_core.libs.obsrv.main import get_logger
 from inkcre_core.libs.obsrv.telemetry import emit_event, operation
@@ -351,12 +352,17 @@ class JobManager:
     task = asyncio.current_task()
     assert task is not None
     current_core().active_jobs[job_id] = _Execution(task)
-    with operation(
-      "job.execute",
-      attributes={"inkcre.job.id": job_id},
-      context=Context(),
-      links=submission_links(claimed.submission_traceparent, claimed.submission_tracestate),
-    ) as observation:
+    with (
+      database_traffic_scope("job", claimed.type),
+      operation(
+        "job.execute",
+        attributes={"inkcre.job.id": job_id},
+        context=Context(),
+        links=submission_links(
+          claimed.submission_traceparent, claimed.submission_tracestate
+        ),
+      ) as observation,
+    ):
       span = observation.span
       emit_event("job.started", {"inkcre.job.id": job_id})
       try:

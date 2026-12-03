@@ -6,6 +6,10 @@ import pydantic
 
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.backends import LokiBackend, PostgreSQLBackend
+from inkcre_core.libs.obsrv.database_traffic import (
+  database_traffic_scope,
+  install_pool_traffic_metrics,
+)
 from inkcre_core.libs.obsrv.runtime import ObservationRuntime
 
 from opentelemetry.trace import SpanKind
@@ -110,6 +114,7 @@ async def initialize_telemetry() -> None:
       resource_attributes=attributes,
       endpoints=endpoints,
     )
+    install_pool_traffic_metrics(core.engine.sync_engine)
   except Exception as error:
     get_logger().warning("Telemetry initialization failed (%s)", type(error).__name__)
 
@@ -130,6 +135,20 @@ class TelemetryMiddleware:
       if key in {b"traceparent", b"tracestate"}
     }
     method = scope.get("method", "")
+    database_method = (
+      method
+      if method
+      in {
+        "PROPFIND",
+        "REPORT",
+        "PROPPATCH",
+        "MKCALENDAR",
+        "MKCOL",
+        "MOVE",
+        "COPY",
+      }
+      else None
+    )
     if method not in {
       "GET",
       "POST",
@@ -142,12 +161,37 @@ class TelemetryMiddleware:
       "TRACE",
     }:
       method = "_OTHER"
-    with operation(
-      "http.server",
-      attributes={"http.request.method": method},
-      context=extract_context(carrier),
-      kind=SpanKind.SERVER,
-    ) as observation:
+    group = scope["path"].split("/", 2)[1]
+    if group not in {
+      "blocks",
+      "caldav",
+      "config",
+      "extensions",
+      "extension-management",
+      "graph",
+      "jobs",
+      "lexical-retrieval",
+      "mcp",
+      "memos",
+      "peers",
+      "readyz",
+      "relations",
+      "semantic-retrieval",
+      "sources",
+      "telemetry",
+      "telegram",
+      "twitter",
+    }:
+      group = "other"
+    with (
+      database_traffic_scope("http", f"{group}.{database_method or method}"),
+      operation(
+        "http.server",
+        attributes={"http.request.method": method},
+        context=extract_context(carrier),
+        kind=SpanKind.SERVER,
+      ) as observation,
+    ):
       span = observation.span
 
       async def observed_send(message: Message) -> None:
