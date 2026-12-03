@@ -173,6 +173,60 @@ def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypa
       dav.delete(path)
 
 
+def test_collection_export_is_shared_by_allprop_get_and_head(dav, monkeypatch):
+  from extensions.caldav.storage import DAVCollection
+
+  path = create_calendar(dav)
+  resource = path + "export.ics"
+  headers = {"Accept-Encoding": "identity"}
+  allprop = '<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>'
+
+  def properties(body=allprop):
+    response = dav.request("PROPFIND", path, content=body, headers={"Depth": "0"})
+    assert response.status_code == 207, response.text
+    document = ET.fromstring(response.content)
+    return document.findtext(".//{DAV:}getetag"), document.findtext(
+      ".//{DAV:}getcontentlength"
+    )
+
+  def fail_if_loading_members(collection):
+    raise AssertionError(f"Reused export should not load members of {collection.path}")
+
+  try:
+    put = dav.put(resource, content=calendar("第一版"), headers={"If-None-Match": "*"})
+    assert put.status_code == 201, put.text
+    etag, length = properties()
+    with monkeypatch.context() as patch:
+      patch.setattr(DAVCollection, "get_all", fail_if_loading_members)
+      assert properties() == (etag, length)
+      request = (
+        '<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getcontentlength/>'
+        "</D:prop></D:propfind>"
+      )
+      assert properties(request) == (etag, length)
+      export = dav.get(path, headers=headers)
+      assert export.status_code == 200 and "第一版" in export.text
+      assert export.headers["etag"] == etag
+      assert export.headers["content-length"] == length == str(len(export.content))
+      head = dav.head(path, headers=headers)
+      assert head.status_code == 200 and not head.content
+      assert head.headers["etag"] == etag and head.headers["content-length"] == length
+
+    put = dav.put(
+      resource,
+      content=calendar("更新后的第二版 🌱"),
+      headers={"If-Match": put.headers["etag"]},
+    )
+    assert put.status_code == 204, put.text
+    next_etag, next_length = properties()
+    assert next_etag != etag and next_length != length
+    latest = dav.get(path, headers=headers)
+    assert latest.status_code == 200 and "更新后的第二版 🌱" in latest.text
+    assert latest.headers["content-length"] == next_length == str(len(latest.content))
+  finally:
+    dav.delete(path)
+
+
 def test_writeback_metadata_does_not_expire_collection_tokens(dav):
   import sqlmodel
 
