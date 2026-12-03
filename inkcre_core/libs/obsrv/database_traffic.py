@@ -9,6 +9,7 @@ import struct
 import sys
 from typing import TYPE_CHECKING, Protocol
 
+from psycopg import Error as DriverError
 from sqlalchemy import event
 
 from .telemetry import _current_runtime, _record
@@ -50,7 +51,7 @@ def _bytes_received(connection: _SocketOwner | None) -> int | None:
   try:
     with socket.fromfd(connection.fileno(), socket.AF_INET, socket.SOCK_STREAM) as sock:
       info = sock.getsockopt(socket.IPPROTO_TCP, _TCP_INFO_OPTION, _TCP_INFO_SIZE)
-  except (OSError, ValueError):
+  except (DriverError, OSError, ValueError):
     return None
   if len(info) < _TCP_INFO_SIZE:
     return None
