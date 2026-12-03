@@ -1,11 +1,13 @@
 """Radicale storage plugin backed exclusively by an InKCre graph transaction."""
 
+from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from functools import partial
+from sys import getsizeof
 import threading
 from typing import overload
 from uuid import uuid4
@@ -36,10 +38,58 @@ class DAVPreconditionError(RuntimeError):
   pass
 
 
+class CollectionExportCache:
+  """Keep recent exact DAV exports in the Radicale storage instance."""
+
+  max_bytes = 8 * 1024 * 1024
+  max_entries = 128
+
+  def __init__(self):
+    self._lock = threading.Lock()
+    self._exports: OrderedDict[str, str] = OrderedDict()
+    self._size = 0
+
+  def get(self, etag: str) -> str | None:
+    with self._lock:
+      text = self._exports.get(etag)
+      if text is not None:
+        self._exports.move_to_end(etag)
+      return text
+
+  def remember(self, etag: str, text: str) -> None:
+    size = getsizeof(etag) + getsizeof(text)
+    if size > self.max_bytes:
+      return
+    with self._lock:
+      if etag in self._exports:
+        self._exports.move_to_end(etag)
+        return
+      self._exports[etag] = text
+      self._size += size
+      while self._size > self.max_bytes or len(self._exports) > self.max_entries:
+        old_etag, old_text = self._exports.popitem(last=False)
+        self._size -= getsizeof(old_etag) + getsizeof(old_text)
+
+
 class DAVCollection(storage.BaseCollection):
-  def __init__(self, graph: DAVGraph, value: Collection):
-    self.graph = graph
+  def __init__(self, store: "Storage", value: Collection):
+    self.graph = store.graph
+    self.exports = store.exports
     self.value = value
+
+  def serialize(self, vcf_to_ics: bool = False, ShareActions: dict | None = None) -> str:
+    if vcf_to_ics or ShareActions or self.graph.writable or self.value.block_id is None:
+      return super().serialize(vcf_to_ics, ShareActions or {})
+
+    # Radicale uses the same export for GET/HEAD and for DAV:getcontentlength.
+    # The collection ETag and its export both come from this transaction's snapshot.
+    etag = self.etag
+    cached = self.exports.get(etag)
+    if cached is not None:
+      return cached
+    text = super().serialize()
+    self.exports.remember(etag, text)
+    return text
 
   @property
   def path(self):
@@ -166,6 +216,7 @@ class Storage(storage.BaseStorage):
   def __init__(self, configuration):
     super().__init__(configuration)
     self._local = threading.local()
+    self.exports = CollectionExportCache()
 
   @property
   def graph(self) -> DAVGraph:
@@ -218,11 +269,11 @@ class Storage(storage.BaseStorage):
     if value is None:
       collection = self.graph.collections.get(parent)
       if collection is not None:
-        for _, item in DAVCollection(self.graph, collection).get_multi((href,)):
+        for _, item in DAVCollection(self, collection).get_multi((href,)):
           if item is not None:
             yield item
       return
-    result = DAVCollection(self.graph, value)
+    result = DAVCollection(self, value)
     yield result
     if depth == "0":
       return
@@ -230,30 +281,26 @@ class Storage(storage.BaseStorage):
     anyio.from_thread.run(self.graph.get_child_collections, path)
     for name, collection in sorted(self.graph.collections.items()):
       if name.rpartition("/")[0] == path and name != path:
-        yield DAVCollection(self.graph, collection)
+        yield DAVCollection(self, collection)
 
   def create_collection(self, href, items=None, props=None):
     path = href.strip("/")
     anyio.from_thread.run(self.graph.get_collections, (path,))
     previous = self.graph.collections.get(path)
     if previous is not None and items is None and props is None:
-      return DAVCollection(self.graph, previous), {}, []
+      return DAVCollection(self, previous), {}, []
     if previous is not None:
       raise storage.ComponentExistsError(path)
     value = Collection(
       CollectionContent(path=path, props=dict(props or {})),
       block_id=previous.block_id if previous else None,
     )
-    collection = DAVCollection(self.graph, value)
+    collection = DAVCollection(self, value)
     for item in items or ():
       suffix = ".vcf" if collection.tag == "VADDRESSBOOK" else ".ics"
       collection.upload(uuid4().hex + suffix, item)
     replaced = (
-      {
-        item.href: item
-        for item in DAVCollection(self.graph, previous).get_all()
-        if item.href
-      }
+      {item.href: item for item in DAVCollection(self, previous).get_all() if item.href}
       if previous
       else {}
     )
@@ -276,6 +323,6 @@ class Storage(storage.BaseStorage):
     with self.acquire_lock("r"):
       anyio.from_thread.run(partial(self.graph.load, lock=False))
       for collection in self.graph.collections.values():
-        for item in DAVCollection(self.graph, collection).get_all():
+        for item in DAVCollection(self, collection).get_all():
           item.prepare()
     return True

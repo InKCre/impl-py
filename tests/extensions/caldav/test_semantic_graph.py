@@ -122,12 +122,23 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
       await storage.update_content(photo.content, PHOTO + b"updated", uow.storage)
 
   before = dav.get(path)
-  token = collection_token(dav, "/caldav/inkcre/contacts/")
+  collection = "/caldav/inkcre/contacts/"
+  token = collection_token(dav, collection)
+  original_export = dav.get(collection)
+  assert original_export.status_code == 200 and "+8613800000000" in original_export.text
   dav.portal.call(peer_update)
-  after_text = collection_token(dav, "/caldav/inkcre/contacts/")
+  after_text = collection_token(dav, collection)
   assert after_text != token
+  updated_export = dav.get(collection)
+  assert updated_export.status_code == 200 and "+8613800000001" in updated_export.text
   dav.portal.call(peer_update_blob)
-  assert collection_token(dav, "/caldav/inkcre/contacts/") != after_text
+  assert collection_token(dav, collection) != after_text
+  updated_photo = dav.get(collection)
+  assert updated_photo.status_code == 200
+  assert any(
+    record.uid.value == uid and record.photo.value == PHOTO + b"updated"
+    for record in vobject.readComponents(updated_photo.text)
+  )
   updated = dav.get(path)
   assert (
     "+8613800000001" in updated.text and updated.headers["etag"] != before.headers["etag"]
