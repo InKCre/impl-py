@@ -5,6 +5,14 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.0 - 2026-12-03
+
+### Added
+
+- Telegram Sources can receive authenticated webhooks and collect messages on HTTPS deployments that wake on demand. Existing Sources can keep polling. (#webhook)
+- Telegram 附件可写入配置的外部存储，上传期间释放图数据库事务。 (#writable-storages)
+
+
 ## 0.3.2 - 2026-09-23
 
 ### Changed
