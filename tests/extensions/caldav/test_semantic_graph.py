@@ -35,7 +35,7 @@ from extensions.caldav.schema import (
   ResourceContent,
 )
 from tests.database import TestSession
-from tests.extensions.caldav.test_dav_graph import create_calendar, dav  # noqa: F401
+from tests.extensions.caldav.test_dav_graph import collection_token, create_calendar, dav  # noqa: F401
 
 pytestmark = pytest.mark.database
 
@@ -114,12 +114,20 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
   async def peer_update():
     async with graph_uow() as uow:
       await uow.blocks.edit_block(phones["+8613800000000"], content="+8613800000001")
+
+  async def peer_update_blob():
+    async with graph_uow() as uow:
       storage = StorageManager.from_record(await uow.storage.get(-4))
       assert isinstance(storage, PostgreSQLBinaryStorage)
       await storage.update_content(photo.content, PHOTO + b"updated", uow.storage)
 
   before = dav.get(path)
+  token = collection_token(dav, "/caldav/inkcre/contacts/")
   dav.portal.call(peer_update)
+  after_text = collection_token(dav, "/caldav/inkcre/contacts/")
+  assert after_text != token
+  dav.portal.call(peer_update_blob)
+  assert collection_token(dav, "/caldav/inkcre/contacts/") != after_text
   updated = dav.get(path)
   assert (
     "+8613800000001" in updated.text and updated.headers["etag"] != before.headers["etag"]

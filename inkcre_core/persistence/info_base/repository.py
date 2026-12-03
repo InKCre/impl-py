@@ -6,12 +6,12 @@ import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 import sqlmodel
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
-from inkcre_core.schemas.info_base.storage import StorageID
+from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +34,71 @@ def _inline_json_text(resolvers: typing.Collection[str], field: str):
       ),
       sqlalchemy.cast(content, JSONB)[field].astext,
     )
+  )
+
+
+def _sha256_text(value):
+  return sqlalchemy.func.encode(
+    sqlalchemy.func.sha256(sqlalchemy.func.convert_to(value, "UTF8")), "hex"
+  )
+
+
+def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
+  content = sqlmodel.col(BlockModel.content)
+  json_content = sqlalchemy.case(
+    (
+      sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
+      sqlalchemy.cast(content, JSONB),
+    )
+  )
+  projected = sqlalchemy.case(
+    (
+      sqlalchemy.and_(
+        sqlmodel.col(BlockModel.resolver).in_(tuple(projected_resolvers)),
+        sqlmodel.col(BlockModel.storage).is_(None),
+        sqlalchemy.func.jsonb_typeof(json_content) == "object",
+      ),
+      sqlalchemy.cast(
+        json_content.op("-")(
+          sqlalchemy.literal(list(ignored_content_keys), type_=ARRAY(sqlalchemy.Text()))
+        ),
+        sqlalchemy.Text,
+      ),
+    ),
+    else_=content,
+  )
+  pointer = sqlalchemy.case(
+    (
+      sqlmodel.col(StorageModel.type) == "postgresql_binary",
+      json_content["blob_id"].astext,
+    )
+  )
+  blob_id = sqlalchemy.case(
+    (
+      sqlalchemy.func.pg_input_is_valid(pointer, "uuid"),
+      sqlalchemy.cast(pointer, UUID),
+    )
+  )
+  revision = sqlalchemy.func.jsonb_build_array(
+    BlockModel.id,
+    BlockModel.resolver,
+    BlockModel.storage,
+    StorageModel.type,
+    projected,
+    sqlalchemy.func.encode(sqlalchemy.func.sha256(StorageBlobModel.data), "hex"),
+  )
+  return (
+    sqlalchemy.select(
+      sqlmodel.col(BlockModel.id).label("id"),
+      _sha256_text(sqlalchemy.cast(revision, sqlalchemy.Text)).label("digest"),
+    )
+    .select_from(BlockModel)
+    .outerjoin(
+      StorageModel, sqlmodel.col(StorageModel.id) == sqlmodel.col(BlockModel.storage)
+    )
+    .outerjoin(StorageBlobModel, sqlmodel.col(StorageBlobModel.id) == blob_id)
+    .where(sqlmodel.col(BlockModel.id).in_(block_ids))
+    .cte("publication_block_digests")
   )
 
 
@@ -442,6 +507,101 @@ class RelationRepository:
       )
     )
     return await self._session.scalar(statement)
+
+  async def publication_digests(
+    self,
+    collection_ids: typing.Collection[BlockID],
+    *,
+    membership: str,
+    property_prefix: str,
+    projected_resolvers: typing.Collection[str],
+    ignored_content_keys: typing.Collection[str] = (),
+  ) -> dict[BlockID, str]:
+    """Return a digest of each set of members and their immediate property dependencies.
+
+    Inline JSON of selected resolvers may omit producer-owned metadata. For a
+    database-backed pointer, include current blob bytes even if the pointer is unchanged.
+    The caller owns collection attributes and snapshot consistency.
+    """
+    if not collection_ids:
+      return {}
+    requested = sqlalchemy.select(
+      sqlalchemy.func.unnest(
+        sqlalchemy.literal(list(set(collection_ids)), type_=ARRAY(sqlalchemy.Integer()))
+      ).label("id")
+    ).cte("publication_collections")
+    members = (
+      sqlalchemy.select(
+        sqlmodel.col(RelationModel.from_).label("collection_id"),
+        sqlmodel.col(RelationModel.to_).label("block_id"),
+        sqlmodel.col(RelationModel.id).label("relation_id"),
+      )
+      .where(
+        sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(requested.c.id)),
+        sqlmodel.col(RelationModel.content) == membership,
+      )
+      .cte("publication_members")
+    )
+    properties = (
+      sqlalchemy.select(
+        sqlmodel.col(RelationModel.from_).label("member_id"),
+        sqlmodel.col(RelationModel.to_).label("target_id"),
+        sqlmodel.col(RelationModel.id).label("relation_id"),
+        sqlmodel.col(RelationModel.content).label("content"),
+      )
+      .where(
+        sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(members.c.block_id)),
+        sqlmodel.col(RelationModel.content).startswith(property_prefix, autoescape=True),
+      )
+      .cte("publication_properties")
+    )
+    block_ids = sqlalchemy.select(members.c.block_id).union(
+      sqlalchemy.select(properties.c.target_id)
+    )
+    blocks = _publication_block_digests(
+      block_ids, projected_resolvers, ignored_content_keys
+    )
+    edge = sqlalchemy.func.jsonb_build_array(
+      properties.c.member_id, properties.c.content, properties.c.target_id, blocks.c.digest
+    )
+    members_with_digests = sqlalchemy.select(
+      members.c.collection_id,
+      sqlalchemy.literal(0).label("kind"),
+      members.c.relation_id,
+      blocks.c.digest,
+    ).join(blocks, blocks.c.id == members.c.block_id)
+    properties_with_digests = (
+      sqlalchemy.select(
+        members.c.collection_id,
+        sqlalchemy.literal(1).label("kind"),
+        properties.c.relation_id,
+        _sha256_text(sqlalchemy.cast(edge, sqlalchemy.Text)).label("digest"),
+      )
+      .join(properties, properties.c.member_id == members.c.block_id)
+      .join(blocks, blocks.c.id == properties.c.target_id)
+    )
+    dependencies = members_with_digests.union_all(properties_with_digests).subquery()
+    fingerprints = (
+      sqlalchemy.select(
+        dependencies.c.collection_id,
+        sqlalchemy.func.string_agg(
+          dependencies.c.digest,
+          aggregate_order_by(
+            sqlalchemy.literal(""), dependencies.c.kind, dependencies.c.relation_id
+          ),
+        ).label("hashes"),
+      )
+      .group_by(dependencies.c.collection_id)
+      .subquery()
+    )
+    statement = sqlalchemy.select(
+      requested.c.id,
+      _sha256_text(sqlalchemy.func.coalesce(fingerprints.c.hashes, "")),
+    ).outerjoin(fingerprints, fingerprints.c.collection_id == requested.c.id)
+    return {
+      collection_id: digest
+      for collection_id, digest in await self._session.execute(statement)
+    }
 
   async def has_member_migration_or_external_link(
     self,

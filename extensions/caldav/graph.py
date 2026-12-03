@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import batched
 import json
 
@@ -90,6 +91,7 @@ class DAVGraph:
     self.enqueued_writeback = False
     self._known_paths: set[str] = set()
     self._complete_members: set[int] = set()
+    self._publication_digests: dict[int, str] = {}
     self._owners: dict[int, int] = {}
     self._put_path: str | None = None
     self.put_resource: tuple[Collection, Resource] | None = None
@@ -310,6 +312,37 @@ class DAVGraph:
       return collection.modified
     latest = await self.uow.relations.max_outgoing_block_update(block_id, MEMBER)
     return max(latest, collection.modified) if latest is not None else collection.modified
+
+  async def collection_fingerprint(self, collection: Collection) -> str:
+    block_id = collection.block_id
+    assert block_id is not None
+    digests = {} if self.writable else self._publication_digests
+    if block_id not in digests:
+      ids = {block_id}
+      if not self.writable:
+        # Radicale discovers the siblings before rendering PROPFIND properties.
+        parent = collection.content.path.rpartition("/")[0]
+        ids.update(
+          sibling.block_id
+          for path, sibling in self.collections.items()
+          if sibling.block_id is not None
+          and sibling.block_id not in digests
+          and sibling.content.props.get("tag")
+          and path.rpartition("/")[0] == parent
+        )
+      digests.update(
+        await self.uow.relations.publication_digests(
+          ids,
+          membership=MEMBER,
+          property_prefix=PROPERTY_PREFIX,
+          projected_resolvers=(CALENDAR, CONTACT),
+          ignored_content_keys=("nextcloud",),
+        )
+      )
+    content = collection.content
+    payload = (block_id, content.path, content.props, digests[block_id])
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return sha256(encoded).hexdigest()
 
   async def save(self) -> None:
     if self.put_resource is not None:
