@@ -6,6 +6,7 @@ from app.core import CORE
 import apscheduler.schedulers.asyncio
 
 from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 
 scheduler = apscheduler.schedulers.asyncio.AsyncIOScheduler()
 
@@ -43,7 +44,7 @@ def with_trace_id(trace_id: str, coro, enable_backend: bool = True):
     token = TRACE_ID.set(trace_id)
     token_backend = ENABLE_LOG_BACKEND.set(enable_backend)
     try:
-      with CORE.bind():
+      with CORE.bind(), database_traffic_scope("runtime", trace_id):
         return await coro(*args, **kwargs)
     finally:
       _running.discard(task)
