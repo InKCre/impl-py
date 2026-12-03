@@ -22,7 +22,7 @@ contract，包括 Python package、resolver ID、relation grammar、API version�
 ```text
 extensions/memos/
   __init__.py                     extension runtime composition
-  auth.py + config.py             deployment-scoped PAT contract
+  auth.py + config.py             deployment-scoped PAT and upload configuration
   family/
     schema.py                     CanonicalMemo / CanonicalAttachment / solved values
     graph.py + attachment.py      graph grammar and operations within a required graph UoW
@@ -119,15 +119,19 @@ Attachment resolver ID 是 `extensions.memos.attachment.v2`。Attachment metadat
 `CanonicalAttachment`：filename、media type、size 与 authored create time；不保存 pointer。
 
 Metadata block 通过唯一 `content` relation 指向 semantic content block。后者使用 MIME exact match 得到
-`core.image/audio/video/pdf/epub/zip/text/html.v1`，无法匹配时使用 `core.file.v1`；其 `storage=-4`，
-`block.content` 是 PostgreSQL binary storage 拥有的 opaque pointer。
+`core.image/audio/video/pdf/epub/zip/text/html.v1`，无法匹配时使用 `core.file.v1`。
+Semantic content block 持久化选定的 Storage ID 和该 Storage 拥有的 opaque pointer。
 
-Built-in `postgresql_binary` 实现 core `WritableStorage`，把 UUID 对应的 actual bytes 存在
-`inkcre.storage_blobs`。Storage table 只拥有 bytes，不拥有 filename、MIME 或 attachment identity。Upload 对
-base64、filename、media type 与 decoded 32 MiB cap 做严格验证。
+`attachment_storage_id` 是可空的部署级 Memos 配置。留空时，新上传使用内置
+`postgresql_binary`（`-4`）。上传读取鉴权所用的同一份已保存配置，并要求选定实例在当前
+Core 上可写。实例不存在、不可用或只读时，上传返回 409。配置变更只影响后续上传。下载与
+删除依据 semantic content block 上的 Storage ID 和 pointer，因此已有 PostgreSQL 附件继续可读。
 
 MoeMemos 可以在 memo create 前上传 unattached attachment；该 attachment 是独立 component，后续通过
-relation 被 memo 拥有。Attachment list omission、present-empty 和 explicit set 是不同 mutation。
+relation 被 memo 拥有。Upload 对 base64、filename、media type 与 decoded 32 MiB cap 做严格验证。
+写入调用 Core 的 `prepare_write()`。外部 Storage 在图事务前准备字节，图事务内取得 pointer。
+PostgreSQL 字节和图在同一事务中写入。外部指针被图取得后，若提交结果未知，沿用 Core
+保留对象的规则。客户端可重试明确失败的上传。上传请求缺少幂等键，成功响应丢失后重发可能创建第二个附件。
 
 ## Commands, Query, And Native Projection
 
@@ -166,6 +170,10 @@ Delete 在 primary transaction 内构造有限、cycle-safe ownership plan：只
 block 与 raw bytes 随后 best-effort cleanup。Shared/multiple-owner component 不删除；cleanup failure 被记录并
 允许留下 residue，不回滚 primary success。
 
+PATCH 移除附件时，PostgreSQL 清理随图更新提交。外部附件先解除关联，提交后再清理，避免
+图更新回滚时丢失仍被 memo 引用的外部字节。清理前再次检查附件归属。失败的外部清理保留
+独立附件和 pointer，可通过附件列表找到并重试单独删除。单独删除遇到存储错误会保留图并返回失败。
+
 未知 memo、invalid JSON/filter/token/mask、unsupported behavior、unknown resolver version、storage 或
 graph failure 返回明确 non-2xx。实现不增加 audit、replay 或 compensation subsystem 来隐藏已接受的 partial
 effect。
@@ -184,7 +192,6 @@ effect。
 ## Verification Authority
 
 - schemas、types、migration checks and wheel builds own mechanically enforceable package and persistence facts；
-- the retained PostgreSQL integration journey covers HTTP → committed attachment graph → Resolver/native response and
-  PostgreSQL binary storage；
+- PostgreSQL 集成测试覆盖 HTTP、已提交的附件图与原生响应，以及回环 WebDAV 写入、读回、清理和重试。
 - the accepted MoeMemos Android 2.0.4 journey remains historical black-box evidence for login、sync、create、attachment、
   edit、archive and delete。It is not duplicated as a fixture-shaped unit suite and does not imply full Memos compatibility。

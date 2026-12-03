@@ -10,7 +10,7 @@ from .graph import (
   MemoGraph,
   select_top_level_roots,
 )
-from .attachment import AttachmentGraph
+from .attachment import AttachmentApplicationService, AttachmentGraph
 from .schema import (
   CanonicalMemo,
   CanonicalMemoPatch,
@@ -97,6 +97,7 @@ class MemoApplicationService:
   ) -> SolvedMemo:
     if patch is None and attachment_ids is None:
       raise ValueError("Memo update must select root fields or attachments")
+    cleanup: tuple[int, ...] = ()
     async with graph_uow() as uow:
       block = await MemoGraph.get_root(block_id, uow, lock=True)
       if block is None:
@@ -117,12 +118,13 @@ class MemoApplicationService:
           updated = updated.model_copy(update={"visibility": parent_canonical.visibility})
         block = await uow.blocks.edit_block(block_id, content=updated.to_block_content())
       if attachment_ids is not None:
-        await AttachmentGraph.set_memo_attachments(
+        cleanup = await AttachmentGraph.set_memo_attachments(
           block_id,
           attachment_ids,
           uow,
         )
 
+    await AttachmentApplicationService.cleanup_detached(cleanup, block_id)
     solved = await ResolverManager.get(block).get_solved_content()
     if not isinstance(solved, SolvedMemo):
       raise TypeError("Memo resolver returned an unexpected solved value")
@@ -213,13 +215,4 @@ class MemoApplicationService:
           extra={"memo_id": block_id, "comment_id": comment_id},
         )
 
-    for attachment_id in plan.attachment_ids:
-      try:
-        async with graph_uow() as uow:
-          await AttachmentGraph.delete_component(attachment_id, uow)
-
-      except Exception:
-        logger.exception(
-          "Best-effort memo attachment cleanup failed",
-          extra={"memo_id": block_id, "attachment_id": attachment_id},
-        )
+    await AttachmentApplicationService.cleanup_detached(plan.attachment_ids, block_id)
