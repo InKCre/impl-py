@@ -1,5 +1,6 @@
 """Radicale storage plugin backed exclusively by an InKCre graph transaction."""
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -43,6 +44,13 @@ class DAVCollection(storage.BaseCollection):
   @property
   def path(self):
     return self.value.content.path
+
+  @property
+  def etag(self) -> str:
+    if self.value.block_id is None:
+      return super().etag
+    fingerprint = anyio.from_thread.run(self.graph.collection_fingerprint, self.value)
+    return f'"{fingerprint}"'
 
   @property
   def last_modified(self):
@@ -137,12 +145,18 @@ class DAVCollection(storage.BaseCollection):
       if path == self.path or path.startswith(self.path + "/"):
         del self.graph.collections[path]
 
-  def sync(self, old_token=""):
-    token = "https://inkcre.dev/caldav/sync/" + self.etag.strip('"')
+  def sync(self, old_token: str = "") -> tuple[str, Iterable[str]]:
+    token = "https://inkcre.dev/caldav/sync/v2/" + self.etag.strip('"')
     if old_token and old_token != token:
       # shortcut: full scan on change; add delta history if collection size warrants it.
       raise ValueError("DAV sync token expired")
-    return token, () if old_token else tuple(sorted(self.value.items))
+
+    def hrefs():
+      for item in self.get_all():
+        assert item.href is not None
+        yield item.href
+
+    return token, () if old_token else hrefs()
 
 
 class Storage(storage.BaseStorage):
