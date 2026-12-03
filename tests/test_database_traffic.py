@@ -6,10 +6,12 @@ import socket
 import sys
 
 import pytest
+from psycopg import OperationalError
 from sqlalchemy import text
 
 from app.settings import settings
 from inkcre_core import Core
+from inkcre_core.libs.obsrv import database_traffic
 from inkcre_core.libs.obsrv.database_traffic import (
   _bytes_received,
   database_traffic_scope,
@@ -18,9 +20,19 @@ from inkcre_core.libs.obsrv.database_traffic import (
 from inkcre_core.libs.obsrv.telemetry import _Runtime
 
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP_INFO")
+requires_tcp_info = pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP_INFO")
 
 
+def test_already_closed_driver_socket_reports_no_sample(monkeypatch):
+  class ClosedConnection:
+    def fileno(self) -> int:
+      raise OperationalError("the connection is closed")
+
+  monkeypatch.setattr(database_traffic, "_TCP_INFO_OPTION", 11)
+  assert _bytes_received(ClosedConnection()) is None
+
+
+@requires_tcp_info
 def test_tcp_counter_measures_receive_not_send():
   with socket.create_server(("127.0.0.1", 0)) as server:
     with socket.create_connection(server.getsockname(), timeout=2) as client:
@@ -39,6 +51,7 @@ def test_tcp_counter_measures_receive_not_send():
 
 
 @pytest.mark.database
+@requires_tcp_info
 def test_postgres_lease_bytes_are_attributed_on_a_reused_connection():
   class ByteCounter:
     def __init__(self):
