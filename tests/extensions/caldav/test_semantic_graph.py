@@ -27,15 +27,22 @@ from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
 from extensions.caldav.resolver import solve_resource
 from extensions.caldav.schema import (
   CALENDAR,
+  COLLECTION,
   CONTACT,
+  LEGACY_CALENDAR,
   LEGACY_CONTACT,
+  CollectionContent,
   LEGACY_COLLECTION,
   MEMBER,
   GraphContent,
   ResourceContent,
 )
 from tests.database import TestSession
-from tests.extensions.caldav.test_dav_graph import collection_token, create_calendar, dav  # noqa: F401
+from tests.extensions.caldav.test_dav_graph import (
+  calendar,
+  collection_token,
+  create_calendar,
+)
 
 pytestmark = pytest.mark.database
 
@@ -544,6 +551,65 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
   finally:
     resume.set()
     monkeypatch.setattr(DAVGraph, "prepare_write", prepare_write)
+    dav.delete(path)
+
+
+@pytest.mark.parametrize(
+  ("legacy_resolver", "current_resolver"),
+  [
+    (LEGACY_COLLECTION, COLLECTION),
+    (LEGACY_CALENDAR, CALENDAR),
+    (LEGACY_CONTACT, CONTACT),
+  ],
+)
+def test_startup_promotes_unpublished_v1_only_once(
+  dav, monkeypatch, legacy_resolver, current_resolver
+):
+  path = create_calendar(dav)
+  baseline = collection_token(dav, path)
+  root = f"inkcre/withdrawn-{uuid4().hex}"
+  original_load = DAVGraph.load
+  loads = []
+
+  async def count_load(self, *, lock=False):
+    loads.append(lock)
+    await original_load(self, lock=lock)
+
+  async def seed_legacy():
+    if legacy_resolver == LEGACY_COLLECTION:
+      content = CollectionContent(path=root, props={"tag": "VCALENDAR"}, published=False)
+    elif legacy_resolver == LEGACY_CALENDAR:
+      content = ResourceContent(href="unpublished.ics", text=calendar())
+    else:
+      content = ResourceContent(href="unpublished.vcf", text=card(uuid4().hex))
+    async with graph_uow() as uow:
+      block = await uow.blocks.create(
+        BlockForm(resolver=legacy_resolver, content=content.model_dump_json())
+      )
+      assert block.id is not None
+      return block.id
+
+  async def read_root(block_id):
+    async with graph_uow() as uow:
+      return await uow.blocks.get(block_id)
+
+  monkeypatch.setattr(DAVGraph, "load", count_load)
+  assert dav.portal is not None
+  try:
+    dav.portal.call(migrate_legacy_graph)
+    assert loads == []
+    block_id = dav.portal.call(seed_legacy)
+    dav.portal.call(migrate_legacy_graph)
+    assert loads == [True]
+    promoted = dav.portal.call(read_root, block_id)
+    assert promoted is not None and promoted.resolver == current_resolver
+    if legacy_resolver == LEGACY_COLLECTION:
+      assert not CollectionContent.model_validate_json(promoted.content).published
+      assert dav.get(f"/caldav/{root}/").status_code == 404
+    dav.portal.call(migrate_legacy_graph)
+    assert loads == [True]
+    assert collection_token(dav, path) == baseline
+  finally:
     dav.delete(path)
 
 
