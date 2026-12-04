@@ -15,6 +15,7 @@ from app.business.info_base.storage.postgresql import PostgreSQLBinaryStorage
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.info_base.query import BlockQueryFilters, ResolverEquality
 from .codec import PropertyValue, compose, extract, resource_uid
 from .schema import (
   CALENDAR,
@@ -398,7 +399,9 @@ class DAVGraph:
       await self.uow.relations.create(from_id, to_id, MEMBER)
     # DAV DELETE withdraws publication; independent graph references keep their meaning.
     for block_id, content in self.collection_content.items():
-      if block_id not in active_collections and content.published:
+      if block_id not in active_collections and (
+        content.published or self.original[block_id][0] == LEGACY_COLLECTION
+      ):
         await self._save_block(
           block_id,
           COLLECTION,
@@ -582,5 +585,11 @@ async def dav_transaction(mode: str, *, writeback_enabled: bool = False):
 async def migrate_legacy_graph() -> None:
   """Atomically promote existing resources, keeping root IDs and external relations."""
   async with dav_transaction("w") as graph:
-    await graph.load(lock=True)
-    await graph.save()
+    for resolver in (LEGACY_COLLECTION, *LEGACY_RESOURCES):
+      legacy = await graph.uow.blocks.query_blocks(
+        BlockQueryFilters(resolver=ResolverEquality(eq=resolver)), limit=1, after=None
+      )
+      if legacy:
+        await graph.load(lock=True)
+        await graph.save()
+        return
