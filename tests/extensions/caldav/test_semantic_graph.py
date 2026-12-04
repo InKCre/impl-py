@@ -42,6 +42,7 @@ from tests.extensions.caldav.test_dav_graph import (
   calendar,
   collection_token,
   create_calendar,
+  dav as dav,
 )
 
 pytestmark = pytest.mark.database
