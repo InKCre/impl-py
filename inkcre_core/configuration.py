@@ -7,6 +7,7 @@ import pydantic
 
 
 ConfigModelT = typing.TypeVar("ConfigModelT", bound=pydantic.BaseModel)
+PERSIST_CONFIG_SECRETS = "persist_config_secrets"
 
 
 class ConfigContract(typing.Generic[ConfigModelT]):

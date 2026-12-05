@@ -63,7 +63,7 @@ class Core:
     self.options = options or CoreOptions()
     self._owns_engine = isinstance(database, str)
     self.engine = (
-      create_async_engine(database, pool_pre_ping=pool_pre_ping)
+      create_async_engine(database, pool_pre_ping=pool_pre_ping, hide_parameters=True)
       if isinstance(database, str)
       else database
     )

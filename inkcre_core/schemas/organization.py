@@ -59,6 +59,15 @@ class RuminationRequest(pydantic.BaseModel):
   block: BlockID
 
 
+class VideoOrganizationRequest(pydantic.BaseModel):
+  """Organize one video, optionally revising an existing interpretation."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: BlockID
+  recompute: bool = False
+
+
 class GetDraftGraphSchemaInput(pydantic.BaseModel):
   """Generic schema-discovery input narrowed when an Agent run binds Tools."""
 

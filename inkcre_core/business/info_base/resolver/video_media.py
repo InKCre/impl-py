@@ -221,6 +221,27 @@ def format_timestamped_transcript(
   return "\n".join(filter(None, lines))
 
 
+def format_timestamped_ocr(frames_and_text: Iterable[tuple[int, str]]) -> str:
+  lines: list[str] = []
+  previous = ""
+  for timestamp_ms, text in frames_and_text:
+    text = " ".join(text.split())
+    normalized = text.casefold().strip(" .![]()")
+    if not normalized or normalized in {
+      "no text",
+      "no text found",
+      "no text detected",
+      "no visible text",
+      "无文字",
+      "未检测到文字",
+    }:
+      continue
+    if text != previous:
+      lines.append(_timestamped_line(timestamp_ms, text))
+    previous = text
+  return "\n".join(lines)
+
+
 def _pcm_batches(
   container: InputContainer, stream: AudioStream, batch_samples: int
 ) -> Iterator[tuple[int, bytes]]:

@@ -5,6 +5,8 @@ __all__ = ["ROUTER"]
 import typing
 
 import fastapi
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
@@ -20,7 +22,26 @@ from inkcre_core.schemas.deployment_config import (
 from .validation import request_input
 
 
-ROUTER = fastapi.APIRouter(tags=["config"])
+class _ConfigRoute(APIRoute):
+  def get_route_handler(self):
+    handle = super().get_route_handler()
+
+    async def without_config_input(request: fastapi.Request) -> fastapi.Response:
+      try:
+        return await handle(request)
+      except RequestValidationError as error:
+        # Dynamic config and request-envelope errors can both carry credentials.
+        raise RequestValidationError(
+          [
+            {key: value for key, value in detail.items() if key not in ("input", "ctx")}
+            for detail in error.errors()
+          ]
+        ) from None
+
+    return without_config_input
+
+
+ROUTER = fastapi.APIRouter(tags=["config"], route_class=_ConfigRoute)
 
 
 def _unusable_config(error: Exception) -> typing.NoReturn:

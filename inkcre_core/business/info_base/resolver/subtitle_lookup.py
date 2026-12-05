@@ -8,6 +8,10 @@ from typing import Protocol
 import httpx
 import pydantic
 
+from inkcre_core.schemas.organization_behavior import (
+  OpenSubtitlesLookupConfig as OpenSubtitlesLookupConfig,
+)
+
 from .video_media import SubtitleCue, parse_subtitles
 
 
@@ -42,17 +46,6 @@ def compute_opensubtitles_hash(data: bytes) -> str | None:
   for window in (view[:_HASH_WINDOW], view[-_HASH_WINDOW:]):
     checksum += sum(word for (word,) in iter_unpack("<Q", window))
   return f"{checksum & ((1 << 64) - 1):016x}"
-
-
-class OpenSubtitlesLookupConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  api_key: pydantic.SecretStr
-  username: str | None = None
-  password: pydantic.SecretStr | None = None
-  base_url: str = "https://api.opensubtitles.com/api/v1"
-  user_agent: str = "InKCre v0.15.0"
-  languages: tuple[str, ...] = ("zh-cn", "zh-tw", "en")
 
 
 class _SubtitleFile(pydantic.BaseModel):

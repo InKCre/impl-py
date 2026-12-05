@@ -27,6 +27,7 @@ from inkcre_core.schemas.organization_behavior import (
   RefinementProposal,
   SupersessionProposal,
   SynthesisProposal,
+  VideoOrganizationProposal,
 )
 from ._shared import behavior_resolver_classes, get_behavior_resolver
 from .contracts import OrganizationError
@@ -39,6 +40,7 @@ from .referent_anchoring import ExistingReferentAnchoringBehaviorResolver
 from .refinement import REFINES_RELATION, RefinementBehaviorResolver
 from .supersession import SUPERSEDES_RELATION, SupersessionBehaviorResolver
 from .synthesis import SynthesisBehaviorResolver
+from .video_organization import VideoOrganizationBehaviorResolver
 
 
 GET_DRAFT_GRAPH_SCHEMA_TOOL = "get_draft_graph_schema"
@@ -51,6 +53,7 @@ CREATE_SYNTHESIS_TOOL = "create_synthesis"
 ANCHOR_EXISTING_REFERENT_TOOL = "anchor_existing_referent"
 RECORD_DUPLICATE_ASSERTION_TOOL = "record_duplicate_assertion"
 RECORD_ORGANIZATION_CANDIDATE_TOOL = "record_organization_candidate"
+RECORD_VIDEO_ORGANIZATION_TOOL = "record_video_organization"
 
 
 def _draft_capability_snapshot() -> dict[str, ResolverDraftCapability]:
@@ -322,6 +325,23 @@ async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONV
     DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
       input.left_block_id,
       input.right_block_id,
+    )
+  )
+
+
+@AgentManager.tool(
+  RECORD_VIDEO_ORGANIZATION_TOOL,
+  description=(
+    "Record a video interpretation as Markdown grounded in faithful evidence. "
+    "When revising a prior interpretation, provide its Block ID to link the revision."
+  ),
+)
+async def record_video_organization(input: VideoOrganizationProposal) -> JSONValue:
+  return await _exact_result(
+    VideoOrganizationBehaviorResolver.record_video_organization(
+      input.video_block_id,
+      input.markdown,
+      input.previous_interpretation_block_id,
     )
   )
 

@@ -449,6 +449,28 @@ BUILTIN_JOB_TYPES = (
     1800,
   ),
   JobTypeProfile(
+    "core.organization.video.explicit.v1",
+    "Organize one explicitly selected video, with optional recomputation.",
+    {
+      "additionalProperties": False,
+      "description": "Organize one video, optionally revising an existing interpretation.",
+      "properties": {
+        "block": {"title": "Block", "type": "integer"},
+        "recompute": {"default": False, "title": "Recompute", "type": "boolean"},
+      },
+      "required": ["block"],
+      "title": "VideoOrganizationRequest",
+      "type": "object",
+    },
+    1800,
+  ),
+  JobTypeProfile(
+    "core.organization.video.automatic.v1",
+    "Automatically organize bounded video seeds.",
+    AUTOMATIC_ORGANIZATION_PARAMETERS_SCHEMA,
+    1800,
+  ),
+  JobTypeProfile(
     "core.organization.rumination.explicit.v1",
     "Reconsider one explicitly selected Block through rumination.",
     {

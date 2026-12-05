@@ -1,8 +1,8 @@
-"""Independent automatic Organization routes and explicit rumination Jobs."""
+"""Independent automatic and explicit Organization Jobs."""
 
 from inkcre_core.business.job import JobHandler
 from inkcre_core.schemas.job import JobModel
-from inkcre_core.schemas.organization import RuminationRequest
+from inkcre_core.schemas.organization import RuminationRequest, VideoOrganizationRequest
 from inkcre_core.schemas.organization_behavior import AutomaticOrganizationJobParameters
 
 from .duplicate_assertion import DuplicateAssertionBehaviorResolver
@@ -12,6 +12,7 @@ from .refinement import RefinementBehaviorResolver
 from .rumination import RuminationBehaviorResolver
 from .supersession import SupersessionBehaviorResolver
 from .synthesis import SynthesisBehaviorResolver
+from .video_organization import VideoOrganizationBehaviorResolver
 
 
 RUMINATION_JOB_TYPE = "core.organization.rumination.automatic.v1"
@@ -22,6 +23,48 @@ EVIDENCE_STANCE_JOB_TYPE = "core.organization.evidence-stance.automatic.v1"
 SYNTHESIS_JOB_TYPE = "core.organization.synthesis.automatic.v1"
 REFERENT_ANCHORING_JOB_TYPE = "core.organization.existing-referent-anchoring.automatic.v1"
 DUPLICATE_ASSERTION_JOB_TYPE = "core.organization.duplicate-assertion.automatic.v1"
+EXPLICIT_VIDEO_ORGANIZATION_JOB_TYPE = "core.organization.video.explicit.v1"
+AUTOMATIC_VIDEO_ORGANIZATION_JOB_TYPE = "core.organization.video.automatic.v1"
+
+
+class ExplicitVideoOrganizationJobHandler(
+  JobHandler[VideoOrganizationRequest],
+  job_type=EXPLICIT_VIDEO_ORGANIZATION_JOB_TYPE,
+  description="Organize one explicitly selected video, with optional recomputation.",
+  parameters_model=VideoOrganizationRequest,
+  default_timeout_seconds=1800,
+):
+  @classmethod
+  async def can_handle(cls, parameters: VideoOrganizationRequest) -> bool:
+    del parameters
+    return await VideoOrganizationBehaviorResolver.can_run_automatic()
+
+  @classmethod
+  async def handle(cls, job: JobModel, parameters: VideoOrganizationRequest) -> None:
+    del job
+    await VideoOrganizationBehaviorResolver.organize_local(
+      parameters.block, recompute=parameters.recompute
+    )
+
+
+class AutomaticVideoOrganizationJobHandler(
+  JobHandler[AutomaticOrganizationJobParameters],
+  job_type=AUTOMATIC_VIDEO_ORGANIZATION_JOB_TYPE,
+  description="Automatically organize bounded video seeds.",
+  parameters_model=AutomaticOrganizationJobParameters,
+  default_timeout_seconds=1800,
+):
+  @classmethod
+  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
+    del parameters
+    return await VideoOrganizationBehaviorResolver.can_run_automatic()
+
+  @classmethod
+  async def handle(
+    cls, job: JobModel, parameters: AutomaticOrganizationJobParameters
+  ) -> None:
+    del job
+    await VideoOrganizationBehaviorResolver.run_automatic(parameters.max_seeds)
 
 
 class ExplicitRuminationJobHandler(

@@ -6,7 +6,7 @@ core-py topology and exact local contracts.
 ## End-to-end topology
 
 ```text
-automatic Job / explicit rumination
+automatic Job / explicit rumination or video organization
   -> exact BehaviorResolver
      -> behavior-owned initial context
      -> purpose-built Agent selected by core.organization.<behavior>
@@ -24,8 +24,8 @@ for their initial seed context.
 
 ## Behavior carriers
 
-Core implements seven independent Resolver classes: rumination, scoped supersession, non-dominating refinement, evidence
-stance, provenance-preserving synthesis, existing-referent anchoring, and provenance-aware duplicate assertion. There is no
+Core implements eight independent Resolver classes: rumination, scoped supersession, non-dominating refinement, evidence
+stance, provenance-preserving synthesis, existing-referent anchoring, provenance-aware duplicate assertion, and video organization. There is no
 generic Organization manager/base/dispatcher or persistent behavior table.
 
 Each behavior Resolver provides:
@@ -79,12 +79,12 @@ mark a rumination candidate. These choices belong to Agent definitions, not an a
 
 ## Automatic Jobs and configuration
 
-Seven exact Job handlers independently execute the seven behaviors with bounded `max_seeds`. They share Job lifecycle only;
+Eight exact Job handlers independently execute the eight behaviors with bounded `max_seeds`. They share Job lifecycle only;
 there is no Evolution umbrella Job. Availability requires the corresponding deployment config and a locally executable Agent.
 No schedule is created automatically.
 
 The config keys are `core.organization.rumination`, `.supersession`, `.refinement`, `.evidence_stance`, `.synthesis`,
-`.existing_referent_anchoring`, and `.duplicate_assertion`. Each value contains only its selected Agent ID; model, prompts, tools,
+`.existing_referent_anchoring`, and `.duplicate_assertion`. These values select an Agent ID; model, prompts, tools,
 tool choice, and turn budget stay in the Agent definition.
 
 Candidate selection combines behavior-owned strong signals, recent Blocks, explicit `candidate for` edges, and a small random
@@ -96,6 +96,30 @@ failure, then continues with the remaining seeds. Already committed graph effect
 batch-level failure, the Job finishes even when individual seeds failed; this is not a semantic success verdict. Configuration,
 provider, database, unexpected execution errors, and cancellation still escape. Explicit focal rumination continues to report
 budget exhaustion to its caller. These diagnostics use the existing application logger and configured backend, not a new report.
+
+## 视频整理
+
+`core.organization.behavior.video-organization.v1` 整理 `core.video.v1`。显式 Job
+`core.organization.video.explicit.v1` 接受 `block` 和可选的 `recompute`（默认 `false`）。
+同步 Peer 能力 `core.organization.video.v1` 使用相同请求，HTTP inbound 为 `POST /organization/video`，
+本机执行成功返回空正文的 204。自动 Job `core.organization.video.automatic.v1` 在 `max_seeds`（3–100）
+范围内优先考虑 `candidate for` 标记的视频，并补选缺少 `interpretation` 的视频。
+
+配置 `core.organization.video_organization` 使用 `core.organization.video_organization.config.v1`，选择
+本机可执行文本输入的 Agent，并可配置 `asr_model`、`ocr_model` 和 `subtitle_lookup`。未指定提取模型时可
+复用视频 Resolver 对应的模型，模型需满足原生 `transcription` 或 `ocr` 能力。部署配置写入时保留
+OpenSubtitles 凭据原值，运行时使用 `SecretStr`，证据日志只记录失败类别。
+
+普通执行遇到已有 `interpretation` 立即返回，并优先复用已有的忠实文本。字幕依次取直接邻居或同父节点
+的字幕文件、内嵌字幕、匹配的公开字幕。没有字幕时可转写音频分段，重算时即使有字幕也可转写。关键帧
+OCR 独立执行，支持图片输入的 Agent 还可以接收最多六帧。解析、提供方调用和 Agent Turn 都在图事务外执行。
+字幕、转写和 OCR 分别以 `subtitle`、`transcript`、`text` 关系连接 `core.text.v1`，各自提交。
+重算追加发生变化的忠实文本，保留历史证据。单个证据通道不可用时继续其他通道，缺少可用文字和视觉证据时结束。
+
+Agent 使用 `record_video_organization` 提交主题、结构化内容和证据归属。写入事务验证视频和上一个解释
+的归属，复用同一视频下内容完全一致的 `core.markdown.v1`，以 `interpretation` 关系连接，显式重算可从旧解释
+通过 `edited` 连接修订版。媒体解释 Job 会跳过已有 `interpretation` 的视频。Lexical maintenance 分别索引
+忠实文本与 Markdown 解释。
 
 ## Graph use
 
