@@ -144,13 +144,12 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       db.commit()
 
 
-def test_failed_cold_restore_preserves_intent_and_reports_not_ready(
-  monkeypatch, async_runner
-):
-  """A real Registry failure must not publish an executable Peer lease."""
+def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, async_runner):
+  """An unavailable Extension remains visible while the Core serves requests."""
   from fastapi.testclient import TestClient
 
   import run
+  from inkcre_core.auth import create_peer_jwt
   from inkcre_core.schemas.extension import ExtensionModel
 
   from app.business.extension.state import ExtensionStateService
@@ -187,22 +186,27 @@ def test_failed_cold_restore_preserves_intent_and_reports_not_ready(
       while True:
         response = client.get("/readyz")
         runtime = response.json()["runtime"]
-        if runtime["phase"] == "failed":
+        if response.status_code == 200:
           break
+        assert runtime["phase"] != "failed", runtime
         assert time.monotonic() < deadline, runtime
         time.sleep(0.02)
-      assert response.status_code == 503
-      assert runtime == {
-        "phase": "failed",
-        "reason": "runtime_bootstrap_failed",
-        "step": "extensions",
-      }
-      assert client.get("/livez").status_code == 200
+      headers = {"Authorization": f"Bearer {create_peer_jwt(run.settings.jwt_secret)}"}
+      status = client.post(
+        "/extension-management/v2",
+        headers=headers,
+        json={"action": "status", "extension": name},
+      )
+      assert status.status_code == 200
+      (extension_status,) = status.json()["extensions"]
+      assert extension_status["enabled"]
+      assert not extension_status["running"]
+      assert extension_status["error"]
       with TestSession() as db:
         extension = db.get(ExtensionModel, name)
         assert extension is not None and extension.installations[str(peer)]["enabled"]
         registered = db.get(PeerModel, peer)
-        assert registered is not None and registered.lease_expires_at is None
+        assert registered is not None and registered.lease_expires_at is not None
   finally:
     with TestSession() as db:
       db.connection().execute(
