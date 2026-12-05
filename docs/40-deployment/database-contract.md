@@ -316,7 +316,8 @@ ghcr.io/inkcre/impl-py@sha256:<digest>
 ```
 
 The digest is the consumption boundary. The commit tag identifies a published candidate and
-`main` discovers the newest published main candidate. `stable` moves only after the exact image
-content passes Heroku production smoke; consumers resolve it once to a digest before use.
+`main` discovers the published artifact for the current main head. Formal Core releases
+assign a fixed version tag and update the channel chosen in the Version PR, `stable` by default.
+Consumers resolve channel tags to a digest before use.
 Breaking protocol changes must increase the contract revision and prove append-only migration,
 readiness, generated peer projection, and portable PostgREST/native acceptance together.

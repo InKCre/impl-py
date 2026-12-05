@@ -10,7 +10,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: publish-runtime-artifact
+  group: publish-runtime-artifact-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -29,10 +29,10 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Verify source is current main
+      - name: Verify source belongs to protected main
         env:
           HEAD_SHA: ${{ github.sha }}
-        run: bash scripts/automation/runtime_artifact.sh verify-main-source
+        run: bash scripts/automation/runtime_artifact.sh verify-main-history
 
       - name: Build the release schema source
         env:
@@ -57,18 +57,8 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: bash scripts/automation/runtime_artifact.sh publish-immutable
 
-      - name: Promote mutable main image
-        id: promote
-        env:
-          COMMIT_REF: ${{ steps.image.outputs.commit_ref }}
-          DIGEST_REF: ${{ steps.image.outputs.digest_ref }}
-          IMAGE: ${{ steps.image.outputs.image }}
-        run: bash scripts/automation/runtime_artifact.sh promote-main
-
-      - name: Record runtime delivery identity
-        if: always() && steps.image.outcome == 'success'
+      - name: Record exact runtime artifact
         env:
           HEAD_SHA: ${{ github.sha }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest_ref }}
-          MAIN_PROMOTION: ${{ steps.promote.outcome }}
         run: bash scripts/automation/runtime_artifact.sh summarize-runtime

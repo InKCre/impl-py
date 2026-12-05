@@ -11,11 +11,11 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 concurrency:
   group: production-application
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   migrate-and-release:
@@ -152,16 +152,6 @@ jobs:
           maintenance_window: "true"
           images_already_transferred: "true"
 
-      - name: Promote the probed image to the stable channel
-        id: stable
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.sha }}
-          IMMUTABLE_CORE_IMAGE: ${{ steps.core.outputs.digest_ref }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_ACTOR: ${{ github.actor }}
-        run: bash scripts/automation/runtime_artifact.sh promote-stable
-
       - name: Summarize maintenance outcome
         if: always()
         env:
@@ -173,7 +163,6 @@ jobs:
           STOP_RESULT: ${{ steps.stop.outcome }}
           BACKUP_RESULT: ${{ steps.backup.outcome }}
           DELIVERY_RESULT: ${{ steps.delivery.outcome }}
-          STABLE_RESULT: ${{ steps.stable.outcome }}
         run: |
           {
             echo "### Core production maintenance result"
@@ -184,12 +173,11 @@ jobs:
             echo "Heroku stop: \`${STOP_RESULT:-not run}\`"
             echo "Neon recovery branch: \`${BACKUP_RESULT:-not run}\` / \`${BACKUP_BRANCH_ID:-not confirmed}\` at \`${BACKUP_BRANCH_LSN:-unknown LSN}\`"
             echo "Migration and runtime probe: \`${DELIVERY_RESULT:-not run}\`"
-            echo "Stable channel: \`${STABLE_RESULT:-not run}\`"
             echo
             if [ "$DELIVERY_RESULT" = failure ]; then
               echo "Delivery or runtime probe failed. The probe attempts to stop both apps again; verify their actual formations and inspect the database and recovery branch before recovery."
-            elif [ "$DELIVERY_RESULT" = success ] && [ "$STABLE_RESULT" != success ]; then
-              echo "The migrated service passed its runtime probe and remains online, but stable promotion did not complete. Verify the live releases and stable channel separately."
+            elif [ "$DELIVERY_RESULT" = success ]; then
+              echo "The migrated Demo passed its runtime probe."
             elif [ "$STOP_RESULT" = success ] && [ "$DELIVERY_RESULT" != success ]; then
               echo "Maintenance stopped the apps but did not complete a healthy runtime probe. Inspect both formations and the database before recovery."
             else

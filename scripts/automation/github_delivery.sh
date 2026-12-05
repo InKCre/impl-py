@@ -12,9 +12,14 @@ if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 
 case "${1:-}" in
-  production)
+  select-current-main)
     main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
-    test "$main_sha" = "$HEAD_SHA"
+    if [ "$main_sha" = "$HEAD_SHA" ]; then
+      emit_output selected true
+    else
+      echo "Main advanced to $main_sha. Skipping older candidate $HEAD_SHA."
+      emit_output selected false
+    fi
     exit 0
     ;;
   preview)
@@ -33,7 +38,7 @@ case "${1:-}" in
     )
     ;;
   *)
-    echo "usage: $0 production|preview" >&2
+    echo "usage: $0 select-current-main|preview" >&2
     exit 2
     ;;
 esac

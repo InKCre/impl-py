@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: production-application
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   inspect:

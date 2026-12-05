@@ -6,24 +6,28 @@ on:
       - Publish runtime artifact
     types:
       - completed
+  workflow_dispatch:
 
 permissions:
-  checks: read
   contents: read
-  packages: write
+  packages: read
 
 concurrency:
   group: production-application
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   deploy:
     name: impl-py deployment
     if: >-
       github.repository == 'InKCre/impl-py' &&
-      ((github.event_name == 'workflow_run' &&
-          github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.head_branch == 'main'))
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/artifact-publish.yml' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -35,23 +39,12 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Select version-changing Core release
+      - name: Select current main candidate
         id: selection
         env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          echo "selected=$(python3 scripts/release.py version-changed --project core --base HEAD^)" >> "$GITHUB_OUTPUT"
-
-      - name: Record unchanged Core no-op
-        if: steps.selection.outputs.selected != 'true'
-        run: echo "Core version is unchanged; normal production delivery is a no-op."
-
-      - name: Verify exact main commit
-        if: steps.selection.outputs.selected == 'true'
-        uses: ./.github/actions/production-verify
-        with:
-          github_token: ${{ github.token }}
-          head_sha: ${{ github.event.workflow_run.head_sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: bash scripts/automation/github_delivery.sh select-current-main
 
       - name: Pull exact published core service
         if: steps.selection.outputs.selected == 'true'
@@ -84,15 +77,6 @@ jobs:
           postgrest_app_name: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
           postgrest_database_password: ${{ secrets.POSTGREST_DATABASE_PASSWORD }}
 
-      - name: Move production-admitted stable channel
-        id: stable
-        if: steps.selection.outputs.selected == 'true'
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-          IMMUTABLE_CORE_IMAGE: ${{ steps.core.outputs.digest_ref }}
-        run: bash scripts/automation/runtime_artifact.sh promote-stable
-
       - name: Summarize production outcome
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         env:
@@ -103,5 +87,4 @@ jobs:
           SELECTED: ${{ steps.selection.outputs.selected }}
           IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
           DELIVERY_RESULT: ${{ steps.delivery.outcome }}
-          STABLE_RESULT: ${{ steps.stable.outcome }}
         run: bash scripts/automation/runtime_artifact.sh summarize-production

@@ -1,23 +1,28 @@
-name: Prepare release pull request
+name: Prepare Version PR
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: Project keys separated by spaces (leave empty to prepare all pending projects)
+        type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: prepare-release-pr
-  cancel-in-progress: true
+  queue: max
 
 jobs:
   prepare:
+    if: github.repository == 'InKCre/impl-py' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - name: Checkout checked main
+      - name: Checkout protected main
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
@@ -33,10 +38,8 @@ jobs:
       - name: Install locked release tooling
         run: pdm install -G app -G dev --frozen-lockfile
 
-      - name: Prepare every pending project
-        run: pdm run release:prepare
-
-      - name: Update generated branch
+      - name: Prepare or refresh Version PR
         env:
           GH_TOKEN: ${{ github.token }}
+          PROJECTS: ${{ inputs.projects }}
         run: bash scripts/automation/release_pr.sh
