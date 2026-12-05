@@ -1,26 +1,31 @@
-"""OpenAI-compatible AI dialect across embedding and chat capabilities."""
+"""OpenAI-compatible AI dialect."""
 
 import base64
 from collections.abc import Callable, Sequence
 import json
+import mimetypes
 import typing
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, omit
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 import pydantic
 
 from inkcre_core.schemas.ai import (
+  AICapabilityType,
   AudioContentPart,
   AssistantMessage,
   FunctionTool,
   ImageContentPart,
   Message,
   NamedToolChoice,
+  OCRResult,
   SystemMessage,
   TextContentPart,
   ToolCall,
   ToolChoice,
   ToolResultMessage,
+  TranscriptionResult,
+  TranscriptionSegment,
   UserMessage,
   VideoContentPart,
 )
@@ -31,6 +36,10 @@ from ..main import AIManager
 from ..telemetry import record_response_usage
 
 INLINE_MEDIA_MAX_BYTES = 7 * 1024 * 1024
+_OCR_INSTRUCTION = (
+  "Extract only the visible text verbatim, preserving its line breaks and reading "
+  "order. Return plain text without commentary. If no text is visible, return empty text."
+)
 
 
 class OpenAICompatibleConfig(pydantic.BaseModel):
@@ -45,6 +54,23 @@ class OpenAICompatibleConfig(pydantic.BaseModel):
 OpenAIClientFactory: typing.TypeAlias = Callable[[OpenAICompatibleConfig], AsyncOpenAI]
 
 
+class _TranscriptionSegment(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(from_attributes=True)
+
+  start: pydantic.FiniteFloat = pydantic.Field(ge=0)
+  end: pydantic.FiniteFloat = pydantic.Field(ge=0)
+  text: str
+
+
+class _TranscriptionResponse(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(from_attributes=True)
+
+  text: str
+  language: str | None = None
+  segments: list[_TranscriptionSegment] | None = None
+  usage: object = None
+
+
 @AIManager.register_dialect(
   "core.openai-compatible.v1",
   description="OpenAI-compatible embedding and chat protocol.",
@@ -53,10 +79,15 @@ OpenAIClientFactory: typing.TypeAlias = Callable[[OpenAICompatibleConfig], Async
 class OpenAICompatibleDialect(AIDialectAdapter):
   """Translate canonical AI contracts through the OpenAI Python SDK."""
 
-  supported_features = {"chat": frozenset({"tool_calling"})}
-  supported_input_modalities = {
+  supported_features: dict[AICapabilityType, frozenset[str]] = {
+    "chat": frozenset({"tool_calling"}),
+    "transcription": frozenset({"timestamps"}),
+  }
+  supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {
     "embedding": frozenset({"text"}),
     "chat": frozenset({"text", "image", "audio"}),
+    "transcription": frozenset({"audio"}),
+    "ocr": frozenset({"image"}),
   }
 
   def __init__(self, client_factory: OpenAIClientFactory | None = None) -> None:
@@ -294,7 +325,6 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     tools: Sequence[FunctionTool],
     tool_choice: ToolChoice | None,
   ) -> AssistantMessage:
-    client = self._client_factory(self._config(config))
     arguments: dict[str, typing.Any] = {
       "model": native_model_id,
       "messages": self._message_params(messages),
@@ -305,6 +335,17 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     if tool_choice is not None:
       arguments["tool_choice"] = self._tool_choice_param(tool_choice)
 
+    response = await self._complete_chat(config, arguments, operation_name="chat")
+    return self._assistant_message(response.choices[0].message)
+
+  async def _complete_chat(
+    self,
+    config: pydantic.BaseModel,
+    arguments: dict[str, typing.Any],
+    *,
+    operation_name: str,
+  ) -> ChatCompletion:
+    client = self._client_factory(self._config(config))
     usage = None
     finish_reasons: list[str] = []
     try:
@@ -315,9 +356,83 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       usage = response.usage
       finish_reasons = [choice.finish_reason for choice in response.choices]
     finally:
-      record_response_usage("chat", usage, finish_reasons)
+      record_response_usage(operation_name, usage, finish_reasons)
       await client.close()
 
     if not response.choices:
       raise AIOutputContractError("OpenAI-compatible chat response has no choices")
-    return self._assistant_message(response.choices[0].message)
+    return response
+
+  async def transcribe(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    suffix = {
+      "audio/mpeg": ".mp3",
+      "audio/mp3": ".mp3",
+      "audio/x-wav": ".wav",
+    }.get(audio.mime_type) or mimetypes.guess_extension(audio.mime_type)
+    client = self._client_factory(self._config(config))
+    usage = None
+    try:
+      response = await client.audio.transcriptions.create(
+        model=native_model_id,
+        file=(f"audio{suffix or '.bin'}", audio.data, audio.mime_type),
+        response_format="verbose_json",
+        language=language if language is not None else omit,
+        prompt=prompt if prompt is not None else omit,
+      )
+      if isinstance(response, str):
+        return TranscriptionResult(text=response)
+      payload = _TranscriptionResponse.model_validate(response)
+      usage = payload.usage
+      return TranscriptionResult(
+        text=payload.text,
+        language=payload.language,
+        segments=tuple(
+          TranscriptionSegment(
+            start_ms=round(segment.start * 1000),
+            end_ms=round(segment.end * 1000),
+            text=segment.text,
+          )
+          for segment in payload.segments or ()
+        ),
+      )
+    except (pydantic.ValidationError, OverflowError) as error:
+      raise AIOutputContractError("Invalid OpenAI-compatible transcription") from error
+    finally:
+      record_response_usage("transcription", usage)
+      await client.close()
+
+  @staticmethod
+  def _ocr_messages(
+    image: ImageContentPart, prompt: str | None
+  ) -> tuple[SystemMessage, UserMessage]:
+    return (
+      SystemMessage(content=_OCR_INSTRUCTION if prompt is None else prompt),
+      UserMessage(content=(image,)),
+    )
+
+  async def ocr(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    image: ImageContentPart,
+    *,
+    prompt: str | None = None,
+  ) -> OCRResult:
+    response = await self._complete_chat(
+      config,
+      {
+        "model": native_model_id,
+        "messages": self._message_params(self._ocr_messages(image, prompt)),
+        "stream": False,
+      },
+      operation_name="ocr",
+    )
+    return OCRResult(text=(response.choices[0].message.content or "").strip())

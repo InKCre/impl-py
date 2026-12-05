@@ -8,7 +8,6 @@ from collections.abc import Sequence
 import re
 
 from openai.types.completion_usage import CompletionUsage
-from openai.types.create_embedding_response import Usage as EmbeddingUsage
 from opentelemetry import trace
 from opentelemetry.util.types import AttributeValue
 
@@ -40,15 +39,15 @@ def model_attributes(
 
 def record_response_usage(
   operation: str,
-  usage: CompletionUsage | EmbeddingUsage | None,
+  usage: object,
   finish_reasons: Sequence[str] = (),
 ) -> None:
   """Record one response's totals once; absent or invalid totals stay unknown."""
   if not is_enabled():
     return
   span = trace.get_current_span()
-  input_tokens = getattr(usage, "prompt_tokens", None)
-  output_tokens = getattr(usage, "completion_tokens", None)
+  input_tokens = getattr(usage, "prompt_tokens", getattr(usage, "input_tokens", None))
+  output_tokens = getattr(usage, "completion_tokens", getattr(usage, "output_tokens", None))
   input_tokens = (
     input_tokens if type(input_tokens) is int and 0 <= input_tokens < 2**63 else None
   )

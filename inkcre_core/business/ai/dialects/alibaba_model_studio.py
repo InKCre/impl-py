@@ -12,14 +12,18 @@ from opentelemetry.trace import INVALID_SPAN
 import pydantic
 
 from inkcre_core.schemas.ai import (
+  AICapabilityType,
   AudioContentPart,
   AssistantMessage,
   FunctionTool,
   ImageContentPart,
   Message,
+  OCRResult,
+  SystemMessage,
   TextContentPart,
   ToolCall,
   ToolChoice,
+  TranscriptionResult,
   UserMessage,
   VideoContentPart,
 )
@@ -40,9 +44,11 @@ from .openai_compatible import OpenAICompatibleConfig, OpenAICompatibleDialect
 class AlibabaModelStudioDialect(OpenAICompatibleDialect):
   """Translate canonical chat through Model Studio's multimodal extensions."""
 
-  supported_features = {"chat": frozenset({"tool_calling"})}
-  supported_input_modalities = {
-    "embedding": frozenset({"text"}),
+  supported_features: dict[AICapabilityType, frozenset[str]] = {
+    "chat": frozenset({"tool_calling"}),
+  }
+  supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {
+    **OpenAICompatibleDialect.supported_input_modalities,
     "chat": frozenset({"text", "image", "audio", "video"}),
   }
 
@@ -66,6 +72,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
           }
         )
       elif isinstance(part, AudioContentPart):
+        subtype = part.mime_type.removeprefix("audio/")
         result.append(
           {
             "type": "input_audio",
@@ -75,7 +82,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
                 data=part.data,
                 transfer_url=part.transfer_url,
               ),
-              "format": part.mime_type.removeprefix("audio/"),
+              "format": {"mpeg": "mp3", "x-wav": "wav"}.get(subtype, subtype),
             },
           }
         )
@@ -102,12 +109,9 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     tools: Sequence[FunctionTool],
     tool_choice: ToolChoice | None,
   ) -> AssistantMessage:
-    client = self._client_factory(self._config(config))
     arguments: dict[str, typing.Any] = {
       "model": native_model_id,
       "messages": self._message_params(messages),
-      "stream": True,
-      "stream_options": {"include_usage": True},
       "modalities": ["text"],
     }
     if tools:
@@ -115,6 +119,38 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     if tool_choice is not None:
       arguments["tool_choice"] = self._tool_choice_param(tool_choice)
 
+    text, calls = await self._stream_chat(config, arguments, operation_name="chat")
+    parsed_calls: list[ToolCall] = []
+    for index in sorted(calls):
+      call = calls[index]
+      if not call["id"] or not call["name"]:
+        raise AIOutputContractError("Alibaba chat stream returned an incomplete ToolCall")
+      try:
+        arguments_object = json.loads(call["arguments"])
+      except json.JSONDecodeError as error:
+        raise AIOutputContractError(
+          f"ToolCall {call['id']!r} arguments are not valid JSON"
+        ) from error
+      if not isinstance(arguments_object, dict):
+        raise AIOutputContractError(
+          f"ToolCall {call['id']!r} arguments must be a JSON object"
+        )
+      parsed_calls.append(
+        ToolCall(id=call["id"], tool=call["name"], arguments=arguments_object)
+      )
+    content = text or None
+    if content is None and not parsed_calls:
+      raise AIOutputContractError("Alibaba chat stream returned no content or ToolCalls")
+    return AssistantMessage(content=content, tool_calls=tuple(parsed_calls))
+
+  async def _stream_chat(
+    self,
+    config: pydantic.BaseModel,
+    arguments: dict[str, typing.Any],
+    *,
+    operation_name: str,
+  ) -> tuple[str, dict[int, dict[str, str]]]:
+    client = self._client_factory(self._config(config))
     span = trace.get_current_span() if is_enabled() else INVALID_SPAN
     span.set_attribute("gen_ai.request.stream", True)
     started = time.monotonic()
@@ -124,7 +160,9 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     try:
       stream = typing.cast(
         AsyncStream[ChatCompletionChunk],
-        await client.chat.completions.create(**arguments),
+        await client.chat.completions.create(
+          stream=True, stream_options={"include_usage": True}, **arguments
+        ),
       )
       text_parts: list[str] = []
       calls: dict[int, dict[str, str]] = {}
@@ -154,28 +192,51 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
             if call.function.arguments:
               current["arguments"] += call.function.arguments
     finally:
-      record_response_usage("chat", usage, finish_reasons)
+      record_response_usage(operation_name, usage, finish_reasons)
       await client.close()
+    return "".join(text_parts), calls
 
-    parsed_calls: list[ToolCall] = []
-    for index in sorted(calls):
-      call = calls[index]
-      if not call["id"] or not call["name"]:
-        raise AIOutputContractError("Alibaba chat stream returned an incomplete ToolCall")
-      try:
-        arguments_object = json.loads(call["arguments"])
-      except json.JSONDecodeError as error:
-        raise AIOutputContractError(
-          f"ToolCall {call['id']!r} arguments are not valid JSON"
-        ) from error
-      if not isinstance(arguments_object, dict):
-        raise AIOutputContractError(
-          f"ToolCall {call['id']!r} arguments must be a JSON object"
-        )
-      parsed_calls.append(
-        ToolCall(id=call["id"], tool=call["name"], arguments=arguments_object)
-      )
-    content = "".join(text_parts) or None
-    if content is None and not parsed_calls:
-      raise AIOutputContractError("Alibaba chat stream returned no content or ToolCalls")
-    return AssistantMessage(content=content, tool_calls=tuple(parsed_calls))
+  async def transcribe(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    messages: list[Message] = []
+    if prompt is not None:
+      messages.append(SystemMessage(content=prompt))
+    messages.append(UserMessage(content=(audio,)))
+    asr_options: dict[str, str | bool] = {"enable_itn": True}
+    if language is not None:
+      asr_options["language"] = language
+    text, _ = await self._stream_chat(
+      config,
+      {
+        "model": native_model_id,
+        "messages": self._message_params(messages),
+        "extra_body": {"asr_options": asr_options},
+      },
+      operation_name="transcription",
+    )
+    return TranscriptionResult(text=text.strip())
+
+  async def ocr(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    image: ImageContentPart,
+    *,
+    prompt: str | None = None,
+  ) -> OCRResult:
+    text, _ = await self._stream_chat(
+      config,
+      {
+        "model": native_model_id,
+        "messages": self._message_params(self._ocr_messages(image, prompt)),
+      },
+      operation_name="ocr",
+    )
+    return OCRResult(text=text.strip())

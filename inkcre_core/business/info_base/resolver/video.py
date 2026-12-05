@@ -31,6 +31,11 @@ from .inspection import (
 )
 from .main import Resolver
 from .materialization import materialize_text_child, try_materialize_model_text
+from .video_media import (
+  SubtitleCue,
+  extract_embedded_subtitle_cues,
+  format_timestamped_subtitles,
+)
 
 
 VIDEO_RESOLVER_CONFIG_KEY = "core.resolver.video"
@@ -58,33 +63,12 @@ class VideoSolvedContent(ByteContentFacts):
   height: int | None
   frame_rate: float | None
   subtitles: tuple[str, ...]
+  subtitle_cues: tuple[SubtitleCue, ...] = ()
+  has_audio: bool = False
 
 
 def _frame_rate(rate: Fraction | None) -> float | None:
   return float(rate) if rate is not None else None
-
-
-def _subtitles(container: typing.Any) -> tuple[str, ...]:
-  values: list[str] = []
-  streams = tuple(container.streams.subtitles)
-  if not streams:
-    return ()
-  for packet in container.demux(*streams):
-    try:
-      decoded = packet.decode()
-    except (av.FFmpegError, OSError, ValueError):
-      continue
-    for subtitle in decoded:
-      raw = getattr(subtitle, "dialogue", None) or getattr(subtitle, "text", None)
-      if isinstance(raw, bytes):
-        text = raw.decode("utf-8", errors="replace").strip()
-      elif isinstance(raw, str):
-        text = raw.strip()
-      else:
-        text = ""
-      if text and (not values or values[-1] != text):
-        values.append(text)
-  return tuple(values)
 
 
 def _inspect_video(content: bytes) -> VideoSolvedContent:
@@ -94,6 +78,7 @@ def _inspect_video(content: bytes) -> VideoSolvedContent:
       if stream is None:
         raise ResolverContentError("core.video.v1", "no video stream")
       codec = stream.codec_context
+      subtitle_cues = extract_embedded_subtitle_cues(container)
       facts = VideoSolvedContent(
         content=content,
         byte_size=len(content),
@@ -104,7 +89,9 @@ def _inspect_video(content: bytes) -> VideoSolvedContent:
         width=codec.width,
         height=codec.height,
         frame_rate=_frame_rate(stream.average_rate),
-        subtitles=_subtitles(container),
+        subtitles=tuple(cue.text for cue in subtitle_cues),
+        subtitle_cues=subtitle_cues,
+        has_audio=bool(container.streams.audio),
       )
   except ResolverContentError:
     raise
@@ -149,7 +136,11 @@ class VideoResolver(
     if materialize_missing:
       if solved.subtitles:
         await materialize_text_child(
-          self.block_id, "subtitle", "\n\n".join(solved.subtitles)
+          self.block_id,
+          "subtitle",
+          format_timestamped_subtitles(solved.subtitle_cues)
+          if solved.subtitle_cues
+          else "\n\n".join(solved.subtitles),
         )
       config = typing.cast(
         VideoResolverConfig | None,
