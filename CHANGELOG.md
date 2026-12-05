@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.15.1 - 2026-12-05
+
+### Changed
+
+- 官方 Demo 自动部署经过验证的主线镜像。Core 正式版本由 Version PR 选择渠道，发布固定版本制品后在同一次发行中更新该渠道。 (#demo-release)
+
+### Fixed
+
+- 插件来源不可达时，Core 继续冷启动并恢复其余可用插件，同时保留失败插件的原安装选择和启用意图。 (#extension-cold-start)
+
+
 ## 0.15.0 - 2026-12-03
 
 ### Added
