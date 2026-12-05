@@ -1,0 +1,79 @@
+name: Publish Core release
+
+on:
+  workflow_run:
+    workflows: [Publish runtime artifact]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Protected-main Version PR merge SHA whose runtime artifact was published
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    if: >-
+      github.repository == 'InKCre/impl-py' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/artifact-publish.yml' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      source_sha: ${{ steps.release.outputs.source_sha }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Checkout release automation
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select a merged Core Version PR
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.source_sha }}
+        run: bash scripts/automation/core_release.sh select
+
+  publish:
+    needs: select
+    if: needs.select.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publish-core-release
+      queue: max
+    env:
+      HEAD_SHA: ${{ needs.select.outputs.source_sha }}
+      CORE_VERSION: ${{ needs.select.outputs.version }}
+    steps:
+      - name: Checkout release automation
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish immutable Core version
+        id: release
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: bash scripts/automation/core_release.sh publish-version
+
+      - name: Advance Core discovery channel
+        env:
+          DIGEST_REF: ${{ steps.release.outputs.digest_ref }}
+        run: bash scripts/automation/core_release.sh publish-channel

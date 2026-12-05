@@ -33,4 +33,4 @@ docker compose up --build
 涉及共享数据库交付路径时，[PR CI](../../.github/workflows/ci.yml)让 Web 与 WebExt 消费精确 Core PR head。[浏览器消费者 pin](../../release/browser-consumer.ref)选择 TypeScript 提交；跨仓协调改动应更新此 pin。以作业摘要中的两方提交为证据，后续 TypeScript 提交需用新 pin 验证。
 
 
-[PR CI](../../.github/workflows/ci.yml)拥有 fresh database 验证与 schema 恢复检查，使用隔离本地容器并验证 JWT 与动态端口行为。受保护主线的[制品发布](../../.github/workflows/artifact-publish.yml)独立生成并验证同一次构建的 schema 证据，与服务镜像一同交付。标签和 digest 由发布作业记录。生产从精确镜像转运至 Heroku，不重建 App；通过公开探测才更新 `stable`。详见 [Heroku 常规交付](heroku.md#canonical-production)。扩展 wheel 独立走[发布流程](first-party-extension-distribution.md#第一方-wheel-交付)。
+[PR CI](../../.github/workflows/ci.yml)拥有 fresh database 验证与 schema 恢复检查，使用隔离本地容器并验证 JWT 与动态端口行为。受保护主线的[制品发布](../../.github/workflows/artifact-publish.yml)独立生成并验证同一次构建的 schema 证据，与服务镜像一同交付。标签和 digest 由发布作业记录。官方 Demo 从精确镜像转运至 Heroku。正式发行从 Version PR 合入提交的制品发布固定版本，并更新所选渠道，默认 `stable`。详见 [Heroku 常规交付](heroku.md#canonical-production)。扩展 wheel 独立走[发布流程](first-party-extension-distribution.md#第一方-wheel-交付)。

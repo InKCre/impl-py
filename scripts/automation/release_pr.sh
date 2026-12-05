@@ -3,22 +3,52 @@
 source "$(dirname "$0")/_common.sh"
 
 require_env GH_TOKEN
+branch=release/next
+root_sha="$(git rev-parse HEAD)"
+projects=()
+read -r -a projects <<< "${PROJECTS:-}"
 
-if git diff --quiet; then
-  echo "No pending release fragments."
+prepared="$(pdm run release:prepare --json "${projects[@]}")"
+if [ "$(jq length <<< "$prepared")" = 0 ]; then
+  echo "No pending release fragments for the selected projects."
   exit 0
 fi
 
+# A queued preparation may finish after a newer main commit or another
+# Version PR merges. Refresh from main before updating the generated branch.
+git fetch --no-tags origin main
+if [ "$(git rev-parse origin/main)" != "$root_sha" ]; then
+  echo "Protected main advanced. Run Prepare Version PR again from main." >&2
+  exit 1
+fi
+
+title="chore(release): $(jq -r 'if length == 1 then (.[0] | .project + " " + .version) else "Version PR（" + (length | tostring) + " 个项目）" end' <<< "$prepared")"
+body="$(mktemp)"
+trap 'rm -f -- "$body"' EXIT
+{
+  printf '准备从受保护主线 `%s` 发行以下版本。\n\n' "$root_sha"
+  jq -r '.[] | "- `\(.project)` \(.previous) → **\(.version)**，见 `\(.changelog)`。"' <<< "$prepared"
+  if jq -e 'any(.[]; .project == "core")' <<< "$prepared" >/dev/null; then
+    printf '\nCore 合并后发布同一源码的版本镜像，并更新 `%s` 发现渠道。\n' \
+      "$(bash scripts/automation/core_release.sh channel)"
+  fi
+} > "$body"
+
+remote_ref="refs/remotes/origin/$branch"
+expected_sha="$(git rev-parse --verify --quiet "$remote_ref" || true)"
 git config user.name github-actions[bot]
 git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-git switch --create release/next
 git add --all
-git commit -m "chore(release): prepare next projects"
-git push --force origin HEAD:release/next
-if [ "$(gh pr list --head release/next --state open --json number --jq length)" = 0 ]; then
-  gh pr create \
-    --base main \
-    --head release/next \
-    --title "chore(release): prepare next projects" \
-    --body "Generated from checked protected main. This pull request prepares versions and changelogs; it publishes nothing."
+git commit -m "$title"
+if [ -z "$expected_sha" ] ||
+  [ "$(git rev-parse "$expected_sha^")" != "$root_sha" ] ||
+  ! git diff --quiet "$expected_sha" HEAD; then
+  git push --force-with-lease="refs/heads/$branch:$expected_sha" origin "HEAD:refs/heads/$branch"
+fi
+
+pr_number="$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number // empty')"
+if [ -n "$pr_number" ]; then
+  gh pr edit "$pr_number" --title "$title" --body-file "$body"
+else
+  gh pr create --base main --head "$branch" --title "$title" --body-file "$body"
 fi

@@ -153,6 +153,62 @@ Maintenance probe failed; both apps were scaled to zero and verified with no rem
 EOF
 }
 
+migrate_database() {
+  for name in CORE_DATABASE_PASSWORD HEAD_SHA MIGRATION_DATABASE_URL POSTGREST_DATABASE_PASSWORD; do
+    require_env "$name"
+  done
+  docker run --rm --env CORE_DATABASE_PASSWORD --env MIGRATION_DATABASE_URL \
+    --env POSTGREST_DATABASE_PASSWORD "inkcre-production-web:$HEAD_SHA" \
+    python scripts/container.py db init --profile runtime \
+      --environment "${DATABASE_ENVIRONMENT:-production}"
+}
+
+read_database_contract() {
+  for name in HEAD_SHA MIGRATION_DATABASE_URL; do require_env "$name"; done
+  local report status=0
+  report="$(
+    docker run --rm --env MIGRATION_DATABASE_URL "inkcre-production-web:$HEAD_SHA" \
+      python scripts/container.py db ready --profile runtime --json
+  )" || status=$?
+  printf '%s\n' "$report"
+  if [ -n "$report" ]; then
+    jq -r --arg source "$HEAD_SHA" '
+      "### Database contract for `\($source)`",
+      "",
+      "- Result: `\(.status)`",
+      "- Applied migration heads: `\(.migration.current | join(", "))`",
+      "- Required migration heads: `\(.migration.expected | join(", "))`"
+    ' <<<"$report" | append_summary
+  fi
+  return "$status"
+}
+
+prepare_database() {
+  for name in CORE_DATABASE_PASSWORD POOLED_OWNER_DATABASE_URL POSTGREST_DATABASE_PASSWORD; do
+    require_env "$name"
+  done
+  read_database_contract
+  local core_database_url postgrest_database_url
+  core_database_url="$(
+    docker run --rm --env SOURCE_DATABASE_URL="$POOLED_OWNER_DATABASE_URL" \
+      --env TARGET_DATABASE_PASSWORD="$CORE_DATABASE_PASSWORD" \
+      --env TARGET_DATABASE_ROLE=inkcre_core --entrypoint python \
+      "inkcre-production-web:$HEAD_SHA" scripts/rebind_database_url.py \
+      --scheme postgresql+psycopg
+  )"
+  postgrest_database_url="$(
+    docker run --rm --env SOURCE_DATABASE_URL="$POOLED_OWNER_DATABASE_URL" \
+      --env TARGET_DATABASE_PASSWORD="$POSTGREST_DATABASE_PASSWORD" \
+      --env TARGET_DATABASE_ROLE=authenticator --entrypoint python \
+      "inkcre-production-web:$HEAD_SHA" scripts/rebind_database_url.py \
+      --scheme postgresql
+  )"
+  mask_value "$core_database_url"
+  mask_value "$postgrest_database_url"
+  emit_output core_database_url "$core_database_url"
+  emit_output postgrest_database_url "$postgrest_database_url"
+}
+
 case "${1:-}" in
   transfer-images)
     transfer_process_images
@@ -267,36 +323,15 @@ case "${1:-}" in
     emit_output postgrest_url "$(jq -r '.app.web_url' <<<"$postgrest_json")"
     emit_output web_url "$(jq -r '.app.web_url' <<<"$app_json")"
     ;;
+  migrate-database)
+    migrate_database
+    ;;
+  prepare-database)
+    prepare_database
+    ;;
   converge-database)
-    require_env CORE_DATABASE_PASSWORD
-    require_env HEAD_SHA
-    require_env MIGRATION_DATABASE_URL
-    require_env POOLED_OWNER_DATABASE_URL
-    require_env POSTGREST_DATABASE_PASSWORD
-    docker run --rm --env CORE_DATABASE_PASSWORD --env MIGRATION_DATABASE_URL \
-      --env POSTGREST_DATABASE_PASSWORD "inkcre-production-web:$HEAD_SHA" \
-      python scripts/container.py db init --profile runtime \
-        --environment "${DATABASE_ENVIRONMENT:-production}"
-    docker run --rm --env MIGRATION_DATABASE_URL "inkcre-production-web:$HEAD_SHA" \
-      python scripts/container.py db ready --profile runtime --json
-    core_database_url="$(
-      docker run --rm --env SOURCE_DATABASE_URL="$POOLED_OWNER_DATABASE_URL" \
-        --env TARGET_DATABASE_PASSWORD="$CORE_DATABASE_PASSWORD" \
-        --env TARGET_DATABASE_ROLE=inkcre_core --entrypoint python \
-        "inkcre-production-web:$HEAD_SHA" scripts/rebind_database_url.py \
-        --scheme postgresql+psycopg
-    )"
-    postgrest_database_url="$(
-      docker run --rm --env SOURCE_DATABASE_URL="$POOLED_OWNER_DATABASE_URL" \
-        --env TARGET_DATABASE_PASSWORD="$POSTGREST_DATABASE_PASSWORD" \
-        --env TARGET_DATABASE_ROLE=authenticator --entrypoint python \
-        "inkcre-production-web:$HEAD_SHA" scripts/rebind_database_url.py \
-        --scheme postgresql
-    )"
-    mask_value "$core_database_url"
-    mask_value "$postgrest_database_url"
-    emit_output core_database_url "$core_database_url"
-    emit_output postgrest_database_url "$postgrest_database_url"
+    migrate_database
+    prepare_database
     ;;
   release)
     for name in APP_NAME DATABASE_URL HEAD_SHA HEROKU_API_KEY JWT_SECRET \
@@ -346,6 +381,13 @@ case "${1:-}" in
     before="$(latest_release "$POSTGREST_APP_NAME")"
     heroku container:release web --app "$POSTGREST_APP_NAME"
     postgrest_release="$(wait_if_changed "$POSTGREST_APP_NAME" "$before")"
+    append_summary <<EOF
+### Heroku process images published
+
+- Commit: \`$HEAD_SHA\`
+- Core release: \`v$web_release\`
+- PostgREST release: \`v$postgrest_release\`
+EOF
     heroku ps:scale web=1:eco --app "$APP_NAME"
     heroku ps:scale web=1:eco --app "$POSTGREST_APP_NAME"
     emit_output core_local_image_id "$(docker image inspect --format='{{.Id}}' "inkcre-production-web:$HEAD_SHA")"
@@ -399,7 +441,7 @@ EOF
     exit 1
     ;;
   *)
-    echo "usage: $0 resolve-neon|resolve-apps|require-stopped-apps|transfer-images|verify-transferred-images|converge-database|release|advertise|probe" >&2
+    echo "usage: $0 resolve-neon|resolve-apps|require-stopped-apps|transfer-images|verify-transferred-images|migrate-database|prepare-database|converge-database|release|advertise|probe" >&2
     exit 2
     ;;
 esac

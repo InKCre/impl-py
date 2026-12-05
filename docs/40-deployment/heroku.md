@@ -16,13 +16,13 @@
 
 ## Canonical Production
 
-正常交付只在受保护主线提交改变根 Core 版本时选中该制品；仅发行 Extension 时，Core 发布可以成功且无部署动作。手动 dispatch 可恢复交付当前候选。选择条件见[生产工作流](../../.github/workflows/production-deploy.yml)。按数据库状态选择后续操作。
+官方 Demo 从受保护 `main` 自动部署通过制品核验的当前提交。正式版本和 `stable` 由 Version PR 合入后触发的发行作业交付。Demo 与发布渠道各自记录结果。手动 dispatch 可重试当前 `main` 的 Demo 交付。 [Demo 工作流](../../.github/workflows/production-deploy.yml)
 
-- [常规交付](../../.github/workflows/production-deploy.yml)只采用受保护 `main` 的精确候选 OCI 镜像，要求现有数据库已经符合候选合同。候选不兼容时先走维护。交付只重建 PostgREST 端口适配镜像与无操作 guard；转运前后比对 Docker 镜像配置 ID，不要求不同 Registry 的 manifest digest 字符串一致。
-- [只读预检](../../.github/workflows/production-readonly-preflight.yml)从准确生产目标读取数据库、Heroku config 和精确镜像证据。只读 repeatable-read 快照涵盖迁移/合同、Peer 租约、Extension 选择、Job、角色权限和数据库会话。比对两个运行服务的连接目标、角色和 JWT 配置，不输出值，并验证 Python App 的确定性 Peer ID。它能显示 profile 与实际目标偏差，不能证明外部写入者已停止。
-- [生产维护](../../.github/workflows/production-maintenance.yml)是应用新数据库合同的唯一生产入口。风险、恢复点和失败后的动作见下文与 [Neon 恢复](neon.md#manual-recovery-evidence)。
+- [常规交付](../../.github/workflows/production-deploy.yml)转运该提交的精确 OCI。DB 检查只读并报告当前与所需修订。通过后生成已配置角色的运行连接，交付 Core 和 PostgREST。需要应用新合同或轮换数据库角色密码时，走维护。交付只重建 PostgREST 端口适配镜像与无操作 guard。转运前后比对 Docker 镜像配置 ID。
+- [只读预检](../../.github/workflows/production-readonly-preflight.yml)从准确生产目标读取数据库、Heroku config 和精确镜像证据。只读 repeatable-read 快照涵盖迁移、合同、Peer 租约、Extension 选择、Job、角色权限和数据库会话。比对两个运行服务的连接目标、角色和 JWT 配置，并验证 Python App 的确定性 Peer ID。停外部写入者由维护人员确认。
+- [生产维护](../../.github/workflows/production-maintenance.yml)准备精确制品、暂停旧服务、取恢复点、应用并验证数据库合同，然后部署新版。迁移命令可作为独立数据库操作运行。一次协议切换使用同一次维护作业。风险与失败后的动作见下文与 [Neon 恢复](neon.md#manual-recovery-evidence)。
 
-交付摘要区分镜像候选、探测、当前 Heroku release 与 `stable` 晋升。Python App 需通过 liveness 与 readiness；PostgREST 需证明授权读写及清理、匿名和错误签名拒绝，两侧保持 Eco。普通发布探测失败时原样保留现场供排查。`stable` 只在通过探测后移动，晋升失败不撤回已健康的运行实例。没有发布动作或部分完成的摘要都不能视为生产已经切换。
+交付摘要记录目标提交、镜像 digest、实发 Heroku release 和探测结果。Python App 探测 liveness 与 readiness，PostgREST 探测授权读写及清理、匿名和错误签名拒绝，两侧保持 Eco。普通交付探测失败时保留现场供排查。
 
 维护要求全新 dispatch、当前 `main`、受保护 production environment，并由操作人明确确认其他 Peer 与直连写入者已停止。作业先预检和转运精确镜像，再停两个 app 并核实没有活跃 dyno。第二次快照会阻断活跃 Peer 租约、运行中 Job 或仍可写的 DB 会话。只有无打开事务的 idle 客户端后端可保留，以容纳连接池残余。idle in transaction、aborted transaction、非空事务开始时间和未知状态都阻断。快照保留所有会话，停外部写入仍由操作员负责。
 
