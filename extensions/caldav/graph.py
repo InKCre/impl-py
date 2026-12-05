@@ -47,7 +47,8 @@ class BoundProperty:
 
 def _property_identity(field: PropertyValue):
   link = field.link
-  return link.component, link.name, field.value, link.representation
+  alarm = link.alarm if link.name == "DESCRIPTION" else None
+  return link.component, alarm, link.name, field.value, link.representation
 
 
 def _reference_counts(properties: Iterable[PropertyValue]):
@@ -358,6 +359,12 @@ class DAVGraph:
         await enqueue_writeback(self.uow, collection, resource)
       self.enqueued_writeback = True
 
+  def _extract_resource(self, resource: Resource) -> tuple[str, list[PropertyValue]]:
+    existing = (
+      self.properties.get(resource.block_id, ()) if resource.block_id is not None else ()
+    )
+    return extract(resource.content.text, linked_descriptions=(p.field for p in existing))
+
   async def _save_collections(self) -> None:
     memberships = set()
     active_collections = set()
@@ -369,7 +376,7 @@ class DAVGraph:
       )
       active_collections.add(collection.block_id)
       for resource in collection.items.values():
-        remainder, _ = extract(resource.content.text)
+        remainder, _ = self._extract_resource(resource)
         resource.block_id = await self._save_resource_root(resource, remainder)
         resources[resource.block_id] = resource
         memberships.add((collection.block_id, resource.block_id))
@@ -386,7 +393,7 @@ class DAVGraph:
         assert resource.block_id is not None
         scopes[resource.block_id] = uids
     for block_id, resource in resources.items():
-      remainder, properties = extract(resource.content.text)
+      remainder, properties = self._extract_resource(resource)
       await self._save_resource_root(resource, remainder)
       await self._save_properties(block_id, properties, scopes.get(block_id, {}))
 
@@ -413,7 +420,7 @@ class DAVGraph:
     await self._save_block(
       collection.block_id, COLLECTION, collection.content.model_dump_json()
     )
-    remainder, incoming = extract(resource.content.text)
+    remainder, incoming = self._extract_resource(resource)
     # Radicale rejects UID changes for existing resources. If incoming references
     # can reuse their bound edges and the collection needs no repair, only the
     # edited resource and its properties can change.
@@ -462,7 +469,7 @@ class DAVGraph:
     new_resource = resource.block_id is None
     for item in resources:
       item_remainder, properties = (
-        (remainder, incoming) if item is resource else extract(item.content.text)
+        (remainder, incoming) if item is resource else self._extract_resource(item)
       )
       item.block_id = await self._save_resource_root(item, item_remainder)
       fields.append((item.block_id, properties))

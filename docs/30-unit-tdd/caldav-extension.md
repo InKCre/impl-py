@@ -9,7 +9,7 @@ Resolver 和 Host 生命周期。协议层不使用 Radicale 文件存储，不�
 | Resolver | Block 内容 | 关联 |
 | --- | --- | --- |
 | `extensions.caldav.collection.v2` | `path`、DAV `props`、`published` | 出向 `member` Relation 发布资源 |
-| `extensions.caldav.calendar.v2` | `href`、`remainder` | 指向独立正文、附件和相关对象 |
+| `extensions.caldav.calendar.v2` | `href`、含正文和提醒文案的 `remainder` | 指向附件和相关对象 |
 | `extensions.caldav.contact.v2` | `href`、`remainder` | 指向独立电话、邮箱、备注、URL 和媒体 |
 
 `remainder` 是剔除图拥有属性后的原生内容。名称、日期、状态、重复规则、时区和未知扩展属性
@@ -17,7 +17,11 @@ Resolver 和 Host 生命周期。协议层不使用 Radicale 文件存储，不�
 事件系列与单次例外保留在同一资源，组件以类型、UID 和完整 RECURRENCE-ID 属性定位，包含值类型
 与 TZID；提醒中的独立内容另以 VALARM 顺序定位。
 
-TEL、EMAIL、URL、NOTE、DESCRIPTION 使用普通 `core.text.v1` Block。PHOTO、LOGO、SOUND、ATTACH
+VEVENT、VTODO、VJOURNAL 的正文及 VALARM 的提醒文案默认由资源拥有。独立复用的 DESCRIPTION
+可以由关系目标拥有，Resolver 在读取时用目标值补全对应组件。DAV 编辑其他字段时沿用原关系，改写
+该正文或文案时改为资源自己的值。词法检索通过资源的 Resolver 读取完整正文。
+TEL、EMAIL、URL、NOTE 以及 vCard 的 DESCRIPTION 使用普通 `core.text.v1`
+Block。PHOTO、LOGO、SOUND、ATTACH
 的内嵌字节使用既有 PostgreSQL binary Storage 和 `core.image/audio/video/pdf/file.v1` 等语义
 resolver；按声明 MIME、字节签名、通用 file 的顺序分类。URI 形式的媒体使用文本 Block 保存原地址，
 不自动联网下载。其他能力可以直接读取、处理、引用这些内容，不需要先解释整张名片或日程。
@@ -39,6 +43,13 @@ RELATED-TO 优先指向同集合中 UID 唯一匹配的资源 Block；目标尚�
 DAV DELETE 只撤销 `member` 发布；删除集合将其 `published` 设为 false，并撤销成员发布。
 资源、内容及其他图的引用继续存在，可以在信息库中阅读和复用。此版本不自动回收未被引用的旧值，
 也不把撤下同步等同于彻底删除个人信息；需要彻底删除时应由信息库删除命令明确选择对象。
+
+已有的 v2 日历 DESCRIPTION 关系通过一次维护操作迁移。暂停旧版 DAV 写入者后，从带新版代码的
+源码 checkout 运行 `pdm run python -m scripts.migrate_caldav_descriptions` 预览计数，再加
+`--apply` 执行。一次事务把独占属性和值移回对应组件并移除旧关系。只有独占一个属性且无其他
+图关系或 Source 引用的文本 Block 才会退役。已共享的目标保留原关系，后续通过原目标补全正文。
+已失去属性关系的历史文本缺少归属依据，继续留在信息库。迁移保留根 Block ID、其余关系和
+Nextcloud 回写元数据。受影响集合的同步令牌会更新。
 
 v1 解码器保留。扩展启动时在写事务内按 resolver 检查是否存在 v1 集合或资源。只有发现 v1 才装载全图，
 并在同一事务将旧记录提升到 v2，保留根 Block ID、外部关系、路径、凭据与发布状态。失败时整体回滚。

@@ -1,6 +1,8 @@
 """Split native properties from their values; compose DAV solely from current facts."""
 
 import base64
+from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 import mimetypes
 from typing import Any
@@ -64,9 +66,16 @@ def declared_media_type(prop: Any) -> str | None:
   return None
 
 
-def extract(text: str) -> tuple[str, list[PropertyValue]]:
+def extract(
+  text: str, *, linked_descriptions: Iterable[PropertyValue] = ()
+) -> tuple[str, list[PropertyValue]]:
   document = vobject.readOne(text)
   properties = []
+  linked_values = defaultdict(list)
+  for field in sorted(linked_descriptions, key=lambda item: item.link.position):
+    link = field.link
+    if link.name == "DESCRIPTION":
+      linked_values[link.component, link.alarm].append(field.value)
   targets: list[tuple[tuple[str, str, str] | None, int | None, Any]] = []
   for key, component in components(document).items():
     targets.append((key, None, component))
@@ -76,7 +85,14 @@ def extract(text: str) -> tuple[str, list[PropertyValue]]:
     )
   for key, alarm, component in targets:
     for name, values in list(component.contents.items()):
-      if name.upper() not in TEXT_PROPERTIES | MEDIA_PROPERTIES | {"RELATED-TO"}:
+      property_name = name.upper()
+      if (
+        key is not None
+        and property_name == "DESCRIPTION"
+        and [prop.value for prop in values] != linked_values.get((key, alarm))
+      ):
+        continue
+      if property_name not in TEXT_PROPERTIES | MEDIA_PROPERTIES | {"RELATED-TO"}:
         continue
       for position, prop in enumerate(values):
         value = prop.value

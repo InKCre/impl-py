@@ -25,12 +25,17 @@ def test_native_graph_roundtrip_preserves_components_parameters_and_bytes(sample
   assert text == sample["text"]
   assert normalize(text) == text
   remainder, extracted = extract(text)
-  assert remainder == sample["remainder"]
+  descriptions = [
+    p for p in properties if sample["kind"] == "calendar" and p.link.name == "DESCRIPTION"
+  ]
+  assert remainder == compose(sample["remainder"], descriptions)
 
   def key(field):
     return json.dumps(field.link.model_dump(), sort_keys=True)
 
-  assert sorted(extracted, key=key) == sorted(properties, key=key)
+  assert sorted(extracted, key=key) == sorted(
+    (p for p in properties if p not in descriptions), key=key
+  )
   with pytest.raises(ValueError, match="both native and graph authority"):
     compose(text, properties)
 

@@ -13,12 +13,14 @@ import vobject  # pyrefly: ignore[untyped-import]
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
+from app.core import CORE
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.info_base.storage.postgresql import (
   PostgreSQLBinaryStorage,
   PostgreSQLBlobPointer,
 )
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
@@ -35,8 +37,10 @@ from extensions.caldav.schema import (
   LEGACY_COLLECTION,
   MEMBER,
   GraphContent,
+  PropertyLink,
   ResourceContent,
 )
+from scripts.migrate_caldav_descriptions import migrate as migrate_descriptions
 from tests.database import TestSession
 from tests.extensions.caldav.test_dav_graph import (
   calendar,
@@ -212,6 +216,105 @@ def task(uid, parent=None):
   )
 
 
+def test_description_migration_preserves_referenced_values_and_search(dav):
+  path = create_calendar(dav)
+  href = path + "task.ics"
+  uid = uuid4().hex
+  body, reminder = "graph migration body", "original reminder"
+  body_line = f"DESCRIPTION;LANGUAGE=en:{body}\r\n"
+  reminder_line = f"DESCRIPTION:{reminder}\r\n"
+  text = task(uid).replace(
+    "END:VTODO",
+    body_line
+    + "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n"
+    + reminder_line
+    + "END:VALARM\r\nEND:VTODO",
+  )
+  assert dav.portal is not None
+
+  async def seed_legacy(root_id):
+    async with graph_uow() as uow:
+      root = await uow.blocks.get(root_id)
+      assert root is not None
+      content = GraphContent.model_validate_json(root.content)
+      content.remainder = content.remainder.replace(body_line, "").replace(
+        reminder_line, ""
+      )
+      await uow.blocks.edit_block(
+        root_id, content=content.model_dump_json(exclude_none=True)
+      )
+      body_block, reminder_block, citation = await uow.blocks.create_many(
+        BlockForm(resolver="core.text.v1", content=value)
+        for value in (body, reminder, "Cites the reminder")
+      )
+      assert body_block.id and reminder_block.id and citation.id
+      for alarm, target_id, params in (
+        (None, body_block.id, {"LANGUAGE": ["en"]}),
+        (0, reminder_block.id, {}),
+      ):
+        link = PropertyLink(
+          component=("VTODO", uid, ""),
+          alarm=alarm,
+          name="DESCRIPTION",
+          params=params,
+          position=0,
+          representation="text",
+        )
+        await uow.relations.create(root_id, target_id, link.to_relation())
+      await uow.relations.create(citation.id, reminder_block.id, "citation")
+      return body_block.id, reminder_block.id
+
+  async def migrate(apply):
+    async with CORE.sessions.begin() as session:
+      return await migrate_descriptions(session, apply=apply)
+
+  async def search_body():
+    await LexicalRetrievalManager.maintain(materialize_missing=False)
+    return await LexicalRetrievalManager.retrieve_local(body)
+
+  async def edit_reminder(block_id):
+    async with graph_uow() as uow:
+      await uow.blocks.edit_block(block_id, content="updated reminder through reference")
+
+  try:
+    assert dav.put(href, content=text, headers={"If-None-Match": "*"}).status_code == 201
+    root, fields, _ = dav.portal.call(resource_graph, href)
+    assert not fields
+    body_id, reminder_id = dav.portal.call(seed_legacy, root.id)
+    before = dav.get(href)
+    assert body in before.text and reminder in before.text
+    old_token = collection_token(dav, path)
+    assert dav.portal.call(migrate, False) == {
+      "resources": 1,
+      "relations": 1,
+      "retirable_value_blocks": 1,
+      "retained_linked_blocks": 1,
+    }
+    assert collection_token(dav, path) == old_token
+    assert dav.portal.call(migrate, True)["retirable_value_blocks"] == 1
+    assert dav.portal.call(migrate, True)["relations"] == 0
+    after = dav.get(href)
+    assert (
+      after.content == before.content and after.headers["etag"] == before.headers["etag"]
+    )
+    assert collection_token(dav, path) != old_token
+    edited = after.text.replace("Graph task", "Renamed task")
+    assert (
+      dav.put(href, content=edited, headers={"If-Match": after.headers["etag"]}).status_code
+      == 204
+    )
+    migrated_root, (link,), _ = dav.portal.call(resource_graph, href)
+    assert migrated_root.id == root.id and link.relation.to_ == reminder_id
+    with TestSession() as session:
+      assert session.get(BlockModel, body_id) is None
+    result = dav.portal.call(search_body)
+    assert result.matches[0].block.id == root.id
+    dav.portal.call(edit_reminder, reminder_id)
+    assert "updated reminder through reference" in dav.get(href).text
+  finally:
+    dav.delete(path)
+
+
 def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav):
   path = create_calendar(dav)
   child_uid, parent_uid = uuid4().hex, uuid4().hex
@@ -298,9 +401,6 @@ def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
     edit, _, _ = dav.portal.call(resource_graph, edit_path)
     _, original, _ = dav.portal.call(resource_graph, child_path)
     parent_id, membership_id = dav.portal.call(add_parent)
-    description_id = next(
-      p.relation.to_ for p in original if p.field.link.name == "DESCRIPTION"
-    )
     old_reference = next(p.relation for p in original if p.field.link.name == "RELATED-TO")
 
     with monkeypatch.context() as patch:
@@ -319,11 +419,9 @@ def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
 
     assert full_reads == {edit.id}
     assert semantic_reads == {old_reference.to_}
-    _, fields, _ = dav.portal.call(resource_graph, child_path)
-    assert (
-      next(p.relation.to_ for p in fields if p.field.link.name == "DESCRIPTION")
-      == description_id
-    )
+    child, fields, _ = dav.portal.call(resource_graph, child_path)
+    assert "DESCRIPTION:Keep" in GraphContent.model_validate_json(child.content).remainder
+    assert all(p.field.link.name != "DESCRIPTION" for p in fields)
     reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
     assert reference.id == old_reference.id and reference.to_ == parent_id
 
