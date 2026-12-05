@@ -15,7 +15,10 @@ from inkcre_extension_runtime_core_py.generated.registry import (
 from inkcre_extension_runtime_core_py.contracts import InstalledExtensionRecord
 
 from app.business.extension import main as extension_main
-from app.business.extension.errors import ExtensionCompatibilityError
+from app.business.extension.errors import (
+  ExtensionCompatibilityError,
+  ExtensionRegistryError,
+)
 from app.business.extension.main import ExtensionHost
 from app.business.extension.state import (
   ExtensionParticipation,
@@ -337,6 +340,47 @@ def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
     store.selections[0].version,
     store.selections[0].enabled,
   ) == ("python", "0.3.3", True)
+
+
+def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
+  async_runner, monkeypatch
+) -> None:
+  unavailable = participation("inkcre/caldav", "0.3.0", enabled=True, distribution=None)
+  healthy = participation("inkcre/mail", "0.3.3", enabled=True)
+  store = SelectionStore(unavailable, healthy)
+  resolver = ReleaseReader({("inkcre/mail", "0.3.3"): release("inkcre/mail", "0.3.3")})
+  available_release = resolver.get
+
+  def resolve(name: str, version: str) -> NativeReleaseRecord:
+    if name == unavailable.name:
+      raise ExtensionRegistryError("Registry returned HTTP 503")
+    return available_release(name, version)
+
+  monkeypatch.setattr(resolver, "get", resolve)
+  consumer = DistributionConsumer()
+  host = ExtensionHost(
+    store=typing.cast(ExtensionStore, store),
+    release_client=typing.cast(typing.Any, resolver),
+    distribution_consumer=typing.cast(typing.Any, consumer),
+  )
+  monkeypatch.setattr(
+    extension_main.AcquiredDistribution,
+    "discover",
+    lambda name, version, _host_version: consumer.installed.get((name, version)),
+  )
+  started: list[str] = []
+
+  async def start(_app, _extension, selection):
+    started.append(selection.name)
+    return typing.cast(typing.Any, object())
+
+  monkeypatch.setattr(host, "_start", start)
+  async_runner.run(host.provision_enabled_distributions())
+  async_runner.run(host.start_enabled(typing.cast(typing.Any, object())))
+
+  assert consumer.applications == [(healthy.name, healthy.version)]
+  assert started == [healthy.name]
+  assert store.selections == [unavailable, healthy]
 
 
 def test_startup_rejects_enabled_module_federation_without_mutation(async_runner) -> None:

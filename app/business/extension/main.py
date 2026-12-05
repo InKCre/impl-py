@@ -45,10 +45,12 @@ from .distribution import (
 )
 from .config import resolve_extension_registry_origin
 from .errors import (
+  ExtensionAcquisitionError,
   ExtensionCompatibilityError,
   ExtensionEnvironmentApplicationRequiredError,
   ExtensionHostError,
   ExtensionNotInstalledError,
+  ExtensionRegistryError,
   ExtensionRestartRequiredError,
   ExtensionRuntimeError,
   ExtensionStateConflictError,
@@ -688,7 +690,7 @@ class ExtensionHost:
       else None
     )
 
-    # Download every exact wheel before pip can change the shared environment.
+    # Stage available exact wheels before pip can change the shared environment.
     # The process has not imported extension modules yet; it will be exec'd fresh
     # after all applications complete.
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
@@ -698,12 +700,21 @@ class ExtensionHost:
         await self._require_current_enabled_selection(peer_id, selection)
         selection_wheel_dir = wheel_dir / str(index)
         selection_wheel_dir.mkdir()
-        prepared = await self._prepare_python(
-          selection,
-          selection_wheel_dir,
-          restore=True,
-          registry=registry,
-        )
+        try:
+          prepared = await self._prepare_python(
+            selection,
+            selection_wheel_dir,
+            restore=True,
+            registry=registry,
+          )
+        except (ExtensionAcquisitionError, ExtensionRegistryError) as error:
+          LOGGER.warning(
+            "Could not prepare enabled Extension %s@%s: %s",
+            selection.name,
+            selection.version,
+            error,
+          )
+          continue
         plan.append((selection, prepared))
 
       for selection, prepared in plan:
@@ -1026,7 +1037,6 @@ class ExtensionHost:
     """Cold restore exact Python selections; never install packages in this process."""
     self.fastapi_app = app
     peer_id = PeerManager.get_current_peer_ref()
-    failures: list[Exception] = []
     async with self._runtime_lock:
       for selection in await self.store.list_participations(peer_id):
         if not selection.enabled:
@@ -1064,10 +1074,6 @@ class ExtensionHost:
         except Exception as error:
           self._operations[selection.name] = (None, str(error))
           LOGGER.exception("Cold restore failed for %s", selection.name)
-          error.add_note(f"Cold restore failed for {selection.name}@{selection.version}")
-          failures.append(error)
-    if failures:
-      raise ExceptionGroup("Enabled Extensions failed to restore", failures)
 
   async def close_running(self) -> None:
     async with self._runtime_lock:
