@@ -53,6 +53,10 @@ DAV DELETE 只撤销 `member` 发布；删除集合将其 `published` 设为 fal
 已失去属性关系的历史文本缺少归属依据，继续留在信息库。迁移保留根 Block ID、其余关系和
 Nextcloud 回写元数据。受影响集合的同步令牌会更新。
 
+迁移更新了资源版本。词法检索会跳过对应的过期投影，直到[词法维护](lexical-retrieval.md)
+刷新。部署时安排一次 `core.feature_retrieval.lexical.maintain_automatic.v1` 维护，使用现有内容
+刷新索引，并用正文片段检索确认命中原日历资源。按维护报告中的 `next_after_block` 继续到本轮结束。
+
 v1 解码器保留。扩展启动时在写事务内按 resolver 检查是否存在 v1 集合或资源。只有发现 v1 才装载全图，
 并在同一事务将旧记录提升到 v2，保留根 Block ID、外部关系、路径、凭据与发布状态。失败时整体回滚。
 随后新出现的 v1 资源在 DAV 写入加载并改变其集合成员时提升。升级后导出格式可能规范化、
