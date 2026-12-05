@@ -2,6 +2,22 @@
 
 <!-- towncrier release notes start -->
 
+## 0.4.0 - 2026-12-05
+
+### Added
+
+- Use `extension select --source-repository` to select an exact Extension version from GitHub.
+  Omit the option to keep the current source or pass `--registry` to use the configured Registry. (#github-extension-source)
+
+### Changed
+
+- 连接示例补齐本机输入格式，扩展管理指南明确所选版本、启用意图与实际运行状态的读法。 (#documentation-entry)
+
+### Fixed
+
+- 提高 CA 证书包版本下限，避免独立安装 CLI 时使用包含受影响 emSign 根证书的旧信任库。 (#ca-bundle)
+
+
 ## 0.3.0 - 2026-10-27
 
 ### Removed

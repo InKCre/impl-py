@@ -5,6 +5,18 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.5.0 - 2026-12-05
+
+### Added
+
+- 通过 Mail Source 锚点搜索 IMAP 邮箱，可查看尚未收录的邮件预览和原生定位，查询不更改已读标记。 (#source-search)
+- Mail 的 MIME 部件可写入配置的外部存储，上传期间释放图数据库事务。 (#writable-storages)
+
+### Fixed
+
+- 更正 Newsletter 指南的发布状态，直接链接邮件采集和阅读说明。 (#reader-guide)
+
+
 ## 0.4.0 - 2026-10-21
 
 ### Added

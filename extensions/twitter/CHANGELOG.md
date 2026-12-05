@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.7.0 - 2026-12-05
+
+### Added
+
+- 持久化授权账号对主帖的历史书签证据。采集与回填沿用 Core 的 Source 锚点，不写来源关系，并在选中主帖需要写入时解析账号身份。 (#184)
+
+
 ## 0.6.0 - 2026-11-04
 
 ### Added
