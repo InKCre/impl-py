@@ -493,3 +493,19 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
   assert operation == ("transcription" if is_asr else "ocr")
   assert usage.prompt_tokens == 8
   assert reasons == ["stop"]
+
+
+@pytest.mark.parametrize(
+  "raw", ["NO_VISIBLE_TEXT", "[NO_VISIBLE_TEXT]", "`NO_VISIBLE_TEXT`."]
+)
+def test_alibaba_omni_ocr_strips_bracketless_no_visible_text_sentinel(async_runner, raw):
+  client = _client(
+    lambda _request: httpx.Response(
+      200, text=_sse(raw), headers={"content-type": "text/event-stream"}
+    )
+  )
+  dialect = AlibabaModelStudioDialect(lambda _: client)
+  assert async_runner.run(dialect.ocr(CONFIG, "qwen3.5-omni-flash", IMAGE)) == OCRResult(
+    text=""
+  )
+  assert client.is_closed()

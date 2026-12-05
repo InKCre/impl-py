@@ -272,6 +272,6 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       operation_name="ocr",
     )
     text = text.strip()
-    if is_omni and not prompt and text == _OMNI_NO_VISIBLE_TEXT:
+    if is_omni and not prompt and text.strip(" \t\r\n[]`\"'.").upper() == "NO_VISIBLE_TEXT":
       text = ""
     return OCRResult(text=text)
