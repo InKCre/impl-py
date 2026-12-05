@@ -220,7 +220,7 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
   path = create_calendar(dav)
   href = path + "task.ics"
   uid = uuid4().hex
-  body, reminder = "graph migration body", "original reminder"
+  body, reminder = f"graph migration body {uid[:12]}", "original reminder"
   body_line = f"DESCRIPTION;LANGUAGE=en:{body}\r\n"
   reminder_line = f"DESCRIPTION:{reminder}\r\n"
   text = task(uid).replace(
@@ -277,6 +277,7 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
       await uow.blocks.edit_block(block_id, content="updated reminder through reference")
 
   try:
+    baseline = dav.portal.call(migrate, False)
     assert dav.put(href, content=text, headers={"If-None-Match": "*"}).status_code == 201
     root, fields, _ = dav.portal.call(resource_graph, href)
     assert not fields
@@ -284,14 +285,15 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
     before = dav.get(href)
     assert body in before.text and reminder in before.text
     old_token = collection_token(dav, path)
-    assert dav.portal.call(migrate, False) == {
+    preview = dav.portal.call(migrate, False)
+    assert {key: value - baseline[key] for key, value in preview.items()} == {
       "resources": 1,
       "relations": 1,
       "retirable_value_blocks": 1,
       "retained_linked_blocks": 1,
     }
     assert collection_token(dav, path) == old_token
-    assert dav.portal.call(migrate, True)["retirable_value_blocks"] == 1
+    assert dav.portal.call(migrate, True) == preview
     assert dav.portal.call(migrate, True)["relations"] == 0
     after = dav.get(href)
     assert (

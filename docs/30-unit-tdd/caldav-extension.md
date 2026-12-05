@@ -6,6 +6,8 @@ Resolver 和 Host 生命周期。协议层不使用 Radicale 文件存储，不�
 
 ## 信息权威与复用
 
+字段与独立内容的取舍遵循[共享图设计原则](https://github.com/InKCre/docs/blob/main/20-product-tdd/knowledge-capability-contract.md#block-and-relation-boundaries)。
+
 | Resolver | Block 内容 | 关联 |
 | --- | --- | --- |
 | `extensions.caldav.collection.v2` | `path`、DAV `props`、`published` | 出向 `member` Relation 发布资源 |
