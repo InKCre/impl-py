@@ -14,7 +14,7 @@ Python Host 通过 Registry 消费第一方或第三方发布的精确 Python Di
 
 缺少已选的精确版本时，Host 先下载并验证 wheel，然后暂停 Peer、排空 Job 和调度回调并关闭 Extension，再通过 Runtime SDK 把 wheel 应用至同一 Python 环境。下载遵循同源的 PEP 503 Simple index；应用使用该解释器的标准 pip，依赖可能从配置的包索引解析，并改变其他 Extension 共用的包。应用阶段失败时保留暂停状态，不能凭报错确认环境已回滚。请按状态和日志确认实际安装结果。成功后通过新进程重载类，停用不卸载已经 import 的类。
 
-更换选择之前先停用该 Peer 的参与；其他 Peer 不阻挡其更换。版本变化使旧配置 schema 失效，新版本实际启动后发布新 schema。冷启动只恢复该 Peer 启用的精确选择。运行时入口是[容器命令](../../scripts/container.py)，宿主行为与网络路径由 [Host](../../app/business/extension/main.py)、[分发 consumer](../../app/business/extension/distribution.py)和根依赖清单中固定的 [Runtime SDK](../../pyproject.toml)落实。
+更换选择之前先停用该 Peer 的参与；其他 Peer 不阻挡其更换。版本变化使旧配置 schema 失效，新版本实际启动后发布新 schema。冷启动只恢复该 Peer 启用的精确选择。某个分发无法取得或启动时，Host 记录该扩展的失败并继续恢复其余扩展。共享 Python 环境应用失败时仍暂停。运行时入口是[容器命令](../../scripts/container.py)，宿主行为与网络路径由 [Host](../../app/business/extension/main.py)、[分发 consumer](../../app/business/extension/distribution.py)和根依赖清单中固定的 [Runtime SDK](../../pyproject.toml)落实。
 
 ## 第一方 wheel 交付
 
