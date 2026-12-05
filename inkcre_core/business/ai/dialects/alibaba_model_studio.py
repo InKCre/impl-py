@@ -36,6 +36,18 @@ from ..telemetry import record_response_usage
 from .openai_compatible import OpenAICompatibleConfig, OpenAICompatibleDialect
 
 
+_OMNI_NO_VISIBLE_TEXT = "[NO_VISIBLE_TEXT]"
+_OMNI_OCR_INSTRUCTION = (
+  "Read the text actually visible in this image. Copy only legible characters "
+  "verbatim, in reading order, preserving line breaks. Omit guesses and descriptions. "
+  f"If you cannot read any text, respond with exactly {_OMNI_NO_VISIBLE_TEXT}."
+)
+
+
+def _is_qwen_omni(model: str) -> bool:
+  return model.startswith("qwen") and "-omni-" in model
+
+
 @AIManager.register_dialect(
   "core.alibaba-model-studio.v1",
   description="Alibaba Model Studio OpenAI-compatible multimodal chat protocol.",
@@ -112,8 +124,9 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     arguments: dict[str, typing.Any] = {
       "model": native_model_id,
       "messages": self._message_params(messages),
-      "modalities": ["text"],
     }
+    if _is_qwen_omni(native_model_id):
+      arguments["modalities"] = ["text"]
     if tools:
       arguments["tools"] = self._tool_params(tools)
     if tool_choice is not None:
@@ -206,19 +219,30 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     prompt: str | None = None,
   ) -> TranscriptionResult:
     messages: list[Message] = []
-    if prompt is not None:
-      messages.append(SystemMessage(content=prompt))
+    arguments: dict[str, typing.Any] = {"model": native_model_id}
+    if _is_qwen_omni(native_model_id):
+      instruction = (
+        "Transcribe all spoken words verbatim in their original language. "
+        "Return only the transcript, or empty text if no speech is audible."
+      )
+      if language:
+        instruction += f" The expected speech language is {language}."
+      if prompt:
+        instruction += f" Transcription context: {prompt}"
+      messages.append(SystemMessage(content=instruction))
+      arguments["modalities"] = ["text"]
+    else:
+      if prompt is not None:
+        messages.append(SystemMessage(content=prompt))
+      asr_options: dict[str, str | bool] = {"enable_itn": True}
+      if language is not None:
+        asr_options["language"] = language
+      arguments["extra_body"] = {"asr_options": asr_options}
     messages.append(UserMessage(content=(audio,)))
-    asr_options: dict[str, str | bool] = {"enable_itn": True}
-    if language is not None:
-      asr_options["language"] = language
+    arguments["messages"] = self._message_params(messages)
     text, _ = await self._stream_chat(
       config,
-      {
-        "model": native_model_id,
-        "messages": self._message_params(messages),
-        "extra_body": {"asr_options": asr_options},
-      },
+      arguments,
       operation_name="transcription",
     )
     return TranscriptionResult(text=text.strip())
@@ -231,12 +255,23 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     *,
     prompt: str | None = None,
   ) -> OCRResult:
+    arguments: dict[str, typing.Any] = {"model": native_model_id}
+    is_omni = _is_qwen_omni(native_model_id)
+    if is_omni:
+      instruction = prompt or _OMNI_OCR_INSTRUCTION
+      messages: Sequence[Message] = (
+        UserMessage(content=(image, TextContentPart(text=instruction))),
+      )
+      arguments["modalities"] = ["text"]
+    else:
+      messages = self._ocr_messages(image, prompt)
+    arguments["messages"] = self._message_params(messages)
     text, _ = await self._stream_chat(
       config,
-      {
-        "model": native_model_id,
-        "messages": self._message_params(self._ocr_messages(image, prompt)),
-      },
+      arguments,
       operation_name="ocr",
     )
-    return OCRResult(text=text.strip())
+    text = text.strip()
+    if is_omni and not prompt and text == _OMNI_NO_VISIBLE_TEXT:
+      text = ""
+    return OCRResult(text=text)

@@ -423,7 +423,8 @@ def extract_keyframes(
       if stream.duration is not None and stream.time_base is not None
       else (container.duration or 0) / av.time_base
     )
-    interval = max(min_interval_seconds, duration / (max_frames * 4))
+    # Spread the frame budget across the video even when every sample differs.
+    interval = max(min_interval_seconds, duration / max_frames)
     for timestamp_ms, frame in _sample_video_frames(container, stream, interval):
       image = frame.to_image()
       thumb = image.resize((16, 16), Image.Resampling.BILINEAR).convert("L")

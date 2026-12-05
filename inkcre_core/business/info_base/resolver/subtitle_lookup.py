@@ -1,6 +1,7 @@
 """Optional subtitle lookup for video organization."""
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 import re
 from struct import iter_unpack
 from typing import Protocol
@@ -29,6 +30,7 @@ _HASH_WINDOW = 65_536
 _MIN_QUERY_DURATION_MS = 60_000
 _MAX_CANDIDATES = 3
 _MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
+_API_HOSTS = ("api.opensubtitles.com", "vip-api.opensubtitles.com")
 _VIDEO_EXTENSION = re.compile(r"\.(?:avi|m4v|mkv|mov|mp4|mpeg|mpg|ts|webm|wmv)$", re.I)
 _CAPTURE_NAME = re.compile(
   r"^(?:screen[\s._-]*(?:recording|capture)|screencast|"
@@ -52,10 +54,17 @@ class _SubtitleFile(pydantic.BaseModel):
   file_id: int = pydantic.Field(gt=0)
 
 
+class _FeatureDetails(pydantic.BaseModel):
+  title: str | None = None
+  feature_type: str | None = None
+
+
 class _SubtitleAttributes(pydantic.BaseModel):
   files: tuple[_SubtitleFile, ...] = ()
   moviehash_match: bool = pydantic.Field(default=False, strict=True)
   moviehash: str | None = None
+  feature_details: _FeatureDetails | None = None
+  foreign_parts_only: bool = False
 
 
 class _SearchHit(pydantic.BaseModel):
@@ -68,15 +77,22 @@ class _SearchResponse(pydantic.BaseModel):
 
 class _LoginResponse(pydantic.BaseModel):
   token: str = pydantic.Field(min_length=1)
+  base_url: str | None = None
 
 
 class _DownloadResponse(pydantic.BaseModel):
   link: pydantic.HttpUrl
 
 
+@dataclass(frozen=True)
+class _CandidateFile:
+  id: int
+  exact_movie: bool
+
+
 def _candidate_files(
-  hits: tuple[_SearchHit, ...], *, moviehash: str | None = None
-) -> Iterator[int]:
+  hits: tuple[_SearchHit, ...], *, moviehash: str | None = None, title: str | None = None
+) -> Iterator[_CandidateFile]:
   seen: set[int] = set()
   for hit in hits:
     attrs = hit.attributes
@@ -84,10 +100,19 @@ def _candidate_files(
       attrs.moviehash_match or (attrs.moviehash or "").lower() == moviehash
     ):
       continue
+    feature = attrs.feature_details
+    exact_movie = (
+      title is not None
+      and feature is not None
+      and feature.feature_type == "Movie"
+      and feature.title is not None
+      and feature.title.casefold() == title.casefold()
+      and not attrs.foreign_parts_only
+    )
     for file in attrs.files:
       if file.file_id not in seen:
         seen.add(file.file_id)
-        yield file.file_id
+        yield _CandidateFile(file.file_id, exact_movie)
         if len(seen) == _MAX_CANDIDATES:
           return
 
@@ -150,7 +175,10 @@ class OpenSubtitlesLookupProvider:
         if title is not None and video_duration_ms is not None:
           hits = await self._search(client, headers, {"query": title})
           return await self._find_subtitle(
-            client, headers, tuple(_candidate_files(hits)), duration_ms=video_duration_ms
+            client,
+            headers,
+            tuple(_candidate_files(hits, title=title)),
+            duration_ms=video_duration_ms,
           )
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
       return ()
@@ -162,6 +190,11 @@ class OpenSubtitlesLookupProvider:
     if self._config.languages:
       params["languages"] = ",".join(self._config.languages)
     response = await client.get("subtitles", params=params, headers=headers)
+    # The API redirects searches to a canonical query string. Only replay on
+    # the original endpoint so an API key cannot follow an off-site redirect.
+    if (redirect := response.next_request) is not None:
+      if redirect.url.copy_with(query=None) == response.request.url.copy_with(query=None):
+        response = await client.send(redirect)
     response.raise_for_status()
     return _SearchResponse.model_validate_json(response.content).data
 
@@ -169,12 +202,13 @@ class OpenSubtitlesLookupProvider:
     self,
     client: httpx.AsyncClient,
     headers: dict[str, str],
-    files: tuple[int, ...],
+    files: tuple[_CandidateFile, ...],
     *,
     duration_ms: int | None = None,
   ) -> tuple[SubtitleCue, ...]:
     if not files:
       return ()
+    download_url = client.base_url.join("download")
     if self._config.username and self._config.password is not None:
       response = await client.post(
         "login",
@@ -187,9 +221,18 @@ class OpenSubtitlesLookupProvider:
       response.raise_for_status()
       login = _LoginResponse.model_validate_json(response.content)
       headers = {**headers, "Authorization": f"Bearer {login.token}"}
+      if (
+        download_url.scheme == "https"
+        and download_url.port is None
+        and download_url.host in _API_HOSTS
+        and login.base_url in _API_HOSTS
+      ):
+        download_url = download_url.copy_with(host=login.base_url)
 
-    for file_id in files:
-      response = await client.post("download", json={"file_id": file_id}, headers=headers)
+    for candidate in files:
+      response = await client.post(
+        download_url, json={"file_id": candidate.id}, headers=headers
+      )
       if response.status_code == 404:
         continue
       response.raise_for_status()
@@ -214,6 +257,18 @@ class OpenSubtitlesLookupProvider:
       if duration_ms is None:
         return cues
       end_ms = max((cue.end_ms for cue in cues if cue.end_ms is not None), default=None)
-      if end_ms is not None and abs(end_ms - duration_ms) <= max(20_000, duration_ms // 5):
+      if end_ms is None:
+        continue
+      if abs(end_ms - duration_ms) <= max(20_000, duration_ms // 5):
+        return cues
+      # A full subtitle track for an exact movie can end before a long credit
+      # sequence. Require cues near the beginning as well as late in the movie.
+      if (
+        candidate.exact_movie
+        and 0 < duration_ms - end_ms <= min(300_000, duration_ms * 3 // 10)
+        and any(
+          cue.start_ms is not None and cue.start_ms <= duration_ms // 5 for cue in cues
+        )
+      ):
         return cues
     return ()

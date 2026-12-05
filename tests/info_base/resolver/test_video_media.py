@@ -238,3 +238,9 @@ def test_keyframes_keep_a_single_static_frame_across_the_video():
   video = _make_video(colors=(48,) * 12)
   (frame,) = extract_keyframes(video, min_interval_seconds=2)
   assert frame.timestamp_ms == 0
+
+
+def test_keyframes_budget_covers_a_video_with_frequent_scene_changes():
+  video = _make_video(colors=(16, 224) * 10)
+  frames = extract_keyframes(video, max_frames=4, min_interval_seconds=1)
+  assert [frame.timestamp_ms for frame in frames] == [0, 5000, 10_000, 15_000]

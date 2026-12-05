@@ -36,7 +36,7 @@ def _provider(
   )
 
 
-def _hits(*file_ids: int, **attributes: bool | str) -> httpx.Response:
+def _hits(*file_ids: int, **attributes: bool | str | dict[str, str]) -> httpx.Response:
   return httpx.Response(
     200,
     json={
@@ -147,6 +147,90 @@ def test_title_search_follows_hash_miss_and_checks_parsed_duration(
     f"{API}/download",
     "/9",
   ]
+
+
+@pytest.mark.parametrize("off_site", [False, True])
+def test_search_only_replays_canonical_redirect_on_original_endpoint(
+  async_runner, off_site
+):
+  requests = []
+
+  def handle(request: httpx.Request) -> httpx.Response:
+    requests.append(request)
+    assert request.url.host == "api.opensubtitles.com"
+    assert request.headers["api-key"] == "test-key"
+    if len(requests) == 1:
+      host = "other.example" if off_site else request.url.host
+      location = f"https://{host}{API}/subtitles?languages=en&moviehash={MOVIE_HASH}"
+      return httpx.Response(301, headers={"Location": location})
+    assert request.url.params["moviehash"] == MOVIE_HASH
+    return _hits()
+
+  assert async_runner.run(_provider(handle).lookup(VIDEO)) == ()
+  assert len(requests) == (1 if off_site else 2)
+
+
+@pytest.mark.parametrize(
+  ("advertised_host", "download_host"),
+  [
+    ("vip-api.opensubtitles.com", "vip-api.opensubtitles.com"),
+    ("other.example", "api.opensubtitles.com"),
+  ],
+)
+def test_login_routes_only_to_official_api_and_signed_file_redirect_has_no_credentials(
+  async_runner, advertised_host, download_host
+):
+  def handle(request: httpx.Request) -> httpx.Response:
+    route = request.url.path
+    if route == f"{API}/subtitles":
+      return _hits(7, moviehash_match=True)
+    if route == f"{API}/login":
+      return httpx.Response(200, json={"token": "user-token", "base_url": advertised_host})
+    if route == f"{API}/download":
+      assert request.url.host == download_host
+      assert request.headers["api-key"] == "test-key"
+      assert request.headers["authorization"] == "Bearer user-token"
+      return _link(7)
+    assert "api-key" not in request.headers and "authorization" not in request.headers
+    if request.url.host == "files.example":
+      return httpx.Response(302, headers={"Location": "https://cdn.example/subtitle.srt"})
+    assert request.url.host == "cdn.example"
+    return httpx.Response(200, text=SHORT_CAPTION)
+
+  assert async_runner.run(_provider(handle, authenticated=True).lookup(VIDEO)) == (
+    SubtitleCue(4000, 7000, "Text"),
+  )
+
+
+@pytest.mark.parametrize(
+  ("title", "forced", "first_cue", "matched"),
+  [
+    ("Sintel", False, SHORT_CAPTION, True),
+    ("Other title", False, SHORT_CAPTION, False),
+    ("Sintel", True, SHORT_CAPTION, False),
+    ("Sintel", False, "", False),
+  ],
+)
+def test_exact_full_movie_subtitles_can_end_before_credits(
+  async_runner, title, forced, first_cue, matched
+):
+  def handle(request: httpx.Request) -> httpx.Response:
+    if request.url.path == f"{API}/subtitles":
+      return _hits(
+        7,
+        feature_details={"title": title, "feature_type": "Movie"},
+        foreign_parts_only=forced,
+      )
+    if request.url.path == f"{API}/download":
+      return _link(7)
+    late = "00:10:28,000 --> 00:10:29,800\nLast line\n"
+    text = first_cue + "\n2\n" + late if first_cue else "1\n" + late
+    return httpx.Response(200, text=text)
+
+  cues = async_runner.run(
+    _provider(handle).lookup(b"", query="Sintel", video_duration_ms=888_000)
+  )
+  assert bool(cues) is matched
 
 
 @pytest.mark.parametrize(

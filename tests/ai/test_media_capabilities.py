@@ -35,12 +35,15 @@ from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   AudioContentPart,
+  FunctionTool,
   ImageContentPart,
   OCRCapability,
   OCRResult,
+  TextContentPart,
   TranscriptionCapability,
   TranscriptionResult,
   TranscriptionSegment,
+  UserMessage,
   normalize_capabilities,
 )
 
@@ -371,10 +374,59 @@ def _sse(*contents: str) -> str:
   return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
 
 
-@pytest.mark.parametrize("model", ["qwen3-asr-flash", "qwen3.5-omni-flash", "qwen-vl-ocr"])
-def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model):
-  is_asr = model != "qwen-vl-ocr"
-  prompt = "Speech context" if model == "qwen3.5-omni-flash" else None
+@pytest.mark.parametrize(
+  ("model", "omni"), [("qwen-plus", False), ("qwen3.5-omni-flash", True)]
+)
+def test_alibaba_chat_requests_text_modalities_only_for_omni(async_runner, model, omni):
+  tool = FunctionTool(id="record_video_organization", description="Record", input_schema={})
+
+  def handle(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    assert body.get("modalities") == (["text"] if omni else None)
+    assert ("modalities" in body) == omni
+    assert body["tools"][0]["function"]["name"] == tool.id
+    delta = {
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "live-tool",
+                "function": {"name": tool.id, "arguments": '{"video_block_id": 42}'},
+              }
+            ]
+          },
+          "finish_reason": "tool_calls",
+        }
+      ]
+    }
+    return httpx.Response(
+      200,
+      text=f"data: {json.dumps(delta)}\n\ndata: [DONE]\n\n",
+      headers={"content-type": "text/event-stream"},
+    )
+
+  dialect = AlibabaModelStudioDialect(lambda _: _client(handle))
+  message = UserMessage(content=(TextContentPart(text="Record video 42."),))
+  result = async_runner.run(dialect.chat(CONFIG, model, (message,), (tool,), None))
+  (call,) = result.tool_calls
+  assert call.tool == tool.id and call.arguments == {"video_block_id": 42}
+
+
+@pytest.mark.parametrize(
+  ("model", "is_asr"),
+  [
+    ("qwen3-asr-flash", True),
+    ("qwen3.5-omni-flash", True),
+    ("qwen-vl-ocr", False),
+    ("qwen3.5-omni-flash", False),
+  ],
+)
+def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model, is_asr):
+  is_omni = model == "qwen3.5-omni-flash"
+  prompt = "Speech context" if is_omni else None
   language = "zh" if prompt else None
 
   def handle(request: httpx.Request) -> httpx.Response:
@@ -383,17 +435,19 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
     assert body["model"] == model
     assert body["stream"] is True
     assert body["stream_options"] == {"include_usage": True}
-    assert "modalities" not in body
     messages = body["messages"]
     if is_asr:
-      expected: dict[str, bool | str] = {"enable_itn": True}
-      if prompt:
-        assert messages[0] == {"role": "system", "content": prompt}
-        assert language is not None
-        expected["language"] = language
+      if is_omni:
+        assert body["modalities"] == ["text"]
+        assert "asr_options" not in body
+        assert messages[0]["role"] == "system"
+        assert "Transcribe all spoken words verbatim" in messages[0]["content"]
+        assert "speech language is zh" in messages[0]["content"]
+        assert "Speech context" in messages[0]["content"]
       else:
+        assert "modalities" not in body
         assert len(messages) == 1
-      assert body["asr_options"] == expected
+        assert body["asr_options"] == {"enable_itn": True}
       assert messages[-1] == {
         "role": "user",
         "content": [
@@ -405,13 +459,20 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
       }
     else:
       assert "asr_options" not in body
-      assert "visible text verbatim" in messages[0]["content"]
-      assert messages[1]["content"][0]["image_url"]["url"] == (
-        "data:image/jpeg;base64,cGl4ZWxz"
-      )
+      if is_omni:
+        assert body["modalities"] == ["text"]
+        (user,) = messages
+        image, instruction = user["content"]
+        assert "verbatim" in instruction["text"]
+        assert "[NO_VISIBLE_TEXT]" in instruction["text"]
+      else:
+        assert "modalities" not in body
+        assert "visible text verbatim" in messages[0]["content"]
+        (image,) = messages[1]["content"]
+      assert image["image_url"]["url"] == ("data:image/jpeg;base64,cGl4ZWxz")
     return httpx.Response(
       200,
-      text=_sse(" one", " two "),
+      text=_sse(" [NO_VISIBLE_TEXT] " if is_omni and not is_asr else " one two "),
       headers={"content-type": "text/event-stream"},
     )
 
@@ -425,7 +486,8 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
     )
     assert result == TranscriptionResult(text="one two")
   else:
-    assert async_runner.run(dialect.ocr(CONFIG, model, IMAGE)) == OCRResult(text="one two")
+    expected = "" if is_omni else "one two"
+    assert async_runner.run(dialect.ocr(CONFIG, model, IMAGE)) == OCRResult(text=expected)
   assert client.is_closed()
   operation, usage, reasons = record.call_args.args
   assert operation == ("transcription" if is_asr else "ocr")
