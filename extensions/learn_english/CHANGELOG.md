@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.2.2 - 2026-12-05
+
+### Fixed
+
+- 使 Learn English 扩展类匹配 Registry 扩展名，恢复安装后的启用。 (#registry-identity)
+
+
 ## 0.2.1 - 2026-09-21
 
 ### Changed

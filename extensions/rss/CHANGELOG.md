@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.3.0 - 2026-12-05
+
+### Added
+
+- RSS 和 Atom 附件可写入配置的外部存储，上传期间释放图数据库事务。 (#writable-storages)
+
+
 ## 0.2.1 - 2026-09-21
 
 ### Changed
