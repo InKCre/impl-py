@@ -16,7 +16,9 @@
 
 ## Canonical Production
 
-官方 Demo 从受保护 `main` 自动部署通过制品核验的当前提交。正式版本和 `stable` 由 Version PR 合入后触发的发行作业交付。Demo 与发布渠道各自记录结果。手动 dispatch 可重试当前 `main` 的 Demo 交付。 [Demo 工作流](../../.github/workflows/production-deploy.yml)
+官方 Demo 从受保护 `main` 自动部署通过制品核验的当前提交。每个提交仍发布精确制品。自动部署会比较当前提交与最近一次实际完成发布及探测的 Demo 源码。两者差异仅涉及 `CONTRIBUTING.md` 和 `docs/` 下的 Markdown 时，作业在摘要记录基线并跳过 Heroku 交付。若最近的交付失败或无法确认基线，则继续常规交付。
+
+正式版本和 `stable` 由 Version PR 合入后触发的发行作业交付。Demo 与发布渠道各自记录结果。手动 dispatch 可直接重试当前 `main` 的 Demo 交付。重新运行已选中当前提交的交付作业时，也会走常规交付。 [Demo 工作流](../../.github/workflows/production-deploy.yml)
 
 - [常规交付](../../.github/workflows/production-deploy.yml)转运该提交的精确 OCI。DB 检查只读并报告当前与所需修订。通过后生成已配置角色的运行连接，交付 Core 和 PostgREST。需要应用新合同或轮换数据库角色密码时，走维护。交付只重建 PostgREST 端口适配镜像与无操作 guard。转运前后比对 Docker 镜像配置 ID。
 - [只读预检](../../.github/workflows/production-readonly-preflight.yml)从准确生产目标读取数据库、Heroku config 和精确镜像证据。只读 repeatable-read 快照涵盖迁移、合同、Peer 租约、Extension 选择、Job、角色权限和数据库会话。比对两个运行服务的连接目标、角色和 JWT 配置，并验证 Python App 的确定性 Peer ID。停外部写入者由维护人员确认。
