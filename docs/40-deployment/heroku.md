@@ -20,7 +20,7 @@
 
 - [常规交付](../../.github/workflows/production-deploy.yml)转运该提交的精确 OCI。DB 检查只读并报告当前与所需修订。通过后生成已配置角色的运行连接，交付 Core 和 PostgREST。需要应用新合同或轮换数据库角色密码时，走维护。交付只重建 PostgREST 端口适配镜像与无操作 guard。转运前后比对 Docker 镜像配置 ID。
 - [只读预检](../../.github/workflows/production-readonly-preflight.yml)从准确生产目标读取数据库、Heroku config 和精确镜像证据。只读 repeatable-read 快照涵盖迁移、合同、Peer 租约、Extension 选择、Job、角色权限和数据库会话。比对两个运行服务的连接目标、角色和 JWT 配置，并验证 Python App 的确定性 Peer ID。停外部写入者由维护人员确认。
-- [生产维护](../../.github/workflows/production-maintenance.yml)准备精确制品、暂停旧服务、取恢复点、应用并验证数据库合同，然后部署新版。迁移命令可作为独立数据库操作运行。一次协议切换使用同一次维护作业。风险与失败后的动作见下文与 [Neon 恢复](neon.md#manual-recovery-evidence)。
+- [生产维护](../../.github/workflows/production-maintenance.yml)准备精确制品、暂停旧服务并取恢复点。GitHub Actions 运行 `db init` 应用并验证数据库合同，然后向 Heroku 发布新版。迁移命令也可作为独立数据库操作运行。风险与失败后的动作见下文与 [Neon 恢复](neon.md#manual-recovery-evidence)。
 
 交付摘要记录目标提交、镜像 digest、实发 Heroku release 和探测结果。Python App 探测 liveness 与 readiness，PostgREST 探测授权读写及清理、匿名和错误签名拒绝，两侧保持 Eco。普通交付探测失败时保留现场供排查。
 
