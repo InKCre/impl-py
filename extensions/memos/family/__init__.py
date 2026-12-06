@@ -16,12 +16,14 @@ from .attachment import (
   AttachmentApplicationService,
   AttachmentNotFoundError,
   AttachmentOwnershipError,
+  AttachmentStorageUnavailableError,
 )
 
 __all__ = [
   "AttachmentApplicationService",
   "AttachmentNotFoundError",
   "AttachmentOwnershipError",
+  "AttachmentStorageUnavailableError",
   "CanonicalAttachment",
   "CanonicalMemo",
   "CanonicalMemoPatch",
