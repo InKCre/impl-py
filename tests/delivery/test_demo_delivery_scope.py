@@ -23,6 +23,7 @@ def _git(repository: Path, *args: str) -> str:
   "scenario,required",
   [
     ("docs-only", False),
+    ("legacy-gh", False),
     ("maintenance-baseline", False),
     ("unapplied-runtime", True),
     ("readme-runtime-input", True),
@@ -94,6 +95,7 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
     )
   )
   (api / "job-11-logs").write_text(
+    "2026-12-06T07:15:48.4093676Z \x1b[36;1mcolored runner output\x1b[0m\n"
     "2026-12-06T07:15:48.4093676Z "
     "##[start-action display=Probe production peers;id=delivery.__run_4]\n"
     f"2026-12-06T07:15:48.4126027Z   HEAD_SHA: {baseline}\n"
@@ -104,8 +106,22 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
   gh.write_text(
     "#!/bin/sh\n"
     'test "$1" = api || exit 1\n'
+    'if [ "$2" = --help ]; then\n'
+    '  if [ "$GH_ESCAPE_FLAG_AVAILABLE" = true ]; then\n'
+    "    echo --allow-escape-sequences\n"
+    "  fi\n"
+    "  exit 0\n"
+    "fi\n"
     'if [ "$2" = "repos/InKCre/impl-py/actions/jobs/11/logs" ]; then\n'
     '  test "$GH_LOGS_AVAILABLE" = true || exit 1\n'
+    '  if [ "$GH_ESCAPE_FLAG_AVAILABLE" = true ]; then\n'
+    '    if [ "${3-}" != --allow-escape-sequences ]; then\n'
+    "      echo 'the response contains terminal escape sequences' >&2\n"
+    "      exit 1\n"
+    "    fi\n"
+    '  elif [ "$#" != 2 ]; then\n'
+    "    exit 2\n"
+    "  fi\n"
     '  cat "$GH_FIXTURE/repos/InKCre/impl-py/actions/job-11-logs"\n'
     "else\n"
     '  cat "$GH_FIXTURE/$2"\n'
@@ -120,6 +136,7 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
       **os.environ,
       "PATH": f"{tmp_path}:{os.environ['PATH']}",
       "GH_FIXTURE": str(github),
+      "GH_ESCAPE_FLAG_AVAILABLE": str(scenario != "legacy-gh").lower(),
       "GH_LOGS_AVAILABLE": str(scenario != "unverifiable-delivery").lower(),
       "GH_TOKEN": "fixture-only",
       "GITHUB_OUTPUT": str(output),
@@ -134,6 +151,7 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
   )
 
   assert result.returncode == 0, result.stderr
+  assert "\x1b" not in result.stdout + result.stderr
   values = dict(line.split("=", 1) for line in output.read_text().splitlines())
   assert values["required"] == str(required).lower()
   if scenario in ("failed-delivery", "unverifiable-delivery"):
