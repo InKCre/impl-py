@@ -38,6 +38,11 @@ Core、CLI 和各第一方 Extension 分别发行。每个行为受影响的项�
 
 ```bash
 pdm run towncrier create --config towncrier.toml --dir extensions/<extension-id> +.<type>.md
+```
+
+提交候选后运行发行检查。检查按 `origin/main...HEAD` 识别受影响项目和新增片段。
+
+```bash
 pdm run check:releases --base origin/main
 ```
 
