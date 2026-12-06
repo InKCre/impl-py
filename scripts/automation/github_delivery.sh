@@ -22,7 +22,7 @@ case "${1:-}" in
     fi
     exit 0
     ;;
-  preview)
+  preview|preview-current)
     require_env PR_NUMBER
     case "$PR_NUMBER" in
       ''|*[!0-9]*) echo "Invalid pull request number" >&2; exit 1 ;;
@@ -31,6 +31,9 @@ case "${1:-}" in
     test "$(jq -r '.head.repo.full_name' <<<"$pr_json")" = "$GITHUB_REPOSITORY"
     test "$(jq -r '.head.sha' <<<"$pr_json")" = "$HEAD_SHA"
     test "$(jq -r '.state' <<<"$pr_json")" = "open"
+    test "$(jq -r '.base.repo.full_name' <<<"$pr_json")" = "$GITHUB_REPOSITORY"
+    test "$(jq -r '.base.ref' <<<"$pr_json")" = "main"
+    if [ "$1" = preview-current ]; then exit 0; fi
     required_checks=(
       "impl-py checks"
       "impl-py e2e tests"
@@ -55,7 +58,7 @@ for _ in $(seq 1 120); do
       jq -r --arg name "$check_name" \
         '[.check_runs[] |
           select(.name == $name and .app.slug == "github-actions")] |
-          last | .conclusion // ""' \
+          max_by(.id) | .conclusion // ""' \
         <<<"$checks_json"
     )"
     if [ "$conclusion" != "success" ]; then

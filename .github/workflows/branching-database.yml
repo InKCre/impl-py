@@ -2,6 +2,7 @@ name: Preview database
 
 on:
   pull_request:
+    branches: [main]
     types:
       - opened
       - reopened
@@ -29,8 +30,11 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout trusted database provisioning commands
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
 
       - name: Set preview expiration
         id: expiration
@@ -60,7 +64,7 @@ jobs:
       - name: Checkout cleanup command
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
       - name: Delete deterministic Neon branch

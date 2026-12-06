@@ -9,7 +9,77 @@ validate_preview_identity() {
   [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
 }
 
+internal_pull_filter='
+  .base.ref == "main" and .head.ref == $branch and .head.repo.full_name == $repo
+  and .base.repo.full_name == $repo and .head.sha == $sha
+'
+
+validate_closed_pull() {
+  for name in GH_TOKEN GITHUB_REPOSITORY PR_NUMBER; do require_env "$name"; done
+  [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+  gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+    jq -e --arg repo "$GITHUB_REPOSITORY" '
+      .state == "closed" and .base.ref == "main" and
+      .base.repo.full_name == $repo and .head.repo.full_name == $repo' >/dev/null
+}
+
 case "${1:-}" in
+  resolve-run)
+    if [ -n "${PR_NUMBER:-}" ]; then
+      validate_closed_pull
+      emit_output operation cleanup
+      emit_output pull_number "$PR_NUMBER"
+      exit 0
+    fi
+
+    for name in GH_TOKEN GITHUB_REPOSITORY RUN_ID RUN_ATTEMPT; do require_env "$name"; done
+    [[ "$RUN_ID" =~ ^[1-9][0-9]*$ && "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+    run_endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+    run="$(gh api "$run_endpoint")"
+    if ! jq -e --arg repo "$GITHUB_REPOSITORY" --argjson attempt "$RUN_ATTEMPT" '
+      .name == "Preview application build" and .path == ".github/workflows/preview-build.yml" and
+      .event == "pull_request" and .conclusion == "success" and .run_attempt == $attempt and
+      .repository.full_name == $repo and .head_repository.full_name == $repo' <<<"$run" >/dev/null; then
+      echo "Run is no longer an eligible internal preview build."
+      exit 0
+    fi
+    head="$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' <<<"$run")"
+    branch="$(jq -er '.head_branch | strings | select(length > 0)' <<<"$run")"
+    owner="${GITHUB_REPOSITORY%%/*}"
+    pulls="$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+      -f state=all -f base=main -f "head=$owner:$branch" -F per_page=100)"
+    # GitHub can omit workflow-run PR associations after close. Resolve the
+    # current identity using the authenticated run's repository, branch and SHA.
+    pull="$(jq -c --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" --arg sha "$head" '
+      [ .[][] | select('"$internal_pull_filter"') ] |
+      ((map(select(.state == "open")) | first) // (max_by(.closed_at))) // empty' <<<"$pulls")"
+    if [ -z "$pull" ]; then
+      echo "No current internal pull request matches this preview run."
+      exit 0
+    fi
+    pull_number="$(jq -er '.number | select(type == "number" and . > 0)' <<<"$pull")"
+    if [ "$(jq -r '.state' <<<"$pull")" = closed ]; then
+      emit_output operation cleanup
+      emit_output pull_number "$pull_number"
+      exit 0
+    fi
+    artifact="python-preview-$head-$RUN_ATTEMPT"
+    artifacts="$(gh api "$run_endpoint/artifacts?name=$artifact")"
+    if ! jq -e --arg artifact "$artifact" '
+      [.artifacts[] | select(.name == $artifact and .expired == false)] | length == 1
+    ' <<<"$artifacts" >/dev/null; then
+      echo "The run did not produce an eligible application preview artifact."
+      exit 0
+    fi
+    emit_output operation deploy
+    emit_output pull_number "$pull_number"
+    emit_output head_sha "$head"
+    emit_output artifact_name "$artifact"
+    ;;
+  verify-closed)
+    validate_preview_identity
+    validate_closed_pull
+    ;;
   application-required)
     for name in GH_TOKEN GITHUB_REPOSITORY PR_NUMBER HEAD_SHA BASE_SHA; do require_env "$name"; done
     [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
@@ -70,6 +140,26 @@ case "${1:-}" in
       --build-arg "SOURCE_REVISION=$HEAD_SHA" \
       --tag "inkcre-preview-postgrest:$HEAD_SHA" "$SOURCE_DIRECTORY"
     ;;
+  pack-candidate)
+    for name in GITHUB_WORKSPACE RUNNER_TEMP HEAD_SHA; do require_env "$name"; done
+    bundle="$RUNNER_TEMP/python-preview"
+    mkdir -p "$bundle"
+    mv "$GITHUB_WORKSPACE/.extension-preview-registry" "$bundle/registry"
+    docker image save "inkcre-preview-web:$HEAD_SHA" "inkcre-preview-release:$HEAD_SHA" \
+      "inkcre-preview-postgrest:$HEAD_SHA" | gzip -1 > "$bundle/transports.tar.gz"
+    ;;
+  load-candidate)
+    for name in PREVIEW_DIR HEAD_SHA; do require_env "$name"; done
+    validate_preview_identity
+    test "$(find "$PREVIEW_DIR" ! -type d ! -type f -print -quit)" = ""
+    # Pages candidates are static files, never Workers or Functions.
+    test "$(find "$PREVIEW_DIR/registry" -name _worker.js -print -quit)" = ""
+    test ! -e "$PREVIEW_DIR/registry/functions"
+    test -f "$PREVIEW_DIR/registry/simple/index.html"
+    docker image load --input "$PREVIEW_DIR/transports.tar.gz"
+    docker image inspect "inkcre-preview-web:$HEAD_SHA" "inkcre-preview-release:$HEAD_SHA" \
+      "inkcre-preview-postgrest:$HEAD_SHA" >/dev/null
+    ;;
   summarize)
     require_env HEAD_SHA
     append_summary <<EOF
@@ -85,18 +175,18 @@ Registry 与运行时不是原子交付。Registry 成功而运行时失败时�
 旧 Core 或数据库可能仍存在，本流程没有自动回滚。基础探测也不代表 Web 已连接、扩展已启用或业务旅程通过。
 EOF
     ;;
-  validate-identity)
-    validate_preview_identity
-    ;;
   cleanup-apps)
     require_env HEROKU_API_KEY
     require_env PR_NUMBER
     [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+    apps="$(heroku apps --json)"
+    status=0
     for app_name in "inkcre-core-py-pr-$PR_NUMBER" "inkcre-postgrest-pr-$PR_NUMBER"; do
-      if heroku apps:info --app "$app_name" >/dev/null 2>&1; then
-        heroku apps:destroy --app "$app_name" --confirm "$app_name"
+      if jq -e --arg app "$app_name" 'any(.[]; .name == $app)' <<<"$apps" >/dev/null; then
+        heroku apps:destroy --app "$app_name" --confirm "$app_name" || status=1
       fi
     done
+    exit "$status"
     ;;
-  *) echo "usage: $0 application-required|build-extensions|build-images|summarize|validate-identity|cleanup-apps" >&2; exit 2 ;;
+  *) echo "usage: $0 resolve-run|verify-closed|application-required|build-extensions|build-images|pack-candidate|load-candidate|summarize|cleanup-apps" >&2; exit 2 ;;
 esac
