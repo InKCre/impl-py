@@ -26,7 +26,9 @@
 
 发布任务把已保存 wheel 附到官方仓库的 Release，首发可通过 `INITIAL_ONLY` 为一个 producer 补齐。用户文档随发行 tag 放在 producer 的 `docs/user`。旧来源使用各自仍可访问的 Registry。
 
-## 发布已有版本的使用文档
+## 旧 Registry 发行的使用文档
+
+以下流程适用于仍由可访问的 Registry 提供的历史发行。
 
 从 Registry 发现准确的原生发行版和 scope。[文档发布工作流](../../.github/workflows/extension-documentation-publish.yml)以已发布分发为目标。Python 可发布该 producer 下的 scopes，面向 Module Federation 的操作只从本仓发布 `global`。要让两种参与的扩展卡片都发现同一 `global` 指南，需分别对两个准确原生坐标发布。静态站不进入 wheel 或 Core 路由；根据 Registry 返回的入口访问，别用管理 origin 拼接。scope 与恢复语义见 [Hub 文档合同](../_shared/20-product-tdd/extension-documentation-hosting.md)。
 
