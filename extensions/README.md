@@ -54,6 +54,19 @@ pdm run check:releases --base origin/main
 
 轮子构建限制和发布校验由 [分发检查](../scripts/extension_distribution.py)及[发布脚本](../scripts/release.py)维护。版本化使用指南放在 `docs/global/` 或 `docs/python/`，按 [Hub 文档合同](../docs/_shared/20-product-tdd/extension-documentation-hosting.md)通过[文档发布工作流](../.github/workflows/extension-documentation-publish.yml)发布到对应发行版。
 
+## 预览候选
+
+在 Python 工作树构建实际要验收的 wheel。CI 和本地使用同一构建入口。
+
+```sh
+pdm sync --no-self --no-default -G extension-preview
+pdm run build:extension-preview --extension rss --output /tmp/inkcre-rss-preview
+```
+
+分享时将 `extensions.json` 和 `wheels/` 一同复制到验收机器。清单中的路径相对于清单文件，`wheels/` 中已有完成元数据封装的 wheel 和对应 producer 清单。
+用 [Toolkit 私有预览](https://inkcre.dev/developer/ecosystem/source-extension) 从清单生成静态目录，将它接入隔离的 Core，并通过精确版本选择、启用和重启后的实际运行验收。
+需要同时试用 Web 分发时，把对应的 Module Federation 产物加入同一预览清单。
+
 ## Extension Lifecycle
 
 ```python
