@@ -9,7 +9,9 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
+  deployments: read
   packages: read
 
 concurrency:
@@ -36,7 +38,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Select current main candidate
@@ -46,8 +48,18 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: bash scripts/automation/github_delivery.sh select-current-main
 
+      - name: Check whether automatic Demo delivery is needed
+        if: >-
+          github.event_name == 'workflow_run' && github.run_attempt == '1' &&
+          steps.selection.outputs.selected == 'true'
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: bash scripts/automation/demo_delivery_scope.sh
+
       - name: Pull exact published core service
-        if: steps.selection.outputs.selected == 'true'
+        if: steps.selection.outputs.selected == 'true' && steps.scope.outputs.required != 'false'
         id: core
         env:
           GHCR_TOKEN: ${{ github.token }}
@@ -55,14 +67,14 @@ jobs:
         run: bash scripts/automation/runtime_artifact.sh pull-production
 
       - name: Build release guard and PostgREST without deployment secrets
-        if: steps.selection.outputs.selected == 'true'
+        if: steps.selection.outputs.selected == 'true' && steps.scope.outputs.required != 'false'
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: bash scripts/automation/runtime_artifact.sh build-production-transports
 
       - name: Deliver production
         id: delivery
-        if: steps.selection.outputs.selected == 'true'
+        if: steps.selection.outputs.selected == 'true' && steps.scope.outputs.required != 'false'
         uses: ./.github/actions/production-delivery
         with:
           core_database_password: ${{ secrets.CORE_DATABASE_PASSWORD }}
@@ -85,6 +97,8 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           SELECTION_RESULT: ${{ steps.selection.outcome }}
           SELECTED: ${{ steps.selection.outputs.selected }}
+          APPLICATION_REQUIRED: ${{ steps.scope.outputs.required }}
+          DEMO_BASELINE: ${{ steps.scope.outputs.baseline }}
           IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
           DELIVERY_RESULT: ${{ steps.delivery.outcome }}
         run: bash scripts/automation/runtime_artifact.sh summarize-production

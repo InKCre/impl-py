@@ -149,6 +149,8 @@ EOF
     core_version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
     if [ "$SELECTION_RESULT" = success ] && [ "${SELECTED:-}" = false ]; then
       result="此候选已被更新的 main 取代。"
+    elif [ "${APPLICATION_REQUIRED:-}" = false ]; then
+      result="与最近确认上线的提交相比，交付输入没有变化，本次跳过 Heroku 交付。"
     elif [ "$DELIVERY_RESULT" = success ]; then
       result="官方 Demo 部署及探测通过。"
     else
@@ -166,7 +168,8 @@ $result
 | 触发方式 | \`$EVENT_NAME\` |
 | Job 状态 | \`$JOB_STATUS\` |
 | 候选选择 | \`$SELECTION_RESULT\` / selected=\`${SELECTED:-未取得}\` |
-| 候选不可变镜像 | \`${IMAGE_DIGEST:-未取得}\` |
+| 最近确认上线的 Demo 提交 | \`${DEMO_BASELINE:-未采用}\` |
+| 本作业拉取的候选不可变镜像 | \`${IMAGE_DIGEST:-未取得}\` |
 | 部署及线上探测 | \`$DELIVERY_RESULT\` |
 
 EOF
