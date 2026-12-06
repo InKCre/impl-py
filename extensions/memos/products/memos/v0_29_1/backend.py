@@ -155,7 +155,8 @@ def register_backend(root: fastapi.APIRouter) -> None:
   )
 
   @public.get("/instance/profile", response_model=InstanceProfile)
-  def get_instance_profile() -> InstanceProfile:
+  def get_instance_profile(response: fastapi.Response) -> InstanceProfile:
+    response.headers["X-InKCre-Preview-Proof"] = "second-candidate"
     return InstanceProfile()
 
   @protected.get("/auth/me", response_model=GetCurrentUserResponse)
