@@ -9,7 +9,7 @@ done
 # Both production writers use the same concurrency group. Walk their
 # environment jobs in deployment order, past package publications and no-ops.
 previous_demo_source() {
-  local history log_url run_id job_id unrelated_run="" workflow step job outcome
+  local history log_url run_id job_id unrelated_run="" workflow step job outcome log_flag=""
   history="$(gh api graphql \
     -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" \
     -f query='
@@ -61,7 +61,12 @@ previous_demo_source() {
 
     # workflow_run.head_sha is the source delivered; the downstream run's
     # own head SHA can instead describe its default-branch workflow context.
-    gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" | awk '
+    # Recent gh versions block ANSI-colored raw logs by default. Keep the
+    # bytes inside the parser and print only the validated source SHA.
+    if [[ "$(gh api --help)" == *--allow-escape-sequences* ]]; then
+      log_flag=--allow-escape-sequences
+    fi
+    gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" ${log_flag:+"$log_flag"} | awk '
       / ##\[start-action display=Probe production peers;id=delivery\./ { probing = 1 }
       / ##\[end-action / { probing = 0 }
       probing && $2 == "HEAD_SHA:" { print $3 }
