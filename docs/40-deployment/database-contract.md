@@ -240,6 +240,24 @@ Source 的存储配置。会领取这些 Source 作业的 Python Peer 均需启�
 - 单次 HTTP 请求的 `timeout` 默认 30 秒，`max_bytes` 默认 64 MiB。停用扩展后，该 Peer
   无法继续解析此类型。已有存储实例和 Block 指针留在数据库中，重新启用即可恢复访问。
 
+## Writable Storage Pools
+
+用当前 Core artifact 执行 `db reconcile-builtins` 登记 `writable_pool`。通过
+`/storages?select=id` 创建池，将返回的 ID 用作支持可写存储池的写入目标。
+
+```json
+{
+  "type": "writable_pool",
+  "nickname": "附件",
+  "config": { "storage_ids": [-4, 12] }
+}
+```
+
+成员是同一库中互不重复的实际可写存储，执行写入的 Peer 需要能访问每个成员。
+每次新写入等概率选择一个成员，选中的成员写入失败时按原写入流程报告错误。
+Block 保存实际存储 ID 与该成员的指针。移除池中的成员只改变后续写入分配，
+已有 Block 仍通过原存储实例读写。直接使用存储实例 ID 的配置也继续适用。
+
 ## Peer Discovery Protocol
 
 `peers` 持有 deployment Peer identity、应用版本、owner config/schema、完整 capability/inbound snapshot 与
