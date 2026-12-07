@@ -5,6 +5,8 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from inkcre_core.schemas.info_base.storage import StorageID
+
 
 def nextcloud_collection_url(value: str) -> str:
   if not value.isascii() or any(ord(char) <= 32 or char == "\\" for char in value):
@@ -57,3 +59,11 @@ class CalDAVConfig(BaseModel):
   )
 
   nextcloud_writeback: NextcloudWritebackConfig | None = None
+
+  attachment_storage_id: StorageID | None = Field(
+    default=None,
+    strict=True,
+    ge=-(2**31),
+    lt=2**31,
+    description="新增内嵌媒体的可写存储或存储池 ID。留空使用 PostgreSQL。",
+  )

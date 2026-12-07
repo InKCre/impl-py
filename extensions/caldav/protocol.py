@@ -17,7 +17,12 @@ from radicale.config import load
 
 from app.business.extension import EXTENSION_HOST
 from .config import CalDAVConfig
-from .storage import DAVPreconditionError, move_etag, writeback_collections
+from .storage import (
+  DAVPreconditionError,
+  attachment_storage_id,
+  move_etag,
+  writeback_collections,
+)
 
 MAX_BODY = 16 * 1024 * 1024
 METHODS = [
@@ -204,9 +209,11 @@ def register_protocol(router: APIRouter) -> None:
       if request.method == "PUT" and config.nextcloud_writeback is not None
       else {}
     )
+    storage_token = attachment_storage_id.set(config.attachment_storage_id)
     try:
       return await anyio.to_thread.run_sync(partial(invoke, application, environ))
     finally:
+      attachment_storage_id.reset(storage_token)
       writeback_collections.reset(token)
 
   router.add_api_route("", dispatch, methods=METHODS, include_in_schema=False)

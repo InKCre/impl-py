@@ -10,7 +10,7 @@ import json
 
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
-from app.business.info_base.storage import StorageManager
+from app.business.info_base.storage import StorageManager, WritableStorage
 from app.business.info_base.storage.postgresql import PostgreSQLBinaryStorage
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
@@ -73,15 +73,26 @@ async def semantic_value(block: BlockModel, uow: GraphUnitOfWork, *, lock=False)
       raise ValueError("DAV inline property must use the text resolver")
     return block.content
   storage = StorageManager.from_record(await uow.storage.get(block.storage))
-  if not isinstance(storage, PostgreSQLBinaryStorage):
-    raise ValueError("DAV embedded properties require database-owned bytes")
-  return await storage.read_content(block.content, uow.storage, lock=lock)
+  if isinstance(storage, PostgreSQLBinaryStorage):
+    return await storage.read_content(block.content, uow.storage, lock=lock)
+  if not isinstance(storage, WritableStorage):
+    raise ValueError("DAV embedded properties require writable storage")
+  return await storage.read_content(block.content, uow.storage)
 
 
 class DAVGraph:
-  def __init__(self, uow: GraphUnitOfWork, *, writable: bool = False):
+  def __init__(
+    self,
+    uow: GraphUnitOfWork,
+    *,
+    writable: bool = False,
+    attachment_storage_id: int | None = None,
+  ):
     self.uow = uow
     self.writable = writable
+    self.attachment_storage_id = (
+      -4 if attachment_storage_id is None else attachment_storage_id
+    )
     self.changed = False
     self.collections: dict[str, Collection] = {}
     self.resources: dict[int, Resource] = {}
@@ -536,22 +547,26 @@ class DAVGraph:
 
   async def _create_value(self, field: PropertyValue) -> int:
     if isinstance(field.value, str):
-      form = BlockForm(resolver="core.text.v1", content=field.value)
-    else:
-      storage = StorageManager.from_record(await self.uow.storage.get(-4))
-      if not isinstance(storage, PostgreSQLBinaryStorage):
-        raise ValueError("Database binary storage is unavailable")
-      pointer = await storage.create_content(field.value, self.uow.storage)
-      form = BlockForm(
-        resolver=(
-          ResolverManager.match_media_type(field.link.media_type)
-          or ResolverManager.match_media_type(detect_media_type(field.value))
-          or "core.file.v1"
-        ),
-        content=pointer,
-        storage=-4,
+      block = await self.uow.blocks.create(
+        BlockForm(resolver="core.text.v1", content=field.value)
       )
-    block = await self.uow.blocks.create(form)
+    else:
+      storage = await StorageManager.resolve_write_target(
+        self.attachment_storage_id, self.uow.storage
+      )
+      resolver = (
+        ResolverManager.match_media_type(field.link.media_type)
+        or ResolverManager.match_media_type(detect_media_type(field.value))
+        or "core.file.v1"
+      )
+      async with storage.prepare_write(field.value) as write_pointer:
+        block = await self.uow.blocks.create(
+          BlockForm(
+            resolver=resolver,
+            content=await write_pointer(self.uow.storage),
+            storage=storage.storage_id,
+          )
+        )
     assert block.id is not None
     return block.id
 
@@ -574,7 +589,9 @@ class DAVGraph:
 
 
 @asynccontextmanager
-async def dav_transaction(mode: str, *, writeback_enabled: bool = False):
+async def dav_transaction(
+  mode: str, *, writeback_enabled: bool = False, attachment_storage_id: int | None = None
+):
   scope = (
     graph_uow(admit_jobs=True)
     if writeback_enabled
@@ -583,7 +600,7 @@ async def dav_transaction(mode: str, *, writeback_enabled: bool = False):
   async with scope as uow:
     if mode == "w":
       await uow.blocks.acquire_transaction_lock("extensions.caldav.v1")
-    graph = DAVGraph(uow, writable=mode == "w")
+    graph = DAVGraph(uow, writable=mode == "w", attachment_storage_id=attachment_storage_id)
     yield graph
     if graph.changed:
       await graph.save()
