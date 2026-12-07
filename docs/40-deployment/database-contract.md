@@ -114,12 +114,14 @@ PostgREST 向 `/storages?select=id` 提交实例配置，网络请求使用 `Con
   DELETE 权限，服务需支持条件 PUT。临时凭据可加 `session_token`，到期前更新实例配置。
   AWS S3 在缺少 `s3:ListBucket` 权限时可能用 403 表示对象不可访问，更新会返回权限错误。
 - WebDAV 的 `endpoint` 指向已建好的 collection，使用 HTTPS 和 Basic Auth。服务需支持
-  `If-None-Match: *` 创建和 `If-Match: *` 更新。
+  `If-None-Match: *` 创建。更新时，服务须在 HEAD 返回对象的强 `ETag`，并在条件 PUT 中
+  比较 `If-Match` 与当前 ETag。字节变化必须改变强 ETag，同秒、等长覆盖也一样。条件不满足时
+  返回 HTTP 412。
 - 两种配置都可设置 `timeout`（默认 30 秒）和 `max_bytes`（默认 64 MiB），后者同时限制读写。
   `storages.config` 对部署内已认证 Peer 可见。凭据应限定在专用 bucket、前缀或目录。
 - 浏览器直连需要存储域允许 Web Peer origin 的跨域请求。允许 GET、HEAD、PUT、DELETE 以及
-  `Authorization`、`Content-Type`、`If-Match`、`If-None-Match` 请求头。S3 还需允许
-  `x-amz-*` 请求头，并向浏览器暴露 `ETag` 响应头。独立的存储域在 WebExtension
+  `Authorization`、`Content-Type`、`If-Match`、`If-None-Match` 请求头，并向浏览器暴露
+  `ETag` 响应头。S3 还需允许 `x-amz-*` 请求头。独立的存储域在 WebExtension
   中也可通过显式主机权限访问。
 
 用创建返回的 ID 设置 Source 的 `storage`，或设置部署默认值
