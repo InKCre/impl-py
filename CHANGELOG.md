@@ -4,6 +4,21 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.16.0 - 2026-12-07
+
+### Added
+
+- 新增可写存储池。新对象随机分配到一个实际存储，图中保留实际存储 ID 与原始指针。 (#writable-storage-pool)
+
+### Changed
+
+- 官方 Demo 与最近一次成功上线相比只有文档差异时，跳过 Heroku 自动部署。 (#demo-documentation-deploy)
+
+### Fixed
+
+- WebDAV 更新使用强 ETag 条件写入。对象在读取 ETag 后被其他客户端更新时，旧写入返回冲突并保留新字节。 (#webdav-strong-etag)
+
+
 ## 0.15.1 - 2026-12-05
 
 ### Changed
