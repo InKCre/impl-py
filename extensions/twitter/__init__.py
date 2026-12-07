@@ -80,20 +80,23 @@ class Extension(
   def _register_apis(cls, router: APIRouter):
     from .setup_flow import register_setup_routes
     from .archive_http import router as archive_http_router
+    from .media_storage import register_media_route
 
     register_setup_routes(router)
+    register_media_route(router)
     router.include_router(archive_http_router, prefix="/x-monkey")
 
   @classmethod
   def api_dependencies(cls) -> list[typing.Any]:
-    """Compose Peer auth only around setup; OAuth callback stays public."""
+    """Setup and media commands attach Peer auth at their own routes."""
     return []
 
   @classmethod
   def peer_inbounds(cls) -> tuple[typing.Any, ...]:
+    from .media_storage import MEDIA_MATERIALIZE_INBOUND
     from .setup_flow import TWITTER_SETUP_INBOUNDS
 
-    return TWITTER_SETUP_INBOUNDS
+    return (*TWITTER_SETUP_INBOUNDS, MEDIA_MATERIALIZE_INBOUND)
 
   @classmethod
   def public_http_routes(cls) -> tuple[PublicHTTPRoute, ...]:
