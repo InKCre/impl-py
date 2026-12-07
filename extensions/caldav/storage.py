@@ -29,6 +29,9 @@ from .schema import (
 )
 
 move_etag: ContextVar[str | None] = ContextVar("caldav_move_etag", default=None)
+attachment_storage_id: ContextVar[int | None] = ContextVar(
+  "caldav_attachment_storage_id", default=None
+)
 writeback_collections: ContextVar[dict[str, str]] = ContextVar(
   "caldav_nextcloud_collections", default={}
 )
@@ -230,7 +233,9 @@ class Storage(storage.BaseStorage):
       yield
       return
     transaction = dav_transaction(
-      mode, writeback_enabled=mode == "w" and bool(writeback_collections.get())
+      mode,
+      writeback_enabled=mode == "w" and bool(writeback_collections.get()),
+      attachment_storage_id=attachment_storage_id.get() if mode == "w" else None,
     )
     self._local.graph = anyio.from_thread.run(transaction.__aenter__)
     try:
