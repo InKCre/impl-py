@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.17.0 - 2026-12-07
+
+### Added
+
+- Source 的新内容使用配置的可写存储池，并保存选定成员的 ID 与内容指针。 (#source-writable-storage-pool)
+
+
 ## 0.16.0 - 2026-12-07
 
 ### Added
