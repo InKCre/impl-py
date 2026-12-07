@@ -23,9 +23,9 @@ VEVENT、VTODO、VJOURNAL 的正文及 VALARM 的提醒文案默认由资源拥�
 可以由关系目标拥有，Resolver 在读取时用目标值补全对应组件。DAV 编辑其他字段时沿用原关系，改写
 该正文或文案时改为资源自己的值。词法检索通过资源的 Resolver 读取完整正文。
 TEL、EMAIL、URL、NOTE 以及 vCard 的 DESCRIPTION 使用普通 `core.text.v1`
-Block。PHOTO、LOGO、SOUND、ATTACH
-的内嵌字节使用既有 PostgreSQL binary Storage 和 `core.image/audio/video/pdf/file.v1` 等语义
-resolver；按声明 MIME、字节签名、通用 file 的顺序分类。URI 形式的媒体使用文本 Block 保存原地址，
+Block。PHOTO、LOGO、SOUND、ATTACH 的内嵌字节使用配置的可写存储目标，默认使用 PostgreSQL。
+内容 Block 保存实际成员 ID 和指针，沿用 `core.image/audio/video/pdf/file.v1` 等语义 resolver。
+按声明 MIME、字节签名、通用 file 的顺序分类。URI 形式的媒体使用文本 Block 保存原地址，
 不自动联网下载。其他能力可以直接读取、处理、引用这些内容，不需要先解释整张名片或日程。
 
 出向 Relation 内容使用 `caldav:property:` 加 JSON，其字段为 `component`、`alarm`、`name`、
@@ -39,8 +39,9 @@ RELATED-TO 优先指向同集合中 UID 唯一匹配的资源 Block；目标尚�
 
 手机更新在当前资源内按组件、属性名、表示方式和值匹配原有目标；只改标签或顺序不重建内容。
 不同值创建新的内容并更换 Relation，避免改写其他对象已经引用的旧事实；不按号码或内容在全库
-隐式合并对象。其他 Peer 主动编辑共享内容 Block 或其字节则会影响全部引用者，下一次 DAV 读取
-直接反映修改。新增或直接修改图的 Peer 必须遵守上述语法及资源路径、UID 的领域约束。
+隐式合并对象。共享内容的图修改与 PostgreSQL blob 的原地修改会影响全部引用者。
+外部对象以不可变版本发布，更新时写入新字节地址并更新图指针。集合摘要通过图指针识别
+外部媒体变更。新增或直接修改图的 Peer 必须遵守上述语法及资源路径、UID 的领域约束。
 
 DAV DELETE 只撤销 `member` 发布；删除集合将其 `published` 设为 false，并撤销成员发布。
 资源、内容及其他图的引用继续存在，可以在信息库中阅读和复用。此版本不自动回收未被引用的旧值，
@@ -70,8 +71,8 @@ ETag 可能改变，客户端重新扫描；不承诺原始输入字节不变。
 
 FastAPI 在认证和有界读取请求后，使用 AnyIO 工作线程调用 WSGI。Storage 的
 `acquire_lock` 经 `anyio.from_thread.run` 进入同一事件循环上的 graph UoW。
-事务期间只有协议计算与数据库操作，没有外部网络调用；响应要等事务提交后才返回。
-取消不会丢弃仍运行的线程，异常通过 UoW 回滚。
+外部媒体在事务中按已持久化指针读取，写入新对象后再保存属性引用。
+响应在事务提交后返回。取消会等待仍运行的线程，异常通过 UoW 回滚数据库事务。
 
 命名空间 `extensions.caldav.v1` 的 PostgreSQL 事务 advisory lock 在不同 Python
 Peer 之间串行化 DAV 写入，并保护还没有行可锁的新集合／资源身份。写事务依次锁定

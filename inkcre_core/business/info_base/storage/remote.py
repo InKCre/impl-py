@@ -99,8 +99,8 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
         self._require_success("DELETE", response.status)
       return True
 
-  def _update_condition(self, response: aiohttp.ClientResponse) -> str:
-    return "*"
+  @abstractmethod
+  def _update_condition(self, response: aiohttp.ClientResponse) -> str: ...
 
   @abstractmethod
   def _authorize(

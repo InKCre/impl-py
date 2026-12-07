@@ -6,6 +6,7 @@ from threading import Event
 from uuid import uuid4
 
 import anyio
+from aiohttp import web
 import pytest
 import sqlalchemy
 import sqlmodel
@@ -23,7 +24,8 @@ from inkcre_core.business.info_base.storage.postgresql import (
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.info_base.storage import StorageBlobModel
+from inkcre_core.schemas.extension import ExtensionModel
+from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
 from extensions.caldav import graph as dav_graph
 from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
 from extensions.caldav.resolver import solve_resource
@@ -82,6 +84,104 @@ async def resource_graph(path):
     properties = graph.properties.get(resource.block_id, [])
     blocks = await uow.blocks.get_many(tuple(p.relation.to_ for p in properties))
     return root, properties, {b.id: b for b in blocks}
+
+
+def test_embedded_photo_uses_pool_member_and_roundtrips_after_member_removal(dav):
+  objects: dict[str, bytes] = {}
+
+  async def webdav(request: web.Request) -> web.Response:
+    name = request.match_info["name"]
+    if request.method == "PUT":
+      objects[name] = await request.read()
+      return web.Response(status=201)
+    return web.Response(body=objects[name])
+
+  async def start():
+    app = web.Application()
+    app.router.add_route("*", "/photos/{name}", webdav)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    return runner, runner.addresses[0][1]
+
+  runner, port = dav.portal.call(start)
+  with TestSession() as session:
+    remote = StorageModel(
+      type="webdav",
+      config={
+        "endpoint": f"http://127.0.0.1:{port}/photos",
+        "username": "test",
+        "password": "test",
+      },
+    )
+    session.add(remote)
+    session.flush()
+    remote_id = remote.id
+    assert remote_id is not None
+    pool = StorageModel(type="writable_pool", config={"storage_ids": [remote_id]})
+    session.add(pool)
+    session.flush()
+    pool_id = pool.id
+    assert pool_id is not None
+    installed = session.get_one(ExtensionModel, "inkcre/caldav")
+    installed.config = {**installed.config, "attachment_storage_id": pool_id}
+    session.commit()
+
+  tracked: set[int] = set()
+  blob_id = None
+  uid = uuid4().hex
+  collection = "/caldav/inkcre/contacts/"
+  path = f"{collection}{uid}.vcf"
+  try:
+    previous_token = collection_token(dav, collection)
+    upload = dav.put(path, content=card(uid), headers={"If-None-Match": "*"})
+    assert upload.status_code == 201, upload.text
+    root, fields, blocks = dav.portal.call(resource_graph, path)
+    tracked.update((root.id, *blocks.keys()))
+    photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
+    assert photo.storage == remote_id
+    assert objects == {photo.content: PHOTO}
+    stored = dav.get(path)
+    assert vobject.readOne(stored.text).photo.value == PHOTO
+    first_token = collection_token(dav, collection)
+    assert first_token != previous_token
+
+    with TestSession() as session:
+      pool = session.get_one(StorageModel, pool_id)
+      pool.config = {"storage_ids": [-4]}
+      session.commit()
+    assert vobject.readOne(dav.get(path).text).photo.value == PHOTO
+    assert collection_token(dav, collection) == first_token
+    updated_bytes = PHOTO + b"new attachment"
+    changed = dav.put(
+      path,
+      content=card(uid, photo=updated_bytes),
+      headers={"If-Match": stored.headers["etag"]},
+    )
+    assert changed.status_code == 204, changed.text
+    _, fields, blocks = dav.portal.call(resource_graph, path)
+    tracked.update(blocks.keys())
+    new_photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
+    assert new_photo.storage == -4
+    blob_id = PostgreSQLBlobPointer.model_validate_json(new_photo.content).blob_id
+    assert vobject.readOne(dav.get(path).text).photo.value == updated_bytes
+    assert collection_token(dav, collection) != first_token
+    assert objects == {photo.content: PHOTO}
+  finally:
+
+    async def cleanup():
+      async with graph_uow() as uow:
+        for block_id in tracked:
+          await uow.blocks.delete(block_id)
+        if blob_id is not None:
+          await uow.storage.delete_blob(blob_id)
+      await runner.cleanup()
+
+    dav.portal.call(cleanup)
+    with TestSession() as session:
+      for storage_id in (pool_id, remote_id):
+        session.delete(session.get_one(StorageModel, storage_id))
+      session.commit()
 
 
 def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):

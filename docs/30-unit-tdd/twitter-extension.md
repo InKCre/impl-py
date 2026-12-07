@@ -44,7 +44,9 @@ Core 在创建 Source 时建立 `core.source.v1` anchor。Bookmark collect/backf
 
 新版引用边只维护约定的 reference schema，旧 `attachment:*`、`entities:url` 和用户关系保留。媒体引用顺序是 `post.mediaIds`、文章封面、`article.mediaIds` 依次合并去重，首次出现保留。Media 根只保存原生 JSON；写入不创建 `core.image.v1`、`core.video.v1` 或 Media→`content` 关系。较早版本产生的内容块和边保留，须先核对其他引用及来源，再由明确的数据清理处理，正常重放不会删除它们。
 
-媒体原生 URL、variants 和 alt 按捕获值保留，Python 不筛选或规范化这些字段。保存、query、文本投影和索引只消费元数据；用户显式展开媒体时，消费端 Twitter Distribution 才选择图片地址或最高 bitrate MP4，并交给现有 HTTP Storage。HTTP(S) 地址、重定向、超时与体积限制由通用 Storage 合同处理，不增加 Twitter 专属 CDN、HTTPS/443 或禁用重定向策略。HLS 继续保留为元数据。本版本不保存媒体本体，也不创建下载 Job，外部来源失效后仍可读取文字与元数据。
+媒体原生 URL、variants 和 alt 按捕获值保留，归档提交、query、文本投影和索引只消费这些元数据。
+`POST /twitter/media/materialize` 是独立的单项保存命令，由普通 Peer JWT 授权。Core 仅从符合媒体路径约束的 HTTPS X CDN 获取公开图片或完整 MP4，禁用重定向，并限制等待时间、体积和字节类型。
+下载在事务外进行。Core 为新对象解析可写目标和实际字节所有者，在外部字节准备完成后锁定原生媒体 Block，核对下载所依据的媒体地址并去重。事务写入由实际 Storage ID 和 opaque pointer 定位的 `core.image.v1` 或 `core.video.v1` 子块，以及 `content` 边。普通采集维护的 reference 边独立于这条 `content` 边。指向 HTTP Storage 的历史 `content` 仍可保留。
 
 此边界通过减少持久块实现。Core 的普通图片和视频 resolver 在 lexical 索引中仍可读取字节并生成 OCR/STT；如果 Twitter 提前建立这类内容块，独立的索引扫描会触发读取，即使 Post/Media 自身的投影不展开媒体。Twitter 原生记录因此不预建内容块，其他来源的通用 lexical/OCR/STT 行为保持原有合同。
 

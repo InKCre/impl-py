@@ -9,7 +9,7 @@ Resolver。连接 x-monkey 不要求 Web 分发；需要 Web Setup 或阅读界�
 Federation 分发。用户工作流由本扩展的 **global** 文档说明。
 
 Python 分发要求 Python `>=3.12,<3.13` 和 Core Host SDK
-`>=0.3.1 <0.4.0`。选择精确分发、启用意图和实际运行属于相应 Peer；扩展配置与账号状态由部署共享。
+`>=0.3.12 <0.4.0`。选择精确分发、启用意图和实际运行属于相应 Peer；扩展配置与账号状态由部署共享。
 
 ## 公共地址与生命周期
 
@@ -114,8 +114,20 @@ config 当前为空对象。普通采集通过既有 Source Job 执行，参数�
 
 回填逐页提交，Job 结束时在 state 报告 `scanned`、`saved`、`pages`、`exhausted` 与 `next_page`，这些计数只覆盖已处理成功的页面；`saved` 是本次选中并保存的主书签数，不代表新增 Block 数，也不是 API 计费凭据。该 state 不是逐页持久化的恢复检查点。失败前已提交的页面保留，显式重跑从头开始，可能再次产生 API 费用。回填不推进 Source 的 `latest_tweet_id`，也不创建 Cron。分页位置和 Source 游标是运行状态，不应当成账号配置手工重置来排查授权故障。外部请求失败与数据库写入失败不能被报告为成功采集。
 
-媒体只保存原生元数据，Python 写入不创建持久图片/视频内容 Block、媒体 blob 或下载 Job。只有消费端明确展开时才通过现有 HTTP
-Storage 读取源站字节。词法索引维护独立执行，不在 submit 或 collect 中隐式完成。
+Bookmark 采集与 x-monkey 提交保存原生媒体元数据。已有媒体可以随后通过下文的保存接口归档字节。
+词法索引维护独立执行，不在 submit 或 collect 中隐式完成。
 
-持久内容由 Twitter 自有共同模型拥有，x-monkey 固定 DTO 在适配边界转换。官方 API 和 Twikit 只投影当前支持的字段，不保存全部原始响应。消费端选择图片或最高码率的可用 MP4 后，由通用 HTTP
-Storage 负责 HTTP(S)、超时、体积与重定向；Twitter 不另设 CDN 或固定端口限制。
+持久内容由 Twitter 自有共同模型拥有，x-monkey 固定 DTO 在适配边界转换。官方 API 和 Twikit 只投影当前支持的字段，不保存全部原始响应。
+
+## 保存已有图片或视频
+
+向启用了 Twitter Python 分发的 Core Peer 发送 `POST /twitter/media/materialize`，用普通 Peer JWT 作为 Bearer 凭据。
+JSON 传入 `media_block_id`（信息库中的 `extensions.twitter.media.v1` Block ID）和 `target_storage_id`（可写 Storage 实例或池的 ID）。
+例如 `{"media_block_id":125,"target_storage_id":41}`。
+
+成功返回 `content_block_id`、实际存放字节的 `storage_id`，以及表示首次保存或已有副本的 `status`（`created` 或 `existing`）。
+原生媒体记录通过 `content` 关系连接到该图片或视频 Block。再次保存同一媒体会直接返回已有副本，即使本次指定了另一个目标。
+
+图片使用已记录的 `pbs.twimg.com/media/` 地址。视频和 GIF 使用已记录的 `video.twimg.com` MP4，
+选择符合要求的最高码率变体。Core 通过 HTTPS 获取完整文件，限时 30 秒、限量 64 MiB，并检查字节格式。
+只有 HLS、源站要求登录、地址失效或超出限制时，接口返回失败，可在问题解决后重试。
