@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy
 import sqlmodel
 
-from inkcre_core.business.info_base.storage import StorageManager
+from inkcre_core.business.info_base.storage import StorageManager, main as storage_manager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -357,6 +357,62 @@ def test_external_attachment_failures_allow_upload_and_delete_retry(
     assert objects == {}
   finally:
     _cleanup(tracked_block_ids, set())
+
+
+def test_attachment_pool_persists_members_and_reads_after_membership_changes(
+  memo_client, webdav_attachment_storage, monkeypatch
+):
+  webdav_id, objects, _ = webdav_attachment_storage
+  with TestSession() as session:
+    pool = StorageModel(type="writable_pool", config={"storage_ids": [-4, webdav_id]})
+    session.add(pool)
+    session.commit()
+    pool_id = pool.id
+    assert pool_id is not None
+  members = iter((-4, webdav_id, webdav_id))
+  monkeypatch.setattr(storage_manager, "choice", lambda _: next(members))
+  _save_memos_config(personal_access_token=PAT, attachment_storage_id=pool_id)
+  headers = {"Authorization": f"Bearer {PAT}"}
+  tracked_block_ids: set[int] = set()
+  tracked_blob_ids = set()
+  attachments = []
+  try:
+    for member_id, filename, data in (
+      (-4, "database.png", b"stored in PostgreSQL"),
+      (webdav_id, "remote.png", b"stored in WebDAV"),
+    ):
+      upload = _upload(memo_client, filename, data)
+      assert upload.status_code == 200, upload.text
+      name = upload.json()["name"]
+      attachments.append((name, filename, data))
+      content = _attachment_content(name, tracked_block_ids)
+      assert content.storage == member_id
+      if member_id == -4:
+        tracked_blob_ids.add(
+          PostgreSQLBlobPointer.model_validate_json(content.content).blob_id
+        )
+      else:
+        assert objects == {content.content: data}
+    remaining_objects = dict(objects)
+    rejected = _upload(memo_client, "missing.png", b"temporary", memo="memos/2147483647")
+    assert rejected.status_code == 404
+    assert objects == remaining_objects
+
+    with TestSession() as session:
+      pool = session.get_one(StorageModel, pool_id)
+      pool.config = {"storage_ids": [-4]}
+      session.commit()
+    for name, filename, data in attachments:
+      download = memo_client.get(f"/memos/file/{name}/{filename}", headers=headers)
+      assert download.status_code == 200
+      assert download.content == data
+      assert memo_client.delete(f"/memos/api/v1/{name}", headers=headers).status_code == 200
+    assert objects == {}
+  finally:
+    _cleanup(tracked_block_ids, tracked_blob_ids)
+    with TestSession() as session:
+      session.delete(session.get_one(StorageModel, pool_id))
+      session.commit()
 
 
 def test_connection_address_preserves_public_prefix_and_requires_peer_auth(memo_client):

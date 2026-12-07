@@ -23,17 +23,17 @@ Keep it out of logs, URLs, screenshots, and public documentation artifacts.
 
 ## Attachment storage
 
-Set `attachment_storage_id` to the integer ID of a writable Storage instance in the same
-information base. The Core serving Memos must be able to use that Storage. Set the field to
+Set `attachment_storage_id` to the integer ID of a writable Storage instance or pool.
+The Core serving Memos must be able to use each configured member. Set the field to
 `null` to use the built-in PostgreSQL binary storage. Saving the field changes subsequent
 uploads. Existing attachments continue to use their original Storage instance. Keep those
 instances available for downloads and deletion.
 
-An upload returns HTTP 409 if the selected instance is missing, read-only, or has no available
-handler on that Core. Check the instance configuration and enable its Storage extension on the
-serving Core if needed. This Memos distribution requires Host SDK 0.3.7 or newer within the 0.3
-series. Update Memos on every Core that serves the same information base before saving the
-updated configuration. Earlier Memos versions reject the new field in the shared configuration.
+An upload returns HTTP 409 if the pool configuration is invalid or the selected Storage is
+missing, read-only, or has no available handler on that Core. Check the instance configuration
+and enable its Storage extension on the serving Core if needed. This Memos distribution
+requires Host SDK 0.3.12 or newer within the 0.3 series. Update Memos on every Core that serves
+the same information base before selecting a pool.
 
 ## Client connection
 

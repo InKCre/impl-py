@@ -21,5 +21,5 @@ class MemosConfig(sqlmodel.SQLModel):
     ge=-(2**31),
     lt=2**31,
     title="Attachment Storage ID",
-    description="Writable Storage for new uploads. Leave empty to use PostgreSQL.",
+    description="Writable Storage or pool for new uploads. Leave empty to use PostgreSQL.",
   )

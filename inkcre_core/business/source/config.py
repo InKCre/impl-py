@@ -40,7 +40,4 @@ async def resolve_writable_storage_async(
       if persisted is None
       else typing.cast(SourceDeploymentConfig, persisted).default_storage
     )
-  storage = StorageManager.from_record(await uow.graph.storage.get(storage_id))
-  if not isinstance(storage, WritableStorage):
-    raise ValueError(f"Storage {storage_id} is not writable")
-  return storage
+  return await StorageManager.resolve_write_target(storage_id, uow.graph.storage)

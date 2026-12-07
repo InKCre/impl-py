@@ -346,6 +346,7 @@ async def _exercise_rss() -> None:
   await server.start()
   source_ids: set[int] = set()
   webdav_storage_id = None
+  pool_id = None
   try:
     source_id = _create_source(
       "extensions.rss.rss.Source",
@@ -457,12 +458,17 @@ async def _exercise_rss() -> None:
       db_session.commit()
       webdav_storage_id = storage.id
       assert webdav_storage_id is not None
+      pool = StorageModel(type="writable_pool", config={"storage_ids": [webdav_storage_id]})
+      db_session.add(pool)
+      db_session.commit()
+      pool_id = pool.id
+      assert pool_id is not None
 
     async with httpx.AsyncClient(
       transport=httpx.ASGITransport(app=api),
       base_url="http://test",
     ) as client:
-      for name, storage_id in (("image.png", -4), ("unknown.bin", webdav_storage_id)):
+      for name, storage_id in (("image.png", -4), ("unknown.bin", pool_id)):
         payload = {
           "enclosure_block_ids": [enclosure_ids[name]],
           "target_storage_id": storage_id,
@@ -617,6 +623,8 @@ async def _exercise_rss() -> None:
     _cleanup(source_ids)
     if webdav_storage_id is not None:
       with TestSession() as db_session:
+        if pool_id is not None:
+          db_session.delete(db_session.get_one(StorageModel, pool_id))
         db_session.delete(db_session.get_one(StorageModel, webdav_storage_id))
         db_session.commit()
     await server.close()

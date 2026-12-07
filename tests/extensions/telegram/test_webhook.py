@@ -11,13 +11,18 @@ import sqlmodel
 import telegram
 
 from extensions.telegram import Extension
-from extensions.telegram.resolver import ATTACHMENT_RESOLVER, SOURCE_RELATION
+from extensions.telegram.resolver import (
+  ATTACHMENT_RESOLVER,
+  SOURCE_RELATION,
+  TelegramAttachmentResolver,
+)
 from extensions.telegram.schema import TelegramSourceConfig
 from extensions.telegram.source import Source
-from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.persistence.source.repository import SourceRepository
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.storage import StorageModel
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.source import SourceUpdateForm
 from tests.database import TestSession, read_block, read_relations
@@ -31,6 +36,7 @@ WEBHOOK_SETUP = {
   "mode": "webhook",
   "webhook_secret": HEADERS["X-Telegram-Bot-Api-Secret-Token"],
 }
+PHOTO_BYTES = b"telegram attachment payload"
 
 
 def test_webhook_config_requires_telegram_secret():
@@ -79,6 +85,16 @@ def bot(monkeypatch):
       if offset is not None:
         self.pending[:] = [item for item in self.pending if item.update_id >= offset]
       return self.pending.copy()
+
+    async def get_me(self):
+      return self
+
+    async def get_file(self, file_id):
+      assert file_id == "file"
+      return self
+
+    async def download_as_bytearray(self):
+      return bytearray(PHOTO_BYTES)
 
     async def set_message_reaction(self, chat_id, message_id, reaction):
       assert chat_id == 17 and reaction.emoji == "👍"
@@ -174,6 +190,23 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot):
     assert caption_block is not None and caption_block.content == caption
     assert bot.reactions == [12, 11]
     assert _copies(text) == 1
+
+    with TestSession() as session:
+      pool = StorageModel(type="writable_pool", config={"storage_ids": [-4]})
+      session.add(pool)
+      session.commit()
+      pool_id = pool.id
+      assert pool_id is not None
+    await SourceManager.update(source_id, SourceUpdateForm(storage=pool_id))
+    try:
+      content = await TelegramAttachmentResolver(attachment).materialize_content()
+      assert content.storage == -4
+      assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
+    finally:
+      await SourceManager.update(source_id, SourceUpdateForm(storage=None))
+      with TestSession() as session:
+        session.delete(session.get_one(StorageModel, pool_id))
+        session.commit()
 
   async_runner.run(scenario())
 
