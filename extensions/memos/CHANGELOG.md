@@ -5,6 +5,14 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.0 - 2026-12-07
+
+### Added
+
+- 新附件可按配置分配到可写存储池。已有附件继续按各自的存储地址读取和删除。 (#writable-storage-pool)
+- Memos 支持为新上传的附件选择外部可写 Storage，已有附件继续使用原存储。 (#237)
+
+
 ## 0.3.0 - 2026-09-21
 
 ### Added
