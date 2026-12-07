@@ -206,6 +206,26 @@ BUILTIN_AI_DIALECTS = (
   ),
 )
 
+WRITE_POOL_STORAGE_TYPE = StorageTypeProfile(
+  "writable_pool",
+  "Distribute new objects uniformly across configured writable Storage instances.",
+  _object_schema(
+    "WritableStoragePoolConfig",
+    "A pool selects one member for each new object.",
+    {
+      "storage_ids": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": True,
+        "items": {"type": "integer", "minimum": -(2**31), "maximum": 2**31 - 1},
+        "description": "IDs of writable Storage instances accessible to the writer.",
+      },
+    },
+    required=("storage_ids",),
+  ),
+  True,
+)
+
 BUILTIN_STORAGE_TYPES = (
   StorageTypeProfile(
     "http",
@@ -256,6 +276,7 @@ BUILTIN_STORAGE_TYPES += (
     WEB_DAV_STORAGE_SCHEMA,
     True,
   ),
+  WRITE_POOL_STORAGE_TYPE,
 )
 
 

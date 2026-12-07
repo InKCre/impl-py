@@ -8,12 +8,15 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 import importlib
+from random import choice
+import jsonschema  # pyrefly: ignore[untyped-import]
 import sqlmodel
 import typing
 from inkcre_core.persistence.info_base.storage import StorageRepository
 from inkcre_core.database_contract.profile import (
   BUILTIN_STORAGES,
   BUILTIN_STORAGE_TYPES_BY_ID,
+  WRITE_POOL_STORAGE_TYPE,
 )
 from inkcre_core.schemas.info_base.storage import (
   StorageID,
@@ -24,6 +27,7 @@ from inkcre_core.schemas.info_base.storage import (
 
 ConfigTV = typing.TypeVar("ConfigTV", bound=sqlmodel.SQLModel)
 ContentTV = typing.TypeVar("ContentTV")
+_WRITE_POOL_CONFIG = jsonschema.Draft202012Validator(WRITE_POOL_STORAGE_TYPE.config_schema)
 
 
 class _EmptyConfig(sqlmodel.SQLModel):
@@ -62,6 +66,23 @@ class StorageManager:
     async with graph_uow() as uow:
       record = await uow.storage.get(storage_id)
     return cls.from_record(record)
+
+  @classmethod
+  async def resolve_write_target(
+    cls, storage_id: StorageID, repository: StorageRepository
+  ) -> "WritableStorage":
+    """Choose the byte owner for a new object. Persist that owner's ID and pointer."""
+    record = await repository.get(storage_id)
+    if record.type == WRITE_POOL_STORAGE_TYPE.id:
+      if not _WRITE_POOL_CONFIG.is_valid(record.config):
+        raise ValueError(f"Invalid writable Storage pool {storage_id}")
+      record = await repository.get(choice(record.config["storage_ids"]))
+      if record.type == WRITE_POOL_STORAGE_TYPE.id:
+        raise ValueError(f"Writable Storage pool {storage_id} contains a pool")
+    storage = cls.from_record(record)
+    if not isinstance(storage, WritableStorage):
+      raise ValueError(f"Storage {record.id} is not writable")
+    return storage
 
   @classmethod
   async def discover_types(cls, *, limit: int, after: str | None = None) -> list[dict]:
