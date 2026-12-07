@@ -1,6 +1,6 @@
 [project]
 name = "inkcre-core"
-version = "0.10.0"
+version = "0.15.1"
 description = "InKCre Python SDK for information-base operations and Peer capabilities."
 authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 readme = "README.md"
@@ -37,6 +37,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http==1.45.0",
     "anyio<5,>=4",
     "botocore<2,>=1.40",
+    "alibabacloud-oss-v2>=1.4.1,<2",
     "yarl<2,>=1.17",
     "asyncssh[bcrypt]<3,>=2.24",
 ]

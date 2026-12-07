@@ -144,13 +144,15 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       db.commit()
 
 
-def test_failed_cold_restore_preserves_intent_and_reports_not_ready(monkeypatch):
-  """A real Registry failure must not publish an executable Peer lease."""
+def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, async_runner):
+  """An unavailable Extension remains visible while the Core serves requests."""
   from fastapi.testclient import TestClient
 
   import run
-  from inkcre_core.schemas.extension import ExtensionModel, ExtensionPeerParticipationModel
+  from inkcre_core.auth import create_peer_jwt
+  from inkcre_core.schemas.extension import ExtensionModel
 
+  from app.business.extension.state import ExtensionStateService
   from app.core import create_core
 
   peer = uuid.uuid4()
@@ -173,46 +175,106 @@ def test_failed_cold_restore_preserves_intent_and_reports_not_ready(monkeypatch)
         config={"extension_registry_url": "http://127.0.0.1:1"},
       )
     )
-    db.flush()
-    db.add(ExtensionModel(name=name))
-    db.add(
-      ExtensionPeerParticipationModel(
-        name=name,
-        peer_id=peer,
-        distribution="python",
-        version="0.0.0",
-        enabled=True,
-      )
-    )
     db.commit()
+  store = ExtensionStateService()
   try:
+    async_runner.run(store.ensure(name, "Failed restore test"))
+    async_runner.run(store.select_participation(peer, name, "python", "0.0.0"))
+    async_runner.run(store.set_participation_enabled(peer, name, True))
     with TestClient(run.api_app) as client:
       deadline = time.monotonic() + 10
       while True:
         response = client.get("/readyz")
         runtime = response.json()["runtime"]
-        if runtime["phase"] == "failed":
+        if response.status_code == 200:
           break
+        assert runtime["phase"] != "failed", runtime
         assert time.monotonic() < deadline, runtime
         time.sleep(0.02)
-      assert response.status_code == 503
-      assert runtime == {
-        "phase": "failed",
-        "reason": "runtime_bootstrap_failed",
-        "step": "extensions",
-      }
-      assert client.get("/livez").status_code == 200
+      headers = {"Authorization": f"Bearer {create_peer_jwt(run.settings.jwt_secret)}"}
+      status = client.post(
+        "/extension-management/v2",
+        headers=headers,
+        json={"action": "status", "extension": name},
+      )
+      assert status.status_code == 200
+      (extension_status,) = status.json()["extensions"]
+      assert extension_status["enabled"]
+      assert not extension_status["running"]
+      assert extension_status["error"]
       with TestSession() as db:
-        participation = db.get(ExtensionPeerParticipationModel, (name, peer))
-        assert participation is not None and participation.enabled
+        extension = db.get(ExtensionModel, name)
+        assert extension is not None and extension.installations[str(peer)]["enabled"]
         registered = db.get(PeerModel, peer)
-        assert registered is not None and registered.lease_expires_at is None
+        assert registered is not None and registered.lease_expires_at is not None
   finally:
     with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": peer}
+      )
       db.connection().execute(
         sqlalchemy.text("DELETE FROM inkcre.extensions WHERE name = :name"),
         {"name": name},
       )
+      db.commit()
+
+
+def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatch):
+  from fastapi.testclient import TestClient
+
+  import run
+  from app import scheduler as app_scheduler
+  from app.core import create_core
+  from app.settings import get_settings
+  from inkcre_core.auth import create_peer_jwt
+
+  monkeypatch.setenv("PEER_LEASE_RENEW_INTERVAL_SECONDS", "0")
+  monkeypatch.setenv("PEER_LEASE_TTL_SECONDS", "1")
+  settings = get_settings()
+  monkeypatch.setattr(run, "settings", settings)
+  peer = uuid.uuid4()
+  service_core = create_core()
+  service_core.options = replace(service_core.options, peer_id=peer)
+  original_core = run.CORE
+  monkeypatch.setattr(run, "CORE", service_core)
+  monkeypatch.setattr(app_scheduler, "CORE", service_core)
+  monkeypatch.setattr(run.api_app, "middleware_stack", None)
+  for middleware in run.api_app.user_middleware:
+    if middleware.kwargs.get("core") is original_core:
+      monkeypatch.setitem(middleware.kwargs, "core", service_core)
+
+  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  try:
+    with TestClient(run.api_app) as client:
+      deadline = time.monotonic() + 10
+      while True:
+        response = client.get("/readyz")
+        if response.status_code == 200:
+          break
+        runtime = response.json()["runtime"]
+        assert runtime["phase"] != "failed", runtime
+        assert time.monotonic() < deadline, runtime
+        time.sleep(0.02)
+
+      assert client.portal is not None
+      job_ids = {job.id for job in client.portal.call(run.scheduler.get_jobs)}
+      assert "peer.refresh_self" not in job_ids
+      assert {"jobs.check", "jobs.check_abort_requests", "crons.check"} <= job_ids
+
+      deadline = time.monotonic() + 5
+      while True:
+        response = client.get("/peers/self", headers=headers)
+        assert response.status_code == 200
+        registered = response.json()
+        assert registered["id"] == str(peer)
+        assert registered["lease_expires_at"] is not None
+        if not registered["lease_active"]:
+          break
+        assert time.monotonic() < deadline, registered
+        time.sleep(0.02)
+      assert client.get("/readyz").status_code == 200
+  finally:
+    with TestSession() as db:
       db.connection().execute(
         sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": peer}
       )

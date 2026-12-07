@@ -6,10 +6,12 @@ Resolver 和 Host 生命周期。协议层不使用 Radicale 文件存储，不�
 
 ## 信息权威与复用
 
+字段与独立内容的取舍遵循[共享图设计原则](https://github.com/InKCre/docs/blob/main/20-product-tdd/knowledge-capability-contract.md#block-and-relation-boundaries)。
+
 | Resolver | Block 内容 | 关联 |
 | --- | --- | --- |
 | `extensions.caldav.collection.v2` | `path`、DAV `props`、`published` | 出向 `member` Relation 发布资源 |
-| `extensions.caldav.calendar.v2` | `href`、`remainder` | 指向独立正文、附件和相关对象 |
+| `extensions.caldav.calendar.v2` | `href`、含正文和提醒文案的 `remainder` | 指向附件和相关对象 |
 | `extensions.caldav.contact.v2` | `href`、`remainder` | 指向独立电话、邮箱、备注、URL 和媒体 |
 
 `remainder` 是剔除图拥有属性后的原生内容。名称、日期、状态、重复规则、时区和未知扩展属性
@@ -17,7 +19,11 @@ Resolver 和 Host 生命周期。协议层不使用 Radicale 文件存储，不�
 事件系列与单次例外保留在同一资源，组件以类型、UID 和完整 RECURRENCE-ID 属性定位，包含值类型
 与 TZID；提醒中的独立内容另以 VALARM 顺序定位。
 
-TEL、EMAIL、URL、NOTE、DESCRIPTION 使用普通 `core.text.v1` Block。PHOTO、LOGO、SOUND、ATTACH
+VEVENT、VTODO、VJOURNAL 的正文及 VALARM 的提醒文案默认由资源拥有。独立复用的 DESCRIPTION
+可以由关系目标拥有，Resolver 在读取时用目标值补全对应组件。DAV 编辑其他字段时沿用原关系，改写
+该正文或文案时改为资源自己的值。词法检索通过资源的 Resolver 读取完整正文。
+TEL、EMAIL、URL、NOTE 以及 vCard 的 DESCRIPTION 使用普通 `core.text.v1`
+Block。PHOTO、LOGO、SOUND、ATTACH
 的内嵌字节使用既有 PostgreSQL binary Storage 和 `core.image/audio/video/pdf/file.v1` 等语义
 resolver；按声明 MIME、字节签名、通用 file 的顺序分类。URI 形式的媒体使用文本 Block 保存原地址，
 不自动联网下载。其他能力可以直接读取、处理、引用这些内容，不需要先解释整张名片或日程。
@@ -40,13 +46,25 @@ DAV DELETE 只撤销 `member` 发布；删除集合将其 `published` 设为 fal
 资源、内容及其他图的引用继续存在，可以在信息库中阅读和复用。此版本不自动回收未被引用的旧值，
 也不把撤下同步等同于彻底删除个人信息；需要彻底删除时应由信息库删除命令明确选择对象。
 
-v1 解码器保留。扩展启用时在一个事务内将已有资源提升到 v2，保留根 Block ID、外部关系、路径与
-凭据；失败整体回滚。随后新出现的 v1 记录在下一次 DAV 写事务中提升。升级后导出格式可能规范化、
+已有的 v2 日历 DESCRIPTION 关系通过一次维护操作迁移。暂停旧版 DAV 写入者后，从带新版代码的
+源码 checkout 运行 `pdm run python -m scripts.migrate_caldav_descriptions` 预览计数，再加
+`--apply` 执行。一次事务把独占属性和值移回对应组件并移除旧关系。只有独占一个属性且无其他
+图关系或 Source 引用的文本 Block 才会退役。已共享的目标保留原关系，后续通过原目标补全正文。
+已失去属性关系的历史文本缺少归属依据，继续留在信息库。迁移保留根 Block ID、其余关系和
+Nextcloud 回写元数据。受影响集合的同步令牌会更新。
+
+迁移更新了资源版本。词法检索会跳过对应的过期投影，直到[词法维护](lexical-retrieval.md)
+刷新。部署时安排一次 `core.feature_retrieval.lexical.maintain_automatic.v1` 维护，使用现有内容
+刷新索引，并用正文片段检索确认命中原日历资源。按维护报告中的 `next_after_block` 继续到本轮结束。
+
+v1 解码器保留。扩展启动时在写事务内按 resolver 检查是否存在 v1 集合或资源。只有发现 v1 才装载全图，
+并在同一事务将旧记录提升到 v2，保留根 Block ID、外部关系、路径、凭据与发布状态。失败时整体回滚。
+随后新出现的 v1 资源在 DAV 写入加载并改变其集合成员时提升。升级后导出格式可能规范化、
 ETag 可能改变，客户端重新扫描；不承诺原始输入字节不变。降级到只理解 v1 的旧分发不受支持。
 
-路径相对于 `/caldav/`，principal 固定为 `inkcre`。集合 token 从当前合成资源及集合属性计算。
-未知 token 返回 `403 DAV:valid-sync-token`，客户端须完整重新枚举；相同 token 返回无变化。
-这一策略避免删除日志，但放大变化后的读取量。
+路径相对于 `/caldav/`，principal 固定为 `inkcre`。集合的 sync-token、ctag 与 ETag 共用带版本的依赖摘要。PostgreSQL 在同一读快照内批量计算成员、资源以及属性关系和实际图依赖的摘要，Core 结合集合身份和属性生成协议值。Nextcloud 回写记录中的远端 ETag 与 Job 元数据不影响摘要。改变资源 ETag 所依赖的正文序列化规则时，应更新集合摘要版本，避免客户端沿用旧令牌。
+
+相同 token 返回空变化，未识别的 token 返回 `403 DAV:valid-sync-token`。首轮空 token REPORT 枚举成员并返回资源各自的 ETag；仅读取集合令牌的 PROPFIND 不枚举成员。升级期间客户端可能需按现有流程重新枚举一次。单条资源 ETag 仍由合成后的协议内容计算。
 
 ## 事务与并发
 
@@ -57,22 +75,30 @@ FastAPI 在认证和有界读取请求后，使用 AnyIO 工作线程调用 WSGI
 
 命名空间 `extensions.caldav.v1` 的 PostgreSQL 事务 advisory lock 在不同 Python
 Peer 之间串行化 DAV 写入，并保护还没有行可锁的新集合／资源身份。写事务依次锁定
-集合与资源根、相关 Relation、语义 Block 和实际 PostgreSQL blob，并在锁定后读取值。
-根与语义 Block 的 FOR UPDATE 阻止并发外键引用插入；Relation 和 blob 行锁覆盖普通 Peer
+受影响的集合根、成员关系及资源根、属性关系、语义 Block 和实际 PostgreSQL blob，并在锁定后读取值。
+根与语义 Block 的 FOR UPDATE 阻止并发外键引用插入。Relation 和 blob 行锁覆盖普通 Peer
 直接修改关系与字节的路径。ETag 由本次合成的完整协议内容计算，不以根时间戳代表媒体新鲜度。新增集合以及路径／UID 唯一性的
 写入仍须遵守该扩展契约和命名空间锁，不能靠任意原始图写入绕过业务校验。
 
-读事务采用 REPEATABLE READ，防止分次读取 Block 和 Relation 时看到不同的已提交状态。
-事务内的图快照只负责协议执行，退出写事务时提交差量，不是第二份持久权威。
+读事务采用 REPEATABLE READ，通过同一个已提交快照分次读取 Block 和 Relation，无需获取命名空间锁。
+PROPFIND 使用同一快照发现资源并渲染属性。事务内的图快照只负责协议执行，退出写事务时提交差量，不是第二份持久权威。
 本地 ETag 检查和最终写入在同一个锁范围内。
 
 Radicale 的 PUT 校验当前 ETag；扩展另外在 MOVE 的写锁内校验源 ETag，过期或缺失时返回
 412。首次并发发现可能重复请求默认集合创建，Storage 拒绝替换已存在集合，防止覆盖数据。
 集合整体覆盖 PUT 被关闭；普通集合属性修改和单资源替换仍受支持。
 
-当前每次事务读取所有 DAV 集合与资源及其属性，包含已撤下发布的对象，写事务锁住这些依赖。对于个人规模，这使事务、
-故障恢复和直接图编辑的行为清晰；需要大型通讯录时再引入按集合加载和增量历史，
-必须同时保留跨集合移动与删除的并发保证。
+集合发现按路径读取发布元数据。单资源读取和 REPORT multiget 按成员关系及 href 查询资源，
+然后读取这些资源引用的属性。集合 ETag 和同步 token 从 PostgreSQL 读取固定长度摘要。集合查询和首次同步仍遍历成员。
+全属性 PROPFIND 的导出长度与 GET、HEAD 共用当前 ETag 对应的导出。首次读取或摘要变化时重新生成，其余读取复用进程内缓存。缓存最多保留 128 项，键和导出文本合计 8 MiB，超出单项上限的导出直接返回。
+普通集合 Last-Modified 在数据库聚合成员根的更新时间。
+
+写请求在条件判断前锁定对应的集合、对象和语义依赖。更新已使用 v2 的资源时，如果提交内容可复用原有引用，
+且数据库确认集合中没有待提升成员或指向集合外的引用，只需保存目标资源及其属性。子任务完成或撤销完成时保留已解析的父引用。
+需要校验 UID 冲突或重新解析 RELATED-TO 时，以成员根和相关属性关系完成核对。
+写入目标资源及需要重绑的引用时保留其他成员的属性和附件，集合中仍存在的 v1 成员按旧格式读取并提升。
+资源 DELETE 会遍历受影响的集合，MOVE 会遍历来源和目标集合，集合 DELETE 锁定并撤下所选集合及其子集合。
+扩展启动仍会扫描全部 DAV 根，以提升旧版本记录。
 
 ## 路由与配置
 

@@ -160,6 +160,8 @@ def _fragment_files(project: ReleaseProject) -> tuple[Path, ...]:
 
 
 def validate_fragments(project: ReleaseProject) -> list[str]:
+  if not project.changelog.is_file():
+    return [f"{project.key}: missing {CHANGELOG_NAME}"]
   problems: list[str] = []
   for path in _fragment_files(project):
     match = _FRAGMENT_PATTERN.fullmatch(path.name)
@@ -310,10 +312,13 @@ def check_release_contract(
       previous = _version_at(project, base)
       version_changed = previous not in {None, project.version}
       changelog_changed = previous is not None and _file_changed(project.changelog, base)
+      existing_changelog_changed = (
+        changelog_changed and _show(base, project.changelog) is not None
+      )
       fragment_changed = _fragment_changed(project, changed_paths)
       if not release_pr and project.key in affected and not fragment_changed:
         problems.append(f"{project.key}: delivered behavior changed without a fragment")
-      if not release_pr and (version_changed or changelog_changed):
+      if not release_pr and (version_changed or existing_changelog_changed):
         problems.append(f"{project.key}: feature changes cannot prepare a release")
       if not release_pr and project.key not in affected and fragment_changed:
         problems.append(f"{project.key}: fragment has no delivered project change")
@@ -408,6 +413,24 @@ def version_changed(project: ReleaseProject, base: str) -> bool:
   return _version_at(project, base) not in {None, project.version}
 
 
+def core_release_version(base: str, source: str) -> SemanticVersion | None:
+  project = project_by_key("core")
+  previous = _version_at(project, base)
+  current = _version_at(project, source)
+  if previous == current:
+    return None
+  if previous is None or current is None or current <= previous:
+    raise ReleaseContractError("Core release must advance its stable version")
+  old_changelog = _show(base, project.changelog) or ""
+  new_changelog = _show(source, project.changelog) or ""
+  heading = f"## {current} - "
+  if any(line.startswith(heading) for line in old_changelog.splitlines()) or not any(
+    line.startswith(heading) for line in new_changelog.splitlines()
+  ):
+    raise ReleaseContractError(f"Core changelog must add the entry for {current}")
+  return current
+
+
 def verify_artifact_unchanged(
   project: ReleaseProject, from_revision: str, to_revision: str
 ) -> None:
@@ -439,6 +462,10 @@ def main() -> int:
   check.add_argument("--merged", action="store_true")
   prepare_parser = commands.add_parser("prepare")
   prepare_parser.add_argument("projects", nargs="*")
+  prepare_parser.add_argument("--json", action="store_true")
+  core_version = commands.add_parser("core-release-version")
+  core_version.add_argument("--base", required=True)
+  core_version.add_argument("--source", required=True)
   affected = commands.add_parser("affected")
   affected.add_argument("--base", required=True)
   changed = commands.add_parser("version-changed")
@@ -458,7 +485,30 @@ def main() -> int:
     elif args.command == "check":
       check_release_contract(args.base, release_pr=args.release_pr, merged=args.merged)
     elif args.command == "prepare":
-      print("\n".join(prepare(tuple(args.projects))))
+      before = discover_projects() if args.json else ()
+      selected = prepare(tuple(args.projects))
+      if args.json:
+        versions = {project.key: project.version for project in before}
+        print(
+          json.dumps(
+            [
+              {
+                "project": project.key,
+                "previous": str(versions[project.key]),
+                "version": str(project.version),
+                "changelog": project.changelog.relative_to(PROJECT_ROOT).as_posix(),
+              }
+              for project in discover_projects()
+              if project.key in selected
+            ]
+          )
+        )
+      else:
+        print("\n".join(selected))
+    elif args.command == "core-release-version":
+      version = core_release_version(args.base, args.source)
+      if version is not None:
+        print(version)
     elif args.command == "affected":
       print("\n".join(sorted(affected_projects(args.base))))
     elif args.command == "version-changed":

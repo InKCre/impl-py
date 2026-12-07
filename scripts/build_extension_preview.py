@@ -1,4 +1,4 @@
-"""Build every first-party Extension wheel and write a Toolkit preview inventory."""
+"""Build first-party Extension wheels and write a portable Toolkit preview inventory."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 
@@ -83,26 +84,33 @@ def _finalize_wheel(project_directory: Path, wheel: Path, output_directory: Path
   return wheels[0]
 
 
-def build_preview_inputs(output_directory: Path) -> Path:
-  """Build the discovered producer set into a fresh explicit Python inventory."""
+def build_preview_inputs(output_directory: Path, extension: str | None = None) -> Path:
+  """Build all discovered producers or one selected producer into a fresh directory."""
 
+  projects = discover_projects(extensions_only=True)
+  if extension is not None:
+    projects = tuple(project for project in projects if project.key == extension)
+    if not projects:
+      raise PreviewBuildError(f"unknown Extension producer: {extension}")
   output_directory = output_directory.resolve()
   if output_directory.exists():
     raise PreviewBuildError(f"output already exists: {output_directory}")
   output_directory.mkdir(parents=True)
   distributions: list[dict[str, str]] = []
-  for project in discover_projects(extensions_only=True):
+  for project in projects:
     raw_wheel = _build_wheel(project.directory, output_directory / "raw" / project.key)
     wheel = _finalize_wheel(
       project.directory,
       raw_wheel,
       output_directory / "wheels" / project.key,
     )
+    producer = wheel.parent / "pyproject.toml"
+    copyfile(project.directory / producer.name, producer)
     distributions.append(
       {
         "kind": "python",
-        "producer": str(project.directory / "pyproject.toml"),
-        "artifact": str(wheel),
+        "producer": producer.relative_to(output_directory).as_posix(),
+        "artifact": wheel.relative_to(output_directory).as_posix(),
       }
     )
   inventory = output_directory / "extensions.json"
@@ -121,8 +129,9 @@ def build_preview_inputs(output_directory: Path) -> Path:
 def main() -> int:
   parser = argparse.ArgumentParser()
   parser.add_argument("--output", type=Path, required=True)
+  parser.add_argument("--extension", help="Build only the named producer, such as rss")
   args = parser.parse_args()
-  print(build_preview_inputs(args.output))
+  print(build_preview_inputs(args.output, args.extension))
   return 0
 
 

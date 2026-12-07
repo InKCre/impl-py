@@ -4,7 +4,7 @@
 
 从仓库的 [`Dockerfile`](../../Dockerfile) 构建 `service` 获取 provider-neutral Python App 镜像。Dockerfile 和根 [`pdm.lock`](../../pdm.lock)定义精确环境、依赖与内容。标准镜像以非 root 身份运行并提供可写的 Core Python 环境，Extension wheel 通过 [Host 恢复与环境应用](first-party-extension-distribution.md#环境应用与冷启动)加载。
 
-默认命令 `python scripts/container.py web` 恢复准确启用的 wheel，随后以 `run.py --host 0.0.0.0 --port "$PORT"` 接管进程。显式 [数据库 lifecycle](database-contract.md)走同一[命令入口](../../scripts/container.py)的 `db` 子命令。Heroku 使用 `heroku-release` 作为无操作 guard，将数据库 owner URL 限制在受保护 GitHub job。独立的 [`Dockerfile.postgrest`](../../Dockerfile.postgrest)只封装 PostgREST 的动态 `$PORT`；静态 shell、PostgREST 版本和 digest 由 Dockerfile 声明。
+默认命令 `python scripts/container.py web` 先监听 `0.0.0.0:$PORT`，默认端口为 8000。Web 进程在等待数据库及恢复精确启用的 wheel 期间提供健康响应。环境准备完成后，新解释器接管同一监听端口并启动完整 Peer。显式 [数据库 lifecycle](database-contract.md)走同一[命令入口](../../scripts/container.py)的 `db` 子命令。Heroku 使用 `heroku-release` 作为无操作 guard，将数据库 owner URL 限制在受保护 GitHub job。独立的 [`Dockerfile.postgrest`](../../Dockerfile.postgrest)只封装 PostgREST 的动态 `$PORT`；静态 shell、PostgREST 版本和 digest 由 Dockerfile 声明。
 
 ## Local candidate image
 
@@ -26,11 +26,11 @@ docker compose up --build
 
 ## Health Semantics
 
-`/livez` 只观察进程。`/readyz` 需要已迁移数据库和完成的 runtime bootstrap。Compose 用 liveness 标记进程健康；需要向业务路由发起请求时等待 readiness。只读 readiness 无安装 wheel 的副作用。
+`/livez` 只观察进程。`/readyz` 需要已迁移数据库和完成的 runtime bootstrap。Compose 用 liveness 标记进程健康。启动期间业务路由和 readiness 返回 503，readiness 报告已观察到的数据库与运行状态。健康探测为只读。
 
 ## CI Evidence
 
 涉及共享数据库交付路径时，[PR CI](../../.github/workflows/ci.yml)让 Web 与 WebExt 消费精确 Core PR head。[浏览器消费者 pin](../../release/browser-consumer.ref)选择 TypeScript 提交；跨仓协调改动应更新此 pin。以作业摘要中的两方提交为证据，后续 TypeScript 提交需用新 pin 验证。
 
 
-[PR CI](../../.github/workflows/ci.yml)拥有 fresh database 验证与 schema 恢复检查，使用隔离本地容器并验证 JWT 与动态端口行为。受保护主线的[制品发布](../../.github/workflows/artifact-publish.yml)独立生成并验证同一次构建的 schema 证据，与服务镜像一同交付。标签和 digest 由发布作业记录。生产从精确镜像转运至 Heroku，不重建 App；通过公开探测才更新 `stable`。详见 [Heroku 常规交付](heroku.md#canonical-production)。扩展 wheel 独立走[发布流程](first-party-extension-distribution.md#第一方-wheel-交付)。
+[PR CI](../../.github/workflows/ci.yml)拥有 fresh database 验证与 schema 恢复检查，使用隔离本地容器并验证 JWT 与动态端口行为。受保护主线的[制品发布](../../.github/workflows/artifact-publish.yml)独立生成并验证同一次构建的 schema 证据，与服务镜像一同交付。标签和 digest 由发布作业记录。官方 Demo 从精确镜像转运至 Heroku。正式发行从 Version PR 合入提交的制品发布固定版本，并更新所选渠道，默认 `stable`。详见 [Heroku 常规交付](heroku.md#canonical-production)。扩展 wheel 独立走[发布流程](first-party-extension-distribution.md#第一方-wheel-交付)。

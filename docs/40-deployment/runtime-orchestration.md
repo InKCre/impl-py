@@ -19,7 +19,9 @@ Job 和 Cron 存在共享数据库中。每个运行的 Python App 有自己的�
 
 取消请求是持久意图。pending Job 可立即结束；运行中的 Job 要等处理任务退出并释放资源才进入终态。检索维护也走显式的 Job/Cron，写入 Block 本身不触发词法或向量维护。一次采集可以独立提交；是否长期设定 Cron，由部署使用者决定。
 
-当前 Python App 在运行期间按配置刷新公告和租约，要求正数续期间隔。休眠的计算实例不能执行调度或续租，过期租约不能唤醒它。评估归零部署时应把定时采集、续租和另一 Peer 发起的请求算入可能的唤醒来源；先唤醒所需服务并读回就绪与实际能力。调度和间隔见 [App 启动代码](../../run.py)及[设置](../../app/settings.py)。本地与交付各自验证的能力见[跨仓联调](development-environment.md#shared-runtime-boundary-diagnostics)。
+Python App 启动时发布公告和初始路由租约。将 `PEER_LEASE_RENEW_INTERVAL_SECONDS` 设为 `0` 可关闭自动续租。初始租约到期后，其他 Peer 无法再选择该 App 执行委派，运行中的 App 仍可接受直接 HTTP 请求并处理 Job 和 Cron。正数指定定期刷新公告和租约的秒数，App 默认 30 秒，本地 Compose 默认 1 秒。
+
+休眠的计算实例无法执行调度或续租，过期租约也无法唤醒它。评估归零部署时，把定时采集、续租和另一 Peer 发起的请求算入可能的唤醒来源，先唤醒所需服务并读回就绪与实际能力。调度和间隔见 [App 启动代码](../../run.py)及[设置](../../app/settings.py)。本地与交付各自验证的能力见[跨仓联调](development-environment.md#shared-runtime-boundary-diagnostics)。
 
 <a id="4-shutdown-must-close-long-lived-runtime-resources"></a>
 <a id="5-applying-a-python-extension-changes-the-whole-peer-environment"></a>
@@ -27,7 +29,7 @@ Job 和 Cron 存在共享数据库中。每个运行的 Python App 有自己的�
 
 App 暂停新工作，取消并等待活动 Job 及跟踪的回调完成，先关闭 Sink，再关闭 Extension、调度器和基础资源。曾经就绪的进程主动清除租约，崩溃则靠到期。Agent Turn 属于发起者的异步任务；进程内 Thread 无法跨重启恢复，已完成的外部操作也不会随取消回滚。[关闭入口](../../run.py) · [调度资源](../../app/scheduler.py)
 
-Python 扩展共享解释器。缺少所选 wheel 时，先下载验证，再暂停、排空、应用依赖并在新进程恢复。安装失败保留暂停状态，需要修复环境。容器预启动与进程内冷恢复的区别、已安装或 yanked 版本的复用条件见[扩展发行与恢复](first-party-extension-distribution.md)。Heroku 各 dyno 的可写环境彼此独立。容器预启动完成后以 `run.py` 接管进程，默认绑定 `0.0.0.0:$PORT`（未配置端口时为 8000）。本地 `pdm run dev` 使用同一个 runner，取 App 默认设置并支持 `--host`/`--port` 覆盖。环境发生变化时，runner 等待资源退出，再执行同一命令行。见[容器入口](../../scripts/container.py)与[进程入口](../../run.py)。
+Python 扩展共享解释器。缺少所选 wheel 时，先下载验证，再暂停、排空、应用依赖并在新进程恢复。安装失败保留暂停状态，需要修复环境。容器预启动与进程内冷恢复的区别、已安装或 yanked 版本的复用条件见[扩展发行与恢复](first-party-extension-distribution.md)。Heroku 各 dyno 的可写环境彼此独立。容器启动先绑定监听端口，再通过 `run.py` 提供健康响应。数据库合同通过后，独立进程准备准确的 Python 环境，然后 Web 进程通过 `exec` 在同一监听端口启动新解释器。环境准备失败时，运行状态报告失败、业务保持未就绪，修复依赖后可重启。运行中的环境更新仍先排空再重启。本地 `pdm run dev` 使用同一个 runner，取 App 默认设置并支持 `--host`/`--port` 覆盖。见[容器入口](../../scripts/container.py)与[进程入口](../../run.py)。
 
 <a id="6-openapi-generation-is-import-only"></a>
 ## 只生成 HTTP 合同

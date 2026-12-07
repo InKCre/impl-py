@@ -55,20 +55,28 @@ broaden `core.openai-compatible.v1`.
 
 ## Record Maintenance
 
-`maintain()` scans deterministic Block-ID pages for absent or timestamp-stale records.
-`rebuild()` additionally selects records older than its invocation cutoff. Projection work
-happens before a short upsert transaction; unsupported/unavailable Blocks are skipped and
-bounded diagnostics distinguish them from failures.
+维护按 Block ID 扫描缺失或已过期的投影。写入前重新锁定并核对读入的 Block 版本，变化或删除的候选留给后续批次。
+索引记录分别保存 Block 版本和投影写入时间。版本用于判定新鲜度，写入时间用于重建。迁移前的投影沿用原有检索判断，
+并在覆盖状态中计为待重新验证。
+
+报告分别给出已写入、不可用、失败和延后数。达到批次上限时，`next_after_block` 提供续跑位置。重建续跑同时携带首批的
+`rebuild_cutoff`，因此重建启动后新建的 Block 由正常维护处理。续跑位置为空表示本轮扫描完毕。独立的覆盖状态报告
+查询范围内是否仍有缺失或过期投影，包括当前 Resolver 暂时无法处理的 Block。
 
 The exact typed Jobs are:
 
 - `core.feature_retrieval.lexical.maintain.v1`
 - `core.feature_retrieval.lexical.rebuild.v1`
+- `core.feature_retrieval.lexical.maintain_automatic.v1`
 
-Cron may create either Job through the same generic Job template. The manager methods do not
-create Jobs themselves, and Block writes do not implicitly maintain the projection. This
-keeps active organization/materialization separate from ordinary retrieval reads while
-allowing scheduled, explicit or delegated maintenance callers to share one implementation.
+Python HTTP Peer 启动后立即检查积压，之后默认每 60 秒检查一次。自动批次通过数据库串行准入，在同一信息库内共享进度，
+每批最多处理 100 个候选。扫到末尾后至少间隔五分钟再从头处理新变化和失败项。自动批次设置
+`materialize_missing=False`，以当前能读到的标签及内容建立投影。需要生成内容衍生物时可显式执行重建。
+显式维护和重建也可由现有 Cron 入口提交。
+
+自动进度要求至少一个能够执行 Job 的 Python Peer 启动。仅运行 PostgREST 时，待处理变化将在 Python Peer 下次上线后继续。
+嵌入式应用可运行同一维护操作并按报告推进批次。适用迁移后，将同一信息库中执行词法 Job 的 Peer 升级到兼容版本再续跑。
+如需暂停某个 HTTP Peer 的自动调度，将 `LEXICAL_MAINTENANCE_INTERVAL_SECONDS` 设为 `0`。查询路径只读取索引及覆盖状态。
 
 ## Ranking And Capability
 

@@ -1,9 +1,10 @@
-"""Bound private Telegram inbox collection through ordinary Source Jobs."""
+"""Collect sender-bound Telegram updates from polling and webhook delivery."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import datetime
+import time
 import typing
 
 import pydantic
@@ -14,6 +15,7 @@ from app.business.source import SourceBase, SourceManager
 from app.persistence.source.uow import source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.job import JobModel
+from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
 from .resolver import SOURCE_RELATION, TelegramAttachmentResolver
@@ -27,12 +29,41 @@ from .schema import (
 
 LOGGER = get_logger().getChild(__name__)
 MAX_DIAGNOSTICS = 50
+# Telegram retains undelivered updates for up to 24 hours. Keep receipts beyond
+# that window, including when switching transports with updates still queued.
+UPDATE_RECEIPT_LIFETIME = 48 * 60 * 60
 
 
 @dataclass(frozen=True)
 class PersistedUpdate:
   status: typing.Literal["saved", "unsupported", "duplicate"]
   attachment_id: int | None = None
+
+
+@dataclass(frozen=True)
+class UpdateContent:
+  text: BlockForm | None = None
+  attachment: TelegramAttachment | None = None
+  caption: BlockForm | None = None
+
+
+def _source_state(
+  source: SourceModel | None, setup: TelegramSourceConfig, bot_id: int
+) -> TelegramSourceState:
+  if source is None:
+    raise ValueError("Telegram Source no longer exists")
+  if TelegramSourceConfig.model_validate(source.config) != setup:
+    raise ValueError("Telegram Source configuration changed during collection")
+  state = TelegramSourceState.model_validate(source.state or {})
+  if state.bot_id is not None and state.bot_id != bot_id:
+    raise ValueError("Telegram Source token resolves to a different bot")
+  return state
+
+
+def _polling_cursor(state: TelegramSourceState, cutoff: int) -> int | None:
+  if state.polling_updated_at is not None and state.polling_updated_at < cutoff:
+    return None
+  return state.last_update_id
 
 
 def _block_id(block: BlockModel) -> int:
@@ -97,58 +128,73 @@ def _semantic_text(message: telegram.Message, *, caption: bool = False) -> Block
 class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
   """Collect useful content sent privately by one configured Telegram identity."""
 
-  async def _pin_bot(self, bot_id: int) -> TelegramSourceState:
+  async def _pin_bot(self, setup: TelegramSourceConfig, bot_id: int) -> TelegramSourceState:
     async with source_uow() as uow:
       source = await uow.sources.get(self._id, lock=True)
       if source is None:
         raise ValueError("Telegram Source no longer exists")
-      state = TelegramSourceState.model_validate(source.state or {})
-      if state.bot_id is not None and state.bot_id != bot_id:
-        raise ValueError("Telegram Source token resolves to a different bot")
+      state = _source_state(source, setup, bot_id)
       if state.bot_id is None:
         state = state.model_copy(update={"bot_id": bot_id})
-        source.state = state.model_dump(mode="json", exclude_none=True)
+        source.state = state.model_dump(mode="json", exclude_defaults=True)
         await uow.sources.save(source)
       return state
 
   async def _persist_update(
     self,
     update_id: int,
-    *,
-    text: BlockForm | None = None,
-    attachment: TelegramAttachment | None = None,
-    caption: BlockForm | None = None,
+    setup: TelegramSourceConfig,
+    bot_id: int,
+    content: UpdateContent = UpdateContent(),
   ) -> PersistedUpdate:
     async with source_uow() as uow:
       source = await uow.sources.get(self._id, lock=True)
       if source is None:
         raise ValueError("Telegram Source no longer exists")
-      state = TelegramSourceState.model_validate(source.state or {})
-      if state.last_update_id is not None and state.last_update_id >= update_id:
+      state = _source_state(source, setup, bot_id)
+      now = int(time.time())
+      cutoff = now - UPDATE_RECEIPT_LIFETIME
+      polling = setup.mode == "polling"
+      last_update_id = _polling_cursor(state, cutoff) if polling else None
+      if last_update_id is not None and last_update_id >= update_id:
+        return PersistedUpdate("duplicate")
+      recent = {key: seen for key, seen in state.recent_updates.items() if seen >= cutoff}
+      duplicate = update_id in recent
+      if duplicate and not polling:
         return PersistedUpdate("duplicate")
 
-      if text is not None:
-        await uow.graph.blocks.create(text)
+      if not duplicate and content.text is not None:
+        await uow.graph.blocks.create(content.text)
       attachment_id = None
-      if attachment is not None:
+      if not duplicate and content.attachment is not None:
         source_anchor = await SourceManager.ensure_block_async(source, uow)
         metadata = await uow.graph.blocks.create(
-          TelegramAttachmentResolver.create_block(attachment)
+          TelegramAttachmentResolver.create_block(content.attachment)
         )
         attachment_id = _block_id(metadata)
         await uow.graph.relations.create(
           _block_id(source_anchor), attachment_id, SOURCE_RELATION
         )
-        if caption is not None:
-          caption_block = await uow.graph.blocks.create(caption)
+        if content.caption is not None:
+          caption_block = await uow.graph.blocks.create(content.caption)
           await uow.graph.relations.create(
             attachment_id, _block_id(caption_block), "caption"
           )
 
-      state = state.model_copy(update={"last_update_id": update_id})
-      source.state = state.model_dump(mode="json", exclude_none=True)
+      recent[update_id] = now
+      state.bot_id = bot_id
+      state.last_update_id = update_id if polling else None
+      state.polling_updated_at = now if polling else None
+      state.recent_updates = recent
+      source.state = state.model_dump(mode="json", exclude_defaults=True)
       await uow.sources.save(source)
-      status = "saved" if text is not None or attachment is not None else "unsupported"
+      if duplicate:
+        return PersistedUpdate("duplicate")
+      status = (
+        "saved"
+        if content.text is not None or content.attachment is not None
+        else "unsupported"
+      )
       return PersistedUpdate(status, attachment_id)
 
   @staticmethod
@@ -196,10 +242,76 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
       LOGGER.warning("Telegram completion notification failed", exc_info=True)
       self._diagnostic(diagnostics, update_id, "acknowledgement", str(error))
 
+  async def _ingest_update(
+    self,
+    setup: TelegramSourceConfig,
+    bot: telegram.Bot,
+    update: telegram.Update,
+    diagnostics: list[dict[str, typing.Any]],
+  ) -> str:
+    update_id, message = update.update_id, update.message
+    if message is None or (
+      message.chat.type != telegram.constants.ChatType.PRIVATE
+      or message.from_user is None
+      or message.from_user.id != setup.bound_user_id
+    ):
+      result = await self._persist_update(update_id, setup, bot.id)
+      if result.status == "duplicate":
+        return "duplicates"
+      return "unauthorized" if message is not None else "unsupported"
+
+    is_start = message.text == "/start"
+    try:
+      attachment = _attachment(message) if not is_start else None
+      text = _semantic_text(message) if not is_start and attachment is None else None
+      caption = _semantic_text(message, caption=True) if attachment is not None else None
+      result = await self._persist_update(
+        update_id,
+        setup,
+        bot.id,
+        UpdateContent(text=text, attachment=attachment, caption=caption),
+      )
+    except Exception as error:
+      self._diagnostic(diagnostics, update_id, "primary", str(error))
+      try:
+        await bot.send_message(
+          message.chat_id,
+          "This message was not saved yet and will be retried.",
+          reply_to_message_id=message.message_id,
+        )
+      except telegram.error.TelegramError as notification_error:
+        self._diagnostic(
+          diagnostics, update_id, "failure_notification", str(notification_error)
+        )
+      raise
+
+    if result.status == "duplicate":
+      return "duplicates"
+    if is_start:
+      await self._notify(bot, message, "start", diagnostics, update_id)
+      return "start"
+    outcome = result.status
+    if setup.download_attachments and result.attachment_id is not None:
+      try:
+        block = await BlockService.get(result.attachment_id)
+        if block is None:
+          raise RuntimeError("persisted Telegram attachment disappeared")
+        await TelegramAttachmentResolver(block).materialize_content()
+      except Exception as error:
+        LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
+        self._diagnostic(diagnostics, update_id, "materialization", str(error))
+        await self._notify(bot, message, "partial", diagnostics, update_id)
+        return "partial"
+    await self._notify(bot, message, outcome, diagnostics, update_id)
+    return outcome
+
+  async def receive(self, update: telegram.Update, setup: TelegramSourceConfig) -> None:
+    async with telegram.Bot(setup.bot_token) as bot:
+      await self._ingest_update(setup, bot, update, [])
+
   async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
     del config
     setup = await self.get_config()
-    state = TelegramSourceState.model_validate(await self.get_state())
     counts = {
       "saved": 0,
       "partial": 0,
@@ -210,89 +322,28 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
     }
     diagnostics: list[dict[str, typing.Any]] = []
     job.state = {"counts": counts, "diagnostics": diagnostics}
+    if setup.mode == "webhook":
+      job.state["skipped"] = "Source receives Telegram updates via webhook"
+      return
 
     async with telegram.Bot(setup.bot_token) as bot:
-      identity = await bot.get_me()
-      state = await self._pin_bot(identity.id)
+      state = await self._pin_bot(setup, bot.id)
+      cursor = _polling_cursor(state, int(time.time()) - UPDATE_RECEIPT_LIFETIME)
       while True:
         updates = await bot.get_updates(
-          offset=None if state.last_update_id is None else state.last_update_id + 1,
+          offset=None if cursor is None else cursor + 1,
           limit=100,
           timeout=0,
           allowed_updates=["message"],
         )
-        for update in sorted(updates, key=lambda item: item.update_id):
-          message = update.message
-          if (
-            message is None
-            or message.chat.type != telegram.constants.ChatType.PRIVATE
-            or message.from_user is None
-            or message.from_user.id != setup.bound_user_id
-          ):
-            outcome = await self._persist_update(update.update_id)
-            if outcome.status != "duplicate":
-              counts["unauthorized" if message is not None else "unsupported"] += 1
-            state = TelegramSourceState.model_validate(await self.get_state())
-            continue
-
-          try:
-            if message.text == "/start":
-              outcome = await self._persist_update(update.update_id)
-              if outcome.status != "duplicate":
-                await self._notify(bot, message, "start", diagnostics, update.update_id)
-              state = TelegramSourceState.model_validate(await self.get_state())
-              continue
-
-            attachment = _attachment(message)
-            text = _semantic_text(message) if attachment is None else None
-            caption = (
-              _semantic_text(message, caption=True) if attachment is not None else None
-            )
-            outcome = await self._persist_update(
-              update.update_id, text=text, attachment=attachment, caption=caption
-            )
-            if outcome.status == "duplicate":
-              counts["duplicates"] += 1
-            elif outcome.status == "unsupported":
-              counts["unsupported"] += 1
-              await self._notify(bot, message, "unsupported", diagnostics, update.update_id)
-            else:
-              notification = "saved"
-              if setup.download_attachments and outcome.attachment_id is not None:
-                block = await BlockService.get(outcome.attachment_id)
-                if block is None:
-                  raise RuntimeError("persisted Telegram attachment disappeared")
-                try:
-                  await TelegramAttachmentResolver(block).materialize_content()
-                except Exception as error:
-                  LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
-                  self._diagnostic(
-                    diagnostics, update.update_id, "materialization", str(error)
-                  )
-                  counts["partial"] += 1
-                  notification = "partial"
-                else:
-                  counts["saved"] += 1
-              else:
-                counts["saved"] += 1
-              await self._notify(bot, message, notification, diagnostics, update.update_id)
-            state = TelegramSourceState.model_validate(await self.get_state())
-          except Exception as error:
-            counts["failed"] += 1
-            self._diagnostic(diagnostics, update.update_id, "primary", str(error))
-            try:
-              await bot.send_message(
-                message.chat_id,
-                "This message was not saved and will be retried by the next collection.",
-                reply_to_message_id=message.message_id,
-              )
-            except telegram.error.TelegramError as notification_error:
-              self._diagnostic(
-                diagnostics,
-                update.update_id,
-                "failure_notification",
-                str(notification_error),
-              )
-            raise
-        if len(updates) < 100:
+        if not updates:
           break
+        for update in sorted(updates, key=lambda item: item.update_id):
+          try:
+            outcome = await self._ingest_update(setup, bot, update, diagnostics)
+          except Exception:
+            counts["failed"] += 1
+            raise
+          if outcome in counts:
+            counts[outcome] += 1
+          cursor = update.update_id if cursor is None else max(cursor, update.update_id)

@@ -1,110 +1,117 @@
 name: Preview application
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - closed
+  workflow_run:
+    workflows: [Preview application build]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: Closed internal pull request whose preview should be retired
+        required: true
+        type: number
 
 permissions:
+  actions: read
   checks: read
   contents: read
   pull-requests: read
 
-concurrency:
-  group: preview-application-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+env:
+  PAGES_PROJECT: ${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}
 
 jobs:
-  scope:
-    name: impl-py preview checks
+  identity:
+    name: Resolve Python preview
     if: >-
-      github.event.action != 'closed' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'pull_request' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     outputs:
-      required: ${{ steps.scope.outputs.required }}
+      operation: ${{ steps.identity.outputs.operation }}
+      pull_number: ${{ steps.identity.outputs.pull_number }}
+      head_sha: ${{ steps.identity.outputs.head_sha }}
+      artifact_name: ${{ steps.identity.outputs.artifact_name }}
     steps:
-      - name: Checkout trusted preview scope controller
+      - name: Checkout the trusted controller
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
 
-      - name: Check the complete exact-head pull request diff
-        id: scope
+      - name: Verify the triggering workflow, PR and candidate
+        id: identity
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: bash scripts/automation/preview_workflow.sh application-required
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          PR_NUMBER: ${{ inputs.pull_number }}
+        run: bash scripts/automation/preview_workflow.sh resolve-run
 
   deploy:
     name: impl-py preview
-    needs: scope
-    if: needs.scope.outputs.required == 'true'
+    needs: identity
+    if: needs.identity.outputs.operation == 'deploy'
+    concurrency:
+      group: preview-application-pr-${{ needs.identity.outputs.pull_number }}
+      queue: max
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     environment: preview
+    env:
+      HEAD_SHA: ${{ needs.identity.outputs.head_sha }}
+      PR_NUMBER: ${{ needs.identity.outputs.pull_number }}
     steps:
-      - name: Checkout trusted delivery implementation
+      - name: Checkout the trusted controller
         id: controller
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.workflow_sha }}
-          path: .delivery
+          path: controller
           persist-credentials: false
 
-      - name: Verify exact pull request head
-        uses: ./.delivery/.github/actions/preview-verify
+      - name: Wait for the exact-head PR checks
+        uses: ./controller/.github/actions/preview-verify
         with:
           github_token: ${{ github.token }}
-          head_sha: ${{ github.event.pull_request.head.sha }}
-          pr_number: ${{ github.event.pull_request.number }}
+          head_sha: ${{ env.HEAD_SHA }}
+          pr_number: ${{ env.PR_NUMBER }}
 
-      - name: Checkout isolated pull request source
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Download the triggering run artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: source
-          persist-credentials: false
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: ${{ needs.identity.outputs.artifact_name }}
+          path: ${{ runner.temp }}/python-preview
 
-      - name: Set up frozen Extension preview tooling
+      - name: Load transports and validate static extension packages
+        env:
+          PREVIEW_DIR: ${{ runner.temp }}/python-preview
+        run: bash controller/scripts/automation/preview_workflow.sh load-candidate
+
+      - name: Set up the controller's frozen Python tools
         uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f # v4.5
         with:
-          python-version-file: source/.python-version
+          python-version-file: controller/.python-version
           version: 2.28.0
-          cache: true
-          cache-dependency-path: source/pdm.lock
 
-      - name: Install frozen Extension preview tooling
-        working-directory: source
-        run: >-
-          pdm install --no-self --no-default --group extension-preview --frozen-lockfile
+      - name: Install the controller's dependencies
+        working-directory: controller
+        run: pdm install -G app --prod --frozen-lockfile
 
-      - name: Build exact-head Extension wheels and sibling Registry facade
+      - name: Create isolated delivery tool directory
+        run: mkdir -p "$RUNNER_TEMP/preview-pages-tool"
+
+      - name: Recheck the open PR and exact head before publishing packages
         env:
-          PAGES_PROJECT: ${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        working-directory: source
-        run: bash scripts/automation/preview_workflow.sh build-extensions
+          GH_TOKEN: ${{ github.token }}
+        run: bash controller/scripts/automation/github_delivery.sh preview-current
 
-      - name: Build peer transport images without deployment secrets
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          SOURCE_DIRECTORY: ${{ github.workspace }}/source
-        run: bash source/scripts/automation/preview_workflow.sh build-images
-
-      - name: Reverify preview authority before delivery
-        uses: ./.delivery/.github/actions/preview-verify
-        with:
-          github_token: ${{ github.token }}
-          head_sha: ${{ github.event.pull_request.head.sha }}
-          pr_number: ${{ github.event.pull_request.number }}
-
-      - name: Deploy exact-head sibling Registry to isolated Pages branch
+      - name: Deploy exact-head packages to the PR Pages branch
         id: registry
         uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4.0.0
         with:
@@ -112,86 +119,84 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           packageManager: npm
           wranglerVersion: 4.120.0
-          workingDirectory: .extension-preview-registry
+          workingDirectory: ${{ runner.temp }}/preview-pages-tool
           command: >-
-            pages deploy .
-            --project-name=${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}
-            --branch=pr-${{ github.event.pull_request.number }}
-            --commit-hash=${{ github.event.pull_request.head.sha }}
+            pages deploy ${{ runner.temp }}/python-preview/registry
+            --project-name=${{ env.PAGES_PROJECT }}
+            --branch=pr-${{ env.PR_NUMBER }}
+            --commit-hash=${{ env.HEAD_SHA }}
             --commit-dirty=false
 
-      - name: Reverify preview authority before Heroku delivery
-        uses: ./.delivery/.github/actions/preview-verify
-        with:
-          github_token: ${{ github.token }}
-          head_sha: ${{ github.event.pull_request.head.sha }}
-          pr_number: ${{ github.event.pull_request.number }}
+      - name: Recheck the open PR and exact head before deploying apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash controller/scripts/automation/github_delivery.sh preview-current
 
       - name: Deliver preview
         id: delivery
-        uses: ./.delivery/.github/actions/preview-delivery
+        uses: ./controller/.github/actions/preview-delivery
         with:
-          core_database_password: ${{ secrets.CORE_DATABASE_PASSWORD }}
-          extension_registry_url: >-
-            https://pr-${{ github.event.pull_request.number }}.${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}.pages.dev
-          head_sha: ${{ github.event.pull_request.head.sha }}
+          extension_registry_url: https://pr-${{ env.PR_NUMBER }}.${{ env.PAGES_PROJECT }}.pages.dev
+          head_sha: ${{ env.HEAD_SHA }}
           heroku_api_key: ${{ secrets.HEROKU_API_KEY }}
           neon_api_key: ${{ secrets.NEON_API_KEY }}
           neon_project_id: ${{ vars.NEON_PROJECT_ID }}
-          postgrest_database_password: ${{ secrets.POSTGREST_DATABASE_PASSWORD }}
-          jwt_secret: ${{ secrets.JWT_SECRET }}
-          pr_number: ${{ github.event.pull_request.number }}
+          preview_seed: ${{ secrets.PREVIEW_JWT_SEED }}
+          pr_number: ${{ env.PR_NUMBER }}
 
       - name: Report complete or partial candidate delivery
         if: ${{ always() && steps.controller.outcome == 'success' }}
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REGISTRY_RESULT: ${{ steps.registry.outcome }}
           REGISTRY_SNAPSHOT: ${{ steps.registry.outputs.deployment-url }}
           DELIVERY_RESULT: ${{ steps.delivery.outcome }}
-        run: bash .delivery/scripts/automation/preview_workflow.sh summarize
+        run: bash controller/scripts/automation/preview_workflow.sh summarize
 
   cleanup:
     name: impl-py preview cleanup
-    if: >-
-      github.event.action == 'closed' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+    needs: identity
+    if: needs.identity.outputs.operation == 'cleanup'
+    concurrency:
+      group: preview-application-pr-${{ needs.identity.outputs.pull_number }}
+      queue: max
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: preview
+    env:
+      PR_NUMBER: ${{ needs.identity.outputs.pull_number }}
     steps:
-      - name: Checkout trusted cleanup controller
+      - name: Checkout the trusted cleanup controller
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.workflow_sha }}
-          path: .delivery
           persist-credentials: false
 
       - name: Install pinned Heroku CLI
         run: npm install --global heroku@11.8.1
 
-      - name: Verify sibling Registry cleanup identity
+      - name: Recheck the closed internal PR before cleanup
+        id: closed
         env:
-          PAGES_PROJECT: ${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: bash .delivery/scripts/automation/preview_workflow.sh validate-identity
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/automation/preview_workflow.sh verify-closed
 
-      - name: Replace sibling Registry alias with trusted tombstone
+      - name: Replace the PR package alias with a closed page
         uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4.0.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           packageManager: npm
           wranglerVersion: 4.120.0
-          workingDirectory: .delivery/.github/pages-preview-closed
+          workingDirectory: .github/pages-preview-closed
           command: >-
             pages deploy .
-            --project-name=${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}
-            --branch=pr-${{ github.event.pull_request.number }}
+            --project-name=${{ env.PAGES_PROJECT }}
+            --branch=pr-${{ env.PR_NUMBER }}
             --commit-hash=${{ github.workflow_sha }}
             --commit-dirty=false
 
-      - name: Delete exact deterministic apps
+      - name: Delete the two PR apps
+        if: ${{ !cancelled() && steps.closed.outcome == 'success' }}
         env:
           HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: bash .delivery/scripts/automation/preview_workflow.sh cleanup-apps
+        run: bash scripts/automation/preview_workflow.sh cleanup-apps

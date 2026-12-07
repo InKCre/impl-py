@@ -1,15 +1,17 @@
 """Graph persistence within a caller-owned asynchronous transaction."""
 
 from collections.abc import Iterable
+from datetime import datetime
 import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 import sqlmodel
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
-from inkcre_core.schemas.info_base.storage import StorageID
+from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +20,86 @@ from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationM
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+
+
+def _inline_json_text(resolvers: typing.Collection[str], field: str):
+  content = sqlmodel.col(BlockModel.content)
+  # Only interpret inline content belonging to the requested resolver contract.
+  return sqlalchemy.case(
+    (
+      sqlalchemy.and_(
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+        sqlmodel.col(BlockModel.storage).is_(None),
+        sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
+      ),
+      sqlalchemy.cast(content, JSONB)[field].astext,
+    )
+  )
+
+
+def _sha256_text(value):
+  return sqlalchemy.func.encode(
+    sqlalchemy.func.sha256(sqlalchemy.func.convert_to(value, "UTF8")), "hex"
+  )
+
+
+def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
+  content = sqlmodel.col(BlockModel.content)
+  json_content = sqlalchemy.case(
+    (
+      sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
+      sqlalchemy.cast(content, JSONB),
+    )
+  )
+  projected = sqlalchemy.case(
+    (
+      sqlalchemy.and_(
+        sqlmodel.col(BlockModel.resolver).in_(tuple(projected_resolvers)),
+        sqlmodel.col(BlockModel.storage).is_(None),
+        sqlalchemy.func.jsonb_typeof(json_content) == "object",
+      ),
+      sqlalchemy.cast(
+        json_content.op("-")(
+          sqlalchemy.literal(list(ignored_content_keys), type_=ARRAY(sqlalchemy.Text()))
+        ),
+        sqlalchemy.Text,
+      ),
+    ),
+    else_=content,
+  )
+  pointer = sqlalchemy.case(
+    (
+      sqlmodel.col(StorageModel.type) == "postgresql_binary",
+      json_content["blob_id"].astext,
+    )
+  )
+  blob_id = sqlalchemy.case(
+    (
+      sqlalchemy.func.pg_input_is_valid(pointer, "uuid"),
+      sqlalchemy.cast(pointer, UUID),
+    )
+  )
+  revision = sqlalchemy.func.jsonb_build_array(
+    BlockModel.id,
+    BlockModel.resolver,
+    BlockModel.storage,
+    StorageModel.type,
+    projected,
+    sqlalchemy.func.encode(sqlalchemy.func.sha256(StorageBlobModel.data), "hex"),
+  )
+  return (
+    sqlalchemy.select(
+      sqlmodel.col(BlockModel.id).label("id"),
+      _sha256_text(sqlalchemy.cast(revision, sqlalchemy.Text)).label("digest"),
+    )
+    .select_from(BlockModel)
+    .outerjoin(
+      StorageModel, sqlmodel.col(StorageModel.id) == sqlmodel.col(BlockModel.storage)
+    )
+    .outerjoin(StorageBlobModel, sqlmodel.col(StorageBlobModel.id) == blob_id)
+    .where(sqlmodel.col(BlockModel.id).in_(block_ids))
+    .cte("publication_block_digests")
+  )
 
 
 class BlockRepository:
@@ -198,29 +280,30 @@ class BlockRepository:
     self,
     resolvers: typing.Collection[str],
     field: str,
-    values: typing.Collection[str],
+    values: typing.Collection[str] = (),
+    *,
+    prefix: str | None = None,
+    lock: bool = False,
   ) -> tuple[BlockModel, ...]:
-    """Find inline JSON records in a bounded native-identity set."""
-    from sqlalchemy.dialects.postgresql import JSONB
-
-    if not resolvers or not values:
+    """Match exact values or a literal prefix in resolver-owned inline JSON."""
+    if not resolvers or (not values and prefix is None):
       return ()
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(BlockModel)
-        .where(
-          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
-          sqlalchemy.case(
-            (
-              sqlalchemy.func.pg_input_is_valid(BlockModel.content, "jsonb"),
-              sqlalchemy.cast(BlockModel.content, JSONB)[field].astext,
-            )
-          ).in_(tuple(values)),
-          sqlmodel.col(BlockModel.storage).is_(None),
-        )
-        .order_by(sqlmodel.col(BlockModel.id))
-      )
+    value = _inline_json_text(resolvers, field)
+    matches: list[sqlalchemy.ColumnElement[bool]] = (
+      [value.in_(tuple(values))] if values else []
     )
+    if prefix is not None:
+      matches.append(value.startswith(prefix, autoescape=True))
+    statement = (
+      sqlmodel.select(BlockModel)
+      .where(
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), sqlalchemy.or_(*matches)
+      )
+      .order_by(sqlmodel.col(BlockModel.id))
+    )
+    if lock:
+      statement = statement.with_for_update()
+    return tuple(await self._session.scalars(statement))
 
   async def acquire_transaction_lock(self, namespace: str, *, shared: bool = False) -> None:
     """Serialize an owning use case until its surrounding transaction ends."""
@@ -359,6 +442,7 @@ class RelationRepository:
     *,
     to_ids: typing.Collection[BlockID] | None = None,
     content: str | None = None,
+    content_prefix: str | None = None,
     lock: bool = False,
   ) -> tuple[RelationModel, ...]:
     if not block_ids:
@@ -370,9 +454,193 @@ class RelationRepository:
       statement = statement.where(sqlmodel.col(RelationModel.to_).in_(tuple(to_ids)))
     if content is not None:
       statement = statement.where(RelationModel.content == content)
+    if content_prefix is not None:
+      statement = statement.where(
+        sqlmodel.col(RelationModel.content).startswith(content_prefix, autoescape=True)
+      )
     if lock:
       statement = statement.order_by(sqlmodel.col(RelationModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
+
+  async def get_outgoing_blocks(
+    self,
+    from_ids: typing.Collection[BlockID],
+    content: str,
+    *,
+    target_field: tuple[typing.Collection[str], str, typing.Collection[str]] | None = None,
+    lock: bool = False,
+  ) -> tuple[tuple[RelationModel, BlockModel], ...]:
+    """Read outgoing edges with their targets, optionally matching inline JSON values."""
+    if not from_ids:
+      return ()
+    statement = (
+      sqlmodel.select(BlockModel, RelationModel)
+      .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
+      .where(
+        sqlmodel.col(RelationModel.from_).in_(tuple(from_ids)),
+        RelationModel.content == content,
+      )
+    )
+    if target_field is not None:
+      resolvers, field, values = target_field
+      # Large multiget requests still use a single bind parameter for their hrefs.
+      target_values = sqlalchemy.literal(list(values), type_=ARRAY(sqlalchemy.Text()))
+      statement = statement.where(
+        _inline_json_text(resolvers, field) == sqlalchemy.any_(target_values)
+      )
+    if lock:
+      statement = statement.order_by(
+        sqlmodel.col(BlockModel.id), sqlmodel.col(RelationModel.id)
+      ).with_for_update()
+    return tuple((link, block) for block, link in await self._session.execute(statement))
+
+  async def max_outgoing_block_update(
+    self, from_id: BlockID, content: str
+  ) -> datetime | None:
+    """Return the latest target update without transferring any target content."""
+    statement = (
+      sqlalchemy.select(sqlalchemy.func.max(sqlmodel.col(BlockModel.updated_at)))
+      .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
+      .where(
+        sqlmodel.col(RelationModel.from_) == from_id,
+        sqlmodel.col(RelationModel.content) == content,
+      )
+    )
+    return await self._session.scalar(statement)
+
+  async def publication_digests(
+    self,
+    collection_ids: typing.Collection[BlockID],
+    *,
+    membership: str,
+    property_prefix: str,
+    projected_resolvers: typing.Collection[str],
+    ignored_content_keys: typing.Collection[str] = (),
+  ) -> dict[BlockID, str]:
+    """Return a digest of each set of members and their immediate property dependencies.
+
+    Inline JSON of selected resolvers may omit producer-owned metadata. For a
+    database-backed pointer, include current blob bytes even if the pointer is unchanged.
+    The caller owns collection attributes and snapshot consistency.
+    """
+    if not collection_ids:
+      return {}
+    requested = sqlalchemy.select(
+      sqlalchemy.func.unnest(
+        sqlalchemy.literal(list(set(collection_ids)), type_=ARRAY(sqlalchemy.Integer()))
+      ).label("id")
+    ).cte("publication_collections")
+    members = (
+      sqlalchemy.select(
+        sqlmodel.col(RelationModel.from_).label("collection_id"),
+        sqlmodel.col(RelationModel.to_).label("block_id"),
+        sqlmodel.col(RelationModel.id).label("relation_id"),
+      )
+      .where(
+        sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(requested.c.id)),
+        sqlmodel.col(RelationModel.content) == membership,
+      )
+      .cte("publication_members")
+    )
+    properties = (
+      sqlalchemy.select(
+        sqlmodel.col(RelationModel.from_).label("member_id"),
+        sqlmodel.col(RelationModel.to_).label("target_id"),
+        sqlmodel.col(RelationModel.id).label("relation_id"),
+        sqlmodel.col(RelationModel.content).label("content"),
+      )
+      .where(
+        sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(members.c.block_id)),
+        sqlmodel.col(RelationModel.content).startswith(property_prefix, autoescape=True),
+      )
+      .cte("publication_properties")
+    )
+    block_ids = sqlalchemy.select(members.c.block_id).union(
+      sqlalchemy.select(properties.c.target_id)
+    )
+    blocks = _publication_block_digests(
+      block_ids, projected_resolvers, ignored_content_keys
+    )
+    edge = sqlalchemy.func.jsonb_build_array(
+      properties.c.member_id, properties.c.content, properties.c.target_id, blocks.c.digest
+    )
+    members_with_digests = sqlalchemy.select(
+      members.c.collection_id,
+      sqlalchemy.literal(0).label("kind"),
+      members.c.relation_id,
+      blocks.c.digest,
+    ).join(blocks, blocks.c.id == members.c.block_id)
+    properties_with_digests = (
+      sqlalchemy.select(
+        members.c.collection_id,
+        sqlalchemy.literal(1).label("kind"),
+        properties.c.relation_id,
+        _sha256_text(sqlalchemy.cast(edge, sqlalchemy.Text)).label("digest"),
+      )
+      .join(properties, properties.c.member_id == members.c.block_id)
+      .join(blocks, blocks.c.id == properties.c.target_id)
+    )
+    dependencies = members_with_digests.union_all(properties_with_digests).subquery()
+    fingerprints = (
+      sqlalchemy.select(
+        dependencies.c.collection_id,
+        sqlalchemy.func.string_agg(
+          dependencies.c.digest,
+          aggregate_order_by(
+            sqlalchemy.literal(""), dependencies.c.kind, dependencies.c.relation_id
+          ),
+        ).label("hashes"),
+      )
+      .group_by(dependencies.c.collection_id)
+      .subquery()
+    )
+    statement = sqlalchemy.select(
+      requested.c.id,
+      _sha256_text(sqlalchemy.func.coalesce(fingerprints.c.hashes, "")),
+    ).outerjoin(fingerprints, fingerprints.c.collection_id == requested.c.id)
+    return {
+      collection_id: digest
+      for collection_id, digest in await self._session.execute(statement)
+    }
+
+  async def has_member_migration_or_external_link(
+    self,
+    from_id: BlockID,
+    membership: str,
+    *,
+    legacy_resolvers: typing.Collection[str],
+    link_prefix: str,
+    link_match: tuple[str, str],
+  ) -> bool:
+    """Check for legacy members or matching links that point outside the membership."""
+    members = (
+      sqlmodel.select(sqlmodel.col(RelationModel.to_).label("id"))
+      .where(RelationModel.from_ == from_id, RelationModel.content == membership)
+      .cte("members")
+    )
+    member_ids = sqlalchemy.select(members.c.id)
+    legacy = sqlmodel.select(BlockModel.id).where(
+      sqlmodel.col(BlockModel.id).in_(member_ids),
+      sqlmodel.col(BlockModel.resolver).in_(tuple(legacy_resolvers)),
+    )
+    content = sqlmodel.col(RelationModel.content)
+    payload = sqlalchemy.case(
+      (
+        content.startswith(link_prefix, autoescape=True),
+        sqlalchemy.func.substr(content, len(link_prefix) + 1),
+      )
+    )
+    field, value = link_match
+    external = sqlmodel.select(RelationModel.id).where(
+      sqlmodel.col(RelationModel.from_).in_(member_ids),
+      sqlmodel.col(RelationModel.to_).not_in(member_ids),
+      sqlalchemy.cast(payload, JSONB)[field].astext == value,
+    )
+    return bool(
+      await self._session.scalar(
+        sqlalchemy.select(sqlalchemy.or_(legacy.exists(), external.exists()))
+      )
+    )
 
   async def save(self, relation: RelationModel) -> None:
     self._session.add(relation)

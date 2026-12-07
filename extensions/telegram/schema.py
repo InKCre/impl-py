@@ -31,6 +31,21 @@ class TelegramSourceConfig(pydantic.BaseModel):
   )
   bound_user_id: int = pydantic.Field(gt=0)
   download_attachments: bool = False
+  mode: typing.Literal["polling", "webhook"] = "polling"
+  webhook_secret: str | None = pydantic.Field(
+    default=None,
+    min_length=1,
+    max_length=256,
+    pattern=r"^[A-Za-z0-9_-]+$",
+    repr=False,
+    json_schema_extra={"format": "password"},
+  )
+
+  @pydantic.model_validator(mode="after")
+  def require_webhook_secret(self) -> TelegramSourceConfig:
+    if self.mode == "webhook" and self.webhook_secret is None:
+      raise ValueError("webhook mode requires webhook_secret")
+    return self
 
 
 class TelegramSourceState(pydantic.BaseModel):
@@ -38,6 +53,8 @@ class TelegramSourceState(pydantic.BaseModel):
 
   bot_id: int | None = pydantic.Field(default=None, gt=0)
   last_update_id: int | None = pydantic.Field(default=None, ge=0)
+  polling_updated_at: int | None = None
+  recent_updates: dict[int, int] = pydantic.Field(default_factory=dict)
 
   @pydantic.model_validator(mode="after")
   def require_bot_scoped_cursor(self) -> TelegramSourceState:

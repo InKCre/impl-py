@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import datetime
 import logging
@@ -23,6 +24,7 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceDiagnostic,
   LexicalMaintenanceOptions,
   LexicalMaintenanceReport,
+  LexicalProjectionCoverage,
   LexicalRetrievalMatch,
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
@@ -51,6 +53,7 @@ class _ProjectionUnavailable(Exception):
 @dataclass(frozen=True)
 class _Projection:
   block: int
+  block_updated_at: datetime.datetime
   label: str
   text: str | None
 
@@ -61,6 +64,7 @@ class _ReportBuilder:
   indexed: int = 0
   unavailable: int = 0
   failed: int = 0
+  deferred: int = 0
   diagnostics: list[LexicalMaintenanceDiagnostic] | None = None
 
   def __post_init__(self) -> None:
@@ -82,12 +86,17 @@ class _ReportBuilder:
         LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason)
       )
 
-  def build(self) -> LexicalMaintenanceReport:
+  def build(
+    self, next_after_block: int | None, rebuild_cutoff: datetime.datetime | None
+  ) -> LexicalMaintenanceReport:
     return LexicalMaintenanceReport(
       indexed=self.indexed,
       unavailable=self.unavailable,
       failed=self.failed,
+      deferred=self.deferred,
       diagnostics=tuple(self.diagnostics or ()),
+      next_after_block=next_after_block,
+      rebuild_cutoff=rebuild_cutoff,
     )
 
 
@@ -150,13 +159,28 @@ class LexicalRetrievalManager:
     )
 
   @classmethod
+  async def projection_coverage(
+    cls, filters: BlockQueryFilters | None = None
+  ) -> LexicalProjectionCoverage:
+    async with lexical_uow() as repository:
+      return await repository.projection_coverage(filters)
+
+  @classmethod
+  async def has_missing_or_stale_projection(cls) -> bool:
+    async with lexical_uow() as repository:
+      return await repository.has_missing_or_stale_projection()
+
+  @classmethod
   async def maintain(
     cls,
     options: LexicalMaintenanceOptions | None = None,
+    *,
+    materialize_missing: bool = True,
   ) -> LexicalMaintenanceReport:
     return await cls._maintain(
       options or LexicalMaintenanceOptions(),
       rebuild_cutoff=None,
+      materialize_missing=materialize_missing,
     )
 
   @classmethod
@@ -164,12 +188,14 @@ class LexicalRetrievalManager:
     cls,
     options: LexicalMaintenanceOptions | None = None,
   ) -> LexicalMaintenanceReport:
-    async with lexical_uow() as repository:
-      cutoff = await repository.database_now()
-    return await cls._maintain(
-      options or LexicalMaintenanceOptions(),
-      rebuild_cutoff=cutoff,
-    )
+    options = options or LexicalMaintenanceOptions()
+    cutoff = options.rebuild_cutoff
+    if cutoff is None:
+      if options.after_block:
+        raise ValueError("A rebuild continuation requires its original cutoff")
+      async with lexical_uow() as repository:
+        cutoff = await repository.database_now()
+    return await cls._maintain(options, rebuild_cutoff=cutoff, materialize_missing=True)
 
   @classmethod
   async def _maintain(
@@ -177,9 +203,10 @@ class LexicalRetrievalManager:
     options: LexicalMaintenanceOptions,
     *,
     rebuild_cutoff: datetime.datetime | None,
+    materialize_missing: bool,
   ) -> LexicalMaintenanceReport:
     report = _ReportBuilder(options.diagnostic_limit)
-    cursor = 0
+    cursor = options.after_block
     processed = 0
     while processed < options.max_records:
       async with lexical_uow() as repository:
@@ -194,7 +221,10 @@ class LexicalRetrievalManager:
         block_id = typing.cast(int, block.id)
         processed += 1
         try:
-          projections.append(await cls._project(block))
+          async with asyncio.timeout(None if materialize_missing else 5):
+            projections.append(
+              await cls._project(block, materialize_missing=materialize_missing)
+            )
         except _ProjectionUnavailable as error:
           report.record(block_id, "unavailable", str(error))
         except Exception as error:
@@ -203,15 +233,17 @@ class LexicalRetrievalManager:
       if projections:
         try:
           async with lexical_uow() as repository:
-            await repository.upsert(
+            indexed = await repository.upsert(
               [
                 {
                   "block": projection.block,
+                  "projected_block_updated_at": projection.block_updated_at,
                   "label": projection.label,
                   "text": projection.text,
                 }
                 for projection in projections
-              ]
+              ],
+              replace_current=materialize_missing,
             )
         except Exception as error:
           logger.exception(
@@ -221,20 +253,25 @@ class LexicalRetrievalManager:
           for projection in projections:
             report.record(projection.block, "failed", type(error).__name__)
         else:
-          report.indexed += len(projections)
+          report.indexed += indexed
+          report.deferred += len(projections) - indexed
       if exhausted:
-        break
-    return report.build()
+        return report.build(None, rebuild_cutoff)
+    return report.build(cursor, rebuild_cutoff)
 
   @classmethod
-  async def _project(cls, block: BlockModel) -> _Projection:
+  async def _project(
+    cls, block: BlockModel, *, materialize_missing: bool = True
+  ) -> _Projection:
     block_id = block.id
     if block_id is None:
       raise RuntimeError("Persisted lexical candidate is missing its ID")
     try:
       resolver = ResolverManager.get(block)
       label = await resolver.get_label()
-      text = await resolver.get_text(context="lexical", materialize_missing=True)
+      text = await resolver.get_text(
+        context="lexical", materialize_missing=materialize_missing
+      )
     except UnknownResolverError as error:
       raise _ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:
@@ -243,7 +280,7 @@ class LexicalRetrievalManager:
     normalized_text = text.strip() if text is not None and text.strip() else None
     if not normalized_label:
       raise _ProjectionUnavailable("empty_label")
-    return _Projection(block_id, normalized_label, normalized_text)
+    return _Projection(block_id, block.updated_at, normalized_label, normalized_text)
 
   @staticmethod
   def _excerpt(label: str, text: str | None, query: str) -> str:

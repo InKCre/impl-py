@@ -41,7 +41,7 @@ freezing a model Tool sequence.
 
 ## Start Without IDs
 
-The eight tools are `meta_discover`, `query`, `open_entities`, `read_blocks`, `expand_entities`, `find_path`,
+The evidence tools are `meta_discover`, `query`, `open_entities`, `read_blocks`, `expand_entities`, `find_path`,
 `resolver_methods`, `invoke_resolver_methods`. There are no old-name aliases: refresh client tool snapshots after upgrading.
 Sink type, endpoint and Resource URIs are unchanged.
 
@@ -94,6 +94,43 @@ Bearer PAT 接受调用。执行 Peer 需要加载对应 Source 扩展。
 
 库外命中在 `source_results` 中返回预览和来源定位。要只查选定来源，传入 `"include_info_base": false`。
 调用立即查询来源，收集和写入 info-base 仍走各自的流程。
+
+## System resources and keyword index maintenance
+
+Pass `collection="sources"` to `system_resources` to find a Source ID. For a Telegram Source, read its
+bound user, attachment setting, pinned bot ID and last update ID where present. To inspect the latest collection
+Jobs for Source 17, use:
+
+```json
+{"collection":"jobs","job_filters":{"source":17,"type":"core.source.collect.v1"},"limit":10}
+```
+
+Use `{"collection":"jobs","id":"19"}` for an exact Job. For lists, pass `next_cursor` unchanged with the same
+collection and filters. Pages contain at most 100 rows. The other collections are `crons`, `peers`,
+`extensions`, `sinks`, `agents`, `ai_models` and `embedding_profiles`. Registered Source code, an active Peer
+lease, an enabled Sink or Extension selection, and a running instance are different facts.
+
+Resource reads work with the existing PAT. They expose allowlisted operational fields. Raw config, generic Job
+payload/state, free-text provider errors, and credentials are omitted. For Telegram, Job counts and diagnostic scopes
+are available. Use the deployment's administrative diagnostics for full logs.
+
+An empty local lexical search reports `lexical_index_coverage` for the same Block filters. Its `missing` and
+`stale` indicate potential gaps, or `null` means the check was unavailable. Call `lexical_index_status` for
+global coverage and the most recent, pending and running Jobs for manual maintenance, rebuild and automatic
+maintenance. Some Resolvers cannot produce a projection. The queries only report coverage and Job state.
+
+Clients with the existing Sink PAT can submit bounded batches. Use
+`submit_lexical_maintenance(operation="maintain")` for missing or stale records. `operation="rebuild"` also
+refreshes existing records. Both operations may fetch external content. The returned Job starts as pending.
+`job_type_installed` confirms that the type exists in the database. If it is installed and the Job stays
+pending, check that a capable Core worker is online. When it is missing, check Core bootstrap before resubmitting.
+
+Poll `system_resources` with the returned Job ID. A finished Job's counters and diagnostics describe that
+batch, including failed or unavailable projections. A failed, timed-out or aborted Job reports a separate
+failure code. Use its ID in the worker logs for full diagnostics. If the finished report contains an integer
+`next_after_block`, submit the same operation with `continue_from_job` set to that Job's ID. Upgrade every
+Core worker that executes lexical Jobs before submitting continuation batches. Start a fresh maintenance pass
+to retry previously unavailable records after addressing the underlying problem.
 
 ## Diagnostics
 

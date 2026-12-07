@@ -4,6 +4,93 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.15.1 - 2026-12-05
+
+### Changed
+
+- 官方 Demo 自动部署经过验证的主线镜像。Core 正式版本由 Version PR 选择渠道，发布固定版本制品后在同一次发行中更新该渠道。 (#demo-release)
+
+### Fixed
+
+- 插件来源不可达时，Core 继续冷启动并恢复其余可用插件，同时保留失败插件的原安装选择和启用意图。 (#extension-cold-start)
+
+
+## 0.15.0 - 2026-12-03
+
+### Added
+
+- Host SDK 0.3.11 支持在同一图事务内批量读取发布关系及其 PostgreSQL 内容依赖的摘要，供 CalDAV 检查集合是否变化。 (#publication-graph-digests)
+
+
+## 0.14.1 - 2026-12-03
+
+### Fixed
+
+- 读取 PostgreSQL 流量计数时跳过已断开的驱动连接，保留连接池原有的失效和恢复行为。 (#database-traffic-disconnect)
+
+
+## 0.14.0 - 2026-12-03
+
+### Added
+
+- Linux 上的 Python Core 可通过现有 OTLP 指标查看各类 HTTP 请求、后台 Job 和运行时任务从 PostgreSQL 收到的 TCP 字节。 (#database-traffic)
+
+
+## 0.13.0 - 2026-12-03
+
+### Added
+
+- MCP Sink 增加系统资源只读诊断和词法索引任务状态。现有 Sink PAT 可提交分批维护或重建任务。词法任务报告返回分批续跑位置，重建续跑沿用首批的时间截点。 (#mcp-resource-and-index-maintenance)
+
+### Fixed
+
+- 词法索引可在 Python Peer 启动后自动分批推进。维护与重建报告续跑位置和覆盖情况，并以 Block 版本避免把并发编辑前的旧内容索引为当前文本。 (#lexical-lifecycle)
+
+
+## 0.12.0 - 2026-12-02
+
+### Added
+
+- 图关系读取支持在 PostgreSQL 内检查成员的旧格式和指向集合外的引用。 (#dav-member-repair-probe)
+- 支持从发布者的 GitHub Release 安装并恢复选定的 Python 扩展，同时保留已有 Registry 选择。 (#github-extension-distribution)
+
+### Changed
+
+- Source 开发指南对齐当前锚点创建时机及采集扩展按用途写入 Source 关系的合同。 (#source-anchor-guide)
+
+
+## 0.11.0 - 2026-12-02
+
+### Added
+
+- Host SDK 0.3.9 提供按 inline JSON 字段查找 Block、按成员关系读取目标和聚合更新时间的图事务查询，支持 CalDAV 按请求读取。 (#caldav-scoped-graph)
+- 新增可独立构建的 inkcre_core SDK，显式绑定数据库与 Peer 执行上下文；服务保留环境、HTTP、调度和安装装配，旧扩展导入继续兼容。 (#core-app-separation)
+- Host SDK 0.3.6 支持在图写入事务中一并提交扩展 Job，供启用 Nextcloud 回写的 CalDAV 使用。 (#graph-job-admission)
+- Python Peer 可以把采集内容归档到私有 IPFS 节点。扩展可以在 Peer 启用时登记可写存储。 (#ipfs-google-drive-storage)
+- MCP Sink 新增四类只读 `meta_discover`（本 Peer Resolver identities、Source/Storage 类型目录和 Storage IDs）及双分支 `query`：支持文本检索前 exact resolver/storage AND 过滤，以及不依赖检索索引的有界 Block keyset 查询。统一八个工具名去掉 `inkcre_` 前缀、`recall` 改为 `query`，无旧名 alias；升级后需刷新 Client tools。新增 Storage/Block seek 索引迁移，大库需安排索引构建维护窗口。 (#mcp-discovery)
+- 统一可观测性记录与查询：默认写入内置信息库，可选择 Loki 双向后端；提供精确 Peer 查询/摄取能力、Job 生命周期和操作摘要，并明确外部故障、历史范围与资源关闭责任。 (#observability-unification)
+- Python Peer 可以将采集的二进制内容保存到 SFTP 目录，并通过 Block 指针读取这些内容。 (#sftp-storage)
+- 新建 Source 时自动生成 info-base 锚点。MCP 可从锚点发现并显式检索支持该能力的 Source，也可为词法查询选择库外来源。 (#source-anchor-search)
+- Source 可以使用 S3 兼容对象存储和 WebDAV 保存二进制内容。Python SDK 可创建、读取、更新和删除这些内容，同一部署的 TypeScript Peer 可按 Block 指针读取。 (#writable-storages)
+- 新增独立的 `aliyun_oss` 可写存储类型，支持把不可变字节对象写入阿里云 OSS 的私有前缀。 (#234)
+
+### Changed
+
+- 统一使用 App 表示应用、Peer 表示参与运行的实例；Web 部署和开发种子的默认展示名改为 web 与 web-development，保持 Peer UUID 与协议身份不变，并更新部署和扩展连接说明。 (#app-peer-naming)
+- 补齐独立 Python SDK 的使用入口，修正工作树联调、数据库验证和观测后端的说明。 (#documentation-entry)
+- Python 服务统一由 run.py 启动和执行进程重启。HTTP 请求 DEBUG 日志省略查询参数。Core 统一排空可观测性队列并关闭导出器，移除已停用的 Logtail 写入器及旧 PostgreSQL 日志队列。 (#python-process-owner)
+
+### Fixed
+
+- 修复远端开发镜像缺少 SDK 源码与 LICENSE 的构建输入，固定 PDM 安装器的兼容依赖；构建失败时保留两个输出流中的原因并遮盖凭据。 (#browser-collection-runtime)
+- 允许扩展按 ID 批量读取并锁定 Block，避免 CalDAV 为每个属性分别请求数据库。 (#caldav-dependency-batches)
+- 启用 CalDAV 的 Python Peer 提供标准 `/.well-known/caldav` 发现入口，客户端可通过域名完成账户发现。 (#caldav-discovery)
+- Core 候选与发行镜像使用同一套数据库契约导出与恢复；构建使用隔离 PostgreSQL，切换源码版本时保留基础镜像缓存。 (#cross-repository-candidate)
+- 恢复 Python Peer 对 Local Files 扩展的启用，区分 Registry 扩展名和 Python 入口点名称。 (#python-package-identity)
+- 提高 PDF、HTTP 与 CA 证书依赖的安全版本下限，并移除 Uvicorn 访问日志的查询参数，避免记录 OAuth 回调凭据。 (#python-runtime-hardening)
+- Core 容器在等待数据库和恢复启用的精确扩展版本期间即可响应健康探测，启动完成后再接收业务请求。 (#241)
+
+
 ## 0.10.0 - 2026-10-27
 
 ### Added

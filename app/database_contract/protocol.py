@@ -18,6 +18,17 @@ PROTOCOL_DOCUMENT_FORMAT = 1
 POSTGREST_OCTET_STREAM_TYPE = f'{PROTOCOL_SCHEMA}."application/octet-stream"'
 
 PROTOCOL_FUNCTIONS: dict[str, dict[str, object]] = {
+  "patch_extension_installation": {
+    "arguments": [
+      {"name": "p_name", "type": {"kind": "string"}},
+      {"name": "p_peer_id", "type": {"kind": "string", "format": "uuid"}},
+      {"name": "p_patch", "type": {"kind": "json", "database_type": "jsonb"}},
+      {"name": "p_expected", "type": {"kind": "json", "database_type": "jsonb"}},
+    ],
+    "returns": {"kind": "json", "database_type": "jsonb"},
+    "returns_set": False,
+    "volatility": "volatile",
+  },
   "create_storage_blob": {
     "arguments": [
       {

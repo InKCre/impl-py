@@ -2,9 +2,6 @@ name: Heroku preview delivery
 description: Release and probe prebuilt process images for one deterministic preview
 
 inputs:
-  core_database_password:
-    description: Preview native runtime role password
-    required: true
   head_sha:
     description: Exact pull request head commit to deploy
     required: true
@@ -14,17 +11,14 @@ inputs:
   heroku_api_key:
     description: Heroku authorization for preview app lifecycle
     required: true
-  jwt_secret:
-    description: Repository signing secret shared by canonical deployments
+  preview_seed:
+    description: Preview-only seed for per-PR signing and database role credentials
     required: true
   neon_api_key:
     description: Neon authorization for resolving the preview connection
     required: true
   neon_project_id:
     description: Neon project containing preview branches
-    required: true
-  postgrest_database_password:
-    description: Preview PostgREST authenticator role password
     required: true
   pr_number:
     description: Pull request number
@@ -36,6 +30,14 @@ runs:
     - name: Install pinned deployment CLIs
       shell: bash
       run: npm install --global heroku@11.8.1
+
+    - name: Derive stable credentials for this PR only
+      id: credentials
+      shell: bash
+      env:
+        PREVIEW_SEED: ${{ inputs.preview_seed }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+      run: bash "$GITHUB_ACTION_PATH/../../../scripts/automation/preview_delivery.sh" credentials
 
     - name: Resolve exact matching Neon preview branch
       id: neon
@@ -50,7 +52,6 @@ runs:
       shell: bash
       env:
         BRANCH_ID: ${{ steps.neon.outputs.branch_id }}
-        HEAD_SHA: ${{ inputs.head_sha }}
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.migration_database_url }}
         NEON_API_KEY: ${{ inputs.neon_api_key }}
         NEON_PROJECT_ID: ${{ inputs.neon_project_id }}
@@ -60,10 +61,10 @@ runs:
       id: database
       shell: bash
       env:
-        CORE_DATABASE_PASSWORD: ${{ inputs.core_database_password }}
+        CORE_DATABASE_PASSWORD: ${{ steps.credentials.outputs.core_database_password }}
         HEAD_SHA: ${{ inputs.head_sha }}
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.migration_database_url }}
-        POSTGREST_DATABASE_PASSWORD: ${{ inputs.postgrest_database_password }}
+        POSTGREST_DATABASE_PASSWORD: ${{ steps.credentials.outputs.postgrest_database_password }}
         SOURCE_DATABASE_URL: ${{ steps.neon.outputs.runtime_database_url }}
       run: bash "$GITHUB_ACTION_PATH/../../../scripts/automation/preview_delivery.sh" converge-database
 
@@ -85,7 +86,7 @@ runs:
         HAS_POSTGREST_RELEASE: ${{ steps.heroku.outputs.has_postgrest_release }}
         HEAD_SHA: ${{ inputs.head_sha }}
         HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
-        JWT_SECRET: ${{ inputs.jwt_secret }}
+        JWT_SECRET: ${{ steps.credentials.outputs.jwt_secret }}
         PR_NUMBER: ${{ inputs.pr_number }}
         POSTGREST_APP_NAME: ${{ steps.heroku.outputs.postgrest_app_name }}
         POSTGREST_DATABASE_URL: ${{ steps.database.outputs.postgrest_database_url }}
@@ -96,7 +97,6 @@ runs:
       shell: bash
       env:
         DATABASE_URL: ${{ steps.database.outputs.runtime_database_url }}
-        HEAD_SHA: ${{ inputs.head_sha }}
         PR_NUMBER: ${{ inputs.pr_number }}
         WEB_URL: ${{ steps.heroku.outputs.web_url }}
       run: bash "$GITHUB_ACTION_PATH/../../../scripts/automation/preview_delivery.sh" advertise
@@ -106,8 +106,8 @@ runs:
       shell: bash
       env:
         APP_NAME: ${{ steps.heroku.outputs.app_name }}
-        HEAD_SHA: ${{ inputs.head_sha }}
         HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        JWT_SECRET: ${{ steps.credentials.outputs.jwt_secret }}
         POSTGREST_APP_NAME: ${{ steps.heroku.outputs.postgrest_app_name }}
         POSTGREST_URL: ${{ steps.heroku.outputs.postgrest_url }}
         WEB_URL: ${{ steps.heroku.outputs.web_url }}

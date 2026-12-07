@@ -1,5 +1,6 @@
 """Session-bound durable Job catalog, claim and terminal writes."""
 
+import datetime
 import typing
 
 import sqlalchemy
@@ -34,6 +35,19 @@ class JobRepository:
   async def get_type(self, type_: str) -> JobTypeModel | None:
     return await self._session.get(JobTypeModel, type_)
 
+  async def try_admission_lock(self, name: str) -> bool:
+    return bool(
+      await self._session.scalar(
+        sqlalchemy.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
+        {"name": name},
+      )
+    )
+
+  async def database_now(self) -> datetime.datetime:
+    return (
+      await self._session.execute(sqlmodel.select(sqlalchemy.func.current_timestamp()))
+    ).scalar_one()
+
   async def create(self, job: JobModel) -> JobModel:
     self._session.add(job)
     await self._session.flush()
@@ -52,7 +66,13 @@ class JobRepository:
     return rows, rows[-1].id if more else None
 
   async def list_jobs(
-    self, *, limit: int, cursor: int | None, type_: str | None, status: JobStatus | None
+    self,
+    *,
+    limit: int,
+    cursor: int | None,
+    type_: str | None,
+    status: JobStatus | None,
+    source: int | None = None,
   ):
     statement = sqlmodel.select(JobModel).order_by(sqlmodel.col(JobModel.id).desc())
     if cursor is not None:
@@ -61,6 +81,9 @@ class JobRepository:
       statement = statement.where(JobModel.type == type_)
     if status is not None:
       statement = statement.where(JobModel.status == status)
+    if source is not None:
+      parameters = typing.cast(typing.Any, JobModel.parameters)
+      statement = statement.where(parameters.contains({"source": source}))
     rows = list((await self._session.scalars(statement.limit(limit + 1))).all())
     more = len(rows) > limit
     rows = rows[:limit]

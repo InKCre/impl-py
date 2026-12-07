@@ -70,17 +70,22 @@ runs:
         REQUIRE_EXISTING_APPS: "true"
       run: bash scripts/automation/production_delivery.sh resolve-apps
 
-    - name: Require the live database to satisfy the candidate contract already
-      if: inputs.maintenance_window != 'true'
+    - name: Apply the database contract during maintenance
+      if: inputs.maintenance_window == 'true'
       shell: bash
       env:
+        APP_NAME: ${{ steps.heroku.outputs.app_name }}
+        POSTGREST_APP_NAME: ${{ steps.heroku.outputs.postgrest_app_name }}
+        HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        CORE_DATABASE_PASSWORD: ${{ inputs.core_database_password }}
         HEAD_SHA: ${{ inputs.head_sha }}
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
+        POSTGREST_DATABASE_PASSWORD: ${{ inputs.postgrest_database_password }}
       run: |
-        docker run --rm --env MIGRATION_DATABASE_URL "inkcre-production-web:$HEAD_SHA" \
-          python scripts/container.py db ready --profile runtime --json
+        bash scripts/automation/production_delivery.sh require-stopped-apps
+        bash scripts/automation/production_delivery.sh migrate-database
 
-    - name: Converge the production database contract
+    - name: Verify the database contract and prepare runtime connections
       id: database
       shell: bash
       env:
@@ -89,7 +94,7 @@ runs:
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
         POOLED_OWNER_DATABASE_URL: ${{ steps.neon.outputs.pooled_owner_database_url }}
         POSTGREST_DATABASE_PASSWORD: ${{ inputs.postgrest_database_password }}
-      run: bash scripts/automation/production_delivery.sh converge-database
+      run: bash scripts/automation/production_delivery.sh prepare-database
 
     - name: Push and release canonical peer processes
       id: release

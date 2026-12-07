@@ -48,20 +48,17 @@ production、missing/unknown identity 均拒绝。Development seed只含 fixed p
 checks、trigger helpers 与其他 non-protocol mechanics。Internal helper 不得为了让 peer EXECUTE 而泄漏进 public
 schema。
 
-Current admitted application relations包括 blocks/relations、extensions、
-`extension_peer_participations`、sources/jobs、storage catalog、
+当前协议关系包括 blocks/relations、extensions、sources/jobs、storage catalog、
 `storage_blobs` 与 embeddings。`storage_blobs` 是 PostgreSQL binary storage 的 bytes backing relation，不是
 storage type、block kind 或 MIME authority。
 
-`extensions` owns shared Extension identity, config, and producer-owned state. A row in
-`extension_peer_participations` owns one Peer’s exact native distribution/version, enabled intent,
-and config schema for that exact selection. The v2 migration snapshots the former deployment-wide
-version, enabled-peer array, and config schema privately, then creates unresolved exact-version
-participations for the old enabled peers. Their config schema remains only in the private snapshot
-until a Host resolves the exact Distribution and version. The old `set_extension_peer_enabled` RPC
-and global Extension version/enable/schema columns are removed. Both native `inkcre_core` and
-authenticated PostgREST Peers can read and update the shared state object; anonymous callers cannot.
-Participation writes use the authenticated peer role under the same JWT boundary.
+`extensions` 按插件名保存共享配置、业务状态和以 Peer UUID 索引的 `installations`。
+已准入的原生与 PostgREST Peer 用 `patch_extension_installation` 修改一项选择。
+数据库把预期值比较和目标项更新放在同一个事务内。宿主使用同一个接口写来源、版本、启用意图和对应的编辑 schema。
+
+升级前暂停旧宿主并备份数据库。迁移保留原插件行和每个 Peer 的选择，替换旧参与表，刷新 PostgREST schema，
+然后启动支持 `extension-installations-v1` 的宿主。迁移的降级会把当前选择重新展开为旧参与表。
+插件业务数据的版本回退按相应插件的操作说明处理。
 
 ## PostgreSQL Binary Storage Protocol
 
@@ -161,6 +158,34 @@ Block 保存相对于实例地址的 UUID 指针。轮换凭据可编辑原实�
 - `timeout` 默认 30 秒，`max_bytes` 默认 64 MiB 并同时约束读写。存储目录中的 UUID 子目录供 InkCre
   管理。连接中断可能留下 `.inkcre-stage-*` 或 `.inkcre-delete-*` 目录，确认对应传输结束后可清理。
   备份需覆盖数据库和附件目录。
+
+## 阿里云 OSS 对象存储
+
+切换到含此驱动的服务版本前，用该版本运行 `db reconcile-builtins` 登记 `aliyun_oss`。通过已认证的
+`/storages?select=id` 创建实例，再把返回的 ID 填入 Source 的存储配置。
+
+```json
+{
+  "type": "aliyun_oss",
+  "nickname": "OSS 附件",
+  "config": {
+    "bucket": "my-private-bucket",
+    "region": "cn-hongkong",
+    "prefix": "inkcre/attachments",
+    "access_key_id": "<RAM AccessKey ID>",
+    "secret_access_key": "<RAM AccessKey Secret>"
+  }
+}
+```
+
+- 使用从未开启版本控制的私有 bucket，并为这个存储实例分配专用前缀。给 RAM
+  身份授予该前缀下的 `oss:PutObject`、`oss:GetObject` 和 `oss:DeleteObject`。
+  通过 STS 获取的临时凭据还需填 `session_token`。
+- Python Peer 通过 OSS 区域公网 HTTPS 端点和 OSS V4 签名访问。默认每次请求
+  限时 30 秒，单个对象读写上限 64 MiB，可用 `timeout`、`max_bytes` 配置。
+- 每次写入分配独立的 UUID 对象键，并携带 OSS 的防覆盖请求头。对象写入后保持
+  不可变。替换内容时创建新对象并更新 Block 指针。备份和恢复需同时保留
+  数据库指针和 OSS 对象。
 
 ## IPFS 归档
 
@@ -291,7 +316,8 @@ ghcr.io/inkcre/impl-py@sha256:<digest>
 ```
 
 The digest is the consumption boundary. The commit tag identifies a published candidate and
-`main` discovers the newest published main candidate. `stable` moves only after the exact image
-content passes Heroku production smoke; consumers resolve it once to a digest before use.
+`main` discovers the published artifact for the current main head. Formal Core releases
+assign a fixed version tag and update the channel chosen in the Version PR, `stable` by default.
+Consumers resolve channel tags to a digest before use.
 Breaking protocol changes must increase the contract revision and prove append-only migration,
 readiness, generated peer projection, and portable PostgREST/native acceptance together.

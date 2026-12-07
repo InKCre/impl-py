@@ -60,6 +60,7 @@ class _Runtime:
   duration: "Histogram | None" = None
   tokens: "Counter | None" = None
   missing_usage: "Counter | None" = None
+  database_received: "Counter | None" = None
 
 
 def _current_runtime() -> _Runtime | None:
@@ -329,9 +330,11 @@ def start_telemetry(
         duration = meter.create_histogram("inkcre.operation.duration", unit="s")
         tokens = meter.create_counter("inkcre.ai.token.usage", unit="{token}")
         missing_usage = meter.create_counter("inkcre.ai.usage.missing", unit="{field}")
+        database_received = meter.create_counter("inkcre.database.received", unit="By")
         runtime.metrics = metrics
         runtime.operations, runtime.duration = operations, duration
         runtime.tokens, runtime.missing_usage = tokens, missing_usage
+        runtime.database_received = database_received
     except Exception:
       if cleanup is not None:
         _shutdown(cleanup)

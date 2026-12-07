@@ -1,0 +1,53 @@
+name: Update runtime main tag
+
+on:
+  workflow_run:
+    workflows:
+      - Publish runtime artifact
+    types:
+      - completed
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-runtime-main-tag
+  queue: max
+
+jobs:
+  promote-main:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/artifact-publish.yml' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact main source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Select current main candidate
+        id: selection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: bash scripts/automation/github_delivery.sh select-current-main
+
+      - name: Pull exact published artifact
+        id: image
+        if: steps.selection.outputs.selected == 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: bash scripts/automation/runtime_artifact.sh pull-production
+
+      - name: Publish the same digest as main
+        if: steps.selection.outputs.selected == 'true'
+        env:
+          DIGEST_REF: ${{ steps.image.outputs.digest_ref }}
+        run: bash scripts/automation/runtime_artifact.sh promote-main

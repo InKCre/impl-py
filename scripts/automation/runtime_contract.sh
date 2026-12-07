@@ -115,19 +115,34 @@ case "${1:-}" in
     done
     ;;
   web)
-    for name in DATABASE_URL JWT_SECRET MIGRATION_DATABASE_URL; do require_env "$name"; done
-    container_id="$(docker run --detach --network host --env DATABASE_URL \
-      --env JWT_SECRET --env INKCRE_ENV_FILE --env MIGRATION_DATABASE_URL \
-      --env PORT=18080 "$IMAGE_TAG" python scripts/container.py web)"
-    trap 'docker logs "$container_id"; docker rm --force "$container_id"' EXIT
-    for _ in $(seq 1 30); do
-      curl --fail --silent http://127.0.0.1:18080/livez >/dev/null && break
-      sleep 1
-    done
-    curl --fail --silent http://127.0.0.1:18080/livez
-    # Async bootstrap can yield while liveness already responds; wait for readiness itself.
+    for name in DATABASE_URL JWT_SECRET; do require_env "$name"; done
+    web_url=http://127.0.0.1:18080
+    start_web() {
+      container_id="$(docker run --detach --network host --env "DATABASE_URL=$1" \
+        --env JWT_SECRET --env INKCRE_ENV_FILE --env PORT=18080 "$IMAGE_TAG")"
+      trap 'docker logs "$container_id"; docker rm --force "$container_id"' EXIT
+    }
+    wait_for_liveness() {
+      for _ in $(seq 1 30); do
+        if curl --fail --silent --max-time 2 "$web_url/livez"; then return; fi
+        sleep 1
+      done
+      return 1
+    }
+
+    start_web postgresql://127.0.0.1:1/unavailable
+    wait_for_liveness
+    test "$(curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' "$web_url/readyz")" = 503
+    curl --silent --show-error --max-time 2 "$web_url/readyz" |
+      jq -e '.status == "not_ready" and (.runtime.phase | type == "string") and
+        (.runtime.reason | type == "string") and (.database.status | type == "string")'
+    test "$(curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' "$web_url/block/1")" = 503
+    docker rm --force "$container_id" >/dev/null
+
+    start_web "$DATABASE_URL"
+    wait_for_liveness
     curl --fail --silent --show-error --retry 30 --retry-delay 1 \
-      --retry-max-time 30 --max-time 5 http://127.0.0.1:18080/readyz
+      --retry-max-time 30 --max-time 5 "$web_url/readyz"
     ;;
   export)
     for name in CORE_DATABASE_PASSWORD POSTGREST_DATABASE_PASSWORD SOURCE_REVISION; do require_env "$name"; done

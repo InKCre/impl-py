@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import psycopg
 
 from migrations.settings import MigrationSettings, get_migration_database_url
+from inkcre_core.libs.obsrv.database_traffic import observe_direct_connection
 
 
 def normalized_database_url(database_url: str | None = None) -> str:
@@ -32,5 +33,8 @@ def database_connection(
   database_url: str | None = None,
 ) -> Generator[psycopg.Connection, None, None]:
   """Open a short-lived transaction-capable psycopg connection."""
-  with psycopg.connect(psycopg_database_url(database_url)) as connection:
+  with (
+    psycopg.connect(psycopg_database_url(database_url)) as connection,
+    observe_direct_connection(connection),
+  ):
     yield connection

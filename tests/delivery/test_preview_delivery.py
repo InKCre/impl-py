@@ -166,3 +166,95 @@ def test_preview_skips_only_a_complete_stable_tests_only_diff(
   )
   assert result.returncode == 0, result.stderr
   assert output.read_text() == f"required={required}\n"
+
+
+@pytest.mark.parametrize(
+  "scenario,expected",
+  [
+    ("current", "deploy"),
+    ("superseded", None),
+    ("fork", None),
+    ("without-artifact", None),
+    ("closed", "cleanup"),
+  ],
+)
+def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
+  tmp_path, scenario, expected
+):
+  head = "a" * 40
+  name = f"python-preview-{head}-2"
+  repository = {"full_name": "InKCre/impl-py"}
+  fixtures = {
+    "run": {
+      "name": "Preview application build",
+      "path": ".github/workflows/preview-build.yml",
+      "event": "pull_request",
+      "conclusion": "success",
+      "run_attempt": 2,
+      "head_sha": head,
+      "head_branch": "candidate",
+      "repository": repository,
+      "head_repository": repository
+      if scenario != "fork"
+      else {"full_name": "fork/impl-py"},
+      "pull_requests": [],
+    },
+    "pulls": [
+      [
+        {
+          "number": 123,
+          "state": "closed" if scenario == "closed" else "open",
+          "head": {
+            "sha": "b" * 40 if scenario == "superseded" else head,
+            "ref": "candidate",
+            "repo": repository,
+          },
+          "base": {"ref": "main", "repo": repository},
+        }
+      ]
+    ],
+    "artifacts": {
+      "artifacts": [{"name": name, "expired": False}]
+      if scenario not in ("without-artifact", "closed")
+      else [],
+    },
+  }
+  for fixture, payload in fixtures.items():
+    (tmp_path / fixture).write_text(json.dumps(payload))
+  binary = tmp_path / "gh"
+  binary.write_text(
+    "#!/bin/sh\n"
+    'cd "$PREVIEW_FIXTURES" || exit 1\n'
+    'case "$*" in\n'
+    '  *"actions/runs/42/artifacts"*) cat artifacts ;;\n'
+    '  *"actions/runs/42") cat run ;;\n'
+    '  *"/pulls "*) cat pulls ;;\n'
+    "  *) exit 89 ;;\n"
+    "esac\n"
+  )
+  binary.chmod(0o700)
+  output = tmp_path / "outputs"
+  result = _run(
+    "preview_workflow.sh",
+    "resolve-run",
+    {
+      **os.environ,
+      "PATH": f"{tmp_path}:{os.environ['PATH']}",
+      "PREVIEW_FIXTURES": str(tmp_path),
+      "GITHUB_OUTPUT": str(output),
+      "GH_TOKEN": "fixture-token",
+      "GITHUB_REPOSITORY": repository["full_name"],
+      "RUN_ID": "42",
+      "RUN_ATTEMPT": "2",
+      "PR_NUMBER": "",
+    },
+  )
+  assert result.returncode == 0, result.stderr
+  if expected is None:
+    assert not output.exists()
+    return
+  resolved = dict(line.split("=", 1) for line in output.read_text().splitlines())
+  expected_values = {"operation": expected, "pull_number": "123"}
+  if expected == "deploy":
+    expected_values.update(head_sha=head, artifact_name=name)
+  assert resolved == expected_values

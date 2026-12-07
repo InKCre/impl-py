@@ -38,10 +38,19 @@ Core、CLI 和各第一方 Extension 分别发行。每个行为受影响的项�
 
 ```bash
 pdm run towncrier create --config towncrier.toml --dir extensions/<extension-id> +.<type>.md
+```
+
+提交候选后运行发行检查。检查按 `origin/main...HEAD` 识别受影响项目和新增片段。
+
+```bash
 pdm run check:releases --base origin/main
 ```
 
-功能 PR 保留现有版本号和生成的 changelog。合入后由 [Release PR 工作流](.github/workflows/release-pr.yml)集中消费片段、更新版本和 changelog；准备 PR 本身不会发布。需要独立发行单个项目时，可从最新主线运行 `pdm run release:prepare <project>`，从同仓 `release/project/<project>` 分支发起 Release PR。正式交付及失败重试见[扩展发行](docs/40-deployment/first-party-extension-distribution.md)和[生产交付](docs/40-deployment/heroku.md#canonical-production)。
+功能 PR 保留现有版本号和生成的 changelog。准备发行时，从 Actions 的 [Prepare Version PR](.github/workflows/release-pr.yml) 选择 `main` 运行。留空会准备所有有待发片段的项目，也可以输入以空格分隔的项目名。工作流更新同仓 `release/next` 的 Version PR，列出版本、changelog，以及 Core 的目标渠道 `stable`。GitHub 会要求有写权限的维护者在机器人更新的 PR 上启动工作流检查。也可从最新主线运行 `pdm run release:prepare <project>`，从同仓 `release/project/<project>` 发起 Version PR，并在正文列出这次的版本、changelog 和 Core 渠道。
+
+合并 Core Version PR 后，[Publish Core release](.github/workflows/core-release.yml) 把该合并提交已验证的 schema 镜像发布为 `ghcr.io/inkcre/impl-py:<Core 版本>`，并在同一次运行将 `stable` 指向同一 digest。需要恢复时可重跑发布，或在 `main` 手动运行 Publish Core release 并填入该 Version PR 的完整合并 SHA。源镜像缺失时先重跑对应的制品发布。重试保留已发布版本的 digest 与较新的 `stable`。
+
+CLI 和各 Extension 仍由各自的工作流独立发布。见 [CLI 发布](.github/workflows/cli-publish.yml)及[扩展发行](docs/40-deployment/first-party-extension-distribution.md)。
 
 <a id="container-contract"></a>
 ## 运行镜像

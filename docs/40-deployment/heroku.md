@@ -8,21 +8,23 @@
 
 ## Pull Request Previews
 
-[Preview 工作流](../../.github/workflows/preview-deploy.yml)驱动受信同仓 PR 的一对 Eco 应用和独立 Registry Pages alias，[数据库分支工作流](../../.github/workflows/branching-database.yml)管理同号、有时限的隔离分支。名称由仓库与 PR 身份确定，清理先给 Registry alias 发布 no-cache tombstone，再删除两个精确的应用。Registry 发布和 Neon 清理各自有独立状态。
+[构建工作流](../../.github/workflows/preview-build.yml)在同仓 PR 打开、重开或更新时构建精确 head 的镜像与插件包，只提供读取 GitHub 的权限。[交付工作流](../../.github/workflows/preview-deploy.yml)从 `main` 核对构建运行、当前 PR 和精确 head，等仓库检查及 Neon 分支就绪，再下载同次构建的产物。它更新该 PR 固定的一对 Eco 应用和静态插件包 Pages 地址。 [Neon 分支工作流](../../.github/workflows/branching-database.yml)管理同号、有时限的数据库分支。
 
-受信 controller 读取完整 PR 文件清单。只有根 `tests/` 独占变更可跳过应用交付；重命名同时核对两端路径，清单不完整或 SHA 变化时继续正常判定流程。数据库分支检查、已存在现场与关闭清理独立于这项优化。普通 `scripts/` 文件为镜像输入，仍触发交付。精确 SHA 检查、镜像构建与凭据注入边界以 [Preview 脚本](../../scripts/automation/preview_workflow.sh)和[部署脚本](../../scripts/automation/preview_delivery.sh)为准。
+只有完整 PR 差异均在根 `tests/` 时跳过应用构建。关闭 PR 会触发同一交付工作流核实终止状态，把静态包地址换成关闭页，并删除这一对应用。部署与关闭按同一个 PR 排队。关闭清理可在 `main` 上手动重跑 `Preview application`，输入已关闭的 PR 编号。
 
 排查失败先看交付摘要中的目标 SHA、Registry snapshot、期望与实际 migration head、进程 release、Peer 广告和探测。Registry 或镜像某一步已成功时，后续仍可能失败；旧应用 release 身份不能证明本轮生效。Pages 命令确认交付，边缘读取及业务验收另行检查。同一 PR 分支保留数据与已运行迁移；如果候选移除了先前执行的迁移，保留该分支作诊断并修复前进路径。需要用全新数据库验证时，从新 PR 创建隔离分支。跨仓验收还应核对实际使用的 Registry 与 Distribution，而非只看预览的进程 fallback。
 
 ## Canonical Production
 
-正常交付只在受保护主线提交改变根 Core 版本时选中该制品；仅发行 Extension 时，Core 发布可以成功且无部署动作。手动 dispatch 可恢复交付当前候选。选择条件见[生产工作流](../../.github/workflows/production-deploy.yml)。按数据库状态选择后续操作。
+官方 Demo 从受保护 `main` 自动部署通过制品核验的当前提交。每个提交仍发布精确制品。自动部署会比较当前提交与最近一次实际完成发布及探测的 Demo 源码。两者差异仅涉及 `CONTRIBUTING.md` 和 `docs/` 下的 Markdown 时，作业在摘要记录基线并跳过 Heroku 交付。若最近的交付失败或无法确认基线，则继续常规交付。
 
-- [常规交付](../../.github/workflows/production-deploy.yml)只采用受保护 `main` 的精确候选 OCI 镜像，要求现有数据库已经符合候选合同。候选不兼容时先走维护。交付只重建 PostgREST 端口适配镜像与无操作 guard；转运前后比对 Docker 镜像配置 ID，不要求不同 Registry 的 manifest digest 字符串一致。
-- [只读预检](../../.github/workflows/production-readonly-preflight.yml)从准确生产目标读取数据库、Heroku config 和精确镜像证据。只读 repeatable-read 快照涵盖迁移/合同、Peer 租约、Extension 选择、Job、角色权限和数据库会话。比对两个运行服务的连接目标、角色和 JWT 配置，不输出值，并验证 Python App 的确定性 Peer ID。它能显示 profile 与实际目标偏差，不能证明外部写入者已停止。
-- [生产维护](../../.github/workflows/production-maintenance.yml)是应用新数据库合同的唯一生产入口。风险、恢复点和失败后的动作见下文与 [Neon 恢复](neon.md#manual-recovery-evidence)。
+正式版本和 `stable` 由 Version PR 合入后触发的发行作业交付。Demo 与发布渠道各自记录结果。手动 dispatch 可直接重试当前 `main` 的 Demo 交付。重新运行已选中当前提交的交付作业时，也会走常规交付。 [Demo 工作流](../../.github/workflows/production-deploy.yml)
 
-交付摘要区分镜像候选、探测、当前 Heroku release 与 `stable` 晋升。Python App 需通过 liveness 与 readiness；PostgREST 需证明授权读写及清理、匿名和错误签名拒绝，两侧保持 Eco。普通发布探测失败时原样保留现场供排查。`stable` 只在通过探测后移动，晋升失败不撤回已健康的运行实例。没有发布动作或部分完成的摘要都不能视为生产已经切换。
+- [常规交付](../../.github/workflows/production-deploy.yml)转运该提交的精确 OCI。DB 检查只读并报告当前与所需修订。通过后生成已配置角色的运行连接，交付 Core 和 PostgREST。需要应用新合同或轮换数据库角色密码时，走维护。交付只重建 PostgREST 端口适配镜像与无操作 guard。转运前后比对 Docker 镜像配置 ID。
+- [只读预检](../../.github/workflows/production-readonly-preflight.yml)从准确生产目标读取数据库、Heroku config 和精确镜像证据。只读 repeatable-read 快照涵盖迁移、合同、Peer 租约、Extension 选择、Job、角色权限和数据库会话。比对两个运行服务的连接目标、角色和 JWT 配置，并验证 Python App 的确定性 Peer ID。停外部写入者由维护人员确认。
+- [生产维护](../../.github/workflows/production-maintenance.yml)准备精确制品、暂停旧服务并取恢复点。GitHub Actions 运行 `db init` 应用并验证数据库合同，然后向 Heroku 发布新版。迁移命令也可作为独立数据库操作运行。风险与失败后的动作见下文与 [Neon 恢复](neon.md#manual-recovery-evidence)。
+
+交付摘要记录目标提交、镜像 digest、实发 Heroku release 和探测结果。Python App 探测 liveness 与 readiness，PostgREST 探测授权读写及清理、匿名和错误签名拒绝，两侧保持 Eco。普通交付探测失败时保留现场供排查。
 
 维护要求全新 dispatch、当前 `main`、受保护 production environment，并由操作人明确确认其他 Peer 与直连写入者已停止。作业先预检和转运精确镜像，再停两个 app 并核实没有活跃 dyno。第二次快照会阻断活跃 Peer 租约、运行中 Job 或仍可写的 DB 会话。只有无打开事务的 idle 客户端后端可保留，以容纳连接池残余。idle in transaction、aborted transaction、非空事务开始时间和未知状态都阻断。快照保留所有会话，停外部写入仍由操作员负责。
 
@@ -41,7 +43,9 @@ PostgREST 是单独的 app。变量及准入组合以[交付脚本](../../script
 
 ## Secret Boundary
 
-受信同仓 preview 只能使用独立 `preview` environment 的 Heroku、Cloudflare 授权和角色密码；fork 不进入该环境。官方生产只从 `main` 进入 `production` environment，使用独立 Heroku 授权和角色密码。[Preview](../../.github/workflows/preview-deploy.yml)和[生产工作流](../../.github/workflows/production-deploy.yml)声明准确的变量、环境覆盖和凭据注入点。仓库 `JWT_SECRET` 为两条官方 lane 共用的签名权威，Core 和 PostgREST 每次交付收到同一值。
+交付与关闭使用 `main` 专用的 `preview` environment。控制器用其中的 `PREVIEW_JWT_SEED` 派生每个 PR 独立且稳定的 JWT 签名密钥及数据库运行角色密码。候选镜像执行迁移时只有目标 Preview 数据库凭据，分支 owner 密码先在核对过的 PR 子分支上重置。Core 和 PostgREST 共用该 PR 的签名密钥，官方生产仍使用其独立配置。
+
+用 Web App 连接时，由具有该 Preview Heroku 访问权限的操作者读取 Core 的 `JWT_SECRET`，填入对应的 Preview 连接。对同一个 PR 推送新提交会继续使用相同的签名密钥。
 
 Heroku preview 授权 `GitHub InKCre/impl-py preview CD` 的现有到期记录为 2027-07-23。到期前轮换，确认新授权能完成预览交付后撤销旧凭据。
 

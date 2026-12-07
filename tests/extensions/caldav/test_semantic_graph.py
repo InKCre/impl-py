@@ -13,26 +13,41 @@ import vobject  # pyrefly: ignore[untyped-import]
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
+from app.core import CORE
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.info_base.storage.postgresql import (
   PostgreSQLBinaryStorage,
   PostgreSQLBlobPointer,
 )
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
+from extensions.caldav import graph as dav_graph
 from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
 from extensions.caldav.resolver import solve_resource
 from extensions.caldav.schema import (
+  CALENDAR,
+  COLLECTION,
   CONTACT,
+  LEGACY_CALENDAR,
   LEGACY_CONTACT,
+  CollectionContent,
   LEGACY_COLLECTION,
+  MEMBER,
   GraphContent,
+  PropertyLink,
   ResourceContent,
 )
+from scripts.migrate_caldav_descriptions import migrate as migrate_descriptions
 from tests.database import TestSession
-from tests.extensions.caldav.test_dav_graph import create_calendar, dav  # noqa: F401
+from tests.extensions.caldav.test_dav_graph import (
+  calendar,
+  collection_token,
+  create_calendar,
+  dav as dav,
+)
 
 pytestmark = pytest.mark.database
 
@@ -111,12 +126,31 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
   async def peer_update():
     async with graph_uow() as uow:
       await uow.blocks.edit_block(phones["+8613800000000"], content="+8613800000001")
+
+  async def peer_update_blob():
+    async with graph_uow() as uow:
       storage = StorageManager.from_record(await uow.storage.get(-4))
       assert isinstance(storage, PostgreSQLBinaryStorage)
       await storage.update_content(photo.content, PHOTO + b"updated", uow.storage)
 
   before = dav.get(path)
+  collection = "/caldav/inkcre/contacts/"
+  token = collection_token(dav, collection)
+  original_export = dav.get(collection)
+  assert original_export.status_code == 200 and "+8613800000000" in original_export.text
   dav.portal.call(peer_update)
+  after_text = collection_token(dav, collection)
+  assert after_text != token
+  updated_export = dav.get(collection)
+  assert updated_export.status_code == 200 and "+8613800000001" in updated_export.text
+  dav.portal.call(peer_update_blob)
+  assert collection_token(dav, collection) != after_text
+  updated_photo = dav.get(collection)
+  assert updated_photo.status_code == 200
+  assert any(
+    record.uid.value == uid and record.photo.value == PHOTO + b"updated"
+    for record in vobject.readComponents(updated_photo.text)
+  )
   updated = dav.get(path)
   assert (
     "+8613800000001" in updated.text and updated.headers["etag"] != before.headers["etag"]
@@ -182,6 +216,107 @@ def task(uid, parent=None):
   )
 
 
+def test_description_migration_preserves_referenced_values_and_search(dav):
+  path = create_calendar(dav)
+  href = path + "task.ics"
+  uid = uuid4().hex
+  body, reminder = f"graph migration body {uid[:12]}", "original reminder"
+  body_line = f"DESCRIPTION;LANGUAGE=en:{body}\r\n"
+  reminder_line = f"DESCRIPTION:{reminder}\r\n"
+  text = task(uid).replace(
+    "END:VTODO",
+    body_line
+    + "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n"
+    + reminder_line
+    + "END:VALARM\r\nEND:VTODO",
+  )
+  assert dav.portal is not None
+
+  async def seed_legacy(root_id):
+    async with graph_uow() as uow:
+      root = await uow.blocks.get(root_id)
+      assert root is not None
+      content = GraphContent.model_validate_json(root.content)
+      content.remainder = content.remainder.replace(body_line, "").replace(
+        reminder_line, ""
+      )
+      await uow.blocks.edit_block(
+        root_id, content=content.model_dump_json(exclude_none=True)
+      )
+      body_block, reminder_block, citation = await uow.blocks.create_many(
+        BlockForm(resolver="core.text.v1", content=value)
+        for value in (body, reminder, "Cites the reminder")
+      )
+      assert body_block.id and reminder_block.id and citation.id
+      for alarm, target_id, params in (
+        (None, body_block.id, {"LANGUAGE": ["en"]}),
+        (0, reminder_block.id, {}),
+      ):
+        link = PropertyLink(
+          component=("VTODO", uid, ""),
+          alarm=alarm,
+          name="DESCRIPTION",
+          params=params,
+          position=0,
+          representation="text",
+        )
+        await uow.relations.create(root_id, target_id, link.to_relation())
+      await uow.relations.create(citation.id, reminder_block.id, "citation")
+      return body_block.id, reminder_block.id
+
+  async def migrate(apply):
+    async with CORE.sessions.begin() as session:
+      return await migrate_descriptions(session, apply=apply)
+
+  async def search_body():
+    await LexicalRetrievalManager.maintain(materialize_missing=False)
+    return await LexicalRetrievalManager.retrieve_local(body)
+
+  async def edit_reminder(block_id):
+    async with graph_uow() as uow:
+      await uow.blocks.edit_block(block_id, content="updated reminder through reference")
+
+  try:
+    baseline = dav.portal.call(migrate, False)
+    assert dav.put(href, content=text, headers={"If-None-Match": "*"}).status_code == 201
+    root, fields, _ = dav.portal.call(resource_graph, href)
+    assert not fields
+    body_id, reminder_id = dav.portal.call(seed_legacy, root.id)
+    before = dav.get(href)
+    assert body in before.text and reminder in before.text
+    old_token = collection_token(dav, path)
+    preview = dav.portal.call(migrate, False)
+    assert {key: value - baseline[key] for key, value in preview.items()} == {
+      "resources": 1,
+      "relations": 1,
+      "retirable_value_blocks": 1,
+      "retained_linked_blocks": 1,
+    }
+    assert collection_token(dav, path) == old_token
+    assert dav.portal.call(migrate, True) == preview
+    assert dav.portal.call(migrate, True)["relations"] == 0
+    after = dav.get(href)
+    assert (
+      after.content == before.content and after.headers["etag"] == before.headers["etag"]
+    )
+    assert collection_token(dav, path) != old_token
+    edited = after.text.replace("Graph task", "Renamed task")
+    assert (
+      dav.put(href, content=edited, headers={"If-Match": after.headers["etag"]}).status_code
+      == 204
+    )
+    migrated_root, (link,), _ = dav.portal.call(resource_graph, href)
+    assert migrated_root.id == root.id and link.relation.to_ == reminder_id
+    with TestSession() as session:
+      assert session.get(BlockModel, body_id) is None
+    result = dav.portal.call(search_body)
+    assert result.matches[0].block.id == root.id
+    dav.portal.call(edit_reminder, reminder_id)
+    assert "updated reminder through reference" in dav.get(href).text
+  finally:
+    dav.delete(path)
+
+
 def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav):
   path = create_calendar(dav)
   child_uid, parent_uid = uuid4().hex, uuid4().hex
@@ -210,6 +345,203 @@ def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav)
     assert "RELATED-TO" not in GraphContent.model_validate_json(child.content).remainder
     assert dav.delete(parent_path).is_success
     assert parent_uid in dav.get(child_path).text
+  finally:
+    dav.delete(path)
+
+
+def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
+  dav, monkeypatch
+):
+  path = create_calendar(dav)
+  child_uid, parent_uid, edit_uid = (uuid4().hex for _ in range(3))
+  child_path, edit_path = path + "child.ics", path + "edit.ics"
+  child_text = task(child_uid, parent_uid).replace(
+    "END:VTODO", "DESCRIPTION:Keep\r\nEND:VTODO"
+  )
+  create = {"If-None-Match": "*"}
+
+  async def add_parent():
+    async with graph_uow() as uow:
+      (collection,) = await uow.blocks.find_json_field_many(
+        dav_graph.COLLECTION_RESOLVERS,
+        "path",
+        values={path.removeprefix("/caldav/").rstrip("/")},
+      )
+      parent = await uow.blocks.create(
+        BlockForm(
+          resolver=CALENDAR,
+          content=GraphContent(
+            href="parent.ics", remainder=task(parent_uid)
+          ).model_dump_json(),
+        )
+      )
+      assert collection.id is not None and parent.id is not None
+      membership = await uow.relations.create(collection.id, parent.id, MEMBER)
+      return parent.id, membership.id
+
+  async def withdraw_parent(membership_id):
+    async with graph_uow() as uow:
+      await uow.relations.delete_many((membership_id,))
+
+  full_reads, semantic_reads = set(), set()
+  load_resources = DAVGraph._load_resources
+  semantic_value = dav_graph.semantic_value
+
+  async def record_roots(self, objects, *, lock):
+    blocks = tuple(objects)
+    full_reads.update(block.id for block in blocks)
+    await load_resources(self, blocks, lock=lock)
+
+  async def record_semantic_value(block, uow, *, lock=False):
+    semantic_reads.add(block.id)
+    return await semantic_value(block, uow, lock=lock)
+
+  try:
+    assert dav.put(child_path, content=child_text, headers=create).status_code == 201
+    before = dav.put(edit_path, content=task(edit_uid), headers=create)
+    assert before.status_code == 201
+    edit, _, _ = dav.portal.call(resource_graph, edit_path)
+    _, original, _ = dav.portal.call(resource_graph, child_path)
+    parent_id, membership_id = dav.portal.call(add_parent)
+    old_reference = next(p.relation for p in original if p.field.link.name == "RELATED-TO")
+
+    with monkeypatch.context() as patch:
+      patch.setattr(DAVGraph, "_load_resources", record_roots)
+      patch.setattr(dav_graph, "semantic_value", record_semantic_value)
+      duplicate = dav.put(path + "duplicate.ics", content=task(parent_uid), headers=create)
+      assert duplicate.status_code == 409 and "no-uid-conflict" in duplicate.text
+      after = dav.put(
+        edit_path,
+        content=task(edit_uid).replace("Graph task", "Edited task"),
+        headers={"If-Match": before.headers["etag"]},
+      )
+      assert after.status_code == 204
+      unique = dav.put(path + "unique.ics", content=task(uuid4().hex), headers=create)
+      assert unique.status_code == 201
+
+    assert full_reads == {edit.id}
+    assert semantic_reads == {old_reference.to_}
+    child, fields, _ = dav.portal.call(resource_graph, child_path)
+    assert "DESCRIPTION:Keep" in GraphContent.model_validate_json(child.content).remainder
+    assert all(p.field.link.name != "DESCRIPTION" for p in fields)
+    reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
+    assert reference.id == old_reference.id and reference.to_ == parent_id
+
+    dav.portal.call(withdraw_parent, membership_id)
+    updated = dav.put(
+      edit_path, content=task(edit_uid), headers={"If-Match": after.headers["etag"]}
+    )
+    assert updated.status_code == 204
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
+    assert reference.id == old_reference.id and reference.to_ == parent_id
+    assert parent_uid in dav.get(child_path).text
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["standalone", "subtask"])
+def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch, linked):
+  path = create_calendar(dav)
+  parent_uid, child_uid, own_uid = (uuid4().hex for _ in range(3))
+  own_path = path + "complete.ics"
+  create = {"If-None-Match": "*"}
+  try:
+    assert (
+      dav.put(path + "parent.ics", content=task(parent_uid), headers=create).status_code
+      == 201
+    )
+    child_path = path + "child.ics"
+    assert (
+      dav.put(child_path, content=task(child_uid, parent_uid), headers=create).status_code
+      == 201
+    )
+    original = task(own_uid, parent_uid if linked else None)
+    old = dav.put(own_path, content=original, headers=create)
+    assert old.status_code == 201
+    parent, _, _ = dav.portal.call(resource_graph, path + "parent.ics")
+    reference_paths = (child_path, own_path) if linked else (child_path,)
+
+    def references():
+      edges = []
+      for reference_path in reference_paths:
+        _, fields, _ = dav.portal.call(resource_graph, reference_path)
+        (edge,) = (p.relation for p in fields if p.field.link.name == "RELATED-TO")
+        assert edge.to_ == parent.id
+        edges.append(edge.id)
+      return edges
+
+    original_references = references()
+    membership_reads = []
+    read_members = DAVGraph._put_member_roots
+
+    async def record_collection_read(self, collection):
+      membership_reads.append(collection.content.path)
+      return await read_members(self, collection)
+
+    with monkeypatch.context() as patch:
+      patch.setattr(DAVGraph, "_put_member_roots", record_collection_read)
+      completed = original.replace(
+        "END:VTODO", "STATUS:COMPLETED\r\nCOMPLETED:20261202T101307Z\r\nEND:VTODO"
+      )
+      response = dav.put(
+        own_path, content=completed, headers={"If-Match": old.headers["etag"]}
+      )
+      assert response.status_code == 204
+      assert (
+        dav.put(
+          own_path, content=original, headers={"If-Match": old.headers["etag"]}
+        ).status_code
+        == 412
+      )
+      downloaded = dav.get(own_path)
+      assert downloaded.status_code == 200
+      assert downloaded.headers["etag"] == response.headers["etag"]
+      assert downloaded.headers["etag"] != old.headers["etag"]
+      assert "STATUS:COMPLETED" in downloaded.text
+      assert references() == original_references
+
+      undone = dav.put(
+        own_path, content=original, headers={"If-Match": downloaded.headers["etag"]}
+      )
+      assert undone.status_code == 204
+
+    assert membership_reads == []
+    downloaded = dav.get(own_path)
+    assert downloaded.status_code == 200
+    assert downloaded.headers["etag"] == undone.headers["etag"]
+    assert "STATUS:COMPLETED" not in downloaded.text
+    assert references() == original_references
+  finally:
+    dav.delete(path)
+
+
+def test_adding_another_reference_to_same_uid_resolves_both_edges(dav):
+  path = create_calendar(dav)
+  parent_uid, child_uid = uuid4().hex, uuid4().hex
+  parent_path, child_path = path + "parent.ics", path + "child.ics"
+  create = {"If-None-Match": "*"}
+  try:
+    assert dav.put(parent_path, content=task(parent_uid), headers=create).status_code == 201
+    original = task(child_uid, parent_uid)
+    before = dav.put(child_path, content=original, headers=create)
+    assert before.status_code == 201
+    parent, _, _ = dav.portal.call(resource_graph, parent_path)
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    (old_edge,) = (p.relation for p in fields if p.field.link.name == "RELATED-TO")
+
+    expanded = original.replace(
+      "END:VTODO", f"RELATED-TO;RELTYPE=SIBLING:{parent_uid}\r\nEND:VTODO"
+    )
+    response = dav.put(
+      child_path, content=expanded, headers={"If-Match": before.headers["etag"]}
+    )
+    assert response.status_code == 204
+    _, fields, _ = dav.portal.call(resource_graph, child_path)
+    references = [p.relation for p in fields if p.field.link.name == "RELATED-TO"]
+    assert len(references) == 2
+    assert old_edge.id in {edge.id for edge in references}
+    assert {edge.to_ for edge in references} == {parent.id}
   finally:
     dav.delete(path)
 
@@ -282,15 +614,15 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
   photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
   etag = dav.get(path).headers["etag"]
   loaded, resume = Event(), Event()
-  original_load = DAVGraph.load
+  prepare_write = DAVGraph.prepare_write
 
-  async def pause(self, *, lock=False):
-    await original_load(self, lock=lock)
-    if lock:
+  async def pause(self, method, path, destination):
+    await prepare_write(self, method, path, destination)
+    if method == "PUT":
       loaded.set()
       await anyio.to_thread.run_sync(resume.wait)
 
-  monkeypatch.setattr(DAVGraph, "load", pause)
+  monkeypatch.setattr(DAVGraph, "prepare_write", pause)
   try:
     with ThreadPoolExecutor(max_workers=1) as pool:
       write = pool.submit(dav.put, path, content=card(uid), headers={"If-Match": etag})
@@ -319,12 +651,76 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
       assert write.result(10).status_code == 204
   finally:
     resume.set()
-    monkeypatch.setattr(DAVGraph, "load", original_load)
+    monkeypatch.setattr(DAVGraph, "prepare_write", prepare_write)
     dav.delete(path)
 
 
-def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkeypatch):
+@pytest.mark.parametrize(
+  ("legacy_resolver", "current_resolver"),
+  [
+    (LEGACY_COLLECTION, COLLECTION),
+    (LEGACY_CALENDAR, CALENDAR),
+    (LEGACY_CONTACT, CONTACT),
+  ],
+)
+def test_startup_promotes_unpublished_v1_only_once(
+  dav, monkeypatch, legacy_resolver, current_resolver
+):
+  path = create_calendar(dav)
+  baseline = collection_token(dav, path)
+  root = f"inkcre/withdrawn-{uuid4().hex}"
+  original_load = DAVGraph.load
+  loads = []
+
+  async def count_load(self, *, lock=False):
+    loads.append(lock)
+    await original_load(self, lock=lock)
+
+  async def seed_legacy():
+    if legacy_resolver == LEGACY_COLLECTION:
+      content = CollectionContent(path=root, props={"tag": "VCALENDAR"}, published=False)
+    elif legacy_resolver == LEGACY_CALENDAR:
+      content = ResourceContent(href="unpublished.ics", text=calendar())
+    else:
+      content = ResourceContent(href="unpublished.vcf", text=card(uuid4().hex))
+    async with graph_uow() as uow:
+      block = await uow.blocks.create(
+        BlockForm(resolver=legacy_resolver, content=content.model_dump_json())
+      )
+      assert block.id is not None
+      return block.id
+
+  async def read_root(block_id):
+    async with graph_uow() as uow:
+      return await uow.blocks.get(block_id)
+
+  monkeypatch.setattr(DAVGraph, "load", count_load)
+  assert dav.portal is not None
+  try:
+    dav.portal.call(migrate_legacy_graph)
+    assert loads == []
+    block_id = dav.portal.call(seed_legacy)
+    dav.portal.call(migrate_legacy_graph)
+    assert loads == [True]
+    promoted = dav.portal.call(read_root, block_id)
+    assert promoted is not None and promoted.resolver == current_resolver
+    if legacy_resolver == LEGACY_COLLECTION:
+      assert not CollectionContent.model_validate_json(promoted.content).published
+      assert dav.get(f"/caldav/{root}/").status_code == 404
+    dav.portal.call(migrate_legacy_graph)
+    assert loads == [True]
+    assert collection_token(dav, path) == baseline
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("trigger", ["startup", "put"])
+def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(
+  dav, monkeypatch, trigger
+):
   uid, collection_path = uuid4().hex, "inkcre/legacy-" + uuid4().hex
+  path = f"/caldav/{collection_path}/"
+  new_uid = uuid4().hex
 
   async def seed():
     async with graph_uow() as uow:
@@ -357,8 +753,15 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkey
     raise RuntimeError("injected migration failure")
 
   monkeypatch.setattr(DAVGraph, "_create_value", fail)
-  with pytest.raises(RuntimeError, match="injected"):
-    dav.portal.call(migrate_legacy_graph)
+  if trigger == "startup":
+    with pytest.raises(RuntimeError, match="injected"):
+      dav.portal.call(migrate_legacy_graph)
+  else:
+    result = dav.put(
+      path + "new.vcf", content=card(new_uid), headers={"If-None-Match": "*"}
+    )
+    assert result.status_code == 500
+    assert dav.get(path + "new.vcf").status_code == 404
 
   async def read():
     async with graph_uow() as uow:
@@ -368,10 +771,16 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(dav, monkey
 
   assert dav.portal.call(read).resolver == LEGACY_CONTACT
   monkeypatch.setattr(DAVGraph, "_create_value", original)
-  dav.portal.call(migrate_legacy_graph)
+  if trigger == "startup":
+    dav.portal.call(migrate_legacy_graph)
+  else:
+    result = dav.put(
+      path + "new.vcf", content=card(new_uid), headers={"If-None-Match": "*"}
+    )
+    assert result.status_code == 201
   root = dav.portal.call(read)
   assert root.resolver == CONTACT
-  result = dav.get("/caldav/" + collection_path + "/legacy.vcf")
+  result = dav.get(path + "legacy.vcf")
   assert result.status_code == 200 and "X-UNKNOWN;X-PARAM=kept:retained" in result.text
   assert vobject.readOne(result.text).photo.value == PHOTO
-  dav.delete("/caldav/" + collection_path + "/")
+  dav.delete(path)

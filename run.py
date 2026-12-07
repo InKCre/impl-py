@@ -5,12 +5,14 @@ import asyncio
 import contextlib
 import datetime
 import os
+import signal
+import socket
 import sys
 import time
 
 import fastapi
 import uvicorn
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 # Setup logging
 from inkcre_core.libs.obsrv.main import setup_obsrv
@@ -62,6 +64,9 @@ from app.routes.observability import (
 from inkcre_core.business.source import SourceManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
+from inkcre_core.business.lexical_retrieval.job import (
+  schedule_automatic_lexical_maintenance,
+)
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.ai import AIManager
@@ -89,6 +94,7 @@ from app.runtime import (
   RuntimePhase,
   configure_process_restart,
   process_restart_requested,
+  request_process_restart,
 )
 
 
@@ -99,6 +105,7 @@ from app.scheduler import drain_scheduler, scheduler, start_scheduler, with_trac
 _REQUEST_CONDITION = asyncio.Condition()
 _PEER_EXECUTION_OPEN = True
 _ACTIVE_PEER_REQUESTS = 0
+_HEALTH_PATHS = {"/heartbeat", "/livez", "/readyz"}
 
 
 async def pause_peer_execution() -> None:
@@ -186,17 +193,19 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   RUNTIME_STATUS.step = "scheduler"
   start_scheduler()
 
+  if settings.peer_lease_renew_interval_seconds > 0:
+    scheduler.add_job(
+      with_trace_id(
+        "PeerManager.refresh_self", PeerManager.refresh_self, enable_backend=False
+      ),
+      "interval",
+      seconds=settings.peer_lease_renew_interval_seconds,
+      args=[settings.peer_lease_ttl_seconds],
+      id="peer.refresh_self",
+      replace_existing=True,
+    )
+
   # Peer-local timers only wake the database-owned Cron and Job lifecycles.
-  scheduler.add_job(
-    with_trace_id(
-      "PeerManager.refresh_self", PeerManager.refresh_self, enable_backend=False
-    ),
-    "interval",
-    seconds=settings.peer_lease_renew_interval_seconds,
-    args=[settings.peer_lease_ttl_seconds],
-    id="peer.refresh_self",
-    replace_existing=True,
-  )
   scheduler.add_job(
     with_trace_id("JobManager.check", JobManager.check, enable_backend=False),
     "interval",
@@ -223,6 +232,39 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     id="crons.check",
     replace_existing=True,
   )
+  if settings.lexical_maintenance_interval_seconds:
+    scheduler.add_job(
+      with_trace_id(
+        "lexical.maintain_automatic",
+        schedule_automatic_lexical_maintenance,
+        enable_backend=False,
+      ),
+      "interval",
+      seconds=settings.lexical_maintenance_interval_seconds,
+      next_run_time=datetime.datetime.now(datetime.timezone.utc),
+      id="lexical.maintain_automatic",
+      replace_existing=True,
+    )
+
+
+async def prepare_extension_environment() -> None:
+  """Apply exact pins in a process isolated from the serving interpreter."""
+  process = await asyncio.create_subprocess_exec(
+    sys.executable,
+    "-m",
+    "scripts.container",
+    "_provision_extensions",
+    start_new_session=True,
+  )
+  try:
+    code = await process.wait()
+  except asyncio.CancelledError:
+    with contextlib.suppress(ProcessLookupError):
+      os.killpg(process.pid, signal.SIGTERM)
+    await process.wait()
+    raise
+  if code != 0:
+    raise RuntimeError(f"Extension environment preparation exited with status {code}")
 
 
 async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
@@ -231,6 +273,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 
   while True:
     database = await asyncio.to_thread(check_database_readiness)
+    app.state.database_readiness = database
     if database.ready:
       break
     RUNTIME_STATUS.set(RuntimePhase.WAITING_FOR_DATABASE, database.reason)
@@ -238,6 +281,12 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   try:
+    if getattr(app.state, "prepare_extensions", False):
+      with bootstrap_step("extension_environment"):
+        await prepare_extension_environment()
+      # The new interpreter will load the prepared environment from disk.
+      request_process_restart()
+      return
     await bootstrap_runtime(app)
   except Exception:
     RUNTIME_STATUS.set(
@@ -254,6 +303,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 async def lifespan(app: fastapi.FastAPI):
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
+  app.state.database_readiness = None
   bootstrap_task = asyncio.create_task(bootstrap_when_database_is_ready(app))
 
   try:
@@ -288,10 +338,15 @@ async def peer_execution_gate(request: fastapi.Request, call_next):
   """Reject new work while a Python environment application is in progress."""
   global _ACTIVE_PEER_REQUESTS
   path = request.url.path
-  control_path = (
-    path in {"/livez", "/readyz"}
-    or path.startswith("/extension-management/")
-    or path.startswith("/extensions/")
+  if path in _HEALTH_PATHS:
+    return await call_next(request)
+  if not RUNTIME_STATUS.ready:
+    return JSONResponse(
+      status_code=503,
+      content={"detail": "Peer runtime is not ready"},
+    )
+  control_path = path.startswith("/extension-management/") or path.startswith(
+    "/extensions/"
   )
   if control_path:
     return await call_next(request)
@@ -330,6 +385,20 @@ api_app.add_middleware(CoreMiddleware, core=CORE)
 
 
 # Set up routes
+@api_app.api_route(
+  "/.well-known/caldav",
+  methods=["GET", "HEAD", "OPTIONS", "PROPFIND"],
+  include_in_schema=False,
+)
+async def discover_caldav(request: fastapi.Request) -> RedirectResponse:
+  if "inkcre/caldav" not in EXTENSION_HOST.running:
+    raise fastapi.HTTPException(status_code=404)
+  root_path = request.scope.get("root_path", "").rstrip("/")
+  return RedirectResponse(
+    f"{root_path}/caldav/", status_code=307, headers={"Cache-Control": "no-cache"}
+  )
+
+
 @api_app.get("/livez")
 def liveness() -> dict[str, str]:
   """Report process liveness without checking dependencies."""
@@ -340,16 +409,19 @@ api_app.get("/heartbeat", include_in_schema=False)(liveness)
 
 
 @api_app.get("/readyz")
-async def readiness() -> JSONResponse:
+async def readiness(request: fastapi.Request) -> JSONResponse:
   """Report database and runtime compatibility without mutating either."""
-  database = await asyncio.to_thread(check_database_readiness)
+  # Report the last bootstrap observation while the dependency check is in flight.
+  database = request.app.state.database_readiness
+  if RUNTIME_STATUS.ready:
+    database = await asyncio.to_thread(check_database_readiness)
   runtime = RUNTIME_STATUS.as_dict()
-  ready = database.ready and RUNTIME_STATUS.ready
+  ready = database is not None and database.ready and RUNTIME_STATUS.ready
   return JSONResponse(
     status_code=200 if ready else 503,
     content={
       "status": "ready" if ready else "not_ready",
-      "database": database.as_dict(),
+      "database": database.as_dict() if database is not None else {"status": "pending"},
       "runtime": runtime,
     },
   )
@@ -383,7 +455,7 @@ core_router.include_router(observability_router)
 api_app.include_router(core_router)
 
 
-async def serve(host: str, port: int) -> None:
+async def serve(host: str, port: int, listener: socket.socket | None = None) -> None:
   server = uvicorn.Server(
     uvicorn.Config(api_app, host=host, port=port, log_config=access_log_config())
   )
@@ -392,17 +464,35 @@ async def serve(host: str, port: int) -> None:
     server.should_exit = True
 
   configure_process_restart(request_exit)
-  await server.serve()
+  if listener is None:
+    await server.serve()
+  else:
+    # Uvicorn closes its copy on shutdown. Keep the original for the next exec.
+    with listener.dup() as server_socket:
+      await server.serve(sockets=[server_socket])
 
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--host", default=settings.host)
   parser.add_argument("--port", type=int, default=settings.port)
+  parser.add_argument("--fd", type=int, help=argparse.SUPPRESS)
+  parser.add_argument("--prepare-extensions", action="store_true", help=argparse.SUPPRESS)
   args = parser.parse_args()
-  asyncio.run(serve(args.host, args.port))
-  if process_restart_requested():
-    os.execv(sys.executable, [sys.executable, *sys.argv])
+  api_app.state.prepare_extensions = args.prepare_extensions
+  with contextlib.ExitStack() as stack:
+    listener = None
+    if args.fd is not None:
+      listener = stack.enter_context(socket.socket(fileno=args.fd))
+      listener.set_inheritable(False)
+      # Keep the effective Peer identity across preparation and a fresh interpreter.
+      os.environ["PEER_ID"] = str(settings.peer_id)
+    asyncio.run(serve(args.host, args.port, listener))
+    if process_restart_requested():
+      argv = [argument for argument in sys.argv if argument != "--prepare-extensions"]
+      if listener is not None:
+        listener.set_inheritable(True)
+      os.execv(sys.executable, [sys.executable, *argv])
 
 
 if __name__ == "__main__":
