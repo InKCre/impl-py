@@ -1,10 +1,13 @@
 """Opt-in proof against the declared PostgreSQL development contract."""
 
-from tests.database import read_block, read_relations, seed_block, seed_relation
-
-
+import base64
 import datetime
 from pathlib import Path
+
+from aiohttp import web
+
+from tests.database import read_block, read_relations, seed_block, seed_relation
+
 
 import pytest
 import sqlalchemy
@@ -15,7 +18,8 @@ from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPoin
 from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.info_base.storage import StorageBlobModel
+from inkcre_core.schemas.extension import ExtensionModel
+from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
 from extensions.memos import Extension
 from extensions.memos.family import (
   AttachmentApplicationService,
@@ -31,6 +35,7 @@ from tests.extensions.runtime_support import publish_extension
 pytestmark = pytest.mark.database
 
 SEMANTIC_ASSETS = Path(__file__).parents[3] / "assets" / "semantic-content"
+PAT = "memos_pat_" + "A" * 32
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -88,7 +93,7 @@ def memo_client():
 
   published = publish_extension(
     Extension,
-    {"personal_access_token": "memos_pat_" + "A" * 32},
+    {"personal_access_token": PAT},
     raise_server_exceptions=False,
     persist_config=True,
   )
@@ -101,11 +106,18 @@ def memo_client():
       published.unpublish()
 
 
+def _save_memos_config(**config):
+  with TestSession() as session:
+    installed = session.get(ExtensionModel, "inkcre/memos")
+    assert installed is not None
+    installed.config = config
+    session.add(installed)
+    session.commit()
+
+
 def test_saved_pat_replacement_and_revocation_apply_without_restart(memo_client):
   """An admitted Peer can edit config without invoking the running Host."""
-  from inkcre_core.schemas.extension import ExtensionModel
-
-  old_token = "memos_pat_" + "A" * 32
+  old_token = PAT
   new_token = "memos_pat_" + "B" * 32
 
   def authenticate(token: str):
@@ -113,21 +125,238 @@ def test_saved_pat_replacement_and_revocation_apply_without_restart(memo_client)
       "/memos/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}
     )
 
-  def save(token: str | None):
-    with TestSession() as session:
-      installed = session.get(ExtensionModel, "inkcre/memos")
-      assert installed is not None
-      installed.config = {"personal_access_token": token}
-      session.add(installed)
-      session.commit()
-
   assert authenticate(old_token).status_code == 200
-  save(new_token)
+  _save_memos_config(personal_access_token=new_token)
   assert authenticate(old_token).status_code == 401
   assert authenticate(new_token).status_code == 200
-  save(None)
+  _save_memos_config(personal_access_token=None)
   assert authenticate(new_token).status_code == 401
   assert memo_client.get("/memos/api/v1/instance/profile").status_code == 200
+
+
+@pytest.fixture
+def webdav_attachment_storage(memo_client):
+  """Use the real WebDAV driver against a disposable loopback collection."""
+  assert memo_client.portal is not None
+  memo_client.portal.call(StorageManager.setup_builtin_storages_async)
+  objects: dict[str, bytes] = {}
+  failures: set[str] = set()
+
+  async def handle(request: web.Request) -> web.Response:
+    key = request.match_info["key"]
+    if request.method in failures:
+      failures.remove(request.method)
+      return web.Response(status=503)
+    if request.method == "PUT":
+      objects[key] = await request.read()
+      return web.Response(status=201)
+    if key not in objects:
+      return web.Response(status=404)
+    if request.method == "GET":
+      return web.Response(body=objects[key])
+    del objects[key]
+    return web.Response(status=204)
+
+  async def start():
+    app = web.Application()
+    app.router.add_route("*", "/objects/{key}", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    return runner, runner.addresses[0][1]
+
+  runner, port = memo_client.portal.call(start)
+  with TestSession() as session:
+    storage = StorageModel(
+      type="webdav",
+      config={
+        "endpoint": f"http://127.0.0.1:{port}/objects",
+        "username": "fixture",
+        "password": "fixture",
+      },
+    )
+    session.add(storage)
+    session.commit()
+    storage_id = storage.id
+    assert storage_id is not None
+  try:
+    yield storage_id, objects, failures
+  finally:
+    memo_client.portal.call(runner.cleanup)
+    with TestSession() as session:
+      storage = session.get(StorageModel, storage_id)
+      assert storage is not None
+      session.delete(storage)
+      session.commit()
+
+
+def _upload(client, filename, content, *, memo=None):
+  payload = {
+    "filename": filename,
+    "type": "image/png",
+    "content": base64.b64encode(content).decode("ascii"),
+  }
+  if memo is not None:
+    payload["memo"] = memo
+  return client.post(
+    "/memos/api/v1/attachments",
+    headers={"Authorization": f"Bearer {PAT}"},
+    json=payload,
+  )
+
+
+def _attachment_content(name, tracked_block_ids):
+  attachment_id = int(name.removeprefix("attachments/"))
+  tracked_block_ids.add(attachment_id)
+  with TestSession() as session:
+    (relation,) = read_relations(
+      attachment_id, include_in=False, content="content", db_session=session
+    )
+    content = read_block(relation.to_, session)
+    assert content is not None and content.id is not None
+    tracked_block_ids.add(content.id)
+    return content
+
+
+def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
+  memo_client, webdav_attachment_storage
+):
+  storage_id, objects, _ = webdav_attachment_storage
+  headers = {"Authorization": f"Bearer {PAT}"}
+  tracked_block_ids: set[int] = set()
+  tracked_blob_ids = set()
+  try:
+    previous = _upload(memo_client, "previous.png", b"PostgreSQL")
+    assert previous.status_code == 200
+    previous_name = previous.json()["name"]
+    previous_block = _attachment_content(previous_name, tracked_block_ids)
+    assert previous_block.storage == -4
+    tracked_blob_ids.add(
+      PostgreSQLBlobPointer.model_validate_json(previous_block.content).blob_id
+    )
+
+    for unavailable_id in (-1, 2**31 - 1):
+      _save_memos_config(personal_access_token=PAT, attachment_storage_id=unavailable_id)
+      assert _upload(memo_client, "rejected.png", b"reject").status_code == 409
+    listed = memo_client.get("/memos/api/v1/attachments", headers=headers)
+    assert listed.status_code == 200
+    assert all(item["filename"] != "rejected.png" for item in listed.json()["attachments"])
+
+    _save_memos_config(personal_access_token=PAT, attachment_storage_id=storage_id)
+    image_bytes = (SEMANTIC_ASSETS / "image.png").read_bytes()
+    upload = _upload(memo_client, "external.png", image_bytes)
+    assert upload.status_code == 200, upload.text
+    attachment = upload.json()
+    assert "memo" not in attachment
+    content_block = _attachment_content(attachment["name"], tracked_block_ids)
+    assert content_block.storage == storage_id
+    assert objects == {content_block.content: image_bytes}
+
+    response = memo_client.post(
+      "/memos/api/v1/memos",
+      headers=headers,
+      json={"content": "External attachment", "attachments": [attachment]},
+    )
+    assert response.status_code == 200, response.text
+    memo = response.json()
+    memo_name = memo["name"]
+    tracked_block_ids.add(int(memo_name.removeprefix("memos/")))
+    assert [item["name"] for item in memo["attachments"]] == [attachment["name"]]
+    repeated = memo_client.patch(
+      f"/memos/api/v1/{memo_name}",
+      headers=headers,
+      json={"attachments": [attachment]},
+    )
+    assert repeated.status_code == 200
+    assert [item["name"] for item in repeated.json()["attachments"]] == [attachment["name"]]
+    assert objects == {content_block.content: image_bytes}
+
+    new_pat = "memos_pat_" + "B" * 32
+    _save_memos_config(personal_access_token=new_pat, attachment_storage_id=None)
+    headers = {"Authorization": f"Bearer {new_pat}"}
+    assert memo_client.get("/memos/api/v1/auth/me", headers=headers).status_code == 200
+    reread = memo_client.get(
+      "/memos/api/v1/memos",
+      headers=headers,
+      params={"filter": 'creator == "users/inkcre"'},
+    )
+    assert reread.status_code == 200
+    reread_memo = next(item for item in reread.json()["memos"] if item["name"] == memo_name)
+    assert [item["name"] for item in reread_memo["attachments"]] == [attachment["name"]]
+    external_url = f"/memos/file/{attachment['name']}/external.png"
+    external = memo_client.get(external_url, headers=headers)
+    assert external.status_code == 200
+    assert external.content == image_bytes
+    assert external.headers["Content-Type"] == "image/png"
+    legacy = memo_client.get(f"/memos/file/{previous_name}/previous.png", headers=headers)
+    assert legacy.status_code == 200
+    assert legacy.content == b"PostgreSQL"
+
+    assert (
+      memo_client.delete(f"/memos/api/v1/{memo_name}", headers=headers).status_code == 200
+    )
+    assert memo_client.get(external_url, headers=headers).status_code == 404
+    assert objects == {}
+  finally:
+    _cleanup(tracked_block_ids, tracked_blob_ids)
+
+
+@pytest.mark.parametrize("removal", ("direct", "detach"))
+def test_external_attachment_failures_allow_upload_and_delete_retry(
+  memo_client, webdav_attachment_storage, removal
+):
+  storage_id, objects, failures = webdav_attachment_storage
+  headers = {"Authorization": f"Bearer {PAT}"}
+  _save_memos_config(personal_access_token=PAT, attachment_storage_id=storage_id)
+  tracked_block_ids: set[int] = set()
+  try:
+    failures.add("PUT")
+    assert _upload(memo_client, "retry.png", b"retry").status_code == 500
+    unknown_memo = _upload(memo_client, "retry.png", b"retry", memo="memos/2147483647")
+    assert unknown_memo.status_code == 404
+    assert objects == {}
+
+    upload = _upload(memo_client, "retry.png", b"retry")
+    assert upload.status_code == 200, upload.text
+    name = upload.json()["name"]
+    content_block = _attachment_content(name, tracked_block_ids)
+    assert objects == {content_block.content: b"retry"}
+    assert [
+      item["name"]
+      for item in memo_client.get("/memos/api/v1/attachments", headers=headers).json()[
+        "attachments"
+      ]
+      if item["filename"] == "retry.png"
+    ] == [name]
+
+    url = f"/memos/api/v1/{name}"
+    if removal == "direct":
+      failures.add("DELETE")
+      assert memo_client.delete(url, headers=headers).status_code == 500
+    else:
+      created = memo_client.post(
+        "/memos/api/v1/memos",
+        headers=headers,
+        json={"content": "Detach before cleanup", "attachments": [upload.json()]},
+      )
+      assert created.status_code == 200, created.text
+      memo_name = created.json()["name"]
+      tracked_block_ids.add(int(memo_name.removeprefix("memos/")))
+      failures.add("DELETE")
+      detached = memo_client.patch(
+        f"/memos/api/v1/{memo_name}", headers=headers, json={"attachments": []}
+      )
+      assert detached.status_code == 200, detached.text
+      assert detached.json()["attachments"] == []
+    downloaded = memo_client.get(f"/memos/file/{name}/retry.png", headers=headers)
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"retry"
+    assert memo_client.delete(url, headers=headers).status_code == 200
+    assert memo_client.delete(url, headers=headers).status_code == 404
+    assert objects == {}
+  finally:
+    _cleanup(tracked_block_ids, set())
 
 
 def test_connection_address_preserves_public_prefix_and_requires_peer_auth(memo_client):
@@ -560,7 +789,7 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
     )
     tracked_block_ids.add(memo.block_id)
 
-    async def fail_cleanup(_cls, _attachment_id, _db_session):
+    async def fail_cleanup(_cls, _attachment_id, _db_session, **_kwargs):
       raise RuntimeError("injected cleanup failure")
 
     monkeypatch.setattr(

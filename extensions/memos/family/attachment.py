@@ -2,13 +2,16 @@
 
 import datetime
 
+from pydantic import ValidationError
+from sqlalchemy.exc import NoResultFound
 
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.storage import StorageManager, WritableStorage
-from app.business.info_base.storage.postgresql import StorageBlobNotFoundError
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
+from inkcre_core.business.info_base.storage.external import ExternalWritableStorage
+from libs.obsrv.main import get_logger
 
 from .graph import (
   ATTACHMENT_RELATION_PREFIX,
@@ -20,6 +23,7 @@ from .schema import CanonicalAttachment, SolvedAttachment
 
 
 DATABASE_BINARY_STORAGE_ID = -4
+logger = get_logger()
 
 
 class AttachmentNotFoundError(LookupError):
@@ -27,6 +31,10 @@ class AttachmentNotFoundError(LookupError):
 
 
 class AttachmentOwnershipError(ValueError):
+  pass
+
+
+class AttachmentStorageUnavailableError(LookupError):
   pass
 
 
@@ -66,35 +74,23 @@ class AttachmentGraph:
   @classmethod
   async def create(
     cls,
-    *,
-    filename: str,
-    media_type: str,
-    content: bytes,
-    created_at: datetime.datetime,
+    canonical: CanonicalAttachment,
     uow: GraphUnitOfWork,
+    *,
+    storage_id: int,
+    pointer: str,
   ) -> BlockModel:
-    record = await uow.storage.get(DATABASE_BINARY_STORAGE_ID)
-    if record is None:
-      raise LookupError("PostgreSQL binary storage is not registered")
-    storage = StorageManager.from_record(record)
-    if not isinstance(storage, WritableStorage):
-      raise TypeError("Configured PostgreSQL binary storage is not writable")
-    block_pointer = await storage.create_content(content, uow.storage)
-    canonical = CanonicalAttachment(
-      filename=filename,
-      media_type=media_type,
-      size=len(content),
-      created_at=created_at,
-    )
     metadata_block = await uow.blocks.create(
       BlockForm(resolver=ATTACHMENT_RESOLVER, content=canonical.to_block_content())
     )
-    semantic_resolver = ResolverManager.match_media_type(media_type) or "core.file.v1"
+    semantic_resolver = (
+      ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
+    )
     content_block = await uow.blocks.create(
       BlockForm(
         resolver=semantic_resolver,
-        storage=DATABASE_BINARY_STORAGE_ID,
-        content=block_pointer,
+        storage=storage_id,
+        content=pointer,
       )
     )
     if metadata_block.id is None or content_block.id is None:
@@ -107,6 +103,8 @@ class AttachmentGraph:
     cls,
     attachment_id: int,
     uow: GraphUnitOfWork,
+    *,
+    lock: bool = False,
   ) -> BlockModel:
     relations = tuple(
       relation
@@ -119,7 +117,7 @@ class AttachmentGraph:
       raise AttachmentOwnershipError(
         f"Attachment attachments/{attachment_id} must have exactly one content relation"
       )
-    block = await uow.blocks.get(relations[0].to_)
+    block = await uow.blocks.get(relations[0].to_, lock=lock)
     if block is None:
       raise AttachmentNotFoundError(
         f"Attachment content block {relations[0].to_} not found"
@@ -154,7 +152,8 @@ class AttachmentGraph:
     memo_id: int,
     attachment_ids: tuple[int, ...],
     uow: GraphUnitOfWork,
-  ) -> None:
+  ) -> tuple[int, ...]:
+    """Set ordered owners and return detached external attachments for cleanup."""
     if len(set(attachment_ids)) != len(attachment_ids):
       raise AttachmentOwnershipError("Attachment list contains duplicate identities")
     if await MemoGraph.get_root(memo_id, uow, lock=True) is None:
@@ -191,19 +190,27 @@ class AttachmentGraph:
           raise RuntimeError("Persisted attachment relation has no ID")
         await uow.relations.delete(relation.id)
 
-    for removed_id in current_ids - requested_ids:
-      await cls.delete_component(removed_id, uow)
+    deferred_cleanup = []
+    for removed_id in sorted(current_ids - requested_ids):
+      if not await cls.delete_component(removed_id, uow, defer_external=True):
+        deferred_cleanup.append(removed_id)
+    return tuple(deferred_cleanup)
 
   @classmethod
   async def delete_component(
     cls,
     attachment_id: int,
     uow: GraphUnitOfWork,
+    *,
+    detached_only: bool = False,
+    defer_external: bool = False,
   ) -> bool:
     block = await cls.get_block(attachment_id, uow, lock=True)
     if block is None:
       return False
-    content_block = await cls.content_block(attachment_id, uow)
+    if detached_only and await cls.owner_relation(attachment_id, uow) is not None:
+      return False
+    content_block = await cls.content_block(attachment_id, uow, lock=True)
     if content_block.id is None:
       raise RuntimeError("Persisted semantic content block has no ID")
     other_content_owners = tuple(
@@ -213,19 +220,23 @@ class AttachmentGraph:
       )
       if relation.to_ == content_block.id and relation.from_ != attachment_id
     )
-    deleted = await uow.blocks.delete(attachment_id)
     if other_content_owners:
-      return deleted
+      return await uow.blocks.delete(attachment_id)
 
     if content_block.storage is None:
       raise TypeError("Attachment semantic content must use writable storage")
     record = await uow.storage.get(content_block.storage)
-    if record is None:
-      raise LookupError("Attachment storage is not registered")
     storage = StorageManager.from_record(record)
     if not isinstance(storage, WritableStorage):
       raise TypeError("Attachment semantic content storage is not writable")
-    await storage.delete_content(content_block.content, uow.storage)
+    external = isinstance(storage, ExternalWritableStorage)
+    # A failed memo update must leave its existing external bytes intact.
+    if external and defer_external:
+      return False
+    deleted = await uow.blocks.delete(attachment_id)
+    removed = await storage.delete_content(content_block.content, uow.storage)
+    if not removed and external:
+      raise OSError("Attachment storage declined to delete the object")
     await uow.blocks.delete(content_block.id)
     return deleted
 
@@ -239,18 +250,29 @@ class AttachmentApplicationService:
     media_type: str,
     content: bytes,
     memo_id: int | None = None,
-    now: datetime.datetime | None = None,
+    storage_id: int | None = None,
   ) -> SolvedAttachment:
-    created_at = now or datetime.datetime.now(datetime.UTC)
-    async with graph_uow() as uow:
-      if memo_id is not None and await MemoGraph.get_root(memo_id, uow) is None:
+    canonical = CanonicalAttachment(
+      filename=filename,
+      media_type=media_type,
+      size=len(content),
+      created_at=datetime.datetime.now(datetime.UTC),
+    )
+    target_id = DATABASE_BINARY_STORAGE_ID if storage_id is None else storage_id
+    try:
+      storage = await StorageManager.get_storage_async(target_id)
+    except (LookupError, NoResultFound, ValidationError) as error:
+      raise AttachmentStorageUnavailableError() from error
+    if not isinstance(storage, WritableStorage):
+      raise AttachmentStorageUnavailableError()
+    async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
+      if memo_id is not None and await MemoGraph.get_root(memo_id, uow, lock=True) is None:
         raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
       block = await AttachmentGraph.create(
-        filename=filename,
-        media_type=media_type,
-        content=content,
-        created_at=created_at,
-        uow=uow,
+        canonical,
+        uow,
+        storage_id=storage.storage_id,
+        pointer=await write_pointer(uow.storage),
       )
       if block.id is None:
         raise RuntimeError("Persisted attachment block has no ID")
@@ -285,15 +307,14 @@ class AttachmentApplicationService:
       raise AttachmentNotFoundError(
         f"Attachment filename does not match attachments/{attachment_id}"
       )
+    async with graph_uow() as uow:
+      content_block = await AttachmentGraph.content_block(attachment_id, uow)
     try:
-      async with graph_uow() as uow:
-        content_block = await AttachmentGraph.content_block(
-          attachment_id,
-          uow,
-        )
       content = await ResolverManager.get(content_block).get_raw_content()
-    except StorageBlobNotFoundError as error:
-      raise AttachmentNotFoundError(str(error)) from error
+    except LookupError as error:
+      raise AttachmentNotFoundError(
+        f"Attachment attachments/{attachment_id} not found"
+      ) from error
     if not isinstance(content, bytes):
       raise TypeError("Attachment storage returned non-binary content")
     return solved.canonical.media_type, content
@@ -303,6 +324,18 @@ class AttachmentApplicationService:
     async with graph_uow() as uow:
       if not await AttachmentGraph.delete_component(attachment_id, uow):
         raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
+
+  @classmethod
+  async def cleanup_detached(cls, attachment_ids: tuple[int, ...], memo_id: int) -> None:
+    for attachment_id in attachment_ids:
+      try:
+        async with graph_uow() as uow:
+          await AttachmentGraph.delete_component(attachment_id, uow, detached_only=True)
+      except Exception:
+        logger.exception(
+          "Best-effort memo attachment cleanup failed",
+          extra={"memo_id": memo_id, "attachment_id": attachment_id},
+        )
 
   @classmethod
   async def _solve(cls, block: BlockModel) -> SolvedAttachment:

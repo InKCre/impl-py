@@ -7,10 +7,12 @@ import fastapi
 import pydantic
 
 from extensions.memos.auth import require_memos_pat
+from extensions.memos.config import MemosConfig
 from extensions.memos.family import (
   AttachmentApplicationService,
   AttachmentNotFoundError,
   AttachmentOwnershipError,
+  AttachmentStorageUnavailableError,
   MemoApplicationService,
   MemoNotFoundError,
 )
@@ -347,7 +349,10 @@ def register_backend(root: fastapi.APIRouter) -> None:
     response_model=Attachment,
     response_model_exclude_none=True,
   )
-  async def create_attachment(request: fastapi.Request) -> Attachment:
+  async def create_attachment(
+    request: fastapi.Request,
+    config: MemosConfig = fastapi.Depends(require_memos_pat),
+  ) -> Attachment:
     body, content = await _parse_attachment_upload(request)
     try:
       memo_id = _memo_id(body.memo.removeprefix("memos/")) if body.memo else None
@@ -358,9 +363,15 @@ def register_backend(root: fastapi.APIRouter) -> None:
         media_type=body.type,
         content=content,
         memo_id=memo_id,
+        storage_id=config.attachment_storage_id,
       )
     except AttachmentNotFoundError as error:
       raise _not_found(error) from error
+    except AttachmentStorageUnavailableError as error:
+      raise fastapi.HTTPException(
+        status_code=409,
+        detail="The configured Memos attachment storage is unavailable or read-only.",
+      ) from error
     except ValueError as error:
       raise _bad_request(str(error)) from error
     return attachment_from_solved(solved)
