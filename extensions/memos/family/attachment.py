@@ -2,7 +2,6 @@
 
 import datetime
 
-from pydantic import ValidationError
 from sqlalchemy.exc import NoResultFound
 
 from app.business.info_base.resolver import ResolverManager
@@ -260,11 +259,10 @@ class AttachmentApplicationService:
     )
     target_id = DATABASE_BINARY_STORAGE_ID if storage_id is None else storage_id
     try:
-      storage = await StorageManager.get_storage_async(target_id)
-    except (LookupError, NoResultFound, ValidationError) as error:
+      async with graph_uow() as uow:
+        storage = await StorageManager.resolve_write_target(target_id, uow.storage)
+    except (LookupError, NoResultFound, ValueError) as error:
       raise AttachmentStorageUnavailableError() from error
-    if not isinstance(storage, WritableStorage):
-      raise AttachmentStorageUnavailableError()
     async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
       if memo_id is not None and await MemoGraph.get_root(memo_id, uow, lock=True) is None:
         raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")

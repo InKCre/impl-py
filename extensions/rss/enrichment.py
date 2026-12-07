@@ -5,15 +5,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import mimetypes
-from contextlib import nullcontext
-from functools import partial
 from urllib.parse import urlparse
 
 import trafilatura
 
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
-from app.business.info_base.storage import StorageManager, WritableStorage
+from app.business.info_base.storage import StorageManager
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
@@ -283,12 +281,9 @@ class EnclosureMaterializationService:
       if existing is not None:
         return existing
       source_config = await _source_config_for_enclosure(enclosure_block_id, uow)
-      record = await uow.graph.storage.get(target_storage_id)
-      if record is None:
-        raise LookupError(f"storage {target_storage_id} does not exist")
-      storage = StorageManager.from_record(record)
-      if not isinstance(storage, WritableStorage):
-        raise TypeError(f"storage {target_storage_id} is not writable")
+      storage = await StorageManager.resolve_write_target(
+        target_storage_id, uow.graph.storage
+      )
 
     response = await fetch_http_bytes(
       enclosure.url,
@@ -304,13 +299,7 @@ class EnclosureMaterializationService:
       body=response.body,
     )
 
-    # Older Core releases write bytes in the graph's transaction.
-    write = (
-      storage.prepare_write(response.body)
-      if hasattr(storage, "prepare_write")
-      else nullcontext(partial(storage.create_content, response.body))
-    )
-    async with write as write_pointer, source_uow() as uow:
+    async with storage.prepare_write(response.body) as write_pointer, source_uow() as uow:
       locked = await uow.graph.blocks.get(enclosure_block_id, lock=True)
       if locked is None or locked.resolver != ENCLOSURE_RESOLVER_ID:
         raise FeedGraphIntegrityError(
@@ -323,7 +312,7 @@ class EnclosureMaterializationService:
       content_block = await uow.graph.blocks.create(
         BlockForm(
           resolver=resolver_id,
-          storage=target_storage_id,
+          storage=storage.storage_id,
           content=pointer,
         ),
       )
