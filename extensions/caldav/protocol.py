@@ -17,6 +17,7 @@ from radicale.config import load
 
 from app.business.extension import EXTENSION_HOST
 from .config import CalDAVConfig
+from .sync_observation import observe_exchange
 from .storage import (
   DAVPreconditionError,
   attachment_storage_id,
@@ -211,7 +212,15 @@ def register_protocol(router: APIRouter) -> None:
     )
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
     try:
-      return await anyio.to_thread.run_sync(partial(invoke, application, environ))
+      response = await anyio.to_thread.run_sync(partial(invoke, application, environ))
+      observe_exchange(
+        request,
+        dav_path,
+        script,
+        body,
+        response,
+      )
+      return response
     finally:
       attachment_storage_id.reset(storage_token)
       writeback_collections.reset(token)

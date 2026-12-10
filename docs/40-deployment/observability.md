@@ -101,3 +101,11 @@ Linux 上启用 OTLP metrics 后，`inkcre.database.received` 累加 Python Core
 更换后端只调整标准出口和服务端认证，重新验证 ID、Links、AI unknown/zero 与聚合；Grafana 的查询、datasource、面板及诊断链接留在部署/消费侧。历史数据、查询和面板不承诺无成本迁移。关闭本地 OTLP 开关只关闭额外出口，不改变基础存储。基础存储切回 PostgreSQL 必须显式修改公共选择并重建实例，不能把外部读取失败当作空结果；历史记录不自动迁移。
 
 查询验收使用独立 Viewer service account，经 Grafana 的 datasource query/proxy API 读取 Tempo、Loki、Prometheus；`GRAFANA_URL` 与 `GRAFANA_SERVICE_ACCOUNT_TOKEN` 仅供部署工具使用，不进入应用采集。写入成功必须再核对存储后的 ID、Links、AI 来源/未知值与指标。若本机 Python 没有默认 CA 路径，在进程环境用标准 `OTEL_EXPORTER_OTLP_CERTIFICATE` 指向可信 CA 文件，不能关闭 TLS 校验。
+
+## CalDAV 同步对账
+
+`caldav.exchange` 记录单资源 GET、PUT、DELETE 和集合 REPORT 的状态与客户端类别。对实际响应携带的 ETag，单资源记录使用 `inkcre.caldav.version`，返回日历正文的 REPORT 使用 `inkcre.caldav.delivered_versions`，每项为 `路径摘要:ETag`。集合记录的 `inkcre.caldav.report` 区分 `calendar-query`、`calendar-multiget`、`sync-collection`。客户端类别根据 User-Agent 判断，适合定位协议实现。
+
+路径摘要取解码后的 DAV 相对路径，去掉开头和末尾斜杠后计算 SHA-256，保留前 24 个十六进制字符。例如 `inkcre/tasks/example.ics`。单资源用 `inkcre.caldav.path_key` 对账，REPORT 用下发列表对账。每个 REPORT 最多记录 32 个下发项，响应解压上限 1 MiB，达到边界时设置 `inkcre.caldav.versions_limited`。记录不包含正文、标题、原始路径、请求原文与完整 User-Agent。
+
+查同步落后时，先按路径摘要比对服务端写入和下发的 ETag，再核对客户端收到的资源版本与任务应用实际显示的内容。HTTP 成功或 ETag 前进只证明对应的协议阶段，客户端持久化需用客户端记录验收。

@@ -161,6 +161,13 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
       )
       with second.bind():
         emit_event("job.started", {"inkcre.job.id": 24})
+        emit_event(
+          "caldav.exchange",
+          {
+            "inkcre.caldav.delivered_versions": ["path-hash:version"],
+            "calendar-data": "private",
+          },
+        )
     await first.aclose()
     first_records = backends[0].write.call_args.args[0]
     assert [record.event_name for record in first_records] == [
@@ -177,6 +184,9 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
     assert second.observability.status().recording
     await second.aclose()
     assert backends[1].write.call_args.args[0][0].attributes["inkcre.job.id"] == 24
+    caldav = backends[1].write.call_args.args[0][1]
+    assert caldav.attributes["inkcre.caldav.delivered_versions"] == ["path-hash:version"]
+    assert "calendar-data" not in caldav.attributes
 
   async_runner.run(scenario())
 
