@@ -46,10 +46,19 @@ class UserSetting(WireModel):
 MemosVisibility = typing.Literal["PRIVATE", "PROTECTED", "PUBLIC"]
 MemosState = typing.Literal["NORMAL", "ARCHIVED"]
 
+# Memos 0.29.1 builds these timestamps from integer Unix seconds.
+MemosTimestamp = typing.Annotated[
+  datetime.datetime,
+  pydantic.WrapSerializer(
+    lambda value, serialize: serialize(value.replace(microsecond=0)),
+    when_used="json",
+  ),
+]
+
 
 class Attachment(WireModel):
   name: str | None = None
-  create_time: datetime.datetime | None = None
+  create_time: MemosTimestamp | None = None
   filename: str | None = None
   external_link: str | None = None
   type: str | None = None
@@ -68,8 +77,8 @@ class Memo(WireModel):
   name: str
   state: MemosState
   creator: typing.Literal["users/inkcre"] = "users/inkcre"
-  create_time: datetime.datetime | None
-  update_time: datetime.datetime | None
+  create_time: MemosTimestamp | None
+  update_time: MemosTimestamp | None
   content: str
   visibility: MemosVisibility
   pinned: bool
