@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.17.1 - 2026-12-10
+
+### Changed
+
+- Loki 的元数据记录保留 CalDAV 的资源路径摘要和版本标记，可查询写入与下发历史。
+
+
 ## 0.17.0 - 2026-12-07
 
 ### Added
