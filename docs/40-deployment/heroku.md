@@ -10,9 +10,9 @@
 
 [构建工作流](../../.github/workflows/preview-build.yml)在同仓 PR 打开、重开或更新时构建精确 head 的镜像与插件包，只提供读取 GitHub 的权限。[交付工作流](../../.github/workflows/preview-deploy.yml)从 `main` 核对构建运行、当前 PR 和精确 head，等仓库检查及 Neon 分支就绪，再下载同次构建的产物。它更新该 PR 固定的一对 Eco 应用和静态插件包 Pages 地址。 [Neon 分支工作流](../../.github/workflows/branching-database.yml)管理同号、有时限的数据库分支。
 
-只有完整 PR 差异均在根 `tests/` 时跳过应用构建。关闭 PR 会触发同一交付工作流核实终止状态，把静态包地址换成关闭页，并删除这一对应用。部署与关闭按同一个 PR 排队。关闭清理可在 `main` 上手动重跑 `Preview application`，输入已关闭的 PR 编号。
+只有完整 PR 差异均在根 `tests/` 时跳过应用构建。交付等待期间及写入各平台前复查精确 head，PR 已关闭或已更新时跳过过期候选。关闭 PR 会触发同一交付工作流核实终止状态，把静态包地址换成关闭页，并删除这一对应用。部署与关闭按同一个 PR 排队。关闭清理可在 `main` 上手动重跑 `Preview application`，输入已关闭的 PR 编号。
 
-排查失败先看交付摘要中的目标 SHA、Registry snapshot、期望与实际 migration head、进程 release、Peer 广告和探测。Registry 或镜像某一步已成功时，后续仍可能失败；旧应用 release 身份不能证明本轮生效。Pages 命令确认交付，边缘读取及业务验收另行检查。同一 PR 分支保留数据与已运行迁移；如果候选移除了先前执行的迁移，保留该分支作诊断并修复前进路径。需要用全新数据库验证时，从新 PR 创建隔离分支。跨仓验收还应核对实际使用的 Registry 与 Distribution，而非只看预览的进程 fallback。
+Preview 的两组运行角色使用该 PR 的 Neon 直连地址。部署应用前分别验证 `inkcre_core` 和 `authenticator` 登录及读取，后者通过 `authenticated` 角色执行。排查失败先看交付摘要中的目标 SHA、Registry snapshot、期望与实际 migration head、角色登录、进程 release、Peer 广告和探测。Registry 或镜像某一步已成功时，后续仍可能失败；旧应用 release 身份不能证明本轮生效。Pages 命令确认交付，边缘读取及业务验收另行检查。同一 PR 分支保留数据与已运行迁移；如果候选移除了先前执行的迁移，保留该分支作诊断并修复前进路径。需要用全新数据库验证时，从新 PR 创建隔离分支。跨仓验收还应核对实际使用的 Registry 与 Distribution，而非只看预览的进程 fallback。
 
 ## Canonical Production
 

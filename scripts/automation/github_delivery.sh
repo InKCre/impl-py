@@ -11,6 +11,21 @@ if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 
+preview_selection() {
+  local pull
+  pull="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")" || return
+  jq -er --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" '
+    if .base.repo.full_name != $repo or .head.repo.full_name != $repo or .base.ref != "main"
+      then error("Unexpected preview PR repository or target branch")
+    elif (.head.sha | type) != "string" or (.head.sha | test("^[a-f0-9]{40}$") | not)
+      then error("Invalid preview PR head")
+    elif .state != "open" and .state != "closed"
+      then error("Unexpected preview PR state")
+    else (.state == "open" and .head.sha == $sha) | tostring
+    end
+  ' <<<"$pull"
+}
+
 case "${1:-}" in
   select-current-main)
     main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
@@ -27,13 +42,14 @@ case "${1:-}" in
     case "$PR_NUMBER" in
       ''|*[!0-9]*) echo "Invalid pull request number" >&2; exit 1 ;;
     esac
-    pr_json="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
-    test "$(jq -r '.head.repo.full_name' <<<"$pr_json")" = "$GITHUB_REPOSITORY"
-    test "$(jq -r '.head.sha' <<<"$pr_json")" = "$HEAD_SHA"
-    test "$(jq -r '.state' <<<"$pr_json")" = "open"
-    test "$(jq -r '.base.repo.full_name' <<<"$pr_json")" = "$GITHUB_REPOSITORY"
-    test "$(jq -r '.base.ref' <<<"$pr_json")" = "main"
-    if [ "$1" = preview-current ]; then exit 0; fi
+    if [ "$1" = preview-current ]; then
+      selected="$(preview_selection)"
+      if [ "$selected" = false ]; then
+        echo "Preview candidate has closed or been superseded."
+      fi
+      emit_output selected "$selected"
+      exit 0
+    fi
     required_checks=(
       "impl-py checks"
       "impl-py e2e tests"
@@ -41,12 +57,18 @@ case "${1:-}" in
     )
     ;;
   *)
-    echo "usage: $0 select-current-main|preview" >&2
+    echo "usage: $0 select-current-main|preview|preview-current" >&2
     exit 2
     ;;
 esac
 
 for _ in $(seq 1 120); do
+  selected="$(preview_selection)"
+  if [ "$selected" = false ]; then
+    echo "Preview candidate has closed or been superseded."
+    emit_output selected false
+    exit 0
+  fi
   checks_json="$(
     gh api \
       -H "Accept: application/vnd.github+json" \
@@ -66,6 +88,7 @@ for _ in $(seq 1 120); do
     fi
   done
   if [ "$all_green" = true ]; then
+    emit_output selected true
     exit 0
   fi
   sleep 5

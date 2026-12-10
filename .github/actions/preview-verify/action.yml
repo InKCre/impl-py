@@ -12,10 +12,16 @@ inputs:
     description: Pull request number
     required: true
 
+outputs:
+  selected:
+    description: Whether the PR still selects this exact candidate
+    value: ${{ steps.checks.outputs.selected }}
+
 runs:
   using: composite
   steps:
     - name: Verify trusted pull request and required checks
+      id: checks
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}

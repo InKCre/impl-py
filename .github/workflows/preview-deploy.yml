@@ -74,6 +74,7 @@ jobs:
           persist-credentials: false
 
       - name: Wait for the exact-head PR checks
+        id: checks
         uses: ./controller/.github/actions/preview-verify
         with:
           github_token: ${{ github.token }}
@@ -81,6 +82,7 @@ jobs:
           pr_number: ${{ env.PR_NUMBER }}
 
       - name: Download the triggering run artifact
+        if: steps.checks.outputs.selected == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -89,29 +91,36 @@ jobs:
           path: ${{ runner.temp }}/python-preview
 
       - name: Load transports and validate static extension packages
+        if: steps.checks.outputs.selected == 'true'
         env:
           PREVIEW_DIR: ${{ runner.temp }}/python-preview
         run: bash controller/scripts/automation/preview_workflow.sh load-candidate
 
       - name: Set up the controller's frozen Python tools
+        if: steps.checks.outputs.selected == 'true'
         uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f # v4.5
         with:
           python-version-file: controller/.python-version
           version: 2.28.0
 
       - name: Install the controller's dependencies
+        if: steps.checks.outputs.selected == 'true'
         working-directory: controller
         run: pdm install -G app --prod --frozen-lockfile
 
       - name: Create isolated delivery tool directory
+        if: steps.checks.outputs.selected == 'true'
         run: mkdir -p "$RUNNER_TEMP/preview-pages-tool"
 
       - name: Recheck the open PR and exact head before publishing packages
+        if: steps.checks.outputs.selected == 'true'
+        id: publish_current
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash controller/scripts/automation/github_delivery.sh preview-current
 
       - name: Deploy exact-head packages to the PR Pages branch
+        if: steps.publish_current.outputs.selected == 'true'
         id: registry
         uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4.0.0
         with:
@@ -128,11 +137,14 @@ jobs:
             --commit-dirty=false
 
       - name: Recheck the open PR and exact head before deploying apps
+        if: steps.publish_current.outputs.selected == 'true'
+        id: deploy_current
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash controller/scripts/automation/github_delivery.sh preview-current
 
       - name: Deliver preview
+        if: steps.deploy_current.outputs.selected == 'true'
         id: delivery
         uses: ./controller/.github/actions/preview-delivery
         with:

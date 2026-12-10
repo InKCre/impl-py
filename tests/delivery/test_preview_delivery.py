@@ -57,7 +57,6 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
     "CORE_DATABASE_PASSWORD": "secret-not-for-report",
     "POSTGREST_DATABASE_PASSWORD": "secret-not-for-report",
     "MIGRATION_DATABASE_URL": "secret-not-for-report",
-    "SOURCE_DATABASE_URL": "secret-not-for-report",
   }
   failed = _run("preview_delivery.sh", "converge-database", environment)
   assert failed.returncode == 17
@@ -74,6 +73,7 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
       "DATABASE_BEFORE": values["database_before"],
       "DATABASE_AFTER": values["database_after"],
       "DATABASE_RESULT": "failure",
+      "RUNTIME_AUTH_RESULT": "skipped",
       "RELEASE_RESULT": "skipped",
       "ADVERTISEMENT_RESULT": "skipped",
       "PROBE_RESULT": "skipped",
@@ -93,6 +93,7 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
   assert candidate_report.returncode == 0, candidate_report.stderr
   summary = (tmp_path / "summary").read_text()
   assert "数据库初始化：`failure`" in summary
+  assert "运行时角色登录：`skipped`" in summary
   assert "进程 release：`skipped`" in summary
   assert "removed-revision" in summary
   assert '"version":7' in summary
@@ -258,3 +259,103 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   if expected == "deploy":
     expected_values.update(head_sha=head, artifact_name=name)
   assert resolved == expected_values
+
+
+@pytest.mark.parametrize(
+  "scenario,exit_code,selected",
+  [
+    ("current", 0, "true"),
+    ("closed", 0, "false"),
+    ("superseded", 0, "false"),
+    ("wrong-repository", 5, None),
+    ("wrong-base", 5, None),
+    ("api-failure", 17, None),
+  ],
+)
+def test_recheck_skips_only_a_confirmed_obsolete_preview(
+  tmp_path, scenario, exit_code, selected
+):
+  repository = {"full_name": "InKCre/impl-py"}
+  fixture = {
+    "state": "closed" if scenario == "closed" else "open",
+    "head": {
+      "sha": ("b" if scenario == "superseded" else "a") * 40,
+      "repo": {"full_name": "other/repository"}
+      if scenario == "wrong-repository"
+      else repository,
+    },
+    "base": {"ref": "other" if scenario == "wrong-base" else "main", "repo": repository},
+  }
+  pull = tmp_path / "pull.json"
+  pull.write_text(json.dumps(fixture))
+  gh = tmp_path / "gh"
+  gh.write_text(
+    "#!/bin/sh\n"
+    'test "$1 $2" = "api repos/InKCre/impl-py/pulls/123" || exit 88\n'
+    '[ "$PREVIEW_CASE" != api-failure ] || exit 17\n'
+    'cat "$PREVIEW_PULL"\n'
+  )
+  gh.chmod(0o700)
+  output = tmp_path / "output"
+  outcome = _run(
+    "github_delivery.sh",
+    "preview-current",
+    {
+      **os.environ,
+      "PATH": f"{tmp_path}:{os.environ['PATH']}",
+      "PREVIEW_CASE": scenario,
+      "PREVIEW_PULL": str(pull),
+      "GH_TOKEN": "fixture-only",
+      "GITHUB_REPOSITORY": repository["full_name"],
+      "GITHUB_OUTPUT": str(output),
+      "HEAD_SHA": "a" * 40,
+      "PR_NUMBER": "123",
+    },
+  )
+  if selected is None:
+    assert outcome.returncode != 0
+    if scenario == "api-failure":
+      assert outcome.returncode == exit_code
+    assert not output.exists()
+  else:
+    assert outcome.returncode == exit_code, outcome.stderr
+    assert output.read_text() == f"selected={selected}\n"
+
+
+def test_preview_stops_waiting_after_a_new_commit(tmp_path):
+  repository = {"full_name": "InKCre/impl-py"}
+  fixture = {"state": "open", "base": {"ref": "main", "repo": repository}}
+  for index, sha in enumerate(("a" * 40, "b" * 40)):
+    fixture["head"] = {"sha": sha, "repo": repository}
+    (tmp_path / f"pull{index}.json").write_text(json.dumps(fixture))
+  gh = tmp_path / "gh"
+  gh.write_text(
+    "#!/bin/sh\n"
+    'cd "$PREVIEW_FIXTURES" || exit 1\n'
+    'case "$*" in\n'
+    "  *check-runs*) touch checked; echo '{\"check_runs\": []}' ;;\n"
+    '  *"/pulls/123") if [ -e checked ]; then cat pull1.json; else cat pull0.json; fi ;;\n'
+    "  *) exit 89 ;;\n"
+    "esac\n"
+  )
+  gh.chmod(0o700)
+  sleep = tmp_path / "sleep"
+  sleep.write_text("#!/bin/sh\nexit 0\n")
+  sleep.chmod(0o700)
+  output = tmp_path / "output"
+  outcome = _run(
+    "github_delivery.sh",
+    "preview",
+    {
+      **os.environ,
+      "PATH": f"{tmp_path}:{os.environ['PATH']}",
+      "PREVIEW_FIXTURES": str(tmp_path),
+      "GH_TOKEN": "fixture-only",
+      "GITHUB_REPOSITORY": repository["full_name"],
+      "GITHUB_OUTPUT": str(output),
+      "HEAD_SHA": "a" * 40,
+      "PR_NUMBER": "123",
+    },
+  )
+  assert outcome.returncode == 0, outcome.stderr
+  assert output.read_text() == "selected=false\n"
