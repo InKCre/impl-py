@@ -65,8 +65,15 @@ runs:
         HEAD_SHA: ${{ inputs.head_sha }}
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.migration_database_url }}
         POSTGREST_DATABASE_PASSWORD: ${{ steps.credentials.outputs.postgrest_database_password }}
-        SOURCE_DATABASE_URL: ${{ steps.neon.outputs.runtime_database_url }}
       run: bash "$GITHUB_ACTION_PATH/../../../scripts/automation/preview_delivery.sh" converge-database
+
+    - name: Verify both preview runtime database logins
+      id: runtime_auth
+      shell: bash
+      env:
+        DATABASE_URL: ${{ steps.database.outputs.runtime_database_url }}
+        POSTGREST_DATABASE_URL: ${{ steps.database.outputs.postgrest_database_url }}
+      run: bash "$GITHUB_ACTION_PATH/../../../scripts/automation/preview_delivery.sh" verify-runtime-auth
 
     - name: Create or verify deterministic Heroku apps
       id: heroku
@@ -125,6 +132,7 @@ runs:
         DATABASE_RESULT: ${{ steps.database.outcome }}
         DATABASE_BEFORE: ${{ steps.database.outputs.database_before }}
         DATABASE_AFTER: ${{ steps.database.outputs.database_after }}
+        RUNTIME_AUTH_RESULT: ${{ steps.runtime_auth.outcome }}
         RELEASE_RESULT: ${{ steps.release.outcome }}
         ADVERTISEMENT_RESULT: ${{ steps.advertisement.outcome }}
         PROBE_RESULT: ${{ steps.probe.outcome }}

@@ -106,14 +106,10 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
     # migrations a credential that only works on this exact preview branch.
     npx --yes neonctl@9.12.4 roles reset-password neondb_owner --branch "$branch_id" \
       --project-id "$NEON_PROJECT_ID" --output json --no-analytics --no-color >/dev/null
-    runtime_database_url="$(npx --yes neonctl@2.36.0 connection-string "$branch_id" \
-      --project-id "$NEON_PROJECT_ID" --role-name neondb_owner --pooled --no-color)"
     migration_database_url="$(npx --yes neonctl@2.36.0 connection-string "$branch_id" \
       --project-id "$NEON_PROJECT_ID" --role-name neondb_owner --no-pooled --no-color)"
-    mask_value "$runtime_database_url"
     mask_value "$migration_database_url"
     emit_output branch_id "$branch_id"
-    emit_output runtime_database_url "$runtime_database_url"
     emit_output migration_database_url "$migration_database_url"
     ;;
   normalize-roles)
@@ -137,7 +133,7 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
     ;;
   converge-database)
     for name in CORE_DATABASE_PASSWORD HEAD_SHA MIGRATION_DATABASE_URL \
-      POSTGREST_DATABASE_PASSWORD SOURCE_DATABASE_URL; do require_env "$name"; done
+      POSTGREST_DATABASE_PASSWORD; do require_env "$name"; done
     readiness_file="$(mktemp)"
     migration_log="$(mktemp)"
     trap 'rm -f "$readiness_file" "$migration_log"' EXIT
@@ -164,6 +160,7 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
       exit "$initialization_status"
     fi
     test "$readiness_status" = 0
+    export SOURCE_DATABASE_URL="$MIGRATION_DATABASE_URL"
     runtime_database_url="$(TARGET_DATABASE_PASSWORD="$CORE_DATABASE_PASSWORD" \
       TARGET_DATABASE_ROLE=inkcre_core controller_python rebind_database_url.py --scheme postgresql+psycopg)"
     postgrest_database_url="$(TARGET_DATABASE_PASSWORD="$POSTGREST_DATABASE_PASSWORD" \
@@ -172,6 +169,10 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
     mask_value "$postgrest_database_url"
     emit_output runtime_database_url "$runtime_database_url"
     emit_output postgrest_database_url "$postgrest_database_url"
+    ;;
+  verify-runtime-auth)
+    for name in DATABASE_URL POSTGREST_DATABASE_URL; do require_env "$name"; done
+    controller_python verify_preview_database.py
     ;;
   resolve-apps)
     require_env HEROKU_API_KEY
@@ -280,6 +281,7 @@ EOF
 - Neon 分支：\`${BRANCH_ID:-未取得}\`
 - 配置的进程 Registry fallback：${EXTENSION_REGISTRY_URL:-未取得}；Peer／deployment override 仍可能优先，业务验收需核对实际选择。
 - 数据库初始化：\`${DATABASE_RESULT:-未执行}\`
+- 运行时角色登录：\`${RUNTIME_AUTH_RESULT:-未执行}\`
 - 进程 release：\`${RELEASE_RESULT:-未执行}\`
 - Peer 广告：\`${ADVERTISEMENT_RESULT:-未执行}\`
 - 基础探测：\`${PROBE_RESULT:-未执行}\`
@@ -305,7 +307,7 @@ EOF
     done
     ;;
   *)
-    echo "usage: $0 credentials|resolve-neon|normalize-roles|converge-database|resolve-apps|release|advertise|probe|summarize" >&2
+    echo "usage: $0 credentials|resolve-neon|normalize-roles|converge-database|verify-runtime-auth|resolve-apps|release|advertise|probe|summarize" >&2
     exit 2
     ;;
 esac
