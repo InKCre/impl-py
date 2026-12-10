@@ -79,6 +79,47 @@ def create_calendar(client):
   return path
 
 
+def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch):
+  from extensions.caldav import sync_observation
+
+  events = []
+  monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+  path = create_calendar(dav)
+  resource = path + "roundtrip.ics"
+  created = dav.put(
+    resource,
+    content=calendar("initial title"),
+    headers={"If-None-Match": "*", "User-Agent": "dataaccessd/1.0"},
+  )
+  assert created.status_code == 201
+  updated = dav.put(
+    resource,
+    content=calendar("new title"),
+    headers={"If-Match": created.headers["etag"], "User-Agent": "dataaccessd/1.0"},
+  )
+  assert updated.status_code == 204
+  report = dav.request(
+    "REPORT",
+    path,
+    headers={"Depth": "1", "User-Agent": "DAVx5/test", "Accept-Encoding": "gzip"},
+    content=(
+      '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+      f"<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{resource}</D:href>"
+      "</C:calendar-multiget>"
+    ),
+  )
+  assert report.status_code == 207
+  assert "new title" in report.text
+  _, write, read = events
+  assert write["inkcre.caldav.client"] == "apple-dav"
+  assert write["inkcre.caldav.if_match"] == created.headers["etag"].strip('"')
+  assert read["inkcre.caldav.client"] == "davx5"
+  assert read["inkcre.caldav.delivered_versions"] == [
+    f"{write['inkcre.caldav.path_key']}:{write['inkcre.caldav.version']}"
+  ]
+
+
 def collection_token(dav, path):
   request = '<D:propfind xmlns:D="DAV:"><D:prop><D:sync-token/></D:prop></D:propfind>'
   response = dav.request("PROPFIND", path, content=request, headers={"Depth": "0"})

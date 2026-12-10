@@ -1,0 +1,79 @@
+from gzip import compress
+
+from fastapi import Request, Response
+
+from extensions.caldav import sync_observation as obs
+
+
+_VERSION = "a" * 64
+_RESOURCE = "inkcre/tasks/记录.ics"
+_MULTIGET = bytearray(
+  b'<c:calendar-multiget xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">'
+  b"<d:prop><d:getetag/><c:calendar-data/></d:prop></c:calendar-multiget>"
+)
+
+
+def _request(method: str, agent: bytes) -> Request:
+  return Request({"type": "http", "method": method, "headers": [(b"user-agent", agent)]})
+
+
+def _multistatus() -> bytes:
+  return f"""<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response><d:href>/caldav/inkcre/tasks/%E8%AE%B0%E5%BD%95.ics</d:href>
+    <d:propstat><d:prop><d:getetag>"{_VERSION}"</d:getetag>
+    <c:calendar-data>SUMMARY:私人正文</c:calendar-data></d:prop>
+    <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
+  <d:response><d:href>/caldav/inkcre/tasks/other.ics</d:href>
+    <d:propstat><d:prop><d:getetag>"{_VERSION}"</d:getetag></d:prop>
+    <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response></d:multistatus>""".encode()
+
+
+def test_write_matches_delivered_version_in_compressed_report(monkeypatch):
+  events = []
+  monkeypatch.setattr(obs, "current_observability", lambda: object())
+  monkeypatch.setattr(obs, "emit_event", lambda name, attrs: events.append((name, attrs)))
+
+  obs.observe_exchange(
+    _request("PUT", b"dataaccessd/private"),
+    _RESOURCE,
+    "/caldav",
+    bytearray(b"private task"),
+    Response(status_code=204, headers={"ETag": f'"{_VERSION}"'}),
+  )
+  obs.observe_exchange(
+    _request("REPORT", b"DAVx5/private"),
+    "inkcre/tasks/",
+    "/caldav",
+    _MULTIGET,
+    Response(compress(_multistatus()), 207, {"Content-Encoding": "gzip"}),
+  )
+
+  assert [name for name, _ in events] == ["caldav.exchange", "caldav.exchange"]
+  written, delivered = (attributes for _, attributes in events)
+  assert written["inkcre.caldav.client"] == "apple-dav"
+  assert delivered["inkcre.caldav.client"] == "davx5"
+  assert delivered["inkcre.caldav.report"] == "calendar-multiget"
+  assert delivered["inkcre.caldav.delivered_versions"] == [
+    f"{written['inkcre.caldav.path_key']}:{written['inkcre.caldav.version']}"
+  ]
+  assert "私人正文" not in repr(events)
+  assert "记录.ics" not in repr(events)
+  assert "private" not in repr(events)
+
+
+def test_oversized_report_preserves_status_and_marks_version_coverage(monkeypatch):
+  events = []
+  monkeypatch.setattr(obs, "current_observability", lambda: object())
+  monkeypatch.setattr(obs, "emit_event", lambda _, attrs: events.append(attrs))
+  response = Response(compress(_multistatus()), 207, {"Content-Encoding": "gzip"})
+  monkeypatch.setattr(obs, "_MAX_XML", len(response.body) + 1)
+
+  obs.observe_exchange(
+    _request("REPORT", b"DAVx5"), "inkcre/tasks", "/caldav", _MULTIGET, response
+  )
+
+  assert events[0]["http.response.status_code"] == 207
+  assert events[0]["inkcre.caldav.versions_limited"] is True
+  assert events[0]["inkcre.caldav.delivered_versions"] == []
