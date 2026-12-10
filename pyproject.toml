@@ -1,6 +1,6 @@
 [project]
 name = "inkcre-core"
-version = "0.17.0"
+version = "0.17.1"
 description = "InKCre Python SDK for information-base operations and Peer capabilities."
 authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 readme = "README.md"
