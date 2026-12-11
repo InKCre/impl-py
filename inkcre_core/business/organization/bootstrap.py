@@ -11,6 +11,7 @@ def register_core_organization_behaviors() -> None:
   from .rumination import RuminationBehaviorResolver
   from .supersession import SupersessionBehaviorResolver
   from .synthesis import SynthesisBehaviorResolver
+  from .video_organization import VideoOrganizationBehaviorResolver
 
   for resolver_class in (
     RuminationBehaviorResolver,
@@ -20,5 +21,6 @@ def register_core_organization_behaviors() -> None:
     SynthesisBehaviorResolver,
     ExistingReferentAnchoringBehaviorResolver,
     DuplicateAssertionBehaviorResolver,
+    VideoOrganizationBehaviorResolver,
   ):
     ResolverManager.register_resolver(resolver_class)

@@ -6,7 +6,7 @@ import dataclasses
 import pydantic
 
 from inkcre_core.persistence.deployment_config.uow import configuration_transaction
-from inkcre_core.configuration import ConfigContract
+from inkcre_core.configuration import ConfigContract, PERSIST_CONFIG_SECRETS
 from inkcre_core.schemas.deployment_config import (
   DeploymentConfigKey,
   DeploymentConfigModel,
@@ -79,6 +79,11 @@ class DeploymentConfigManager:
   ) -> pydantic.BaseModel:
     return cls._contract(record.schema_id).validate(record.value)
 
+  @staticmethod
+  def _storage_value(config: pydantic.BaseModel) -> dict[str, typing.Any]:
+    # Secret fields may opt in to lossless serialization for this write only.
+    return config.model_dump(mode="json", context={PERSIST_CONFIG_SECRETS: True})
+
   @classmethod
   def _view(cls, record: DeploymentConfigModel) -> DeploymentConfigView:
     return DeploymentConfigView(
@@ -146,7 +151,8 @@ class DeploymentConfigService:
     schema_id: DeploymentConfigSchemaID,
     complete_value: dict[str, typing.Any],
   ) -> tuple[DeploymentConfigView, bool]:
-    normalized = DeploymentConfigManager._contract(schema_id).normalize(complete_value)
+    config = DeploymentConfigManager._contract(schema_id).validate(complete_value)
+    normalized = DeploymentConfigManager._storage_value(config)
     async with configuration_transaction() as configs:
       record, created = await configs.replace(key, schema_id, normalized)
       result = DeploymentConfigManager._view(record)
@@ -178,8 +184,8 @@ class DeploymentConfigService:
       if record is None:
         raise DeploymentConfigNotFoundError(f"Deployment config {key!r} does not exist")
       contract = DeploymentConfigManager._contract(record.schema_id)
-      record.value = contract.prepare_patch(record.value, partial_value).model_dump(
-        mode="json"
+      record.value = DeploymentConfigManager._storage_value(
+        contract.prepare_patch(record.value, partial_value)
       )
       await configs.save(record)
       result = DeploymentConfigManager._view(record)

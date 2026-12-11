@@ -20,9 +20,11 @@ from inkcre_core.schemas.ai import (
   FunctionTool,
   ImageContentPart,
   Message,
+  OCRResult,
   AudioContentPart,
   TextContentPart,
   ToolChoice,
+  TranscriptionResult,
   UserMessage,
   VideoContentPart,
   validate_message_history,
@@ -212,6 +214,17 @@ class AIManager:
       )
 
   @classmethod
+  def _require_text_output(
+    cls, target: _ExecutionTarget, capability: AIModelCapability, input_: str
+  ) -> None:
+    cls._require_modalities(target.model, capability, input_=input_, output="text")
+    if not target.adapter.supports_input_modality(capability.type, input_):
+      raise AIInputUnavailableError(
+        f"AI dialect {target.provider.dialect!r} cannot convey "
+        f"{capability.type} modality {input_!r}"
+      )
+
+  @classmethod
   async def can_execute(
     cls,
     model: AIModelID,
@@ -355,17 +368,7 @@ class AIManager:
           elif isinstance(part, VideoContentPart):
             input_modalities.add("video")
       for modality in sorted(input_modalities):
-        cls._require_modalities(
-          target.model,
-          capability,
-          input_=modality,
-          output="text",
-        )
-        if not target.adapter.supports_input_modality("chat", modality):
-          raise AIInputUnavailableError(
-            f"AI dialect {target.provider.dialect!r} cannot convey "
-            f"chat modality {modality!r}"
-          )
+        cls._require_text_output(target, capability, modality)
 
       tool_ids = tuple(tool.id for tool in tools)
       if len(tool_ids) != len(set(tool_ids)):
@@ -393,4 +396,71 @@ class AIManager:
         history,
         tuple(tools),
         tool_choice,
+      )
+
+  @classmethod
+  async def transcribe(
+    cls,
+    model: AIModelID,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    """Recognize speech through the exact configured model."""
+    with operation(
+      "ai.transcribe",
+      kind=SpanKind.CLIENT,
+      attributes={
+        "gen_ai.operation.name": "transcription",
+        "inkcre.ai.model.id": model,
+        "inkcre.ai.usage.input.source": "unavailable",
+        "inkcre.ai.usage.output.source": "unavailable",
+      },
+    ) as observation:
+      if not isinstance(audio, AudioContentPart):
+        raise AIInputUnavailableError("Transcription requires an AudioContentPart")
+      target = await cls._load_target_async(model)
+      observation.span.set_attributes(
+        model_attributes(
+          target.model.native_model_id, target.provider.dialect, target.model.provider
+        )
+      )
+      capability = cls._capability(target.model, "transcription")
+      cls._require_text_output(target, capability, "audio")
+      return await target.adapter.transcribe(
+        target.config, target.model.native_model_id, audio, language=language, prompt=prompt
+      )
+
+  @classmethod
+  async def ocr(
+    cls,
+    model: AIModelID,
+    image: ImageContentPart,
+    *,
+    prompt: str | None = None,
+  ) -> OCRResult:
+    """Recognize visible text through the exact configured model."""
+    with operation(
+      "ai.ocr",
+      kind=SpanKind.CLIENT,
+      attributes={
+        "gen_ai.operation.name": "ocr",
+        "inkcre.ai.model.id": model,
+        "inkcre.ai.usage.input.source": "unavailable",
+        "inkcre.ai.usage.output.source": "unavailable",
+      },
+    ) as observation:
+      if not isinstance(image, ImageContentPart):
+        raise AIInputUnavailableError("OCR requires an ImageContentPart")
+      target = await cls._load_target_async(model)
+      observation.span.set_attributes(
+        model_attributes(
+          target.model.native_model_id, target.provider.dialect, target.model.provider
+        )
+      )
+      capability = cls._capability(target.model, "ocr")
+      cls._require_text_output(target, capability, "image")
+      return await target.adapter.ocr(
+        target.config, target.model.native_model_id, image, prompt=prompt
       )

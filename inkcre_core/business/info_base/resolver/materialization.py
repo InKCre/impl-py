@@ -40,6 +40,7 @@ async def materialize_text_child(block_id: int, role: str, text: str) -> None:
 
   # Recheck after provider work in the same short scope as the graph insertion.
   async with graph_uow() as uow:
+    await uow.blocks.get(block_id, lock=True)
     if await uow.blocks.get_related(block_id, content=role) is not None:
       return
     await persist_graph(

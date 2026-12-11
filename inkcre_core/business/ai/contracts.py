@@ -9,9 +9,13 @@ import pydantic
 from inkcre_core.schemas.ai import (
   AICapabilityType,
   AssistantMessage,
+  AudioContentPart,
   FunctionTool,
+  ImageContentPart,
   Message,
+  OCRResult,
   ToolChoice,
+  TranscriptionResult,
 )
 from inkcre_core.schemas.info_base.main import Vector
 
@@ -95,6 +99,27 @@ class AIDialectAdapter(abc.ABC):
     tools: Sequence[FunctionTool],
     tool_choice: ToolChoice | None,
   ) -> AssistantMessage: ...
+
+  async def transcribe(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    raise AICapabilityUnavailableError("AI dialect does not implement transcription")
+
+  async def ocr(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    image: ImageContentPart,
+    *,
+    prompt: str | None = None,
+  ) -> OCRResult:
+    raise AICapabilityUnavailableError("AI dialect does not implement OCR")
 
   def supports_feature(self, capability: AICapabilityType, feature: str) -> bool:
     return feature in self.supported_features.get(capability, frozenset())

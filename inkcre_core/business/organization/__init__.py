@@ -1,5 +1,12 @@
 """Exact, extensible information-organization behaviors."""
 
+from inkcre_core.schemas.organization import VideoOrganizationRequest
+from inkcre_core.schemas.organization_behavior import (
+  VideoOrganizationConfig,
+  VideoOrganizationProposal,
+  VideoOrganizationWriteResult,
+)
+
 from .bootstrap import register_core_organization_behaviors
 from .contracts import (
   OrganizationAgentNotFoundError,
@@ -37,6 +44,19 @@ from .supersession import (
   SupersessionBehaviorResolver,
 )
 from .synthesis import SYNTHESIS_RELATION, SynthesisBehaviorResolver
+from .video_organization import (
+  VIDEO_ORGANIZATION_BEHAVIOR,
+  VIDEO_ORGANIZATION_CAPABILITY,
+  VIDEO_ORGANIZATION_CONFIG_KEY,
+  VIDEO_ORGANIZATION_CONFIG_SCHEMA,
+  VideoOrganizationBehaviorResolver,
+)
+from .jobs import (
+  AUTOMATIC_VIDEO_ORGANIZATION_JOB_TYPE,
+  EXPLICIT_VIDEO_ORGANIZATION_JOB_TYPE,
+  AutomaticVideoOrganizationJobHandler,
+  ExplicitVideoOrganizationJobHandler,
+)
 from .tools import (
   ANCHOR_EXISTING_REFERENT_TOOL,
   CREATE_SYNTHESIS_TOOL,
@@ -47,20 +67,25 @@ from .tools import (
   RECORD_ORGANIZATION_CANDIDATE_TOOL,
   RECORD_REFINEMENT_TOOL,
   RECORD_SUPERSESSION_TOOL,
+  RECORD_VIDEO_ORGANIZATION_TOOL,
   SUBMIT_GRAPH_TOOL,
 )
 
 
 __all__ = [
   "ANCHOR_EXISTING_REFERENT_TOOL",
+  "AUTOMATIC_VIDEO_ORGANIZATION_JOB_TYPE",
+  "AutomaticVideoOrganizationJobHandler",
   "CHALLENGES_RELATION",
   "CREATE_SYNTHESIS_TOOL",
   "DRAFT_GRAPH_TOOL",
   "DUPLICATES_ASSERTION_RELATION",
   "DuplicateAssertionBehaviorResolver",
   "EDITED_RELATION",
+  "EXPLICIT_VIDEO_ORGANIZATION_JOB_TYPE",
   "EvidenceStanceBehaviorResolver",
   "ExistingReferentAnchoringBehaviorResolver",
+  "ExplicitVideoOrganizationJobHandler",
   "GET_DRAFT_GRAPH_SCHEMA_TOOL",
   "HAS_MENTION_RELATION",
   "OrganizationAgentNotFoundError",
@@ -75,6 +100,7 @@ __all__ = [
   "RECORD_ORGANIZATION_CANDIDATE_TOOL",
   "RECORD_REFINEMENT_TOOL",
   "RECORD_SUPERSESSION_TOOL",
+  "RECORD_VIDEO_ORGANIZATION_TOOL",
   "REFERS_TO_RELATION",
   "REFINES_RELATION",
   "RUMINATION_CAPABILITY",
@@ -88,5 +114,14 @@ __all__ = [
   "SupersessionBehaviorResolver",
   "SynthesisBehaviorResolver",
   "RefinementBehaviorResolver",
+  "VIDEO_ORGANIZATION_BEHAVIOR",
+  "VIDEO_ORGANIZATION_CAPABILITY",
+  "VIDEO_ORGANIZATION_CONFIG_KEY",
+  "VIDEO_ORGANIZATION_CONFIG_SCHEMA",
+  "VideoOrganizationBehaviorResolver",
+  "VideoOrganizationConfig",
+  "VideoOrganizationProposal",
+  "VideoOrganizationRequest",
+  "VideoOrganizationWriteResult",
   "register_core_organization_behaviors",
 ]

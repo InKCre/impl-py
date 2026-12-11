@@ -4,6 +4,7 @@ import typing
 
 import pydantic
 
+from inkcre_core.configuration import PERSIST_CONFIG_SECRETS
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphModel,
 )
@@ -19,6 +20,37 @@ class BehaviorAgentConfig(pydantic.BaseModel):
   agent: int
 
 
+class OpenSubtitlesLookupConfig(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+  api_key: pydantic.SecretStr
+  username: str | None = None
+  password: pydantic.SecretStr | None = None
+  base_url: str = "https://api.opensubtitles.com/api/v1"
+  user_agent: str = "InKCre v0.15.0"
+  languages: tuple[str, ...] = ("zh-cn", "zh-tw", "en")
+
+  @pydantic.field_serializer("api_key", "password", when_used="json")
+  def serialize_credential(
+    self, value: pydantic.SecretStr | None, info: pydantic.FieldSerializationInfo
+  ) -> str | None:
+    if value is None:
+      return None
+    if info.context and info.context.get(PERSIST_CONFIG_SECRETS):
+      return value.get_secret_value()
+    return str(value)
+
+
+class VideoOrganizationConfig(BehaviorAgentConfig):
+  """Select the video Agent and optional faithful evidence providers."""
+
+  model_config = pydantic.ConfigDict(hide_input_in_errors=True)
+
+  asr_model: int | None = None
+  ocr_model: int | None = None
+  subtitle_lookup: OpenSubtitlesLookupConfig | None = None
+
+
 class AutomaticOrganizationJobParameters(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -30,6 +62,30 @@ class RelationWriteResult(pydantic.BaseModel):
 
   relation_id: RelationID
   created: bool
+
+
+class VideoOrganizationProposal(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  video_block_id: BlockID
+  markdown: str = pydantic.Field(min_length=1)
+  previous_interpretation_block_id: BlockID | None = None
+
+  @pydantic.field_validator("markdown")
+  @classmethod
+  def non_empty_markdown(cls, value: str) -> str:
+    if not value.strip():
+      raise ValueError("markdown must not be empty")
+    return value
+
+
+class VideoOrganizationWriteResult(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  interpretation_block_id: BlockID
+  interpretation_created: bool
+  interpretation: RelationWriteResult
+  edited: RelationWriteResult | None = None
 
 
 class CandidateWriteResult(pydantic.BaseModel):
