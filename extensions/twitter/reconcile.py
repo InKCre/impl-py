@@ -226,6 +226,14 @@ async def persist_twitter(
     RelationCreateForm(from_=source, to_=target, content=content)
     for source, target, content in sorted(desired)
   )
+  if batch.media and uow.job_admission is not None:
+    from .media_collection import enqueue_media_collection
+
+    await enqueue_media_collection(
+      batch.media,
+      {media.id: _block_id(roots["media", media.id]) for media in batch.media},
+      uow.job_admission,
+    )
   return TwitterWriteResult(
     changed=frozenset(changed),
     block_ids={
@@ -240,7 +248,7 @@ async def persist_twitter(
 
 
 async def write_twitter(batch: TwitterBatch) -> TwitterWriteResult:
-  async with graph_uow() as uow:
+  async with graph_uow(admit_jobs=True) as uow:
     return await persist_twitter(batch, uow)
 
 

@@ -2,11 +2,13 @@ import typing
 from typing import Optional as Opt
 
 from fastapi import APIRouter
+from pydantic import Field
 import sqlmodel
 
 from app.business.extension.main import ExtensionBase, PublicHTTPRoute
 from app.business.info_base.resolver import ResolverManager
 from app.business.source import SourceManager
+from inkcre_core.schemas.info_base.storage import StorageID
 
 
 class TwitterExtensionConfig(sqlmodel.SQLModel):
@@ -20,6 +22,13 @@ class TwitterExtensionConfig(sqlmodel.SQLModel):
   username: str = ""
   password: str = ""
   totp_secret: Opt[str] = None
+  media_storage_id: StorageID | None = Field(
+    default=None,
+    strict=True,
+    ge=-(2**31),
+    lt=2**31,
+    description="Writable Storage or pool used to save newly captured X media.",
+  )
 
 
 from .setup_flow import TwitterExtensionState
@@ -71,10 +80,14 @@ class Extension(
 
   @classmethod
   async def on_start_async(cls, app):
+    from inkcre_core.business.job import JobManager
+
+    from . import media_collection  # noqa: F401
     from .setup_flow import _reconcile_oauth_state
 
     await _reconcile_oauth_state()
     await super().on_start_async(app)
+    await JobManager.sync_job_types()
 
   @classmethod
   def _register_apis(cls, router: APIRouter):

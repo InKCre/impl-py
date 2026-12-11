@@ -157,6 +157,47 @@ async def _existing_content(
   return None
 
 
+async def save_captured_media(
+  block_id: int, target_storage_id: int
+) -> MaterializeMediaResult:
+  async with graph_uow() as uow:
+    media = await _read_media(uow, block_id)
+    resolver = _IMAGE_RESOLVER if media.type == "photo" else _VIDEO_RESOLVER
+    existing = await _existing_content(uow, block_id, resolver)
+    if existing is not None:
+      return existing
+    url = _download_url(media)
+    if url is None:
+      raise fastapi.HTTPException(422, "No supported X CDN image or MP4 was captured")
+    try:
+      storage = await StorageManager.resolve_write_target(target_storage_id, uow.storage)
+    except (LookupError, NoResultFound, ValueError) as error:
+      raise fastapi.HTTPException(
+        409, "Selected Storage is unavailable for writes"
+      ) from error
+
+  content = await _fetch_media(url, resolver)
+
+  async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
+    latest = await _read_media(uow, block_id, lock=True)
+    if latest.type != media.type:
+      raise fastapi.HTTPException(409, "Twitter media changed during download. Try again")
+    existing = await _existing_content(uow, block_id, resolver)
+    if existing is not None:
+      return existing
+    if _download_url(latest) != url:
+      raise fastapi.HTTPException(409, "Twitter media changed during download. Try again")
+    pointer = await write_pointer(uow.storage)
+    child = await uow.blocks.create(
+      BlockForm(storage=storage.storage_id, resolver=resolver, content=pointer)
+    )
+    child_id = _block_id(child)
+    await uow.relations.create(block_id, child_id, _CONTENT_RELATION)
+    return MaterializeMediaResult(
+      content_block_id=child_id, storage_id=storage.storage_id, status="created"
+    )
+
+
 def register_media_route(router: fastapi.APIRouter) -> None:
   @router.post("/media/materialize")
   async def materialize_media(
@@ -165,42 +206,4 @@ def register_media_route(router: fastapi.APIRouter) -> None:
   ) -> MaterializeMediaResult:
     if SESSION_USE_CLAIM in claims:
       raise fastapi.HTTPException(401, "An ordinary Peer JWT is required")
-    block_id = body.media_block_id
-    async with graph_uow() as uow:
-      media = await _read_media(uow, block_id)
-      resolver = _IMAGE_RESOLVER if media.type == "photo" else _VIDEO_RESOLVER
-      existing = await _existing_content(uow, block_id, resolver)
-      if existing is not None:
-        return existing
-      url = _download_url(media)
-      if url is None:
-        raise fastapi.HTTPException(422, "No supported X CDN image or MP4 was captured")
-      try:
-        storage = await StorageManager.resolve_write_target(
-          body.target_storage_id, uow.storage
-        )
-      except (LookupError, NoResultFound, ValueError) as error:
-        raise fastapi.HTTPException(
-          409, "Selected Storage is unavailable for writes"
-        ) from error
-
-    content = await _fetch_media(url, resolver)
-
-    async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
-      latest = await _read_media(uow, block_id, lock=True)
-      if latest.type != media.type:
-        raise fastapi.HTTPException(409, "Twitter media changed during download. Try again")
-      existing = await _existing_content(uow, block_id, resolver)
-      if existing is not None:
-        return existing
-      if _download_url(latest) != url:
-        raise fastapi.HTTPException(409, "Twitter media changed during download. Try again")
-      pointer = await write_pointer(uow.storage)
-      child = await uow.blocks.create(
-        BlockForm(storage=storage.storage_id, resolver=resolver, content=pointer)
-      )
-      child_id = _block_id(child)
-      await uow.relations.create(block_id, child_id, _CONTENT_RELATION)
-      return MaterializeMediaResult(
-        content_block_id=child_id, storage_id=storage.storage_id, status="created"
-      )
+    return await save_captured_media(body.media_block_id, body.target_storage_id)
