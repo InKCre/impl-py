@@ -14,7 +14,6 @@
 | 采集邮件并阅读 newsletter | [Mail 采集配置](mail/README.md)、[Newsletter 阅读](mail/docs/global/index.md) |
 | 让 Memos 客户端把笔记写入信息库 | [Memos](memos/docs/global/index.md)、[Python 配置](memos/docs/python/index.md) |
 | 连接 X 账号、采集书签或使用 x-monkey | [Twitter](twitter/docs/global/index.md)、[Python 配置](twitter/docs/python/index.md) |
-| 在 Python Peer 读取已从其他 Peer 同步的内容 | [B 站收藏](bilibili/README.md)、[本地文件](../docs/30-unit-tdd/local-files-extension.md)、[随手收集](../docs/30-unit-tdd/capture-extension.md) |
 
 <a id="reference-units"></a>
 

@@ -10,7 +10,6 @@
 | 普通 REST、Peer inbound 与动态 Sink 分别向谁提供什么？ | [普通 REST 边界](rest-interface.md)、[MCP Sink](mcp-sink.md)、[Agent Query Sink](agent-query-sink.md) |
 | 查询在哪里取候选，维护如何更新投影？ | [词法检索](lexical-retrieval.md)、[语义检索](semantic-retrieval.md)、[图导航](graph-navigation-retrieval.md) |
 | 整理行为如何改变信息库，又怎样提供给 Agent 使用？ | [整理](organization.md) |
-| Python 分发如何复用其他 Peer 已经写入的资料？ | [Capture](capture-extension.md)、[本地文件](local-files-extension.md)、[B 站收藏](bilibili-extension.md) |
 | Python 分发如何采集或提供外部协议，哪些效果能一起提交？ | [CalDAV / CardDAV](caldav-extension.md)、[Mail](mail-extension.md)、[Memos](memos-extension.md)、[RSS](rss-extension.md)、[Twitter](twitter-extension.md) |
 | 安全边界在哪一层落实？ | [Python App 安全边界](security-model.md) |
 
