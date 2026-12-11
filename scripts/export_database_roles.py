@@ -1,5 +1,3 @@
-"""Export password-free role definitions required to restore the schema artifact."""
-
 from pathlib import Path
 import sys
 

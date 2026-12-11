@@ -1,5 +1,3 @@
-"""Provenance-preserving evidence stance relation behavior."""
-
 from __future__ import annotations
 
 import typing

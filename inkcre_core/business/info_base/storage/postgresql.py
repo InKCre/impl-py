@@ -1,5 +1,3 @@
-"""Writable PostgreSQL binary storage."""
-
 import uuid
 
 import pydantic

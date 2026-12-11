@@ -1,5 +1,3 @@
-"""Independent automatic Organization routes and explicit rumination Jobs."""
-
 from inkcre_core.business.job import JobHandler
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.organization import RuminationRequest
@@ -39,7 +37,6 @@ class ExplicitRuminationJobHandler(
   @classmethod
   async def handle(cls, job: JobModel, parameters: RuminationRequest) -> None:
     del job
-    # A claimed Job executes here; it must not delegate another execution.
     await RuminationBehaviorResolver.ruminate_local(parameters.block)
 
 

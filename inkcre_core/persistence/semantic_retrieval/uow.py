@@ -1,5 +1,3 @@
-"""Short persistence scope; provider calls run after it closes."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

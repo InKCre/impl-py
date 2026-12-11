@@ -1,5 +1,3 @@
-"""Database connections that do not import application runtime settings."""
-
 from collections.abc import Generator
 from contextlib import contextmanager
 

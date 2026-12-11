@@ -32,13 +32,13 @@ jobs:
       projects: ${{ steps.projects.outputs.projects }}
     steps:
       - name: Checkout exact main source
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up project Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version-file: .python-version
 
@@ -71,7 +71,7 @@ jobs:
           exit 1
 
       - name: Checkout exact main source
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -81,7 +81,7 @@ jobs:
         run: bash scripts/automation/extension_publication.sh verify-main-history
 
       - name: Set up release selector Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version-file: .python-version
 
@@ -101,7 +101,7 @@ jobs:
 
       - name: Set up frozen publisher
         if: steps.selection.outputs.selected == 'true'
-        uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f # v4.5
+        uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f
         with:
           python-version-file: .python-version
           version: 2.28.0
@@ -134,7 +134,7 @@ jobs:
         run: bash scripts/automation/extension_publication.sh save-candidate
 
       - name: Retain exact candidate for recovery
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: extension-python-${{ github.run_id }}-${{ matrix.extension }}
           path: ${{ env.CANDIDATE_ROOT }}
@@ -163,7 +163,7 @@ jobs:
 
     steps:
       - name: Checkout exact source used by the candidate
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -175,7 +175,7 @@ jobs:
         run: bash scripts/automation/extension_publication.sh locate-artifact
 
       - name: Restore exact candidate files
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ steps.artifact.outputs.artifact_id }}
           path: ${{ env.CANDIDATE_ROOT }}

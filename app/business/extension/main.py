@@ -1,5 +1,3 @@
-"""One Core Extension Host over native Python Distributions."""
-
 from __future__ import annotations
 
 import asyncio
@@ -422,7 +420,6 @@ class ExtensionHost:
       if prepared.wheel is not None:
         assert self.pause_peer_execution is not None
         try:
-          # Pip may partially modify the environment. Keep this Peer paused on failure.
           self._environment_application_pending = True
           self._operations[name] = ("applying", None)
           await self.pause_peer_execution()
@@ -516,7 +513,6 @@ class ExtensionHost:
     try:
       await self.store.uninstall(name)
     except ExtensionStateConflictError:
-      # Other Peers still select this shared identity; only this Peer’s pin was removed.
       return
 
   async def unselect(self, name: str, *, peer_id: typing.Any) -> None:
@@ -690,9 +686,6 @@ class ExtensionHost:
       else None
     )
 
-    # Stage available exact wheels before pip can change the shared environment.
-    # The process has not imported extension modules yet; it will be exec'd fresh
-    # after all applications complete.
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
       wheel_dir = Path(directory)
       plan: list[tuple[ExtensionParticipation, _PreparedPython]] = []
@@ -740,7 +733,6 @@ class ExtensionHost:
           selection.version,
         )
 
-    # Re-read intent after package-manager work. Do not continue on a stale plan.
     current_selections = tuple(
       row for row in await self.store.list_participations(peer_id) if row.enabled
     )
@@ -750,8 +742,6 @@ class ExtensionHost:
         "restart startup against the current pins"
       )
 
-    # Later installs may alter shared dependencies, so verify every selected
-    # project again after the complete plan has been applied.
     applied = any(prepared.wheel is not None for _, prepared in plan)
     for selection, prepared in plan:
       await self._require_current_enabled_selection(peer_id, selection)

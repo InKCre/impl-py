@@ -17,7 +17,6 @@ from inkcre_core.libs.obsrv.main import get_logger
 
 
 def test_real_uvicorn_and_application_logs_omit_query() -> None:
-  # Uvicorn's dictConfig closes existing handlers, so isolate its whole process.
   result = subprocess.run(  # noqa: S603
     [
       sys.executable,

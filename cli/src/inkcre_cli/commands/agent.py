@@ -1,5 +1,3 @@
-"""Agent definitions and read-only AI/profile discovery."""
-
 import click
 
 from ..command import Group, Invocation, common, input_options, load_input, paging, segment

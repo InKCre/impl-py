@@ -1,5 +1,3 @@
-"""读取共享收藏资料；词法索引归现有 LexicalRetrievalManager 维护。"""
-
 from __future__ import annotations
 
 import typing

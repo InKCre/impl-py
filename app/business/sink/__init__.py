@@ -1,5 +1,3 @@
-"""Sink domain."""
-
 from .base import SinkBase
 from .errors import (
   DuplicateSinkRegistrationError,

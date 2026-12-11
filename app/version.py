@@ -1,5 +1,3 @@
-"""Core application and Extension Host SDK versions."""
-
 from pathlib import Path
 import tomllib
 

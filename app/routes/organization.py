@@ -1,5 +1,3 @@
-"""Fixed local organization rumination HTTP inbound."""
-
 __all__ = ["ROUTER"]
 
 import fastapi

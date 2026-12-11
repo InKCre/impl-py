@@ -1,5 +1,3 @@
-"""Use-time projection and native retrieval for Source anchor Blocks."""
-
 import asyncio
 import typing
 import pydantic

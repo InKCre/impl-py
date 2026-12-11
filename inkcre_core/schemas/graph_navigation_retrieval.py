@@ -1,5 +1,3 @@
-"""Presentation-neutral graph-navigation retrieval contracts."""
-
 import typing
 
 import pydantic

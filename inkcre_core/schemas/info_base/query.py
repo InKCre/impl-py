@@ -1,5 +1,3 @@
-"""Exact Block predicates shared by info-base and retrieval owners."""
-
 import typing
 
 import pydantic
@@ -46,7 +44,6 @@ class BlockQueryFilters(pydantic.BaseModel):
 
   @pydantic.model_serializer(mode="wrap")
   def serialize(self, handler: pydantic.SerializerFunctionWrapHandler) -> dict:
-    # Preserve omitted predicates across SDK/HTTP/Peer wire roundtrips.
     return {key: value for key, value in handler(self).items() if value is not None}
 
   @property

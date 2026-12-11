@@ -1,5 +1,3 @@
-"""Optional storage of InKCre content in Google Drive."""
-
 from app.business.extension import ExtensionBase
 from inkcre_core.business.info_base.storage import StorageManager
 

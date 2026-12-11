@@ -1,5 +1,3 @@
-"""Canonical GitHub collection facts."""
-
 from __future__ import annotations
 
 import typing

@@ -1,5 +1,3 @@
-"""Profile-scoped Block and Relation embedding records."""
-
 import datetime
 
 import pgvector.sqlalchemy

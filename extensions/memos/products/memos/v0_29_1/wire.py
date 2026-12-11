@@ -1,5 +1,3 @@
-"""Exact JSON wire models for the supported Memos 0.29.1 subset."""
-
 import datetime
 import typing
 
@@ -46,7 +44,6 @@ class UserSetting(WireModel):
 MemosVisibility = typing.Literal["PRIVATE", "PROTECTED", "PUBLIC"]
 MemosState = typing.Literal["NORMAL", "ARCHIVED"]
 
-# Memos 0.29.1 builds these timestamps from integer Unix seconds.
 MemosTimestamp = typing.Annotated[
   datetime.datetime,
   pydantic.WrapSerializer(

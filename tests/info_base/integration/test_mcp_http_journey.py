@@ -140,7 +140,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
   journey_database, monkeypatch, caplog
 ):
   owner, translation = journey_database
-  # Isolate process-local registries/resources, not domain behavior.
   monkeypatch.setattr(SinkManager, "_running", {})
   monkeypatch.setattr(SinkManager, "_locks", {})
   monkeypatch.setattr(SinkManager, "_app", None)
@@ -245,12 +244,10 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
     app = fastapi.FastAPI(lifespan=lifespan)
     app.add_middleware(CoreMiddleware, core=core)
-    # Exercise existing ordinary and inbound forwarding with the same real owners.
     app.include_router(retrieval.ROUTER)
     app.include_router(lexical_retrieval.ROUTER)
     app.include_router(semantic_retrieval.ROUTER)
     server = ReadyServer(uvicorn.Config(app, log_level="error", lifespan="on"))
-    # Uvicorn's normal handler does not propagate to pytest's root log capture.
     transport_logger = logging.getLogger("uvicorn.error")
     transport_logger.addHandler(caplog.handler)
     try:
@@ -259,7 +256,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         await SourceManager.sync_source_types_async()
         await JobManager.sync_job_types()
         await AIManager.sync_dialects_async()
-        # AI registry facts are fixtures, not graph/retrieval-index inserts.
         with owner.begin() as connection:
           provider = connection.execute(
             sqlalchemy.insert(AIProviderModel)
@@ -397,7 +393,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         semantic = await SemanticRetrievalManager.maintain()
         assert lexical.indexed == 9 and semantic.embedded == 10
         unavailable_label = mapping[-3]
-        # Created after maintenance: condition queries must still find this Block.
         async with graph_uow() as uow:
           unindexed_pointer = await storage.create_content(
             UNINDEXED_NEEDLE.encode(), uow.storage
@@ -425,7 +420,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           f"{TestSource.__module__}.{TestSource.__qualname__}", nickname="Test repositories"
         )
         async with source_uow() as uow:
-          # This schema fixture installs table metadata, not protocol migrations.
           anchor = await SourceManager.ensure_block_async(test_source, uow)
 
         server_task = asyncio.create_task(server.serve(sockets=[listener]))
@@ -697,7 +691,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert "Target evidence" in row["label"]
               assert {part["mode"] for part in row["evidence"]} == {"lexical", "semantic"}
 
-            # Public invalid inputs and branch boundaries, including strict ID predicates.
             for arguments in (
               {},
               {"filters": {}},
@@ -718,8 +711,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 await client.call_tool("meta_discover", {"collection": collection})
               ).is_error
 
-        # Exact SDK request JSON, ordinary routes and non-delegating inbounds retain
-        # each single filter as well as AND; null predicate serialization would fail.
         async with httpx.AsyncClient(base_url=base) as http:
           for filters in (storage_filter, resolver_filter, and_filter):
             typed = BlockQueryFilters.model_validate(filters)
@@ -878,11 +869,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           assert (
             await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
           ).status_code == 404
-          # The ordinary DB-backed Core API remains usable with the Sink disabled.
           healthy = await http.get(f"{base}/embedding-profiles/{profile}")
           assert healthy.status_code == 200 and healthy.json()["id"] == profile
         await SinkManager.enable(sink_id, core.options.peer_id)
-        # A fresh transport/client must initialize again at the exact same URL.
         async with httpx2.AsyncClient(
           headers={"Authorization": f"Bearer {pat}"}, trust_env=False
         ) as http:
@@ -894,7 +883,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         shutdown_start = len(caplog.records)
         server.should_exit = True
         await asyncio.wait_for(server_task, timeout=10)
-        # Observe the closed endpoint and ordinary diagnostics before fallback cleanup.
         async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
           with pytest.raises(httpx.ConnectError):
             await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})

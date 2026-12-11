@@ -1,6 +1,3 @@
-"""Stable failures at the Organization capability boundary."""
-
-
 class OrganizationError(RuntimeError):
   """Base failure at the Organization capability boundary."""
 

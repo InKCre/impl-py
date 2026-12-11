@@ -1,5 +1,3 @@
-"""Canonical RSS/Atom content, source configuration, and runtime projections."""
-
 from __future__ import annotations
 
 import datetime

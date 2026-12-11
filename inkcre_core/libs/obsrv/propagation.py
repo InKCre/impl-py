@@ -1,5 +1,3 @@
-"""Standard trace propagation independent of application initialization."""
-
 from collections.abc import Mapping
 from opentelemetry.context import Context
 from opentelemetry.trace import Link

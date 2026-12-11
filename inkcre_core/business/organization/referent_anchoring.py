@@ -1,5 +1,3 @@
-"""Existing-referent anchoring through occurrence-local selected text."""
-
 from __future__ import annotations
 
 import typing

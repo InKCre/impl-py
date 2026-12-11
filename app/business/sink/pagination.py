@@ -1,5 +1,3 @@
-"""Scope-bound live keyset cursors for MCP metadata and condition queries."""
-
 import base64
 import binascii
 import json

@@ -1,5 +1,3 @@
-"""Canonical AI chat, Tool and ToolResult contracts."""
-
 import typing
 from urllib.parse import urlsplit
 

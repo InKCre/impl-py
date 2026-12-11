@@ -1,5 +1,3 @@
-"""Semantic retrieval configuration, maintenance and ranked result contracts."""
-
 import math
 import typing
 

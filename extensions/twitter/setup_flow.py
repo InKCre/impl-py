@@ -1,5 +1,3 @@
-"""Whole-Extension setup workflow owned by the Twitter Extension."""
-
 from __future__ import annotations
 
 import base64
@@ -206,7 +204,6 @@ def _invalidate_mismatched_oauth_state(
   *,
   reason: str,
 ) -> tuple[TwitterExtensionState, bool]:
-  """Invalidate authorization material that belongs to another OAuth App."""
   fingerprint = _fingerprint(config)
   changed = state.account is not None and state.account.app_fingerprint != fingerprint
   if changed:
@@ -224,7 +221,6 @@ def _invalidate_mismatched_oauth_state(
 
 
 async def _reconcile_oauth_state() -> TwitterExtensionState:
-  """Reconcile direct deployment config writes before setup becomes reachable."""
   config = _config()
   state = await _state()
   _, changed = _invalidate_mismatched_oauth_state(

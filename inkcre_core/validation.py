@@ -1,5 +1,3 @@
-"""Path projection for nested input contracts; validation stays with their owners."""
-
 import contextlib
 import typing
 

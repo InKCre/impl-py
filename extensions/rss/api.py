@@ -1,5 +1,3 @@
-"""Extension APIs for explicit RSS application commands."""
-
 from __future__ import annotations
 
 import dataclasses

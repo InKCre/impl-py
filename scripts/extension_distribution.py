@@ -1,5 +1,3 @@
-"""Build-time verification for first-party Extension wheels."""
-
 from __future__ import annotations
 
 import argparse

@@ -1,5 +1,3 @@
-"""Configuration owned by the Memos extension."""
-
 import pydantic
 import sqlmodel
 

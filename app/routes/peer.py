@@ -1,5 +1,3 @@
-"""Peer record/lease observation; no capability invocation or wake protocol."""
-
 import typing
 
 import fastapi

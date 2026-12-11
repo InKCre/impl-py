@@ -1,5 +1,3 @@
-"""Immutable byte storage backed by deployment-owned Kubo pins."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import json
@@ -30,7 +28,6 @@ class IPFSStorageConfig(RemoteStorageConfig):
 class _ObjectPointer(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-  # The directory root is CIDv1 with dag-pb and a 32-byte SHA-256 digest.
   root_cid: str = pydantic.Field(pattern=r"^bafybei[a-h][a-z2-7]{50}[aeimquy4]$")
   object_id: str
 
@@ -88,7 +85,6 @@ class IPFSStorage(
           f"Storage content exceeded {self._config.max_bytes} bytes"
         )
       content = await read_response_bytes(response, self._config.max_bytes)
-      # Kubo can report stream failures in HTTP trailers after sending a 200 response.
       if len(content) != expected_length:
         raise OSError("Kubo cat returned an incomplete byte stream")
       return content
@@ -147,7 +143,6 @@ class IPFSStorage(
       if response.status == 200:
         return True
       status = response.status
-    # A parallel delete can release the same pin between the two RPC calls.
     if status == 500 and await self._read_pin_name(pointer) is None:
       return True
     raise StorageRequestError("IPFS pin/rm", status)

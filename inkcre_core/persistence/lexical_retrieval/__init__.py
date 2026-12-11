@@ -1,1 +1,0 @@
-"""Lexical projection persistence."""

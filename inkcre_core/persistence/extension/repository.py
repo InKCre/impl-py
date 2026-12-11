@@ -1,5 +1,3 @@
-"""Session-bound access to shared Extension rows and installation patches."""
-
 import typing
 import uuid
 
@@ -47,7 +45,6 @@ class ExtensionRepository:
     return bool(result.scalar_one())
 
   async def lock_peer_for_selection(self, peer_id: uuid.UUID) -> None:
-    # Peer deletion and new installations lock the Peer before the Extension row.
     await self._session.execute(
       sqlmodel.select(PeerModel.id)
       .where(PeerModel.id == peer_id)

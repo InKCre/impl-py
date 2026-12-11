@@ -1,5 +1,3 @@
-"""Semantic state ports for shared Extensions and exact Peer selections."""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -22,7 +20,6 @@ class InstalledExtension(pydantic.BaseModel):
   name: str
   nickname: str | None = None
   config: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
-  # Extension-produced state may contain credentials; management never serializes it.
   state: dict[str, typing.Any] = pydantic.Field(default_factory=dict, exclude=True)
 
 
@@ -288,7 +285,7 @@ class ExtensionStateService:
       installation = await repository.patch_participation(
         name, peer_id, patch, expected=None if current is None else {}
       )
-      assert installation is not None  # The Extension row is locked.
+      assert installation is not None
       return self._participation(name, peer_id, installation)
 
   async def resolve_legacy_python_participation(
@@ -327,7 +324,7 @@ class ExtensionStateService:
       installation = await repository.patch_participation(
         name, peer_id, {"enabled": enabled}, expected={}
       )
-      assert installation is not None  # The Extension row is locked.
+      assert installation is not None
       return self._participation(name, peer_id, installation)
 
   async def remove_participation(self, peer_id: uuid.UUID, name: str) -> None:

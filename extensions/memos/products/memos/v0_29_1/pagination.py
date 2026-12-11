@@ -1,5 +1,3 @@
-"""Opaque Memos 0.29.1 list cursor bound to the accepted query."""
-
 import base64
 import typing
 

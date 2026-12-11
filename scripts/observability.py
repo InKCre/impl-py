@@ -1,5 +1,3 @@
-"""Initialize a deployment telemetry identity without enabling any Peer or replacing it."""
-
 import json
 from pathlib import Path
 import sys

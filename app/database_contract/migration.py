@@ -1,5 +1,3 @@
-"""Alembic execution behind the database lifecycle interface."""
-
 from pathlib import Path
 
 from alembic import command

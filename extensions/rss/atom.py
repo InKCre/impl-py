@@ -1,5 +1,3 @@
-"""Durable Atom source type wrapper."""
-
 from app.business.source import SourceBase
 
 from .schema import FeedCollectJobConfig, FeedSourceConfig

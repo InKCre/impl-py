@@ -1,5 +1,3 @@
-"""Agent Tool controller for typed Resolver method discovery and invocation."""
-
 import typing
 
 import pydantic
@@ -125,16 +123,10 @@ def _resolver_input_model() -> type[pydantic.BaseModel]:
     typing.Annotated[ResolverDescribeInput | invoke, pydantic.Field(discriminator="action")]
   ]
 
-  # Runtime validates the dispatch envelope, then the selected Resolver validates
-  # each call's arguments. One invalid method argument must not reject the batch.
-  # The richer method schema below guides the model without changing that boundary.
   class BoundResolverInput(ResolverMetaToolInput):
     @classmethod
     def model_json_schema(cls, *args, **kwargs) -> dict[str, typing.Any]:
       method_schema = method_contract.model_json_schema(*args, **kwargs)
-      # Some providers infer parameter types only from top-level properties.
-      # Expose the wider envelope there while retaining the union's oneOf,
-      # discriminator and $defs so describe/invoke keep their distinct contracts.
       provider_schema = provider_envelope.model_json_schema(*args, **kwargs)
       method_schema.update(type="object", properties=provider_schema["properties"])
       method_schema.setdefault("$defs", {}).update(provider_schema.get("$defs", {}))

@@ -1,5 +1,3 @@
-"""Byte lifecycle for writable HTTP-backed storage with storage-relative object IDs."""
-
 from abc import abstractmethod
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -140,6 +138,5 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
 
   @staticmethod
   def _require_success(method: str, status: int) -> None:
-    # WebDAV Multi-Status can contain failures even though its HTTP status is 2xx.
     if not 200 <= status < 300 or status == 207:
       raise StorageRequestError(method, status)

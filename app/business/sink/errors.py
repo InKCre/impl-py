@@ -1,6 +1,3 @@
-"""Sink domain failures."""
-
-
 class SinkError(RuntimeError):
   pass
 

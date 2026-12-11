@@ -23,15 +23,9 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> Tweet:
-    """Get the solved content (non-cache).
-
-    - attachments will be resolved from `attachment:` out relations
-    """
-    # Get the base tweet without attachments
     tweet_dict = json.loads(await self.get_raw_content(refresh=refresh))
     tweet = Tweet(**tweet_dict)
 
-    # Fetch attachments
     relations = await self.get_relations(include_in=False, refresh=refresh)
     tweet.attachments = []
     tweet.links = []
@@ -88,7 +82,6 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
   @classmethod
   def create_block(cls, content: Tweet, storage: Opt[int] = None) -> BlockForm:
     """Create a BlockForm from Tweet."""
-    # Remove attachments from the dict for storage
     tweet_dict = content.model_dump()
     tweet_dict.pop("attachments", None)
     tweet_dict.pop("links", None)

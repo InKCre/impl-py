@@ -1,5 +1,3 @@
-"""Enforce runtime persistence ownership in addition to Ruff's banned APIs."""
-
 from __future__ import annotations
 
 import ast
@@ -104,7 +102,6 @@ def inspect_source(path: str, source: str) -> list[str]:
 
 
 def self_check() -> None:
-  # Alias and relative-import cases catch realistic accidental boundary leaks.
   assert inspect_source("app/routes/example.py", "from ..persistence.info_base import uow")
   assert inspect_source("app/business/example.py", "import sqlalchemy as sa\nsa.select(1)")
   assert inspect_source(
@@ -137,7 +134,6 @@ async def operation():
 
 def main() -> int:
   self_check()
-  # Share Ruff's runtime scope and generated/ignored-file exclusions.
   result = subprocess.run(
     [
       sys.executable,

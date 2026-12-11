@@ -1,5 +1,3 @@
-"""Shared process helpers for repository tooling."""
-
 from collections.abc import Sequence
 from pathlib import Path
 import os

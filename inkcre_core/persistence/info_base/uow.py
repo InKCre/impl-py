@@ -1,5 +1,3 @@
-"""Graph transaction composition; repositories share one private session."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass

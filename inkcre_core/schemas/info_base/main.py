@@ -1,5 +1,3 @@
-"""Producer graph forms and graph-command results."""
-
 __all__ = [
   "Vector",
   "OutArcForm",

@@ -1,5 +1,3 @@
-"""Browser session boundary for the x-monkey archive protocol."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -162,7 +160,6 @@ def _request_origin(request: Request) -> str | None:
     return None
   try:
     parts = urlsplit(value)
-    # Accessing .port also rejects malformed authority syntax.
     _ = parts.port
   except ValueError:
     return None
@@ -199,7 +196,6 @@ async def validate_archive_request_source(request: Request) -> bool:
   """Apply the protocol's source policy; Origin is a filter, never a credential."""
   origin = _request_origin(request)
   if origin is None:
-    # A missing Origin is expected for some extension-origin GM requests.
     return "origin" not in request.headers
   if origin in {"https://x.com"} or origin.startswith(
     ("chrome-extension://", "moz-extension://")

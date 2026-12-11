@@ -169,7 +169,6 @@ class Storage(abc.ABC, typing.Generic[ConfigTV, ContentTV]):
     :param config_cls: Configuration class for the storage
     :param register: Register on import rather than on explicit extension enablement
     """
-    # ConfigTV is bound by the concrete storage subclass.
     if stg_type is not None:
       cls.__configcls__ = config_cls  # pyrefly: ignore[no-access]
       cls.__configschema__ = config_cls.model_json_schema()

@@ -52,7 +52,6 @@ def journey(async_runner):
       side_effect=AssertionError("unexpected identity lookup")
     ),
   )
-  # A persistence caller that rereads the client instead of the response is wrong.
   provider.user_id = "999"
 
   def native(number):
@@ -90,7 +89,6 @@ def journey(async_runner):
   with mock.patch.object(bookmark.TwitterAPI, "new", mock.AsyncMock(return_value=provider)):
     yield native, post, page, create, collect, provider, extra_blocks
 
-  # Deleting a Source deliberately does not cascade upward to the graph.
   with TestSession() as db:
     db.connection().execute(
       sqlalchemy.delete(SourceModel).where(sqlmodel.col(SourceModel.id).in_(sources))
@@ -183,7 +181,7 @@ def test_sources_share_account_bookmarks_without_source_provenance(async_runner,
       post(2, replyTo={"postId": native(4)}),
       post(3),
       post(4, quote={"postId": native(5)}, mediaIds=[native(30)]),
-      post(6),  # Unrelated provider expansion is outside admission.
+      post(6),
     ],
     users=[{"id": native(20), "handle": "author", "name": "Author"}],
     media=[{"id": native(30), "type": "photo", "url": "https://example.org/p.jpg"}],
@@ -197,13 +195,11 @@ def test_sources_share_account_bookmarks_without_source_provenance(async_runner,
   assert native(6) not in ids
   assert set(evidence(actor)) == {(ids[native(1)], "bookmarks")}
   assert native(30) in roots(MEDIA_RESOLVER)
-  # Same actor and Post through another Source retain one domain fact.
   before = evidence(actor)
   collect(second, response)
   collect(first, response, full=True)
   assert_no_source_provenance(first, second)
   assert evidence(actor) == before and roots() == ids
-  # Ordinary archive submit enriches the identity-only actor but adds no Bookmarks.
   async_runner.run(write_twitter(response.batch))
   async_runner.run(
     write_twitter(
@@ -215,7 +211,7 @@ def test_sources_share_account_bookmarks_without_source_provenance(async_runner,
   assert roots(USER_RESOLVER)[native(40)] == actor
   assert json.loads(block_row(actor).content)["handle"] == "account_a"
   assert evidence(actor) == before
-  collect(first, page([2], [post(2)]), full=True)  # Context later observed as primary.
+  collect(first, page([2], [post(2)]), full=True)
   assert set(evidence(actor)) == {
     (ids[native(1)], "bookmarks"),
     (ids[native(2)], "bookmarks"),
@@ -229,7 +225,6 @@ def test_sources_share_account_bookmarks_without_source_provenance(async_runner,
 
 def test_distinct_accounts_share_post_and_keep_historical_bookmarks(async_runner, journey):
   native, post, page, create, collect, provider, _ = journey
-  # Account A already has a full profile; account B already has an ID-only root.
   result = async_runner.run(
     write_twitter(
       TwitterBatch.model_validate(
@@ -249,7 +244,6 @@ def test_distinct_accounts_share_post_and_keep_historical_bookmarks(async_runner
   assert set(evidence(actor_a)) == set(evidence(actor_b.id)) == {(target, "bookmarks")}
   assert roots(USER_RESOLVER)[native(41)] == actor_b.id
   assert json.loads(block_row(actor_a).content)["name"] == "Known account"
-  # A later client/global identity must not replace this response's actor.
   provider.user_id = native(42)
   collect(first, page([1], [post(1)], actor=41), full=True)
   assert native(42) not in roots(USER_RESOLVER)
@@ -318,10 +312,9 @@ def test_history_requires_selected_reobservation_and_preserves_marker(
   async_runner.run(
     bookmark.Source(source_id).set_state({"latest_tweet_id": int(native(1))})
   )
-  collect(source_id, page([1], [post(1)]))  # Nothing selected: no graph changes.
+  collect(source_id, page([1], [post(1)]))
   assert_no_source_provenance(source_id)
   assert native(40) not in roots(USER_RESOLVER)
-  # Marker excluded; skipped primary 2 is captured only as context of primary 3.
   response = page([3, 1, 2], [post(3, quote={"postId": native(2)}), post(1), post(2)])
   collect(source_id, response)
   assert_no_source_provenance(source_id)
@@ -393,7 +386,6 @@ def test_bookmark_commands_do_not_refresh_or_rewrite_historical_source_graph(
     )
   actor = roots(USER_RESOLVER)[native(40)]
   assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
-  # Historical Source edges prove no account membership.
   assert evidence(old_actor.id) == {}
   assert source_row(source_id).block == anchor.id
   assert block_row(anchor.id).model_dump() == before_anchor
@@ -486,7 +478,6 @@ def test_backfill_page_commits_and_replay_after_failure_without_source_graph(
   assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
   assert native(2) not in roots() and native(41) not in roots(USER_RESOLVER)
   assert job.state["saved"] == 1 and job.state["next_page"] == "second"
-  # An explicit retry traverses both pages, deduplicating the committed first page.
   before = evidence(actor)
   provider.get_bookmarks.side_effect = [first, page([2], [post(2)], actor=41)]
   retry = JobModel(type="core.source.backfill.v1")
@@ -589,8 +580,6 @@ def test_collect_reselects_after_identity_lookup_releases_source_lock(
     )
     try:
       await resolving.wait()
-      # A separate transaction must acquire this same Source's row lock while
-      # provider identity I/O is pending, and its new marker governs the write.
       await bookmark.Source(source_id).set_state({"latest_tweet_id": native(marker)})
       advanced.set()
       await task

@@ -1,5 +1,3 @@
-"""Retain the versions DAV clients exchanged, without calendar content."""
-
 from gzip import GzipFile
 from hashlib import sha256
 from io import BytesIO

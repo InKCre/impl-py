@@ -1,5 +1,3 @@
-"""Session-bound Sink catalog and instance records."""
-
 from __future__ import annotations
 
 import typing

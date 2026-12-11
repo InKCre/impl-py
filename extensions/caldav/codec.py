@@ -1,5 +1,3 @@
-"""Split native properties from their values; compose DAV solely from current facts."""
-
 import base64
 from collections import defaultdict
 from collections.abc import Iterable
@@ -176,7 +174,6 @@ def compose(remainder: str, properties: list[PropertyValue]) -> str:
       if link.representation == "data-uri":
         value = f"data:{link.media_type or 'application/octet-stream'};base64,{encoded}"
       elif document.name != "VCARD":
-        # vobject's default iCalendar TextBehavior re-encodes strings and rejects bytes.
         value = encoded
         prop.encoded = True
     if document.name != "VCARD" and link.representation in ("uri", "data-uri"):

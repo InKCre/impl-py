@@ -1,5 +1,3 @@
-"""Protocol-neutral Mail access over the public IMAP protocol."""
-
 from __future__ import annotations
 
 import asyncio
@@ -72,7 +70,6 @@ def _number(value: typing.Any) -> int:
 
 
 def _normalized_internal_date(value: datetime.datetime) -> datetime.datetime:
-  """Restore the local offset IMAPClient intentionally strips, then use UTC."""
   if value.tzinfo is None:
     local_timezone = datetime.datetime.now().astimezone().tzinfo
     value = value.replace(tzinfo=local_timezone)
@@ -136,7 +133,6 @@ def _mailing_list(message: email.message.Message) -> CanonicalMailingList | None
 
 
 def _beehiiv_publication(message: email.message.Message) -> CanonicalMailingList | None:
-  """Use the declared publication URL, never an issue or subscriber URL."""
   markers = message.get_all("X-Beehiiv-Type", [])
   identities = message.get_all("X-Newsletter-ID", [])
   if len(markers) != 1 or str(markers[0]).strip().lower() != "newsletter":
@@ -230,7 +226,6 @@ def _response_value(response: dict[typing.Any, typing.Any], prefix: bytes):
 
 
 def _parse_uid_set(value: typing.Any) -> tuple[int, ...]:
-  """Expand one server-authored UID set after IMAPClient parsed its response line."""
   rendered = (_text(value) or "").strip()
   if rendered.startswith("(") and ")" in rendered:
     rendered = rendered.partition(")")[2].strip()
@@ -352,7 +347,6 @@ class IMAPAdapter:
     try:
       await self._run(self._connect)
     except BaseException:
-      # Python does not call __aexit__ when entering the context fails/cancels.
       await self._run(self._disconnect)
       raise
     return self
@@ -365,15 +359,13 @@ class IMAPAdapter:
     async with self._lock:
       operation = asyncio.create_task(asyncio.to_thread(function, *args))
       cancellation: asyncio.CancelledError | None = None
-      # Cancelling to_thread's await does not stop its thread. Keep the lock and
-      # drain this same call before disconnect or another IMAP command can run.
       while not operation.done():
         try:
           await asyncio.shield(operation)
         except asyncio.CancelledError as error:
           cancellation = error
         except Exception:
-          break  # Retrieve the original exception below, once the call has ended.
+          break
       try:
         result = operation.result()
       except Exception as error:
@@ -392,7 +384,6 @@ class IMAPAdapter:
       self.parameters.host,
       port=self.parameters.port,
       ssl=use_tls,
-      # IMAPClient supports its own SocketTimeout despite its narrower annotation.
       timeout=self._socket_timeout,  # pyrefly: ignore[bad-argument-type]
     )
     try:
@@ -502,7 +493,7 @@ class IMAPAdapter:
       for uid in uids[:limit]:
         row = rows.get(uid)
         if row is None:
-          continue  # Expunged after SEARCH.
+          continue
         raw = row.get(f"BODY[{headers}]<0>".encode(), b"")
         message = email.message_from_bytes(raw or b"", policy=email.policy.default)
         subject = str(message.get("Subject") or "")[:512] or None
@@ -634,13 +625,11 @@ class IMAPAdapter:
     mailbox_name: str,
     checkpoint: IMAPCheckpoint,
   ) -> tuple[dict[bytes, typing.Any], tuple[int, ...]]:
-    """SELECT with QRESYNC through IMAPClient's pinned low-level command seam."""
     client = self._connected()
     known_uids = f" 1:{checkpoint.last_uid}" if checkpoint.last_uid else ""
     modifier = (
       f"(QRESYNC ({checkpoint.uid_validity} {checkpoint.highest_modseq}{known_uids}))"
     ).encode("ascii")
-    # IMAPClient has no public QRESYNC SELECT; keep this pinned seam inside Adapter.
     imap = client._imap
     imap.untagged_responses = {}
     imap.is_readonly = False

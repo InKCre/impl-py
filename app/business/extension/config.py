@@ -1,5 +1,3 @@
-"""Registry-origin authority for Core Extension Host operations."""
-
 from urllib.parse import urlsplit, urlunsplit
 import typing
 

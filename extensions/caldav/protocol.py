@@ -1,5 +1,3 @@
-"""Bounded HTTP/WSGI adapter; credentials and transaction commits precede success."""
-
 import base64
 import binascii
 from functools import partial
@@ -76,7 +74,6 @@ def unauthorized() -> HTTPException:
 
 class DAVApplication(Application):
   def do_PROPFIND(self, environ, base_prefix, path, user, request_info):
-    # Radicale renders collection properties after its discovery lock exits.
     with self._storage.acquire_lock("r", user):
       return super().do_PROPFIND(environ, base_prefix, path, user, request_info)
 
@@ -169,7 +166,6 @@ def register_protocol(router: APIRouter) -> None:
       if len(body) + len(chunk) > MAX_BODY:
         raise HTTPException(413, "DAV request exceeds 16 MiB")
       body.extend(chunk)
-    # WSGI paths use latin-1 encoded UTF-8; never trust a client X-Script-Name.
     script = request.scope.get("root_path", "").rstrip("/") + "/caldav"
     environ = {
       "REQUEST_METHOD": request.method,

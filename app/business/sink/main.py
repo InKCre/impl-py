@@ -1,5 +1,3 @@
-"""Persisted Sink catalog, instances, and Peer-local lifecycle."""
-
 from __future__ import annotations
 
 import asyncio

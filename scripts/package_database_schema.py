@@ -1,5 +1,3 @@
-"""Create release metadata for a schema exported from a migrated database."""
-
 import argparse
 from pathlib import Path
 import sys

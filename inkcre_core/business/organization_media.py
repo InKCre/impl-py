@@ -1,5 +1,3 @@
-"""System-driven media interpretation approach owned by Organization."""
-
 import json
 import logging
 import typing

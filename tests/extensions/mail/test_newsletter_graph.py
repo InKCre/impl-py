@@ -80,7 +80,7 @@ def test_publication_grouping_replay_and_historical_body_upgrade(async_runner):
       duplicate = await reconciler.reconcile_message(
         mailbox, message.model_copy(update={"uid": 3})
       )
-      assert duplicate.id != first.id  # Keep exact remote occurrence provenance.
+      assert duplicate.id != first.id
       legacy_fact = message.model_copy(
         update={
           "uid": 4,

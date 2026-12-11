@@ -1,5 +1,3 @@
-"""Versioned attachment metadata and owner resolver."""
-
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
 from app.business.info_base.resolver.label import format_label

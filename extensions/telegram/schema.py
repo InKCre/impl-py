@@ -1,5 +1,3 @@
-"""Telegram legacy content, Source state, and attachment metadata."""
-
 from __future__ import annotations
 
 import datetime

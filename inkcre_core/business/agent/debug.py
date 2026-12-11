@@ -1,5 +1,3 @@
-"""Opt-in development traces through the existing logging backend."""
-
 import asyncio
 import datetime
 import json
@@ -40,7 +38,6 @@ def _emit(event: str, thread_id: str, payload: dict[str, typing.Any]) -> None:
       extra={"event": event, "agent_thread_id": thread_id},
     )
   except Exception as error:
-    # A debug destination must never replace the Agent's real outcome.
     sys.stderr.write(f"Agent debug trace unavailable: {type(error).__name__}\n")
   finally:
     ENABLE_LOG_BACKEND.reset(token)

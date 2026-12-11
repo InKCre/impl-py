@@ -1,5 +1,3 @@
-"""LearnEnglish's Schemas"""
-
 import typing
 import sqlmodel
 

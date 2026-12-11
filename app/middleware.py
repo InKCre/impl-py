@@ -1,5 +1,3 @@
-"""Middleware for logging and request tracking."""
-
 import time
 from typing import Callable
 import uuid
@@ -70,14 +68,11 @@ class LoggingMiddleware(BaseHTTPMiddleware):
     Returns:
         Response from the handler
     """
-    # Generate trace ID for this request
     trace_id = f"fastapi.request.${str(uuid.uuid4())}"
 
-    # Store trace_id in request state and context variable
     request.state.trace_id = trace_id
     TRACE_ID.set(trace_id)
 
-    # Log request
     start_time = time.time()
     self.logger.debug(
       f"Request started: {request.method} {request.url.path}",
@@ -88,13 +83,10 @@ class LoggingMiddleware(BaseHTTPMiddleware):
     )
 
     try:
-      # Process request
       response = await call_next(request)
 
-      # Calculate duration
       duration = time.time() - start_time
 
-      # Log response
       self.logger.debug(
         f"Request completed: {request.method} {request.url.path}",
         extra={
@@ -103,16 +95,13 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         },
       )
 
-      # Add trace ID to response headers
       response.headers["X-trace-ID"] = trace_id
 
       return response
 
     except Exception as e:
-      # Calculate duration
       duration = time.time() - start_time
 
-      # Log exception
       self.logger.error(
         f"Request failed: {request.method} {request.url.path} - {str(e)}",
         extra={
@@ -122,7 +111,6 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         },
       )
 
-      # Re-raise exception to be handled by FastAPI's exception handlers
       raise
 
 
@@ -131,7 +119,6 @@ class JWTMiddleware(BaseHTTPMiddleware):
 
   def __init__(self, app: ASGIApp):
     super().__init__(app)
-    # JWT secret is required in Settings, so it will always be set
     self.jwt_secret = settings.jwt_secret
 
   async def dispatch(self, request: Request, call_next: Callable) -> Response:
@@ -144,7 +131,6 @@ class JWTMiddleware(BaseHTTPMiddleware):
     Returns:
         Response from the handler
     """
-    # Health and API-description endpoints are platform-readable.
     if (
       request.url.path in {"/heartbeat", "/livez", "/readyz"}
       or request.url.path == "/docs"
@@ -154,5 +140,4 @@ class JWTMiddleware(BaseHTTPMiddleware):
 
     require_peer_jwt(request)
 
-    # Proceed to next middleware/handler
     return await call_next(request)

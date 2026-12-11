@@ -1,5 +1,3 @@
-"""Source configuration resources and Job admission conveniences."""
-
 import typing
 
 import fastapi

@@ -1,5 +1,3 @@
-"""Attachment graph ownership and application commands."""
-
 import datetime
 
 from sqlalchemy.exc import NoResultFound
@@ -158,7 +156,6 @@ class AttachmentGraph:
     if await MemoGraph.get_root(memo_id, uow, lock=True) is None:
       raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
 
-    # Serialize ownership checks in stable order across concurrent memo writes.
     for attachment_id in sorted(attachment_ids):
       if await cls.get_block(attachment_id, uow, lock=True) is None:
         raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
@@ -229,7 +226,6 @@ class AttachmentGraph:
     if not isinstance(storage, WritableStorage):
       raise TypeError("Attachment semantic content storage is not writable")
     external = isinstance(storage, ExternalWritableStorage)
-    # A failed memo update must leave its existing external bytes intact.
     if external and defer_external:
       return False
     deleted = await uow.blocks.delete(attachment_id)

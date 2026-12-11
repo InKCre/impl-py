@@ -210,7 +210,6 @@ def test_cancelled_graph_operation_rolls_back_and_releases_connection(async_runn
           uow,
         )
         raise asyncio.CancelledError
-    # A later operation must be able to use the pool after cancellation cleanup.
     return await submit_graph(
       GraphForm(blocks=(GraphBlockForm(id=-1, resolver="core.text.v1", content=marker),))
     )
@@ -250,7 +249,6 @@ def test_blob_graph_transaction_and_hydration(async_runner):
       assert loaded is not None
       assert await loaded.get_hydrated_content() == b"transactional bytes"
 
-      # The byte write participates in the same rollback as the graph operation.
       rolled_back_pointer = None
       with pytest.raises(RuntimeError, match="abort graph"):
         async with graph_uow() as uow:
@@ -282,7 +280,6 @@ def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
   changed = account.model_copy(update={"login": "after"})
 
   async def scenario():
-    # The deliberate ambiguity aborts this entire test operation, including its rows.
     with pytest.raises(GitHubGraphIntegrityError, match="multiple Blocks"):
       async with graph_uow() as uow:
         first = await persist_stars(GitHubAccountResolver.create_graph(account), uow)

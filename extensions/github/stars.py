@@ -1,5 +1,3 @@
-"""GitHub Stars and Lists Source orchestration."""
-
 from __future__ import annotations
 
 import pydantic

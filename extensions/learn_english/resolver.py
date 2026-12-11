@@ -1,5 +1,3 @@
-"""LearnEnglish's Resolvers"""
-
 from app.business.info_base.resolver.label import format_label
 from app.business.info_base.resolver.main import Resolver, TextProjectionContext
 from app.schemas.info_base.block import BlockForm

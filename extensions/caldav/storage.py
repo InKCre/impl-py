@@ -1,5 +1,3 @@
-"""Radicale storage plugin backed exclusively by an InKCre graph transaction."""
-
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -84,8 +82,6 @@ class DAVCollection(storage.BaseCollection):
     if vcf_to_ics or ShareActions or self.graph.writable or self.value.block_id is None:
       return super().serialize(vcf_to_ics, ShareActions or {})
 
-    # Radicale uses the same export for GET/HEAD and for DAV:getcontentlength.
-    # The collection ETag and its export both come from this transaction's snapshot.
     etag = self.etag
     cached = self.exports.get(etag)
     if cached is not None:
@@ -126,7 +122,6 @@ class DAVCollection(storage.BaseCollection):
     self.value.modified = datetime.now(UTC)
 
   def _item(self, value: Resource):
-    # shortcut: root time is approximate; add dependency clocks for date-only clients.
     return dav_item.Item(
       collection=self,
       href=value.content.href,
@@ -201,7 +196,6 @@ class DAVCollection(storage.BaseCollection):
   def sync(self, old_token: str = "") -> tuple[str, Iterable[str]]:
     token = "https://inkcre.dev/caldav/sync/v2/" + self.etag.strip('"')
     if old_token and old_token != token:
-      # shortcut: full scan on change; add delta history if collection size warrants it.
       raise ValueError("DAV sync token expired")
 
     def hrefs():

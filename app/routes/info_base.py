@@ -1,5 +1,3 @@
-"""Info-base graph command HTTP resource."""
-
 __all__ = ["ROUTER"]
 
 import fastapi

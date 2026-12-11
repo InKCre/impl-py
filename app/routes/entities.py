@@ -1,5 +1,3 @@
-"""Batch record projection, distinct from Resolver content methods."""
-
 import typing
 
 import fastapi
@@ -23,8 +21,6 @@ def relation_record(relation: RelationModel) -> dict[str, typing.Any]:
 
 @ROUTER.post("/entities/get", responses=CONTENT_RESPONSES)
 async def get_entities(body: EntitiesGetForm) -> fastapi.Response:
-  # Shared database faults remain request failures. Only a requested entity's
-  # content read can fail independently after these batch record queries.
   blocks, relations = await get_entity_records(
     [ref.id for ref in body.entities if ref.type == "block"],
     [ref.id for ref in body.entities if ref.type == "relation"],

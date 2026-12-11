@@ -1,5 +1,3 @@
-"""Opt-in OTLP metadata transport; callers own allowed field names and value sources."""
-
 import asyncio
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -41,7 +39,6 @@ class _ExportSettings(BaseSettings):
   otel_exporter_otlp_traces_headers: SecretStr = SecretStr("")
   otel_exporter_otlp_logs_headers: SecretStr = SecretStr("")
   otel_exporter_otlp_metrics_headers: SecretStr = SecretStr("")
-  # Validate each signal separately, so a bad timeout does not disable siblings.
   otel_exporter_otlp_timeout: str = "10"
   otel_exporter_otlp_traces_timeout: str = ""
   otel_exporter_otlp_logs_timeout: str = ""
@@ -71,17 +68,14 @@ def _current_runtime() -> _Runtime | None:
 
 
 def _diagnostic(reason: str) -> None:
-  # This sink never receives endpoints, headers, exceptions, or arbitrary log messages.
   try:
     print(f"OpenTelemetry: {reason}", file=sys.stderr)
   except Exception:
-    # Diagnostics cannot make a broken stderr stream a business failure.
     pass
 
 
 class _SDKDiagnostics(logging.Handler):
   def emit(self, record: logging.LogRecord) -> None:
-    # SDK errors may contain response bodies, URLs or malformed secret headers.
     _diagnostic("SDK warning or export failure; check the configured OTLP receiver")
 
 
@@ -106,7 +100,6 @@ def _endpoint(value: str) -> str:
     or any(character.isspace() for character in value)
   ):
     raise ValueError("invalid OTLP URL")
-  # Accessing port performs urllib's range and syntax validation.
   parsed.port
   return value
 
@@ -163,7 +156,6 @@ def start_telemetry(
   from opentelemetry.util.re import parse_env_headers
   from requests.utils import check_header_validity  # type: ignore[untyped-import]
 
-  # Resource.create invokes environment detectors; direct construction is deliberate.
   resource = Resource(
     {
       **(resource_attributes or {}),
@@ -196,7 +188,6 @@ def start_telemetry(
         or config.otel_exporter_otlp_headers.get_secret_value()
       )
       headers = parse_env_headers(raw_headers, liberal=True)
-      # The SDK parser drops malformed entries. Do not silently accept partial auth.
       if len(headers) != len([part for part in raw_headers.split(",") if part.strip()]):
         raise ValueError("invalid OTLP headers")
       for header in headers.items():
@@ -288,7 +279,6 @@ def start_telemetry(
           metric_readers=[reader],
           shutdown_on_exit=False,
           views=[
-            # SDK defaults are too coarse for a duration measured in seconds.
             View(
               instrument_name="inkcre.operation.duration",
               aggregation=ExplicitBucketHistogramAggregation(
@@ -317,7 +307,6 @@ def start_telemetry(
                 "error.type",
                 "http.response.status_code",
               },
-              # An exemplar can otherwise retain attributes excluded by the View.
               exemplar_reservoir_factory=lambda _: (
                 lambda _config=None, **_kwargs: SimpleFixedSizeExemplarReservoir(size=0)
               ),
@@ -374,10 +363,8 @@ async def close_telemetry() -> None:
   for provider in (runtime.traces, runtime.logs):
     if provider is not None:
       shutdowns.append(provider.shutdown)
-  # SDK 1.45 force_flush ignores its timeout; shutdown owns the bounded queue drain.
   await asyncio.gather(*(asyncio.to_thread(_shutdown, shutdown) for shutdown in shutdowns))
   if runtime.metrics is not None:
-    # Collect final native processor/exporter metrics after their workers have drained.
     await asyncio.to_thread(
       _shutdown,
       partial(
@@ -388,7 +375,6 @@ async def close_telemetry() -> None:
 
 
 def _record(action: Callable[[], object]) -> None:
-  """Isolate one owned telemetry call; never wrap the caller's business block."""
   try:
     action()
   except Exception:
@@ -478,8 +464,6 @@ def operation(
     _record(partial(span.set_attribute, "error.type", type(error).__name__))
     raise
   finally:
-    # Exit the SDK context with no exception and end separately. This prevents SDK
-    # context cleanup or span processors from masking the caller's original error.
     if observation.outcome != "success":
       _record(partial(span.set_status, StatusCode.ERROR))
     _record(partial(span.set_attribute, "inkcre.outcome", observation.outcome))

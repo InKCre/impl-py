@@ -1,5 +1,3 @@
-"""Transactional reconciliation of one complete GitHub snapshot."""
-
 from __future__ import annotations
 
 import typing

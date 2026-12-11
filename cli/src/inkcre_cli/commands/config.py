@@ -1,5 +1,3 @@
-"""Deployment config values and their runtime-owned input schemas."""
-
 import click
 
 from ..command import Group, Invocation, common, input_options, load_input, paging, segment

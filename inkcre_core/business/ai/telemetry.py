@@ -1,9 +1,3 @@
-"""Content-free mapping for the pinned GenAI semantic conventions.
-
-Keys follow semantic-conventions-genai e07f4ebacb08f56db8c4c882d117720333fbca04.
-Provider responses are untrusted: copy numeric usage and known finish reasons only.
-"""
-
 from collections.abc import Sequence
 import re
 
@@ -32,7 +26,6 @@ def model_attributes(
       "core.alibaba-model-studio.v1": "alibaba",
     }.get(dialect, "other"),
   }
-  # This is the configured model identifier, never the provider's arbitrary echo.
   if _IDENTIFIER.fullmatch(native_model_id):
     attributes["gen_ai.request.model"] = native_model_id
   return attributes

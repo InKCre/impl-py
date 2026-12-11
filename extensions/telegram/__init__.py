@@ -1,5 +1,3 @@
-"""Telegram direct private delivery inbox Extension."""
-
 import secrets
 
 import fastapi

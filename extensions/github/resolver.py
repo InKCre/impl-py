@@ -1,5 +1,3 @@
-"""Canonical GitHub Block producers and use-time projections."""
-
 from __future__ import annotations
 
 import typing

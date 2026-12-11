@@ -174,7 +174,6 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot):
       caption=caption,
       photo=[{"file_id": "file", "file_unique_id": "unique", "height": 20, "width": 42}],
     )
-    # A fresh route instance can accept a lower ID and still deduplicate replays.
     async with _client() as client:
       assert (await client.post(url, json=photo, headers=HEADERS)).status_code == 204
       assert (

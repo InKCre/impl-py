@@ -128,7 +128,6 @@ def _record(native_id: str) -> BlockModel:
 
 
 def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tracked):
-  # Importing the module registers all exact decoders, including legacy v1.
   from extensions.twitter import resolver  # noqa: F401
 
   batch = ArchiveBatch.model_validate(native)
@@ -272,7 +271,6 @@ def test_sparse_counter_history_and_managed_edges(async_runner, native, tracked)
     assert stored["article"] == post["article"]
     assert _record(post["id"]).id == result.block_ids["posts"][post["id"]]
 
-  # A changed media array replaces its edges without touching user-authored links.
   root_id = result.block_ids["posts"][post["id"]]
   user_link = seed_relation(
     root_id, result.block_ids["users"][post["authorId"]], "my citation"
@@ -553,7 +551,6 @@ def test_representative_batch_keeps_database_round_trips_bounded(
   finally:
     event.remove(ASYNC_DB_ENGINE.sync_engine, "before_cursor_execute", count_round_trip)
   assert result.response.summary.accepted == 600
-  # Keep the synchronous native batch bounded when Core and DB are remote.
   assert len(calls) < 20, {kind: calls.count(kind) for kind in set(calls)}
   assert len(result.block_ids["posts"]) == 400
   with TestSession() as db:
@@ -627,7 +624,6 @@ def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(
       }
     },
   }
-  # Exercise the installed provider's real getters, including note-tweet selection.
   tweet = twikit.Tweet(mock.Mock(), raw, typing.cast(twikit.User, author))
   batch = _twikit_archive((tweet,), "2026-10-19T01:00:00Z")
   assert batch.posts[0].authorId == author.id
@@ -672,7 +668,7 @@ def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(
       assert root.id in {match.block.id for match in matches}
       assert fetch.await_count == 0
   finally:
-    # Track native identities as well as the root created inside Source's UoW.
+
     async def remember():
       async with graph_uow() as uow:
         rows = await uow.blocks.find_json_field_many(

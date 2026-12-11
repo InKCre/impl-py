@@ -1,5 +1,3 @@
-"""Reusable Agent definitions, typed Tools and in-memory Thread execution."""
-
 from .contracts import (
   AgentError,
   AgentNotFoundError,

@@ -1,5 +1,3 @@
-"""Emit a value-free manifest for database recovery verification."""
-
 import json
 import os
 from pathlib import Path

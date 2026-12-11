@@ -1,5 +1,3 @@
-"""Small shared Click options and one invocation's resources."""
-
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -20,9 +18,6 @@ class Command(click.Command):
         try:
             return super().parse_args(ctx, args)
         except click.UsageError:
-            # Click rejects unknown options before eager callbacks run. Its native
-            # tolerant parse can still find presentation options without scanning
-            # raw argv (which would mistake an --input-json value for an option).
             with self.make_context(
                 ctx.info_name,
                 original,

@@ -1,5 +1,3 @@
-"""Normalized Peer HTTP v1 request/response envelopes."""
-
 import re
 import typing
 from urllib.parse import urlsplit

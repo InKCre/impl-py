@@ -1,5 +1,3 @@
-"""Bounded HTTP mechanics for feed snapshots and enrichment inputs."""
-
 from __future__ import annotations
 
 import dataclasses

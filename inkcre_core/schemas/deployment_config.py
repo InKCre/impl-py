@@ -1,5 +1,3 @@
-"""Deployment-scoped shared configuration persistence and API models."""
-
 import datetime
 import typing
 

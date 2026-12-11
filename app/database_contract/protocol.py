@@ -1,5 +1,3 @@
-"""Deterministic, language-neutral projection of the admitted database protocol."""
-
 from __future__ import annotations
 
 from typing import Any, cast

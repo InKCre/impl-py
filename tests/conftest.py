@@ -43,7 +43,6 @@ def semantic_content_assets() -> Path:
 def async_runner():
   from app.engine import ASYNC_DB_ENGINE
 
-  # Keep the pooled connections on their owning loop, including disposal.
   with asyncio.Runner() as runner:
     try:
       yield runner

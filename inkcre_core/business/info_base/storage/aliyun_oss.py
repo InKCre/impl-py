@@ -1,5 +1,3 @@
-"""Immutable byte storage in a private Alibaba Cloud OSS prefix."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -26,7 +24,7 @@ from .remote import StorageRequestError
 BUCKET_PATTERN = r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
 REGION_PATTERN = r"^[a-z0-9]+(-[a-z0-9]+)+$"
 PREFIX_PATTERN = r"^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
-PREFIX_MAX_LENGTH = 986  # OSS allows 1023 bytes for the prefix, slash and UUID together.
+PREFIX_MAX_LENGTH = 986
 
 
 class AliyunOSSStorageConfig(sqlmodel.SQLModel):

@@ -1,5 +1,3 @@
-"""Exact video resolver using metadata-only PyAV inspection."""
-
 import asyncio
 from dataclasses import dataclass
 from fractions import Fraction

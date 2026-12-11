@@ -37,7 +37,7 @@ jobs:
       artifact_name: ${{ steps.identity.outputs.artifact_name }}
     steps:
       - name: Checkout the trusted controller
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -67,7 +67,7 @@ jobs:
     steps:
       - name: Checkout the trusted controller
         id: controller
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.workflow_sha }}
           path: controller
@@ -98,7 +98,7 @@ jobs:
 
       - name: Set up the controller's frozen Python tools
         if: steps.checks.outputs.selected == 'true'
-        uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f # v4.5
+        uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f
         with:
           python-version-file: controller/.python-version
           version: 2.28.0
@@ -122,7 +122,7 @@ jobs:
       - name: Deploy exact-head packages to the PR Pages branch
         if: steps.publish_current.outputs.selected == 'true'
         id: registry
-        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4.0.0
+        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -178,7 +178,7 @@ jobs:
       PR_NUMBER: ${{ needs.identity.outputs.pull_number }}
     steps:
       - name: Checkout the trusted cleanup controller
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -193,7 +193,7 @@ jobs:
         run: bash scripts/automation/preview_workflow.sh verify-closed
 
       - name: Replace the PR package alias with a closed page
-        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4.0.0
+        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

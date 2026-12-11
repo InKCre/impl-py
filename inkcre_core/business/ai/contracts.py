@@ -1,5 +1,3 @@
-"""AI dialect adapter boundary and stable execution failures."""
-
 import abc
 from collections.abc import Sequence
 from dataclasses import dataclass

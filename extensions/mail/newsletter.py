@@ -1,5 +1,3 @@
-"""Conservative, offline reading projections; the stored message stays intact."""
-
 from __future__ import annotations
 
 import re
@@ -77,7 +75,6 @@ def clean_newsletter_html(source: str) -> str:
       label = " ".join(str(image.get("alt", "")) for image in element.find_all("img"))
     label = re.sub(r"\s+", " ", label).strip()
     if element.name in {"a", "p"} and _CONTROL.fullmatch(label):
-      # A control-only paragraph may label a link merely "here"; never remove its table.
       element.decompose()
     elif element.name == "a" and element.has_attr("href"):
       element["href"] = clean_link(str(element["href"]))

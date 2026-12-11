@@ -1,5 +1,3 @@
-"""JSON projection shared by domain-owned Agent Tool controllers."""
-
 import dataclasses
 import typing
 

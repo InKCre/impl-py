@@ -1,5 +1,3 @@
-"""Shared mechanics for concise Resolver-owned Block labels."""
-
 LABEL_IDENTIFIER_LIMIT = 96
 
 

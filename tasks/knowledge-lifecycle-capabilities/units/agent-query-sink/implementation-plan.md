@@ -3,7 +3,7 @@
 P1–P4 与 P5 的 Preview 部分已由 [core-py#111](https://github.com/InKCre/core-py/pull/111) 实现并验收。
 本文保留计划快照；当前状态与剩余授权边界见 [packet](packet.md)，执行证据见
 [implementation-evidence](implementation-evidence.md)，当前实现合同见
-[Agent Query Sink TDD](../../../../docs/30-unit-tdd/agent-query-sink.md)。
+[Agent Query Sink TDD](https://github.com/InKCre/impl-py/blob/dad4660da50e5488a462c915ba568825d970fe8b/docs/30-unit-tdd/agent-query-sink.md)。
 
 依据 D-611–D-631 与已确认的 [验收方案](acceptance.md)。领域 owner、controller/service 和文档 authority
 修正已纳入下列步骤；注册机制的补充源码核对见 preflight-evidence.md。影响边界见

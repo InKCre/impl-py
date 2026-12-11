@@ -1,5 +1,3 @@
-"""Read persisted text without accessing the original Peer or executing a Source."""
-
 from pathlib import PurePosixPath
 from typing import ClassVar
 

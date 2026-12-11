@@ -31,7 +31,6 @@ def test_stage_release_checks_exact_wheel_and_github_digest(
   valid_digest: bool,
   error: str | None,
 ) -> None:
-  # GitHub can return the attachment under the repository's current name.
   asset_url = f"{scheme}://github.com/publisher/renamed/releases/download/{TAG}/{FILENAME}"
   record = {
     "schema_version": 1,

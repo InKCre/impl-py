@@ -1,5 +1,3 @@
-"""Deterministic catalog, seed, and development reset operations."""
-
 from hashlib import sha256
 import json
 

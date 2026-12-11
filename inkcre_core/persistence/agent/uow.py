@@ -1,5 +1,3 @@
-"""Short transaction for persisted Agent definitions."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

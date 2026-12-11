@@ -1,5 +1,3 @@
-"""Exact Mail Resolvers over canonical root content and graph facts."""
-
 from __future__ import annotations
 
 import asyncio
@@ -134,7 +132,6 @@ class NewsletterHTMLResolver(HTMLResolver, rso_type=NEWSLETTER_HTML_RESOLVER):
     source = await self.get_solved_content(
       refresh=refresh, materialize_missing=materialize_missing
     )
-    # Index visible words, not Markdown layout or derived subscriber/image URLs.
     return await asyncio.to_thread(
       lambda: " ".join(
         BeautifulSoup(source, "html.parser").get_text(" ", strip=True).split()
@@ -487,7 +484,6 @@ class MailMimePartResolver(
         raise MailMaterializationUnavailable("Mail Source no longer exists")
       storage = await resolve_writable_storage_async(live_source, uow)
 
-    # Older Core releases write bytes in the graph's transaction.
     write = (
       storage.prepare_write(content)
       if hasattr(storage, "prepare_write")
@@ -519,7 +515,6 @@ class MailMimePartResolver(
       return child
 
   async def _resolve_remote_context(self) -> tuple[SourceModel, str, int, str]:
-    """Derive one exact live locator through MIME part -> Email -> Mailbox -> Source."""
     async with source_uow() as uow:
       owner_relations = await uow.graph.relations.get(self.block_id, include_out=False)
       owner_blocks = {

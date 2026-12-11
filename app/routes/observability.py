@@ -1,5 +1,3 @@
-"""Authenticated, bounded observability capability; no caller-selected destination."""
-
 import asyncio
 
 import fastapi
@@ -35,7 +33,6 @@ async def observability(request: fastapi.Request):
       try:
         body = ObservationRequest.model_validate_json(payload)
       except ValidationError as error:
-        # Validation details can contain the original body. Do not reflect log contents.
         raise fastapi.HTTPException(422, "Invalid observability request") from error
       if body.expected_backend is not None and body.expected_backend != runtime.selected:
         raise fastapi.HTTPException(409, "Observability backend selection changed")

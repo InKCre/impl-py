@@ -1,5 +1,3 @@
-"""AI registry facts inside the caller's transaction."""
-
 from collections.abc import Sequence
 from typing import Any
 

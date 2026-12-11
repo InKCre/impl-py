@@ -1,5 +1,3 @@
-"""Memo-family graph grammar and persistence mapping."""
-
 import datetime
 from dataclasses import dataclass
 

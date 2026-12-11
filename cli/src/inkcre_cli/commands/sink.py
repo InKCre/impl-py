@@ -1,5 +1,3 @@
-"""Sink instance management and Agent Query admission."""
-
 import click
 
 from ..command import Group, Invocation, common, input_options, load_input, segment

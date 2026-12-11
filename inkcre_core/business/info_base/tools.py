@@ -1,5 +1,3 @@
-"""Agent Tool controllers for info-base retrieval and entity reads."""
-
 import typing
 
 import pydantic

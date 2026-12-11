@@ -1,5 +1,3 @@
-"""Contracts for exact Organization behaviors and their Agent adapters."""
-
 import typing
 
 import pydantic

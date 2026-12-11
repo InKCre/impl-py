@@ -1,5 +1,3 @@
-"""Exact generic-file resolver for bytes without stronger semantics."""
-
 import asyncio
 from dataclasses import dataclass
 

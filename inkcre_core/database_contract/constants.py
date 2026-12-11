@@ -1,5 +1,3 @@
-"""Stable names and values shared by migrations, runtimes, and consumers."""
-
 import uuid
 
 
@@ -18,7 +16,6 @@ JWT_ALGORITHM = "HS256"
 JWT_ROLE = AUTHENTICATED_ROLE
 JWT_ISSUER = "inkcre-peer"
 JWT_AUDIENCE = "inkcre-api"
-# Frozen input for admitted historical migrations; live admission has no lifetime cap.
 JWT_MAX_LIFETIME_SECONDS = 24 * 60 * 60
 JWT_MINIMUM_SECRET_BYTES = 32
 

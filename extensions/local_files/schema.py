@@ -1,5 +1,3 @@
-"""Local-files v1 graph metadata; original bytes remain on the owning Peer."""
-
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 from uuid import UUID

@@ -1,5 +1,3 @@
-"""Ordinary Agent definition management and local Tool discovery."""
-
 import typing
 
 import fastapi

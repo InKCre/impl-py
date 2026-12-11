@@ -1,5 +1,3 @@
-"""Pure mapping between Memos 0.29.1 wire values and memo-family values."""
-
 import datetime
 from dataclasses import dataclass
 import typing

@@ -1,5 +1,3 @@
-"""Ordinary REST input forms; persisted entities and Peer wire formats stay separate."""
-
 import typing
 
 import pydantic

@@ -14,8 +14,6 @@ if [ "$(jq length <<< "$prepared")" = 0 ]; then
   exit 0
 fi
 
-# A queued preparation may finish after a newer main commit or another
-# Version PR merges. Refresh from main before updating the generated branch.
 git fetch --no-tags origin main
 if [ "$(git rev-parse origin/main)" != "$root_sha" ]; then
   echo "Protected main advanced. Run Prepare Version PR again from main." >&2

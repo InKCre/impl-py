@@ -1,5 +1,3 @@
-"""DAV publication and semantic properties in one graph transaction."""
-
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
@@ -112,7 +110,6 @@ class DAVGraph:
     self._put_uids: dict[int, str] | None = None
 
   async def load(self, *, lock: bool = False) -> None:
-    # Startup promotion also covers withdrawn and never-published records.
     collections = await self.uow.blocks.get_by_resolvers(COLLECTION_RESOLVERS, lock=lock)
     self._add_collections(collections)
     objects = await self.uow.blocks.get_by_resolvers(RESOURCE_RESOLVERS, lock=lock)
@@ -244,8 +241,6 @@ class DAVGraph:
         raise ValueError("DAV resource roots require persisted inline blocks")
       if block.id not in self.resources:
         roots[block.id] = block
-    # A peer can turn an existing outgoing relation into a property without
-    # changing its endpoints. Lock those rows too when checking a write.
     relations = await self.uow.relations.get_outgoing_many(
       tuple(roots), content_prefix=None if lock else PROPERTY_PREFIX, lock=lock
     )
@@ -333,7 +328,6 @@ class DAVGraph:
     if block_id not in digests:
       ids = {block_id}
       if not self.writable:
-        # Radicale discovers the siblings before rendering PROPFIND properties.
         parent = collection.content.path.rpartition("/")[0]
         ids.update(
           sibling.block_id
@@ -380,7 +374,6 @@ class DAVGraph:
     memberships = set()
     active_collections = set()
     resources = dict(self.resources)
-    # Establish all root identities before resolving child-before-parent references.
     for collection in self.collections.values():
       collection.block_id = await self._save_block(
         collection.block_id, COLLECTION, collection.content.model_dump_json()
@@ -415,7 +408,6 @@ class DAVGraph:
     )
     for from_id, to_id in memberships - self.members.keys():
       await self.uow.relations.create(from_id, to_id, MEMBER)
-    # DAV DELETE withdraws publication; independent graph references keep their meaning.
     for block_id, content in self.collection_content.items():
       if block_id not in active_collections and (
         content.published or self.original[block_id][0] == LEGACY_COLLECTION
@@ -432,9 +424,6 @@ class DAVGraph:
       collection.block_id, COLLECTION, collection.content.model_dump_json()
     )
     remainder, incoming = self._extract_resource(resource)
-    # Radicale rejects UID changes for existing resources. If incoming references
-    # can reuse their bound edges and the collection needs no repair, only the
-    # edited resource and its properties can change.
     if (
       resource.block_id is not None
       and self.original[resource.block_id][0] in (CALENDAR, CONTACT)
@@ -461,8 +450,6 @@ class DAVGraph:
       if block.resolver in LEGACY_RESOURCES and block.id != resource.block_id
     ]
     await self._load_resources((block for _, block in legacy), lock=True)
-    # Legacy inline data still needs extraction. Canonical siblings already own
-    # their properties in the graph; only reference endpoints can need an edit.
     resources = [resource, *(self.resources[link.to_] for link, _ in legacy)]
     dirty_ids = {item.block_id for item in resources}
     reference_links = [

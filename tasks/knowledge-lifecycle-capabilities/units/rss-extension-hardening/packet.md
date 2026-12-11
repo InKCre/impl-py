@@ -33,7 +33,7 @@
   semantic resolvers、Memos attachment v2 与 client-web peer-local parity。
 
 完整决定由 [program decision authority](../../decisions/index.md) 的 D-049–D-078 拥有；本 packet 不再复制逐条
-decision text。稳定技术合同已投影到 [RSS Unit TDD](../../../../docs/30-unit-tdd/rss-extension.md) 与 Hub
+decision text。稳定技术合同已投影到 [RSS Unit TDD](https://github.com/InKCre/impl-py/blob/dad4660da50e5488a462c915ba568825d970fe8b/docs/30-unit-tdd/rss-extension.md) 与 Hub
 PRD/Product TDD。
 
 ## Accepted Verification Horizon

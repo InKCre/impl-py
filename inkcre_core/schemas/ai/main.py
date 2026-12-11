@@ -1,5 +1,3 @@
-"""Shared AI dialect, provider, model and embedding-profile facts."""
-
 import datetime
 import typing
 

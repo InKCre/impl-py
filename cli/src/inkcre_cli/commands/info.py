@@ -1,5 +1,3 @@
-"""Information retrieval, record writes and dynamic Resolver calls."""
-
 import click
 import httpx
 
@@ -75,7 +73,7 @@ def recall(inv: Invocation, query, mode, limit, profile, min_score, entity_type,
     """显式选择检索模式；每个模式独立返回，不合并排名或自动重试。"""
     if "semantic" not in mode and (profile is not None or min_score is not None or entity_type):
         raise click.UsageError("--profile / --min-score / --entity-type 需要 --mode semantic")
-    _ = inv.client  # Resolve the shared connection before entering the independent-mode batch.
+    _ = inv.client
     results = []
     for selected in dict.fromkeys(mode):
         body = {"query": query}

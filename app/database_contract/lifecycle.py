@@ -1,5 +1,3 @@
-"""Ordered lifecycle operations over independently callable primitives."""
-
 import os
 
 from .catalog import (

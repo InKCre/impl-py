@@ -1,5 +1,3 @@
-"""DAV resource envelopes and their graph-owned semantic properties."""
-
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 

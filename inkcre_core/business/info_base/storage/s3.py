@@ -1,5 +1,3 @@
-"""Writable byte storage at a SigV4 S3 bucket endpoint."""
-
 from typing import ClassVar
 
 import aiohttp

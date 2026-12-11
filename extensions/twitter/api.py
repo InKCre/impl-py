@@ -26,8 +26,6 @@ class TwitterAPIResult(sqlmodel.SQLModel):
   previous_page: Opt[str] = None
   batch: TwitterBatch = pydantic.Field(default_factory=TwitterBatch)
   primary_post_ids: tuple[str, ...] = ()
-  # Request-bound actor when required by the provider; otherwise resolved lazily
-  # on the same authenticated client after the collector selects primary Posts.
   bookmark_user_id: TwitterID | None = None
 
 
@@ -445,24 +443,6 @@ class OfficialAPI(TwitterAPI):
     body: Opt[dict] = None,
     retried: int = 0,
   ) -> dict:
-    """Make a request to the Twitter API.
-
-    :param method: HTTP method (GET, POST, etc.)
-    :param endpoint: API endpoint (e.g., "/users/me")
-        Must start with a slash ("/").
-        Use "{variable}" to mark path parameters.
-    :param path_params: List of path parameters to format into the endpoint
-    :param query: Query parameters as a dictionary
-    :param body: Request body as a dictionary (for POST/PUT requests)
-
-    - Auto authorization header
-    - Auto refresh access token
-    - Rate limit
-      - Failed requests also count
-    - TODO Monthly limit
-    - Error handling
-    - Resopnse body parsing
-    """
     from .setup_flow import TwitterExtensionState, TwitterSetupConflict, _fingerprint
 
     latest = typing.cast(TwitterExtensionState, await Extension.get_state_async())
@@ -483,24 +463,6 @@ class OfficialAPI(TwitterAPI):
       await asyncio.sleep(max(0, (rate_limit_reset_at - get_timestamp()) + 5))
       self.rate_limit_reset.pop(endpoint, None)
       self.request_records.pop(endpoint, None)
-
-    # request_record = cls.request_records.get(endpoint)
-    # if request_record:
-    #     last_request_count, last_15m_start_at = request_record
-    #     if last_15m_start_at + datetime.timedelta(minutes=15) < datetime.datetime.now():
-    #         del cls.request_records[endpoint]
-    #     else:
-    #         limit = Extension.config.api_rate_limit", {}).get(endpoint, 1)
-    #         if last_request_count >= limit:
-    #             # wait until the rate limit resets
-    #             await asyncio.sleep((
-    #                 last_15m_start_at + datetime.timedelta(minutes=15)
-    #                 - datetime.datetime.now()
-    #             ).total_seconds() + 5) # add a buffer of 5 seconds
-    #             # reset
-    #             cls.request_records[endpoint] = (0, datetime.datetime.now())
-    # else:
-    #     last_request_count, last_15m_start_at = 0, datetime.datetime.now()
 
     async def update_token(token: dict[str, typing.Any], **_: typing.Any) -> None:
       from .setup_flow import TwitterExtensionState, TwitterSetupConflict
@@ -554,13 +516,6 @@ class OfficialAPI(TwitterAPI):
         if x_rate_limit_reset:
           self.rate_limit_reset[endpoint] = int(x_rate_limit_reset)
 
-          # # Rate limit exceeded but not expected, set request count to max
-          # # and request again when rate limit reset
-          # cls.request_records[endpoint] = (
-          #     Extension.config.api_rate_limit", {}).get(endpoint, 1),
-          #     datetime.datetime.now()
-          # )
-
         if retried < 3:
           return await self._request(
             method, endpoint, path_params, query, body, retried + 1
@@ -600,8 +555,6 @@ class OfficialAPI(TwitterAPI):
     if not user_handle:
       raise ValueError("Failed to get user handle from Twitter API.")
 
-    # Extension.state["user_id"] = user_id
-    # Extension.state["user_handle"] = user_handle
     self.__user_id = user_id
     self.__user_handle = user_handle
     return user_id, user_handle
@@ -694,7 +647,6 @@ class OfficialAPI(TwitterAPI):
   async def get_replies(
     self, *conversation_ids: str, from_: str | None = None, max_results: int = 20
   ) -> TwitterAPIResult:
-    # TODO add query lenth limit auto adapt
     conversations = " OR ".join(
       f"conversation_id:{conversation_id}" for conversation_id in conversation_ids
     )
@@ -765,8 +717,6 @@ class TwikitAPI(TwitterAPI):
     return _twikit_archive(result, _observed_at())
 
   async def get_authenticated_user_id(self) -> str:
-    # Cookie login need not populate _user_id. Resolve from this authenticated
-    # session, not from the configured username, and never log in again here.
     return TwitterIdentity(id=await self._client.user_id()).id
 
   async def get_bookmarks(
@@ -814,7 +764,7 @@ class TwikitAPI(TwitterAPI):
       if reply.user.screen_name == from_:
         return reply
     else:
-      await asyncio.sleep(5)  # avoid rate limit
+      await asyncio.sleep(5)
       replies = await replies.next()
       return await self._get_a_reply_of(from_, replies)
 
@@ -823,11 +773,10 @@ class TwikitAPI(TwitterAPI):
   ) -> TwitterAPIResult:
     res_tweets: list[twikit.Tweet] = []
     for cid in conversation_ids:
-      await asyncio.sleep(3)  # avoid rate limit
+      await asyncio.sleep(3)
       try:
         tweet = await self._client.get_tweet_by_id(cid)
       except twikit.errors.TweetNotAvailable:
-        # TODO log warning
         continue
       else:
         replies = tweet.replies

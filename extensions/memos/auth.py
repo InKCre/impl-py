@@ -1,5 +1,3 @@
-"""Bearer authentication owned by the Memos protocol surface."""
-
 import secrets
 
 import fastapi
@@ -16,13 +14,10 @@ async def require_memos_pat(request: fastapi.Request) -> MemosConfig:
     raise _unauthorized()
 
   presented = auth_header[7:]
-  # Other admitted Peers can save configuration directly. Read its authority
-  # here so replacing or revoking a PAT does not require restarting this Host.
   installed = await EXTENSION_HOST.get("inkcre/memos")
   try:
     config = MemosConfig.model_validate(installed.config)
   except pydantic.ValidationError:
-    # Validation details may echo credentials from an invalid direct DB write.
     raise _unauthorized() from None
   if config.personal_access_token is None or not secrets.compare_digest(
     presented, config.personal_access_token

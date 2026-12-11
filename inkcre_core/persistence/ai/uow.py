@@ -1,5 +1,3 @@
-"""Short database scope for AI facts; provider calls outlive this scope."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

@@ -1,5 +1,3 @@
-"""Profile-scoped embedding maintenance and exact semantic retrieval."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

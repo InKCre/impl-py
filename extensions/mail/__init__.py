@@ -1,5 +1,3 @@
-"""Mail extension lifecycle and exact remote MIME materialization command."""
-
 import fastapi
 import pydantic
 

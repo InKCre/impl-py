@@ -6,8 +6,6 @@ repos:
         args:
           - -shellcheck=
           - -pyflakes=
-          # GitHub supports queue:max. Remove this exception when actionlint supports it.
-          # https://github.com/rhysd/actionlint/issues/657
           - '-ignore=^unexpected key "queue" for "concurrency" section\.'
 
   - repo: local

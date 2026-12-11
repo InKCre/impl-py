@@ -1,5 +1,3 @@
-"""Coordinate externally stored bytes with a subsequent graph write."""
-
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -54,7 +52,6 @@ class ExternalWritableStorage[ConfigT: sqlmodel.SQLModel](WritableStorage[Config
     try:
       yield pointer_for
     finally:
-      # Once the graph receives the pointer, a lost commit response can leave it referenced.
       if not adopted:
         try:
           await self.delete_content(pointer, None)

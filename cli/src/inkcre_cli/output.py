@@ -1,5 +1,3 @@
-"""Bounded presentation and complete local content delivery from the same response."""
-
 import json
 import tempfile
 from pathlib import Path
@@ -74,7 +72,6 @@ class Output:
         if self.directory:
             value = self._save(value, entry=True)
         elif not self.json_mode:
-            # The preview is deliberately a presentation budget, not a business result limit.
             preview = value if isinstance(value, str) else None
             if preview is None:
                 preview = json.dumps(value, ensure_ascii=False, indent=2, default=preview_binary)

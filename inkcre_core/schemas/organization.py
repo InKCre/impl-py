@@ -1,5 +1,3 @@
-"""Organization rumination configuration, inbound, and Agent Tool forms."""
-
 import typing
 
 import pydantic

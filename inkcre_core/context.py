@@ -1,5 +1,3 @@
-"""Explicit database and execution scope for the SDK's domain operations."""
-
 from __future__ import annotations
 
 from collections.abc import Generator

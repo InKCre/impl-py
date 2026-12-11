@@ -1,5 +1,3 @@
-"""Locked Cron occurrences and database-clock observations."""
-
 import datetime
 
 import sqlmodel

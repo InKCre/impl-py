@@ -1,5 +1,3 @@
-"""Canonical memo-family values persisted in the info-base graph."""
-
 import datetime
 import enum
 

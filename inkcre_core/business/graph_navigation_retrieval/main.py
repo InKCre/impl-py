@@ -1,5 +1,3 @@
-"""Bounded, presentation-neutral navigation over persisted graph authority."""
-
 from collections import deque
 import typing
 

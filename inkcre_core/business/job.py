@@ -1,5 +1,3 @@
-"""Deep runtime for typed durable background Jobs."""
-
 import abc
 import asyncio
 import dataclasses
@@ -35,7 +33,6 @@ class _Execution:
   closing: bool = False
 
   def cancel(self) -> None:
-    # Do not interrupt cleanup already started by timeout or an earlier abort.
     if not self.cancellation_requested and not self.closing:
       self.cancellation_requested = True
       if not self.task.cancelling():
@@ -199,7 +196,6 @@ class JobManager:
       )
       job = await uow.jobs.create(job)
       span.set_attribute("inkcre.job.id", job.id or 0)
-      # The composing use case still owns commit; this span only proves the flush.
       span.set_attribute("inkcre.job.write_phase", "flushed")
       return job
 
@@ -308,7 +304,6 @@ class JobManager:
     execution = current_core().active_jobs.get(job.id) if job.id is not None else None
     if execution is not None:
       execution.closing = True
-    # Cleanup is independent of handler cancellation and cannot wait indefinitely.
     async with asyncio.timeout(10):
       async with job_uow() as uow:
         closed = await uow.jobs.close(job, status)
@@ -329,8 +324,6 @@ class JobManager:
     try:
       prepared = await cls._prepare(candidate)
     except pydantic.ValidationError as error:
-      # A broken persisted command must be visible as failed, not remain pending
-      # forever. Unknown/unavailable handlers still leave work for another Peer.
       LOGGER.exception("Persisted Job parameters are invalid", extra={"job_id": job_id})
       claimed = await cls._claim(job_id)
       if claimed is None:

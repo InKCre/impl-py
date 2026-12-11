@@ -1,5 +1,3 @@
-"""Versioned native DAV content projections for info-base consumers."""
-
 import vobject  # pyrefly: ignore[untyped-import]
 
 from app.business.info_base.resolver import Resolver, TextProjectionContext

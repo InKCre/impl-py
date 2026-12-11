@@ -1,5 +1,3 @@
-"""Provider-neutral process contract for the OCI artifact."""
-
 import asyncio
 import os
 from pathlib import Path

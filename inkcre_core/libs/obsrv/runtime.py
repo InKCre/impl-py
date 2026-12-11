@@ -1,5 +1,3 @@
-"""Instance-owned recording with bounded queues and a selected query backend."""
-
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -21,7 +19,6 @@ from .records import (
   ObservationStatus,
 )
 
-# Raw content has a separate permission from selecting an external destination.
 _METADATA = frozenset(
   {
     "inkcre.peer.id",
@@ -180,7 +177,6 @@ class ObservationRuntime:
       try:
         await self.backend.write(batch)
       except Exception:
-        # No recursive logging, credential-bearing errors, retry or fallback store.
         self.dropped += len(batch)
         self.error = "Selected backend write failed; records were dropped"
 

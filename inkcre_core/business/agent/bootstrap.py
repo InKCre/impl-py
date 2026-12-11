@@ -1,6 +1,3 @@
-"""Explicit registration entrypoint for core-owned Agent Tool controllers."""
-
-
 def register_core_agent_tools() -> None:
   """Import every core Tool owner, independent of HTTP Sink delivery.
 

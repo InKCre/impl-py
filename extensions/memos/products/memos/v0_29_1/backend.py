@@ -1,5 +1,3 @@
-"""Memos 0.29.1 backend route composition."""
-
 import base64
 import binascii
 

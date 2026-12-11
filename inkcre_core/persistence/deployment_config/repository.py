@@ -1,5 +1,3 @@
-"""Deployment config persistence and transaction composition."""
-
 from typing import Any
 
 import sqlmodel
@@ -48,7 +46,6 @@ class DeploymentConfigRepository:
     record = (await self._session.scalars(statement)).one_or_none()
     if record is not None:
       return record, True
-    # The insert conflict, rather than a preceding read, determines creation status.
     statement = (
       sqlmodel.update(DeploymentConfigModel)
       .where(sqlmodel.col(DeploymentConfigModel.key) == key)
@@ -61,7 +58,6 @@ class DeploymentConfigRepository:
   async def save(self, record: DeploymentConfigModel) -> None:
     self._session.add(record)
     await self._session.flush()
-    # UPDATE timestamps are managed by database triggers, not Python defaults.
     await self._session.refresh(record)
 
   async def delete(self, record: DeploymentConfigModel) -> None:

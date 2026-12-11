@@ -102,8 +102,6 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
     jq -e --arg parent "$parent_id" '.[0].parent_id == $parent and (.[0].expires_at | strings | length > 0)' \
       <<<"$matches" >/dev/null
     [[ "$branch_id" =~ ^br-[a-z0-9-]+$ ]]
-    # A new Neon branch can inherit its parent's password. Give candidate
-    # migrations a credential that only works on this exact preview branch.
     npx --yes neonctl@9.12.4 roles reset-password neondb_owner --branch "$branch_id" \
       --project-id "$NEON_PROJECT_ID" --output json --no-analytics --no-color >/dev/null
     migration_database_url="$(npx --yes neonctl@2.36.0 connection-string "$branch_id" \

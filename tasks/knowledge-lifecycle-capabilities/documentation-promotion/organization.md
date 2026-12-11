@@ -9,10 +9,10 @@ Parent 保留此项，不默认让下一 unit 承担，也不为此重新打开�
 
 | 责任 | 待核对的稳定结论 | 目标文档 |
 | --- | --- | --- |
-| Product | 中立的 information 模型；Organization 自动形成有望改善未来 use 的可复用区别，不以特定已知查询、用户指定主题或结构美观为前提。信息可具有多种演进性质、参与多个模型；不同组织行为并行成立，无统一方法。 | [Capabilities](../../../docs/_shared/10-prd/behavior/capabilities.md)、[Rules and invariants](../../../docs/_shared/10-prd/behavior/rules-and-invariants.md) |
+| Product | 中立的 information 模型；Organization 自动形成有望改善未来 use 的可复用区别，不以特定已知查询、用户指定主题或结构美观为前提。信息可具有多种演进性质、参与多个模型；不同组织行为并行成立，无统一方法。 | [Capabilities](https://github.com/InKCre/docs/blob/d970fe00f41f359b6e085ffd4bdc614a64028c27/10-prd/behavior/capabilities.md)、[Rules and invariants](https://github.com/InKCre/docs/blob/d970fe00f41f359b6e085ffd4bdc614a64028c27/10-prd/behavior/rules-and-invariants.md) |
 | 跨单元技术合同 | 普通 Block/Relation 是图权威；Resolver 承载异构解释与具体行为，Agent/runtime/tools 和 Job 是执行载体；检索和图导航保持各自职责。关系内容由写方拥有，不建立 registry；Extension 复用 Resolver contribution 扩展。 | [Knowledge capability contract](../../../docs/_shared/20-product-tdd/knowledge-capability-contract.md) |
 | 已有 rumination 合同 | 保持 focal-Block 产品行为，同时核对新的 Resolver 载体、显式与自动入口、完整直接邻接输入；不把旧 MVP 的实现限制继续写成通用合同。 | [Semantic retrieval and Peer capabilities](../../../docs/_shared/20-product-tdd/semantic-retrieval-and-peer-capabilities.md) |
-| Claim 与证据 | 从仅有显式 rumination/media 的 realization 更新为整组已实现行为，同时保留实际语义误判、不可观测和未覆盖输入；Job finished 与生产成功均不是语义全对。 | [Claim realization matrix](../../../docs/_shared/20-product-tdd/claim-realization-matrix.md) |
+| Claim 与证据 | 从仅有显式 rumination/media 的 realization 更新为整组已实现行为，同时保留实际语义误判、不可观测和未覆盖输入；Job finished 与生产成功均不是语义全对。 | [Claim realization matrix](https://github.com/InKCre/docs/blob/d970fe00f41f359b6e085ffd4bdc614a64028c27/20-product-tdd/claim-realization-matrix.md) |
 
 当前跨单元文档仍将 rumination 写为仅显式请求、bounded snapshot，并保留无 periodic scan 的旧 MVP 边界。
 这与本次交付的自动 Job 和 focal 上下文合同需要逐项 reconcile，不是简单追加一个 Organization 功能清单。

@@ -1,5 +1,3 @@
-"""Mechanics-only HTTP storage returning bounded response bytes."""
-
 from __future__ import annotations
 
 import aiohttp

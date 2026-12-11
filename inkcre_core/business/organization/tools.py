@@ -1,5 +1,3 @@
-"""Owner-coherent Agent read tools and exact Organization mutation tools."""
-
 from __future__ import annotations
 
 import typing
@@ -116,8 +114,6 @@ def _draft_graph_input_model() -> type[pydantic.BaseModel]:
     @pydantic.model_validator(mode="after")
     def validate_resolver_input(self) -> typing.Self:
       capability = snapshot[self.resolver_type]
-      # Validate at the caller's actual path; an inner resolver_type error must
-      # not tell the Agent to remove its valid outer selector.
       payload_model = pydantic.create_model(
         "ResolverDraftPayload", input=(capability.input_model, ...)
       )

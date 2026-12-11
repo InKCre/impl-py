@@ -1,5 +1,3 @@
-"""B 站 v1 持久图记录，与 MF Distribution 共用语义。"""
-
 from __future__ import annotations
 
 from typing import Annotated, Literal
@@ -34,7 +32,6 @@ class Record(BaseModel):
   @model_validator(mode="before")
   @classmethod
   def sparse_not_null(cls, value: object) -> object:
-    # The MF contract uses omitted fields for unknown facts, never authored nulls.
     if isinstance(value, dict) and any(item is None for item in value.values()):
       raise ValueError("未知字段应省略，不能保存 null")
     return value

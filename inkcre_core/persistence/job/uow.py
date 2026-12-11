@@ -1,5 +1,3 @@
-"""Job admission also reads Source contracts within its transaction."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass

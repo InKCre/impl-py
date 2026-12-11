@@ -1,5 +1,3 @@
-"""Bounded column-only metadata reads shared by domain repositories."""
-
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession

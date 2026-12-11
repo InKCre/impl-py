@@ -1,5 +1,3 @@
-"""Durable background-command schemas."""
-
 import datetime
 import enum
 import typing

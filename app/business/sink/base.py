@@ -1,5 +1,3 @@
-"""Sink type and instance lifecycle contract."""
-
 import typing
 
 import fastapi

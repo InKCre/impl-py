@@ -227,8 +227,6 @@ class ResolverManager:
       raise ResolverMethodInputError.from_exception_data(
         error.title, typing.cast(typing.Any, error.errors(include_url=False))
       ) from error
-    # Keep nested Python values typed when calling the annotated domain method;
-    # model_dump would convert nested input models back into dictionaries.
     value = getattr(resolver, name)(
       **{field: getattr(validated, field) for field in contract.input_model.model_fields}
     )
@@ -388,13 +386,6 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> SolvedContentTV:
-    """Get the solved content (non-cache).
-
-    Description:
-      When you say "will be resolved from <content> <in/out> relations",
-      it means you acquire the resolver of the relation's other side block,
-      and use its solved content.
-    """
     del materialize_missing
     return typing.cast(
       SolvedContentTV,
@@ -435,11 +426,9 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     return self.__relations[key]
 
   @classmethod
-  # @abc.abstractmethod TODO
   def create_block(cls, content, storage: Opt[StorageID] = None) -> BlockForm: ...
 
   @classmethod
-  # @abc.abstractmethod TODO
   def create_graph(cls, *args, **kwargs) -> StarsGraphForm: ...
 
   @abc.abstractmethod

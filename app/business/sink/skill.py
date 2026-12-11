@@ -1,5 +1,3 @@
-"""The bounded static Skills extension imported by OpenAI Plugin scans."""
-
 import hashlib
 import typing
 

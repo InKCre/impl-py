@@ -1,5 +1,3 @@
-"""HTTP-facing adapter over the executable database readiness contract."""
-
 from app.database_contract.readiness import (
   ContractReadiness,
   check_database_contract,

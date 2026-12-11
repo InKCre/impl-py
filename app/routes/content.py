@@ -1,5 +1,3 @@
-"""Same-response JSON/binary/MIME delivery for ordinary REST content reads."""
-
 import json
 import typing
 

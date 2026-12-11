@@ -1,5 +1,3 @@
-"""Verify that pdm.lock is compatible and current."""
-
 from pathlib import Path
 import sys
 import tomllib

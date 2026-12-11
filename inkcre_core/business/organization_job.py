@@ -1,5 +1,3 @@
-"""Exact automatic Organization commands hosted by Jobs."""
-
 from inkcre_core.business.job import JobHandler
 from inkcre_core.business.organization_media import (
   MEDIA_INTERPRETATION_JOB_TYPE,

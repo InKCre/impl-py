@@ -569,7 +569,6 @@ def _cleanup_ai(
       if agent is not None:
         db.delete(agent)
     if profile_id is not None:
-      # Maintenance may embed pre-existing rows; remove only this test profile's support.
       for table in ("block_embeddings", "relation_embeddings"):
         db.connection().execute(
           sqlalchemy.text(f"DELETE FROM inkcre.{table} WHERE profile = :profile"),

@@ -1,5 +1,3 @@
-"""Fixed lexical-retrieval HTTP inbound."""
-
 __all__ = ["PEER_INBOUND", "ROUTER"]
 
 import fastapi

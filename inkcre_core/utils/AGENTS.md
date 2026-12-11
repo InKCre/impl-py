@@ -1,8 +1,3 @@
-# Utilities
+# 通用工具
 
-> Applies to `utils/`.
-
-- Utilities must remain domain-agnostic and must not import application or business policy.
-- Prefer an existing domain owner over adding a generic helper that obscures semantics.
-- Export only frequently used stable items from `utils/__init__.py`.
-- Required check: run affected tests and import-boundary checks.
+只维护不依赖宿主或业务私有含义的工具。

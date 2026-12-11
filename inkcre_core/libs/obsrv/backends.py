@@ -1,5 +1,3 @@
-"""Explicit PostgreSQL and Loki storage; neither selects an application backend."""
-
 from collections.abc import Sequence
 from datetime import datetime, timezone
 import json
@@ -105,8 +103,6 @@ class PostgreSQLBackend:
     ).limit(query.limit + 1)
     async with self.sessions() as session:
       rows = (await session.execute(statement)).scalars().all()
-    # Historical PostgreSQL records may contain arbitrary nested logger extras.
-    # Preserve them for display; new ingress is validated by ObservationRecord.
     records = [
       ObservationRecord.model_construct(
         id=str(row.attributes.get(ID_KEY) or f"pg.{row.id}"),
@@ -133,7 +129,6 @@ class PostgreSQLBackend:
     )
 
   async def aclose(self) -> None:
-    # The consumer owns the session factory and engine.
     pass
 
 
@@ -181,7 +176,6 @@ class LokiBackend:
     )
 
   async def write(self, records: Sequence[ObservationRecord]) -> None:
-    # Flat indexing fields are transport projections; the canonical record is nested.
     values = []
     for record in records:
       projected = {
@@ -231,7 +225,6 @@ class LokiBackend:
     if query.severity_min is not None:
       selector += f" | severity >= {query.severity_min}"
     if query.text:
-      # The line contains JSON, so filtering the decoded body avoids matching keys.
       selector += " | body =~ " + json.dumps("(?is).*" + re.escape(query.text) + ".*")
     async with self.client.stream(
       "GET",

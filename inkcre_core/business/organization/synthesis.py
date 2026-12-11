@@ -1,5 +1,3 @@
-"""Provenance-preserving n-ary synthesis behavior."""
-
 from __future__ import annotations
 
 import typing

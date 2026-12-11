@@ -1,5 +1,3 @@
-"""Resolve and stage exact Python wheels published as GitHub Releases."""
-
 import hashlib
 import json
 from pathlib import Path, PurePosixPath

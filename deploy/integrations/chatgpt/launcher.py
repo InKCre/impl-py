@@ -1,5 +1,3 @@
-"""Run the unchanged Core and its personal MCP Tunnel in one Eco web dyno."""
-
 import os
 from pathlib import Path
 import signal
@@ -78,7 +76,6 @@ def supervise(  # noqa: PLR0913 -- two commands, their environment and local hea
         return code if code >= 0 else 128 - code
       if tunnel is not None and tunnel.poll() is not None:
         code = tunnel.returncode
-        # A failed Tunnel must not restart or terminate a healthy Core.
         stop([tunnel])
         tunnel = None
         healthy = None

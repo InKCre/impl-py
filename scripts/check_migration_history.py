@@ -1,5 +1,3 @@
-"""Enforce an append-only migration baseline across legacy branch divergence."""
-
 from hashlib import sha256
 from dataclasses import dataclass
 import json

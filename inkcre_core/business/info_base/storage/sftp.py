@@ -1,5 +1,3 @@
-"""Writable storage in a dedicated SFTP directory."""
-
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -96,7 +94,6 @@ class SFTPStorage(
         agent_path=None,
         config=None,
       ) as connection:
-        # Closing this connection also releases its SFTP session.
         yield await connection.start_sftp_client()
 
   async def get_raw_content(self, block_content: str) -> bytes:
@@ -124,7 +121,6 @@ class SFTPStorage(
     self._check_size(content)
     target = self._object_directory(block_content)
     async with self._connect() as sftp, self._stage(sftp, content) as staged:
-      # A delete moves the whole object directory. Replacing its child cannot recreate it.
       try:
         await sftp.posix_rename(staged / "data", target / "data")
       except _NOT_FOUND:
@@ -166,7 +162,6 @@ class SFTPStorage(
       yield staged
     finally:
       task = asyncio.current_task()
-      # A server stuck on the cancelled request may never answer a cleanup request.
       if task is None or not task.cancelling():
         await self._discard(sftp, staged)
 

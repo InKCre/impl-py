@@ -1,5 +1,3 @@
-"""Provider-neutral AI model capability declarations."""
-
 import typing
 
 import pydantic

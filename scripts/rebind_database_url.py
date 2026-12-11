@@ -1,5 +1,3 @@
-"""Build a role-specific database URL without logging any input credential."""
-
 import argparse
 import os
 from urllib.parse import quote, urlsplit, urlunsplit

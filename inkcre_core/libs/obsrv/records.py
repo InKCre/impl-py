@@ -1,5 +1,3 @@
-"""Bounded, backend-independent observability records and queries."""
-
 from datetime import datetime, timezone
 from typing import Literal, Self
 import math

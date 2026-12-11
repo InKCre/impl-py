@@ -1,5 +1,3 @@
-"""Explicit Alembic metadata registration."""
-
 from sqlalchemy import MetaData
 
 from inkcre_core.database_contract import PROTOCOL_SCHEMA

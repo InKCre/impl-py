@@ -1,5 +1,3 @@
-"""B 站插件的 Python 读取 Distribution。"""
-
 import pydantic
 
 from app.business.extension import ExtensionBase

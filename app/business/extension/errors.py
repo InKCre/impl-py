@@ -1,5 +1,3 @@
-"""Core facade for the independently released Runtime error taxonomy."""
-
 from inkcre_extension_runtime_core_py.errors import (
   ExtensionAcquisitionError,
   ExtensionCompatibilityError,

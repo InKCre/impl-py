@@ -1,5 +1,3 @@
-"""Memos-owned connection address for admitted deployment Peers."""
-
 import fastapi
 import pydantic
 

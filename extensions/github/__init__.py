@@ -1,5 +1,3 @@
-"""GitHub Stars and Lists collection Extension."""
-
 import sqlmodel
 from app.business.extension.main import ExtensionBase
 

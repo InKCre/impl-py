@@ -1,5 +1,3 @@
-"""Ordinary retrieval facades, distinct from non-delegating Peer inbounds."""
-
 import typing
 
 import fastapi

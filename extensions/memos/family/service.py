@@ -1,5 +1,3 @@
-"""Application commands over memo-family graph authority."""
-
 from app.business.info_base.resolver import ResolverManager
 from app.persistence.info_base.uow import graph_uow
 from libs.obsrv.main import get_logger

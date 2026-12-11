@@ -1,5 +1,3 @@
-"""Portable database principals, memberships, ACLs, and default ACLs."""
-
 from dataclasses import dataclass
 import os
 
@@ -93,7 +91,6 @@ def _ensure_role(
   inherit: bool,
   password: str | None = None,
 ) -> bool:
-  """Create a role atomically with final attributes; return whether it was new."""
   if _role_attributes(cursor, role_name) is not None:
     return False
   statement = sql.SQL("CREATE ROLE {} WITH {}").format(

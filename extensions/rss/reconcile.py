@@ -1,5 +1,3 @@
-"""Transactional reconciliation of canonical feed graphs."""
-
 from __future__ import annotations
 
 import dataclasses

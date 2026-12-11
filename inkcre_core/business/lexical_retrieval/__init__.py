@@ -1,5 +1,3 @@
-"""Exact Block-local lexical retrieval capability."""
-
 from .main import (
   LEXICAL_RETRIEVAL_CAPABILITY,
   LexicalRetrievalDelegationError,

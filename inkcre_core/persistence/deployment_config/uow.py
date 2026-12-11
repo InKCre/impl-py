@@ -1,5 +1,3 @@
-"""Deployment configuration transaction composition."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from inkcre_core.context import current_core

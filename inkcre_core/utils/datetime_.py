@@ -1,17 +1,7 @@
-"""
-author: Lan_zhijiang
-date: 2024-11-10
-desc: 时间日期工具函数
-issues:
-
-references:
-    https://git.hadream.ltd/anana/backend/common/-/wikis/Util/Datetime
-"""
-
 import datetime
 import time
 
-timezone_delta: int = 8  # 默认东八区
+timezone_delta: int = 8
 
 
 def get_timezone(timezone_delta: int = timezone_delta) -> datetime.timezone:

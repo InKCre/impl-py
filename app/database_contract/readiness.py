@@ -1,5 +1,3 @@
-"""Machine-readable, read-only verification of the peer database contract."""
-
 from dataclasses import dataclass
 import datetime
 from typing import Any

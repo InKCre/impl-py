@@ -1,5 +1,3 @@
-"""Peer discovery and request-response capability delegation."""
-
 from .contracts import (
   CapabilityDelegationUnavailable,
   DuplicatePeerRegistrationError,

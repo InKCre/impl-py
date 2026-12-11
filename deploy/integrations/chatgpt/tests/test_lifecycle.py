@@ -1,5 +1,3 @@
-"""Isolated lifecycle tests: no real Core, Tunnel, credentials, or database."""
-
 import importlib.util
 import os
 from pathlib import Path

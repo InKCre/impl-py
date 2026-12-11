@@ -1,5 +1,3 @@
-"""Persistence for Source catalog and instances."""
-
 import sqlmodel
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession

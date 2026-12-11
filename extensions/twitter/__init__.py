@@ -12,7 +12,6 @@ from inkcre_core.schemas.info_base.storage import StorageID
 
 
 class TwitterExtensionConfig(sqlmodel.SQLModel):
-  # TODO move to SourceConfig
   backend: typing.Literal["official", "twikit"] = "official"
   api_language: str = "en-US"
   proxy: Opt[str] = None

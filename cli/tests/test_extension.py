@@ -1,5 +1,3 @@
-"""CLI requests and receipts at the Extension management v2 HTTP boundary."""
-
 import json
 import unittest
 

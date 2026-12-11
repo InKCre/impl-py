@@ -1,5 +1,3 @@
-"""Authenticated, bounded OTLP forwarding for browser Peers without ingest secrets."""
-
 import asyncio
 from typing import Literal
 
@@ -60,7 +58,6 @@ async def export_telemetry(
     raise fastapi.HTTPException(415, "Compressed telemetry requests are not supported")
 
   endpoint, headers, timeout = connection
-  # No await between admission and increment: the ASGI event loop owns this bound.
   _in_flight += 1
   try:
     async with asyncio.timeout(timeout + 2):
@@ -89,7 +86,6 @@ async def export_telemetry(
           endpoint, headers=headers, content=message.SerializeToString()
         )
       if response.status_code not in (200, 204):
-        # An upstream error body could echo server-side authentication or infrastructure.
         raise fastapi.HTTPException(502, "Telemetry destination did not accept the batch")
       exported = _RESPONSES[signal]()
       try:

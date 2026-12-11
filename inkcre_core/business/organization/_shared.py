@@ -1,5 +1,3 @@
-"""Small shared mechanics for exact Organization behaviors."""
-
 from __future__ import annotations
 
 from contextlib import contextmanager

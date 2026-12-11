@@ -1,5 +1,3 @@
-"""FastAPI route publication owned by the extension runtime."""
-
 from dataclasses import dataclass
 
 import fastapi
@@ -24,9 +22,6 @@ class ExtensionRouteMount:
     if not self.published:
       return
 
-    # FastAPI 0.139 keeps included routers as live children. Clearing this retained
-    # child removes only routes owned by the extension. The private invalidation call
-    # is intentionally localized here and covered by a pinned-version behavior test.
     mark_child_routes_changed = getattr(self.router, "_mark_routes_changed", None)
     mark_app_routes_changed = getattr(self.app.router, "_mark_routes_changed", None)
     if not callable(mark_child_routes_changed) or not callable(mark_app_routes_changed):

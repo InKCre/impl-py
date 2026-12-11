@@ -1,5 +1,3 @@
-"""Explicit registration of resolver decoders owned by impl-py."""
-
 from .main import ResolverManager
 
 

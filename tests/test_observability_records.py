@@ -70,7 +70,6 @@ def test_loki_roundtrip_encodes_filters_and_does_not_leak_auth(async_runner):
     assert 'job = "12" or trace = "job.12"' in query
     assert "severity >= 9" in query
     assert 'kind = "event"' in query
-    # Text is escaped as data in both regexp and LogQL string layers.
     assert "\\\\." in query
     assert request.url.params["limit"] == "2"
     return httpx.Response(
@@ -106,7 +105,7 @@ def test_loki_roundtrip_encodes_filters_and_does_not_leak_auth(async_runner):
       assert page.records == [record]
       assert page.truncated and page.backend == "loki"
       await backend.aclose()
-      assert not client.is_closed  # Borrowed client remains owned by its caller.
+      assert not client.is_closed
 
   async_runner.run(scenario())
 
@@ -214,8 +213,6 @@ def test_postgresql_preserves_legacy_job_association_and_filters_before_limit(as
       await session.flush()
       legacy_id = legacy.id
     try:
-      # Each newer event violates a different predicate. Taking the top row first
-      # would hide a historical hit; a LIKE wildcard would admit the wrong body.
       await backend.write(
         [
           ObservationRecord(
