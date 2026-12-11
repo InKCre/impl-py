@@ -1,5 +1,3 @@
-"""Ordinary deployment-wide Cron resources."""
-
 import contextlib
 import typing
 

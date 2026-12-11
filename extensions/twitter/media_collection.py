@@ -1,5 +1,3 @@
-"""Save the supported media from a committed X capture in a separate Job."""
-
 from collections.abc import Sequence
 
 from fastapi import HTTPException

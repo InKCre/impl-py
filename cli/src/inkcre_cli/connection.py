@@ -1,5 +1,3 @@
-"""One local file of complete named connections; no deployment config ownership."""
-
 import json
 import os
 import tempfile
@@ -37,7 +35,6 @@ def load(path: Path) -> Connections:
 
 def save(path: Path, data: Connections) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Replace one complete file so a reader never observes a partially written JSON document.
     with tempfile.NamedTemporaryFile(
         mode="w", dir=path.parent, delete=False, encoding="utf-8"
     ) as out:

@@ -29,7 +29,6 @@ case "${1:-}" in
     pdm build -p cli
     ;;
   publish)
-    # PDM owns GitHub OIDC and PyPI upload/recovery; never rebuild after validation.
     pdm publish -p cli --no-build --skip-existing
     ;;
   *) echo "unknown CLI publication command: ${1:-}" >&2; exit 2 ;;

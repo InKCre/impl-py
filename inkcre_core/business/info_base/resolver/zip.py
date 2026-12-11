@@ -1,5 +1,3 @@
-"""Exact ZIP resolver using central-directory metadata only."""
-
 import asyncio
 from dataclasses import dataclass
 from io import BytesIO

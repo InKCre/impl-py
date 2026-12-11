@@ -1,5 +1,3 @@
-"""Transaction scopes for Peer facts and database-owned leases."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

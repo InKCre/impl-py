@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Accept the exact locally built Core image too; never build Core in this directory.
 base="${1:?usage: build.sh CORE_IMAGE OUTPUT_IMAGE}"
 output="${2:?usage: build.sh CORE_IMAGE OUTPUT_IMAGE}"
 if [ "$base" = "$output" ]; then

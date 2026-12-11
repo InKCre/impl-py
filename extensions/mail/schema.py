@@ -1,5 +1,3 @@
-"""Canonical Mail facts, commands, and protocol state."""
-
 from __future__ import annotations
 
 import datetime

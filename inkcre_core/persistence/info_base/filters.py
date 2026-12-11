@@ -1,5 +1,3 @@
-"""SQL predicates over authoritative Block fields, before owner ranking/limits."""
-
 import sqlmodel
 
 from inkcre_core.schemas.info_base.block import BlockModel

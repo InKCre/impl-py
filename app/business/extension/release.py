@@ -1,5 +1,3 @@
-"""Core facade for exact Release resolution owned by the Extension Runtime."""
-
 import typing
 
 from inkcre_extension_runtime_core_py.contracts import (

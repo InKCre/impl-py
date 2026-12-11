@@ -44,8 +44,6 @@ case "${1:-}" in
     stage_schema_evidence
     ;;
   build-local)
-    # Read the same Git snapshot in both build stages. Staged additions are
-    # included without importing ignored credentials or unrelated files.
     paths="$(python3 -c 'from scripts.dev_database_provider import BUILD_CONTEXT_PATHS; print(*BUILD_CONTEXT_PATHS)')"
     read -r -a source_paths <<< "$paths"
     untracked="$(git ls-files --others --exclude-standard -- "${source_paths[@]}")"

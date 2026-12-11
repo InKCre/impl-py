@@ -1,5 +1,3 @@
-"""Job admission and bounded observation; the CLI never executes a Job."""
-
 import asyncio
 
 import click
@@ -107,9 +105,6 @@ def abort(inv: Invocation, job_id):
 async def observe(inv: Invocation, job_id: int, seconds: float):
     client = inv.client
     last = None
-    # HTTPX phase timeouts are not a wall-clock deadline. This small asynchronous
-    # scope bounds the entire observation, including a slow in-flight response;
-    # cancellation closes the actual request, not an abandoned worker thread.
     async with httpx.AsyncClient(timeout=30) as http:
         try:
             async with asyncio.timeout(seconds):

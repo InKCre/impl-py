@@ -1,5 +1,3 @@
-"""Exact Source command handlers hosted by the global Job runtime."""
-
 from inkcre_core.business.job import JobHandler
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.job import JobModel

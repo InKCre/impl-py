@@ -1,5 +1,3 @@
-"""Project the server's input schemas without validating or compiling them."""
-
 from copy import deepcopy
 from typing import Any
 
@@ -28,7 +26,6 @@ def request_schema(
         schema.get("properties", {}).pop(name, None)
     if "required" in schema:
         schema["required"] = [name for name in schema["required"] if name not in omit]
-    # Copy only reachable definitions. Keep the original JSON pointers, including recursive ones.
     definitions: dict[str, Any] = {}
 
     def collect(value: Any) -> None:

@@ -1,5 +1,3 @@
-"""Application-owned composition of the embeddable SDK."""
-
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core import Core, CoreOptions

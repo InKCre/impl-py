@@ -1,5 +1,3 @@
-"""Session-bound lexical ranking, candidate scans and projection batch writes."""
-
 import datetime
 import typing
 
@@ -165,8 +163,6 @@ class LexicalRepository:
   ) -> int:
     block_id = sqlmodel.col(BlockModel.id)
     updated_at = sqlmodel.col(BlockModel.updated_at)
-    # A projection is computed outside the database transaction. Lock and recheck
-    # the input version before writing so obsolete work cannot replace current text.
     version_rows = await self._session.execute(
       sqlmodel.select(block_id, updated_at)
       .where(block_id.in_([projection["block"] for projection in projections]))

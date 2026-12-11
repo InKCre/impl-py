@@ -1,5 +1,3 @@
-"""Optional feed item enrichment and enclosure materialization commands."""
-
 from __future__ import annotations
 
 import asyncio

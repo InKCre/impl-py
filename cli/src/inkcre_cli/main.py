@@ -1,5 +1,3 @@
-"""Click's native dispatch, with the CLI's stdout/stderr and exit contract."""
-
 import json
 import sys
 

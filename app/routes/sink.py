@@ -1,5 +1,3 @@
-"""Peer-authenticated Sink management API."""
-
 import typing
 
 import fastapi

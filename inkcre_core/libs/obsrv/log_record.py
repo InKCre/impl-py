@@ -18,11 +18,11 @@ ENABLE_LOG_BACKEND: ContextVar[bool] = ContextVar("ENABLE_LOG_BACKEND", default=
 
 
 LOGGING_TO_OTEL: Mapping[int, int] = {
-  10: 5,  # DEBUG
-  20: 9,  # INFO
-  30: 13,  # WARNING
-  40: 17,  # ERROR
-  50: 21,  # CRITICAL
+  10: 5,
+  20: 9,
+  30: 13,
+  40: 17,
+  50: 21,
 }
 
 
@@ -68,10 +68,6 @@ class LogModel(sqlmodel.SQLModel, table=True):
 
 def adapt_log_record(
   record: logging.LogRecord,
-  # *,
-  # service_name: str,
-  # service_version: str | None = None,
-  # environment: str | None = None,
 ) -> LogModel:
   attributes = {
     k: v
@@ -113,7 +109,4 @@ def adapt_log_record(
     trace_id=TRACE_ID.get(),
     span_id=SPAN_ID.get(),
     attributes=attributes,
-    # service_name=service_name,
-    # service_version=service_version,
-    # environment=environment,
   )

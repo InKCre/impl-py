@@ -1,5 +1,3 @@
-"""Attribute Linux TCP bytes received from PostgreSQL to callers of connections."""
-
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -20,7 +18,6 @@ if TYPE_CHECKING:
   from sqlalchemy.pool import ConnectionPoolEntry
 
 
-# Linux UAPI struct tcp_info. A shorter reply from an older kernel has no counter.
 _BYTES_RECEIVED_OFFSET = 128
 _TCP_COUNTER = struct.Struct("=Q")
 _TCP_INFO_SIZE = _BYTES_RECEIVED_OFFSET + _TCP_COUNTER.size
@@ -75,7 +72,6 @@ def install_pool_traffic_metrics(engine: "Engine") -> None:
     total = _bytes_received(entry.driver_connection)
     if total is None:
       return
-    # Initial dial, pre-ping and any traffic between leases stay visible separately.
     add(total - entry.info.get(_BASELINE, 0), _POOL)
     entry.info[_BASELINE] = total
     entry.info[_LEASE_SCOPE] = _SCOPE.get()

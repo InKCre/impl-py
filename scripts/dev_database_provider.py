@@ -1,5 +1,3 @@
-"""Local and SSH Docker transports for the development database runtime."""
-
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from io import BytesIO
@@ -473,7 +471,6 @@ def open_database_access(
       *forwards,
       provider.target,
     ),
-    # OpenSSH appends a temporary suffix; absolute worktree paths can exceed AF_UNIX limits.
     cwd=socket_path.parent,
     timeout=15,
   )

@@ -1,5 +1,3 @@
-"""Writable blob storage in a Google Drive folder authorized for one OAuth app."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import hashlib
@@ -172,7 +170,6 @@ class GoogleDriveStorage(
           error.status in (408, 409) or 500 <= error.status < 600
         ):
           raise
-        # Check for a committed upload using the same ID before returning an error.
         current = await self._metadata(client, pointer)
         if (
           current is None
@@ -278,7 +275,6 @@ class GoogleDriveStorage(
     *,
     metadata: dict | None = None,
   ) -> None:
-    # Drive expects PATCH only when opening an update. Upload sessions always use PUT.
     method, target = (
       ("PATCH", _UPLOAD_URL / pointer.file_id)
       if metadata is None
@@ -289,7 +285,6 @@ class GoogleDriveStorage(
     )
     params = {**_DRIVE_PARAMS, "fields": "id"}
     if not content:
-      # An empty PUT to a resumable URI is used to query progress.
       body = aiohttp.MultipartWriter("related")
       body.append_json(
         metadata or {}, headers={"Content-Type": "application/json; charset=UTF-8"}

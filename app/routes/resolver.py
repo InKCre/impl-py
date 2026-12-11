@@ -1,5 +1,3 @@
-"""Dynamic ordinary Resolver method discovery and invocation."""
-
 import typing
 
 import fastapi

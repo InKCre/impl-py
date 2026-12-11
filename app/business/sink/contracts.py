@@ -1,5 +1,3 @@
-"""Stable Agent-facing arguments for the built-in MCP Sink."""
-
 import typing
 
 import pydantic

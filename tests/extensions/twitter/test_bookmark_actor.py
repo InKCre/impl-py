@@ -39,8 +39,6 @@ def test_twikit_cookie_page_does_not_require_actor_resolution(
   monkeypatch.setattr(TwikitAPI, "DATA_DIRECTORY", tmp_path)
   monkeypatch.setattr(TwikitAPI, "COOKIES_FILE", cookies)
   client = TwikitAPI(email="configured@example.org", username="not_the_actor", password="x")
-  # Installed Twikit's real cookie login and public user_id() run here. Only
-  # provider endpoints are substituted; cookie login leaves its ID cache empty.
   settings = AsyncMock(
     return_value=({"screen_name": "actual"}, None),
     side_effect=None if resolve_actor else RuntimeError("identity unavailable"),

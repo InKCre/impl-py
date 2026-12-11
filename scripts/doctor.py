@@ -1,5 +1,3 @@
-"""Read-only checks for the repository's foundation toolchain."""
-
 from pathlib import Path
 import re
 import sys

@@ -1,9 +1,3 @@
-"""RSS/Atom Feed Extension for InKCre.
-
-Provides RssSource and AtomSource for collecting feed items from
-RSS 2.0 and Atom feeds.
-"""
-
 import sqlmodel
 from fastapi import APIRouter
 from app.business.extension.main import ExtensionBase
@@ -33,18 +27,15 @@ class Extension(
 
   @classmethod
   def _init_resolvers(cls):
-    """Initialize exact feed-family resolvers."""
     from .resolver import EnclosureResolver, FeedItemResolver, FeedResolver  # noqa: F401
 
   @classmethod
   def _init_sources(cls):
-    """Initialize RSS and Atom sources."""
     from .rss import Source as RssSource  # noqa: F401
     from .atom import Source as AtomSource  # noqa: F401
 
   @classmethod
   def _register_apis(cls, router: APIRouter):
-    """Register API endpoints for RSS extension."""
     from .api import register_api
 
     register_api(router)

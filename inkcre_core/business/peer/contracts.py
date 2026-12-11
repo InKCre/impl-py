@@ -1,5 +1,3 @@
-"""Peer discovery, routing, and outbound failure contracts."""
-
 from collections.abc import Callable
 from dataclasses import dataclass
 import typing

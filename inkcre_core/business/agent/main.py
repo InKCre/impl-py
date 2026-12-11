@@ -1,5 +1,3 @@
-"""Persisted Agent definition loading and exact Tool registry binding."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

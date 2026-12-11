@@ -1,5 +1,3 @@
-"""Deployment-wide recurring Job-template schemas."""
-
 import datetime
 import typing
 
@@ -111,8 +109,6 @@ class CronUpdateForm(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
-  # Omission is not null input: exclude_unset removes these defaults, whereas
-  # an explicitly submitted null still fails the non-null field type.
   schedule: str = pydantic.Field(default=None, min_length=1)  # pyrefly: ignore[bad-assignment]
   enabled: bool = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
   job_type: JobTypeID = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]

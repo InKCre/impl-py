@@ -15,7 +15,6 @@ __all__ = [
   "WebDAVStorage",
 ]
 
-# Import storage implementations to ensure they're registered
 from .aliyun_oss import AliyunOSSStorage
 from .http import HTTPStorage, HTTPStorageConfig, StorageContentTooLargeError
 from .ipfs import IPFSStorage

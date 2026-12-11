@@ -1,5 +1,3 @@
-"""Offline connection editing and explicit connectivity observation."""
-
 from typing import Any
 
 import click

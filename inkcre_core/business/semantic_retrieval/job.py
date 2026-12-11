@@ -1,5 +1,3 @@
-"""Exact semantic embedding maintenance commands hosted by Jobs."""
-
 from inkcre_core.business.job import JobHandler
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.semantic_retrieval import EmbeddingMaintenanceJobParameters

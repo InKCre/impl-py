@@ -1,5 +1,3 @@
-"""Deployment-scoped configuration registry and persistence."""
-
 import typing
 import dataclasses
 

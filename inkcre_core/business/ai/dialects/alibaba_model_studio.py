@@ -1,5 +1,3 @@
-"""Alibaba Model Studio chat dialect, including native multimodal parts."""
-
 from collections.abc import Sequence
 import json
 import typing
@@ -134,7 +132,6 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
             "gen_ai.response.time_to_first_chunk", time.monotonic() - started
           )
           first_chunk = False
-        # Usage-only terminal chunks have no choices. Totals replace earlier totals.
         if chunk.usage is not None:
           usage = chunk.usage
         if not chunk.choices:

@@ -1,5 +1,3 @@
-"""Explicit storage of a captured Twitter image or MP4."""
-
 from __future__ import annotations
 
 import re
@@ -148,7 +146,6 @@ async def _existing_content(
     child = await uow.blocks.get(relation.to_)
     if child is None or child.resolver != resolver or child.storage is None:
       continue
-    # Old archive content children can point back to the CDN via HTTP Storage.
     storage = await uow.storage.get(child.storage)
     if storage.type != "http":
       return MaterializeMediaResult(

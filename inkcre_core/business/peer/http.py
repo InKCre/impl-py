@@ -1,5 +1,3 @@
-"""core.peer.protocol.http.v1 inbound advertisement and one-shot outbound."""
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -142,7 +140,6 @@ class PeerHTTPOutbound:
       span = observation.span
       propagated = inject_context()
       if propagated:
-        # The transport owns Trace Context; business payload headers cannot duplicate it.
         headers[:] = [
           (key, value)
           for key, value in headers

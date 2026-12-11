@@ -1,5 +1,3 @@
-"""Consume the built SDK wheel outside the checkout, without application imports."""
-
 import ast
 from pathlib import Path
 import os

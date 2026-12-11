@@ -1,5 +1,3 @@
-"""Short Sink persistence scope; runtime start/close happen after commit."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

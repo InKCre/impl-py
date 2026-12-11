@@ -1,5 +1,3 @@
-"""Provenance-aware duplicate assertion behavior."""
-
 from __future__ import annotations
 
 import typing

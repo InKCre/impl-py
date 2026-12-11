@@ -1,5 +1,3 @@
-"""Replaceable whole-Thread persistence with an in-memory MVP backend."""
-
 from __future__ import annotations
 
 import asyncio

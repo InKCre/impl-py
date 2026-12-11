@@ -1,5 +1,3 @@
-"""Peer record discovery and explicit HTTP readiness observation."""
-
 import asyncio
 
 import click

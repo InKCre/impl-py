@@ -1,8 +1,3 @@
-# Shared Libraries
+# 通用库
 
-> Applies to `libs/`.
-
-- Libraries must not acquire business-domain authority or import `app/business` policy.
-- Observability code may transport and format telemetry; it must not become the authority for application state.
-- AI contracts belong in `inkcre_core/schemas/ai/` and execution in `inkcre_core/business/ai/`; do not reintroduce a process-global AI client under `libs/`.
-- Required check: run the affected library tests and import-boundary checks.
+通用库保持无宿主业务权威；影响公共依赖时按独立包消费者验证。

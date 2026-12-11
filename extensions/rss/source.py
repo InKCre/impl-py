@@ -1,5 +1,3 @@
-"""Shared source behavior used by the durable RSS and Atom type wrappers."""
-
 from __future__ import annotations
 
 import typing

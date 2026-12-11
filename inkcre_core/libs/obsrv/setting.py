@@ -1,5 +1,3 @@
-"""Observability settings."""
-
 from typing import Optional
 
 from pydantic import Field, SecretStr, AnyHttpUrl

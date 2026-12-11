@@ -1,5 +1,3 @@
-"""Independent info-base use cases; composed writes use GraphUnitOfWork directly."""
-
 import typing
 from typing import Optional as Opt
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, BlockID, ResolverType
@@ -109,7 +107,6 @@ class RelationService:
     if from_block is None or to_block is None:
       return None
 
-    # Local imports avoid reversing Resolver -> RelationService ownership.
     from inkcre_core.business.info_base.resolver import ResolverManager
 
     subject = await ResolverManager.get(from_block).get_label(refresh=refresh)
@@ -192,7 +189,6 @@ async def get_entity_records(
   async with graph_uow() as uow:
     blocks = await uow.blocks.get_many(block_ids)
     relations = await uow.relations.get_many(relation_ids)
-  # Persisted rows always have primary keys; the shared model also permits new rows.
   return (
     {typing.cast(BlockID, block.id): block for block in blocks},
     {typing.cast(RelationID, row.id): row for row in relations},

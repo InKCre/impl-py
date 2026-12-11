@@ -1,5 +1,3 @@
-"""Account-centered Bookmark evidence, separate from the shared native archive."""
-
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 from inkcre_core.schemas.info_base.relation import RelationCreateForm
 

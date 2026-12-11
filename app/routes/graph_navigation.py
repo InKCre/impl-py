@@ -1,5 +1,3 @@
-"""Ordinary bounded graph queries; no Resolver, layout or Peer invocation."""
-
 import fastapi
 import pydantic
 

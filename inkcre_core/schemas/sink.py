@@ -1,5 +1,3 @@
-"""Persisted Sink catalog and instance contracts."""
-
 import typing
 import uuid
 

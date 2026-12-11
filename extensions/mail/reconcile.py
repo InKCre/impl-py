@@ -1,5 +1,3 @@
-"""Mail-owned reconciliation and canonical graph effects."""
-
 from __future__ import annotations
 
 import json

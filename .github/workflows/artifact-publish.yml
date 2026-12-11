@@ -23,7 +23,7 @@ jobs:
       POSTGREST_DATABASE_PASSWORD: release-postgrest-database-password-at-least-32-bytes
     steps:
       - name: Checkout exact verified source
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}

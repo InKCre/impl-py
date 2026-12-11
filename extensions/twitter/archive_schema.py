@@ -1,5 +1,3 @@
-"""Fixed x-monkey 0.2.0 DTOs; these do not define Twitter persisted semantics."""
-
 from __future__ import annotations
 
 import datetime

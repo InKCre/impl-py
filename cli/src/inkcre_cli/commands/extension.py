@@ -1,5 +1,3 @@
-"""Extension Host REST management; no CLI-specific Extension adapters."""
-
 import click
 
 from ..command import Group, Invocation, common, input_options, load_input, paging, segment

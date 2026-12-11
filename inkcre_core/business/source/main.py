@@ -56,7 +56,6 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
     backfill_config_cls: type[pydantic.BaseModel] | None = None,
     **kwargs,
   ) -> None:
-    # ConfigTV is bound by the concrete source subclass.
     cls.__configcls__ = config_cls  # pyrefly: ignore[no-access]
     cls.__configschema__ = config_cls.model_json_schema()
     cls.__collectconfigcls__ = collect_config_cls  # pyrefly: ignore[no-access]

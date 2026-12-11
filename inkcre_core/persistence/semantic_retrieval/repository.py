@@ -1,5 +1,3 @@
-"""Session-bound embedding profiles and derived retrieval records."""
-
 import datetime
 import typing
 

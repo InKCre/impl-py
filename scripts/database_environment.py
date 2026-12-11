@@ -1,5 +1,3 @@
-"""Print the database contract environment or ``absent`` before bootstrap."""
-
 from pathlib import Path
 import sys
 

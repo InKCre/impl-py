@@ -1,5 +1,3 @@
-"""feedparser adapter from protocol-native documents to canonical feed facts."""
-
 from __future__ import annotations
 
 import calendar

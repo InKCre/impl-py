@@ -1,5 +1,3 @@
-"""Core’s v2 Peer-local Extension management API."""
-
 import typing
 
 import fastapi

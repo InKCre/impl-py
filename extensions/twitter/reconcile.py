@@ -1,5 +1,3 @@
-"""One transactional native Twitter archive shared by HTTP and Bookmark sources."""
-
 from __future__ import annotations
 
 from collections.abc import Collection
@@ -185,7 +183,6 @@ async def persist_twitter(
     roots[key] = root
   await uow.blocks.save_many(updated)
 
-  # Merged, retained references may be absent from this sparse input.
   retained = {
     target
     for (kind, _), record in records.items()

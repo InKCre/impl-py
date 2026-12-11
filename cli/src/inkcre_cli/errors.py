@@ -1,5 +1,3 @@
-"""Command failures, separate from successfully observed domain outcomes."""
-
 from typing import Any
 
 

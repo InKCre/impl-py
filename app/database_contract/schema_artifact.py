@@ -1,5 +1,3 @@
-"""Neutral PostgreSQL schema artifact carried by canonical service images."""
-
 from hashlib import sha256
 import json
 import os

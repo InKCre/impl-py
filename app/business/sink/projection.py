@@ -1,5 +1,3 @@
-"""MCP projection over live Block, Storage, and Resolver authority."""
-
 from __future__ import annotations
 
 import base64

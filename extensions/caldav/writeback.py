@@ -1,5 +1,3 @@
-"""Publish opted-in calendar PUTs to their original Nextcloud collections."""
-
 from hashlib import sha256
 import os
 from urllib.parse import quote

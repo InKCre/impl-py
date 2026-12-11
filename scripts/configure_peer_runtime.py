@@ -1,5 +1,3 @@
-"""Converge one deployed core Peer's database-owned HTTP advertisement config."""
-
 from __future__ import annotations
 
 import argparse

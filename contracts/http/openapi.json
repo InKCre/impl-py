@@ -4336,6 +4336,25 @@
           }
         }
       }
+    },
+    "/observability": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Observability",
+        "operationId": "observability_observability_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5167,10 +5186,7 @@
           "supported_distributions": {
             "items": {
               "type": "string",
-              "enum": [
-                "python",
-                "module_federation"
-              ]
+              "minLength": 1
             },
             "type": "array",
             "title": "Supported Distributions"
@@ -5207,10 +5223,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "enum": [
-                  "python",
-                  "module_federation"
-                ]
+                "minLength": 1
               },
               {
                 "type": "null"
@@ -5259,10 +5272,7 @@
           "supported_distributions": {
             "items": {
               "type": "string",
-              "enum": [
-                "python",
-                "module_federation"
-              ]
+              "minLength": 1
             },
             "type": "array",
             "title": "Supported Distributions"
@@ -6022,10 +6032,7 @@
         "properties": {
           "distribution": {
             "type": "string",
-            "enum": [
-              "python",
-              "module_federation"
-            ],
+            "minLength": 1,
             "title": "Distribution"
           },
           "version": {

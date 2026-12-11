@@ -1,5 +1,3 @@
-"""Storage catalog and byte persistence bound to the enclosing graph transaction."""
-
 from collections.abc import Sequence
 from typing import Any
 from uuid import UUID

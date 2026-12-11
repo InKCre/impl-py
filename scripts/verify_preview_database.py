@@ -1,5 +1,3 @@
-"""Use the runtime URLs before handing them to the preview apps."""
-
 import os
 from pathlib import Path
 import sys

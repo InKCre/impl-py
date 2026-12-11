@@ -291,7 +291,6 @@ def test_drive_round_trip_including_large_and_empty_objects(monkeypatch, async_r
         await reader.get_raw_content(pointer)
       assert not drive.files
 
-      # Unadopted bytes are removed by the same external storage lifecycle.
       async with writer.prepare_write(b""):
         assert len(drive.files) == 1
       assert not drive.files

@@ -1,5 +1,3 @@
-"""Exact image resolver using bounded Pillow header inspection."""
-
 import asyncio
 from dataclasses import dataclass
 from io import BytesIO

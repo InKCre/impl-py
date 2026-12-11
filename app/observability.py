@@ -1,5 +1,3 @@
-"""Runtime projection of optional deployment telemetry and context boundaries."""
-
 import asyncio
 
 import pydantic
@@ -81,8 +79,6 @@ async def initialize_telemetry() -> None:
         url=str(url), deployment_id=str(config.deployment_id), headers=headers
       )
   except Exception:
-    # Missing selection is DB. A failed/invalid selection read is not permission
-    # to silently choose DB or redirect writes from an intended external backend.
     error_message = "Observability configuration unavailable or incomplete"
   if core.observability is not None:
     await core.observability.aclose()

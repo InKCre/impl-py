@@ -1,5 +1,3 @@
-"""Versioned CanonicalMemo decoder and graph resolver."""
-
 from app.business.info_base.resolver import Resolver, TextProjectionContext
 from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm
@@ -45,7 +43,6 @@ class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
 
     attachments: list[SolvedAttachment] = []
     for attachment_id in links.attachment_ids:
-      # Lazy imports preserve the core block/resolver registration boundary.
       from app.business.info_base.services import BlockService
       from app.business.info_base.resolver import ResolverManager
 

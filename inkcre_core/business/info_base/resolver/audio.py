@@ -1,5 +1,3 @@
-"""Exact audio resolver using metadata-only PyAV inspection."""
-
 import asyncio
 from dataclasses import dataclass
 from io import BytesIO

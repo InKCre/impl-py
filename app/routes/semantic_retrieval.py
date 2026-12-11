@@ -1,5 +1,3 @@
-"""Fixed semantic-retrieval HTTP inbound."""
-
 __all__ = ["ROUTER"]
 
 import fastapi

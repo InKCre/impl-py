@@ -1,5 +1,3 @@
-"""Non-secret deployment telemetry configuration shared by admitted Peers."""
-
 import uuid
 import typing
 import pydantic

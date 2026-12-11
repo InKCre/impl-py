@@ -291,7 +291,6 @@ def test_mail_collection_backfill_and_materialization(
   )
 
   async def journeys() -> None:
-    # J1 — ordinary collection, repeatability, reference completion and flags.
     first = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
     assert first.status == JobStatus.FINISHED
     assert first.state["diagnostics"] == []
@@ -356,7 +355,6 @@ def test_mail_collection_backfill_and_materialization(
     assert _locator(inbox.id, parent_uid).to_ == completed_parent.id  # type: ignore[union-attr]
     assert _flag_names(reply.id) == {"\\Answered"}
 
-    # J3 — graph-aware read and explicit, storage-backed MIME materialization.
     solved = await ResolverManager.get(reply).get_solved_content(materialize_missing=False)
     assert isinstance(solved, SolvedEmail)
     assert len(solved.bodies) == 2
@@ -418,7 +416,6 @@ def test_mail_collection_backfill_and_materialization(
       await ResolverManager.get(attachment).get_solved_content()
     _set_source_config(source.id, configured)
 
-    # J2 — exact backfill, inherited policy snapshot and prospective removal.
     checkpoint_before = MailSourceState.model_validate(_source(source.id).state)
     backfill = await _run_job(
       SOURCE_BACKFILL_JOB_TYPE,

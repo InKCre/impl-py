@@ -1,5 +1,3 @@
-"""Memo-family extension with a Memos-compatible backend MVP."""
-
 import fastapi
 
 from app.business.extension import ExtensionBase

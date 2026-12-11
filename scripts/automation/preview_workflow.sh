@@ -48,8 +48,6 @@ case "${1:-}" in
     owner="${GITHUB_REPOSITORY%%/*}"
     pulls="$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
       -f state=all -f base=main -f "head=$owner:$branch" -F per_page=100)"
-    # GitHub can omit workflow-run PR associations after close. Resolve the
-    # current identity using the authenticated run's repository, branch and SHA.
     pull="$(jq -c --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" --arg sha "$head" '
       [ .[][] | select('"$internal_pull_filter"') ] |
       ((map(select(.state == "open")) | first) // (max_by(.closed_at))) // empty' <<<"$pulls")"
@@ -85,7 +83,6 @@ case "${1:-}" in
     [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
     [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$BASE_SHA" =~ ^[a-f0-9]{40}$ ]]
     required=true
-    # Only a complete, stable PR diff may suppress delivery; uncertainty keeps the existing path.
     endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
     if before="$(gh api "$endpoint")" &&
       files="$(gh api --paginate --slurp "$endpoint/files?per_page=100" |
@@ -152,7 +149,6 @@ case "${1:-}" in
     for name in PREVIEW_DIR HEAD_SHA; do require_env "$name"; done
     validate_preview_identity
     test "$(find "$PREVIEW_DIR" ! -type d ! -type f -print -quit)" = ""
-    # Pages candidates are static files, never Workers or Functions.
     test "$(find "$PREVIEW_DIR/registry" -name _worker.js -print -quit)" = ""
     test ! -e "$PREVIEW_DIR/registry/functions"
     test -f "$PREVIEW_DIR/registry/simple/index.html"

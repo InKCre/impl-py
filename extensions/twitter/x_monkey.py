@@ -1,5 +1,3 @@
-"""Translate the fixed x-monkey protocol to Twitter-owned capture operations."""
-
 from __future__ import annotations
 
 import pydantic

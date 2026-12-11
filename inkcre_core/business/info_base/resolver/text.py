@@ -1,5 +1,3 @@
-"""Exact plain-text resolver."""
-
 import pydantic
 
 from .inspection import decode_unicode_bytes

@@ -210,7 +210,6 @@ class FeedHTTPDouble:
     key = request.match_info["key"]
     if request.method == "PUT":
       self.webdav_objects[key] = await request.read()
-      # Both writes must reach storage before either request locks the enclosure.
       if len(self.webdav_objects) == 2:
         self._webdav_uploads_arrived.set()
       await asyncio.wait_for(self._webdav_uploads_arrived.wait(), timeout=15)

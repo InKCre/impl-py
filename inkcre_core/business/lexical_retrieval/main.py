@@ -1,5 +1,3 @@
-"""Block-local lexical projection maintenance and exact ranked retrieval."""
-
 from __future__ import annotations
 
 import asyncio

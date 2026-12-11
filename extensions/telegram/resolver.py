@@ -1,5 +1,3 @@
-"""Legacy Telegram messages and metadata-first attachment materialization."""
-
 from __future__ import annotations
 
 import mimetypes
@@ -227,7 +225,6 @@ class TelegramAttachmentResolver(
         raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
       storage = await resolve_writable_storage_async(live_source, uow)
 
-    # Older Core releases write bytes in the graph's transaction.
     write = (
       storage.prepare_write(body)
       if hasattr(storage, "prepare_write")

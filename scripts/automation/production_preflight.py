@@ -1,5 +1,3 @@
-"""Read-only production database inventory for the protected preflight workflow."""
-
 import datetime
 import json
 import os
@@ -406,7 +404,6 @@ def main() -> int:
       with database_connection(database_url) as connection:
         print(read_flush_lsn(connection))
     except Exception:
-      # Driver diagnostics may contain the owner URL. Keep failures credential-free.
       print("Could not read the PostgreSQL WAL flush LSN", file=sys.stderr)
       return 1
     return 0
@@ -448,7 +445,6 @@ def main() -> int:
     with database_connection(database_url) as connection:
       inventory = collect_database_inventory(connection, parsed_peer_id)
   except Exception:
-    # Do not emit provider URLs or driver diagnostics that may include credentials.
     print(
       "Production database inventory failed; no mutation was attempted.",
       file=sys.stderr,

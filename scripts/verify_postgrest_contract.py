@@ -1,5 +1,3 @@
-"""Black-box acceptance probe for the authenticated PostgREST peer contract."""
-
 import argparse
 import json
 from pathlib import Path

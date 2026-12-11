@@ -1,5 +1,3 @@
-"""Optional, read-only native retrieval implemented by Source extensions."""
-
 from __future__ import annotations
 
 import abc

@@ -1,5 +1,3 @@
-"""Short lexical database scope, separate from Resolver projection."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

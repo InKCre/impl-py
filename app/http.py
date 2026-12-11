@@ -1,5 +1,3 @@
-"""Public HTTP address supplied by this Core's deployment configuration."""
-
 from inkcre_core.business.peer import PeerManager
 
 

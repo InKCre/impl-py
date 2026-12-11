@@ -1,5 +1,3 @@
-"""Block-local lexical projection, maintenance, and ranked result contracts."""
-
 import datetime
 import math
 import typing
@@ -135,7 +133,6 @@ class LexicalMaintenanceOptions(pydantic.BaseModel):
   @pydantic.model_serializer(mode="wrap")
   def serialize_options(self, handler: pydantic.SerializerFunctionWrapHandler):
     data = handler(self)
-    # First batches remain readable by workers with the original v1 options.
     if self.after_block == 0:
       data.pop("after_block", None)
     if self.rebuild_cutoff is None:

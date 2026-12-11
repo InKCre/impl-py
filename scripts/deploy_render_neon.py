@@ -1,5 +1,3 @@
-"""Converge one self-hosted Render + Neon deployment from an exact Git commit."""
-
 from __future__ import annotations
 
 import argparse
@@ -482,7 +480,6 @@ def _probe_core(url: str, *, wait_seconds: float) -> None:
 
 
 def _probe_postgrest(url: str, *, wait_seconds: float) -> None:
-  """Wait until Render routes requests to the configured PostgREST runtime."""
   deadline = time.monotonic() + wait_seconds
   endpoint = f"{url.rstrip('/')}/peers?select=id&limit=1"
   while True:

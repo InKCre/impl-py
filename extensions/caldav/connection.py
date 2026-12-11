@@ -1,5 +1,3 @@
-"""Protocol connection details for authenticated deployment Peers."""
-
 import fastapi
 from pydantic import BaseModel
 

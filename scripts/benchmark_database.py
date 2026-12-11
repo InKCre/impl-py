@@ -89,7 +89,6 @@ async def benchmark(nodes: int, iterations: int, concurrency: int) -> dict:
       postgres = (
         await connection.execute(sqlalchemy.text("SELECT version()"))
       ).scalar_one()
-    # Warm native driver/pool paths; the warmup is excluded from reported latency.
     async with asyncio.timeout(60):
       await operation(-1, measured=False)
     started = time.perf_counter()
@@ -121,7 +120,6 @@ async def benchmark(nodes: int, iterations: int, concurrency: int) -> dict:
     }
   finally:
     try:
-      # Even a committed write with a lost response is identifiable by this run's UUID.
       async with AsyncSessionFactory.begin() as session:
         await session.execute(
           sqlalchemy.delete(BlockModel).where(

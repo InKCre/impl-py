@@ -1,5 +1,3 @@
-"""Application-owned materialization of deployment-wide Cron occurrences."""
-
 from __future__ import annotations
 
 import datetime

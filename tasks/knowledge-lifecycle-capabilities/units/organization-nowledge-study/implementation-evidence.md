@@ -13,7 +13,7 @@
 后续工作优先级已调整为开发可观测性 → Tool contract 改善 → 对照诊断。默认关闭的 `OBSRV__AGENT_DEBUG` 已在
 本地实现，记录定义/输入、模型与工具请求结果、耗时、错误和终止原因，复用现有日志后端；不实现 Thread 恢复。
 四项有针对性的验证覆盖预算/成功、工具错误、取消和追踪失败；类型/lint/foundation 通过。
-详见 [开发追踪用法](../../../../docs/40-deployment/agent-debug.md) 与
+详见 [开发追踪用法](https://github.com/InKCre/impl-py/blob/dad4660da50e5488a462c915ba568825d970fe8b/docs/40-deployment/agent-debug.md) 与
 [工具可用性检查](acceptance/agent-tool-review.md)。2026-09-10 已部署 `cebf2fa` 并在 PR #100 preview 启用开关及
 PostgreSQL 日志。Job 20 的真实 `qwen3.6-plus` 运行正常结束，取回 9 条完整 Agent 事件（2 次模型请求、1 次工具
 调用），Thread `71cffed0-5509-4b97-9f6c-a9bd3299b48c` 与 `job.20` 关联一致，定义/schema、输入、参数、结果和

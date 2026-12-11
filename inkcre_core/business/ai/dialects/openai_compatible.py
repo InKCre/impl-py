@@ -1,5 +1,3 @@
-"""OpenAI-compatible AI dialect across embedding and chat capabilities."""
-
 import base64
 from collections.abc import Callable, Sequence
 import json

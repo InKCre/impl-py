@@ -1,5 +1,3 @@
-"""One protocol-neutral Mail Source backed by the selected public adapter."""
-
 from __future__ import annotations
 
 import typing
@@ -49,7 +47,6 @@ class MailSearchInput(SourceTextSearchInput):
 
 
 async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
-  """Read current extension defaults without requiring a running API mount."""
   from app.business.extension import EXTENSION_HOST
   from . import Extension
 
@@ -212,7 +209,6 @@ class Source(
     job.state["messages"] = count
 
   async def _load_effective_source(self) -> tuple[SourceModel, MailSourceConfig]:
-    """Materialize inherited exclusions without retaining a DB scope across lookup."""
 
     async with source_uow() as uow:
       source = await uow.sources.get(self._id)
@@ -317,7 +313,6 @@ class Source(
     observed: IMAPCheckpoint | None,
     proposed: IMAPCheckpoint,
   ) -> None:
-    """Advance one mailbox only when its persisted base is still observed."""
     async with source_uow() as uow:
       source = await uow.sources.get(self._id, lock=True)
       if source is None:

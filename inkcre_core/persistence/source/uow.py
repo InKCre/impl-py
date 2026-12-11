@@ -1,5 +1,3 @@
-"""Source state, graph and storage participate in one short transaction."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass

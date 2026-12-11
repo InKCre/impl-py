@@ -1,5 +1,3 @@
-"""Scoped supersession relation and automatic semantic judgment."""
-
 from __future__ import annotations
 
 from collections import deque
@@ -233,8 +231,6 @@ class SupersessionBehaviorResolver(
     blocks: typing.Collection[BlockID],
     relations: typing.Collection[RelationModel],
   ) -> bool:
-    # The standard library uses an explicit stack, so long lineages do not
-    # consume Python call-stack depth.
     sorter: TopologicalSorter[BlockID] = TopologicalSorter()
     for block_id in blocks:
       sorter.add(block_id)

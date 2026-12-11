@@ -157,7 +157,6 @@ def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, as
 
   peer = uuid.uuid4()
   name = f"issue121/missing-{peer.hex}"
-  # This lifespan closes its owned Core; do not close other tests' service instance.
   service_core = create_core()
   service_core.options = replace(service_core.options, peer_id=peer)
   original_core = run.CORE

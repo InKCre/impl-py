@@ -1,5 +1,3 @@
-"""Exact HTML-source resolver with a derived text projection."""
-
 import asyncio
 
 import html2text

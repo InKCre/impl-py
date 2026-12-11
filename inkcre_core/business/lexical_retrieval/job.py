@@ -1,5 +1,3 @@
-"""Exact lexical projection maintenance commands hosted by Jobs."""
-
 import datetime
 
 from inkcre_core.business.info_base.resolver import ResolverManager

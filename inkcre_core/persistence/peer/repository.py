@@ -1,5 +1,3 @@
-"""Peer persistence; all lease comparisons use the database clock."""
-
 import datetime
 from typing import Any
 

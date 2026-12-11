@@ -1,5 +1,3 @@
-"""Deployment-scoped config HTTP resource."""
-
 __all__ = ["ROUTER"]
 
 import typing

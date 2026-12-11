@@ -1,5 +1,3 @@
-"""Profile-scoped local semantic retrieval and embedding maintenance."""
-
 from .main import (
   EmbeddingProfileNotFoundError,
   InvalidSemanticVectorError,

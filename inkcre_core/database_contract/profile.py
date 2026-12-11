@@ -1,9 +1,3 @@
-"""Checked-in built-in catalog profile.
-
-The profile is data only. Reconciliation can consume it without importing FastAPI,
-application settings, extension runtimes, or the scheduler.
-"""
-
 from dataclasses import dataclass
 from typing import Any
 

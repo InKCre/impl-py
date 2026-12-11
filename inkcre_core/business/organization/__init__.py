@@ -1,5 +1,3 @@
-"""Exact, extensible information-organization behaviors."""
-
 from .bootstrap import register_core_organization_behaviors
 from .contracts import (
   OrganizationAgentNotFoundError,

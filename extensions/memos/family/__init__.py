@@ -1,5 +1,3 @@
-"""Product-independent memo-family semantics."""
-
 from .schema import (
   CanonicalAttachment,
   CanonicalMemo,

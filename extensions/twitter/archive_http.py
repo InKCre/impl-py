@@ -1,5 +1,3 @@
-"""HTTP endpoints implementing the x-monkey remote archive contract."""
-
 from __future__ import annotations
 
 import fastapi

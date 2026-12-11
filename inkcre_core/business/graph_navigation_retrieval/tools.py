@@ -1,5 +1,3 @@
-"""Agent Tool controllers for graph-navigation retrieval."""
-
 import typing
 
 import pydantic

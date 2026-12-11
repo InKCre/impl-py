@@ -1,5 +1,3 @@
-"""Observable application bootstrap state."""
-
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from collections.abc import Callable

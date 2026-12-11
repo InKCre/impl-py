@@ -1,5 +1,3 @@
-"""Exact use-time projections for feed, item, and enclosure metadata blocks."""
-
 from __future__ import annotations
 
 from lxml import html as lxml_html

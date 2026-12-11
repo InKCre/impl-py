@@ -1,5 +1,3 @@
-"""Exact PDF resolver using bounded structural inspection."""
-
 import asyncio
 from dataclasses import dataclass
 from io import BytesIO
@@ -56,7 +54,6 @@ def _inspect_pdf(content: bytes) -> PDFSolvedContent:
 
 
 def _extract_pdf_text(content: bytes) -> str | None:
-  """Extract a bounded text-layer projection without treating metadata as body."""
   try:
     reader = PdfReader(BytesIO(content), strict=True)
     if reader.is_encrypted:

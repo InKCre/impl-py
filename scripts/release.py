@@ -1,5 +1,3 @@
-"""Core, CLI and first-party Extension release intent and preparation."""
-
 from __future__ import annotations
 
 import argparse

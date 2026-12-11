@@ -1,5 +1,3 @@
-"""Canonical AI contracts and shared persistence models."""
-
 from .capability import (
   AICapability,
   AICapabilityType,

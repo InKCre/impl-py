@@ -1,5 +1,3 @@
-"""Shared RSS/Atom collection command and source-owned policy."""
-
 from __future__ import annotations
 
 import asyncio

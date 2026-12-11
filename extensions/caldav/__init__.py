@@ -1,5 +1,3 @@
-"""CalDAV and CardDAV access to the shared InKCre info-base."""
-
 from app.business.extension import ExtensionBase
 from .config import CalDAVConfig
 

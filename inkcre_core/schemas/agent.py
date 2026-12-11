@@ -1,5 +1,3 @@
-"""Reusable Agent definitions persisted as shared deployment facts."""
-
 import datetime
 import typing
 

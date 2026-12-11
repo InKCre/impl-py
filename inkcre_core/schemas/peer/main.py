@@ -1,5 +1,3 @@
-"""Peer identity, configuration, capability advertisement, and persistence."""
-
 import datetime
 import typing
 from urllib.parse import urlsplit, urlunsplit

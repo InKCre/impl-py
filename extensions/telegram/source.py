@@ -1,5 +1,3 @@
-"""Collect sender-bound Telegram updates from polling and webhook delivery."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,8 +27,6 @@ from .schema import (
 
 LOGGER = get_logger().getChild(__name__)
 MAX_DIAGNOSTICS = 50
-# Telegram retains undelivered updates for up to 24 hours. Keep receipts beyond
-# that window, including when switching transports with updates still queued.
 UPDATE_RECEIPT_LIFETIME = 48 * 60 * 60
 
 

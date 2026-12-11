@@ -1,5 +1,3 @@
-"""AI registry facts and peer-local capability execution."""
-
 from .contracts import (
   AICapabilityUnavailableError,
   AIDialectAdapter,
@@ -17,7 +15,6 @@ from .contracts import (
 )
 from .main import AIManager
 
-# Import installed core dialects only after AIManager exists so decorators register.
 from .dialects import (
   AlibabaModelStudioDialect,
   OpenAICompatibleConfig,

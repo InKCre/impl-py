@@ -1,5 +1,3 @@
-"""Deployment-wide policy used by Source-owned content materialization."""
-
 import typing
 
 import pydantic

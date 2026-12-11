@@ -1,5 +1,3 @@
-"""Durable RSS 2.0 source type wrapper."""
-
 from app.business.source import SourceBase
 
 from .schema import FeedCollectJobConfig, FeedSourceConfig

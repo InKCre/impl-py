@@ -1,5 +1,3 @@
-"""Short Extension transaction; publication and acquisition remain outside."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

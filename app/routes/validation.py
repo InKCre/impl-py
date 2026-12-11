@@ -1,5 +1,3 @@
-"""Native dynamic-input errors at ordinary REST boundaries."""
-
 import contextlib
 
 import fastapi.exceptions

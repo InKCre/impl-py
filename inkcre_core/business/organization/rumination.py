@@ -1,5 +1,3 @@
-"""Explicit and automatic rumination carried by an exact Behavior Resolver."""
-
 from __future__ import annotations
 
 import json

@@ -1,4 +1,3 @@
-# Runtime-wide database rules. Readiness/CLI contract adapters own separate connections.
 extend = "ruff.toml"
 include = ["app/**/*.py", "inkcre_core/**/*.py", "extensions/**/*.py", "libs/**/*.py", "run.py"]
 extend-exclude = ["app/database_contract"]

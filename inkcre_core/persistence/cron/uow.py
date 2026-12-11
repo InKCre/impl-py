@@ -1,5 +1,3 @@
-"""A Cron occurrence and its admitted Job commit together."""
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass

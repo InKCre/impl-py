@@ -1,5 +1,3 @@
-"""Build first-party Extension wheels and write a portable Toolkit preview inventory."""
-
 from __future__ import annotations
 
 import argparse

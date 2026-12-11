@@ -1,5 +1,3 @@
-"""Convert a cookie header from standard input to JSON."""
-
 import json
 import sys
 

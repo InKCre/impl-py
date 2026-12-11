@@ -1,9 +1,3 @@
-"""Application settings module using pydantic-settings.
-
-This module provides centralized configuration management with validation,
-defaults, and type safety for environment variables.
-"""
-
 import os
 import uuid
 from pydantic import Field, field_validator
@@ -24,18 +18,16 @@ class Settings(BaseSettings):
     env_file=os.getenv("INKCRE_ENV_FILE", ".env") or None,
     env_file_encoding="utf-8",
     case_sensitive=False,
-    extra="ignore",  # Ignore extra environment variables
+    extra="ignore",
     hide_input_in_errors=True,
     env_nested_delimiter="__",
   )
 
-  # Server settings
   host: str = Field(default="0.0.0.0", description="Server host address")
   port: int = Field(default=8000, description="Server port")
 
-  # Database settings
   database_url: str = Field(
-    ...,  # Required field
+    ...,
     description="PostgreSQL database connection URL",
   )
   database_scale_0: bool = Field(
@@ -46,9 +38,8 @@ class Settings(BaseSettings):
     ),
   )
 
-  # JWT authentication
   jwt_secret: str = Field(
-    ...,  # Required field
+    ...,
     min_length=JWT_MINIMUM_SECRET_BYTES,
     description="Secret key for JWT token signing and verification",
   )
@@ -63,10 +54,8 @@ class Settings(BaseSettings):
     description="Signing lifetime for the Twitter x-monkey session and its renewal",
   )
 
-  # Observability settings
   obsrv: ObsrvSetting = Field(default_factory=ObsrvSetting)
 
-  # Peer settings
   peer_id: uuid.UUID = Field(
     default_factory=uuid.uuid4,
     description="Unique identifier for this Peer instance (UUID v4)",
@@ -83,7 +72,6 @@ class Settings(BaseSettings):
   )
   peer_http_timeout_seconds: float = Field(default=30, gt=0)
 
-  # Peer-local semantic retrieval maintenance settings
   semantic_retrieval_maintenance_interval_seconds: int = Field(default=60, gt=0)
   semantic_retrieval_maintenance_max_embeddings: int = Field(default=100, gt=0)
   semantic_retrieval_maintenance_batch_size: int = Field(default=20, gt=0)
@@ -95,7 +83,6 @@ class Settings(BaseSettings):
     description="Seconds between automatic lexical sweeps. Use 0 to disable.",
   )
 
-  # Public Extension Registry and native Python Distribution consumer
   extension_registry_url: str = Field(
     default="https://registry.inkcre.dev",
     description="Public Extension Registry origin used for install and new enable",
@@ -131,6 +118,4 @@ def get_settings() -> Settings:
   return Settings()  # type: ignore
 
 
-# Global settings instance
-# This should be imported and used throughout the application
 settings = get_settings()

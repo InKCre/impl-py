@@ -1,5 +1,3 @@
-"""Markdown source remains the exact text projection; rendering is a reader concern."""
-
 from .inspection import decode_unicode_bytes
 from .label import format_label
 from .main import Resolver, TextProjectionContext

@@ -1,5 +1,3 @@
-"""MCP metadata identities; domain owners retain metadata read authority."""
-
 from __future__ import annotations
 
 import inspect
@@ -25,7 +23,6 @@ async def discover(
   after = page_after(cursor, scope, numeric=collection == "storages")
   rows: list[dict[str, typing.Any]]
   if collection == "resolvers":
-    # Slice identities before introspection; no Resolver construction or behavior grant.
     ids = sorted(ResolverManager.RESOLVER_CLS)
     ids = [key for key in ids if after is None or key > typing.cast(str, after)][
       : limit + 1

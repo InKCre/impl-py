@@ -1,5 +1,3 @@
-"""Deployment-scoped DAV credentials; null revokes protocol access."""
-
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx

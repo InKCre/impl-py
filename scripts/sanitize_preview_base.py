@@ -1,5 +1,3 @@
-"""Create a data-free, lineage-preserving baseline for preview branches."""
-
 import os
 from pathlib import Path
 import sys

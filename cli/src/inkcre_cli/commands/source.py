@@ -1,5 +1,3 @@
-"""Source configuration and collection admission, with catalog-owned schemas."""
-
 import click
 
 from ..command import Group, Invocation, common, input_options, load_input, paging, segment

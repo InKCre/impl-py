@@ -1,5 +1,3 @@
-"""Peer JWT encoding and validation without application configuration."""
-
 import math
 import time
 import jwt

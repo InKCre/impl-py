@@ -399,7 +399,6 @@ def test_commit_failure_rolls_back_and_never_reports_success(dav):
     original = dav.get(resource)
 
     def fail_commit(session):
-      # Only fail the mutation transaction, after it has flushed changed content.
       if session.info.get("caldav_test_mutated"):
         raise RuntimeError("injected commit failure")
 

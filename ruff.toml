@@ -1,6 +1,5 @@
 line-length = 92
 indent-width = 2
-# Task probes are disposable evidence; maintained checks belong in scripts/ or tests/.
 extend-exclude = ["migrations/versions", "*.md", "cli", ".agents", "tasks"]
 
 [format]
@@ -9,28 +8,28 @@ line-ending = "lf"
 
 [lint]
 select = [
-    "E501",    # line length limit
-    "F821",    # undefined-name
-    "B006",    # mutable-argument-default
-    "E722",    # bare-except
-    "PLE0101", # return-in-init (Pylint)
-    "RUF006",  # asyncio-dangling-task
+    "E501",
+    "F821",
+    "B006",
+    "E722",
+    "PLE0101",
+    "RUF006",
 
-    "S105", # hardcoded-password-string (Bandit)
-    "S301", # suspicious-pickle-usage (Bandit)
-    "S307", # suspicious-eval-usage (Bandit)
-    "S602", # subprocess-popen-with-shell-equals-true (Bandit)
-    "S603", # subprocess-without-shell-equals-true (Bandit)
+    "S105",
+    "S301",
+    "S307",
+    "S602",
+    "S603",
 
-    "F401", # unused-import
+    "F401",
 
-    "PLR0913", # too-many-arguments (Pylint)
+    "PLR0913",
 
-    "UP007", # non-pep604-annotation (pyupgrade)
-    "UP032", # f-string (pyupgrade)
+    "UP007",
+    "UP032",
 
-    "SIM115",  # open-file-with-context-handler (flake8-simplify)
-    "PLW1510", # subprocess-run-without-check (Pylint)
+    "SIM115",
+    "PLW1510",
     "RUF100",  # unused-noqa
 ]
 

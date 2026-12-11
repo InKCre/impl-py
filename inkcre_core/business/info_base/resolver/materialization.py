@@ -1,5 +1,3 @@
-"""Shared mechanics for Resolver-owned faithful text derivations."""
-
 import logging
 
 from inkcre_core.business.ai import AIManager
@@ -38,7 +36,6 @@ async def materialize_text_child(block_id: int, role: str, text: str) -> None:
   from inkcre_core.business.info_base.commands import persist_graph
   from inkcre_core.persistence.info_base.uow import graph_uow
 
-  # Recheck after provider work in the same short scope as the graph insertion.
   async with graph_uow() as uow:
     if await uow.blocks.get_related(block_id, content=role) is not None:
       return

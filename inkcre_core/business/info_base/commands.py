@@ -1,5 +1,3 @@
-"""Graph application operations shared by transports and composing use cases."""
-
 from inkcre_core.schemas.info_base.main import (
   GraphBlockIDMapping,
   GraphForm,

@@ -48,8 +48,6 @@ case "${1:-}" in
     wheel="$(find "$output/raw" -maxdepth 1 -type f -name '*.whl')"
     test -n "$wheel"
     test "$(find "$output/raw" -maxdepth 1 -type f -name '*.whl' | wc -l)" = 1
-    # The runtime reads the Toolkit manifest inside .dist-info, not registry metadata.
-    # Match the preview path before verification and upload; never publish the raw wheel.
     pdm run inkcre-ext python wheel finalize \
       --project "extensions/$EXTENSION/pyproject.toml" --wheel "$wheel" \
       --output-dir "$output/finalized"

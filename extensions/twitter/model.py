@@ -1,5 +1,3 @@
-"""Twitter-owned persisted facts, independent of capture-provider wire contracts."""
-
 from __future__ import annotations
 
 import datetime

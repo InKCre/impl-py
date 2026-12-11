@@ -1,5 +1,3 @@
-"""Twitter-owned sparse fact merge, including per-counter observation times."""
-
 from __future__ import annotations
 
 import copy
@@ -17,16 +15,16 @@ def _merge_content(target: dict[str, JsonValue], incoming: dict[str, JsonValue])
       target[key] = copy.deepcopy(value)
 
 
-def _observation_time(value: str) -> datetime.datetime:
+def _observation_time_at_millisecond_precision(value: str) -> datetime.datetime:
   parsed = datetime.datetime.fromisoformat(value)
-  # Twitter compares observations at millisecond resolution; retain finer source precision.
-  return parsed.replace(microsecond=parsed.microsecond // 1000 * 1000)
+  microseconds_per_millisecond = 1_000
+  milliseconds = parsed.microsecond // microseconds_per_millisecond
+  return parsed.replace(microsecond=milliseconds * microseconds_per_millisecond)
 
 
 def merge_archive_record(
   existing: dict[str, JsonValue], incoming: dict[str, JsonValue]
 ) -> dict[str, JsonValue]:
-  """Return a detached merge; delayed counter observations cannot replace newer ones."""
   result = copy.deepcopy(existing)
   _merge_content(
     result,
@@ -56,7 +54,8 @@ def merge_archive_record(
     if (
       isinstance(observed_at, str)
       and isinstance(current_time, str)
-      and _observation_time(observed_at) < _observation_time(current_time)
+      and _observation_time_at_millisecond_precision(observed_at)
+      < _observation_time_at_millisecond_precision(current_time)
     ):
       continue
     count_changed = key not in current_counts or current_counts[key] != value

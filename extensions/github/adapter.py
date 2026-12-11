@@ -1,5 +1,3 @@
-"""Async GitHub GraphQL access without info-base dependencies."""
-
 from __future__ import annotations
 
 import typing

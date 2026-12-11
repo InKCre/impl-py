@@ -1,5 +1,3 @@
-"""Info-base graph command coordination and cross-retrieval use cases."""
-
 from __future__ import annotations
 
 import asyncio

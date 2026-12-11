@@ -128,8 +128,6 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       def assert_origins(self) -> None:
         pass
 
-    # Replace Registry and installed-module discovery; keep Host startup, Core
-    # transactions, runtime resource claims and route publication real.
     monkeypatch.setattr(
       extension_main.AcquiredDistribution, "discover", lambda *_: acquired
     )
@@ -162,7 +160,6 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           try:
             await asyncio.wait_for(published.wait(), 5)
             assert (await client.get(probe)).json() == {"ready": True}
-            # An independent DB operation commits the intent while this task is waiting.
             await store.set_participation_enabled(peer, name, False)
           finally:
             finish_startup.set()
@@ -178,7 +175,6 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           assert (
             selection is not None and not selection.enabled and selection.version == version
           )
-          # A later enable must acquire the same runtime claim and publish again.
           await host.enable(name, peer_id=peer, app=app)
           assert (await client.get(probe)).json() == {"ready": True}
       finally:

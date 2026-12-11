@@ -1,5 +1,3 @@
-"""Bounded implementation helpers shared by exact core content resolvers."""
-
 from dataclasses import dataclass
 from collections.abc import Iterable
 import codecs

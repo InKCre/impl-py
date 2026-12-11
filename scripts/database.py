@@ -1,5 +1,3 @@
-"""CLI for the executable peer database lifecycle contract."""
-
 import argparse
 import json
 from pathlib import Path

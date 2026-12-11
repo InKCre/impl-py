@@ -1,5 +1,3 @@
-"""Optional local-file graph interpretation for a Python Peer."""
-
 import pydantic
 
 from app.business.extension import ExtensionBase

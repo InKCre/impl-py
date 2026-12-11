@@ -1,5 +1,3 @@
-"""Executable peer database runtime contract."""
-
 from .constants import (
   AUTHENTICATED_ROLE,
   AUTHENTICATOR_ROLE,

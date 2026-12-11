@@ -1,5 +1,3 @@
-"""Shared AI fact management and peer-local capability routing."""
-
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
@@ -339,8 +337,6 @@ class AIManager:
         )
       )
       capability = cls._capability(target.model, "chat")
-      # System instructions, Tool schemas/results and Assistant history all travel
-      # through the textual chat channel even when the latest User turn is media-only.
       input_modalities: set[str] = {"text"}
       for message in history:
         if not isinstance(message, UserMessage):

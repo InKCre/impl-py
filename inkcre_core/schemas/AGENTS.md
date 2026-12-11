@@ -1,4 +1,3 @@
-- Import your schema in `inkcre_core/schemas/__init__.py` so Alembic discovers it while generating migrations.
-- Follow the [Python input/restoration boundary](../../docs/30-unit-tdd/business-pipeline-and-authority.md#cross-subtree-constraints)
-  when changing Pydantic forms or persistence codecs. A typed input should not be dumped and revalidated merely to cross
-  an internal call boundary; necessary restoration of nested persisted types is a different operation.
+# 数据输入与兼容
+
+兼容性验证覆盖既有持久资料和真实外部输入。涉及已接纳的 schema 变更遵循[迁移纪律](../../migrations/README.md)。

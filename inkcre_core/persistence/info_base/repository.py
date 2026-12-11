@@ -1,5 +1,3 @@
-"""Graph persistence within a caller-owned asynchronous transaction."""
-
 from collections.abc import Iterable
 from datetime import datetime
 import random
@@ -24,7 +22,6 @@ from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
 def _inline_json_text(resolvers: typing.Collection[str], field: str):
   content = sqlmodel.col(BlockModel.content)
-  # Only interpret inline content belonging to the requested resolver contract.
   return sqlalchemy.case(
     (
       sqlalchemy.and_(
@@ -483,7 +480,6 @@ class RelationRepository:
     )
     if target_field is not None:
       resolvers, field, values = target_field
-      # Large multiget requests still use a single bind parameter for their hrefs.
       target_values = sqlalchemy.literal(list(values), type_=ARRAY(sqlalchemy.Text()))
       statement = statement.where(
         _inline_json_text(resolvers, field) == sqlalchemy.any_(target_values)

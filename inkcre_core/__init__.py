@@ -1,5 +1,3 @@
-"""InKCre SDK. Importing contracts never initializes application resources."""
-
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:

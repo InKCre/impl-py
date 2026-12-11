@@ -1,5 +1,3 @@
-"""Non-dominating refinement relation and automatic semantic judgment."""
-
 from __future__ import annotations
 
 import typing

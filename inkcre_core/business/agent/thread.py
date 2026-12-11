@@ -1,5 +1,3 @@
-"""Cancellable Agent Thread and per-turn model/Tool orchestration."""
-
 from __future__ import annotations
 
 import asyncio
@@ -218,7 +216,6 @@ class Thread:
         "gen_ai.conversation.id": str(self.id),
         "inkcre.agent.turn": self._turn_index,
         "inkcre.agent.model_call": self._model_calls,
-        # Provider-generated IDs may contain content; retain correlation as a digest.
         "inkcre.agent.tool_call.id_hash": hashlib.sha256(
           call.id.encode(errors="replace")
         ).hexdigest(),

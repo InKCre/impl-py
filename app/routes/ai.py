@@ -1,5 +1,3 @@
-"""AI model discovery, independent of Agent definition management."""
-
 import typing
 
 import fastapi

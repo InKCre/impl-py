@@ -1,5 +1,3 @@
-"""Ordinary Job resources; admission is independent of local execution eligibility."""
-
 import typing
 
 import fastapi

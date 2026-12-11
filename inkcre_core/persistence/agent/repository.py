@@ -1,5 +1,3 @@
-"""Persisted Agent definitions; Thread runtime state has a separate owner."""
-
 import sqlmodel
 from sqlalchemy.ext.asyncio import AsyncSession
 from inkcre_core.schemas.agent import AgentDefinitionModel, AgentForm

@@ -6,8 +6,6 @@ for name in GH_TOKEN GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_SERVER_URL HEAD_SHA;
   require_env "$name"
 done
 
-# Both production writers use the same concurrency group. Walk their
-# environment jobs in deployment order, past package publications and no-ops.
 previous_demo_source() {
   local history log_url run_id job_id unrelated_run="" workflow step job outcome log_flag=""
   history="$(gh api graphql \
@@ -59,10 +57,6 @@ previous_demo_source() {
     fi
     [[ "$outcome" == success ]] || return 1
 
-    # workflow_run.head_sha is the source delivered; the downstream run's
-    # own head SHA can instead describe its default-branch workflow context.
-    # Recent gh versions block ANSI-colored raw logs by default. Keep the
-    # bytes inside the parser and print only the validated source SHA.
     if [[ "$(gh api --help)" == *--allow-escape-sequences* ]]; then
       log_flag=--allow-escape-sequences
     fi
@@ -85,8 +79,6 @@ if ! baseline="$(previous_demo_source)" ||
 fi
 
 emit_output baseline "$baseline"
-# README.md is copied by the Dockerfile. Only known documentation paths are
-# excluded; disabling rename detection checks deletions and additions alike.
 if git diff --quiet --no-ext-diff --no-renames "$baseline" "$HEAD_SHA" -- . \
   ':(exclude,top,literal)CONTRIBUTING.md' ':(exclude,top,glob)docs/**/*.md'; then
   echo "No deployment inputs changed since Demo source $baseline."

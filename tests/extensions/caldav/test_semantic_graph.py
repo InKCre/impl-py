@@ -263,7 +263,6 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
     == 412
   )
 
-  # Source changes rebind values; they must not rewrite media another graph already cites.
   changed = card(uid, photo=PHOTO + b"new-source-photo")
   assert (
     dav.put(
@@ -684,7 +683,6 @@ def test_dependency_reads_are_batched_and_write_locks_are_ordered(
     finally:
       event.remove(engine, "before_cursor_execute", record_query)
 
-    # Two root queries and one dependency query, regardless of property count.
     assert len(block_queries) == 3
     assert "WHERE inkcre.blocks.id IN (" in block_queries[-1]
     assert ("ORDER BY inkcre.blocks.id FOR UPDATE" in block_queries[-1]) == lock

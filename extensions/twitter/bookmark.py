@@ -1,5 +1,3 @@
-"""Twitter Bookmark Source"""
-
 import pydantic
 import sqlmodel
 import typing
@@ -119,12 +117,8 @@ class Source(
             }
             await uow.sources.save(source)
           break
-      # A selected write needs identity. Release the row lock before provider
-      # I/O, then reselect under a fresh lock: another collect may advance it.
-      # This lookup happens at most once; the second pass can commit or no-op.
       actor_id = await api_client.get_authenticated_user_id()
 
-    # Update job state for next page if full and has next_page
     if full and bookmarks_res.next_page and bookmarks_res.next_page != page:
       job.state = job.state or {}
       job.state["page"] = bookmarks_res.next_page

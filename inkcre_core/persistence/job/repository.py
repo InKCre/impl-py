@@ -1,5 +1,3 @@
-"""Session-bound durable Job catalog, claim and terminal writes."""
-
 import datetime
 import typing
 

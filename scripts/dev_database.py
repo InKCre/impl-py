@@ -102,7 +102,6 @@ def _source_fingerprint() -> str:
 
 
 def _refresh_artifact_state(state: dict[str, Any]) -> None:
-  """Project the current worktree artifact identity into reusable runtime state."""
   source_revision = _source_revision()
   state["contract_revision"] = CONTRACT_REVISION
   state["migration_head"] = get_repository_heads()[0]

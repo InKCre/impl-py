@@ -14,22 +14,18 @@ import fastapi
 import uvicorn
 from fastapi.responses import JSONResponse, RedirectResponse
 
-# Setup logging
 from inkcre_core.libs.obsrv.main import setup_obsrv
 
 from app.settings import settings
 from app.access_log import access_log_config
 
 logger = setup_obsrv(settings.obsrv)
-# Setup logging end
 
-# Load flags
 SKIP_EXTENSION_START: bool = os.getenv("SKIP_EXTENSION_START", "").lower() in (
   "1",
   "true",
   "yes",
 )
-# Load flags end
 
 from fastapi.middleware.cors import CORSMiddleware
 from app.core import CORE, CoreMiddleware
@@ -72,10 +68,8 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.ai import AIManager
 from app.business.sink import SinkManager
 
-# Import core-owned Job contracts before their catalog is synchronized.
 from inkcre_core.business.organization_job import MediaInterpretationJobHandler  # noqa: F401
 
-# Import independent Organization Job contracts before catalog synchronization.
 from inkcre_core.business.organization.jobs import (  # noqa: F401
   DuplicateAssertionJobHandler,
   EvidenceStanceJobHandler,
@@ -98,7 +92,6 @@ from app.runtime import (
 )
 
 
-# Import scheduler
 from app.scheduler import drain_scheduler, scheduler, start_scheduler, with_trace_id
 
 
@@ -147,7 +140,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   from inkcre_core.business.organization import register_core_organization_behaviors
   from inkcre_core.business.info_base.storage import StorageManager
 
-  # Register this Peer first so extension enablement can resolve its identity.
   with bootstrap_step("peer_registration"):
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
@@ -159,13 +151,11 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
   await initialize_telemetry()
 
-  # Core decoders exist independently of installed/enabled extensions.
   with bootstrap_step("core_registration"):
     register_core_resolvers()
     register_core_organization_behaviors()
     register_core_agent_tools()
 
-  # Setup built-in storage instances
   with bootstrap_step("storages"):
     await StorageManager.setup_builtin_storages_async()
 
@@ -175,7 +165,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("source_types"):
     await SourceManager.sync_source_types_async()
 
-  # Extensions may register Sink types, but persisted instances run only by intent.
   with bootstrap_step("sinks"):
     await SinkManager.startup(app, PeerManager.get_current_peer_ref())
 
@@ -186,7 +175,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("ai_dialects"):
     await AIManager.sync_dialects_async()
 
-  # Publish only after every provider route and runtime-owned capability is ready.
   with bootstrap_step("peer_publication"):
     await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
 
@@ -205,7 +193,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
       replace_existing=True,
     )
 
-  # Peer-local timers only wake the database-owned Cron and Job lifecycles.
   scheduler.add_job(
     with_trace_id("JobManager.check", JobManager.check, enable_backend=False),
     "interval",
@@ -284,7 +271,6 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
     if getattr(app.state, "prepare_extensions", False):
       with bootstrap_step("extension_environment"):
         await prepare_extension_environment()
-      # The new interpreter will load the prepared environment from disk.
       request_process_restart()
       return
     await bootstrap_runtime(app)
@@ -365,26 +351,22 @@ async def peer_execution_gate(request: fastapi.Request, call_next):
       _REQUEST_CONDITION.notify_all()
 
 
-# 添加日志中间件
 api_app.add_middleware(LoggingMiddleware)
 api_app.add_middleware(TelemetryMiddleware)
 
-# 添加CORS中间件以支持跨域请求
 api_app.add_middleware(
   CORSMiddleware,
-  allow_origins=["*"],  # 在生产环境中应该设置为具体的域名
+  allow_origins=["*"],
   allow_credentials=True,
-  allow_methods=["*"],  # 允许所有HTTP方法
-  allow_headers=["*"],  # 允许所有请求头
+  allow_methods=["*"],
+  allow_headers=["*"],
   expose_headers=[PEER_EXECUTION_HEADER],
 )
 
 
-# Bind outer request middleware and lifespan to the same owned instance.
 api_app.add_middleware(CoreMiddleware, core=CORE)
 
 
-# Set up routes
 @api_app.api_route(
   "/.well-known/caldav",
   methods=["GET", "HEAD", "OPTIONS", "PROPFIND"],
@@ -411,7 +393,6 @@ api_app.get("/heartbeat", include_in_schema=False)(liveness)
 @api_app.get("/readyz")
 async def readiness(request: fastapi.Request) -> JSONResponse:
   """Report database and runtime compatibility without mutating either."""
-  # Report the last bootstrap observation while the dependency check is in flight.
   database = request.app.state.database_readiness
   if RUNTIME_STATUS.ready:
     database = await asyncio.to_thread(check_database_readiness)
@@ -467,7 +448,6 @@ async def serve(host: str, port: int, listener: socket.socket | None = None) -> 
   if listener is None:
     await server.serve()
   else:
-    # Uvicorn closes its copy on shutdown. Keep the original for the next exec.
     with listener.dup() as server_socket:
       await server.serve(sockets=[server_socket])
 
@@ -485,7 +465,6 @@ def main() -> None:
     if args.fd is not None:
       listener = stack.enter_context(socket.socket(fileno=args.fd))
       listener.set_inheritable(False)
-      # Keep the effective Peer identity across preparation and a fresh interpreter.
       os.environ["PEER_ID"] = str(settings.peer_id)
     asyncio.run(serve(args.host, args.port, listener))
     if process_restart_requested():

@@ -1,5 +1,3 @@
-"""Stable resolver IDs, projection controls, and typed contract failures."""
-
 from typing import Literal, TypeAlias
 
 import pydantic

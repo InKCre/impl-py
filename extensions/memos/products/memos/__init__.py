@@ -1,1 +1,0 @@
-"""Memos-compatible product adapters."""

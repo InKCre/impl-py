@@ -1,5 +1,3 @@
-"""Built-in MCP Sink lifecycle and Agent-facing adapters."""
-
 from __future__ import annotations
 
 import asyncio
@@ -226,8 +224,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       streamable_http_path="/mcp",
       json_response=True,
       stateless_http=True,
-      # The deployment/reverse proxy owns the public Host. This embedded endpoint
-      # has no ambient browser credential; every request still requires its PAT.
       transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     sink_id = typing.cast(int, self.model.id)
@@ -462,7 +458,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
                     f" → block:{relation.to_}"
                   )
               except Exception:
-                # A missing preview must not discard a ranked reference.
                 logger.warning("MCP candidate label unavailable: %s", ref, exc_info=True)
       payload: dict[str, typing.Any] = {
         "results": list(entities.values()),

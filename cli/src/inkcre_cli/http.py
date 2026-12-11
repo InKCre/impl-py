@@ -1,5 +1,3 @@
-"""REST lifecycle, authentication and native JSON/binary/multipart decoding."""
-
 import json
 import time
 from email import policy

@@ -1,5 +1,3 @@
-"""Exact EPUB resolver using bounded package-document inspection."""
-
 import asyncio
 import datetime
 from dataclasses import dataclass

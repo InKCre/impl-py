@@ -1,5 +1,3 @@
-"""Relation Module' API Endpoints"""
-
 __all__ = ["ROUTER"]
 
 

@@ -1,5 +1,3 @@
-"""Peer identity, local inbound publication, discovery, and delegation."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -196,7 +194,7 @@ class PeerManager:
     attempted = 0
     for candidate in candidates:
       factory = current_core().outbounds.get(candidate.advertisement.inbound.protocol)
-      if factory is None:  # candidate eligibility is rechecked defensively
+      if factory is None:
         continue
       try:
         outbound = factory(

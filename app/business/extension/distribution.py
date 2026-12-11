@@ -1,5 +1,3 @@
-"""Core facade for Distribution acquisition owned by the Extension Runtime."""
-
 import typing
 from pathlib import Path
 

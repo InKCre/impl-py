@@ -27,7 +27,7 @@ jobs:
       PAGES_PROJECT: ${{ vars.CLOUDFLARE_EXTENSION_PREVIEW_PROJECT }}
     steps:
       - name: Checkout base for the scope check
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: controller
@@ -42,7 +42,7 @@ jobs:
 
       - name: Checkout the exact candidate
         if: steps.scope.outputs.required == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ env.HEAD_SHA }}
           path: candidate
@@ -50,7 +50,7 @@ jobs:
 
       - name: Set up frozen Extension preview tooling
         if: steps.scope.outputs.required == 'true'
-        uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f # v4.5
+        uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f
         with:
           python-version-file: candidate/.python-version
           version: 2.28.0
@@ -70,7 +70,7 @@ jobs:
 
       - name: Upload candidate for the trusted delivery workflow
         if: steps.scope.outputs.required == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: python-preview-${{ env.HEAD_SHA }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/python-preview

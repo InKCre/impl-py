@@ -1,5 +1,3 @@
-"""Allowlisted read views over system management authorities."""
-
 import asyncio
 import typing
 import uuid
@@ -193,8 +191,6 @@ def job_view(row: JobModel) -> dict:
       ),
       "diagnostics": _diagnostics(state.get("diagnostics"), lexical=False),
     }
-  # Worker errors can contain provider credentials. Categorical status is public
-  # to this view; raw messages and traces belong to deployment diagnostics.
   if "error" in state:
     result["failure_details_recorded"] = True
   return result

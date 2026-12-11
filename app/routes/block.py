@@ -1,5 +1,3 @@
-"""Block Module's API Enpoints"""
-
 __all__ = ["ROUTER"]
 
 import fastapi

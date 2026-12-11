@@ -1,5 +1,3 @@
-"""Persistence-neutral mechanics for model-owned configuration values."""
-
 from collections.abc import Mapping
 import typing
 
