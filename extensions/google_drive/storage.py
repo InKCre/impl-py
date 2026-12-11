@@ -31,7 +31,7 @@ _UPLOAD_URL = URL("https://www.googleapis.com/upload/drive/v3/files")
 _BINARY = "application/octet-stream"
 _DRIVE_PARAMS = {"supportsAllDrives": "true"}
 _CONTROL_RESPONSE_LIMIT = 64 * 1024
-_METADATA_FIELDS = "id,parents,mimeType,trashed,appProperties,sha256Checksum"
+_METADATA_FIELDS = "id,parents,trashed,appProperties,sha256Checksum"
 _FILE_ID_PATTERN = r"^[A-Za-z0-9_-]+$"
 _OBJECT_PROPERTY = "inkcre_object_id"
 _STORAGE_PROPERTY = "inkcre_storage_id"
@@ -263,7 +263,6 @@ class GoogleDriveStorage(
     properties = metadata.get("appProperties")
     return (
       metadata.get("id") == pointer.file_id
-      and metadata.get("mimeType") == _BINARY
       and metadata.get("trashed", False) is False
       and metadata.get("parents") == [self._config.folder_id]
       and isinstance(properties, dict)

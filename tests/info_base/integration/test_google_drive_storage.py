@@ -273,6 +273,7 @@ def test_drive_round_trip_including_large_and_empty_objects(monkeypatch, async_r
       reader = _storage(drive.config)
       payload = b"\x00\xff" * (3 * 1024 * 1024)
       pointer = await writer.write_content(payload, None)
+      next(iter(drive.files.values())).metadata["mimeType"] = "video/mp4"
       assert await reader.get_raw_content(pointer) == payload
 
       limited_reader = _storage({**drive.config, "max_bytes": len(payload) - 1})
