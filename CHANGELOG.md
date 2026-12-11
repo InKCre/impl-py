@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.17.2 - 2026-12-11
+
+### Changed
+
+- Source 写入可在同一事务登记处理已收入内容的后续 Job。 (#source-followup-jobs)
+
+
 ## 0.17.1 - 2026-12-10
 
 ### Changed

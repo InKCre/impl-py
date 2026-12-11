@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.0 - 2026-12-11
+
+### Added
+
+- 可指定常规采集的媒体存储或存储池。新一批归档先保存原生元数据，再由 Job 保存可获取的 X 图片和 MP4。 (#collect-media)
+
+
 ## 0.7.0 - 2026-12-07
 
 ### Added
