@@ -115,6 +115,7 @@ config 当前为空对象。普通采集通过既有 Source Job 执行，参数�
 回填逐页提交，Job 结束时在 state 报告 `scanned`、`saved`、`pages`、`exhausted` 与 `next_page`，这些计数只覆盖已处理成功的页面；`saved` 是本次选中并保存的主书签数，不代表新增 Block 数，也不是 API 计费凭据。该 state 不是逐页持久化的恢复检查点。失败前已提交的页面保留，显式重跑从头开始，可能再次产生 API 费用。回填不推进 Source 的 `latest_tweet_id`，也不创建 Cron。分页位置和 Source 游标是运行状态，不应当成账号配置手工重置来排查授权故障。外部请求失败与数据库写入失败不能被报告为成功采集。
 
 Bookmark 采集与 x-monkey 提交保存原生媒体元数据。已有媒体可以随后通过下文的保存接口归档字节。
+设置扩展配置的 `media_storage_id` 后，Bookmark 采集、显式回填和 x-monkey 提交会为本批可获取的 X 图片与 MP4 提交保存 Job，目标可以是可写 Storage 或池。图、采集游标与 Job 一起提交。下载和外部写入由 Job 执行，失败详情保留在 Job 状态中，已提交的元数据和成功副本可以继续读回。留空时只采集元数据。
 词法索引维护独立执行，不在 submit 或 collect 中隐式完成。
 
 持久内容由 Twitter 自有共同模型拥有，x-monkey 固定 DTO 在适配边界转换。官方 API 和 Twikit 只投影当前支持的字段，不保存全部原始响应。
