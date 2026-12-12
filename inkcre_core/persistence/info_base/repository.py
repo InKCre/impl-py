@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 import random
 import typing
@@ -19,16 +19,21 @@ from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
 
-def _inline_json_text(resolvers: typing.Collection[str], field: str):
+def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
   content = sqlmodel.col(BlockModel.content)
+  return sqlalchemy.case(
+    (sqlalchemy.func.pg_input_is_valid(content, "jsonb"), sqlalchemy.cast(content, JSONB))
+  )
+
+
+def _inline_json_text(resolvers: typing.Collection[str], field: str):
   return sqlalchemy.case(
     (
       sqlalchemy.and_(
         sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
         sqlmodel.col(BlockModel.storage).is_(None),
-        sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
       ),
-      sqlalchemy.cast(content, JSONB)[field].astext,
+      _block_json()[field].astext,
     )
   )
 
@@ -41,12 +46,7 @@ def _sha256_text(value):
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
   content = sqlmodel.col(BlockModel.content)
-  json_content = sqlalchemy.case(
-    (
-      sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
-      sqlalchemy.cast(content, JSONB),
-    )
-  )
+  json_content = _block_json()
   projected = sqlalchemy.case(
     (
       sqlalchemy.and_(
@@ -95,6 +95,14 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     .outerjoin(StorageBlobModel, sqlmodel.col(StorageBlobModel.id) == blob_id)
     .where(sqlmodel.col(BlockModel.id).in_(block_ids))
     .cte("publication_block_digests")
+  )
+
+
+def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
+  return sqlalchemy.exists(
+    sqlmodel.select(RelationModel.id).where(
+      RelationModel.from_ == BlockModel.id, RelationModel.content == content
+    )
   )
 
 
@@ -367,18 +375,76 @@ class BlockRepository(Repository):
       )
     )
 
+  async def incoming_source_page(
+    self,
+    target: BlockID,
+    content: str,
+    resolver: ResolverType,
+    *,
+    before: BlockID | None,
+    limit: int,
+  ) -> tuple[tuple[BlockModel, ...], int]:
+    """Count distinct matching sources before applying the cursor, even on an empty page."""
+    key = sqlmodel.col(BlockModel.id)
+    sources = sqlmodel.select(RelationModel.from_).where(
+      RelationModel.to_ == target, RelationModel.content == content
+    )
+    matches = (BlockModel.resolver == resolver, key.in_(sources))
+    total = await self._session.scalar(
+      sqlmodel.select(sqlalchemy.func.count(key)).where(*matches)
+    )
+    statement = sqlmodel.select(BlockModel).where(*matches).order_by(key.desc())
+    if before is not None:
+      statement = statement.where(key < before)
+    rows = await self._session.scalars(statement.limit(limit))
+    return tuple(rows), total or 0
+
+  async def inline_page_candidates(
+    self,
+    resolver: ResolverType,
+    exclude_outgoing: str,
+    project: Callable[
+      [sqlalchemy.ColumnElement[dict[str, object]]],
+      tuple[sqlalchemy.ColumnElement[bool], sqlalchemy.ColumnElement[datetime | None]],
+    ],
+    *,
+    before: tuple[datetime, BlockID] | None,
+    limit: int,
+  ) -> tuple[BlockModel, ...]:
+    """Return the newest matches. A null sort key keeps a row for caller validation."""
+    key = sqlmodel.col(BlockModel.id)
+    docs = (
+      sqlalchemy.select(key, _block_json().label("doc"))
+      .where(
+        sqlmodel.col(BlockModel.resolver) == resolver, ~_has_outgoing(exclude_outgoing)
+      )
+      .cte("docs")
+      .prefix_with("MATERIALIZED")
+    )
+    matches, instant = project(docs.c.doc)
+    entries = sqlalchemy.select(
+      docs.c.id, matches.label("matches"), instant.label("instant")
+    ).cte("entries")
+    row = entries.c
+    page = sqlalchemy.select(row.id).where(row.matches, row.instant.is_not(None))
+    if before:
+      page = page.where(sqlalchemy.tuple_(row.instant, row.id) < before)
+    page = page.order_by(row.instant.desc(), row.id.desc()).limit(limit)
+    unknown = sqlalchemy.select(row.id).where(row.instant.is_(None))
+    statement = (
+      sqlmodel.select(BlockModel).where(key.in_(unknown.union_all(page))).order_by(key)
+    )
+    return tuple(await self._session.scalars(statement))
+
   async def without_outgoing_relation(
     self, resolvers: typing.Collection[str], content: str, *, limit: int | None
   ) -> tuple[BlockModel, ...]:
-    exists = sqlalchemy.exists(
-      sqlmodel.select(RelationModel.id).where(
-        RelationModel.from_ == BlockModel.id, RelationModel.content == content
-      )
-    )
     return tuple(
       await self._session.scalars(
         sqlmodel.select(BlockModel)
-        .where(sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~exists)
+        .where(
+          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
+        )
         .order_by(sqlmodel.col(BlockModel.id))
         .limit(limit)
       )

@@ -17,7 +17,7 @@ import sqlmodel
 from inkcre_core.business.info_base.storage import StorageManager, main as storage_manager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
@@ -30,6 +30,7 @@ from extensions.memos.family import (
   MemoVisibility,
 )
 from extensions.memos.family.attachment import AttachmentGraph
+from extensions.memos.family.graph import MEMO_RESOLVER
 from tests.extensions.runtime_support import publish_extension
 
 
@@ -564,7 +565,7 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
     reads: list[str] = []
 
     def count_reads(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
-      if sql.lstrip().upper().startswith("SELECT "):
+      if sql.lstrip().upper().startswith(("SELECT ", "WITH ")):
         reads.append(sql)
 
     engine = application_core_scope.engine.sync_engine
@@ -610,6 +611,54 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
       assert db_session.get(StorageBlobModel, second_blob_id) is None
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)
+
+
+def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data(async_runner):
+  Extension._init_resolvers()
+  ids: set[int] = set()
+
+  def add(content: str) -> int:
+    block = seed_block(BlockForm(resolver=MEMO_RESOLVER, content=content))
+    assert block.id is not None
+    ids.add(block.id)
+    return block.id
+
+  try:
+    when = datetime.datetime(2099, 1, 1, tzinfo=datetime.UTC)
+    raw = CanonicalMemo(body="memo", created_at=when, updated_at=None).to_block_content()
+    outside_page = add(raw)
+    add(raw)  # The SQL page includes one extra candidate for the next cursor.
+    earlier = add(raw)
+    later = add(raw)
+    legacy = add(
+      '{"body":"old","created_at":"2099-01-01T08:00:00+08:00","updated_at":null}'
+    )
+    loaded: list[int | None] = []
+
+    def record_load(block: BlockModel, _context: object) -> None:
+      loaded.append(block.id)
+
+    event.listen(BlockModel, "load", record_load)
+    try:
+      first = async_runner.run(
+        MemoApplicationService.list_top_level(archived=False, limit=2)
+      )
+    finally:
+      event.remove(BlockModel, "load", record_load)
+    assert legacy in loaded and outside_page not in loaded
+    assert [memo.block_id for memo in first.memos] == [legacy, later]
+    assert first.next_cursor is not None
+    second = async_runner.run(
+      MemoApplicationService.list_top_level(
+        archived=False, limit=1, after=first.next_cursor
+      )
+    )
+    assert second.memos[0].block_id == earlier
+    add('{"body":7,"created_at":null,"updated_at":null,"archived":true}')
+    with pytest.raises(ValueError, match="body"):
+      async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=1))
+  finally:
+    _cleanup(ids, set())
 
 
 def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
@@ -706,6 +755,12 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       sibling.block_id,
     }
     assert all(item.parent_id == parent.block_id for item in page.comments)
+    empty = async_runner.run(
+      MemoApplicationService.list_comments(
+        parent.block_id, limit=1, after_block_id=comment.block_id
+      )
+    )
+    assert empty.comments == () and empty.total_size == 2 and empty.next_block_id is None
 
     async_runner.run(MemoApplicationService.delete(sibling.block_id))
     with TestSession() as db_session:

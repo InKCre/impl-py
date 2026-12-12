@@ -5,11 +5,14 @@ from dataclasses import dataclass
 from heapq import nlargest
 from itertools import batched
 
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import ARRAY
+
 from app.business.info_base.resolver import Resolver, ResolverManager
 from app.persistence.info_base.uow import GraphUnitOfWork
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
-from .schema import CanonicalMemo, MemoCursor
+from .schema import CanonicalMemo, MemoCursor, MemoVisibility
 
 
 MEMO_RESOLVER = "extensions.memos.memo.v1"
@@ -199,17 +202,22 @@ class MemoGraph:
     if await cls.get_root(parent_id, uow) is None:
       raise LookupError(f"Memo memos/{parent_id} not found")
 
-    edges = await uow.relations.get(parent_id, include_out=False, content=PARENT_RELATION)
-    roots = {
-      block.id: block
-      for block in await uow.blocks.get_many({edge.from_ for edge in edges})
-      if block.resolver == MEMO_RESOLVER and block.id is not None
-    }
-    ids = sorted(
-      (key for key in roots if after_block_id is None or key < after_block_id), reverse=True
-    )
-    selected = tuple(roots[key] for key in ids[:limit])
-    return selected, selected[-1].id if len(ids) > limit else None, len(roots)
+    if hasattr(uow.blocks, "incoming_source_page"):
+      roots, total = await uow.blocks.incoming_source_page(
+        parent_id, PARENT_RELATION, MEMO_RESOLVER, before=after_block_id, limit=limit + 1
+      )
+    else:  # Host 0.3.12 has no source pagination.
+      edges = await uow.relations.get(parent_id, include_out=False, content=PARENT_RELATION)
+      sources = await uow.blocks.get_many({edge.from_ for edge in edges})
+      by_id = {b.id: b for b in sources if b.id is not None and b.resolver == MEMO_RESOLVER}
+      total = len(by_id)
+      roots = tuple(
+        by_id[key]
+        for key in sorted(by_id, reverse=True)
+        if after_block_id is None or key < after_block_id
+      )
+    selected = roots[:limit]
+    return selected, selected[-1].id if len(roots) > limit else None, total
 
   @classmethod
   async def owned_deletion_plan(
@@ -272,8 +280,43 @@ class MemoGraph:
     )
 
 
-def select_top_level_roots(
-  blocks: tuple[BlockModel, ...],
+_MINIMUM = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+
+
+def _memo_projection(
+  doc: sa.ColumnElement[dict[str, object]], archived: bool
+) -> tuple[sa.ColumnElement[bool], sa.ColumnElement[datetime.datetime | None]]:
+  """Only classify canonical data. Everything else goes to the original decoder."""
+
+  def valid_time(field: str) -> sa.ColumnElement[bool]:
+    value = doc[field].astext
+    return sa.or_(
+      sa.func.jsonb_typeof(doc[field]) == "null",
+      sa.and_(
+        value.regexp_match(r"^\d{4}-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{6})?Z$"),
+        sa.func.pg_input_is_valid(value, "timestamptz"),
+      ),
+    )
+
+  fields = sa.literal(list(CanonicalMemo.model_fields), type_=ARRAY(sa.Text()))
+  known = sa.and_(
+    sa.case((sa.func.jsonb_typeof(doc) == "object", doc.op("-")(fields) == {})),
+    sa.func.jsonb_typeof(doc["body"]) == "string",
+    sa.func.jsonb_typeof(doc["archived"]) == "boolean",
+    sa.func.jsonb_typeof(doc["pinned"]) == "boolean",
+    doc["visibility"].astext.in_(list(MemoVisibility)),
+    valid_time("created_at"),
+    valid_time("updated_at"),
+  )
+  created = sa.cast(doc["created_at"].astext, sa.DateTime(timezone=True))
+  return (
+    doc["archived"].astext == str(archived).lower(),
+    sa.case((known, sa.func.coalesce(created, _MINIMUM))),
+  )
+
+
+async def select_top_level_roots(
+  uow: GraphUnitOfWork,
   *,
   archived: bool,
   after: MemoCursor | None,
@@ -283,15 +326,26 @@ def select_top_level_roots(
   if limit <= 0:
     raise ValueError("memo page limit must be positive")
 
-  minimum = datetime.datetime.min.replace(tzinfo=datetime.UTC)
-  cursor = (after.created_at or minimum, after.block_id) if after else None
+  cursor = (after.created_at or _MINIMUM, after.block_id) if after else None
+  if hasattr(uow.blocks, "inline_page_candidates"):
+    blocks = await uow.blocks.inline_page_candidates(
+      MEMO_RESOLVER,
+      PARENT_RELATION,
+      lambda doc: _memo_projection(doc, archived),
+      before=cursor,
+      limit=limit + 1,
+    )
+  else:  # Host 0.3.12
+    blocks = await uow.blocks.without_outgoing_relation(
+      (MEMO_RESOLVER,), PARENT_RELATION, limit=None
+    )
 
   def candidates() -> Iterator[tuple[datetime.datetime, int, BlockModel]]:
     for block in blocks:
       if block.id is None:
         continue
       memo = CanonicalMemo.from_block_content(block.content)
-      key = (memo.created_at or minimum, block.id)
+      key = (memo.created_at or _MINIMUM, block.id)
       if memo.archived == archived and (cursor is None or key < cursor):
         yield *key, block
 

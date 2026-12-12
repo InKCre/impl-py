@@ -4,7 +4,6 @@ from app.schemas.info_base.block import BlockModel
 from libs.obsrv.main import get_logger
 
 from .graph import (
-  MEMO_RESOLVER,
   PARENT_RELATION,
   MemoGraph,
   MemoRead,
@@ -122,12 +121,8 @@ class MemoApplicationService:
     after: MemoCursor | None = None,
   ) -> MemoPage:
     async with graph_uow(repeatable_read=True) as uow:
-      # Memo time lives in canonical content and can differ from block insertion time.
-      roots = await uow.blocks.without_outgoing_relation(
-        (MEMO_RESOLVER,), PARENT_RELATION, limit=None
-      )
-      selected, next_cursor = select_top_level_roots(
-        roots, archived=archived, after=after, limit=limit
+      selected, next_cursor = await select_top_level_roots(
+        uow, archived=archived, after=after, limit=limit
       )
       page = await MemoRead.memos(uow, selected)
     return MemoPage(
