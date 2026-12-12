@@ -13,13 +13,19 @@ from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
-from .contracts import ContentMode
+from .contracts import ContentMode, ResolverMethodCall
 
 
 INLINE_BUDGET = 64 * 1024
 type Selector = tuple[str | int, ...]
-type ResourceKind = typing.Literal["text", "blob"]
-type UriFactory = typing.Callable[[ResourceKind, Selector], str]
+
+
+class BlockRead(typing.NamedTuple):
+  block: int
+  mode: ContentMode
+
+
+type Read = BlockRead | ResolverMethodCall
 
 
 class Resource(typing.TypedDict):
@@ -78,32 +84,27 @@ def decode_selector(selector: str) -> Selector:
   return tuple(value)
 
 
-def content_uri(
-  block_id: int,
-  mode: ContentMode,
-  kind: ResourceKind,
-  path: Selector = (),
-) -> str:
-  return f"inkcre://blocks/{block_id}/content/{mode}/{kind}/{encode_selector(path)}"
+def resource_prefix(read: Read) -> str:
+  base = f"inkcre://blocks/{read.block}"
+  if isinstance(read, BlockRead):
+    return f"{base}/content/{read.mode}"
+  return f"{base}/resolver/{read.method}/{encode_json(read.arguments)}"
 
 
-def resolver_method_uri(
-  block_id: int,
-  method: str,
-  arguments: typing.Mapping[str, object],
-  kind: ResourceKind,
-  path: Selector = (),
-) -> str:
-  return (
-    f"inkcre://blocks/{block_id}/resolver/{method}/{encode_json(arguments)}/"
-    f"{kind}/{encode_selector(path)}"
-  )
+def method_read(block_id: int, method: str, arguments: str) -> ResolverMethodCall:
+  decoded = decode_json(arguments)
+  if not isinstance(decoded, dict):
+    raise ValueError("Resolver method arguments must be an object")
+  return ResolverMethodCall(block=block_id, method=method, arguments=decoded)
 
 
-async def read_block_value(block: BlockModel, mode: ContentMode) -> object:
-  if mode == "raw":
+async def read_value(block: BlockModel, read: Read) -> object:
+  """Only local reads can be replayed via a resource URI."""
+  if isinstance(read, ResolverMethodCall):
+    return await ResolverManager.invoke_method(block, read.method, read.arguments)
+  if read.mode == "raw":
     return block.content
-  if mode == "hydrated":
+  if read.mode == "hydrated":
     return await block.get_hydrated_content()
   return await ResolverManager.get(block).get_solved_content()
 
@@ -127,7 +128,7 @@ def select_value(value: object, path: Selector) -> object:
 def project_value(
   value: object,
   *,
-  uri_factory: UriFactory,
+  prefix: str,
   path: Selector = (),
   media_type: str | None = None,
 ) -> tuple[pydantic.JsonValue, list[Resource]]:
@@ -136,7 +137,7 @@ def project_value(
 
   def project(item: object, path: Selector, mime: str | None) -> pydantic.JsonValue:
     if isinstance(item, bytes):
-      uri = uri_factory("blob", path)
+      uri = f"{prefix}/blob/{encode_selector(path)}"
       link: Resource = {"uri": uri, "size": len(item)}
       descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": len(item)}
       if mime is not None:

@@ -21,6 +21,7 @@ from app.business.sink.mcp import MCPSink
 from app.database_contract.connection import normalized_database_url
 from inkcre_core import Core
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
+from inkcre_core.business.info_base.resolver.text import TextResolver
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.source import SourceBase, SourceManager
 from inkcre_core.schemas import Base
@@ -84,6 +85,7 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
   sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "test-only"}))
   server = MCPServer("metadata-isolation")
   sink._register_tools(server)
+  sink._register_resources(server)
 
   async def scenario():
     read_engine = create_async_engine(
@@ -286,6 +288,38 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             )
             for statement in statements
           )
+
+          def read_local(self: TextResolver) -> str:
+            self._block.content += "!"
+            return self._block.content
+
+          monkeypatch.setattr(TextResolver, "read_local", read_local, raising=False)
+          statements.clear()
+          read = {"block": 1, "method": "read_local"}
+          batch = await call(
+            "invoke_resolver_methods",
+            calls=[read, {**read, "block": -1}, {**read, "arguments": {"extra": 1}}, read],
+          )
+          assert len(statements) == 1
+          first, missing, invalid, last = batch["results"]
+          assert [item["index"] for item in batch["results"]] == [0, 1, 2, 3]
+          assert first["result"] == last["result"] == "Readable evidence!"
+          assert missing["error"]["code"] == "not_found"
+          assert invalid["error"]["code"] == "invalid_arguments"
+          statements.clear()
+          searches = await call(
+            "query",
+            query="test",
+            modes=["lexical"],
+            include_info_base=False,
+            source_scopes=[{"block": 1}, {"block": 2**31}, {"block": -1}],
+          )
+          assert len(statements) == 1
+          assert [row["error"]["code"] for row in searches["source_results"]] == [
+            "unavailable",
+            "failed",
+            "not_found",
+          ]
           sqlalchemy.event.remove(read_engine.sync_engine, "before_cursor_execute", capture)
           opened = await call("open_entities", entities=["block:2"])
           assert opened["results"][0]["block"]["resolver"] == "legacy/unloaded"
@@ -294,6 +328,12 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
           assert (await call("read_blocks", blocks=[1], content="solved"))["results"][0][
             "content"
           ] == "Readable evidence"
+          with engine.begin() as connection:
+            connection.execute(
+              sqlalchemy.update(BlockModel).filter_by(id=1).values(content="Changed")
+            )
+          content = await client.read_resource(first["resource"])
+          assert content.contents[0].model_dump()["text"] == "Changed!"
     finally:
       await core.aclose()
       await read_engine.dispose()
