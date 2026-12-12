@@ -12,6 +12,7 @@ from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.lexical_retrieval import (
   BlockLexicalRecordModel,
+  LexicalProjection,
   LexicalProjectionCoverage,
 )
 
@@ -166,7 +167,7 @@ class LexicalRepository(Repository):
 
   async def upsert(
     self,
-    projections: list[dict[str, typing.Any]],
+    projections: list[LexicalProjection],
     *,
     replace_current: bool,
     rebuild_cutoff: datetime.datetime | None,
@@ -175,29 +176,31 @@ class LexicalRepository(Repository):
     updated_at = col(BlockModel.updated_at)
     version_rows = await self._session.execute(
       sqlmodel.select(block_id, updated_at)
-      .where(block_id.in_([projection["block"] for projection in projections]))
+      .where(block_id.in_([p.block for p in projections]))
       .order_by(block_id)
       .with_for_update()
     )
-    versions = {row["id"]: row["updated_at"] for row in version_rows.mappings()}
+    versions = {key: version for key, version in version_rows}
+    now = sqlalchemy.func.current_timestamp()
     rows = []
     for projection in projections:
-      if versions.get(projection["block"]) != projection["projected_block_updated_at"]:
+      if versions.get(projection.block) != projection.block_updated_at:
         continue
       label_vector = sqlalchemy.func.setweight(
-        sqlalchemy.func.to_tsvector("simple", projection["label"]),
+        sqlalchemy.func.to_tsvector("simple", projection.label),
         sqlalchemy.literal_column("'A'::\"char\""),
       )
       text_vector = sqlalchemy.func.setweight(
-        sqlalchemy.func.to_tsvector("simple", projection["text"] or ""),
+        sqlalchemy.func.to_tsvector("simple", projection.text or ""),
         sqlalchemy.literal_column("'D'::\"char\""),
       )
-      values = projection.copy()
-      shallow = values.pop("shallow")
       rows.append(
         {
-          **values,
-          "shallow_projection_at": sqlalchemy.func.current_timestamp() if shallow else None,
+          "block": projection.block,
+          "projected_block_updated_at": projection.block_updated_at,
+          "label": projection.label,
+          "text": projection.text,
+          "shallow_projection_at": now if projection.shallow else None,
           "search_vector": label_vector.op("||")(text_vector),
         }
       )
@@ -223,7 +226,7 @@ class LexicalRepository(Repository):
         "text": statement.excluded.text,
         "search_vector": statement.excluded.search_vector,
         "projected_block_updated_at": statement.excluded.projected_block_updated_at,
-        "updated_at": sqlalchemy.func.current_timestamp(),
+        "updated_at": now,
         "shallow_projection_at": statement.excluded.shallow_projection_at,
       },
       where=can_replace,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
 import logging
 import typing
@@ -23,6 +23,7 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceDiagnostic,
   LexicalMaintenanceOptions,
   LexicalMaintenanceReport,
+  LexicalProjection,
   LexicalProjectionCoverage,
   LexicalRetrievalMatch,
   LexicalRetrievalRequest,
@@ -49,15 +50,6 @@ class _ProjectionUnavailable(Exception):
   pass
 
 
-@dataclass(frozen=True)
-class _Projection:
-  block: int
-  block_updated_at: datetime.datetime
-  label: str
-  text: str | None
-  shallow: bool
-
-
 @dataclass
 class _ReportBuilder:
   diagnostic_limit: int
@@ -65,10 +57,7 @@ class _ReportBuilder:
   unavailable: int = 0
   failed: int = 0
   deferred: int = 0
-  diagnostics: list[LexicalMaintenanceDiagnostic] | None = None
-
-  def __post_init__(self) -> None:
-    self.diagnostics = []
+  diagnostics: list[LexicalMaintenanceDiagnostic] = field(default_factory=list, init=False)
 
   def record(
     self,
@@ -80,9 +69,8 @@ class _ReportBuilder:
       self.unavailable += 1
     else:
       self.failed += 1
-    diagnostics = typing.cast(list[LexicalMaintenanceDiagnostic], self.diagnostics)
-    if len(diagnostics) < self.diagnostic_limit:
-      diagnostics.append(
+    if len(self.diagnostics) < self.diagnostic_limit:
+      self.diagnostics.append(
         LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason)
       )
 
@@ -94,7 +82,7 @@ class _ReportBuilder:
       unavailable=self.unavailable,
       failed=self.failed,
       deferred=self.deferred,
-      diagnostics=tuple(self.diagnostics or ()),
+      diagnostics=tuple(self.diagnostics),
       next_after_block=next_after_block,
       rebuild_cutoff=rebuild_cutoff,
     )
@@ -219,7 +207,7 @@ class LexicalRetrievalManager:
           include_shallow=materialize_missing,
         )
       cursor = next_cursor
-      projections: list[_Projection] = []
+      projections: list[LexicalProjection] = []
       for block, shallow in blocks:
         block_id = typing.cast(int, block.id)
         processed += 1
@@ -241,16 +229,7 @@ class LexicalRetrievalManager:
         try:
           async with lexical_uow() as repository:
             indexed = await repository.upsert(
-              [
-                {
-                  "block": projection.block,
-                  "projected_block_updated_at": projection.block_updated_at,
-                  "label": projection.label,
-                  "text": projection.text,
-                  "shallow": projection.shallow,
-                }
-                for projection in projections
-              ],
+              projections,
               replace_current=materialize_missing,
               rebuild_cutoff=rebuild_cutoff,
             )
@@ -308,7 +287,7 @@ class LexicalRetrievalManager:
   @classmethod
   async def _project(
     cls, block: BlockModel, *, materialize_missing: bool = True
-  ) -> _Projection:
+  ) -> LexicalProjection:
     block_id = block.id
     if block_id is None:
       raise RuntimeError("Persisted lexical candidate is missing its ID")
@@ -328,7 +307,7 @@ class LexicalRetrievalManager:
     normalized_text = text.strip() if text is not None and text.strip() else None
     if not normalized_label:
       raise _ProjectionUnavailable("empty_label")
-    return _Projection(
+    return LexicalProjection(
       block_id,
       block.updated_at,
       normalized_label,

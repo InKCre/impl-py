@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import datetime
 import math
 import typing
@@ -21,6 +22,15 @@ LexicalEvidence: typing.TypeAlias = typing.Literal[
   "text_substring",
   "terms",
 ]
+
+
+@dataclass(frozen=True)
+class LexicalProjection:
+  block: int
+  block_updated_at: datetime.datetime
+  label: str
+  text: str | None
+  shallow: bool
 
 
 class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
