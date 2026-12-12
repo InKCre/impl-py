@@ -55,6 +55,11 @@ def inspect_source(path: str, source: str) -> list[str]:
       else [imports[alias.asname or alias.name] for alias in node.names]
     )
     for name in names:
+      if path.startswith(("inkcre_core/libs/", "inkcre_core/utils/")) and (
+        name.startswith(("inkcre_core.persistence.", "inkcre_core.business."))
+        or name in {"inkcre_core.persistence", "inkcre_core.business"}
+      ):
+        report(node, "通用工具和库不能导入业务或持久化实现。")
       if name.startswith("app.engine") and not (uow or path == "run.py"):
         report(node, "数据库工厂只能由 UoW 使用；lifespan 仅拥有 engine 释放。")
       if route and name.startswith(("inkcre_core.persistence", "app.persistence")):
@@ -102,6 +107,8 @@ def inspect_source(path: str, source: str) -> list[str]:
 
 
 def self_check() -> None:
+  assert inspect_source("inkcre_core/utils/example.py", "from ..business import source")
+  assert inspect_source("inkcre_core/libs/x.py", "import inkcre_core.persistence as p")
   assert inspect_source("app/routes/example.py", "from ..persistence.info_base import uow")
   assert inspect_source("app/business/example.py", "import sqlalchemy as sa\nsa.select(1)")
   assert inspect_source(

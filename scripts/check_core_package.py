@@ -1,4 +1,5 @@
 import ast
+from email.parser import BytesParser
 from pathlib import Path
 import os
 import subprocess
@@ -6,8 +7,12 @@ import sys
 import tempfile
 import zipfile
 
+from packaging.requirements import Requirement
+
 
 ROOT = Path(__file__).resolve().parents[1]
+APP_PACKAGES = {"fastapi", "starlette", "apscheduler"}
+APP_MODULES = APP_PACKAGES | {"app"}
 PROBE = """
 import asyncio
 import importlib.abc
@@ -15,7 +20,7 @@ import sys
 
 class NoApplication(importlib.abc.MetaPathFinder):
   def find_spec(self, fullname, path=None, target=None):
-    if fullname.split('.')[0] in {'app', 'fastapi', 'starlette', 'apscheduler'}:
+    if fullname.split('.')[0] in APP_MODULES:
       raise AssertionError(f"SDK imported application dependency: {fullname}")
 
 sys.meta_path.insert(0, NoApplication())
@@ -36,6 +41,16 @@ async def main():
 asyncio.run(main())
 print('Independent wheel import and lifecycle passed; no database contacted')
 """
+
+
+def check_default_dependencies(metadata: bytes) -> None:
+  headers = BytesParser().parsebytes(metadata, headersonly=True)
+  for value in headers.get_all("Requires-Dist", []):
+    requirement = Requirement(value)
+    if requirement.name.lower() in APP_PACKAGES and (
+      requirement.marker is None or requirement.marker.evaluate({"extra": ""})
+    ):
+      raise ValueError(f"Application dependency in default SDK install: {value}")
 
 
 def main() -> None:
@@ -62,6 +77,8 @@ def main() -> None:
       assert all(
         name.startswith(("inkcre_core/", "inkcre_core-")) for name in wheel.namelist()
       ), "SDK wheel contains App source"
+      (metadata,) = (n for n in wheel.namelist() if n.endswith(".dist-info/METADATA"))
+      check_default_dependencies(wheel.read(metadata))
       for name in wheel.namelist():
         if not name.endswith(".py"):
           continue
@@ -71,10 +88,9 @@ def main() -> None:
             modules = [alias.name for alias in node.names]
           elif isinstance(node, ast.ImportFrom) and not node.level:
             modules = [node.module or ""]
-          assert not any(
-            module.split(".")[0] in {"app", "fastapi", "starlette", "apscheduler"}
-            for module in modules
-          ), f"Application dependency in SDK: {name}"
+          assert not any(module.split(".")[0] in APP_MODULES for module in modules), (
+            f"Application dependency in SDK: {name}"
+          )
       wheel.extractall(consumer)
     environment = {
       key: value
@@ -82,7 +98,10 @@ def main() -> None:
       if key not in {"PYTHONPATH", "DATABASE_URL", "JWT_SECRET", "INKCRE_ENV_FILE"}
     }
     subprocess.run(  # noqa: S603 - fixed probe in the current Python environment.
-      [sys.executable, "-c", PROBE], cwd=consumer, env=environment, check=True
+      [sys.executable, "-c", f"APP_MODULES = {APP_MODULES!r}\n" + PROBE],
+      cwd=consumer,
+      env=environment,
+      check=True,
     )
 
 
