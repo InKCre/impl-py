@@ -13,6 +13,7 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
+from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -222,10 +223,11 @@ class LexicalRetrievalManager:
       for block, shallow in blocks:
         block_id = typing.cast(int, block.id)
         processed += 1
-        if shallow:
-          pending.append((block_id, block.updated_at))
-          continue
         try:
+          if shallow:
+            await cls._require_extraction_source(block)
+            pending.append((block_id, block.updated_at))
+            continue
           async with asyncio.timeout(None if materialize_missing else 5):
             projections.append(
               await cls._project(block, materialize_missing=materialize_missing)
@@ -276,6 +278,18 @@ class LexicalRetrievalManager:
       if exhausted:
         return report.build(None, rebuild_cutoff)
     return report.build(cursor, rebuild_cutoff)
+
+  @staticmethod
+  async def _require_extraction_source(block: BlockModel) -> None:
+    """Check local handlers for another Peer's projection without reading media."""
+    resolver = ResolverManager.RESOLVER_CLS.get(block.resolver)
+    if resolver is None or not resolver.materializes_lexical_children:
+      raise _ProjectionUnavailable("unsupported_lexical_text")
+    if block.storage is not None:
+      try:
+        await StorageManager.get_storage_async(block.storage)
+      except LookupError as error:
+        raise _ProjectionUnavailable("storage_unavailable") from error
 
   @staticmethod
   async def _materialize(pending: list[tuple[int, datetime.datetime]]) -> None:

@@ -16,7 +16,7 @@ import sqlalchemy
 import inkcre_core.business.organization_job  # noqa: F401  # exact Job registration
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.cron import CronManager
-from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.resolver.audio import (
   AUDIO_RESOLVER_CONFIG_KEY,
   AUDIO_RESOLVER_CONFIG_SCHEMA,
@@ -29,7 +29,11 @@ from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
 )
-from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
+from inkcre_core.business.info_base.storage import (
+  PostgreSQLBinaryStorage,
+  StorageManager,
+  WritableStorage,
+)
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import SUBMIT_GRAPH_TOOL
@@ -496,6 +500,45 @@ def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
     assert calls == 2
 
   async_runner.run(exercise())
+
+
+@pytest.mark.parametrize("missing", ["storage", "resolver"])
+def test_peer_without_source_handler_leaves_extraction_for_another_peer(
+  async_runner, monkeypatch, image_for_extraction, missing
+):
+  image = image_for_extraction
+  async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  reads = calls = 0
+  read = PostgreSQLBinaryStorage.read_content
+
+  async def count_read(*args, **kwargs):
+    nonlocal reads
+    reads += 1
+    return await read(*args, **kwargs)
+
+  async def extract(*args, **kwargs):
+    nonlocal calls
+    calls += 1
+    return AssistantMessage(content="another peer transcribed this")
+
+  monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
+  monkeypatch.setattr(AIManager, "chat", extract)
+  with monkeypatch.context() as peer:
+    if missing == "storage":
+      peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
+      reason = "storage_unavailable"
+    else:
+      peer.delitem(ResolverManager.RESOLVER_CLS, "core.image.v1")
+      reason = "unsupported_lexical_text"
+    unavailable = async_runner.run(LexicalRetrievalManager.maintain())
+    assert unavailable.unavailable == 1 and unavailable.failed == 0
+    assert unavailable.diagnostics[0].reason == reason
+    assert (reads, calls) == (0, 0)
+  async_runner.run(LexicalRetrievalManager.maintain())
+  async_runner.run(LexicalRetrievalManager.maintain())
+  assert (reads, calls) == (1, 1)
+  assert len(_related(image.id, "text")) == 1
+  assert async_runner.run(LexicalRetrievalManager.retrieve_local("transcribed")).matches
 
 
 def test_legacy_writer_invalidates_shallow_projection(
