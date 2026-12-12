@@ -5,6 +5,7 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 from tests.database import read_relations
 
 
+import asyncio
 import json
 from pathlib import Path
 import typing
@@ -299,6 +300,18 @@ def test_media_textualization_interpretation_and_lexical_recall(
 
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
+    # Automatic indexing must not use a model, nor consume explicit permission.
+    shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    assert shallow.indexed == 4
+    assert not faithful_calls
+    assert not async_runner.run(LexicalRetrievalManager.has_missing_or_stale_projection())
+
+    limited = async_runner.run(
+      LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+    )
+    assert limited.next_after_block == image.id
+    assert len(faithful_calls) == 1 and len(_related(image.id, "text")) == 1
+    assert not _related(audio.id, "transcript")
     first_maintenance = async_runner.run(
       LexicalRetrievalManager.maintain(
         LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
@@ -418,3 +431,162 @@ def test_media_textualization_interpretation_and_lexical_recall(
           db.delete(stored_provider)
       db.commit()
     _reset_runtime_rows()
+
+
+@pytest.fixture
+def image_for_extraction(async_runner, semantic_content_assets):
+  _reset_runtime_rows()
+  register_core_resolvers()
+  async_runner.run(StorageManager.setup_builtin_storages_async())
+  backup = _backup_configs()
+
+  try:
+    async_runner.run(
+      DeploymentConfigService.replace(
+        IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 1}
+      )
+    )
+    yield async_runner.run(
+      _stored_media("core.image.v1", (semantic_content_assets / "image.png").read_bytes())
+    )
+  finally:
+    _restore_configs(backup)
+    _reset_runtime_rows()
+
+
+def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
+  async_runner, monkeypatch, image_for_extraction
+):
+  image = image_for_extraction
+
+  async def exercise():
+    async with graph_uow() as uow:
+      text = await uow.blocks.create(
+        BlockForm(resolver="core.text.v1", content="already readable")
+      )
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_chat(*args, **kwargs):
+      nonlocal calls
+      calls += 1
+      started.set()
+      await release.wait()
+      return AssistantMessage(content=" ")
+
+    monkeypatch.setattr(AIManager, "chat", slow_chat)
+    maintenance = asyncio.create_task(
+      LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
+    )
+    try:
+      async with asyncio.timeout(5):
+        await started.wait()
+        found = await LexicalRetrievalManager.retrieve_local("already readable")
+        assert [m.block.id for m in found.matches] == [text.id]
+        metadata = await LexicalRetrievalManager.retrieve_local("image")
+        assert [m.block.id for m in metadata.matches] == [image.id]
+        await LexicalRetrievalManager.maintain()
+    finally:
+      release.set()
+      await maintenance
+    await LexicalRetrievalManager.maintain()
+    assert calls == 1
+    await LexicalRetrievalManager.rebuild()
+    assert calls == 2
+
+  async_runner.run(exercise())
+
+
+def test_legacy_writer_invalidates_shallow_projection(
+  async_runner, monkeypatch, image_for_extraction
+):
+  image = image_for_extraction
+  async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  # A pre-marker Peer replaces the projection without knowing about shallow_projection_at.
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      sqlalchemy.text(
+        "UPDATE inkcre.block_lexical_records SET label='legacy image', "
+        "updated_at=CURRENT_TIMESTAMP WHERE block=:block"
+      ),
+      {"block": image.id},
+    )
+
+  async def unexpected(*args, **kwargs):
+    pytest.fail("An older writer's completed projection cannot be used to start extraction")
+
+  monkeypatch.setattr(AIManager, "chat", unexpected)
+  async_runner.run(LexicalRetrievalManager.maintain())
+  assert async_runner.run(LexicalRetrievalManager.retrieve_local("legacy image")).matches
+
+
+def test_extraction_cannot_attach_stale_text_after_an_edit(
+  async_runner, monkeypatch, image_for_extraction
+):
+  image = image_for_extraction
+
+  async def edit_during_call(*args, **kwargs):
+    async with graph_uow() as uow:
+      await uow.blocks.edit_block(image.id, "replacement", "core.text.v1", None)
+    return AssistantMessage(content="outdated transcript")
+
+  monkeypatch.setattr(AIManager, "chat", edit_during_call)
+  async_runner.run(LexicalRetrievalManager.maintain())
+  assert not _related(image.id, "text")
+  async_runner.run(LexicalRetrievalManager.maintain())
+  assert async_runner.run(LexicalRetrievalManager.retrieve_local("replacement")).matches
+
+
+def test_child_uses_next_batch_when_parent_exhausts_budget(
+  async_runner, monkeypatch, image_for_extraction
+):
+  image = image_for_extraction
+
+  async def extract(*args, **kwargs):
+    return AssistantMessage(content="bounded extraction")
+
+  monkeypatch.setattr(AIManager, "chat", extract)
+  batch = async_runner.run(
+    LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+  )
+  assert batch.indexed == 1 and batch.next_after_block == image.id
+  assert not async_runner.run(
+    LexicalRetrievalManager.retrieve_local("bounded extraction")
+  ).matches
+  async_runner.run(
+    LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(after_block=batch.next_after_block, max_records=1)
+    )
+  )
+  assert async_runner.run(
+    LexicalRetrievalManager.retrieve_local("bounded extraction")
+  ).matches
+
+
+def test_late_sweep_cannot_reopen_a_cancelled_attempt(
+  async_runner, monkeypatch, image_for_extraction
+):
+  calls = 0
+  project = LexicalRetrievalManager._project
+
+  async def cancelled(*args, **kwargs):
+    nonlocal calls
+    calls += 1
+    raise asyncio.CancelledError
+
+  async def delay_auto_write(block, *, materialize_missing):
+    projection = await project(block, materialize_missing=materialize_missing)
+    if not materialize_missing:
+      with pytest.raises(asyncio.CancelledError):
+        await LexicalRetrievalManager.maintain()
+    return projection
+
+  monkeypatch.setattr(AIManager, "chat", cancelled)
+  monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(delay_auto_write))
+  late = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  assert late.indexed == 0 and late.deferred == 1
+  async_runner.run(LexicalRetrievalManager.maintain())
+  assert calls == 1
+  found = async_runner.run(LexicalRetrievalManager.retrieve_local("image"))
+  assert [m.block.id for m in found.matches] == [image_for_extraction.id]

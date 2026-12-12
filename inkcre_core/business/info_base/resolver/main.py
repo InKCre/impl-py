@@ -291,6 +291,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
   has_external_methods: typing.ClassVar[bool] = False
+  # These Resolvers return the same lexical text with or without child creation.
+  materializes_lexical_children: typing.ClassVar[bool] = False
 
   async def external_methods(self) -> tuple[ExternalResolverMethod, ...]:
     """Describe explicit external reads without contacting an external provider."""
