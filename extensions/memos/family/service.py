@@ -3,12 +3,8 @@ from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockModel
 from libs.obsrv.main import get_logger
 
-from .graph import (
-  PARENT_RELATION,
-  MemoGraph,
-  MemoRead,
-  select_top_level_roots,
-)
+from . import graph
+from .graph import MemoNotFoundError as MemoNotFoundError
 from .attachment import AttachmentApplicationService, AttachmentGraph
 from .schema import (
   CanonicalMemo,
@@ -23,11 +19,7 @@ from .schema import (
 logger = get_logger()
 
 
-class MemoNotFoundError(LookupError):
-  pass
-
-
-async def _solve_memo(block: BlockModel, page: MemoRead | None = None) -> SolvedMemo:
+async def _solve_memo(block: BlockModel, page: graph.MemoRead | None = None) -> SolvedMemo:
   resolver = page.resolver(block) if page else ResolverManager.get(block)
   solved = await resolver.get_solved_content()
   if not isinstance(solved, SolvedMemo):
@@ -46,7 +38,7 @@ class MemoApplicationService:
     attachment_ids: tuple[int, ...] = (),
   ) -> SolvedMemo:
     async with graph_uow() as uow:
-      block = await MemoGraph.create_root(canonical, uow)
+      block = await graph.create_root(canonical, uow)
       if block.id is None:
         raise RuntimeError("Persisted memo root has no ID")
       await AttachmentGraph.set_memo_attachments(block.id, attachment_ids, uow)
@@ -62,16 +54,15 @@ class MemoApplicationService:
     attachment_ids: tuple[int, ...] = (),
   ) -> SolvedMemo:
     async with graph_uow() as uow:
-      parent = await MemoGraph.get_root(parent_id, uow)
-      if parent is None:
-        raise MemoNotFoundError(f"Memo memos/{parent_id} not found")
+      parent = await graph.require_root(parent_id, uow, lock=True)
       parent_canonical = CanonicalMemo.from_block_content(parent.content)
       comment_canonical = canonical.model_copy(
         update={"visibility": parent_canonical.visibility}
       )
-      block = await MemoGraph.create_comment(parent_id, comment_canonical, uow)
+      block = await graph.create_root(comment_canonical, uow)
       if block.id is None:
         raise RuntimeError("Persisted memo comment has no ID")
+      await uow.relations.create(block.id, parent_id, graph.PARENT_RELATION)
       await AttachmentGraph.set_memo_attachments(block.id, attachment_ids, uow)
 
     return await _solve_memo(block)
@@ -88,19 +79,17 @@ class MemoApplicationService:
       raise ValueError("Memo update must select root fields or attachments")
     cleanup: tuple[int, ...] = ()
     async with graph_uow() as uow:
-      block = await MemoGraph.get_root(block_id, uow, lock=True)
-      if block is None:
-        raise MemoNotFoundError(f"Memo memos/{block_id} not found")
+      block = await graph.require_root(block_id, uow, lock=True)
       if patch is not None:
         canonical = CanonicalMemo.from_block_content(block.content)
         updated = patch.apply(canonical)
         parents = await uow.relations.get(
-          block_id, include_in=False, include_out=True, content=PARENT_RELATION
+          block_id, include_in=False, include_out=True, content=graph.PARENT_RELATION
         )
         if len(parents) > 1:
           raise ValueError(f"Memo memos/{block_id} has multiple parent relations")
         if parents:
-          parent = await MemoGraph.get_root(parents[0].to_, uow)
+          parent = await graph.find_root(parents[0].to_, uow)
           if parent is None:
             raise ValueError(f"Memo memos/{block_id} has a missing parent")
           parent_canonical = CanonicalMemo.from_block_content(parent.content)
@@ -121,10 +110,10 @@ class MemoApplicationService:
     after: MemoCursor | None = None,
   ) -> MemoPage:
     async with graph_uow(repeatable_read=True) as uow:
-      selected, next_cursor = await select_top_level_roots(
+      selected, next_cursor = await graph.select_top_level_roots(
         uow, archived=archived, after=after, limit=limit
       )
-      page = await MemoRead.memos(uow, selected)
+      page = await graph.MemoRead.memos(uow, selected)
     return MemoPage(
       memos=tuple([await _solve_memo(block, page) for block in selected]),
       next_cursor=next_cursor,
@@ -139,17 +128,10 @@ class MemoApplicationService:
     after_block_id: int | None = None,
   ) -> CommentPage:
     async with graph_uow(repeatable_read=True) as uow:
-      try:
-        blocks, next_block_id, total_size = await MemoGraph.list_comment_roots(
-          parent_id,
-          limit=limit,
-          after_block_id=after_block_id,
-          uow=uow,
-        )
-      except LookupError as error:
-        raise MemoNotFoundError(str(error)) from error
-
-      page = await MemoRead.memos(uow, blocks)
+      blocks, next_block_id, total_size = await graph.list_comment_roots(
+        parent_id, uow, limit=limit, after_block_id=after_block_id
+      )
+      page = await graph.MemoRead.memos(uow, blocks)
     return CommentPage(
       comments=tuple([await _solve_memo(block, page) for block in blocks]),
       next_block_id=next_block_id,
@@ -159,10 +141,7 @@ class MemoApplicationService:
   @classmethod
   async def delete(cls, block_id: int) -> None:
     async with graph_uow() as uow:
-      try:
-        plan = await MemoGraph.owned_deletion_plan(block_id, uow)
-      except LookupError as error:
-        raise MemoNotFoundError(str(error)) from error
+      plan = await graph.owned_deletion_plan(block_id, uow)
       if not await uow.blocks.delete(block_id):
         raise MemoNotFoundError(f"Memo memos/{block_id} not found")
 
@@ -170,7 +149,6 @@ class MemoApplicationService:
       try:
         async with graph_uow() as uow:
           await uow.blocks.delete(comment_id)
-
       except Exception:
         logger.exception(
           "Best-effort memo comment cleanup failed",

@@ -147,137 +147,112 @@ class MemoRead:
         self.blocks[edge.to_] = target
 
 
-class MemoGraph:
-  """Persist memo-family roots without product DTO or transport knowledge."""
+class MemoNotFoundError(LookupError):
+  pass
 
-  @classmethod
-  async def create_root(
-    cls,
-    canonical: CanonicalMemo,
-    uow: GraphUnitOfWork,
-  ) -> BlockModel:
-    return await uow.blocks.create(
-      BlockForm(resolver=MEMO_RESOLVER, content=canonical.to_block_content())
+
+async def create_root(canonical: CanonicalMemo, uow: GraphUnitOfWork) -> BlockModel:
+  return await uow.blocks.create(
+    BlockForm(resolver=MEMO_RESOLVER, content=canonical.to_block_content())
+  )
+
+
+async def find_root(
+  block_id: int, uow: GraphUnitOfWork, *, lock: bool = False
+) -> BlockModel | None:
+  block = await uow.blocks.get(block_id, lock=lock)
+  if block is None or block.resolver != MEMO_RESOLVER:
+    return None
+  return block
+
+
+async def require_root(
+  block_id: int, uow: GraphUnitOfWork, *, lock: bool = False
+) -> BlockModel:
+  block = await find_root(block_id, uow, lock=lock)
+  if block is None:
+    raise MemoNotFoundError(f"Memo memos/{block_id} not found")
+  return block
+
+
+async def list_comment_roots(
+  parent_id: int, uow: GraphUnitOfWork, *, limit: int, after_block_id: int | None
+) -> tuple[tuple[BlockModel, ...], int | None, int]:
+  if limit <= 0:
+    raise ValueError("comment page limit must be positive")
+  await require_root(parent_id, uow)
+
+  if hasattr(uow.blocks, "incoming_source_page"):
+    roots, total = await uow.blocks.incoming_source_page(
+      parent_id, PARENT_RELATION, MEMO_RESOLVER, before=after_block_id, limit=limit + 1
     )
-
-  @classmethod
-  async def get_root(
-    cls,
-    block_id: int,
-    uow: GraphUnitOfWork,
-    *,
-    lock: bool = False,
-  ) -> BlockModel | None:
-    block = await uow.blocks.get(block_id, lock=lock)
-    if block is None or block.resolver != MEMO_RESOLVER:
-      return None
-    return block
-
-  @classmethod
-  async def create_comment(
-    cls,
-    parent_id: int,
-    canonical: CanonicalMemo,
-    uow: GraphUnitOfWork,
-  ) -> BlockModel:
-    if await cls.get_root(parent_id, uow) is None:
-      raise LookupError(f"Memo memos/{parent_id} not found")
-    block = await cls.create_root(canonical, uow)
-    if block.id is None:
-      raise RuntimeError("Persisted memo comment has no ID")
-    await uow.relations.create(block.id, parent_id, PARENT_RELATION)
-    return block
-
-  @classmethod
-  async def list_comment_roots(
-    cls,
-    parent_id: int,
-    *,
-    limit: int,
-    after_block_id: int | None,
-    uow: GraphUnitOfWork,
-  ) -> tuple[tuple[BlockModel, ...], int | None, int]:
-    if limit <= 0:
-      raise ValueError("comment page limit must be positive")
-    if await cls.get_root(parent_id, uow) is None:
-      raise LookupError(f"Memo memos/{parent_id} not found")
-
-    if hasattr(uow.blocks, "incoming_source_page"):
-      roots, total = await uow.blocks.incoming_source_page(
-        parent_id, PARENT_RELATION, MEMO_RESOLVER, before=after_block_id, limit=limit + 1
-      )
-    else:  # Host 0.3.12 has no source pagination.
-      edges = await uow.relations.get(parent_id, include_out=False, content=PARENT_RELATION)
-      sources = await uow.blocks.get_many({edge.from_ for edge in edges})
-      by_id = {b.id: b for b in sources if b.id is not None and b.resolver == MEMO_RESOLVER}
-      total = len(by_id)
-      roots = tuple(
-        by_id[key]
-        for key in sorted(by_id, reverse=True)
-        if after_block_id is None or key < after_block_id
-      )
-    selected = roots[:limit]
-    return selected, selected[-1].id if len(roots) > limit else None, total
-
-  @classmethod
-  async def owned_deletion_plan(
-    cls,
-    root_id: int,
-    uow: GraphUnitOfWork,
-  ) -> OwnedDeletionPlan:
-    """Traverse only exclusive parent/attachment ownership, never references."""
-    if await cls.get_root(root_id, uow, lock=True) is None:
-      raise LookupError(f"Memo memos/{root_id} not found")
-
-    visited: set[int] = set()
-    comment_ids: list[int] = []
-    attachment_ids: list[int] = []
-
-    stack: list[tuple[int, bool]] = [(root_id, False)]
-    while stack:
-      memo_id, expanded = stack.pop()
-      if expanded:
-        if memo_id != root_id:
-          comment_ids.append(memo_id)
-        continue
-      if memo_id in visited:
-        continue
-      visited.add(memo_id)
-      relations = await uow.relations.get(memo_id)
-      candidates = [
-        edge.to_
-        for edge in relations
-        if edge.from_ == memo_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
-      ]
-      blocks = await attachment_blocks(uow, set(candidates))
-      owners = await attachment_owners(uow, set(blocks))
-      for key in candidates:
-        if key not in blocks or blocks[key].resolver != ATTACHMENT_RESOLVER:
-          continue
-        if len(owners[key]) == 1 and owners[key][0].from_ == memo_id:
-          attachment_ids.append(key)
-
-      stack.append((memo_id, True))
-      for relation in relations:
-        if relation.to_ != memo_id or relation.content != PARENT_RELATION:
-          continue
-        child_id = relation.from_
-        parents = await uow.relations.get(
-          child_id, include_in=False, include_out=True, content=PARENT_RELATION
-        )
-        if (
-          len(parents) != 1
-          or parents[0].to_ != memo_id
-          or await cls.get_root(child_id, uow) is None
-        ):
-          continue
-        if child_id not in visited:
-          stack.append((child_id, False))
-
-    return OwnedDeletionPlan(
-      comment_ids=tuple(comment_ids),
-      attachment_ids=tuple(dict.fromkeys(attachment_ids)),
+  else:  # Host 0.3.12 has no source pagination.
+    edges = await uow.relations.get(parent_id, include_out=False, content=PARENT_RELATION)
+    sources = await uow.blocks.get_many({edge.from_ for edge in edges})
+    by_id = {b.id: b for b in sources if b.id is not None and b.resolver == MEMO_RESOLVER}
+    total = len(by_id)
+    roots = tuple(
+      by_id[key]
+      for key in sorted(by_id, reverse=True)
+      if after_block_id is None or key < after_block_id
     )
+  selected = roots[:limit]
+  return selected, selected[-1].id if len(roots) > limit else None, total
+
+
+async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeletionPlan:
+  """Traverse only exclusive parent/attachment ownership, never references."""
+  await require_root(root_id, uow, lock=True)
+
+  visited: set[int] = set()
+  comment_ids: list[int] = []
+  attachment_ids: list[int] = []
+
+  stack: list[tuple[int, bool]] = [(root_id, False)]
+  while stack:
+    memo_id, expanded = stack.pop()
+    if expanded:
+      if memo_id != root_id:
+        comment_ids.append(memo_id)
+      continue
+    if memo_id in visited:
+      continue
+    visited.add(memo_id)
+    relations = await uow.relations.get(memo_id)
+    candidates = [
+      edge.to_
+      for edge in relations
+      if edge.from_ == memo_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
+    ]
+    blocks = await attachment_blocks(uow, set(candidates))
+    owners = await attachment_owners(uow, set(blocks))
+    for key in candidates:
+      if key not in blocks or blocks[key].resolver != ATTACHMENT_RESOLVER:
+        continue
+      if len(owners[key]) == 1 and owners[key][0].from_ == memo_id:
+        attachment_ids.append(key)
+
+    stack.append((memo_id, True))
+    for relation in relations:
+      if relation.to_ != memo_id or relation.content != PARENT_RELATION:
+        continue
+      child_id = relation.from_
+      parents = await uow.relations.get(
+        child_id, include_in=False, include_out=True, content=PARENT_RELATION
+      )
+      if (
+        len(parents) != 1
+        or parents[0].to_ != memo_id
+        or await find_root(child_id, uow) is None
+      ):
+        continue
+      if child_id not in visited:
+        stack.append((child_id, False))
+
+  return OwnedDeletionPlan(
+    comment_ids=tuple(comment_ids),
+    attachment_ids=tuple(dict.fromkeys(attachment_ids)),
+  )
 
 
 _MINIMUM = datetime.datetime.min.replace(tzinfo=datetime.UTC)
@@ -301,10 +276,8 @@ async def select_top_level_roots(
     before = (f"{int(archived) + 1}/", 0)
     if cursor:
       instant, key = cursor
-      before = (
-        prefix + instant.replace(tzinfo=None).isoformat(timespec="microseconds"),
-        key,
-      )
+      stamp = instant.replace(tzinfo=None).isoformat(timespec="microseconds")
+      before = prefix + stamp, key
     blocks = await uow.blocks.indexed_page_candidates(
       MEMO_RESOLVER,
       PARENT_RELATION,

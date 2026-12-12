@@ -14,11 +14,11 @@ from .graph import (
   ATTACHMENT_RELATION_PREFIX,
   ATTACHMENT_RESOLVER,
   CONTENT_RELATION,
-  MemoGraph,
   MemoRead,
   attachment_blocks,
   attachment_owners,
   attachment_positions,
+  find_root,
 )
 from .schema import CanonicalAttachment, SolvedAttachment
 
@@ -129,7 +129,7 @@ class AttachmentGraph:
     requested_ids = set(attachment_ids)
     if len(requested_ids) != len(attachment_ids):
       raise AttachmentOwnershipError("Attachment list contains duplicate identities")
-    if await MemoGraph.get_root(memo_id, uow, lock=True) is None:
+    if await find_root(memo_id, uow, lock=True) is None:
       raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
 
     blocks = await attachment_blocks(uow, requested_ids, lock=True)
@@ -231,7 +231,7 @@ class AttachmentApplicationService:
     except (LookupError, NoResultFound, ValueError) as error:
       raise AttachmentStorageUnavailableError() from error
     async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
-      if memo_id is not None and await MemoGraph.get_root(memo_id, uow, lock=True) is None:
+      if memo_id is not None and await find_root(memo_id, uow, lock=True) is None:
         raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
       block = await AttachmentGraph.create(
         canonical,

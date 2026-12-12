@@ -23,8 +23,9 @@ from .adapter import (
   update_plan,
 )
 from .pagination import (
-  encode_comment_page_token,
-  encode_page_token,
+  CREATOR_FILTER,
+  CommentPageToken,
+  PageToken,
   parse_comment_list_query,
   parse_list_query,
 )
@@ -190,7 +191,7 @@ def register_backend(root: fastapi.APIRouter) -> None:
   )
   async def list_memos(request: fastapi.Request) -> ListMemosResponse:
     try:
-      page_size, state, filter_, cursor = parse_list_query(dict(request.query_params))
+      page_size, state, cursor = parse_list_query(dict(request.query_params))
     except ValueError as error:
       raise _bad_request(str(error)) from error
     page = await MemoApplicationService.list_top_level(
@@ -198,18 +199,13 @@ def register_backend(root: fastapi.APIRouter) -> None:
       limit=page_size,
       after=cursor,
     )
-    next_page_token = (
-      encode_page_token(
-        page.next_cursor,
-        state=state,
-        filter_=filter_,
-      )
-      if page.next_cursor is not None
-      else ""
-    )
     return ListMemosResponse(
       memos=[memo_from_solved(memo) for memo in page.memos],
-      next_page_token=next_page_token,
+      next_page_token=(
+        PageToken(state=state, filter=CREATOR_FILTER, cursor=page.next_cursor).encode()
+        if page.next_cursor is not None
+        else ""
+      ),
     )
 
   @protected.patch(
@@ -293,7 +289,7 @@ def register_backend(root: fastapi.APIRouter) -> None:
     return ListMemoCommentsResponse(
       memos=[memo_from_solved(comment) for comment in page.comments],
       next_page_token=(
-        encode_comment_page_token(page.next_block_id, parent_id=parent_id)
+        CommentPageToken(parent_id=parent_id, after_block_id=page.next_block_id).encode()
         if page.next_block_id is not None
         else ""
       ),
