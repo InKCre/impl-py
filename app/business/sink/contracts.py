@@ -2,7 +2,8 @@ import typing
 
 import pydantic
 
-RetrievalMode: typing.TypeAlias = typing.Literal["lexical", "semantic"]
+from inkcre_core.business.info_base.main import RetrievalMode as RetrievalMode
+
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
 
 

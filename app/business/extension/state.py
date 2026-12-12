@@ -7,6 +7,7 @@ import uuid
 import pydantic
 
 from inkcre_core.persistence.extension.uow import extension_uow
+from inkcre_core.persistence.extension.repository import ExtensionRepository
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 
 from .errors import ExtensionNotInstalledError, ExtensionStateConflictError
@@ -110,6 +111,13 @@ class ExtensionStateService:
   """Transactional adapter over shared identity and Peer-scoped state."""
 
   @staticmethod
+  async def _locked(repository: ExtensionRepository, name: str) -> ExtensionModel:
+    row = await repository.get(name, lock=True)
+    if row is None:
+      raise ExtensionNotInstalledError(f"{name} is not installed")
+    return row
+
+  @staticmethod
   def _extension(model: ExtensionModel) -> InstalledExtension:
     return InstalledExtension(
       name=model.name,
@@ -157,9 +165,7 @@ class ExtensionStateService:
 
   async def uninstall(self, name: str) -> None:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      row = await self._locked(repository, name)
       if row.installations:
         raise ExtensionStateConflictError(
           f"Cannot uninstall {name} while Peer selections remain"
@@ -170,24 +176,14 @@ class ExtensionStateService:
         )
       await repository.delete(row)
 
-  async def _update_json(
-    self,
-    name: str,
-    field: typing.Literal["config"],
-    value: dict[str, typing.Any],
-  ) -> InstalledExtension:
-    async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
-      setattr(row, field, value)
-      await repository.save(row)
-      return self._extension(row)
-
   async def update_config(
     self, name: str, config: dict[str, typing.Any]
   ) -> InstalledExtension:
-    return await self._update_json(name, "config", config)
+    async with extension_uow() as repository:
+      row = await self._locked(repository, name)
+      row.config = config
+      await repository.save(row)
+      return self._extension(row)
 
   async def read_config(self, name: str) -> dict[str, typing.Any]:
     state = await self.get(name)
@@ -205,9 +201,7 @@ class ExtensionStateService:
     self, name: str, transform: StateMutation
   ) -> dict[str, typing.Any]:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      row = await self._locked(repository, name)
       row.state = transform(dict(row.state))
       await repository.save(row)
       return dict(row.state)
@@ -218,9 +212,7 @@ class ExtensionStateService:
     transform: ConfigStateMutation,
   ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      row = await self._locked(repository, name)
       config, state = transform(dict(row.config), dict(row.state))
       row.config = config
       row.state = state
@@ -258,9 +250,7 @@ class ExtensionStateService:
   ) -> ExtensionParticipation:
     async with extension_uow() as repository:
       await repository.lock_peer_for_selection(peer_id)
-      extension = await repository.get(name, lock=True)
-      if extension is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      extension = await self._locked(repository, name)
       current = extension.installations.get(str(peer_id))
       if (
         current is not None

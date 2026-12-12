@@ -1,6 +1,15 @@
 import click
 
-from ..command import Group, Invocation, common, input_options, load_input, paging, segment
+from ..command import (
+    Group,
+    Invocation,
+    common,
+    create_command,
+    input_options,
+    load_input,
+    paging,
+    segment,
+)
 from ..errors import CommandError
 from ..schema import nested, request_schema
 
@@ -44,30 +53,10 @@ def get(inv: Invocation, source_id):
     inv.show(inv.send("GET", f"/sources/{source_id}"))
 
 
-@source.command()
-@click.option("--type", "type_id", required=True)
-@input_options
-@common
-@click.pass_obj
-def create(inv: Invocation, type_id, schema, input_file, input_json):
-    """创建 Source；输入为 nickname/storage/config，不包含 type 或数据库字段。"""
-    if schema:
-        owner = inv.send("GET", "/source-types/" + segment(type_id))
-        return inv.show(
-            nested(
-                request_schema(inv.client, "/sources", "POST", omit=("type",)),
-                "config",
-                owner["config_schema"],
-            )
-        )
-    inv.show(
-        inv.send(
-            "POST",
-            "/sources",
-            body={**load_input(input_file, input_json), "type": type_id},
-            selectors={"type": "--type"},
-        )
-    )
+create = create_command(
+    "source", "创建 Source；输入为 nickname/storage/config，不包含 type 或数据库字段。"
+)
+source.add_command(create)
 
 
 def source_type(inv: Invocation, source_id: int) -> dict:

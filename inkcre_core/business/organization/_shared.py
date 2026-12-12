@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import logging
 import typing
-
-import pydantic
+from contextlib import contextmanager
 
 from inkcre_core.business.agent import AgentManager, AgentNotFoundError, TurnTermination
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -15,11 +13,14 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
+from inkcre_core.libs.obsrv.main import get_logger
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import TextContentPart, UserMessage
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
+from inkcre_core.schemas.organization import RuminationConfig
 from inkcre_core.schemas.organization_behavior import (
+  BehaviorAgentConfig,
   CandidateWriteResult,
   RelationWriteResult,
 )
@@ -32,39 +33,36 @@ from .contracts import (
   OrganizationNotConfiguredError,
 )
 
-
 CANDIDATE_RELATION = "candidate for"
 _CONTEXT_RELATION_LIMIT = 20
 
 
-def behavior_resolver_classes() -> tuple[type[Resolver], ...]:
-  classes: list[type[Resolver]] = []
-  for resolver_cls in ResolverManager.RESOLVER_CLS.values():
-    if (
-      issubclass(resolver_cls, Resolver)
-      and isinstance(getattr(resolver_cls, "organization_description", None), str)
-      and callable(getattr(resolver_cls, "record_candidate", None))
-    ):
-      classes.append(resolver_cls)
-  return tuple(sorted(classes, key=lambda resolver_cls: resolver_cls.__rsotype__))
+class _Behavior(typing.Protocol):
+  __rsotype__: ResolverType
+  organization_description: str
+
+  @classmethod
+  async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult: ...
 
 
-def get_behavior_resolver(resolver: ResolverType) -> type[Resolver] | None:
-  return next(
-    (
-      resolver_cls
-      for resolver_cls in behavior_resolver_classes()
-      if resolver_cls.__rsotype__ == resolver
-    ),
-    None,
+def _is_behavior(cls: type[Resolver]) -> typing.TypeGuard[type[_Behavior]]:
+  return (
+    issubclass(cls, Resolver)
+    and isinstance(getattr(cls, "organization_description", None), str)
+    and callable(getattr(cls, "record_candidate", None))
   )
 
 
+def behavior_resolvers() -> dict[ResolverType, type[_Behavior]]:
+  classes = sorted(ResolverManager.RESOLVER_CLS.values(), key=lambda cls: cls.__rsotype__)
+  return {cls.__rsotype__: cls for cls in classes if _is_behavior(cls)}
+
+
 async def get_or_create_descriptor(
-  behavior: type[Resolver],
+  behavior: ResolverType,
   uow: GraphUnitOfWork,
 ) -> BlockModel:
-  form = BlockForm(resolver=behavior.__rsotype__, content="")
+  form = BlockForm(resolver=behavior, content="")
   existing = await ResolverManager.get(BlockModel.model_validate(form)).get_existing_async(
     uow.blocks
   )
@@ -72,7 +70,7 @@ async def get_or_create_descriptor(
 
 
 async def record_candidate(
-  behavior: type[Resolver],
+  behavior: ResolverType,
   block_id: BlockID,
 ) -> CandidateWriteResult:
   async with graph_uow() as uow:
@@ -96,7 +94,7 @@ async def record_candidate(
 
 
 async def candidate_seed_ids(
-  behavior: type[Resolver],
+  behavior: ResolverType,
   limit: int,
 ) -> tuple[BlockID, ...]:
   if limit <= 0:
@@ -109,27 +107,14 @@ async def candidate_seed_ids(
     )
 
 
-async def recent_block_ids(limit: int) -> tuple[BlockID, ...]:
+async def _block_ids(limit: int, *, random: bool) -> tuple[BlockID, ...]:
   if limit <= 0:
     return ()
-  behavior_types = tuple(
-    resolver_cls.__rsotype__ for resolver_cls in behavior_resolver_classes()
-  )
   async with graph_uow() as uow:
     return await uow.blocks.select_ids(
-      limit, exclude_resolvers=behavior_types, random_order=False
-    )
-
-
-async def random_block_ids(limit: int) -> tuple[BlockID, ...]:
-  if limit <= 0:
-    return ()
-  behavior_types = tuple(
-    resolver_cls.__rsotype__ for resolver_cls in behavior_resolver_classes()
-  )
-  async with graph_uow() as uow:
-    return await uow.blocks.select_ids(
-      limit, exclude_resolvers=behavior_types, random_order=True
+      limit,
+      exclude_resolvers=tuple(behavior_resolvers()),
+      random_order=random,
     )
 
 
@@ -154,32 +139,58 @@ def merge_seed_categories(
   *categories: typing.Collection[BlockID],
 ) -> tuple[BlockID, ...]:
   """Reserve one position per non-empty category, then fill in priority order."""
-  result: list[BlockID] = []
-  normalized = [tuple(dict.fromkeys(category)) for category in categories]
-  for category in normalized:
-    if category and category[0] not in result:
-      result.append(category[0])
-      if len(result) == max_seeds:
-        return tuple(result)
-  for category in normalized:
-    for block_id in category[1:]:
-      if block_id not in result:
-        result.append(block_id)
-        if len(result) == max_seeds:
-          return tuple(result)
-  return tuple(result)
+  groups = [tuple(dict.fromkeys(group)) for group in categories if group]
+  first = [group[0] for group in groups]
+  rest = [item for group in groups for item in group[1:]]
+  return tuple(dict.fromkeys(first + rest))[:max_seeds]
+
+
+async def select_seeds(
+  behavior: ResolverType,
+  limit: int,
+  logger: logging.Logger,
+  signals: typing.Callable[[int], typing.Awaitable[tuple[BlockID, ...] | None]]
+  | None = None,
+) -> tuple[BlockID, ...]:
+  candidates = await candidate_seed_ids(behavior, limit)
+  priority = await signals(limit) if signals else None
+  recent = await _block_ids(limit, random=False)
+  middle = (
+    merge_seed_categories(limit, priority, recent) if priority is not None else recent
+  )
+  random = await _block_ids(limit, random=True)
+  seeds = merge_seed_categories(limit, candidates, middle, random)
+  logger.info(
+    "organization.seeds.selected",
+    extra={
+      "behavior": behavior,
+      "max_seeds": limit,
+      "candidate_count": len(candidates),
+      "strong_count" if priority is not None else "recent_count": len(middle),
+      "random_count": len(random),
+      "seed_block_ids": seeds,
+    },
+  )
+  return seeds
+
+
+type AgentConfig = BehaviorAgentConfig | RuminationConfig
+
+
+async def _agent_id(config_key: str, config_type: type[AgentConfig]) -> int | None:
+  config = await DeploymentConfigService.get(config_key)
+  if config is None:
+    return None
+  if not isinstance(config, config_type):
+    raise TypeError(f"Organization config {config_key!r} returned the wrong model")
+  return config.agent
 
 
 async def configured_agent_available(
-  config_key: str,
-  config_type: type[pydantic.BaseModel],
+  config_key: str, config_type: type[AgentConfig]
 ) -> bool:
-  config = await DeploymentConfigService.get(config_key)
-  if config is None:
-    return False
-  if not isinstance(config, config_type):
-    raise TypeError(f"Organization config {config_key!r} returned the wrong model")
-  return await AgentManager.can_execute(typing.cast(typing.Any, config).agent, "text")
+  agent = await _agent_id(config_key, config_type)
+  return agent is not None and await AgentManager.can_execute(agent, "text")
 
 
 @contextmanager
@@ -209,17 +220,14 @@ def continue_after_seed_failure(
 
 async def run_configured_agent(
   config_key: str,
-  config_type: type[pydantic.BaseModel],
+  config_type: type[AgentConfig],
   message: UserMessage,
 ) -> None:
-  config = await DeploymentConfigService.get(config_key)
-  if config is None:
+  agent_id = await _agent_id(config_key, config_type)
+  if agent_id is None:
     raise OrganizationNotConfiguredError(
       f"Organization behavior {config_key!r} is not configured"
     )
-  if not isinstance(config, config_type):
-    raise TypeError(f"Organization config {config_key!r} returned the wrong model")
-  agent_id = typing.cast(typing.Any, config).agent
   try:
     thread = await AgentManager.run(agent_id, message)
   except AgentNotFoundError as error:
@@ -271,7 +279,7 @@ async def build_seed_message(
   if text is None or not text.strip():
     return None
 
-  relation_context: list[dict[str, typing.Any]] = []
+  relation_context: list[dict[str, object]] = []
   for relation in relations:
     other_id = relation.to_ if relation.from_ == seed_id else relation.from_
     other = neighbors.get(other_id)
@@ -361,3 +369,73 @@ def _relation_id(relation: RelationModel) -> RelationID:
   if relation.id is None:  # pragma: no cover - persisted Relation invariant
     raise RuntimeError("Persisted Relation has no ID")
   return relation.id
+
+
+class Exploration:
+  """Shared execution for the six built-in bounded-context judgments."""
+
+  __rsotype__: ResolverType
+  config_key: str
+  label: str
+  request: str
+  organization_description: str
+  judgment_contract: tuple[str, ...]
+
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...] | None:
+    return None
+
+  async def get_text(
+    self,
+    *,
+    context: typing.Literal["default", "lexical"] = "default",
+    refresh: bool = False,
+    materialize_missing: bool = True,
+  ) -> str:
+    return self.organization_description
+
+  async def get_label(self, *, refresh: bool = False) -> str:
+    return self.label
+
+  @classmethod
+  async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult:
+    return await record_candidate(cls.__rsotype__, block_id)
+
+  @classmethod
+  async def can_run_automatic(cls) -> bool:
+    return await configured_agent_available(cls.config_key, BehaviorAgentConfig)
+
+  @classmethod
+  async def run_automatic(cls, max_seeds: int) -> None:
+    logger = get_logger().getChild(cls.__module__)
+    for seed in await select_seeds(cls.__rsotype__, max_seeds, logger, cls._signals):
+      with continue_after_seed_failure(logger, cls.__rsotype__, seed):
+        message = await build_seed_message(cls.request, cls.judgment_contract, seed)
+        if message is None:
+          outcome, reason = "unresolved", "text_unavailable"
+        else:
+          await run_configured_agent(cls.config_key, BehaviorAgentConfig, message)
+          outcome, reason = "considered", "agent_completed"
+        logger.info(
+          "organization.seed.considered",
+          extra={
+            "behavior": cls.__rsotype__,
+            "seed_block_ids": (seed,),
+            "outcome": outcome,
+            "reason": reason,
+          },
+        )
+
+
+async def has_directed_path(
+  start: BlockID, target: BlockID, content: str, uow: GraphUnitOfWork
+) -> bool:
+  frontier = {start}
+  visited = {start}
+  while frontier:
+    rows = await uow.relations.get_outgoing_many(frontier, content=content)
+    frontier = {row.to_ for row in rows} - visited
+    if target in frontier:
+      return True
+    visited.update(frontier)
+  return False

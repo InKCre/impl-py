@@ -257,16 +257,21 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   if tables != tuple(sorted(APPLICATION_TABLES)):
     problems.append("protocol_tables")
 
+  def check_acl(
+    kind: str, grants: dict[tuple[str, str], set[str]], name: str, expected: set[str]
+  ) -> None:
+    if grants.get((name, AUTHENTICATED_ROLE)) != expected:
+      problems.append(f"{kind}_acl:{name}")
+    for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
+      if grants.get((name, denied)):
+        problems.append(f"{kind}_acl:{name}:{denied}")
+
   table_acls = _relation_acl_rows(cursor, "r")
   for table_name in APPLICATION_TABLES:
     expected_privileges = (
       EXTENSIONS_TABLE_PRIVILEGES if table_name == "extensions" else TABLE_PRIVILEGES
     )
-    if table_acls.get((table_name, AUTHENTICATED_ROLE), set()) != expected_privileges:
-      problems.append(f"table_acl:{table_name}")
-    for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if table_acls.get((table_name, denied)):
-        problems.append(f"table_acl:{table_name}:{denied}")
+    check_acl("table", table_acls, table_name, expected_privileges)
   if _extension_update_column_acl(cursor, AUTHENTICATED_ROLE) != EXTENSIONS_UPDATE_COLUMNS:
     problems.append("column_acl:extensions:update")
   if (
@@ -289,11 +294,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   )
   sequence_names = [row[0] for row in cursor.fetchall()]
   for sequence_name in sequence_names:
-    if sequence_acls.get((sequence_name, AUTHENTICATED_ROLE), set()) != SEQUENCE_PRIVILEGES:
-      problems.append(f"sequence_acl:{sequence_name}")
-    for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if sequence_acls.get((sequence_name, denied)):
-        problems.append(f"sequence_acl:{sequence_name}:{denied}")
+    check_acl("sequence", sequence_acls, sequence_name, SEQUENCE_PRIVILEGES)
 
   protocol_functions = _function_acl_rows(cursor, PROTOCOL_SCHEMA)
   cursor.execute(
@@ -342,11 +343,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   elif actual_function_signatures != expected_function_signatures:
     problems.append("protocol_function_signatures")
   for function_name in protocol_function_names:
-    if protocol_functions.get((function_name, AUTHENTICATED_ROLE)) != {"EXECUTE"}:
-      problems.append(f"function_acl:{function_name}")
-    for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if protocol_functions.get((function_name, denied)):
-        problems.append(f"function_acl:{function_name}:{denied}")
+    check_acl("function", protocol_functions, function_name, {"EXECUTE"})
 
   cursor.execute(
     """
@@ -363,11 +360,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
 
   internal_functions = _function_acl_rows(cursor, INTERNAL_SCHEMA)
   for function_name in ("check_jwt", "update_updated_at_column"):
-    if internal_functions.get((function_name, AUTHENTICATED_ROLE)) != {"EXECUTE"}:
-      problems.append(f"internal_function_acl:{function_name}")
-    for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if internal_functions.get((function_name, denied)):
-        problems.append(f"internal_function_acl:{function_name}:{denied}")
+    check_acl("internal_function", internal_functions, function_name, {"EXECUTE"})
 
   cursor.execute(
     """
@@ -417,11 +410,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
     ("S", SEQUENCE_PRIVILEGES),
     ("f", {"EXECUTE"}),
   ):
-    if defaults.get((object_type, AUTHENTICATED_ROLE), set()) != required:
-      problems.append(f"default_acl:{object_type}")
-    for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if defaults.get((object_type, denied)):
-        problems.append(f"default_acl:{object_type}:{denied}")
+    check_acl("default", defaults, object_type, required)
 
   return {
     "status": "ok" if not problems else "error",
@@ -432,54 +421,49 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
 def _catalog_component(cursor) -> dict[str, Any]:
   problems: list[str] = []
 
-  for profile in BUILTIN_AI_DIALECTS:
+  def check(table: str, identity: str | int, **expected: object) -> None:
+    columns = sql.SQL(", ").join(sql.Identifier(key) for key in expected)
     cursor.execute(
-      sql.SQL("SELECT description, config_schema FROM {}.ai_dialects WHERE id = %s").format(
-        sql.Identifier(PROTOCOL_SCHEMA)
+      sql.SQL("SELECT {} FROM {}.{} WHERE id = %s").format(
+        columns, sql.Identifier(PROTOCOL_SCHEMA), sql.Identifier(table)
       ),
-      (profile.id,),
+      (identity,),
     )
-    if cursor.fetchone() != (profile.description, profile.config_schema):
-      problems.append(f"ai_dialects:{profile.id}")
+    if cursor.fetchone() != tuple(expected.values()):
+      label = "storage" if table == "storages" else table
+      problems.append(f"{label}:{identity}")
 
-  for profile in BUILTIN_STORAGE_TYPES:
-    cursor.execute(
-      sql.SQL(
-        "SELECT description, config_schema, writable FROM {}.storage_types WHERE id = %s"
-      ).format(sql.Identifier(PROTOCOL_SCHEMA)),
-      (profile.id,),
+  for dialect in BUILTIN_AI_DIALECTS:
+    check(
+      "ai_dialects",
+      dialect.id,
+      description=dialect.description,
+      config_schema=dialect.config_schema,
     )
-    if cursor.fetchone() != (
-      profile.description,
-      profile.config_schema,
-      profile.writable,
-    ):
-      problems.append(f"storage_types:{profile.id}")
-
-  for profile in BUILTIN_JOB_TYPES:
-    cursor.execute(
-      sql.SQL(
-        "SELECT description, parameters_schema, default_timeout_seconds "
-        "FROM {}.job_types WHERE id = %s"
-      ).format(sql.Identifier(PROTOCOL_SCHEMA)),
-      (profile.id,),
+  for kind in BUILTIN_STORAGE_TYPES:
+    check(
+      "storage_types",
+      kind.id,
+      description=kind.description,
+      config_schema=kind.config_schema,
+      writable=kind.writable,
     )
-    if cursor.fetchone() != (
-      profile.description,
-      profile.parameters_schema,
-      profile.default_timeout_seconds,
-    ):
-      problems.append(f"job_types:{profile.id}")
-
+  for job in BUILTIN_JOB_TYPES:
+    check(
+      "job_types",
+      job.id,
+      description=job.description,
+      parameters_schema=job.parameters_schema,
+      default_timeout_seconds=job.default_timeout_seconds,
+    )
   for storage in BUILTIN_STORAGES:
-    cursor.execute(
-      sql.SQL("SELECT type, nickname, config FROM {}.storages WHERE id = %s").format(
-        sql.Identifier(PROTOCOL_SCHEMA)
-      ),
-      (storage.id,),
+    check(
+      "storages",
+      storage.id,
+      type=storage.type,
+      nickname=storage.nickname,
+      config=storage.config,
     )
-    if cursor.fetchone() != (storage.type, storage.nickname, storage.config):
-      problems.append(f"storage:{storage.id}")
 
   return {
     "status": "ok" if not problems else "error",

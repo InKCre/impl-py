@@ -1,3 +1,9 @@
+"""Twitter facts. Keep the V1 field sets fixed for existing archive readers.
+
+Add native-only fields to TwitterUser, TwitterMedia or TwitterPost, including
+specialized nested types. The x-monkey adapter projects back to V1.
+"""
+
 from __future__ import annotations
 
 import datetime
@@ -46,7 +52,7 @@ Range = Annotated[
 Rect = Annotated[tuple[Count, Count, Count, Count], pydantic.Field(strict=False)]
 
 
-class _TwitterModel(pydantic.BaseModel):
+class TwitterFieldsV1(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
   @pydantic.field_validator("*")
@@ -57,31 +63,31 @@ class _TwitterModel(pydantic.BaseModel):
     return value
 
 
-class UrlEntity(_TwitterModel):
+class UrlEntity(TwitterFieldsV1):
   type: Literal["url"]
   range: Range
   expanded: str
 
 
-class MentionEntity(_TwitterModel):
+class MentionEntity(TwitterFieldsV1):
   type: Literal["mention"]
   range: Range
   userId: TwitterID
 
 
-class HashtagEntity(_TwitterModel):
+class HashtagEntity(TwitterFieldsV1):
   type: Literal["hashtag"]
   range: Range
 
 
-class CashtagEntity(_TwitterModel):
+class CashtagEntity(TwitterFieldsV1):
   type: Literal["cashtag"]
   range: Range
   name: str | None = None
   ticker: str | None = None
 
 
-class TimestampEntity(_TwitterModel):
+class TimestampEntity(TwitterFieldsV1):
   type: Literal["timestamp"]
   range: Range
 
@@ -92,19 +98,19 @@ Entity = Annotated[
 ]
 
 
-class TextStyle(_TwitterModel):
+class TextStyle(TwitterFieldsV1):
   range: Range
   styles: list[str] = pydantic.Field(min_length=1)
 
 
-class RichText(_TwitterModel):
+class RichText(TwitterFieldsV1):
   text: str
   visible: Range | None = None
   entities: list[Entity] | None = pydantic.Field(default=None, min_length=1)
   styles: list[TextStyle] | None = pydantic.Field(default=None, min_length=1)
 
 
-class UserCounts(_TwitterModel):
+class UserCounts(TwitterFieldsV1):
   followers: Count | None = None
   following: Count | None = None
   posts: Count | None = None
@@ -112,7 +118,7 @@ class UserCounts(_TwitterModel):
   likes: Count | None = None
 
 
-class UserCountsObservedAt(_TwitterModel):
+class UserCountsObservedAt(TwitterFieldsV1):
   followers: ObservedAt | None = None
   following: ObservedAt | None = None
   posts: ObservedAt | None = None
@@ -120,7 +126,7 @@ class UserCountsObservedAt(_TwitterModel):
   likes: ObservedAt | None = None
 
 
-class Affiliation(_TwitterModel):
+class Affiliation(TwitterFieldsV1):
   name: str
   url: str | None = None
   badgeUrl: str | None = None
@@ -128,17 +134,17 @@ class Affiliation(_TwitterModel):
   ownerId: TwitterID | None = None
 
 
-class Verification(_TwitterModel):
+class Verification(TwitterFieldsV1):
   blue: bool | None = None
   type: str | None = None
 
 
-class Professional(_TwitterModel):
+class Professional(TwitterFieldsV1):
   type: str | None = None
   categories: list[str] | None = pydantic.Field(default=None, min_length=1)
 
 
-class TwitterUser(_TwitterModel):
+class UserFieldsV1(TwitterFieldsV1):
   id: TwitterID
   handle: str
   name: str
@@ -162,23 +168,23 @@ class TwitterUser(_TwitterModel):
   countsObservedAt: UserCountsObservedAt | None = None
 
 
-class VideoVariant(_TwitterModel):
+class VideoVariant(TwitterFieldsV1):
   url: str
   type: str
   bitrate: Count | None = None
 
 
-class MediaTag(_TwitterModel):
+class MediaTag(TwitterFieldsV1):
   userId: TwitterID
   handle: str | None = None
 
 
-class Video(_TwitterModel):
+class Video(TwitterFieldsV1):
   durationMs: Count | None = None
   variants: list[VideoVariant] = pydantic.Field(min_length=1)
 
 
-class TwitterMedia(_TwitterModel):
+class MediaFieldsV1(TwitterFieldsV1):
   id: TwitterID
   type: Literal["photo", "video", "gif"]
   url: str
@@ -198,32 +204,32 @@ class TwitterMedia(_TwitterModel):
   link: str | None = None
 
 
-class PollChoice(_TwitterModel):
+class PollChoice(TwitterFieldsV1):
   label: str
   count: Count | None = None
 
 
-class Poll(_TwitterModel):
+class Poll(TwitterFieldsV1):
   choices: list[PollChoice] = pydantic.Field(min_length=2)
   endsAt: Instant | None = None
   final: bool | None = None
   updatedAt: Instant | None = None
 
 
-class CardImage(_TwitterModel):
+class CardImage(TwitterFieldsV1):
   url: str
   width: Count | None = None
   height: Count | None = None
   alt: str | None = None
 
 
-class CardPlayer(_TwitterModel):
+class CardPlayer(TwitterFieldsV1):
   url: str
   width: Count | None = None
   height: Count | None = None
 
 
-class Card(_TwitterModel):
+class Card(TwitterFieldsV1):
   type: str
   url: str
   title: str | None = None
@@ -237,7 +243,7 @@ class Card(_TwitterModel):
   extra: dict[str, str | bool] | None = None
 
 
-class ArticleBlock(_TwitterModel):
+class ArticleBlock(TwitterFieldsV1):
   type: str
   text: str
   styles: list[Annotated[tuple[Count, Count, str], pydantic.Field(strict=False)]] | None = (
@@ -249,12 +255,12 @@ class ArticleBlock(_TwitterModel):
   data: dict[str, pydantic.JsonValue] | None = None
 
 
-class ArticleEntity(_TwitterModel):
+class ArticleEntity(TwitterFieldsV1):
   type: str
   data: dict[str, pydantic.JsonValue]
 
 
-class Article(_TwitterModel):
+class Article(TwitterFieldsV1):
   id: TwitterID
   title: str
   preview: str | None = None
@@ -266,7 +272,7 @@ class Article(_TwitterModel):
   mediaIds: list[TwitterID] | None = pydantic.Field(default=None, min_length=1)
 
 
-class Place(_TwitterModel):
+class Place(TwitterFieldsV1):
   id: str
   name: str | None = None
   fullName: str | None = None
@@ -278,7 +284,7 @@ class Place(_TwitterModel):
   ) = None
 
 
-class PostCounts(_TwitterModel):
+class PostCounts(TwitterFieldsV1):
   replies: Count | None = None
   reposts: Count | None = None
   quotes: Count | None = None
@@ -287,7 +293,7 @@ class PostCounts(_TwitterModel):
   views: Count | None = None
 
 
-class PostCountsObservedAt(_TwitterModel):
+class PostCountsObservedAt(TwitterFieldsV1):
   replies: ObservedAt | None = None
   reposts: ObservedAt | None = None
   quotes: ObservedAt | None = None
@@ -296,20 +302,20 @@ class PostCountsObservedAt(_TwitterModel):
   views: ObservedAt | None = None
 
 
-class ReplyTo(_TwitterModel):
+class ReplyTo(TwitterFieldsV1):
   postId: TwitterID
   userId: TwitterID | None = None
   handle: str | None = None
   tombstone: str | None = pydantic.Field(default=None, min_length=1)
 
 
-class Quote(_TwitterModel):
+class Quote(TwitterFieldsV1):
   postId: TwitterID
   url: str | None = None
   tombstone: str | None = pydantic.Field(default=None, min_length=1)
 
 
-class CommunityNote(_TwitterModel):
+class CommunityNote(TwitterFieldsV1):
   id: TwitterID | None = None
   title: str | None = None
   text: RichText
@@ -317,22 +323,22 @@ class CommunityNote(_TwitterModel):
   url: str | None = None
 
 
-class ContentWarning(_TwitterModel):
+class ContentWarning(TwitterFieldsV1):
   title: str
   text: str | None = None
 
 
-class Community(_TwitterModel):
+class Community(TwitterFieldsV1):
   id: TwitterID
   name: str | None = None
 
 
-class AIGenerated(_TwitterModel):
+class AIGenerated(TwitterFieldsV1):
   media: bool
   source: str
 
 
-class TwitterPost(_TwitterModel):
+class PostFieldsV1(TwitterFieldsV1):
   id: TwitterID
   authorId: TwitterID
   createdAt: Instant
@@ -359,13 +365,25 @@ class TwitterPost(_TwitterModel):
   aiGenerated: AIGenerated | None = None
 
 
-class TwitterIdentity(_TwitterModel):
+class TwitterUser(UserFieldsV1):
+  pass
+
+
+class TwitterMedia(MediaFieldsV1):
+  pass
+
+
+class TwitterPost(PostFieldsV1):
+  pass
+
+
+class TwitterIdentity(TwitterFieldsV1):
   """A known native identity without captured entity content."""
 
   id: TwitterID
 
 
-class TwitterBatch(_TwitterModel):
+class TwitterBatch(TwitterFieldsV1):
   """Facts captured for one common reconcile operation; transport limits stay outside."""
 
   users: list[TwitterUser] = pydantic.Field(default_factory=list)

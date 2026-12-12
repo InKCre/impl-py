@@ -1,7 +1,7 @@
 import click
 
-from ..command import Group, Invocation, common, input_options, load_input, segment
-from ..schema import nested, request_schema
+from ..command import Group, Invocation, common, create_command, input_options, load_input, segment
+from ..schema import request_schema
 
 
 @click.group(cls=Group)
@@ -34,30 +34,8 @@ def get(inv: Invocation, sink_id):
     inv.show(inv.send("GET", f"/sinks/{sink_id}"))
 
 
-@sink.command()
-@click.option("--type", "type_id", required=True)
-@input_options
-@common
-@click.pass_obj
-def create(inv: Invocation, type_id, schema, input_file, input_json):
-    """创建 Sink；JSON 包含 nickname 与该 type 的 config。"""
-    if schema:
-        owner = inv.send("GET", "/sink-types/" + segment(type_id))
-        return inv.show(
-            nested(
-                request_schema(inv.client, "/sinks", "POST", omit=("type",)),
-                "config",
-                owner["config_schema"],
-            )
-        )
-    inv.show(
-        inv.send(
-            "POST",
-            "/sinks",
-            body={**load_input(input_file, input_json), "type": type_id},
-            selectors={"type": "--type"},
-        )
-    )
+create = create_command("sink", "创建 Sink；JSON 包含 nickname 与该 type 的 config。")
+sink.add_command(create)
 
 
 @click.group(cls=Group)

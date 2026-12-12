@@ -7,46 +7,52 @@ import typing
 
 import fastapi
 import jsonschema  # pyrefly: ignore[untyped-import]
+import pydantic
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
   CallToolResult,
+  ContentBlock,
   EmbeddedResource,
   ResourceLink,
   TextContent,
   TextResourceContents,
   ToolAnnotations,
 )
-import pydantic
 from starlette.routing import Mount
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
-from inkcre_core.business.job import JobManager, UnknownJobTypeError
-from inkcre_core.business.info_base.services import BlockService, get_entity_records
+from inkcre_core.business.info_base import InfoBaseManager
+from inkcre_core.business.info_base.main import RetrievalResult
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
   UnknownResolverMethodError,
   UnsupportedResolverCapability,
 )
+from inkcre_core.business.info_base.services import BlockService, get_entity_records
+from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection, PathFound
-from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
-from inkcre_core.schemas.sink import SinkModel
-from inkcre_core.schemas.job import JobStatus
-from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceJobParameters
-from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.job import JobStatus
+from inkcre_core.schemas.lexical_retrieval import (
+  LexicalEvidence,
+  LexicalMaintenanceJobParameters,
+  LexicalRetrievalResult,
+)
+from inkcre_core.schemas.sink import SinkModel
 
 from .base import SinkBase
-from .contracts import ContentMode, LexicalSourceScope, RetrievalMode, ResolverMethodCall
+from .contracts import ContentMode, LexicalSourceScope, ResolverMethodCall, RetrievalMode
 from .discovery import DiscoveryCollection, discover
 from .pagination import page_after, page_result
 from .projection import (
   INLINE_BUDGET,
+  UriFactory,
   block_preview,
   content_uri,
   decode_json,
@@ -57,7 +63,7 @@ from .projection import (
   resolver_method_uri,
   select_value,
 )
-from .skill import InkCreSkillsExtension, SKILL_CONTENT, SKILL_URI
+from .skill import SKILL_CONTENT, SKILL_URI, InkCreSkillsExtension
 from .system_resources import (
   LEXICAL_JOB_TYPES,
   BigIntID,
@@ -72,6 +78,24 @@ from .system_resources import (
 logger = logging.getLogger(__name__)
 
 
+class _LexicalEvidence(typing.TypedDict):
+  mode: typing.Literal["lexical"]
+  rank: float
+  kind: LexicalEvidence
+  excerpt: str
+
+
+class _SemanticEvidence(typing.TypedDict):
+  mode: typing.Literal["semantic"]
+  score: float
+
+
+class _Candidate(typing.TypedDict):
+  entity: str
+  evidence: list[_LexicalEvidence | _SemanticEvidence]
+  label: typing.NotRequired[str | None]
+
+
 class MCPSinkConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -79,11 +103,11 @@ class MCPSinkConfig(pydantic.BaseModel):
 
 
 class _BearerPAT:
-  def __init__(self, app: typing.Any, get_pat: typing.Callable[[], str]) -> None:
+  def __init__(self, app: ASGIApp, get_pat: typing.Callable[[], str]) -> None:
     self.app = app
     self.get_pat = get_pat
 
-  async def __call__(self, scope: dict, receive: typing.Any, send: typing.Any) -> None:
+  async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
     if scope["type"] != "http":
       await self.app(scope, receive, send)
       return
@@ -106,13 +130,13 @@ class _BearerPAT:
     await self.app(scope, receive, send)
 
 
-def _error(code: str, message: str) -> dict[str, typing.Any]:
+def _error(code: str, message: str) -> dict[str, object]:
   return {"error": {"code": code, "message": message}}
 
 
 def _tool_result(
-  payload: dict[str, typing.Any],
-  content: list[typing.Any] | None = None,
+  payload: dict[str, object],
+  content: list[ContentBlock] | None = None,
   *,
   is_error: bool = False,
 ) -> CallToolResult:
@@ -141,8 +165,8 @@ def _read_annotations(*, may_materialize: bool = False) -> ToolAnnotations:
 async def _invoke_resolver_value(
   block_id: int,
   method_name: str,
-  arguments: dict[str, typing.Any],
-) -> typing.Any:
+  arguments: dict[str, object],
+) -> object:
   block = await BlockService.get(block_id)
   if block is None:
     raise ValueError("Block does not exist")
@@ -150,15 +174,9 @@ async def _invoke_resolver_value(
 
 
 def _content_delivery(
-  value: typing.Any,
-  projected: typing.Any,
-  resources: list[dict[str, typing.Any]],
-  uri_factory: typing.Callable[
-    [typing.Literal["text", "blob"], tuple[str | int, ...]], str
-  ],
-  *,
-  title: str,
-) -> tuple[typing.Any, list[typing.Any], str]:
+  value: object, uri_factory: UriFactory, *, title: str
+) -> tuple[pydantic.JsonValue, list[ContentBlock], str]:
+  projected, resources = project_value(value, uri_factory=uri_factory)
   encoded = (
     value
     if isinstance(value, bytes)
@@ -166,7 +184,7 @@ def _content_delivery(
     if isinstance(value, str)
     else json.dumps(projected, ensure_ascii=False).encode()
   )
-  content_blocks: list[typing.Any] = []
+  content_blocks: list[ContentBlock] = []
   if not isinstance(value, bytes) and len(encoded) <= INLINE_BUDGET:
     root_uri = uri_factory("text", ())
     content_blocks.append(
@@ -182,7 +200,8 @@ def _content_delivery(
     kind = "blob" if isinstance(value, bytes) else "text"
     root_uri = uri_factory(kind, ())
     content_blocks.append(ResourceLink(name=title, uri=root_uri, size=len(encoded)))
-    projected = {"resource": root_uri, "size": len(encoded)}
+    reference: dict[str, pydantic.JsonValue] = {"resource": root_uri, "size": len(encoded)}
+    projected = reference
   for resource in resources:
     if resource["uri"] == root_uri:
       continue
@@ -195,6 +214,87 @@ def _content_delivery(
       )
     )
   return projected, content_blocks, root_uri
+
+
+async def _query_source(
+  scope: LexicalSourceScope, query: str, limit: int
+) -> dict[str, object]:
+  source = f"block:{scope.block}"
+  try:
+    block = await BlockService.get(scope.block)
+    if block is None:
+      return {"source": source, **_error("not_found", "Source anchor does not exist")}
+    return await ResolverManager.invoke_external_method(
+      block,
+      SOURCE_SEARCH_METHOD,
+      {**scope.options, "query": query, "limit": limit},
+      require_text_query=True,
+    )
+  except UnknownResolverMethodError:
+    return {"source": source, **_error("unavailable", "Text search is unavailable")}
+  except pydantic.ValidationError:
+    return {"source": source, **_error("invalid_arguments", "Invalid Source options")}
+  except SourceSearchError as error:
+    return {"source": source, **_error(error.code, str(error))}
+  except Exception:
+    return {"source": source, **_error("failed", "Source search failed")}
+
+
+async def _query_results(
+  outcomes: dict[RetrievalMode, RetrievalResult | BaseException],
+  filters: BlockQueryFilters | None,
+) -> dict[str, object]:
+  entities: dict[str, _Candidate] = {}
+  mode_errors: list[dict[str, str]] = []
+  empty_local_lexical = False
+  for mode, result in outcomes.items():
+    if isinstance(result, BaseException):
+      mode_errors.append({"mode": mode, "message": str(result)})
+      continue
+    if isinstance(result, LexicalRetrievalResult):
+      empty_local_lexical = not result.matches
+      for match in result.matches:
+        ref = f"block:{match.block.id}"
+        entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
+        entity["label"] = match.label
+        entity["evidence"].append(
+          {
+            "mode": "lexical",
+            "rank": match.rank,
+            "kind": match.evidence,
+            "excerpt": match.excerpt,
+          }
+        )
+    else:
+      for match in result.matches:
+        ref = f"{match.type}:{match.entity.id}"
+        entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
+        entity["evidence"].append({"mode": "semantic", "score": match.score})
+        if "label" not in entity:
+          entity["label"] = None
+          try:
+            if match.type == "block":
+              entity["label"] = await ResolverManager.get(match.entity).get_label()
+            else:
+              relation = match.entity
+              entity["label"] = (
+                f"block:{relation.from_} → {relation.content[:160]} → block:{relation.to_}"
+              )
+          except Exception:
+            # A missing preview must not discard a ranked reference.
+            logger.warning("MCP candidate label unavailable: %s", ref, exc_info=True)
+  payload: dict[str, object] = {
+    "results": list(entities.values()),
+    "mode_errors": mode_errors,
+  }
+  if empty_local_lexical:
+    try:
+      coverage = await LexicalRetrievalManager.projection_coverage(filters)
+      payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
+    except Exception:
+      logger.exception("MCP lexical index coverage unavailable")
+      payload["lexical_index_coverage"] = None
+  return payload
 
 
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
@@ -251,7 +351,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       raise
     mount = Mount(
       f"/sinks/{sink_id}",
-      app=typing.cast(typing.Any, _BearerPAT(child, lambda: self.config.pat)),
+      app=_BearerPAT(child, lambda: self.config.pat),
       name=f"sink-{sink_id}-mcp",
     )
     app.router.routes.append(mount)
@@ -384,92 +484,14 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           ),
           is_error=True,
         )
-      info_base_modes = tuple(dict.fromkeys(modes)) if include_info_base else ()
-
-      async def run(mode: RetrievalMode) -> tuple[RetrievalMode, typing.Any]:
-        if mode == "lexical":
-          return mode, await LexicalRetrievalManager.retrieve(query, limit, filters=filters)
-        return mode, await SemanticRetrievalManager.retrieve(
-          query,
-          options=VectorRetrievalOptions(limit=limit, filters=filters),
-        )
-
-      async def run_source(scope: LexicalSourceScope) -> dict[str, typing.Any]:
-        source = f"block:{scope.block}"
-        try:
-          block = await BlockService.get(scope.block)
-          if block is None:
-            return {"source": source, **_error("not_found", "Source anchor does not exist")}
-          return await ResolverManager.invoke_external_method(
-            block,
-            SOURCE_SEARCH_METHOD,
-            {**scope.options, "query": query, "limit": limit},
-            require_text_query=True,
-          )
-        except UnknownResolverMethodError:
-          return {"source": source, **_error("unavailable", "Text search is unavailable")}
-        except pydantic.ValidationError:
-          return {"source": source, **_error("invalid_arguments", "Invalid Source options")}
-        except SourceSearchError as error:
-          return {"source": source, **_error(error.code, str(error))}
-        except Exception:
-          return {"source": source, **_error("failed", "Source search failed")}
 
       outcomes, source_results = await asyncio.gather(
-        asyncio.gather(*(run(mode) for mode in info_base_modes), return_exceptions=True),
-        asyncio.gather(*(run_source(scope) for scope in source_scopes)),
+        InfoBaseManager.retrieve_modes(
+          query, modes if include_info_base else (), limit, filters=filters
+        ),
+        asyncio.gather(*(_query_source(scope, query, limit) for scope in source_scopes)),
       )
-      entities: dict[str, dict[str, typing.Any]] = {}
-      mode_errors: list[dict[str, str]] = []
-      empty_local_lexical = False
-      for mode, outcome in zip(info_base_modes, outcomes, strict=True):
-        if isinstance(outcome, BaseException):
-          mode_errors.append({"mode": mode, "message": str(outcome)})
-          continue
-        _, result = outcome
-        if mode == "lexical":
-          empty_local_lexical = not result.matches
-          for match in result.matches:
-            ref = f"block:{match.block.id}"
-            entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
-            entity["label"] = match.label
-            entity["evidence"].append(
-              {
-                "mode": mode,
-                "rank": match.rank,
-                "kind": match.evidence,
-                "excerpt": match.excerpt,
-              }
-            )
-        else:
-          for match in result.matches:
-            ref = f"{match.type}:{match.entity.id}"
-            entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
-            entity["evidence"].append({"mode": mode, "score": match.score})
-            if "label" not in entity:
-              entity["label"] = None
-              try:
-                if isinstance(match.entity, BlockModel):
-                  entity["label"] = await ResolverManager.get(match.entity).get_label()
-                else:
-                  relation = match.entity
-                  entity["label"] = (
-                    f"block:{relation.from_} → {relation.content[:160]}"
-                    f" → block:{relation.to_}"
-                  )
-              except Exception:
-                logger.warning("MCP candidate label unavailable: %s", ref, exc_info=True)
-      payload: dict[str, typing.Any] = {
-        "results": list(entities.values()),
-        "mode_errors": mode_errors,
-      }
-      if empty_local_lexical:
-        try:
-          coverage = await LexicalRetrievalManager.projection_coverage(filters)
-          payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
-        except Exception:
-          logger.exception("MCP lexical index coverage unavailable")
-          payload["lexical_index_coverage"] = None
+      payload = await _query_results(outcomes, filters)
       if source_scopes:
         payload["source_results"] = source_results
       return _tool_result(payload)
@@ -522,21 +544,15 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     ) -> CallToolResult:
       loaded = {block.id: block for block in (await BlockService.get_many(blocks))}
 
-      async def read(block_id: int) -> tuple[dict[str, typing.Any], list[typing.Any]]:
+      async def read(block_id: int) -> tuple[dict[str, object], list[ContentBlock]]:
         block = loaded.get(block_id)
         if block is None:
           return {"block": block_id, **_error("not_found", "Block does not exist")}, []
         try:
           value = await read_block_value(block, content)
           uri_factory = lambda kind, path: content_uri(block_id, content, kind, path)
-          projected, resources = project_value(
-            value,
-            uri_factory=uri_factory,
-          )
           projected, blocks_content, resource = _content_delivery(
             value,
-            projected,
-            resources,
             uri_factory,
             title=f"Block {block_id} {content} content",
           )
@@ -648,7 +664,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       if not blocks and not resolvers:
         raise ValueError("At least one Block or Resolver is required")
       grouped: dict[str, list[int]] = {}
-      errors: list[dict[str, typing.Any]] = []
+      errors: list[dict[str, object]] = []
       external_reads = []
       if blocks:
         found = {block.id: block for block in (await BlockService.get_many(blocks))}
@@ -699,7 +715,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
             ],
           }
         )
-      payload = {"results": results, "errors": errors}
+      payload: dict[str, object] = {"results": results, "errors": errors}
       if external_reads:
         payload["external_reads"] = external_reads
       return _tool_result(payload)
@@ -720,7 +736,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     ) -> CallToolResult:
       async def invoke(
         index: int, call: ResolverMethodCall
-      ) -> tuple[dict[str, typing.Any], list[typing.Any]]:
+      ) -> tuple[dict[str, object], list[ContentBlock]]:
         block = await BlockService.get(call.block)
         correlation = {"index": index, "block": call.block, "method": call.method}
         if block is None:
@@ -751,7 +767,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           except Exception:
             return {**correlation, **_error("failed", "External method failed")}, []
         try:
-          value = await _invoke_resolver_value(call.block, call.method, call.arguments)
+          value = await ResolverManager.invoke_method(block, call.method, call.arguments)
           uri_factory = lambda kind, path: resolver_method_uri(
             call.block,
             call.method,
@@ -759,14 +775,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
             kind,
             path,
           )
-          projected, resources = project_value(
-            value,
-            uri_factory=uri_factory,
-          )
           projected, content_blocks, resource = _content_delivery(
             value,
-            projected,
-            resources,
             uri_factory,
             title=f"Block {call.block} Resolver method {call.method}",
           )

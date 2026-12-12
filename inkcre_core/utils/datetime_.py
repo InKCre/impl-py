@@ -66,7 +66,7 @@ def get_rfc3339(
   """
   if timestamp:
     return datetime.datetime.fromtimestamp(timestamp).isoformat()
-  elif datetime_obj:
+  if datetime_obj:
     return datetime_obj.isoformat()
 
   raise ValueError("timestamp or datetime_obj must be provided")

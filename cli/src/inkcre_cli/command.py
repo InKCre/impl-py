@@ -10,6 +10,7 @@ from . import connection
 from .errors import CommandError
 from .http import CoreRESTClient
 from .output import Output
+from .schema import nested, request_schema
 
 
 class Command(click.Command):
@@ -180,3 +181,26 @@ def load_input(input_file: Path | None, input_json: str | None) -> dict[str, Any
     else:
         return {}
     return TypeAdapter(dict[str, Any]).validate_json(text)
+
+
+def create_command(kind: Literal["job", "source", "sink"], help_text: str) -> Command:
+    path = f"/{kind}s"
+    field = "parameters" if kind == "job" else "config"
+
+    @click.command("create", cls=Command, help=help_text)
+    @click.option("--type", "type_id", required=True)
+    @input_options
+    @common
+    @click.pass_obj
+    def create(
+        inv: Invocation, type_id: str, schema: bool, input_file: Path | None, input_json: str | None
+    ) -> None:
+        if schema:
+            owner = inv.send("GET", f"/{kind}-types/{segment(type_id)}")
+            body_schema = request_schema(inv.client, path, "POST", omit=("type",))
+            inv.show(nested(body_schema, field, owner[f"{field}_schema"]))
+            return
+        body = {**load_input(input_file, input_json), "type": type_id}
+        inv.show(inv.send("POST", path, body=body, selectors={"type": "--type"}))
+
+    return create

@@ -212,6 +212,12 @@ class ExtensionHost:
     self._environment_application_pending = False
     self.pause_peer_execution: typing.Callable[[], typing.Awaitable[None]] | None = None
 
+  def _require_active_environment(self) -> None:
+    if self._environment_application_pending:
+      raise ExtensionStateConflictError(
+        "The Peer is paused while its Python environment is being applied"
+      )
+
   async def list(self) -> tuple[InstalledExtension, ...]:
     return await self.store.list()
 
@@ -224,15 +230,14 @@ class ExtensionHost:
 
   async def status(
     self,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     extension: str | None = None,
   ) -> ExtensionPeerStatus:
     if extension is not None:
       validate_coordinate(extension)
-    names = (extension,) if extension is not None else None
     shared = await self.store.list()
-    if names is not None:
-      shared = tuple(row for row in shared if row.name == names[0])
+    if extension is not None:
+      shared = tuple(row for row in shared if row.name == extension)
     participations = {
       row.name: row for row in await self.store.list_participations(peer_id)
     }
@@ -296,7 +301,7 @@ class ExtensionHost:
     request = PeerProtocolRequest(body=command.model_dump(mode="json", exclude_unset=True))
     result = await PeerManager.delegate(
       EXTENSION_MANAGEMENT_CAPABILITY,
-      typing.cast(typing.Any, request.model_dump(mode="json", exclude_unset=True)),
+      request.model_dump(mode="json", exclude_unset=True),
       route_to_peer=route_to_peer,
     )
     try:
@@ -346,7 +351,7 @@ class ExtensionHost:
     *,
     allow_yanked: bool,
     release_client: ReleaseResolver,
-  ):
+  ) -> ExtensionReleaseDescriptor:
     release = release_client.get(name, version)
     if release.state is ReleaseState.yanked and allow_yanked:
       LOGGER.warning("Using yanked exact Release %s@%s", name, version)
@@ -362,7 +367,7 @@ class ExtensionHost:
     distribution: str,
     version: str,
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     source_repository: str | None | EllipsisType = ...,
   ) -> ExtensionParticipation:
     async with self._runtime_lock:
@@ -376,13 +381,10 @@ class ExtensionHost:
     distribution: str,
     version: str,
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     source_repository: str | None | EllipsisType,
   ) -> ExtensionParticipation:
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
+    self._require_active_environment()
     validate_coordinate(name, version)
     if distribution != "python":
       raise ExtensionCompatibilityError(
@@ -501,12 +503,9 @@ class ExtensionHost:
         "Installed Distribution differs from the exact Release association"
       )
 
-  async def uninstall(self, name: str, *, peer_id: typing.Any) -> None:
+  async def uninstall(self, name: str, *, peer_id: PeerRef) -> None:
     validate_coordinate(name)
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
+    self._require_active_environment()
     if name in self.running:
       raise ExtensionStateConflictError(f"Cannot uninstall running Extension {name}")
     await self.store.remove_participation(peer_id, name)
@@ -515,13 +514,10 @@ class ExtensionHost:
     except ExtensionStateConflictError:
       return
 
-  async def unselect(self, name: str, *, peer_id: typing.Any) -> None:
+  async def unselect(self, name: str, *, peer_id: PeerRef) -> None:
     validate_coordinate(name)
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
+      self._require_active_environment()
       if name in self.running:
         raise ExtensionStateConflictError(f"Cannot remove running Extension {name}")
       await self.store.remove_participation(peer_id, name)
@@ -531,23 +527,20 @@ class ExtensionHost:
     name: str,
     config: dict[str, typing.Any],
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
   ) -> InstalledExtension:
     async with self._runtime_lock:
-      return await self._update_config_locked(name, config, peer_id=peer_id)
+      self._require_active_environment()
+      return await self._update_config_locked(await self.get(name), config, peer_id=peer_id)
 
   async def _update_config_locked(
     self,
-    name: str,
+    state: InstalledExtension,
     config: dict[str, typing.Any],
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
   ) -> InstalledExtension:
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
-    state = await self.get(name)
+    name = state.name
     participation = await self.store.get_participation(peer_id, name)
     running = self.running.get(name)
     if running is None:
@@ -573,16 +566,13 @@ class ExtensionHost:
     name: str,
     patch: dict[str, typing.Any],
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
   ) -> InstalledExtension:
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
+      self._require_active_environment()
       current = await self.get(name)
       return await self._update_config_locked(
-        name, {**current.config, **patch}, peer_id=peer_id
+        current, {**current.config, **patch}, peer_id=peer_id
       )
 
   async def _operation_consumers(
@@ -772,7 +762,7 @@ class ExtensionHost:
 
   async def _require_current_enabled_selection(
     self,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     selection: ExtensionParticipation,
   ) -> ExtensionParticipation:
     current = await self._get_current_enabled_selection(peer_id, selection)
@@ -896,7 +886,7 @@ class ExtensionHost:
 
   async def _get_current_enabled_selection(
     self,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     selection: ExtensionParticipation,
   ) -> ExtensionParticipation | None:
     current = await self.store.get_participation(peer_id, selection.name)
@@ -940,23 +930,17 @@ class ExtensionHost:
     self,
     name: str,
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     app: fastapi.FastAPI | None = None,
   ) -> ExtensionParticipation:
     validate_coordinate(name)
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
+    self._require_active_environment()
     runtime_app = app or self.fastapi_app
     if runtime_app is None:
       raise ExtensionRuntimeError("FastAPI app is required to enable an Extension")
     self.fastapi_app = runtime_app
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
+      self._require_active_environment()
       state = await self.get(name)
       selection = await self.store.get_participation(peer_id, name)
       if selection is None:
@@ -1002,13 +986,10 @@ class ExtensionHost:
       self._operations[name] = (None, None)
       return current
 
-  async def disable(self, name: str, *, peer_id: typing.Any) -> ExtensionParticipation:
+  async def disable(self, name: str, *, peer_id: PeerRef) -> ExtensionParticipation:
     validate_coordinate(name)
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
+      self._require_active_environment()
       selection = await self.store.get_participation(peer_id, name)
       if selection is None:
         raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")

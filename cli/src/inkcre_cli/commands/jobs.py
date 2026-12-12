@@ -7,6 +7,7 @@ from ..command import (
     Group,
     Invocation,
     common,
+    create_command,
     duration,
     input_options,
     load_input,
@@ -38,30 +39,8 @@ def types(inv: Invocation, type_id, limit, cursor):
     )
 
 
-@job.command()
-@click.option("--type", "type_id", required=True)
-@input_options
-@common
-@click.pass_obj
-def create(inv: Invocation, type_id, schema, input_file, input_json):
-    """受理一个 Job；JSON 包含 parameters 与可选 timeout_seconds。"""
-    if schema:
-        owner = inv.send("GET", "/job-types/" + segment(type_id))
-        return inv.show(
-            nested(
-                request_schema(inv.client, "/jobs", "POST", omit=("type",)),
-                "parameters",
-                owner["parameters_schema"],
-            )
-        )
-    inv.show(
-        inv.send(
-            "POST",
-            "/jobs",
-            body={**load_input(input_file, input_json), "type": type_id},
-            selectors={"type": "--type"},
-        )
-    )
+create = create_command("job", "受理一个 Job；JSON 包含 parameters 与可选 timeout_seconds。")
+job.add_command(create)
 
 
 @job.command("list")

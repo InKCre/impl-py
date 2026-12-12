@@ -15,7 +15,7 @@ class ExtensionRepository:
   def __init__(self, session: AsyncSession) -> None:
     self._session = session
 
-  async def list(self):
+  async def list(self) -> tuple[ExtensionModel, ...]:
     rows = await self._session.scalars(
       sqlmodel.select(ExtensionModel).order_by(ExtensionModel.name)
     )
@@ -31,7 +31,7 @@ class ExtensionRepository:
     rows = list(await self._session.scalars(statement))
     return rows[:limit], rows[limit - 1].name if len(rows) > limit else None
 
-  async def get(self, name: str, *, lock: bool = False):
+  async def get(self, name: str, *, lock: bool = False) -> ExtensionModel | None:
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
     if lock:
       statement = statement.with_for_update()

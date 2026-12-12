@@ -1,12 +1,14 @@
-from collections.abc import Sequence
-from dataclasses import dataclass
 import math
 import typing
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import pydantic
 from opentelemetry.trace import SpanKind
 
 from inkcre_core.database_contract.profile import BUILTIN_AI_DIALECTS_BY_ID
+from inkcre_core.libs.obsrv.telemetry import operation
+from inkcre_core.persistence.ai.uow import ai_uow
 from inkcre_core.schemas.ai import (
   AICapabilityType,
   AIDialectID,
@@ -16,21 +18,11 @@ from inkcre_core.schemas.ai import (
   AIProviderModel,
   AssistantMessage,
   FunctionTool,
-  ImageContentPart,
   Message,
-  AudioContentPart,
-  TextContentPart,
   ToolChoice,
-  UserMessage,
-  VideoContentPart,
   validate_message_history,
 )
 from inkcre_core.schemas.info_base.main import Vector
-
-from inkcre_core.persistence.ai.uow import ai_uow
-from inkcre_core.libs.obsrv.telemetry import operation
-
-from .telemetry import model_attributes
 
 from .contracts import (
   AICapabilityUnavailableError,
@@ -47,7 +39,7 @@ from .contracts import (
   InvalidAIProviderConfigError,
   UnknownAIDialectError,
 )
-
+from .telemetry import model_attributes
 
 ConfigModelT = typing.TypeVar("ConfigModelT", bound=pydantic.BaseModel)
 AdapterT = typing.TypeVar("AdapterT", bound=type[AIDialectAdapter])
@@ -337,19 +329,12 @@ class AIManager:
         )
       )
       capability = cls._capability(target.model, "chat")
-      input_modalities: set[str] = {"text"}
-      for message in history:
-        if not isinstance(message, UserMessage):
-          continue
-        for part in message.content:
-          if isinstance(part, TextContentPart):
-            input_modalities.add("text")
-          elif isinstance(part, ImageContentPart):
-            input_modalities.add("image")
-          elif isinstance(part, AudioContentPart):
-            input_modalities.add("audio")
-          elif isinstance(part, VideoContentPart):
-            input_modalities.add("video")
+      input_modalities = {"text"} | {
+        part.type
+        for message in history
+        if message.type == "user"
+        for part in message.content
+      }
       for modality in sorted(input_modalities):
         cls._require_modalities(
           target.model,
@@ -366,15 +351,14 @@ class AIManager:
       tool_ids = tuple(tool.id for tool in tools)
       if len(tool_ids) != len(set(tool_ids)):
         raise ValueError("Tool IDs must be unique")
-      requires_tool_calling = bool(tools) or tool_choice is not None
-      if requires_tool_calling:
-        if "tool_calling" not in capability.features or not target.adapter.supports_feature(
-          "chat", "tool_calling"
-        ):
-          raise AIFeatureUnavailableError(
-            f"AI model {model} and dialect {target.provider.dialect!r} do not jointly "
-            "support tool_calling"
-          )
+      if (tools or tool_choice is not None) and (
+        "tool_calling" not in capability.features
+        or not target.adapter.supports_feature("chat", "tool_calling")
+      ):
+        raise AIFeatureUnavailableError(
+          f"AI model {model} and dialect {target.provider.dialect!r} do not jointly "
+          "support tool_calling"
+        )
       if tool_choice is not None:
         if not tools:
           raise ValueError("tool_choice requires at least one Tool")

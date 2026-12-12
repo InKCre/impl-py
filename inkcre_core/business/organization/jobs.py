@@ -3,6 +3,7 @@ from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.organization import RuminationRequest
 from inkcre_core.schemas.organization_behavior import AutomaticOrganizationJobParameters
 
+from ._shared import Exploration
 from .duplicate_assertion import DuplicateAssertionBehaviorResolver
 from .evidence_stance import EvidenceStanceBehaviorResolver
 from .referent_anchoring import ExistingReferentAnchoringBehaviorResolver
@@ -10,7 +11,6 @@ from .refinement import RefinementBehaviorResolver
 from .rumination import RuminationBehaviorResolver
 from .supersession import SupersessionBehaviorResolver
 from .synthesis import SynthesisBehaviorResolver
-
 
 RUMINATION_JOB_TYPE = "core.organization.rumination.automatic.v1"
 EXPLICIT_RUMINATION_JOB_TYPE = "core.organization.rumination.explicit.v1"
@@ -40,155 +40,92 @@ class ExplicitRuminationJobHandler(
     await RuminationBehaviorResolver.ruminate_local(parameters.block)
 
 
+class _Automatic:
+  behavior: type[Exploration | RuminationBehaviorResolver]
+
+  @classmethod
+  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
+    return await cls.behavior.can_run_automatic()
+
+  @classmethod
+  async def handle(
+    cls, job: JobModel, parameters: AutomaticOrganizationJobParameters
+  ) -> None:
+    await cls.behavior.run_automatic(parameters.max_seeds)
+
+
 class RuminationJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=RUMINATION_JOB_TYPE,
   description="Automatically reconsider bounded information seeds through rumination.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await RuminationBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await RuminationBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = RuminationBehaviorResolver
 
 
 class SupersessionJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=SUPERSESSION_JOB_TYPE,
   description="Automatically judge bounded scoped-supersession candidates.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await SupersessionBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await SupersessionBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = SupersessionBehaviorResolver
 
 
 class RefinementJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=REFINEMENT_JOB_TYPE,
   description="Automatically judge bounded non-dominating refinement candidates.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await RefinementBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await RefinementBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = RefinementBehaviorResolver
 
 
 class EvidenceStanceJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=EVIDENCE_STANCE_JOB_TYPE,
   description="Automatically judge bounded attributable evidence stances.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await EvidenceStanceBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await EvidenceStanceBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = EvidenceStanceBehaviorResolver
 
 
 class SynthesisJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=SYNTHESIS_JOB_TYPE,
   description="Automatically create bounded provenance-preserving syntheses.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await SynthesisBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await SynthesisBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = SynthesisBehaviorResolver
 
 
 class ExistingReferentAnchoringJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=REFERENT_ANCHORING_JOB_TYPE,
   description="Automatically anchor bounded mentions to existing referents.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await ExistingReferentAnchoringBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await ExistingReferentAnchoringBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = ExistingReferentAnchoringBehaviorResolver
 
 
 class DuplicateAssertionJobHandler(
+  _Automatic,
   JobHandler[AutomaticOrganizationJobParameters],
   job_type=DUPLICATE_ASSERTION_JOB_TYPE,
   description="Automatically judge bounded provenance-aware duplicate assertions.",
   parameters_model=AutomaticOrganizationJobParameters,
   default_timeout_seconds=1800,
 ):
-  @classmethod
-  async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:
-    del parameters
-    return await DuplicateAssertionBehaviorResolver.can_run_automatic()
-
-  @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: AutomaticOrganizationJobParameters,
-  ) -> None:
-    del job
-    await DuplicateAssertionBehaviorResolver.run_automatic(parameters.max_seeds)
+  behavior = DuplicateAssertionBehaviorResolver

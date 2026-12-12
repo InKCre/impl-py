@@ -26,7 +26,7 @@ from inkcre_core.schemas.organization_behavior import (
   SupersessionProposal,
   SynthesisProposal,
 )
-from ._shared import behavior_resolver_classes, get_behavior_resolver
+from ._shared import behavior_resolvers
 from .contracts import OrganizationError
 from .duplicate_assertion import (
   DUPLICATES_ASSERTION_RELATION,
@@ -169,7 +169,7 @@ async def submit_graph(input: SubmitGraphInput) -> JSONValue:
 
 
 def _candidate_input_model() -> type[pydantic.BaseModel]:
-  snapshot = {behavior.__rsotype__: behavior for behavior in behavior_resolver_classes()}
+  snapshot = behavior_resolvers()
   if not snapshot:
     raise RuntimeError("No Organization Behavior Resolver is registered")
 
@@ -330,9 +330,7 @@ async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONV
 async def record_organization_candidate(
   input: RecordOrganizationCandidateInput,
 ) -> JSONValue:
-  behavior = get_behavior_resolver(input.behavior)
+  behavior = behavior_resolvers().get(input.behavior)
   if behavior is None:
     raise ToolExecutionError({"error": "behavior_unavailable"})
-  return await _exact_result(
-    typing.cast(typing.Any, behavior).record_candidate(input.block_id)
-  )
+  return await _exact_result(behavior.record_candidate(input.block_id))

@@ -2,37 +2,23 @@ from __future__ import annotations
 
 import typing
 
-
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.libs.obsrv.main import get_logger
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
-  CandidateWriteResult,
   SynthesisProposal,
   SynthesisWriteResult,
 )
 
 from ._shared import (
-  build_seed_message,
-  candidate_seed_ids,
-  configured_agent_available,
-  continue_after_seed_failure,
+  Exploration,
   fetchsert_relation,
-  merge_seed_categories,
-  random_block_ids,
-  recent_block_ids,
   recent_relation_endpoint_ids,
-  record_candidate,
   relation_result,
-  run_configured_agent,
 )
 from .supersession import EDITED_RELATION
-
-
-LOGGER = get_logger().getChild(__name__)
 
 SYNTHESIS_RELATION = "synthesis"
 SYNTHESIS_BEHAVIOR = "core.organization.behavior.synthesis.v1"
@@ -45,9 +31,13 @@ DeploymentConfigManager.register_schema(
 
 
 class SynthesisBehaviorResolver(
+  Exploration,
   Resolver[str, str],
   rso_type=SYNTHESIS_BEHAVIOR,
 ):
+  config_key = SYNTHESIS_CONFIG_KEY
+  label = "organization behavior: synthesis"
+  request = "Create only provenance-preserving, reusable multi-source synthesis."
   organization_description = (
     "Create reusable multi-source information while preserving exact source basis."
   )
@@ -60,27 +50,6 @@ class SynthesisBehaviorResolver(
     "No existing synthesis already provides the same reusable distinction.",
     "Observed past use and recurrence make future reuse plausible.",
   )
-
-  async def get_text(
-    self,
-    *,
-    context: typing.Literal["default", "lexical"] = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, refresh, materialize_missing
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    del refresh
-    return "organization behavior: synthesis"
-
-  @classmethod
-  async def record_candidate(
-    cls,
-    block_id: BlockID,
-  ) -> CandidateWriteResult:
-    return await record_candidate(cls, block_id)
 
   @classmethod
   async def create_synthesis(
@@ -165,8 +134,8 @@ class SynthesisBehaviorResolver(
       )
     }
 
-  @classmethod
-  async def _change_signal_ids(cls, limit: int) -> tuple[BlockID, ...]:
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...]:
     endpoints = await recent_relation_endpoint_ids(limit)
     if not endpoints:
       return ()
@@ -178,57 +147,3 @@ class SynthesisBehaviorResolver(
         )
       )
     return tuple(dict.fromkeys((*endpoints, *affected)))
-
-  @classmethod
-  async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(SYNTHESIS_CONFIG_KEY, BehaviorAgentConfig)
-
-  @classmethod
-  async def run_automatic(cls, max_seeds: int) -> None:
-    candidates = await candidate_seed_ids(cls, max_seeds)
-    strong = merge_seed_categories(
-      max_seeds,
-      await cls._change_signal_ids(max_seeds),
-      await recent_block_ids(max_seeds),
-    )
-    random = await random_block_ids(max_seeds)
-    seeds = merge_seed_categories(max_seeds, candidates, strong, random)
-    LOGGER.info(
-      "organization.seeds.selected",
-      extra={
-        "behavior": cls.__rsotype__,
-        "max_seeds": max_seeds,
-        "candidate_count": len(candidates),
-        "strong_count": len(strong),
-        "random_count": len(random),
-        "seed_block_ids": seeds,
-      },
-    )
-    for seed in seeds:
-      with continue_after_seed_failure(LOGGER, cls.__rsotype__, seed):
-        message = await build_seed_message(
-          "Create only provenance-preserving, reusable multi-source synthesis.",
-          cls.judgment_contract,
-          seed,
-        )
-        if message is None:
-          LOGGER.info(
-            "organization.seed.considered",
-            extra={
-              "behavior": cls.__rsotype__,
-              "seed_block_ids": (seed,),
-              "outcome": "unresolved",
-              "reason": "text_unavailable",
-            },
-          )
-          continue
-        await run_configured_agent(SYNTHESIS_CONFIG_KEY, BehaviorAgentConfig, message)
-        LOGGER.info(
-          "organization.seed.considered",
-          extra={
-            "behavior": cls.__rsotype__,
-            "seed_block_ids": (seed,),
-            "outcome": "considered",
-            "reason": "agent_completed",
-          },
-        )
