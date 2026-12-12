@@ -1,3 +1,4 @@
+from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.job import JobHandler
 from inkcre_core.context import can_execute
 from inkcre_core.persistence.job.uow import JobUnitOfWork
@@ -12,8 +13,8 @@ from inkcre_core.validation import input_path
 from .main import SourceManager, SourceNotFoundError
 
 
-SOURCE_COLLECT_JOB_TYPE = "core.source.collect.v1"
-SOURCE_BACKFILL_JOB_TYPE = "core.source.backfill.v1"
+SOURCE_COLLECT_JOB_TYPE = contracts.SOURCE_COLLECT.id
+SOURCE_BACKFILL_JOB_TYPE = contracts.SOURCE_BACKFILL.id
 
 
 async def _owner(parameters: SourceCollectParameters) -> type | None:
@@ -33,11 +34,7 @@ async def _available(parameters: SourceCollectParameters) -> bool:
 
 
 class SourceCollectJobHandler(
-  JobHandler[SourceCollectParameters],
-  job_type=SOURCE_COLLECT_JOB_TYPE,
-  description="Run one ordinary collection command for a configured Source.",
-  parameters_model=SourceCollectParameters,
-  default_timeout_seconds=300,
+  JobHandler[SourceCollectParameters], job_type=contracts.SOURCE_COLLECT
 ):
   @classmethod
   async def normalize_parameters(cls, parameters: dict, uow: JobUnitOfWork) -> dict:
@@ -65,11 +62,7 @@ class SourceCollectJobHandler(
 
 
 class SourceBackfillJobHandler(
-  JobHandler[SourceBackfillParameters],
-  job_type=SOURCE_BACKFILL_JOB_TYPE,
-  description="Run one exact historical collection command for a configured Source.",
-  parameters_model=SourceBackfillParameters,
-  default_timeout_seconds=1800,
+  JobHandler[SourceBackfillParameters], job_type=contracts.SOURCE_BACKFILL
 ):
   @classmethod
   async def normalize_parameters(cls, parameters: dict, uow: JobUnitOfWork) -> dict:

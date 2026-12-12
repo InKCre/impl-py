@@ -15,6 +15,10 @@ import sqlmodel
 import typing
 from typing import Optional as Opt
 
+from inkcre_core.database_contract.jobs import (
+  SourceCollectParameters,
+  SourceBackfillParameters,
+)
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.info_base.storage import StorageID
 
@@ -61,19 +65,6 @@ class CollectAtType(sqlmodel.TypeDecorator):
   def process_result_value(self, value, dialect):
     del dialect
     return CollectAt.model_validate(value) if value else None
-
-
-class SourceCollectParameters(pydantic.BaseModel):
-  """Parameters of the exact ordinary Source Job type."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
-
-  source: SourceID
-  config: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
-
-
-class SourceBackfillParameters(SourceCollectParameters):
-  """Parameters of the exact historical Source Job type."""
 
 
 class SourceTypesModel(sqlmodel.SQLModel, table=True):

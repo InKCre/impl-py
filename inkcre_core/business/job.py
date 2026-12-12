@@ -6,7 +6,8 @@ import typing
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 
-from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
+from inkcre_core.database_contract.jobs import JobDefinition
+from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID, JobTypeProfile
 from inkcre_core.persistence.job.uow import JobUnitOfWork, job_uow
 from inkcre_core.context import current_core, execution_scope
 from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
@@ -47,6 +48,10 @@ class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
   parameters_model: typing.ClassVar[type[pydantic.BaseModel]]
   default_timeout_seconds: typing.ClassVar[int]
 
+  @typing.overload
+  def __init_subclass__(cls, *, job_type: JobDefinition[ParametersTV]) -> None: ...
+
+  @typing.overload
   def __init_subclass__(
     cls,
     *,
@@ -54,8 +59,31 @@ class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
     description: str,
     parameters_model: type[ParametersTV],
     default_timeout_seconds: int,
-    **kwargs,
+    **kwargs: object,
+  ) -> None: ...
+
+  def __init_subclass__(
+    cls,
+    *,
+    job_type: JobTypeID | JobDefinition[ParametersTV],
+    description: str | None = None,
+    parameters_model: type[ParametersTV] | None = None,
+    default_timeout_seconds: int | None = None,
+    **kwargs: object,
   ) -> None:
+    if isinstance(job_type, JobDefinition):
+      if (
+        description is not None
+        or parameters_model is not None
+        or default_timeout_seconds is not None
+      ):
+        raise TypeError("A Job definition already specifies all catalog fields")
+      description = job_type.description
+      parameters_model = job_type.parameters_model
+      default_timeout_seconds = job_type.default_timeout_seconds
+      job_type = job_type.id
+    elif description is None or parameters_model is None or default_timeout_seconds is None:
+      raise TypeError("A custom Job requires a description, parameter model and timeout")
     if default_timeout_seconds <= 0:
       raise ValueError("default_timeout_seconds must be positive")
     cls.type = job_type
@@ -106,37 +134,24 @@ class JobManager:
 
   @classmethod
   def register_handler(cls, handler: type[JobHandler]) -> None:
-    existing = cls._handlers.get(handler.type)
-    if existing is handler:
-      return
-    if existing is not None:
+    existing = cls._handlers.setdefault(handler.type, handler)
+    if existing is not handler:
       raise ValueError(
         f"Job type {handler.type!r} is already handled by "
         f"{existing.__module__}.{existing.__qualname__}"
       )
-    cls._handlers[handler.type] = handler
 
   @classmethod
   async def sync_job_types(cls) -> None:
     rows = []
     for handler in cls._handlers.values():
-      builtin = BUILTIN_JOB_TYPES_BY_ID.get(handler.type)
-      rows.append(
-        dict(
-          id=handler.type,
-          description=builtin.description if builtin is not None else handler.description,
-          parameters_schema=(
-            builtin.parameters_schema
-            if builtin is not None
-            else handler.parameters_model.model_json_schema()
-          ),
-          default_timeout_seconds=(
-            builtin.default_timeout_seconds
-            if builtin is not None
-            else handler.default_timeout_seconds
-          ),
-        )
+      profile = BUILTIN_JOB_TYPES_BY_ID.get(handler.type) or JobTypeProfile(
+        handler.type,
+        handler.description,
+        handler.parameters_model.model_json_schema(),
+        handler.default_timeout_seconds,
       )
+      rows.append(dataclasses.asdict(profile))
     async with job_uow() as uow:
       await uow.jobs.sync_types(rows)
 

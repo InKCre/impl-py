@@ -2,8 +2,12 @@ import typing
 
 import pydantic
 
+from inkcre_core.database_contract.jobs import (
+  MediaInterpretationJobParameters as MediaInterpretationJobParameters,
+  RuminationRequest as RuminationRequest,
+)
 from inkcre_core.schemas.ai import JSONValue
-from inkcre_core.schemas.info_base.block import BlockID
+from inkcre_core.schemas.info_base.block import BlockID as BlockID
 from inkcre_core.schemas.info_base.main import GraphForm, NegativeBlockID
 
 
@@ -25,10 +29,6 @@ class MediaInterpretationConfig(pydantic.BaseModel):
   video_agent: int
 
 
-class MediaInterpretationJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-
 class MediaInterpretationDiagnostic(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -47,14 +47,6 @@ class MediaInterpretationReport(pydantic.BaseModel):
   failed: int = 0
   no_output: int = 0
   diagnostics: tuple[MediaInterpretationDiagnostic, ...] = ()
-
-
-class RuminationRequest(pydantic.BaseModel):
-  """Explicit request to reconsider one focal Block."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  block: BlockID
 
 
 class GetDraftGraphSchemaInput(pydantic.BaseModel):

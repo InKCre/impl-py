@@ -1,5 +1,6 @@
 import datetime
 
+from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.context import current_core
@@ -13,74 +14,45 @@ from inkcre_core.schemas.lexical_retrieval import (
 from .main import LexicalRetrievalManager
 
 
-LEXICAL_MAINTAIN_JOB_TYPE = "core.feature_retrieval.lexical.maintain.v1"
-LEXICAL_REBUILD_JOB_TYPE = "core.feature_retrieval.lexical.rebuild.v1"
-LEXICAL_AUTO_MAINTAIN_JOB_TYPE = "core.feature_retrieval.lexical.maintain_automatic.v1"
+LEXICAL_MAINTAIN_JOB_TYPE = contracts.LEXICAL_MAINTAIN.id
+LEXICAL_REBUILD_JOB_TYPE = contracts.LEXICAL_REBUILD.id
+LEXICAL_AUTO_MAINTAIN_JOB_TYPE = contracts.LEXICAL_AUTO_MAINTAIN.id
 _SWEEP_RETRY_DELAY = datetime.timedelta(minutes=5)
 
 
+async def _can_index(parameters: LexicalMaintenanceJobParameters) -> bool:
+  return bool(ResolverManager.RESOLVER_CLS)
+
+
 class LexicalMaintainJobHandler(
-  JobHandler[LexicalMaintenanceJobParameters],
-  job_type=LEXICAL_MAINTAIN_JOB_TYPE,
-  description="Maintain missing or stale Block lexical projection records.",
-  parameters_model=LexicalMaintenanceJobParameters,
-  default_timeout_seconds=900,
+  JobHandler[LexicalMaintenanceJobParameters], job_type=contracts.LEXICAL_MAINTAIN
 ):
-  @classmethod
-  async def can_handle(cls, parameters: LexicalMaintenanceJobParameters) -> bool:
-    del parameters
-    return bool(ResolverManager.RESOLVER_CLS)
+  can_handle = staticmethod(_can_index)
 
   @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: LexicalMaintenanceJobParameters,
-  ) -> None:
+  async def handle(cls, job: JobModel, parameters: LexicalMaintenanceJobParameters) -> None:
     report = await LexicalRetrievalManager.maintain(parameters.options)
     job.state = report.model_dump(mode="json")
 
 
 class LexicalRebuildJobHandler(
-  JobHandler[LexicalMaintenanceJobParameters],
-  job_type=LEXICAL_REBUILD_JOB_TYPE,
-  description="Rebuild Block lexical records present before invocation.",
-  parameters_model=LexicalMaintenanceJobParameters,
-  default_timeout_seconds=1800,
+  JobHandler[LexicalMaintenanceJobParameters], job_type=contracts.LEXICAL_REBUILD
 ):
-  @classmethod
-  async def can_handle(cls, parameters: LexicalMaintenanceJobParameters) -> bool:
-    del parameters
-    return bool(ResolverManager.RESOLVER_CLS)
+  can_handle = staticmethod(_can_index)
 
   @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: LexicalMaintenanceJobParameters,
-  ) -> None:
+  async def handle(cls, job: JobModel, parameters: LexicalMaintenanceJobParameters) -> None:
     report = await LexicalRetrievalManager.rebuild(parameters.options)
     job.state = report.model_dump(mode="json")
 
 
 class LexicalAutoMaintainJobHandler(
-  JobHandler[LexicalMaintenanceJobParameters],
-  job_type=LEXICAL_AUTO_MAINTAIN_JOB_TYPE,
-  description="Index existing Block content as part of the automatic lexical sweep.",
-  parameters_model=LexicalMaintenanceJobParameters,
-  default_timeout_seconds=900,
+  JobHandler[LexicalMaintenanceJobParameters], job_type=contracts.LEXICAL_AUTO_MAINTAIN
 ):
-  @classmethod
-  async def can_handle(cls, parameters: LexicalMaintenanceJobParameters) -> bool:
-    del parameters
-    return bool(ResolverManager.RESOLVER_CLS)
+  can_handle = staticmethod(_can_index)
 
   @classmethod
-  async def handle(
-    cls,
-    job: JobModel,
-    parameters: LexicalMaintenanceJobParameters,
-  ) -> None:
+  async def handle(cls, job: JobModel, parameters: LexicalMaintenanceJobParameters) -> None:
     report = await LexicalRetrievalManager.maintain(
       parameters.options, materialize_missing=False
     )

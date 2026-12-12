@@ -68,17 +68,9 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.ai import AIManager
 from app.business.sink import SinkManager
 
-from inkcre_core.business.organization_job import MediaInterpretationJobHandler  # noqa: F401
-
-from inkcre_core.business.organization.jobs import (  # noqa: F401
-  DuplicateAssertionJobHandler,
-  EvidenceStanceJobHandler,
-  ExistingReferentAnchoringJobHandler,
-  RefinementJobHandler,
-  RuminationJobHandler,
-  SupersessionJobHandler,
-  SynthesisJobHandler,
-)
+# Register the media and organization Job handlers in the serving Peer.
+from inkcre_core.business import organization_job  # noqa: F401
+from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from app.middleware import LoggingMiddleware, require_peer_jwt
 from app.observability import TelemetryMiddleware, initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
