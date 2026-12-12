@@ -26,7 +26,7 @@
 <a id="shared-doc-update-order"></a>
 ## 修改共享文档
 
-从[共享文档维护技能](.agents/skills/edit-svc-shared-docs/SKILL.md)进入。
+[共享归属与发布](docs/_shared/00-meta/submodule-operations.md)
 
 <a id="security-reports"></a>
 ## 报告问题
