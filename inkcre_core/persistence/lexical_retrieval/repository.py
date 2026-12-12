@@ -3,9 +3,9 @@ import typing
 
 import sqlalchemy
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.filters import block_predicates
@@ -15,10 +15,7 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 
 
-class LexicalRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class LexicalRepository(Repository):
   async def search(
     self, normalized: str, limit: int, filters: BlockQueryFilters | None = None
   ):

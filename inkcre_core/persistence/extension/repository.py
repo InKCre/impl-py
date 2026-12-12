@@ -4,17 +4,14 @@ import uuid
 import sqlalchemy
 from sqlalchemy.dialects import postgresql
 import sqlmodel
-from sqlalchemy.ext.asyncio import AsyncSession
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
 
 
-class ExtensionRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class ExtensionRepository(Repository):
   async def list(self) -> tuple[ExtensionModel, ...]:
     rows = await self._session.scalars(
       sqlmodel.select(ExtensionModel).order_by(ExtensionModel.name)
@@ -24,18 +21,11 @@ class ExtensionRepository:
   async def page(
     self, limit: int, cursor: str | None
   ) -> tuple[typing.Sequence[ExtensionModel], str | None]:
-    key = sqlmodel.col(ExtensionModel.name)
-    statement = sqlmodel.select(ExtensionModel).order_by(key).limit(limit + 1)
-    if cursor is not None:
-      statement = statement.where(key > cursor)
-    rows = list(await self._session.scalars(statement))
-    return rows[:limit], rows[limit - 1].name if len(rows) > limit else None
+    return await self._page(ExtensionModel, lambda row: row.name, limit, cursor)
 
   async def get(self, name: str, *, lock: bool = False) -> ExtensionModel | None:
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
-    if lock:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=lock)
 
   async def try_install_lock(self, name: str) -> bool:
     result = await self._session.execute(

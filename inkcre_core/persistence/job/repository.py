@@ -1,30 +1,22 @@
+from collections.abc import Mapping, Sequence
 import datetime
 import typing
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 
 
-class JobRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
-  async def sync_types(self, rows: list[dict]) -> None:
-    if not rows:
-      return
-    statement = insert(JobTypeModel).values(rows)
-    await self._session.execute(
-      statement.on_conflict_do_update(
-        index_elements=[JobTypeModel.id],
-        set_={
-          key: getattr(statement.excluded, key)
-          for key in ("description", "parameters_schema", "default_timeout_seconds")
-        },
-      )
+class JobRepository(Repository):
+  async def sync_types(self, rows: Sequence[Mapping[str, object]]) -> None:
+    await self._sync_catalog(
+      JobTypeModel,
+      rows,
+      "description",
+      "parameters_schema",
+      "default_timeout_seconds",
     )
 
   async def get(self, job_id: int) -> JobModel | None:
@@ -47,21 +39,13 @@ class JobRepository:
     ).scalar_one()
 
   async def create(self, job: JobModel) -> JobModel:
-    self._session.add(job)
-    await self._session.flush()
-    await self._session.refresh(job)
+    await self._save_and_refresh(job)
     return job
 
-  async def list_types(self, *, limit: int | None, cursor: str | None):
-    statement = sqlmodel.select(JobTypeModel).order_by(JobTypeModel.id)
-    if cursor is not None:
-      statement = statement.where(JobTypeModel.id > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
-    rows = list((await self._session.scalars(statement)).all())
-    more = limit is not None and len(rows) > limit
-    rows = rows[:limit]
-    return rows, rows[-1].id if more else None
+  async def list_types(
+    self, *, limit: int | None, cursor: str | None
+  ) -> tuple[list[JobTypeModel], str | None]:
+    return await self._page(JobTypeModel, lambda row: row.id, limit, cursor)
 
   async def list_jobs(
     self,

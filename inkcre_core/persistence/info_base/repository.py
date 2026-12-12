@@ -6,13 +6,12 @@ from typing import Optional as Opt
 import sqlalchemy
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 import sqlmodel
+
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
-
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.persistence.discovery import metadata_page
@@ -99,10 +98,7 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
   )
 
 
-class BlockRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
     """Insert producer fields and load database identities in one flush."""
     blocks = tuple(
@@ -201,9 +197,7 @@ class BlockRepository:
 
   async def get(self, block_id: BlockID, *, lock: bool = False) -> Opt[BlockModel]:
     statement = sqlmodel.select(BlockModel).where(BlockModel.id == block_id)
-    if lock:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=lock)
 
   async def save(self, block: BlockModel) -> None:
     self._session.add(block)
@@ -226,9 +220,7 @@ class BlockRepository:
       block.resolver = resolver
     if storage is not _undefined:
       block.storage = typing.cast(StorageID | None, storage)
-    self._session.add(block)
-    await self._session.flush()
-    await self._session.refresh(block)
+    await self._save_and_refresh(block)
     return block
 
   async def delete(self, block_id: BlockID) -> bool:
@@ -243,6 +235,13 @@ class BlockRepository:
   async def get_recent(
     self, num: int = 10, resolver: Opt[ResolverType] = None
   ) -> tuple[BlockModel, ...]:
+    """获取最新的块
+
+    按创建时间倒序排序。
+
+    :param num: 获取的块数量
+    :param resolver: 限定解析器类型, None则不限定
+    """
     statement = (
       sqlmodel.select(BlockModel).order_by(sqlmodel.desc(BlockModel.created_at)).limit(num)
     )
@@ -386,10 +385,7 @@ class BlockRepository:
     )
 
 
-class RelationRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class RelationRepository(Repository):
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
@@ -748,9 +744,7 @@ class RelationRepository:
       relation.to_ = typing.cast(BlockID, to_)
     if content is not _undefined:
       relation.content = typing.cast(str, content)
-    self._session.add(relation)
-    await self._session.flush()
-    await self._session.refresh(relation)
+    await self._save_and_refresh(relation)
     return relation
 
   async def delete(self, relation_id: RelationID) -> bool:

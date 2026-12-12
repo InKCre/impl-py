@@ -1,14 +1,44 @@
+from collections.abc import Awaitable, Callable, Coroutine
+from functools import wraps
 import typing
-from typing import Optional as Opt
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, BlockID, ResolverType
+
+from inkcre_core.schemas.info_base.block import BlockModel, BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel, RelationID
-from inkcre_core.schemas.info_base.storage import StorageID
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.utils.types_ import Undefined, _undefined
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.repository import BlockRepository, RelationRepository
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+
+
+def _graph_method[R, T, **P](
+  method: Callable[typing.Concatenate[R, P], Awaitable[T]],
+  repository: Callable[[GraphUnitOfWork], R],
+) -> Callable[typing.Concatenate[type[object], P], Coroutine[object, object, T]]:
+  """Expose a single repository operation in its own graph transaction."""
+
+  @wraps(method)
+  async def invoke(_cls: type[object], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    async with graph_uow() as uow:
+      return await method(repository(uow), *args, **kwargs)
+
+  return invoke
+
+
+def _blocks(uow: GraphUnitOfWork) -> BlockRepository:
+  return uow.blocks
+
+
+def _relations(uow: GraphUnitOfWork) -> RelationRepository:
+  return uow.relations
 
 
 class BlockService:
+  get_random_many = classmethod(_graph_method(BlockRepository.get_random_many, _blocks))
+  get_random = classmethod(_graph_method(BlockRepository.get_random, _blocks))
+  edit_block = classmethod(_graph_method(BlockRepository.edit_block, _blocks))
+  delete = classmethod(_graph_method(BlockRepository.delete, _blocks))
+  get_recent = classmethod(_graph_method(BlockRepository.get_recent, _blocks))
+  create = classmethod(_graph_method(BlockRepository.create, _blocks))
+
   @staticmethod
   async def query_blocks(
     filters: BlockQueryFilters,
@@ -27,67 +57,25 @@ class BlockService:
   @staticmethod
   async def get_many(block_ids: typing.Collection[BlockID]) -> tuple[BlockModel, ...]:
     async with graph_uow() as uow:
-      result = await uow.blocks.get_many(block_ids)
-    return result
+      return await uow.blocks.get_many(block_ids)
 
   @staticmethod
-  async def get_random_many(count: int) -> tuple[BlockModel, ...]:
+  async def get(block_id: BlockID) -> typing.Optional[BlockModel]:
     async with graph_uow() as uow:
-      result = await uow.blocks.get_random_many(count)
-    return result
-
-  @staticmethod
-  async def get_random() -> Opt[BlockModel]:
-    async with graph_uow() as uow:
-      result = await uow.blocks.get_random()
-    return result
-
-  @staticmethod
-  async def get(block_id: BlockID) -> Opt[BlockModel]:
-    async with graph_uow() as uow:
-      result = await uow.blocks.get(block_id)
-    return result
-
-  @staticmethod
-  async def edit_block(
-    block_id: BlockID,
-    content: Opt[str] = None,
-    resolver: Opt[ResolverType] = None,
-    storage: Opt[StorageID] | Undefined = _undefined,
-  ) -> BlockModel:
-    async with graph_uow() as uow:
-      result = await uow.blocks.edit_block(block_id, content, resolver, storage)
-    return result
-
-  @staticmethod
-  async def delete(block_id: BlockID) -> bool:
-    async with graph_uow() as uow:
-      result = await uow.blocks.delete(block_id)
-    return result
-
-  @staticmethod
-  async def get_recent(
-    num: int = 10, resolver: Opt[ResolverType] = None
-  ) -> tuple[BlockModel, ...]:
-    """获取最新的块
-
-    按创建时间倒序排序。
-
-    :param num: 获取的块数量
-    :param resolver: 限定解析器类型, None则不限定
-    """
-    async with graph_uow() as uow:
-      result = await uow.blocks.get_recent(num, resolver)
-    return result
-
-  @staticmethod
-  async def create(form: BlockForm) -> BlockModel:
-    async with graph_uow() as uow:
-      result = await uow.blocks.create(form)
-    return result
+      return await uow.blocks.get(block_id)
 
 
 class RelationService:
+  get_many = classmethod(_graph_method(RelationRepository.get_many, _relations))
+  get_by_id = classmethod(_graph_method(RelationRepository.get_by_id, _relations))
+  get_endpoint_page = classmethod(
+    _graph_method(RelationRepository.get_endpoint_page, _relations)
+  )
+  get = classmethod(_graph_method(RelationRepository.get, _relations))
+  update = classmethod(_graph_method(RelationRepository.update, _relations))
+  delete = classmethod(_graph_method(RelationRepository.delete, _relations))
+  create = classmethod(_graph_method(RelationRepository.create, _relations))
+
   @staticmethod
   async def get_text(
     relation: RelationModel,
@@ -114,72 +102,6 @@ class RelationService:
     if not subject.strip() or not value.strip():
       return None
     return f"subject:\n{subject}\nproperty:\n{relation.content}\nvalue:\n{value}"
-
-  @staticmethod
-  async def get_many(
-    relation_ids: typing.Collection[RelationID],
-  ) -> tuple[RelationModel, ...]:
-    async with graph_uow() as uow:
-      result = await uow.relations.get_many(relation_ids)
-    return result
-
-  @staticmethod
-  async def get_by_id(relation_id: RelationID) -> RelationModel | None:
-    async with graph_uow() as uow:
-      result = await uow.relations.get_by_id(relation_id)
-    return result
-
-  @staticmethod
-  async def get_endpoint_page(
-    block_ids: typing.Collection[BlockID],
-    *,
-    endpoint: typing.Literal["from", "to"],
-    contents: typing.Collection[str] = (),
-    cursor: RelationID | None = None,
-    limit: int = 21,
-  ) -> tuple[RelationModel, ...]:
-    async with graph_uow() as uow:
-      result = await uow.relations.get_endpoint_page(
-        block_ids, endpoint=endpoint, contents=contents, cursor=cursor, limit=limit
-      )
-    return result
-
-  @staticmethod
-  async def get(
-    block_id: BlockID,
-    include_in: bool = True,
-    include_out: bool = True,
-    content: Opt[str] = None,
-  ) -> tuple[RelationModel, ...]:
-    async with graph_uow() as uow:
-      result = await uow.relations.get(block_id, include_in, include_out, content)
-    return result
-
-  @staticmethod
-  async def update(
-    relation_id: RelationID,
-    *,
-    from_: BlockID | Undefined = _undefined,
-    to_: BlockID | Undefined = _undefined,
-    content: str | Undefined = _undefined,
-  ) -> RelationModel:
-    async with graph_uow() as uow:
-      result = await uow.relations.update(
-        relation_id, from_=from_, to_=to_, content=content
-      )
-    return result
-
-  @staticmethod
-  async def delete(relation_id: RelationID) -> bool:
-    async with graph_uow() as uow:
-      result = await uow.relations.delete(relation_id)
-    return result
-
-  @staticmethod
-  async def create(from_: BlockID, to_: BlockID, content: str) -> RelationModel:
-    async with graph_uow() as uow:
-      result = await uow.relations.create(from_, to_, content)
-    return result
 
 
 async def get_entity_records(

@@ -4,9 +4,9 @@ import typing
 import sqlalchemy
 import sqlalchemy.orm
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -20,27 +20,16 @@ from inkcre_core.schemas.ai import (
 )
 
 
-class SemanticRetrievalRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class SemanticRetrievalRepository(Repository):
   async def get_profile(
     self, profile_id: EmbeddingProfileID
   ) -> EmbeddingProfileModel | None:
     return await self._session.get(EmbeddingProfileModel, profile_id)
 
-  async def list_profiles(self, *, limit: int | None, cursor: int | None):
-    statement = sqlmodel.select(EmbeddingProfileModel).order_by(
-      sqlmodel.col(EmbeddingProfileModel.id)
-    )
-    if cursor is not None:
-      statement = statement.where(sqlmodel.col(EmbeddingProfileModel.id) > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
-    rows = list(await self._session.scalars(statement))
-    more = limit is not None and len(rows) > limit
-    rows = rows[:limit]
-    return rows, rows[-1].id if more else None
+  async def list_profiles(
+    self, *, limit: int | None, cursor: int | None
+  ) -> tuple[list[EmbeddingProfileModel], int | None]:
+    return await self._page(EmbeddingProfileModel, lambda row: row.id, limit, cursor)
 
   async def database_now(self) -> datetime.datetime:
     return (

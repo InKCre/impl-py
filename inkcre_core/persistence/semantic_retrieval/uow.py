@@ -1,11 +1,4 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-
-from inkcre_core.context import current_core
+from inkcre_core.persistence.uow import unit_of_work
 from .repository import SemanticRetrievalRepository
 
-
-@asynccontextmanager
-async def semantic_retrieval_uow() -> AsyncGenerator[SemanticRetrievalRepository, None]:
-  async with current_core().sessions.begin() as session:
-    yield SemanticRetrievalRepository(session)
+semantic_retrieval_uow = unit_of_work(SemanticRetrievalRepository)
