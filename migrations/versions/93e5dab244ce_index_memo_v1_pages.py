@@ -4,7 +4,7 @@ from alembic import op
 
 
 revision = "93e5dab244ce"
-down_revision = "b59a17259db2"
+down_revision = "91c8ce579d34"
 
 
 def upgrade() -> None:

@@ -13,6 +13,7 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
+from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -54,6 +55,7 @@ class _Projection:
   block_updated_at: datetime.datetime
   label: str
   text: str | None
+  shallow: bool
 
 
 @dataclass
@@ -206,19 +208,26 @@ class LexicalRetrievalManager:
     report = _ReportBuilder(options.diagnostic_limit)
     cursor = options.after_block
     processed = 0
+    # Hold only identities across pages, never media bytes or database transactions.
+    pending: list[tuple[int, datetime.datetime]] = []
     while processed < options.max_records:
       async with lexical_uow() as repository:
         blocks, next_cursor, exhausted = await repository.candidate_page(
           cursor,
           min(options.scan_page_size, options.max_records - processed),
           rebuild_cutoff,
+          include_shallow=materialize_missing,
         )
       cursor = next_cursor
       projections: list[_Projection] = []
-      for block in blocks:
+      for block, shallow in blocks:
         block_id = typing.cast(int, block.id)
         processed += 1
         try:
+          if shallow:
+            await cls._require_extraction_source(block)
+            pending.append((block_id, block.updated_at))
+            continue
           async with asyncio.timeout(None if materialize_missing else 5):
             projections.append(
               await cls._project(block, materialize_missing=materialize_missing)
@@ -238,10 +247,12 @@ class LexicalRetrievalManager:
                   "projected_block_updated_at": projection.block_updated_at,
                   "label": projection.label,
                   "text": projection.text,
+                  "shallow": projection.shallow,
                 }
                 for projection in projections
               ],
               replace_current=materialize_missing,
+              rebuild_cutoff=rebuild_cutoff,
             )
         except Exception as error:
           logger.exception(
@@ -253,9 +264,46 @@ class LexicalRetrievalManager:
         else:
           report.indexed += indexed
           report.deferred += len(projections) - indexed
+          if materialize_missing:
+            pending.extend((p.block, p.block_updated_at) for p in projections if p.shallow)
+      if pending and (exhausted or processed == options.max_records):
+        await cls._materialize(pending)
+        pending.clear()
+        # Children have their own IDs. Use the remaining budget to index them.
+        if exhausted and rebuild_cutoff is None:
+          if processed < options.max_records:
+            continue
+          async with lexical_uow() as repository:
+            exhausted = not await repository.has_missing_or_stale_projection(cursor)
       if exhausted:
         return report.build(None, rebuild_cutoff)
     return report.build(cursor, rebuild_cutoff)
+
+  @staticmethod
+  async def _require_extraction_source(block: BlockModel) -> None:
+    """Check local handlers for another Peer's projection without reading media."""
+    resolver = ResolverManager.RESOLVER_CLS.get(block.resolver)
+    if resolver is None or not resolver.materializes_lexical_children:
+      raise _ProjectionUnavailable("unsupported_lexical_text")
+    if block.storage is not None:
+      try:
+        await StorageManager.get_storage_async(block.storage)
+      except LookupError as error:
+        raise _ProjectionUnavailable("storage_unavailable") from error
+
+  @staticmethod
+  async def _materialize(pending: list[tuple[int, datetime.datetime]]) -> None:
+    for block_id, version in pending:
+      async with lexical_uow() as repository:
+        block = await repository.claim_materialization(block_id, version)
+      if block is None:
+        continue
+      try:
+        await ResolverManager.get(block).get_text(
+          context="lexical", materialize_missing=True
+        )
+      except Exception:
+        logger.exception("Lexical child extraction failed", extra={"block": block_id})
 
   @classmethod
   async def _project(
@@ -268,7 +316,9 @@ class LexicalRetrievalManager:
       resolver = ResolverManager.get(block)
       label = await resolver.get_label()
       text = await resolver.get_text(
-        context="lexical", materialize_missing=materialize_missing
+        context="lexical",
+        materialize_missing=materialize_missing
+        and not resolver.materializes_lexical_children,
       )
     except UnknownResolverError as error:
       raise _ProjectionUnavailable("unknown_resolver") from error
@@ -278,7 +328,13 @@ class LexicalRetrievalManager:
     normalized_text = text.strip() if text is not None and text.strip() else None
     if not normalized_label:
       raise _ProjectionUnavailable("empty_label")
-    return _Projection(block_id, block.updated_at, normalized_label, normalized_text)
+    return _Projection(
+      block_id,
+      block.updated_at,
+      normalized_label,
+      normalized_text,
+      resolver.materializes_lexical_children,
+    )
 
   @staticmethod
   def _excerpt(label: str, text: str | None, query: str) -> str:

@@ -85,6 +85,10 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
     default=None,
     sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
   )
+  shallow_projection_at: datetime.datetime | None = sqlmodel.Field(
+    default=None,
+    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
+  )
 
 
 class LexicalRetrievalRequest(pydantic.BaseModel):

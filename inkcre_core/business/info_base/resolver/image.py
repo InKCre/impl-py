@@ -76,6 +76,8 @@ class ImageResolver(
   Resolver[ImageSolvedContent, bytes],
   rso_type="core.image.v1",
 ):
+  materializes_lexical_children = True
+
   @classmethod
   def create_graph(cls, url: str, alt_text: str | None = None) -> StarsGraphForm:
     from .text import TextResolver
@@ -112,7 +114,7 @@ class ImageResolver(
       media_type = solved.media_type("image", solved.format)
       if config is not None and media_type is not None:
         await try_materialize_model_text(
-          block_id=self.block_id,
+          block=self._block,
           role="text",
           model=config.text_model,
           instruction=(

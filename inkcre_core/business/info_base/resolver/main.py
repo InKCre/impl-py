@@ -289,6 +289,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
   has_external_methods: typing.ClassVar[bool] = False
+  # Lexical text is independent of whether this read creates child blocks.
+  materializes_lexical_children: typing.ClassVar[bool] = False
   _read_methods: typing.ClassVar[dict[str, ResolverMethodContract] | None] = None
   _discovery_lock = RLock()
 

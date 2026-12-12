@@ -105,6 +105,8 @@ class AudioResolver(
   Resolver[AudioSolvedContent, bytes],
   rso_type="core.audio.v1",
 ):
+  materializes_lexical_children = True
+
   _get_solved_content = inspect_bytes(_inspect_audio)
 
   async def get_text(
@@ -125,7 +127,7 @@ class AudioResolver(
       media_type = solved.media_type("audio", solved.container)
       if config is not None and media_type is not None:
         await try_materialize_model_text(
-          block_id=self.block_id,
+          block=self._block,
           role="transcript",
           model=config.transcript_model,
           instruction=(
