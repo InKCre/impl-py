@@ -357,7 +357,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
     problems.append("extension_state_authority_signature")
 
   internal_functions = _function_acl_rows(cursor, INTERNAL_SCHEMA)
-  for function_name in ("check_jwt", "update_updated_at_column"):
+  for function_name in ("check_jwt", "update_updated_at_column", "memo_v1_key"):
     check_acl("internal_function", internal_functions, function_name, {"EXECUTE"})
 
   cursor.execute(

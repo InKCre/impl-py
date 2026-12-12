@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import datetime
 import random
 import typing
@@ -399,41 +399,31 @@ class BlockRepository(Repository):
     rows = await self._session.scalars(statement.limit(limit))
     return tuple(rows), total or 0
 
-  async def inline_page_candidates(
+  async def indexed_page_candidates(
     self,
     resolver: ResolverType,
     exclude_outgoing: str,
-    project: Callable[
-      [sqlalchemy.ColumnElement[dict[str, object]]],
-      tuple[sqlalchemy.ColumnElement[bool], sqlalchemy.ColumnElement[datetime | None]],
-    ],
+    order: sqlalchemy.ColumnElement[str],
     *,
-    before: tuple[datetime, BlockID] | None,
+    bounds: tuple[str, tuple[str, BlockID]],
     limit: int,
   ) -> tuple[BlockModel, ...]:
-    """Return the newest matches. A null sort key keeps a row for caller validation."""
+    """Seek indexed rows and keep every unclassified row for the original decoder."""
     key = sqlmodel.col(BlockModel.id)
-    docs = (
-      sqlalchemy.select(key, _block_json().label("doc"))
-      .where(
-        sqlmodel.col(BlockModel.resolver) == resolver, ~_has_outgoing(exclude_outgoing)
-      )
-      .cte("docs")
-      .prefix_with("MATERIALIZED")
+    lower, before = bounds
+    # A generic prepared plan must still see the partial index predicate.
+    roots = sqlalchemy.select(key).where(
+      sqlmodel.col(BlockModel.resolver)
+      == sqlalchemy.literal(resolver, literal_execute=True),
+      ~_has_outgoing(exclude_outgoing),
     )
-    matches, instant = project(docs.c.doc)
-    entries = sqlalchemy.select(
-      docs.c.id, matches.label("matches"), instant.label("instant")
-    ).cte("entries")
-    row = entries.c
-    page = sqlalchemy.select(row.id).where(row.matches, row.instant.is_not(None))
-    if before:
-      page = page.where(sqlalchemy.tuple_(row.instant, row.id) < before)
-    page = page.order_by(row.instant.desc(), row.id.desc()).limit(limit)
-    unknown = sqlalchemy.select(row.id).where(row.instant.is_(None))
-    statement = (
-      sqlmodel.select(BlockModel).where(key.in_(unknown.union_all(page))).order_by(key)
+    page = (
+      roots.where(order >= lower, sqlalchemy.tuple_(order, key) < before)
+      .order_by(order.desc(), key.desc())
+      .limit(limit)
     )
+    candidates = roots.where(order.is_(None)).union_all(page)
+    statement = sqlmodel.select(BlockModel).where(key.in_(candidates)).order_by(key)
     return tuple(await self._session.scalars(statement))
 
   async def without_outgoing_relation(

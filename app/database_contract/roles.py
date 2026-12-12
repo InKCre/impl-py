@@ -214,9 +214,9 @@ def _reconcile_object_privileges(cursor) -> None:
   cursor.execute(
     sql.SQL("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA {} FROM {}").format(internal, restricted)
   )
-  for function in ("check_jwt", "update_updated_at_column"):
+  for function in ("check_jwt()", "update_updated_at_column()", "memo_v1_key(text)"):
     cursor.execute(
-      sql.SQL("GRANT EXECUTE ON FUNCTION {}.{}() TO {}").format(
+      sql.SQL("GRANT EXECUTE ON FUNCTION {}.{} TO {}").format(
         internal, sql.SQL(function), authenticated
       )
     )

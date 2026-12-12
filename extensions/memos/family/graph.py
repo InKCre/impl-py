@@ -6,13 +6,13 @@ from heapq import nlargest
 from itertools import batched
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import ARRAY
+import sqlmodel
 
 from app.business.info_base.resolver import Resolver, ResolverManager
 from app.persistence.info_base.uow import GraphUnitOfWork
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
-from .schema import CanonicalMemo, MemoCursor, MemoVisibility
+from .schema import CanonicalMemo, MemoCursor
 
 
 MEMO_RESOLVER = "extensions.memos.memo.v1"
@@ -283,38 +283,6 @@ class MemoGraph:
 _MINIMUM = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 
 
-def _memo_projection(
-  doc: sa.ColumnElement[dict[str, object]], archived: bool
-) -> tuple[sa.ColumnElement[bool], sa.ColumnElement[datetime.datetime | None]]:
-  """Only classify canonical data. Everything else goes to the original decoder."""
-
-  def valid_time(field: str) -> sa.ColumnElement[bool]:
-    value = doc[field].astext
-    return sa.or_(
-      sa.func.jsonb_typeof(doc[field]) == "null",
-      sa.and_(
-        value.regexp_match(r"^\d{4}-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{6})?Z$"),
-        sa.func.pg_input_is_valid(value, "timestamptz"),
-      ),
-    )
-
-  fields = sa.literal(list(CanonicalMemo.model_fields), type_=ARRAY(sa.Text()))
-  known = sa.and_(
-    sa.case((sa.func.jsonb_typeof(doc) == "object", doc.op("-")(fields) == {})),
-    sa.func.jsonb_typeof(doc["body"]) == "string",
-    sa.func.jsonb_typeof(doc["archived"]) == "boolean",
-    sa.func.jsonb_typeof(doc["pinned"]) == "boolean",
-    doc["visibility"].astext.in_(list(MemoVisibility)),
-    valid_time("created_at"),
-    valid_time("updated_at"),
-  )
-  created = sa.cast(doc["created_at"].astext, sa.DateTime(timezone=True))
-  return (
-    doc["archived"].astext == str(archived).lower(),
-    sa.case((known, sa.func.coalesce(created, _MINIMUM))),
-  )
-
-
 async def select_top_level_roots(
   uow: GraphUnitOfWork,
   *,
@@ -327,12 +295,23 @@ async def select_top_level_roots(
     raise ValueError("memo page limit must be positive")
 
   cursor = (after.created_at or _MINIMUM, after.block_id) if after else None
-  if hasattr(uow.blocks, "inline_page_candidates"):
-    blocks = await uow.blocks.inline_page_candidates(
+  if hasattr(uow.blocks, "indexed_page_candidates"):
+    # memo_v1_key stores the archive bit followed by a fixed-width UTC timestamp.
+    prefix = f"{int(archived)}/"
+    before = (f"{int(archived) + 1}/", 0)
+    if cursor:
+      instant, key = cursor
+      before = (
+        prefix + instant.replace(tzinfo=None).isoformat(timespec="microseconds"),
+        key,
+      )
+    blocks = await uow.blocks.indexed_page_candidates(
       MEMO_RESOLVER,
       PARENT_RELATION,
-      lambda doc: _memo_projection(doc, archived),
-      before=cursor,
+      sa.func.inkcre_internal.memo_v1_key(
+        sqlmodel.col(BlockModel.content).collate("C"), type_=sa.Text()
+      ),
+      bounds=(prefix, before),
       limit=limit + 1,
     )
   else:  # Host 0.3.12

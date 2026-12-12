@@ -1,4 +1,4 @@
-from sqlalchemy import MetaData
+from sqlalchemy import Index, MetaData, text
 
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas import Base
@@ -8,6 +8,16 @@ from inkcre_core.libs.obsrv.log_record import LogModel
 _qualified_log_table = f"{PROTOCOL_SCHEMA}.{LogModel.__tablename__}"
 if _qualified_log_table not in Base.metadata.tables:
   LogModel.__table__.to_metadata(Base.metadata)  # type: ignore[attr-defined]
+
+
+# This migration-owned index uses a function outside the protocol schema.
+_blocks = Base.metadata.tables[f"{PROTOCOL_SCHEMA}.blocks"]
+Index(
+  "blocks_memo_v1_key_idx",
+  text('inkcre_internal.memo_v1_key(content COLLATE "C")'),
+  _blocks.c.id,
+  postgresql_where=_blocks.c.resolver == "extensions.memos.memo.v1",
+)
 
 
 def get_target_metadata() -> MetaData:
