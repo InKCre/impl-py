@@ -1,4 +1,5 @@
 from inkcre_core.business.job import JobHandler
+from inkcre_core.context import can_execute
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.source import (
@@ -15,9 +16,20 @@ SOURCE_COLLECT_JOB_TYPE = "core.source.collect.v1"
 SOURCE_BACKFILL_JOB_TYPE = "core.source.backfill.v1"
 
 
-async def _source_type(parameters: SourceCollectParameters) -> str | None:
+async def _owner(parameters: SourceCollectParameters) -> type | None:
   source = await SourceManager.get(parameters.source)
-  return None if source is None else source.type
+  if source is None:
+    return None
+  if isinstance(
+    parameters, SourceBackfillParameters
+  ) and not SourceManager.supports_backfill(source.type):
+    return None
+  return SourceManager.source_class(source.type)
+
+
+async def _available(parameters: SourceCollectParameters) -> bool:
+  owner = await _owner(parameters)
+  return owner is not None and can_execute(owner)
 
 
 class SourceCollectJobHandler(
@@ -42,10 +54,8 @@ class SourceCollectJobHandler(
       )
     return normalized
 
-  @classmethod
-  async def can_handle(cls, parameters: SourceCollectParameters) -> bool:
-    source_type = await _source_type(parameters)
-    return source_type is not None and SourceManager.has_source_type(source_type)
+  execution_owner = staticmethod(_owner)
+  can_handle = staticmethod(_available)
 
   @classmethod
   async def handle(cls, job: JobModel, parameters: SourceCollectParameters) -> None:
@@ -76,10 +86,8 @@ class SourceBackfillJobHandler(
       )
     return normalized
 
-  @classmethod
-  async def can_handle(cls, parameters: SourceBackfillParameters) -> bool:
-    source_type = await _source_type(parameters)
-    return source_type is not None and SourceManager.supports_backfill(source_type)
+  execution_owner = staticmethod(_owner)
+  can_handle = staticmethod(_available)
 
   @classmethod
   async def handle(cls, job: JobModel, parameters: SourceBackfillParameters) -> None:

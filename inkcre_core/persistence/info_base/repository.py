@@ -148,6 +148,14 @@ class BlockRepository:
       after=after,
     )
 
+  async def has_resolver_prefix(self, prefix: str) -> bool:
+    statement = (
+      sqlmodel.select(BlockModel.id)
+      .where(sqlmodel.col(BlockModel.resolver).startswith(prefix, autoescape=True))
+      .limit(1)
+    )
+    return await self._session.scalar(statement) is not None
+
   async def get_by_resolvers(
     self, resolvers: typing.Collection[str], *, lock: bool = False
   ) -> tuple[BlockModel, ...]:

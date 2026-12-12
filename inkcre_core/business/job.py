@@ -8,7 +8,7 @@ import pydantic
 
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
 from inkcre_core.persistence.job.uow import JobUnitOfWork, job_uow
-from inkcre_core.context import current_core
+from inkcre_core.context import current_core, execution_scope
 from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.schemas.job import JobID, JobModel, JobStatus, JobTypeID, JobTypeModel
@@ -86,6 +86,11 @@ class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
   async def can_handle(cls, parameters: ParametersTV) -> bool:
     """Return whether this runtime can execute these parameters now."""
     ...
+
+  @classmethod
+  async def execution_owner(cls, parameters: ParametersTV) -> type | None:
+    """Source jobs delegate to a different module than their generic handler."""
+    return cls if await cls.can_handle(parameters) else None
 
   @classmethod
   @abc.abstractmethod
@@ -200,17 +205,6 @@ class JobManager:
       return job
 
   @classmethod
-  async def _prepare(
-    cls,
-    job: JobModel,
-  ) -> tuple[type[JobHandler], pydantic.BaseModel] | None:
-    handler = cls._handlers.get(job.type)
-    if handler is None:
-      return None
-    parameters = handler.validate_parameters(job.parameters)
-    return (handler, parameters) if await handler.can_handle(parameters) else None
-
-  @classmethod
   async def get(cls, job_id: JobID) -> JobModel | None:
     async with job_uow() as uow:
       return await uow.jobs.get(job_id)
@@ -321,8 +315,12 @@ class JobManager:
     candidate = await cls.get(job_id)
     if candidate is None or candidate.status != JobStatus.PENDING:
       return False
+    handler = cls._handlers.get(candidate.type)
+    if handler is None:
+      return False
     try:
-      prepared = await cls._prepare(candidate)
+      parameters = handler.validate_parameters(candidate.parameters)
+      owner = await handler.execution_owner(parameters)
     except pydantic.ValidationError as error:
       LOGGER.exception("Persisted Job parameters are invalid", extra={"job_id": job_id})
       claimed = await cls._claim(job_id)
@@ -335,13 +333,20 @@ class JobManager:
       }
       await cls._close(claimed, JobStatus.FAILED)
       return True
-    if prepared is None:
+    if owner is None:
       return False
+    with execution_scope(owner) as admitted:
+      if not admitted:
+        return False
+      return await cls._execute(job_id, handler, parameters)
 
+  @classmethod
+  async def _execute(
+    cls, job_id: JobID, handler: type[JobHandler], parameters: pydantic.BaseModel
+  ) -> bool:
     claimed = await cls._claim(job_id)
     if claimed is None:
       return False
-    handler, parameters = prepared
     task = asyncio.current_task()
     assert task is not None
     current_core().active_jobs[job_id] = _Execution(task)

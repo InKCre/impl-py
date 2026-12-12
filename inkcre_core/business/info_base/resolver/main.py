@@ -8,6 +8,7 @@ from typing import Optional as Opt
 import pydantic
 
 from inkcre_core.business.info_base.services import RelationService
+from inkcre_core.context import can_execute, execution_scope
 from inkcre_core.schemas.info_base.main import StarsGraphForm
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, ResolverType, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -98,6 +99,7 @@ class ResolverManager:
       for resolver_id, resolver_cls in cls.RESOLVER_CLS.items()
       if resolver_cls.draft_description is not None
       and resolver_cls.draft_input_model is not None
+      and can_execute(resolver_cls)
     )
     return tuple(sorted(capabilities, key=lambda capability: capability.resolver))
 
@@ -374,10 +376,10 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   ) -> SolvedContentTV:
     """Read the Resolver's typed interpretation of content."""
     if refresh or self.__solved_content is _UNSET:
-      self.__solved_content = await self._get_solved_content(
-        refresh=refresh,
-        materialize_missing=materialize_missing,
-      )
+      with execution_scope(type(self)) as active:
+        self.__solved_content = await self._get_solved_content(
+          refresh=refresh, materialize_missing=materialize_missing and active
+        )
     return typing.cast(SolvedContentTV, self.__solved_content)
 
   async def _get_solved_content(

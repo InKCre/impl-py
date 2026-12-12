@@ -84,6 +84,7 @@ from app.observability import TelemetryMiddleware, initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
 from app.health import check_database_readiness
 from app.runtime import (
+  ENVIRONMENT_UNCHANGED,
   RUNTIME_STATUS,
   RuntimePhase,
   configure_process_restart,
@@ -234,7 +235,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     )
 
 
-async def prepare_extension_environment() -> None:
+async def prepare_extension_environment() -> bool:
   """Apply exact pins in a process isolated from the serving interpreter."""
   process = await asyncio.create_subprocess_exec(
     sys.executable,
@@ -250,8 +251,11 @@ async def prepare_extension_environment() -> None:
       os.killpg(process.pid, signal.SIGTERM)
     await process.wait()
     raise
+  if code == ENVIRONMENT_UNCHANGED:
+    return False
   if code != 0:
     raise RuntimeError(f"Extension environment preparation exited with status {code}")
+  return True
 
 
 async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
@@ -270,9 +274,10 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
   try:
     if getattr(app.state, "prepare_extensions", False):
       with bootstrap_step("extension_environment"):
-        await prepare_extension_environment()
-      request_process_restart()
-      return
+        changed = await prepare_extension_environment()
+      if changed:
+        request_process_restart()
+        return
     await bootstrap_runtime(app)
   except Exception:
     RUNTIME_STATUS.set(
