@@ -165,6 +165,16 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
         )
       )
 
+    find_path = GraphNavigationRetrievalManager.find_path
+    path = async_runner.run(find_path(evidence, old, direction="out", max_hops=2))
+    assert path.status == "found"
+    assert path.block_path == (evidence, new, old)
+    assert path.relation_path == (stance.relation_id, supersession.relation_id)
+    limited = async_runner.run(find_path(old, evidence, direction="in", max_hops=1))
+    assert limited.status == "limit_reached"
+    reverse = async_runner.run(find_path(old, evidence, direction="out"))
+    assert reverse.status == "not_found"
+
     duplicate_components = async_runner.run(
       GraphNavigationRetrievalManager.get_connected_components(
         (copied, old),

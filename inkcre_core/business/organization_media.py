@@ -3,6 +3,7 @@ import logging
 import typing
 
 
+from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.agent import AgentManager, TurnTermination
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 MEDIA_INTERPRETATION_CONFIG_KEY = "core.organization.media_interpretation"
 MEDIA_INTERPRETATION_CONFIG_SCHEMA = "core.organization.media_interpretation.config.v1"
-MEDIA_INTERPRETATION_JOB_TYPE = "core.organization.media_interpretation.v1"
+MEDIA_INTERPRETATION_JOB_TYPE = contracts.MEDIA_INTERPRETATION.id
 _CANDIDATE_LIMIT = 20
 _DIAGNOSTIC_LIMIT = 20
 _RESOLVER_MODALITIES: dict[str, typing.Literal["image", "audio", "video"]] = {

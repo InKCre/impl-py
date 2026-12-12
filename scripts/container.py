@@ -29,16 +29,16 @@ def _web() -> int:
 def _provision_extensions() -> int:
   from app.business.extension.main import EXTENSION_HOST
   from app.core import CORE
+  from app.runtime import ENVIRONMENT_UNCHANGED
 
-  async def provision() -> None:
+  async def provision() -> bool:
     with CORE.bind():
       try:
-        await EXTENSION_HOST.provision_enabled_distributions()
+        return await EXTENSION_HOST.provision_enabled_distributions()
       finally:
         await CORE.aclose()
 
-  asyncio.run(provision())
-  return 0
+  return 0 if asyncio.run(provision()) else ENVIRONMENT_UNCHANGED
 
 
 def _database(args: list[str]) -> int:

@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 import zipfile
@@ -8,7 +7,7 @@ from .contracts import (
   TextProjectionContext,
   UnsupportedResolverCapability,
 )
-from .inspection import ByteContentFacts, format_lexical_facts, require_bytes
+from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes
 from .main import Resolver
 
 
@@ -44,18 +43,7 @@ class ZIPResolver(
   Resolver[ZIPSolvedContent, bytes],
   rso_type="core.zip.v1",
 ):
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> ZIPSolvedContent:
-    del materialize_missing
-    content = require_bytes(
-      await self.get_raw_content(refresh=refresh),
-      self.__rsotype__,
-    )
-    return await asyncio.to_thread(_inspect_zip, content)
+  _get_solved_content = inspect_bytes(_inspect_zip)
 
   async def get_text(
     self,

@@ -2,7 +2,12 @@ from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
 from app.business.info_base.resolver.label import format_label
 
-from .graph import ATTACHMENT_RELATION_PREFIX, ATTACHMENT_RESOLVER, CONTENT_RELATION
+from .graph import (
+  ATTACHMENT_RELATION_PREFIX,
+  ATTACHMENT_RESOLVER,
+  CONTENT_RELATION,
+  MemoRead,
+)
 from .schema import CanonicalAttachment, SolvedAttachment
 
 
@@ -10,6 +15,8 @@ class AttachmentResolver(
   Resolver[SolvedAttachment, bytes],
   rso_type=ATTACHMENT_RESOLVER,
 ):
+  _page: MemoRead | None = None
+
   def __post_init__(self, raw_content: bytes | None = None) -> None:
     self._canonical = CanonicalAttachment.from_block_content(self._block.content)
 
@@ -22,35 +29,36 @@ class AttachmentResolver(
     del materialize_missing
     if refresh:
       self._canonical = CanonicalAttachment.from_block_content(self._block.content)
-    relations = await self.get_relations(refresh=refresh)
-    owners = tuple(
-      relation
-      for relation in relations
-      if relation.to_ == self.block_id
-      and relation.content.startswith(ATTACHMENT_RELATION_PREFIX)
+    page, self._page = self._page, None
+    relations = (
+      page.relations[self.block_id] if page else await self.get_relations(refresh=refresh)
     )
-    content_relations = tuple(
-      relation
-      for relation in relations
-      if relation.from_ == self.block_id and relation.content == CONTENT_RELATION
-    )
+    owners = [
+      edge.from_
+      for edge in relations
+      if edge.to_ == self.block_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
+    ]
+    targets = [
+      edge.to_
+      for edge in relations
+      if edge.from_ == self.block_id and edge.content == CONTENT_RELATION
+    ]
     if len(owners) > 1:
       raise ValueError(f"Attachment attachments/{self.block_id} has multiple owners")
-    if len(content_relations) != 1:
+    if len(targets) != 1:
       raise ValueError(
         f"Attachment attachments/{self.block_id} must have exactly one content relation"
       )
-    content_block = await BlockService.get(content_relations[0].to_)
+    target = targets[0]
+    content_block = page.blocks.get(target) if page else await BlockService.get(target)
     if content_block is None:
-      raise ValueError(
-        f"Attachment content block {content_relations[0].to_} does not exist"
-      )
+      raise ValueError(f"Attachment content block {target} does not exist")
     ResolverManager.get(content_block)
     return SolvedAttachment(
       block_id=self.block_id,
-      content_block_id=content_relations[0].to_,
+      content_block_id=target,
       canonical=self._canonical,
-      owner_memo_id=owners[0].from_ if owners else None,
+      owner_memo_id=owners[0] if owners else None,
     )
 
   async def get_text(
@@ -66,9 +74,7 @@ class AttachmentResolver(
     return self._canonical.filename
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    if refresh:
-      self._canonical = CanonicalAttachment.from_block_content(self._block.content)
-    return format_label("memo attachment", self._canonical.filename)
+    return format_label("memo attachment", await self.get_text(refresh=refresh))
 
 
 __all__ = ["AttachmentResolver"]

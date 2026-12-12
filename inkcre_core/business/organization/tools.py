@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache, lru_cache
 import typing
 
 import pydantic
@@ -26,7 +27,7 @@ from inkcre_core.schemas.organization_behavior import (
   SupersessionProposal,
   SynthesisProposal,
 )
-from ._shared import behavior_resolver_classes, get_behavior_resolver
+from ._shared import behavior_resolvers
 from .contracts import OrganizationError
 from .duplicate_assertion import (
   DUPLICATES_ASSERTION_RELATION,
@@ -52,17 +53,16 @@ RECORD_ORGANIZATION_CANDIDATE_TOOL = "record_organization_candidate"
 
 
 def _draft_capability_snapshot() -> dict[str, ResolverDraftCapability]:
-  return {
-    capability.resolver: capability
-    for capability in ResolverManager.get_draft_capabilities()
-  }
-
-
-def _schema_discovery_input_model() -> type[pydantic.BaseModel]:
-  snapshot = _draft_capability_snapshot()
-  if not snapshot:  # pragma: no cover - core.text.v1 is always registered
+  capabilities = ResolverManager.get_draft_capabilities()
+  if not capabilities:
     raise RuntimeError("No Resolver graph-drafting capability is registered")
+  return {item.resolver: item for item in capabilities}
 
+
+@lru_cache(maxsize=1)
+def _schema_discovery_input_model(
+  snapshot: tuple[str, ...],
+) -> type[GetDraftGraphSchemaInput]:
   def add_exact_ids(schema: dict[str, typing.Any]) -> None:
     schema["properties"]["resolver_types"]["items"] = {
       "type": "string",
@@ -70,11 +70,7 @@ def _schema_discovery_input_model() -> type[pydantic.BaseModel]:
     }
 
   class BoundGetDraftGraphSchemaInput(GetDraftGraphSchemaInput):
-    model_config = pydantic.ConfigDict(
-      extra="forbid",
-      frozen=True,
-      json_schema_extra=add_exact_ids,
-    )
+    model_config = pydantic.ConfigDict(json_schema_extra=add_exact_ids)
 
     @pydantic.field_validator("resolver_types")
     @classmethod
@@ -87,10 +83,21 @@ def _schema_discovery_input_model() -> type[pydantic.BaseModel]:
   return BoundGetDraftGraphSchemaInput
 
 
-def _draft_graph_input_model() -> type[pydantic.BaseModel]:
-  snapshot = _draft_capability_snapshot()
-  if not snapshot:  # pragma: no cover - core.text.v1 is always registered
-    raise RuntimeError("No Resolver graph-drafting capability is registered")
+def _draft_graph_input_model() -> type[DraftGraphInput]:
+  return _draft_model(
+    tuple((key, item.input_model) for key, item in _draft_capability_snapshot().items())
+  )
+
+
+@lru_cache(maxsize=1)
+def _draft_model(
+  inputs: tuple[tuple[str, type[pydantic.BaseModel]], ...],
+) -> type[DraftGraphInput]:
+  snapshot = dict(inputs)
+
+  @cache
+  def payload_model(resolver: str) -> type[pydantic.BaseModel]:
+    return pydantic.create_model("ResolverDraftPayload", input=(snapshot[resolver], ...))
 
   def add_exact_ids(schema: dict[str, typing.Any]) -> None:
     schema["properties"]["resolver_type"] = {
@@ -99,10 +106,7 @@ def _draft_graph_input_model() -> type[pydantic.BaseModel]:
     }
 
   class BoundDraftGraphInput(DraftGraphInput):
-    model_config = pydantic.ConfigDict(
-      extra="forbid",
-      json_schema_extra=add_exact_ids,
-    )
+    model_config = pydantic.ConfigDict(json_schema_extra=add_exact_ids)
 
     @pydantic.field_validator("resolver_type")
     @classmethod
@@ -113,11 +117,7 @@ def _draft_graph_input_model() -> type[pydantic.BaseModel]:
 
     @pydantic.model_validator(mode="after")
     def validate_resolver_input(self) -> typing.Self:
-      capability = snapshot[self.resolver_type]
-      payload_model = pydantic.create_model(
-        "ResolverDraftPayload", input=(capability.input_model, ...)
-      )
-      payload = payload_model.model_validate({"input": self.input})
+      payload = payload_model(self.resolver_type).model_validate({"input": self.input})
       object.__setattr__(self, "_resolver_input", getattr(payload, "input"))
       return self
 
@@ -127,10 +127,12 @@ def _draft_graph_input_model() -> type[pydantic.BaseModel]:
 @AgentManager.tool(
   GET_DRAFT_GRAPH_SCHEMA_TOOL,
   description="Describe graph-drafting inputs for selected Resolver types.",
-  input_model_factory=_schema_discovery_input_model,
+  input_model_factory=lambda: _schema_discovery_input_model(
+    tuple(_draft_capability_snapshot())
+  ),
 )
 async def get_draft_graph_schema(input: GetDraftGraphSchemaInput) -> JSONValue:
-  snapshot = _draft_capability_snapshot()
+  snapshot = {item.resolver: item for item in ResolverManager.get_draft_capabilities()}
   return {
     "resolvers": [
       {
@@ -169,27 +171,30 @@ async def submit_graph(input: SubmitGraphInput) -> JSONValue:
 
 
 def _candidate_input_model() -> type[pydantic.BaseModel]:
-  snapshot = {behavior.__rsotype__: behavior for behavior in behavior_resolver_classes()}
+  snapshot = behavior_resolvers()
   if not snapshot:
     raise RuntimeError("No Organization Behavior Resolver is registered")
+
+  return _candidate_model(
+    tuple((key, cls.organization_description) for key, cls in snapshot.items())
+  )
+
+
+@lru_cache(maxsize=1)
+def _candidate_model(
+  behaviors: tuple[tuple[str, str], ...],
+) -> type[RecordOrganizationCandidateInput]:
+  snapshot = tuple(key for key, _ in behaviors)
 
   def add_exact_behaviors(schema: dict[str, typing.Any]) -> None:
     schema["properties"]["behavior"] = {
       "oneOf": [
-        {
-          "const": behavior_id,
-          "description": behavior.organization_description,
-        }
-        for behavior_id, behavior in snapshot.items()
+        {"const": key, "description": description} for key, description in behaviors
       ]
     }
 
   class BoundRecordOrganizationCandidateInput(RecordOrganizationCandidateInput):
-    model_config = pydantic.ConfigDict(
-      extra="forbid",
-      frozen=True,
-      json_schema_extra=add_exact_behaviors,
-    )
+    model_config = pydantic.ConfigDict(json_schema_extra=add_exact_behaviors)
 
     @pydantic.field_validator("behavior")
     @classmethod
@@ -330,9 +335,7 @@ async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONV
 async def record_organization_candidate(
   input: RecordOrganizationCandidateInput,
 ) -> JSONValue:
-  behavior = get_behavior_resolver(input.behavior)
+  behavior = behavior_resolvers().get(input.behavior)
   if behavior is None:
     raise ToolExecutionError({"error": "behavior_unavailable"})
-  return await _exact_result(
-    typing.cast(typing.Any, behavior).record_candidate(input.block_id)
-  )
+  return await _exact_result(behavior.record_candidate(input.block_id))

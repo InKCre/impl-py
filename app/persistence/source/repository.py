@@ -1,8 +1,5 @@
-from typing import TYPE_CHECKING
-from importlib import import_module
-import sys
+import sys as _sys
 
-sys.modules[__name__] = import_module("inkcre_core.persistence.source.repository")
+from inkcre_core.persistence.source.repository import *
 
-if TYPE_CHECKING:
-  from inkcre_core.persistence.source.repository import *
+_sys.modules[__name__] = _sys.modules["inkcre_core.persistence.source.repository"]

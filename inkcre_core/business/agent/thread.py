@@ -109,42 +109,33 @@ class Thread:
         model=self.model,
         max_model_calls=self.max_model_calls_per_turn,
       )
+
+      async def finish(outcome: str, **details: object) -> None:
+        span.set_attribute("inkcre.agent.outcome", outcome)
+        await trace(
+          "agent.turn.finished",
+          self.id,
+          turn=self._turn_index,
+          model_calls=self._model_calls,
+          outcome=outcome,
+          elapsed_seconds=time.monotonic() - started,
+          **details,
+        )
+
       try:
         outcome = await self._execute_turn(input)
       except asyncio.CancelledError:
-        span.set_attribute("inkcre.agent.outcome", "cancelled")
-        await trace(
-          "agent.turn.finished",
-          self.id,
-          turn=self._turn_index,
-          model_calls=self._model_calls,
-          outcome="cancelled",
-          elapsed_seconds=time.monotonic() - started,
-        )
+        await finish("cancelled")
         raise
       except Exception as error:
-        span.set_attribute("inkcre.agent.outcome", "failed")
-        await trace(
-          "agent.turn.finished",
-          self.id,
-          turn=self._turn_index,
-          model_calls=self._model_calls,
-          outcome="failed",
+        await finish(
+          "failed",
           error_type=type(error).__name__,
           error=str(error),
           traceback=traceback.format_exc(),
-          elapsed_seconds=time.monotonic() - started,
         )
         raise
-      await trace(
-        "agent.turn.finished",
-        self.id,
-        turn=self._turn_index,
-        model_calls=self._model_calls,
-        outcome=outcome,
-        elapsed_seconds=time.monotonic() - started,
-      )
-      span.set_attribute("inkcre.agent.outcome", outcome.value)
+      await finish(outcome.value)
       span.set_attribute("inkcre.agent.model_calls", self._model_calls)
       return outcome
 

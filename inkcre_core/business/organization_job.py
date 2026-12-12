@@ -1,6 +1,7 @@
+from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.job import JobHandler
 from inkcre_core.business.organization_media import (
-  MEDIA_INTERPRETATION_JOB_TYPE,
+  MEDIA_INTERPRETATION_JOB_TYPE as MEDIA_INTERPRETATION_JOB_TYPE,
   can_handle_media_interpretation,
   interpret_missing_media,
 )
@@ -9,11 +10,7 @@ from inkcre_core.schemas.organization import MediaInterpretationJobParameters
 
 
 class MediaInterpretationJobHandler(
-  JobHandler[MediaInterpretationJobParameters],
-  job_type=MEDIA_INTERPRETATION_JOB_TYPE,
-  description="Interpret missing image, audio, and video Blocks through configured Agents.",
-  parameters_model=MediaInterpretationJobParameters,
-  default_timeout_seconds=1800,
+  JobHandler[MediaInterpretationJobParameters], job_type=contracts.MEDIA_INTERPRETATION
 ):
   @classmethod
   async def can_handle(cls, parameters: MediaInterpretationJobParameters) -> bool:
@@ -22,9 +19,7 @@ class MediaInterpretationJobHandler(
 
   @classmethod
   async def handle(
-    cls,
-    job: JobModel,
-    parameters: MediaInterpretationJobParameters,
+    cls, job: JobModel, parameters: MediaInterpretationJobParameters
   ) -> None:
     del parameters
     report = await interpret_missing_media()

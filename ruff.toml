@@ -28,6 +28,11 @@ select = [
     "UP007",
     "UP032",
 
+    "RET505",
+    "RET507",
+    "SIM103",
+    "SIM114",
+    "TRY203",
     "SIM115",
     "PLW1510",
     "RUF100",  # unused-noqa

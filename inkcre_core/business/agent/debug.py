@@ -2,7 +2,6 @@ import asyncio
 import datetime
 import json
 import sys
-import typing
 import uuid
 
 import pydantic
@@ -12,7 +11,7 @@ from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 from inkcre_core.libs.obsrv.main import get_logger
 
 
-def _json_value(value: typing.Any) -> typing.Any:
+def _json_value(value: object) -> object:
   if isinstance(value, pydantic.BaseModel):
     return value.model_dump(mode="python")
   if isinstance(value, bytes):
@@ -24,7 +23,7 @@ def _json_value(value: typing.Any) -> typing.Any:
   raise TypeError(f"Unsupported Agent trace value: {type(value).__name__}")
 
 
-def _emit(event: str, thread_id: str, payload: dict[str, typing.Any]) -> None:
+def _emit(event: str, thread_id: str, payload: dict[str, object]) -> None:
   token = ENABLE_LOG_BACKEND.set(True)
   try:
     envelope = {
@@ -43,6 +42,6 @@ def _emit(event: str, thread_id: str, payload: dict[str, typing.Any]) -> None:
     ENABLE_LOG_BACKEND.reset(token)
 
 
-async def trace(event: str, thread_id: uuid.UUID, **payload: typing.Any) -> None:
+async def trace(event: str, thread_id: uuid.UUID, **payload: object) -> None:
   if current_core().options.agent_debug:
     await asyncio.to_thread(_emit, event, str(thread_id), payload)

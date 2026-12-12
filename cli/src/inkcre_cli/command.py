@@ -10,6 +10,7 @@ from . import connection
 from .errors import CommandError
 from .http import CoreRESTClient
 from .output import Output
+from .schema import nested, request_schema
 
 
 class Command(click.Command):
@@ -33,6 +34,16 @@ class Command(click.Command):
 class Group(Command, click.Group):
     command_class = Command
     group_class = type
+
+    def list_command(self, path: str, help_text: str) -> click.Command:
+        @self.command("list", cls=Command, help=help_text)
+        @paging
+        @common
+        @click.pass_obj
+        def page(inv: "Invocation", limit: int | None, cursor: str | None) -> None:
+            inv.page(path, limit, cursor)
+
+        return page
 
 
 class Entity(BaseModel):
@@ -115,6 +126,13 @@ class Invocation:
                 raise CommandError(detail, status=error.status) from error
             raise
 
+    def page(
+        self, path: str, limit: int | None, cursor: str | None, identity: str | int | None = None
+    ) -> None:
+        if identity is not None and identity != "":
+            path += "/" + segment(identity)
+        self.show(self.send("GET", path, params={"limit": limit, "cursor": cursor}))
+
     def show(self, value: Any, *, no_content: bool = False, partial_failure: bool = False) -> None:
         self.output.emit(value, no_content=no_content)
         if partial_failure:
@@ -180,3 +198,26 @@ def load_input(input_file: Path | None, input_json: str | None) -> dict[str, Any
     else:
         return {}
     return TypeAdapter(dict[str, Any]).validate_json(text)
+
+
+def create_command(kind: Literal["job", "source", "sink"], help_text: str) -> Command:
+    path = f"/{kind}s"
+    field = "parameters" if kind == "job" else "config"
+
+    @click.command("create", cls=Command, help=help_text)
+    @click.option("--type", "type_id", required=True)
+    @input_options
+    @common
+    @click.pass_obj
+    def create(
+        inv: Invocation, type_id: str, schema: bool, input_file: Path | None, input_json: str | None
+    ) -> None:
+        if schema:
+            owner = inv.send("GET", f"/{kind}-types/{segment(type_id)}")
+            body_schema = request_schema(inv.client, path, "POST", omit=("type",))
+            inv.show(nested(body_schema, field, owner[f"{field}_schema"]))
+            return
+        body = {**load_input(input_file, input_json), "type": type_id}
+        inv.show(inv.send("POST", path, body=body, selectors={"type": "--type"}))
+
+    return create

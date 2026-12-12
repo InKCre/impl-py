@@ -1,11 +1,14 @@
 from dataclasses import dataclass
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+import asyncio
 import codecs
 import re
+from typing import Literal
 
 import puremagic
 
 from .contracts import ResolverContentError
+from .main import Resolver
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,6 +18,13 @@ class ByteContentFacts:
   content: bytes
   byte_size: int
   detected_media_type: str | None
+
+  def media_type(
+    self, family: Literal["audio", "image", "video"], subtype: str | None
+  ) -> str | None:
+    return self.detected_media_type or (
+      f"{family}/{subtype}" if subtype is not None else None
+    )
 
 
 def detect_media_type(content: bytes) -> str | None:
@@ -26,17 +36,19 @@ def detect_media_type(content: bytes) -> str | None:
   return detected if isinstance(detected, str) else None
 
 
+_UNICODE_BOMS = {
+  codecs.BOM_UTF32_LE: "utf-32",
+  codecs.BOM_UTF32_BE: "utf-32",
+  codecs.BOM_UTF8: "utf-8-sig",
+  codecs.BOM_UTF16_LE: "utf-16",
+  codecs.BOM_UTF16_BE: "utf-16",
+}
+
+
 def decode_unicode_bytes(content: bytes, resolver_id: str) -> str:
   """Decode a Unicode BOM when present, otherwise require strict UTF-8."""
-  decoders = (
-    (codecs.BOM_UTF32_LE, "utf-32"),
-    (codecs.BOM_UTF32_BE, "utf-32"),
-    (codecs.BOM_UTF8, "utf-8-sig"),
-    (codecs.BOM_UTF16_LE, "utf-16"),
-    (codecs.BOM_UTF16_BE, "utf-16"),
-  )
   encoding = next(
-    (candidate for bom, candidate in decoders if content.startswith(bom)),
+    (candidate for bom, candidate in _UNICODE_BOMS.items() if content.startswith(bom)),
     "utf-8",
   )
   try:
@@ -54,15 +66,8 @@ _HTML_CHARSET_PATTERNS = (
 
 def decode_html_bytes(content: bytes, resolver_id: str) -> str:
   """Decode HTML using a Unicode BOM, bounded meta declaration, or strict UTF-8."""
-  for bom in (
-    codecs.BOM_UTF32_LE,
-    codecs.BOM_UTF32_BE,
-    codecs.BOM_UTF8,
-    codecs.BOM_UTF16_LE,
-    codecs.BOM_UTF16_BE,
-  ):
-    if content.startswith(bom):
-      return decode_unicode_bytes(content, resolver_id)
+  if content.startswith(tuple(_UNICODE_BOMS)):
+    return decode_unicode_bytes(content, resolver_id)
 
   prefix = content[:_HTML_CHARSET_SEARCH_BYTES]
   declared_encoding = next(
@@ -90,6 +95,31 @@ def require_bytes(content: object, resolver_id: str) -> bytes:
   if not isinstance(content, bytes):
     raise ResolverContentError(resolver_id, "byte-oriented content must be storage-backed")
   return content
+
+
+def inspect_bytes[T](inspect: Callable[[bytes], T]):
+  """Adapt a synchronous format inspector to a storage-backed Resolver."""
+
+  async def solve(
+    self: Resolver[T, bytes], *, refresh: bool = False, materialize_missing: bool = True
+  ) -> T:
+    content = require_bytes(await self.get_raw_content(refresh=refresh), self.__rsotype__)
+    return await asyncio.to_thread(inspect, content)
+
+  return solve
+
+
+def decode_text(decode: Callable[[bytes, str], str]):
+  async def solve(
+    self: Resolver[str, str | bytes],
+    *,
+    refresh: bool = False,
+    materialize_missing: bool = True,
+  ) -> str:
+    content = await self.get_raw_content(refresh=refresh)
+    return content if isinstance(content, str) else decode(content, self.__rsotype__)
+
+  return solve
 
 
 def format_lexical_facts(

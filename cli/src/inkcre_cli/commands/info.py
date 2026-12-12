@@ -199,13 +199,9 @@ def resolver():
     """发现并调用 Core 当前加载的 Resolver 读取方法。"""
 
 
-@resolver.command("list")
-@paging
-@common
-@click.pass_obj
-def list_resolvers(inv: Invocation, limit, cursor):
-    """列出当前接入 Core 的 Resolver，不枚举每个方法的 schema。"""
-    inv.show(inv.send("GET", "/resolvers", params={"limit": limit, "cursor": cursor}))
+list_resolvers = resolver.list_command(
+    "/resolvers", "列出当前接入 Core 的 Resolver，不枚举每个方法的 schema。"
+)
 
 
 @resolver.command()
@@ -220,7 +216,7 @@ def methods(inv: Invocation, target, limit, cursor):
         if target.startswith("block:")
         else f"/resolvers/{segment(target)}"
     )
-    inv.show(inv.send("GET", route + "/methods", params={"limit": limit, "cursor": cursor}))
+    inv.page(route + "/methods", limit, cursor)
 
 
 @resolver.command()

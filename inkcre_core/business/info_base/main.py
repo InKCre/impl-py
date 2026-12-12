@@ -1,29 +1,32 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import typing
+from dataclasses import dataclass
 
 from inkcre_core.business.info_base.services import BlockService, get_entity_records
-from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
-from inkcre_core.schemas.semantic_retrieval import (
-  SemanticRetrievalResult,
-  VectorRetrievalOptions,
-)
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.info_base.relation import RelationModel
-
 from inkcre_core.schemas.info_base.main import (
   GraphBlockForm,
   GraphForm,
   GraphRelationForm,
   StarsGraphForm,
 )
+from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
+from inkcre_core.schemas.semantic_retrieval import (
+  SemanticRetrievalResult,
+  VectorRetrievalOptions,
+)
+
+RetrievalMode = typing.Literal["lexical", "semantic"]
+type RetrievalResult = LexicalRetrievalResult | SemanticRetrievalResult
 
 
 @dataclass(frozen=True)
 class RetrievalBranch:
-  result: LexicalRetrievalResult | SemanticRetrievalResult | None = None
+  result: RetrievalResult | None = None
   error: BaseException | None = None
 
 
@@ -38,24 +41,38 @@ class InfoBaseManager:
     limit: int = 20,
   ) -> dict[str, RetrievalBranch]:
     """Run selected retrieval owners independently without merging their ranking."""
+    available: tuple[RetrievalMode, ...] = ("lexical", "semantic")
+    modes = (key for key in available if mode in ("hybrid", key))
+    results = await cls.retrieve_modes(query, modes, limit)
+    return {
+      name: RetrievalBranch(error=value)
+      if isinstance(value, BaseException)
+      else RetrievalBranch(result=value)
+      for name, value in results.items()
+    }
+
+  @staticmethod
+  async def retrieve_modes(
+    query: str,
+    modes: typing.Iterable[RetrievalMode],
+    limit: int,
+    *,
+    filters: BlockQueryFilters | None = None,
+  ) -> dict[RetrievalMode, RetrievalResult | BaseException]:
+    """Run each local ranking once, preserving request order and partial failures."""
     from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
     from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 
-    operations: dict[str, typing.Awaitable] = {}
-    if mode in {"lexical", "hybrid"}:
-      operations["lexical"] = LexicalRetrievalManager.retrieve_local(query, limit)
-    if mode in {"semantic", "hybrid"}:
-      operations["semantic"] = SemanticRetrievalManager.retrieve_local(
-        query, options=VectorRetrievalOptions(limit=limit)
+    async def run(mode: RetrievalMode) -> RetrievalResult:
+      if mode == "lexical":
+        return await LexicalRetrievalManager.retrieve_local(query, limit, filters=filters)
+      return await SemanticRetrievalManager.retrieve_local(
+        query, options=VectorRetrievalOptions(limit=limit, filters=filters)
       )
-    outcomes = await asyncio.gather(*operations.values(), return_exceptions=True)
-    return {
-      name: RetrievalBranch(
-        error=outcome if isinstance(outcome, BaseException) else None,
-        result=None if isinstance(outcome, BaseException) else outcome,
-      )
-      for name, outcome in zip(operations, outcomes, strict=True)
-    }
+
+    ordered = tuple(dict.fromkeys(modes))
+    results = await asyncio.gather(*(run(mode) for mode in ordered), return_exceptions=True)
+    return dict(zip(ordered, results, strict=True))
 
   @classmethod
   async def get_entities(
@@ -66,10 +83,7 @@ class InfoBaseManager:
   ) -> tuple[BlockModel | RelationModel | None, ...]:
     """Read ordered persisted entities, or random Blocks when selection is empty."""
     if not entities:
-      return typing.cast(
-        tuple[BlockModel | RelationModel | None, ...],
-        await BlockService.get_random_many(random_count),
-      )
+      return await BlockService.get_random_many(random_count)
     blocks, relations = await get_entity_records(
       tuple(identity for kind, identity in entities if kind == "block"),
       tuple(identity for kind, identity in entities if kind == "relation"),

@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import datetime
 import math
 import typing
@@ -7,6 +8,10 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
+from inkcre_core.database_contract.jobs import (
+  LexicalMaintenanceOptions as LexicalMaintenanceOptions,
+  LexicalMaintenanceJobParameters as LexicalMaintenanceJobParameters,
+)
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
@@ -17,6 +22,15 @@ LexicalEvidence: typing.TypeAlias = typing.Literal[
   "text_substring",
   "terms",
 ]
+
+
+@dataclass(frozen=True)
+class LexicalProjection:
+  block: int
+  block_updated_at: datetime.datetime
+  label: str
+  text: str | None
+  shallow: bool
 
 
 class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
@@ -81,6 +95,10 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
     default=None,
     sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
   )
+  shallow_projection_at: datetime.datetime | None = sqlmodel.Field(
+    default=None,
+    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
+  )
 
 
 class LexicalRetrievalRequest(pydantic.BaseModel):
@@ -121,25 +139,6 @@ class LexicalRetrievalResult(pydantic.BaseModel):
   matches: tuple[LexicalRetrievalMatch, ...]
 
 
-class LexicalMaintenanceOptions(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  max_records: int = pydantic.Field(default=100, ge=1)
-  scan_page_size: int = pydantic.Field(default=100, ge=1)
-  diagnostic_limit: int = pydantic.Field(default=20, ge=0)
-  after_block: int = pydantic.Field(default=0, ge=0, le=2147483647)
-  rebuild_cutoff: pydantic.AwareDatetime | None = None
-
-  @pydantic.model_serializer(mode="wrap")
-  def serialize_options(self, handler: pydantic.SerializerFunctionWrapHandler):
-    data = handler(self)
-    if self.after_block == 0:
-      data.pop("after_block", None)
-    if self.rebuild_cutoff is None:
-      data.pop("rebuild_cutoff", None)
-    return data
-
-
 class LexicalMaintenanceDiagnostic(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -163,11 +162,3 @@ class LexicalMaintenanceReport(pydantic.BaseModel):
 class LexicalProjectionCoverage(pydantic.BaseModel):
   missing: bool
   stale: bool
-
-
-class LexicalMaintenanceJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  options: LexicalMaintenanceOptions = pydantic.Field(
-    default_factory=LexicalMaintenanceOptions
-  )

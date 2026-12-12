@@ -2,6 +2,9 @@ import typing
 
 import pydantic
 
+from inkcre_core.database_contract.jobs import (
+  AutomaticOrganizationJobParameters as AutomaticOrganizationJobParameters,
+)
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphModel,
 )
@@ -15,12 +18,6 @@ class BehaviorAgentConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   agent: int
-
-
-class AutomaticOrganizationJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  max_seeds: int = pydantic.Field(default=10, ge=3, le=100)
 
 
 class RelationWriteResult(pydantic.BaseModel):

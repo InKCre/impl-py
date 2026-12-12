@@ -25,7 +25,7 @@ from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.source import SourceModel
 
-from .adapter import MailAdapterError, create_mail_adapter, decode_transfer
+from .adapter import MailAdapterError, create_mail_adapter, decode_part, decode_transfer
 from .reconcile import (
   EMAIL_ADDRESS_RESOLVER,
   EMAIL_RESOLVER,
@@ -466,11 +466,7 @@ class MailMimePartResolver(
     detected = ResolverManager.match_media_type(detect_media_type(content))
     resolver_id = declared or detected or "core.file.v1"
     if resolver_id in {TEXT_RESOLVER, HTML_RESOLVER}:
-      try:
-        rendered = content.decode(root.charset or "utf-8", errors="replace")
-      except LookupError:
-        rendered = content.decode("utf-8", errors="replace")
-      content = rendered.encode("utf-8")
+      content = decode_part(content, root.charset).encode("utf-8")
 
     source_id = source.id
     async with source_uow() as uow:

@@ -1,11 +1,4 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-
-from inkcre_core.context import current_core
+from inkcre_core.persistence.uow import unit_of_work
 from .repository import PeerRepository
 
-
-@asynccontextmanager
-async def peer_uow() -> AsyncGenerator[PeerRepository, None]:
-  async with current_core().sessions.begin() as session:
-    yield PeerRepository(session)
+peer_uow = unit_of_work(PeerRepository)

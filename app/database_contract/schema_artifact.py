@@ -32,9 +32,9 @@ def _artifact_digest(path: Path) -> str:
   return sha256(content).hexdigest()
 
 
-def _file_metadata(path: Path, image_path: str) -> dict[str, object]:
+def _file_metadata(path: Path, file_name: str) -> dict[str, object]:
   return {
-    "path": image_path,
+    "path": f"/app/database-contract/{file_name}",
     "sha256": _artifact_digest(path),
     "size": path.stat().st_size,
   }
@@ -62,18 +62,9 @@ def create_schema_manifest(
     "format": SCHEMA_ARTIFACT_FORMAT,
     "contract_revision": contract_revision,
     "source_revision": source_revision,
-    "schema": _file_metadata(
-      schema_path,
-      f"/app/database-contract/{SCHEMA_FILE_NAME}",
-    ),
-    "roles": _file_metadata(
-      roles_path,
-      f"/app/database-contract/{ROLES_FILE_NAME}",
-    ),
-    "runtime_contract": _file_metadata(
-      runtime_contract_path,
-      f"/app/database-contract/{RUNTIME_CONTRACT_FILE_NAME}",
-    ),
+    "schema": _file_metadata(schema_path, SCHEMA_FILE_NAME),
+    "roles": _file_metadata(roles_path, ROLES_FILE_NAME),
+    "runtime_contract": _file_metadata(runtime_contract_path, RUNTIME_CONTRACT_FILE_NAME),
   }
 
 
@@ -112,42 +103,25 @@ def read_schema_manifest(
   if runtime_source_revision not in {"unknown", source_revision}:
     raise ValueError("database schema artifact source revision does not match runtime")
 
-  schema = manifest.get("schema")
-  if not isinstance(schema, dict):
-    raise ValueError("database schema artifact metadata is missing")
-  schema_path = artifact_root / SCHEMA_FILE_NAME
-  if schema.get("path") != f"/app/database-contract/{SCHEMA_FILE_NAME}":
-    raise ValueError("database schema artifact path is invalid")
-  if schema.get("sha256") != _artifact_digest(schema_path):
-    raise ValueError("database schema artifact digest does not match its manifest")
-  if schema.get("size") != schema_path.stat().st_size:
-    raise ValueError("database schema artifact size does not match its manifest")
-
-  roles = manifest.get("roles")
-  if not isinstance(roles, dict):
-    raise ValueError("database role artifact metadata is missing")
-  roles_path = artifact_root / ROLES_FILE_NAME
-  if roles.get("path") != f"/app/database-contract/{ROLES_FILE_NAME}":
-    raise ValueError("database role artifact path is invalid")
-  if roles.get("sha256") != _artifact_digest(roles_path):
-    raise ValueError("database role artifact digest does not match its manifest")
-  if roles.get("size") != roles_path.stat().st_size:
-    raise ValueError("database role artifact size does not match its manifest")
-
-  runtime_contract_metadata = manifest.get("runtime_contract")
-  if not isinstance(runtime_contract_metadata, dict):
-    raise ValueError("database runtime contract artifact metadata is missing")
-  runtime_contract_path = artifact_root / RUNTIME_CONTRACT_FILE_NAME
-  if runtime_contract_metadata.get("path") != (
-    f"/app/database-contract/{RUNTIME_CONTRACT_FILE_NAME}"
+  for key, label, filename in (
+    ("schema", "schema", SCHEMA_FILE_NAME),
+    ("roles", "role", ROLES_FILE_NAME),
+    ("runtime_contract", "runtime contract", RUNTIME_CONTRACT_FILE_NAME),
   ):
-    raise ValueError("database runtime contract artifact path is invalid")
-  if runtime_contract_metadata.get("sha256") != _artifact_digest(runtime_contract_path):
-    raise ValueError("database runtime contract artifact digest does not match")
-  if runtime_contract_metadata.get("size") != runtime_contract_path.stat().st_size:
-    raise ValueError("database runtime contract artifact size does not match")
+    metadata = manifest.get(key)
+    prefix = f"database {label} artifact"
+    if not isinstance(metadata, dict):
+      raise ValueError(f"{prefix} metadata is missing")
+    if metadata.get("path") != f"/app/database-contract/{filename}":
+      raise ValueError(f"{prefix} path is invalid")
+    path = artifact_root / filename
+    suffix = "" if key == "runtime_contract" else " its manifest"
+    if metadata.get("sha256") != _artifact_digest(path):
+      raise ValueError(f"{prefix} digest does not match{suffix}")
+    if metadata.get("size") != path.stat().st_size:
+      raise ValueError(f"{prefix} size does not match{suffix}")
 
-  runtime_contract = _read_json_object(runtime_contract_path)
+  runtime_contract = _read_json_object(artifact_root / RUNTIME_CONTRACT_FILE_NAME)
   if runtime_contract.get("revision") != manifest["contract_revision"]:
     raise ValueError("embedded runtime and schema contract revisions differ")
   if runtime_contract.get("source_revision") != source_revision:

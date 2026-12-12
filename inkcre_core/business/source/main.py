@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from inkcre_core.context import current_core
+from inkcre_core.context import can_execute, current_core
 
 import abc
 import jsonschema  # pyrefly: ignore[untyped-import]
@@ -162,6 +162,10 @@ class SourceManager:
       await uow.sources.sync_types(rows)
 
   @classmethod
+  def source_class(cls, source_type: str) -> type[SourceBase] | None:
+    return cls._SOURCE_CLASSES.get(source_type)
+
+  @classmethod
   def has_source_type(cls, source_type: str) -> bool:
     return source_type in cls._SOURCE_CLASSES
 
@@ -172,18 +176,23 @@ class SourceManager:
 
   @classmethod
   async def get_source_ins(cls, source_id: SourceID) -> SourceBase:
-    ins = current_core().sources.get(source_id)
-    if ins is not None:
-      return ins
+    def require_active(owner: type[SourceBase]) -> None:
+      if not can_execute(owner):
+        raise SourceNotFoundError("Source is inactive on this Peer")
+
+    cache = current_core().sources
+    if source_id in cache:
+      require_active(type(cache[source_id]))
+      return cache[source_id]
     source = await cls.get(source_id)
     if source is None:
       raise SourceNotFoundError(f"Source {source_id} does not exist")
-    source_class = cls._SOURCE_CLASSES.get(source.type)
+    source_class = cls.source_class(source.type)
     if source_class is None:
       raise ValueError(f"Source class {source.type} not registered.")
-    ins = source_class(_id=source_id)
-    current_core().sources[source_id] = ins
-    return ins
+    require_active(source_class)
+    cache[source_id] = source_class(_id=source_id)
+    return cache[source_id]
 
   @classmethod
   async def create(
@@ -250,7 +259,11 @@ class SourceManager:
     if source is None or source.id is None:
       return None
     source_class = cls._SOURCE_CLASSES.get(source.type)
-    if source_class is None or not issubclass(source_class, SearchableSource):
+    if (
+      source_class is None
+      or not issubclass(source_class, SearchableSource)
+      or not can_execute(source_class)
+    ):
       return None
     handler = typing.cast(type[SourceBase], source_class)(_id=source.id)
     return source, typing.cast(SearchableSource, handler)

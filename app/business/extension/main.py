@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections.abc import Generator
 import importlib.metadata
+import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 from types import EllipsisType
 import typing
@@ -13,11 +16,11 @@ import fastapi
 from inkcre_extension_runtime_core_py import EmptyConfig
 from inkcre_extension_runtime_core_py import ExtensionBase as RuntimeExtensionBase
 import pydantic
-import jsonschema  # pyrefly: ignore[untyped-import]
 from packaging.utils import canonicalize_name
-import sqlmodel
 
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.context import current_core
+from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.extension import (
   DisableExtensionCommand,
   EnableExtensionCommand,
@@ -77,6 +80,9 @@ from .state import (
   ExtensionStore,
   InstalledExtension,
   ExtensionStateService,
+  StateMutation,
+  ConfigStateMutation,
+  config_baseline,
 )
 
 
@@ -84,40 +90,47 @@ LOGGER = get_logger().getChild(__name__)
 EXTENSION_MANAGEMENT_CAPABILITY = "core.extension.management.v2"
 
 
+# Only audited decoder hooks can run without activating their distribution.
+# A Block's resolver string never supplies an import path.
+_REVIEWED_READERS = {
+  "inkcre/bilibili": "0.1.0",
+  "inkcre/caldav": "0.5.1",
+  "inkcre/github": "0.3.2",
+  "inkcre/learn-english": "0.2.1",
+  "inkcre/local-files": "0.3.0",
+  "inkcre/mail": "0.4.0",
+  "inkcre/memos": "0.4.1",
+  "inkcre/rss": "0.3.0",
+  "inkcre/telegram": "0.4.0",
+  "inkcre/twitter": "0.8.0",
+}
+
+
 class ExtensionDelegationError(RuntimeError):
   """The selected Peer did not return the Extension management contract."""
 
 
-class ExtensionBase(RuntimeExtensionBase, ext_id="_facade"):
+class _BoundConfig:
+  """The legacy class attribute reads the same configuration as the runtime."""
+
+  def __get__[T: pydantic.BaseModel](
+    self, instance: object, owner: type[ExtensionBase[T]]
+  ) -> T:
+    return owner.get_config()
+
+
+class ExtensionBase[ConfigT: pydantic.BaseModel](RuntimeExtensionBase, ext_id="_facade"):
   """Core import facade retaining the established one-parameter type spelling."""
 
-  config: typing.Any
+  config = _BoundConfig()
 
   @classmethod
-  def __class_getitem__(cls, _item: typing.Any) -> type[ExtensionBase]:
-    return cls
-
-  @classmethod
-  async def on_start_async(cls, app: typing.Any) -> None:
+  async def on_start_async(cls, app: fastapi.FastAPI) -> None:
+    cls.get_config()
     await super().on_start_async(app)
-    cls.config = cls.get_config()
 
   @classmethod
-  async def update_config_async(cls, value: typing.Any) -> typing.Any:
-    config = await super().update_config_async(value)
-    cls.config = config
-    return config
-
-  @classmethod
-  async def mutate_config_and_state_async(
-    cls, transform: typing.Any
-  ) -> tuple[typing.Any, typing.Any]:
-    config, state = await super().mutate_config_and_state_async(transform)
-    cls.config = config
-    return config, state
-
-  @classmethod
-  def validate_config(cls, config: dict[str, typing.Any]) -> typing.Any:
+  def validate_config(cls, config: dict[str, object]) -> ConfigT:
     return cls.__configcls__.model_validate(config)
 
 
@@ -129,10 +142,6 @@ class _ActiveExtensionModel:
   config: dict[str, typing.Any]
   store: ExtensionStore
   selection: ExtensionParticipation
-
-  async def _refresh_async(self) -> _ActiveExtensionModel:
-    self.config = await self.store.read_config(self.name)
-    return self
 
   async def update_config_async(
     self, config: dict[str, typing.Any]
@@ -152,16 +161,13 @@ class _ActiveExtensionModel:
 
   async def mutate_state_async(
     self,
-    transform: typing.Callable[[dict[str, typing.Any]], dict[str, typing.Any]],
+    transform: StateMutation,
   ) -> dict[str, typing.Any]:
     return await self.store.mutate_state(self.name, transform)
 
   async def mutate_config_and_state_async(
     self,
-    transform: typing.Callable[
-      [dict[str, typing.Any], dict[str, typing.Any]],
-      tuple[dict[str, typing.Any], dict[str, typing.Any]],
-    ],
+    transform: ConfigStateMutation,
   ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]:
     result = await self.store.mutate_config_and_state(self.name, transform)
     self.config = dict(result[0])
@@ -178,13 +184,36 @@ class RunningExtension:
   claim: ExtensionRuntimeClaim
   source_repository: str | None = None
 
+  phase: typing.Literal["starting", "active", "draining", "stopping"] = "starting"
+  users: set[asyncio.Task[object]] = field(default_factory=set)
+  idle: asyncio.Event = field(default_factory=asyncio.Event)
 
-@dataclass
-class _PreparedPython:
+  def matches(self, pin: ExtensionParticipation) -> bool:
+    return pin.identity == ("python", self.version, self.source_repository)
+
+
+@dataclass(frozen=True)
+class Installed:
+  release: ExtensionReleaseDescriptor
+  association: PythonReleaseDescriptor
+  acquired: AcquiredDistribution
+
+
+@dataclass(frozen=True)
+class Staged:
   release: ExtensionReleaseDescriptor
   association: PythonReleaseDescriptor
   consumer: DistributionConsumer
-  wheel: Path | None
+  wheel: Path
+
+
+@dataclass(frozen=True)
+class Failure:
+  stage: typing.Literal["install", "activate"]
+  message: str
+
+
+type Operation = typing.Literal["downloading", "applying", "restarting"] | Failure
 
 
 class ExtensionHost:
@@ -206,11 +235,51 @@ class ExtensionHost:
     )
     self.running: dict[str, RunningExtension] = {}
     self.fastapi_app: fastapi.FastAPI | None = None
-    self._loaded_versions: dict[str, str] = {}
+    self._loaded: dict[str, tuple[str, str | None]] = {}
     self._runtime_lock = asyncio.Lock()
-    self._operations: dict[str, tuple[str | None, str | None]] = {}
+    self._operations: dict[str, Operation] = {}
     self._environment_application_pending = False
     self.pause_peer_execution: typing.Callable[[], typing.Awaitable[None]] | None = None
+
+  @contextlib.contextmanager
+  def _admit(self, owner: type) -> Generator[bool]:
+    """Reserve this exact instance from before claim until work has finished."""
+    root, _, module = owner.__module__.partition(".")
+    if root != "extensions":
+      yield True
+      return
+    package = module.partition(".")[0]
+    running = next(
+      (r for r in self.running.values() if r.association.entry_point.name == package), None
+    )
+    try:
+      task = asyncio.current_task()
+    except RuntimeError:  # Synchronous discovery outside the event loop.
+      task = None
+    if task is None:
+      yield running is not None and running.phase == "active"
+      return
+    # A task admitted before draining may still resolve its cached Source.
+    if running is None or running.phase != "active" or task in running.users:
+      yield running is not None and task in running.users
+      return
+    running.users.add(task)
+    running.idle.clear()
+    try:
+      yield True
+    finally:
+      running.users.remove(task)
+      if not running.users:
+        running.idle.set()
+
+  def _require_available(self, name: str) -> None:
+    if self._environment_application_pending:
+      raise ExtensionStateConflictError(
+        "The Peer is paused while its Python environment is being applied"
+      )
+    running = self.running.get(name)
+    if running is not None and running.phase != "active":
+      raise ExtensionStateConflictError(f"{name} is stopping")
 
   async def list(self) -> tuple[InstalledExtension, ...]:
     return await self.store.list()
@@ -224,15 +293,15 @@ class ExtensionHost:
 
   async def status(
     self,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     extension: str | None = None,
   ) -> ExtensionPeerStatus:
-    if extension is not None:
+    if extension is None:
+      shared = await self.store.list()
+    else:
       validate_coordinate(extension)
-    names = (extension,) if extension is not None else None
-    shared = await self.store.list()
-    if names is not None:
-      shared = tuple(row for row in shared if row.name == names[0])
+      state = await self.store.get(extension)
+      shared = (state,) if state else ()
     participations = {
       row.name: row for row in await self.store.list_participations(peer_id)
     }
@@ -240,40 +309,40 @@ class ExtensionHost:
     rows = []
     for state in shared:
       selected = participations.get(state.name)
-      running = self.running.get(state.name)
-      operation, error = self._operations.get(state.name, (None, None))
+      loaded = self._loaded.get(state.name)
+      attempt = self._operations.get(state.name)
+      if isinstance(attempt, Failure):
+        operation = "failed" if attempt.stage == "install" else None
+        error = attempt.message
+      else:
+        operation, error = attempt, None
       restart_required = operation in {"applying", "restarting"} or (
         operation == "failed" and self._environment_application_pending
       )
-      if selected is not None and selected.distribution == "python":
-        restart_required = restart_required or (
-          self._loaded_versions.get(state.name) not in (None, selected.version)
-        )
-        if not restart_required:
+      if selected is None:
+        distribution = version = repository = schema = None
+        enabled = False
+      else:
+        distribution, version, repository = selected.identity
+        schema, enabled = selected.config_schema, selected.enabled
+        if distribution == "python" and not restart_required:
           try:
-            installed = await asyncio.to_thread(
-              AcquiredDistribution.discover,
-              state.name,
-              selected.version,
-              CORE_VERSION,
-            )
-            restart_required = installed is None
+            different = loaded not in (None, selected.artifact)
+            restart_required = different or await self._discover(selected) is None
           except Exception as failure:
-            error = str(failure)
+            error = error or str(failure)
       rows.append(
         ExtensionPeerStatusRow(
           name=state.name,
           peer_id=peer_id,
-          distribution=selected.distribution if selected else None,
-          version=selected.version if selected else None,
-          source_repository=selected.source_repository if selected else None,
-          enabled=selected.enabled if selected else False,
-          config_schema=selected.config_schema if selected else None,
+          distribution=distribution,
+          version=version,
+          source_repository=repository,
+          enabled=enabled,
+          config_schema=schema,
           supported_distributions=supported,
-          loaded_version=(
-            running.version if running else self._loaded_versions.get(state.name)
-          ),
-          running=running is not None,
+          loaded_version=loaded[0] if loaded else None,
+          running=state.name in self.running,
           restart_required=restart_required,
           operation=operation,
           error=error,
@@ -296,7 +365,7 @@ class ExtensionHost:
     request = PeerProtocolRequest(body=command.model_dump(mode="json", exclude_unset=True))
     result = await PeerManager.delegate(
       EXTENSION_MANAGEMENT_CAPABILITY,
-      typing.cast(typing.Any, request.model_dump(mode="json", exclude_unset=True)),
+      request.model_dump(mode="json", exclude_unset=True),
       route_to_peer=route_to_peer,
     )
     try:
@@ -346,7 +415,7 @@ class ExtensionHost:
     *,
     allow_yanked: bool,
     release_client: ReleaseResolver,
-  ):
+  ) -> ExtensionReleaseDescriptor:
     release = release_client.get(name, version)
     if release.state is ReleaseState.yanked and allow_yanked:
       LOGGER.warning("Using yanked exact Release %s@%s", name, version)
@@ -362,101 +431,83 @@ class ExtensionHost:
     distribution: str,
     version: str,
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     source_repository: str | None | EllipsisType = ...,
   ) -> ExtensionParticipation:
     async with self._runtime_lock:
-      return await self._select_locked(
-        name, distribution, version, peer_id=peer_id, source_repository=source_repository
+      self._require_available(name)
+      validate_coordinate(name, version)
+      if distribution != "python":
+        raise ExtensionCompatibilityError(
+          "This Core Peer supports only Python Extension distributions"
+        )
+      current = await self.store.get_participation(peer_id, name)
+      if isinstance(source_repository, EllipsisType):
+        source_repository = current.source_repository if current is not None else None
+      if (
+        current
+        and current.enabled
+        and current.identity != (distribution, version, source_repository)
+      ):
+        raise ExtensionStateConflictError(
+          f"Cannot change {name} selection while it is enabled on this Peer"
+        )
+      restart_required = self._loaded.get(name) not in (None, (version, source_repository))
+      pin = ExtensionParticipation(
+        name=name,
+        peer_id=peer_id,
+        distribution=distribution,
+        version=version,
+        enabled=False,
+        source_repository=source_repository,
       )
-
-  async def _select_locked(
-    self,
-    name: str,
-    distribution: str,
-    version: str,
-    *,
-    peer_id: typing.Any,
-    source_repository: str | None | EllipsisType,
-  ) -> ExtensionParticipation:
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
-    validate_coordinate(name, version)
-    if distribution != "python":
-      raise ExtensionCompatibilityError(
-        "This Core Peer supports only Python Extension distributions"
-      )
-    current = await self.store.get_participation(peer_id, name)
-    if isinstance(source_repository, EllipsisType):
-      source_repository = current.source_repository if current is not None else None
-    if (
-      current is not None
-      and current.enabled
-      and (current.distribution, current.version, current.source_repository)
-      != (distribution, version, source_repository)
-    ):
-      raise ExtensionStateConflictError(
-        f"Cannot change {name} selection while it is enabled on this Peer"
-      )
-    loaded_version = self._loaded_versions.get(name)
-    restart_required = loaded_version not in (None, version)
-    pin = ExtensionParticipation(
-      name=name,
-      peer_id=peer_id,
-      distribution=distribution,
-      version=version,
-      enabled=False,
-      source_repository=source_repository,
-    )
-    with tempfile.TemporaryDirectory(prefix="inkcre-extension-wheel-") as directory:
+      applied = False
       try:
-        prepared = await self._prepare_python(pin, Path(directory), restore=False)
-      except Exception as error:
-        self._operations[name] = ("failed", str(error))
-        raise
-      install_required = prepared.wheel is not None
-      if prepared.wheel is not None:
-        assert self.pause_peer_execution is not None
-        try:
-          self._environment_application_pending = True
-          self._operations[name] = ("applying", None)
-          await self.pause_peer_execution()
-          acquired = await asyncio.to_thread(
-            prepared.consumer.apply,
-            prepared.wheel,
-            prepared.release,
-            prepared.association,
-            CORE_VERSION,
-          )
-          self._validate_installed_association(acquired, prepared.association)
-        except Exception as error:
-          self._operations[name] = ("failed", str(error))
-          raise ExtensionEnvironmentApplicationRequiredError(
-            f"Applying {name}@{version} failed; the Peer remains paused: {error}"
-          ) from error
-    try:
-      await self.store.ensure(name, prepared.release.nickname)
-      selected = await self.store.select_participation(
-        peer_id, name, "python", version, source_repository=source_repository
-      )
-    except Exception as error:
-      if install_required:
-        self._operations[name] = ("failed", str(error))
-        request_process_restart()
+        with tempfile.TemporaryDirectory(prefix="inkcre-extension-wheel-") as directory:
+          prepared = await self._prepare_python(pin, Path(directory), restore=False)
+          if isinstance(prepared, Staged):
+            assert self.pause_peer_execution is not None
+            self._environment_application_pending = True
+            self._operations[name] = "applying"
+            await self.pause_peer_execution()
+            await asyncio.to_thread(self._apply, prepared)
+            applied = True
+        await self.store.ensure(name, prepared.release.nickname)
+        selected = await self.store.select_participation(
+          peer_id, name, "python", version, source_repository=source_repository
+        )
+      except (Exception, asyncio.CancelledError) as error:
+        self._operations[name] = Failure("install", str(error) or "Selection cancelled")
+        if applied:
+          request_process_restart()
+        if (
+          isinstance(error, asyncio.CancelledError)
+          or not self._environment_application_pending
+        ):
+          raise
+        reason = (
+          "could not save the selection; restarting"
+          if applied
+          else "the Peer remains paused"
+        )
         raise ExtensionEnvironmentApplicationRequiredError(
-          f"Applied {name}@{version}, but could not save the Peer selection; "
-          f"the process is restarting to reload the changed environment: {error}"
+          f"Applying {name}@{version} failed; {reason}: {error}"
         ) from error
-      raise
-    if install_required or restart_required:
-      self._environment_application_pending = True
-      self._operations[name] = ("restarting", None)
-      request_process_restart()
-    else:
-      self._operations[name] = (None, None)
-    return selected
+      if applied or restart_required:
+        self._environment_application_pending = True
+        self._operations[name] = "restarting"
+        request_process_restart()
+      else:
+        self._operations.pop(name, None)
+      return selected
+
+  def _apply(self, staged: Staged) -> None:
+    before = self._environment_package_versions()
+    acquired = staged.consumer.apply(
+      staged.wheel, staged.release, staged.association, CORE_VERSION
+    )
+    self._assert_environment_packages_preserved(before, staged.association.project)
+    self._validate_installed_association(acquired, staged.association)
 
   @staticmethod
   def _environment_package_versions() -> dict[str, str]:
@@ -501,89 +552,47 @@ class ExtensionHost:
         "Installed Distribution differs from the exact Release association"
       )
 
-  async def uninstall(self, name: str, *, peer_id: typing.Any) -> None:
-    validate_coordinate(name)
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
-    if name in self.running:
-      raise ExtensionStateConflictError(f"Cannot uninstall running Extension {name}")
-    await self.store.remove_participation(peer_id, name)
-    try:
+  async def uninstall(self, name: str, *, peer_id: PeerRef) -> None:
+    await self.unselect(name, peer_id=peer_id)
+    with contextlib.suppress(ExtensionStateConflictError):
       await self.store.uninstall(name)
-    except ExtensionStateConflictError:
-      return
 
-  async def unselect(self, name: str, *, peer_id: typing.Any) -> None:
+  async def unselect(self, name: str, *, peer_id: PeerRef) -> None:
     validate_coordinate(name)
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
+      self._require_available(name)
       if name in self.running:
         raise ExtensionStateConflictError(f"Cannot remove running Extension {name}")
       await self.store.remove_participation(peer_id, name)
 
-  async def update_config(
-    self,
-    name: str,
-    config: dict[str, typing.Any],
-    *,
-    peer_id: typing.Any,
-  ) -> InstalledExtension:
-    async with self._runtime_lock:
-      return await self._update_config_locked(name, config, peer_id=peer_id)
-
-  async def _update_config_locked(
-    self,
-    name: str,
-    config: dict[str, typing.Any],
-    *,
-    peer_id: typing.Any,
-  ) -> InstalledExtension:
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
-    state = await self.get(name)
-    participation = await self.store.get_participation(peer_id, name)
-    running = self.running.get(name)
-    if running is None:
-      if participation and participation.config_schema is not None:
-        jsonschema.Draft202012Validator(participation.config_schema).validate(config)
-      return await self.store.update_config(name, config)
-    if participation is None or (
-      participation.distribution,
-      participation.version,
-    ) != ("python", running.version):
-      raise ExtensionRestartRequiredError(
-        f"{name} is running {running.version}, which differs from this Peer’s selection"
-      )
-    config_class = typing.cast(
-      type[sqlmodel.SQLModel], getattr(running.extension_class, "__configcls__")
-    )
-    validated = config_class(**config)
-    await running.extension_class.update_config_async(validated)
-    return await self.get(name)
-
   async def patch_config(
-    self,
-    name: str,
-    patch: dict[str, typing.Any],
-    *,
-    peer_id: typing.Any,
+    self, name: str, patch: dict[str, typing.Any], *, peer_id: PeerRef
   ) -> InstalledExtension:
+    return await self.update_config(name, patch, peer_id=peer_id, patch=True)
+
+  async def update_config(
+    self, name: str, config: dict[str, typing.Any], *, peer_id: PeerRef, patch: bool = False
+  ) -> InstalledExtension:
+    validate_coordinate(name)
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
-      current = await self.get(name)
-      return await self._update_config_locked(
-        name, {**current.config, **patch}, peer_id=peer_id
-      )
+      self._require_available(name)
+      running = self.running.get(name)
+      if running is None:
+        return await self.store.update_config(name, config, peer_id=peer_id, patch=patch)
+      selection = await self.store.get_participation(peer_id, name)
+      if selection is None or not running.matches(selection):
+        raise ExtensionRestartRequiredError(f"{name} is running a different Peer selection")
+      baseline = await self.get(name) if patch else None
+      if baseline is not None:
+        config = {**baseline.config, **config}
+      extension = running.extension_class
+      validated = extension.validate_config(config)
+      token = config_baseline.set(baseline)
+      try:
+        await extension.update_config_async(validated)
+      finally:
+        config_baseline.reset(token)
+      return await self.get(name)
 
   async def _operation_consumers(
     self,
@@ -598,87 +607,76 @@ class ExtensionHost:
     return release_client, consumer
 
   @staticmethod
-  async def _stage_github_pin(
-    pin: ExtensionParticipation,
-    installed: AcquiredDistribution | None,
-    wheel_dir: Path | None,
-    *,
-    restore: bool,
-  ) -> tuple[ExtensionReleaseDescriptor, Path | None]:
-    repository = pin.source_repository
-    assert repository is not None
-    if (
-      restore and installed is not None and installed_from_repository(installed, repository)
-    ):
-      return release_from_record(installed.record), None
+  async def _discover(pin: ExtensionParticipation) -> AcquiredDistribution | None:
     return await asyncio.to_thread(
-      stage_github_distribution,
-      repository,
-      pin.name,
-      pin.version,
-      wheel_dir,
-      installed=installed,
+      AcquiredDistribution.discover, pin.name, pin.version, CORE_VERSION
     )
 
   async def _prepare_python(
     self,
     pin: ExtensionParticipation,
-    wheel_dir: Path,
+    wheel_dir: Path | None,
     *,
     restore: bool,
     registry: tuple[ReleaseResolver, DistributionConsumer] | None = None,
-  ) -> _PreparedPython:
+  ) -> Installed | Staged:
     name, version, source_repository = pin.name, pin.version, pin.source_repository
-    installed = await asyncio.to_thread(
-      AcquiredDistribution.discover, name, version, CORE_VERSION
-    )
+    installed = await self._discover(pin)
+    if installed is None and wheel_dir is None:
+      raise ExtensionEnvironmentApplicationRequiredError(
+        f"{name}@{version} is selected but absent from this Peer’s Python environment"
+      )
     if not restore and installed is None:
       if self.pause_peer_execution is None:
         raise ExtensionEnvironmentApplicationRequiredError(
           f"{name}@{version} must be applied while the Peer is paused; "
           "the process restart lifecycle is unavailable"
         )
-      self._operations[name] = ("downloading", None)
+      self._operations[name] = "downloading"
+    wheel = None
     if source_repository is not None:
       consumer = self.distribution_consumer or PipDistributionConsumer(source_repository)
-      release, wheel = await self._stage_github_pin(
-        pin, installed, wheel_dir, restore=restore
-      )
-      return _PreparedPython(release, require_python_association(release), consumer, wheel)
-
-    release_client, consumer = registry or await self._operation_consumers()
-    release = await asyncio.to_thread(
-      self._resolve, name, version, allow_yanked=restore, release_client=release_client
-    )
-    association = require_python_association(release)
-    wheel = None
-    if installed is not None:
-      self._validate_installed_association(installed, association)
+      if restore and installed and installed_from_repository(installed, source_repository):
+        release = release_from_record(installed.record)
+      else:
+        release, wheel = await asyncio.to_thread(
+          stage_github_distribution,
+          source_repository,
+          name,
+          version,
+          wheel_dir,
+          installed=installed,
+        )
     else:
+      release_client, consumer = registry or await self._operation_consumers()
+      release = await asyncio.to_thread(
+        self._resolve, name, version, allow_yanked=restore, release_client=release_client
+      )
+    association = require_python_association(release)
+    if installed is None and source_repository is None:
+      assert wheel_dir is not None
       wheel = await asyncio.to_thread(
         consumer.download, release, association, CORE_VERSION, wheel_dir
       )
-    return _PreparedPython(release, association, consumer, wheel)
+    if wheel is not None:
+      return Staged(release, association, consumer, wheel)
+    assert installed is not None
+    self._validate_installed_association(installed, association)
+    return Installed(release, association, installed)
 
-  async def provision_enabled_distributions(self) -> None:
+  async def provision_enabled_distributions(self) -> bool:
     """Apply missing exact enabled Python pins before this process starts serving."""
     peer_id = PeerManager.get_current_peer_ref()
     selections = tuple(
       row for row in await self.store.list_participations(peer_id) if row.enabled
     )
     if not selections:
-      return
-
-    unsupported = tuple(
-      row for row in selections if row.distribution not in (None, "python")
-    )
-    if unsupported:
-      identities = ", ".join(
-        f"{row.name}@{row.version} ({row.distribution})" for row in unsupported
-      )
-      raise ExtensionCompatibilityError(
-        f"This Core process cannot restore enabled distributions: {identities}"
-      )
+      return False
+    for pin in selections:
+      if pin.distribution not in (None, "python"):
+        raise ExtensionCompatibilityError(
+          f"Cannot restore {pin.name}@{pin.version} ({pin.distribution})"
+        )
 
     registry = (
       await self._operation_consumers()
@@ -688,9 +686,9 @@ class ExtensionHost:
 
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
       wheel_dir = Path(directory)
-      plan: list[tuple[ExtensionParticipation, _PreparedPython]] = []
+      plan: list[tuple[ExtensionParticipation, Installed | Staged]] = []
       for index, selection in enumerate(selections):
-        await self._require_current_enabled_selection(peer_id, selection)
+        await self._require_enabled(selection)
         selection_wheel_dir = wheel_dir / str(index)
         selection_wheel_dir.mkdir()
         try:
@@ -710,133 +708,86 @@ class ExtensionHost:
           continue
         plan.append((selection, prepared))
 
+      applied = False
       for selection, prepared in plan:
-        if prepared.wheel is None:
+        if isinstance(prepared, Installed):
           continue
-        await self._require_current_enabled_selection(peer_id, selection)
-        environment_before = self._environment_package_versions()
-        acquired = await asyncio.to_thread(
-          prepared.consumer.apply,
-          prepared.wheel,
-          prepared.release,
-          prepared.association,
-          CORE_VERSION,
-        )
-        self._assert_environment_packages_preserved(
-          environment_before, prepared.association.project
-        )
-        self._validate_installed_association(acquired, prepared.association)
-        await self._require_current_enabled_selection(peer_id, selection)
+        await self._require_enabled(selection)
+        await asyncio.to_thread(self._apply, prepared)
+        applied = True
+        await self._require_enabled(selection)
         LOGGER.info(
           "Restored enabled Extension distribution %s@%s before process startup",
           selection.name,
           selection.version,
         )
 
-    current_selections = tuple(
-      row for row in await self.store.list_participations(peer_id) if row.enabled
-    )
-    if {row.name for row in current_selections} != {row.name for row in selections}:
+    # A later pip invocation can invalidate an earlier selection.
+    current = await self.store.list_participations(peer_id)
+    if {p.name: p.identity for p in current if p.enabled} != {
+      p.name: p.identity for p in selections
+    }:
       raise ExtensionStateConflictError(
-        "Peer selections changed while enabled distributions were being restored; "
-        "restart startup against the current pins"
+        "Peer selections changed during startup restoration"
       )
+    if applied:
+      for selection, _ in plan:
+        await self._prepare_python(selection, None, restore=True, registry=registry)
+    return applied
 
-    applied = any(prepared.wheel is not None for _, prepared in plan)
-    for selection, prepared in plan:
-      await self._require_current_enabled_selection(peer_id, selection)
-      if not applied:
-        continue
-      acquired = await asyncio.to_thread(
-        AcquiredDistribution.discover,
-        selection.name,
-        selection.version,
-        CORE_VERSION,
-      )
-      if acquired is None:
-        raise ExtensionEnvironmentApplicationRequiredError(
-          f"Applying the enabled pin {selection.name}@{selection.version} did not "
-          "leave its exact distribution installed"
-        )
-      association = prepared.association
-      if selection.source_repository is None and registry is not None:
-        release = await asyncio.to_thread(
-          self._resolve,
-          selection.name,
-          selection.version,
-          allow_yanked=True,
-          release_client=registry[0],
-        )
-        association = require_python_association(release)
-      self._validate_installed_association(acquired, association)
-
-  async def _require_current_enabled_selection(
-    self,
-    peer_id: typing.Any,
-    selection: ExtensionParticipation,
+  async def _require_enabled(
+    self, selection: ExtensionParticipation
   ) -> ExtensionParticipation:
-    current = await self._get_current_enabled_selection(peer_id, selection)
-    if current is None:
+    current = await self.store.get_participation(selection.peer_id, selection.name)
+    if current is None or not current.enabled or current.identity != selection.identity:
       raise ExtensionStateConflictError(
-        f"Peer selection for {selection.name}@{selection.version} changed during "
-        "startup restoration"
+        f"{selection.name} selection or enabled intent changed while startup was running"
       )
     return current
 
-  async def _acquire(self, state: InstalledExtension, selection: ExtensionParticipation):
+  async def _acquire(
+    self, state: InstalledExtension, selection: ExtensionParticipation
+  ) -> tuple[PythonReleaseDescriptor, AcquiredDistribution]:
     if selection.distribution != "python":
       raise ExtensionCompatibilityError(
-        f"{state.name} is selected for an unsupported Distribution"
+        f"Cannot start {selection.distribution} on this Peer"
       )
-    loaded_version = self._loaded_versions.get(state.name)
-    if loaded_version is not None and loaded_version != selection.version:
+    if self._loaded.get(state.name) not in (None, selection.artifact):
       raise ExtensionRestartRequiredError(
-        f"{state.name} {loaded_version} was already imported; restart before "
-        f"enabling {selection.version}"
+        f"{state.name} was already imported from a different selection"
       )
-    acquired = await asyncio.to_thread(
-      AcquiredDistribution.discover, state.name, selection.version, CORE_VERSION
-    )
-    if acquired is None:
-      raise ExtensionEnvironmentApplicationRequiredError(
-        f"{state.name}@{selection.version} is selected but absent from this "
-        "Peer’s Python environment; "
-        "apply the exact distribution while this Peer is paused, then start a new process"
-      )
-    if selection.source_repository is not None:
-      release, _ = await self._stage_github_pin(selection, acquired, None, restore=True)
-      return require_python_association(release), acquired
-
-    release_client, _consumer = await self._operation_consumers()
-    release = await asyncio.to_thread(
-      self._resolve,
-      state.name,
-      selection.version,
-      allow_yanked=True,
-      release_client=release_client,
-    )
-    association = require_python_association(release)
-    self._validate_installed_association(acquired, association)
-    return association, acquired
+    installed = await self._prepare_python(selection, None, restore=True)
+    assert isinstance(installed, Installed)
+    return installed.association, installed.acquired
 
   async def _start(
-    self,
-    app: fastapi.FastAPI,
-    state: InstalledExtension,
-    selection: ExtensionParticipation,
+    self, app: fastapi.FastAPI, state: InstalledExtension, selection: ExtensionParticipation
   ) -> RunningExtension:
     existing = self.running.get(state.name)
     if existing is not None:
-      if (existing.version, existing.source_repository) != (
-        selection.version,
-        selection.source_repository,
-      ):
+      if not existing.matches(selection):
         raise ExtensionRestartRequiredError(
           f"A different selection of {state.name} is already running"
         )
       return existing
     association, acquired = await self._acquire(state, selection)
     return await self._start_acquired(app, state, selection, association, acquired)
+
+  def _load(
+    self, pin: ExtensionParticipation, modules: DistributionModules
+  ) -> type[ExtensionBase]:
+    try:
+      extension = modules.load(ExtensionBase)
+    except BaseException:
+      # A failed import can leave submodules in the interpreter.
+      package = modules.package_name
+      if package in sys.modules or any(
+        key.startswith(package + ".") for key in sys.modules
+      ):
+        self._loaded[pin.name] = pin.artifact
+      raise
+    self._loaded[pin.name] = pin.artifact
+    return extension
 
   async def _start_acquired(
     self,
@@ -856,214 +807,227 @@ class ExtensionHost:
       claim = ExtensionRuntimeClaim.acquire(runtime_id)
     except ExtensionRuntimeClaimConflictError as error:
       raise ExtensionStateConflictError(str(error)) from error
-    extension_class: type[ExtensionBase] | None = None
     try:
-      extension_class = typing.cast(type[ExtensionBase], modules.load(ExtensionBase))
-      extension_class.bind(
-        _ActiveExtensionModel(
-          name=state.name,
-          config=dict(state.config),
-          store=self.store,
-          selection=selection,
-        )
+      extension = self._load(selection, modules)
+      extension.bind(
+        _ActiveExtensionModel(state.name, dict(state.config), self.store, selection)
       )
-      await extension_class.on_start_async(app)
-      modules.assert_origins()
     except BaseException:
-      if extension_class is not None:
-        with contextlib.suppress(Exception):
-          await extension_class.on_close()
-        with contextlib.suppress(Exception):
-          extension_class.unpublish()
-        with contextlib.suppress(Exception):
-          extension_class.unbind()
-        with contextlib.suppress(Exception):
-          extension_class.release_runtime()
       claim.release()
       raise
     running = RunningExtension(
-      name=state.name,
-      version=selection.version,
-      association=association,
-      acquired=acquired,
-      extension_class=extension_class,
-      claim=claim,
-      source_repository=selection.source_repository,
+      state.name,
+      selection.version,
+      association,
+      acquired,
+      extension,
+      claim,
+      selection.source_repository,
     )
+    try:
+      await extension.on_start_async(app)
+      modules.assert_origins()
+    except BaseException as error:
+      await self._stop(running, cause=error)
+      raise
     self.running[state.name] = running
-    self._loaded_versions[state.name] = selection.version
     return running
 
-  async def _get_current_enabled_selection(
-    self,
-    peer_id: typing.Any,
-    selection: ExtensionParticipation,
-  ) -> ExtensionParticipation | None:
-    current = await self.store.get_participation(peer_id, selection.name)
-    if current is None or (
-      current.distribution,
-      current.version,
-      current.source_repository,
-      current.enabled,
-    ) != (selection.distribution, selection.version, selection.source_repository, True):
-      return None
+  async def _stop(
+    self, running: RunningExtension, *, cause: BaseException | None = None
+  ) -> None:
+    """Normal stop can be retried. Failed candidates must relinquish every claim."""
+    running.phase = "stopping"
+    extension = running.extension_class
+    errors: list[BaseException] = []
+    try:
+      await extension.on_close()
+    except BaseException as error:
+      if cause is None:
+        raise
+      errors.append(error)
+    for release in (
+      extension.unpublish,
+      extension.unbind,
+      extension.release_runtime,
+      running.claim.release,
+    ):
+      try:
+        release()
+      except Exception as error:
+        if cause is None:
+          raise
+        errors.append(error)
+    self.running.pop(running.name, None)
+    if errors and cause is not None:
+      raise BaseExceptionGroup("Extension cleanup failed", [cause, *errors])
+
+  async def _activate(
+    self, app: fastapi.FastAPI, pin: ExtensionParticipation, *, online: bool
+  ) -> ExtensionParticipation:
+    name = pin.name
+    current_core().admit = self._admit
+    pin = await self._require_enabled(pin)
+    existing = self.running.get(name)
+    running = await self._start(app, await self.get(name), pin)
+    publish = False
+    publication_error = None
+    try:
+      current = await self._require_enabled(pin)
+      publish = online and bool(running.extension_class.peer_inbounds())
+      if publish:
+        try:
+          await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+        except Exception as error:
+          publication_error = error
+        current = await self._require_enabled(pin)
+    except BaseException as error:
+      if existing is None or isinstance(error, ExtensionStateConflictError):
+        try:
+          await self._stop(running, cause=error)
+        finally:
+          if publish:
+            try:
+              await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+            except Exception:
+              LOGGER.exception("Could not withdraw %s capability", name)
+      raise
+    running.phase = "active"
+    if publication_error is not None:
+      raise publication_error
+    self._operations.pop(name, None)
     return current
-
-  async def _stop(self, running: RunningExtension) -> None:
-    await running.extension_class.on_close()
-    running.extension_class.unpublish()
-    running.extension_class.unbind()
-    running.extension_class.release_runtime()
-    running.claim.release()
-    self.running.pop(running.name, None)
-
-  async def _force_stop(self, running: RunningExtension) -> typing.List[Exception]:
-    failures: list[Exception] = []
-    try:
-      await running.extension_class.on_close()
-    except Exception as error:
-      failures.append(error)
-    try:
-      running.extension_class.unpublish()
-    except Exception as error:
-      failures.append(error)
-    try:
-      running.extension_class.unbind()
-    except Exception as error:
-      failures.append(error)
-    running.extension_class.release_runtime()
-    running.claim.release()
-    self.running.pop(running.name, None)
-    return failures
 
   async def enable(
     self,
     name: str,
     *,
-    peer_id: typing.Any,
+    peer_id: PeerRef,
     app: fastapi.FastAPI | None = None,
   ) -> ExtensionParticipation:
     validate_coordinate(name)
-    if self._environment_application_pending:
-      raise ExtensionStateConflictError(
-        "The Peer is paused while its Python environment is being applied"
-      )
+    self._require_available(name)
     runtime_app = app or self.fastapi_app
     if runtime_app is None:
       raise ExtensionRuntimeError("FastAPI app is required to enable an Extension")
     self.fastapi_app = runtime_app
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
-      state = await self.get(name)
-      selection = await self.store.get_participation(peer_id, name)
-      if selection is None:
-        raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if selection.distribution is None:
-        raise ExtensionStateConflictError(
-          f"{name} has unresolved legacy distribution; select its exact distribution first"
-        )
-      if not selection.enabled:
-        selection = await self.store.set_participation_enabled(peer_id, name, True)
-      current = await self._get_current_enabled_selection(peer_id, selection)
-      if current is None:
-        raise ExtensionStateConflictError(
-          f"{name} selection or enabled intent changed before startup"
-        )
-      selection = current
+      self._require_available(name)
+      pin = await self.store.set_participation_enabled(peer_id, name, True)
       try:
-        running = await self._start(runtime_app, state, selection)
+        return await self._activate(runtime_app, pin, online=True)
       except Exception as error:
-        self._operations[name] = (None, str(error))
+        self._operations[name] = Failure("activate", str(error))
         raise
-      publishes_peer_inbounds = bool(running.extension_class.peer_inbounds())
-      if publishes_peer_inbounds:
-        await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
-      current = await self._get_current_enabled_selection(peer_id, selection)
-      if current is None:
-        failures = await self._force_stop(running)
-        if publishes_peer_inbounds:
-          try:
-            await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
-          except Exception as error:
-            failures.append(error)
-        conflict = ExtensionStateConflictError(
-          f"{name} selection or enabled intent changed while startup was running"
-        )
-        self._operations[name] = (None, str(conflict))
-        if failures:
-          raise BaseExceptionGroup(
-            "Extension startup intent changed and runtime cleanup failed",
-            [conflict, *failures],
-          )
-        raise conflict
-      self._operations[name] = (None, None)
-      return current
 
-  async def disable(self, name: str, *, peer_id: typing.Any) -> ExtensionParticipation:
+  async def disable(self, name: str, *, peer_id: PeerRef) -> ExtensionParticipation:
     validate_coordinate(name)
     async with self._runtime_lock:
-      if self._environment_application_pending:
-        raise ExtensionStateConflictError(
-          "The Peer is paused while its Python environment is being applied"
-        )
-      selection = await self.store.get_participation(peer_id, name)
-      if selection is None:
-        raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if not selection.enabled:
-        return selection
       running = self.running.get(name)
-      published = bool(running and running.extension_class.peer_inbounds())
-      if running is not None:
+      if running is None:
+        self._require_available(name)
+        return await self.store.set_participation_enabled(peer_id, name, False)
+      if (
+        running.phase == "draining"
+        or asyncio.current_task() in running.users
+        or self._environment_application_pending
+      ):
+        raise ExtensionStateConflictError(f"{name} cannot stop during this operation")
+      previous = running.phase
+      running.phase = "draining"
+    # Work may call other host operations. Never wait for it under the host lock.
+    try:
+      if running.users:
+        try:
+          async with asyncio.timeout(settings.peer_http_timeout_seconds):
+            await running.idle.wait()
+        except TimeoutError as error:
+          raise ExtensionStateConflictError(f"{name} still has active work") from error
+      async with self._runtime_lock:
+        if self.running.get(name) is not running or self._environment_application_pending:
+          raise ExtensionStateConflictError(f"{name} changed during shutdown")
+        published = bool(running.extension_class.peer_inbounds())
         await self._stop(running)
-      persisted = await self.store.set_participation_enabled(peer_id, name, False)
-      if published:
-        await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
-      return persisted
+        try:
+          return await self.store.set_participation_enabled(peer_id, name, False)
+        finally:
+          if published:
+            await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+    finally:
+      if running.phase == "draining":
+        running.phase = previous
+
+  async def _restore_reader(self, pin: ExtensionParticipation) -> None:
+    if (
+      pin.distribution != "python"
+      or pin.config_schema is None
+      or _REVIEWED_READERS.get(pin.name) != pin.version
+      or pin.source_repository not in (None, "https://github.com/InKCre/impl-py")
+    ):
+      return
+    slug = pin.name.partition("/")[2]
+    package = slug.replace("-", "_")
+    async with graph_uow() as uow:
+      if not await uow.blocks.has_resolver_prefix(f"extensions.{package}."):
+        return
+    acquired = await self._discover(pin)
+    if (
+      acquired is None
+      or canonicalize_name(acquired.record.python.project) != f"inkcre-ext-{slug}"
+      or acquired.entry_point.name != package
+      or acquired.entry_point.value != f"extensions.{package}:Extension"
+      or (
+        pin.source_repository
+        and not installed_from_repository(acquired, pin.source_repository)
+      )
+    ):
+      raise ExtensionCompatibilityError(
+        f"No verified local reader for {pin.name}@{pin.version}"
+      )
+    modules = DistributionModules(acquired)
+    # The SDK checks imports after load. A disabled reader must also reject a
+    # shadowing checkout before running even its package initializer.
+    spec = await asyncio.to_thread(importlib.util.find_spec, modules.package_name)
+    entry = acquired.distribution.locate_file(f"extensions/{package}/__init__.py")
+    if (
+      not spec
+      or not spec.origin
+      or Path(spec.origin).resolve() != Path(str(entry)).resolve()
+    ):
+      raise ExtensionCompatibilityError(f"Local reader for {pin.name} is shadowed")
+    if await self.store.get_participation(pin.peer_id, pin.name) != pin:
+      return
+    self._load(pin, modules).load_decoders()
+    modules.assert_origins()
 
   async def start_enabled(self, app: fastapi.FastAPI) -> None:
-    """Cold restore exact Python selections; never install packages in this process."""
+    """Restore exact local selections without installing into the serving process."""
     self.fastapi_app = app
     peer_id = PeerManager.get_current_peer_ref()
+    current_core().admit = self._admit
     async with self._runtime_lock:
-      for selection in await self.store.list_participations(peer_id):
-        if not selection.enabled:
-          continue
+      for pin in await self.store.list_participations(peer_id):
         try:
-          if await self._get_current_enabled_selection(peer_id, selection) is None:
+          if not pin.enabled:
+            await self._restore_reader(pin)
             continue
-          if selection.distribution is None:
+          if pin.distribution is None:
             resolver, _ = await self._operation_consumers()
-            legacy_release = await asyncio.to_thread(
+            release = await asyncio.to_thread(
               self._resolve,
-              selection.name,
-              selection.version,
+              pin.name,
+              pin.version,
               allow_yanked=True,
               release_client=resolver,
             )
-            require_python_association(legacy_release)
-            selection = await self.store.resolve_legacy_python_participation(
-              peer_id, selection.name, selection.version
+            require_python_association(release)
+            pin = await self.store.resolve_legacy_python_participation(
+              peer_id, pin.name, pin.version
             )
-          if selection.distribution != "python":
-            raise ExtensionCompatibilityError(
-              f"Core cannot cold restore {selection.name} {selection.distribution}"
-            )
-          running = await self._start(app, await self.get(selection.name), selection)
-          if await self._get_current_enabled_selection(peer_id, selection) is None:
-            cleanup_failures = await self._force_stop(running)
-            if cleanup_failures:
-              raise ExceptionGroup(
-                f"Cold restore intent changed and cleanup failed for {selection.name}",
-                cleanup_failures,
-              )
-            continue
-          self._operations[selection.name] = (None, None)
+          await self._activate(app, pin, online=False)
         except Exception as error:
-          self._operations[selection.name] = (None, str(error))
-          LOGGER.exception("Cold restore failed for %s", selection.name)
+          self._operations[pin.name] = Failure("activate", str(error))
+          LOGGER.exception("Cold restore failed for %s", pin.name)
 
   async def close_running(self) -> None:
     async with self._runtime_lock:

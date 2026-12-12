@@ -745,8 +745,7 @@ class TwikitAPI(TwitterAPI):
       if tried < 3:
         await asyncio.sleep(3)
         return await self.get_tweets(query, max_results, page, tried + 1)
-      else:
-        return TwitterAPIResult()
+      return TwitterAPIResult()
     else:
       return TwitterAPIResult(
         next_page=res.next_cursor,
@@ -782,13 +781,12 @@ class TwikitAPI(TwitterAPI):
         replies = tweet.replies
         if not replies:
           continue
+        if from_:
+          the_reply = await self._get_a_reply_of(from_, replies)
+          if the_reply:
+            res_tweets.append(the_reply)
         else:
-          if from_:
-            the_reply = await self._get_a_reply_of(from_, replies)
-            if the_reply:
-              res_tweets.append(the_reply)
-          else:
-            res_tweets.extend(replies)
+          res_tweets.extend(replies)
 
     return TwitterAPIResult(
       batch=self._resolve_tweets(res_tweets),

@@ -46,6 +46,13 @@ def test_concurrent_peer_selections_preserve_each_others_installation(async_runn
     assert python.source_repository == source
     assert native.source_repository is None
 
+    # Distinct hosts have different process locks but share this config row.
+    await asyncio.gather(
+      ExtensionHost().patch_config(name, {"x": 1}, peer_id=python_peer),
+      ExtensionHost().patch_config(name, {"y": 2}, peer_id=native_peer),
+    )
+    assert await store.read_config(name) == {"x": 1, "y": 2}
+
     enabled, configured = await asyncio.gather(
       store.set_participation_enabled(python_peer, name, True),
       store.update_participation_config_schema(native, {"type": "object"}),
@@ -109,7 +116,7 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       @classmethod
       def _register_apis(cls, router: fastapi.APIRouter) -> None:
         @router.get("/probe")
-        async def get_probe():
+        async def get_probe() -> dict[str, bool]:
           return {"ready": True}
 
       @classmethod
@@ -193,4 +200,158 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       row = session.get(PeerModel, peer)
       if row is not None:
         session.delete(row)
+      session.commit()
+
+
+@pytest.mark.database
+def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
+  async_runner, monkeypatch
+):
+  from unittest.mock import AsyncMock, Mock, patch
+
+  from extensions.github import Extension
+  from extensions.github.stars import Source
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.business.source import SourceManager, SOURCE_COLLECT_JOB_TYPE
+  from inkcre_core.business.source.main import SourceNotFoundError
+  from inkcre_core.schemas.job import JobModel
+
+  name, version = f"test-{uuid.uuid4().hex}/github", "0.3.2"
+  peers = (uuid.uuid4(), uuid.uuid4())
+  cores = [
+    Core(settings.database_url, options=replace(current_core().options, peer_id=p))
+    for p in peers
+  ]
+  descriptor = release(name, version)
+  registry = ReleaseReader({(name, version): descriptor})
+  hosts = [
+    ExtensionHost(
+      release_client=registry,
+      distribution_consumer=PipDistributionConsumer("https://registry.example"),
+    )
+    for _ in peers
+  ]
+  acquired = acquired_distribution(descriptor)
+  monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", lambda *_: acquired)
+  modules = Mock(spec=extension_main.DistributionModules)
+  modules.load.return_value = Extension
+  monkeypatch.setattr(extension_main, "DistributionModules", lambda _: modules)
+  collect = AsyncMock()
+  monkeypatch.setattr(Source, "collect", collect)
+  jobs: list[int] = []
+
+  async def scenario():
+    first, second = hosts
+    app = fastapi.FastAPI()
+    with cores[0].bind():
+      await first.select(name, "python", version, peer_id=peers[0])
+      with patch.object(
+        first.store,
+        "update_participation_config_schema",
+        side_effect=RuntimeError("schema failed"),
+      ):
+        with pytest.raises(RuntimeError, match="schema failed"):
+          await first.enable(name, peer_id=peers[0], app=app)
+      (failed,) = (await first.status(peers[0], name)).extensions
+      assert failed.enabled and not failed.running and failed.loaded_version == version
+      source = await SourceManager.create(
+        "extensions.github.stars.Source", config={"github_token": "unused"}
+      )
+      assert source.id is not None
+      source_id = source.id
+      JobManager.start()
+
+      async def submit():
+        job = await JobManager.create(SOURCE_COLLECT_JOB_TYPE, {"source": source_id})
+        assert job.id is not None
+        jobs.append(job.id)
+        return job.id
+
+      before = await submit()
+      assert not await JobManager.run(before)
+      pin = await first.enable(name, peer_id=peers[0])
+      assert pin.config_schema
+      assert await first.select(name, "python", version, peer_id=peers[0]) == pin
+      # The SDK calls the active model from inside the hook. Change the shared
+      # row on another task before its write, with no host lock in common.
+      entered, resume = asyncio.Event(), asyncio.Event()
+      update = Extension.update_config_async
+
+      async def delayed_write(value):
+        entered.set()
+        await resume.wait()
+        return await update(value)
+
+      with patch.object(Extension, "update_config_async", delayed_write):
+        patching = asyncio.create_task(first.patch_config(name, {}, peer_id=peers[0]))
+        await asyncio.wait_for(entered.wait(), 5)
+        await second.patch_config(name, {"other": 2}, peer_id=peers[1])
+        resume.set()
+        with pytest.raises(ExtensionStateConflictError, match="configuration changed"):
+          await patching
+        assert await first.store.read_config(name) == {"other": 2}
+
+      entered, resume = asyncio.Event(), asyncio.Event()
+      claim = JobManager._claim
+
+      async def delayed_claim(job_id):
+        entered.set()
+        await resume.wait()
+        return await claim(job_id)
+
+      with patch.object(JobManager, "_claim", delayed_claim):
+        work = asyncio.create_task(JobManager.run(before))
+        await asyncio.wait_for(entered.wait(), 5)
+        with patch.object(settings, "peer_http_timeout_seconds", 0.01):
+          with pytest.raises(ExtensionStateConflictError, match="active work"):
+            await first.disable(name, peer_id=peers[0])
+        assert first.running[name].phase == "active"
+        stopping = asyncio.create_task(first.disable(name, peer_id=peers[0]))
+        await asyncio.sleep(0)
+        assert not stopping.done()
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+          await stopping
+        assert first.running[name].phase == "active"
+        stopping = asyncio.create_task(first.disable(name, peer_id=peers[0]))
+        await asyncio.sleep(0)
+        assert not await asyncio.wait_for(JobManager.run(await submit()), 2)
+        resume.set()
+        assert await work
+        await stopping
+      collect.assert_awaited_once()
+      pending = await submit()
+      assert not await JobManager.run(pending)
+      with pytest.raises(SourceNotFoundError):
+        await SourceManager.get_source_ins(source_id)
+    with cores[1].bind():
+      await second.select(name, "python", version, peer_id=peers[1])
+      await second.enable(name, peer_id=peers[1], app=app)
+      JobManager.start()
+      assert await JobManager.run(pending)
+      assert not await JobManager.run(pending)
+      await second.disable(name, peer_id=peers[1])
+    with cores[0].bind():
+      await first.enable(name, peer_id=peers[0])
+      assert await JobManager.run(jobs[1])
+      assert collect.await_count == 3
+      await SourceManager.delete(source_id)
+
+  with TestSession() as session:
+    for peer in peers:
+      session.add(PeerModel(id=peer, name="claim-drain-test"))
+    session.commit()
+  try:
+    async_runner.run(scenario())
+  finally:
+    for host, core in zip(hosts, cores, strict=True):
+      with core.bind():
+        async_runner.run(host.close_running())
+      async_runner.run(core.aclose())
+    with TestSession() as session:
+      for model, ids in [(JobModel, jobs), (PeerModel, peers), (ExtensionModel, [name])]:
+        for key in ids:
+          row = session.get(model, key)
+          if row is not None:
+            session.delete(row)
       session.commit()

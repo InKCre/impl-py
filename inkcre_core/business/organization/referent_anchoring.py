@@ -1,38 +1,22 @@
 from __future__ import annotations
 
-import typing
-
-
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.libs.obsrv.main import get_logger
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
-  CandidateWriteResult,
   ExistingReferentAnchorProposal,
   ExistingReferentAnchorResult,
 )
 
 from ._shared import (
-  build_seed_message,
-  candidate_seed_ids,
-  configured_agent_available,
-  continue_after_seed_failure,
+  Exploration,
   fetchsert_relation,
-  merge_seed_categories,
-  random_block_ids,
-  recent_block_ids,
-  record_candidate,
   relation_result,
   require_distinct_blocks,
-  run_configured_agent,
 )
-
-
-LOGGER = get_logger().getChild(__name__)
 
 HAS_MENTION_RELATION = "has mention"
 REFERS_TO_RELATION = "refers to"
@@ -48,9 +32,13 @@ DeploymentConfigManager.register_schema(
 
 
 class ExistingReferentAnchoringBehaviorResolver(
+  Exploration,
   Resolver[str, str],
   rso_type=REFERENT_ANCHORING_BEHAVIOR,
 ):
+  config_key = REFERENT_ANCHORING_CONFIG_KEY
+  label = "organization behavior: existing referent anchoring"
+  request = "Anchor only resolved source mentions to existing identity-bearing Blocks."
   organization_description = (
     "Anchor one source-grounded referring fragment to existing "
     "identity-bearing information."
@@ -64,27 +52,6 @@ class ExistingReferentAnchoringBehaviorResolver(
     "Plausible competing referents have been considered and excluded.",
     "The anchor improves cross-source or cross-time use rather than graph density.",
   )
-
-  async def get_text(
-    self,
-    *,
-    context: typing.Literal["default", "lexical"] = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, refresh, materialize_missing
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    del refresh
-    return "organization behavior: existing referent anchoring"
-
-  @classmethod
-  async def record_candidate(
-    cls,
-    block_id: BlockID,
-  ) -> CandidateWriteResult:
-    return await record_candidate(cls, block_id)
 
   @classmethod
   async def anchor_existing_referent(
@@ -212,60 +179,3 @@ class ExistingReferentAnchoringBehaviorResolver(
       if refers_to is not None:
         return has_mention.to_, has_mention, refers_to
     return None
-
-  @classmethod
-  async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(
-      REFERENT_ANCHORING_CONFIG_KEY,
-      BehaviorAgentConfig,
-    )
-
-  @classmethod
-  async def run_automatic(cls, max_seeds: int) -> None:
-    candidates = await candidate_seed_ids(cls, max_seeds)
-    recent = await recent_block_ids(max_seeds)
-    random = await random_block_ids(max_seeds)
-    seeds = merge_seed_categories(max_seeds, candidates, recent, random)
-    LOGGER.info(
-      "organization.seeds.selected",
-      extra={
-        "behavior": cls.__rsotype__,
-        "max_seeds": max_seeds,
-        "candidate_count": len(candidates),
-        "recent_count": len(recent),
-        "random_count": len(random),
-        "seed_block_ids": seeds,
-      },
-    )
-    for seed in seeds:
-      with continue_after_seed_failure(LOGGER, cls.__rsotype__, seed):
-        message = await build_seed_message(
-          "Anchor only resolved source mentions to existing identity-bearing Blocks.",
-          cls.judgment_contract,
-          seed,
-        )
-        if message is None:
-          LOGGER.info(
-            "organization.seed.considered",
-            extra={
-              "behavior": cls.__rsotype__,
-              "seed_block_ids": (seed,),
-              "outcome": "unresolved",
-              "reason": "text_unavailable",
-            },
-          )
-          continue
-        await run_configured_agent(
-          REFERENT_ANCHORING_CONFIG_KEY,
-          BehaviorAgentConfig,
-          message,
-        )
-        LOGGER.info(
-          "organization.seed.considered",
-          extra={
-            "behavior": cls.__rsotype__,
-            "seed_block_ids": (seed,),
-            "outcome": "considered",
-            "reason": "agent_completed",
-          },
-        )

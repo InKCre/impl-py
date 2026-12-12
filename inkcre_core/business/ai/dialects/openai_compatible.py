@@ -1,25 +1,28 @@
 import base64
-from collections.abc import Callable, Sequence
 import json
 import typing
+from collections.abc import Callable, Sequence
 
-from openai import AsyncOpenAI
-from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 import pydantic
+from openai import AsyncOpenAI
+from openai.types.chat import (
+  ChatCompletionMessage,
+  ChatCompletionMessageParam,
+  ChatCompletionToolChoiceOptionParam,
+  ChatCompletionToolParam,
+)
 
 from inkcre_core.schemas.ai import (
-  AudioContentPart,
   AssistantMessage,
+  AudioContentPart,
   FunctionTool,
   ImageContentPart,
+  JSONValue,
   Message,
   NamedToolChoice,
-  SystemMessage,
-  TextContentPart,
   ToolCall,
   ToolChoice,
-  ToolResultMessage,
-  UserMessage,
+  UserContentPart,
   VideoContentPart,
 )
 from inkcre_core.schemas.info_base.main import Vector
@@ -29,6 +32,23 @@ from ..main import AIManager
 from ..telemetry import record_response_usage
 
 INLINE_MEDIA_MAX_BYTES = 7 * 1024 * 1024
+
+
+class _ToolOptions(typing.TypedDict, total=False):
+  tools: list[ChatCompletionToolParam]
+  tool_choice: ChatCompletionToolChoiceOptionParam
+
+
+def parse_tool_call(call_id: str, name: str, arguments: str) -> ToolCall:
+  try:
+    parsed = json.loads(arguments)
+  except (TypeError, json.JSONDecodeError) as error:
+    raise AIOutputContractError(
+      f"ToolCall {call_id!r} arguments are not valid JSON"
+    ) from error
+  if not isinstance(parsed, dict):
+    raise AIOutputContractError(f"ToolCall {call_id!r} arguments must be a JSON object")
+  return ToolCall(id=call_id, tool=name, arguments=parsed)
 
 
 class OpenAICompatibleConfig(pydantic.BaseModel):
@@ -101,22 +121,13 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     return tuple(by_index[index] for index in range(len(inputs)))
 
   @staticmethod
-  def _data_url(mime_type: str, data: bytes) -> str:
-    encoded = base64.b64encode(data).decode("ascii")
-    return f"data:{mime_type};base64,{encoded}"
-
-  @classmethod
   def _url_or_inline_data(
-    cls,
-    *,
-    mime_type: str,
-    data: bytes,
-    transfer_url: str | None,
+    part: ImageContentPart | AudioContentPart | VideoContentPart,
   ) -> str:
-    if len(data) <= INLINE_MEDIA_MAX_BYTES:
-      return cls._data_url(mime_type, data)
-    if transfer_url is not None:
-      return transfer_url
+    if len(part.data) <= INLINE_MEDIA_MAX_BYTES:
+      return f"data:{part.mime_type};base64,{base64.b64encode(part.data).decode('ascii')}"
+    if part.transfer_url is not None:
+      return part.transfer_url
     raise AIInputUnavailableError(
       "Media exceeds the inline transfer bound and has no transfer URL"
     )
@@ -137,59 +148,45 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       ) from error
 
   @classmethod
-  def _user_content_params(cls, message: UserMessage) -> list[dict[str, typing.Any]]:
-    result: list[dict[str, typing.Any]] = []
-    for part in message.content:
-      if isinstance(part, TextContentPart):
-        result.append({"type": "text", "text": part.text})
-      elif isinstance(part, ImageContentPart):
-        result.append(
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": cls._url_or_inline_data(
-                mime_type=part.mime_type,
-                data=part.data,
-                transfer_url=part.transfer_url,
-              )
-            },
-          }
-        )
-      elif isinstance(part, AudioContentPart):
-        if len(part.data) > INLINE_MEDIA_MAX_BYTES:
-          raise AIInputUnavailableError(
-            "OpenAI Chat input_audio cannot use a transfer URL and exceeds the "
-            "inline transfer bound"
-          )
-        result.append(
-          {
-            "type": "input_audio",
-            "input_audio": {
-              "data": base64.b64encode(part.data).decode("ascii"),
-              "format": cls._audio_format(part.mime_type),
-            },
-          }
-        )
-      elif isinstance(part, VideoContentPart):
-        raise AIInputUnavailableError(
-          "OpenAI Chat does not define a canonical video input part"
-        )
-    return result
+  def _content_part(cls, part: UserContentPart) -> dict[str, JSONValue]:
+    if part.type == "text":
+      return {"type": "text", "text": part.text}
+    if part.type == "image":
+      return {"type": "image_url", "image_url": {"url": cls._url_or_inline_data(part)}}
+    if part.type == "video":
+      raise AIInputUnavailableError(
+        "OpenAI Chat does not define a canonical video input part"
+      )
+    if len(part.data) > INLINE_MEDIA_MAX_BYTES:
+      raise AIInputUnavailableError(
+        "OpenAI Chat input_audio cannot use a transfer URL and exceeds the "
+        "inline transfer bound"
+      )
+    return {
+      "type": "input_audio",
+      "input_audio": {
+        "data": base64.b64encode(part.data).decode("ascii"),
+        "format": cls._audio_format(part.mime_type),
+      },
+    }
 
   @classmethod
   def _message_params(cls, messages: Sequence[Message]) -> list[ChatCompletionMessageParam]:
     result: list[ChatCompletionMessageParam] = []
     for message in messages:
-      if isinstance(message, SystemMessage):
+      if message.type == "system":
         result.append({"role": "system", "content": message.content})
-      elif isinstance(message, UserMessage):
+      elif message.type == "user":
         result.append(
           typing.cast(
             ChatCompletionMessageParam,
-            {"role": "user", "content": cls._user_content_params(message)},
+            {
+              "role": "user",
+              "content": [cls._content_part(part) for part in message.content],
+            },
           )
         )
-      elif isinstance(message, AssistantMessage):
+      elif message.type == "assistant":
         result.append(
           {
             "role": "assistant",
@@ -211,7 +208,7 @@ class OpenAICompatibleDialect(AIDialectAdapter):
             ],
           }
         )
-      elif isinstance(message, ToolResultMessage):
+      elif message.type == "tool_result":
         result.extend(
           {
             "role": "tool",
@@ -227,30 +224,34 @@ class OpenAICompatibleDialect(AIDialectAdapter):
           }
           for tool_result in message.results
         )
+      else:
+        typing.assert_never(message)
     return result
 
   @staticmethod
-  def _tool_params(tools: Sequence[FunctionTool]) -> list[dict[str, typing.Any]]:
-    return [
-      {
-        "type": "function",
-        "function": {
-          "name": tool.id,
-          "description": tool.description,
-          "parameters": tool.input_schema,
-        },
-      }
-      for tool in tools
-    ]
-
-  @staticmethod
-  def _tool_choice_param(tool_choice: ToolChoice) -> typing.Any:
-    if isinstance(tool_choice, NamedToolChoice):
-      return {
-        "type": "function",
-        "function": {"name": tool_choice.tool},
-      }
-    return tool_choice
+  def _tool_options(
+    tools: Sequence[FunctionTool], choice: ToolChoice | None
+  ) -> _ToolOptions:
+    options: _ToolOptions = {}
+    if tools:
+      options["tools"] = [
+        {
+          "type": "function",
+          "function": {
+            "name": tool.id,
+            "description": tool.description,
+            "parameters": dict(tool.input_schema),
+          },
+        }
+        for tool in tools
+      ]
+    if choice is not None:
+      options["tool_choice"] = (
+        {"type": "function", "function": {"name": choice.tool}}
+        if isinstance(choice, NamedToolChoice)
+        else choice
+      )
+    return options
 
   def supports_tool_choice(self, tool_choice: ToolChoice) -> bool:
     return isinstance(tool_choice, NamedToolChoice) or tool_choice in {
@@ -260,28 +261,14 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     }
 
   @staticmethod
-  def _assistant_message(message: typing.Any) -> AssistantMessage:
+  def _assistant_message(message: ChatCompletionMessage) -> AssistantMessage:
     calls: list[ToolCall] = []
     for call in message.tool_calls or ():
       if call.type != "function":
         raise AIOutputContractError(
           f"Unsupported OpenAI-compatible ToolCall type: {call.type!r}"
         )
-      try:
-        parsed_arguments = json.loads(call.function.arguments)
-      except (TypeError, json.JSONDecodeError) as error:
-        raise AIOutputContractError(
-          f"ToolCall {call.id!r} arguments are not valid JSON"
-        ) from error
-      if not isinstance(parsed_arguments, dict):
-        raise AIOutputContractError(f"ToolCall {call.id!r} arguments must be a JSON object")
-      calls.append(
-        ToolCall(
-          id=call.id,
-          tool=call.function.name,
-          arguments=parsed_arguments,
-        )
-      )
+      calls.append(parse_tool_call(call.id, call.function.name, call.function.arguments))
     return AssistantMessage(content=message.content, tool_calls=tuple(calls))
 
   async def chat(
@@ -293,22 +280,14 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     tool_choice: ToolChoice | None,
   ) -> AssistantMessage:
     client = self._client_factory(self._config(config))
-    arguments: dict[str, typing.Any] = {
-      "model": native_model_id,
-      "messages": self._message_params(messages),
-      "stream": False,
-    }
-    if tools:
-      arguments["tools"] = self._tool_params(tools)
-    if tool_choice is not None:
-      arguments["tool_choice"] = self._tool_choice_param(tool_choice)
-
     usage = None
     finish_reasons: list[str] = []
     try:
-      response = typing.cast(
-        ChatCompletion,
-        await client.chat.completions.create(**arguments),
+      response = await client.chat.completions.create(
+        model=native_model_id,
+        messages=self._message_params(messages),
+        stream=False,
+        **self._tool_options(tools, tool_choice),
       )
       usage = response.usage
       finish_reasons = [choice.finish_reason for choice in response.choices]
