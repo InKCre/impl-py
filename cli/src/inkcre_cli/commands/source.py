@@ -26,22 +26,10 @@ def source():
 @click.pass_obj
 def types(inv: Invocation, type_id, limit, cursor):
     """发现 deployment 的 Source type；不等于接入 Peer 都可执行。"""
-    inv.show(
-        inv.send(
-            "GET",
-            "/source-types" + ("/" + segment(type_id) if type_id else ""),
-            params={"limit": limit, "cursor": cursor},
-        )
-    )
+    inv.page("/source-types", limit, cursor, type_id)
 
 
-@source.command("list")
-@paging
-@common
-@click.pass_obj
-def list_sources(inv: Invocation, limit, cursor):
-    """列出 Source 配置。"""
-    inv.show(inv.send("GET", "/sources", params={"limit": limit, "cursor": cursor}))
+list_sources = source.list_command("/sources", "列出 Source 配置。")
 
 
 @source.command()

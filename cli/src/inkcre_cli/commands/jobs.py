@@ -30,13 +30,7 @@ def job():
 @click.pass_obj
 def types(inv: Invocation, type_id, limit, cursor):
     """列出持久化 Job type；给出 exact ID 时读取其参数合同。"""
-    inv.show(
-        inv.send(
-            "GET",
-            "/job-types" + ("/" + segment(type_id) if type_id else ""),
-            params={"limit": limit, "cursor": cursor},
-        )
-    )
+    inv.page("/job-types", limit, cursor, type_id)
 
 
 create = create_command("job", "受理一个 Job；JSON 包含 parameters 与可选 timeout_seconds。")
@@ -140,13 +134,7 @@ def cron():
     """配置服务端定期派发的 Job 模板；CLI 不运行 scheduler。"""
 
 
-@cron.command("list")
-@paging
-@common
-@click.pass_obj
-def list_crons(inv: Invocation, limit, cursor):
-    """列出 Cron。"""
-    inv.show(inv.send("GET", "/crons", params={"limit": limit, "cursor": cursor}))
+list_crons = cron.list_command("/crons", "列出 Cron。")
 
 
 @cron.command("get")

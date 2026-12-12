@@ -1,6 +1,6 @@
 import click
 
-from ..command import Group, Invocation, common, input_options, load_input, paging, segment
+from ..command import Group, Invocation, common, input_options, load_input, paging
 from ..schema import request_schema
 
 
@@ -9,13 +9,7 @@ def agent():
     """管理 Agent definition；不启动对话或本机 Agent runtime。"""
 
 
-@agent.command("list")
-@paging
-@common
-@click.pass_obj
-def list_agents(inv: Invocation, limit, cursor):
-    """列出 Agent definition。"""
-    inv.show(inv.send("GET", "/agents", params={"limit": limit, "cursor": cursor}))
+list_agents = agent.list_command("/agents", "列出 Agent definition。")
 
 
 @agent.command()
@@ -66,13 +60,7 @@ def delete(inv: Invocation, agent_id):
 @click.pass_obj
 def tools(inv: Invocation, tool_id, limit, cursor):
     """列出本机已注册 Agent Tool；给定 ID 时取得完整合同，不执行工具。"""
-    inv.show(
-        inv.send(
-            "GET",
-            "/agent-tools" + ("/" + segment(tool_id) if tool_id else ""),
-            params={"limit": limit, "cursor": cursor},
-        )
-    )
+    inv.page("/agent-tools", limit, cursor, tool_id)
 
 
 @click.group(cls=Group)
@@ -87,13 +75,7 @@ def ai():
 @click.pass_obj
 def models(inv: Invocation, model_id, limit, cursor):
     """列出 AIModel，或读取指定 ID；不返回 Provider 的 secret config。"""
-    inv.show(
-        inv.send(
-            "GET",
-            "/ai/models" + (f"/{model_id}" if model_id is not None else ""),
-            params={"limit": limit, "cursor": cursor},
-        )
-    )
+    inv.page("/ai/models", limit, cursor, model_id)
 
 
 @click.group("embedding-profile", cls=Group)
@@ -101,13 +83,7 @@ def embedding_profile():
     """只读发现语义检索可选的 embedding profile。"""
 
 
-@embedding_profile.command("list")
-@paging
-@common
-@click.pass_obj
-def list_profiles(inv: Invocation, limit, cursor):
-    """列出 EmbeddingProfile。"""
-    inv.show(inv.send("GET", "/embedding-profiles", params={"limit": limit, "cursor": cursor}))
+list_profiles = embedding_profile.list_command("/embedding-profiles", "列出 EmbeddingProfile。")
 
 
 @embedding_profile.command("get")

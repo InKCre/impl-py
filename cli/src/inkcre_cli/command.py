@@ -35,6 +35,16 @@ class Group(Command, click.Group):
     command_class = Command
     group_class = type
 
+    def list_command(self, path: str, help_text: str) -> click.Command:
+        @self.command("list", cls=Command, help=help_text)
+        @paging
+        @common
+        @click.pass_obj
+        def page(inv: "Invocation", limit: int | None, cursor: str | None) -> None:
+            inv.page(path, limit, cursor)
+
+        return page
+
 
 class Entity(BaseModel):
     type: Literal["block", "relation"]
@@ -115,6 +125,13 @@ class Invocation:
                     detail.append({**item, "loc": loc})
                 raise CommandError(detail, status=error.status) from error
             raise
+
+    def page(
+        self, path: str, limit: int | None, cursor: str | None, identity: str | int | None = None
+    ) -> None:
+        if identity is not None and identity != "":
+            path += "/" + segment(identity)
+        self.show(self.send("GET", path, params={"limit": limit, "cursor": cursor}))
 
     def show(self, value: Any, *, no_content: bool = False, partial_failure: bool = False) -> None:
         self.output.emit(value, no_content=no_content)

@@ -1,6 +1,6 @@
 import click
 
-from ..command import Group, Invocation, common, input_options, load_input, paging, segment
+from ..command import Group, Invocation, common, input_options, load_input, segment
 from ..errors import CommandError
 from ..schema import partial
 
@@ -17,13 +17,9 @@ def extension():
     """管理 Peer 的 Extension 选择、配置和启停；发布由 Extension 交付流程负责。"""
 
 
-@extension.command("list")
-@paging
-@common
-@click.pass_obj
-def list_extensions(inv: Invocation, limit, cursor):
-    """列出共享 Extension 身份与配置；Peer 运行状态见 status。"""
-    inv.show(inv.send("GET", "/extensions", params={"limit": limit, "cursor": cursor}))
+list_extensions = extension.list_command(
+    "/extensions", "列出共享 Extension 身份与配置；Peer 运行状态见 status。"
+)
 
 
 @extension.command()
