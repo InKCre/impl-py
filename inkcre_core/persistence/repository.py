@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping, Sequence
+import datetime
 
 from sqlalchemy import Select
 from sqlalchemy.dialects.postgresql import insert
@@ -11,6 +12,12 @@ class Repository:
 
   def __init__(self, session: AsyncSession) -> None:
     self._session = session
+
+  async def database_now(self) -> datetime.datetime:
+    """Transaction time. Cron uses the statement clock instead."""
+    return (
+      await self._session.execute(sqlmodel.select(sqlmodel.func.current_timestamp()))
+    ).scalar_one()
 
   async def _one_or_none[T](
     self, statement: Select[tuple[T]], *, lock: bool, skip_locked: bool = False

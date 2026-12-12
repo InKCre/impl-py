@@ -70,16 +70,11 @@ def _role_attributes(cursor, role_name: str) -> tuple[bool, ...] | None:
 
 
 def _role_attribute_sql(*, login: bool, inherit: bool) -> sql.Composed:
-  return sql.SQL(" ").join(
-    [
-      sql.SQL("LOGIN" if login else "NOLOGIN"),
-      sql.SQL("INHERIT" if inherit else "NOINHERIT"),
-      sql.SQL("NOSUPERUSER"),
-      sql.SQL("NOCREATEDB"),
-      sql.SQL("NOCREATEROLE"),
-      sql.SQL("NOREPLICATION"),
-      sql.SQL("NOBYPASSRLS"),
-    ]
+  return sql.SQL(
+    "{} {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+  ).format(
+    sql.SQL("LOGIN" if login else "NOLOGIN"),
+    sql.SQL("INHERIT" if inherit else "NOINHERIT"),
   )
 
 
@@ -111,15 +106,7 @@ def _set_role_attributes(
   inherit: bool,
   password: str | None = None,
 ) -> None:
-  expected = (
-    login,
-    inherit,
-    False,
-    False,
-    False,
-    False,
-    False,
-  )
+  expected = (login, inherit, False, False, False, False, False)
   if _role_attributes(cursor, role_name) == expected:
     if password is not None:
       cursor.execute(
@@ -168,187 +155,95 @@ def _grant_membership(cursor, granted_role: str, member_role: str) -> None:
 
 
 def _reconcile_object_privileges(cursor) -> None:
-  principals_without_direct_access = (
-    "PUBLIC",
-    ANONYMOUS_ROLE,
-    AUTHENTICATOR_ROLE,
-  )
+  protocol = sql.Identifier(PROTOCOL_SCHEMA)
+  internal = sql.Identifier(INTERNAL_SCHEMA)
+  authenticated = sql.Identifier(AUTHENTICATED_ROLE)
+  anonymous = sql.Identifier(ANONYMOUS_ROLE)
+  authenticator = sql.Identifier(AUTHENTICATOR_ROLE)
+  denied = (sql.SQL("PUBLIC"), anonymous, authenticator)
 
-  for principal in principals_without_direct_access:
-    target = sql.SQL("PUBLIC") if principal == "PUBLIC" else sql.Identifier(principal)
-    cursor.execute(
-      sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(
-        sql.Identifier(PROTOCOL_SCHEMA),
-        target,
+  for target in denied:
+    cursor.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(protocol, target))
+    for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
+      cursor.execute(
+        sql.SQL("REVOKE ALL ON ALL {} IN SCHEMA {} FROM {}").format(
+          sql.SQL(kind), protocol, target
+        )
       )
-    )
-    cursor.execute(
-      sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM {}").format(
-        sql.Identifier(PROTOCOL_SCHEMA),
-        target,
-      )
-    )
-    cursor.execute(
-      sql.SQL("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {} FROM {}").format(
-        sql.Identifier(PROTOCOL_SCHEMA),
-        target,
-      )
-    )
-    cursor.execute(
-      sql.SQL("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA {} FROM {}").format(
-        sql.Identifier(PROTOCOL_SCHEMA),
-        target,
-      )
-    )
 
+  cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(protocol, authenticated))
   cursor.execute(
-    sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
+    sql.SQL("GRANT ALL ON ALL TABLES IN SCHEMA {} TO {}").format(protocol, authenticated)
+  )
+  # Extension writes are column-scoped. Preserve the separate direct Core grant.
+  extensions = sql.SQL("{}.extensions").format(protocol)
+  cursor.execute(
+    sql.SQL("REVOKE UPDATE ON TABLE {} FROM {}").format(extensions, authenticated)
   )
   cursor.execute(
-    sql.SQL("GRANT ALL ON ALL TABLES IN SCHEMA {} TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
+    sql.SQL("GRANT UPDATE (nickname, config) ON TABLE {} TO {}").format(
+      extensions, authenticated
     )
   )
-  cursor.execute(
-    sql.SQL("REVOKE UPDATE ON TABLE {}.extensions FROM {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
+  for target in (sql.Identifier(CORE_RUNTIME_ROLE), authenticated):
+    cursor.execute(
+      sql.SQL("GRANT UPDATE (state) ON TABLE {} TO {}").format(extensions, target)
     )
-  )
   cursor.execute(
-    sql.SQL("GRANT UPDATE (nickname, config) ON TABLE {}.extensions TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT UPDATE (state) ON TABLE {}.extensions TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(CORE_RUNTIME_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT UPDATE (state) ON TABLE {}.extensions TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT ALL ON ALL SEQUENCES IN SCHEMA {} TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
+    sql.SQL("GRANT ALL ON ALL SEQUENCES IN SCHEMA {} TO {}").format(protocol, authenticated)
   )
   cursor.execute(
     sql.SQL("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {} TO {}").format(
-      sql.Identifier(PROTOCOL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
+      protocol, authenticated
     )
   )
 
-  for principal in (
-    "PUBLIC",
-    ANONYMOUS_ROLE,
-    AUTHENTICATOR_ROLE,
-    AUTHENTICATED_ROLE,
-  ):
-    target = sql.SQL("PUBLIC") if principal == "PUBLIC" else sql.Identifier(principal)
+  for target in (*denied, authenticated):
     cursor.execute(
-      sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM {}").format(
-        sql.Identifier(INTERNAL_SCHEMA),
-        target,
+      sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM {}").format(internal, target)
+    )
+  restricted = sql.SQL(", ").join(denied)
+  cursor.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(internal, restricted))
+  cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(internal, authenticated))
+  cursor.execute(
+    sql.SQL("GRANT SELECT ON TABLE {}.contract_state TO {}").format(internal, authenticated)
+  )
+  cursor.execute(
+    sql.SQL("GRANT SELECT ON TABLE public.alembic_version TO {}").format(authenticated)
+  )
+  cursor.execute(
+    sql.SQL("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA {} FROM {}").format(internal, restricted)
+  )
+  for function in ("check_jwt", "update_updated_at_column"):
+    cursor.execute(
+      sql.SQL("GRANT EXECUTE ON FUNCTION {}.{}() TO {}").format(
+        internal, sql.SQL(function), authenticated
       )
     )
-
   cursor.execute(
-    sql.SQL("REVOKE ALL ON SCHEMA {} FROM PUBLIC, {}, {}").format(
-      sql.Identifier(INTERNAL_SCHEMA),
-      sql.Identifier(ANONYMOUS_ROLE),
-      sql.Identifier(AUTHENTICATOR_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
-      sql.Identifier(INTERNAL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT SELECT ON TABLE {}.contract_state TO {}").format(
-      sql.Identifier(INTERNAL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT SELECT ON TABLE public.alembic_version TO {}").format(
-      sql.Identifier(AUTHENTICATED_ROLE)
-    )
-  )
-  cursor.execute(
-    sql.SQL("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA {} FROM PUBLIC, {}, {}").format(
-      sql.Identifier(INTERNAL_SCHEMA),
-      sql.Identifier(ANONYMOUS_ROLE),
-      sql.Identifier(AUTHENTICATOR_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT EXECUTE ON FUNCTION {}.check_jwt() TO {}").format(
-      sql.Identifier(INTERNAL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
-  )
-  cursor.execute(
-    sql.SQL("GRANT EXECUTE ON FUNCTION {}.update_updated_at_column() TO {}").format(
-      sql.Identifier(INTERNAL_SCHEMA),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
-  )
-
-  cursor.execute(
-    sql.SQL("REVOKE CREATE ON SCHEMA public FROM PUBLIC, {}, {}, {}").format(
-      sql.Identifier(ANONYMOUS_ROLE),
-      sql.Identifier(AUTHENTICATOR_ROLE),
-      sql.Identifier(AUTHENTICATED_ROLE),
-    )
+    sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}, {}").format(restricted, authenticated)
   )
 
 
 def _reconcile_default_privileges(cursor, owner_role: str) -> None:
-  owner = sql.Identifier(owner_role)
-  schema = sql.Identifier(PROTOCOL_SCHEMA)
-  authenticated = sql.Identifier(AUTHENTICATED_ROLE)
-  anonymous = sql.Identifier(ANONYMOUS_ROLE)
-  authenticator = sql.Identifier(AUTHENTICATOR_ROLE)
-
-  statements = (
-    sql.SQL(
-      "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} "
-      "REVOKE ALL ON TABLES FROM PUBLIC, {}, {}"
-    ).format(owner, schema, anonymous, authenticator),
-    sql.SQL(
-      "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} GRANT ALL ON TABLES TO {}"
-    ).format(owner, schema, authenticated),
-    sql.SQL(
-      "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} "
-      "REVOKE ALL ON SEQUENCES FROM PUBLIC, {}, {}"
-    ).format(owner, schema, anonymous, authenticator),
-    sql.SQL(
-      "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} GRANT ALL ON SEQUENCES TO {}"
-    ).format(owner, schema, authenticated),
-    sql.SQL(
-      "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} "
-      "REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, {}, {}"
-    ).format(owner, schema, anonymous, authenticator),
-    sql.SQL(
-      "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} GRANT EXECUTE ON FUNCTIONS TO {}"
-    ).format(owner, schema, authenticated),
+  prefix = sql.SQL("ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA {} ").format(
+    sql.Identifier(owner_role), sql.Identifier(PROTOCOL_SCHEMA)
   )
-  for statement in statements:
-    cursor.execute(statement)
+  for kind, privilege in (
+    ("TABLES", "ALL"),
+    ("SEQUENCES", "ALL"),
+    ("FUNCTIONS", "EXECUTE"),
+  ):
+    rights = sql.SQL("{} ON {}").format(sql.SQL(privilege), sql.SQL(kind))
+    cursor.execute(
+      prefix
+      + sql.SQL("REVOKE {} FROM PUBLIC, {}, {}").format(
+        rights, sql.Identifier(ANONYMOUS_ROLE), sql.Identifier(AUTHENTICATOR_ROLE)
+      )
+    )
+    cursor.execute(
+      prefix + sql.SQL("GRANT {} TO {}").format(rights, sql.Identifier(AUTHENTICATED_ROLE))
+    )
 
 
 def provision_roles(
@@ -356,78 +251,34 @@ def provision_roles(
   database_url: str | None = None,
 ) -> None:
   """Converge fixed principals and database-local privileges."""
-  with database_connection(database_url) as connection:
-    with connection.cursor() as cursor:
+  # Only the two login roles have a password. Only Core inherits its memberships.
+  roles = (
+    (AUTHENTICATED_ROLE, False, None),
+    (ANONYMOUS_ROLE, False, None),
+    (AUTHENTICATOR_ROLE, False, secrets.authenticator_password),
+    (CORE_RUNTIME_ROLE, True, secrets.core_runtime_password),
+  )
+  with database_connection(database_url) as connection, connection.cursor() as cursor:
+    for role, inherit, password in roles:
       _ensure_role(
-        cursor,
-        AUTHENTICATED_ROLE,
-        login=False,
-        inherit=False,
+        cursor, role, login=password is not None, inherit=inherit, password=password
       )
-      _ensure_role(
-        cursor,
-        ANONYMOUS_ROLE,
-        login=False,
-        inherit=False,
-      )
-      _ensure_role(
-        cursor,
-        AUTHENTICATOR_ROLE,
-        login=True,
-        inherit=False,
-        password=secrets.authenticator_password,
-      )
-      _ensure_role(
-        cursor,
-        CORE_RUNTIME_ROLE,
-        login=True,
-        inherit=True,
-        password=secrets.core_runtime_password,
-      )
-
-      _revoke_parent_memberships(cursor, AUTHENTICATED_ROLE)
-      _revoke_parent_memberships(cursor, ANONYMOUS_ROLE)
-      _revoke_parent_memberships(cursor, AUTHENTICATOR_ROLE)
-      _revoke_parent_memberships(cursor, CORE_RUNTIME_ROLE)
-
+    for role, _, _ in roles:
+      _revoke_parent_memberships(cursor, role)
+    for role, inherit, password in roles:
       _set_role_attributes(
-        cursor,
-        AUTHENTICATED_ROLE,
-        login=False,
-        inherit=False,
+        cursor, role, login=password is not None, inherit=inherit, password=password
       )
-      _set_role_attributes(
-        cursor,
-        ANONYMOUS_ROLE,
-        login=False,
-        inherit=False,
+    _grant_membership(cursor, AUTHENTICATED_ROLE, AUTHENTICATOR_ROLE)
+    _grant_membership(cursor, AUTHENTICATED_ROLE, CORE_RUNTIME_ROLE)
+    cursor.execute(
+      sql.SQL("SELECT owner_role FROM {}.contract_state WHERE singleton").format(
+        sql.Identifier(INTERNAL_SCHEMA)
       )
-      _set_role_attributes(
-        cursor,
-        AUTHENTICATOR_ROLE,
-        login=True,
-        inherit=False,
-        password=secrets.authenticator_password,
-      )
-      _set_role_attributes(
-        cursor,
-        CORE_RUNTIME_ROLE,
-        login=True,
-        inherit=True,
-        password=secrets.core_runtime_password,
-      )
-      _grant_membership(cursor, AUTHENTICATED_ROLE, AUTHENTICATOR_ROLE)
-      _grant_membership(cursor, AUTHENTICATED_ROLE, CORE_RUNTIME_ROLE)
-
-      cursor.execute(
-        sql.SQL("SELECT owner_role FROM {}.contract_state WHERE singleton").format(
-          sql.Identifier(INTERNAL_SCHEMA)
-        )
-      )
-      owner_row = cursor.fetchone()
-      if owner_row is None:
-        raise RuntimeError("database contract owner is not initialized")
-      owner_role = owner_row[0]
-
-      _reconcile_object_privileges(cursor)
-      _reconcile_default_privileges(cursor, owner_role)
+    )
+    owner_row = cursor.fetchone()
+    if owner_row is None:
+      raise RuntimeError("database contract owner is not initialized")
+    owner_role = owner_row[0]
+    _reconcile_object_privileges(cursor)
+    _reconcile_default_privileges(cursor, owner_role)

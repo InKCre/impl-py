@@ -140,6 +140,13 @@ def _role_component(cursor) -> dict[str, Any]:
   }
 
 
+def _acl_rows(cursor) -> dict[tuple[str, str], set[str]]:
+  rows: dict[tuple[str, str], set[str]] = {}
+  for target, grantee, privilege in cursor.fetchall():
+    rows.setdefault((target, grantee), set()).add(privilege)
+  return rows
+
+
 def _relation_acl_rows(cursor, relation_kind: str) -> dict[tuple[str, str], set[str]]:
   cursor.execute(
     """
@@ -167,10 +174,7 @@ def _relation_acl_rows(cursor, relation_kind: str) -> dict[tuple[str, str], set[
     """,
     (PROTOCOL_SCHEMA, relation_kind),
   )
-  rows: dict[tuple[str, str], set[str]] = {}
-  for object_name, grantee, privilege in cursor.fetchall():
-    rows.setdefault((object_name, grantee), set()).add(privilege)
-  return rows
+  return _acl_rows(cursor)
 
 
 def _function_acl_rows(cursor, schema_name: str) -> dict[tuple[str, str], set[str]]:
@@ -193,10 +197,7 @@ def _function_acl_rows(cursor, schema_name: str) -> dict[tuple[str, str], set[st
     """,
     (schema_name,),
   )
-  rows: dict[tuple[str, str], set[str]] = {}
-  for object_name, grantee, privilege in cursor.fetchall():
-    rows.setdefault((object_name, grantee), set()).add(privilege)
-  return rows
+  return _acl_rows(cursor)
 
 
 def _extension_update_column_acl(cursor, role: str) -> set[str]:
@@ -234,10 +235,7 @@ def _default_acl_rows(cursor, owner_role: str) -> dict[tuple[str, str], set[str]
     """,
     (owner_role, PROTOCOL_SCHEMA),
   )
-  rows: dict[tuple[str, str], set[str]] = {}
-  for object_type, grantee, privilege in cursor.fetchall():
-    rows.setdefault((object_type, grantee), set()).add(privilege)
-  return rows
+  return _acl_rows(cursor)
 
 
 def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
