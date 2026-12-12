@@ -1,5 +1,6 @@
 import base64
 import binascii
+from typing import Annotated
 
 import fastapi
 import pydantic
@@ -16,7 +17,6 @@ from extensions.memos.family import (
 )
 from .adapter import (
   attachment_from_solved,
-  attachment_id,
   attachment_ids,
   canonical_from_create,
   memo_from_solved,
@@ -54,30 +54,16 @@ def _bad_request(detail: object) -> fastapi.HTTPException:
   )
 
 
-async def _parse_create_request(request: fastapi.Request) -> CreateMemoRequest:
-  payload = await _parse_json_object(request)
-  try:
-    return CreateMemoRequest.model_validate(payload)
-  except pydantic.ValidationError as error:
-    raise _bad_request(error.errors(include_context=False)) from error
-
-
-async def _parse_update_request(
-  request: fastapi.Request,
-) -> tuple[UpdateMemoRequest, set[str]]:
-  payload = await _parse_json_object(request)
-  try:
-    return UpdateMemoRequest.model_validate(payload), set(payload)
-  except pydantic.ValidationError as error:
-    raise _bad_request(error.errors(include_context=False)) from error
-
-
-async def _parse_json_object(request: fastapi.Request) -> dict:
+async def _parse_memo[T: pydantic.BaseModel](
+  request: fastapi.Request, model: type[T]
+) -> tuple[T, set[str]]:
   try:
     payload = await request.json()
     if not isinstance(payload, dict):
       raise ValueError("body is not an object")
-    return payload
+    return model.model_validate(payload), set(payload)
+  except pydantic.ValidationError as error:
+    raise _bad_request(error.errors(include_context=False)) from error
   except ValueError as error:
     raise _bad_request("Request body must be valid JSON") from error
 
@@ -180,7 +166,7 @@ def register_backend(root: fastapi.APIRouter) -> None:
     response_model_exclude_none=True,
   )
   async def create_memo(request: fastapi.Request) -> Memo:
-    body = await _parse_create_request(request)
+    body, _ = await _parse_memo(request, CreateMemoRequest)
     try:
       canonical = canonical_from_create(body)
       requested_attachments = attachment_ids(body.attachments)
@@ -233,35 +219,20 @@ def register_backend(root: fastapi.APIRouter) -> None:
   )
   async def update_memo(raw_memo_id: str, request: fastapi.Request) -> Memo:
     block_id = _memo_id(raw_memo_id)
-    body, raw_keys = await _parse_update_request(request)
-    raw_mask = (
-      request.query_params.get("updateMask")
-      if "updateMask" in request.query_params
-      else None
-    )
+    body, raw_keys = await _parse_memo(request, UpdateMemoRequest)
     try:
       plan = update_plan(
-        body,
-        raw_keys=raw_keys,
-        update_mask=raw_mask,
+        body, raw_keys=raw_keys, update_mask=request.query_params.get("updateMask")
       )
     except ValueError as error:
       raise _bad_request(str(error)) from error
-    requested_attachments = None
-    if plan.replace_attachments:
-      try:
-        requested_attachments = tuple(attachment_id(name) for name in plan.attachments)
-      except ValueError as error:
-        raise _bad_request(str(error)) from error
     try:
       solved = await MemoApplicationService.update(
         block_id,
         plan.root_patch,
-        attachment_ids=requested_attachments,
+        attachment_ids=plan.attachment_ids,
       )
-    except MemoNotFoundError as error:
-      raise _not_found(error) from error
-    except AttachmentNotFoundError as error:
+    except (MemoNotFoundError, AttachmentNotFoundError) as error:
       raise _not_found(error) from error
     except AttachmentOwnershipError as error:
       raise _bad_request(str(error)) from error
@@ -277,7 +248,7 @@ def register_backend(root: fastapi.APIRouter) -> None:
     request: fastapi.Request,
   ) -> Memo:
     parent_id = _memo_id(raw_parent_id)
-    body = await _parse_create_request(request)
+    body, _ = await _parse_memo(request, CreateMemoRequest)
     try:
       canonical = canonical_from_create(body)
       requested_attachments = attachment_ids(body.attachments)
@@ -289,9 +260,7 @@ def register_backend(root: fastapi.APIRouter) -> None:
         canonical,
         attachment_ids=requested_attachments,
       )
-    except MemoNotFoundError as error:
-      raise _not_found(error) from error
-    except AttachmentNotFoundError as error:
+    except (MemoNotFoundError, AttachmentNotFoundError) as error:
       raise _not_found(error) from error
     except AttachmentOwnershipError as error:
       raise _bad_request(str(error)) from error
@@ -349,7 +318,7 @@ def register_backend(root: fastapi.APIRouter) -> None:
   )
   async def create_attachment(
     request: fastapi.Request,
-    config: MemosConfig = fastapi.Depends(require_memos_pat),
+    config: Annotated[MemosConfig, fastapi.Depends(require_memos_pat)],
   ) -> Attachment:
     body, content = await _parse_attachment_upload(request)
     try:

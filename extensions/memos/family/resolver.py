@@ -1,9 +1,12 @@
-from app.business.info_base.resolver import Resolver, TextProjectionContext
+from itertools import batched
+
+from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
+from app.business.info_base.services import BlockService
 from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm
 
 from .graph import MEMO_RESOLVER, solve_memo_links
-from .schema import CanonicalMemo, SolvedMemo
+from .schema import CanonicalMemo, SolvedAttachment, SolvedMemo
 
 
 class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
@@ -39,14 +42,14 @@ class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
       refresh=refresh,
     )
     links = solve_memo_links(self.block_id, relations)
-    from .schema import SolvedAttachment
-
+    found = {
+      block.id: block
+      for page in batched(links.attachment_ids, 1000)
+      for block in await BlockService.get_many(page)
+    }
     attachments: list[SolvedAttachment] = []
     for attachment_id in links.attachment_ids:
-      from app.business.info_base.services import BlockService
-      from app.business.info_base.resolver import ResolverManager
-
-      block = await BlockService.get(attachment_id)
+      block = found.get(attachment_id)
       if block is None:
         raise ValueError(f"Attachment block {attachment_id} does not exist")
       solved = await ResolverManager.get(block).get_solved_content(
@@ -79,11 +82,7 @@ class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
     return self._canonical.body
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    if refresh:
-      self._canonical = CanonicalMemo.from_block_content(
-        await self.get_raw_content(refresh=True)
-      )
-    return format_label("memo", self._canonical.body, first_line=True)
+    return format_label("memo", await self.get_text(refresh=refresh), first_line=True)
 
 
 __all__ = ["MemoResolver"]

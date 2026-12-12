@@ -95,8 +95,7 @@ def attachment_ids(attachments: list[Attachment] | None) -> tuple[int, ...]:
 @dataclass(frozen=True)
 class MemoUpdatePlan:
   root_patch: CanonicalMemoPatch | None
-  replace_attachments: bool
-  attachments: tuple[str, ...]
+  attachment_ids: tuple[int, ...] | None
 
 
 _UPDATE_FIELDS = {
@@ -138,35 +137,22 @@ def update_plan(
     if values[field] is None:
       raise ValueError(f"Selected memo field cannot be null: {field}")
 
-  patch_values: dict[str, object] = {}
+  patch: dict[str, object] = {}
   if "content" in selected:
-    patch_values["body"] = request.content if "content" in raw_keys else ""
+    patch["body"] = request.content or ""
   if "visibility" in selected:
-    visibility = request.visibility if "visibility" in raw_keys else "PRIVATE"
-    patch_values["visibility"] = MemoVisibility(
-      typing.cast(MemosVisibility, visibility).lower()
-    )
+    patch["visibility"] = MemoVisibility((request.visibility or "PRIVATE").lower())
   if "state" in selected:
-    state = request.state if "state" in raw_keys else "NORMAL"
-    patch_values["archived"] = state == "ARCHIVED"
+    patch["archived"] = request.state == "ARCHIVED"
   if "pinned" in selected:
-    patch_values["pinned"] = request.pinned if "pinned" in raw_keys else False
+    patch["pinned"] = request.pinned or False
   if "updateTime" in selected:
     timestamp = request.update_time if "updateTime" in raw_keys else None
-    patch_values["updated_at"] = timestamp or now or datetime.datetime.now(datetime.UTC)
-
-  root_patch = CanonicalMemoPatch.model_validate(patch_values) if patch_values else None
-  replace_attachments = "attachments" in selected
-  attachment_names = ()
-  if replace_attachments:
-    attachments = request.attachments if "attachments" in raw_keys else []
-    attachment_names = tuple(
-      attachment.name for attachment in attachments or [] if attachment.name is not None
-    )
-    attachment_ids(attachments)
+    patch["updated_at"] = timestamp or now or datetime.datetime.now(datetime.UTC)
 
   return MemoUpdatePlan(
-    root_patch=root_patch,
-    replace_attachments=replace_attachments,
-    attachments=attachment_names,
+    root_patch=CanonicalMemoPatch.model_validate(patch) if patch else None,
+    attachment_ids=attachment_ids(request.attachments)
+    if "attachments" in selected
+    else None,
   )

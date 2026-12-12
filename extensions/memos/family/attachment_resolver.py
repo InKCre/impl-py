@@ -66,9 +66,7 @@ class AttachmentResolver(
     return self._canonical.filename
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    if refresh:
-      self._canonical = CanonicalAttachment.from_block_content(self._block.content)
-    return format_label("memo attachment", self._canonical.filename)
+    return format_label("memo attachment", await self.get_text(refresh=refresh))
 
 
 __all__ = ["AttachmentResolver"]

@@ -1,5 +1,6 @@
 from app.business.info_base.resolver import ResolverManager
 from app.persistence.info_base.uow import graph_uow
+from app.schemas.info_base.block import BlockModel
 from libs.obsrv.main import get_logger
 
 from .graph import (
@@ -26,6 +27,13 @@ class MemoNotFoundError(LookupError):
   pass
 
 
+async def _solve_memo(block: BlockModel) -> SolvedMemo:
+  solved = await ResolverManager.get(block).get_solved_content()
+  if not isinstance(solved, SolvedMemo):
+    raise TypeError("Memo resolver returned an unexpected solved value")
+  return solved
+
+
 class MemoApplicationService:
   """Coordinate memo commands while leaving protocol mapping to product adapters."""
 
@@ -46,10 +54,7 @@ class MemoApplicationService:
         uow,
       )
 
-    solved = await ResolverManager.get(block).get_solved_content()
-    if not isinstance(solved, SolvedMemo):
-      raise TypeError("Memo resolver returned an unexpected solved value")
-    return solved
+    return await _solve_memo(block)
 
   @classmethod
   async def create_comment(
@@ -80,10 +85,7 @@ class MemoApplicationService:
         uow,
       )
 
-    solved = await ResolverManager.get(block).get_solved_content()
-    if not isinstance(solved, SolvedMemo):
-      raise TypeError("Memo resolver returned an unexpected solved value")
-    return solved
+    return await _solve_memo(block)
 
   @classmethod
   async def update(
@@ -123,10 +125,7 @@ class MemoApplicationService:
         )
 
     await AttachmentApplicationService.cleanup_detached(cleanup, block_id)
-    solved = await ResolverManager.get(block).get_solved_content()
-    if not isinstance(solved, SolvedMemo):
-      raise TypeError("Memo resolver returned an unexpected solved value")
-    return solved
+    return await _solve_memo(block)
 
   @classmethod
   async def list_top_level(
@@ -153,13 +152,9 @@ class MemoApplicationService:
       after=after,
       limit=limit,
     )
-    solved_memos: list[SolvedMemo] = []
-    for block in selected:
-      solved = await ResolverManager.get(block).get_solved_content()
-      if not isinstance(solved, SolvedMemo):
-        raise TypeError("Memo resolver returned an unexpected solved value")
-      solved_memos.append(solved)
-    return MemoPage(memos=tuple(solved_memos), next_cursor=next_cursor)
+    return MemoPage(
+      memos=tuple([await _solve_memo(block) for block in selected]), next_cursor=next_cursor
+    )
 
   @classmethod
   async def list_comments(
@@ -180,14 +175,8 @@ class MemoApplicationService:
       except LookupError as error:
         raise MemoNotFoundError(str(error)) from error
 
-    comments: list[SolvedMemo] = []
-    for block in blocks:
-      solved = await ResolverManager.get(block).get_solved_content()
-      if not isinstance(solved, SolvedMemo):
-        raise TypeError("Memo resolver returned an unexpected solved value")
-      comments.append(solved)
     return CommentPage(
-      comments=tuple(comments),
+      comments=tuple([await _solve_memo(block) for block in blocks]),
       next_block_id=next_block_id,
       total_size=total_size,
     )
