@@ -17,7 +17,12 @@ from extensions.mail.newsletter import (
   clean_newsletter_text,
 )
 from extensions.mail.resolver import reading_bodies
-from extensions.mail.schema import ComponentRelation, IMAPParameters, SolvedBody
+from extensions.mail.schema import (
+  ComponentRelation,
+  IMAPParameters,
+  MimePartFact,
+  SolvedBody,
+)
 
 
 HTML = """
@@ -178,28 +183,37 @@ def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(mo
   html = (b"TEXT", b"HTML", (b"CHARSET", b"UTF-8"), None, None, b"8BIT", 200, 1)
   structure = ([([plain, html], b"ALTERNATIVE"), plain], b"MIXED")
 
+  header_reads = []
+
   class Client:
     def capabilities(self):
       return ()
 
     def fetch(self, uids, items):
       if items[0] == "BODY.PEEK[HEADER]":
+        header_reads.append(tuple(uids))
         return {
-          1: {
+          uid: {
             b"BODY[HEADER]": (
               b"List-ID: Weekly <weekly.example.org>\r\nSubject: Same title\r\n\r\n"
             ),
             b"BODYSTRUCTURE": structure,
           }
+          for uid in (3, 1, 4)
         }
       part = items[0].removeprefix("BODY.PEEK[").removesuffix("]")
-      return {1: {f"BODY[{part}]".encode(): HTML.encode() if part == "1.2" else b"Article"}}
+      return {
+        uids[0]: {f"BODY[{part}]".encode(): HTML.encode() if part == "1.2" else b"Article"}
+      }
 
   adapter = IMAPAdapter(
     IMAPParameters(host="test.invalid", username="test", password="test")
   )
   monkeypatch.setattr(adapter, "_connected", lambda: Client())
-  fact = adapter._fetch_messages("INBOX", 1, [1])[0]
+  facts = adapter._fetch_messages("INBOX", 1, [3, 2, 1, 1])
+  assert header_reads == [(1, 2, 3)]
+  assert [fact.uid for fact in facts] == [1, 3]
+  fact = facts[0]
   assert fact.mailing_list is not None
   assert fact.mailing_list.list_id == "weekly.example.org"
   assert fact.bodies[1].content == HTML
@@ -281,5 +295,6 @@ def test_nested_alternatives_select_each_level_without_losing_mixed_parts():
       ),
     )
     for index, part in enumerate(descriptors)
+    if not isinstance(part, MimePartFact)
   )
   assert [body.relation.part_id for body in reading_bodies(bodies)] == ["1.2.1.2", "2"]

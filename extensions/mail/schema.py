@@ -160,12 +160,15 @@ class CanonicalMimePart(pydantic.BaseModel):
   content_location: str | None = None
 
 
+ParticipantRole = typing.Literal["from", "sender", "reply_to", "to", "cc", "bcc"]
+
+
 class ParticipantFact(pydantic.BaseModel):
   """One decoded address occurrence from a message header."""
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  role: typing.Literal["from", "sender", "reply_to", "to", "cc", "bcc"]
+  role: ParticipantRole
   order: int = pydantic.Field(ge=0)
   address: str
   display_name: str | None = None
@@ -261,7 +264,7 @@ class ComponentRelation(pydantic.BaseModel):
 class ParticipantRelation(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
 
-  role: typing.Literal["from", "sender", "reply_to", "to", "cc", "bcc"]
+  role: ParticipantRole
   order: int = pydantic.Field(ge=0)
   display_name: str | None = None
 

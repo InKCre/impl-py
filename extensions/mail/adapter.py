@@ -9,6 +9,7 @@ import email.header
 import email.policy
 import email.utils
 from heapq import nlargest
+from itertools import batched
 import quopri
 import re
 import typing
@@ -17,7 +18,6 @@ from urllib.parse import urlsplit, urlunsplit
 from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientError
 from imapclient.imapclient import SocketTimeout
-import pydantic
 
 from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
 
@@ -39,6 +39,7 @@ from .schema import (
   MessageFact,
   MimePartFact,
   ParticipantFact,
+  ParticipantRole,
 )
 
 
@@ -50,7 +51,7 @@ class MailAdapterError(RuntimeError):
   """Remote Mail access failed without leaking protocol mechanics upstream."""
 
 
-def _text(value: typing.Any) -> str | None:
+def _text(value: object) -> str | None:
   if value is None:
     return None
   if isinstance(value, bytes):
@@ -58,7 +59,7 @@ def _text(value: typing.Any) -> str | None:
   return str(value)
 
 
-def _normalized_token(value: typing.Any) -> str | None:
+def _normalized_token(value: object) -> str | None:
   rendered = _text(value)
   return None if rendered is None else rendered.strip()
 
@@ -69,14 +70,16 @@ def _number(value: typing.Any) -> int:
   return int(value)
 
 
-def _normalized_internal_date(value: datetime.datetime) -> datetime.datetime:
+def _normalized_internal_date(value: datetime.date) -> datetime.datetime:
+  if not isinstance(value, datetime.datetime):
+    return datetime.datetime.combine(value, datetime.time.min, datetime.timezone.utc)
   if value.tzinfo is None:
     local_timezone = datetime.datetime.now().astimezone().tzinfo
     value = value.replace(tzinfo=local_timezone)
   return value.astimezone(datetime.timezone.utc)
 
 
-def _parameters(value: typing.Any) -> dict[str, str]:
+def _parameters(value: object) -> dict[str, str]:
   if not isinstance(value, (tuple, list)):
     return {}
   result: dict[str, str] = {}
@@ -90,19 +93,20 @@ def _parameters(value: typing.Any) -> dict[str, str]:
   return result
 
 
+def decode_part(content: bytes, charset: str | None) -> str:
+  try:
+    return content.decode(charset or "utf-8", errors="replace")
+  except LookupError:
+    return content.decode("utf-8", errors="replace")
+
+
 def _decode_header(value: str | None) -> str | None:
   if value is None:
     return None
-  parts: list[str] = []
-  for item, charset in email.header.decode_header(value):
-    if isinstance(item, bytes):
-      try:
-        parts.append(item.decode(charset or "utf-8", errors="replace"))
-      except LookupError:
-        parts.append(item.decode("utf-8", errors="replace"))
-    else:
-      parts.append(item)
-  rendered = "".join(parts).strip()
+  rendered = "".join(
+    decode_part(item, charset) if isinstance(item, bytes) else item
+    for item, charset in email.header.decode_header(value)
+  ).strip()
   return rendered or None
 
 
@@ -178,7 +182,7 @@ def _canonical_address(address: str) -> str:
 
 def _participants(message: email.message.Message) -> tuple[ParticipantFact, ...]:
   result: list[ParticipantFact] = []
-  header_roles = (
+  header_roles: tuple[tuple[str, ParticipantRole], ...] = (
     ("From", "from"),
     ("Sender", "sender"),
     ("Reply-To", "reply_to"),
@@ -197,7 +201,7 @@ def _participants(message: email.message.Message) -> tuple[ParticipantFact, ...]
         continue
       result.append(
         ParticipantFact(
-          role=typing.cast(typing.Any, role),
+          role=role,
           order=order,
           address=canonical,
           display_name=_decode_header(name),
@@ -225,7 +229,7 @@ def _response_value(response: dict[typing.Any, typing.Any], prefix: bytes):
   return None
 
 
-def _parse_uid_set(value: typing.Any) -> tuple[int, ...]:
+def _parse_uid_set(value: object) -> tuple[int, ...]:
   rendered = (_text(value) or "").strip()
   if rendered.startswith("(") and ")" in rendered:
     rendered = rendered.partition(")")[2].strip()
@@ -240,88 +244,106 @@ def _parse_uid_set(value: typing.Any) -> tuple[int, ...]:
   return tuple(sorted(result))
 
 
-class _PartDescriptor(pydantic.BaseModel):
+class _BodyPart(typing.NamedTuple):
   part_id: str
-  media_type: str
-  charset: str | None = None
-  filename: str | None = None
-  content_id: str | None = None
-  description: str | None = None
-  transfer_encoding: str | None = None
-  encoded_size: int | None = None
-  content_location: str | None = None
-  disposition: str | None = None
-  alternative_groups: tuple[str, ...] = ()
-
-  @property
-  def is_body(self) -> bool:
-    return (
-      self.media_type in {"text/plain", "text/html"}
-      and self.disposition != "attachment"
-      and self.filename is None
-    )
+  media_type: typing.Literal["text/plain", "text/html"]
+  charset: str | None
+  transfer_encoding: str | None
+  alternative_groups: tuple[str, ...]
 
 
 def _walk_body_structure(
-  body: typing.Any,
+  body: object,
   prefix: str = "",
   alternative_groups: tuple[str, ...] = (),
-) -> tuple[_PartDescriptor, ...]:
+) -> tuple[_BodyPart | MimePartFact, ...]:
   if not isinstance(body, (tuple, list)) or not body:
     return ()
+
+  def field(index: int) -> object:
+    return body[index] if index < len(body) else None
+
   if isinstance(body[0], list):
-    if len(body) > 1 and (_text(body[1]) or "").lower() == "alternative":
+    if (_text(field(1)) or "").lower() == "alternative":
       alternative_groups = (*alternative_groups, prefix or "root")
-    parts: list[_PartDescriptor] = []
-    for index, child in enumerate(body[0], start=1):
-      part_id = f"{prefix}.{index}" if prefix else str(index)
-      parts.extend(_walk_body_structure(child, part_id, alternative_groups))
-    return tuple(parts)
+    return tuple(
+      part
+      for index, child in enumerate(body[0], start=1)
+      for part in _walk_body_structure(
+        child, f"{prefix}.{index}" if prefix else str(index), alternative_groups
+      )
+    )
 
   part_id = prefix or "1"
   media_type = (
     f"{(_text(body[0]) or 'application').lower()}/"
     f"{(_text(body[1]) or 'octet-stream').lower()}"
   )
-  params = _parameters(body[2] if len(body) > 2 else None)
-  content_id = (_normalized_token(body[3]) if len(body) > 3 else None) or None
-  if content_id and content_id.startswith("<") and content_id.endswith(">"):
-    content_id = content_id[1:-1].strip()
-  description = _decode_header(_text(body[4]) if len(body) > 4 else None)
-  transfer_encoding = _normalized_token(body[5]) if len(body) > 5 else None
-  encoded_size = body[6] if len(body) > 6 and isinstance(body[6], int) else None
-
+  params = _parameters(field(2))
+  encoding = (_text(field(5)) or "").strip().lower() or None
   extension_start = 8 if media_type.startswith("text/") else 7
+  raw_disposition = field(extension_start + 1)
   disposition: str | None = None
   disposition_params: dict[str, str] = {}
-  if len(body) > extension_start + 1:
-    raw_disposition = body[extension_start + 1]
-    if isinstance(raw_disposition, (tuple, list)) and raw_disposition:
-      disposition = (_text(raw_disposition[0]) or "").lower() or None
-      disposition_params = _parameters(
-        raw_disposition[1] if len(raw_disposition) > 1 else None
-      )
-  filename = disposition_params.get("filename") or params.get("name")
-  content_location = None
-  if len(body) > extension_start + 3:
-    location = body[extension_start + 3]
-    if isinstance(location, (bytes, str)):
-      content_location = _normalized_token(location)
+  if isinstance(raw_disposition, (tuple, list)) and raw_disposition:
+    disposition = (_text(raw_disposition[0]) or "").lower() or None
+    disposition_params = _parameters(
+      raw_disposition[1] if len(raw_disposition) > 1 else None
+    )
+  filename = _decode_header(disposition_params.get("filename") or params.get("name"))
+  charset = params.get("charset")
+  if (
+    media_type in ("text/plain", "text/html")
+    and disposition != "attachment"
+    and filename is None
+  ):
+    return (_BodyPart(part_id, media_type, charset, encoding, alternative_groups),)
+
+  content_id = _normalized_token(field(3)) or None
+  if content_id and content_id.startswith("<") and content_id.endswith(">"):
+    content_id = content_id[1:-1].strip()
+  size = field(6)
+  location = field(extension_start + 3)
+  metadata = CanonicalMimePart(
+    media_type=media_type,
+    charset=charset,
+    filename=filename,
+    content_id=content_id,
+    description=_decode_header(_text(field(4))),
+    transfer_encoding=encoding,
+    encoded_size=size if isinstance(size, int) else None,
+    content_location=_normalized_token(location)
+    if isinstance(location, (bytes, str))
+    else None,
+  )
   return (
-    _PartDescriptor(
+    MimePartFact(
       part_id=part_id,
-      media_type=media_type,
-      charset=params.get("charset"),
-      filename=_decode_header(filename),
-      content_id=content_id,
-      description=description,
-      transfer_encoding=(transfer_encoding or "").lower() or None,
-      encoded_size=encoded_size,
-      content_location=content_location,
-      disposition=disposition,
-      alternative_groups=alternative_groups,
+      role="attachment" if disposition == "attachment" else "inline",
+      metadata=metadata,
     ),
   )
+
+
+def _capabilities(client: IMAPClient) -> set[str]:
+  return {(_text(item) or "").upper() for item in client.capabilities()}
+
+
+def _message_headers(
+  client: IMAPClient, uids: typing.Iterable[int]
+) -> typing.Iterator[tuple[int, dict[bytes, typing.Any]]]:
+  capabilities = _capabilities(client)
+  items = ["BODY.PEEK[HEADER]", "BODYSTRUCTURE", "FLAGS", "INTERNALDATE"]
+  if capabilities & {"CONDSTORE", "QRESYNC"}:
+    items.append("MODSEQ")
+  if "OBJECTID" in capabilities:
+    items.append("EMAILID")
+  # Limit in-flight header data and ignore unsolicited updates for other UIDs.
+  for page in batched(sorted(set(uids)), 32):
+    rows = client.fetch(page, items)
+    for uid in page:
+      if row := rows.get(uid):
+        yield uid, row
 
 
 class IMAPAdapter:
@@ -390,7 +412,7 @@ class IMAPAdapter:
       if self.parameters.security == "starttls":
         client.starttls()
       client.login(self.parameters.username, self.parameters.password)
-      capabilities = {(_text(item) or "").upper() for item in client.capabilities()}
+      capabilities = _capabilities(client)
       if {"ENABLE", "QRESYNC"} <= capabilities:
         self._qresync_enabled = b"QRESYNC" in client.enable("QRESYNC")
       self._client = client
@@ -424,7 +446,7 @@ class IMAPAdapter:
     only_mailbox: str | None = None,
   ) -> tuple[MailboxFact, ...]:
     client = self._connected()
-    capabilities = {(_text(item) or "").upper() for item in client.capabilities()}
+    capabilities = _capabilities(client)
     discovered: list[MailboxFact] = []
     for attributes, _delimiter, name in client.list_folders():
       normalized_name = str(name)
@@ -687,88 +709,37 @@ class IMAPAdapter:
   ) -> tuple[MessageFact, ...]:
     client = self._connected()
     result: list[MessageFact] = []
-    capabilities = {(_text(item) or "").upper() for item in client.capabilities()}
-    fetch_items = ["BODY.PEEK[HEADER]", "BODYSTRUCTURE", "FLAGS", "INTERNALDATE"]
-    if capabilities & {"CONDSTORE", "QRESYNC"}:
-      fetch_items.append("MODSEQ")
-    if "OBJECTID" in capabilities:
-      fetch_items.append("EMAILID")
-    for uid in sorted(set(uids)):
-      fetched = client.fetch([uid], fetch_items).get(uid)
-      if not fetched:
-        continue
+    start = _normalized_internal_date(since) if since is not None else None
+    end = _normalized_internal_date(before) if before is not None else None
+    for uid, fetched in _message_headers(client, uids):
       internal_date = fetched.get(b"INTERNALDATE")
       if internal_date is not None:
         internal_date = _normalized_internal_date(internal_date)
-        comparable = (
-          internal_date if isinstance(since, datetime.datetime) else internal_date.date()
-        )
-        normalized_since = (
-          _normalized_internal_date(since)
-          if isinstance(since, datetime.datetime)
-          else since
-        )
-        if normalized_since is not None and comparable < normalized_since:
-          continue
-        comparable = (
-          internal_date if isinstance(before, datetime.datetime) else internal_date.date()
-        )
-        normalized_before = (
-          _normalized_internal_date(before)
-          if isinstance(before, datetime.datetime)
-          else before
-        )
-        if normalized_before is not None and comparable >= normalized_before:
+        if (start is not None and internal_date < start) or (
+          end is not None and internal_date >= end
+        ):
           continue
       header_bytes = _response_value(fetched, b"BODY[HEADER]") or b""
       message = email.message_from_bytes(header_bytes, policy=email.policy.default)
-      body_structure = fetched.get(b"BODYSTRUCTURE")
-      descriptors = _walk_body_structure(body_structure)
       bodies: list[BodyFact] = []
       mime_parts: list[MimePartFact] = []
-      for descriptor in descriptors:
-        if descriptor.is_body:
-          payload_response = client.fetch(
-            [uid],
-            [f"BODY.PEEK[{descriptor.part_id}]"],
-          ).get(uid, {})
-          payload = _response_value(
-            payload_response,
-            f"BODY[{descriptor.part_id}]".encode(),
-          )
-          if not isinstance(payload, bytes):
-            continue
-          decoded = decode_transfer(payload, descriptor.transfer_encoding)
-          try:
-            rendered = decoded.decode(descriptor.charset or "utf-8", errors="replace")
-          except LookupError:
-            rendered = decoded.decode("utf-8", errors="replace")
+      for part in _walk_body_structure(fetched.get(b"BODYSTRUCTURE")):
+        if isinstance(part, MimePartFact):
+          mime_parts.append(part)
+          continue
+        response = client.fetch([uid], [f"BODY.PEEK[{part.part_id}]"]).get(uid, {})
+        payload = _response_value(response, f"BODY[{part.part_id}]".encode())
+        if isinstance(payload, bytes):
           bodies.append(
             BodyFact(
-              part_id=descriptor.part_id,
-              media_type=typing.cast(typing.Any, descriptor.media_type),
-              content=rendered,
-              alternative_groups=descriptor.alternative_groups,
+              part_id=part.part_id,
+              media_type=part.media_type,
+              content=decode_part(
+                decode_transfer(payload, part.transfer_encoding), part.charset
+              ),
+              alternative_groups=part.alternative_groups,
             )
           )
-          continue
-        role = "attachment" if descriptor.disposition == "attachment" else "inline"
-        mime_parts.append(
-          MimePartFact(
-            part_id=descriptor.part_id,
-            role=typing.cast(typing.Any, role),
-            metadata=CanonicalMimePart(
-              media_type=descriptor.media_type,
-              charset=descriptor.charset,
-              filename=descriptor.filename,
-              content_id=descriptor.content_id,
-              description=descriptor.description,
-              transfer_encoding=descriptor.transfer_encoding,
-              encoded_size=descriptor.encoded_size,
-              content_location=descriptor.content_location,
-            ),
-          )
-        )
       flags = tuple(
         flag
         for value in fetched.get(b"FLAGS", ())
