@@ -712,12 +712,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
                 {
                   "block": block_id,
                   "methods": [
-                    {
-                      "name": method.name,
-                      "description": method.description,
-                      "input_schema": method.input_schema,
-                      "accepts_text_query": method.accepts_text_query,
-                    }
+                    {**method.describe(), "accepts_text_query": method.accepts_text_query}
                     for method in methods
                   ],
                 }
@@ -736,12 +731,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
             "resolver": resolver,
             **({"blocks": resolver_blocks} if blocks else {}),
             "methods": [
-              {
-                "name": method.name,
-                "description": method.description,
-                "input_schema": method.input_schema,
-              }
-              for method in ResolverManager.get_method_contracts(resolver)
+              method.describe() for method in ResolverManager.get_method_contracts(resolver)
             ],
           }
         )

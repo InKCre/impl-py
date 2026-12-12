@@ -135,6 +135,49 @@ def _resolver_input_model() -> type[pydantic.BaseModel]:
   return BoundResolverInput
 
 
+async def _invoke(call: ResolverMethodCall) -> dict[str, JSONValue]:
+  block = await BlockService.get(call.block_id)
+  if block is None:
+    return {"error": "not_found"}
+  if block.resolver not in ResolverManager.RESOLVER_CLS:
+    return {
+      "error": "resolver_unavailable",
+      "message": f"Resolver {block.resolver!r} is not registered.",
+    }
+  contract = ResolverManager.get_method_contract(block.resolver, call.method)
+  if contract is None:
+    return {
+      "error": "method_unavailable",
+      "message": "Method does not exist; use describe for available method contracts.",
+      "available_methods": [
+        item.name for item in ResolverManager.get_method_contracts(block.resolver)
+      ],
+    }
+  try:
+    value = await ResolverManager.invoke_method(block, call.method, call.arguments)
+    projected = project_json(value)
+  except pydantic.ValidationError as error:
+    return {
+      "error": "invalid_arguments",
+      "fields": typing.cast(
+        JSONValue,
+        error.errors(include_url=False, include_context=False, include_input=False),
+      ),
+      "input_schema": contract.input_schema,
+    }
+  except Exception as error:
+    return {"error": type(error).__name__, "message": str(error)}
+  emit_event(
+    "inkcre.entity.read",
+    {
+      "inkcre.entity.read.kind": "resolved",
+      "inkcre.entity.block_ids": (call.block_id,),
+      "inkcre.entity.read.count": 1,
+    },
+  )
+  return {"result": projected}
+
+
 @AgentManager.tool(
   RESOLVER_TOOL,
   input_model_factory=_resolver_input_model,
@@ -144,10 +187,10 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
   request = input.root
   if request.action == "describe":
     found = await BlockService.get_many(request.block_ids)
-    resolver_ids = set(request.resolver_types)
-    resolver_ids.update(block.resolver for block in found)
+    registered = ResolverManager.RESOLVER_CLS.keys()
+    ids = set(request.resolver_types) | {block.resolver for block in found}
     if not request.block_ids and not request.resolver_types:
-      resolver_ids.update(ResolverManager.RESOLVER_CLS)
+      ids.update(registered)
     return typing.cast(
       JSONValue,
       {
@@ -155,115 +198,25 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
           {
             "resolver": resolver_id,
             "methods": [
-              {
-                "name": contract.name,
-                "description": contract.description,
-                "input_schema": contract.input_schema,
-              }
+              contract.describe()
               for contract in ResolverManager.get_method_contracts(resolver_id)
             ],
           }
-          for resolver_id in sorted(resolver_ids)
-          if resolver_id in ResolverManager.RESOLVER_CLS
+          for resolver_id in sorted(ids & registered)
         ],
         "missing_blocks": sorted(set(request.block_ids) - {block.id for block in found}),
-        "missing_resolvers": sorted(
-          resolver_id
-          for resolver_id in resolver_ids
-          if resolver_id not in ResolverManager.RESOLVER_CLS
-        ),
+        "missing_resolvers": sorted(ids - registered),
       },
     )
 
-  results: list[JSONValue] = []
-  for index, call in enumerate(request.calls):
-    block = await BlockService.get(call.block_id)
-    if block is None:
-      results.append(
-        {
-          "index": index,
-          "block_id": call.block_id,
-          "method": call.method,
-          "error": "not_found",
-        }
-      )
-      continue
-    contract = ResolverManager.get_method_contract(block.resolver, call.method)
-    if block.resolver not in ResolverManager.RESOLVER_CLS:
-      results.append(
-        {
-          "index": index,
-          "block_id": call.block_id,
-          "method": call.method,
-          "error": "resolver_unavailable",
-          "message": f"Resolver {block.resolver!r} is not registered.",
-        }
-      )
-      continue
-    if contract is None:
-      results.append(
-        {
-          "index": index,
-          "block_id": call.block_id,
-          "method": call.method,
-          "error": "method_unavailable",
-          "message": "Method does not exist; use describe for available method contracts.",
-          "available_methods": [
-            item.name for item in ResolverManager.get_method_contracts(block.resolver)
-          ],
-        }
-      )
-      continue
-    try:
-      value = await ResolverManager.invoke_method(
-        block,
-        call.method,
-        call.arguments.model_dump()
-        if isinstance(call.arguments, pydantic.BaseModel)
-        else typing.cast(dict[str, typing.Any], call.arguments),
-      )
-      projected = project_json(value)
-    except pydantic.ValidationError as error:
-      results.append(
-        typing.cast(
-          JSONValue,
-          {
-            "index": index,
-            "block_id": call.block_id,
-            "method": call.method,
-            "error": "invalid_arguments",
-            "fields": error.errors(
-              include_url=False, include_context=False, include_input=False
-            ),
-            "input_schema": contract.input_schema,
-          },
-        )
-      )
-    except Exception as error:
-      results.append(
-        {
-          "index": index,
-          "block_id": call.block_id,
-          "method": call.method,
-          "error": type(error).__name__,
-          "message": str(error),
-        }
-      )
-    else:
-      emit_event(
-        "inkcre.entity.read",
-        {
-          "inkcre.entity.read.kind": "resolved",
-          "inkcre.entity.block_ids": (call.block_id,),
-          "inkcre.entity.read.count": 1,
-        },
-      )
-      results.append(
-        {
-          "index": index,
-          "block_id": call.block_id,
-          "method": call.method,
-          "result": projected,
-        }
-      )
-  return typing.cast(JSONValue, {"results": results})
+  return {
+    "results": [
+      {
+        "index": index,
+        "block_id": call.block_id,
+        "method": call.method,
+        **await _invoke(call),
+      }
+      for index, call in enumerate(request.calls)
+    ]
+  }

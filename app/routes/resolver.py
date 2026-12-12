@@ -39,26 +39,16 @@ def list_resolvers(
 def _methods(resolver_id: str, limit: int | None, cursor: str | None) -> dict:
   if resolver_id not in ResolverManager.RESOLVER_CLS:
     raise fastapi.HTTPException(404, f"Resolver {resolver_id!r} not registered")
-  methods = sorted(
-    (
-      item
-      for item in ResolverManager.get_method_contracts(resolver_id)
-      if cursor is None or item.name > cursor
-    ),
-    key=lambda item: item.name,
-  )
+  methods = [
+    item
+    for item in ResolverManager.get_method_contracts(resolver_id)
+    if cursor is None or item.name > cursor
+  ]
   more = limit is not None and len(methods) > limit
   methods = methods[:limit]
   return {
     "resolver": resolver_id,
-    "methods": [
-      {
-        "name": item.name,
-        "description": item.description,
-        "input_schema": item.input_schema,
-      }
-      for item in methods
-    ],
+    "methods": [item.describe() for item in methods],
     "next_cursor": methods[-1].name if more else None,
   }
 

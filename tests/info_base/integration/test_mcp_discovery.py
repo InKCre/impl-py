@@ -119,6 +119,11 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
           register_core_resolvers()
           StorageManager._STORAGE_CLASSES.update(storage_classes)
 
+          class LocalText(TextResolver, rso_type="test.read.v1"):
+            def read_local(self) -> str:
+              self._block.content += "!"
+              return self._block.content
+
           class Config(pydantic.BaseModel):
             token: str
 
@@ -178,7 +183,7 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
               [
                 {
                   "id": 1,
-                  "resolver": "core.text.v1",
+                  "resolver": LocalText.__rsotype__,
                   "content": "Readable evidence",
                   "storage": None,
                 },
@@ -289,11 +294,6 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             for statement in statements
           )
 
-          def read_local(self: TextResolver) -> str:
-            self._block.content += "!"
-            return self._block.content
-
-          monkeypatch.setattr(TextResolver, "read_local", read_local, raising=False)
           statements.clear()
           read = {"block": 1, "method": "read_local"}
           batch = await call(

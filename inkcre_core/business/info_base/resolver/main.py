@@ -1,7 +1,10 @@
 import abc
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
+from functools import cached_property
 import inspect
+from threading import RLock
 import typing
 from typing import Optional as Opt
 
@@ -44,9 +47,20 @@ class ResolverMethodContract:
   description: str
   input_model: type[pydantic.BaseModel]
 
-  @property
-  def input_schema(self) -> dict[str, typing.Any]:
+  @cached_property
+  def _schema(self) -> dict[str, pydantic.JsonValue]:
     return self.input_model.model_json_schema()
+
+  @property
+  def input_schema(self) -> dict[str, pydantic.JsonValue]:
+    return deepcopy(self._schema)
+
+  def describe(self) -> dict[str, pydantic.JsonValue]:
+    return {
+      "name": self.name,
+      "description": self.description,
+      "input_schema": self.input_schema,
+    }
 
 
 @dataclass(frozen=True)
@@ -55,6 +69,40 @@ class ExternalResolverMethod(ResolverMethodContract):
 
   invoke: Callable[[pydantic.BaseModel], Awaitable[typing.Any]]
   accepts_text_query: bool = False
+
+
+def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
+  annotation = parameter.annotation
+  if annotation is parameter.empty or parameter.kind in (
+    parameter.VAR_POSITIONAL,
+    parameter.VAR_KEYWORD,
+  ):
+    raise TypeError("Resolver methods require typed, non-variadic parameters")
+  if typing.get_origin(annotation) is Collection:
+    annotation = tuple[typing.get_args(annotation)[0], ...]
+  return annotation, ... if parameter.default is parameter.empty else parameter.default
+
+
+def _read_contract(
+  owner: type["Resolver"], name: str, function: Callable[..., object]
+) -> ResolverMethodContract:
+  fields = {
+    key: _argument_field(parameter)
+    for key, parameter in inspect.signature(function, eval_str=True).parameters.items()
+    if key != "self"
+  }
+  create: Callable[..., type[pydantic.BaseModel]] = pydantic.create_model
+  model = create(
+    f"{owner.__name__}_{name}_Arguments",
+    __config__=pydantic.ConfigDict(extra="forbid"),
+    **fields,
+  )
+  method = ResolverMethodContract(
+    name, inspect.getdoc(function) or name.replace("_", " "), model
+  )
+  # Only publish methods whose arguments can be described to clients.
+  _ = method._schema
+  return method
 
 
 class ResolverManager:
@@ -116,75 +164,23 @@ class ResolverManager:
 
   @classmethod
   def get_method_contracts(
-    cls,
-    resolver: ResolverType,
+    cls, resolver: ResolverType
   ) -> tuple[ResolverMethodContract, ...]:
-    """Discover typed public read methods on one registered Resolver."""
-    resolver_cls = cls.RESOLVER_CLS.get(resolver)
-    if resolver_cls is None:
-      return ()
-    return cls._method_contracts(resolver_cls)
+    """List typed public reads in method name order."""
+    owner = cls.RESOLVER_CLS.get(resolver)
+    return tuple(owner._methods().values()) if owner is not None else ()
 
   @classmethod
   def get_common_method_contracts(cls) -> tuple[ResolverMethodContract, ...]:
     """Common Resolver reads, available without per-type discovery."""
-    return cls._method_contracts(Resolver)
-
-  @staticmethod
-  def _method_contracts(
-    resolver_cls: type["Resolver"],
-  ) -> tuple[ResolverMethodContract, ...]:
-    contracts: list[ResolverMethodContract] = []
-    for name, function in inspect.getmembers(resolver_cls, predicate=inspect.isfunction):
-      if name.startswith("_") or not name.startswith(("get_", "read_")):
-        continue
-      try:
-        signature = inspect.signature(function, eval_str=True)
-        fields: dict[str, tuple[typing.Any, typing.Any]] = {}
-        for parameter in signature.parameters.values():
-          if parameter.name == "self":
-            continue
-          if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
-            raise TypeError("Variadic Resolver methods are not projectable")
-          if parameter.annotation is inspect.Parameter.empty:
-            raise TypeError("Resolver method parameters must be typed")
-          default = (
-            ... if parameter.default is inspect.Parameter.empty else parameter.default
-          )
-          annotation = parameter.annotation
-          if typing.get_origin(annotation) is Collection:
-            item_type = typing.get_args(annotation)[0]
-            annotation = tuple[item_type, ...]
-          fields[parameter.name] = (annotation, default)
-        input_model = typing.cast(typing.Any, pydantic.create_model)(
-          f"{resolver_cls.__name__}_{name}_Arguments",
-          __config__=pydantic.ConfigDict(extra="forbid"),
-          **fields,
-        )
-        input_model.model_json_schema()
-      except (NameError, TypeError, pydantic.PydanticSchemaGenerationError):
-        continue
-      contracts.append(
-        ResolverMethodContract(
-          name=name,
-          description=inspect.getdoc(function) or name.replace("_", " "),
-          input_model=input_model,
-        )
-      )
-    return tuple(contracts)
+    return tuple(Resolver._methods().values())
 
   @classmethod
   def get_method_contract(
-    cls,
-    resolver: ResolverType,
-    name: str,
+    cls, resolver: ResolverType, name: str
   ) -> ResolverMethodContract | None:
-    return next(
-      (
-        contract for contract in cls.get_method_contracts(resolver) if contract.name == name
-      ),
-      None,
-    )
+    owner = cls.RESOLVER_CLS.get(resolver)
+    return owner._methods().get(name) if owner is not None else None
 
   @classmethod
   async def get_external_methods(
@@ -200,7 +196,7 @@ class ResolverManager:
     cls,
     block: BlockModel,
     name: str,
-    arguments: dict[str, typing.Any],
+    arguments: Mapping[str, object],
     *,
     require_text_query: bool = False,
   ) -> typing.Any:
@@ -214,11 +210,11 @@ class ResolverManager:
     cls,
     block: BlockModel,
     name: str,
-    arguments: dict[str, typing.Any],
+    arguments: Mapping[str, object],
   ) -> typing.Any:
     """Validate and invoke one projected read method on an exact Block Resolver."""
     resolver = cls.get(block)
-    contract = cls.get_method_contract(block.resolver, name)
+    contract = type(resolver)._methods().get(name)
     if contract is None:
       raise UnknownResolverMethodError(
         f"Resolver {block.resolver!r} has no method {name!r}"
@@ -293,12 +289,38 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
   has_external_methods: typing.ClassVar[bool] = False
+  _read_methods: typing.ClassVar[dict[str, ResolverMethodContract] | None] = None
+  _discovery_lock = RLock()
+
+  @classmethod
+  def _methods(cls) -> dict[str, ResolverMethodContract]:
+    """Build once per concrete implementation, never per Block or persisted ID."""
+    with cls._discovery_lock:
+      if cls._read_methods is not None:
+        return cls._read_methods
+      methods: dict[str, ResolverMethodContract] = {}
+      complete = True
+      for name, function in inspect.getmembers(cls, predicate=inspect.isfunction):
+        if not name.startswith(("get_", "read_")):
+          continue
+        try:
+          methods[name] = _read_contract(cls, name, function)
+        except NameError:
+          # A deferred annotation may resolve once its module finishes loading.
+          complete = False
+        except (TypeError, pydantic.PydanticSchemaGenerationError):
+          continue
+      if complete:
+        cls._read_methods = methods
+      return methods
 
   async def external_methods(self) -> tuple[ExternalResolverMethod, ...]:
     """Describe explicit external reads without contacting an external provider."""
     return ()
 
   def __init_subclass__(cls, rso_type: str, **kwargs) -> None:
+    cls._read_methods = None
+    cls._discovery_lock = RLock()
     cls.__rsotype__ = rso_type
     ResolverManager.register_resolver(cls)
     return super().__init_subclass__(**kwargs)
