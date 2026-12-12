@@ -49,6 +49,7 @@ ResourceCollection = typing.Literal[
 ]
 ResourceID = typing.Annotated[str, pydantic.Field(min_length=1, max_length=256)]
 BigIntID = typing.Annotated[int, pydantic.Field(gt=0, le=9223372036854775807)]
+_BIGINT = pydantic.TypeAdapter(BigIntID | None)
 LEXICAL_JOB_TYPES = {
   "maintain": LEXICAL_MAINTAIN_JOB_TYPE,
   "rebuild": LEXICAL_REBUILD_JOB_TYPE,
@@ -324,12 +325,8 @@ async def read_system_resources(
     )
     return _page([_peer(row) for row in peers], next_peer)
 
-  numeric_id = (
-    pydantic.TypeAdapter(BigIntID).validate_python(id_) if id_ is not None else None
-  )
-  after = (
-    pydantic.TypeAdapter(BigIntID).validate_python(cursor) if cursor is not None else None
-  )
+  numeric_id = _BIGINT.validate_python(id_)
+  after = _BIGINT.validate_python(cursor)
   if collection == "jobs":
     if numeric_id is not None:
       job = await JobManager.get(numeric_id)

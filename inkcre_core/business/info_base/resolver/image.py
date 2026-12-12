@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 import typing
@@ -24,7 +23,7 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
-  require_bytes,
+  inspect_bytes,
 )
 from .main import Resolver
 from .materialization import try_materialize_model_text
@@ -93,18 +92,7 @@ class ImageResolver(
       else (),
     )
 
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> ImageSolvedContent:
-    del materialize_missing
-    content = require_bytes(
-      await self.get_raw_content(refresh=refresh),
-      self.__rsotype__,
-    )
-    return await asyncio.to_thread(_inspect_image, content)
+  _get_solved_content = inspect_bytes(_inspect_image)
 
   async def get_text(
     self,
@@ -121,25 +109,22 @@ class ImageResolver(
         ImageResolverConfig | None,
         await DeploymentConfigService.get(IMAGE_RESOLVER_CONFIG_KEY),
       )
-      if config is not None:
-        media_type = solved.detected_media_type or (
-          f"image/{solved.format}" if solved.format is not None else None
+      media_type = solved.media_type("image", solved.format)
+      if config is not None and media_type is not None:
+        await try_materialize_model_text(
+          block_id=self.block_id,
+          role="text",
+          model=config.text_model,
+          instruction=(
+            "Transcribe only written text visibly present in the image. "
+            "Return plain text with no explanation; return no content when none exists."
+          ),
+          media=ImageContentPart(
+            data=solved.content,
+            mime_type=media_type,
+            transfer_url=await self.get_transfer_url(),
+          ),
         )
-        if media_type is not None:
-          await try_materialize_model_text(
-            block_id=self.block_id,
-            role="text",
-            model=config.text_model,
-            instruction=(
-              "Transcribe only written text visibly present in the image. "
-              "Return plain text with no explanation; return no content when none exists."
-            ),
-            media=ImageContentPart(
-              data=solved.content,
-              mime_type=media_type,
-              transfer_url=await self.get_transfer_url(),
-            ),
-          )
     return format_lexical_facts(
       "image",
       (

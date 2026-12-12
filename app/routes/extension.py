@@ -9,6 +9,7 @@ from app.business.extension import (
   InstalledExtension,
 )
 from app.business.extension.errors import ExtensionHostError
+from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from inkcre_core.schemas.extension import (
   DisableExtensionCommand,
@@ -50,13 +51,8 @@ def _raise_http_error(error: ExtensionHostError) -> typing.NoReturn:
 async def list_extensions(
   limit: int | None = fastapi.Query(None, gt=0), cursor: str | None = None
 ) -> dict[str, typing.Any]:
-  rows = sorted(
-    (row for row in await EXTENSION_HOST.list() if cursor is None or row.name > cursor),
-    key=lambda row: row.name,
-  )
-  more = limit is not None and len(rows) > limit
-  rows = rows[:limit]
-  return {"extensions": rows, "next_cursor": rows[-1].name if more else None}
+  rows, after = name_page(await EXTENSION_HOST.list(), limit, cursor, lambda row: row.name)
+  return {"extensions": rows, "next_cursor": after}
 
 
 @ROUTER.get("/extensions/{namespace}/{name}")

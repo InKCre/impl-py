@@ -3,7 +3,7 @@ import asyncio
 import html2text
 from lxml import html as lxml_html
 
-from .inspection import decode_html_bytes
+from .inspection import decode_text, decode_html_bytes
 from .label import format_label
 from .main import Resolver, TextProjectionContext
 
@@ -18,17 +18,7 @@ class HTMLResolver(Resolver[str, str | bytes], rso_type="core.html.v1"):
       block=BlockForm(resolver=cls.__rsotype__, content=url, storage=-1)
     )
 
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del materialize_missing
-    content = await self.get_raw_content(refresh=refresh)
-    return (
-      content if isinstance(content, str) else decode_html_bytes(content, self.__rsotype__)
-    )
+  _get_solved_content = decode_text(decode_html_bytes)
 
   async def get_text(
     self,

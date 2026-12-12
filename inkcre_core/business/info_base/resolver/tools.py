@@ -1,3 +1,5 @@
+from copy import deepcopy
+from functools import lru_cache
 import typing
 
 import pydantic
@@ -6,10 +8,10 @@ from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.schemas.ai import JSONValue
-from inkcre_core.schemas.info_base.block import BlockID, ResolverType
+from inkcre_core.schemas.info_base.block import BlockID, BlockModel, ResolverType
 from inkcre_core.libs.obsrv.telemetry import emit_event
 
-from .main import ResolverManager
+from .main import ResolverManager, ResolverMethodContract
 
 
 RESOLVER_TOOL = "resolver"
@@ -54,17 +56,23 @@ class ResolverMetaToolInput(
 
 def _resolver_input_model() -> type[pydantic.BaseModel]:
   common = ResolverManager.get_common_method_contracts()
+  names = {item.name for item in common}
+  methods = tuple(
+    method
+    for key in tuple(ResolverManager.RESOLVER_CLS)
+    for method in ResolverManager.get_method_contracts(key)
+    if method.name in names
+  )
+  return _bound_input(common, methods)
+
+
+@lru_cache(maxsize=1)
+def _bound_input(
+  common: tuple[ResolverMethodContract, ...], methods: tuple[ResolverMethodContract, ...]
+) -> type[ResolverMetaToolInput]:
   variants: list[type[pydantic.BaseModel]] = []
-  contracts = list(common)
-  common_names = {item.name for item in common}
-  for resolver_type in ResolverManager.RESOLVER_CLS:
-    contracts.extend(
-      contract
-      for contract in ResolverManager.get_method_contracts(resolver_type)
-      if contract.name in common_names
-    )
-  seen: set[tuple] = set()
-  for contract in contracts:
+  seen: set[tuple[str, tuple[tuple[str, str, str, str], ...]]] = set()
+  for contract in common + methods:
     signature = (
       contract.name,
       tuple(
@@ -123,20 +131,26 @@ def _resolver_input_model() -> type[pydantic.BaseModel]:
     typing.Annotated[ResolverDescribeInput | invoke, pydantic.Field(discriminator="action")]
   ]
 
+  def schema(*args, **kwargs) -> dict[str, JSONValue]:
+    result = method_contract.model_json_schema(*args, **kwargs)
+    envelope = provider_envelope.model_json_schema(*args, **kwargs)
+    result.update(type="object", properties=envelope["properties"])
+    result.setdefault("$defs", {}).update(envelope.get("$defs", {}))
+    return result
+
+  default_schema = schema()
+
   class BoundResolverInput(ResolverMetaToolInput):
     @classmethod
-    def model_json_schema(cls, *args, **kwargs) -> dict[str, typing.Any]:
-      method_schema = method_contract.model_json_schema(*args, **kwargs)
-      provider_schema = provider_envelope.model_json_schema(*args, **kwargs)
-      method_schema.update(type="object", properties=provider_schema["properties"])
-      method_schema.setdefault("$defs", {}).update(provider_schema.get("$defs", {}))
-      return method_schema
+    def model_json_schema(cls, *args, **kwargs) -> dict[str, JSONValue]:
+      return schema(*args, **kwargs) if args or kwargs else deepcopy(default_schema)
 
   return BoundResolverInput
 
 
-async def _invoke(call: ResolverMethodCall) -> dict[str, JSONValue]:
-  block = await BlockService.get(call.block_id)
+async def _invoke(
+  call: ResolverMethodCall, block: BlockModel | None
+) -> dict[str, JSONValue]:
   if block is None:
     return {"error": "not_found"}
   if block.resolver not in ResolverManager.RESOLVER_CLS:
@@ -154,7 +168,10 @@ async def _invoke(call: ResolverMethodCall) -> dict[str, JSONValue]:
       ],
     }
   try:
-    value = await ResolverManager.invoke_method(block, call.method, call.arguments)
+    # Repeated calls share one read, never a mutable Block or its hydration cache.
+    value = await ResolverManager.invoke_method(
+      BlockModel.model_validate(block), call.method, call.arguments
+    )
     projected = project_json(value)
   except pydantic.ValidationError as error:
     return {
@@ -209,13 +226,15 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
       },
     )
 
+  found = await BlockService.get_many({call.block_id for call in request.calls})
+  blocks = {block.id: block for block in found}
   return {
     "results": [
       {
         "index": index,
         "block_id": call.block_id,
         "method": call.method,
-        **await _invoke(call),
+        **await _invoke(call, blocks.get(call.block_id)),
       }
       for index, call in enumerate(request.calls)
     ]

@@ -10,6 +10,7 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
+  inspect_bytes,
   require_bytes,
 )
 from .label import format_label
@@ -78,18 +79,7 @@ class PDFResolver(
   Resolver[PDFSolvedContent, bytes],
   rso_type="core.pdf.v1",
 ):
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> PDFSolvedContent:
-    del materialize_missing
-    content = require_bytes(
-      await self.get_raw_content(refresh=refresh),
-      self.__rsotype__,
-    )
-    return await asyncio.to_thread(_inspect_pdf, content)
+  _get_solved_content = inspect_bytes(_inspect_pdf)
 
   async def get_text(
     self,
