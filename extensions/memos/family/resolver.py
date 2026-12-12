@@ -1,16 +1,16 @@
-from itertools import batched
-
-from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
-from app.business.info_base.services import BlockService
+from app.business.info_base.resolver import Resolver, TextProjectionContext
 from app.business.info_base.resolver.label import format_label
+from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockForm
 
-from .graph import MEMO_RESOLVER, solve_memo_links
+from .graph import MEMO_RESOLVER, MemoRead, solve_memo_links
 from .schema import CanonicalMemo, SolvedAttachment, SolvedMemo
 
 
 class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
   """Resolve CanonicalMemo v1 content together with graph-owned links."""
+
+  _page: MemoRead | None = None
 
   def __post_init__(self, raw_content: str | None = None) -> None:
     if raw_content is None:
@@ -36,23 +36,22 @@ class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
       self._canonical = CanonicalMemo.from_block_content(
         await self.get_raw_content(refresh=True)
       )
-    relations = await self.get_relations(
-      include_in=False,
-      include_out=True,
-      refresh=refresh,
-    )
-    links = solve_memo_links(self.block_id, relations)
-    found = {
-      block.id: block
-      for page in batched(links.attachment_ids, 1000)
-      for block in await BlockService.get_many(page)
-    }
+    page, self._page = self._page, None
+    if page is None or refresh:
+      relations = await self.get_relations(include_in=False, refresh=refresh)
+      links = solve_memo_links(self.block_id, relations)
+      page = MemoRead()
+      if links.attachment_ids:
+        async with graph_uow(repeatable_read=True) as uow:
+          await page.load_attachments(uow, set(links.attachment_ids))
+    else:
+      links = page.links[self.block_id]
     attachments: list[SolvedAttachment] = []
     for attachment_id in links.attachment_ids:
-      block = found.get(attachment_id)
+      block = page.blocks.get(attachment_id)
       if block is None:
         raise ValueError(f"Attachment block {attachment_id} does not exist")
-      solved = await ResolverManager.get(block).get_solved_content(
+      solved = await page.resolver(block).get_solved_content(
         refresh=refresh,
         materialize_missing=materialize_missing,
       )

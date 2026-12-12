@@ -368,7 +368,7 @@ class BlockRepository(Repository):
     )
 
   async def without_outgoing_relation(
-    self, resolvers: typing.Collection[str], content: str, *, limit: int
+    self, resolvers: typing.Collection[str], content: str, *, limit: int | None
   ) -> tuple[BlockModel, ...]:
     exists = sqlalchemy.exists(
       sqlmodel.select(RelationModel.id).where(

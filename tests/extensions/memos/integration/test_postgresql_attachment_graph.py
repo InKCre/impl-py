@@ -11,6 +11,7 @@ from tests.database import read_block, read_relations, seed_block, seed_relation
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event
 import sqlmodel
 
 from inkcre_core.business.info_base.storage import StorageManager, main as storage_manager
@@ -510,7 +511,7 @@ def test_memos_declared_media_type_selects_exact_semantic_content(
 
 
 def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
-  async_runner,
+  async_runner, application_core_scope
 ):
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
@@ -559,6 +560,23 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
       )
     )
     assert reordered.attachment_ids == (second.block_id, first.block_id)
+
+    reads: list[str] = []
+
+    def count_reads(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+      if sql.lstrip().upper().startswith("SELECT "):
+        reads.append(sql)
+
+    engine = application_core_scope.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", count_reads)
+    try:
+      page = async_runner.run(
+        MemoApplicationService.list_top_level(archived=False, limit=50)
+      )
+    finally:
+      event.remove(engine, "before_cursor_execute", count_reads)
+    assert reordered in page.memos
+    assert 0 < len(reads) <= 5
 
     reduced = async_runner.run(
       MemoApplicationService.update(

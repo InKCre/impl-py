@@ -15,6 +15,10 @@ from .graph import (
   ATTACHMENT_RESOLVER,
   CONTENT_RELATION,
   MemoGraph,
+  MemoRead,
+  attachment_blocks,
+  attachment_owners,
+  attachment_positions,
 )
 from .schema import CanonicalAttachment, SolvedAttachment
 
@@ -35,7 +39,20 @@ class AttachmentStorageUnavailableError(LookupError):
   pass
 
 
+def _single_owner(key: int, owners: list[RelationModel]) -> RelationModel | None:
+  if len(owners) > 1:
+    raise AttachmentOwnershipError(f"Attachment attachments/{key} has multiple memo owners")
+  return owners[0] if owners else None
+
+
 class AttachmentGraph:
+  @classmethod
+  async def owner_relation(
+    cls, attachment_id: int, uow: GraphUnitOfWork
+  ) -> RelationModel | None:
+    owners = await attachment_owners(uow, {attachment_id})
+    return _single_owner(attachment_id, owners[attachment_id])
+
   @classmethod
   async def get_block(
     cls,
@@ -50,25 +67,6 @@ class AttachmentGraph:
     return block
 
   @classmethod
-  async def owner_relation(
-    cls,
-    attachment_id: int,
-    uow: GraphUnitOfWork,
-  ) -> RelationModel | None:
-    relations = tuple(
-      relation
-      for relation in await uow.relations.get(
-        attachment_id, include_in=True, include_out=False
-      )
-      if relation.content.startswith(ATTACHMENT_RELATION_PREFIX)
-    )
-    if len(relations) > 1:
-      raise AttachmentOwnershipError(
-        f"Attachment attachments/{attachment_id} has multiple memo owners"
-      )
-    return relations[0] if relations else None
-
-  @classmethod
   async def create(
     cls,
     canonical: CanonicalAttachment,
@@ -77,17 +75,11 @@ class AttachmentGraph:
     storage_id: int,
     pointer: str,
   ) -> BlockModel:
-    metadata_block = await uow.blocks.create(
-      BlockForm(resolver=ATTACHMENT_RESOLVER, content=canonical.to_block_content())
-    )
-    semantic_resolver = (
-      ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
-    )
-    content_block = await uow.blocks.create(
-      BlockForm(
-        resolver=semantic_resolver,
-        storage=storage_id,
-        content=pointer,
+    semantic = ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
+    metadata_block, content_block = await uow.blocks.create_many(
+      (
+        BlockForm(resolver=ATTACHMENT_RESOLVER, content=canonical.to_block_content()),
+        BlockForm(resolver=semantic, storage=storage_id, content=pointer),
       )
     )
     if metadata_block.id is None or content_block.id is None:
@@ -103,12 +95,8 @@ class AttachmentGraph:
     *,
     lock: bool = False,
   ) -> BlockModel:
-    relations = tuple(
-      relation
-      for relation in await uow.relations.get(
-        attachment_id, include_in=False, include_out=True, content=CONTENT_RELATION
-      )
-      if relation.from_ == attachment_id
+    relations = await uow.relations.get(
+      attachment_id, include_in=False, content=CONTENT_RELATION
     )
     if len(relations) != 1:
       raise AttachmentOwnershipError(
@@ -128,20 +116,7 @@ class AttachmentGraph:
     memo_id: int,
     uow: GraphUnitOfWork,
   ) -> dict[int, RelationModel]:
-    positions: dict[int, RelationModel] = {}
-    for relation in await uow.relations.get(memo_id, include_in=False, include_out=True):
-      if not relation.content.startswith(ATTACHMENT_RELATION_PREFIX):
-        continue
-      raw_position = relation.content.removeprefix(ATTACHMENT_RELATION_PREFIX)
-      if not raw_position.isdigit():
-        raise ValueError(f"Invalid attachment relation: {relation.content}")
-      position = int(raw_position)
-      if position in positions:
-        raise ValueError(f"Duplicate attachment position: {position}")
-      positions[position] = relation
-    if positions and sorted(positions) != list(range(len(positions))):
-      raise ValueError("Attachment positions must be contiguous and zero-based")
-    return positions
+    return attachment_positions(await uow.relations.get(memo_id, include_in=False))
 
   @classmethod
   async def set_memo_attachments(
@@ -151,23 +126,23 @@ class AttachmentGraph:
     uow: GraphUnitOfWork,
   ) -> tuple[int, ...]:
     """Set ordered owners and return detached external attachments for cleanup."""
-    if len(set(attachment_ids)) != len(attachment_ids):
+    requested_ids = set(attachment_ids)
+    if len(requested_ids) != len(attachment_ids):
       raise AttachmentOwnershipError("Attachment list contains duplicate identities")
     if await MemoGraph.get_root(memo_id, uow, lock=True) is None:
       raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
 
-    for attachment_id in sorted(attachment_ids):
-      if await cls.get_block(attachment_id, uow, lock=True) is None:
-        raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
-      owner = await cls.owner_relation(attachment_id, uow)
+    blocks = await attachment_blocks(uow, requested_ids, lock=True)
+    owners = await attachment_owners(uow, requested_ids)
+    for key in sorted(requested_ids):
+      if key not in blocks or blocks[key].resolver != ATTACHMENT_RESOLVER:
+        raise AttachmentNotFoundError(f"Attachment attachments/{key} not found")
+      owner = _single_owner(key, owners[key])
       if owner is not None and owner.from_ != memo_id:
-        raise AttachmentOwnershipError(
-          f"Attachment attachments/{attachment_id} already has an owner"
-        )
+        raise AttachmentOwnershipError(f"Attachment attachments/{key} already has an owner")
 
     current = await cls.current_attachment_relations(memo_id, uow)
     current_ids = {relation.to_ for relation in current.values()}
-    requested_ids = set(attachment_ids)
 
     for position, attachment_id in enumerate(attachment_ids):
       relation = current.get(position)
@@ -209,14 +184,10 @@ class AttachmentGraph:
     content_block = await cls.content_block(attachment_id, uow, lock=True)
     if content_block.id is None:
       raise RuntimeError("Persisted semantic content block has no ID")
-    other_content_owners = tuple(
-      relation
-      for relation in await uow.relations.get(
-        content_block.id, include_in=True, include_out=False, content=CONTENT_RELATION
-      )
-      if relation.to_ == content_block.id and relation.from_ != attachment_id
+    owners = await uow.relations.get(
+      content_block.id, include_out=False, content=CONTENT_RELATION
     )
-    if other_content_owners:
+    if any(edge.from_ != attachment_id for edge in owners):
       return await uow.blocks.delete(attachment_id)
 
     if content_block.storage is None:
@@ -282,27 +253,30 @@ class AttachmentApplicationService:
 
   @classmethod
   async def list(cls) -> tuple[SolvedAttachment, ...]:
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       blocks = sorted(
         await uow.blocks.get_by_resolvers((ATTACHMENT_RESOLVER,)),
         key=lambda block: (block.created_at, block.id or 0),
         reverse=True,
       )
-    return tuple([await cls._solve(block) for block in blocks])
+      page = MemoRead()
+      await page.load_edges(uow, {b.id for b in blocks if b.id is not None})
+    return tuple([await cls._solve(block, page) for block in blocks])
 
   @classmethod
   async def download(cls, attachment_id: int, filename: str) -> tuple[str, bytes]:
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       block = await AttachmentGraph.get_block(attachment_id, uow)
-    if block is None:
-      raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
-    solved = await cls._solve(block)
+      if block is None:
+        raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
+      page = MemoRead()
+      await page.load_edges(uow, {attachment_id})
+    solved = await cls._solve(block, page)
     if solved.canonical.filename != filename:
       raise AttachmentNotFoundError(
         f"Attachment filename does not match attachments/{attachment_id}"
       )
-    async with graph_uow() as uow:
-      content_block = await AttachmentGraph.content_block(attachment_id, uow)
+    content_block = page.blocks[solved.content_block_id]
     try:
       content = await ResolverManager.get(content_block).get_raw_content()
     except LookupError as error:
@@ -332,8 +306,11 @@ class AttachmentApplicationService:
         )
 
   @classmethod
-  async def _solve(cls, block: BlockModel) -> SolvedAttachment:
-    solved = await ResolverManager.get(block).get_solved_content()
+  async def _solve(
+    cls, block: BlockModel, page: MemoRead | None = None
+  ) -> SolvedAttachment:
+    resolver = page.resolver(block) if page else ResolverManager.get(block)
+    solved = await resolver.get_solved_content()
     if not isinstance(solved, SolvedAttachment):
       raise TypeError("Attachment resolver returned an unexpected solved value")
     return solved
