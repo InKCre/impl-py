@@ -307,26 +307,26 @@ class EmailResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
+    if context == "lexical":
+      root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
+      return root.subject or root.message_id or "email"
+
     solved = await self.get_solved_content(
       refresh=refresh,
       materialize_missing=materialize_missing,
     )
     if isinstance(solved, CanonicalEmail):
       return solved.subject or solved.message_id or "email"
-    body_texts = (
-      []
-      if context == "lexical"
-      else [
-        text
-        for body in reading_bodies(solved.bodies)
-        if (
-          text := await ResolverManager.get(body.block).get_text(
-            refresh=refresh,
-            materialize_missing=False,
-          )
+    body_texts = [
+      text
+      for body in reading_bodies(solved.bodies)
+      if (
+        text := await ResolverManager.get(body.block).get_text(
+          refresh=refresh,
+          materialize_missing=False,
         )
-      ]
-    )
+      )
+    ]
     return "\n\n".join(item for item in (solved.root.subject, *body_texts) if item) or (
       solved.root.message_id or "email"
     )

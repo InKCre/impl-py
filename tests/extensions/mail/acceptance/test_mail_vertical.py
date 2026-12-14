@@ -35,14 +35,13 @@ from extensions.mail.reconcile import (
   EMAIL_ADDRESS_RESOLVER,
   EMAIL_RESOLVER,
   MAILBOX_RESOLVER,
-  MAIL_FLAG_RESOLVER,
   MIME_PART_RESOLVER,
 )
 from extensions.mail.resolver import MailMaterializationUnavailable
 from extensions.mail.schema import (
   CanonicalEmail,
   CanonicalMailbox,
-  CanonicalMailFlag,
+  ContainsRelation,
   CanonicalMimePart,
   MailSourceConfig,
   MailSourceState,
@@ -191,19 +190,10 @@ def _components(email_id: int) -> list[tuple[RelationModel, BlockModel, dict]]:
     return result
 
 
-def _flag_names(email_id: int) -> set[str]:
-  with TestSession() as db:
-    names = set()
-    for relation in db.exec(
-      sqlmodel.select(RelationModel).where(
-        RelationModel.to_ == email_id,
-        RelationModel.content == "tags",
-      )
-    ).all():
-      block = db.get(BlockModel, relation.from_)
-      if block is not None and block.resolver == MAIL_FLAG_RESOLVER:
-        names.add(CanonicalMailFlag.model_validate_json(block.content).name)
-    return names
+def _flag_names(mailbox_id: int, uid: int) -> set[str]:
+  locator = _locator(mailbox_id, uid)
+  assert locator is not None
+  return {flag.name for flag in ContainsRelation.model_validate_json(locator.content).flags}
 
 
 def _graph_counts() -> tuple[int, int]:
@@ -310,7 +300,7 @@ def test_mail_collection_backfill_and_materialization(
     assert _locator(inbox.id, reply_uid).to_ == reply.id  # type: ignore[union-attr]
     assert _locator(inbox.id, removal_uid).to_ == removal.id  # type: ignore[union-attr]
     assert "\\Seen" in dovecot.flags("INBOX", reply_uid)
-    assert {"\\Flagged", "\\Seen"} <= _flag_names(reply.id)
+    assert {"\\Flagged", "\\Seen"} <= _flag_names(inbox.id, reply_uid)
 
     components = _components(reply.id)
     assert {value["role"] for _, _, value in components} == {
@@ -353,7 +343,7 @@ def test_mail_collection_backfill_and_materialization(
     assert completed_parent is not None and completed_parent.id == sparse_parent.id
     assert CanonicalEmail.model_validate_json(completed_parent.content).subject
     assert _locator(inbox.id, parent_uid).to_ == completed_parent.id  # type: ignore[union-attr]
-    assert _flag_names(reply.id) == {"\\Answered"}
+    assert _flag_names(inbox.id, reply_uid) == {"\\Answered"}
 
     solved = await ResolverManager.get(reply).get_solved_content(materialize_missing=False)
     assert isinstance(solved, SolvedEmail)
