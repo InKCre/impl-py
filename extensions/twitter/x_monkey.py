@@ -46,6 +46,12 @@ def encode_submission(batch: ArchiveBatch, result: TwitterWriteResult) -> Submit
     kind: [
       SubmitResult(
         id=record.id,
+        status="unchanged",
+        reason="Profile not saved. Submit users separately to save profiles.",
+      )
+      if kind == "users" and (batch.posts or batch.media)
+      else SubmitResult(
+        id=record.id,
         status="accepted" if (kind, record.id) in result.changed else "unchanged",
       )
       for record in getattr(batch, kind)

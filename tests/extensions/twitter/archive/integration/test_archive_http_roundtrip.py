@@ -224,6 +224,18 @@ def test_real_http_submit_query_preserves_native_wire_payload(monkeypatch):
         len(native[kind]) for kind in ("users", "posts", "media")
       )
 
+      assert submitted.json()["users"][0]["status"] == "unchanged"
+      user_query = {"users": [native["users"][0]["id"]]}
+      missing = client.post(
+        "/twitter/x-monkey/api/v1/archive/query", json=user_query, headers=headers
+      )
+      assert missing.json()["users"][0]["status"] == "missing"
+      profile = client.post(
+        "/twitter/x-monkey/api/v1/archive/submit",
+        json={"users": native["users"]},
+        headers=headers,
+      )
+      assert profile.json()["users"][0]["status"] == "accepted"
       query = {
         kind: [record["id"] for record in native[kind]]
         for kind in ("users", "posts", "media")

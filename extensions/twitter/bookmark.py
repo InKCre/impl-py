@@ -48,7 +48,6 @@ def _selected_batch(batch: TwitterBatch, primary_ids: tuple[str, ...]) -> Twitte
         selected.add(native_id)
         pending.append(native_id)
   chosen = [post for post in batch.posts if post.id in selected]
-  authors = {post.authorId for post in chosen}
   media_ids = {native_id for post in chosen for native_id in post.mediaIds or ()}
   for post in chosen:
     if post.article is not None:
@@ -57,7 +56,6 @@ def _selected_batch(batch: TwitterBatch, primary_ids: tuple[str, ...]) -> Twitte
         media_ids.add(post.article.coverMediaId)
   return TwitterBatch(
     posts=chosen,
-    users=[user for user in batch.users if user.id in authors],
     media=[media for media in batch.media if media.id in media_ids],
   )
 
