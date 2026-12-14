@@ -288,6 +288,10 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   `extensions.twitter.tweet.v1`.
   """
 
+  # Child resolver -> (declared relation fields, display preference).
+  # This only describes which item to open. It never discards the child's index.
+  lexical_parts: typing.ClassVar[dict[str, tuple[dict[str, str], int]]] = {}
+
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
   has_external_methods: typing.ClassVar[bool] = False

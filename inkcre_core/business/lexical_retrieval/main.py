@@ -26,6 +26,8 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalMatch,
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
+  LexicalTarget,
+  LexicalTargets,
 )
 from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
 
@@ -144,15 +146,55 @@ class LexicalRetrievalManager:
       rows = await repository.search(normalized, request.limit, request.filters)
 
     return LexicalRetrievalResult(
-      matches=tuple(
-        LexicalRetrievalMatch(
-          block=block,
-          label=record.label,
-          excerpt=cls._excerpt(record.label, record.text, normalized),
-          evidence=typing.cast(LexicalEvidence, evidence_value),
-          rank=float(rank_value),
+      matches=tuple(cls._match(normalized, *row) for row in rows)
+    )
+
+  @classmethod
+  def _match(
+    cls, normalized, block, record, evidence_value, rank_value
+  ) -> LexicalRetrievalMatch:
+    return LexicalRetrievalMatch(
+      block=block,
+      label=record.label,
+      excerpt=cls._excerpt(record.label, record.text, normalized),
+      evidence=typing.cast(LexicalEvidence, evidence_value),
+      rank=float(rank_value),
+    )
+
+  @classmethod
+  async def retrieve_targets(
+    cls,
+    query: str,
+    limit: int = 20,
+    *,
+    filters: BlockQueryFilters | None = None,
+  ) -> LexicalTargets:
+    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
+    if filters and filters.has_conditions:
+      raw = await cls.retrieve_local(request.query, request.limit, filters=filters)
+      return LexicalTargets(
+        groups=tuple(
+          LexicalTarget(block=m.block, label=m.label, matches=(m,)) for m in raw.matches
         )
-        for block, record, evidence_value, rank_value in rows
+      )
+    rules = {
+      name: reader.lexical_parts
+      for name, reader in ResolverManager.RESOLVER_CLS.items()
+      if reader.lexical_parts
+    }
+    normalized = request.query.strip()
+    async with lexical_uow() as repository:
+      rows = await repository.targets(normalized, request.limit, rules)
+    groups: dict[int, tuple[BlockModel, str, list[LexicalRetrievalMatch]]] = {}
+    for owner, label, block, record, evidence, rank in rows:
+      group = groups.setdefault(
+        typing.cast(int, owner.id), (owner, label or record.label, [])
+      )
+      group[2].append(cls._match(normalized, block, record, evidence, rank))
+    return LexicalTargets(
+      groups=tuple(
+        LexicalTarget(block=target, label=title, matches=tuple(matches))
+        for target, title, matches in groups.values()
       )
     )
 

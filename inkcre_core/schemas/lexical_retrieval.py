@@ -121,6 +121,18 @@ class LexicalRetrievalResult(pydantic.BaseModel):
   matches: tuple[LexicalRetrievalMatch, ...]
 
 
+class LexicalTarget(pydantic.BaseModel):
+  """A reading target with its actual, version-checked matching Blocks."""
+
+  block: BlockModel
+  label: str
+  matches: tuple[LexicalRetrievalMatch, ...] = pydantic.Field(min_length=1)
+
+
+class LexicalTargets(pydantic.BaseModel):
+  groups: tuple[LexicalTarget, ...]
+
+
 class LexicalMaintenanceOptions(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 

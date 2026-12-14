@@ -3952,6 +3952,47 @@
         }
       }
     },
+    "/lexical-retrieval/targets": {
+      "post": {
+        "tags": [
+          "lexical-retrieval"
+        ],
+        "summary": "Retrieve Targets",
+        "operationId": "retrieve_targets_lexical_retrieval_targets_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LexicalTargets"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/sink-types": {
       "get": {
         "tags": [
@@ -5866,6 +5907,49 @@
           "matches"
         ],
         "title": "LexicalRetrievalResult"
+      },
+      "LexicalTarget": {
+        "properties": {
+          "block": {
+            "$ref": "#/components/schemas/BlockModel"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/LexicalRetrievalMatch"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Matches"
+          }
+        },
+        "type": "object",
+        "required": [
+          "block",
+          "label",
+          "matches"
+        ],
+        "title": "LexicalTarget",
+        "description": "A reading target with its actual, version-checked matching Blocks."
+      },
+      "LexicalTargets": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/LexicalTarget"
+            },
+            "type": "array",
+            "title": "Groups"
+          }
+        },
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "title": "LexicalTargets"
       },
       "NamedToolChoice": {
         "properties": {

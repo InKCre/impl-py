@@ -198,6 +198,11 @@ class EmailResolver(
   Resolver[CanonicalEmail | SolvedEmail, str],
   rso_type=EMAIL_RESOLVER,
 ):
+  lexical_parts = {
+    **{kind: ({"role": "body"}, 0) for kind in TEXT_BODY_RESOLVERS},
+    **{kind: ({"role": "body"}, 1) for kind in HTML_BODY_RESOLVERS},
+  }
+
   async def _get_solved_content(
     self,
     *,
