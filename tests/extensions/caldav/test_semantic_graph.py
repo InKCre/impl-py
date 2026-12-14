@@ -25,6 +25,7 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.extension import ExtensionModel
+from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
 from extensions.caldav import graph as dav_graph
 from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
@@ -313,6 +314,59 @@ def task(uid, parent=None):
       "",
     ]
   )
+
+
+def test_calendar_index_retains_business_hits_and_only_indexes_linked_url_once(dav):
+  path = create_calendar(dav)
+  href = path + "scheduled.ics"
+  uid = uuid4().hex
+  body, linked, metadata = (prefix + uid[:10] for prefix in ("body", "link", "meta"))
+  text = task(uid).replace(
+    "END:VTODO",
+    f"DESCRIPTION:{body}\\nowner\\, name\r\n"
+    f"URL:https://example.invalid/{linked}\r\n"
+    f"X-CLIENT:{metadata}\r\n"
+    "DTSTART;TZID=Asia/Hong_Kong:20270104T092300\r\n"
+    "DUE;TZID=Asia/Hong_Kong:20270104T112300\r\n"
+    "STATUS:IN-PROCESS\r\nRRULE:FREQ=WEEKLY;COUNT=37\r\nEND:VTODO",
+  )
+  assert dav.portal is not None
+
+  def hits(query):
+    result = dav.portal.call(LexicalRetrievalManager.retrieve_local, query)
+    return {match.block.id for match in result.matches}
+
+  try:
+    assert dav.put(href, content=text, headers={"If-None-Match": "*"}).status_code == 201
+    root, (url,), _ = dav.portal.call(resource_graph, href)
+    before = dav.get(href)
+    token = collection_token(dav, path)
+    assert linked in before.text and metadata in before.text
+
+    dav.portal.call(
+      LexicalRetrievalManager.maintain,
+      LexicalMaintenanceOptions(after_block=min(root.id, url.relation.to_) - 1),
+    )
+    for query in (
+      uid,
+      body,
+      "owner, name",
+      "20270104T112300",
+      "Asia/Hong_Kong",
+      "IN-PROCESS",
+      "FREQ=WEEKLY;COUNT=37",
+    ):
+      assert root.id in hits(query)
+    assert hits(linked) == {url.relation.to_}
+    assert root.id not in hits(metadata)
+
+    after = dav.get(href)
+    assert (
+      after.content == before.content and after.headers["etag"] == before.headers["etag"]
+    )
+    assert collection_token(dav, path) == token
+  finally:
+    dav.delete(path)
 
 
 def test_description_migration_preserves_referenced_values_and_search(dav):
