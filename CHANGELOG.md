@@ -4,6 +4,18 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.18.0 - 2026-12-14
+
+### Added
+
+- 按阅读目标检索并保留命中出处。MCP 的普通词法查询和支持该能力的 Web 按不同目标计数，指定格式或存储时仍逐块匹配。 (#lexical-targets)
+
+### Changed
+
+- 更新随源码生成的 HTTP 合同快照，并收敛核心维护入口。 (#orthogonal-knowledge)
+- 精简 MCP 提供的 use-inkcre 技能，让发现信息和读取到的资源使用同一份名称和描述。 (#skill-resource)
+
+
 ## 0.17.2 - 2026-12-11
 
 ### Changed
