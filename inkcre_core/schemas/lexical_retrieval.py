@@ -98,10 +98,10 @@ class LexicalRetrievalRequest(pydantic.BaseModel):
     return value
 
 
-class LexicalRetrievalMatch(pydantic.BaseModel):
+class _LexicalMatch[T](pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  block: BlockModel
+  block: T
   label: str
   excerpt: str
   evidence: LexicalEvidence
@@ -115,6 +115,21 @@ class LexicalRetrievalMatch(pydantic.BaseModel):
     return value
 
 
+class LexicalRetrievalMatch(_LexicalMatch[BlockModel]):
+  pass
+
+
+class LexicalBlockRef(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  id: int
+  resolver: str
+
+
+class LexicalMatchSummary(_LexicalMatch[LexicalBlockRef]):
+  """A matching block can be opened by ID without sending its body with the target."""
+
+
 class LexicalRetrievalResult(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -122,11 +137,13 @@ class LexicalRetrievalResult(pydantic.BaseModel):
 
 
 class LexicalTarget(pydantic.BaseModel):
-  """A reading target with its actual, version-checked matching Blocks."""
+  """A full reading target with version-checked evidence, compact on request."""
 
   block: BlockModel
   label: str
-  matches: tuple[LexicalRetrievalMatch, ...] = pydantic.Field(min_length=1)
+  matches: tuple[LexicalRetrievalMatch | LexicalMatchSummary, ...] = pydantic.Field(
+    min_length=1
+  )
 
 
 class LexicalTargets(pydantic.BaseModel):

@@ -391,7 +391,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       async def run(mode: RetrievalMode) -> tuple[RetrievalMode, typing.Any]:
         if mode == "lexical":
           return mode, await LexicalRetrievalManager.retrieve_targets(
-            query, limit, filters=filters
+            query, limit, filters=filters, compact=True
           )
         return mode, await SemanticRetrievalManager.retrieve(
           query,
