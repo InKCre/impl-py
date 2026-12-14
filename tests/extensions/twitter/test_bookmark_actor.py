@@ -22,12 +22,22 @@ def test_official_bookmark_actor_is_the_request_account(monkeypatch):
   async def request(method, endpoint, **kwargs):
     assert endpoint == "/users/{id}/bookmarks"
     assert kwargs["path_params"] == {"id": "123"}
-    return {"data": [], "meta": {}}
+    assert "user.fields" not in kwargs["query"]
+    assert "author_id" not in kwargs["query"]["expansions"]
+    assert "author_id" in kwargs["query"]["tweet.fields"]
+    return {
+      "data": [
+        {"id": "5", "author_id": "7", "text": "body", "created_at": "2026-09-08T01:02:03Z"}
+      ],
+      "includes": {"users": [{"id": "7", "description": "irrelevant profile"}]},
+    }
 
   monkeypatch.setattr(client, "_request", request)
   result = asyncio.run(client.get_bookmarks())
   assert result.bookmark_user_id == "123"
-  assert result.primary_post_ids == ()
+  assert result.primary_post_ids == ("5",)
+  assert result.batch.posts[0].authorId == "7"
+  assert result.batch.users == []
 
 
 @pytest.mark.parametrize("resolve_actor", [False, True])

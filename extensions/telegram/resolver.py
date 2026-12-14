@@ -124,17 +124,17 @@ class TelegramAttachmentResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str | None:
-    del context
-    solved = await self.get_solved_content(
-      refresh=refresh, materialize_missing=materialize_missing
+    del context, materialize_missing
+    root = TelegramAttachment.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
     )
     values = [
-      solved.root.filename,
-      solved.root.title,
-      solved.root.performer,
-      solved.root.mime_type,
-      solved.root.kind,
-      solved.root.emoji,
+      root.filename,
+      root.title,
+      root.performer,
+      root.mime_type,
+      root.kind,
+      root.emoji,
     ]
     return "\n".join(value for value in values if value) or None
 

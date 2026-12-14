@@ -45,13 +45,27 @@ _HTML_REFERENCE = re.compile(
   re.IGNORECASE,
 )
 
-_FLAG_DESCRIPTIONS = {
-  "\\seen": "The message has been read.",
-  "\\answered": "The message has been answered.",
-  "\\flagged": "The message is marked for special attention.",
-  "\\deleted": "The message is marked for removal from this mailbox.",
-  "\\draft": "The message is a draft.",
+_SYSTEM_FLAGS = {
+  "\\Seen": "The message has been read.",
+  "\\Answered": "The message has been answered.",
+  "\\Flagged": "The message is marked for special attention.",
+  "\\Deleted": "The message is marked for removal from this mailbox.",
+  "\\Draft": "The message is a draft.",
 }
+
+
+def _flag_snapshot(
+  flags: tuple[str, ...], previous: tuple[CanonicalMailFlag, ...] = ()
+) -> tuple[CanonicalMailFlag, ...]:
+  names = {flag.name.lower(): flag.name for flag in previous}
+  names.update((name.lower(), name) for name in _SYSTEM_FLAGS)
+  snapshot: dict[str, CanonicalMailFlag] = {}
+  for observed in flags:
+    key = observed.lower()
+    if key != "\\recent" and key not in snapshot:
+      name = names.get(key, observed)
+      snapshot[key] = CanonicalMailFlag(name=name, description=_SYSTEM_FLAGS.get(name))
+  return tuple(snapshot[key] for key in sorted(snapshot))
 
 
 def compact_json(value: pydantic.BaseModel | dict[str, typing.Any]) -> str:
@@ -134,7 +148,7 @@ class MailGraphReconciler:
   async def clear_stale_epoch(self, mailbox_id: int, uid_validity: int) -> None:
     """Remove locators and their scoped flag applications from an invalid epoch."""
     relations = await self.uow.graph.relations.get(mailbox_id, include_in=False)
-    stale_email_ids: set[int] = set()
+    legacy_email_ids: set[int] = set()
     for relation in relations:
       value = _json(relation.content)
       if (
@@ -142,10 +156,11 @@ class MailGraphReconciler:
         and value.get("type") == "contains"
         and value.get("uid_validity") != uid_validity
       ):
-        stale_email_ids.add(relation.to_)
+        if "flags" not in value:
+          legacy_email_ids.add(relation.to_)
         await self.uow.graph.relations.remove(relation)
-    if stale_email_ids:
-      await self._delete_scoped_tags(mailbox_id, stale_email_ids)
+    if legacy_email_ids:
+      await self._delete_legacy_tags(mailbox_id, legacy_email_ids)
 
   async def reconcile_message(self, mailbox: BlockModel, fact: MessageFact) -> BlockModel:
     mailbox_id = _persisted_id(mailbox)
@@ -158,28 +173,23 @@ class MailGraphReconciler:
       await self._complete_email(email_block, fact.root)
 
     email_id = _persisted_id(email_block)
-    contains = ContainsRelation(uid_validity=fact.uid_validity, uid=fact.uid)
     existing_pair = await self.uow.graph.relations.get_outgoing_many(
       (mailbox_id,), to_ids=(email_id,)
     )
     for relation in existing_pair:
-      value = _json(relation.content)
-      if value and value.get("type") == "contains":
-        relation.content = compact_json(contains)
-        await self.uow.graph.relations.save(relation)
+      if (_json(relation.content) or {}).get("type") == "contains":
+        await self._replace_flags(relation, fact.flags)
         break
     else:
-      await self.uow.graph.relations.create(
-        mailbox_id,
-        email_id,
-        compact_json(contains),
+      contains = ContainsRelation(
+        uid_validity=fact.uid_validity, uid=fact.uid, flags=_flag_snapshot(fact.flags)
       )
+      await self.uow.graph.relations.create(mailbox_id, email_id, compact_json(contains))
 
     part_blocks, html_bodies = await self._reconcile_components(email_block, fact)
     await self._reconcile_mailing_list(email_block, fact)
     await self._reconcile_participants(email_block, fact)
     await self._reconcile_references(email_block, fact)
-    await self.replace_flags(mailbox, email_block, fact.flags)
     await self._reconcile_embedded_references(html_bodies, part_blocks)
     return email_block
 
@@ -215,10 +225,13 @@ class MailGraphReconciler:
     uid: int,
     flags: tuple[str, ...],
   ) -> bool:
-    email = await self._email_by_locator(_persisted_id(mailbox), uid_validity, uid)
-    if email is None:
+    target = await self._occurrence_relation(_persisted_id(mailbox), uid_validity, uid)
+    if target is None:
       return False
-    await self.replace_flags(mailbox, email, flags)
+    email = await self.uow.graph.blocks.get(target.to_)
+    if email is None or email.resolver != EMAIL_RESOLVER:
+      return False
+    await self._replace_flags(target, flags)
     return True
 
   async def remove_occurrence(
@@ -231,68 +244,33 @@ class MailGraphReconciler:
     target = await self._occurrence_relation(mailbox_id, uid_validity, uid)
     if target is None:
       return False
-    email_id = target.to_
+    if "flags" not in json.loads(target.content):
+      await self._delete_legacy_tags(mailbox_id, {target.to_})
     await self.uow.graph.relations.remove(target)
-    await self._delete_scoped_tags(mailbox_id, {email_id})
     return True
 
-  async def replace_flags(
-    self,
-    mailbox: BlockModel,
-    email_block: BlockModel,
-    flags: tuple[str, ...],
-  ) -> None:
-    mailbox_id = _persisted_id(mailbox)
-    email_id = _persisted_id(email_block)
-    await self._delete_scoped_tags(mailbox_id, {email_id})
-    for name in sorted(set(flags), key=str.casefold):
-      if name.casefold() == "\\recent":
-        continue
-      flag = await self._ensure_flag(mailbox_id, name)
-      await self.uow.graph.relations.fetchsert(
-        RelationModel(from_=_persisted_id(flag), to_=email_id, content="tags"),
-      )
+  async def _replace_flags(self, relation: RelationModel, flags: tuple[str, ...]) -> None:
+    membership = ContainsRelation.model_validate_json(relation.content)
+    if "flags" not in membership.model_fields_set:
+      await self._delete_legacy_tags(relation.from_, {relation.to_})
+    membership.flags = _flag_snapshot(flags, membership.flags)
+    content = compact_json(membership)
+    if content != relation.content:
+      relation.content = content
+      await self.uow.graph.relations.save(relation)
 
-  async def _ensure_flag(self, mailbox_id: int, name: str) -> BlockModel:
-    flag_relations = await self.uow.graph.relations.get(
-      mailbox_id, include_in=False, content="has"
-    )
-    normalized = name.casefold()
-    matches = [
-      block
-      for relation in flag_relations
-      if (block := await self.uow.graph.blocks.get(relation.to_)) is not None
-      and block.resolver == MAIL_FLAG_RESOLVER
-      and str((_json(block.content) or {}).get("name", "")).casefold() == normalized
-    ]
-    if len(matches) == 1:
-      return matches[0]
-    content = CanonicalMailFlag(
-      name=name,
-      description=_FLAG_DESCRIPTIONS.get(normalized),
-    )
-    flag = await self.uow.graph.blocks.create(
-      BlockForm(resolver=MAIL_FLAG_RESOLVER, content=content.model_dump_json()),
-    )
-    await self.uow.graph.relations.create(mailbox_id, _persisted_id(flag), "has")
-    return flag
-
-  async def _delete_scoped_tags(self, mailbox_id: int, email_ids: set[int]) -> None:
-    if not email_ids:
-      return
-    owned_flag_ids = [
-      r.to_
-      for r in await self.uow.graph.relations.get(
-        mailbox_id, include_in=False, content="has"
-      )
-    ]
-    if not owned_flag_ids:
-      return
-    tags = await self.uow.graph.relations.get_outgoing_many(
-      owned_flag_ids, to_ids=email_ids, content="tags"
-    )
-    for relation in tags:
-      await self.uow.graph.relations.remove(relation)
+  async def _delete_legacy_tags(self, mailbox_id: int, email_ids: set[int]) -> None:
+    """Retire only Mail-owned applications. Keep Flag Blocks and user references."""
+    relations = self.uow.graph.relations
+    owned = {
+      edge.to_
+      for edge, block in await relations.get_outgoing_blocks((mailbox_id,), "has")
+      if block.resolver == MAIL_FLAG_RESOLVER
+    }
+    owners = await relations.get_for_endpoints(owned, contents=("has",))
+    owned.difference_update(edge.to_ for edge in owners if edge.from_ != mailbox_id)
+    for tag in await relations.get_outgoing_many(owned, to_ids=email_ids, content="tags"):
+      await relations.remove(tag)
 
   async def _locate_email(self, mailbox_id: int, fact: MessageFact) -> BlockModel | None:
     exact = await self._email_by_locator(mailbox_id, fact.uid_validity, fact.uid)

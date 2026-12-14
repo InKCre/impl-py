@@ -54,8 +54,6 @@ def _block_id(block: BlockModel) -> int:
 
 def _references(post: Record) -> tuple[tuple[str, Identity, int | None], ...]:
   refs: list[tuple[str, Identity, int | None]] = []
-  if "authorId" in post:
-    refs.append(("author", ("users", post["authorId"]), None))
   article = post.get("article", {})
   media_ids = list(post.get("mediaIds", ()))
   if "coverMediaId" in article:
@@ -78,13 +76,15 @@ def _reference_content(kind: str, position: int | None) -> str:
   return _json(content)
 
 
-def _is_reference(content: str) -> bool:
+def _is_reference(content: str, *, author_only: bool = False) -> bool:
   try:
     value = json.loads(content)
   except ValueError:
     return False
   if not isinstance(value, dict) or value.get("schema") != REFERENCE_SCHEMA:
     return False
+  if author_only:
+    return set(value) == {"schema", "type"} and value.get("type") == "author"
   if value.get("type") == "media":
     position = value.get("position")
     return (
@@ -133,21 +133,26 @@ async def persist_twitter(
 
   Supplement captures retain an already known body while adding other facts.
   Capture adapters choose that policy; persistence does not identify providers.
-  Explicit User identities reuse/create roots without inventing profile facts.
+  Only a standalone profile write may modify users. A post carries its author's
+  UID and links an existing User if available. Bookmark actors require roots.
   """
   await uow.blocks.acquire_transaction_lock(TWITTER_WRITE_LOCK)
   incoming: dict[Identity, Record] = {}
   for kind in KINDS:
+    if kind == "users" and (batch.posts or batch.media):
+      continue
     for record in getattr(batch, kind):
       key = (kind, record.id)
       incoming[key] = merge_archive_record(
         incoming.get(key, {}), record.model_dump(mode="json", exclude_unset=True)
       )
   identities = set(incoming) | {("users", user.id) for user in user_identities}
+  authors: set[Identity] = set()
   for (kind, _), record in incoming.items():
     if kind == "posts":
+      authors.add(("users", record["authorId"]))
       identities.update(target for _, target, _ in _references(record))
-  roots = await _load_roots(identities, uow, include_legacy=True)
+  roots = await _load_roots(identities | authors, uow, include_legacy=True)
   changed: set[Identity] = set()
   records: dict[Identity, Record] = {}
   new: list[tuple[Identity, BlockForm]] = []
@@ -199,19 +204,33 @@ async def persist_twitter(
 
   desired: set[tuple[int, int, str]] = set()
   post_ids: set[int] = set()
+  author_edge = _reference_content("author", None)
   for key in incoming:
     root_id = _block_id(roots[key])
     record = records[key]
     if key[0] == "posts":
       post_ids.add(root_id)
+      author = roots.get(("users", record["authorId"]))
+      if author is not None:
+        desired.add((root_id, _block_id(author), author_edge))
       desired.update(
         (root_id, _block_id(roots[target]), _reference_content(kind, position))
         for kind, target, position in _references(record)
       )
+  # Explicitly saving a profile after its posts makes those posts navigable.
+  # Only reconcile the author edge of posts outside this write.
+  profile_ids = {uid for kind, uid in incoming if kind == "users"}
+  linked_posts: set[int] = set()
+  if profile_ids:
+    for post in await uow.blocks.find_json_field_many(
+      (POST_RESOLVER,), "authorId", profile_ids
+    ):
+      uid = str(json.loads(post.content)["authorId"])
+      linked_posts.add(_block_id(post))
+      desired.add((_block_id(post), _block_id(roots["users", uid]), author_edge))
   stale: list[int] = []
-  for relation in await uow.relations.get_outgoing_many(post_ids):
-    managed = _is_reference(relation.content)
-    if not managed:
+  for relation in await uow.relations.get_outgoing_many(post_ids | linked_posts):
+    if not _is_reference(relation.content, author_only=relation.from_ in linked_posts):
       continue
     identity = (relation.from_, relation.to_, relation.content)
     if identity in desired:

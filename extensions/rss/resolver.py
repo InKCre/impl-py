@@ -178,22 +178,23 @@ class FeedItemResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str | None:
-    solved = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
     full_text = None
-    if context == "default":
+    if context == "lexical":
+      root = CanonicalFeedItem.model_validate_json(
+        await self.get_raw_content(refresh=refresh)
+      )
+    else:
+      solved = await self.get_solved_content(
+        refresh=refresh, materialize_missing=materialize_missing
+      )
+      root = solved.root
       full_text = await self._full_text(
-        solved,
-        refresh=refresh,
-        materialize_missing=materialize_missing,
+        solved, refresh=refresh, materialize_missing=materialize_missing
       )
     parts = [
-      _plain_text(solved.root.title),
-      _plain_text(solved.root.summary, "text/html"),
-      full_text
-      or _plain_text(solved.root.authored_content, solved.root.authored_content_type),
+      _plain_text(root.title),
+      _plain_text(root.summary, "text/html"),
+      full_text or _plain_text(root.authored_content, root.authored_content_type),
     ]
     return "\n\n".join(part for part in parts if part) or None
 
@@ -262,12 +263,11 @@ class EnclosureResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str | None:
-    del context
-    solved = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
+    del context, materialize_missing
+    root = CanonicalEnclosure.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
     )
-    return solved.root.title
+    return root.title
 
   async def get_label(self, *, refresh: bool = False) -> str:
     root = CanonicalEnclosure.model_validate_json(

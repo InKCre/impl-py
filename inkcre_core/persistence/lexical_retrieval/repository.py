@@ -2,11 +2,13 @@ import datetime
 import typing
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.lexical_retrieval import (
@@ -19,9 +21,7 @@ class LexicalRepository:
   def __init__(self, session: AsyncSession) -> None:
     self._session = session
 
-  async def search(
-    self, normalized: str, limit: int, filters: BlockQueryFilters | None = None
-  ):
+  def _matching(self, normalized: str, filters: BlockQueryFilters | None):
     literal_pattern = f"%{self._escape_like(normalized)}%"
 
     block_columns = typing.cast(
@@ -71,14 +71,116 @@ class LexicalRepository:
           term_match,
         ),
       )
-      .order_by(
-        sqlalchemy.desc(evidence_class),
-        sqlalchemy.desc(term_rank),
-        block_columns.id,
-      )
-      .limit(limit)
     )
-    return (await self._session.execute(statement)).all()
+    order = (sqlalchemy.desc(evidence_class), sqlalchemy.desc(term_rank), block_columns.id)
+    return statement, evidence, rank, order
+
+  async def search(
+    self, normalized: str, limit: int, filters: BlockQueryFilters | None = None
+  ):
+    statement, _, _, order = self._matching(normalized, filters)
+    return (await self._session.execute(statement.order_by(*order).limit(limit))).all()
+
+  async def targets(
+    self,
+    normalized: str,
+    limit: int,
+    rules: dict[str, dict[str, tuple[dict[str, str], int]]],
+  ):
+    """Rank lightweight ids before hydration. A shared part keeps its own identity."""
+    statement, evidence, rank, order = self._matching(normalized, None)
+    hit = statement.with_only_columns(
+      sqlmodel.col(BlockModel.id).label("id"),
+      sqlmodel.col(BlockModel.resolver).label("kind"),
+      evidence,
+      rank,
+      sqlalchemy.func.row_number().over(order_by=order).label("pos"),
+    ).cte("hit")
+    owner = aliased(BlockModel)
+    edge = sqlmodel.col(RelationModel.content)
+    fields = sqlalchemy.case(
+      (sqlalchemy.func.pg_input_is_valid(edge, "jsonb"), sqlalchemy.cast(edge, JSONB))
+    )
+    # The common relation points from a readable representation to the original.
+    preferences = [(edge == "core.representation.original", 1)]
+    for resolver, parts in rules.items():
+      for part, (pattern, preference) in parts.items():
+        preferences.append(
+          (
+            sqlalchemy.and_(
+              sqlmodel.col(owner.resolver) == resolver,
+              hit.c.kind == part,
+              fields.op("@>")(sqlalchemy.literal(pattern, type_=JSONB)),
+            ),
+            preference,
+          )
+        )
+    claims = (
+      sqlalchemy.select(
+        hit.c.id,
+        sqlmodel.col(owner.id).label("target"),
+        sqlalchemy.case(*preferences).label("priority"),
+      )
+      .select_from(hit)
+      .join(RelationModel, sqlmodel.col(RelationModel.to_) == hit.c.id)
+      .join(owner, sqlmodel.col(owner.id) == sqlmodel.col(RelationModel.from_))
+      .subquery()
+    )
+    unique = (
+      sqlalchemy.select(
+        claims.c.id,
+        sqlalchemy.func.min(claims.c.target).label("target"),
+        sqlalchemy.func.min(claims.c.priority).label("priority"),
+      )
+      .where(claims.c.priority.is_not(None))
+      .group_by(claims.c.id)
+      .having(sqlalchemy.func.min(claims.c.target) == sqlalchemy.func.max(claims.c.target))
+      .subquery()
+    )
+    items = (
+      sqlalchemy.select(
+        hit,
+        sqlalchemy.func.coalesce(unique.c.target, hit.c.id).label("target"),
+        sqlalchemy.func.coalesce(unique.c.priority, 0).label("priority"),
+      )
+      .outerjoin(unique, hit.c.id == unique.c.id)
+      .cte("items")
+    )
+    best = sqlalchemy.func.min(items.c.pos).label("best")
+    selected = (
+      sqlalchemy.select(items.c.target, best)
+      .group_by(items.c.target)
+      .order_by(best)
+      .limit(limit)
+      .subquery()
+    )
+    label = aliased(BlockLexicalRecordModel)
+    query = (
+      sqlalchemy.select(
+        owner,
+        sqlmodel.col(label.label),
+        BlockModel,
+        BlockLexicalRecordModel,
+        items.c.evidence,
+        items.c.rank,
+      )
+      .select_from(selected)
+      .join(items, items.c.target == selected.c.target)
+      .join(owner, sqlmodel.col(owner.id) == selected.c.target)
+      .outerjoin(
+        label,
+        sqlalchemy.and_(
+          sqlmodel.col(label.block) == selected.c.target,
+          sqlmodel.col(label.projected_block_updated_at) == sqlmodel.col(owner.updated_at),
+        ),
+      )
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == items.c.id)
+      .join(
+        BlockLexicalRecordModel, sqlmodel.col(BlockLexicalRecordModel.block) == items.c.id
+      )
+      .order_by(selected.c.best, items.c.priority, items.c.pos)
+    )
+    return (await self._session.execute(query)).all()
 
   async def candidate_page(
     self,

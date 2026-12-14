@@ -4,6 +4,7 @@ from app.business.info_base.resolver import Resolver, TextProjectionContext
 from app.business.info_base.resolver.label import format_label
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 from inkcre_core.schemas.info_base.block import BlockModel
+from .codec import CALENDAR_COMPONENTS
 from .schema import (
   CALENDAR,
   COLLECTION,
@@ -41,9 +42,36 @@ class LegacyCollectionResolver(
     return format_label("DAV", await self.get_text(refresh=refresh))
 
 
+_CALENDAR_FIELDS = frozenset(
+  """UID SUMMARY DESCRIPTION LOCATION COMMENT CATEGORIES CONTACT URL RESOURCES
+  ORGANIZER ATTENDEE DTSTART DUE DTEND DURATION STATUS COMPLETED PRIORITY
+  PERCENT-COMPLETE RRULE RDATE EXDATE EXRULE RECURRENCE-ID""".split()
+)
+
+
+def _calendar_lexical_text(text: str) -> str:
+  # Decode folded and escaped text, keeping dates in their original zone and wire format.
+  calendar = vobject.readOne(text, transform=False)
+  values = []
+  for component in calendar.components():
+    if component.name not in CALENDAR_COMPONENTS:
+      continue
+    for prop in component.lines():
+      if prop.name not in _CALENDAR_FIELDS:
+        continue
+      for param in ("TZID", "CN"):
+        values.extend(prop.params.get(param, ()))
+      value = prop.value
+      values.append(",".join(value) if isinstance(value, list) else value)
+  return "\n".join(value for value in values if isinstance(value, str) and value)
+
+
 class LegacyCalendarResolver(Resolver[ResourceContent, str], rso_type=LEGACY_CALENDAR):
   async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
     return ResourceContent.model_validate_json(await self.get_raw_content(refresh=refresh))
+
+  async def _local_calendar(self, *, refresh: bool) -> str:
+    return (await self._get_solved_content(refresh=refresh)).text
 
   async def get_text(
     self,
@@ -52,12 +80,14 @@ class LegacyCalendarResolver(Resolver[ResourceContent, str], rso_type=LEGACY_CAL
     refresh=False,
     materialize_missing=True,
   ):
+    if context == "lexical":
+      return _calendar_lexical_text(await self._local_calendar(refresh=refresh))
     return (await self._get_solved_content(refresh=refresh)).text
 
   async def get_label(self, *, refresh=False):
-    parsed = vobject.readOne(await self.get_text(refresh=refresh))
+    parsed = vobject.readOne(await self._local_calendar(refresh=refresh))
     for component in parsed.components():
-      if component.name in ("VEVENT", "VTODO", "VJOURNAL"):
+      if component.name in CALENDAR_COMPONENTS:
         return format_label(component.name, str(component.getChildValue("summary", "")))
     raise ValueError("Calendar resource has no supported component")
 
@@ -119,15 +149,11 @@ class CalendarResolver(LegacyCalendarResolver, rso_type=CALENDAR):
   async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
     return await solve_resource(self.block_id)
 
-  async def get_label(self, *, refresh=False):
+  async def _local_calendar(self, *, refresh: bool) -> str:
     canonical = GraphContent.model_validate_json(
       await self.get_raw_content(refresh=refresh)
     )
-    parsed = vobject.readOne(canonical.remainder)
-    for component in parsed.components():
-      if component.name in ("VEVENT", "VTODO", "VJOURNAL"):
-        return format_label(component.name, str(component.getChildValue("summary", "")))
-    raise ValueError("Calendar resource has no supported component")
+    return canonical.remainder
 
 
 class ContactResolver(LegacyContactResolver, rso_type=CONTACT):
