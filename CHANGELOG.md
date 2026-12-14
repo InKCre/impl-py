@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.18.1 - 2026-12-14
+
+### Changed
+
+- 按阅读目标检索支持只返回命中块的 ID、解析器与命中信息，保留完整阅读目标。MCP 查询也减少数据库回传的正文和索引字段。 (#compact-recall)
+
+
 ## 0.18.0 - 2026-12-14
 
 ### Added
