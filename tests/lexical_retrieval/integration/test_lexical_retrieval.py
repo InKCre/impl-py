@@ -368,3 +368,47 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
   async_runner.run(BlockService.delete(plain))
   assert search("richonly")[0].block.id == email
   assert not search("revised")
+
+
+def test_compact_targets_only_replace_evidence_blocks_with_references(async_runner):
+  import fastapi
+  import httpx
+
+  from app.routes.lexical_retrieval import ROUTER
+  from tests.database import seed_relation
+
+  _reset()
+  register_core_resolvers()
+  target = _text("needle in the reading target")
+  original = seed_block(
+    BlockForm(resolver="core.html.v1", content="<p>needle</p>" + " detail" * 2_000)
+  )
+  assert original.id is not None
+  seed_relation(target, original.id, "core.representation.original")
+  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 2
+
+  app = fastapi.FastAPI()
+  app.include_router(ROUTER)
+
+  async def compare():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+      for filters in (None, {"resolver": {"eq": "core.html.v1"}}):
+        body = {"query": "needle", "limit": 1, "filters": filters}
+        full = await client.post("/lexical-retrieval/targets", json=body)
+        small = await client.post("/lexical-retrieval/targets?compact=true", json=body)
+        assert full.status_code == small.status_code == 200
+        expected = full.json()
+        (group,) = expected["groups"]
+        assert group["block"]["id"] == (original.id if filters else target)
+        assert [m["block"]["id"] for m in group["matches"]] == (
+          [original.id] if filters else [target, original.id]
+        )
+        for hit in group["matches"]:
+          assert "content" in hit["block"]
+          hit["block"] = {k: hit["block"][k] for k in ("id", "resolver")}
+        assert small.json() == expected
+        assert len(small.content) < len(full.content)
+
+  async_runner.run(compare())

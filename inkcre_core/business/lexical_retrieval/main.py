@@ -18,7 +18,9 @@ from inkcre_core.persistence.lexical_retrieval.uow import lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
+  LexicalBlockRef,
   LexicalEvidence,
+  LexicalMatchSummary,
   LexicalMaintenanceDiagnostic,
   LexicalMaintenanceOptions,
   LexicalMaintenanceReport,
@@ -146,19 +148,23 @@ class LexicalRetrievalManager:
       rows = await repository.search(normalized, request.limit, request.filters)
 
     return LexicalRetrievalResult(
-      matches=tuple(cls._match(normalized, *row) for row in rows)
+      matches=tuple(cls._match(normalized, row) for row in rows)
     )
 
   @classmethod
-  def _match(
-    cls, normalized, block, record, evidence_value, rank_value
-  ) -> LexicalRetrievalMatch:
-    return LexicalRetrievalMatch(
+  def _match(cls, normalized: str, row, *, compact: bool = False):
+    if compact:
+      block = LexicalBlockRef(id=row.id, resolver=row.kind)
+      model = LexicalMatchSummary
+    else:
+      block = row.BlockModel
+      model = LexicalRetrievalMatch
+    return model(
       block=block,
-      label=record.label,
-      excerpt=cls._excerpt(record.label, record.text, normalized),
-      evidence=typing.cast(LexicalEvidence, evidence_value),
-      rank=float(rank_value),
+      label=row.label,
+      excerpt=cls._excerpt(row.label, row.text, normalized),
+      evidence=typing.cast(LexicalEvidence, row.evidence),
+      rank=float(row.rank),
     )
 
   @classmethod
@@ -168,13 +174,21 @@ class LexicalRetrievalManager:
     limit: int = 20,
     *,
     filters: BlockQueryFilters | None = None,
+    compact: bool = False,
   ) -> LexicalTargets:
     request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
     if filters and filters.has_conditions:
       raw = await cls.retrieve_local(request.query, request.limit, filters=filters)
       return LexicalTargets(
         groups=tuple(
-          LexicalTarget(block=m.block, label=m.label, matches=(m,)) for m in raw.matches
+          LexicalTarget(
+            block=m.block,
+            label=m.label,
+            matches=(
+              LexicalMatchSummary.model_validate(m, from_attributes=True) if compact else m,
+            ),
+          )
+          for m in raw.matches
         )
       )
     rules = {
@@ -184,13 +198,13 @@ class LexicalRetrievalManager:
     }
     normalized = request.query.strip()
     async with lexical_uow() as repository:
-      rows = await repository.targets(normalized, request.limit, rules)
-    groups: dict[int, tuple[BlockModel, str, list[LexicalRetrievalMatch]]] = {}
-    for owner, label, block, record, evidence, rank in rows:
-      group = groups.setdefault(
-        typing.cast(int, owner.id), (owner, label or record.label, [])
-      )
-      group[2].append(cls._match(normalized, block, record, evidence, rank))
+      rows = await repository.targets(normalized, request.limit, rules, compact=compact)
+    groups: dict[
+      int, tuple[BlockModel, str, list[LexicalRetrievalMatch | LexicalMatchSummary]]
+    ] = {}
+    for row in rows:
+      group = groups.setdefault(row.owner.id, (row.owner, row.owner_label or row.label, []))
+      group[2].append(cls._match(normalized, row, compact=compact))
     return LexicalTargets(
       groups=tuple(
         LexicalTarget(block=target, label=title, matches=tuple(matches))

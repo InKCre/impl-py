@@ -53,7 +53,9 @@ class LexicalRepository:
     rank = (evidence_class + term_rank).label("rank")
 
     statement = (
-      sqlmodel.select(BlockModel, BlockLexicalRecordModel, evidence, rank)
+      sqlalchemy.select(
+        BlockModel, record_columns.label, record_columns.text, evidence, rank
+      )
       .join(
         BlockLexicalRecordModel,
         record_columns.block == block_columns.id,
@@ -86,6 +88,8 @@ class LexicalRepository:
     normalized: str,
     limit: int,
     rules: dict[str, dict[str, tuple[dict[str, str], int]]],
+    *,
+    compact: bool,
   ):
     """Rank lightweight ids before hydration. A shared part keeps its own identity."""
     statement, evidence, rank, order = self._matching(normalized, None)
@@ -96,7 +100,7 @@ class LexicalRepository:
       rank,
       sqlalchemy.func.row_number().over(order_by=order).label("pos"),
     ).cte("hit")
-    owner = aliased(BlockModel)
+    owner = aliased(BlockModel, name="owner")
     edge = sqlmodel.col(RelationModel.content)
     fields = sqlalchemy.case(
       (sqlalchemy.func.pg_input_is_valid(edge, "jsonb"), sqlalchemy.cast(edge, JSONB))
@@ -158,9 +162,9 @@ class LexicalRepository:
     query = (
       sqlalchemy.select(
         owner,
-        sqlmodel.col(label.label),
-        BlockModel,
-        BlockLexicalRecordModel,
+        sqlmodel.col(label.label).label("owner_label"),
+        sqlmodel.col(BlockLexicalRecordModel.label),
+        sqlmodel.col(BlockLexicalRecordModel.text),
         items.c.evidence,
         items.c.rank,
       )
@@ -174,12 +178,19 @@ class LexicalRepository:
           sqlmodel.col(label.projected_block_updated_at) == sqlmodel.col(owner.updated_at),
         ),
       )
-      .join(BlockModel, sqlmodel.col(BlockModel.id) == items.c.id)
       .join(
         BlockLexicalRecordModel, sqlmodel.col(BlockLexicalRecordModel.block) == items.c.id
       )
       .order_by(selected.c.best, items.c.priority, items.c.pos)
     )
+    # The hit already carries the version-checked identity. Only full evidence
+    # needs a second join to the blocks table for the matching body.
+    if compact:
+      query = query.add_columns(items.c.id, items.c.kind)
+    else:
+      query = query.add_columns(BlockModel).join(
+        BlockModel, sqlmodel.col(BlockModel.id) == items.c.id
+      )
     return (await self._session.execute(query)).all()
 
   async def candidate_page(

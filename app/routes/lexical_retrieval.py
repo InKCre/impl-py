@@ -37,7 +37,10 @@ TARGETS_INBOUND = PeerHTTPInbound(
 
 
 @ROUTER.post("/lexical-retrieval/targets")
-async def retrieve_targets(body: LexicalRetrievalRequest) -> LexicalTargets:
+async def retrieve_targets(
+  body: LexicalRetrievalRequest, compact: bool = False
+) -> LexicalTargets:
+  """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
   return await LexicalRetrievalManager.retrieve_targets(
-    body.query, body.limit, filters=body.filters
+    body.query, body.limit, filters=body.filters, compact=compact
   )
