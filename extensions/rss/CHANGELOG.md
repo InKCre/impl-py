@@ -5,6 +5,17 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.3.1 - 2026-12-14
+
+### Changed
+
+- 整理订阅采集扩展的内部说明。 (#orthogonal-knowledge)
+
+### Fixed
+
+- 词法检索只使用订阅条目和附件自身的资料，避免索引时展开或补抓全文。 (#local-projection)
+
+
 ## 0.3.0 - 2026-12-07
 
 ### Added

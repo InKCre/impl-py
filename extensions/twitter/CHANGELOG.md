@@ -5,6 +5,14 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.1 - 2026-12-14
+
+### Changed
+
+- 归档帖子时默认只保存作者 UID，复用已有用户，仍为收藏账号保留书签关系。单独提交用户资料会关联已有帖子。按作者 UID 可检索帖子，作者改名不再使帖子索引过期。 (#author-uid)
+- 整理归档接入、收集及媒体阅读说明。 (#orthogonal-knowledge)
+
+
 ## 0.8.0 - 2026-12-11
 
 ### Added

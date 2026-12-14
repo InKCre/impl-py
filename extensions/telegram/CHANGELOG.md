@@ -5,6 +5,17 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.1 - 2026-12-14
+
+### Changed
+
+- 整理 Telegram 收件扩展的授权和维护入口。 (#orthogonal-knowledge)
+
+### Fixed
+
+- 生成附件检索文字时只读取本地元数据，避免访问文件副本。 (#local-projection)
+
+
 ## 0.4.0 - 2026-12-03
 
 ### Added
