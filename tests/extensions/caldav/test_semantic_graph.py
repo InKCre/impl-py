@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from uuid import uuid4
+import xml.etree.ElementTree as ET
 
 import anyio
 from aiohttp import web
@@ -146,6 +147,27 @@ def test_embedded_photo_uses_pool_member_and_roundtrips_after_member_removal(dav
     assert vobject.readOne(stored.text).photo.value == PHOTO
     first_token = collection_token(dav, collection)
     assert first_token != previous_token
+
+    def listed_etag():
+      response = dav.request(
+        "PROPFIND",
+        collection,
+        headers={"Depth": "1"},
+        content='<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>',
+      )
+      assert response.status_code == 207, response.text
+      return next(
+        node.findtext(".//{DAV:}getetag")
+        for node in ET.fromstring(response.content).findall("{DAV:}response")
+        if node.findtext("{DAV:}href") == path
+      )
+
+    assert listed_etag() == stored.headers["etag"]
+    objects[photo.content] = PHOTO + b"updated at the external storage"
+    changed_externally = listed_etag()
+    assert changed_externally != stored.headers["etag"]
+    assert changed_externally == dav.get(path).headers["etag"]
+    objects[photo.content] = PHOTO
 
     with TestSession() as session:
       pool = session.get_one(StorageModel, pool_id)
@@ -316,6 +338,120 @@ def task(uid, parent=None):
   )
 
 
+def test_task_completion_survives_timestamp_only_resave(dav):
+  path = create_calendar(dav)
+  href = path + "complete.ics"
+  mobile = {"User-Agent": "DAVx5/test"}
+  apple = {"User-Agent": "dataaccessd/1.0"}
+  original = task(uuid4().hex).replace(
+    "END:VTODO",
+    "LAST-MODIFIED:20261021T000000Z\r\nDESCRIPTION:Keep this note\r\nEND:VTODO",
+  )
+  try:
+    created = dav.put(href, content=original, headers={**mobile, "If-None-Match": "*"})
+    assert created.status_code == 201
+    before = dav.get(href)
+    etag = before.headers["etag"]
+    assert created.headers["etag"] == etag
+    token = collection_token(dav, path)
+
+    resaved = before.text.replace("20261021T000000Z", "20261021T010000Z")
+    assert resaved != before.text
+    resave = dav.put(href, content=resaved, headers={**apple, "If-Match": etag})
+    assert resave.status_code == 204
+    after = dav.get(href)
+    assert after.headers["etag"] == etag and after.content == before.content
+    assert "etag" not in resave.headers
+    assert collection_token(dav, path) == token
+
+    completed = before.text.replace(
+      "END:VTODO",
+      "STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\nCOMPLETED:20261021T020000Z\r\nEND:VTODO",
+    )
+    response = dav.put(href, content=completed, headers={**mobile, "If-Match": etag})
+    assert response.status_code == 204
+    final = dav.get(href)
+    assert "COMPLETED:20261021T020000Z" in final.text
+    assert "DESCRIPTION:Keep this note" in final.text
+    assert final.headers["etag"] != etag
+
+    stale = dav.put(href, content=resaved, headers={**apple, "If-Match": etag})
+    assert stale.status_code == 412
+    assert dav.get(href).content == final.content
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize(
+  ("old_line", "new_line", "category"),
+  [
+    ("SUMMARY:Graph task", "SUMMARY:private-renamed-task", "title"),
+    (
+      "ACKNOWLEDGED:20261021T000000Z",
+      "ACKNOWLEDGED:20261021T010000Z",
+      "alarm-acknowledgment",
+    ),
+    ("X-APPLE-SORT-ORDER:10", "X-APPLE-SORT-ORDER:11", "sort-order"),
+    ("X-PRIVATE-PROPERTY:old", "X-PRIVATE-PROPERTY:new", "other"),
+  ],
+)
+def test_independent_task_edit_rejects_stale_completion(
+  dav, monkeypatch, old_line, new_line, category
+):
+  from extensions.caldav import sync_observation
+
+  events = []
+  monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+  path = create_calendar(dav)
+  href = path + "complete.ics"
+  original = task(uuid4().hex).replace(
+    "END:VTODO",
+    "DUE:20261021T010000Z\r\nX-APPLE-SORT-ORDER:10\r\nX-PRIVATE-PROPERTY:old\r\n"
+    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:PT0S\r\n"
+    "DESCRIPTION:private-alarm\r\nACKNOWLEDGED:20261021T000000Z\r\n"
+    "END:VALARM\r\nEND:VTODO",
+  )
+  try:
+    created = dav.put(href, content=original, headers={"If-None-Match": "*"})
+    assert created.status_code == 201
+    before = dav.get(href)
+    etag = before.headers["etag"]
+    amended = before.text.replace(old_line, new_line)
+    assert amended != before.text
+    update = dav.put(
+      href, content=amended, headers={"If-Match": etag, "User-Agent": "dataaccessd/1.0"}
+    )
+    assert update.status_code == 204 and update.headers["etag"] != etag
+
+    completed = before.text.replace(
+      "END:VTODO", "STATUS:COMPLETED\r\nCOMPLETED:20261021T020000Z\r\nEND:VTODO"
+    )
+    stale = dav.put(
+      href, content=completed, headers={"If-Match": etag, "User-Agent": "DAVx5/test"}
+    )
+    assert stale.status_code == 412
+    stored = dav.get(href)
+    assert new_line in stored.text and "STATUS:COMPLETED" not in stored.text
+    assert stored.headers["etag"] == update.headers["etag"]
+    _, _, written, rejected, _ = events
+    assert written["inkcre.caldav.put.changed_fields"] == [category]
+    assert rejected["inkcre.caldav.conflict.current_version"] == stored.headers[
+      "etag"
+    ].strip('"')
+    assert rejected["inkcre.caldav.conflict.current_completed"] is False
+    assert rejected["inkcre.caldav.conflict.request_completed"] is True
+    assert (
+      rejected["inkcre.caldav.conflict.request_completed_at"] == "2026-10-21T02:00:00+00:00"
+    )
+    assert rejected["inkcre.caldav.conflict.differing_fields"] == sorted(
+      [category, "completion"]
+    )
+    assert "private" not in repr(events).lower()
+  finally:
+    dav.delete(path)
+
+
 def test_calendar_index_retains_business_hits_and_only_indexes_linked_url_once(dav):
   path = create_calendar(dav)
   href = path + "scheduled.ics"
@@ -421,8 +557,11 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
     async with CORE.sessions.begin() as session:
       return await migrate_descriptions(session, apply=apply)
 
-  async def search_body():
-    await LexicalRetrievalManager.maintain(materialize_missing=False)
+  async def search_body(root_id):
+    await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(after_block=root_id - 1, max_records=1),
+      materialize_missing=False,
+    )
     return await LexicalRetrievalManager.retrieve_local(body)
 
   async def edit_reminder(block_id):
@@ -462,7 +601,7 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
     assert migrated_root.id == root.id and link.relation.to_ == reminder_id
     with TestSession() as session:
       assert session.get(BlockModel, body_id) is None
-    result = dav.portal.call(search_body)
+    result = dav.portal.call(search_body, root.id)
     assert result.matches[0].block.id == root.id
     dav.portal.call(edit_reminder, reminder_id)
     assert "updated reminder through reference" in dav.get(href).text

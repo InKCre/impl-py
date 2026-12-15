@@ -139,6 +139,15 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
   from inkcre_core.libs.obsrv import telemetry
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
+  caldav_metadata = {
+    "inkcre.caldav.delivered_versions": ["path-hash:version"],
+    "inkcre.caldav.put.changed_fields": ["alarm"],
+    "inkcre.caldav.conflict.current_version": "a" * 64,
+    "inkcre.caldav.conflict.current_completed": False,
+    "inkcre.caldav.conflict.request_completed": True,
+    "inkcre.caldav.conflict.request_completed_at": "2026-10-21T02:00:00+00:00",
+    "inkcre.caldav.conflict.differing_fields": ["completion"],
+  }
 
   async def scenario():
     first = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
@@ -162,10 +171,7 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
         emit_event("job.started", {"inkcre.job.id": 24})
         emit_event(
           "caldav.exchange",
-          {
-            "inkcre.caldav.delivered_versions": ["path-hash:version"],
-            "calendar-data": "private",
-          },
+          {**caldav_metadata, "calendar-data": "private"},
         )
     await first.aclose()
     first_records = backends[0].write.call_args.args[0]
@@ -184,7 +190,7 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
     await second.aclose()
     assert backends[1].write.call_args.args[0][0].attributes["inkcre.job.id"] == 24
     caldav = backends[1].write.call_args.args[0][1]
-    assert caldav.attributes["inkcre.caldav.delivered_versions"] == ["path-hash:version"]
+    assert {key: caldav.attributes[key] for key in caldav_metadata} == caldav_metadata
     assert "calendar-data" not in caldav.attributes
 
   async_runner.run(scenario())

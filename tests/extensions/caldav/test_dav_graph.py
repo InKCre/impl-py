@@ -129,6 +129,112 @@ def collection_token(dav, path):
   return token
 
 
+def sync_report(dav, path, token=""):
+  return dav.request(
+    "REPORT",
+    path,
+    content=(
+      '<D:sync-collection xmlns:D="DAV:">'
+      f"<D:sync-token>{token}</D:sync-token>"
+      "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+      "</D:sync-collection>"
+    ),
+  )
+
+
+def test_sync_follows_external_property_edit_and_preserves_prior_tokens(dav):
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from sqlmodel import select
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  first = path + "first.ics"
+  last = path + "last.ics"
+  unchanged = path + "unchanged.ics"
+  link = f"https://original.invalid/{uuid4().hex}"
+
+  def create(resource, summary):
+    text = calendar(summary).replace("UID:inkcre-roundtrip", f"UID:{uuid4().hex}")
+    if resource == first:
+      text = text.replace("X-INKCRE-TEST:preserved", f"URL:{link}")
+    return dav.put(resource, content=text, headers={"If-None-Match": "*"})
+
+  try:
+    for resource in (first, unchanged):
+      created = create(resource, "original")
+      assert created.status_code == 201, created.text
+    original_token = collection_token(dav, path)
+    with TestSession() as session, session.begin():
+      value = session.exec(
+        select(BlockModel).where(
+          BlockModel.resolver == "core.text.v1", BlockModel.content == link
+        )
+      ).one()
+      value.content = "https://updated.invalid/"
+      session.add(value)
+
+    edited = sync_report(dav, path, original_token)
+    assert edited.status_code == 207, edited.text
+    edited_document = ET.fromstring(edited.content)
+    edited_token = edited_document.findtext("{DAV:}sync-token")
+    assert edited_token and edited_token != original_token
+    assert [node.text for node in edited_document.findall(".//{DAV:}href")] == [first]
+    assert edited_document.findtext(".//{DAV:}getetag") == dav.get(first).headers["etag"]
+
+    created = create(last, "new")
+    assert created.status_code == 201, created.text
+    for token, expected in ((edited_token, {last}), (original_token, {first, last})):
+      reply = sync_report(dav, path, token)
+      assert reply.status_code == 207, reply.text
+      document = ET.fromstring(reply.content)
+      assert {node.text for node in document.findall(".//{DAV:}href")} == expected
+      current = document.findtext("{DAV:}sync-token")
+      assert current and current not in (original_token, edited_token)
+  finally:
+    dav.delete(path)
+
+
+def test_sync_with_evicted_history_requests_new_baseline(dav, monkeypatch):
+  from extensions.caldav.storage import DAVCollection
+
+  original = DAVCollection.sync
+
+  def small_history(self, old_token=""):
+    self.sync_history.max_entries = 1
+    return original(self, old_token)
+
+  monkeypatch.setattr(DAVCollection, "sync", small_history)
+  path, other = create_calendar(dav), create_calendar(dav)
+  resource = path + "new.ics"
+  try:
+    old_token = collection_token(dav, path)
+    put = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+    assert put.status_code == 201
+    current_token = collection_token(dav, path)
+    assert old_token != current_token
+
+    stale = sync_report(dav, path, old_token)
+    assert stale.status_code == 403 and "valid-sync-token" in stale.text
+    initial = sync_report(dav, path)
+    assert initial.status_code == 207, initial.text
+    document = ET.fromstring(initial.content)
+    assert document.findtext("{DAV:}sync-token") == current_token
+    assert document.findtext(".//{DAV:}href") == resource
+    assert document.findtext(".//{DAV:}getetag") == put.headers["etag"]
+
+    collection_token(dav, other)  # Evict even the current token for the test path.
+    same = sync_report(dav, path, current_token)
+    assert same.status_code == 207, same.text
+    assert not ET.fromstring(same.content).findall("{DAV:}response")
+    assert dav.delete(resource, headers={"If-Match": put.headers["etag"]}).is_success
+    after_delete = sync_report(dav, path, current_token)
+    assert after_delete.status_code == 207, after_delete.text
+    assert ET.fromstring(after_delete.content).findtext(".//{DAV:}href") == resource
+  finally:
+    dav.delete(path)
+    dav.delete(other)
+
+
 def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypatch):
   from extensions.caldav.graph import DAVGraph
   from inkcre_core.persistence.info_base.repository import RelationRepository
@@ -268,6 +374,114 @@ def test_collection_export_is_shared_by_allprop_get_and_head(dav, monkeypatch):
     dav.delete(path)
 
 
+def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
+  from radicale.item import Item
+
+  from extensions.caldav.graph import DAVGraph
+  from inkcre_core.persistence.info_base.repository import RelationRepository
+
+  path = create_calendar(dav)
+  report = (
+    '<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+    '<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR">'
+    '<C:comp-filter name="VEVENT">{}</C:comp-filter>'
+    "</C:comp-filter></C:filter></C:calendar-query>"
+  )
+  properties = (
+    '<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getlastmodified/>'
+    "</D:prop></D:propfind>"
+  )
+  rebuilt = []
+  original_load = DAVGraph._load_resources
+
+  async def record_load(self, objects, *, lock):
+    roots = tuple(objects)
+    if not lock:
+      rebuilt.extend(GraphContent.model_validate_json(root.content).href for root in roots)
+    await original_load(self, roots, lock=lock)
+
+  def etags(method, target, body):
+    response = dav.request(method, target, content=body, headers={"Depth": "1"})
+    assert response.status_code == 207, response.text
+    return {
+      node.findtext("{DAV:}href"): node.findtext(".//{DAV:}getetag")
+      for node in ET.fromstring(response.content).findall("{DAV:}response")
+    }
+
+  async def edit_linked_value():
+    async with graph_uow() as uow:
+      value = await uow.blocks.find_content("core.text.v1", url)
+      assert value is not None
+      value.content = url + "/updated"
+      await uow.blocks.save(value)
+
+  try:
+    expected = {}
+    url = f"https://example.org/{uuid4().hex}"
+    for href in ("plain.ics", "linked.ics"):
+      text = calendar().replace("UID:inkcre-roundtrip", f"UID:{href}")
+      if href == "linked.ics":
+        text = text.replace("X-INKCRE-TEST:preserved", f"URL:{url}")
+      response = dav.put(path + href, content=text, headers={"If-None-Match": "*"})
+      assert response.status_code == 201, response.text
+      expected[path + href] = response.headers["etag"]
+
+    monkeypatch.setattr(DAVGraph, "_load_resources", record_load)
+    assert etags("REPORT", path, report.format("")) == expected
+    assert set(rebuilt) == {"plain.ics", "linked.ics"}
+    rebuilt.clear()
+
+    def skip_parse(_self):
+      raise AssertionError("A warm component-only REPORT should use cached component names")
+
+    with monkeypatch.context() as patch:
+      patch.setattr(Item, "vobject_item", property(skip_parse))
+      assert etags("REPORT", path, report.format("")) == expected
+
+    propfind_etags = etags("PROPFIND", path, properties)
+    assert {href: propfind_etags[href] for href in expected} == expected
+    assert not rebuilt
+    assert (
+      etags(
+        "REPORT",
+        path,
+        report.format('<C:time-range start="20261021T030000Z" end="20261021T040000Z"/>'),
+      )
+      == expected
+    )
+    assert (
+      etags(
+        "REPORT",
+        path,
+        report.format('<C:time-range start="20261021T020000Z" end="20261021T025900Z"/>'),
+      )
+      == {}
+    )
+    assert not rebuilt
+
+    dav.portal.call(edit_linked_value)
+    assert set(etags("REPORT", path, report.format(""))) == set(expected)
+    assert rebuilt == ["linked.ics"]
+    next_etags = etags("REPORT", path, report.format(""))
+    assert next_etags[path + "plain.ics"] == expected[path + "plain.ics"]
+    assert next_etags[path + "linked.ics"] != expected[path + "linked.ics"]
+    assert dav.get(path + "linked.ics").headers["etag"] == next_etags[path + "linked.ics"]
+
+    calls = []
+    original_batch = RelationRepository.max_outgoing_block_updates
+
+    async def record_batch(self, from_ids, content):
+      calls.append(from_ids)
+      return await original_batch(self, from_ids, content)
+
+    monkeypatch.setattr(RelationRepository, "max_outgoing_block_updates", record_batch)
+    discovered = etags("PROPFIND", "/caldav/inkcre/", properties)
+    assert path in discovered
+    assert len(calls) == 1 and len(calls[0]) > 1
+  finally:
+    dav.delete(path)
+
+
 def test_writeback_metadata_does_not_expire_collection_tokens(dav):
   import sqlmodel
 
@@ -377,8 +591,12 @@ def test_native_roundtrip_graph_conflicts_and_sync_recovery(dav):
     assert dav.delete(
       resource, headers={"If-Match": dav.get(resource).headers["etag"]}
     ).is_success
-    expired = dav.request("REPORT", path, content=same_report)
-    assert expired.status_code == 403 and "valid-sync-token" in expired.text
+    delta = dav.request("REPORT", path, content=same_report)
+    assert delta.status_code == 207, delta.text
+    document = ET.fromstring(delta.content)
+    assert document.findtext("{DAV:}sync-token") != token
+    assert document.findtext(".//{DAV:}href") == resource
+    assert document.findtext(".//{DAV:}status") == "HTTP/1.1 404 Not Found"
     rescan = dav.request("PROPFIND", path, headers={"Depth": "1"})
     assert "event.ics" not in rescan.text
     assert dav.get(resource).status_code == 404
@@ -679,6 +897,8 @@ def nextcloud(dav, monkeypatch, job_execution):
 
 
 def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextcloud):
+  import httpx
+
   from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
   from extensions.caldav.schema import NextcloudResource
   from inkcre_core.schemas.job import JobStatus
@@ -752,10 +972,7 @@ def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextclo
     intermediate = edit("intermediate")
     final = edit("final")
     assert len(nextcloud.calls) == 1
-    assert nextcloud.run(intermediate).state == {
-      "result": "superseded",
-      "etag": '"after-first"',
-    }
+    assert nextcloud.run(intermediate).state == {"result": "superseded"}
     nextcloud.responses.append((412, None))
     conflict = nextcloud.run(final)
     assert conflict.status == JobStatus.FAILED
@@ -765,10 +982,13 @@ def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextclo
     assert "SUMMARY:final" in nextcloud.calls[1].content.decode()
     assert "SUMMARY:final" in dav.get(resource).text
 
+    nextcloud.responses.append(
+      lambda _: httpx.Response(200, headers={"ETag": '"independent"'}, content=b"other")
+    )
     blocked = nextcloud.run(edit("local after conflict"))
     assert blocked.status == JobStatus.FAILED
-    assert blocked.state["result"] == "blocked"
-    assert len(nextcloud.calls) == 2
+    assert blocked.state["result"] == "conflict"
+    assert [request.method for request in nextcloud.calls] == ["PUT", "PUT", "GET"]
     count = len(nextcloud.jobs())
     assert dav.delete(
       resource, headers={"If-Match": dav.get(resource).headers["etag"]}
@@ -874,6 +1094,326 @@ def test_nextcloud_missing_put_etag_requires_verified_readback(dav, nextcloud):
     dav.delete(path)
 
 
+def edit_nextcloud(dav, nextcloud, resource, summary):
+  current = dav.get(resource)
+  headers = (
+    {"If-Match": current.headers["etag"]} if current.is_success else {"If-None-Match": "*"}
+  )
+  content = calendar(summary).replace(
+    "UID:inkcre-roundtrip", f"UID:{resource.rsplit('/', 1)[-1]}"
+  )
+  updated = dav.put(resource, content=content, headers=headers)
+  assert updated.is_success, updated.text
+  return nextcloud.jobs()[0]
+
+
+@pytest.mark.parametrize(
+  ("put_landed", "gateway_error"),
+  [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_nextcloud_recovers_latest_edited_version(
+  dav, nextcloud, put_landed, gateway_error
+):
+  import httpx
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "recovery.ics"
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+
+    def failed_put(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == '"initial"'
+      if gateway_error:
+        return httpx.Response(502)
+      if put_landed:
+        raise httpx.ReadTimeout("injected lost response")
+      raise httpx.ConnectError("injected before send")
+
+    uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
+    nextcloud.responses.append(failed_put)
+    assert nextcloud.run(uncertain).state["result"] == (
+      "http_error" if gateway_error else "transport_error"
+    )
+    uncertain_request = nextcloud.calls[-1]
+    if put_landed:
+      previous_etag, previous_content = '"uncertain"', uncertain_request.content
+    else:
+      previous_etag, previous_content = '"initial"', nextcloud.calls[0].content
+
+    def read_remote(request):
+      assert request.method == "GET"
+      assert request.url == uncertain_request.url
+      return httpx.Response(200, headers={"ETag": previous_etag}, content=previous_content)
+
+    def guarded_put(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == previous_etag
+      assert b"SUMMARY:latest" in request.content
+      return httpx.Response(204, headers={"ETag": '"latest"'})
+
+    skipped = edit_nextcloud(dav, nextcloud, resource, "superseded")
+    latest = edit_nextcloud(dav, nextcloud, resource, "latest")
+    assert nextcloud.run(skipped).state == {"result": "superseded"}
+    nextcloud.responses.extend([read_remote, guarded_put])
+    assert nextcloud.run(latest).state == {"result": "applied", "etag": '"latest"'}
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET", "PUT"]
+
+    later = edit_nextcloud(dav, nextcloud, resource, "later")
+    nextcloud.responses.append((204, '"later"'))
+    assert nextcloud.run(later).state["result"] == "applied"
+    assert nextcloud.calls[-1].headers["if-match"] == '"latest"'
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("remote", ["independent", "weak_etag", "removed", "race"])
+def test_nextcloud_recovery_requires_a_safe_remote_version(dav, nextcloud, remote):
+  import httpx
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "conflict.ics"
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+    initial_body = nextcloud.calls[-1].content
+
+    def lost_response(_):
+      raise httpx.ReadTimeout("injected lost response")
+
+    uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
+    nextcloud.responses.append(lost_response)
+    assert nextcloud.run(uncertain).state["result"] == "transport_error"
+
+    def read_remote(request):
+      assert request.method == "GET"
+      if remote == "independent":
+        return httpx.Response(
+          200, headers={"ETag": '"someone-else"'}, content=calendar("independent")
+        )
+      if remote == "weak_etag":
+        return httpx.Response(200, headers={"ETag": 'W/"initial"'}, content=initial_body)
+      if remote == "removed":
+        return httpx.Response(404)
+      return httpx.Response(200, headers={"ETag": '"initial"'}, content=initial_body)
+
+    latest = edit_nextcloud(dav, nextcloud, resource, "latest")
+    nextcloud.responses.append(read_remote)
+    if remote == "race":
+
+      def lost_precondition(request):
+        assert request.method == "PUT"
+        assert request.headers["if-match"] == '"initial"'
+        return httpx.Response(412)
+
+      nextcloud.responses.append(lost_precondition)
+    failed = nextcloud.run(latest)
+    assert failed.state["result"] == (
+      "recovery_unverified" if remote == "weak_etag" else "conflict"
+    )
+    assert (
+      failed.state.get("reason")
+      == {
+        "independent": "unexpected_remote_version",
+        "weak_etag": "missing_strong_etag",
+        "removed": "remote_missing",
+        "race": None,
+      }[remote]
+    )
+    assert [call.method for call in nextcloud.calls[2:]] == (
+      ["GET", "PUT"] if remote == "race" else ["GET"]
+    )
+    assert "SUMMARY:latest" in dav.get(resource).text
+
+    unrelated = edit_nextcloud(dav, nextcloud, path + "unrelated.ics", "unrelated")
+    nextcloud.responses.append((201, '"unrelated"'))
+    assert nextcloud.run(unrelated).state["result"] == "applied"
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("legacy_blocked", [False, True])
+def test_nextcloud_operator_retry_preserves_history_and_avoids_duplicate_put(
+  dav, nextcloud, monkeypatch, legacy_blocked
+):
+  import httpx
+
+  from extensions.caldav.writeback import NextcloudWriteback, retry_writeback
+  from inkcre_core.schemas.job import JobModel
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  local = path.removeprefix("/caldav/").strip("/")
+  resource = path + "imported.ics"
+  assert dav.portal is not None
+  try:
+    initial_content = calendar("original").replace(
+      "UID:inkcre-roundtrip", "UID:imported.ics"
+    )
+    assert dav.put(
+      resource, content=initial_content, headers={"If-None-Match": "*"}
+    ).is_success
+    from extensions.caldav.graph import DAVGraph
+    from extensions.caldav.schema import NextcloudResource
+
+    async def seed_imported_binding():
+      async with graph_uow() as uow:
+        graph = DAVGraph(uow)
+        await graph.load()
+        block_id = graph.collections[local].items["imported.ics"].block_id
+        assert block_id is not None
+        block = await uow.blocks.get(block_id)
+        assert block is not None
+        envelope = GraphContent.model_validate_json(block.content)
+        envelope.nextcloud = NextcloudResource(
+          collection_url=nextcloud.remote,
+          collection_path=local,
+          href="imported.ics",
+          etag='"imported"',
+        )
+        await uow.blocks.edit_block(
+          block_id, content=envelope.model_dump_json(exclude_none=True)
+        )
+
+    dav.portal.call(seed_imported_binding)
+    nextcloud.configure(local)
+
+    def lost_response(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == '"imported"'
+      raise httpx.ReadTimeout("injected lost response")
+
+    initial = edit_nextcloud(dav, nextcloud, resource, "uncertain")
+    nextcloud.responses.append(lost_response)
+    failed = nextcloud.run(initial)
+    assert failed.state["result"] == "transport_error"
+    assert initial.parameters["predecessor_id"] is None
+    assert initial.id is not None
+
+    # Older workers kept no base validator and blocked every successor.
+    with TestSession() as session:
+      row = session.get(JobModel, initial.id)
+      assert row is not None
+      row.state = {key: value for key, value in row.state.items() if key != "base_etag"}
+      session.commit()
+
+    previous = initial
+    if legacy_blocked:
+
+      async def old_worker(job, _parameters, _etag):
+        job.state = {"result": "blocked"}
+        raise ValueError("Previous Nextcloud writeback requires reconciliation")
+
+      with monkeypatch.context() as old:
+        old.setattr(NextcloudWriteback, "predecessor_version", old_worker)
+        for summary in ("previously blocked", "latest blocked"):
+          previous = edit_nextcloud(dav, nextcloud, resource, summary)
+          assert nextcloud.run(previous).state["result"] == "blocked"
+
+    assert previous.id is not None
+    replay = dav.portal.call(retry_writeback, previous.id)
+    assert replay is not None
+    assert dav.portal.call(retry_writeback, previous.id) is None
+    retry = nextcloud.jobs()[0]
+    assert retry.id == replay
+    assert retry.parameters["predecessor_id"] == previous.id
+
+    def read_remote(request):
+      assert request.method == "GET"
+      observed = initial_content.encode() if legacy_blocked else nextcloud.calls[0].content
+      etag = '"imported"' if legacy_blocked else '"uncertain"'
+      return httpx.Response(200, headers={"ETag": etag}, content=observed)
+
+    def write_latest(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == '"imported"'
+      assert b"SUMMARY:latest blocked" in request.content
+      return httpx.Response(204, headers={"ETag": '"latest"'})
+
+    nextcloud.responses.append(read_remote)
+    if legacy_blocked:
+      nextcloud.responses.append(write_latest)
+    assert nextcloud.run(retry).state == {
+      "result": "applied",
+      "etag": '"latest"' if legacy_blocked else '"uncertain"',
+    }
+    assert dav.portal.call(retry_writeback, previous.id) is None
+    assert dav.portal.call(retry_writeback, replay) is None
+    assert [call.method for call in nextcloud.calls] == (
+      ["PUT", "GET", "PUT"] if legacy_blocked else ["PUT", "GET"]
+    )
+    history = {job.id: job.state["result"] for job in nextcloud.jobs() if job.state}
+    assert history[initial.id] == "transport_error"
+    if legacy_blocked:
+      assert history[previous.id] == "blocked"
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_recognizes_manually_resolved_legacy_conflict(
+  dav, nextcloud, monkeypatch
+):
+  import httpx
+
+  from extensions.caldav.writeback import NextcloudWriteback, retry_writeback
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "reconciled.ics"
+  assert dav.portal is not None
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+
+    conflict = edit_nextcloud(dav, nextcloud, resource, "conflict")
+    nextcloud.responses.append((412, None))
+    assert nextcloud.run(conflict).state["result"] == "conflict"
+
+    async def old_worker(job, _parameters, _etag):
+      job.state = {"result": "blocked"}
+      raise ValueError("Previous Nextcloud writeback requires reconciliation")
+
+    with monkeypatch.context() as old:
+      old.setattr(NextcloudWriteback, "predecessor_version", old_worker)
+      blocked = edit_nextcloud(dav, nextcloud, resource, "latest")
+      assert nextcloud.run(blocked).state["result"] == "blocked"
+    assert blocked.id is not None
+    failed_replay = dav.portal.call(retry_writeback, blocked.id)
+    assert failed_replay is not None
+    nextcloud.responses.append(
+      lambda _: httpx.Response(
+        200, headers={"ETag": '"initial"'}, content=nextcloud.calls[0].content
+      )
+    )
+    assert nextcloud.run(nextcloud.jobs()[0]).state["result"] == "conflict"
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET"]
+
+    replay = dav.portal.call(retry_writeback, failed_replay)
+    assert replay is not None
+    resolved = dav.get(resource).content
+    nextcloud.responses.append(
+      lambda _: httpx.Response(200, headers={"ETag": '"resolved"'}, content=resolved)
+    )
+    assert nextcloud.run(nextcloud.jobs()[0]).state == {
+      "result": "applied",
+      "etag": '"resolved"',
+    }
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET", "GET"]
+
+    later = edit_nextcloud(dav, nextcloud, resource, "later")
+    nextcloud.responses.append((204, '"later"'))
+    assert nextcloud.run(later).state["result"] == "applied"
+    assert nextcloud.calls[-1].headers["if-match"] == '"resolved"'
+  finally:
+    dav.delete(path)
+
+
 def test_nextcloud_never_forwards_source_credentials_on_redirect(dav, nextcloud):
   import httpx
 
@@ -910,18 +1450,6 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
   destination_item = destination + "same.ics"
   unrelated_item = unrelated + "same.ics"
 
-  def sync(path, token=""):
-    return dav.request(
-      "REPORT",
-      path,
-      content=(
-        '<D:sync-collection xmlns:D="DAV:">'
-        f"<D:sync-token>{token}</D:sync-token>"
-        "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
-        "</D:sync-collection>"
-      ),
-    )
-
   try:
     for path, summary in (
       (source_item, "moving"),
@@ -932,7 +1460,7 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
       assert response.status_code == 201, response.text
     token_by_path = {}
     for path in (source, destination, unrelated):
-      initial = sync(path)
+      initial = sync_report(dav, path)
       assert initial.status_code == 207, initial.text
       token_by_path[path] = ET.fromstring(initial.content).findtext("{DAV:}sync-token")
       assert token_by_path[path]
@@ -951,10 +1479,19 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
     assert dav.get(destination_item).headers["etag"] == etag
     assert "unrelated" in dav.get(unrelated_item).text
 
-    for path in (source, destination):
-      stale = sync(path, token_by_path[path])
-      assert stale.status_code == 403 and "valid-sync-token" in stale.text
-    unchanged = sync(unrelated, token_by_path[unrelated])
+    removed = sync_report(dav, source, token_by_path[source])
+    assert removed.status_code == 207, removed.text
+    removed_document = ET.fromstring(removed.content)
+    assert removed_document.findtext(".//{DAV:}href") == source_item
+    assert removed_document.findtext(".//{DAV:}status") == "HTTP/1.1 404 Not Found"
+    replaced = sync_report(dav, destination, token_by_path[destination])
+    assert replaced.status_code == 207, replaced.text
+    replaced_document = ET.fromstring(replaced.content)
+    assert replaced_document.findtext(".//{DAV:}href") == destination_item
+    assert replaced_document.findtext(".//{DAV:}getetag") == etag
+    foreign = sync_report(dav, destination, token_by_path[source])
+    assert foreign.status_code == 403 and "valid-sync-token" in foreign.text
+    unchanged = sync_report(dav, unrelated, token_by_path[unrelated])
     assert unchanged.status_code == 207
     assert not ET.fromstring(unchanged.content).findall("{DAV:}response")
 
