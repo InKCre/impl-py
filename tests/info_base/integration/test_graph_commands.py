@@ -5,6 +5,7 @@ import uuid
 
 import pytest
 import sqlalchemy
+import sqlalchemy.event
 import sqlalchemy.exc
 import psycopg.errors
 import sqlmodel
@@ -291,7 +292,9 @@ def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
   async_runner.run(scenario())
 
 
-def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner):
+def test_async_entity_routes_preserve_crud_and_hydrated_projection(
+  async_runner, application_core_scope
+):
   import fastapi
   import httpx
   from app.routes.block import ROUTER as blocks
@@ -308,7 +311,7 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
       transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
       try:
-        for content in ("first", "second"):
+        for content in ("first", "second", "third"):
           response = await client.post(
             "/blocks", json={"resolver": "core.text.v1", "content": content}
           )
@@ -318,8 +321,11 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
           "/relations", json={"from_": ids[0], "to_": ids[1], "content": "next"}
         )
         assert relation.status_code == 200
-        patched = await client.patch(f"/blocks/{ids[0]}", json={"content": "updated"})
+        block_url = f"/blocks/{ids[0]}"
+        patched = await client.patch(block_url, json={"content": "updated"})
         assert patched.status_code == 200
+        assert patched.json()["content"] == "updated"
+        assert (await client.patch(block_url, json={})).json() == patched.json()
         response = await client.post(
           "/entities/get",
           json={
@@ -329,7 +335,36 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
         )
         assert response.status_code == 200
         assert response.json()[0]["hydrated_content"] == "updated"
-        url = f"/relations/{relation.json()['id']}"
+        relation_id = relation.json()["id"]
+        url = f"/relations/{relation_id}"
+        engine = application_core_scope.engine.sync_engine
+        statements = []
+
+        def redirect_before_write(_conn, _cursor, sql: str, *_args):
+          statements.append(sql.split()[0])
+          if sql.startswith("UPDATE"):
+            with TestSession() as db:
+              db.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '1s'"))
+              current = db.get(RelationModel, relation_id)
+              assert current is not None
+              current.to_ = ids[2]
+              db.commit()
+
+        sqlalchemy.event.listen(engine, "before_cursor_execute", redirect_before_write)
+        try:
+          repeated = await client.patch(url, json={"content": "next"})
+          assert repeated.json()["updated_at"] == relation.json()["updated_at"]
+          assert statements == ["SELECT"]
+          statements.clear()
+          edited = await client.patch(
+            url, json={"content": "edited", "to_block_id": ids[1]}
+          )
+          assert statements == ["SELECT", "UPDATE"]
+          assert edited.json()["content"] == "edited"
+          assert edited.json()["to_block_id"] == ids[2]
+          assert edited.json()["updated_at"] != relation.json()["updated_at"]
+        finally:
+          sqlalchemy.event.remove(engine, "before_cursor_execute", redirect_before_write)
         assert (await client.delete(url)).status_code == 204
         assert (await client.delete(url)).status_code == 404
       finally:

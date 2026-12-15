@@ -4,6 +4,7 @@ import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 import sqlmodel
 
@@ -222,6 +223,31 @@ def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
   )
 
 
+async def _patch[Row: (BlockModel, RelationModel)](
+  session: AsyncSession, model: type[Row], key: int, **fields: str | int | None | Undefined
+) -> Row:
+  """Write only changes against the initial read. Return the database's whole row."""
+  row = await session.get(model, key, populate_existing=True)
+  if row is not None:
+    changes = {
+      name: value
+      for name, value in fields.items()
+      if value is not _undefined and value != getattr(row, name)
+    }
+    if not changes:
+      return row
+    row = await session.scalar(
+      sqlalchemy.update(model)
+      .where(sqlmodel.col(model.id) == key)
+      .values(**changes)
+      .returning(model)
+      .execution_options(populate_existing=True)
+    )
+  if row is None:
+    raise ValueError(f"{model.__name__.removesuffix('Model')} not found")
+  return row
+
+
 class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
     """Insert producer fields and load database identities in one flush."""
@@ -335,17 +361,14 @@ class BlockRepository(Repository):
     storage: Opt[StorageID] | Undefined = _undefined,
   ) -> BlockModel:
     """编辑块"""
-    block = await self.get(block_id)
-    if block is None:
-      raise ValueError("Block not found")
-    if content is not None:
-      block.content = content
-    if resolver is not None:
-      block.resolver = resolver
-    if storage is not _undefined:
-      block.storage = typing.cast(StorageID | None, storage)
-    await self._save_and_refresh(block)
-    return block
+    return await _patch(
+      self._session,
+      BlockModel,
+      block_id,
+      content=_undefined if content is None else content,
+      resolver=_undefined if resolver is None else resolver,
+      storage=storage,
+    )
 
   async def delete(self, block_id: BlockID) -> bool:
     """Delete a block, within the surrounding transaction."""
@@ -898,21 +921,9 @@ class RelationRepository(Repository):
     content: str | Undefined = _undefined,
   ) -> RelationModel:
     """Update selected relation facts in the surrounding transaction."""
-    relation = (
-      await self._session.scalars(
-        sqlmodel.select(RelationModel).where(RelationModel.id == relation_id)
-      )
-    ).one_or_none()
-    if relation is None:
-      raise ValueError("Relation not found")
-    if from_ is not _undefined:
-      relation.from_ = typing.cast(BlockID, from_)
-    if to_ is not _undefined:
-      relation.to_ = typing.cast(BlockID, to_)
-    if content is not _undefined:
-      relation.content = typing.cast(str, content)
-    await self._save_and_refresh(relation)
-    return relation
+    return await _patch(
+      self._session, RelationModel, relation_id, from_=from_, to_=to_, content=content
+    )
 
   async def delete(self, relation_id: RelationID) -> bool:
     """Delete a relation, within the surrounding transaction."""
