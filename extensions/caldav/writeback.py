@@ -26,7 +26,14 @@ from .schema import (
 
 EXTENSION_NAME = "inkcre/caldav"
 _UNKNOWN_PUT_RESULTS = frozenset({"transport_error", "missing_etag"})
-_RETRYABLE_RESULTS = _UNKNOWN_PUT_RESULTS | {"blocked", "conflict", "recovery_unverified"}
+
+
+def _unknown_put(job: JobModel) -> bool:
+  # A gateway can lose the upstream response after the origin committed a PUT.
+  result = job.state.get("result")
+  return result in _UNKNOWN_PUT_RESULTS or (
+    result == "http_error" and job.state.get("http_status") in {500, 502, 503, 504}
+  )
 
 
 class WritebackParameters(BaseModel):
@@ -153,7 +160,7 @@ class NextcloudWriteback(
         return PreviousVersion(confirmed_etag(previous.state["etag"]), uncertain)
       if result == "conflict":
         return PreviousVersion(None, set(), conflict=True)
-      if result in _UNKNOWN_PUT_RESULTS:
+      if _unknown_put(previous):
         uncertain.add(intent.content_sha256)
         if "base_etag" in previous.state:
           return PreviousVersion(confirmed_etag(previous.state["base_etag"]), uncertain)
@@ -318,7 +325,10 @@ async def retry_writeback(job_id: int) -> int | None:
       previous is None
       or previous.type != NextcloudWriteback.type
       or not previous.status.terminal
-      or previous.state.get("result") not in _RETRYABLE_RESULTS
+      or not (
+        _unknown_put(previous)
+        or previous.state.get("result") in {"blocked", "conflict", "recovery_unverified"}
+      )
     ):
       return None
     parameters = NextcloudWriteback.validate_parameters(previous.parameters)

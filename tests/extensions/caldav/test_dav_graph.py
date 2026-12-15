@@ -1107,8 +1107,13 @@ def edit_nextcloud(dav, nextcloud, resource, summary):
   return nextcloud.jobs()[0]
 
 
-@pytest.mark.parametrize("put_landed", [False, True])
-def test_nextcloud_recovers_latest_edited_version(dav, nextcloud, put_landed):
+@pytest.mark.parametrize(
+  ("put_landed", "gateway_error"),
+  [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_nextcloud_recovers_latest_edited_version(
+  dav, nextcloud, put_landed, gateway_error
+):
   import httpx
 
   path = create_calendar(dav)
@@ -1122,13 +1127,17 @@ def test_nextcloud_recovers_latest_edited_version(dav, nextcloud, put_landed):
     def failed_put(request):
       assert request.method == "PUT"
       assert request.headers["if-match"] == '"initial"'
+      if gateway_error:
+        return httpx.Response(502)
       if put_landed:
         raise httpx.ReadTimeout("injected lost response")
       raise httpx.ConnectError("injected before send")
 
     uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
     nextcloud.responses.append(failed_put)
-    assert nextcloud.run(uncertain).state["result"] == "transport_error"
+    assert nextcloud.run(uncertain).state["result"] == (
+      "http_error" if gateway_error else "transport_error"
+    )
     uncertain_request = nextcloud.calls[-1]
     if put_landed:
       previous_etag, previous_content = '"uncertain"', uncertain_request.content
