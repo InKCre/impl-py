@@ -1,9 +1,11 @@
 import base64
 import binascii
+from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
 import io
 import json
+import re
 import secrets
 import sys
 
@@ -11,10 +13,12 @@ import anyio
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import ValidationError
 from radicale.app import Application
-from radicale import httputils
+from radicale import httputils, item as dav_item
+from radicale.app.base import Access
 from radicale.config import load
 
 from app.business.extension import EXTENSION_HOST
+from .codec import complete_task
 from .config import CalDAVConfig
 from .sync_observation import observe_exchange, put_observation, start_put_observation
 from .storage import (
@@ -73,7 +77,61 @@ def unauthorized() -> HTTPException:
   )
 
 
+def parse_completion(request: Request, body: bytearray) -> datetime:
+  versions = request.headers.getlist("if-match")
+  if not versions:
+    raise HTTPException(428, "Send If-Match with the current task ETag")
+  if len(versions) != 1 or not re.fullmatch(r'"[0-9a-f]{64}"', versions[0]):
+    raise HTTPException(400, "A single strong task ETag is required")
+  if (
+    request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    != "application/json"
+  ):
+    raise HTTPException(415, "Expected application/json")
+  try:
+    data = json.loads(body)
+    if not isinstance(data, dict) or data.keys() != {"completed_at"}:
+      raise ValueError
+    stamp = data["completed_at"]
+    if not isinstance(stamp, str) or not re.fullmatch(
+      r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})", stamp
+    ):
+      raise ValueError
+    return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z").astimezone(UTC)
+  except (OverflowError, ValueError):
+    raise HTTPException(
+      422, "Expected only completed_at with whole seconds and a time zone"
+    ) from None
+
+
 class DAVApplication(Application):
+  def do_PATCH(self, environ, base_prefix, path, user, request_info):
+    access = Access(self._rights, user, path)
+    if "w" not in access.parent_permissions:
+      return httputils.NOT_ALLOWED
+    # Use the same single-resource transaction and writeback as PUT. Check the
+    # version before patching the stored task, never the rejected client body.
+    with self._storage.acquire_lock("w", user, path=path, request="PUT"):
+      current = next(iter(self._storage.discover(path)), None)
+      if current is None:
+        return httputils.NOT_FOUND
+      if (
+        not isinstance(current, dav_item.Item)
+        or current.collection is None
+        or not current.href
+      ):
+        return httputils.CONFLICT
+      if current.etag != environ["HTTP_IF_MATCH"]:
+        return httputils.PRECONDITION_FAILED
+      document = current.vobject_item
+      if not complete_task(document, environ["inkcre.completed_at"]):
+        return httputils.CONFLICT
+      collection = current.collection
+      updated, _ = collection.upload(
+        current.href, dav_item.Item(collection=collection, vobject_item=document)
+      )
+      return 204, {"ETag": updated.etag}, None, None
+
   def do_PROPFIND(self, environ, base_prefix, path, user, request_info):
     with self._storage.acquire_lock("r", user):
       return super().do_PROPFIND(environ, base_prefix, path, user, request_info)
@@ -202,9 +260,11 @@ def register_protocol(router: APIRouter) -> None:
     ):
       if name in request.headers:
         environ["HTTP_" + name.upper().replace("-", "_")] = request.headers[name]
+    if request.method == "PATCH":
+      environ["inkcre.completed_at"] = parse_completion(request, body)
     token = writeback_collections.set(
       config.nextcloud_writeback.collections
-      if request.method == "PUT" and config.nextcloud_writeback is not None
+      if request.method in {"PUT", "PATCH"} and config.nextcloud_writeback is not None
       else {}
     )
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
@@ -237,5 +297,5 @@ def register_protocol(router: APIRouter) -> None:
 
   router.add_api_route("", dispatch, methods=METHODS, include_in_schema=False)
   router.add_api_route(
-    "/{dav_path:path}", dispatch, methods=METHODS, include_in_schema=False
+    "/{dav_path:path}", dispatch, methods=[*METHODS, "PATCH"], include_in_schema=False
   )

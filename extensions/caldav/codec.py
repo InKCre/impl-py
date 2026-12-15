@@ -191,13 +191,20 @@ def normalize(text: str) -> str:
 
 
 def task_payload(text: str) -> str | None:
-  """Compare unscheduled tasks without their component revision timestamps."""
+  """Compare tasks without writer metadata or an explicit default calendar scale."""
   document = vobject.readOne(text)
   if document.name != "VCALENDAR" or "method" in document.contents:
     return None
   tasks = components(document)
   if not tasks or any(key is None or key[0] != "VTODO" for key in tasks):
     return None
+  # Keep the stored representation when another writer merely re-exports it.
+  # RFC 5545 §3.7.1 defaults to GREGORIAN. No other scale is interchangeable.
+  for name in ("prodid", "calscale"):
+    fields = document.contents.get(name, ())
+    if len(fields) == 1 and not fields[0].params and not fields[0].group:
+      if name == "prodid" or fields[0].value.upper() == "GREGORIAN":
+        del document.contents[name]
   for task in tasks.values():
     stamps = task.contents.get("dtstamp", ())
     if (
@@ -211,3 +218,35 @@ def task_payload(text: str) -> str | None:
     if len(modified) == 1 and not modified[0].params and not modified[0].group:
       del task.contents["last-modified"]
   return document.serialize(validate=False)
+
+
+def complete_task(document: Any, completed_at: datetime) -> bool:
+  """Apply one explicit completion to the current resource, leaving alarms untouched."""
+  if document.name != "VCALENDAR" or "method" in document.contents:
+    return False
+  primary = [c for c in document.components() if c.name != "VTIMEZONE"]
+  if len(primary) != 1 or primary[0].name != "VTODO":
+    return False
+  task = primary[0]
+  if task.contents.keys() & {
+    "recurrence-id",
+    "rrule",
+    "rdate",
+    "exdate",
+    "exrule",
+    "organizer",
+    "attendee",
+  } or task.getChildValue("status", "NEEDS-ACTION").upper() not in {
+    "NEEDS-ACTION",
+    "IN-PROCESS",
+    "COMPLETED",
+  }:
+    return False
+  for key, value in (
+    ("status", "COMPLETED"),
+    ("percent-complete", "100"),
+    ("completed", completed_at.astimezone(vobject.icalendar.utc)),
+  ):
+    task.contents.pop(key, None)
+    task.add(key).value = value
+  return True
