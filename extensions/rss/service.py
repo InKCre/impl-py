@@ -29,6 +29,19 @@ class EffectiveRunConfig:
   download_enclosures: bool
   target_storage_id: int
 
+  @classmethod
+  def resolve(
+    cls, source: FeedSourceConfig, job: FeedCollectJobConfig
+  ) -> EffectiveRunConfig:
+    def option[T](override: T | None, default: T) -> T:
+      return default if override is None else override
+
+    return cls(
+      fetch_full_text=option(job.fetch_full_text, source.fetch_full_text),
+      download_enclosures=option(job.download_enclosures, source.download_enclosures),
+      target_storage_id=option(job.target_storage_id, source.target_storage_id),
+    )
+
 
 class FeedCollectionService:
   """Execute one bounded collection command for either protocol wrapper."""
@@ -36,29 +49,6 @@ class FeedCollectionService:
   def __init__(self, source_instance_id: int, expected_family: FeedFamily):
     self._source_instance_id = source_instance_id
     self._expected_family = expected_family
-
-  @staticmethod
-  def _effective_run_config(
-    source_config: FeedSourceConfig,
-    job_config: FeedCollectJobConfig,
-  ) -> EffectiveRunConfig:
-    return EffectiveRunConfig(
-      fetch_full_text=(
-        source_config.fetch_full_text
-        if job_config.fetch_full_text is None
-        else job_config.fetch_full_text
-      ),
-      download_enclosures=(
-        source_config.download_enclosures
-        if job_config.download_enclosures is None
-        else job_config.download_enclosures
-      ),
-      target_storage_id=(
-        source_config.target_storage_id
-        if job_config.target_storage_id is None
-        else job_config.target_storage_id
-      ),
-    )
 
   @staticmethod
   def _admit_unidentified_item(
@@ -84,7 +74,7 @@ class FeedCollectionService:
     job_config: FeedCollectJobConfig,
   ) -> FeedSourceState:
     """Collect primary graphs and return state that may advance after success."""
-    effective = self._effective_run_config(source_config, job_config)
+    effective = EffectiveRunConfig.resolve(source_config, job_config)
     request_state = (
       previous_state
       if previous_state.snapshot_configured_url == source_config.feed_url

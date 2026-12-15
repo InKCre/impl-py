@@ -838,3 +838,39 @@ def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosur
 
 def test_atom_family_failure_and_automatic_enclosure_materialization(feed_runtime):
   feed_runtime.run(_exercise_atom_and_failures())
+
+
+@pytest.mark.parametrize("family", ["rss", "atom"])
+def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, family):
+  from extensions.rss.http import HTTPBytesResponse
+  from extensions.rss.schema import FeedSourceState
+
+  url = "https://example.org/subscription"
+  source_id = _create_source(
+    f"extensions.rss.{family}.Source", FeedSourceConfig(feed_url=url)
+  )
+  observed = FeedSourceState(snapshot_configured_url=url, etag='"old"').model_dump(
+    mode="json"
+  )
+  advanced = {
+    **observed,
+    "etag": '"new"',
+    "last_successful_contentful_snapshot_observed_at": "2026-02-01T00:00:00Z",
+  }
+
+  async def delayed_response(request_url, *, options, etag, last_modified):
+    assert request_url == url and etag == observed["etag"]
+    with TestSession() as db, db.begin():
+      db.get_one(SourceModel, source_id).state = advanced
+    return HTTPBytesResponse(304, b"", url, etag, last_modified, None, {})
+
+  try:
+    with TestSession() as db, db.begin():
+      db.get_one(SourceModel, source_id).state = observed
+    with mock.patch("extensions.rss.service.fetch_http_bytes", delayed_response):
+      job = feed_runtime.run(_run_job(source_id))
+    assert job.status == JobStatus.FINISHED and job.state["not_modified"]
+    with TestSession() as db:
+      assert db.get_one(SourceModel, source_id).state == advanced
+  finally:
+    _cleanup({source_id})
