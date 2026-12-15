@@ -783,6 +783,8 @@ def nextcloud(dav, monkeypatch, job_execution):
 
 
 def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextcloud):
+  import httpx
+
   from extensions.caldav.graph import DAVGraph, migrate_legacy_graph
   from extensions.caldav.schema import NextcloudResource
   from inkcre_core.schemas.job import JobStatus
@@ -856,10 +858,7 @@ def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextclo
     intermediate = edit("intermediate")
     final = edit("final")
     assert len(nextcloud.calls) == 1
-    assert nextcloud.run(intermediate).state == {
-      "result": "superseded",
-      "etag": '"after-first"',
-    }
+    assert nextcloud.run(intermediate).state == {"result": "superseded"}
     nextcloud.responses.append((412, None))
     conflict = nextcloud.run(final)
     assert conflict.status == JobStatus.FAILED
@@ -869,10 +868,13 @@ def test_nextcloud_updates_use_original_href_and_chain_strong_etags(dav, nextclo
     assert "SUMMARY:final" in nextcloud.calls[1].content.decode()
     assert "SUMMARY:final" in dav.get(resource).text
 
+    nextcloud.responses.append(
+      lambda _: httpx.Response(200, headers={"ETag": '"independent"'}, content=b"other")
+    )
     blocked = nextcloud.run(edit("local after conflict"))
     assert blocked.status == JobStatus.FAILED
-    assert blocked.state["result"] == "blocked"
-    assert len(nextcloud.calls) == 2
+    assert blocked.state["result"] == "conflict"
+    assert [request.method for request in nextcloud.calls] == ["PUT", "PUT", "GET"]
     count = len(nextcloud.jobs())
     assert dav.delete(
       resource, headers={"If-Match": dav.get(resource).headers["etag"]}
@@ -974,6 +976,317 @@ def test_nextcloud_missing_put_etag_requires_verified_readback(dav, nextcloud):
     assert failed.status == JobStatus.FAILED
     assert failed.state["result"] == "missing_etag"
     assert nextcloud.calls[2].headers["if-match"] == '"verified"'
+  finally:
+    dav.delete(path)
+
+
+def edit_nextcloud(dav, nextcloud, resource, summary):
+  current = dav.get(resource)
+  headers = (
+    {"If-Match": current.headers["etag"]} if current.is_success else {"If-None-Match": "*"}
+  )
+  content = calendar(summary).replace(
+    "UID:inkcre-roundtrip", f"UID:{resource.rsplit('/', 1)[-1]}"
+  )
+  updated = dav.put(resource, content=content, headers=headers)
+  assert updated.is_success, updated.text
+  return nextcloud.jobs()[0]
+
+
+@pytest.mark.parametrize("put_landed", [False, True])
+def test_nextcloud_recovers_latest_edited_version(dav, nextcloud, put_landed):
+  import httpx
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "recovery.ics"
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+
+    def failed_put(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == '"initial"'
+      if put_landed:
+        raise httpx.ReadTimeout("injected lost response")
+      raise httpx.ConnectError("injected before send")
+
+    uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
+    nextcloud.responses.append(failed_put)
+    assert nextcloud.run(uncertain).state["result"] == "transport_error"
+    uncertain_request = nextcloud.calls[-1]
+    if put_landed:
+      previous_etag, previous_content = '"uncertain"', uncertain_request.content
+    else:
+      previous_etag, previous_content = '"initial"', nextcloud.calls[0].content
+
+    def read_remote(request):
+      assert request.method == "GET"
+      assert request.url == uncertain_request.url
+      return httpx.Response(200, headers={"ETag": previous_etag}, content=previous_content)
+
+    def guarded_put(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == previous_etag
+      assert b"SUMMARY:latest" in request.content
+      return httpx.Response(204, headers={"ETag": '"latest"'})
+
+    skipped = edit_nextcloud(dav, nextcloud, resource, "superseded")
+    latest = edit_nextcloud(dav, nextcloud, resource, "latest")
+    assert nextcloud.run(skipped).state == {"result": "superseded"}
+    nextcloud.responses.extend([read_remote, guarded_put])
+    assert nextcloud.run(latest).state == {"result": "applied", "etag": '"latest"'}
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET", "PUT"]
+
+    later = edit_nextcloud(dav, nextcloud, resource, "later")
+    nextcloud.responses.append((204, '"later"'))
+    assert nextcloud.run(later).state["result"] == "applied"
+    assert nextcloud.calls[-1].headers["if-match"] == '"latest"'
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("remote", ["independent", "weak_etag", "removed", "race"])
+def test_nextcloud_recovery_requires_a_safe_remote_version(dav, nextcloud, remote):
+  import httpx
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "conflict.ics"
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+    initial_body = nextcloud.calls[-1].content
+
+    def lost_response(_):
+      raise httpx.ReadTimeout("injected lost response")
+
+    uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
+    nextcloud.responses.append(lost_response)
+    assert nextcloud.run(uncertain).state["result"] == "transport_error"
+
+    def read_remote(request):
+      assert request.method == "GET"
+      if remote == "independent":
+        return httpx.Response(
+          200, headers={"ETag": '"someone-else"'}, content=calendar("independent")
+        )
+      if remote == "weak_etag":
+        return httpx.Response(200, headers={"ETag": 'W/"initial"'}, content=initial_body)
+      if remote == "removed":
+        return httpx.Response(404)
+      return httpx.Response(200, headers={"ETag": '"initial"'}, content=initial_body)
+
+    latest = edit_nextcloud(dav, nextcloud, resource, "latest")
+    nextcloud.responses.append(read_remote)
+    if remote == "race":
+
+      def lost_precondition(request):
+        assert request.method == "PUT"
+        assert request.headers["if-match"] == '"initial"'
+        return httpx.Response(412)
+
+      nextcloud.responses.append(lost_precondition)
+    failed = nextcloud.run(latest)
+    assert failed.state["result"] == (
+      "recovery_unverified" if remote == "weak_etag" else "conflict"
+    )
+    assert (
+      failed.state.get("reason")
+      == {
+        "independent": "unexpected_remote_version",
+        "weak_etag": "missing_strong_etag",
+        "removed": "remote_missing",
+        "race": None,
+      }[remote]
+    )
+    assert [call.method for call in nextcloud.calls[2:]] == (
+      ["GET", "PUT"] if remote == "race" else ["GET"]
+    )
+    assert "SUMMARY:latest" in dav.get(resource).text
+
+    unrelated = edit_nextcloud(dav, nextcloud, path + "unrelated.ics", "unrelated")
+    nextcloud.responses.append((201, '"unrelated"'))
+    assert nextcloud.run(unrelated).state["result"] == "applied"
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("legacy_blocked", [False, True])
+def test_nextcloud_operator_retry_preserves_history_and_avoids_duplicate_put(
+  dav, nextcloud, monkeypatch, legacy_blocked
+):
+  import httpx
+
+  from extensions.caldav.writeback import NextcloudWriteback, retry_writeback
+  from inkcre_core.schemas.job import JobModel
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  local = path.removeprefix("/caldav/").strip("/")
+  resource = path + "imported.ics"
+  assert dav.portal is not None
+  try:
+    initial_content = calendar("original").replace(
+      "UID:inkcre-roundtrip", "UID:imported.ics"
+    )
+    assert dav.put(
+      resource, content=initial_content, headers={"If-None-Match": "*"}
+    ).is_success
+    from extensions.caldav.graph import DAVGraph
+    from extensions.caldav.schema import NextcloudResource
+
+    async def seed_imported_binding():
+      async with graph_uow() as uow:
+        graph = DAVGraph(uow)
+        await graph.load()
+        block_id = graph.collections[local].items["imported.ics"].block_id
+        assert block_id is not None
+        block = await uow.blocks.get(block_id)
+        assert block is not None
+        envelope = GraphContent.model_validate_json(block.content)
+        envelope.nextcloud = NextcloudResource(
+          collection_url=nextcloud.remote,
+          collection_path=local,
+          href="imported.ics",
+          etag='"imported"',
+        )
+        await uow.blocks.edit_block(
+          block_id, content=envelope.model_dump_json(exclude_none=True)
+        )
+
+    dav.portal.call(seed_imported_binding)
+    nextcloud.configure(local)
+
+    def lost_response(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == '"imported"'
+      raise httpx.ReadTimeout("injected lost response")
+
+    initial = edit_nextcloud(dav, nextcloud, resource, "uncertain")
+    nextcloud.responses.append(lost_response)
+    failed = nextcloud.run(initial)
+    assert failed.state["result"] == "transport_error"
+    assert initial.parameters["predecessor_id"] is None
+    assert initial.id is not None
+
+    # Older workers kept no base validator and blocked every successor.
+    with TestSession() as session:
+      row = session.get(JobModel, initial.id)
+      assert row is not None
+      row.state = {key: value for key, value in row.state.items() if key != "base_etag"}
+      session.commit()
+
+    previous = initial
+    if legacy_blocked:
+
+      async def old_worker(job, _parameters, _etag):
+        job.state = {"result": "blocked"}
+        raise ValueError("Previous Nextcloud writeback requires reconciliation")
+
+      with monkeypatch.context() as old:
+        old.setattr(NextcloudWriteback, "predecessor_version", old_worker)
+        for summary in ("previously blocked", "latest blocked"):
+          previous = edit_nextcloud(dav, nextcloud, resource, summary)
+          assert nextcloud.run(previous).state["result"] == "blocked"
+
+    assert previous.id is not None
+    replay = dav.portal.call(retry_writeback, previous.id)
+    assert replay is not None
+    assert dav.portal.call(retry_writeback, previous.id) is None
+    retry = nextcloud.jobs()[0]
+    assert retry.id == replay
+    assert retry.parameters["predecessor_id"] == previous.id
+
+    def read_remote(request):
+      assert request.method == "GET"
+      observed = initial_content.encode() if legacy_blocked else nextcloud.calls[0].content
+      etag = '"imported"' if legacy_blocked else '"uncertain"'
+      return httpx.Response(200, headers={"ETag": etag}, content=observed)
+
+    def write_latest(request):
+      assert request.method == "PUT"
+      assert request.headers["if-match"] == '"imported"'
+      assert b"SUMMARY:latest blocked" in request.content
+      return httpx.Response(204, headers={"ETag": '"latest"'})
+
+    nextcloud.responses.append(read_remote)
+    if legacy_blocked:
+      nextcloud.responses.append(write_latest)
+    assert nextcloud.run(retry).state == {
+      "result": "applied",
+      "etag": '"latest"' if legacy_blocked else '"uncertain"',
+    }
+    assert dav.portal.call(retry_writeback, previous.id) is None
+    assert dav.portal.call(retry_writeback, replay) is None
+    assert [call.method for call in nextcloud.calls] == (
+      ["PUT", "GET", "PUT"] if legacy_blocked else ["PUT", "GET"]
+    )
+    history = {job.id: job.state["result"] for job in nextcloud.jobs() if job.state}
+    assert history[initial.id] == "transport_error"
+    if legacy_blocked:
+      assert history[previous.id] == "blocked"
+  finally:
+    dav.delete(path)
+
+
+def test_nextcloud_recognizes_manually_resolved_legacy_conflict(
+  dav, nextcloud, monkeypatch
+):
+  import httpx
+
+  from extensions.caldav.writeback import NextcloudWriteback, retry_writeback
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "reconciled.ics"
+  assert dav.portal is not None
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+
+    conflict = edit_nextcloud(dav, nextcloud, resource, "conflict")
+    nextcloud.responses.append((412, None))
+    assert nextcloud.run(conflict).state["result"] == "conflict"
+
+    async def old_worker(job, _parameters, _etag):
+      job.state = {"result": "blocked"}
+      raise ValueError("Previous Nextcloud writeback requires reconciliation")
+
+    with monkeypatch.context() as old:
+      old.setattr(NextcloudWriteback, "predecessor_version", old_worker)
+      blocked = edit_nextcloud(dav, nextcloud, resource, "latest")
+      assert nextcloud.run(blocked).state["result"] == "blocked"
+    assert blocked.id is not None
+    failed_replay = dav.portal.call(retry_writeback, blocked.id)
+    assert failed_replay is not None
+    nextcloud.responses.append(
+      lambda _: httpx.Response(
+        200, headers={"ETag": '"initial"'}, content=nextcloud.calls[0].content
+      )
+    )
+    assert nextcloud.run(nextcloud.jobs()[0]).state["result"] == "conflict"
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET"]
+
+    replay = dav.portal.call(retry_writeback, failed_replay)
+    assert replay is not None
+    resolved = dav.get(resource).content
+    nextcloud.responses.append(
+      lambda _: httpx.Response(200, headers={"ETag": '"resolved"'}, content=resolved)
+    )
+    assert nextcloud.run(nextcloud.jobs()[0]).state == {
+      "result": "applied",
+      "etag": '"resolved"',
+    }
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET", "GET"]
+
+    later = edit_nextcloud(dav, nextcloud, resource, "later")
+    nextcloud.responses.append((204, '"later"'))
+    assert nextcloud.run(later).state["result"] == "applied"
+    assert nextcloud.calls[-1].headers["if-match"] == '"resolved"'
   finally:
     dav.delete(path)
 
