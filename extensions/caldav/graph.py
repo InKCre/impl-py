@@ -351,6 +351,23 @@ class DAVGraph:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return sha256(encoded).hexdigest()
 
+  async def member_fingerprints(self, collection: Collection) -> dict[str, bytes]:
+    assert collection.block_id is not None
+    rows = await self.uow.relations.publication_member_digests(
+      collection.block_id,
+      membership=MEMBER,
+      property_prefix=PROPERTY_PREFIX,
+      projected_resolvers=(CALENDAR, CONTACT),
+      ignored_content_keys=("nextcloud",),
+      member_field=(RESOURCE_RESOLVERS, "href"),
+    )
+    fingerprints = {}
+    for href, digest in rows:
+      if href is None or href in fingerprints:
+        raise RuntimeError("DAV published resources must have one member per href")
+      fingerprints[href] = digest
+    return fingerprints
+
   async def save(self) -> None:
     if self.put_resource is not None:
       await self._save_resource_put(*self.put_resource)

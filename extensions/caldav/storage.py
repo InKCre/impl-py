@@ -72,10 +72,49 @@ class CollectionExportCache:
         self._size -= getsizeof(old_etag) + getsizeof(old_text)
 
 
+class SyncHistory:
+  """Keep bounded snapshots of recently advertised collection tokens."""
+
+  max_bytes = 16 * 1024 * 1024
+  max_entries = 128
+
+  def __init__(self):
+    self._lock = threading.Lock()
+    self._snapshots: OrderedDict[tuple[int, str, str], tuple[dict[str, bytes], int]] = (
+      OrderedDict()
+    )
+    self._size = 0
+
+  def get(self, key: tuple[int, str, str]) -> dict[str, bytes] | None:
+    with self._lock:
+      entry = self._snapshots.get(key)
+      if entry is None:
+        return None
+      self._snapshots.move_to_end(key)
+      return entry[0]
+
+  def remember(self, key: tuple[int, str, str], members: dict[str, bytes]) -> None:
+    size = getsizeof(members) + sum(
+      getsizeof(href) + getsizeof(fingerprint) for href, fingerprint in members.items()
+    )
+    if size > self.max_bytes:
+      return
+    with self._lock:
+      if key in self._snapshots:
+        self._snapshots.move_to_end(key)
+        return
+      self._snapshots[key] = members, size
+      self._size += size
+      while self._size > self.max_bytes or len(self._snapshots) > self.max_entries:
+        _, (_, evicted_size) = self._snapshots.popitem(last=False)
+        self._size -= evicted_size
+
+
 class DAVCollection(storage.BaseCollection):
   def __init__(self, store: "Storage", value: Collection):
     self.graph = store.graph
     self.exports = store.exports
+    self.sync_history = store.sync_history
     self.value = value
 
   def serialize(self, vcf_to_ics: bool = False, ShareActions: dict | None = None) -> str:
@@ -194,16 +233,29 @@ class DAVCollection(storage.BaseCollection):
         del self.graph.collections[path]
 
   def sync(self, old_token: str = "") -> tuple[str, Iterable[str]]:
+    assert self.value.block_id is not None
+    scope = (self.value.block_id, self.path)
     token = "https://inkcre.dev/caldav/sync/v2/" + self.etag.strip('"')
+    previous = None
     if old_token and old_token != token:
-      raise ValueError("DAV sync token expired")
+      previous = self.sync_history.get((*scope, old_token))
+      if previous is None:
+        raise ValueError("DAV sync token expired")
 
-    def hrefs():
-      for item in self.get_all():
-        assert item.href is not None
-        yield item.href
+    # PROPFIND advertises the same token as REPORT. Record its baseline in the
+    # request's read snapshot even when the caller only wants the token.
+    key = (*scope, token)
+    current = self.sync_history.get(key)
+    if current is None:
+      current = anyio.from_thread.run(self.graph.member_fingerprints, self.value)
+      self.sync_history.remember(key, current)
 
-    return token, () if old_token else hrefs()
+    if previous is not None:
+      changed = current.keys() | previous.keys()
+      return token, sorted(
+        href for href in changed if current.get(href) != previous.get(href)
+      )
+    return token, () if old_token else current
 
 
 class Storage(storage.BaseStorage):
@@ -214,6 +266,7 @@ class Storage(storage.BaseStorage):
     super().__init__(configuration)
     self._local = threading.local()
     self.exports = CollectionExportCache()
+    self.sync_history = SyncHistory()
 
   @property
   def graph(self) -> DAVGraph:

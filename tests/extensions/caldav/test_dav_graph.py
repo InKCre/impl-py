@@ -129,6 +129,106 @@ def collection_token(dav, path):
   return token
 
 
+def sync_report(dav, path, token=""):
+  return dav.request(
+    "REPORT",
+    path,
+    content=(
+      '<D:sync-collection xmlns:D="DAV:">'
+      f"<D:sync-token>{token}</D:sync-token>"
+      "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+      "</D:sync-collection>"
+    ),
+  )
+
+
+def test_sync_follows_external_property_edit_and_preserves_prior_tokens(dav):
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from sqlmodel import select
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  first = path + "first.ics"
+  last = path + "last.ics"
+  unchanged = path + "unchanged.ics"
+  link = f"https://original.invalid/{uuid4().hex}"
+
+  def create(resource, summary):
+    text = calendar(summary).replace("UID:inkcre-roundtrip", f"UID:{uuid4().hex}")
+    if resource == first:
+      text = text.replace("X-INKCRE-TEST:preserved", f"URL:{link}")
+    return dav.put(resource, content=text, headers={"If-None-Match": "*"})
+
+  try:
+    for resource in (first, unchanged):
+      created = create(resource, "original")
+      assert created.status_code == 201, created.text
+    original_token = collection_token(dav, path)
+    with TestSession() as session, session.begin():
+      value = session.exec(
+        select(BlockModel).where(
+          BlockModel.resolver == "core.text.v1", BlockModel.content == link
+        )
+      ).one()
+      value.content = "https://updated.invalid/"
+      session.add(value)
+
+    edited = sync_report(dav, path, original_token)
+    assert edited.status_code == 207, edited.text
+    edited_document = ET.fromstring(edited.content)
+    edited_token = edited_document.findtext("{DAV:}sync-token")
+    assert edited_token and edited_token != original_token
+    assert [node.text for node in edited_document.findall(".//{DAV:}href")] == [first]
+    assert edited_document.findtext(".//{DAV:}getetag") == dav.get(first).headers["etag"]
+
+    created = create(last, "new")
+    assert created.status_code == 201, created.text
+    for token, expected in ((edited_token, {last}), (original_token, {first, last})):
+      reply = sync_report(dav, path, token)
+      assert reply.status_code == 207, reply.text
+      document = ET.fromstring(reply.content)
+      assert {node.text for node in document.findall(".//{DAV:}href")} == expected
+      current = document.findtext("{DAV:}sync-token")
+      assert current and current not in (original_token, edited_token)
+  finally:
+    dav.delete(path)
+
+
+def test_sync_with_evicted_history_requests_new_baseline(dav, monkeypatch):
+  from extensions.caldav.storage import SyncHistory
+
+  monkeypatch.setattr(SyncHistory, "max_entries", 1)
+  path, other = create_calendar(dav), create_calendar(dav)
+  resource = path + "new.ics"
+  try:
+    old_token = collection_token(dav, path)
+    put = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+    assert put.status_code == 201
+    current_token = collection_token(dav, path)
+    assert old_token != current_token
+
+    stale = sync_report(dav, path, old_token)
+    assert stale.status_code == 403 and "valid-sync-token" in stale.text
+    initial = sync_report(dav, path)
+    assert initial.status_code == 207, initial.text
+    document = ET.fromstring(initial.content)
+    assert document.findtext("{DAV:}sync-token") == current_token
+    assert document.findtext(".//{DAV:}href") == resource
+    assert document.findtext(".//{DAV:}getetag") == put.headers["etag"]
+
+    collection_token(dav, other)  # Evict even the current token for the test path.
+    same = sync_report(dav, path, current_token)
+    assert same.status_code == 207, same.text
+    assert not ET.fromstring(same.content).findall("{DAV:}response")
+    assert dav.delete(resource, headers={"If-Match": put.headers["etag"]}).is_success
+    after_delete = sync_report(dav, path, current_token)
+    assert after_delete.status_code == 207, after_delete.text
+    assert ET.fromstring(after_delete.content).findtext(".//{DAV:}href") == resource
+  finally:
+    dav.delete(path)
+    dav.delete(other)
+
+
 def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypatch):
   from extensions.caldav.graph import DAVGraph
   from inkcre_core.persistence.info_base.repository import RelationRepository
@@ -377,8 +477,12 @@ def test_native_roundtrip_graph_conflicts_and_sync_recovery(dav):
     assert dav.delete(
       resource, headers={"If-Match": dav.get(resource).headers["etag"]}
     ).is_success
-    expired = dav.request("REPORT", path, content=same_report)
-    assert expired.status_code == 403 and "valid-sync-token" in expired.text
+    delta = dav.request("REPORT", path, content=same_report)
+    assert delta.status_code == 207, delta.text
+    document = ET.fromstring(delta.content)
+    assert document.findtext("{DAV:}sync-token") != token
+    assert document.findtext(".//{DAV:}href") == resource
+    assert document.findtext(".//{DAV:}status") == "HTTP/1.1 404 Not Found"
     rescan = dav.request("PROPFIND", path, headers={"Depth": "1"})
     assert "event.ics" not in rescan.text
     assert dav.get(resource).status_code == 404
@@ -910,18 +1014,6 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
   destination_item = destination + "same.ics"
   unrelated_item = unrelated + "same.ics"
 
-  def sync(path, token=""):
-    return dav.request(
-      "REPORT",
-      path,
-      content=(
-        '<D:sync-collection xmlns:D="DAV:">'
-        f"<D:sync-token>{token}</D:sync-token>"
-        "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
-        "</D:sync-collection>"
-      ),
-    )
-
   try:
     for path, summary in (
       (source_item, "moving"),
@@ -932,7 +1024,7 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
       assert response.status_code == 201, response.text
     token_by_path = {}
     for path in (source, destination, unrelated):
-      initial = sync(path)
+      initial = sync_report(dav, path)
       assert initial.status_code == 207, initial.text
       token_by_path[path] = ET.fromstring(initial.content).findtext("{DAV:}sync-token")
       assert token_by_path[path]
@@ -951,10 +1043,19 @@ def test_reports_and_sync_follow_cross_collection_move(dav):
     assert dav.get(destination_item).headers["etag"] == etag
     assert "unrelated" in dav.get(unrelated_item).text
 
-    for path in (source, destination):
-      stale = sync(path, token_by_path[path])
-      assert stale.status_code == 403 and "valid-sync-token" in stale.text
-    unchanged = sync(unrelated, token_by_path[unrelated])
+    removed = sync_report(dav, source, token_by_path[source])
+    assert removed.status_code == 207, removed.text
+    removed_document = ET.fromstring(removed.content)
+    assert removed_document.findtext(".//{DAV:}href") == source_item
+    assert removed_document.findtext(".//{DAV:}status") == "HTTP/1.1 404 Not Found"
+    replaced = sync_report(dav, destination, token_by_path[destination])
+    assert replaced.status_code == 207, replaced.text
+    replaced_document = ET.fromstring(replaced.content)
+    assert replaced_document.findtext(".//{DAV:}href") == destination_item
+    assert replaced_document.findtext(".//{DAV:}getetag") == etag
+    foreign = sync_report(dav, destination, token_by_path[source])
+    assert foreign.status_code == 403 and "valid-sync-token" in foreign.text
+    unchanged = sync_report(dav, unrelated, token_by_path[unrelated])
     assert unchanged.status_code == 207
     assert not ET.fromstring(unchanged.content).findall("{DAV:}response")
 
