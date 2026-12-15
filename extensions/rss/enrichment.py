@@ -12,7 +12,7 @@ from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.storage import StorageManager
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
-from app.schemas.info_base.block import BlockForm
+from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
 
 from .http import HTTPFetchOptions, fetch_http_bytes
@@ -46,31 +46,40 @@ class FullTextResult:
   status: Literal["created", "existing", "updated", "unavailable"]
 
 
-async def _one_outgoing_relation(
-  block_id: int,
-  content: str,
-  uow: SourceUnitOfWork,
-) -> RelationModel | None:
-  relations = await uow.graph.relations.get(block_id, include_in=False, content=content)
-  if len(relations) > 1:
+async def _outgoing_block(
+  block_id: int, content: str, uow: SourceUnitOfWork, *, missing: str
+) -> BlockModel | None:
+  relations = uow.graph.relations
+  if hasattr(relations, "outgoing_targets"):
+    rows = await relations.outgoing_targets(block_id, content)
+  else:
+    rows = await relations.get(block_id, include_in=False, content=content)
+  if len(rows) > 1:
     raise FeedGraphIntegrityError(
       f"block {block_id} has more than one {content!r} relation"
     )
-  return relations[0] if relations else None
+  if not rows:
+    return None
+  target = rows[0]
+  if isinstance(target, RelationModel):  # Older hosts return the edge alone.
+    target = await uow.graph.blocks.get(target.to_)
+  if target is None:
+    raise FeedGraphIntegrityError(missing)
+  return target
 
 
 async def _source_config_for_item(
   item_block_id: int,
   uow: SourceUnitOfWork,
 ) -> FeedSourceConfig:
-  feed_relation = await _one_outgoing_relation(item_block_id, FEED_RELATION, uow)
-  if feed_relation is None:
+  invalid_feed = f"feed item {item_block_id} references an invalid feed root"
+  feed_block = await _outgoing_block(
+    item_block_id, FEED_RELATION, uow, missing=invalid_feed
+  )
+  if feed_block is None:
     raise FeedGraphIntegrityError(f"feed item {item_block_id} has no feed relation")
-  feed_block = await uow.graph.blocks.get(feed_relation.to_)
-  if feed_block is None or feed_block.resolver != FEED_RESOLVER_ID:
-    raise FeedGraphIntegrityError(
-      f"feed item {item_block_id} references an invalid feed root"
-    )
+  if feed_block.resolver != FEED_RESOLVER_ID:
+    raise FeedGraphIntegrityError(invalid_feed)
   feed = CanonicalFeed.model_validate_json(feed_block.content)
   source = await uow.sources.get(feed.source_instance_id)
   if source is None:
@@ -124,13 +133,16 @@ class FullTextEnrichmentService:
       if item_block is None or item_block.resolver != FEED_ITEM_RESOLVER_ID:
         raise LookupError(f"feed item block {item_block_id} not found")
       item = CanonicalFeedItem.model_validate_json(item_block.content)
-      existing_relation = await _one_outgoing_relation(
-        item_block_id,
-        FULL_TEXT_RELATION,
-        uow,
+      # A cache hit needs only the ID, not the full article.
+      links = await uow.graph.relations.get(
+        item_block_id, include_in=False, content=FULL_TEXT_RELATION
       )
-      if existing_relation is not None and not refresh:
-        return FullTextResult(item_block_id, existing_relation.to_, "existing")
+      if len(links) > 1:
+        raise FeedGraphIntegrityError(
+          f"block {item_block_id} has more than one {FULL_TEXT_RELATION!r} relation"
+        )
+      if links and not refresh:
+        return FullTextResult(item_block_id, links[0].to_, "existing")
       source_config = await _source_config_for_item(item_block_id, uow)
 
     if require_enabled and not source_config.fetch_full_text:
@@ -155,17 +167,13 @@ class FullTextEnrichmentService:
         raise FeedGraphIntegrityError(
           f"block {item_block_id} no longer has its expected resolver"
         )
-      relation = await _one_outgoing_relation(
-        item_block_id,
-        FULL_TEXT_RELATION,
-        uow,
+      invalid_text = f"full_text relation from item {item_block_id} targets invalid content"
+      content_block = await _outgoing_block(
+        item_block_id, FULL_TEXT_RELATION, uow, missing=invalid_text
       )
-      if relation is not None:
-        content_block = await uow.graph.blocks.get(relation.to_)
-        if content_block is None or content_block.resolver != "core.text.v1":
-          raise FeedGraphIntegrityError(
-            f"full_text relation from item {item_block_id} targets invalid content"
-          )
+      if content_block is not None:
+        if content_block.resolver != "core.text.v1":
+          raise FeedGraphIntegrityError(invalid_text)
         if refresh and content_block.content != text:
           content_block.content = text
           await uow.graph.blocks.save(content_block)
@@ -209,16 +217,16 @@ class EnclosureMaterializationService:
   async def _existing_content(
     enclosure_block_id: int, uow: SourceUnitOfWork
   ) -> MaterializationResult | None:
-    existing = await _one_outgoing_relation(enclosure_block_id, CONTENT_RELATION, uow)
-    if existing is None:
-      return None
-    child = await uow.graph.blocks.get(existing.to_)
+    child = await _outgoing_block(
+      enclosure_block_id,
+      CONTENT_RELATION,
+      uow,
+      missing=f"enclosure {enclosure_block_id} content child is missing",
+    )
     if child is None:
-      raise FeedGraphIntegrityError(
-        f"enclosure {enclosure_block_id} content child is missing"
-      )
+      return None
     return MaterializationResult(
-      enclosure_block_id, existing.to_, "existing", child.resolver
+      enclosure_block_id, persisted_id(child), "existing", child.resolver
     )
 
   @classmethod

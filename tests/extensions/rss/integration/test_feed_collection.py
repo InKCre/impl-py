@@ -37,6 +37,7 @@ from extensions.rss.api import register_api
 from extensions.rss.reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
+  ENCLOSURE_RESOLVER_ID,
   FEED_RELATION,
   FEED_RESOLVER_ID,
   FULL_TEXT_RELATION,
@@ -752,16 +753,69 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
       replay(first)
     with TestSession() as db, db.begin():
       db.delete(db.get_one(BlockModel, second_id))
-      seed_relation(first_id, feed_id, FEED_RELATION, db)
+      duplicate = seed_relation(first_id, feed_id, FEED_RELATION, db)
     with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
+      replay(first)
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        sqlmodel.update(RelationModel)
+        .where(sqlmodel.col(RelationModel.id) == duplicate.id)
+        .values(from_=None)
+      )
+    with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
       replay(first)
   finally:
     event.remove(BlockModel, "load", record_load)
     with TestSession() as db, db.begin():
       links = read_relations(feed_id, include_out=False, db_session=db)
-      for source in {link.from_ for link in links}:
+      for source in {link.from_ for link in links if link.from_ is not None}:
         db.delete(db.get_one(BlockModel, source))
       db.delete(db.get_one(BlockModel, feed_id))
+
+
+def test_materialize_preserves_missing_targets_and_per_item_results(
+  async_runner, sql_reads
+):
+  Extension._init_resolvers()
+  api = fastapi.FastAPI()
+  register_api(api.router)
+  content = CanonicalEnclosure(
+    family="rss", url="https://example.org/file"
+  ).model_dump_json()
+  form = BlockForm(resolver=ENCLOSURE_RESOLVER_ID, content=content)
+  valid, broken = seed_block(form), seed_block(form)
+  child = seed_block(BlockForm(resolver="core.file.v1", content="file"))
+  assert valid.id is not None and broken.id is not None and child.id is not None
+
+  async def materialize():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=api), base_url="http://test"
+    ) as client:
+      return await client.post(
+        "/enclosures/materialize",
+        json={"enclosure_block_ids": [valid.id, broken.id, valid.id]},
+      )
+
+  try:
+    seed_relation(valid.id, child.id, CONTENT_RELATION)
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        sqlmodel.insert(RelationModel).values(
+          from_=broken.id, to_=None, content=CONTENT_RELATION
+        )
+      )
+    sql_reads.clear()
+    rows = async_runner.run(materialize()).json()["results"]
+    assert [row["status"] for row in rows] == ["existing", "failed", "existing"]
+    assert rows[0] == rows[2] and rows[0]["content_block_id"] == child.id
+    assert rows[1]["error"] == f"enclosure {broken.id} content child is missing"
+    assert 0 < len(sql_reads) <= 9
+    seed_relation(broken.id, child.id, CONTENT_RELATION)
+    assert "more than one" in async_runner.run(materialize()).json()["results"][1]["error"]
+  finally:
+    with TestSession() as db, db.begin():
+      for block in (valid, broken, child):
+        db.delete(block)
 
 
 @pytest.fixture

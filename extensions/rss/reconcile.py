@@ -106,12 +106,14 @@ class FeedGraphReconciler:
       return None
 
     # Membership can change between item commits. Skip only validated non-matches.
+    candidates: list[tuple[int | None, int | None]]
     if by_digest and hasattr(uow.relations, "incoming_source_digests"):
       revisions = await uow.relations.incoming_source_digests(feed_block_id, FEED_RELATION)
       candidates = [
         (link, source)
         for link, source, resolver, digest in revisions
         if resolver != FEED_ITEM_RESOLVER_ID
+        or digest is None
         or digest not in by_digest
         or by_digest[digest].identity == identity
       ]
@@ -121,7 +123,8 @@ class FeedGraphReconciler:
       )
       candidates = [(r.id, r.from_) for r in relations]
 
-    blocks = {b.id: b for b in await uow.blocks.get_many({src for _, src in candidates})}
+    sources = {source for _, source in candidates if source is not None}
+    blocks = {b.id: b for b in await uow.blocks.get_many(sources)}
     matches: list[tuple[BlockModel, ItemMetadata]] = []
     for link, source in candidates:
       block = blocks.get(source)
