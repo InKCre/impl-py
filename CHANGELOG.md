@@ -4,6 +4,32 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.19.0 - 2026-12-15
+
+### Added
+
+- 向 CalDAV 扩展提供按资源投影的图谱指纹，支持同步差量读取。 (#caldav-member-digests)
+- Core Host 0.3.13 支持按入边来源分页，以及按内嵌资料的时间和 ID 选取候选页。扩展仍负责解释业务字段与历史格式。 (#graph-pagination)
+
+### Changed
+
+- Agent 按当前可用能力复用工具参数模型。同批 Resolver 调用合并读取 Block，逐项隔离内容缓存。已打开线程保留原有工具说明，执行时仍检查当前权限。 (#agent-binding)
+- 在元数据日志模式保留 CalDAV 任务的变化类别、冲突版本和完成时间，用于对照客户端提交与服务端版本。 (#caldav-task-observation)
+- 统一 SDK 的事务管理、游标分页、行锁和目录写入，保留图服务的调用签名与 HTTP 接口。 (#data-access)
+- 统一数据库角色授权与就绪检查中的权限规则，合并 Job 和检索的重复查询构造，保留原有事务与排序行为。 (#database-queries)
+- 内置 Job 的参数模型、描述和默认超时由 SDK 统一提供，数据库初始化与在线服务共用同一份定义。保留原有任务类型、参数格式及第三方扩展的注册方式。 (#job-contracts)
+- MCP 批量调用 Resolver 和跨来源检索时合并 Block 查询，保留逐项结果、错误隔离和资源链接的实时回读。 (#mcp-reads)
+- 增加 Memos v1 分页索引。迁移按现有笔记内容构建索引，期间对 blocks 的写入会等待。不会改写原文，其他格式仍由扩展解码。 (#memo-key-index)
+- 允许查询无指定出边的内容块时显式传入 `limit=None`。Memos 借此在数据库排除评论，保留按笔记时间分页的语义。 (#memos-queries)
+- HTTP、MCP 和 Agent 按已加载的 Resolver 类复用本地读取方法的参数模型和说明。外部读取仍按具体来源和当前启用状态发现。 (#resolver-contracts)
+- 精简图路径搜索、自动整理、检索和 AI 消息转换，共用 SDK 实现并保留旧导入路径。 (#simplify-runtime)
+
+### Fixed
+
+- 停用扩展后，本机停止接收该扩展的新采集、回填和来源搜索，已接纳的工作可以收尾。保留已验证的第一方历史资料读取路径。修复重复选择丢失配置 Schema 和多个 Peer 并发修改配置时的覆盖问题。启动准备未改写环境时省去一次重启。 (#extension-host)
+- 词法维护先提交已有材料的索引，再补齐媒体文字。自动扫描不会调用模型，也不会让后续显式或计划维护遗漏待处理的媒体。 (#lexical-media-progress)
+
+
 ## 0.18.1 - 2026-12-14
 
 ### Changed
