@@ -87,6 +87,10 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     sqlalchemy.select(
       sqlmodel.col(BlockModel.id).label("id"),
       _sha256_text(sqlalchemy.cast(revision, sqlalchemy.Text)).label("digest"),
+      sqlalchemy.or_(
+        sqlmodel.col(BlockModel.storage).is_(None),
+        (sqlmodel.col(StorageModel.type) == "postgresql_binary").is_(True),
+      ).label("snapshot_backed"),
     )
     .select_from(BlockModel)
     .outerjoin(
@@ -95,6 +99,85 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     .outerjoin(StorageBlobModel, sqlmodel.col(StorageBlobModel.id) == blob_id)
     .where(sqlmodel.col(BlockModel.id).in_(block_ids))
     .cte("publication_block_digests")
+  )
+
+
+def _publication_dependencies(
+  collection_ids: typing.Collection[BlockID],
+  membership: str,
+  property_prefix: str,
+  projected_resolvers: typing.Collection[str],
+  ignored_content_keys: typing.Collection[str],
+):
+  requested = sqlalchemy.select(
+    sqlalchemy.func.unnest(
+      sqlalchemy.literal(list(set(collection_ids)), type_=ARRAY(sqlalchemy.Integer()))
+    ).label("id")
+  ).cte("publication_collections")
+  members = (
+    sqlalchemy.select(
+      sqlmodel.col(RelationModel.from_).label("collection_id"),
+      sqlmodel.col(RelationModel.to_).label("block_id"),
+      sqlmodel.col(RelationModel.id).label("relation_id"),
+    )
+    .where(
+      sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(requested.c.id)),
+      sqlmodel.col(RelationModel.content) == membership,
+    )
+    .cte("publication_members")
+  )
+  properties = (
+    sqlalchemy.select(
+      sqlmodel.col(RelationModel.from_).label("member_id"),
+      sqlmodel.col(RelationModel.to_).label("target_id"),
+      sqlmodel.col(RelationModel.id).label("relation_id"),
+      sqlmodel.col(RelationModel.content).label("content"),
+    )
+    .where(
+      sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(members.c.block_id)),
+      sqlmodel.col(RelationModel.content).startswith(property_prefix, autoescape=True),
+    )
+    .cte("publication_properties")
+  )
+  block_ids = sqlalchemy.select(members.c.block_id).union(
+    sqlalchemy.select(properties.c.target_id)
+  )
+  blocks = _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys)
+  edge = sqlalchemy.func.jsonb_build_array(
+    properties.c.member_id, properties.c.content, properties.c.target_id, blocks.c.digest
+  )
+  members_with_digests = sqlalchemy.select(
+    members.c.collection_id,
+    members.c.block_id.label("member_id"),
+    members.c.relation_id.label("membership_id"),
+    sqlalchemy.literal(0).label("kind"),
+    members.c.relation_id,
+    blocks.c.digest,
+    blocks.c.snapshot_backed,
+  ).join(blocks, blocks.c.id == members.c.block_id)
+  properties_with_digests = (
+    sqlalchemy.select(
+      members.c.collection_id,
+      members.c.block_id.label("member_id"),
+      members.c.relation_id.label("membership_id"),
+      sqlalchemy.literal(1).label("kind"),
+      properties.c.relation_id,
+      _sha256_text(sqlalchemy.cast(edge, sqlalchemy.Text)).label("digest"),
+      blocks.c.snapshot_backed,
+    )
+    .join(properties, properties.c.member_id == members.c.block_id)
+    .join(blocks, blocks.c.id == properties.c.target_id)
+  )
+  dependencies = members_with_digests.union_all(properties_with_digests).subquery()
+  return requested, dependencies
+
+
+def _aggregate_publication_digests(dependencies):
+  return sqlalchemy.func.string_agg(
+    dependencies.c.digest,
+    aggregate_order_by(
+      sqlalchemy.literal(""), dependencies.c.kind, dependencies.c.relation_id
+    ),
   )
 
 
@@ -581,71 +664,13 @@ class RelationRepository(Repository):
     """
     if not collection_ids:
       return {}
-    requested = sqlalchemy.select(
-      sqlalchemy.func.unnest(
-        sqlalchemy.literal(list(set(collection_ids)), type_=ARRAY(sqlalchemy.Integer()))
-      ).label("id")
-    ).cte("publication_collections")
-    members = (
-      sqlalchemy.select(
-        sqlmodel.col(RelationModel.from_).label("collection_id"),
-        sqlmodel.col(RelationModel.to_).label("block_id"),
-        sqlmodel.col(RelationModel.id).label("relation_id"),
-      )
-      .where(
-        sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(requested.c.id)),
-        sqlmodel.col(RelationModel.content) == membership,
-      )
-      .cte("publication_members")
+    requested, dependencies = _publication_dependencies(
+      collection_ids, membership, property_prefix, projected_resolvers, ignored_content_keys
     )
-    properties = (
-      sqlalchemy.select(
-        sqlmodel.col(RelationModel.from_).label("member_id"),
-        sqlmodel.col(RelationModel.to_).label("target_id"),
-        sqlmodel.col(RelationModel.id).label("relation_id"),
-        sqlmodel.col(RelationModel.content).label("content"),
-      )
-      .where(
-        sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(members.c.block_id)),
-        sqlmodel.col(RelationModel.content).startswith(property_prefix, autoescape=True),
-      )
-      .cte("publication_properties")
-    )
-    block_ids = sqlalchemy.select(members.c.block_id).union(
-      sqlalchemy.select(properties.c.target_id)
-    )
-    blocks = _publication_block_digests(
-      block_ids, projected_resolvers, ignored_content_keys
-    )
-    edge = sqlalchemy.func.jsonb_build_array(
-      properties.c.member_id, properties.c.content, properties.c.target_id, blocks.c.digest
-    )
-    members_with_digests = sqlalchemy.select(
-      members.c.collection_id,
-      sqlalchemy.literal(0).label("kind"),
-      members.c.relation_id,
-      blocks.c.digest,
-    ).join(blocks, blocks.c.id == members.c.block_id)
-    properties_with_digests = (
-      sqlalchemy.select(
-        members.c.collection_id,
-        sqlalchemy.literal(1).label("kind"),
-        properties.c.relation_id,
-        _sha256_text(sqlalchemy.cast(edge, sqlalchemy.Text)).label("digest"),
-      )
-      .join(properties, properties.c.member_id == members.c.block_id)
-      .join(blocks, blocks.c.id == properties.c.target_id)
-    )
-    dependencies = members_with_digests.union_all(properties_with_digests).subquery()
     fingerprints = (
       sqlalchemy.select(
         dependencies.c.collection_id,
-        sqlalchemy.func.string_agg(
-          dependencies.c.digest,
-          aggregate_order_by(
-            sqlalchemy.literal(""), dependencies.c.kind, dependencies.c.relation_id
-          ),
-        ).label("hashes"),
+        _aggregate_publication_digests(dependencies).label("hashes"),
       )
       .group_by(dependencies.c.collection_id)
       .subquery()
@@ -658,6 +683,42 @@ class RelationRepository(Repository):
       collection_id: digest
       for collection_id, digest in await self._session.execute(statement)
     }
+
+  async def publication_member_digests(  # noqa: PLR0913
+    self,
+    collection_id: BlockID,
+    *,
+    membership: str,
+    property_prefix: str,
+    projected_resolvers: typing.Collection[str],
+    ignored_content_keys: typing.Collection[str],
+    member_field: tuple[typing.Collection[str], str],
+  ) -> tuple[tuple[str | None, bytes], ...]:
+    """Project a member address and fingerprint without returning member bodies."""
+    _, dependencies = _publication_dependencies(
+      (collection_id,),
+      membership,
+      property_prefix,
+      projected_resolvers,
+      ignored_content_keys,
+    )
+    fingerprints = (
+      sqlalchemy.select(
+        dependencies.c.member_id,
+        _sha256_text(_aggregate_publication_digests(dependencies)).label("digest"),
+      )
+      .group_by(dependencies.c.member_id, dependencies.c.membership_id)
+      .subquery()
+    )
+    statement = (
+      sqlalchemy.select(_inline_json_text(*member_field), fingerprints.c.digest)
+      .select_from(fingerprints)
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == fingerprints.c.member_id)
+    )
+    return tuple(
+      (address, bytes.fromhex(digest))
+      for address, digest in await self._session.execute(statement)
+    )
 
   async def has_member_migration_or_external_link(
     self,
