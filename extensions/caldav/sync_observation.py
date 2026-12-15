@@ -210,7 +210,7 @@ def observe_exchange(
 ) -> None:
   method = request.method
   resource_request = (
-    method in {"GET", "PUT", "DELETE"} and dav_path.strip("/").count("/") >= 2
+    method in {"GET", "PUT", "DELETE", "PATCH"} and dav_path.strip("/").count("/") >= 2
   )
   if (method != "REPORT" and not resource_request) or current_observability() is None:
     return
