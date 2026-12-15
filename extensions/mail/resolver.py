@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import typing
 from contextlib import nullcontext
 from functools import partial
@@ -23,6 +22,7 @@ from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import source_uow
 from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base.relation import RelationModel
 from app.schemas.source import SourceModel
 
 from .adapter import MailAdapterError, create_mail_adapter, decode_part, decode_transfer
@@ -34,6 +34,8 @@ from .reconcile import (
   MAIL_FLAG_RESOLVER,
   MIME_PART_RESOLVER,
   TEXT_RESOLVER,
+  _json,
+  _persisted_id,
 )
 from .schema import (
   CanonicalEmail,
@@ -44,6 +46,7 @@ from .schema import (
   CanonicalMimePart,
   MailSourceConfig,
   MailSourceState,
+  PARTICIPANT_ROLES,
   SolvedBlock,
   SolvedBody,
   SolvedEmail,
@@ -64,20 +67,6 @@ from .newsletter import (
 
 class MailMaterializationUnavailable(RuntimeError):
   """No exact live remote occurrence can supply the requested MIME content."""
-
-
-def _json(content: str) -> dict[str, typing.Any] | None:
-  try:
-    value = json.loads(content)
-  except (TypeError, json.JSONDecodeError):
-    return None
-  return value if isinstance(value, dict) else None
-
-
-def _persisted_id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("Persisted Block has no ID")
-  return block.id
 
 
 async def _solve_block(block: BlockModel, *, refresh: bool = False) -> SolvedBlock:
@@ -194,6 +183,19 @@ class MailingListResolver(
     return format_label("mailing list", root.name or root.list_id)
 
 
+def _header_order(edge: RelationModel) -> tuple[int, int]:
+  if edge.content.startswith(("parent:", "reference:")):
+    try:
+      return (0, int(edge.content.partition(":")[2]))
+    except ValueError:
+      return (0, 0)
+  value = _json(edge.content) or {}
+  role, order = value.get("role"), value.get("order")
+  if role in PARTICIPANT_ROLES and isinstance(order, int):
+    return (PARTICIPANT_ROLES.index(role), order)
+  return (0, 0)
+
+
 class EmailResolver(
   Resolver[CanonicalEmail | SolvedEmail, str],
   rso_type=EMAIL_RESOLVER,
@@ -226,7 +228,8 @@ class EmailResolver(
     flags: list[dict[str, typing.Any]] = []
     parents: list[SolvedBlock] = []
     references: list[SolvedBlock] = []
-    for relation in relations:
+    # Partial replays preserve existing rows. Insertion order is not header order.
+    for relation in sorted(relations, key=_header_order):
       if relation.from_ == self.block_id:
         target = blocks.get(relation.to_)
         if target is None:
@@ -253,15 +256,7 @@ class EmailResolver(
           mime_parts.append(await _solve_block(target, refresh=refresh))
         elif (
           value
-          and value.get("role")
-          in {
-            "from",
-            "sender",
-            "reply_to",
-            "to",
-            "cc",
-            "bcc",
-          }
+          and value.get("role") in PARTICIPANT_ROLES
           and target.resolver == EMAIL_ADDRESS_RESOLVER
         ):
           participants.append(
