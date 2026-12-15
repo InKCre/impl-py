@@ -293,7 +293,7 @@ class Storage(storage.BaseStorage):
         items, observed_href = observed_resource
         stored = items.get(observed_href)
         observation.stored = stored.content.text if stored is not None else None
-      if self.graph.enqueued_writeback:
+      if self.graph.writeback:
         from inkcre_core.business.job import JobManager
 
         anyio.from_thread.run(JobManager.notify_worker)
