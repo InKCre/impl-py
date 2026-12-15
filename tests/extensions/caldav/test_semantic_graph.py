@@ -557,8 +557,11 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
     async with CORE.sessions.begin() as session:
       return await migrate_descriptions(session, apply=apply)
 
-  async def search_body():
-    await LexicalRetrievalManager.maintain(materialize_missing=False)
+  async def search_body(root_id):
+    await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(after_block=root_id - 1, max_records=1),
+      materialize_missing=False,
+    )
     return await LexicalRetrievalManager.retrieve_local(body)
 
   async def edit_reminder(block_id):
@@ -598,7 +601,7 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
     assert migrated_root.id == root.id and link.relation.to_ == reminder_id
     with TestSession() as session:
       assert session.get(BlockModel, body_id) is None
-    result = dav.portal.call(search_body)
+    result = dav.portal.call(search_body, root.id)
     assert result.matches[0].block.id == root.id
     dav.portal.call(edit_reminder, reminder_id)
     assert "updated reminder through reference" in dav.get(href).text
