@@ -655,6 +655,25 @@ class RelationRepository(Repository):
       statement = statement.order_by(sqlmodel.col(RelationModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
 
+  async def incoming_source_digests(
+    self, target: BlockID, content: str
+  ) -> tuple[tuple[RelationID, BlockID, ResolverType, str], ...]:
+    """Return one source revision per edge, including repeated links."""
+    statement = (
+      sqlmodel.select(
+        RelationModel.id,
+        RelationModel.from_,
+        BlockModel.resolver,
+        _sha256_text(sqlmodel.col(BlockModel.content)),
+      )
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
+      .where(RelationModel.to_ == target, RelationModel.content == content)
+    )
+    return tuple(
+      (link, source, resolver, digest)
+      for link, source, resolver, digest in await self._session.execute(statement)
+    )
+
   async def matching_source_ids(
     self,
     ids: set[BlockID],

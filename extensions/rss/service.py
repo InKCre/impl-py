@@ -12,7 +12,7 @@ from utils.datetime_ import get_datetimez
 
 from .adapter import FeedParserContext, parse_feed_snapshot
 from .http import HTTPFetchOptions, fetch_http_bytes
-from .reconcile import FeedGraphReconciler, ReconcileResult
+from .reconcile import FeedGraphReconciler, ItemMetadata, ReconcileResult
 from .schema import (
   FeedCollectJobConfig,
   FeedFamily,
@@ -141,9 +141,8 @@ class FeedCollectionService:
       else FeedSourceState()
     )
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0}
-    item_block_ids: list[int] = []
-    reconciled_items: list[tuple[ParsedFeedItem, ReconcileResult]] = []
-
+    reconciled_items: list[ReconcileResult] = []
+    by_digest: dict[str, ItemMetadata] = {}
     for index, parsed_item in enumerate(snapshot.items):
       admitted, skip_code = self._admit_unidentified_item(
         parsed_item,
@@ -165,6 +164,7 @@ class FeedCollectionService:
           feed_result.block_id,
           parsed_item.item,
           parsed_item.enclosures,
+          by_digest=by_digest,
         )
       except Exception as error:
         diagnostics.append(
@@ -184,9 +184,9 @@ class FeedCollectionService:
         )
         raise
       counts[result.action] += 1
-      item_block_ids.append(result.block_id)
-      reconciled_items.append((parsed_item, result))
+      reconciled_items.append(result)
 
+    del by_digest, snapshot
     enrichment_counts = {
       "full_text_created": 0,
       "full_text_existing": 0,
@@ -199,7 +199,7 @@ class FeedCollectionService:
     if effective.fetch_full_text:
       from .enrichment import FullTextEnrichmentService
 
-      for index, (_, result) in enumerate(reconciled_items):
+      for index, result in enumerate(reconciled_items):
         try:
           enriched = await FullTextEnrichmentService.materialize(
             result.block_id,
@@ -218,7 +218,7 @@ class FeedCollectionService:
           )
 
     if effective.download_enclosures:
-      for index, (_, result) in enumerate(reconciled_items):
+      for index, result in enumerate(reconciled_items):
         block = await BlockService.get(result.block_id)
         if block is None:
           continue
@@ -254,7 +254,7 @@ class FeedCollectionService:
         "snapshot_observed_at": snapshot_observed_at.isoformat(),
         "feed": dataclasses.asdict(feed_result),
         "items": counts,
-        "primary_item_block_ids": item_block_ids,
+        "primary_item_block_ids": [item.block_id for item in reconciled_items],
         "enrichment": {
           "fetch_full_text": effective.fetch_full_text,
           "download_enclosures": effective.download_enclosures,

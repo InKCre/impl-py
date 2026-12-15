@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
-
+from hashlib import sha256
+from typing import Literal
 
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.persistence.source.uow import source_uow
@@ -28,11 +29,11 @@ class FeedGraphIntegrityError(RuntimeError):
 @dataclasses.dataclass(frozen=True)
 class ReconcileResult:
   block_id: int
-  action: str
+  action: Literal["created", "updated", "unchanged"]
   alternate_url_changed: bool = False
 
 
-def _block_id(block: BlockModel) -> int:
+def persisted_id(block: BlockModel) -> int:
   if block.id is None:
     raise RuntimeError("Persisted block is missing its database ID")
   return block.id
@@ -48,6 +49,12 @@ async def _replace_content(
   block.content = content
   await uow.blocks.save(block)
   return True
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ItemMetadata:
+  identity: tuple[str, str] | None
+  alternate_url: str | None
 
 
 class FeedGraphReconciler:
@@ -79,58 +86,61 @@ class FeedGraphReconciler:
       if matches:
         feed = matches[0]
         changed = await _replace_content(feed, content, uow)
-        result = ReconcileResult(_block_id(feed), "updated" if changed else "unchanged")
+        result = ReconcileResult(persisted_id(feed), "updated" if changed else "unchanged")
       else:
         feed = await uow.blocks.create(
           BlockForm(resolver=FEED_RESOLVER_ID, content=content),
         )
-        result = ReconcileResult(_block_id(feed), "created")
+        result = ReconcileResult(persisted_id(feed), "created")
       return result
 
-  @classmethod
-  async def _item_roots(
-    cls,
-    feed_block_id: int,
-    uow: GraphUnitOfWork,
-  ) -> tuple[tuple[BlockModel, CanonicalFeedItem], ...]:
-    relations = await uow.relations.get(
-      feed_block_id, include_out=False, content=FEED_RELATION
-    )
-    blocks = {
-      block.id: block
-      for block in await uow.blocks.get_many(tuple(r.from_ for r in relations))
-    }
-    roots: list[tuple[BlockModel, CanonicalFeedItem]] = []
-    for relation in relations:
-      block = blocks.get(relation.from_)
-      if block is None or block.resolver != FEED_ITEM_RESOLVER_ID:
-        raise FeedGraphIntegrityError(
-          f"feed relation {relation.id} does not originate at an exact item root"
-        )
-      try:
-        canonical = CanonicalFeedItem.model_validate_json(block.content)
-      except ValueError as error:
-        raise FeedGraphIntegrityError(
-          f"feed item block {block.id} has invalid canonical content"
-        ) from error
-      roots.append((block, canonical))
-    return tuple(roots)
-
-  @classmethod
+  @staticmethod
   async def _find_item(
-    cls,
     feed_block_id: int,
     canonical: CanonicalFeedItem,
     uow: GraphUnitOfWork,
-  ) -> BlockModel | None:
+    by_digest: dict[str, ItemMetadata],
+  ) -> tuple[BlockModel, ItemMetadata] | None:
     identity = canonical.identity()
     if identity is None:
       return None
-    matches = [
-      block
-      for block, persisted in await cls._item_roots(feed_block_id, uow)
-      if persisted.identity() == identity
-    ]
+
+    # Membership can change between item commits. Skip only validated non-matches.
+    if by_digest and hasattr(uow.relations, "incoming_source_digests"):
+      revisions = await uow.relations.incoming_source_digests(feed_block_id, FEED_RELATION)
+      candidates = [
+        (link, source)
+        for link, source, resolver, digest in revisions
+        if resolver != FEED_ITEM_RESOLVER_ID
+        or digest not in by_digest
+        or by_digest[digest].identity == identity
+      ]
+    else:
+      relations = await uow.relations.get(
+        feed_block_id, include_out=False, content=FEED_RELATION
+      )
+      candidates = [(r.id, r.from_) for r in relations]
+
+    blocks = {b.id: b for b in await uow.blocks.get_many({src for _, src in candidates})}
+    matches: list[tuple[BlockModel, ItemMetadata]] = []
+    for link, source in candidates:
+      block = blocks.get(source)
+      if block is None or block.resolver != FEED_ITEM_RESOLVER_ID:
+        raise FeedGraphIntegrityError(
+          f"feed relation {link} does not originate at an exact item root"
+        )
+      digest = sha256(block.content.encode()).hexdigest()
+      if digest not in by_digest:
+        try:
+          item = CanonicalFeedItem.model_validate_json(block.content)
+        except ValueError as error:
+          raise FeedGraphIntegrityError(
+            f"feed item block {block.id} has invalid canonical content"
+          ) from error
+        by_digest[digest] = ItemMetadata(item.identity(), item.alternate_url)
+      metadata = by_digest[digest]
+      if metadata.identity == identity:
+        matches.append((block, metadata))
     if len(matches) > 1:
       raise FeedGraphIntegrityError(
         f"feed {feed_block_id} has duplicate exact item identity {identity!r}"
@@ -181,7 +191,7 @@ class FeedGraphReconciler:
         )
         relation = await uow.relations.create(
           item_block_id,
-          _block_id(block),
+          persisted_id(block),
           ENCLOSURE_RELATION,
         )
       if relation.id is not None:
@@ -201,6 +211,8 @@ class FeedGraphReconciler:
     feed_block_id: int,
     canonical: CanonicalFeedItem,
     enclosures: tuple[CanonicalEnclosure, ...],
+    *,
+    by_digest: dict[str, ItemMetadata] | None = None,
   ) -> ReconcileResult:
     """Reconcile one item primary graph in its own serializable feed scope."""
     async with graph_uow() as uow:
@@ -208,27 +220,30 @@ class FeedGraphReconciler:
       if feed is None or feed.resolver != FEED_RESOLVER_ID:
         raise FeedGraphIntegrityError(f"feed {feed_block_id} does not exist")
 
-      item = await cls._find_item(feed_block_id, canonical, uow)
+      match = await cls._find_item(
+        feed_block_id, canonical, uow, by_digest if by_digest is not None else {}
+      )
       content = canonical.model_dump_json()
-      if item is None:
+      if match is None:
         item = await uow.blocks.create(
           BlockForm(resolver=FEED_ITEM_RESOLVER_ID, content=content),
         )
         await uow.relations.create(
-          _block_id(item),
+          persisted_id(item),
           feed_block_id,
           FEED_RELATION,
         )
         action = "created"
         alternate_url_changed = True
       else:
-        previous = CanonicalFeedItem.model_validate_json(item.content)
+        item, previous = match
         changed = await _replace_content(item, content, uow)
         action = "updated" if changed else "unchanged"
         alternate_url_changed = previous.alternate_url != canonical.alternate_url
 
-      await cls._reconcile_enclosures(_block_id(item), enclosures, uow)
-      return ReconcileResult(_block_id(item), action, alternate_url_changed)
+      item_id = persisted_id(item)
+      await cls._reconcile_enclosures(item_id, enclosures, uow)
+      return ReconcileResult(item_id, action, alternate_url_changed)
 
 
 __all__ = [

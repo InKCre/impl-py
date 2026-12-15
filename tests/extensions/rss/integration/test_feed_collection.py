@@ -1,10 +1,6 @@
 """Real RSS/Atom HTTP doubles collected through PostgreSQL source jobs."""
 
 from __future__ import annotations
-from inkcre_core import current_core
-
-from tests.database import read_block, read_relations
-
 
 import asyncio
 from pathlib import Path
@@ -16,18 +12,26 @@ import httpx
 import pytest
 import pydantic
 import sqlmodel
+from sqlalchemy import event
 
+from inkcre_core import current_core
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
-from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.source import SourceModel
+from tests.database import (
+  TestSession,
+  read_block,
+  read_relations,
+  seed_block,
+  seed_relation,
+)
 from extensions.rss import Extension
 from extensions.rss.api import register_api
 from extensions.rss.reconcile import (
@@ -36,8 +40,10 @@ from extensions.rss.reconcile import (
   FEED_RELATION,
   FEED_RESOLVER_ID,
   FULL_TEXT_RELATION,
+  FeedGraphIntegrityError,
+  FeedGraphReconciler,
+  ItemMetadata,
 )
-from extensions.rss.reconcile import FeedGraphReconciler
 from extensions.rss.schema import (
   CanonicalEnclosure,
   CanonicalFeed,
@@ -521,6 +527,11 @@ async def _exercise_rss() -> None:
       "skipped": 1,
     }
 
+    assert (
+      replay_job.state["primary_item_block_ids"]
+      == update_job.state["primary_item_block_ids"]
+    )
+
     server.omit_first_rss_item = True
     server.rss_etag = '"rss-v4"'
     missing_old_job = await _run_job(source_id)
@@ -694,27 +705,82 @@ async def _exercise_atom_and_failures() -> None:
     await server.close()
 
 
+def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner):
+  feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
+  feed_id = feed.id
+  assert feed_id is not None
+  first = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
+  second = CanonicalFeedItem(alternate_url="https://example.org/2")
+  by_digest: dict[str, ItemMetadata] = {}
+
+  def replay(item: CanonicalFeedItem):
+    return async_runner.run(
+      FeedGraphReconciler.reconcile_item(feed_id, item, (), by_digest=by_digest)
+    )
+
+  loaded: list[int | None] = []
+
+  def record_load(block: BlockModel, _context: object) -> None:
+    loaded.append(block.id)
+
+  event.listen(BlockModel, "load", record_load)
+  try:
+    first_id, second_id = replay(first).block_id, replay(second).block_id
+    by_digest.clear()
+    with mock.patch.object(
+      CanonicalFeedItem, "model_validate_json", wraps=CanonicalFeedItem.model_validate_json
+    ) as parse:
+      assert replay(first).block_id == first_id
+      loaded.clear()
+      assert replay(second).block_id == second_id
+      assert parse.call_count == 2
+      assert first_id not in loaded
+
+    with TestSession() as db, db.begin():
+      db.get_one(BlockModel, second_id).content = first.model_dump_json()
+    with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
+      replay(first)
+    with TestSession() as db, db.begin():
+      db.get_one(BlockModel, second_id).content = '{"title":"bad","authors":42}'
+    with pytest.raises(FeedGraphIntegrityError, match="invalid canonical content"):
+      replay(first)
+    with TestSession() as db, db.begin():
+      sibling = db.get_one(BlockModel, second_id)
+      sibling.content = second.model_dump_json()
+      sibling.resolver = "core.text.v1"
+    with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
+      replay(first)
+    with TestSession() as db, db.begin():
+      db.delete(db.get_one(BlockModel, second_id))
+      seed_relation(first_id, feed_id, FEED_RELATION, db)
+    with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
+      replay(first)
+  finally:
+    event.remove(BlockModel, "load", record_load)
+    with TestSession() as db, db.begin():
+      links = read_relations(feed_id, include_out=False, db_session=db)
+      for source in {link.from_ for link in links}:
+        db.delete(db.get_one(BlockModel, source))
+      db.delete(db.get_one(BlockModel, feed_id))
+
+
+@pytest.fixture
+def feed_runtime(async_runner):
+  JobManager.start()
+  register_core_resolvers()
+  Extension._init_resolvers()
+  Extension._init_sources()
+  async_runner.run(SourceManager.sync_source_types_async())
+  async_runner.run(JobManager.sync_job_types())
+  async_runner.run(StorageManager.setup_builtin_storages_async())
+  return async_runner
+
+
 def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(
-  async_runner,
+  feed_runtime,
 ):
-  JobManager.start()
-  register_core_resolvers()
-  Extension._init_resolvers()
-  Extension._init_sources()
-  async_runner.run(SourceManager.sync_source_types_async())
-  async_runner.run(JobManager.sync_job_types())
-  async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(_exercise_rss())
+  feed_runtime.run(_exercise_rss())
 
 
-def test_atom_family_failure_and_automatic_enclosure_materialization(
-  async_runner,
-):
-  JobManager.start()
-  register_core_resolvers()
-  Extension._init_resolvers()
-  Extension._init_sources()
-  async_runner.run(SourceManager.sync_source_types_async())
-  async_runner.run(JobManager.sync_job_types())
-  async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(_exercise_atom_and_failures())
+def test_atom_family_failure_and_automatic_enclosure_materialization(feed_runtime):
+  feed_runtime.run(_exercise_atom_and_failures())

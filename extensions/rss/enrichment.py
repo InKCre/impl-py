@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import mimetypes
+from typing import Literal
 from urllib.parse import urlparse
 
 import trafilatura
@@ -11,7 +12,7 @@ from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.storage import StorageManager
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.relation import RelationModel
 
 from .http import HTTPFetchOptions, fetch_http_bytes
@@ -24,6 +25,7 @@ from .reconcile import (
   FEED_RESOLVER_ID,
   FULL_TEXT_RELATION,
   FeedGraphIntegrityError,
+  persisted_id,
 )
 from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem, FeedSourceConfig
 
@@ -32,7 +34,7 @@ from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem, FeedSo
 class MaterializationResult:
   enclosure_block_id: int
   content_block_id: int | None
-  status: str
+  status: Literal["created", "existing"]
   resolver_id: str | None = None
   error: str | None = None
 
@@ -41,13 +43,7 @@ class MaterializationResult:
 class FullTextResult:
   item_block_id: int
   content_block_id: int | None
-  status: str
-
-
-def _required_id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("Persisted block is missing its database ID")
-  return block.id
+  status: Literal["created", "existing", "updated", "unavailable"]
 
 
 async def _one_outgoing_relation(
@@ -55,16 +51,7 @@ async def _one_outgoing_relation(
   content: str,
   uow: SourceUnitOfWork,
 ) -> RelationModel | None:
-  relations = tuple(
-    relation
-    for relation in await uow.graph.relations.get(
-      block_id,
-      include_in=False,
-      include_out=True,
-      content=content,
-    )
-    if relation.from_ == block_id
-  )
+  relations = await uow.graph.relations.get(block_id, include_in=False, content=content)
   if len(relations) > 1:
     raise FeedGraphIntegrityError(
       f"block {block_id} has more than one {content!r} relation"
@@ -97,15 +84,8 @@ async def _source_config_for_enclosure(
   enclosure_block_id: int,
   uow: SourceUnitOfWork,
 ) -> FeedSourceConfig:
-  owner_relations = tuple(
-    relation
-    for relation in await uow.graph.relations.get(
-      enclosure_block_id,
-      include_in=True,
-      include_out=False,
-      content=ENCLOSURE_RELATION,
-    )
-    if relation.to_ == enclosure_block_id
+  owner_relations = await uow.graph.relations.get(
+    enclosure_block_id, include_out=False, content=ENCLOSURE_RELATION
   )
   if len(owner_relations) != 1:
     raise FeedGraphIntegrityError(
@@ -198,19 +178,11 @@ class FullTextEnrichmentService:
         )
         await uow.graph.relations.create(
           item_block_id,
-          _required_id(content_block),
+          persisted_id(content_block),
           FULL_TEXT_RELATION,
         )
         status = "created"
-      return FullTextResult(item_block_id, _required_id(content_block), status)
-
-
-def _filename_media_type(url: str) -> str | None:
-  return mimetypes.guess_type(urlparse(url).path)[0]
-
-
-def _resolver_for_media_type(media_type: str | None) -> str | None:
-  return ResolverManager.match_media_type(media_type)
+      return FullTextResult(item_block_id, persisted_id(content_block), status)
 
 
 def select_enclosure_resolver(
@@ -220,28 +192,14 @@ def select_enclosure_resolver(
   body: bytes,
 ) -> str:
   """Apply the protocol-specific evidence ladder, then explicit file fallback."""
-  if enclosure.family == "rss":
-    candidates = (
-      enclosure.declared_media_type,
-      observed_content_type,
-      _filename_media_type(enclosure.url),
-      detect_media_type(body),
-    )
-  else:
-    candidates = (
-      observed_content_type,
-      enclosure.declared_media_type,
-      _filename_media_type(enclosure.url),
-      detect_media_type(body),
-    )
-  return next(
-    (
-      resolver_id
-      for candidate in candidates
-      if (resolver_id := _resolver_for_media_type(candidate)) is not None
-    ),
-    "core.file.v1",
-  )
+  first, second = enclosure.declared_media_type, observed_content_type
+  if enclosure.family == "atom":
+    first, second = second, first
+  filename_type = mimetypes.guess_type(urlparse(enclosure.url).path)[0]
+  for candidate in (first, second, filename_type, detect_media_type(body)):
+    if (resolver := ResolverManager.match_media_type(candidate)) is not None:
+      return resolver
+  return "core.file.v1"
 
 
 class EnclosureMaterializationService:
@@ -316,12 +274,12 @@ class EnclosureMaterializationService:
       )
       await uow.graph.relations.create(
         enclosure_block_id,
-        _required_id(content_block),
+        persisted_id(content_block),
         CONTENT_RELATION,
       )
       return MaterializationResult(
         enclosure_block_id,
-        _required_id(content_block),
+        persisted_id(content_block),
         "created",
         resolver_id,
       )
