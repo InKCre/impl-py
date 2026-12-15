@@ -1,4 +1,4 @@
-__all__ = ["PEER_INBOUND", "ROUTER"]
+__all__ = ["PEER_INBOUND", "TARGETS_INBOUND", "ROUTER"]
 
 import fastapi
 
@@ -10,6 +10,7 @@ from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
+  LexicalTargets,
 )
 
 
@@ -25,4 +26,21 @@ PEER_INBOUND = PeerHTTPInbound(
 async def retrieve(body: LexicalRetrievalRequest) -> LexicalRetrievalResult:
   return await LexicalRetrievalManager.retrieve_local(
     body.query, body.limit, filters=body.filters
+  )
+
+
+TARGETS_INBOUND = PeerHTTPInbound(
+  capability="core.feature_retrieval.lexical.targets.v1",
+  method="POST",
+  path="/lexical-retrieval/targets",
+)
+
+
+@ROUTER.post("/lexical-retrieval/targets")
+async def retrieve_targets(
+  body: LexicalRetrievalRequest, compact: bool = False
+) -> LexicalTargets:
+  """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
+  return await LexicalRetrievalManager.retrieve_targets(
+    body.query, body.limit, filters=body.filters, compact=compact
   )

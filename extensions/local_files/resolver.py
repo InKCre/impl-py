@@ -11,10 +11,13 @@ from .schema import FILE_RESOLVER, FILE_RESOLVER_V2, FileMetadata, SolvedFile, f
 class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
   body_resolvers: ClassVar[tuple[str, ...]] = ("core.text.v1",)
 
+  async def _metadata(self, refresh: bool) -> FileMetadata:
+    return FileMetadata.model_validate_json(await self.get_raw_content(refresh=refresh))
+
   async def _get_solved_content(
     self, *, refresh: bool = False, materialize_missing: bool = True
   ) -> SolvedFile:
-    metadata = FileMetadata.model_validate_json(await self.get_raw_content(refresh=refresh))
+    metadata = await self._metadata(refresh)
     relations = await self.get_relations(
       include_in=False, include_out=True, refresh=refresh
     )
@@ -49,6 +52,16 @@ class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
+    if context == "lexical":
+      metadata = await self._metadata(refresh)
+      _, path = file_location(metadata.location)
+      parts = [path]
+      if not metadata.available:
+        parts.append("原件已失效")
+      if metadata.issue:
+        parts.append(f"提取失败：{metadata.issue}")
+      return "\n".join(parts)
+
     solved = await self._get_solved_content(refresh=refresh, materialize_missing=False)
     metadata = solved.metadata
     parts = [f"原件位置：{metadata.location}"]
@@ -63,7 +76,7 @@ class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
     return "\n\n".join(parts)
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    metadata = FileMetadata.model_validate_json(await self.get_raw_content(refresh=refresh))
+    metadata = await self._metadata(refresh)
     _, path = file_location(metadata.location)
     return format_label("本地文件", PurePosixPath(path).name)
 

@@ -150,7 +150,12 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
   ) as fetch:
     fetch.side_effect = AssertionError("metadata read downloaded external media")
     result = async_runner.run(_write(batch, tracked))
-    assert result.response.summary.accepted == 3
+    assert result.response.summary.accepted == 2
+    assert result.response.users[0].status == "unchanged"
+    assert result.block_ids["users"] == {}
+    assert async_runner.run(query_archive(query)).users[0].status == "missing"
+    profile = async_runner.run(_write(ArchiveBatch(users=batch.users), tracked))
+    assert profile.response.users[0].status == "accepted"
     response = async_runner.run(query_archive(query))
     for kind in ("users", "posts", "media"):
       assert [item.status for item in getattr(response, kind)] == ["found"]
@@ -161,7 +166,11 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
     post = _record(batch.posts[0].id)
     text = async_runner.run(ResolverManager.get(post).get_text(materialize_missing=False))
     assert native["posts"][0]["article"]["title"] in text
-    assert native["users"][0]["handle"] in text
+    byline = f"{batch.users[0].name} @{batch.users[0].handle}"
+    assert byline in text
+    lexical = async_runner.run(ResolverManager.get(post).get_text(context="lexical"))
+    assert byline not in lexical
+    assert f"author: {batch.users[0].id}" in lexical
     assert native["posts"][0]["id"] in text
     report = async_runner.run(
       LexicalRetrievalManager.maintain(
@@ -173,7 +182,7 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
     )
     for query_text in (
       batch.posts[0].id,
-      native["users"][0]["handle"],
+      batch.users[0].id,
       native["posts"][0]["text"]["text"],
     ):
       matches = async_runner.run(LexicalRetrievalManager.retrieve_local(query_text)).matches
@@ -185,10 +194,20 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
         )
       ).all()
       assert set(indexed) == tracked
+      projection = db.get(BlockLexicalRecordModel, post.id)
+      assert projection is not None and projection.text == lexical
+    renamed = ArchiveBatch.model_validate(
+      {"users": [{"id": batch.users[0].id, "name": "Renamed", "handle": "new_handle"}]}
+    )
+    async_runner.run(_write(renamed, tracked))
+    replay = async_runner.run(_write(batch, tracked))
+    assert replay.response.summary.unchanged == 3
+    assert replay.block_ids == {**result.block_ids, "users": profile.block_ids["users"]}
+    assert "Renamed @new_handle" in async_runner.run(ResolverManager.get(post).get_text())
+    assert (
+      async_runner.run(ResolverManager.get(post).get_text(context="lexical")) == lexical
+    )
     assert fetch.await_count == 0
-  replay = async_runner.run(_write(batch, tracked))
-  assert replay.response.summary.unchanged == 3
-  assert replay.block_ids == result.block_ids
   pure_repost = {
     **_minimal(native["posts"][0]),
     "id": str(int(batch.posts[0].id) + 1000),
@@ -232,6 +251,7 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
 
 
 def test_sparse_counter_history_and_managed_edges(async_runner, native, tracked):
+  async_runner.run(_write(ArchiveBatch.model_validate({"users": native["users"]}), tracked))
   result = async_runner.run(_write(ArchiveBatch.model_validate(native), tracked))
   post = native["posts"][0]
   baseline = _minimal(post)
@@ -550,7 +570,9 @@ def test_representative_batch_keeps_database_round_trips_bounded(
     result = async_runner.run(_write(ArchiveBatch.model_validate(raw), tracked))
   finally:
     event.remove(ASYNC_DB_ENGINE.sync_engine, "before_cursor_execute", count_round_trip)
-  assert result.response.summary.accepted == 600
+  assert result.response.summary.accepted == 400
+  assert result.response.summary.unchanged == 200
+  assert result.block_ids["users"] == {}
   assert len(calls) < 20, {kind: calls.count(kind) for kind in set(calls)}
   assert len(result.block_ids["posts"]) == 400
   with TestSession() as db:
@@ -626,6 +648,7 @@ def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(
   }
   tweet = twikit.Tweet(mock.Mock(), raw, typing.cast(twikit.User, author))
   batch = _twikit_archive((tweet,), "2026-10-19T01:00:00Z")
+  assert batch.users == []
   assert batch.posts[0].authorId == author.id
   assert batch.posts[0].replyTo is not None and batch.posts[0].text is not None
   assert batch.posts[0].conversationId != batch.posts[0].replyTo.postId

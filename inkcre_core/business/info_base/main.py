@@ -41,9 +41,16 @@ class InfoBaseManager:
     limit: int = 20,
   ) -> dict[str, RetrievalBranch]:
     """Run selected retrieval owners independently without merging their ranking."""
+    from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+
     available: tuple[RetrievalMode, ...] = ("lexical", "semantic")
     modes = (key for key in available if mode in ("hybrid", key))
-    results = await cls.retrieve_modes(query, modes, limit)
+    results = await cls.retrieve_modes(
+      query,
+      modes,
+      limit,
+      lexical=lambda: LexicalRetrievalManager.retrieve_local(query, limit),
+    )
     return {
       name: RetrievalBranch(error=value)
       if isinstance(value, BaseException)
@@ -52,20 +59,20 @@ class InfoBaseManager:
     }
 
   @staticmethod
-  async def retrieve_modes(
+  async def retrieve_modes[L](
     query: str,
     modes: typing.Iterable[RetrievalMode],
     limit: int,
     *,
+    lexical: typing.Callable[[], typing.Awaitable[L]],
     filters: BlockQueryFilters | None = None,
-  ) -> dict[RetrievalMode, RetrievalResult | BaseException]:
+  ) -> dict[RetrievalMode, L | SemanticRetrievalResult | BaseException]:
     """Run each local ranking once, preserving request order and partial failures."""
-    from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
     from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 
-    async def run(mode: RetrievalMode) -> RetrievalResult:
+    async def run(mode: RetrievalMode) -> L | SemanticRetrievalResult:
       if mode == "lexical":
-        return await LexicalRetrievalManager.retrieve_local(query, limit, filters=filters)
+        return await lexical()
       return await SemanticRetrievalManager.retrieve_local(
         query, options=VectorRetrievalOptions(limit=limit, filters=filters)
       )

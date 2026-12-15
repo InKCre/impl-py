@@ -3,13 +3,19 @@
 import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
 from extensions.local_files.schema import FileMetadata, file_location
 from extensions.local_files.resolver import LocalFileResolver
-from inkcre_core.business.info_base.services import BlockService
+from inkcre_core.business.info_base.resolver import (
+  ResolverManager,
+  register_core_resolvers,
+)
+from inkcre_core.business.info_base.services import BlockService, RelationService
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 
 
 def test_location_retains_machine_path_without_remote_file_access():
@@ -80,8 +86,6 @@ def test_failed_current_file_keeps_successful_body_readable(monkeypatch, async_r
 )
 def test_v2_uses_the_body_format(monkeypatch, async_runner, resolver, content, expected):
   from extensions.local_files.resolver import LocalFileV2Resolver
-  from inkcre_core.business.info_base.resolver import register_core_resolvers
-  from inkcre_core.schemas.info_base.block import BlockModel
 
   register_core_resolvers()
   now = datetime.datetime.now(datetime.UTC)
@@ -110,3 +114,69 @@ def test_v2_uses_the_body_format(monkeypatch, async_runner, resolver, content, e
   monkeypatch.setattr(legacy, "get_relations", reader.get_relations)
   with pytest.raises(ValueError, match="类型不符"):
     async_runner.run(legacy.get_text())
+
+
+@pytest.fixture(params=["v1", "v2"])
+def local_file(request):
+  register_core_resolvers()
+  now = datetime.datetime.now(datetime.UTC)
+  metadata = FileMetadata(
+    location="inkcre-peer-file://a143b185-f43d-47d1-8ef7-1d3857284b01/Notes/%E4%B8%AD%20A.txt",
+    format="text",
+    available=False,
+    observed_at=now,
+    issue="文件损坏",
+    revision={
+      "sha256": "a" * 64,
+      "extractor": "text",
+      "extracted_at": now,
+      "scope": "text",
+    },
+  )
+  return BlockForm(
+    resolver=f"extensions.local_files.file.{request.param}",
+    content=metadata.model_dump_json(),
+  )
+
+
+def test_file_projection_needs_no_neighbors(local_file, monkeypatch, async_runner):
+  now = datetime.datetime.now(datetime.UTC)
+  root = BlockModel(**local_file.model_dump(), id=17, created_at=now, updated_at=now)
+  relations = AsyncMock()
+  load = AsyncMock()
+  monkeypatch.setattr(RelationService, "get", relations)
+  monkeypatch.setattr(BlockService, "get", load)
+  record = async_runner.run(LexicalRetrievalManager._project(root))
+  assert record.label == "本地文件 <中 A.txt>"
+  assert record.text == "/Notes/中 A.txt\n原件已失效\n提取失败：文件损坏"
+  relations.assert_not_awaited()
+  load.assert_not_awaited()
+
+
+@pytest.mark.database
+def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file, async_runner):
+  from tests.database import TestSession, seed_blocks, seed_relation
+
+  old, new = uuid4().hex, uuid4().hex
+  with TestSession() as db, db.begin():
+    root, body = seed_blocks(
+      [local_file, BlockForm(resolver="core.text.v1", content=old)], db
+    )
+    assert root.id is not None and body.id is not None
+    seed_relation(root.id, body.id, "body", db)
+
+  def hits(term):
+    result = async_runner.run(LexicalRetrievalManager.retrieve_local(term))
+    return [match.block.id for match in result.matches]
+
+  try:
+    async_runner.run(LexicalRetrievalManager.maintain())
+    assert hits(old) == [body.id]
+    async_runner.run(BlockService.edit_block(body.id, content=new))
+    async_runner.run(LexicalRetrievalManager.maintain())
+    assert hits(old) == []
+    assert hits(new) == [body.id]
+    assert new in async_runner.run(ResolverManager.get(root).get_text())
+  finally:
+    async_runner.run(BlockService.delete(root.id))
+    async_runner.run(BlockService.delete(body.id))

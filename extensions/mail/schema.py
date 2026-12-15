@@ -137,7 +137,7 @@ class CanonicalEmailAddress(pydantic.BaseModel):
 
 
 class CanonicalMailFlag(pydantic.BaseModel):
-  """One Mailbox-scoped flag/keyword vocabulary entry."""
+  """A durable IMAP flag or keyword, also used by legacy Flag Blocks."""
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
@@ -251,6 +251,7 @@ class ContainsRelation(pydantic.BaseModel):
   type: typing.Literal["contains"] = "contains"
   uid_validity: int = pydantic.Field(gt=0)
   uid: int = pydantic.Field(gt=0)
+  flags: tuple[CanonicalMailFlag, ...] = ()
 
 
 class ComponentRelation(pydantic.BaseModel):

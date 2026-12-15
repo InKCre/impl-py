@@ -3952,6 +3952,60 @@
         }
       }
     },
+    "/lexical-retrieval/targets": {
+      "post": {
+        "tags": [
+          "lexical-retrieval"
+        ],
+        "summary": "Retrieve Targets",
+        "description": "With compact=true, only matches[].block becomes {id, resolver}. Targets remain full.",
+        "operationId": "retrieve_targets_lexical_retrieval_targets_post",
+        "parameters": [
+          {
+            "name": "compact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Compact"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LexicalTargets"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/sink-types": {
       "get": {
         "tags": [
@@ -5779,6 +5833,66 @@
         "description": "Database projection of one exact runtime Job Handler contract."
       },
       "JsonValue": {},
+      "LexicalBlockRef": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "resolver": {
+            "type": "string",
+            "title": "Resolver"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "resolver"
+        ],
+        "title": "LexicalBlockRef"
+      },
+      "LexicalMatchSummary": {
+        "properties": {
+          "block": {
+            "$ref": "#/components/schemas/LexicalBlockRef"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "excerpt": {
+            "type": "string",
+            "title": "Excerpt"
+          },
+          "evidence": {
+            "type": "string",
+            "enum": [
+              "label_exact",
+              "label_substring",
+              "text_substring",
+              "terms"
+            ],
+            "title": "Evidence"
+          },
+          "rank": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Rank"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "block",
+          "label",
+          "excerpt",
+          "evidence",
+          "rank"
+        ],
+        "title": "LexicalMatchSummary",
+        "description": "A matching block can be opened by ID without sending its body with the target."
+      },
       "LexicalRetrievalMatch": {
         "properties": {
           "block": {
@@ -5866,6 +5980,56 @@
           "matches"
         ],
         "title": "LexicalRetrievalResult"
+      },
+      "LexicalTarget": {
+        "properties": {
+          "block": {
+            "$ref": "#/components/schemas/BlockModel"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "matches": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/LexicalRetrievalMatch"
+                },
+                {
+                  "$ref": "#/components/schemas/LexicalMatchSummary"
+                }
+              ]
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Matches"
+          }
+        },
+        "type": "object",
+        "required": [
+          "block",
+          "label",
+          "matches"
+        ],
+        "title": "LexicalTarget",
+        "description": "A full reading target with version-checked evidence, compact on request."
+      },
+      "LexicalTargets": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/LexicalTarget"
+            },
+            "type": "array",
+            "title": "Groups"
+          }
+        },
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "title": "LexicalTargets"
       },
       "NamedToolChoice": {
         "properties": {

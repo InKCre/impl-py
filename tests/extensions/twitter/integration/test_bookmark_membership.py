@@ -188,6 +188,7 @@ def test_sources_share_account_bookmarks_without_source_provenance(async_runner,
   )
   collect(first, response)
   assert_no_source_provenance(first, second)
+  assert native(20) not in roots(USER_RESOLVER)
   actor = roots(USER_RESOLVER)[native(40)]
   assert json.loads(block_row(actor).content) == {"id": native(40)}
   ids = roots()
@@ -351,6 +352,13 @@ def test_bookmark_commands_do_not_refresh_or_rewrite_historical_source_graph(
   async_runner, journey, command
 ):
   native, post, page, create, collect, provider, _ = journey
+  async_runner.run(
+    write_twitter(
+      TwitterBatch.model_validate(
+        {"users": [{"id": native(20), "handle": "author", "name": "Author"}]}
+      )
+    )
+  )
   history = async_runner.run(
     write_twitter(TwitterBatch.model_validate({"posts": [post(9)]}))
   )

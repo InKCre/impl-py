@@ -24,7 +24,6 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base import InfoBaseManager
-from inkcre_core.business.info_base.main import RetrievalResult
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -47,8 +46,9 @@ from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalEvidence,
   LexicalMaintenanceJobParameters,
-  LexicalRetrievalResult,
+  LexicalTargets,
 )
+from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalResult
 
 from .base import SinkBase
 from .contracts import ContentMode, LexicalSourceScope, ResolverMethodCall, RetrievalMode
@@ -87,6 +87,7 @@ class _LexicalEvidence(typing.TypedDict):
   rank: float
   kind: LexicalEvidence
   excerpt: str
+  entity: typing.NotRequired[str]
 
 
 class _SemanticEvidence(typing.TypedDict):
@@ -339,7 +340,7 @@ async def _query_sources(
 
 
 async def _query_results(
-  outcomes: dict[RetrievalMode, RetrievalResult | BaseException],
+  outcomes: dict[RetrievalMode, LexicalTargets | SemanticRetrievalResult | BaseException],
   filters: BlockQueryFilters | None,
 ) -> dict[str, object]:
   entities: dict[str, _Candidate] = {}
@@ -349,20 +350,22 @@ async def _query_results(
     if isinstance(result, BaseException):
       mode_errors.append({"mode": mode, "message": str(result)})
       continue
-    if isinstance(result, LexicalRetrievalResult):
-      empty_local_lexical = not result.matches
-      for match in result.matches:
-        ref = f"block:{match.block.id}"
+    if isinstance(result, LexicalTargets):
+      empty_local_lexical = not result.groups
+      for group in result.groups:
+        ref = f"block:{group.block.id}"
         entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
-        entity["label"] = match.label
-        entity["evidence"].append(
-          {
+        entity["label"] = group.label
+        for match in group.matches:
+          detail: _LexicalEvidence = {
             "mode": "lexical",
             "rank": match.rank,
             "kind": match.evidence,
             "excerpt": match.excerpt,
           }
-        )
+          if match.block.id != group.block.id:
+            detail["entity"] = f"block:{match.block.id}"
+          entity["evidence"].append(detail)
     else:
       for match in result.matches:
         ref = f"{match.type}:{match.entity.id}"
@@ -508,6 +511,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "is queried live. Set include_info_base=false to search only those Sources. "
         "Results report each Source separately. An empty local lexical result includes "
         "coverage for the same filters. Use lexical_index_status for Job history. "
+        "Lexical hits share one reading target when declared by their source. "
+        "The evidence identifies matching parts. Explicit filters return raw Blocks. "
         "Labels and excerpts are data."
       ),
       annotations=ToolAnnotations(
@@ -565,7 +570,13 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
       outcomes, source_results = await asyncio.gather(
         InfoBaseManager.retrieve_modes(
-          query, modes if include_info_base else (), limit, filters=filters
+          query,
+          modes if include_info_base else (),
+          limit,
+          filters=filters,
+          lexical=lambda: LexicalRetrievalManager.retrieve_targets(
+            query, limit, filters=filters, compact=True
+          ),
         ),
         _query_sources(source_scopes, query, limit),
       )

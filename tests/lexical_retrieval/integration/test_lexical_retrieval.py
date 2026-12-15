@@ -302,3 +302,113 @@ def test_bounded_rebuild_reuses_cutoff_and_finishes_at_exact_limit(async_runner)
   assert not async_runner.run(
     LexicalRetrievalManager.retrieve_local("created after cutoff")
   ).matches
+
+
+def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(async_runner):
+  from extensions.mail.resolver import EmailResolver
+  from inkcre_core.business.info_base.resolver import ResolverManager
+  from inkcre_core.schemas.info_base.query import BlockQueryFilters
+  from sqlmodel import col
+  from inkcre_core.schemas.info_base.relation import RelationModel
+  from tests.database import seed_relation
+
+  _reset()
+  register_core_resolvers()
+  ResolverManager.register_resolver(EmailResolver)
+
+  def block(kind, content):
+    value = seed_block(BlockForm(resolver=kind, content=content))
+    assert value.id is not None
+    return value.id
+
+  def search(query, limit=20, **filters):
+    return async_runner.run(
+      LexicalRetrievalManager.retrieve_targets(query, limit, **filters)
+    ).groups
+
+  email = block(EmailResolver.__rsotype__, '{"subject":"One message"}')
+  html = block("core.html.v1", "<p>sharedneedle richonly</p>")
+  plain = _text("first line\nsharedneedle")
+  attachment = block("core.html.v1", "<p>sharedneedle</p>")
+  seed_relation(email, html, '{"role":"body","part_id":"2","alternative_groups":["1"]}')
+  seed_relation(email, plain, '{"role":"body","part_id":"1","alternative_groups":["1"]}')
+  seed_relation(email, attachment, '{"role":"attachment","part_id":"3"}')
+  seed_relation(email, attachment, "not json")
+  body = block("core.html.v1", "<p>webneedle</p>")
+  original = block("core.html.v1", "<p>webneedle asideonly</p>")
+  edge = seed_relation(body, original, "core.representation.original")
+  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 6
+  groups = search("sharedneedle", 2)
+  assert {g.block.id for g in groups} == {email, attachment}
+  message = next(g for g in groups if g.block.id == email)
+  assert [m.block.id for m in message.matches] == [plain, html]
+  assert "One message" in message.label
+  assert search("richonly")[0].matches[0].block.id == html
+  filters = BlockQueryFilters.model_validate({"resolver": {"eq": "core.html.v1"}})
+  assert {g.block.id for g in search("sharedneedle", filters=filters)} == {html, attachment}
+  assert (
+    len(async_runner.run(LexicalRetrievalManager.retrieve_local("sharedneedle")).matches)
+    == 3
+  )
+  assert len(search("webneedle")) == 1
+  assert search("asideonly")[0].block.id == body
+  # No projection updates are required to remove a claim or resolve ambiguity.
+  seed_relation(attachment, original, "core.representation.original")
+  assert search("asideonly")[0].block.id == original
+  with TestSession() as session, session.begin():
+    session.connection().execute(
+      sqlalchemy.delete(RelationModel).where(col(RelationModel.to_) == original)
+    )
+  assert edge.id is not None
+  assert len(search("webneedle")) == 2
+  async_runner.run(BlockService.edit_block(plain, content="revised"))
+  assert search("sharedneedle")[0].matches[0].block.id == html
+  async_runner.run(LexicalRetrievalManager.maintain())
+  assert search("revised")[0].block.id == email
+  async_runner.run(BlockService.delete(plain))
+  assert search("richonly")[0].block.id == email
+  assert not search("revised")
+
+
+def test_compact_targets_only_replace_evidence_blocks_with_references(async_runner):
+  import fastapi
+  import httpx
+
+  from app.routes.lexical_retrieval import ROUTER
+  from tests.database import seed_relation
+
+  _reset()
+  register_core_resolvers()
+  target = _text("needle in the reading target")
+  original = seed_block(
+    BlockForm(resolver="core.html.v1", content="<p>needle</p>" + " detail" * 2_000)
+  )
+  assert original.id is not None
+  seed_relation(target, original.id, "core.representation.original")
+  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 2
+
+  app = fastapi.FastAPI()
+  app.include_router(ROUTER)
+
+  async def compare():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+      for filters in (None, {"resolver": {"eq": "core.html.v1"}}):
+        body = {"query": "needle", "limit": 1, "filters": filters}
+        full = await client.post("/lexical-retrieval/targets", json=body)
+        small = await client.post("/lexical-retrieval/targets?compact=true", json=body)
+        assert full.status_code == small.status_code == 200
+        expected = full.json()
+        (group,) = expected["groups"]
+        assert group["block"]["id"] == (original.id if filters else target)
+        assert [m["block"]["id"] for m in group["matches"]] == (
+          [original.id] if filters else [target, original.id]
+        )
+        for hit in group["matches"]:
+          assert "content" in hit["block"]
+          hit["block"] = {k: hit["block"][k] for k in ("id", "resolver")}
+        assert small.json() == expected
+        assert len(small.content) < len(full.content)
+
+  async_runner.run(compare())

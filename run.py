@@ -47,6 +47,7 @@ from app.routes.deployment_config import ROUTER as deployment_config_router
 from app.routes.info_base import ROUTER as info_base_router
 from app.routes.lexical_retrieval import PEER_INBOUND as lexical_retrieval_peer_inbound
 from app.routes.lexical_retrieval import ROUTER as lexical_retrieval_router
+from app.routes.lexical_retrieval import TARGETS_INBOUND as lexical_targets_inbound
 from app.routes.organization import PEER_INBOUND as organization_peer_inbound
 from app.routes.organization import ROUTER as organization_router
 from app.routes.semantic_retrieval import PEER_INBOUND as semantic_retrieval_peer_inbound
@@ -138,6 +139,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     PeerManager.setup_builtin_outbounds()
     PeerManager.register_inbound(semantic_retrieval_peer_inbound)
     PeerManager.register_inbound(lexical_retrieval_peer_inbound)
+    PeerManager.register_inbound(lexical_targets_inbound)
     PeerManager.register_inbound(organization_peer_inbound)
     PeerManager.register_inbound(extension_peer_inbound)
     PeerManager.register_inbound(observability_peer_inbound)

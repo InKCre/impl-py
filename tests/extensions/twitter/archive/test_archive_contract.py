@@ -82,7 +82,15 @@ def test_fixed_protocol_roundtrips_through_owned_facts_and_neutral_results(full_
   submitted = encode_submission(
     wire, TwitterWriteResult(changed=frozenset(records), block_ids={})
   )
-  assert submitted.summary.accepted == submitted.summary.total == 3
+  assert submitted.summary.total == 3
+  assert submitted.summary.accepted == 2
+  assert submitted.users[0].status == "unchanged"
+  assert submitted.users[0].reason and "not saved" in submitted.users[0].reason
+  profile = encode_submission(
+    ArchiveBatch(users=wire.users),
+    TwitterWriteResult(changed=frozenset(records), block_ids={}),
+  )
+  assert profile.users[0].status == "accepted"
   replayed = encode_submission(wire, TwitterWriteResult(changed=frozenset(), block_ids={}))
   assert replayed.summary.unchanged == 3
 

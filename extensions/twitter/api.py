@@ -110,37 +110,6 @@ def _official_archive(
       if raw.get("duration_ms") is not None:
         item["video"]["durationMs"] = raw["duration_ms"]
     media.append(item)
-  users = []
-  for raw in includes.get("users", ()):
-    user = {"id": raw["id"], "handle": raw["username"], "name": raw["name"]}
-    user.update(
-      {
-        target: raw[source]
-        for source, target in {
-          "profile_image_url": "avatarUrl",
-          "location": "location",
-          "url": "website",
-          "protected": "protected",
-        }.items()
-        if raw.get(source) is not None
-      }
-    )
-    if "description" in raw:
-      user["bio"] = {"text": html.unescape(raw["description"])}
-    if "created_at" in raw:
-      user["createdAt"] = _instant(raw["created_at"])
-    user.update(
-      _provider_counts(
-        raw.get("public_metrics", {}),
-        {
-          "followers_count": "followers",
-          "following_count": "following",
-          "tweet_count": "posts",
-        },
-        observed_at,
-      )
-    )
-    users.append(user)
   posts = []
   for raw in [*raw_tweets, *includes.get("tweets", ())]:
     post = {
@@ -192,27 +161,24 @@ def _official_archive(
         )
       )
     posts.append(post)
-  return TwitterBatch.model_validate({"users": users, "posts": posts, "media": media})
+  return TwitterBatch.model_validate({"posts": posts, "media": media})
 
 
 def _twikit_archive(
   tweets: typing.Iterable[twikit.Tweet], observed_at: str
 ) -> TwitterBatch:
   posts: dict[str, dict] = {}
-  users: dict[str, dict] = {}
   media: dict[str, dict] = {}
 
   def collect(tweet: twikit.Tweet) -> None:
     if tweet.id in posts:
       return
-    user = tweet.user
     post: dict[str, typing.Any] = {
       "id": tweet.id,
-      "authorId": user.id,
+      "authorId": tweet.user.id,
       "createdAt": _instant(tweet.created_at_datetime),
     }
     posts[tweet.id] = post
-    users[user.id] = {"id": user.id, "handle": user.screen_name, "name": user.name}
     if tweet.retweeted_tweet is not None:
       post["repostOf"] = tweet.retweeted_tweet.id
       collect(tweet.retweeted_tweet)
@@ -280,7 +246,6 @@ def _twikit_archive(
     collect(tweet)
   return TwitterBatch.model_validate(
     {
-      "users": list(users.values()),
       "posts": list(posts.values()),
       "media": list(media.values()),
     }
@@ -583,14 +548,7 @@ class OfficialAPI(TwitterAPI):
       "media.fields": (
         "alt_text,media_key,url,type,preview_image_url,width,height,duration_ms,variants"
       ),
-      "user.fields": (
-        "id,name,username,description,profile_image_url,url,"
-        "protected,location,public_metrics,created_at"
-      ),
-      "expansions": (
-        "author_id,attachments.media_keys,referenced_tweets.id,"
-        "referenced_tweets.id.author_id"
-      ),
+      "expansions": "attachments.media_keys,referenced_tweets.id",
     }
     if page:
       bookmarks_query["pagination_token"] = page
@@ -626,14 +584,7 @@ class OfficialAPI(TwitterAPI):
         "media.fields": (
           "alt_text,media_key,url,type,preview_image_url,width,height,duration_ms,variants"
         ),
-        "user.fields": (
-          "id,name,username,description,profile_image_url,url,"
-          "protected,location,public_metrics,created_at"
-        ),
-        "expansions": (
-          "author_id,attachments.media_keys,referenced_tweets.id,"
-          "referenced_tweets.id.author_id"
-        ),
+        "expansions": "attachments.media_keys,referenced_tweets.id",
       },
     )
     batch = self._resolve_tweets(res.get("data", []), res.get("includes", {}))

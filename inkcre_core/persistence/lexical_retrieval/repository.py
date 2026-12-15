@@ -2,12 +2,14 @@ import datetime
 import typing
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.orm import aliased
 import sqlmodel
 from sqlmodel import col
 
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.lexical_retrieval import (
@@ -18,9 +20,7 @@ from inkcre_core.schemas.lexical_retrieval import (
 
 
 class LexicalRepository(Repository):
-  async def search(
-    self, normalized: str, limit: int, filters: BlockQueryFilters | None = None
-  ):
+  def _matching(self, normalized: str, filters: BlockQueryFilters | None):
     literal_pattern = f"%{self._escape_like(normalized)}%"
 
     vector = col(BlockLexicalRecordModel.search_vector)
@@ -47,7 +47,13 @@ class LexicalRepository(Repository):
     rank = (evidence_class + term_rank).label("rank")
 
     statement = (
-      sqlmodel.select(BlockModel, BlockLexicalRecordModel, evidence, rank)
+      sqlalchemy.select(
+        BlockModel,
+        col(BlockLexicalRecordModel.label),
+        col(BlockLexicalRecordModel.text),
+        evidence,
+        rank,
+      )
       .join(
         BlockLexicalRecordModel,
         col(BlockLexicalRecordModel.block) == col(BlockModel.id),
@@ -66,14 +72,127 @@ class LexicalRepository(Repository):
           term_match,
         ),
       )
-      .order_by(
-        sqlalchemy.desc(evidence_class),
-        sqlalchemy.desc(term_rank),
-        col(BlockModel.id),
-      )
-      .limit(limit)
     )
-    return (await self._session.execute(statement)).all()
+    order = (
+      sqlalchemy.desc(evidence_class),
+      sqlalchemy.desc(term_rank),
+      col(BlockModel.id),
+    )
+    return statement, evidence, rank, order
+
+  async def search(
+    self, normalized: str, limit: int, filters: BlockQueryFilters | None = None
+  ):
+    statement, _, _, order = self._matching(normalized, filters)
+    return (await self._session.execute(statement.order_by(*order).limit(limit))).all()
+
+  async def targets(
+    self,
+    normalized: str,
+    limit: int,
+    rules: dict[str, dict[str, tuple[dict[str, str], int]]],
+    *,
+    compact: bool,
+  ):
+    """Rank lightweight ids before hydration. A shared part keeps its own identity."""
+    statement, evidence, rank, order = self._matching(normalized, None)
+    hit = statement.with_only_columns(
+      col(BlockModel.id).label("id"),
+      col(BlockModel.resolver).label("kind"),
+      evidence,
+      rank,
+      sqlalchemy.func.row_number().over(order_by=order).label("pos"),
+    ).cte("hit")
+    owner = aliased(BlockModel, name="owner")
+    edge = col(RelationModel.content)
+    fields = sqlalchemy.case(
+      (sqlalchemy.func.pg_input_is_valid(edge, "jsonb"), sqlalchemy.cast(edge, JSONB))
+    )
+    # The common relation points from a readable representation to the original.
+    preferences = [(edge == "core.representation.original", 1)]
+    for resolver, parts in rules.items():
+      for part, (pattern, preference) in parts.items():
+        preferences.append(
+          (
+            sqlalchemy.and_(
+              col(owner.resolver) == resolver,
+              hit.c.kind == part,
+              fields.op("@>")(sqlalchemy.literal(pattern, type_=JSONB)),
+            ),
+            preference,
+          )
+        )
+    claims = (
+      sqlalchemy.select(
+        hit.c.id,
+        col(owner.id).label("target"),
+        sqlalchemy.case(*preferences).label("priority"),
+      )
+      .select_from(hit)
+      .join(RelationModel, col(RelationModel.to_) == hit.c.id)
+      .join(owner, col(owner.id) == col(RelationModel.from_))
+      .subquery()
+    )
+    unique = (
+      sqlalchemy.select(
+        claims.c.id,
+        sqlalchemy.func.min(claims.c.target).label("target"),
+        sqlalchemy.func.min(claims.c.priority).label("priority"),
+      )
+      .where(claims.c.priority.is_not(None))
+      .group_by(claims.c.id)
+      .having(sqlalchemy.func.min(claims.c.target) == sqlalchemy.func.max(claims.c.target))
+      .subquery()
+    )
+    items = (
+      sqlalchemy.select(
+        hit,
+        sqlalchemy.func.coalesce(unique.c.target, hit.c.id).label("target"),
+        sqlalchemy.func.coalesce(unique.c.priority, 0).label("priority"),
+      )
+      .outerjoin(unique, hit.c.id == unique.c.id)
+      .cte("items")
+    )
+    best = sqlalchemy.func.min(items.c.pos).label("best")
+    selected = (
+      sqlalchemy.select(items.c.target, best)
+      .group_by(items.c.target)
+      .order_by(best)
+      .limit(limit)
+      .subquery()
+    )
+    label = aliased(BlockLexicalRecordModel)
+    query = (
+      sqlalchemy.select(
+        owner,
+        col(label.label).label("owner_label"),
+        col(BlockLexicalRecordModel.label),
+        col(BlockLexicalRecordModel.text),
+        items.c.evidence,
+        items.c.rank,
+      )
+      .select_from(selected)
+      .join(items, items.c.target == selected.c.target)
+      .join(owner, col(owner.id) == selected.c.target)
+      .outerjoin(
+        label,
+        sqlalchemy.and_(
+          col(label.block) == selected.c.target,
+          col(label.projected_block_updated_at) == col(owner.updated_at),
+        ),
+      )
+      .join(BlockLexicalRecordModel, col(BlockLexicalRecordModel.block) == items.c.id)
+      .order_by(selected.c.best, items.c.priority, items.c.pos)
+    )
+    # The hit already carries the version-checked identity. Only full evidence
+    # needs a second join to the blocks table for the matching body.
+    if compact:
+      query = query.add_columns(items.c.id, items.c.kind)
+    else:
+      query = query.add_columns(BlockModel).join(
+        BlockModel, col(BlockModel.id) == items.c.id
+      )
+    return (await self._session.execute(query)).all()
 
   async def candidate_page(
     self,

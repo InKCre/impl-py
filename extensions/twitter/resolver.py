@@ -64,7 +64,8 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     materialize_missing: bool = True,
   ) -> str:
     """Return the text of the tweet."""
-    del context
+    if context == "lexical":
+      return Tweet.model_validate_json(await self.get_raw_content(refresh=refresh)).text
     solved = await self.get_solved_content(
       refresh=refresh,
       materialize_missing=materialize_missing,
@@ -130,26 +131,28 @@ class ArchivePostResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
-    del context, materialize_missing
+    del materialize_missing
     post = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     parts = [f"https://x.com/i/status/{post.id}", post.id]
     if isinstance(post, TwitterIdentity):
       return "\n".join(parts)
     parts.append(f"author: {post.authorId}")
-    for relation in await self.get_relations(include_in=False, refresh=refresh):
-      try:
-        reference = json.loads(relation.content)
-      except ValueError:
-        continue
-      if reference != {"schema": REFERENCE_SCHEMA, "type": "author"}:
-        continue
-      author = await BlockService.get(relation.to_)
-      if author is not None and author.resolver == USER_RESOLVER:
-        value = json.loads(author.content)
-        if set(value) != {"id"}:
-          user = TwitterUser.model_validate(value)
-          parts.append(f"{user.name} @{user.handle}")
-      break
+    if context != "lexical":
+      for relation in await self.get_relations(include_in=False, refresh=refresh):
+        try:
+          reference = json.loads(relation.content)
+        except ValueError:
+          continue
+        if reference != {"schema": REFERENCE_SCHEMA, "type": "author"}:
+          continue
+        author = await BlockService.get(relation.to_)
+        if author is not None and author.resolver == USER_RESOLVER:
+          value = json.loads(author.content)
+          if set(value) != {"id"}:
+            user = TwitterUser.model_validate(value)
+            if user.id == post.authorId:
+              parts.append(f"{user.name} @{user.handle}")
+        break
     if post.text is not None:
       parts.append(post.text.text)
     if post.article is not None:
