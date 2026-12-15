@@ -2,6 +2,7 @@ import base64
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 import mimetypes
 from typing import Any
 from urllib.parse import unquote_to_bytes
@@ -187,3 +188,26 @@ def compose(remainder: str, properties: list[PropertyValue]) -> str:
 def normalize(text: str) -> str:
   remainder, properties = extract(text)
   return compose(remainder, properties)
+
+
+def task_payload(text: str) -> str | None:
+  """Compare unscheduled tasks without their component revision timestamps."""
+  document = vobject.readOne(text)
+  if document.name != "VCALENDAR" or "method" in document.contents:
+    return None
+  tasks = components(document)
+  if not tasks or any(key is None or key[0] != "VTODO" for key in tasks):
+    return None
+  for task in tasks.values():
+    stamps = task.contents.get("dtstamp", ())
+    if (
+      len(stamps) == 1
+      and isinstance(stamps[0].value, datetime)
+      and not stamps[0].params
+      and not stamps[0].group
+    ):
+      stamps[0].value = datetime(1970, 1, 1, tzinfo=stamps[0].value.tzinfo)
+    modified = task.contents.get("last-modified", ())
+    if len(modified) == 1 and not modified[0].params and not modified[0].group:
+      del task.contents["last-modified"]
+  return document.serialize(validate=False)

@@ -1,3 +1,7 @@
+from collections import defaultdict
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from gzip import GzipFile
 from hashlib import sha256
 from io import BytesIO
@@ -7,6 +11,7 @@ from xml.etree import ElementTree
 from zlib import error as ZlibError
 
 from fastapi import Request, Response
+import vobject  # pyrefly: ignore[untyped-import]
 
 from inkcre_core.libs.obsrv.runtime import current_observability
 from inkcre_core.libs.obsrv.telemetry import emit_event
@@ -22,6 +27,114 @@ _ETAG = re.compile(r'"([a-f0-9]{64})"')
 _MAX_XML = 1024 * 1024
 _MAX_REPORT_REQUEST = 32 * 1024
 _MAX_VERSIONS = 32
+_MAX_TASK_DETAIL = 32 * 1024
+_TASK_FIELD_CATEGORIES = {
+  "prodid": "producer",
+  "dtstamp": "revision-time",
+  "last-modified": "revision-time",
+  "summary": "title",
+  "description": "description",
+  "due": "schedule",
+  "dtstart": "schedule",
+  "vtimezone": "schedule",
+  "status": "completion",
+  "completed": "completion",
+  "percent-complete": "completion",
+  "x-apple-sort-order": "sort-order",
+}
+
+
+@dataclass
+class PutObservation:
+  previous: str | None = None
+  stored: str | None = None
+
+
+put_observation: ContextVar[PutObservation | None] = ContextVar(
+  "caldav_put_observation", default=None
+)
+
+
+def start_put_observation(method: str, size: int) -> PutObservation | None:
+  if method == "PUT" and size <= _MAX_TASK_DETAIL and current_observability() is not None:
+    return PutObservation()
+  return None
+
+
+def _task_details(text: str):
+  if len(text) > _MAX_TASK_DETAIL:
+    return None
+  document = vobject.readOne(text)
+  tasks = document.contents.get("vtodo", [])
+  if document.name != "VCALENDAR" or len(tasks) != 1:
+    return None
+  task = tasks[0]
+  fields = defaultdict(list)
+  for index, component in enumerate((document, task, *task.contents.get("valarm", []))):
+    for name, properties in sorted(component.contents.items()):
+      if name in {"vtodo", "valarm"}:
+        continue
+      if component.name == "VALARM":
+        category = "alarm-acknowledgment" if name == "acknowledged" else "alarm"
+      else:
+        category = _TASK_FIELD_CATEGORIES.get(name, "other")
+      fields[category].extend(
+        (index, prop.serialize(validate=False)) for prop in properties
+      )
+  status = task.getChildValue("status", "").upper()
+  completed = task.getChildValue("completed")
+  completion_time = (
+    completed.astimezone(UTC).isoformat()
+    if isinstance(completed, datetime) and completed.tzinfo is not None
+    else None
+  )
+  return (
+    fields,
+    status == "COMPLETED" or (not status and completion_time is not None),
+    completion_time,
+  )
+
+
+def _put_details(body: bytearray, status: int, expected: str | None):
+  observation = put_observation.get()
+  if observation is None or observation.previous is None:
+    return {}
+  conflict = status == 412 and expected is not None
+  if not conflict and not 200 <= status < 300:
+    return {}
+  try:
+    before = _task_details(observation.previous)
+    incoming = body.decode() if conflict else observation.stored
+    after = (
+      before
+      if incoming == observation.previous
+      else (_task_details(incoming) if incoming is not None else None)
+    )
+  except Exception:
+    # Diagnostic parsing must preserve the outcome of the completed DAV exchange.
+    return {}
+  if before is None or after is None:
+    return {}
+  original_fields, original_completed, _ = before
+  updated_fields, updated_completed, completed_at = after
+  changed = sorted(
+    name
+    for name in original_fields.keys() | updated_fields.keys()
+    if original_fields.get(name) != updated_fields.get(name)
+  )
+  if not conflict:
+    return {"inkcre.caldav.put.changed_fields": changed}
+  details = {
+    "inkcre.caldav.conflict.current_version": sha256(
+      observation.previous.encode()
+    ).hexdigest(),
+    "inkcre.caldav.conflict.current_completed": original_completed,
+    "inkcre.caldav.conflict.request_completed": updated_completed,
+    "inkcre.caldav.conflict.differing_fields": changed,
+  }
+  if completed_at is not None:
+    details["inkcre.caldav.conflict.request_completed_at"] = completed_at
+  return details
 
 
 def resource_key(path: str) -> str:
@@ -122,4 +235,6 @@ def observe_exchange(
     expected = _version(request.headers.get("if-match", ""))
     if expected is not None:
       attrs["inkcre.caldav.if_match"] = expected
+    if method == "PUT":
+      attrs.update(_put_details(body, response.status_code, expected))
   emit_event("caldav.exchange", attrs)

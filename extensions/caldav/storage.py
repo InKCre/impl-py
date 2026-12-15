@@ -15,7 +15,7 @@ from radicale import item as dav_item
 from radicale import storage
 
 from .graph import DAVGraph, dav_transaction
-from .codec import normalize
+from .codec import normalize, task_payload
 from .schema import (
   CALENDAR,
   CONTACT,
@@ -25,6 +25,7 @@ from .schema import (
   Resource,
   ResourceContent,
 )
+from .sync_observation import put_observation
 
 move_etag: ContextVar[str | None] = ContextVar("caldav_move_etag", default=None)
 attachment_storage_id: ContextVar[int | None] = ContextVar(
@@ -192,8 +193,15 @@ class DAVCollection(storage.BaseCollection):
     if not single_put:
       anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     old = self.value.items.get(href)
+    text = normalize(item.serialize())
+    if old and single_put and item.component_name == "VTODO":
+      payload = task_payload(text)
+      if payload is not None and payload == task_payload(old.content.text):
+        # Radicale has checked If-Match under this transaction's write lock.
+        previous = self._item(old)
+        return previous, previous
     resource = Resource(
-      ResourceContent(href=href, text=normalize(item.serialize())),
+      ResourceContent(href=href, text=text),
       CONTACT if self.tag == "VADDRESSBOOK" else CALENDAR,
       block_id=old.block_id if old else None,
       nextcloud=old.nextcloud if old else None,
@@ -285,6 +293,8 @@ class Storage(storage.BaseStorage):
       attachment_storage_id=attachment_storage_id.get() if mode == "w" else None,
     )
     self._local.graph = anyio.from_thread.run(transaction.__aenter__)
+    observation = put_observation.get() if kwargs.get("request") == "PUT" else None
+    observed_resource = None
     try:
       if mode == "w":
         anyio.from_thread.run(
@@ -293,6 +303,13 @@ class Storage(storage.BaseStorage):
           kwargs.get("path", "").strip("/"),
           kwargs.get("to_path", "").strip("/"),
         )
+      if observation is not None:
+        parent, _, href = kwargs["path"].strip("/").rpartition("/")
+        collection = self.graph.collections.get(parent)
+        if collection is not None and self.graph.is_resource_put(collection, href):
+          observed_resource = collection.items, href
+          previous = collection.items.get(href)
+          observation.previous = previous.content.text if previous is not None else None
       if kwargs.get("request") == "MOVE":
         current = next(iter(self.discover(kwargs["path"])), None)
         expected = move_etag.get()
@@ -304,6 +321,10 @@ class Storage(storage.BaseStorage):
       raise
     else:
       anyio.from_thread.run(transaction.__aexit__, None, None, None)
+      if observation is not None and observed_resource is not None:
+        items, observed_href = observed_resource
+        stored = items.get(observed_href)
+        observation.stored = stored.content.text if stored is not None else None
       if self.graph.enqueued_writeback:
         from inkcre_core.business.job import JobManager
 
