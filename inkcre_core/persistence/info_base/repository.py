@@ -5,6 +5,7 @@ import typing
 from typing import Optional as Opt
 import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 import sqlmodel
 
@@ -20,8 +21,9 @@ from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
 
-def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  content = sqlmodel.col(BlockModel.content)
+def _valid_json(
+  content: Mapped[str],
+) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
   return sqlalchemy.case(
     (sqlalchemy.func.pg_input_is_valid(content, "jsonb"), sqlalchemy.cast(content, JSONB))
   )
@@ -34,7 +36,7 @@ def _inline_json_text(resolvers: typing.Collection[str], field: str):
         sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
         sqlmodel.col(BlockModel.storage).is_(None),
       ),
-      _block_json()[field].astext,
+      _valid_json(sqlmodel.col(BlockModel.content))[field].astext,
     )
   )
 
@@ -47,7 +49,7 @@ def _sha256_text(value):
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
   content = sqlmodel.col(BlockModel.content)
-  json_content = _block_json()
+  json_content = _valid_json(content)
   projected = sqlalchemy.case(
     (
       sqlalchemy.and_(
@@ -653,6 +655,19 @@ class RelationRepository(Repository):
       )
     if lock:
       statement = statement.order_by(sqlmodel.col(RelationModel.id)).with_for_update()
+    return tuple(await self._session.scalars(statement))
+
+  async def outgoing_integer_candidates(
+    self, source: BlockID, field: str, value: int
+  ) -> tuple[RelationModel, ...]:
+    """Exclude only different integers. The caller checks all remaining JSON facts."""
+    key = _valid_json(sqlmodel.col(RelationModel.content))[field].astext
+    # Keep missing or non-integer keys and payloads PostgreSQL cannot decode.
+    other = sqlalchemy.func.nullif(key, str(value))
+    statement = sqlmodel.select(RelationModel).where(
+      RelationModel.from_ == source,
+      sqlalchemy.func.pg_input_is_valid(other, "bigint").is_not(True),
+    )
     return tuple(await self._session.scalars(statement))
 
   async def outgoing_targets(

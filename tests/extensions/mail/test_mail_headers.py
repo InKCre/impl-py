@@ -6,13 +6,16 @@ import pytest
 
 from inkcre_core.persistence.source.uow import SourceUnitOfWork, source_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.relation import RelationCreateForm
 from extensions.mail.reconcile import EMAIL_RESOLVER, MailGraphReconciler
 from extensions.mail.resolver import EmailResolver
 from extensions.mail.schema import (
   CanonicalEmail,
   CanonicalMailbox,
+  CanonicalMimePart,
   MailboxFact,
   MessageFact,
+  MimePartFact,
   ParticipantFact,
   SolvedEmail,
 )
@@ -142,5 +145,97 @@ def test_ambiguous_references_keep_their_own_anchors_on_replay(async_runner):
         *(b.id for b in candidates),
       }:
         assert block_id and await graph.blocks.delete(block_id)
+
+  async_runner.run(journey())
+
+
+def test_uid_filter_keeps_ambiguous_legacy_memberships(async_runner):
+  async def journey():
+    async with source_uow() as uow:
+      mail, inbox = await _mailbox(uow)
+      email = await mail.reconcile_message(
+        inbox, MessageFact(uid=1, uid_validity=4, root=CanonicalEmail())
+      )
+      assert inbox.id and email.id and mail.source_block.id
+      repo = uow.graph.relations
+      other = await repo.create(
+        inbox.id, email.id, '{"type":"contains","uid_validity":4,"uid":10}'
+      )
+      await repo.create(inbox.id, email.id, "not JSON")
+      assert other not in await repo.outgoing_integer_candidates(inbox.id, "uid", 1)
+      for content in (
+        '{"uid": 1, "type": "contains", "uid_validity": 4}',
+        '{"uid":true,"type":"contains","uid_validity":4}',
+        r'{"uid":1,"type":"contains","uid_validity":4,"flags":[{"name":"x\u0000y"}]}',
+      ):
+        duplicate = await repo.create(inbox.id, email.id, content)
+        assert not await mail.remove_occurrence(inbox, 4, 1)
+        assert duplicate.id
+        await repo.delete_many({duplicate.id})
+      assert await mail.remove_occurrence(inbox, 4, 1)
+      for block_id in (email.id, inbox.id, mail.source_block.id):
+        assert await uow.graph.blocks.delete(block_id)
+
+  async_runner.run(journey())
+
+
+def test_email_id_stays_within_source_and_never_absorbs_a_second_uid(async_runner):
+  async def journey():
+    async with source_uow() as uow:
+      mail, inbox = await _mailbox(uow)
+      other, unrelated = await _mailbox(uow)
+      archive = await mail.ensure_mailbox(
+        MailboxFact(mailbox=CanonicalMailbox(name="Archive"), uid_validity=4)
+      )
+      message = MessageFact(
+        uid=1, uid_validity=4, root=CanonicalEmail(email_id=str(uuid4()))
+      )
+      first = await mail.reconcile_message(inbox, message)
+      foreign = await other.reconcile_message(unrelated, message)
+      assert first.id != foreign.id
+      assert (await mail.reconcile_message(archive, message)).id == first.id
+      second = await mail.reconcile_message(inbox, message.model_copy(update={"uid": 2}))
+      assert second.id not in {first.id, foreign.id}
+      for block in (
+        first,
+        second,
+        foreign,
+        archive,
+        inbox,
+        unrelated,
+        mail.source_block,
+        other.source_block,
+      ):
+        assert block.id and await uow.graph.blocks.delete(block.id)
+
+  async_runner.run(journey())
+
+
+def test_mime_reuse_checks_membership_beyond_first_page(async_runner):
+  async def journey():
+    async with source_uow() as uow:
+      mail, inbox = await _mailbox(uow)
+      graph = uow.graph
+      root = CanonicalEmail(message_id=f"{uuid4()}@example.org")
+      used, free = await graph.blocks.create_many(
+        BlockForm(resolver=EMAIL_RESOLVER, content=root.model_dump_json()) for _ in range(2)
+      )
+      assert used.id and inbox.id and mail.source_block.id
+      await graph.relations.create(
+        inbox.id, used.id, '{"type":"contains","uid_validity":4,"uid":8}'
+      )
+      await graph.relations.create_many(
+        RelationCreateForm(from_=mail.source_block.id, to_=used.id, content=f"note {i}")
+        for i in range(256)
+      )
+      part = MimePartFact(
+        role="attachment", part_id="2", metadata=CanonicalMimePart(media_type="text/plain")
+      )
+      message = MessageFact(uid=9, uid_validity=4, root=root, mime_parts=(part,))
+      email = await mail.reconcile_message(inbox, message)
+      assert email.id and email.id == free.id
+      [attachment] = await graph.relations.get(email.id, include_in=False)
+      for block_id in (attachment.to_, email.id, used.id, inbox.id, mail.source_block.id):
+        assert await graph.blocks.delete(block_id)
 
   async_runner.run(journey())
