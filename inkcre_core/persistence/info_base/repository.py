@@ -655,6 +655,32 @@ class RelationRepository(Repository):
       statement = statement.order_by(sqlmodel.col(RelationModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
 
+  async def matching_source_ids(
+    self,
+    ids: set[BlockID],
+    target: BlockID,
+    relation: str,
+    *,
+    resolver: ResolverType,
+    content: str,
+  ) -> set[BlockID]:
+    """Filter candidate sources by their stored text and an exact outgoing edge."""
+    if not ids:
+      return set()
+    candidates = sqlalchemy.literal(list(ids), type_=ARRAY(sqlalchemy.Integer()))
+    statement = (
+      sqlmodel.select(RelationModel.from_)
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
+      .where(
+        sqlmodel.col(RelationModel.from_) == sqlalchemy.any_(candidates),
+        RelationModel.to_ == target,
+        RelationModel.content == relation,
+        BlockModel.resolver == resolver,
+        BlockModel.content == content,
+      )
+    )
+    return set(await self._session.scalars(statement))
+
   async def get_outgoing_blocks(
     self,
     from_ids: typing.Collection[BlockID],

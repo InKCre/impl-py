@@ -350,13 +350,14 @@ async def require_distinct_blocks(
   left: BlockID,
   right: BlockID,
   uow: GraphUnitOfWork,
-) -> None:
+) -> tuple[BlockModel, BlockModel]:
   if left == right:
     raise ValueError("Organization relation endpoints must be different")
-  found = {block.id for block in (await uow.blocks.get_many((left, right)))}
+  found = {block.id: block for block in await uow.blocks.get_many((left, right))}
   missing = tuple(block_id for block_id in (left, right) if block_id not in found)
   if missing:
     raise OrganizationBlockNotFoundError(f"Blocks do not exist: {missing!r}")
+  return found[left], found[right]
 
 
 def _block_id(block: BlockModel) -> BlockID:

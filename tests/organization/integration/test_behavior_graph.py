@@ -10,10 +10,13 @@ import sqlalchemy
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.organization import (
   DuplicateAssertionBehaviorResolver,
   EvidenceStanceBehaviorResolver,
   ExistingReferentAnchoringBehaviorResolver,
+  HAS_MENTION_RELATION,
+  REFERS_TO_RELATION,
   RefinementBehaviorResolver,
   SupersessionBehaviorResolver,
   SynthesisBehaviorResolver,
@@ -83,20 +86,9 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
         "supports",
       )
     )
-    first_anchor = async_runner.run(
-      ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent(
-        detail,
-        "the service",
-        referent,
-      )
-    )
-    second_anchor = async_runner.run(
-      ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent(
-        detail,
-        "the service",
-        referent,
-      )
-    )
+    anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+    first_anchor = async_runner.run(anchor(detail, "the service", referent))
+    second_anchor = async_runner.run(anchor(detail, "the service", referent))
     first_duplicate = async_runner.run(
       DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
         copied,
@@ -132,7 +124,8 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
     assert supersession.created
     assert refinement.created
     assert stance.created
-    assert first_anchor.fragment_created
+    assert first_anchor.fragment_created and first_anchor.refers_to.created
+    assert first_anchor.has_mention and first_anchor.has_mention.created
     assert second_anchor.fragment_block_id == first_anchor.fragment_block_id
     assert not second_anchor.fragment_created
     assert not second_anchor.refers_to.created
@@ -192,6 +185,40 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
     assert len(duplicate_components.proof_graph.relations) == 2
   finally:
     _cleanup(persisted)
+
+
+def test_anchor_keeps_first_path_without_scanning_each_fragment(async_runner, sql_reads):
+  anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+  with TestSession() as db:
+    texts = ["source", "target", "other"] + ["name"] * 20
+    blocks = seed_blocks((BlockForm(resolver="core.text.v1", content=s) for s in texts), db)
+    ids = [block.id for block in blocks if block.id is not None]
+    source, target, other, *fragments = ids
+    matches = fragments[8:10]
+    for fragment in fragments:
+      seed_relation(source, fragment, HAS_MENTION_RELATION, db)
+    # Opposite insertion orders distinguish mention traversal from target traversal.
+    references = {
+      fragment: seed_relation(
+        fragment, target if fragment in matches else other, REFERS_TO_RELATION, db
+      )
+      for fragment in reversed(fragments)
+    }
+    db.commit()
+  try:
+    mentions = async_runner.run(
+      RelationService.get(source, include_in=False, content=HAS_MENTION_RELATION)
+    )
+    expected = next(edge for edge in mentions if edge.to_ in matches)
+    sql_reads.clear()
+    result = async_runner.run(anchor(source, "name", target))
+    assert 0 < len(sql_reads) <= 4
+    assert result.fragment_block_id == expected.to_ and not result.fragment_created
+    assert result.has_mention and result.has_mention.relation_id == expected.id
+    assert result.refers_to.relation_id == references[expected.to_].id
+    assert not result.has_mention.created and not result.refers_to.created
+  finally:
+    _cleanup(ids)
 
 
 def test_connected_component_reports_missing_and_bounded_incomplete_proof(

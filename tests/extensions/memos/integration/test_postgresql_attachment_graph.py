@@ -508,23 +508,9 @@ def test_memos_declared_media_type_selects_exact_semantic_content(
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
 
-@pytest.fixture
-def reads(application_core_scope):
-  statements: list[str] = []
-
-  def count_reads(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
-    if sql.lstrip().upper().startswith(("SELECT ", "WITH ")):
-      statements.append(sql)
-
-  engine = application_core_scope.engine.sync_engine
-  event.listen(engine, "before_cursor_execute", count_reads)
-  try:
-    yield statements
-  finally:
-    event.remove(engine, "before_cursor_execute", count_reads)
-
-
-def test_orphan_attach_reorder_download_and_owned_removal_round_trip(async_runner, reads):
+def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
+  async_runner, sql_reads
+):
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
   tracked_block_ids: set[int] = set()
@@ -561,10 +547,10 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(async_runne
     )
     assert reordered.attachment_ids == (second.block_id, first.block_id)
 
-    reads.clear()
+    sql_reads.clear()
     page = async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=50))
     assert reordered in page.memos
-    assert 0 < len(reads) <= 5
+    assert 0 < len(sql_reads) <= 5
 
     third = async_runner.run(_png("third", memo.block_id))
     third_blob_id = _track_attachment(third, tracked_block_ids, tracked_blob_ids)
@@ -652,7 +638,7 @@ def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data(async
 
 
 def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
-  async_runner, reads
+  async_runner, sql_reads
 ):
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
@@ -762,11 +748,11 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       async with graph_uow() as uow:
         return await owned_deletion_plan(parent.block_id, uow)
 
-    reads.clear()
+    sql_reads.clear()
     plan = async_runner.run(plan_deletion())
     assert plan.comment_ids == (nested.block_id, comment.block_id)
     assert set(plan.attachment_ids) == {exclusive.block_id, comment_owned.block_id}
-    assert 0 < len(reads) <= 9
+    assert 0 < len(sql_reads) <= 9
     async_runner.run(MemoApplicationService.delete(parent.block_id))
     with TestSession() as db_session:
       assert read_block(disputed.block_id, db_session) is not None

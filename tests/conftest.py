@@ -63,6 +63,24 @@ def application_core_scope(request: pytest.FixtureRequest):
 
 
 @pytest.fixture
+def sql_reads(application_core_scope):
+  from sqlalchemy import event
+
+  statements: list[str] = []
+
+  def count_reads(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+    if sql.lstrip().upper().startswith(("SELECT ", "WITH ")):
+      statements.append(sql)
+
+  engine = application_core_scope.engine.sync_engine
+  event.listen(engine, "before_cursor_execute", count_reads)
+  try:
+    yield statements
+  finally:
+    event.remove(engine, "before_cursor_execute", count_reads)
+
+
+@pytest.fixture
 def job_execution(async_runner):
   from inkcre_core.business.job import JobManager
 
