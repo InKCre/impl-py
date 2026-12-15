@@ -29,7 +29,6 @@ from extensions.memos.family import (
   MemoApplicationService,
   MemoVisibility,
 )
-from extensions.memos.family.attachment import AttachmentGraph
 from extensions.memos.family.graph import MEMO_RESOLVER
 from tests.extensions.runtime_support import publish_extension
 
@@ -884,10 +883,7 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(
     _cleanup(tracked_block_ids, set())
 
 
-def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
-  async_runner,
-  monkeypatch,
-):
+def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(async_runner):
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
   tracked_block_ids: set[int] = set()
@@ -918,14 +914,8 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
     )
     tracked_block_ids.add(memo.block_id)
 
-    async def fail_cleanup(_cls, _attachment_id, _db_session, **_kwargs):
-      raise RuntimeError("injected cleanup failure")
-
-    monkeypatch.setattr(
-      AttachmentGraph,
-      "delete_component",
-      classmethod(fail_cleanup),
-    )
+    # Ambiguous content must prevent cleanup without rolling back the primary deletion.
+    seed_relation(attachment.block_id, attachment.content_block_id, "content")
     async_runner.run(MemoApplicationService.delete(memo.block_id))
 
     with TestSession() as db_session:

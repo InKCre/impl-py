@@ -38,7 +38,7 @@ class OwnedDeletionPlan:
   attachment_ids: tuple[int, ...]
 
 
-def attachment_positions(relations: tuple[RelationModel, ...]) -> dict[int, RelationModel]:
+def attachment_positions(relations: tuple[RelationModel, ...]) -> tuple[RelationModel, ...]:
   positions: dict[int, RelationModel] = {}
   for edge in relations:
     if not edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
@@ -52,7 +52,7 @@ def attachment_positions(relations: tuple[RelationModel, ...]) -> dict[int, Rela
     positions[position] = edge
   if sorted(positions) != list(range(len(positions))):
     raise ValueError("Attachment positions must be contiguous and zero-based")
-  return positions
+  return tuple(positions[i] for i in range(len(positions)))
 
 
 def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> MemoLinks:
@@ -62,7 +62,7 @@ def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> Mem
   if len(parents) > 1:
     raise ValueError("Memo has more than one parent relation")
   return MemoLinks(
-    attachment_ids=tuple(positions[i].to_ for i in range(len(positions))),
+    attachment_ids=tuple(edge.to_ for edge in positions),
     parent_id=parents[0] if parents else None,
     reference_ids=tuple(
       edge.to_ for edge in outgoing if edge.content == REFERENCE_RELATION

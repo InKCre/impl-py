@@ -5,7 +5,7 @@ from libs.obsrv.main import get_logger
 
 from . import graph
 from .graph import MemoNotFoundError as MemoNotFoundError
-from .attachment import AttachmentApplicationService, AttachmentGraph
+from .attachment import AttachmentApplicationService, memo_attachments, set_memo_attachments
 from .schema import (
   CanonicalMemo,
   CanonicalMemoPatch,
@@ -41,7 +41,7 @@ class MemoApplicationService:
       block = await graph.create_root(canonical, uow)
       if block.id is None:
         raise RuntimeError("Persisted memo root has no ID")
-      await AttachmentGraph.set_memo_attachments(block.id, attachment_ids, uow)
+      await set_memo_attachments(block.id, attachment_ids, uow, current=())
 
     return await _solve_memo(block)
 
@@ -63,7 +63,7 @@ class MemoApplicationService:
       if block.id is None:
         raise RuntimeError("Persisted memo comment has no ID")
       await uow.relations.create(block.id, parent_id, graph.PARENT_RELATION)
-      await AttachmentGraph.set_memo_attachments(block.id, attachment_ids, uow)
+      await set_memo_attachments(block.id, attachment_ids, uow, current=())
 
     return await _solve_memo(block)
 
@@ -96,7 +96,9 @@ class MemoApplicationService:
           updated = updated.model_copy(update={"visibility": parent_canonical.visibility})
         block = await uow.blocks.edit_block(block_id, content=updated.to_block_content())
       if attachment_ids is not None:
-        cleanup = await AttachmentGraph.set_memo_attachments(block_id, attachment_ids, uow)
+        cleanup = await set_memo_attachments(
+          block_id, attachment_ids, uow, current=await memo_attachments(block_id, uow)
+        )
 
     await AttachmentApplicationService.cleanup_detached(cleanup, block_id)
     return await _solve_memo(block)
