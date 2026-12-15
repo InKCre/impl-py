@@ -304,17 +304,30 @@ class BlockRepository(Repository):
     )
     return await self._session.scalar(statement) is not None
 
+  @staticmethod
+  def _by_resolvers(
+    resolvers: typing.Collection[str],
+  ) -> sqlalchemy.Select[tuple[BlockModel]]:
+    return sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers))
+    )
+
   async def get_by_resolvers(
     self, resolvers: typing.Collection[str], *, lock: bool = False
   ) -> tuple[BlockModel, ...]:
     if not resolvers:
       return ()
-    statement = sqlmodel.select(BlockModel).where(
-      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers))
-    )
+    statement = self._by_resolvers(resolvers)
     if lock:
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
+
+  async def scan_by_resolvers(
+    self, resolvers: typing.Collection[str], visit: typing.Callable[[BlockModel], None]
+  ) -> None:
+    """Visit matching blocks in one query. Finish the scan before issuing writes."""
+    if resolvers:
+      await self._scan(self._by_resolvers(resolvers), visit)
 
   async def save_many(self, blocks: Iterable[BlockModel]) -> None:
     self._session.add_all(blocks)
@@ -606,28 +619,45 @@ class RelationRepository(Repository):
       ).all()
     )
 
+  @staticmethod
+  def _for_endpoints(
+    block_ids: typing.Collection[BlockID], contents: typing.Collection[str]
+  ) -> sqlalchemy.Select[tuple[RelationModel]]:
+    endpoints = sqlalchemy.any_(
+      sqlalchemy.literal(list(block_ids), type_=ARRAY(sqlalchemy.Integer()))
+    )
+    return sqlmodel.select(RelationModel).where(
+      sqlmodel.col(RelationModel.content).in_(tuple(contents)),
+      sqlalchemy.or_(
+        sqlmodel.col(RelationModel.from_) == endpoints,
+        sqlmodel.col(RelationModel.to_) == endpoints,
+      ),
+    )
+
   async def get_for_endpoints(
     self, block_ids: typing.Collection[BlockID], *, contents: typing.Collection[str]
   ) -> tuple[RelationModel, ...]:
     if not block_ids:
       return ()
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(RelationModel).where(
-          sqlmodel.col(RelationModel.content).in_(tuple(contents)),
-          sqlalchemy.or_(
-            sqlmodel.col(RelationModel.from_).in_(tuple(block_ids)),
-            sqlmodel.col(RelationModel.to_).in_(tuple(block_ids)),
-          ),
-        )
-      )
-    )
+    return tuple(await self._session.scalars(self._for_endpoints(block_ids, contents)))
+
+  async def scan_for_endpoints(
+    self,
+    block_ids: typing.Collection[BlockID],
+    *,
+    contents: typing.Collection[str],
+    visit: typing.Callable[[RelationModel], None],
+  ) -> None:
+    """Visit each matching edge once, even when both endpoints are selected."""
+    if block_ids and contents:
+      await self._scan(self._for_endpoints(block_ids, contents), visit)
 
   async def delete_many(self, relation_ids: typing.Collection[RelationID]) -> None:
     if relation_ids:
+      ids = sqlalchemy.literal(list(relation_ids), type_=ARRAY(sqlalchemy.Integer()))
       await self._session.execute(
         sqlalchemy.delete(RelationModel).where(
-          sqlmodel.col(RelationModel.id).in_(tuple(relation_ids))
+          sqlmodel.col(RelationModel.id) == sqlalchemy.any_(ids)
         )
       )
 

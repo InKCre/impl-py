@@ -270,6 +270,30 @@ def test_blob_graph_transaction_and_hydration(async_runner):
   async_runner.run(scenario())
 
 
+def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it(async_runner):
+  async def scenario():
+    async with graph_uow() as graph:
+      left, right = await graph.blocks.create_many(
+        BlockForm(resolver="core.text.v1", content=value) for value in ("left", "right")
+      )
+      assert left.id and right.id
+      edge = await graph.relations.create(left.id, right.id, "stars")
+      assert edge.id
+      # Expanding either query as individual parameters exceeds PostgreSQL's limit.
+      endpoints = [left.id, right.id, *range(-40000, 0)]
+      found: list[RelationModel] = []
+      await graph.relations.scan_for_endpoints(
+        endpoints, contents=("stars",), visit=found.append
+      )
+      assert [row.id for row in found] == [edge.id]
+      await graph.relations.delete_many([edge.id, *range(-70000, 0)])
+      assert not await graph.relations.get_for_endpoints(endpoints, contents=("stars",))
+      assert await graph.blocks.delete(left.id)
+      assert await graph.blocks.delete(right.id)
+
+  async_runner.run(scenario())
+
+
 def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
   from extensions.github.resolver import GitHubAccountResolver, GitHubGraphIntegrityError
   from extensions.github.schema import GitHubAccount

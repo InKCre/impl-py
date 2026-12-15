@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import typing
+from itertools import batched
 
 import pydantic
 
@@ -51,14 +51,19 @@ def _id(block: BlockModel) -> int:
   return block.id
 
 
+type _Node = GitHubAccount | GitHubRepository | GitHubList
+type _NodeIDs = dict[str, dict[str, int]]
+
+_WRITE_BATCH_SIZE = 512
+_RESOLVERS = {
+  REPOSITORY_RESOLVER_ID: GitHubRepositoryResolver,
+  ACCOUNT_RESOLVER_ID: GitHubAccountResolver,
+  LIST_RESOLVER_ID: GitHubListResolver,
+}
+
+
 class GitHubGraphReconciler:
   """Own exact GitHub identity and current relation-set reconciliation."""
-
-  _resolver_models: typing.ClassVar[dict[str, type[pydantic.BaseModel]]] = {
-    ACCOUNT_RESOLVER_ID: GitHubAccount,
-    REPOSITORY_RESOLVER_ID: GitHubRepository,
-    LIST_RESOLVER_ID: GitHubList,
-  }
 
   def __init__(self, uow: SourceUnitOfWork):
     self.uow = uow
@@ -82,58 +87,9 @@ class GitHubGraphReconciler:
         "GitHub Source token resolves to a different Account; create another Source"
       )
 
-    source_anchor = await SourceManager.ensure_block_async(source, self.uow)
-    existing = await self._load_github_blocks()
-    repositories = {
-      fact.repository.node_id: fact.repository for fact in snapshot.repositories
-    }
-    accounts = {fact.owner.node_id: fact.owner for fact in snapshot.repositories}
-    accounts[snapshot.account.node_id] = snapshot.account
-    lists = {fact.list.node_id: fact.list for fact in snapshot.lists}
-
-    repository_blocks = await self._upsert_many(
-      GitHubRepositoryResolver, repositories, existing
-    )
-    account_blocks = await self._upsert_many(GitHubAccountResolver, accounts, existing)
-    list_blocks = await self._upsert_many(GitHubListResolver, lists, existing)
-
-    source_block_id = _id(source_anchor)
-    account_block_id = _id(account_blocks[snapshot.account.node_id])
-    repository_ids = {node_id: _id(block) for node_id, block in repository_blocks.items()}
-    current_list_ids = {node_id: _id(block) for node_id, block in list_blocks.items()}
-    previous_list_ids = await self._previous_list_ids(account_block_id, existing)
-    roots = {
-      source_block_id,
-      account_block_id,
-      *previous_list_ids,
-      *current_list_ids.values(),
-    }
-    candidates = await self._load_candidate_relations(roots, set(repository_ids.values()))
-
-    blocks_by_id = {_id(block): block for block in existing.values()}
-    for values in (
-      repository_blocks.values(),
-      account_blocks.values(),
-      list_blocks.values(),
-    ):
-      blocks_by_id.update({_id(block): block for block in values})
-    desired = self._desired_relations(
-      source_block_id,
-      account_block_id,
-      repository_ids,
-      account_blocks,
-      current_list_ids,
-      snapshot,
-    )
-    managed = self._managed_relations(
-      candidates,
-      blocks_by_id,
-      source_block_id,
-      account_block_id,
-      previous_list_ids | set(current_list_ids.values()),
-      set(repository_ids.values()),
-    )
-    await self._replace_relations(managed, desired)
+    source_block_id = _id(await SourceManager.ensure_block_async(source, self.uow))
+    nodes = await self._upsert_blocks(snapshot)
+    await self._reconcile_relations(source_block_id, snapshot, nodes)
 
     source.state = GitHubSourceState(account_node_id=snapshot.account.node_id).model_dump(
       mode="json"
@@ -150,178 +106,135 @@ class GitHubGraphReconciler:
       relations_deleted=self.relations_deleted,
     )
 
-  async def _load_github_blocks(self) -> dict[tuple[str, str], BlockModel]:
-    blocks = await self.uow.graph.blocks.get_by_resolvers(tuple(self._resolver_models))
-    indexed: dict[tuple[str, str], BlockModel] = {}
-    for block in blocks:
-      resolver_id = block.resolver
+  async def _upsert_blocks(self, snapshot: GitHubSnapshot) -> _NodeIDs:
+    pending: dict[str, dict[str, _Node]] = {resolver: {} for resolver in _RESOLVERS}
+    for fact in snapshot.repositories:
+      pending[REPOSITORY_RESOLVER_ID][fact.repository.node_id] = fact.repository
+      pending[ACCOUNT_RESOLVER_ID][fact.owner.node_id] = fact.owner
+    pending[ACCOUNT_RESOLVER_ID][snapshot.account.node_id] = snapshot.account
+    for item in snapshot.lists:
+      pending[LIST_RESOLVER_ID][item.list.node_id] = item.list
+    nodes: _NodeIDs = {resolver: {} for resolver in _RESOLVERS}
+    changed: list[tuple[BlockModel, str]] = []
+
+    def observe(block: BlockModel) -> None:
+      resolver = block.resolver
       try:
-        content = self._resolver_models[resolver_id].model_validate_json(block.content)
-        node_id = typing.cast(str, getattr(content, "node_id"))
+        node_id = (
+          _RESOLVERS[resolver].content_model.model_validate_json(block.content).node_id
+        )
       except (pydantic.ValidationError, TypeError, KeyError) as error:
         raise GitHubGraphIntegrityError(
           f"GitHub Block {_id(block)} has malformed canonical content"
         ) from error
-      key = (resolver_id, node_id)
-      if key in indexed:
+      if node_id in nodes[resolver]:
         raise GitHubGraphIntegrityError(
           f"GitHub node {node_id!r} resolves to multiple Blocks"
         )
-      indexed[key] = block
-    return indexed
+      nodes[resolver][node_id] = _id(block)
+      if target := pending[resolver].pop(node_id, None):
+        content = target.model_dump_json()
+        if block.content != content or block.storage is not None:
+          changed.append((block, content))
 
-  async def _upsert_many(
-    self,
-    resolver_cls: typing.Any,
-    contents: typing.Mapping[str, GitHubAccount | GitHubRepository | GitHubList],
-    existing: dict[tuple[str, str], BlockModel],
-  ) -> dict[str, BlockModel]:
-    resolver_id = typing.cast(str, resolver_cls.__rsotype__)
-    result: dict[str, BlockModel] = {}
-    missing: list[tuple[str, typing.Any]] = []
-    changed: list[BlockModel] = []
-    for node_id, content in contents.items():
-      form = resolver_cls.create_block(content)
-      block = existing.get((resolver_id, node_id))
-      if block is None:
-        missing.append((node_id, form))
-      else:
-        if block.content != form.content or block.storage is not None:
-          block.storage = None
-          block.content = form.content
-          changed.append(block)
-          self.blocks_updated += 1
-        result[node_id] = block
-    await self.uow.graph.blocks.save_many(changed)
-    created = await self.uow.graph.blocks.create_many(form for _, form in missing)
-    self.blocks_created += len(created)
-    for (node_id, _), block in zip(missing, created, strict=True):
-      result[node_id] = block
-      existing[(resolver_id, node_id)] = block
-    return result
+    blocks = self.uow.graph.blocks
+    if hasattr(blocks, "scan_by_resolvers"):
+      await blocks.scan_by_resolvers(tuple(_RESOLVERS), observe)
+    else:
+      for block in await blocks.get_by_resolvers(tuple(_RESOLVERS)):
+        observe(block)
 
-  async def _previous_list_ids(
-    self, account_id: int, blocks: dict[tuple[str, str], BlockModel]
-  ) -> set[int]:
-    list_ids = {
-      _id(block) for (resolver, _), block in blocks.items() if resolver == LIST_RESOLVER_ID
+    # Validate even unrelated identities before changing any GitHub blocks.
+    for batch in batched(changed, _WRITE_BATCH_SIZE):
+      for block, content in batch:
+        block.content = content
+        block.storage = None
+      await blocks.save_many(block for block, _ in batch)
+    self.blocks_updated += len(changed)
+    for resolver, group in pending.items():
+      for items in batched(group.items(), _WRITE_BATCH_SIZE):
+        created = await blocks.create_many(
+          _RESOLVERS[resolver].create_block(node) for _, node in items
+        )
+        self.blocks_created += len(created)
+        for (node_id, _), block in zip(items, created, strict=True):
+          nodes[resolver][node_id] = _id(block)
+    return nodes
+
+  async def _reconcile_relations(
+    self, source: int, snapshot: GitHubSnapshot, nodes: _NodeIDs
+  ) -> None:
+    account = nodes[ACCOUNT_RESOLVER_ID][snapshot.account.node_id]
+    repos = {
+      fact.repository.node_id: nodes[REPOSITORY_RESOLVER_ID][fact.repository.node_id]
+      for fact in snapshot.repositories
     }
-    if not list_ids:
-      return set()
-    return {
-      relation.to_
-      for relation in await self.uow.graph.relations.get(
-        account_id, include_in=False, content="owns"
-      )
-      if relation.to_ in list_ids
+    lists = {
+      fact.list.node_id: nodes[LIST_RESOLVER_ID][fact.list.node_id]
+      for fact in snapshot.lists
     }
-
-  async def _load_candidate_relations(
-    self, roots: set[int], repository_ids: set[int]
-  ) -> tuple[RelationModel, ...]:
-    return await self.uow.graph.relations.get_for_endpoints(
-      roots | repository_ids, contents=("collects", "stars", "owns", "contains")
+    missing = {(source, account, "collects")}
+    missing.update(
+      (account, repos[key], "stars") for key in snapshot.starred_repository_node_ids
     )
-
-  @staticmethod
-  def _desired_relations(  # noqa: PLR0913
-    source_block_id: int,
-    account_block_id: int,
-    repository_ids: dict[str, int],
-    account_blocks: dict[str, BlockModel],
-    list_ids: dict[str, int],
-    snapshot: GitHubSnapshot,
-  ) -> set[tuple[int, int, str]]:
-    desired = {(source_block_id, account_block_id, "collects")}
-    desired.update(
-      (account_block_id, repository_ids[node_id], "stars")
-      for node_id in snapshot.starred_repository_node_ids
+    missing.update((account, target, "owns") for target in lists.values())
+    missing.update(
+      (lists[fact.list.node_id], repos[key], "contains")
+      for fact in snapshot.lists
+      for key in fact.repository_node_ids
     )
-    desired.update((account_block_id, list_id, "owns") for list_id in list_ids.values())
-    desired.update(
-      (list_ids[item.list.node_id], repository_ids[node_id], "contains")
-      for item in snapshot.lists
-      for node_id in item.repository_node_ids
-    )
-    desired.update(
+    missing.update(
       (
-        _id(account_blocks[item.owner.node_id]),
-        repository_ids[item.repository.node_id],
+        nodes[ACCOUNT_RESOLVER_ID][fact.owner.node_id],
+        repos[fact.repository.node_id],
         "owns",
       )
-      for item in snapshot.repositories
+      for fact in snapshot.repositories
     )
-    return desired
 
-  @staticmethod
-  def _managed_relations(  # noqa: PLR0913
-    relations: tuple[RelationModel, ...],
-    blocks_by_id: dict[int, BlockModel],
-    source_block_id: int,
-    account_block_id: int,
-    list_ids: set[int],
-    current_repository_ids: set[int],
-  ) -> tuple[RelationModel, ...]:
-    managed: list[RelationModel] = []
-    for relation in relations:
-      from_block = blocks_by_id.get(relation.from_)
-      to_block = blocks_by_id.get(relation.to_)
-      if (
-        (
-          relation.content == "collects"
-          and relation.from_ == source_block_id
-          and to_block is not None
-          and to_block.resolver == ACCOUNT_RESOLVER_ID
-        )
-        or (
-          relation.content == "stars"
-          and relation.from_ == account_block_id
-          and to_block is not None
-          and to_block.resolver == REPOSITORY_RESOLVER_ID
-        )
-        or (
-          relation.content == "owns"
-          and relation.from_ == account_block_id
-          and to_block is not None
-          and to_block.resolver == LIST_RESOLVER_ID
-        )
-        or (
-          relation.content == "contains"
-          and relation.from_ in list_ids
-          and to_block is not None
-          and to_block.resolver == REPOSITORY_RESOLVER_ID
-        )
-        or (
-          relation.content == "owns"
-          and relation.to_ in current_repository_ids
-          and from_block is not None
-          and from_block.resolver == ACCOUNT_RESOLVER_ID
-        )
-      ):
-        managed.append(relation)
-    return tuple(managed)
-
-  async def _replace_relations(
-    self, existing: tuple[RelationModel, ...], desired: set[tuple[int, int, str]]
-  ) -> None:
-    retained: set[tuple[int, int, str]] = set()
+    relations = self.uow.graph.relations
+    accounts = set(nodes[ACCOUNT_RESOLVER_ID].values())
+    repositories = set(nodes[REPOSITORY_RESOLVER_ID].values())
+    known_lists = set(nodes[LIST_RESOLVER_ID].values())
+    managed_lists = set(lists.values())
+    if known_lists != managed_lists:
+      previous = await relations.get(account, include_in=False, content="owns")
+      managed_lists.update(edge.to_ for edge in previous if edge.to_ in known_lists)
+    current_repos = set(repos.values())
     removed: list[int] = []
-    for relation in existing:
-      key = (relation.from_, relation.to_, relation.content)
-      if key in desired and key not in retained:
-        retained.add(key)
-      else:
-        if relation.id is not None:
-          removed.append(relation.id)
+
+    def observe(edge: RelationModel) -> None:
+      key = (edge.from_, edge.to_, edge.content)
+      if key in missing:
+        missing.remove(key)
+      elif (
+        (edge.content == "collects" and edge.from_ == source and edge.to_ in accounts)
+        or (edge.content == "stars" and edge.from_ == account and edge.to_ in repositories)
+        or (edge.content == "owns" and edge.from_ == account and edge.to_ in known_lists)
+        or (
+          edge.content == "contains"
+          and edge.from_ in managed_lists
+          and edge.to_ in repositories
+        )
+        or (edge.content == "owns" and edge.from_ in accounts and edge.to_ in current_repos)
+      ):
+        if edge.id is not None:
+          removed.append(edge.id)
         self.relations_deleted += 1
-    missing = desired - retained
-    await self.uow.graph.relations.delete_many(removed)
-    await self.uow.graph.relations.create_many(
-      (
-        RelationCreateForm(from_=from_, to_=to_, content=content)
-        for from_, to_, content in missing
-      ),
-    )
+
+    endpoints = {source, account} | managed_lists | current_repos
+    contents = ("collects", "stars", "owns", "contains")
+    if hasattr(relations, "scan_for_endpoints"):
+      await relations.scan_for_endpoints(endpoints, contents=contents, visit=observe)
+    else:
+      for edge in await relations.get_for_endpoints(endpoints, contents=contents):
+        observe(edge)
+    await relations.delete_many(removed)
+    for batch in batched(missing, _WRITE_BATCH_SIZE):
+      await relations.create_many(
+        RelationCreateForm(from_=start, to_=end, content=content)
+        for start, end, content in batch
+      )
     self.relations_created += len(missing)
 
 

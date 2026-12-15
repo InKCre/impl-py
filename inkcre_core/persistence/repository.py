@@ -19,6 +19,16 @@ class Repository:
       await self._session.execute(sqlmodel.select(sqlmodel.func.current_timestamp()))
     ).scalar_one()
 
+  async def _scan[T](self, statement: Select[tuple[T]], visit: Callable[[T], None]) -> None:
+    """Keep a single snapshot and release the cursor even if validation fails."""
+    rows = await self._session.stream_scalars(statement.execution_options(yield_per=256))
+    try:
+      async for batch in rows.partitions():
+        for row in batch:
+          visit(row)
+    finally:
+      await rows.close()
+
   async def _one_or_none[T](
     self, statement: Select[tuple[T]], *, lock: bool, skip_locked: bool = False
   ) -> T | None:
