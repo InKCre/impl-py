@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass
 from fractions import Fraction
 from io import BytesIO
@@ -25,7 +24,7 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
-  require_bytes,
+  inspect_bytes,
 )
 from .main import Resolver
 from .materialization import materialize_text_child, try_materialize_model_text
@@ -115,24 +114,15 @@ class VideoResolver(
   Resolver[VideoSolvedContent, bytes],
   rso_type="core.video.v1",
 ):
+  materializes_lexical_children = True
+
   @classmethod
   def create_graph(cls, url: str) -> StarsGraphForm:
     return StarsGraphForm(
       block=BlockForm(resolver=cls.__rsotype__, content=url, storage=-1)
     )
 
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> VideoSolvedContent:
-    del materialize_missing
-    content = require_bytes(
-      await self.get_raw_content(refresh=refresh),
-      self.__rsotype__,
-    )
-    return await asyncio.to_thread(_inspect_video, content)
+  _get_solved_content = inspect_bytes(_inspect_video)
 
   async def get_text(
     self,
@@ -146,43 +136,38 @@ class VideoResolver(
     solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     if materialize_missing:
       if solved.subtitles:
-        await materialize_text_child(
-          self.block_id, "subtitle", "\n\n".join(solved.subtitles)
-        )
+        await materialize_text_child(self._block, "subtitle", "\n\n".join(solved.subtitles))
       config = typing.cast(
         VideoResolverConfig | None,
         await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY),
       )
-      if config is not None:
-        media_type = solved.detected_media_type or (
-          f"video/{solved.container}" if solved.container is not None else None
+      media_type = solved.media_type("video", solved.container)
+      if config is not None and media_type is not None:
+        media = VideoContentPart(
+          data=solved.content,
+          mime_type=media_type,
+          transfer_url=await self.get_transfer_url(),
         )
-        if media_type is not None:
-          media = VideoContentPart(
-            data=solved.content,
-            mime_type=media_type,
-            transfer_url=await self.get_transfer_url(),
-          )
-          await try_materialize_model_text(
-            block_id=self.block_id,
-            role="transcript",
-            model=config.transcript_model,
-            instruction=(
-              "Transcribe only speech and authored spoken language in the video. "
-              "Return plain text with no summary or visual description."
-            ),
-            media=media,
-          )
-          await try_materialize_model_text(
-            block_id=self.block_id,
-            role="text",
-            model=config.text_model,
-            instruction=(
-              "Transcribe only written text visibly present in the video. "
-              "Return plain text with no summary or scene description."
-            ),
-            media=media,
-          )
+        await try_materialize_model_text(
+          block=self._block,
+          role="transcript",
+          model=config.transcript_model,
+          instruction=(
+            "Transcribe only speech and authored spoken language in the video. "
+            "Return plain text with no summary or visual description."
+          ),
+          media=media,
+        )
+        await try_materialize_model_text(
+          block=self._block,
+          role="text",
+          model=config.text_model,
+          instruction=(
+            "Transcribe only written text visibly present in the video. "
+            "Return plain text with no summary or scene description."
+          ),
+          media=media,
+        )
     return format_lexical_facts(
       "video",
       (

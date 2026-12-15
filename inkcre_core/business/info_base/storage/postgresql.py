@@ -7,6 +7,9 @@ from .main import WritableStorage
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 
+_BLOB_ID = pydantic.TypeAdapter(uuid.UUID)
+
+
 class PostgreSQLBinaryStorageConfig(sqlmodel.SQLModel):
   pass
 
@@ -31,7 +34,7 @@ class PostgreSQLBinaryStorage(
   """Store raw bytes in the protocol database and return an opaque UUID pointer."""
 
   def serialize_pointer(self, pointer: object) -> str:
-    blob_id = pydantic.TypeAdapter(uuid.UUID).validate_python(pointer)
+    blob_id = _BLOB_ID.validate_python(pointer)
     return PostgreSQLBlobPointer(blob_id=blob_id).model_dump_json()
 
   async def read_content(

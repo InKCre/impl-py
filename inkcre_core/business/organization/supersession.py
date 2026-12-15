@@ -1,42 +1,29 @@
 from __future__ import annotations
 
+import typing
 from collections import deque
 from graphlib import CycleError, TopologicalSorter
-import typing
-
 
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
-  CandidateWriteResult,
   RelationWriteResult,
   SupersessionLineage,
 )
 
 from ._shared import (
-  build_seed_message,
-  candidate_seed_ids,
-  configured_agent_available,
-  continue_after_seed_failure,
+  Exploration,
   fetchsert_relation,
-  merge_seed_categories,
-  random_block_ids,
-  recent_block_ids,
+  has_directed_path,
   recent_relation_endpoint_ids,
-  record_candidate,
   relation_result,
   require_distinct_blocks,
-  run_configured_agent,
 )
-
-
-LOGGER = get_logger().getChild(__name__)
 
 SUPERSEDES_RELATION = "supersedes"
 EDITED_RELATION = "edited"
@@ -52,9 +39,13 @@ DeploymentConfigManager.register_schema(
 
 
 class SupersessionBehaviorResolver(
+  Exploration,
   Resolver[str, str],
   rso_type=SUPERSESSION_BEHAVIOR,
 ):
+  config_key = SUPERSESSION_CONFIG_KEY
+  label = "organization behavior: supersession"
+  request = "Determine only well-supported scoped supersession relations."
   organization_description = (
     "Relate a semantic successor that fully replaces one predecessor in scope."
   )
@@ -67,27 +58,6 @@ class SupersessionBehaviorResolver(
     "Continuing to use the predecessor as current would be wrong.",
   )
 
-  async def get_text(
-    self,
-    *,
-    context: typing.Literal["default", "lexical"] = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, refresh, materialize_missing
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    del refresh
-    return "organization behavior: supersession"
-
-  @classmethod
-  async def record_candidate(
-    cls,
-    block_id: BlockID,
-  ) -> CandidateWriteResult:
-    return await record_candidate(cls, block_id)
-
   @classmethod
   async def record_supersession(
     cls,
@@ -96,10 +66,11 @@ class SupersessionBehaviorResolver(
   ) -> RelationWriteResult:
     async with graph_uow() as uow:
       await require_distinct_blocks(successor_block_id, predecessor_block_id, uow)
-      if await cls._has_directed_path(
+      if await has_directed_path(
         predecessor_block_id,
         successor_block_id,
-        uow=uow,
+        SUPERSEDES_RELATION,
+        uow,
       ):
         raise ValueError(
           f"Cannot supersede: an existing supersedes path runs from predecessor "
@@ -112,30 +83,6 @@ class SupersessionBehaviorResolver(
         uow,
       )
       return relation_result(relation, created)
-
-  @classmethod
-  async def _has_directed_path(
-    cls,
-    start: BlockID,
-    target: BlockID,
-    *,
-    uow: GraphUnitOfWork,
-  ) -> bool:
-    frontier = {start}
-    visited = {start}
-    while frontier:
-      rows = tuple(
-        relation.to_
-        for relation in await uow.relations.get_outgoing_many(
-          frontier, content=SUPERSEDES_RELATION
-        )
-      )
-      next_frontier = set(rows) - visited
-      if target in next_frontier:
-        return True
-      visited.update(next_frontier)
-      frontier = next_frontier
-    return False
 
   async def read_lineage(
     self,
@@ -242,60 +189,6 @@ class SupersessionBehaviorResolver(
       return True
     return False
 
-  @classmethod
-  async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(SUPERSESSION_CONFIG_KEY, BehaviorAgentConfig)
-
-  @classmethod
-  async def run_automatic(cls, max_seeds: int) -> None:
-    candidates = await candidate_seed_ids(cls, max_seeds)
-    strong = merge_seed_categories(
-      max_seeds,
-      await recent_relation_endpoint_ids(max_seeds, contents=(EDITED_RELATION,)),
-      await recent_block_ids(max_seeds),
-    )
-    random = await random_block_ids(max_seeds)
-    seeds = merge_seed_categories(max_seeds, candidates, strong, random)
-    LOGGER.info(
-      "organization.seeds.selected",
-      extra={
-        "behavior": cls.__rsotype__,
-        "max_seeds": max_seeds,
-        "candidate_count": len(candidates),
-        "strong_count": len(strong),
-        "random_count": len(random),
-        "seed_block_ids": seeds,
-      },
-    )
-    for seed in seeds:
-      with continue_after_seed_failure(LOGGER, cls.__rsotype__, seed):
-        message = await build_seed_message(
-          "Determine only well-supported scoped supersession relations.",
-          cls.judgment_contract,
-          seed,
-        )
-        if message is None:
-          LOGGER.info(
-            "organization.seed.considered",
-            extra={
-              "behavior": cls.__rsotype__,
-              "seed_block_ids": (seed,),
-              "outcome": "unresolved",
-              "reason": "text_unavailable",
-            },
-          )
-          continue
-        await run_configured_agent(
-          SUPERSESSION_CONFIG_KEY,
-          BehaviorAgentConfig,
-          message,
-        )
-        LOGGER.info(
-          "organization.seed.considered",
-          extra={
-            "behavior": cls.__rsotype__,
-            "seed_block_ids": (seed,),
-            "outcome": "considered",
-            "reason": "agent_completed",
-          },
-        )
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...]:
+    return await recent_relation_endpoint_ids(limit, contents=(EDITED_RELATION,))

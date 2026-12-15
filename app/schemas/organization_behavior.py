@@ -1,8 +1,5 @@
-from typing import TYPE_CHECKING
-from importlib import import_module
-import sys
+import sys as _sys
 
-sys.modules[__name__] = import_module("inkcre_core.schemas.organization_behavior")
+from inkcre_core.schemas.organization_behavior import *
 
-if TYPE_CHECKING:
-  from inkcre_core.schemas.organization_behavior import *
+_sys.modules[__name__] = _sys.modules["inkcre_core.schemas.organization_behavior"]

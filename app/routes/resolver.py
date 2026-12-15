@@ -3,6 +3,7 @@ import typing
 import fastapi
 from fastapi.exceptions import RequestValidationError
 
+from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -22,44 +23,26 @@ ROUTER = fastapi.APIRouter(tags=["resolver"])
 def list_resolvers(
   limit: int | None = fastapi.Query(None, gt=0), cursor: str | None = None
 ) -> dict[str, typing.Any]:
-  ids = sorted(
-    key for key in ResolverManager.RESOLVER_CLS if cursor is None or key > cursor
-  )
-  more = limit is not None and len(ids) > limit
-  ids = ids[:limit]
+  ids, after = name_page(ResolverManager.RESOLVER_CLS, limit, cursor, str)
   return {
     "resolvers": [
       {"id": key, "description": ResolverManager.RESOLVER_CLS[key].__doc__ or ""}
       for key in ids
     ],
-    "next_cursor": ids[-1] if more else None,
+    "next_cursor": after,
   }
 
 
 def _methods(resolver_id: str, limit: int | None, cursor: str | None) -> dict:
   if resolver_id not in ResolverManager.RESOLVER_CLS:
     raise fastapi.HTTPException(404, f"Resolver {resolver_id!r} not registered")
-  methods = sorted(
-    (
-      item
-      for item in ResolverManager.get_method_contracts(resolver_id)
-      if cursor is None or item.name > cursor
-    ),
-    key=lambda item: item.name,
+  methods, after = name_page(
+    ResolverManager.get_method_contracts(resolver_id), limit, cursor, lambda item: item.name
   )
-  more = limit is not None and len(methods) > limit
-  methods = methods[:limit]
   return {
     "resolver": resolver_id,
-    "methods": [
-      {
-        "name": item.name,
-        "description": item.description,
-        "input_schema": item.input_schema,
-      }
-      for item in methods
-    ],
-    "next_cursor": methods[-1].name if more else None,
+    "methods": [item.describe() for item in methods],
+    "next_cursor": after,
   }
 
 

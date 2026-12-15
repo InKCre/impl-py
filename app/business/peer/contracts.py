@@ -1,8 +1,5 @@
-from typing import TYPE_CHECKING
-from importlib import import_module
-import sys
+import sys as _sys
 
-sys.modules[__name__] = import_module("inkcre_core.business.peer.contracts")
+from inkcre_core.business.peer.contracts import *
 
-if TYPE_CHECKING:
-  from inkcre_core.business.peer.contracts import *
+_sys.modules[__name__] = _sys.modules["inkcre_core.business.peer.contracts"]

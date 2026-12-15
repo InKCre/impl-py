@@ -1,8 +1,5 @@
-from typing import TYPE_CHECKING
-from importlib import import_module
-import sys
+import sys as _sys
 
-sys.modules[__name__] = import_module("inkcre_core.libs.obsrv.log_record")
+from inkcre_core.libs.obsrv.log_record import *
 
-if TYPE_CHECKING:
-  from inkcre_core.libs.obsrv.log_record import *
+_sys.modules[__name__] = _sys.modules["inkcre_core.libs.obsrv.log_record"]

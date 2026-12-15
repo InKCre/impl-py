@@ -1,6 +1,7 @@
 import logging
 
 from inkcre_core.business.ai import AIManager
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.ai import SystemMessage, UserContentPart, UserMessage
 
 
@@ -25,7 +26,7 @@ async def generate_faithful_text(
   return text or None
 
 
-async def materialize_text_child(block_id: int, role: str, text: str) -> None:
+async def materialize_text_child(block: BlockModel, role: str, text: str) -> None:
   """Best-effort idempotent graph write for one exact information role."""
   from inkcre_core.schemas.info_base.main import (
     GraphBlockForm,
@@ -36,7 +37,13 @@ async def materialize_text_child(block_id: int, role: str, text: str) -> None:
   from inkcre_core.business.info_base.commands import persist_graph
   from inkcre_core.persistence.info_base.uow import graph_uow
 
+  block_id = block.id
+  assert block_id is not None
   async with graph_uow() as uow:
+    # The media may have changed or another Peer may have filled this role during I/O.
+    parent = await uow.blocks.get(block_id, lock=True)
+    if parent is None or parent.updated_at != block.updated_at:
+      return
     if await uow.blocks.get_related(block_id, content=role) is not None:
       return
     await persist_graph(
@@ -50,7 +57,7 @@ async def materialize_text_child(block_id: int, role: str, text: str) -> None:
 
 async def try_materialize_model_text(
   *,
-  block_id: int,
+  block: BlockModel,
   role: str,
   model: int,
   instruction: str,
@@ -59,6 +66,8 @@ async def try_materialize_model_text(
   """Keep one unavailable derivation shallow while preserving diagnostic evidence."""
   from inkcre_core.business.info_base.commands import get_related_block
 
+  block_id = block.id
+  assert block_id is not None
   if await get_related_block(block_id, content=role) is not None:
     return
   try:
@@ -68,7 +77,7 @@ async def try_materialize_model_text(
       media=media,
     )
     if text is not None:
-      await materialize_text_child(block_id, role, text)
+      await materialize_text_child(block, role, text)
   except Exception:
     logger.warning(
       "Resolver text materialization unavailable",

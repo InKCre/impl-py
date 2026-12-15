@@ -1,33 +1,37 @@
-from collections.abc import Sequence
-import json
-import typing
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from openai import AsyncStream
-from openai.types.chat import ChatCompletionChunk
+import pydantic
 from opentelemetry import trace
 from opentelemetry.trace import INVALID_SPAN
-import pydantic
-
-from inkcre_core.schemas.ai import (
-  AudioContentPart,
-  AssistantMessage,
-  FunctionTool,
-  ImageContentPart,
-  Message,
-  TextContentPart,
-  ToolCall,
-  ToolChoice,
-  UserMessage,
-  VideoContentPart,
-)
 
 from inkcre_core.libs.obsrv.telemetry import is_enabled
+from inkcre_core.schemas.ai import (
+  AssistantMessage,
+  FunctionTool,
+  JSONValue,
+  Message,
+  ToolCall,
+  ToolChoice,
+  UserContentPart,
+)
 
 from ..contracts import AIOutputContractError
 from ..main import AIManager
 from ..telemetry import record_response_usage
-from .openai_compatible import OpenAICompatibleConfig, OpenAICompatibleDialect
+from .openai_compatible import (
+  OpenAICompatibleConfig,
+  OpenAICompatibleDialect,
+  parse_tool_call,
+)
+
+
+@dataclass
+class _StreamCall:
+  id: str = ""
+  name: str = ""
+  arguments: str = ""
 
 
 @AIManager.register_dialect(
@@ -45,52 +49,18 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
   }
 
   @classmethod
-  def _user_content_params(cls, message: UserMessage) -> list[dict[str, typing.Any]]:
-    result: list[dict[str, typing.Any]] = []
-    for part in message.content:
-      if isinstance(part, TextContentPart):
-        result.append({"type": "text", "text": part.text})
-      elif isinstance(part, ImageContentPart):
-        result.append(
-          {
-            "type": "image_url",
-            "image_url": {
-              "url": cls._url_or_inline_data(
-                mime_type=part.mime_type,
-                data=part.data,
-                transfer_url=part.transfer_url,
-              )
-            },
-          }
-        )
-      elif isinstance(part, AudioContentPart):
-        result.append(
-          {
-            "type": "input_audio",
-            "input_audio": {
-              "data": cls._url_or_inline_data(
-                mime_type=part.mime_type,
-                data=part.data,
-                transfer_url=part.transfer_url,
-              ),
-              "format": part.mime_type.removeprefix("audio/"),
-            },
-          }
-        )
-      elif isinstance(part, VideoContentPart):
-        result.append(
-          {
-            "type": "video_url",
-            "video_url": {
-              "url": cls._url_or_inline_data(
-                mime_type=part.mime_type,
-                data=part.data,
-                transfer_url=part.transfer_url,
-              )
-            },
-          }
-        )
-    return result
+  def _content_part(cls, part: UserContentPart) -> dict[str, JSONValue]:
+    if part.type == "video":
+      return {"type": "video_url", "video_url": {"url": cls._url_or_inline_data(part)}}
+    if part.type == "audio":
+      return {
+        "type": "input_audio",
+        "input_audio": {
+          "data": cls._url_or_inline_data(part),
+          "format": part.mime_type.removeprefix("audio/"),
+        },
+      }
+    return super()._content_part(part)
 
   async def chat(
     self,
@@ -101,18 +71,6 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     tool_choice: ToolChoice | None,
   ) -> AssistantMessage:
     client = self._client_factory(self._config(config))
-    arguments: dict[str, typing.Any] = {
-      "model": native_model_id,
-      "messages": self._message_params(messages),
-      "stream": True,
-      "stream_options": {"include_usage": True},
-      "modalities": ["text"],
-    }
-    if tools:
-      arguments["tools"] = self._tool_params(tools)
-    if tool_choice is not None:
-      arguments["tool_choice"] = self._tool_choice_param(tool_choice)
-
     span = trace.get_current_span() if is_enabled() else INVALID_SPAN
     span.set_attribute("gen_ai.request.stream", True)
     started = time.monotonic()
@@ -120,20 +78,23 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     finish_reasons: list[str] = []
     first_chunk = True
     try:
-      stream = typing.cast(
-        AsyncStream[ChatCompletionChunk],
-        await client.chat.completions.create(**arguments),
+      stream = await client.chat.completions.create(
+        model=native_model_id,
+        messages=self._message_params(messages),
+        stream=True,
+        stream_options={"include_usage": True},
+        modalities=["text"],
+        **self._tool_options(tools, tool_choice),
       )
       text_parts: list[str] = []
-      calls: dict[int, dict[str, str]] = {}
+      calls: dict[int, _StreamCall] = {}
       async for chunk in stream:
         if first_chunk:
           span.set_attribute(
             "gen_ai.response.time_to_first_chunk", time.monotonic() - started
           )
           first_chunk = False
-        if chunk.usage is not None:
-          usage = chunk.usage
+        usage = chunk.usage or usage
         if not chunk.choices:
           continue
         if chunk.choices[0].finish_reason is not None:
@@ -142,14 +103,11 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
         if isinstance(delta.content, str):
           text_parts.append(delta.content)
         for call in delta.tool_calls or ():
-          current = calls.setdefault(call.index, {"id": "", "name": "", "arguments": ""})
-          if call.id:
-            current["id"] = call.id
+          current = calls.setdefault(call.index, _StreamCall())
+          current.id = call.id or current.id
           if call.function is not None:
-            if call.function.name:
-              current["name"] += call.function.name
-            if call.function.arguments:
-              current["arguments"] += call.function.arguments
+            current.name += call.function.name or ""
+            current.arguments += call.function.arguments or ""
     finally:
       record_response_usage("chat", usage, finish_reasons)
       await client.close()
@@ -157,21 +115,9 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     parsed_calls: list[ToolCall] = []
     for index in sorted(calls):
       call = calls[index]
-      if not call["id"] or not call["name"]:
+      if not call.id or not call.name:
         raise AIOutputContractError("Alibaba chat stream returned an incomplete ToolCall")
-      try:
-        arguments_object = json.loads(call["arguments"])
-      except json.JSONDecodeError as error:
-        raise AIOutputContractError(
-          f"ToolCall {call['id']!r} arguments are not valid JSON"
-        ) from error
-      if not isinstance(arguments_object, dict):
-        raise AIOutputContractError(
-          f"ToolCall {call['id']!r} arguments must be a JSON object"
-        )
-      parsed_calls.append(
-        ToolCall(id=call["id"], tool=call["name"], arguments=arguments_object)
-      )
+      parsed_calls.append(parse_tool_call(call.id, call.name, call.arguments))
     content = "".join(text_parts) or None
     if content is None and not parsed_calls:
       raise AIOutputContractError("Alibaba chat stream returned no content or ToolCalls")

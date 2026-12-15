@@ -2,6 +2,7 @@ import asyncio
 import typing
 import pydantic
 
+from inkcre_core.context import execution_scope
 from inkcre_core.business.info_base.resolver.label import format_label
 from inkcre_core.business.info_base.resolver.main import (
   ExternalResolverMethod,
@@ -45,8 +46,11 @@ class SourceResolver(Resolver[SourceContent, str], rso_type=SOURCE_RESOLVER_ID):
     async def invoke(arguments: pydantic.BaseModel) -> dict[str, typing.Any]:
       options = typing.cast(SourceSearchInput, arguments)
       try:
-        async with asyncio.timeout(SOURCE_SEARCH_TIMEOUT):
-          page = await handler.search(source, options)
+        with execution_scope(type(handler)) as admitted:
+          if not admitted:
+            raise SourceSearchError("unavailable", "Source is inactive on this Peer")
+          async with asyncio.timeout(SOURCE_SEARCH_TIMEOUT):
+            page = await handler.search(source, options)
       except TimeoutError:
         raise SourceSearchError("timeout", "Source search timed out") from None
       except SourceSearchError:

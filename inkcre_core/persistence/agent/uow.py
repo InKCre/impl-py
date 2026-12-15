@@ -1,11 +1,4 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-
-from inkcre_core.context import current_core
+from inkcre_core.persistence.uow import unit_of_work
 from .repository import AgentRepository
 
-
-@asynccontextmanager
-async def agent_uow() -> AsyncGenerator[AgentRepository, None]:
-  async with current_core().sessions.begin() as session:
-    yield AgentRepository(session)
+agent_uow = unit_of_work(AgentRepository)

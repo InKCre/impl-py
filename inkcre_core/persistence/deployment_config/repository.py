@@ -2,37 +2,24 @@ from typing import Any
 
 import sqlmodel
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 
 
-class DeploymentConfigRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class DeploymentConfigRepository(Repository):
   async def get(
     self, key: str, *, for_update: bool = False
   ) -> DeploymentConfigModel | None:
     statement = sqlmodel.select(DeploymentConfigModel).where(
       DeploymentConfigModel.key == key
     )
-    if for_update:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=for_update)
 
   async def list(
     self, *, limit: int | None, cursor: str | None
   ) -> tuple[list[DeploymentConfigModel], str | None]:
-    statement = sqlmodel.select(DeploymentConfigModel).order_by(DeploymentConfigModel.key)
-    if cursor is not None:
-      statement = statement.where(DeploymentConfigModel.key > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
-    rows = list((await self._session.scalars(statement)).all())
-    more = limit is not None and len(rows) > limit
-    rows = rows[:limit]
-    return rows, rows[-1].key if more else None
+    return await self._page(DeploymentConfigModel, lambda row: row.key, limit, cursor)
 
   async def replace(
     self, key: str, schema_id: str, value: dict[str, Any]
@@ -56,9 +43,7 @@ class DeploymentConfigRepository:
     return record, False
 
   async def save(self, record: DeploymentConfigModel) -> None:
-    self._session.add(record)
-    await self._session.flush()
-    await self._session.refresh(record)
+    await self._save_and_refresh(record)
 
   async def delete(self, record: DeploymentConfigModel) -> None:
     await self._session.delete(record)

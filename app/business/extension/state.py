@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 import typing
 import uuid
 
+import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 
+from inkcre_core.persistence.extension.repository import ExtensionRepository
 from inkcre_core.persistence.extension.uow import extension_uow
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 
@@ -36,6 +39,14 @@ class ExtensionParticipation(pydantic.BaseModel):
   source_repository: str | None = None
   config_schema: dict[str, typing.Any] | None = None
 
+  @property
+  def artifact(self) -> tuple[str, str | None]:
+    return self.version, self.source_repository
+
+  @property
+  def identity(self) -> tuple[str | None, str, str | None]:
+    return self.distribution, self.version, self.source_repository
+
 
 StateMutation: typing.TypeAlias = Callable[[dict[str, typing.Any]], dict[str, typing.Any]]
 ConfigStateMutation: typing.TypeAlias = Callable[
@@ -44,70 +55,28 @@ ConfigStateMutation: typing.TypeAlias = Callable[
 ]
 
 
-class ExtensionStore(typing.Protocol):
-  async def list(self) -> tuple[InstalledExtension, ...]: ...
+# SDK hooks call back through either config write path. Scope the PATCH condition
+# to that invocation, never to the shared model or the process-wide host.
+config_baseline: ContextVar[InstalledExtension | None] = ContextVar(
+  "config_baseline", default=None
+)
 
-  async def get(self, name: str) -> InstalledExtension | None: ...
 
-  async def ensure(self, name: str, nickname: str) -> InstalledExtension: ...
-
-  async def uninstall(self, name: str) -> None: ...
-
-  async def read_config(self, name: str) -> dict[str, typing.Any]: ...
-
-  async def update_config(
-    self, name: str, config: dict[str, typing.Any]
-  ) -> InstalledExtension: ...
-
-  async def read_state(self, name: str) -> dict[str, typing.Any]: ...
-
-  async def mutate_state(
-    self, name: str, transform: StateMutation
-  ) -> dict[str, typing.Any]: ...
-
-  async def mutate_config_and_state(
-    self,
-    name: str,
-    transform: ConfigStateMutation,
-  ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]: ...
-
-  async def list_participations(
-    self, peer_id: uuid.UUID
-  ) -> tuple[ExtensionParticipation, ...]: ...
-
-  async def get_participation(
-    self, peer_id: uuid.UUID, name: str
-  ) -> ExtensionParticipation | None: ...
-
-  async def select_participation(
-    self,
-    peer_id: uuid.UUID,
-    name: str,
-    distribution: str,
-    version: str,
-    *,
-    source_repository: str | None = None,
-  ) -> ExtensionParticipation: ...
-
-  async def resolve_legacy_python_participation(
-    self, peer_id: uuid.UUID, name: str, version: str
-  ) -> ExtensionParticipation: ...
-
-  async def set_participation_enabled(
-    self, peer_id: uuid.UUID, name: str, enabled: bool
-  ) -> ExtensionParticipation: ...
-
-  async def remove_participation(self, peer_id: uuid.UUID, name: str) -> None: ...
-
-  async def update_participation_config_schema(
-    self,
-    selection: ExtensionParticipation,
-    schema: dict[str, typing.Any],
-  ) -> ExtensionParticipation: ...
+def _check_baseline(row: ExtensionModel) -> None:
+  expected = config_baseline.get()
+  if expected is not None and expected.name == row.name and expected.config != row.config:
+    raise ExtensionStateConflictError(f"{row.name} configuration changed during update")
 
 
 class ExtensionStateService:
   """Transactional adapter over shared identity and Peer-scoped state."""
+
+  @staticmethod
+  async def _locked(repository: ExtensionRepository, name: str) -> ExtensionModel:
+    row = await repository.get(name, lock=True)
+    if row is None:
+      raise ExtensionNotInstalledError(f"{name} is not installed")
+    return row
 
   @staticmethod
   def _extension(model: ExtensionModel) -> InstalledExtension:
@@ -157,9 +126,7 @@ class ExtensionStateService:
 
   async def uninstall(self, name: str) -> None:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      row = await self._locked(repository, name)
       if row.installations:
         raise ExtensionStateConflictError(
           f"Cannot uninstall {name} while Peer selections remain"
@@ -170,24 +137,26 @@ class ExtensionStateService:
         )
       await repository.delete(row)
 
-  async def _update_json(
+  async def update_config(
     self,
     name: str,
-    field: typing.Literal["config"],
-    value: dict[str, typing.Any],
+    config: dict[str, typing.Any],
+    *,
+    peer_id: uuid.UUID | None = None,
+    patch: bool = False,
   ) -> InstalledExtension:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
-      setattr(row, field, value)
+      row = await self._locked(repository, name)
+      _check_baseline(row)
+      if patch:
+        config = {**row.config, **config}
+      if peer_id is not None:
+        selection = row.installations.get(str(peer_id))
+        if selection and selection["config_schema"] is not None:
+          jsonschema.Draft202012Validator(selection["config_schema"]).validate(config)
+      row.config = config
       await repository.save(row)
       return self._extension(row)
-
-  async def update_config(
-    self, name: str, config: dict[str, typing.Any]
-  ) -> InstalledExtension:
-    return await self._update_json(name, "config", config)
 
   async def read_config(self, name: str) -> dict[str, typing.Any]:
     state = await self.get(name)
@@ -205,9 +174,7 @@ class ExtensionStateService:
     self, name: str, transform: StateMutation
   ) -> dict[str, typing.Any]:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      row = await self._locked(repository, name)
       row.state = transform(dict(row.state))
       await repository.save(row)
       return dict(row.state)
@@ -218,9 +185,8 @@ class ExtensionStateService:
     transform: ConfigStateMutation,
   ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]:
     async with extension_uow() as repository:
-      row = await repository.get(name, lock=True)
-      if row is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      row = await self._locked(repository, name)
+      _check_baseline(row)
       config, state = transform(dict(row.config), dict(row.state))
       row.config = config
       row.state = state
@@ -258,22 +224,19 @@ class ExtensionStateService:
   ) -> ExtensionParticipation:
     async with extension_uow() as repository:
       await repository.lock_peer_for_selection(peer_id)
-      extension = await repository.get(name, lock=True)
-      if extension is None:
-        raise ExtensionNotInstalledError(f"{name} is not installed")
+      extension = await self._locked(repository, name)
       current = extension.installations.get(str(peer_id))
-      if (
-        current is not None
-        and current["enabled"]
-        and (
-          current["distribution"] != distribution
-          or current["version"] != version
-          or current["source_repository"] != source_repository
-        )
-      ):
-        raise ExtensionStateConflictError(
-          f"Cannot change {name} selection while it is enabled on this Peer"
-        )
+      if current is not None:
+        if (current["distribution"], current["version"], current["source_repository"]) == (
+          distribution,
+          version,
+          source_repository,
+        ):
+          return self._participation(name, peer_id, current)
+        if current["enabled"]:
+          raise ExtensionStateConflictError(
+            f"Cannot change {name} selection while it is enabled on this Peer"
+          )
       patch: dict[str, typing.Any] = {
         "distribution": distribution,
         "version": version,
@@ -317,10 +280,12 @@ class ExtensionStateService:
       current = await repository.get_participation(name, peer_id, lock=True)
       if current is None:
         raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if current["distribution"] is None:
+      if current["distribution"] is None and (enabled or current["enabled"]):
         raise ExtensionStateConflictError(
           f"{name} has unresolved legacy distribution; select its exact distribution first"
         )
+      if current["enabled"] == enabled:
+        return self._participation(name, peer_id, current)
       installation = await repository.patch_participation(
         name, peer_id, {"enabled": enabled}, expected={}
       )
@@ -359,3 +324,7 @@ class ExtensionStateService:
           f"{selection.name} selection changed while its configuration schema was loading"
         )
       return self._participation(selection.name, selection.peer_id, installation)
+
+
+# Compatibility import for consumers of the former duplicate store protocol.
+ExtensionStore = ExtensionStateService

@@ -9,13 +9,9 @@ def config():
     """远端 deployment 配置，与本机 connection 文件分开。"""
 
 
-@config.command("list")
-@paging
-@common
-@click.pass_obj
-def list_configs(inv: Invocation, limit, cursor):
-    """列出保存的 deployment config，不要求 schema 已加载。"""
-    inv.show(inv.send("GET", "/configs", params={"limit": limit, "cursor": cursor}))
+list_configs = config.list_command(
+    "/configs", "列出保存的 deployment config，不要求 schema 已加载。"
+)
 
 
 @config.command()
@@ -34,13 +30,7 @@ def get(inv: Invocation, key):
 @click.pass_obj
 def schemas(inv: Invocation, schema_id, limit, cursor):
     """发现接入 Peer 已加载的 schema；给出 ID 时读取输入合同。"""
-    inv.show(
-        inv.send(
-            "GET",
-            "/config-schemas" + ("/" + segment(schema_id) if schema_id else ""),
-            params={"limit": limit, "cursor": cursor},
-        )
-    )
+    inv.page("/config-schemas", limit, cursor, schema_id)
 
 
 @config.command()

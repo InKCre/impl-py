@@ -197,7 +197,7 @@ def test_startup_provisions_only_enabled_exact_python_selections(
     return consumer.installed.get((name, version))
 
   monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", discover)
-  async_runner.run(host.provision_enabled_distributions())
+  assert async_runner.run(host.provision_enabled_distributions()) is True
 
   assert set(resolver.lookups) == {("inkcre/mail", "0.3.3")}
   assert consumer.downloads == [("inkcre/mail", "0.3.3")]
@@ -259,7 +259,7 @@ def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
     store=typing.cast(ExtensionStore, SelectionStore(selected)),
     registry_origin_resolver=unexpected_registry,
   )
-  async_runner.run(host.provision_enabled_distributions())
+  assert async_runner.run(host.provision_enabled_distributions()) is False
   association, result = async_runner.run(
     host._acquire(InstalledExtension(name=selected.name), selected)
   )
@@ -309,6 +309,7 @@ def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
 
 def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
   async_runner,
+  monkeypatch,
 ) -> None:
   selected = participation("inkcre/mail", "0.3.3", enabled=True, distribution=None)
   store = SelectionStore(selected)
@@ -322,10 +323,11 @@ def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
 
   async def start(_app, _extension, selection):
     started.append(selection)
-    return typing.cast(typing.Any, object())
+    return SimpleNamespace(phase="starting")
 
-  typing.cast(typing.Any, host)._start = start
-  async_runner.run(host.start_enabled(typing.cast(typing.Any, object())))
+  monkeypatch.setattr(host, "_start", start)
+  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  assert not host._operations.get("inkcre/mail")
 
   assert resolver.lookups == [("inkcre/mail", "0.3.3")]
   assert len(started) == 1
@@ -372,11 +374,12 @@ def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
 
   async def start(_app, _extension, selection):
     started.append(selection.name)
-    return typing.cast(typing.Any, object())
+    return SimpleNamespace(phase="starting")
 
   monkeypatch.setattr(host, "_start", start)
   async_runner.run(host.provision_enabled_distributions())
-  async_runner.run(host.start_enabled(typing.cast(typing.Any, object())))
+  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  assert not host._operations.get("inkcre/mail")
 
   assert consumer.applications == [(healthy.name, healthy.version)]
   assert started == [healthy.name]
@@ -483,3 +486,79 @@ def test_environment_application_rejects_core_runtime_or_base_downgrade(
     ExtensionHost._assert_environment_packages_preserved(
       ExtensionHost._environment_package_versions(), "inkcre-ext-mail"
     )
+
+
+@pytest.mark.parametrize("code", [0, 20, 1, -15])
+def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatch, code):
+  from unittest.mock import AsyncMock, Mock
+  import run
+  from app.runtime import ENVIRONMENT_UNCHANGED, RuntimePhase, RuntimeStatus
+
+  bootstrap = AsyncMock()
+  restart = Mock()
+  process = SimpleNamespace(wait=AsyncMock(return_value=code))
+  monkeypatch.setattr(
+    run.asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+  )
+  monkeypatch.setattr(run, "check_database_readiness", lambda: SimpleNamespace(ready=True))
+  monkeypatch.setattr(run, "bootstrap_runtime", bootstrap)
+  monkeypatch.setattr(run, "request_process_restart", restart)
+  monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus())
+  app = extension_main.fastapi.FastAPI()
+  app.state.prepare_extensions = True
+  async_runner.run(run.bootstrap_when_database_is_ready(app))
+  assert restart.call_count == int(code == 0)
+  assert bootstrap.await_count == int(code == ENVIRONMENT_UNCHANGED)
+  assert (run.RUNTIME_STATUS.phase == RuntimePhase.FAILED) == (
+    code not in (0, ENVIRONMENT_UNCHANGED)
+  )
+
+
+def test_disabled_reader_requires_saved_data_exact_selection_and_local_ownership(
+  async_runner, monkeypatch, tmp_path
+):
+  from unittest.mock import AsyncMock, MagicMock
+
+  pin = participation("inkcre/github", "0.3.2", enabled=False).model_copy(
+    update={"config_schema": {"type": "object"}}
+  )
+  store = SelectionStore(pin)
+  host = ExtensionHost(store=typing.cast(ExtensionStore, store))
+  block_query = AsyncMock(return_value=False)
+  graph = MagicMock()
+  graph.return_value.__aenter__.return_value.blocks.has_resolver_prefix = block_query
+  monkeypatch.setattr(extension_main, "graph_uow", graph)
+  installed = MagicMock()
+  installed.record.python.project = "inkcre-ext-github"
+  installed.entry_point = SimpleNamespace(
+    name="github", value="extensions.github:Extension"
+  )
+  installed.distribution.locate_file.return_value = tmp_path / "owned.py"
+  discover = AsyncMock(return_value=installed)
+  monkeypatch.setattr(host, "_discover", discover)
+  modules = MagicMock(spec=extension_main.DistributionModules)
+  modules.package_name = "extensions.github"
+  monkeypatch.setattr(extension_main, "DistributionModules", lambda _: modules)
+  spec = SimpleNamespace(origin=tmp_path / "shadow.py")
+  monkeypatch.setattr(extension_main.importlib.util, "find_spec", lambda _: spec)
+
+  async def scenario():
+    await host._restore_reader(pin)
+    block_query.assert_awaited_once_with("extensions.github.")
+    block_query.return_value = True
+    await host._restore_reader(pin.model_copy(update={"version": "9.9.9"}))
+    await host._restore_reader(
+      pin.model_copy(update={"source_repository": "https://github.com/other/repo"})
+    )
+    discover.assert_not_awaited()
+    with pytest.raises(ExtensionCompatibilityError, match="shadowed"):
+      await host._restore_reader(pin)
+    modules.load.assert_not_called()
+    spec.origin = tmp_path / "owned.py"
+    await host._restore_reader(pin)
+    extension = modules.load.return_value
+    extension.load_decoders.assert_called_once_with()
+    extension.on_start_async.assert_not_called()
+    assert not host.running and host._loaded[pin.name] == pin.artifact
+
+  async_runner.run(scenario())

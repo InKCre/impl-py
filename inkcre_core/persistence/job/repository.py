@@ -1,30 +1,24 @@
-import datetime
+from collections.abc import Mapping, Sequence
 import typing
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 
 
-class JobRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
+_JOBS: sqlalchemy.Table = getattr(JobModel, "__table__")
 
-  async def sync_types(self, rows: list[dict]) -> None:
-    if not rows:
-      return
-    statement = insert(JobTypeModel).values(rows)
-    await self._session.execute(
-      statement.on_conflict_do_update(
-        index_elements=[JobTypeModel.id],
-        set_={
-          key: getattr(statement.excluded, key)
-          for key in ("description", "parameters_schema", "default_timeout_seconds")
-        },
-      )
+
+class JobRepository(Repository):
+  async def sync_types(self, rows: Sequence[Mapping[str, object]]) -> None:
+    await self._sync_catalog(
+      JobTypeModel,
+      rows,
+      "description",
+      "parameters_schema",
+      "default_timeout_seconds",
     )
 
   async def get(self, job_id: int) -> JobModel | None:
@@ -41,27 +35,14 @@ class JobRepository:
       )
     )
 
-  async def database_now(self) -> datetime.datetime:
-    return (
-      await self._session.execute(sqlmodel.select(sqlalchemy.func.current_timestamp()))
-    ).scalar_one()
-
   async def create(self, job: JobModel) -> JobModel:
-    self._session.add(job)
-    await self._session.flush()
-    await self._session.refresh(job)
+    await self._save_and_refresh(job)
     return job
 
-  async def list_types(self, *, limit: int | None, cursor: str | None):
-    statement = sqlmodel.select(JobTypeModel).order_by(JobTypeModel.id)
-    if cursor is not None:
-      statement = statement.where(JobTypeModel.id > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
-    rows = list((await self._session.scalars(statement)).all())
-    more = limit is not None and len(rows) > limit
-    rows = rows[:limit]
-    return rows, rows[-1].id if more else None
+  async def list_types(
+    self, *, limit: int | None, cursor: str | None
+  ) -> tuple[list[JobTypeModel], str | None]:
+    return await self._page(JobTypeModel, lambda row: row.id, limit, cursor)
 
   async def list_jobs(
     self,
@@ -80,7 +61,7 @@ class JobRepository:
     if status is not None:
       statement = statement.where(JobModel.status == status)
     if source is not None:
-      parameters = typing.cast(typing.Any, JobModel.parameters)
+      parameters = sqlmodel.col(JobModel.parameters)
       statement = statement.where(parameters.contains({"source": source}))
     rows = list((await self._session.scalars(statement.limit(limit + 1))).all())
     more = len(rows) > limit
@@ -88,21 +69,20 @@ class JobRepository:
     return rows, rows[-1].id if more else None
 
   async def abort(self, job_id: int) -> JobModel | None:
-    table = typing.cast(typing.Any, getattr(JobModel, "__table__"))
     await self._session.execute(
-      sqlalchemy.update(table)
+      sqlalchemy.update(_JOBS)
       .where(
-        table.c.id == job_id,
-        table.c.status.in_((JobStatus.PENDING, JobStatus.RUNNING)),
+        _JOBS.c.id == job_id,
+        _JOBS.c.status.in_((JobStatus.PENDING, JobStatus.RUNNING)),
       )
       .values(
         abort_requested=True,
         status=sqlalchemy.case(
           (
-            table.c.status == JobStatus.PENDING,
-            sqlalchemy.cast(JobStatus.ABORTED.value, table.c.status.type),
+            _JOBS.c.status == JobStatus.PENDING,
+            sqlalchemy.cast(JobStatus.ABORTED.value, _JOBS.c.status.type),
           ),
-          else_=table.c.status,
+          else_=_JOBS.c.status,
         ),
       )
     )
@@ -131,27 +111,25 @@ class JobRepository:
     return result.one_or_none()
 
   async def close(self, job: JobModel, status: JobStatus) -> bool:
-    table = typing.cast(typing.Any, getattr(JobModel, "__table__"))
     result = await self._session.execute(
-      sqlalchemy.update(table)
-      .where(table.c.id == job.id, table.c.status == JobStatus.RUNNING)
+      sqlalchemy.update(_JOBS)
+      .where(_JOBS.c.id == job.id, _JOBS.c.status == JobStatus.RUNNING)
       .values(status=status, state=job.state)
     )
-    return bool(typing.cast(typing.Any, result).rowcount)
+    return bool(typing.cast(sqlalchemy.CursorResult, result).rowcount)
 
   async def expire_overdue(self) -> int:
-    table = typing.cast(typing.Any, getattr(JobModel, "__table__"))
     result = await self._session.execute(
-      sqlalchemy.update(table)
+      sqlalchemy.update(_JOBS)
       .where(
-        table.c.status == JobStatus.RUNNING,
+        _JOBS.c.status == JobStatus.RUNNING,
         sqlalchemy.text(
           "started_at + timeout_seconds * interval '1 second' <= statement_timestamp()"
         ),
       )
       .values(status=JobStatus.TIMED_OUT)
     )
-    return typing.cast(typing.Any, result).rowcount or 0
+    return typing.cast(sqlalchemy.CursorResult, result).rowcount or 0
 
   async def pending(self):
     return tuple(

@@ -4,14 +4,13 @@ import pydantic
 
 from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
+from inkcre_core.libs.obsrv.telemetry import emit_event
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
-from inkcre_core.libs.obsrv.telemetry import emit_event
 
 from .main import InfoBaseManager
-
 
 RETRIEVE_TOOL = "retrieve"
 GET_ENTITIES_TOOL = "get_entities"
@@ -74,6 +73,15 @@ async def retrieve(input: RetrieveInput) -> JSONValue:
         match.block.id for match in result.matches if match.block.id is not None
       )
       relation_ids: tuple[int, ...] = ()
+      payload[name] = {
+        "matches": [
+          {
+            "entity": {"entity_type": "block", "entity_id": match.block.id},
+            **match.model_dump(mode="json", exclude={"block"}),
+          }
+          for match in result.matches
+        ]
+      }
     else:
       block_ids = tuple(
         match.entity.id
@@ -85,26 +93,6 @@ async def retrieve(input: RetrieveInput) -> JSONValue:
         for match in result.matches
         if match.type == "relation" and match.entity.id is not None
       )
-    emit_event(
-      "inkcre.retrieval.candidates",
-      {
-        "inkcre.retrieval.method": "lexical" if name == "lexical" else "semantic",
-        "inkcre.entity.block_ids": block_ids,
-        "inkcre.entity.relation_ids": relation_ids,
-        "inkcre.retrieval.candidate_count": len(result.matches),
-      },
-    )
-    if name == "lexical":
-      payload[name] = {
-        "matches": [
-          {
-            "entity": {"entity_type": "block", "entity_id": match.block.id},
-            **match.model_dump(mode="json", exclude={"block"}),
-          }
-          for match in typing.cast(typing.Any, result).matches
-        ]
-      }
-    else:
       payload[name] = {
         **result.model_dump(mode="json", exclude={"matches"}),
         "matches": [
@@ -112,9 +100,18 @@ async def retrieve(input: RetrieveInput) -> JSONValue:
             "entity": {"entity_type": match.type, "entity_id": match.entity.id},
             "score": match.score,
           }
-          for match in typing.cast(typing.Any, result).matches
+          for match in result.matches
         ],
       }
+    emit_event(
+      "inkcre.retrieval.candidates",
+      {
+        "inkcre.retrieval.method": name,
+        "inkcre.entity.block_ids": block_ids,
+        "inkcre.entity.relation_ids": relation_ids,
+        "inkcre.retrieval.candidate_count": len(result.matches),
+      },
+    )
   return payload
 
 

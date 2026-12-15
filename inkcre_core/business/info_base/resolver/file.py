@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass
 
 from .contracts import TextProjectionContext, UnsupportedResolverCapability
@@ -6,7 +5,7 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
-  require_bytes,
+  inspect_bytes,
 )
 from .main import Resolver
 
@@ -28,18 +27,7 @@ class FileResolver(
   Resolver[FileSolvedContent, bytes],
   rso_type="core.file.v1",
 ):
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> FileSolvedContent:
-    del materialize_missing
-    content = require_bytes(
-      await self.get_raw_content(refresh=refresh),
-      self.__rsotype__,
-    )
-    return await asyncio.to_thread(_inspect_file, content)
+  _get_solved_content = inspect_bytes(_inspect_file)
 
   async def get_text(
     self,

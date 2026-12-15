@@ -1,8 +1,8 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from inkcre_core.context import current_core
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from inkcre_core.persistence.uow import unit_of_work
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 from inkcre_core.persistence.info_base.repository import BlockRepository, RelationRepository
 from inkcre_core.persistence.info_base.storage import StorageRepository
@@ -19,17 +19,16 @@ class SourceUnitOfWork:
   configuration: DeploymentConfigRepository
 
 
-@asynccontextmanager
-async def source_uow() -> AsyncGenerator[SourceUnitOfWork, None]:
-  async with current_core().sessions.begin() as session:
-    sources = SourceRepository(session)
-    yield SourceUnitOfWork(
-      sources,
-      GraphUnitOfWork(
-        BlockRepository(session),
-        RelationRepository(session),
-        StorageRepository(session),
-        JobUnitOfWork(JobRepository(session), sources),
-      ),
-      DeploymentConfigRepository(session),
-    )
+@unit_of_work
+def source_uow(session: AsyncSession) -> SourceUnitOfWork:
+  sources = SourceRepository(session)
+  return SourceUnitOfWork(
+    sources,
+    GraphUnitOfWork(
+      BlockRepository(session),
+      RelationRepository(session),
+      StorageRepository(session),
+      JobUnitOfWork(JobRepository(session), sources),
+    ),
+    DeploymentConfigRepository(session),
+  )

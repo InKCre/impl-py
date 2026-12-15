@@ -3,6 +3,10 @@ from enum import StrEnum
 from collections.abc import Callable
 
 
+# Private provisioner protocol. Older provisioners return 0 after any success.
+ENVIRONMENT_UNCHANGED = 20
+
+
 class RuntimePhase(StrEnum):
   """Phases exposed by the readiness contract."""
 

@@ -6,13 +6,12 @@ from typing import Optional as Opt
 import sqlalchemy
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 import sqlmodel
+
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
-
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.persistence.discovery import metadata_page
@@ -20,16 +19,21 @@ from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
 
-def _inline_json_text(resolvers: typing.Collection[str], field: str):
+def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
   content = sqlmodel.col(BlockModel.content)
+  return sqlalchemy.case(
+    (sqlalchemy.func.pg_input_is_valid(content, "jsonb"), sqlalchemy.cast(content, JSONB))
+  )
+
+
+def _inline_json_text(resolvers: typing.Collection[str], field: str):
   return sqlalchemy.case(
     (
       sqlalchemy.and_(
         sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
         sqlmodel.col(BlockModel.storage).is_(None),
-        sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
       ),
-      sqlalchemy.cast(content, JSONB)[field].astext,
+      _block_json()[field].astext,
     )
   )
 
@@ -42,12 +46,7 @@ def _sha256_text(value):
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
   content = sqlmodel.col(BlockModel.content)
-  json_content = sqlalchemy.case(
-    (
-      sqlalchemy.func.pg_input_is_valid(content, "jsonb"),
-      sqlalchemy.cast(content, JSONB),
-    )
-  )
+  json_content = _block_json()
   projected = sqlalchemy.case(
     (
       sqlalchemy.and_(
@@ -99,10 +98,15 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
   )
 
 
-class BlockRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
+def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
+  return sqlalchemy.exists(
+    sqlmodel.select(RelationModel.id).where(
+      RelationModel.from_ == BlockModel.id, RelationModel.content == content
+    )
+  )
 
+
+class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
     """Insert producer fields and load database identities in one flush."""
     blocks = tuple(
@@ -147,6 +151,14 @@ class BlockRepository:
       limit=limit,
       after=after,
     )
+
+  async def has_resolver_prefix(self, prefix: str) -> bool:
+    statement = (
+      sqlmodel.select(BlockModel.id)
+      .where(sqlmodel.col(BlockModel.resolver).startswith(prefix, autoescape=True))
+      .limit(1)
+    )
+    return await self._session.scalar(statement) is not None
 
   async def get_by_resolvers(
     self, resolvers: typing.Collection[str], *, lock: bool = False
@@ -193,9 +205,7 @@ class BlockRepository:
 
   async def get(self, block_id: BlockID, *, lock: bool = False) -> Opt[BlockModel]:
     statement = sqlmodel.select(BlockModel).where(BlockModel.id == block_id)
-    if lock:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=lock)
 
   async def save(self, block: BlockModel) -> None:
     self._session.add(block)
@@ -218,9 +228,7 @@ class BlockRepository:
       block.resolver = resolver
     if storage is not _undefined:
       block.storage = typing.cast(StorageID | None, storage)
-    self._session.add(block)
-    await self._session.flush()
-    await self._session.refresh(block)
+    await self._save_and_refresh(block)
     return block
 
   async def delete(self, block_id: BlockID) -> bool:
@@ -235,6 +243,13 @@ class BlockRepository:
   async def get_recent(
     self, num: int = 10, resolver: Opt[ResolverType] = None
   ) -> tuple[BlockModel, ...]:
+    """获取最新的块
+
+    按创建时间倒序排序。
+
+    :param num: 获取的块数量
+    :param resolver: 限定解析器类型, None则不限定
+    """
     statement = (
       sqlmodel.select(BlockModel).order_by(sqlmodel.desc(BlockModel.created_at)).limit(num)
     )
@@ -360,28 +375,73 @@ class BlockRepository:
       )
     )
 
-  async def without_outgoing_relation(
-    self, resolvers: typing.Collection[str], content: str, *, limit: int
-  ) -> tuple[BlockModel, ...]:
-    exists = sqlalchemy.exists(
-      sqlmodel.select(RelationModel.id).where(
-        RelationModel.from_ == BlockModel.id, RelationModel.content == content
-      )
+  async def incoming_source_page(
+    self,
+    target: BlockID,
+    content: str,
+    resolver: ResolverType,
+    *,
+    before: BlockID | None,
+    limit: int,
+  ) -> tuple[tuple[BlockModel, ...], int]:
+    """Count distinct matching sources before applying the cursor, even on an empty page."""
+    key = sqlmodel.col(BlockModel.id)
+    sources = sqlmodel.select(RelationModel.from_).where(
+      RelationModel.to_ == target, RelationModel.content == content
     )
+    matches = (BlockModel.resolver == resolver, key.in_(sources))
+    total = await self._session.scalar(
+      sqlmodel.select(sqlalchemy.func.count(key)).where(*matches)
+    )
+    statement = sqlmodel.select(BlockModel).where(*matches).order_by(key.desc())
+    if before is not None:
+      statement = statement.where(key < before)
+    rows = await self._session.scalars(statement.limit(limit))
+    return tuple(rows), total or 0
+
+  async def indexed_page_candidates(
+    self,
+    resolver: ResolverType,
+    exclude_outgoing: str,
+    order: sqlalchemy.ColumnElement[str],
+    *,
+    bounds: tuple[str, tuple[str, BlockID]],
+    limit: int,
+  ) -> tuple[BlockModel, ...]:
+    """Seek indexed rows and keep every unclassified row for the original decoder."""
+    key = sqlmodel.col(BlockModel.id)
+    lower, before = bounds
+    # A generic prepared plan must still see the partial index predicate.
+    roots = sqlalchemy.select(key).where(
+      sqlmodel.col(BlockModel.resolver)
+      == sqlalchemy.literal(resolver, literal_execute=True),
+      ~_has_outgoing(exclude_outgoing),
+    )
+    page = (
+      roots.where(order >= lower, sqlalchemy.tuple_(order, key) < before)
+      .order_by(order.desc(), key.desc())
+      .limit(limit)
+    )
+    candidates = roots.where(order.is_(None)).union_all(page)
+    statement = sqlmodel.select(BlockModel).where(key.in_(candidates)).order_by(key)
+    return tuple(await self._session.scalars(statement))
+
+  async def without_outgoing_relation(
+    self, resolvers: typing.Collection[str], content: str, *, limit: int | None
+  ) -> tuple[BlockModel, ...]:
     return tuple(
       await self._session.scalars(
         sqlmodel.select(BlockModel)
-        .where(sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~exists)
+        .where(
+          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
+        )
         .order_by(sqlmodel.col(BlockModel.id))
         .limit(limit)
       )
     )
 
 
-class RelationRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class RelationRepository(Repository):
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
@@ -740,9 +800,7 @@ class RelationRepository:
       relation.to_ = typing.cast(BlockID, to_)
     if content is not _undefined:
       relation.content = typing.cast(str, content)
-    self._session.add(relation)
-    await self._session.flush()
-    await self._session.refresh(relation)
+    await self._save_and_refresh(relation)
     return relation
 
   async def delete(self, relation_id: RelationID) -> bool:

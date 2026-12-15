@@ -3,17 +3,14 @@ from typing import Any
 
 import sqlalchemy
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
+from inkcre_core.persistence.repository import Repository
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.peer import PeerModel, PeerRef
 
 
-class PeerRepository:
-  def __init__(self, session: AsyncSession) -> None:
-    self._session = session
-
+class PeerRepository(Repository):
   async def register(
     self,
     peer_id: PeerRef,
@@ -41,9 +38,7 @@ class PeerRepository:
 
   async def get(self, peer_id: PeerRef, *, for_update: bool = False) -> PeerModel | None:
     statement = sqlmodel.select(PeerModel).where(PeerModel.id == peer_id)
-    if for_update:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=for_update)
 
   async def get_all(self) -> tuple[PeerModel, ...]:
     return tuple((await self._session.scalars(sqlmodel.select(PeerModel))).all())
@@ -75,9 +70,7 @@ class PeerRepository:
     ], rows[-1][0].id if more else None
 
   async def save(self, peer: PeerModel) -> None:
-    self._session.add(peer)
-    await self._session.flush()
-    await self._session.refresh(peer)
+    await self._save_and_refresh(peer)
 
   async def renew_lease(self, peer_id: PeerRef, ttl_seconds: int) -> datetime.datetime:
     statement = sqlalchemy.select(

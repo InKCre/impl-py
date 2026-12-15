@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -44,6 +44,20 @@ def current_core() -> Core:
   return core
 
 
+def execution_scope(owner: type) -> AbstractContextManager[bool]:
+  """Let a hosted Core reserve work. Standalone SDKs own their registered classes."""
+  core = _CURRENT.get(None)
+  if core is None or core.admit is None:
+    return nullcontext(True)
+  return core.admit(owner)
+
+
+def can_execute(owner: type) -> bool:
+  """Inspect a capability without retaining it across a subsequent await."""
+  with execution_scope(owner) as admitted:
+    return admitted
+
+
 class Core:
   """Own SDK resources, or borrow an engine without taking its disposal authority.
 
@@ -66,6 +80,7 @@ class Core:
       else database
     )
     self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+    self.admit: Callable[[type], AbstractContextManager[bool]] | None = None
     self.sources: dict[int, SourceBase] = {}
     self.inbounds: dict[str, PeerInbound] = {}
     self.outbounds: dict[str, PeerOutboundFactory] = {}

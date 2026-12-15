@@ -3,6 +3,7 @@ import dataclasses
 
 import pydantic
 
+from inkcre_core.utils.pagination import name_page
 from inkcre_core.persistence.deployment_config.uow import configuration_transaction
 from inkcre_core.configuration import ConfigContract
 from inkcre_core.schemas.deployment_config import (
@@ -104,12 +105,8 @@ class DeploymentConfigManager:
   def list_schemas(
     cls, *, limit: int | None = None, cursor: str | None = None
   ) -> tuple[list[dict], str | None]:
-    ids = sorted(key for key in cls._contracts if cursor is None or key > cursor)
-    more = limit is not None and len(ids) > limit
-    ids = ids[:limit]
-    return [cls.get_schema(key, include_schema=False) for key in ids], ids[
-      -1
-    ] if more else None
+    ids, after = name_page(cls._contracts, limit, cursor, str)
+    return [cls.get_schema(key, include_schema=False) for key in ids], after
 
 
 class DeploymentConfigService:

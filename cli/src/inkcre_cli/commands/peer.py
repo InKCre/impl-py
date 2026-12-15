@@ -3,7 +3,7 @@ import asyncio
 import click
 import httpx
 
-from ..command import Group, Invocation, common, duration, paging, segment
+from ..command import Group, Invocation, common, duration, segment
 from ..errors import CommandError
 
 
@@ -12,13 +12,9 @@ def peer():
     """读取 Peer 记录；wake 只针对已配置的 HTTP connection。"""
 
 
-@peer.command("list")
-@paging
-@common
-@click.pass_obj
-def list_peers(inv: Invocation, limit, cursor):
-    """lease_active 来自数据库时间，不等于所有 capability 可用。"""
-    inv.show(inv.send("GET", "/peers", params={"limit": limit, "cursor": cursor}))
+list_peers = peer.list_command(
+    "/peers", "lease_active 来自数据库时间，不等于所有 capability 可用。"
+)
 
 
 @peer.command()

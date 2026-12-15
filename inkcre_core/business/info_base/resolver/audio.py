@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 import typing
@@ -22,7 +21,7 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
-  require_bytes,
+  inspect_bytes,
 )
 from .main import Resolver
 from .materialization import try_materialize_model_text
@@ -106,18 +105,9 @@ class AudioResolver(
   Resolver[AudioSolvedContent, bytes],
   rso_type="core.audio.v1",
 ):
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> AudioSolvedContent:
-    del materialize_missing
-    content = require_bytes(
-      await self.get_raw_content(refresh=refresh),
-      self.__rsotype__,
-    )
-    return await asyncio.to_thread(_inspect_audio, content)
+  materializes_lexical_children = True
+
+  _get_solved_content = inspect_bytes(_inspect_audio)
 
   async def get_text(
     self,
@@ -134,25 +124,22 @@ class AudioResolver(
         AudioResolverConfig | None,
         await DeploymentConfigService.get(AUDIO_RESOLVER_CONFIG_KEY),
       )
-      if config is not None:
-        media_type = solved.detected_media_type or (
-          f"audio/{solved.container}" if solved.container is not None else None
+      media_type = solved.media_type("audio", solved.container)
+      if config is not None and media_type is not None:
+        await try_materialize_model_text(
+          block=self._block,
+          role="transcript",
+          model=config.transcript_model,
+          instruction=(
+            "Transcribe only speech and authored spoken language in the audio. "
+            "Return plain text with no summary or explanation."
+          ),
+          media=AudioContentPart(
+            data=solved.content,
+            mime_type=media_type,
+            transfer_url=await self.get_transfer_url(),
+          ),
         )
-        if media_type is not None:
-          await try_materialize_model_text(
-            block_id=self.block_id,
-            role="transcript",
-            model=config.transcript_model,
-            instruction=(
-              "Transcribe only speech and authored spoken language in the audio. "
-              "Return plain text with no summary or explanation."
-            ),
-            media=AudioContentPart(
-              data=solved.content,
-              mime_type=media_type,
-              transfer_url=await self.get_transfer_url(),
-            ),
-          )
     return format_lexical_facts(
       "audio",
       (

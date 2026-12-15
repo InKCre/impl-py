@@ -1,4 +1,5 @@
 from collections import deque
+from itertools import batched
 import typing
 
 
@@ -29,6 +30,61 @@ from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
 FRONTIER_QUERY_SIZE = 200
 
 
+type Endpoint = typing.Literal["from", "to"]
+_ENDPOINTS: dict[GraphDirection, tuple[Endpoint, ...]] = {
+  "out": ("from",),
+  "in": ("to",),
+  "both": ("from", "to"),
+}
+_REVERSE: dict[GraphDirection, GraphDirection] = {"in": "out", "out": "in", "both": "both"}
+
+
+class _Frontier:
+  """One side of a bidirectional breadth-first search."""
+
+  def __init__(self, root: BlockID, direction: GraphDirection) -> None:
+    self.endpoints = _ENDPOINTS[direction]
+    self.pending = {root}
+    self.depth = {root: 0}
+    self.parents: dict[BlockID, tuple[BlockID, RelationModel]] = {}
+
+  async def expand(
+    self, other: "_Frontier", contents: typing.Collection[str], uow: GraphUnitOfWork
+  ) -> BlockID | None:
+    following: set[BlockID] = set()
+    meeting: BlockID | None = None
+    for chunk in batched(self.pending, FRONTIER_QUERY_SIZE):
+      for endpoint in self.endpoints:
+        relations = await uow.relations.get_endpoint_page(
+          chunk, endpoint=endpoint, contents=contents, limit=MAX_MAX_EXPLORED_BLOCKS
+        )
+        for relation in relations:
+          current, neighbor = relation.from_, relation.to_
+          if endpoint == "to":
+            current, neighbor = neighbor, current
+          if neighbor in self.depth or relation.id is None:
+            continue
+          self.parents[neighbor] = (current, relation)
+          self.depth[neighbor] = self.depth[current] + 1
+          following.add(neighbor)
+          # All new nodes have equal depth on this side. Keep the first shortest tie.
+          if neighbor in other.depth and (
+            meeting is None or other.depth[neighbor] < other.depth[meeting]
+          ):
+            meeting = neighbor
+    self.pending = following
+    return meeting
+
+  def trace(self, current: BlockID) -> tuple[list[BlockID], list[RelationModel]]:
+    blocks: list[BlockID] = []
+    relations: list[RelationModel] = []
+    while current in self.parents:
+      current, relation = self.parents[current]
+      blocks.append(current)
+      relations.append(relation)
+    return blocks, relations
+
+
 class GraphNavigationRetrievalManager:
   """Own bounded graph-navigation queries over persisted entities."""
 
@@ -56,38 +112,18 @@ class GraphNavigationRetrievalManager:
       if focal is None:
         return None
 
-      requested = limit + 1
-      branches: list[tuple[RelationModel, ...]] = []
-      if direction in ("out", "both"):
-        branches.append(
-          await uow.relations.get_endpoint_page(
-            (focal_block,),
-            endpoint="from",
-            contents=contents,
-            cursor=cursor,
-            limit=requested,
-          )
+      by_id: dict[RelationID, RelationModel] = {}
+      for endpoint in _ENDPOINTS[direction]:
+        rows = await uow.relations.get_endpoint_page(
+          (focal_block,),
+          endpoint=endpoint,
+          contents=contents,
+          cursor=cursor,
+          limit=limit + 1,
         )
-      if direction in ("in", "both"):
-        branches.append(
-          await uow.relations.get_endpoint_page(
-            (focal_block,), endpoint="to", contents=contents, cursor=cursor, limit=requested
-          )
-        )
-      by_id = {
-        relation.id: relation
-        for branch in branches
-        for relation in branch
-        if relation.id is not None
-      }
-      ordered = sorted(
-        by_id.values(),
-        key=lambda relation: typing.cast(int, relation.id),
-        reverse=True,
-      )
-      page = ordered[:requested]
-      has_more = len(page) > limit
-      page = page[:limit]
+        by_id.update((row.id, row) for row in rows if row.id is not None)
+      ids = sorted(by_id, reverse=True)
+      page = [by_id[key] for key in ids[:limit]]
       endpoint_ids = {focal_block}
       for relation in page:
         endpoint_ids.update((relation.from_, relation.to_))
@@ -98,7 +134,7 @@ class GraphNavigationRetrievalManager:
         for relation in page
         if relation.from_ in existing_ids and relation.to_ in existing_ids
       )
-      next_cursor = typing.cast(RelationID, page[-1].id) if has_more and page else None
+      next_cursor = ids[limit - 1] if len(ids) > limit else None
       return BlockNeighborhood(
         focal_block=focal_block,
         graph=GraphModel(blocks=blocks, relations=closed_relations),
@@ -146,37 +182,29 @@ class GraphNavigationRetrievalManager:
       missing = tuple(seed for seed in seeds if seed not in existing_seed_ids)
       assigned_seeds: set[BlockID] = set()
       explored_blocks = set(existing_seed_ids)
-      seen_relations: set[RelationID] = set()
-      explored_relation_count = 0
-      proof_relations: dict[RelationID, RelationModel] = {}
+      remaining = max_explored_relations
+      proof_relations: list[RelationModel] = []
       components: list[ConnectedSeedComponent] = []
       truncated = False
 
       for seed in seeds:
         if seed not in existing_seed_ids or seed in assigned_seeds:
           continue
-        if truncated:
-          components.append(
-            ConnectedSeedComponent(seed_block_ids=(seed,), member_block_ids=(seed,))
-          )
-          assigned_seeds.add(seed)
-          continue
 
         members = {seed}
         frontier = deque((seed,))
         while frontier and not truncated:
           current = frontier.popleft()
-          for endpoint in ("from", "to"):
+          for endpoint in _ENDPOINTS["both"]:
             cursor: RelationID | None = None
             while not truncated:
-              remaining = max_explored_relations - explored_relation_count
               if remaining == 0:
                 truncated = True
                 break
               requested = min(FRONTIER_QUERY_SIZE, remaining + 1)
               page = await uow.relations.get_endpoint_page(
                 (current,),
-                endpoint=typing.cast(typing.Literal["from", "to"], endpoint),
+                endpoint=endpoint,
                 contents=relation_contents,
                 cursor=cursor,
                 limit=requested,
@@ -184,14 +212,10 @@ class GraphNavigationRetrievalManager:
               if len(page) > remaining:
                 page = page[:remaining]
                 truncated = True
-              explored_relation_count += len(page)
+              remaining -= len(page)
               for relation in page:
-                if relation.id is None or relation.id in seen_relations:
-                  continue
-                relation_id = relation.id
-                seen_relations.add(relation_id)
-                neighbor = relation.to_ if relation.from_ == current else relation.from_
-                if neighbor in members:
+                neighbor = relation.to_ if endpoint == "from" else relation.from_
+                if relation.id is None or neighbor in members:
                   continue
                 if (
                   neighbor not in explored_blocks
@@ -202,7 +226,7 @@ class GraphNavigationRetrievalManager:
                 members.add(neighbor)
                 explored_blocks.add(neighbor)
                 frontier.append(neighbor)
-                proof_relations[relation_id] = relation
+                proof_relations.append(relation)
               if truncated or len(page) < requested:
                 break
               cursor = typing.cast(RelationID, page[-1].id)
@@ -221,7 +245,7 @@ class GraphNavigationRetrievalManager:
         components=tuple(components),
         proof_graph=GraphModel(
           blocks=proof_blocks,
-          relations=tuple(proof_relations.values()),
+          relations=tuple(proof_relations),
         ),
         missing_seed_block_ids=missing,
         truncated=truncated,
@@ -255,220 +279,27 @@ class GraphNavigationRetrievalManager:
           relation_path=(),
         )
 
-      forward_parents: dict[BlockID, tuple[BlockID, RelationID] | None] = {from_block: None}
-      backward_next: dict[BlockID, tuple[BlockID, RelationID] | None] = {to_block: None}
-      forward_depths = {from_block: 0}
-      backward_depths = {to_block: 0}
-      forward_frontier = {from_block}
-      backward_frontier = {to_block}
-      traversed_relations: dict[RelationID, RelationModel] = {}
-
-      while forward_frontier and backward_frontier:
-        forward_level = forward_depths[next(iter(forward_frontier))]
-        backward_level = backward_depths[next(iter(backward_frontier))]
-        if forward_level + backward_level >= max_hops:
-          return PathLimitReached()
-
-        expand_forward = len(forward_frontier) <= len(backward_frontier)
-        if expand_forward:
-          next_frontier, meeting = await cls._expand_path_frontier(
-            forward_frontier,
-            direction=direction,
-            contents=contents,
-            reverse=False,
-            own_steps=forward_parents,
-            own_depths=forward_depths,
-            other_depths=backward_depths,
-            max_hops=max_hops,
-            traversed_relations=traversed_relations,
-            uow=uow,
-          )
-          forward_frontier = next_frontier
-        else:
-          next_frontier, meeting = await cls._expand_path_frontier(
-            backward_frontier,
-            direction=direction,
-            contents=contents,
-            reverse=True,
-            own_steps=backward_next,
-            own_depths=backward_depths,
-            other_depths=forward_depths,
-            max_hops=max_hops,
-            traversed_relations=traversed_relations,
-            uow=uow,
-          )
-          backward_frontier = next_frontier
-        explored = set(forward_parents) | set(backward_next)
-        if len(explored) > max_explored_blocks:
+      forward = _Frontier(from_block, direction)
+      backward = _Frontier(to_block, _REVERSE[direction])
+      # Each expansion increases the combined depth by exactly one hop.
+      for _ in range(max_hops):
+        side, other = sorted((forward, backward), key=lambda side: len(side.pending))
+        meeting = await side.expand(other, contents, uow)
+        if len(forward.depth.keys() | backward.depth.keys()) > max_explored_blocks:
           return PathLimitReached()
         if meeting is not None:
-          return await cls._assemble_bidirectional_path(
-            from_block,
-            to_block,
-            meeting=meeting,
-            forward_parents=forward_parents,
-            backward_next=backward_next,
-            traversed_relations=traversed_relations,
-            uow=uow,
+          before, incoming = forward.trace(meeting)
+          after, outgoing = backward.trace(meeting)
+          block_path = (*reversed(before), meeting, *after)
+          relations = (*reversed(incoming), *outgoing)
+          blocks = await uow.blocks.get_many(block_path)
+          if {block.id for block in blocks} != set(block_path):
+            return PathNotFound()
+          return PathFound(
+            graph=GraphModel(blocks=blocks, relations=relations),
+            block_path=block_path,
+            relation_path=tuple(typing.cast(RelationID, row.id) for row in relations),
           )
-      return PathNotFound()
-
-  @classmethod
-  async def _expand_path_frontier(  # noqa: PLR0913
-    cls,
-    frontier: set[BlockID],
-    *,
-    direction: GraphDirection,
-    contents: typing.Collection[str],
-    reverse: bool,
-    own_steps: dict[BlockID, tuple[BlockID, RelationID] | None],
-    own_depths: dict[BlockID, int],
-    other_depths: dict[BlockID, int],
-    max_hops: int,
-    traversed_relations: dict[RelationID, RelationModel],
-    uow: GraphUnitOfWork,
-  ) -> tuple[set[BlockID], BlockID | None]:
-    next_frontier: set[BlockID] = set()
-    meeting: BlockID | None = None
-    best_hops: int | None = None
-    frontier_items = tuple(frontier)
-    for chunk_start in range(0, len(frontier), FRONTIER_QUERY_SIZE):
-      chunk = frontier_items[chunk_start : chunk_start + FRONTIER_QUERY_SIZE]
-      chunk_members = set(chunk)
-      relations = await cls._frontier_relations(
-        chunk,
-        direction=direction,
-        contents=contents,
-        reverse=reverse,
-        uow=uow,
-      )
-      for relation in relations:
-        relation_id = typing.cast(RelationID, relation.id)
-        traversed_relations[relation_id] = relation
-        for current, neighbor in cls._relation_steps(
-          relation, frontier=chunk_members, direction=direction, reverse=reverse
-        ):
-          if neighbor in own_steps:
-            continue
-          own_steps[neighbor] = (current, relation_id)
-          own_depths[neighbor] = own_depths[current] + 1
-          next_frontier.add(neighbor)
-          if neighbor not in other_depths:
-            continue
-          hops = own_depths[neighbor] + other_depths[neighbor]
-          if hops <= max_hops and (best_hops is None or hops < best_hops):
-            best_hops = hops
-            meeting = neighbor
-    return next_frontier, meeting
-
-  @staticmethod
-  def _relation_steps(
-    relation: RelationModel,
-    *,
-    frontier: set[BlockID],
-    direction: GraphDirection,
-    reverse: bool,
-  ) -> tuple[tuple[BlockID, BlockID], ...]:
-    steps: list[tuple[BlockID, BlockID]] = []
-    if not reverse:
-      if direction in ("out", "both") and relation.from_ in frontier:
-        steps.append((relation.from_, relation.to_))
-      if direction in ("in", "both") and relation.to_ in frontier:
-        steps.append((relation.to_, relation.from_))
-    else:
-      if direction in ("out", "both") and relation.to_ in frontier:
-        steps.append((relation.to_, relation.from_))
-      if direction in ("in", "both") and relation.from_ in frontier:
-        steps.append((relation.from_, relation.to_))
-    return tuple(steps)
-
-  @classmethod
-  async def _frontier_relations(
-    cls,
-    frontier: typing.Collection[BlockID],
-    *,
-    direction: GraphDirection,
-    contents: typing.Collection[str],
-    reverse: bool = False,
-    uow: GraphUnitOfWork,
-  ) -> tuple[RelationModel, ...]:
-    relations: dict[RelationID, RelationModel] = {}
-    needs_from = (
-      direction in ("out", "both")
-      if not reverse
-      else direction
-      in (
-        "in",
-        "both",
-      )
-    )
-    needs_to = (
-      direction in ("in", "both")
-      if not reverse
-      else direction
-      in (
-        "out",
-        "both",
-      )
-    )
-    if needs_from:
-      for relation in await uow.relations.get_endpoint_page(
-        frontier, endpoint="from", contents=contents, limit=MAX_MAX_EXPLORED_BLOCKS
-      ):
-        if relation.id is not None:
-          relations[relation.id] = relation
-    if needs_to:
-      for relation in await uow.relations.get_endpoint_page(
-        frontier, endpoint="to", contents=contents, limit=MAX_MAX_EXPLORED_BLOCKS
-      ):
-        if relation.id is not None:
-          relations[relation.id] = relation
-    return tuple(relations.values())
-
-  @classmethod
-  async def _assemble_bidirectional_path(  # noqa: PLR0913
-    cls,
-    from_block: BlockID,
-    to_block: BlockID,
-    *,
-    meeting: BlockID,
-    forward_parents: dict[BlockID, tuple[BlockID, RelationID] | None],
-    backward_next: dict[BlockID, tuple[BlockID, RelationID] | None],
-    traversed_relations: dict[RelationID, RelationModel],
-    uow: GraphUnitOfWork,
-  ) -> PathResult:
-    block_path: list[BlockID] = [meeting]
-    relation_path: list[RelationID] = []
-    current = meeting
-    while current != from_block:
-      parent = forward_parents[current]
-      if parent is None:  # pragma: no cover - reconstruction invariant
-        raise RuntimeError("Path reconstruction lost its parent")
-      current, relation_id = parent
-      block_path.append(current)
-      relation_path.append(relation_id)
-    block_path.reverse()
-    relation_path.reverse()
-    current = meeting
-    while current != to_block:
-      next_step = backward_next[current]
-      if next_step is None:  # pragma: no cover - reconstruction invariant
-        raise RuntimeError("Path reconstruction lost its next step")
-      current, relation_id = next_step
-      block_path.append(current)
-      relation_path.append(relation_id)
-    blocks = await uow.blocks.get_many(block_path)
-    relations = tuple(
-      relation
-      for relation_id in relation_path
-      if (relation := traversed_relations.get(relation_id)) is not None
-    )
-    if {block.id for block in blocks} != set(block_path) or len(relations) != len(
-      relation_path
-    ):
-      return PathNotFound()
-    return PathFound(
-      graph=GraphModel(blocks=blocks, relations=relations),
-      block_path=tuple(block_path),
-      relation_path=tuple(relation_path),
-    )
+        if not side.pending:
+          return PathNotFound()
+      return PathLimitReached()

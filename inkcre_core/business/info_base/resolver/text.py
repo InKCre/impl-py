@@ -1,6 +1,6 @@
 import pydantic
 
-from .inspection import decode_unicode_bytes
+from .inspection import decode_text, decode_unicode_bytes
 from .label import format_label
 from .main import Resolver, TextProjectionContext
 
@@ -25,19 +25,7 @@ class TextResolver(Resolver[str, str | bytes], rso_type="core.text.v1"):
     text = input.text if isinstance(input, TextDraftInput) else input
     return StarsGraphForm(block=BlockForm(resolver=cls.__rsotype__, content=text))
 
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del materialize_missing
-    content = await self.get_raw_content(refresh=refresh)
-    return (
-      content
-      if isinstance(content, str)
-      else decode_unicode_bytes(content, self.__rsotype__)
-    )
+  _get_solved_content = decode_text(decode_unicode_bytes)
 
   async def get_text(
     self,
