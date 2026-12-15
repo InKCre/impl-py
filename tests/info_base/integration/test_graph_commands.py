@@ -329,9 +329,13 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
         )
         assert response.status_code == 200
         assert response.json()[0]["hydrated_content"] == "updated"
+        url = f"/relations/{relation.json()['id']}"
+        assert (await client.delete(url)).status_code == 204
+        assert (await client.delete(url)).status_code == 404
       finally:
         for block_id in ids:
-          response = await client.delete(f"/blocks/{block_id}")
-          assert response.status_code == 204
+          url = f"/blocks/{block_id}"
+          assert (await client.delete(url)).status_code == 204
+          assert (await client.delete(url)).status_code == 404
 
   async_runner.run(scenario())

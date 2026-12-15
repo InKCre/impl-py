@@ -233,12 +233,9 @@ class BlockRepository(Repository):
 
   async def delete(self, block_id: BlockID) -> bool:
     """Delete a block, within the surrounding transaction."""
-    block = await self.get(block_id)
-    if block is None:
-      return False
-    await self._session.delete(block)
-    await self._session.flush()
-    return True
+    key = sqlmodel.col(BlockModel.id)
+    statement = sqlalchemy.delete(BlockModel).where(key == block_id).returning(key)
+    return await self._session.scalar(statement) is not None
 
   async def get_recent(
     self, num: int = 10, resolver: Opt[ResolverType] = None
@@ -805,16 +802,9 @@ class RelationRepository(Repository):
 
   async def delete(self, relation_id: RelationID) -> bool:
     """Delete a relation, within the surrounding transaction."""
-    relation = (
-      await self._session.scalars(
-        sqlmodel.select(RelationModel).where(RelationModel.id == relation_id)
-      )
-    ).one_or_none()
-    if relation is None:
-      return False
-    await self._session.delete(relation)
-    await self._session.flush()
-    return True
+    key = sqlmodel.col(RelationModel.id)
+    statement = sqlalchemy.delete(RelationModel).where(key == relation_id).returning(key)
+    return await self._session.scalar(statement) is not None
 
   async def create(self, from_: BlockID, to_: BlockID, content: str) -> RelationModel:
     return (
