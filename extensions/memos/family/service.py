@@ -94,7 +94,7 @@ class MemoApplicationService:
             raise ValueError(f"Memo memos/{block_id} has a missing parent")
           parent_canonical = CanonicalMemo.from_block_content(parent.content)
           updated = updated.model_copy(update={"visibility": parent_canonical.visibility})
-        block = await uow.blocks.edit_block(block_id, content=updated.to_block_content())
+        block.content = updated.to_block_content()
       if attachment_ids is not None:
         cleanup = await set_memo_attachments(
           block_id, attachment_ids, uow, current=await memo_attachments(block_id, uow)

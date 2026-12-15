@@ -49,26 +49,6 @@ async def _owner_id(key: int, uow: GraphUnitOfWork) -> int | None:
   return _single_owner(key, (await attachment_owners(uow, {key}))[key])
 
 
-async def _create_attachment(
-  canonical: CanonicalAttachment,
-  uow: GraphUnitOfWork,
-  *,
-  storage_id: int,
-  pointer: str,
-) -> BlockModel:
-  semantic = ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
-  metadata_block, content_block = await uow.blocks.create_many(
-    (
-      BlockForm(resolver=ATTACHMENT_RESOLVER, content=canonical.to_block_content()),
-      BlockForm(resolver=semantic, storage=storage_id, content=pointer),
-    )
-  )
-  if metadata_block.id is None or content_block.id is None:
-    raise RuntimeError("Persisted attachment graph contains an unassigned block ID")
-  await uow.relations.create(metadata_block.id, content_block.id, CONTENT_RELATION)
-  return metadata_block
-
-
 async def _attachment(
   key: int, uow: GraphUnitOfWork, *, lock: bool = False
 ) -> BlockModel | None:
@@ -96,19 +76,16 @@ async def _check_claims(
     raise AttachmentOwnershipError("Attachment list contains duplicate identities")
   affected = requested | {edge.to_ for edge in current}
   blocks = await attachment_blocks(uow, affected, lock=True)
-  owners = await attachment_owners(uow, affected)
+  valid = {key for key, block in blocks.items() if block.resolver == ATTACHMENT_RESOLVER}
+  owners = await attachment_owners(uow, valid)
   for key in sorted(requested):
-    if key not in blocks or blocks[key].resolver != ATTACHMENT_RESOLVER:
+    if key not in valid:
       raise AttachmentNotFoundError(f"Attachment attachments/{key} not found")
     owner = _single_owner(key, owners[key])
     if owner is not None and owner != memo_id:
       raise AttachmentOwnershipError(f"Attachment attachments/{key} already has an owner")
   return {
-    key
-    for key in affected - requested
-    if key in blocks
-    and blocks[key].resolver == ATTACHMENT_RESOLVER
-    and all(edge.from_ == memo_id for edge in owners[key])
+    key for key in valid - requested if all(edge.from_ == memo_id for edge in owners[key])
   }
 
 
@@ -129,13 +106,11 @@ async def set_memo_attachments(
     RelationCreateForm(from_=memo_id, to_=key, content=f"{ATTACHMENT_RELATION_PREFIX}{i}")
     for i, key in enumerate(ids[len(current) :], start=len(current))
   )
-  return tuple(
-    [
-      key
-      for key in sorted(removed)
-      if not await _delete_component(key, uow, defer_external=True)
-    ]
-  )
+  deferred = []
+  for key in sorted(removed):
+    if not await _delete_component(key, uow, defer_external=True):
+      deferred.append(key)
+  return tuple(deferred)
 
 
 async def _delete_component(
@@ -198,14 +173,17 @@ class AttachmentApplicationService:
     async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
       if memo_id is not None and await find_root(memo_id, uow, lock=True) is None:
         raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
-      block = await _create_attachment(
-        canonical,
-        uow,
-        storage_id=storage.storage_id,
-        pointer=await write_pointer(uow.storage),
+      semantic = ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
+      pointer = await write_pointer(uow.storage)
+      block, target = await uow.blocks.create_many(
+        (
+          BlockForm(resolver=ATTACHMENT_RESOLVER, content=canonical.to_block_content()),
+          BlockForm(resolver=semantic, storage=storage.storage_id, content=pointer),
+        )
       )
-      if block.id is None:
-        raise RuntimeError("Persisted attachment block has no ID")
+      if block.id is None or target.id is None:
+        raise RuntimeError("Persisted attachment graph contains an unassigned block ID")
+      await uow.relations.create(block.id, target.id, CONTENT_RELATION)
       if memo_id is not None:
         current = await memo_attachments(memo_id, uow)
         await _check_claims(memo_id, tuple(edge.to_ for edge in current), uow)
