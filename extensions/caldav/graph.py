@@ -1,7 +1,8 @@
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from itertools import batched
 import json
@@ -15,6 +16,7 @@ from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters, ResolverEquality
 from .codec import PropertyValue, compose, extract, resource_uid
+from .read_cache import DAVText, DAVTextCache
 from .schema import (
   CALENDAR,
   COLLECTION,
@@ -103,6 +105,7 @@ class DAVGraph:
     self._known_paths: set[str] = set()
     self._complete_members: set[int] = set()
     self._publication_digests: dict[int, str] = {}
+    self._member_updates: dict[int, datetime | None] = {}
     self._owners: dict[int, int] = {}
     self._put_path: str | None = None
     self.put_resource: tuple[Collection, Resource] | None = None
@@ -230,6 +233,55 @@ class DAVGraph:
     if hrefs is None:
       self._complete_members.update(ids)
 
+  async def read_item_texts(
+    self, collection: Collection, cache: DAVTextCache
+  ) -> list[tuple[str, datetime, DAVText]]:
+    block_id = collection.block_id
+    assert block_id is not None
+    if block_id in self._complete_members:
+      return [
+        (href, resource.modified, DAVText(resource.content.text))
+        for href, resource in sorted(collection.items.items())
+      ]
+    resolvers = (
+      (CONTACT, LEGACY_CONTACT)
+      if collection.content.props.get("tag") == "VADDRESSBOOK"
+      else (CALENDAR, LEGACY_CALENDAR)
+    )
+    members = await self.uow.relations.publication_member_revisions(
+      block_id,
+      membership=MEMBER,
+      property_prefix=PROPERTY_PREFIX,
+      projected_resolvers=(CALENDAR, CONTACT),
+      ignored_content_keys=("nextcloud",),
+      member_field=(resolvers, "href"),
+    )
+    revisions = {}
+    bodies = {}
+    for href, updated_at, revision in members:
+      if href is None:
+        raise ValueError("DAV resource type differs from collection or is missing its href")
+      if href in revisions:
+        raise ValueError("Duplicate DAV resource href")
+      revisions[href] = (updated_at, revision)
+      body = cache.get(revision) if revision is not None else None
+      if body is not None:
+        bodies[href] = body
+
+    missing = revisions.keys() - bodies.keys()
+    await self.get_items(
+      (collection,),
+      None if missing and len(missing) == len(revisions) else tuple(missing),
+    )
+    for href in missing:
+      _, revision = revisions[href]
+      body = DAVText(collection.items[href].content.text)
+      bodies[href] = body
+      if revision is not None:
+        cache.remember(revision, body)
+    self._member_updates[block_id] = max((row[1] for row in members), default=None)
+    return [(href, revisions[href][0], bodies[href]) for href in sorted(bodies)]
+
   async def _load_resources(self, objects: Iterable[BlockModel], *, lock: bool) -> None:
     roots = {}
     for block in objects:
@@ -318,28 +370,37 @@ class DAVGraph:
     block_id = collection.block_id
     if block_id is None or block_id in self._complete_members:
       return collection.modified
-    latest = await self.uow.relations.max_outgoing_block_update(block_id, MEMBER)
+    updates = {} if self.writable else self._member_updates
+    if block_id not in updates:
+      ids = self._sibling_ids(collection, updates) - self._complete_members
+      latest_by_id = await self.uow.relations.max_outgoing_block_updates(ids, MEMBER)
+      updates.update((candidate, latest_by_id.get(candidate)) for candidate in ids)
+    latest = updates[block_id]
     return max(latest, collection.modified) if latest is not None else collection.modified
+
+  def _sibling_ids(self, collection: Collection, known: Container[int]) -> set[int]:
+    block_id = collection.block_id
+    assert block_id is not None
+    if self.writable:
+      return {block_id}
+    parent = collection.content.path.rpartition("/")[0]
+    return {block_id} | {
+      sibling.block_id
+      for path, sibling in self.collections.items()
+      if sibling.block_id is not None
+      and sibling.block_id not in known
+      and sibling.content.props.get("tag")
+      and path.rpartition("/")[0] == parent
+    }
 
   async def collection_fingerprint(self, collection: Collection) -> str:
     block_id = collection.block_id
     assert block_id is not None
     digests = {} if self.writable else self._publication_digests
     if block_id not in digests:
-      ids = {block_id}
-      if not self.writable:
-        parent = collection.content.path.rpartition("/")[0]
-        ids.update(
-          sibling.block_id
-          for path, sibling in self.collections.items()
-          if sibling.block_id is not None
-          and sibling.block_id not in digests
-          and sibling.content.props.get("tag")
-          and path.rpartition("/")[0] == parent
-        )
       digests.update(
         await self.uow.relations.publication_digests(
-          ids,
+          self._sibling_ids(collection, digests),
           membership=MEMBER,
           property_prefix=PROPERTY_PREFIX,
           projected_resolvers=(CALENDAR, CONTACT),

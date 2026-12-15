@@ -1,11 +1,9 @@
-from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from functools import partial
-from sys import getsizeof
 import threading
 from typing import overload
 from uuid import uuid4
@@ -13,9 +11,11 @@ from uuid import uuid4
 import anyio
 from radicale import item as dav_item
 from radicale import storage
+from radicale.item import filter as dav_filter
 
 from .graph import DAVGraph, dav_transaction
-from .codec import normalize, task_payload
+from .codec import CALENDAR_COMPONENTS, normalize, task_payload
+from .read_cache import DAVText, DAVTextCache, ReadCache, SyncHistory
 from .schema import (
   CALENDAR,
   CONTACT,
@@ -40,75 +40,23 @@ class DAVPreconditionError(RuntimeError):
   pass
 
 
-class CollectionExportCache:
-  """Keep recent exact DAV exports in the Radicale storage instance."""
-
-  max_bytes = 8 * 1024 * 1024
-  max_entries = 128
-
-  def __init__(self):
-    self._lock = threading.Lock()
-    self._exports: OrderedDict[str, str] = OrderedDict()
-    self._size = 0
-
-  def get(self, etag: str) -> str | None:
-    with self._lock:
-      text = self._exports.get(etag)
-      if text is not None:
-        self._exports.move_to_end(etag)
-      return text
-
-  def remember(self, etag: str, text: str) -> None:
-    size = getsizeof(etag) + getsizeof(text)
-    if size > self.max_bytes:
-      return
-    with self._lock:
-      if etag in self._exports:
-        self._exports.move_to_end(etag)
-        return
-      self._exports[etag] = text
-      self._size += size
-      while self._size > self.max_bytes or len(self._exports) > self.max_entries:
-        old_etag, old_text = self._exports.popitem(last=False)
-        self._size -= getsizeof(old_etag) + getsizeof(old_text)
-
-
-class SyncHistory:
-  """Keep bounded snapshots of recently advertised collection tokens."""
-
-  max_bytes = 16 * 1024 * 1024
-  max_entries = 128
-
-  def __init__(self):
-    self._lock = threading.Lock()
-    self._snapshots: OrderedDict[tuple[int, str, str], tuple[dict[str, bytes], int]] = (
-      OrderedDict()
+class DAVReadItem(dav_item.Item):
+  def __init__(
+    self, collection: storage.BaseCollection, href: str, modified: str, body: DAVText
+  ):
+    super().__init__(
+      collection=collection, href=href, text=body.text, last_modified=modified
     )
-    self._size = 0
+    self._body = body
 
-  def get(self, key: tuple[int, str, str]) -> dict[str, bytes] | None:
-    with self._lock:
-      entry = self._snapshots.get(key)
-      if entry is None:
-        return None
-      self._snapshots.move_to_end(key)
-      return entry[0]
-
-  def remember(self, key: tuple[int, str, str], members: dict[str, bytes]) -> None:
-    size = getsizeof(members) + sum(
-      getsizeof(href) + getsizeof(fingerprint) for href, fingerprint in members.items()
-    )
-    if size > self.max_bytes:
-      return
-    with self._lock:
-      if key in self._snapshots:
-        self._snapshots.move_to_end(key)
-        return
-      self._snapshots[key] = members, size
-      self._size += size
-      while self._size > self.max_bytes or len(self._snapshots) > self.max_entries:
-        _, (_, evicted_size) = self._snapshots.popitem(last=False)
-        self._size -= evicted_size
+  @property
+  def component_name(self) -> str:
+    name = self._body.component_name
+    if name is None:
+      name = super().component_name
+      if not name or name in CALENDAR_COMPONENTS:
+        self._body.component_name = name
+    return name
 
 
 class DAVCollection(storage.BaseCollection):
@@ -116,6 +64,7 @@ class DAVCollection(storage.BaseCollection):
     self.graph = store.graph
     self.exports = store.exports
     self.sync_history = store.sync_history
+    self.item_texts = store.item_texts
     self.value = value
 
   def serialize(self, vcf_to_ics: bool = False, ShareActions: dict | None = None) -> str:
@@ -125,9 +74,9 @@ class DAVCollection(storage.BaseCollection):
     etag = self.etag
     cached = self.exports.get(etag)
     if cached is not None:
-      return cached
+      return cached.text
     text = super().serialize()
-    self.exports.remember(etag, text)
+    self.exports.remember(etag, DAVText(text))
     return text
 
   @property
@@ -178,9 +127,27 @@ class DAVCollection(storage.BaseCollection):
       yield href, self._item(value) if value else None
 
   def get_all(self):
+    if not self.graph.writable and self.value.block_id is not None and self.tag:
+      rows = anyio.from_thread.run(self.graph.read_item_texts, self.value, self.item_texts)
+      for href, modified, body in rows:
+        yield DAVReadItem(
+          self, href, format_datetime(modified.astimezone(UTC), usegmt=True), body
+        )
+      return
     anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     for href in sorted(self.value.items):
       yield self._item(self.value.items[href])
+
+  def get_filtered(self, filters):
+    filters = tuple(filters)
+    if self.tag == "VCALENDAR":
+      tag, start, end, simple = dav_filter.simplify_prefilters(filters, self.tag)
+      if simple and start == dav_filter.TIMESTAMP_MIN and end == dav_filter.TIMESTAMP_MAX:
+        for item in self.get_all():
+          if tag is None or item.component_name == tag:
+            yield item, True
+        return
+    yield from super().get_filtered(filters)
 
   def has_uid(self, uid):
     if self.graph.is_resource_put(self.value):
@@ -273,8 +240,9 @@ class Storage(storage.BaseStorage):
   def __init__(self, configuration):
     super().__init__(configuration)
     self._local = threading.local()
-    self.exports = CollectionExportCache()
-    self.sync_history = SyncHistory()
+    self.sync_history: SyncHistory = ReadCache(max_bytes=16 * 1024 * 1024, max_entries=128)
+    self.exports: DAVTextCache = ReadCache(max_bytes=8 * 1024 * 1024, max_entries=128)
+    self.item_texts: DAVTextCache = ReadCache(max_bytes=16 * 1024 * 1024, max_entries=8192)
 
   @property
   def graph(self) -> DAVGraph:

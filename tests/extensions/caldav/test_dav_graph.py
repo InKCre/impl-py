@@ -195,9 +195,15 @@ def test_sync_follows_external_property_edit_and_preserves_prior_tokens(dav):
 
 
 def test_sync_with_evicted_history_requests_new_baseline(dav, monkeypatch):
-  from extensions.caldav.storage import SyncHistory
+  from extensions.caldav.storage import DAVCollection
 
-  monkeypatch.setattr(SyncHistory, "max_entries", 1)
+  original = DAVCollection.sync
+
+  def small_history(self, old_token=""):
+    self.sync_history.max_entries = 1
+    return original(self, old_token)
+
+  monkeypatch.setattr(DAVCollection, "sync", small_history)
   path, other = create_calendar(dav), create_calendar(dav)
   resource = path + "new.ics"
   try:
@@ -364,6 +370,114 @@ def test_collection_export_is_shared_by_allprop_get_and_head(dav, monkeypatch):
     latest = dav.get(path, headers=headers)
     assert latest.status_code == 200 and "更新后的第二版 🌱" in latest.text
     assert latest.headers["content-length"] == next_length == str(len(latest.content))
+  finally:
+    dav.delete(path)
+
+
+def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
+  from radicale.item import Item
+
+  from extensions.caldav.graph import DAVGraph
+  from inkcre_core.persistence.info_base.repository import RelationRepository
+
+  path = create_calendar(dav)
+  report = (
+    '<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+    '<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR">'
+    '<C:comp-filter name="VEVENT">{}</C:comp-filter>'
+    "</C:comp-filter></C:filter></C:calendar-query>"
+  )
+  properties = (
+    '<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getlastmodified/>'
+    "</D:prop></D:propfind>"
+  )
+  rebuilt = []
+  original_load = DAVGraph._load_resources
+
+  async def record_load(self, objects, *, lock):
+    roots = tuple(objects)
+    if not lock:
+      rebuilt.extend(GraphContent.model_validate_json(root.content).href for root in roots)
+    await original_load(self, roots, lock=lock)
+
+  def etags(method, target, body):
+    response = dav.request(method, target, content=body, headers={"Depth": "1"})
+    assert response.status_code == 207, response.text
+    return {
+      node.findtext("{DAV:}href"): node.findtext(".//{DAV:}getetag")
+      for node in ET.fromstring(response.content).findall("{DAV:}response")
+    }
+
+  async def edit_linked_value():
+    async with graph_uow() as uow:
+      value = await uow.blocks.find_content("core.text.v1", url)
+      assert value is not None
+      value.content = url + "/updated"
+      await uow.blocks.save(value)
+
+  try:
+    expected = {}
+    url = f"https://example.org/{uuid4().hex}"
+    for href in ("plain.ics", "linked.ics"):
+      text = calendar().replace("UID:inkcre-roundtrip", f"UID:{href}")
+      if href == "linked.ics":
+        text = text.replace("X-INKCRE-TEST:preserved", f"URL:{url}")
+      response = dav.put(path + href, content=text, headers={"If-None-Match": "*"})
+      assert response.status_code == 201, response.text
+      expected[path + href] = response.headers["etag"]
+
+    monkeypatch.setattr(DAVGraph, "_load_resources", record_load)
+    assert etags("REPORT", path, report.format("")) == expected
+    assert set(rebuilt) == {"plain.ics", "linked.ics"}
+    rebuilt.clear()
+
+    def skip_parse(_self):
+      raise AssertionError("A warm component-only REPORT should use cached component names")
+
+    with monkeypatch.context() as patch:
+      patch.setattr(Item, "vobject_item", property(skip_parse))
+      assert etags("REPORT", path, report.format("")) == expected
+
+    propfind_etags = etags("PROPFIND", path, properties)
+    assert {href: propfind_etags[href] for href in expected} == expected
+    assert not rebuilt
+    assert (
+      etags(
+        "REPORT",
+        path,
+        report.format('<C:time-range start="20261021T030000Z" end="20261021T040000Z"/>'),
+      )
+      == expected
+    )
+    assert (
+      etags(
+        "REPORT",
+        path,
+        report.format('<C:time-range start="20261021T020000Z" end="20261021T025900Z"/>'),
+      )
+      == {}
+    )
+    assert not rebuilt
+
+    dav.portal.call(edit_linked_value)
+    assert set(etags("REPORT", path, report.format(""))) == set(expected)
+    assert rebuilt == ["linked.ics"]
+    next_etags = etags("REPORT", path, report.format(""))
+    assert next_etags[path + "plain.ics"] == expected[path + "plain.ics"]
+    assert next_etags[path + "linked.ics"] != expected[path + "linked.ics"]
+    assert dav.get(path + "linked.ics").headers["etag"] == next_etags[path + "linked.ics"]
+
+    calls = []
+    original_batch = RelationRepository.max_outgoing_block_updates
+
+    async def record_batch(self, from_ids, content):
+      calls.append(from_ids)
+      return await original_batch(self, from_ids, content)
+
+    monkeypatch.setattr(RelationRepository, "max_outgoing_block_updates", record_batch)
+    discovered = etags("PROPFIND", "/caldav/inkcre/", properties)
+    assert path in discovered
+    assert len(calls) == 1 and len(calls[0]) > 1
   finally:
     dav.delete(path)
 

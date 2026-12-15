@@ -181,6 +181,39 @@ def _aggregate_publication_digests(dependencies):
   )
 
 
+def _publication_member_projection(  # noqa: PLR0913
+  collection_id,
+  membership,
+  property_prefix,
+  projected_resolvers,
+  ignored_content_keys,
+  member_field,
+):
+  _, dependencies = _publication_dependencies(
+    (collection_id,), membership, property_prefix, projected_resolvers, ignored_content_keys
+  )
+  fingerprints = (
+    sqlalchemy.select(
+      dependencies.c.member_id,
+      _sha256_text(_aggregate_publication_digests(dependencies)).label("digest"),
+      sqlalchemy.func.bool_and(dependencies.c.snapshot_backed).label("snapshot_backed"),
+    )
+    .group_by(dependencies.c.member_id, dependencies.c.membership_id)
+    .subquery()
+  )
+  return (
+    sqlalchemy.select(
+      _inline_json_text(*member_field).label("address"),
+      fingerprints.c.digest,
+      fingerprints.c.snapshot_backed,
+      sqlmodel.col(BlockModel.updated_at),
+    )
+    .select_from(fingerprints)
+    .join(BlockModel, sqlmodel.col(BlockModel.id) == fingerprints.c.member_id)
+    .subquery()
+  )
+
+
 def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
   return sqlalchemy.exists(
     sqlmodel.select(RelationModel.id).where(
@@ -633,19 +666,21 @@ class RelationRepository(Repository):
       ).with_for_update()
     return tuple((link, block) for block, link in await self._session.execute(statement))
 
-  async def max_outgoing_block_update(
-    self, from_id: BlockID, content: str
-  ) -> datetime | None:
-    """Return the latest target update without transferring any target content."""
+  async def max_outgoing_block_updates(
+    self, from_ids: typing.Collection[BlockID], content: str
+  ) -> dict[BlockID, datetime]:
+    """Return the latest target update per source without loading target bodies."""
+    source = sqlmodel.col(RelationModel.from_)
     statement = (
-      sqlalchemy.select(sqlalchemy.func.max(sqlmodel.col(BlockModel.updated_at)))
+      sqlalchemy.select(source, sqlalchemy.func.max(sqlmodel.col(BlockModel.updated_at)))
       .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
-      .where(
-        sqlmodel.col(RelationModel.from_) == from_id,
-        sqlmodel.col(RelationModel.content) == content,
-      )
+      .select_from(BlockModel)
+      .where(source.in_(tuple(from_ids)), sqlmodel.col(RelationModel.content) == content)
+      .group_by(source)
     )
-    return await self._session.scalar(statement)
+    return {
+      source_id: latest for source_id, latest in await self._session.execute(statement)
+    }
 
   async def publication_digests(
     self,
@@ -695,29 +730,47 @@ class RelationRepository(Repository):
     member_field: tuple[typing.Collection[str], str],
   ) -> tuple[tuple[str | None, bytes], ...]:
     """Project a member address and fingerprint without returning member bodies."""
-    _, dependencies = _publication_dependencies(
-      (collection_id,),
+    members = _publication_member_projection(
+      collection_id,
       membership,
       property_prefix,
       projected_resolvers,
       ignored_content_keys,
+      member_field,
     )
-    fingerprints = (
-      sqlalchemy.select(
-        dependencies.c.member_id,
-        _sha256_text(_aggregate_publication_digests(dependencies)).label("digest"),
-      )
-      .group_by(dependencies.c.member_id, dependencies.c.membership_id)
-      .subquery()
-    )
-    statement = (
-      sqlalchemy.select(_inline_json_text(*member_field), fingerprints.c.digest)
-      .select_from(fingerprints)
-      .join(BlockModel, sqlmodel.col(BlockModel.id) == fingerprints.c.member_id)
-    )
+    statement = sqlalchemy.select(members.c.address, members.c.digest)
     return tuple(
       (address, bytes.fromhex(digest))
       for address, digest in await self._session.execute(statement)
+    )
+
+  async def publication_member_revisions(  # noqa: PLR0913
+    self,
+    collection_id: BlockID,
+    *,
+    membership: str,
+    property_prefix: str,
+    projected_resolvers: typing.Collection[str],
+    ignored_content_keys: typing.Collection[str],
+    member_field: tuple[typing.Collection[str], str],
+  ) -> tuple[tuple[str | None, datetime, str | None], ...]:
+    """Return member addresses, timestamps and revisions visible to the DB snapshot."""
+    members = _publication_member_projection(
+      collection_id,
+      membership,
+      property_prefix,
+      projected_resolvers,
+      ignored_content_keys,
+      member_field,
+    )
+    statement = sqlalchemy.select(
+      members.c.address,
+      members.c.updated_at,
+      sqlalchemy.case((members.c.snapshot_backed, members.c.digest)),
+    )
+    return tuple(
+      (address, updated_at, revision)
+      for address, updated_at, revision in await self._session.execute(statement)
     )
 
   async def has_member_migration_or_external_link(

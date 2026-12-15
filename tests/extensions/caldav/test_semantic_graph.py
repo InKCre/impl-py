@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from uuid import uuid4
+import xml.etree.ElementTree as ET
 
 import anyio
 from aiohttp import web
@@ -146,6 +147,27 @@ def test_embedded_photo_uses_pool_member_and_roundtrips_after_member_removal(dav
     assert vobject.readOne(stored.text).photo.value == PHOTO
     first_token = collection_token(dav, collection)
     assert first_token != previous_token
+
+    def listed_etag():
+      response = dav.request(
+        "PROPFIND",
+        collection,
+        headers={"Depth": "1"},
+        content='<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>',
+      )
+      assert response.status_code == 207, response.text
+      return next(
+        node.findtext(".//{DAV:}getetag")
+        for node in ET.fromstring(response.content).findall("{DAV:}response")
+        if node.findtext("{DAV:}href") == path
+      )
+
+    assert listed_etag() == stored.headers["etag"]
+    objects[photo.content] = PHOTO + b"updated at the external storage"
+    changed_externally = listed_etag()
+    assert changed_externally != stored.headers["etag"]
+    assert changed_externally == dav.get(path).headers["etag"]
+    objects[photo.content] = PHOTO
 
     with TestSession() as session:
       pool = session.get_one(StorageModel, pool_id)
