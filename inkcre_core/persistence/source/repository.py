@@ -8,6 +8,17 @@ from inkcre_core.persistence.discovery import metadata_page
 
 
 class SourceRepository(Repository):
+  # A repository lives for one transaction. Locking another source just
+  # means we will need to check the first one again.
+  _last_locked: SourceModel | None = None
+
+  def can_reuse_lock(self, source: SourceModel) -> bool:
+    return (
+      source is self._last_locked
+      and source in self._session
+      and source not in self._session.deleted
+    )
+
   async def sync_types(self, rows: Sequence[Mapping[str, object]]) -> None:
     await self._sync_catalog(
       SourceTypesModel,
@@ -20,7 +31,13 @@ class SourceRepository(Repository):
 
   async def get(self, source_id: int, *, lock: bool = False) -> SourceModel | None:
     statement = sqlmodel.select(SourceModel).where(SourceModel.id == source_id)
-    return await self._one_or_none(statement, lock=lock)
+    # A prior unlocked read may predate another transaction's rename or checkpoint.
+    source = await self._one_or_none(
+      statement.execution_options(populate_existing=lock), lock=lock
+    )
+    if lock:
+      self._last_locked = source
+    return source
 
   async def get_by_block(self, block_id: int) -> SourceModel | None:
     return (

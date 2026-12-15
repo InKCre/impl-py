@@ -79,10 +79,7 @@ class GitHubGraphReconciler:
     if source is None:
       raise ValueError(f"Source {source_id} does not exist")
     state = GitHubSourceState.model_validate(source.state or {})
-    if (
-      state.account_node_id is not None
-      and state.account_node_id != snapshot.account.node_id
-    ):
+    if state.account_node_id not in (None, snapshot.account.node_id):
       raise GitHubSourceBindingError(
         "GitHub Source token resolves to a different Account; create another Source"
       )
@@ -91,10 +88,10 @@ class GitHubGraphReconciler:
     nodes = await self._upsert_blocks(snapshot)
     await self._reconcile_relations(source_block_id, snapshot, nodes)
 
-    source.state = GitHubSourceState(account_node_id=snapshot.account.node_id).model_dump(
-      mode="json"
-    )
-    await self.uow.sources.save(source)
+    if state.account_node_id is None:
+      state.account_node_id = snapshot.account.node_id
+      source.state = state.model_dump(mode="json")
+      await self.uow.sources.save(source)
     return GitHubReconcileReport(
       account=snapshot.account.login,
       stars=len(snapshot.starred_repository_node_ids),

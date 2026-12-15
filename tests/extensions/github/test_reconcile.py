@@ -1,5 +1,6 @@
 """Check GitHub identity and ownership against real, mixed PostgreSQL graphs."""
 
+import json
 from uuid import uuid4
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from app.business.source import SourceManager
 from app.persistence.source.uow import source_uow
 from app.schemas.info_base.block import BlockForm
-from app.schemas.source import SourceModel
+from app.schemas.source import SourceModel, SourceUpdateForm
 from app.schemas.info_base.relation import RelationCreateForm
 from extensions.github.reconcile import GitHubGraphReconciler, GitHubSourceBindingError
 from extensions.github.resolver import (
@@ -41,7 +42,7 @@ def source(async_runner):
 
 
 def test_replay_preserves_foreign_edges_and_retires_previous_lists(
-  async_runner, source, monkeypatch
+  async_runner, source, monkeypatch, sql_reads
 ):
   monkeypatch.setattr("extensions.github.reconcile._WRITE_BATCH_SIZE", 2)
   viewer, owner = _account(), _account()
@@ -80,7 +81,10 @@ def test_replay_preserves_foreign_edges_and_retires_previous_lists(
       await graph.relations.create_many(
         RelationCreateForm(from_=account, to_=project, content="stars") for _ in range(300)
       )
+      sql_reads.clear()
       replay = await GitHubGraphReconciler(uow).reconcile(source.id, snapshot)
+      [read] = [sql for sql in sql_reads if "FROM inkcre.sources " in sql]
+      assert "FOR UPDATE" in read
       assert (
         replay.blocks_updated,
         replay.relations_created,
@@ -135,3 +139,48 @@ def test_unrelated_corruption_after_a_batch_still_aborts_sync(async_runner, sour
 
   with pytest.raises(GitHubGraphIntegrityError, match="multiple Blocks"):
     async_runner.run(journey())
+
+
+def test_source_anchor_follows_rename_between_read_and_lock(
+  async_runner, source, sql_reads
+):
+  async def journey():
+    async with source_uow() as uow:
+      await uow.sources.save(source)
+    assert source.id and source.block
+    try:
+      async with source_uow() as uow:
+        old = await uow.sources.get(source.id)
+        assert old and old.nickname is None
+        patch = SourceUpdateForm(nickname="renamed")
+        renamed = await SourceManager.update(source.id, patch)
+        assert renamed.updated_at > source.updated_at
+        anchor = await SourceManager.ensure_block_async(old, uow)
+        assert json.loads(anchor.content)["nickname"] == "renamed"
+
+      async with source_uow() as uow:
+        anchor = await SourceManager.ensure_block_async(source, uow)
+        assert anchor.id == source.block
+        assert json.loads(anchor.content)["nickname"] == "renamed"
+        anchor.content = "{}"
+        await uow.graph.blocks.save(anchor)
+
+      # An unchanged nickname still repairs a damaged anchor.
+      sql_reads.clear()
+      same = await SourceManager.update(source.id, patch)
+      assert same.updated_at == renamed.updated_at
+      [read] = [sql for sql in sql_reads if "FROM inkcre.sources " in sql]
+      assert "FOR UPDATE" in read
+      async with source_uow() as uow:
+        repaired = await uow.graph.blocks.get(source.block)
+        assert repaired and json.loads(repaired.content)["nickname"] == "renamed"
+
+      sql_reads.clear()
+      await Source(source.id).set_state({})
+      assert len(sql_reads) == 1 and "FOR UPDATE" in sql_reads[0]
+    finally:
+      await SourceManager.delete(source.id)
+      async with source_uow() as uow:
+        await uow.graph.blocks.delete(source.block)
+
+  async_runner.run(journey())

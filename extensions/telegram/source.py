@@ -10,7 +10,7 @@ import telegram
 
 from app.business.info_base.services import BlockService
 from app.business.source import SourceBase, SourceManager
-from app.persistence.source.uow import source_uow
+from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
@@ -43,9 +43,10 @@ class UpdateContent:
   caption: BlockForm | None = None
 
 
-def _source_state(
-  source: SourceModel | None, setup: TelegramSourceConfig, bot_id: int
-) -> TelegramSourceState:
+async def _locked_state(
+  uow: SourceUnitOfWork, source_id: int, setup: TelegramSourceConfig, bot_id: int
+) -> tuple[SourceModel, TelegramSourceState]:
+  source = await uow.sources.get(source_id, lock=True)
   if source is None:
     raise ValueError("Telegram Source no longer exists")
   if TelegramSourceConfig.model_validate(source.config) != setup:
@@ -53,7 +54,7 @@ def _source_state(
   state = TelegramSourceState.model_validate(source.state or {})
   if state.bot_id is not None and state.bot_id != bot_id:
     raise ValueError("Telegram Source token resolves to a different bot")
-  return state
+  return source, state
 
 
 def _polling_cursor(state: TelegramSourceState, cutoff: int) -> int | None:
@@ -126,12 +127,9 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
 
   async def _pin_bot(self, setup: TelegramSourceConfig, bot_id: int) -> TelegramSourceState:
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id, lock=True)
-      if source is None:
-        raise ValueError("Telegram Source no longer exists")
-      state = _source_state(source, setup, bot_id)
+      source, state = await _locked_state(uow, self._id, setup, bot_id)
       if state.bot_id is None:
-        state = state.model_copy(update={"bot_id": bot_id})
+        state.bot_id = bot_id
         source.state = state.model_dump(mode="json", exclude_defaults=True)
         await uow.sources.save(source)
       return state
@@ -144,10 +142,7 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
     content: UpdateContent = UpdateContent(),
   ) -> PersistedUpdate:
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id, lock=True)
-      if source is None:
-        raise ValueError("Telegram Source no longer exists")
-      state = _source_state(source, setup, bot_id)
+      source, state = await _locked_state(uow, self._id, setup, bot_id)
       now = int(time.time())
       cutoff = now - UPDATE_RECEIPT_LIFETIME
       polling = setup.mode == "polling"
