@@ -3,6 +3,7 @@
 import base64
 import datetime
 from pathlib import Path
+from uuid import UUID
 
 from aiohttp import web
 
@@ -24,6 +25,8 @@ from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
 from extensions.memos import Extension
 from extensions.memos.family import (
   AttachmentApplicationService,
+  AttachmentOwnershipError,
+  SolvedAttachment,
   CanonicalMemo,
   CanonicalMemoPatch,
   MemoApplicationService,
@@ -44,41 +47,35 @@ def _generated_semantic_content_assets(semantic_content_assets: Path) -> None:
   assert semantic_content_assets == SEMANTIC_ASSETS
 
 
-def _cleanup(tracked_block_ids: set[int], tracked_blob_ids: set) -> None:
+def _cleanup(tracked_block_ids: set[int], tracked_blob_ids: set[UUID]) -> None:
   with TestSession() as db_session:
-    for relation in db_session.exec(
-      sqlmodel.select(RelationModel).where(
-        sqlalchemy.or_(
-          RelationModel.from_.in_(  # pyrefly: ignore[missing-attribute]
-            tracked_block_ids
-          ),
-          RelationModel.to_.in_(  # pyrefly: ignore[missing-attribute]
-            tracked_block_ids
-          ),
-        )
+    relations = sqlmodel.select(RelationModel).where(
+      sqlalchemy.or_(
+        sqlmodel.col(RelationModel.from_).in_(tracked_block_ids),
+        sqlmodel.col(RelationModel.to_).in_(tracked_block_ids),
       )
-    ).all():
-      db_session.delete(relation)
-    for block in db_session.exec(
-      sqlmodel.select(BlockModel).where(
-        BlockModel.id.in_(  # pyrefly: ignore[missing-attribute]
-          tracked_block_ids
-        )
-      )
-    ).all():
-      db_session.delete(block)
-    for blob in db_session.exec(
-      sqlmodel.select(StorageBlobModel).where(
-        StorageBlobModel.id.in_(  # pyrefly: ignore[missing-attribute]
-          tracked_blob_ids
-        )
-      )
-    ).all():
-      db_session.delete(blob)
+    )
+    blocks = sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.id).in_(tracked_block_ids)
+    )
+    blobs = sqlmodel.select(StorageBlobModel).where(
+      sqlmodel.col(StorageBlobModel.id).in_(tracked_blob_ids)
+    )
+    for query in (relations, blocks, blobs):
+      for row in db_session.exec(query):
+        db_session.delete(row)
     db_session.commit()
 
 
-def _track_attachment(solved, tracked_block_ids: set[int], tracked_blob_ids: set):
+async def _png(name: str, memo_id: int | None = None) -> SolvedAttachment:
+  return await AttachmentApplicationService.create(
+    filename=f"{name}.png", media_type="image/png", content=name.encode(), memo_id=memo_id
+  )
+
+
+def _track_attachment(
+  solved: SolvedAttachment, tracked_block_ids: set[int], tracked_blob_ids: set[UUID]
+) -> UUID:
   tracked_block_ids.update((solved.block_id, solved.content_block_id))
   with TestSession() as db_session:
     content_block = read_block(solved.content_block_id, db_session)
@@ -519,20 +516,8 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
   tracked_blob_ids = set()
 
   try:
-    first = async_runner.run(
-      AttachmentApplicationService.create(
-        filename="first.png",
-        media_type="image/png",
-        content=b"first",
-      )
-    )
-    second = async_runner.run(
-      AttachmentApplicationService.create(
-        filename="second.png",
-        media_type="image/png",
-        content=b"second",
-      )
-    )
+    first = async_runner.run(_png("first"))
+    second = async_runner.run(_png("second"))
     first_blob_id = _track_attachment(first, tracked_block_ids, tracked_blob_ids)
     second_blob_id = _track_attachment(second, tracked_block_ids, tracked_blob_ids)
 
@@ -578,6 +563,14 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
     assert reordered in page.memos
     assert 0 < len(reads) <= 5
 
+    third = async_runner.run(_png("third", memo.block_id))
+    third_blob_id = _track_attachment(third, tracked_block_ids, tracked_blob_ids)
+    assert third.owner_memo_id == memo.block_id
+    async_runner.run(AttachmentApplicationService.delete(first.block_id))
+    page = async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=50))
+    remaining = next(item for item in page.memos if item.block_id == memo.block_id)
+    assert remaining.attachment_ids == (second.block_id, third.block_id)
+
     reduced = async_runner.run(
       MemoApplicationService.update(
         memo.block_id,
@@ -590,6 +583,8 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
     with TestSession() as db_session:
       assert read_block(first.block_id, db_session) is None
       assert db_session.get(StorageBlobModel, first_blob_id) is None
+      assert read_block(third.block_id, db_session) is None
+      assert db_session.get(StorageBlobModel, third_blob_id) is None
       remaining_relations = tuple(
         db_session.exec(
           sqlmodel.select(RelationModel).where(
@@ -668,15 +663,6 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
   tracked_block_ids: set[int] = set()
   tracked_blob_ids = set()
 
-  async def attachment(name: str, content: bytes):
-    solved = await AttachmentApplicationService.create(
-      filename=name,
-      media_type="image/png",
-      content=content,
-    )
-    _track_attachment(solved, tracked_block_ids, tracked_blob_ids)
-    return solved
-
   def canonical(body: str, visibility=MemoVisibility.PRIVATE):
     return CanonicalMemo(
       body=body,
@@ -686,18 +672,12 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
     )
 
   try:
-    exclusive = async_runner.run(attachment("exclusive.png", b"exclusive"))
-    shared = async_runner.run(attachment("shared.png", b"shared"))
-    comment_owned = async_runner.run(attachment("comment.png", b"comment"))
-    exclusive_blob_id = PostgreSQLBlobPointer.model_validate_json(
-      read_block(exclusive.content_block_id).content  # type: ignore[union-attr]
-    ).blob_id
-    shared_blob_id = PostgreSQLBlobPointer.model_validate_json(
-      read_block(shared.content_block_id).content  # type: ignore[union-attr]
-    ).blob_id
-    comment_blob_id = PostgreSQLBlobPointer.model_validate_json(
-      read_block(comment_owned.content_block_id).content  # type: ignore[union-attr]
-    ).blob_id
+    exclusive = async_runner.run(_png("exclusive"))
+    shared = async_runner.run(_png("shared"))
+    comment_owned = async_runner.run(_png("comment"))
+    exclusive_blob_id = _track_attachment(exclusive, tracked_block_ids, tracked_blob_ids)
+    shared_blob_id = _track_attachment(shared, tracked_block_ids, tracked_blob_ids)
+    comment_blob_id = _track_attachment(comment_owned, tracked_block_ids, tracked_blob_ids)
 
     target = async_runner.run(MemoApplicationService.create(canonical("target")))
     tracked_block_ids.add(target.block_id)
@@ -760,6 +740,19 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       )
     )
     assert empty.comments == () and empty.total_size == 2 and empty.next_block_id is None
+
+    seed_relation(sibling.block_id, shared.block_id, "attachment:0")
+    with pytest.raises(AttachmentOwnershipError, match="multiple memo owners"):
+      async_runner.run(AttachmentApplicationService.delete(shared.block_id))
+    async_runner.run(
+      MemoApplicationService.update(sibling.block_id, None, attachment_ids=())
+    )
+    assert (
+      async_runner.run(
+        AttachmentApplicationService.download(shared.block_id, "shared.png")
+      )[1]
+      == b"shared"
+    )
 
     async_runner.run(MemoApplicationService.delete(sibling.block_id))
     with TestSession() as db_session:
@@ -890,18 +883,8 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(async
   tracked_blob_ids = set()
 
   try:
-    attachment = async_runner.run(
-      AttachmentApplicationService.create(
-        filename="residue.png",
-        media_type="image/png",
-        content=b"residue",
-      )
-    )
-    attachment_blob_id = _track_attachment(
-      attachment,
-      tracked_block_ids,
-      tracked_blob_ids,
-    )
+    attachment = async_runner.run(_png("residue"))
+    attachment_blob_id = _track_attachment(attachment, tracked_block_ids, tracked_blob_ids)
     memo = async_runner.run(
       MemoApplicationService.create(
         CanonicalMemo(
@@ -1031,7 +1014,6 @@ def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(
 
 def test_concurrent_memos_cannot_claim_the_same_attachment(async_runner):
   import asyncio
-  from extensions.memos.family.attachment import AttachmentOwnershipError
 
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())

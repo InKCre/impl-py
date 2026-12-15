@@ -1,5 +1,4 @@
 import datetime
-from typing import Literal
 
 from sqlalchemy.exc import NoResultFound
 
@@ -40,10 +39,14 @@ class AttachmentStorageUnavailableError(LookupError):
   pass
 
 
-def _single_owner(key: int, owners: list[RelationModel]) -> RelationModel | None:
+def _single_owner(key: int, owners: list[RelationModel]) -> int | None:
   if len(owners) > 1:
     raise AttachmentOwnershipError(f"Attachment attachments/{key} has multiple memo owners")
-  return owners[0] if owners else None
+  return owners[0].from_ if owners else None
+
+
+async def _owner_id(key: int, uow: GraphUnitOfWork) -> int | None:
+  return _single_owner(key, (await attachment_owners(uow, {key}))[key])
 
 
 async def _create_attachment(
@@ -82,20 +85,31 @@ async def memo_attachments(memo_id: int, uow: GraphUnitOfWork) -> tuple[Relation
 
 
 async def _check_claims(
-  memo_id: int, ids: tuple[int, ...], uow: GraphUnitOfWork
+  memo_id: int,
+  ids: tuple[int, ...],
+  uow: GraphUnitOfWork,
+  current: tuple[RelationModel, ...] = (),
 ) -> set[int]:
+  """Lock all affected attachments together and return only exclusive removals."""
   requested = set(ids)
   if len(requested) != len(ids):
     raise AttachmentOwnershipError("Attachment list contains duplicate identities")
-  blocks = await attachment_blocks(uow, requested, lock=True)
-  owners = await attachment_owners(uow, requested)
+  affected = requested | {edge.to_ for edge in current}
+  blocks = await attachment_blocks(uow, affected, lock=True)
+  owners = await attachment_owners(uow, affected)
   for key in sorted(requested):
     if key not in blocks or blocks[key].resolver != ATTACHMENT_RESOLVER:
       raise AttachmentNotFoundError(f"Attachment attachments/{key} not found")
     owner = _single_owner(key, owners[key])
-    if owner is not None and owner.from_ != memo_id:
+    if owner is not None and owner != memo_id:
       raise AttachmentOwnershipError(f"Attachment attachments/{key} already has an owner")
-  return requested
+  return {
+    key
+    for key in affected - requested
+    if key in blocks
+    and blocks[key].resolver == ATTACHMENT_RESOLVER
+    and all(edge.from_ == memo_id for edge in owners[key])
+  }
 
 
 async def set_memo_attachments(
@@ -106,8 +120,7 @@ async def set_memo_attachments(
   current: tuple[RelationModel, ...],
 ) -> tuple[int, ...]:
   """The caller owns the new or locked memo. Preserve the identity of each shared slot."""
-  requested = await _check_claims(memo_id, ids, uow)
-  removed = {edge.to_ for edge in current} - requested
+  removed = await _check_claims(memo_id, ids, uow, current)
   for edge, key in zip(current, ids, strict=False):
     edge.to_ = key
   for edge in current[len(ids) :]:
@@ -117,17 +130,18 @@ async def set_memo_attachments(
     for i, key in enumerate(ids[len(current) :], start=len(current))
   )
   return tuple(
-    [key for key in sorted(removed) if not await _delete_component(key, uow, mode="detach")]
+    [
+      key
+      for key in sorted(removed)
+      if not await _delete_component(key, uow, defer_external=True)
+    ]
   )
 
 
 async def _delete_component(
-  attachment_id: int, uow: GraphUnitOfWork, *, mode: Literal["direct", "detach", "cleanup"]
+  attachment_id: int, uow: GraphUnitOfWork, *, defer_external: bool = False
 ) -> bool:
-  if await _attachment(attachment_id, uow, lock=True) is None:
-    return False
-  if mode == "cleanup" and (await attachment_owners(uow, {attachment_id}))[attachment_id]:
-    return False
+  """Delete a locked attachment after verifying its ownership."""
   targets = await uow.relations.get_outgoing_blocks(
     (attachment_id,), CONTENT_RELATION, lock=True
   )
@@ -148,7 +162,7 @@ async def _delete_component(
   if not isinstance(storage, WritableStorage):
     raise TypeError("Attachment semantic content storage is not writable")
   external = isinstance(storage, ExternalWritableStorage)
-  if external and mode == "detach":
+  if external and defer_external:
     return False
   deleted = await uow.blocks.delete(attachment_id)
   removed = await storage.delete_content(content_block.content, uow.storage)
@@ -240,15 +254,30 @@ class AttachmentApplicationService:
   @classmethod
   async def delete(cls, attachment_id: int) -> None:
     async with graph_uow() as uow:
-      if not await _delete_component(attachment_id, uow, mode="direct"):
+      # Lock the memo first, as in replacement. Recheck ownership after waiting.
+      owner = await _owner_id(attachment_id, uow)
+      if owner is not None:
+        await uow.blocks.get(owner, lock=True)
+      if await _attachment(attachment_id, uow, lock=True) is None:
         raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
+      if await _owner_id(attachment_id, uow) != owner:
+        raise AttachmentOwnershipError("Attachment owner changed during deletion")
+      if owner is not None:
+        current = await memo_attachments(owner, uow)
+        for i, edge in enumerate(edge for edge in current if edge.to_ != attachment_id):
+          edge.content = f"{ATTACHMENT_RELATION_PREFIX}{i}"
+      await _delete_component(attachment_id, uow)
 
   @classmethod
   async def cleanup_detached(cls, attachment_ids: tuple[int, ...], memo_id: int) -> None:
     for attachment_id in attachment_ids:
       try:
         async with graph_uow() as uow:
-          await _delete_component(attachment_id, uow, mode="cleanup")
+          if (
+            await _attachment(attachment_id, uow, lock=True)
+            and await _owner_id(attachment_id, uow) is None
+          ):
+            await _delete_component(attachment_id, uow)
       except Exception:
         logger.exception(
           "Best-effort memo attachment cleanup failed",

@@ -355,6 +355,8 @@ def register_backend(root: fastapi.APIRouter) -> None:
     attachment_id_value = _memo_id(raw_attachment_id)
     try:
       await AttachmentApplicationService.delete(attachment_id_value)
+    except AttachmentOwnershipError as error:
+      raise _bad_request(str(error)) from error
     except AttachmentNotFoundError as error:
       raise _not_found(error) from error
     return {}
