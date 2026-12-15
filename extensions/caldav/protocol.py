@@ -1,6 +1,7 @@
 import base64
 import binascii
 from functools import partial
+from hashlib import sha256
 import io
 import json
 import secrets
@@ -15,7 +16,7 @@ from radicale.config import load
 
 from app.business.extension import EXTENSION_HOST
 from .config import CalDAVConfig
-from .sync_observation import observe_exchange
+from .sync_observation import observe_exchange, put_observation, start_put_observation
 from .storage import (
   DAVPreconditionError,
   attachment_storage_id,
@@ -207,8 +208,20 @@ def register_protocol(router: APIRouter) -> None:
       else {}
     )
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
+    observation_token = put_observation.set(
+      start_put_observation(request.method, len(body))
+    )
     try:
       response = await anyio.to_thread.run_sync(partial(invoke, application, environ))
+      if (
+        request.method == "PUT"
+        and response.status_code == 204
+        and (etag := response.headers.get("etag")) is not None
+        and etag == request.headers.get("if-match")
+        and etag != f'"{sha256(body).hexdigest()}"'
+      ):
+        # A no-op PUT may keep a representation different from the submitted body.
+        del response.headers["etag"]
       observe_exchange(
         request,
         dav_path,
@@ -218,6 +231,7 @@ def register_protocol(router: APIRouter) -> None:
       )
       return response
     finally:
+      put_observation.reset(observation_token)
       attachment_storage_id.reset(storage_token)
       writeback_collections.reset(token)
 

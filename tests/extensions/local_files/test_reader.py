@@ -16,6 +16,7 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.services import BlockService, RelationService
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 
 
 def test_location_retains_machine_path_without_remote_file_access():
@@ -169,11 +170,12 @@ def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file, asyn
     result = async_runner.run(LexicalRetrievalManager.retrieve_local(term))
     return [match.block.id for match in result.matches]
 
+  window = LexicalMaintenanceOptions(after_block=min(root.id, body.id) - 1)
   try:
-    async_runner.run(LexicalRetrievalManager.maintain())
+    async_runner.run(LexicalRetrievalManager.maintain(window))
     assert hits(old) == [body.id]
     async_runner.run(BlockService.edit_block(body.id, content=new))
-    async_runner.run(LexicalRetrievalManager.maintain())
+    async_runner.run(LexicalRetrievalManager.maintain(window))
     assert hits(old) == []
     assert hits(new) == [body.id]
     assert new in async_runner.run(ResolverManager.get(root).get_text())

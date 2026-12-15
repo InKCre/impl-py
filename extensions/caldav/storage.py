@@ -1,11 +1,9 @@
-from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from functools import partial
-from sys import getsizeof
 import threading
 from typing import overload
 from uuid import uuid4
@@ -13,9 +11,11 @@ from uuid import uuid4
 import anyio
 from radicale import item as dav_item
 from radicale import storage
+from radicale.item import filter as dav_filter
 
 from .graph import DAVGraph, dav_transaction
-from .codec import normalize
+from .codec import CALENDAR_COMPONENTS, normalize, task_payload
+from .read_cache import DAVText, DAVTextCache, ReadCache, SyncHistory
 from .schema import (
   CALENDAR,
   CONTACT,
@@ -25,6 +25,7 @@ from .schema import (
   Resource,
   ResourceContent,
 )
+from .sync_observation import put_observation
 
 move_etag: ContextVar[str | None] = ContextVar("caldav_move_etag", default=None)
 attachment_storage_id: ContextVar[int | None] = ContextVar(
@@ -39,43 +40,31 @@ class DAVPreconditionError(RuntimeError):
   pass
 
 
-class CollectionExportCache:
-  """Keep recent exact DAV exports in the Radicale storage instance."""
+class DAVReadItem(dav_item.Item):
+  def __init__(
+    self, collection: storage.BaseCollection, href: str, modified: str, body: DAVText
+  ):
+    super().__init__(
+      collection=collection, href=href, text=body.text, last_modified=modified
+    )
+    self._body = body
 
-  max_bytes = 8 * 1024 * 1024
-  max_entries = 128
-
-  def __init__(self):
-    self._lock = threading.Lock()
-    self._exports: OrderedDict[str, str] = OrderedDict()
-    self._size = 0
-
-  def get(self, etag: str) -> str | None:
-    with self._lock:
-      text = self._exports.get(etag)
-      if text is not None:
-        self._exports.move_to_end(etag)
-      return text
-
-  def remember(self, etag: str, text: str) -> None:
-    size = getsizeof(etag) + getsizeof(text)
-    if size > self.max_bytes:
-      return
-    with self._lock:
-      if etag in self._exports:
-        self._exports.move_to_end(etag)
-        return
-      self._exports[etag] = text
-      self._size += size
-      while self._size > self.max_bytes or len(self._exports) > self.max_entries:
-        old_etag, old_text = self._exports.popitem(last=False)
-        self._size -= getsizeof(old_etag) + getsizeof(old_text)
+  @property
+  def component_name(self) -> str:
+    name = self._body.component_name
+    if name is None:
+      name = super().component_name
+      if not name or name in CALENDAR_COMPONENTS:
+        self._body.component_name = name
+    return name
 
 
 class DAVCollection(storage.BaseCollection):
   def __init__(self, store: "Storage", value: Collection):
     self.graph = store.graph
     self.exports = store.exports
+    self.sync_history = store.sync_history
+    self.item_texts = store.item_texts
     self.value = value
 
   def serialize(self, vcf_to_ics: bool = False, ShareActions: dict | None = None) -> str:
@@ -85,9 +74,9 @@ class DAVCollection(storage.BaseCollection):
     etag = self.etag
     cached = self.exports.get(etag)
     if cached is not None:
-      return cached
+      return cached.text
     text = super().serialize()
-    self.exports.remember(etag, text)
+    self.exports.remember(etag, DAVText(text))
     return text
 
   @property
@@ -138,9 +127,27 @@ class DAVCollection(storage.BaseCollection):
       yield href, self._item(value) if value else None
 
   def get_all(self):
+    if not self.graph.writable and self.value.block_id is not None and self.tag:
+      rows = anyio.from_thread.run(self.graph.read_item_texts, self.value, self.item_texts)
+      for href, modified, body in rows:
+        yield DAVReadItem(
+          self, href, format_datetime(modified.astimezone(UTC), usegmt=True), body
+        )
+      return
     anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     for href in sorted(self.value.items):
       yield self._item(self.value.items[href])
+
+  def get_filtered(self, filters):
+    filters = tuple(filters)
+    if self.tag == "VCALENDAR":
+      tag, start, end, simple = dav_filter.simplify_prefilters(filters, self.tag)
+      if simple and start == dav_filter.TIMESTAMP_MIN and end == dav_filter.TIMESTAMP_MAX:
+        for item in self.get_all():
+          if tag is None or item.component_name == tag:
+            yield item, True
+        return
+    yield from super().get_filtered(filters)
 
   def has_uid(self, uid):
     if self.graph.is_resource_put(self.value):
@@ -153,8 +160,15 @@ class DAVCollection(storage.BaseCollection):
     if not single_put:
       anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     old = self.value.items.get(href)
+    text = normalize(item.serialize())
+    if old and single_put and item.component_name == "VTODO":
+      payload = task_payload(text)
+      if payload is not None and payload == task_payload(old.content.text):
+        # Radicale has checked If-Match under this transaction's write lock.
+        previous = self._item(old)
+        return previous, previous
     resource = Resource(
-      ResourceContent(href=href, text=normalize(item.serialize())),
+      ResourceContent(href=href, text=text),
       CONTACT if self.tag == "VADDRESSBOOK" else CALENDAR,
       block_id=old.block_id if old else None,
       nextcloud=old.nextcloud if old else None,
@@ -194,16 +208,29 @@ class DAVCollection(storage.BaseCollection):
         del self.graph.collections[path]
 
   def sync(self, old_token: str = "") -> tuple[str, Iterable[str]]:
+    assert self.value.block_id is not None
+    scope = (self.value.block_id, self.path)
     token = "https://inkcre.dev/caldav/sync/v2/" + self.etag.strip('"')
+    previous = None
     if old_token and old_token != token:
-      raise ValueError("DAV sync token expired")
+      previous = self.sync_history.get((*scope, old_token))
+      if previous is None:
+        raise ValueError("DAV sync token expired")
 
-    def hrefs():
-      for item in self.get_all():
-        assert item.href is not None
-        yield item.href
+    # PROPFIND advertises the same token as REPORT. Record its baseline in the
+    # request's read snapshot even when the caller only wants the token.
+    key = (*scope, token)
+    current = self.sync_history.get(key)
+    if current is None:
+      current = anyio.from_thread.run(self.graph.member_fingerprints, self.value)
+      self.sync_history.remember(key, current)
 
-    return token, () if old_token else hrefs()
+    if previous is not None:
+      changed = current.keys() | previous.keys()
+      return token, sorted(
+        href for href in changed if current.get(href) != previous.get(href)
+      )
+    return token, () if old_token else current
 
 
 class Storage(storage.BaseStorage):
@@ -213,7 +240,9 @@ class Storage(storage.BaseStorage):
   def __init__(self, configuration):
     super().__init__(configuration)
     self._local = threading.local()
-    self.exports = CollectionExportCache()
+    self.sync_history: SyncHistory = ReadCache(max_bytes=16 * 1024 * 1024, max_entries=128)
+    self.exports: DAVTextCache = ReadCache(max_bytes=8 * 1024 * 1024, max_entries=128)
+    self.item_texts: DAVTextCache = ReadCache(max_bytes=16 * 1024 * 1024, max_entries=8192)
 
   @property
   def graph(self) -> DAVGraph:
@@ -232,6 +261,8 @@ class Storage(storage.BaseStorage):
       attachment_storage_id=attachment_storage_id.get() if mode == "w" else None,
     )
     self._local.graph = anyio.from_thread.run(transaction.__aenter__)
+    observation = put_observation.get() if kwargs.get("request") == "PUT" else None
+    observed_resource = None
     try:
       if mode == "w":
         anyio.from_thread.run(
@@ -240,6 +271,13 @@ class Storage(storage.BaseStorage):
           kwargs.get("path", "").strip("/"),
           kwargs.get("to_path", "").strip("/"),
         )
+      if observation is not None:
+        parent, _, href = kwargs["path"].strip("/").rpartition("/")
+        collection = self.graph.collections.get(parent)
+        if collection is not None and self.graph.is_resource_put(collection, href):
+          observed_resource = collection.items, href
+          previous = collection.items.get(href)
+          observation.previous = previous.content.text if previous is not None else None
       if kwargs.get("request") == "MOVE":
         current = next(iter(self.discover(kwargs["path"])), None)
         expected = move_etag.get()
@@ -251,6 +289,10 @@ class Storage(storage.BaseStorage):
       raise
     else:
       anyio.from_thread.run(transaction.__aexit__, None, None, None)
+      if observation is not None and observed_resource is not None:
+        items, observed_href = observed_resource
+        stored = items.get(observed_href)
+        observation.stored = stored.content.text if stored is not None else None
       if self.graph.enqueued_writeback:
         from inkcre_core.business.job import JobManager
 
