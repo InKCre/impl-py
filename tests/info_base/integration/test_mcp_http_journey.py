@@ -29,6 +29,7 @@ import uvicorn
 
 from app.business.sink import SinkManager
 from app.business.sink.mcp import MCPSink
+from app.business.sink.skill import SKILL_URI
 from app.core import CoreMiddleware
 from app.database_contract import INTERNAL_SCHEMA
 from app.database_contract.connection import normalized_database_url
@@ -82,6 +83,7 @@ pytestmark = pytest.mark.database
 TOOLS = {
   "meta_discover",
   "query",
+  "run_retrieval_program",
   "open_entities",
   "read_blocks",
   "expand_entities",
@@ -451,7 +453,19 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           async with Client(
             streamable_http_client(url, http_client=http), mode="legacy"
           ) as client:
-            assert {tool.name for tool in (await client.list_tools()).tools} == TOOLS
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert set(tools) == TOOLS
+            assert "features" in tools["query"].input_schema["properties"]
+            assert "modes" not in tools["query"].input_schema["properties"]
+            annotations = tools["run_retrieval_program"].annotations
+            assert annotations is not None and annotations.read_only_hint is True
+            skill = await client.read_resource(SKILL_URI)
+            (resource,) = skill.contents
+            content = resource.model_dump()["text"]
+            assert all(
+              token in content
+              for token in ("run_retrieval_program", "features", "limit_reached")
+            )
 
             async def call(tool, **arguments):
               response = await client.call_tool(tool, arguments)
@@ -566,7 +580,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             remote = await call(
               "query",
               query=NEEDLE,
-              modes=["lexical"],
+              features=["lexical"],
               source_scopes=[scope],
               include_info_base=False,
             )
@@ -576,13 +590,13 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             combined = await call(
               "query",
               query=NEEDLE,
-              modes=["lexical"],
+              features=["lexical"],
               source_scopes=[scope, {"block": -1}],
             )
             assert combined["results"]
             assert combined["source_results"][0] == native["result"]
             assert combined["source_results"][1]["error"]["code"] == "not_found"
-            local = await call("query", query=NEEDLE, modes=["lexical"])
+            local = await call("query", query=NEEDLE, features=["lexical"])
             assert "source_results" not in local
             discovered_storage = next(
               row["id"]
@@ -594,17 +608,17 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             resolver_filter = {"resolver": {"eq": "core.text.v1"}}
             and_filter = {**storage_filter, **resolver_filter}
             missing = await call(
-              "query", query=UNINDEXED_NEEDLE, modes=["lexical"], filters=and_filter
+              "query", query=UNINDEXED_NEEDLE, features=["lexical"], filters=and_filter
             )
             assert missing == {
               "results": [],
-              "mode_errors": [],
+              "errors": [],
               "lexical_index_coverage": {"missing": True, "stale": False},
             }
             covered = await call(
               "query",
               query=UNINDEXED_NEEDLE,
-              modes=["lexical"],
+              features=["lexical"],
               filters={"resolver": {"eq": "test.distractor.v1"}},
             )
             assert covered["results"] == []
@@ -634,17 +648,40 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             )
             assert [row["id"] for row in historical["results"]] == [mapping[-8]]
             refs = [f"block:{identity}" for identity in sorted(target_ids)]
+            program = {
+              "version": 1,
+              "steps": [{"id": "s", "op": "seed", "entities": refs}],
+              "output": "s",
+            }
+            executed = await call("run_retrieval_program", program=program)
+            assert [item["entity"] for item in executed["items"]] == refs
+            assert executed["items"][0]["reasons"] == [{"kind": "seed", "rank": 1}]
+            assert executed["deterministic"] is True
+            async with httpx.AsyncClient() as http:
+              response = await http.post(
+                f"{base}/retrieval/programs", json={"program": program}
+              )
+              assert response.status_code == 200
+              assert response.json() == executed
+              program["output"] = "missing"
+              response = await http.post(
+                f"{base}/retrieval/programs", json={"program": program}
+              )
+              assert response.status_code == 422
+            invalid = await client.call_tool("run_retrieval_program", {"program": program})
+            assert invalid.is_error and invalid.structured_content is not None
+            assert invalid.structured_content["error"]["code"] == "invalid_arguments"
             opened = await call("open_entities", entities=refs)
             assert [row["entity"] for row in opened["results"]] == refs
             read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
             assert {row["content"] for row in read["results"]} == set(contents)
             for mode in ("lexical", "semantic"):
-              unfiltered = await call("query", query=NEEDLE, modes=[mode], limit=2)
-              assert unfiltered["mode_errors"] == []
+              unfiltered = await call("query", query=NEEDLE, features=[mode], limit=2)
+              assert unfiltered["errors"] == []
               assert not set(refs).intersection(
                 row["entity"] for row in unfiltered["results"]
               )
-              wide = await call("query", query=NEEDLE, modes=[mode], limit=6)
+              wide = await call("query", query=NEEDLE, features=[mode], limit=6)
               higher_ranked = {row["entity"] for row in wide["results"][:5]}
               assert {f"block:{identity}" for identity in distractor_ids}.issubset(
                 {row["entity"] for row in wide["results"]}
@@ -665,39 +702,39 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                   == f"block:{mapping[-3]} → supports → block:{mapping[-4]}"
                 )
                 missing = alternatives[f"block:{unavailable_label}"]
-                assert missing["label"] is None
-                assert missing["evidence"][0]["mode"] == "semantic"
-                assert "score" in missing["evidence"][0]
+                assert "label" not in missing
+                assert missing["reasons"][0]["feature"] == "semantic"
+                assert "score" in missing["reasons"][0]
                 assert "distractor" in alternatives[f"block:{mapping[-4]}"]["label"]
               for filters in (storage_filter, resolver_filter, and_filter):
                 result = await call(
-                  "query", query=NEEDLE, modes=[mode], filters=filters, limit=2
+                  "query", query=NEEDLE, features=[mode], filters=filters, limit=2
                 )
-                assert result["mode_errors"] == []
+                assert result["errors"] == []
                 assert {row["entity"] for row in result["results"]} == set(refs)
                 assert len(result["results"]) == 2
 
             combined = await call(
               "query",
               query=NEEDLE,
-              modes=["lexical", "semantic"],
+              features=["lexical", "semantic"],
               filters=and_filter,
               limit=2,
             )
-            assert combined["mode_errors"] == []
+            assert combined["errors"] == []
             assert {row["entity"] for row in combined["results"]} == set(refs)
             assert len(combined["results"]) == len(refs)
             for row in combined["results"]:
               assert "Target evidence" in row["label"]
-              assert {part["mode"] for part in row["evidence"]} == {"lexical", "semantic"}
+              assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
 
             for arguments in (
               {},
               {"filters": {}},
-              {"filters": and_filter, "modes": []},
+              {"filters": and_filter, "features": []},
               {"query": NEEDLE},
-              {"query": NEEDLE, "modes": []},
-              {"query": NEEDLE, "modes": ["lexical"], "limit": 21},
+              {"query": NEEDLE, "features": []},
+              {"query": NEEDLE, "features": ["lexical"], "limit": 51},
               {"filters": {"storage": {"eq": True}}},
               {"filters": {"storage": {"eq": "-1"}}},
               {"filters": {"storage": {"eq": None}}},
@@ -797,7 +834,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 "reason": "projection_failed",
               } in executed["state"]["diagnostics"]
 
-              recovered = await call("query", query=UNINDEXED_NEEDLE, modes=["lexical"])
+              recovered = await call("query", query=UNINDEXED_NEEDLE, features=["lexical"])
               assert [row["entity"] for row in recovered["results"]] == [
                 f"block:{unindexed}"
               ]

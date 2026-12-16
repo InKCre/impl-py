@@ -43,3 +43,27 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   assert inspect.isawaitable(result)
   with pytest.raises(UnknownDraftResolverError):
     async_runner.run(result)
+
+
+def test_agent_binds_feature_query_and_read_only_retrieval_program(async_runner):
+  register_core_agent_tools()
+  retrieve, run_program = AgentManager._bind_tools(("retrieve", "run_retrieval_program"))
+  query = retrieve.input_model.model_validate({"query": "example", "features": ["lexical"]})
+  assert query.model_dump()["features"] == ("lexical",)
+  request = run_program.input_model.model_validate(
+    {
+      "program": {
+        "version": 1,
+        "steps": [{"id": "s", "op": "seed", "entities": []}],
+        "output": "s",
+      }
+    }
+  )
+  response = run_program.handler(request)
+  assert inspect.isawaitable(response)
+  assert async_runner.run(response) == {
+    "status": "not_found",
+    "deterministic": True,
+    "items": [],
+    "steps": [{"id": "s", "op": "seed", "status": "not_found", "count": 0}],
+  }

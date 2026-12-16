@@ -310,7 +310,7 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
           searches = await call(
             "query",
             query="test",
-            modes=["lexical"],
+            features=["lexical"],
             include_info_base=False,
             source_scopes=[{"block": 1}, {"block": 2**31}, {"block": -1}],
           )

@@ -3,6 +3,8 @@ import typing
 import fastapi
 
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.business.peer import PeerHTTPInbound
+from inkcre_core.business.retrieval_program import run_retrieval_program
 from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
@@ -14,12 +16,26 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
 )
+from inkcre_core.schemas.retrieval_program import (
+  RETRIEVAL_PROGRAM_CAPABILITY,
+  RetrievalProgramRequest,
+  RetrievalProgramResult,
+)
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalRequest
 
 from .entities import relation_record
 
 
 ROUTER = fastapi.APIRouter(tags=["retrieval"])
+
+PROGRAMS_INBOUND = PeerHTTPInbound(
+  capability=RETRIEVAL_PROGRAM_CAPABILITY, method="POST", path="/retrieval/programs"
+)
+
+
+@ROUTER.post("/retrieval/programs", response_model_exclude_none=True)
+async def retrieve_program(body: RetrievalProgramRequest) -> RetrievalProgramResult:
+  return await run_retrieval_program(body.program)
 
 
 @ROUTER.post("/retrieval/lexical")
