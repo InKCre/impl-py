@@ -126,6 +126,10 @@ def update_plan(
     }
     if "" in selected:
       raise ValueError("updateMask contains an empty path")
+    # MoeMemos lists location even when it sends no coordinates. The wire model
+    # rejects actual location data, so this mask entry has nothing to clear.
+    if "location" not in raw_keys:
+      selected.discard("location")
   unknown = selected - _UPDATE_FIELDS
   if unknown:
     raise ValueError(f"Unsupported updateMask path: {sorted(unknown)[0]}")
