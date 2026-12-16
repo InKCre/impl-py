@@ -126,6 +126,20 @@ def test_rule_weights_disable_nonpositive_edges(monkeypatch):
   assert item.score == 0.5
 
 
+def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
+  calls = _configure_model(monkeypatch, {"weights": [], "stop": False})
+
+  async def no_edges(nodes, step):
+    return {}
+
+  monkeypatch.setattr(graph, "_edges", no_edges)
+  result = asyncio.run(graph.propagate(_model_step(), {1: 1}))
+  assert result.decision == "model"
+  assert result.deterministic is True
+  assert result.model_calls == 0
+  assert calls == []
+
+
 def _model_step(**options):
   return PropagateStep.model_validate(
     {

@@ -5628,26 +5628,13 @@
             "default": 20
           },
           "filters": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BlockQueryFilters"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/components/schemas/BlockQueryFilters",
+            "title": "Filters"
           },
           "profile": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 9.223372036854776e+18,
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": -9.223372036854776e+18,
             "title": "Profile"
           },
           "id": {
@@ -5696,27 +5683,13 @@
             ]
           },
           "resolver": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
             "title": "Resolver"
           },
           "storage": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 2147483647.0,
-                "minimum": -2147483648.0
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "integer",
+            "maximum": 2147483647.0,
+            "minimum": -2147483648.0,
             "title": "Storage"
           },
           "exclude": {
@@ -5809,18 +5782,11 @@
             "default": 60
           },
           "weights": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "number",
-                  "minimum": 0.0
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "items": {
+              "type": "number",
+              "minimum": 0.0
+            },
+            "type": "array",
             "title": "Weights"
           },
           "limit": {
@@ -6602,16 +6568,9 @@
             "default": false
           },
           "profile": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 9.223372036854776e+18,
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": -9.223372036854776e+18,
             "title": "Profile"
           },
           "decision": {

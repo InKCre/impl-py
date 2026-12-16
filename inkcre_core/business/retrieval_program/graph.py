@@ -199,13 +199,13 @@ class _ModelDecisions:
     self.budget = step.max_model_calls
     self.calls = 0
     self.used = False
-    self.fallback = self.query is not None and model is None
+    self.fallback = False
 
   @property
   def status(self) -> DecisionStatus:
     if self.fallback:
       return "rules_fallback"
-    return "model" if self.used else "rules"
+    return "model" if self.query is not None else "rules"
 
   async def weights(self, node: int, edges: list[Edge]) -> dict[int, float] | None:
     """None stops this node. An empty mapping applies the neutral model weights."""

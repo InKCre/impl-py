@@ -98,3 +98,23 @@ def test_corpus_rejects_invalid_program(async_runner, refs, scenario):
   with pytest.raises(InvalidRetrievalProgram) as error:
     async_runner.run(run_retrieval_program(_replace_refs(scenario["program"], refs)))
   assert error.value.code == scenario["assert"]["error"]
+
+
+def test_seed_skips_missing_and_duplicate_refs_before_ranking(async_runner, refs):
+  alpha, beta = refs["block:alpha"], refs["block:beta"]
+  result = async_runner.run(
+    run_retrieval_program(
+      {
+        "version": 1,
+        "steps": [
+          {
+            "id": "s",
+            "op": "seed",
+            "entities": ["block:-2147483648", beta, beta, alpha],
+          }
+        ],
+        "output": "s",
+      }
+    )
+  )
+  assert [(item.entity, item.score) for item in result.items] == [(beta, 1), (alpha, 0.5)]

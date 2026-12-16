@@ -10,6 +10,8 @@ from pydantic import (
   model_validator,
 )
 
+from pydantic.json_schema import SkipJsonSchema
+
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.query import (
   BlockQueryFilters,
@@ -48,9 +50,15 @@ EntityRef = Annotated[
   AfterValidator(_entity_ref),
 ]
 TopK = Annotated[int, Field(strict=True, ge=1, le=100)]
-ProfileID = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+ProfileID = Annotated[int, Field(strict=True, ge=-(2**63), le=2**63 - 1)]
 FiniteNumber = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Nonnegative = Annotated[FiniteNumber, Field(ge=0)]
+
+
+def _supplied_value(value: object) -> object:
+  if value is None:
+    raise ValueError("Omit the field or provide a value of the required type")
+  return value
 
 
 class _ContractModel(BaseModel):
@@ -92,6 +100,10 @@ class SeedStep(_ContractModel):
 class FeatureStep(FeatureQuery):
   id: Nonblank
   op: Literal["feature"]
+  filters: BlockQueryFilters | SkipJsonSchema[None] = None
+  profile: ProfileID | SkipJsonSchema[None] = None
+
+  _require_values = field_validator("filters", "profile", mode="before")(_supplied_value)
 
 
 class _GraphStep(_ContractModel):
@@ -113,9 +125,11 @@ class PropagateStep(_GraphStep):
   min_activation: Nonnegative = 1e-6
   query: Nonblank | None = None
   similarity: StrictBool = False
-  profile: ProfileID | None = None
+  profile: ProfileID | SkipJsonSchema[None] = None
   decision: Literal["rules", "model"] = "rules"
   max_model_calls: int = Field(default=8, strict=True, ge=1, le=32)
+
+  _require_profile = field_validator("profile", mode="before")(_supplied_value)
 
   @model_validator(mode="after")
   def query_required(self) -> Self:
@@ -133,8 +147,10 @@ class FuseStep(_ContractModel):
   op: Literal["fuse"]
   inputs: tuple[Nonblank, ...] = Field(min_length=1)
   k: Nonnegative = 60
-  weights: tuple[Nonnegative, ...] | None = None
+  weights: tuple[Nonnegative, ...] | SkipJsonSchema[None] = None
   limit: TopK = 20
+
+  _require_weights = field_validator("weights", mode="before")(_supplied_value)
 
   @model_validator(mode="after")
   def weights_match_inputs(self) -> Self:
@@ -148,11 +164,15 @@ class FilterStep(_ContractModel):
   op: Literal["filter"]
   source: Nonblank = Field(alias="from")
   entity_type: EntityType | None = None
-  resolver: Nonblank | None = None
-  storage: PostgresInteger | None = None
+  resolver: str | SkipJsonSchema[None] = None
+  storage: PostgresInteger | SkipJsonSchema[None] = None
   exclude: tuple[EntityRef, ...] = ()
   exclude_from: tuple[Nonblank, ...] = ()
   limit: TopK = 20
+
+  _require_predicates = field_validator("resolver", "storage", mode="before")(
+    _supplied_value
+  )
 
 
 type Step = Annotated[

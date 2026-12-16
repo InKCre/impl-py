@@ -728,6 +728,35 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert "Target evidence" in row["label"]
               assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
 
+            filtered = await call(
+              "run_retrieval_program",
+              program={
+                "version": 1,
+                "steps": [
+                  {
+                    "id": "search",
+                    "op": "feature",
+                    "query": NEEDLE,
+                    "features": ["lexical", "semantic"],
+                    "filters": and_filter,
+                    "limit": 2,
+                  },
+                  {
+                    "id": "exact",
+                    "op": "filter",
+                    "from": "search",
+                    "resolver": "core.text.v1",
+                    "storage": discovered_storage,
+                    "limit": 1,
+                  },
+                ],
+                "output": "exact",
+              },
+            )
+            assert filtered["status"] == "found"
+            assert filtered["items"] == combined["results"][:1]
+            assert [step["count"] for step in filtered["steps"]] == [2, 1]
+
             for arguments in (
               {},
               {"filters": {}},
