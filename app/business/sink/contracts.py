@@ -1,6 +1,10 @@
 import typing
 
 import pydantic
+from pydantic.json_schema import SkipJsonSchema
+
+from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.retrieval_program import FeatureName, QueryText
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -17,5 +21,29 @@ class ResolverMethodCall(pydantic.BaseModel):
 class LexicalSourceScope(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  block: int
+  block: pydantic.StrictInt
   options: dict[str, object] = pydantic.Field(default_factory=dict)
+
+
+class QueryArguments(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  query: QueryText | SkipJsonSchema[None] = None
+  features: (
+    typing.Annotated[tuple[FeatureName, ...], pydantic.Field(min_length=1, max_length=2)]
+    | SkipJsonSchema[None]
+  ) = None
+  filters: BlockQueryFilters | SkipJsonSchema[None] = None
+  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=100)] = 20
+  cursor: typing.Annotated[str, pydantic.Field(max_length=16384)] | SkipJsonSchema[None] = (
+    None
+  )
+  source_scopes: tuple[LexicalSourceScope, ...] = pydantic.Field(default=(), max_length=4)
+  include_info_base: pydantic.StrictBool = True
+
+  @pydantic.field_validator("query", "features", "filters", "cursor", mode="before")
+  @classmethod
+  def reject_null(cls, value: object) -> object:
+    if value is None:
+      raise ValueError("Omit the field or provide a value of the required type")
+    return value

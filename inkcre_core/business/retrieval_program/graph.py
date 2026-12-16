@@ -11,6 +11,7 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.retrieval_program import (
   DecisionStatus,
   ExpandStep,
+  MAX_RETRIEVAL_REASONS,
   PropagateStep,
   PropagationReason,
   Reason,
@@ -68,45 +69,59 @@ class Edge:
 
 
 async def _edges(
-  nodes: Sequence[int],
+  node: int,
   step: PropagateStep | ExpandStep,
-) -> dict[int, list[Edge]]:
+  limit: int,
+  disabled_contents: tuple[str, ...] = (),
+) -> list[Edge]:
   async with graph_uow() as uow:
-    relations = await uow.relations.get_for_endpoints(
-      nodes, contents=step.relation_contents
+    relations = await uow.relations.read_incident_edges(
+      node,
+      direction=step.direction,
+      contents=step.relation_contents,
+      disabled_contents=disabled_contents,
+      limit=limit,
     )
-  frontier = set(nodes)
-  edges: dict[int, list[Edge]] = defaultdict(list)
-  for relation in sorted(relations, key=lambda row: cast(int, row.id)):
-    if relation.from_ == relation.to_:
-      continue
-    identity = cast(int, relation.id)
-    if step.direction != "in" and relation.from_ in frontier:
-      edges[relation.from_].append(Edge(identity, relation.to_, relation.content, "out"))
-    if step.direction != "out" and relation.to_ in frontier:
-      edges[relation.to_].append(Edge(identity, relation.from_, relation.content, "in"))
-  return edges
+  return [
+    Edge(cast(int, row.id), row.to_, row.content, "out")
+    if row.from_ == node
+    else Edge(cast(int, row.id), row.from_, row.content, "in")
+    for row in relations
+  ]
 
 
 async def expand(step: ExpandStep, seeds: dict[int, float]) -> StepResult:
-  adjacency = await _edges(tuple(seeds), step)
+  remaining = step.max_edges
+  limit_reached = False
   scores: dict[int, float] = {}
   reasons: dict[int, list[Reason]] = defaultdict(list)
   for node, score in seeds.items():
-    for edge in adjacency.get(node, ()):
+    edges = await _edges(node, step, remaining + 1)
+    if len(edges) > remaining:
+      limit_reached = True
+      break
+    remaining -= len(edges)
+    for edge in edges:
       if edge.neighbor in seeds:
         continue
       scores[edge.neighbor] = max(scores.get(edge.neighbor, 0), score)
-      reasons[edge.neighbor].append(
-        StructureReason(source=f"block:{node}", relation=edge.ref, direction=edge.direction)
-      )
-  return completed(
+      evidence = reasons[edge.neighbor]
+      if len(evidence) < MAX_RETRIEVAL_REASONS:
+        evidence.append(
+          StructureReason(
+            source=f"block:{node}", relation=edge.ref, direction=edge.direction
+          )
+        )
+  result = completed(
     ranked(
       RetrievalItem(entity=f"block:{node}", score=score, reasons=reasons[node])
       for node, score in scores.items()
     ),
     step.limit,
   )
+  if limit_reached:
+    result.status = "limit_reached"
+  return result
 
 
 @dataclass(frozen=True)
@@ -199,7 +214,7 @@ class _ModelDecisions:
     self.budget = step.max_model_calls
     self.calls = 0
     self.used = False
-    self.fallback = False
+    self.fallback = self.query is not None and model is None
 
   @property
   def status(self) -> DecisionStatus:
@@ -316,6 +331,11 @@ async def propagate(step: PropagateStep, seeds: dict[int, float]) -> StepResult:
   similarity = _Similarity(step)
   state = _Activation(seeds)
   expansions = 0
+  remaining = step.max_edges
+  disabled_contents = tuple(
+    key for key, weight in step.relation_weights.items() if weight <= 0
+  )
+  limit_reached = False
   failed = False
   for _ in range(step.depth):
     nodes = sorted(
@@ -324,14 +344,13 @@ async def propagate(step: PropagateStep, seeds: dict[int, float]) -> StepResult:
     nodes = nodes[: step.max_expansions - expansions]
     if not nodes:
       break
-    adjacency = await _edges(nodes, step)
     for node in nodes:
+      edges = await _edges(node, step, remaining + 1, disabled_contents)
+      if len(edges) > remaining:
+        limit_reached = True
+        break
+      remaining -= len(edges)
       expansions += 1
-      edges = [
-        edge
-        for edge in adjacency.get(node, ())
-        if step.relation_weights.get(edge.content, 1) > 0
-      ]
       weights = await decisions.weights(node, edges)
       if weights is None:
         continue
@@ -344,11 +363,11 @@ async def propagate(step: PropagateStep, seeds: dict[int, float]) -> StepResult:
     except ArithmeticError:
       failed = True
       break
-    if expansions == step.max_expansions:
+    if limit_reached or expansions == step.max_expansions:
       break
   items = [] if failed else state.items(seeds, step)
   result = completed(items)
-  if expansions == step.max_expansions:
+  if limit_reached or expansions == step.max_expansions:
     result.status = "limit_reached"
   elif failed:
     result.status = "failed"

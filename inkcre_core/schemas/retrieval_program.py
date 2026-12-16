@@ -20,6 +20,7 @@ from inkcre_core.schemas.info_base.query import (
 
 RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v1"
 RETRIEVAL_CONFIG_KEY = "retrieval"
+MAX_RETRIEVAL_REASONS = 8
 
 type EntityType = Literal["block", "relation"]
 type FeatureName = Literal["lexical", "semantic"]
@@ -32,7 +33,7 @@ def _entity_ref(value: str) -> str:
   identity = int(text)
   if kind not in ("block", "relation") or text != str(identity):
     raise ValueError("Expected a canonical block:<id> or relation:<id>")
-  if not -(2**31) <= identity < 2**31:
+  if not 0 < identity < 2**31:
     raise ValueError("Entity ID is out of range")
   return value
 
@@ -44,15 +45,18 @@ def _nonblank(value: str) -> str:
 
 
 Nonblank = Annotated[str, AfterValidator(_nonblank)]
+QueryText = Annotated[str, AfterValidator(lambda value: _nonblank(value.strip()))]
 EntityRef = Annotated[
   str,
-  Field(pattern=r"^(block|relation):-?[0-9]+$", max_length=29),
+  Field(pattern=r"^(block|relation):[1-9][0-9]{0,9}$"),
   AfterValidator(_entity_ref),
 ]
 TopK = Annotated[int, Field(strict=True, ge=1, le=100)]
-ProfileID = Annotated[int, Field(strict=True, ge=-(2**63), le=2**63 - 1)]
+ProfileID = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 FiniteNumber = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Nonnegative = Annotated[FiniteNumber, Field(ge=0)]
+FuseWeight = Annotated[FiniteNumber, Field(ge=0, le=100)]
+RelationWeight = Annotated[FiniteNumber, Field(ge=-100, le=100)]
 
 
 def _supplied_value(value: object) -> object:
@@ -77,11 +81,13 @@ class RetrievalConfig(_ContractModel):
 
 
 class FeatureQuery(_ContractModel):
-  query: Nonblank
+  query: QueryText
   features: tuple[FeatureName, ...] = Field(min_length=1, max_length=2)
   limit: int = Field(default=20, strict=True, ge=1, le=50)
-  filters: BlockQueryFilters | None = None
-  profile: ProfileID | None = None
+  filters: BlockQueryFilters | SkipJsonSchema[None] = None
+  profile: ProfileID | SkipJsonSchema[None] = None
+
+  _require_values = field_validator("filters", "profile", mode="before")(_supplied_value)
 
   @field_validator("features")
   @classmethod
@@ -94,16 +100,12 @@ class FeatureQuery(_ContractModel):
 class SeedStep(_ContractModel):
   id: Nonblank
   op: Literal["seed"]
-  entities: tuple[EntityRef, ...]
+  entities: tuple[EntityRef, ...] = Field(min_length=1, max_length=100)
 
 
 class FeatureStep(FeatureQuery):
   id: Nonblank
   op: Literal["feature"]
-  filters: BlockQueryFilters | SkipJsonSchema[None] = None
-  profile: ProfileID | SkipJsonSchema[None] = None
-
-  _require_values = field_validator("filters", "profile", mode="before")(_supplied_value)
 
 
 class _GraphStep(_ContractModel):
@@ -111,25 +113,30 @@ class _GraphStep(_ContractModel):
   source: Nonblank = Field(alias="from")
   seeds_limit: int = Field(default=5, strict=True, ge=1, le=20)
   direction: GraphDirection = "both"
-  relation_contents: tuple[str, ...] | None = None
+  relation_contents: tuple[str, ...] | SkipJsonSchema[None] = None
   limit: TopK = 20
+  max_edges: int = Field(default=2000, strict=True, ge=1, le=10000)
+
+  _require_contents = field_validator("relation_contents", mode="before")(_supplied_value)
 
 
 class PropagateStep(_GraphStep):
   op: Literal["propagate"]
   depth: int = Field(default=2, strict=True, ge=1, le=3)
   decay: float = Field(default=0.5, strict=True, gt=0, le=1)
-  relation_weights: dict[str, FiniteNumber] = Field(default_factory=dict)
+  relation_weights: dict[str, RelationWeight] = Field(default_factory=dict)
   include_seeds: StrictBool = False
   max_expansions: int = Field(default=200, strict=True, ge=1, le=1000)
   min_activation: Nonnegative = 1e-6
-  query: Nonblank | None = None
+  query: QueryText | SkipJsonSchema[None] = None
   similarity: StrictBool = False
   profile: ProfileID | SkipJsonSchema[None] = None
   decision: Literal["rules", "model"] = "rules"
   max_model_calls: int = Field(default=8, strict=True, ge=1, le=32)
 
-  _require_profile = field_validator("profile", mode="before")(_supplied_value)
+  _require_model_inputs = field_validator("query", "profile", mode="before")(
+    _supplied_value
+  )
 
   @model_validator(mode="after")
   def query_required(self) -> Self:
@@ -145,9 +152,12 @@ class ExpandStep(_GraphStep):
 class FuseStep(_ContractModel):
   id: Nonblank
   op: Literal["fuse"]
-  inputs: tuple[Nonblank, ...] = Field(min_length=1)
-  k: Nonnegative = 60
-  weights: tuple[Nonnegative, ...] | SkipJsonSchema[None] = None
+  inputs: tuple[Nonblank, ...] = Field(min_length=1, max_length=8)
+  k: Annotated[FiniteNumber, Field(ge=0, le=1000)] = 60
+  weights: (
+    Annotated[tuple[FuseWeight, ...], Field(min_length=1, max_length=8)]
+    | SkipJsonSchema[None]
+  ) = None
   limit: TopK = 20
 
   _require_weights = field_validator("weights", mode="before")(_supplied_value)
@@ -163,16 +173,16 @@ class FilterStep(_ContractModel):
   id: Nonblank
   op: Literal["filter"]
   source: Nonblank = Field(alias="from")
-  entity_type: EntityType | None = None
-  resolver: str | SkipJsonSchema[None] = None
-  storage: PostgresInteger | SkipJsonSchema[None] = None
+  entity_type: EntityType | SkipJsonSchema[None] = None
+  resolver: Nonblank | SkipJsonSchema[None] = None
+  storage: Annotated[PostgresInteger, Field(ge=1)] | SkipJsonSchema[None] = None
   exclude: tuple[EntityRef, ...] = ()
   exclude_from: tuple[Nonblank, ...] = ()
   limit: TopK = 20
 
-  _require_predicates = field_validator("resolver", "storage", mode="before")(
-    _supplied_value
-  )
+  _require_predicates = field_validator(
+    "entity_type", "resolver", "storage", mode="before"
+  )(_supplied_value)
 
 
 type Step = Annotated[
@@ -258,13 +268,13 @@ type Reason = Annotated[
 class RetrievalItem(BaseModel):
   entity: EntityRef
   score: float
-  reasons: list[Reason]
+  reasons: list[Reason] = Field(max_length=MAX_RETRIEVAL_REASONS)
   label: str | None = None
 
 
 class FeatureError(BaseModel):
   feature: FeatureName
-  code: str
+  code: Literal["unavailable", "failed"]
   message: str
 
 

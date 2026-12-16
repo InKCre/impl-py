@@ -93,6 +93,7 @@ class LexicalRepository(Repository):
     rules: dict[str, dict[str, tuple[dict[str, str], int]]],
     *,
     compact: bool,
+    matches_limit: int | None = None,
   ):
     """Rank lightweight ids before hydration. A shared part keeps its own identity."""
     statement, evidence, rank, order = self._matching(normalized, None)
@@ -161,6 +162,19 @@ class LexicalRepository(Repository):
       .limit(limit)
       .subquery()
     )
+    # Bound each target's evidence before fetching its text and label.
+    matches = items
+    if matches_limit is not None:
+      matches = (
+        sqlalchemy.select(items)
+        .where(items.c.target == selected.c.target)
+        .order_by(items.c.pos)
+        .limit(matches_limit)
+        .lateral()
+      )
+    evidence_order = (
+      (matches.c.pos,) if matches_limit is not None else (matches.c.priority, matches.c.pos)
+    )
     label = aliased(BlockLexicalRecordModel)
     query = (
       sqlalchemy.select(
@@ -168,11 +182,11 @@ class LexicalRepository(Repository):
         col(label.label).label("owner_label"),
         col(BlockLexicalRecordModel.label),
         col(BlockLexicalRecordModel.text),
-        items.c.evidence,
-        items.c.rank,
+        matches.c.evidence,
+        matches.c.rank,
       )
       .select_from(selected)
-      .join(items, items.c.target == selected.c.target)
+      .join(matches, matches.c.target == selected.c.target)
       .join(owner, col(owner.id) == selected.c.target)
       .outerjoin(
         label,
@@ -181,16 +195,16 @@ class LexicalRepository(Repository):
           col(label.projected_block_updated_at) == col(owner.updated_at),
         ),
       )
-      .join(BlockLexicalRecordModel, col(BlockLexicalRecordModel.block) == items.c.id)
-      .order_by(selected.c.best, items.c.priority, items.c.pos)
+      .join(BlockLexicalRecordModel, col(BlockLexicalRecordModel.block) == matches.c.id)
+      .order_by(selected.c.best, *evidence_order)
     )
     # The hit already carries the version-checked identity. Only full evidence
     # needs a second join to the blocks table for the matching body.
     if compact:
-      query = query.add_columns(items.c.id, items.c.kind)
+      query = query.add_columns(matches.c.id, matches.c.kind)
     else:
       query = query.add_columns(BlockModel).join(
-        BlockModel, col(BlockModel.id) == items.c.id
+        BlockModel, col(BlockModel.id) == matches.c.id
       )
     return (await self._session.execute(query)).all()
 

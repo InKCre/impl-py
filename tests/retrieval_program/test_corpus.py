@@ -5,15 +5,17 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from sqlalchemy import event
 import sqlmodel
 
+from app.engine import ASYNC_DB_ENGINE
 from inkcre_core.business.retrieval_program import (
   InvalidRetrievalProgram,
   run_retrieval_program,
 )
 from inkcre_core.business.retrieval_program.decision import configured_decision_model
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from tests.database import TestSession, seed_block, seed_relation
+from tests.database import TestSession, seed_block, seed_blocks, seed_relation
 
 pytestmark = pytest.mark.database
 CORPUS: dict[str, Any] = json.loads(
@@ -86,6 +88,10 @@ def test_corpus_scenario(async_runner, refs, scenario):
     item.pop("label", None)
   expected = _replace_refs(scenario["assert"], refs)
   _assert_contract(actual, expected)
+  assert isinstance(actual["deterministic"], bool)
+  assert all(
+    ("deterministic" in step) == (step["op"] == "propagate") for step in actual["steps"]
+  )
   # The shared corpus compares every reason and every reason field.
   for received, wanted in zip(actual["items"], expected["items"], strict=True):
     assert received.keys() == wanted.keys()
@@ -110,7 +116,7 @@ def test_seed_skips_missing_and_duplicate_refs_before_ranking(async_runner, refs
           {
             "id": "s",
             "op": "seed",
-            "entities": ["block:-2147483648", beta, beta, alpha],
+            "entities": ["block:2147483647", beta, beta, alpha],
           }
         ],
         "output": "s",
@@ -118,3 +124,59 @@ def test_seed_skips_missing_and_duplicate_refs_before_ranking(async_runner, refs
     )
   )
   assert [(item.entity, item.score) for item in result.items] == [(beta, 1), (alpha, 0.5)]
+
+
+@pytest.mark.parametrize("operation", ["expand", "propagate"])
+def test_high_fanout_reads_only_remaining_edges_plus_one(async_runner, operation):
+  with TestSession() as session, session.begin():
+    small, hub, target = [
+      cast(int, block.id)
+      for block in seed_blocks(
+        [
+          BlockForm(resolver="core.text.v1", content=label)
+          for label in ("small", "hub", "target")
+        ],
+        session,
+      )
+    ]
+    for index in range(2):
+      seed_relation(small, target, f"small {index}", session)
+    for index in range(128):
+      seed_relation(hub, target, f"hub {index}", session)
+
+  statements = []
+
+  def record(_connection, cursor, statement, _parameters, _context, _many):
+    statements.append((statement.lower(), cursor.rowcount))
+
+  engine = ASYNC_DB_ENGINE.sync_engine
+  event.listen(engine, "after_cursor_execute", record)
+  try:
+    result = async_runner.run(
+      run_retrieval_program(
+        {
+          "version": 1,
+          "steps": [
+            {"id": "s", "op": "seed", "entities": [f"block:{small}", f"block:{hub}"]},
+            {"id": "g", "op": operation, "from": "s", "direction": "out", "max_edges": 3},
+          ],
+          "output": "g",
+        }
+      )
+    )
+  finally:
+    event.remove(engine, "after_cursor_execute", record)
+    with TestSession() as session, session.begin():
+      session.connection().execute(
+        sqlmodel.delete(BlockModel).where(
+          sqlmodel.col(BlockModel.id).in_((small, hub, target))
+        )
+      )
+  assert all(statement.startswith("select") for statement, _ in statements)
+  edge_reads = [(sql, count) for sql, count in statements if "from inkcre.relations" in sql]
+  assert [count for _, count in edge_reads] == [2, 2]
+  assert all("limit" in sql for sql, _ in edge_reads)
+  assert result.status == result.steps[-1].status == "limit_reached"
+  (item,) = result.items
+  assert item.entity == f"block:{target}"
+  assert item.score == (1 if operation == "expand" else 0.5)

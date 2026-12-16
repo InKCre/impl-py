@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from pydantic import Field
+from sqlalchemy.exc import ProgrammingError
 
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
@@ -12,6 +13,7 @@ from inkcre_core.business.semantic_retrieval import (
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.retrieval_program import (
+  MAX_RETRIEVAL_REASONS,
   FeatureError,
   FeatureName,
   FeatureQuery,
@@ -37,7 +39,11 @@ async def read_label(block: BlockModel) -> str | None:
 
 async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
   result = await LexicalRetrievalManager.retrieve_targets(
-    request.query, request.limit, filters=request.filters, compact=True
+    request.query,
+    request.limit,
+    filters=request.filters,
+    compact=True,
+    matches_limit=MAX_RETRIEVAL_REASONS,
   )
   return [
     RetrievalItem(
@@ -70,7 +76,7 @@ async def _semantic(request: FeatureQuery) -> list[RetrievalItem]:
   items = []
   for rank, match in enumerate(result.matches, 1):
     if match.type == "block":
-      label = await read_label(match.entity)
+      label = await read_label(match.entity) or f"block:{match.entity.id}"
     else:
       relation = match.entity
       label = f"block:{relation.from_} → {relation.content[:160]} → block:{relation.to_}"
@@ -97,9 +103,16 @@ async def retrieve_features(request: FeatureQuery) -> FeatureResult:
   async def run(feature: FeatureName) -> list[RetrievalItem] | FeatureError:
     try:
       return await (_lexical(request) if feature == "lexical" else _semantic(request))
-    except (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError) as error:
-      return FeatureError(feature=feature, code="unavailable", message=str(error))
-    except Exception:
+    except Exception as error:
+      if isinstance(
+        error, (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError)
+      ) or (
+        isinstance(error, ProgrammingError)
+        and getattr(error.orig, "sqlstate", None) == "42P01"
+      ):
+        return FeatureError(
+          feature=feature, code="unavailable", message="Feature retrieval unavailable"
+        )
       logger.exception("Retrieval feature %s failed", feature)
       return FeatureError(
         feature=feature, code="failed", message="Feature retrieval failed"

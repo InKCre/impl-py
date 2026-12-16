@@ -1,6 +1,11 @@
 from collections.abc import Iterable, Sequence
 
-from inkcre_core.schemas.retrieval_program import EntityType, RetrievalItem, StepResult
+from inkcre_core.schemas.retrieval_program import (
+  MAX_RETRIEVAL_REASONS,
+  EntityType,
+  RetrievalItem,
+  StepResult,
+)
 
 
 def split_ref(ref: str) -> tuple[EntityType, int]:
@@ -33,6 +38,8 @@ def fuse(
       if combined.label is None:
         combined.label = item.label
       for reason in item.reasons:
+        if len(combined.reasons) == MAX_RETRIEVAL_REASONS:
+          break
         if reason not in combined.reasons:
           combined.reasons.append(reason)
   return ranked(merged.values())

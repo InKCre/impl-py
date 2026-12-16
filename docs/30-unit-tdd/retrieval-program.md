@@ -4,14 +4,14 @@
 
 ## 执行与状态
 
-Core 在读取前验证完整程序。`feature.filters` 中的 `resolver` 与 `storage` 各用 `{"eq": 值}` 指定条件，`filter` 步骤直接接收 Resolver 字符串与 Storage 整数。词法和语义沿用各自的检索管理器和已有投影，并按名次融合。词法理由保留命中 Block、命中类别和片段，语义理由保留余弦分数和 Profile。步骤保留单路失败，全部所选特征失败时标记该步为 `failed`。
+Core 在读取前验证完整程序，拒绝未知字段、显式空值、非法引用和超出合同上限的输入。`feature.filters` 中的 `resolver` 与 `storage` 各用 `{"eq": 值}` 指定条件，`filter` 步骤直接接收非空 Resolver 字符串与正整数 Storage ID。特征和 Source 使用去掉首尾空白的查询文本。词法和语义复用已有投影并按名次融合。词法以读取目标排名，查询在加载命中表示件正文前为每个目标保留至多 8 条词法证据。各结果按产生顺序保留至多 8 条理由。特征未配置、Profile 不存在或索引不可用时返回 `unavailable`，其他执行错误返回 `failed`。错误明细使用通用说明。
 
-传导按层读取图，在内存累加分数与路径证据。请求预算按已处理节点计数，有出边和无出边的节点都计入。相似度复用语义管理器的 Relation 投影有效性判断，包含端点版本。缺失、过期或暂时无法计算的相似度按中性因子处理，并记录次数。执行程序不维护索引，不写入派生权重。
+传导按层读取图，在内存累加分数与路径证据。`max_expansions` 统计已处理节点，包含无可用边的节点。传导和结构扩展都用 `max_edges` 限制读取，数据库对符合条件的边按关系 ID 排序，每个节点最多返回剩余预算加一条。探测到超额时保留已算出的结果，在当前节点之前停止并返回 `limit_reached`。相似度复用语义管理器的 Relation 投影有效性判断，包含端点版本。每次检查到缺失或过期的相似度时使用中性因子并计数。检索程序只读业务数据和索引，可以记录观测事件。
 
-部署配置键为 `retrieval`，Schema 为 `core.retrieval.v1`，字段 `decision_model` 为本部署 AI 模型 ID 的十进制字符串。空字符串表示未配置。Core 通过 AI 执行层请求具名的结构化工具输出，校验权重、候选成员资格和停止标记。只有在处理有可用边的节点时才调用模型或记录回退。任一节点使用回退规则时步骤记为 `rules_fallback`。只要至少一个模型判断有效，步骤与程序即记为非确定性。模型调用次数只统计实际发起的调用。
+部署配置键为 `retrieval`，Schema 为 `core.retrieval.v1`，字段 `decision_model` 为本部署 AI 模型 ID 的十进制字符串。请求模型时，未配置、配置读取失败或任一节点退回规则都会返回 `rules_fallback`。已配置但无需调用时返回 `model` 和 `model_calls: 0`。Core 在有可用边时将前 16 条候选交给 AI 执行层，其余边仍计入分母。模型调用次数统计实际发起的调用。只有程序结果和传导步骤包含 `deterministic`，采纳过模型判断时取 `false`。
 
 ## API 与工具
 
 已授权的 Peer 可以调用 `POST /retrieval/programs`，请求体是 `{"program": {...}}`。成功执行返回程序状态、最终条目及所有步骤的摘要。配置了对外 HTTP 基址的 Peer 在能力快照中公告 `core.retrieval_program.v1` 及对应地址。程序参数错误返回 HTTP 422，验证明细的 `type` 为 `invalid_arguments`。字段和示例所需的结构见 [OpenAPI](../../contracts/http/openapi.json)。
 
-MCP 与 Agent 都公开只读工具 `run_retrieval_program`。Agent 定义可在 `tools` 中选择该工具，Agent Query 用程序里的理由和路径核对最终提交的实体引用。Agent `retrieve` 返回带原因的特征结果。原有邻域和路径工具仍用于结构型图检索。
+MCP 与 Agent 都公开只读工具 `run_retrieval_program`。MCP `query` 校验原始工具参数，拒绝旧 `modes`，Source 搜索按请求顺序返回各来源的结果或错误。Agent 定义可在 `tools` 中选择程序工具，Agent Query 用程序里的理由和路径核对最终提交的实体引用。Agent `retrieve` 返回带原因的特征结果。原有邻域和路径工具仍用于结构型图检索。

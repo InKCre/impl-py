@@ -282,7 +282,7 @@ def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatc
         json={
           "program": {
             "version": 1,
-            "steps": [{"id": "s", "op": "seed", "entities": []}],
+            "steps": [{"id": "s", "op": "seed", "entities": ["block:2147483647"]}],
             "output": "s",
           }
         },

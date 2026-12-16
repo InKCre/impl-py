@@ -5314,17 +5314,10 @@
             "default": "both"
           },
           "relation_contents": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
             "title": "Relation Contents"
           },
           "limit": {
@@ -5333,6 +5326,13 @@
             "minimum": 1.0,
             "title": "Limit",
             "default": 20
+          },
+          "max_edges": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Max Edges",
+            "default": 2000
           },
           "op": {
             "type": "string",
@@ -5517,6 +5517,10 @@
           },
           "code": {
             "type": "string",
+            "enum": [
+              "unavailable",
+              "failed"
+            ],
             "title": "Code"
           },
           "message": {
@@ -5634,7 +5638,7 @@
           "profile": {
             "type": "integer",
             "maximum": 9.223372036854776e+18,
-            "minimum": -9.223372036854776e+18,
+            "minimum": 1.0,
             "title": "Profile"
           },
           "id": {
@@ -5673,14 +5677,8 @@
             "title": "From"
           },
           "entity_type": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/EntityType"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/components/schemas/EntityType",
+            "title": "Entity Type"
           },
           "resolver": {
             "type": "string",
@@ -5689,14 +5687,13 @@
           "storage": {
             "type": "integer",
             "maximum": 2147483647.0,
-            "minimum": -2147483648.0,
+            "minimum": 1.0,
             "title": "Storage"
           },
           "exclude": {
             "items": {
               "type": "string",
-              "maxLength": 29,
-              "pattern": "^(block|relation):-?[0-9]+$"
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
             },
             "type": "array",
             "title": "Exclude",
@@ -5772,11 +5769,13 @@
               "type": "string"
             },
             "type": "array",
+            "maxItems": 8,
             "minItems": 1,
             "title": "Inputs"
           },
           "k": {
             "type": "number",
+            "maximum": 1000.0,
             "minimum": 0.0,
             "title": "K",
             "default": 60
@@ -5784,9 +5783,12 @@
           "weights": {
             "items": {
               "type": "number",
+              "maximum": 100.0,
               "minimum": 0.0
             },
             "type": "array",
+            "maxItems": 8,
+            "minItems": 1,
             "title": "Weights"
           },
           "limit": {
@@ -6287,8 +6289,7 @@
           },
           "entity": {
             "type": "string",
-            "maxLength": 29,
-            "pattern": "^(block|relation):-?[0-9]+$",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
             "title": "Entity"
           }
         },
@@ -6487,17 +6488,10 @@
             "default": "both"
           },
           "relation_contents": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
             "title": "Relation Contents"
           },
           "limit": {
@@ -6506,6 +6500,13 @@
             "minimum": 1.0,
             "title": "Limit",
             "default": 20
+          },
+          "max_edges": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Max Edges",
+            "default": 2000
           },
           "op": {
             "type": "string",
@@ -6528,7 +6529,9 @@
           },
           "relation_weights": {
             "additionalProperties": {
-              "type": "number"
+              "type": "number",
+              "maximum": 100.0,
+              "minimum": -100.0
             },
             "type": "object",
             "title": "Relation Weights"
@@ -6552,14 +6555,7 @@
             "default": 1e-06
           },
           "query": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
             "title": "Query"
           },
           "similarity": {
@@ -6570,7 +6566,7 @@
           "profile": {
             "type": "integer",
             "maximum": 9.223372036854776e+18,
-            "minimum": -9.223372036854776e+18,
+            "minimum": 1.0,
             "title": "Profile"
           },
           "decision": {
@@ -6609,15 +6605,13 @@
           },
           "seed": {
             "type": "string",
-            "maxLength": 29,
-            "pattern": "^(block|relation):-?[0-9]+$",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
             "title": "Seed"
           },
           "blocks": {
             "items": {
               "type": "string",
-              "maxLength": 29,
-              "pattern": "^(block|relation):-?[0-9]+$"
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
             },
             "type": "array",
             "title": "Blocks"
@@ -6625,8 +6619,7 @@
           "relations": {
             "items": {
               "type": "string",
-              "maxLength": 29,
-              "pattern": "^(block|relation):-?[0-9]+$"
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
             },
             "type": "array",
             "title": "Relations"
@@ -6798,8 +6791,7 @@
         "properties": {
           "entity": {
             "type": "string",
-            "maxLength": 29,
-            "pattern": "^(block|relation):-?[0-9]+$",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
             "title": "Entity"
           },
           "score": {
@@ -6811,6 +6803,7 @@
               "$ref": "#/components/schemas/Reason"
             },
             "type": "array",
+            "maxItems": 8,
             "title": "Reasons"
           },
           "label": {
@@ -6958,10 +6951,11 @@
           "entities": {
             "items": {
               "type": "string",
-              "maxLength": 29,
-              "pattern": "^(block|relation):-?[0-9]+$"
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
             },
             "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
             "title": "Entities"
           }
         },
@@ -7523,14 +7517,12 @@
           },
           "from": {
             "type": "string",
-            "maxLength": 29,
-            "pattern": "^(block|relation):-?[0-9]+$",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
             "title": "From"
           },
           "relation": {
             "type": "string",
-            "maxLength": 29,
-            "pattern": "^(block|relation):-?[0-9]+$",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
             "title": "Relation"
           },
           "direction": {

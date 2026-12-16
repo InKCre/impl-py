@@ -45,16 +45,28 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
     async_runner.run(result)
 
 
-def test_agent_binds_feature_query_and_read_only_retrieval_program(async_runner):
+def test_agent_binds_feature_query_and_read_only_retrieval_program(
+  async_runner, monkeypatch
+):
+  async def missing_entities(blocks, relations):
+    assert blocks == {1} and not relations
+    return {}, {}
+
+  monkeypatch.setattr(
+    "inkcre_core.business.retrieval_program.get_entity_records", missing_entities
+  )
   register_core_agent_tools()
   retrieve, run_program = AgentManager._bind_tools(("retrieve", "run_retrieval_program"))
-  query = retrieve.input_model.model_validate({"query": "example", "features": ["lexical"]})
+  query = retrieve.input_model.model_validate(
+    {"query": " example ", "features": ["lexical"]}
+  )
   assert query.model_dump()["features"] == ("lexical",)
+  assert query.model_dump()["query"] == "example"
   request = run_program.input_model.model_validate(
     {
       "program": {
         "version": 1,
-        "steps": [{"id": "s", "op": "seed", "entities": []}],
+        "steps": [{"id": "s", "op": "seed", "entities": ["block:1"]}],
         "output": "s",
       }
     }

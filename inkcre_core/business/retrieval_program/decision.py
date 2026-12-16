@@ -68,7 +68,13 @@ class DecisionOutput(BaseModel):
 
 
 async def configured_decision_model() -> int | None:
-  config = await DeploymentConfigService.get(RETRIEVAL_CONFIG_KEY)
+  try:
+    config = await DeploymentConfigService.get(RETRIEVAL_CONFIG_KEY)
+  except Exception:
+    logger.warning(
+      "Retrieval decision configuration unavailable, using rules", exc_info=True
+    )
+    return None
   if isinstance(config, RetrievalConfig) and config.decision_model:
     return int(config.decision_model)
   return None
