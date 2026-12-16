@@ -113,6 +113,53 @@ def _save_memos_config(**config):
     session.commit()
 
 
+def test_moememos_update_mask_without_location_data(memo_client):
+  headers = {"Authorization": f"Bearer {PAT}"}
+  created = memo_client.post(
+    "/memos/api/v1/memos", headers=headers, json={"content": "draft"}
+  )
+  assert created.status_code == 200, created.text
+  path = f"/memos/api/v1/{created.json()['name']}"
+  mask = "content,visibility,state,pinned,update_time,attachments,location"
+  try:
+    response = memo_client.patch(
+      path,
+      headers=headers,
+      params={"updateMask": mask},
+      json={
+        "content": "edited",
+        "visibility": "PRIVATE",
+        "state": "NORMAL",
+        "pinned": True,
+        "updateTime": "2026-12-16T08:52:44Z",
+        "attachments": [],
+      },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["content"] == "edited"
+    assert response.json()["pinned"] is True
+    assert response.json()["updateTime"] == "2026-12-16T08:52:44Z"
+
+    for invalid_mask, payload in (
+      ("location", {}),
+      ("content,unknown", {"content": "unexpected"}),
+      (mask, {"content": "lost", "location": {"latitude": 1, "longitude": 2}}),
+    ):
+      rejected = memo_client.patch(
+        path, headers=headers, params={"updateMask": invalid_mask}, json=payload
+      )
+      assert rejected.status_code == 400, rejected.text
+    listed = memo_client.get(
+      "/memos/api/v1/memos", headers=headers, params={"filter": 'creator == "users/inkcre"'}
+    )
+    saved = next(
+      item for item in listed.json()["memos"] if item["name"] == created.json()["name"]
+    )
+    assert saved["content"] == "edited"
+  finally:
+    memo_client.delete(path, headers=headers)
+
+
 def test_saved_pat_replacement_and_revocation_apply_without_restart(memo_client):
   """An admitted Peer can edit config without invoking the running Host."""
   old_token = PAT
