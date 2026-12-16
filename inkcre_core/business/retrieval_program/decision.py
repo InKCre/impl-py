@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
@@ -80,13 +81,15 @@ async def configured_decision_model() -> int | None:
   return None
 
 
-async def decide(model: int, request: DecisionInput) -> DecisionOutput | None:
-  tool = FunctionTool(
-    id="decide_propagation",
-    description="Return a stop decision and optional weights for listed relations.",
-    input_schema=DecisionOutput.model_json_schema(),
-  )
+async def decide(
+  model: int, request: DecisionInput, on_dispatch: Callable[[], None]
+) -> DecisionOutput | None:
   try:
+    tool = FunctionTool(
+      id="decide_propagation",
+      description="Return a stop decision and optional weights for listed relations.",
+      input_schema=DecisionOutput.model_json_schema(),
+    )
     response = await AIManager.chat(
       model,
       (
@@ -101,6 +104,7 @@ async def decide(model: int, request: DecisionInput) -> DecisionOutput | None:
       ),
       tools=(tool,),
       tool_choice=NamedToolChoice(tool=tool.id),
+      on_dispatch=on_dispatch,
     )
     (call,) = response.tool_calls
     if call.tool != tool.id:

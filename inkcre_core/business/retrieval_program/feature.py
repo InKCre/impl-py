@@ -108,7 +108,7 @@ async def retrieve_features(request: FeatureQuery) -> FeatureResult:
         error, (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError)
       ) or (
         isinstance(error, ProgrammingError)
-        and getattr(error.orig, "sqlstate", None) == "42P01"
+        and getattr(error.orig, "sqlstate", None) in {"42P01", "42703"}
       ):
         return FeatureError(
           feature=feature, code="unavailable", message="Feature retrieval unavailable"

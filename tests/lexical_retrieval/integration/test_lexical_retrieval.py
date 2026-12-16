@@ -373,24 +373,40 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
   assert not search("revised")
 
 
-def test_retrieval_program_bounds_representation_reads_and_agent_reasons(async_runner):
+@pytest.mark.parametrize(
+  "custom_parts", [False, True], ids=["common", "registered-resolver"]
+)
+def test_retrieval_program_bounds_representation_reads_and_agent_reasons(
+  async_runner, monkeypatch, custom_parts
+):
   from app.engine import ASYNC_DB_ENGINE
   from inkcre_core.business.agent import AgentManager, register_core_agent_tools
+  from inkcre_core.business.info_base.resolver import ResolverManager
+  from inkcre_core.business.info_base.resolver.text import TextResolver
   from tests.database import seed_relation
 
   _reset()
   register_core_resolvers()
   register_core_agent_tools()
+  owner_kind, relation = "core.text.v1", "core.representation.original"
+  if custom_parts:
+
+    class CustomReadingTarget(TextResolver, rso_type="tests.reading-target.v1"):
+      lexical_parts = {"core.text.v1": ({"role": "reading-copy"}, 2)}
+
+    owner_kind = "tests.reading-target.v1"
+    relation = '{"role":"reading-copy","detail":"extension"}'
+    monkeypatch.setitem(ResolverManager.RESOLVER_CLS, owner_kind, CustomReadingTarget)
   with TestSession() as db, db.begin():
     owner, *parts = seed_blocks(
-      [BlockForm(resolver="core.text.v1", content="Reading target")]
+      [BlockForm(resolver=owner_kind, content="Reading target")]
       + [BlockForm(resolver="core.text.v1", content="groupedneedle")] * 24,
       db,
     )
     assert owner.id is not None
     for part in parts:
       assert part.id is not None
-      seed_relation(owner.id, part.id, "core.representation.original", db)
+      seed_relation(owner.id, part.id, relation, db)
   assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 25
 
   def capture(_connection, cursor, statement, _parameters, _context, _many):

@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.exc import ProgrammingError
@@ -85,9 +86,18 @@ def test_entire_program_is_checked_before_reading(step, monkeypatch):
     asyncio.run(run_retrieval_program(program))
 
 
-@pytest.mark.parametrize("sqlstate, code", [("42P01", "unavailable"), ("XX000", "failed")])
+@pytest.mark.parametrize("feature_name", ["lexical", "semantic"])
+@pytest.mark.parametrize(
+  "sqlstate, code",
+  [
+    ("42P01", "unavailable"),
+    ("42703", "unavailable"),
+    ("42501", "failed"),
+    ("XX000", "failed"),
+  ],
+)
 def test_feature_projection_errors_use_public_codes_and_messages(
-  sqlstate, code, monkeypatch
+  feature_name, sqlstate, code, monkeypatch
 ):
   class DatabaseError(RuntimeError):
     @property
@@ -100,13 +110,14 @@ def test_feature_projection_errors_use_public_codes_and_messages(
     assert request.query == "needle"
     raise ProgrammingError("secret SELECT", {}, cause)
 
-  monkeypatch.setattr(feature, "_lexical", lookup)
+  monkeypatch.setattr(feature, f"_{feature_name}", lookup)
   result = asyncio.run(
-    feature.retrieve_features(FeatureQuery(query=" needle ", features=("lexical",)))
+    feature.retrieve_features(FeatureQuery(query=" needle ", features=(feature_name,)))
   )
   assert result.status == "failed" and not result.empty_lexical
   assert result.errors is not None
   (error,) = result.errors
+  assert error.feature == feature_name
   assert error.code == code
   assert error.message == (
     "Feature retrieval unavailable" if code == "unavailable" else "Feature retrieval failed"
@@ -146,6 +157,52 @@ def test_model_budget_falls_back_only_after_actual_call(monkeypatch):
   assert [item.score for item in result.items] == [0.25, 0.125]
 
 
+@pytest.mark.parametrize("failure", ["read", "missing", "label", "dispatch"])
+def test_model_preparation_failure_leaves_budget_for_next_node(monkeypatch, failure):
+  calls = _configure_model(
+    monkeypatch,
+    {"weights": [{"relation": "relation:21", "weight": 0.5}], "stop": False},
+  )
+  read_records = graph.get_entity_records
+  get_resolver = graph.ResolverManager.get
+  chat = AIManager.chat
+
+  async def records(nodes, relations):
+    if 1 in nodes and failure == "read":
+      raise RuntimeError("candidate read failed")
+    blocks, edges = await read_records(nodes, relations)
+    if 1 in nodes and failure == "missing":
+      del blocks[2]
+    return blocks, edges
+
+  def resolver(block):
+    if block.id == 1 and failure == "label":
+
+      async def label():
+        raise RuntimeError("candidate label failed")
+
+      return SimpleNamespace(get_label=label)
+    return get_resolver(block)
+
+  async def dispatch(model, messages, **kwargs):
+    if failure == "dispatch" and '"block:1"' in messages[1].content[0].text:
+      raise RuntimeError("model target could not be loaded before dispatch")
+    return await chat(model, messages, **kwargs)
+
+  monkeypatch.setattr(graph, "get_entity_records", records)
+  monkeypatch.setattr(graph.ResolverManager, "get", resolver)
+  monkeypatch.setattr(AIManager, "chat", dispatch)
+  result = asyncio.run(graph.propagate(_model_step(max_model_calls=1), {1: 1}))
+  assert calls == ["block:2"]
+  assert result.model_calls == 1
+  assert result.decision == "rules_fallback"
+  assert result.deterministic is False
+  assert [(item.entity, item.score) for item in result.items] == [
+    ("block:2", 0.5),
+    ("block:3", 0.125),
+  ]
+
+
 def test_model_stop_and_determinism(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": True})
   result = asyncio.run(graph.propagate(_model_step(), {1: 1}))
@@ -164,8 +221,10 @@ def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkey
     requests=requests,
   )
 
-  async def fanout(node, step, limit, disabled_contents):
-    return [graph.Edge(20 + i, 2 + i, "links", "out") for i in range(17)]
+  async def fanout(nodes, step, limit, disabled_contents):
+    return [
+      (nodes[0], [graph.Edge(20 + i, 2 + i, "links", "out") for i in range(17)])
+    ], False
 
   monkeypatch.setattr(graph, "_edges", fanout)
   result = asyncio.run(
@@ -205,8 +264,8 @@ def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkey
 def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": False})
 
-  async def no_edges(node, step, limit, disabled_contents):
-    return []
+  async def no_edges(nodes, step, limit, disabled_contents):
+    return [(node, []) for node in nodes], False
 
   monkeypatch.setattr(graph, "_edges", no_edges)
   result = asyncio.run(graph.propagate(_model_step(), {1: 1}))
@@ -226,8 +285,9 @@ def test_unavailable_model_uses_rules_even_at_zero_calls(
       raise RuntimeError("Configuration store unavailable")
     return None
 
-  async def edges(node, step, limit, disabled_contents):
-    return [graph.Edge(20, 2, "links", "out")] if has_edges else []
+  async def edges(nodes, step, limit, disabled_contents):
+    incident = [graph.Edge(20, 2, "links", "out")] if has_edges else []
+    return [(nodes[0], incident)], False
 
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(graph, "_edges", edges)
@@ -258,8 +318,10 @@ def _configure_model(monkeypatch, output, *, requests=None):
   async def config():
     return 9
 
-  async def edges(node, step, limit, disabled_contents):
-    return [graph.Edge(19 + node, node + 1, "links", "out")]
+  async def edges(nodes, step, limit, disabled_contents):
+    return [
+      (node, [graph.Edge(19 + node, node + 1, "links", "out")]) for node in nodes
+    ], False
 
   async def records(nodes, relations):
     return {
@@ -267,11 +329,15 @@ def _configure_model(monkeypatch, output, *, requests=None):
       for node in nodes
     }, {}
 
-  async def label(block):
-    return block.content
+  def resolver(block):
+    async def label():
+      return block.content
 
-  async def chat(model, messages, tools, tool_choice):
+    return SimpleNamespace(get_label=label)
+
+  async def chat(model, messages, tools, tool_choice, *, on_dispatch):
     assert model == 9
+    on_dispatch()
     request = json.loads(messages[1].content[0].text)
     if requests is not None:
       requests.append(request)
@@ -288,6 +354,6 @@ def _configure_model(monkeypatch, output, *, requests=None):
   monkeypatch.setattr(graph, "_edges", edges)
   monkeypatch.setattr(graph, "get_entity_records", records)
   monkeypatch.setattr(retrieval_program, "get_entity_records", records)
-  monkeypatch.setattr(graph, "read_label", label)
+  monkeypatch.setattr(graph.ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", chat)
   return calls

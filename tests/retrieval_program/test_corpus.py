@@ -14,6 +14,7 @@ from inkcre_core.business.retrieval_program import (
   run_retrieval_program,
 )
 from inkcre_core.business.retrieval_program.decision import configured_decision_model
+from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from tests.database import TestSession, seed_block, seed_blocks, seed_relation
 
@@ -174,9 +175,124 @@ def test_high_fanout_reads_only_remaining_edges_plus_one(async_runner, operation
       )
   assert all(statement.startswith("select") for statement, _ in statements)
   edge_reads = [(sql, count) for sql, count in statements if "from inkcre.relations" in sql]
-  assert [count for _, count in edge_reads] == [2, 2]
+  assert [count for _, count in edge_reads] == [4]
   assert all("limit" in sql for sql, _ in edge_reads)
   assert result.status == result.steps[-1].status == "limit_reached"
   (item,) = result.items
   assert item.entity == f"block:{target}"
   assert item.score == (1 if operation == "expand" else 0.5)
+
+
+def test_sparse_frontier_batches_edges_and_similarities(async_runner, monkeypatch):
+  with TestSession() as session, session.begin():
+    root, sink, *leaves = [
+      cast(int, block.id)
+      for block in seed_blocks(
+        [BlockForm(resolver="core.text.v1", content="sparse frontier")] * 1001, session
+      )
+    ]
+    for leaf in leaves:
+      seed_relation(root, leaf, "branch", session)
+    for leaf in leaves[:2]:
+      seed_relation(leaf, sink, "branch", session)
+
+  edge_rows = []
+  similarity_batches = []
+
+  def record(_connection, cursor, statement, _parameters, _context, _many):
+    if "from inkcre.relations" in statement.lower():
+      edge_rows.append(cursor.rowcount)
+
+  async def similarity_reader(query, profile):
+    async def read(ids):
+      similarity_batches.append(ids)
+      return dict.fromkeys(ids, 1.0)
+
+    return read
+
+  monkeypatch.setattr(
+    SemanticRetrievalManager, "relation_similarity_reader", similarity_reader
+  )
+  engine = ASYNC_DB_ENGINE.sync_engine
+  event.listen(engine, "after_cursor_execute", record)
+  try:
+    result = async_runner.run(
+      run_retrieval_program(
+        {
+          "version": 1,
+          "steps": [
+            {"id": "s", "op": "seed", "entities": [f"block:{root}"]},
+            {
+              "id": "g",
+              "op": "propagate",
+              "from": "s",
+              "direction": "out",
+              "max_expansions": 1000,
+              "similarity": True,
+              "query": "sparse",
+            },
+          ],
+          "output": "g",
+        }
+      )
+    )
+  finally:
+    event.remove(engine, "after_cursor_execute", record)
+    with TestSession() as session, session.begin():
+      session.connection().execute(
+        sqlmodel.delete(BlockModel).where(
+          sqlmodel.col(BlockModel.id).in_((root, sink, *leaves))
+        )
+      )
+  assert edge_rows == [999, 2]
+  assert [len(batch) for batch in similarity_batches] == [999, 2]
+  assert result.steps[-1].similarity_missing == 0
+  assert result.status == "limit_reached"
+  reached = next(item for item in result.items if item.entity == f"block:{sink}")
+  assert reached.score == 0.5 / 999
+
+
+def test_positive_activation_can_keep_zero_contribution_reason(async_runner):
+  with TestSession() as session, session.begin():
+    a, b, c = [
+      cast(int, block.id)
+      for block in seed_blocks(
+        [BlockForm(resolver="core.text.v1", content="underflow")] * 3, session
+      )
+    ]
+    first = seed_relation(a, b, "tiny", session).id
+    seed_relation(a, b, "tiny", session)
+    last = seed_relation(b, c, "normal", session).id
+  try:
+    result = async_runner.run(
+      run_retrieval_program(
+        {
+          "version": 1,
+          "steps": [
+            {"id": "s", "op": "seed", "entities": [f"block:{a}"]},
+            {
+              "id": "p",
+              "op": "propagate",
+              "from": "s",
+              "direction": "out",
+              "depth": 2,
+              "decay": 0.5,
+              "min_activation": 0,
+              "relation_weights": {"tiny": 2e-323},
+            },
+          ],
+          "output": "p",
+        }
+      )
+    )
+  finally:
+    with TestSession() as session, session.begin():
+      session.connection().execute(
+        sqlmodel.delete(BlockModel).where(sqlmodel.col(BlockModel.id).in_((a, b, c)))
+      )
+  item = next(item for item in result.items if item.entity == f"block:{c}")
+  assert item.score == 5e-324
+  (reason,) = item.reasons
+  assert reason.kind == "propagation"
+  assert reason.relations == (f"relation:{first}", f"relation:{last}")
+  assert reason.contribution == 0

@@ -670,8 +670,23 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             refs = [f"block:{identity}" for identity in sorted(target_ids)]
             program = {
               "version": 1,
-              "steps": [{"id": "s", "op": "seed", "entities": refs}],
-              "output": "s",
+              "steps": [
+                {"id": "s", "op": "seed", "entities": refs},
+                {
+                  "id": "empty",
+                  "op": "expand",
+                  "from": "s",
+                  "relation_contents": ["absent", "absent"],
+                },
+                {
+                  "id": "f",
+                  "op": "filter",
+                  "from": "s",
+                  "exclude": [f"block:{mapping[-3]}"] * 2,
+                  "exclude_from": ["empty", "empty"],
+                },
+              ],
+              "output": "f",
             }
             executed = await call("run_retrieval_program", program=program)
             assert [item["entity"] for item in executed["items"]] == refs
@@ -683,12 +698,34 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               )
               assert response.status_code == 200
               assert response.json() == executed
-              program["output"] = "missing"
+              invalid_program = {**program, "output": "missing"}
               response = await http.post(
-                f"{base}/retrieval/programs", json={"program": program}
+                f"{base}/retrieval/programs", json={"program": invalid_program}
               )
               assert response.status_code == 422
-            invalid = await client.call_tool("run_retrieval_program", {"program": program})
+              for resolver in ("", " "):
+                invalid_filters = {
+                  "version": 1,
+                  "steps": [
+                    {
+                      "id": "s",
+                      "op": "feature",
+                      "query": NEEDLE,
+                      "features": ["lexical"],
+                      "filters": {"resolver": {"eq": resolver}},
+                    }
+                  ],
+                  "output": "s",
+                }
+                arguments = {"program": invalid_filters}
+                response = await http.post(f"{base}/retrieval/programs", json=arguments)
+                assert response.status_code == 422
+                bad_filter = await client.call_tool("run_retrieval_program", arguments)
+                assert bad_filter.is_error
+                assert bad_filter.structured_content["error"]["code"] == "invalid_arguments"
+            invalid = await client.call_tool(
+              "run_retrieval_program", {"program": invalid_program}
+            )
             assert invalid.is_error and invalid.structured_content is not None
             assert invalid.structured_content["error"]["code"] == "invalid_arguments"
             opened = await call("open_entities", entities=refs)
@@ -844,6 +881,18 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert response.is_error
             assert response.structured_content is None
             assert response.content[0].model_dump()["text"] == "Error executing tool query"
+            with monkeypatch.context() as patch:
+              patch.setattr(
+                "inkcre_core.business.retrieval_program.get_entity_records", broken_metadata
+              )
+              response = await client.call_tool(
+                "run_retrieval_program", {"program": program}
+              )
+            assert response.is_error
+            assert response.structured_content is None
+            assert response.content[0].model_dump()["text"] == (
+              "Error executing tool run_retrieval_program"
+            )
             for collection in ("sources", "blocks"):
               assert (
                 await client.call_tool("meta_discover", {"collection": collection})

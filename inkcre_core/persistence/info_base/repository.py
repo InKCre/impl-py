@@ -602,13 +602,22 @@ class RelationRepository(Repository):
 
   async def read_incident_edges(
     self,
-    block: BlockID,
+    blocks: typing.Sequence[BlockID],
     *,
     direction: GraphDirection,
     contents: tuple[str, ...] | None,
     disabled_contents: tuple[str, ...],
     limit: int,
-  ) -> tuple[RelationModel, ...]:
+  ) -> list[tuple[BlockID, RelationID, BlockID, BlockID, str]]:
+    if not blocks:
+      return []
+    frontier = sqlalchemy.values(
+      sqlalchemy.column("block_id", sqlalchemy.Integer),
+      sqlalchemy.column("position", sqlalchemy.Integer),
+      name="frontier",
+    ).data([(block, position) for position, block in enumerate(blocks)])
+    block = frontier.c.block_id
+    identity = sqlmodel.col(RelationModel.id)
     origin = sqlmodel.col(RelationModel.from_)
     target = sqlmodel.col(RelationModel.to_)
     content = sqlmodel.col(RelationModel.content)
@@ -617,18 +626,26 @@ class RelationRepository(Repository):
       endpoints.append(origin == block)
     if direction != "out":
       endpoints.append(target == block)
-    statement = sqlmodel.select(RelationModel).where(
+    statement = sqlalchemy.select(identity, origin, target, content).where(
       sqlalchemy.or_(*endpoints), origin != target
     )
     if contents is not None:
       statement = statement.where(content.in_(contents))
     if disabled_contents:
       statement = statement.where(content.not_in(disabled_contents))
-    return tuple(
-      await self._session.scalars(
-        statement.order_by(sqlmodel.col(RelationModel.id)).limit(limit)
+    incident = statement.order_by(identity).limit(limit).lateral("incident")
+    query = (
+      sqlalchemy.select(
+        block, incident.c.id, incident.c.from_, incident.c.to_, incident.c.content
       )
+      .select_from(frontier.join(incident, sqlalchemy.true()))
+      .order_by(frontier.c.position, incident.c.id)
+      .limit(limit)
     )
+    return [
+      (node, edge, source, dest, value)
+      for node, edge, source, dest, value in await self._session.execute(query)
+    ]
 
   async def delete_many(self, relation_ids: typing.Collection[RelationID]) -> None:
     if relation_ids:

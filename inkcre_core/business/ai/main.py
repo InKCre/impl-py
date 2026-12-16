@@ -1,6 +1,6 @@
 import math
 import typing
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import pydantic
@@ -308,8 +308,10 @@ class AIManager:
     messages: Sequence[Message],
     tools: Sequence[FunctionTool] = (),
     tool_choice: ToolChoice | None = None,
+    *,
+    on_dispatch: Callable[[], None] | None = None,
   ) -> AssistantMessage:
-    """Execute one provider-neutral chat model call without owning history."""
+    """Execute one provider-neutral chat call, optionally reporting dialect dispatch."""
     with operation(
       "ai.chat",
       kind=SpanKind.CLIENT,
@@ -367,6 +369,8 @@ class AIManager:
             f"AI dialect {target.provider.dialect!r} cannot represent tool_choice"
           )
 
+      if on_dispatch is not None:
+        on_dispatch()
       return await target.adapter.chat(
         target.config,
         target.model.native_model_id,
