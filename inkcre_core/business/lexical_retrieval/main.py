@@ -133,9 +133,15 @@ class LexicalRetrievalManager:
     cls, query: str, limit: int = 20, *, filters: BlockQueryFilters | None = None
   ) -> LexicalRetrievalResult:
     request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
-    normalized = request.query.strip()
+    return await cls._search(request.query, request.limit, request.filters)
+
+  @classmethod
+  async def _search(
+    cls, query: str, limit: int, filters: BlockQueryFilters | None
+  ) -> LexicalRetrievalResult:
+    normalized = query.strip()
     async with lexical_uow() as repository:
-      rows = await repository.search(normalized, request.limit, request.filters)
+      rows = await repository.search(normalized, limit, filters)
 
     return LexicalRetrievalResult(
       matches=tuple(cls._match(normalized, row) for row in rows)
@@ -166,9 +172,12 @@ class LexicalRetrievalManager:
     filters: BlockQueryFilters | None = None,
     compact: bool = False,
   ) -> LexicalTargets:
-    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
+    if not query.strip() or not 1 <= limit <= 50:
+      raise ValueError(
+        "Lexical target retrieval requires text and a limit between 1 and 50"
+      )
     if filters and filters.has_conditions:
-      raw = await cls.retrieve_local(request.query, request.limit, filters=filters)
+      raw = await cls._search(query, limit, filters)
       return LexicalTargets(
         groups=tuple(
           LexicalTarget(
@@ -186,9 +195,9 @@ class LexicalRetrievalManager:
       for name, reader in ResolverManager.RESOLVER_CLS.items()
       if reader.lexical_parts
     }
-    normalized = request.query.strip()
+    normalized = query.strip()
     async with lexical_uow() as repository:
-      rows = await repository.targets(normalized, request.limit, rules, compact=compact)
+      rows = await repository.targets(normalized, limit, rules, compact=compact)
     groups: dict[
       int, tuple[BlockModel, str, list[LexicalRetrievalMatch | LexicalMatchSummary]]
     ] = {}

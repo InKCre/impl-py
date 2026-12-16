@@ -215,3 +215,21 @@ def test_database_owned_timestamps_ignore_no_op_and_observe_row_changes(
           params={"ids": block_ids},
         )
       db.commit()
+
+
+def test_retrieval_decision_model_config(client):
+  from inkcre_core.business.retrieval_program.decision import RETRIEVAL_CONFIG_SCHEMA
+  from inkcre_core.schemas.retrieval_program import RETRIEVAL_CONFIG_KEY
+
+  url = f"/configs/{RETRIEVAL_CONFIG_KEY}"
+  response = client.put(url, json={"schema": RETRIEVAL_CONFIG_SCHEMA, "value": {}})
+  try:
+    assert response.status_code == 201
+    assert response.json()["value"] == {"decision_model": ""}
+    for invalid in (None, 15, "-15", "other", "9223372036854775808"):
+      assert client.patch(url, json={"decision_model": invalid}).status_code == 422
+    updated = client.patch(url, json={"decision_model": "15"})
+    assert updated.status_code == 200
+    assert client.get(url).json()["value"] == {"decision_model": "15"}
+  finally:
+    client.delete(url)

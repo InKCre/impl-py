@@ -585,21 +585,19 @@ class RelationRepository(Repository):
     )
 
   async def get_for_endpoints(
-    self, block_ids: typing.Collection[BlockID], *, contents: typing.Collection[str]
+    self, block_ids: typing.Collection[BlockID], *, contents: typing.Collection[str] | None
   ) -> tuple[RelationModel, ...]:
-    if not block_ids:
+    if not block_ids or (contents is not None and not contents):
       return ()
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(RelationModel).where(
-          sqlmodel.col(RelationModel.content).in_(tuple(contents)),
-          sqlalchemy.or_(
-            sqlmodel.col(RelationModel.from_).in_(tuple(block_ids)),
-            sqlmodel.col(RelationModel.to_).in_(tuple(block_ids)),
-          ),
-        )
-      )
+    statement = sqlmodel.select(RelationModel).where(
+      sqlalchemy.or_(
+        sqlmodel.col(RelationModel.from_).in_(tuple(block_ids)),
+        sqlmodel.col(RelationModel.to_).in_(tuple(block_ids)),
+      ),
     )
+    if contents is not None:
+      statement = statement.where(sqlmodel.col(RelationModel.content).in_(tuple(contents)))
+    return tuple(await self._session.scalars(statement))
 
   async def delete_many(self, relation_ids: typing.Collection[RelationID]) -> None:
     if relation_ids:
