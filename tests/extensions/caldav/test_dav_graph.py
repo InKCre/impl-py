@@ -574,7 +574,7 @@ def test_native_roundtrip_graph_conflicts_and_sync_recovery(dav):
     with ThreadPoolExecutor(max_workers=2) as pool:
       statuses = list(pool.map(update, ("并发甲", "并发乙")))
     assert sorted(statuses) == [204, 412]
-    assert dav.put(resource, content=calendar().encode()).status_code == 412
+    assert dav.put(resource, content=calendar().encode()).status_code == 428
 
     report = (
       '<D:sync-collection xmlns:D="DAV:"><D:sync-token/>'

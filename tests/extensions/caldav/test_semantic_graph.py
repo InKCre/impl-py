@@ -51,6 +51,7 @@ from tests.extensions.caldav.test_dav_graph import (
   collection_token,
   create_calendar,
   dav as dav,
+  sync_report,
 )
 
 pytestmark = pytest.mark.database
@@ -336,6 +337,81 @@ def task(uid, parent=None):
       "",
     ]
   )
+
+
+def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
+  dav, monkeypatch
+):
+  from extensions.caldav import sync_observation
+
+  path = create_calendar(dav)
+  href = path + "resave.ics"
+  apple = {"User-Agent": "dataaccessd/1.0"}
+  events = []
+  original = task(uuid4().hex).replace(
+    "END:VTODO", "DESCRIPTION:private-first\\nprivate-second\r\nEND:VTODO"
+  )
+  try:
+    assert dav.put(href, content=original).status_code == 201
+    stored = dav.get(href)
+    tag = stored.headers["etag"]
+    token = collection_token(dav, path)
+    resave = stored.text.replace("20261021T000000Z", "20261021T010000Z")
+    saved = dav.put(href, content=resave, headers={**apple, "If-Match": tag})
+    assert saved.status_code == 204 and "etag" not in saved.headers
+
+    note = resave.replace(
+      "private-first\\nprivate-second", "- [ ] private-first\\n[ ] private-second"
+    )
+    assert note != resave
+    # No telemetry or body sampling should be required for correct HTTP handling.
+    monkeypatch.setattr(sync_observation, "current_observability", lambda: None)
+    missing = dav.put(href, content=note, headers=apple)
+    assert missing.status_code == 428
+    assert "If-Match" in missing.text and missing.headers["cache-control"] == "no-store"
+    monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+    monkeypatch.setattr(
+      sync_observation, "emit_event", lambda _, attrs: events.append(attrs)
+    )
+    for condition, status, kind in (
+      ({}, 428, "missing"),
+      ({"If-None-Match": "*"}, 412, "create"),
+      ({"If-Match": "*"}, 412, "wildcard"),
+      ({"If-Match": '"private-tag"'}, 412, "other"),
+      ({"If-Match": '"' + "0" * 64 + '"'}, 412, "version"),
+    ):
+      assert (
+        dav.put(href, content=note, headers={**apple, **condition}).status_code == status
+      )
+      event = events[-1]
+      assert event["inkcre.caldav.conflict.condition"] == kind
+      assert event["inkcre.caldav.conflict.current_version"] == tag.strip('"')
+      assert "description" in event["inkcre.caldav.conflict.differing_fields"]
+    assert "private" not in repr(events)
+    current = dav.get(href)
+    assert current.content == stored.content and current.headers["etag"] == tag
+    assert collection_token(dav, path) == token
+    edited = dav.put(
+      href, content=note, headers={**apple, "If-Match": current.headers["etag"]}
+    )
+    assert edited.status_code == 204
+    assert edited.headers["etag"] != tag
+    assert (
+      dav.put(href, content=stored.content, headers={"If-Match": tag}).status_code == 412
+    )
+    final = dav.get(href)
+    assert final.headers["etag"] == edited.headers["etag"]
+    changes = sync_report(dav, path, token)
+    assert changes.status_code == 207
+    changed = ET.fromstring(changes.content).find("{DAV:}response")
+    assert changed is not None and changed.findtext("{DAV:}href") == href
+    assert changed.findtext(".//{DAV:}getetag") == final.headers["etag"]
+    assert (
+      vobject.readOne(final.text).vtodo.description.value
+      == "- [ ] private-first\n[ ] private-second"
+    )
+  finally:
+    dav.delete(path)
 
 
 def test_task_completion_survives_timestamp_only_resave(dav):

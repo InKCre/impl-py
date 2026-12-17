@@ -1,6 +1,4 @@
 from collections import defaultdict
-from contextvars import ContextVar
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from gzip import GzipFile
 from hashlib import sha256
@@ -15,6 +13,8 @@ import vobject  # pyrefly: ignore[untyped-import]
 
 from inkcre_core.libs.obsrv.runtime import current_observability
 from inkcre_core.libs.obsrv.telemetry import emit_event
+
+from .storage import put_state
 
 _DAV = "{DAV:}"
 _CALDAV = "{urn:ietf:params:xml:ns:caldav}"
@@ -42,23 +42,6 @@ _TASK_FIELD_CATEGORIES = {
   "percent-complete": "completion",
   "x-apple-sort-order": "sort-order",
 }
-
-
-@dataclass
-class PutObservation:
-  previous: str | None = None
-  stored: str | None = None
-
-
-put_observation: ContextVar[PutObservation | None] = ContextVar(
-  "caldav_put_observation", default=None
-)
-
-
-def start_put_observation(method: str, size: int) -> PutObservation | None:
-  if method == "PUT" and size <= _MAX_TASK_DETAIL and current_observability() is not None:
-    return PutObservation()
-  return None
 
 
 def _task_details(text: str):
@@ -95,19 +78,34 @@ def _task_details(text: str):
   )
 
 
-def _put_details(body: bytearray, status: int, expected: str | None):
-  observation = put_observation.get()
-  if observation is None or observation.previous is None:
+def _put_condition(request: Request) -> str:
+  """Classify version checks without recording arbitrary header values."""
+  matches = request.headers.getlist("if-match")
+  excludes = request.headers.getlist("if-none-match")
+  if not matches and not excludes:
+    return "missing"
+  if not matches and excludes == ["*"]:
+    return "create"
+  if matches == ["*"] and not excludes:
+    return "wildcard"
+  if len(matches) == 1 and not excludes and _version(matches[0]):
+    return "version"
+  return "other"
+
+
+def _put_details(body: bytearray, status: int):
+  state = put_state.get()
+  if state is None or state.previous is None or len(body) > _MAX_TASK_DETAIL:
     return {}
-  conflict = status == 412 and expected is not None
+  conflict = status in (412, 428)
   if not conflict and not 200 <= status < 300:
     return {}
   try:
-    before = _task_details(observation.previous)
-    incoming = body.decode() if conflict else observation.stored
+    before = _task_details(state.previous)
+    incoming = body.decode() if conflict else state.stored
     after = (
       before
-      if incoming == observation.previous
+      if incoming == state.previous
       else (_task_details(incoming) if incoming is not None else None)
     )
   except Exception:
@@ -125,9 +123,7 @@ def _put_details(body: bytearray, status: int, expected: str | None):
   if not conflict:
     return {"inkcre.caldav.put.changed_fields": changed}
   details = {
-    "inkcre.caldav.conflict.current_version": sha256(
-      observation.previous.encode()
-    ).hexdigest(),
+    "inkcre.caldav.conflict.current_version": sha256(state.previous.encode()).hexdigest(),
     "inkcre.caldav.conflict.current_completed": original_completed,
     "inkcre.caldav.conflict.request_completed": updated_completed,
     "inkcre.caldav.conflict.differing_fields": changed,
@@ -236,5 +232,7 @@ def observe_exchange(
     if expected is not None:
       attrs["inkcre.caldav.if_match"] = expected
     if method == "PUT":
-      attrs.update(_put_details(body, response.status_code, expected))
+      if response.status_code in (412, 428):
+        attrs["inkcre.caldav.conflict.condition"] = _put_condition(request)
+      attrs.update(_put_details(body, response.status_code))
   emit_event("caldav.exchange", attrs)
