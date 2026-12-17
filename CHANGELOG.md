@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.19.1 - 2026-12-18
+
+### Fixed
+
+- 在元数据日志中保留 CalDAV 拒绝写入时的条件类别，便于区分缺少版本、版本不匹配和其他写入条件。
+
+
 ## 0.19.0 - 2026-12-15
 
 ### Added
