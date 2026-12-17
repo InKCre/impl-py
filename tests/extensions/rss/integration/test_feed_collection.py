@@ -874,3 +874,110 @@ def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, fam
       assert db.get_one(SourceModel, source_id).state == advanced
   finally:
     _cleanup({source_id})
+
+
+def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
+  feed_runtime, sql_reads
+):
+  from extensions.rss.http import HTTPBytesResponse
+
+  url = "https://example.org/feed"
+  source_id = _create_source(
+    "extensions.rss.rss.Source", FeedSourceConfig(feed_url=url, fetch_full_text=False)
+  )
+
+  def collect(download: bool, *, attached: tuple[int, ...] = ()) -> JobModel:
+    items = "".join(
+      f'<item><guid isPermaLink="false">{i}</guid><title>Item {i}</title>'
+      + (
+        f'<enclosure url="{url}/{i}" type="image/png" length="42"/>'
+        if i in attached
+        else ""
+      )
+      + "</item>"
+      for i in range(8)
+    )
+    body = f'<rss version="2.0"><channel><title>Feed</title>{items}</channel></rss>'
+    response = HTTPBytesResponse(
+      200,
+      body.encode(),
+      url,
+      None,
+      None,
+      "application/rss+xml",
+      {"content-type": "application/rss+xml"},
+    )
+    sql_reads.clear()
+    with mock.patch("extensions.rss.service.fetch_http_bytes", return_value=response):
+      job = feed_runtime.run(_run_job(source_id, {"download_enclosures": download}))
+    assert job.status == JobStatus.FINISHED
+    return job
+
+  requested: list[str] = []
+
+  async def download(media_url: str, *, options):
+    requested.append(media_url)
+    # The unexpected download at index 3 must invalidate the prefetched index 4.
+    moves = {f"{url}/2": (7, 3), f"{url}/7": (4, 6)}
+    if media_url in moves:
+      old, new = moves[media_url]
+      with TestSession() as db, db.begin():
+        (edge,) = read_relations(ids[old], content=ENCLOSURE_RELATION, db_session=db)
+        edge.from_ = ids[new]
+    raise TimeoutError("simulated download failure")
+
+  try:
+    ids = collect(False).state["primary_item_block_ids"]
+    assert len(ids) == 8
+    collect(False)
+    without_download = len(sql_reads)
+    collect(True)
+    assert 0 < without_download and len(sql_reads) <= without_download + 2
+
+    with mock.patch("extensions.rss.enrichment.fetch_http_bytes", download):
+      job = collect(True, attached=(2, 4, 7))
+    assert requested == [f"{url}/2", f"{url}/7", f"{url}/4"]
+    assert [d["item_index"] for d in job.state["diagnostics"]] == [2, 3, 6]
+    assert job.state["enrichment"]["results"]["failed"] == 3
+  finally:
+    _cleanup({source_id})
+
+
+def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
+  feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
+  assert feed.id is not None
+  item = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
+  owned = {feed.id}
+
+  def replay(*titles: str) -> dict[int, str | None]:
+    attachments = tuple(
+      CanonicalEnclosure(family="rss", url="https://example.org/file", title=title)
+      for title in titles
+    )
+    result = async_runner.run(
+      FeedGraphReconciler.reconcile_item(feed.id, item, attachments)
+    )
+    owned.add(result.block_id)
+    links = read_relations(result.block_id, content=ENCLOSURE_RELATION)
+    owned.update(link.to_ for link in links)
+    with TestSession() as db:
+      return {
+        link.to_: CanonicalEnclosure.model_validate_json(
+          db.get_one(BlockModel, link.to_).content
+        ).title
+        for link in links
+      }
+
+  try:
+    original = replay("one", "two")
+    assert set(original.values()) == {"one", "two"}
+    updated = replay("three", "four")
+    assert updated.keys() == original.keys()
+    assert set(updated.values()) == {"three", "four"}
+    single = replay("five")
+    assert single.keys() < original.keys() and list(single.values()) == ["five"]
+    assert replay() == {}
+  finally:
+    with TestSession() as db, db.begin():
+      for block_id in owned:
+        db.delete(db.get_one(BlockModel, block_id))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import dataclasses
 from hashlib import sha256
 from typing import Literal
@@ -7,7 +8,7 @@ from typing import Literal
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.persistence.source.uow import source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
-from app.schemas.info_base.relation import RelationModel
+from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 
 from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem
 
@@ -39,16 +40,12 @@ def persisted_id(block: BlockModel) -> int:
   return block.id
 
 
-async def _replace_content(
-  block: BlockModel,
-  content: str,
-  uow: GraphUnitOfWork,
-) -> bool:
+def _replace_content(block: BlockModel, content: str) -> Literal["updated", "unchanged"]:
+  # These rows belong to the active unit of work. Let it flush changes together.
   if block.content == content:
-    return False
+    return "unchanged"
   block.content = content
-  await uow.blocks.save(block)
-  return True
+  return "updated"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -85,14 +82,9 @@ class FeedGraphReconciler:
       content = canonical.model_dump_json()
       if matches:
         feed = matches[0]
-        changed = await _replace_content(feed, content, uow)
-        result = ReconcileResult(persisted_id(feed), "updated" if changed else "unchanged")
-      else:
-        feed = await uow.blocks.create(
-          BlockForm(resolver=FEED_RESOLVER_ID, content=content),
-        )
-        result = ReconcileResult(persisted_id(feed), "created")
-      return result
+        return ReconcileResult(persisted_id(feed), _replace_content(feed, content))
+      feed = await uow.blocks.create(BlockForm(resolver=FEED_RESOLVER_ID, content=content))
+      return ReconcileResult(persisted_id(feed), "created")
 
   @staticmethod
   async def _find_item(
@@ -150,21 +142,18 @@ class FeedGraphReconciler:
       )
     return matches[0] if matches else None
 
-  @classmethod
+  @staticmethod
   async def _reconcile_enclosures(
-    cls,
     item_block_id: int,
+    existing_relations: tuple[RelationModel, ...],
     canonical_enclosures: tuple[CanonicalEnclosure, ...],
     uow: GraphUnitOfWork,
   ) -> None:
-    existing_relations = await uow.relations.get(
-      item_block_id, include_in=False, content=ENCLOSURE_RELATION
-    )
     blocks = {
       block.id: block
       for block in await uow.blocks.get_many(tuple(r.to_ for r in existing_relations))
     }
-    by_url: dict[str, list[tuple[RelationModel, BlockModel]]] = {}
+    by_url: defaultdict[str, deque[RelationModel]] = defaultdict(deque)
     for relation in existing_relations:
       block = blocks.get(relation.to_)
       if block is None or block.resolver != ENCLOSURE_RESOLVER_ID:
@@ -177,35 +166,25 @@ class FeedGraphReconciler:
         raise FeedGraphIntegrityError(
           f"enclosure block {block.id} has invalid canonical content"
         ) from error
-      by_url.setdefault(persisted.url, []).append((relation, block))
+      by_url[persisted.url].append(relation)
 
-    retained_relation_ids: set[int] = set()
+    missing: list[BlockForm] = []
     for canonical in canonical_enclosures:
-      candidates = by_url.get(canonical.url, [])
-      if candidates:
-        relation, block = candidates.pop(0)
-        await _replace_content(block, canonical.model_dump_json(), uow)
+      content = canonical.model_dump_json()
+      if candidates := by_url.get(canonical.url):
+        _replace_content(blocks[candidates.popleft().to_], content)
       else:
-        block = await uow.blocks.create(
-          BlockForm(
-            resolver=ENCLOSURE_RESOLVER_ID,
-            content=canonical.model_dump_json(),
-          ),
-        )
-        relation = await uow.relations.create(
-          item_block_id,
-          persisted_id(block),
-          ENCLOSURE_RELATION,
-        )
-      if relation.id is not None:
-        retained_relation_ids.add(relation.id)
+        missing.append(BlockForm(resolver=ENCLOSURE_RESOLVER_ID, content=content))
 
-    await uow.relations.delete_many(
-      tuple(
-        relation.id
-        for relation in existing_relations
-        if relation.id is not None and relation.id not in retained_relation_ids
+    created = await uow.blocks.create_many(missing)
+    await uow.relations.create_many(
+      RelationCreateForm(
+        from_=item_block_id, to_=persisted_id(block), content=ENCLOSURE_RELATION
       )
+      for block in created
+    )
+    await uow.relations.delete_many(
+      [r.id for remaining in by_url.values() for r in remaining if r.id is not None]
     )
 
   @classmethod
@@ -231,21 +210,22 @@ class FeedGraphReconciler:
         item = await uow.blocks.create(
           BlockForm(resolver=FEED_ITEM_RESOLVER_ID, content=content),
         )
-        await uow.relations.create(
-          persisted_id(item),
-          feed_block_id,
-          FEED_RELATION,
-        )
+        item_id = persisted_id(item)
+        await uow.relations.create(item_id, feed_block_id, FEED_RELATION)
+        existing = ()
         action = "created"
         alternate_url_changed = True
       else:
         item, previous = match
-        changed = await _replace_content(item, content, uow)
-        action = "updated" if changed else "unchanged"
+        item_id = persisted_id(item)
+        action = _replace_content(item, content)
+        existing = await uow.relations.get(
+          item_id, include_in=False, content=ENCLOSURE_RELATION
+        )
         alternate_url_changed = previous.alternate_url != canonical.alternate_url
 
-      item_id = persisted_id(item)
-      await cls._reconcile_enclosures(item_id, enclosures, uow)
+      if enclosures or existing:
+        await cls._reconcile_enclosures(item_id, existing, enclosures, uow)
       return ReconcileResult(item_id, action, alternate_url_changed)
 
 
