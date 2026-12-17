@@ -5,10 +5,7 @@ import dataclasses
 import fastapi
 import pydantic
 
-from app.business.info_base.services import BlockService
-from app.business.info_base.resolver import ResolverManager
-
-from .resolver import EnclosureResolver
+from .resolver import EnclosureResolver, load_enclosure, materialize_loaded
 
 
 class MaterializeEnclosuresRequest(pydantic.BaseModel):
@@ -38,15 +35,12 @@ def register_api(router: fastapi.APIRouter) -> None:
     results: list[MaterializeEnclosureResult] = []
     for enclosure_block_id in body.enclosure_block_ids:
       try:
-        block = await BlockService.get(enclosure_block_id)
-        if block is None:
+        resolver = await load_enclosure(enclosure_block_id)
+        if resolver is None:
           raise LookupError(f"enclosure block {enclosure_block_id} not found")
-        resolver = ResolverManager.get(block)
         if not isinstance(resolver, EnclosureResolver):
           raise TypeError(f"block {enclosure_block_id} is not an RSS enclosure")
-        result = await resolver.materialize_content(
-          target_storage_id=body.target_storage_id
-        )
+        result = await materialize_loaded(resolver, body.target_storage_id)
         results.append(MaterializeEnclosureResult(**dataclasses.asdict(result)))
       except Exception as error:
         results.append(

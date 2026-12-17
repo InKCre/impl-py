@@ -6,8 +6,6 @@ import mimetypes
 from typing import Literal
 from urllib.parse import urlparse
 
-import trafilatura
-
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.storage import StorageManager
@@ -104,6 +102,8 @@ async def _source_config_for_enclosure(
 
 
 def _extract_main_text(body: bytes, url: str) -> str | None:
+  import trafilatura
+
   extracted = trafilatura.extract(
     body,
     url=url,
@@ -232,15 +232,19 @@ class EnclosureMaterializationService:
   @classmethod
   async def materialize(
     cls,
-    enclosure_block_id: int,
+    enclosure_block_id: int | BlockModel,
     *,
     target_storage_id: int,
   ) -> MaterializationResult:
     async with source_uow() as uow:
-      enclosure_block = await uow.graph.blocks.get(enclosure_block_id)
-      if enclosure_block is None or enclosure_block.resolver != ENCLOSURE_RESOLVER_ID:
+      if isinstance(enclosure_block_id, BlockModel):
+        block = enclosure_block_id
+        enclosure_block_id = persisted_id(block)
+      else:
+        block = await uow.graph.blocks.get(enclosure_block_id)
+      if block is None or block.resolver != ENCLOSURE_RESOLVER_ID:
         raise LookupError(f"enclosure block {enclosure_block_id} not found")
-      enclosure = CanonicalEnclosure.model_validate_json(enclosure_block.content)
+      enclosure = CanonicalEnclosure.model_validate_json(block.content)
       existing = await cls._existing_content(enclosure_block_id, uow)
       if existing is not None:
         return existing

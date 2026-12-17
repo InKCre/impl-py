@@ -809,9 +809,29 @@ def test_materialize_preserves_missing_targets_and_per_item_results(
     assert [row["status"] for row in rows] == ["existing", "failed", "existing"]
     assert rows[0] == rows[2] and rows[0]["content_block_id"] == child.id
     assert rows[1]["error"] == f"enclosure {broken.id} content child is missing"
-    assert 0 < len(sql_reads) <= 9
+    assert 0 < len(sql_reads) <= 6
     seed_relation(broken.id, child.id, CONTENT_RELATION)
     assert "more than one" in async_runner.run(materialize()).json()["results"][1]["error"]
+
+    from extensions.rss.resolver import EnclosureResolver
+
+    retained = ResolverManager.get(valid)
+    assert isinstance(retained, EnclosureResolver)
+    with TestSession() as db, db.begin():
+      db.get_one(BlockModel, valid.id).content = "{}"
+    with pytest.raises(pydantic.ValidationError):
+      async_runner.run(retained.materialize_content(target_storage_id=-4))
+    assert async_runner.run(materialize()).json()["results"][0]["status"] == "failed"
+
+    with mock.patch.dict(ResolverManager.RESOLVER_CLS):
+      del ResolverManager.RESOLVER_CLS[ENCLOSURE_RESOLVER_ID]
+
+      class Replacement(EnclosureResolver, rso_type=ENCLOSURE_RESOLVER_ID):
+        async def materialize_content(self, *, target_storage_id: int):
+          raise RuntimeError(f"replacement received {target_storage_id}")
+
+      replaced = async_runner.run(materialize()).json()["results"]
+      assert [row["error"] for row in replaced] == ["replacement received -4"] * 3
   finally:
     with TestSession() as db, db.begin():
       for block in (valid, broken, child):

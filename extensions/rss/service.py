@@ -8,7 +8,6 @@ from typing import Literal
 
 import pydantic
 
-from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import ResolverManager
 from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.relation import RelationModel
@@ -243,15 +242,14 @@ class FeedCollectionService:
 
     item_ids = [item.block_id for item in reconciled_items]
     if effective.download_enclosures:
+      from .resolver import load_enclosure, materialize_loaded
+
       async for index, enclosure_block_id in _enclosures(item_ids, page_ends):
-        enclosure_block = await BlockService.get(enclosure_block_id)
-        if enclosure_block is None:
+        resolver = await load_enclosure(enclosure_block_id)
+        if resolver is None:
           continue
-        resolver = ResolverManager.get(enclosure_block)
         try:
-          materialized = await resolver.materialize_content(  # type: ignore[attr-defined]
-            target_storage_id=effective.target_storage_id
-          )
+          materialized = await materialize_loaded(resolver, effective.target_storage_id)
           enrichment_counts[f"enclosure_{materialized.status}"] += 1
         except Exception as error:
           enrichment_counts["failed"] += 1
