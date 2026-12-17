@@ -152,4 +152,4 @@ jobs:
           ARTIFACT_RESULT: ${{ steps.core.outcome }}
           IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
           INVENTORY_RESULT: ${{ steps.inventory.outcome }}
-        run: bash scripts/automation/runtime_artifact.sh summarize-production-preflight
+        run: bash scripts/automation/production_preflight_summary.sh
