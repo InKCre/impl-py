@@ -20,9 +20,11 @@ from radicale.config import load
 from app.business.extension import EXTENSION_HOST
 from .codec import complete_task
 from .config import CalDAVConfig
-from .sync_observation import observe_exchange, put_observation, start_put_observation
+from .sync_observation import observe_exchange
 from .storage import (
   DAVPreconditionError,
+  PutState,
+  put_state,
   attachment_storage_id,
   move_etag,
   writeback_collections,
@@ -268,11 +270,25 @@ def register_protocol(router: APIRouter) -> None:
       else {}
     )
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
-    observation_token = put_observation.set(
-      start_put_observation(request.method, len(body))
-    )
+    state = PutState() if request.method == "PUT" else None
+    put_token = put_state.set(state)
     try:
       response = await anyio.to_thread.run_sync(partial(invoke, application, environ))
+      # Radicale's strict mode also reports 412 for an unconditional overwrite.
+      # Only distinguish that case for a resource found in this write transaction.
+      if (
+        response.status_code == 412
+        and state is not None
+        and state.previous is not None
+        and "HTTP_IF_MATCH" not in environ
+        and "HTTP_IF_NONE_MATCH" not in environ
+      ):
+        response = Response(
+          "Send If-Match with the current resource ETag",
+          status_code=428,
+          media_type="text/plain",
+          headers={"Cache-Control": "no-store"},
+        )
       if (
         request.method == "PUT"
         and response.status_code == 204
@@ -291,7 +307,7 @@ def register_protocol(router: APIRouter) -> None:
       )
       return response
     finally:
-      put_observation.reset(observation_token)
+      put_state.reset(put_token)
       attachment_storage_id.reset(storage_token)
       writeback_collections.reset(token)
 

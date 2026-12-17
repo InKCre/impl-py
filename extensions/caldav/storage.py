@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from functools import partial
@@ -25,7 +26,6 @@ from .schema import (
   Resource,
   ResourceContent,
 )
-from .sync_observation import put_observation
 
 move_etag: ContextVar[str | None] = ContextVar("caldav_move_etag", default=None)
 attachment_storage_id: ContextVar[int | None] = ContextVar(
@@ -34,6 +34,16 @@ attachment_storage_id: ContextVar[int | None] = ContextVar(
 writeback_collections: ContextVar[dict[str, str]] = ContextVar(
   "caldav_nextcloud_collections", default={}
 )
+
+
+@dataclass
+class PutState:
+  # References from the same transaction that Radicale used to check preconditions.
+  previous: str | None = None
+  stored: str | None = None
+
+
+put_state: ContextVar[PutState | None] = ContextVar("caldav_put_state", default=None)
 
 
 class DAVPreconditionError(RuntimeError):
@@ -261,7 +271,7 @@ class Storage(storage.BaseStorage):
       attachment_storage_id=attachment_storage_id.get() if mode == "w" else None,
     )
     self._local.graph = anyio.from_thread.run(transaction.__aenter__)
-    observation = put_observation.get() if kwargs.get("request") == "PUT" else None
+    state = put_state.get() if kwargs.get("request") == "PUT" else None
     observed_resource = None
     try:
       if mode == "w":
@@ -271,13 +281,13 @@ class Storage(storage.BaseStorage):
           kwargs.get("path", "").strip("/"),
           kwargs.get("to_path", "").strip("/"),
         )
-      if observation is not None:
+      if state is not None:
         parent, _, href = kwargs["path"].strip("/").rpartition("/")
         collection = self.graph.collections.get(parent)
         if collection is not None and self.graph.is_resource_put(collection, href):
           observed_resource = collection.items, href
           previous = collection.items.get(href)
-          observation.previous = previous.content.text if previous is not None else None
+          state.previous = previous.content.text if previous is not None else None
       if kwargs.get("request") == "MOVE":
         current = next(iter(self.discover(kwargs["path"])), None)
         expected = move_etag.get()
@@ -289,10 +299,10 @@ class Storage(storage.BaseStorage):
       raise
     else:
       anyio.from_thread.run(transaction.__aexit__, None, None, None)
-      if observation is not None and observed_resource is not None:
+      if state is not None and observed_resource is not None:
         items, observed_href = observed_resource
         stored = items.get(observed_href)
-        observation.stored = stored.content.text if stored is not None else None
+        state.stored = stored.content.text if stored is not None else None
       if self.graph.enqueued_writeback:
         from inkcre_core.business.job import JobManager
 
