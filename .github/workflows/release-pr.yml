@@ -36,7 +36,7 @@ jobs:
           cache: true
 
       - name: Install locked release tooling
-        run: pdm install -G app -G dev --frozen-lockfile
+        run: bash scripts/automation/repository_check.sh prepare core
 
       - name: Prepare or refresh Version PR
         env:

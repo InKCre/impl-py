@@ -322,40 +322,152 @@ def test_recheck_skips_only_a_confirmed_obsolete_preview(
     assert output.read_text() == f"selected={selected}\n"
 
 
-def test_preview_stops_waiting_after_a_new_commit(tmp_path):
+@pytest.fixture
+def preview_checks(tmp_path):
   repository = {"full_name": "InKCre/impl-py"}
-  fixture = {"state": "open", "base": {"ref": "main", "repo": repository}}
-  for index, sha in enumerate(("a" * 40, "b" * 40)):
-    fixture["head"] = {"sha": sha, "repo": repository}
-    (tmp_path / f"pull{index}.json").write_text(json.dumps(fixture))
+  head = "a" * 40
+  (tmp_path / "pull.json").write_text(
+    json.dumps(
+      {
+        "state": "open",
+        "base": {"ref": "main", "repo": repository},
+        "head": {"sha": head, "repo": repository},
+      }
+    )
+  )
   gh = tmp_path / "gh"
   gh.write_text(
     "#!/bin/sh\n"
     'cd "$PREVIEW_FIXTURES" || exit 1\n'
     'case "$*" in\n'
-    "  *check-runs*) touch checked; echo '{\"check_runs\": []}' ;;\n"
-    '  *"/pulls/123") if [ -e checked ]; then cat pull1.json; else cat pull0.json; fi ;;\n'
+    '  *"/commits/$HEAD_SHA/check-runs?per_page=100")\n'
+    "    if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi\n"
+    "    if [ -f waited ] && [ -f recovered.json ]; then\n"
+    "      cat recovered.json\n"
+    "    else\n"
+    "      cat checks.json\n"
+    "    fi ;;\n"
+    '  *"/pulls/123")\n'
+    "    if [ -f waited ] && [ -f updated-pull.json ]; then\n"
+    "      cat updated-pull.json\n"
+    "    else\n"
+    "      cat pull.json\n"
+    "    fi ;;\n"
     "  *) exit 89 ;;\n"
     "esac\n"
   )
   gh.chmod(0o700)
   sleep = tmp_path / "sleep"
-  sleep.write_text("#!/bin/sh\nexit 0\n")
+  sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$PREVIEW_FIXTURES/waited"\n')
   sleep.chmod(0o700)
-  output = tmp_path / "output"
-  outcome = _run(
-    "github_delivery.sh",
-    "preview",
-    {
-      **os.environ,
-      "PATH": f"{tmp_path}:{os.environ['PATH']}",
-      "PREVIEW_FIXTURES": str(tmp_path),
-      "GH_TOKEN": "fixture-only",
-      "GITHUB_REPOSITORY": repository["full_name"],
-      "GITHUB_OUTPUT": str(output),
-      "HEAD_SHA": "a" * 40,
-      "PR_NUMBER": "123",
-    },
-  )
+  return {
+    **os.environ,
+    "PATH": f"{tmp_path}:{os.environ['PATH']}",
+    "PREVIEW_FIXTURES": str(tmp_path),
+    "GH_TOKEN": "fixture-only",
+    "GITHUB_REPOSITORY": repository["full_name"],
+    "GITHUB_OUTPUT": str(tmp_path / "output"),
+    "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    "HEAD_SHA": head,
+    "PR_NUMBER": "123",
+  }
+
+
+def test_preview_stops_waiting_after_a_new_commit(tmp_path, preview_checks):
+  pull = json.loads((tmp_path / "pull.json").read_text())
+  pull["head"]["sha"] = "b" * 40
+  (tmp_path / "updated-pull.json").write_text(json.dumps(pull))
+  (tmp_path / "checks.json").write_text(json.dumps({"check_runs": []}))
+
+  outcome = _run("github_delivery.sh", "preview", preview_checks)
+
   assert outcome.returncode == 0, outcome.stderr
+  assert (tmp_path / "waited").read_text().splitlines() == ["5"]
+  assert (tmp_path / "output").read_text() == "selected=false\n"
+
+
+def _preview_check(check_id, name, conclusion):
+  return {
+    "id": check_id,
+    "name": name,
+    "app": {"slug": "github-actions"},
+    "status": "completed" if conclusion else "in_progress",
+    "conclusion": conclusion,
+    "html_url": f"https://github.com/InKCre/impl-py/actions/runs/42/job/{check_id}",
+  }
+
+
+def test_preview_skips_failed_checks_and_accepts_a_rerun_on_the_same_head(
+  tmp_path, preview_checks
+):
+  failed = _preview_check(4, "impl-py checks", "failure")
+  timed_out = _preview_check(5, "impl-py e2e tests", "timed_out")
+  external = _preview_check(6, "impl-py checks", "success")
+  external["app"]["slug"] = "other-ci"
+  checks = [
+    _preview_check(1, "impl-py checks", "success"),
+    _preview_check(3, "Provision isolated branch", "success"),
+    failed,
+    timed_out,
+    external,
+  ]
+  snapshot = tmp_path / "checks.json"
+  snapshot.write_text(json.dumps({"check_runs": checks}))
+  output = tmp_path / "output"
+  waited = tmp_path / "waited"
+
+  outcome = _run("github_delivery.sh", "preview", preview_checks)
+
+  assert outcome.returncode == 0, outcome.stderr
+  assert not waited.exists()
   assert output.read_text() == "selected=false\n"
+  summary = (tmp_path / "summary").read_text()
+  assert f"[impl-py checks]({failed['html_url']})" in summary
+  assert "`failure`" in summary
+  assert f"[impl-py e2e tests]({timed_out['html_url']})" in summary
+  assert "`timed_out`" in summary
+  assert "Re-run all jobs" in summary
+
+  # The GitHub re-run keeps the candidate SHA and sees the latest check attempts.
+  output.unlink()
+  checks.append(_preview_check(7, "impl-py e2e tests", "success"))
+  snapshot.write_text(
+    json.dumps({"check_runs": [*checks, _preview_check(8, "impl-py checks", None)]})
+  )
+  (tmp_path / "recovered.json").write_text(
+    json.dumps({"check_runs": [*checks, _preview_check(8, "impl-py checks", "success")]})
+  )
+
+  outcome = _run("github_delivery.sh", "preview", preview_checks)
+
+  assert outcome.returncode == 0, outcome.stderr
+  assert waited.read_text().splitlines() == ["5"]
+  assert output.read_text() == "selected=true\n"
+
+
+def test_preview_times_out_when_required_checks_never_finish(tmp_path, preview_checks):
+  (tmp_path / "checks.json").write_text(
+    json.dumps({"check_runs": [_preview_check(1, "impl-py checks", None)]})
+  )
+
+  outcome = _run("github_delivery.sh", "preview", preview_checks)
+
+  assert outcome.returncode == 1
+  assert (
+    f"Timed out waiting for required checks for {preview_checks['HEAD_SHA']}"
+    in outcome.stderr
+  )
+  assert (tmp_path / "waited").read_text().splitlines() == ["5"] * 120
+  assert not (tmp_path / "output").exists()
+  assert not (tmp_path / "summary").exists()
+
+
+def test_preview_reports_check_api_permission_errors(tmp_path, preview_checks):
+  (tmp_path / "forbidden").touch()
+
+  outcome = _run("github_delivery.sh", "preview", preview_checks)
+
+  assert outcome.returncode == 17
+  assert "gh: HTTP 403" in outcome.stderr
+  assert not (tmp_path / "waited").exists()
+  assert not (tmp_path / "output").exists()

@@ -94,7 +94,7 @@ distribution = true
 
 [tool.pdm.scripts]
 "core:candidate" = "bash scripts/automation/runtime_artifact.sh build-local"
-dev = "python run.py"
+dev = "bash scripts/automation/repository_check.sh dev {args}"
 doctor = "python scripts/doctor.py"
 lint = "ruff check --no-cache ."
 format = "ruff format ."
@@ -113,8 +113,8 @@ fi
 INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
 """ }
 "test:database" = "bash scripts/automation/repository_check.sh database-tests {args}"
-"test:acceptance" = "python -m pytest -q -m acceptance tests/semantic_retrieval/acceptance"
-"test:organization-acceptance" = "python -m pytest -q -s tests/organization/acceptance/test_black_box.py"
+"test:acceptance" = "python -m pytest -q -rs -m acceptance tests/semantic_retrieval/acceptance"
+"test:organization-acceptance" = "python -m pytest -q -rs -s tests/organization/acceptance/test_black_box.py"
 "check:lock" = "python scripts/check_lock.py"
 "lint:migrations" = "ruff check --no-cache migrations/env.py migrations/metadata.py migrations/settings.py scripts/_tooling.py scripts/doctor.py scripts/check_lock.py scripts/check_migration_history.py scripts/database_manifest.py scripts/sanitize_preview_base.py tests/migrations"
 "test:migrations" = "python -m pytest -q tests/migrations"
@@ -126,11 +126,13 @@ INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/i
 "release:prepare" = "python scripts/release.py prepare {args}"
 "check:core-package" = "python scripts/check_core_package.py"
 "check:extension-wheels" = "bash scripts/automation/repository_check.sh extension-wheels"
+"check:cli" = "bash scripts/automation/cli_publication.sh check-build"
+"check:scope" = "bash scripts/automation/repository_check.sh check-scope"
 "check:foundation" = { composite = ["doctor", "check:lock", "check:migrations", "check:automation"] }
 "lint:database-imports" = "ruff check --config ruff.database.toml ."
 "lint:database-ownership" = "python scripts/check_database_boundaries.py"
 "lint:database-boundaries" = { composite = ["lint:database-imports", "lint:database-ownership"] }
-"check" = { composite = ["check:foundation", "format:check", "lint", "lint:database-boundaries", "typecheck", "check:core-package", "test:offline"] }
+"check" = { composite = ["check:scope", "check:foundation", "format:check", "lint", "lint:database-boundaries", "typecheck", "check:core-package", "test:offline"] }
 "db:revision" = "alembic revision -m {args}"
 "db:generate" = "alembic revision --autogenerate -m {args}"
 "db:record" = "python scripts/check_migration_history.py --record-new"
@@ -150,7 +152,7 @@ INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/i
 "container:web" = "python scripts/container.py web"
 "container:migrate" = "python scripts/container.py db migrate"
 "container:ready" = "python scripts/container.py ready"
-"dev:database" = "python scripts/dev_database.py {args}"
+"dev:database" = "bash scripts/automation/repository_check.sh dev-database {args}"
 
 [tool.pyrefly]
 project-includes = [

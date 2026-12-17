@@ -50,6 +50,8 @@ jobs:
           python-version: '3.12'
           version: 2.28.0
       - name: 独立检查并构建本次发布产物
-        run: bash scripts/automation/cli_publication.sh check-build
+        run: |
+          bash scripts/automation/repository_check.sh prepare cli
+          bash scripts/automation/cli_publication.sh check-build
       - name: 使用 PyPI Trusted Publishing 上传
         run: bash scripts/automation/cli_publication.sh publish

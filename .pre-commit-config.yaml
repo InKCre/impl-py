@@ -12,21 +12,21 @@ repos:
     hooks:
       - id: check-format
         name: Check Ruff formatting
-        entry: pdm run format:check
+        entry: bash scripts/automation/repository_check.sh hook ruff format:check
         language: system
         files: ^(.*\.py|pyproject\.toml|ruff\.toml)$
         exclude: ^(cli/|\.agents/|tasks/)
         pass_filenames: false
       - id: check-lint
         name: Check Ruff lint
-        entry: pdm run lint
+        entry: bash scripts/automation/repository_check.sh hook ruff lint
         language: system
         files: ^(.*\.py|pyproject\.toml|ruff\.toml|\.pre-commit-config\.yaml)$
         exclude: ^(cli/|\.agents/|tasks/)
         pass_filenames: false
       - id: typecheck
         name: Check Pyrefly types
-        entry: pdm run typecheck
+        entry: bash scripts/automation/repository_check.sh hook pyrefly typecheck
         language: system
         files: ^(.*\.py|pyproject\.toml|pdm\.lock)$
         exclude: ^(cli/|\.agents/|tasks/)
@@ -45,7 +45,7 @@ repos:
         pass_filenames: false
       - id: lint-migrations
         name: Lint migration contract
-        entry: pdm run lint:migrations
+        entry: bash scripts/automation/repository_check.sh hook ruff lint:migrations
         language: system
         files: ^(alembic\.ini|migrations/|scripts/|tests/migrations/)
         pass_filenames: false
@@ -54,4 +54,10 @@ repos:
         entry: pdm run check:migration-history
         language: system
         files: ^(alembic\.ini|migrations/|tests/migrations/)
+        pass_filenames: false
+      - id: check-cli
+        name: Check independent CLI project
+        entry: bash scripts/automation/cli_publication.sh check
+        language: system
+        files: ^cli/(src/|tests/|pyproject\.toml$|pdm\.lock$)
         pass_filenames: false

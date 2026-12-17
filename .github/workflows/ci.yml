@@ -27,7 +27,9 @@ jobs:
           python-version: '3.12'
           version: 2.28.0
       - name: 检查独立依赖、静态合同和分发构建
-        run: bash scripts/automation/cli_publication.sh check-build
+        run: |
+          bash scripts/automation/repository_check.sh prepare cli
+          bash scripts/automation/cli_publication.sh check-build
 
   repository:
     name: impl-py checks
@@ -61,7 +63,7 @@ jobs:
           cache: true
 
       - name: Install locked dependencies
-        run: pdm install -G app -G dev --frozen-lockfile
+        run: bash scripts/automation/repository_check.sh prepare core
 
       - name: Enforce release intent
         env:
