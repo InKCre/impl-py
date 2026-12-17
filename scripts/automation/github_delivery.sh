@@ -74,25 +74,42 @@ for _ in $(seq 1 120); do
       -H "Accept: application/vnd.github+json" \
       "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?per_page=100"
   )"
-  all_green=true
+  waiting=false
+  blocked_checks=""
   for check_name in "${required_checks[@]}"; do
-    conclusion="$(
+    check="$(
       jq -r --arg name "$check_name" \
         '[.check_runs[] |
           select(.name == $name and .app.slug == "github-actions")] |
-          max_by(.id) | .conclusion // ""' \
+          max_by(.id) |
+          [(if .status == "completed" then .conclusion else null end) // "pending",
+            .html_url // ""] | @tsv' \
         <<<"$checks_json"
     )"
-    if [ "$conclusion" != "success" ]; then
-      all_green=false
-    fi
+    IFS=$'\t' read -r conclusion check_url <<<"$check"
+    case "$conclusion" in
+      success) ;;
+      pending) waiting=true ;;
+      *)
+        printf -v blocked_check -- '- [%s](%s) · `%s`\n' "$check_name" "$check_url" "$conclusion"
+        blocked_checks+="$blocked_check"
+        ;;
+    esac
   done
-  if [ "$all_green" = true ]; then
+  if [ -n "$blocked_checks" ]; then
+    printf '### 应用预览已跳过\n\n提交 `%s` 的下列必需检查未通过。\n\n%s\n%s\n' \
+      "$HEAD_SHA" "$blocked_checks" \
+      '同一提交的必需检查通过后，在此运行中选择 **Re-run all jobs**。若预览制品已过期，重跑 **Preview application build** 的全部作业。' |
+      append_summary
+    emit_output selected false
+    exit 0
+  fi
+  if [ "$waiting" = false ]; then
     emit_output selected true
     exit 0
   fi
   sleep 5
 done
 
-echo "Required checks did not become green for $HEAD_SHA" >&2
+echo "Timed out waiting for required checks for $HEAD_SHA" >&2
 exit 1

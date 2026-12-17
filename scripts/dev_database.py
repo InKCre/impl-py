@@ -446,10 +446,34 @@ def _readiness(state: Mapping[str, Any]) -> dict[str, Any]:
   }
 
 
+def _describe_instance(instance: str) -> dict[str, Any]:
+  directory = _runtime_directory(instance)
+  return {
+    "instance": instance,
+    "worktree": str(PROJECT_ROOT),
+    "checkout_revision": _source_revision(),
+    "runtime_file": str(directory / "runtime.json"),
+    "stop_command": ["svc", "dev", "stop", "database", "--repo", str(PROJECT_ROOT)],
+    "stop_data_effect": "deletes the development database volume",
+  }
+
+
+def _diagnose_provider(provider: DatabaseProvider, sources: Mapping[str, str]):
+  try:
+    return diagnose_database_provider(provider)
+  except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+    source = sources["INKCRE_DATABASE_PROVIDER"]
+    raise RuntimeError(
+      f"Selected {provider.kind} database provider from {source}: {error}. "
+      "Check Docker Compose for the selected provider or set the database ensure "
+      "environment in svc.local.json."
+    ) from error
+
+
 def ensure(instance: str) -> dict[str, Any]:
   """Create or converge the exact runtime owned by this core-py worktree."""
   instance = _validate_instance(instance)
-  configured_provider = resolve_database_provider()
+  configured_provider, sources = resolve_database_provider()
   directory = _runtime_directory(instance)
 
   if (directory / "runtime.json").is_file():
@@ -462,10 +486,10 @@ def ensure(instance: str) -> dict[str, Any]:
         f"database runtime {instance} belongs to another provider; stop it first"
       )
     credentials = _read_json(directory / "credential.json")
-    state["docker"] = diagnose_database_provider(configured_provider).as_dict()
+    state["docker"] = _diagnose_provider(configured_provider, sources).as_dict()
     _refresh_artifact_state(state)
   else:
-    diagnostics = diagnose_database_provider(configured_provider)
+    diagnostics = _diagnose_provider(configured_provider, sources)
     state, credentials = _new_state(instance, configured_provider, diagnostics)
 
   state["converging"] = True
@@ -498,6 +522,10 @@ def ensure(instance: str) -> dict[str, Any]:
       state["tunnel"].get("control_socket"),
     )
     state["tunnel"]["control_socket"] = None
+  state["urls"] = {
+    name: f"http://127.0.0.1:{state['local_ports'][name]}/"
+    for name in ("core", "postgrest")
+  }
   state["remote_ports"] = remote_ports
   state["tunnel"]["control_socket"] = open_database_access(
     configured_provider,
@@ -521,41 +549,57 @@ def ensure(instance: str) -> dict[str, Any]:
     "profile": str(directory / "profile.json"),
     "credential": str(directory / "credential.json"),
     "readiness": str(directory / "readiness.json"),
+    "selection": {
+      **_describe_instance(instance),
+      "provider": configured_provider.kind,
+      "configuration_sources": sources,
+    },
   }
 
 
 def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
   """Report instance provenance without starting or taking over a runtime."""
+  selection = _describe_instance(instance)
+  result: dict[str, Any] = {
+    "status": "error",
+    "ready": False,
+    "source_matches": False,
+    "provider_matches": False,
+    "converged": False,
+    "runtime": {"instance": instance, "owner_repository": OWNER_REPOSITORY},
+    "selection": selection,
+  }
   try:
-    state = _read_state(_validate_instance(instance))
+    configured_provider, sources = resolve_database_provider()
+    selection.update(provider=configured_provider.kind, configuration_sources=sources)
+    state = _read_state(instance)
     provider_matches = same_database_provider(
-      _provider_from_state(state),
-      resolve_database_provider(),
+      _provider_from_state(state), configured_provider
     )
     source_matches = state.get("source_fingerprint") == _source_fingerprint()
     ready = provider_matches and _runtime_is_ready(state)
     converged = not state.get("converging", False)
-    result = {
-      "status": "ok" if ready and source_matches and converged else "error",
-      "ready": ready,
-      "source_matches": source_matches,
-      "provider_matches": provider_matches,
-      "converged": converged,
-      "runtime": state,
-      "profile": str(_runtime_directory(instance) / "profile.json"),
-    }
-  except (FileNotFoundError, ValueError, RuntimeError) as error:
-    result = {
-      "status": "error",
-      "ready": False,
-      "source_matches": False,
-      "provider_matches": False,
-      "reason": str(error),
-      "runtime": {
-        "instance": instance,
-        "owner_repository": OWNER_REPOSITORY,
-      },
-    }
+    result.update(
+      status="ok" if ready and source_matches and converged else "error",
+      ready=ready,
+      source_matches=source_matches,
+      provider_matches=provider_matches,
+      converged=converged,
+      runtime=state,
+      profile=str(_runtime_directory(instance) / "profile.json"),
+    )
+    if not provider_matches:
+      result["reason"] = "configured provider differs from the running instance"
+    elif not source_matches:
+      result["reason"] = "running Core does not match the working source"
+    elif not converged:
+      result["reason"] = "runtime setup has not finished"
+    elif not ready:
+      result["reason"] = "Core or PostgREST is not reachable on the runtime endpoints"
+  except FileNotFoundError:
+    result["reason"] = "runtime files are missing; run svc dev ensure database --repo ."
+  except (ValueError, RuntimeError) as error:
+    result["reason"] = str(error)
   return (0 if result["status"] == "ok" or not probe else 1), result
 
 
@@ -611,15 +655,29 @@ def stop(instance: str) -> dict[str, Any]:
 
 
 def _svc_instance() -> str:
-  result = subprocess.run(  # noqa: S603
-    ("svc", "dev", "identity", "--repo", str(PROJECT_ROOT), "--json"),
-    cwd=PROJECT_ROOT,
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  identity = json.loads(result.stdout)
-  return _validate_instance(identity["workspace"]["instance"])
+  try:
+    result = subprocess.run(  # noqa: S603
+      ("svc", "dev", "identity", "--repo", str(PROJECT_ROOT), "--json"),
+      cwd=PROJECT_ROOT,
+      check=True,
+      capture_output=True,
+      text=True,
+    )
+  except FileNotFoundError as error:
+    raise RuntimeError(
+      "SVC is required to select this worktree's database instance; "
+      "see https://github.com/xiaoland/svc or pass the known instance ID for status."
+    ) from error
+  except subprocess.CalledProcessError as error:
+    raise RuntimeError(
+      "SVC could not determine the worktree identity; run "
+      "svc dev identity --repo . --json to inspect the error."
+    ) from error
+  try:
+    identity = json.loads(result.stdout)
+    return _validate_instance(identity["workspace"]["instance"])
+  except (KeyError, TypeError, ValueError) as error:
+    raise RuntimeError("SVC did not return a valid database worktree instance") from error
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -636,8 +694,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
   """Execute the development runtime owner command surface."""
   arguments = _parser().parse_args(argv)
-  instance = arguments.instance or _svc_instance()
   try:
+    instance = _validate_instance(arguments.instance or _svc_instance())
     if arguments.command == "ensure":
       result = ensure(instance)
       exit_code = 0

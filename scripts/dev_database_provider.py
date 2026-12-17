@@ -86,38 +86,18 @@ def _optional_json(path: Path) -> dict:
   return value
 
 
-def _provision_environment(
-  config: dict,
-  legacy_profile: str | None,
-) -> dict[str, str]:
-  dev = config.get("dev", {})
-  targets = dev.get("targets")
-  if targets is None:
-    profile = dev.get("profile") or legacy_profile
-    targets = dev.get("profiles", {}).get(profile, {}).get("targets", {})
+def _provider_environment(config: dict, path: Path) -> dict[str, str]:
   try:
-    environment = targets["database"]["provision"].get("env", {})
-  except (KeyError, TypeError):
+    environment = config["dev"]["resources"]["database"]["actions"]["ensure"].get("env", {})
+  except KeyError:
     return {}
+  except (AttributeError, TypeError) as error:
+    raise ValueError(f"{path.name} has an invalid database ensure action") from error
   if not isinstance(environment, dict) or not all(
     isinstance(name, str) and isinstance(value, str) for name, value in environment.items()
   ):
-    raise ValueError("database provision environment must contain string values")
+    raise ValueError(f"{path.name}: database ensure env must contain string values")
   return environment
-
-
-def _declared_provider_environment() -> dict[str, str]:
-  base = _optional_json(BASE_CONFIG)
-  local = _optional_json(LOCAL_CONFIG)
-  legacy_profile = local.get("dev", {}).get("profile") or base.get("dev", {}).get("profile")
-  return {
-    **_provision_environment(base, legacy_profile),
-    **_provision_environment(local, legacy_profile),
-  }
-
-
-def _configured_value(name: str, declared: dict[str, str]) -> str | None:
-  return os.environ.get(name) or declared.get(name)
 
 
 def _validate_ssh_alias(value: str, label: str) -> str:
@@ -143,28 +123,51 @@ def quote_environment_value(value: str) -> str:
   return "'" + value.replace("'", "'\\''") + "'"
 
 
-def resolve_database_provider() -> DatabaseProvider:
-  """Resolve the portable local default or one machine-local SSH provider."""
-  declared = _declared_provider_environment()
-  kind = _configured_value("INKCRE_DATABASE_PROVIDER", declared) or "local"
-  if kind == "local":
-    return DatabaseProvider(kind="local")
-  if kind != "ssh":
-    raise ValueError(f"unsupported database provider: {kind}")
+def resolve_database_provider() -> tuple[DatabaseProvider, dict[str, str]]:
+  """Resolve the database provider and report where its selected settings came from."""
+  base = _optional_json(BASE_CONFIG)
+  local = _optional_json(LOCAL_CONFIG)
+  if local.get("schema_version", 5) != 5:
+    raise ValueError(
+      f"{LOCAL_CONFIG.name} must use SVC schema 5; "
+      "move the database environment to dev.resources.database.actions.ensure.env"
+    )
+  base_environment = _provider_environment(base, BASE_CONFIG)
+  local_environment = _provider_environment(local, LOCAL_CONFIG)
+  sources: dict[str, str] = {}
 
-  target = _configured_value("INKCRE_DATABASE_SSH_TARGET", declared)
-  if target is None:
+  def configured_value(name: str, default: str = "") -> str:
+    for source, environment in (
+      ("process environment", os.environ),
+      (LOCAL_CONFIG.name, local_environment),
+      (BASE_CONFIG.name, base_environment),
+    ):
+      value = environment.get(name)
+      if value:
+        sources[name] = source
+        return value
+    sources[name] = "default"
+    return default
+
+  kind_key = "INKCRE_DATABASE_PROVIDER"
+  kind = configured_value(kind_key, "local")
+  if kind == "local":
+    return DatabaseProvider(kind="local"), sources
+  if kind != "ssh":
+    raise ValueError(f"{kind_key} from {sources[kind_key]} must be local or ssh")
+
+  target = configured_value("INKCRE_DATABASE_SSH_TARGET")
+  if not target:
     raise ValueError("SSH database provider requires INKCRE_DATABASE_SSH_TARGET")
-  docker_bin = _configured_value("INKCRE_DATABASE_SSH_DOCKER_BIN", declared) or "docker"
-  forward_host = (
-    _configured_value("INKCRE_DATABASE_SSH_FORWARD_HOST", declared) or "127.0.0.1"
-  )
-  return DatabaseProvider(
+  docker_bin = configured_value("INKCRE_DATABASE_SSH_DOCKER_BIN", "docker")
+  forward_host = configured_value("INKCRE_DATABASE_SSH_FORWARD_HOST", "127.0.0.1")
+  provider = DatabaseProvider(
     kind=kind,
     target=_validate_ssh_alias(target, "SSH database provider target"),
     docker_bin=_validate_remote_value(docker_bin, "remote Docker executable"),
     forward_host=_validate_ssh_alias(forward_host, "remote forwarding host"),
   )
+  return provider, sources
 
 
 def same_database_provider(left: DatabaseProvider, right: DatabaseProvider) -> bool:

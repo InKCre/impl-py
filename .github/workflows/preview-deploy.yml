@@ -35,6 +35,7 @@ jobs:
       pull_number: ${{ steps.identity.outputs.pull_number }}
       head_sha: ${{ steps.identity.outputs.head_sha }}
       artifact_name: ${{ steps.identity.outputs.artifact_name }}
+      selected: ${{ steps.checks.outputs.selected }}
     steps:
       - name: Checkout the trusted controller
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -51,10 +52,19 @@ jobs:
           PR_NUMBER: ${{ inputs.pull_number }}
         run: bash scripts/automation/preview_workflow.sh resolve-run
 
+      - name: Verify required checks for the candidate commit
+        if: steps.identity.outputs.operation == 'deploy'
+        id: checks
+        uses: ./.github/actions/preview-verify
+        with:
+          github_token: ${{ github.token }}
+          head_sha: ${{ steps.identity.outputs.head_sha }}
+          pr_number: ${{ steps.identity.outputs.pull_number }}
+
   deploy:
     name: impl-py preview
     needs: identity
-    if: needs.identity.outputs.operation == 'deploy'
+    if: needs.identity.outputs.operation == 'deploy' && needs.identity.outputs.selected == 'true'
     concurrency:
       group: preview-application-pr-${{ needs.identity.outputs.pull_number }}
       queue: max
@@ -73,16 +83,7 @@ jobs:
           path: controller
           persist-credentials: false
 
-      - name: Wait for the exact-head PR checks
-        id: checks
-        uses: ./controller/.github/actions/preview-verify
-        with:
-          github_token: ${{ github.token }}
-          head_sha: ${{ env.HEAD_SHA }}
-          pr_number: ${{ env.PR_NUMBER }}
-
       - name: Download the triggering run artifact
-        if: steps.checks.outputs.selected == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -91,29 +92,24 @@ jobs:
           path: ${{ runner.temp }}/python-preview
 
       - name: Load transports and validate static extension packages
-        if: steps.checks.outputs.selected == 'true'
         env:
           PREVIEW_DIR: ${{ runner.temp }}/python-preview
         run: bash controller/scripts/automation/preview_workflow.sh load-candidate
 
       - name: Set up the controller's frozen Python tools
-        if: steps.checks.outputs.selected == 'true'
         uses: pdm-project/setup-pdm@973541a5febeafcfdadf8a51211435be6ecfd90f
         with:
           python-version-file: controller/.python-version
           version: 2.28.0
 
       - name: Install the controller's dependencies
-        if: steps.checks.outputs.selected == 'true'
         working-directory: controller
         run: pdm install -G app --prod --frozen-lockfile
 
       - name: Create isolated delivery tool directory
-        if: steps.checks.outputs.selected == 'true'
         run: mkdir -p "$RUNNER_TEMP/preview-pages-tool"
 
       - name: Recheck the open PR and exact head before publishing packages
-        if: steps.checks.outputs.selected == 'true'
         id: publish_current
         env:
           GH_TOKEN: ${{ github.token }}

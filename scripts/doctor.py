@@ -59,6 +59,11 @@ def main() -> int:
   if errors:
     for error in errors:
       print(f"ERROR: {error}", file=sys.stderr)
+    print(
+      "Prepare the current worktree: "
+      "bash scripts/automation/repository_check.sh prepare core",
+      file=sys.stderr,
+    )
     return 1
 
   print(
