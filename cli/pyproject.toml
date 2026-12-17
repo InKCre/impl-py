@@ -46,3 +46,4 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pyrefly]
 project-includes = ["src"]
+disable-project-excludes-heuristics = true

@@ -33,3 +33,41 @@ def test_compose_failure_keeps_both_streams_and_redacts_credentials(tmp_path):
   assert "Actual build failure" in diagnostic
   assert "test-only-secret" not in diagnostic
   assert "[REDACTED]" in diagnostic
+
+
+def test_provider_selection_reports_only_selected_configuration_sources(
+  tmp_path, monkeypatch
+):
+  base = tmp_path / "svc.json"
+  override = tmp_path / "svc.local.json"
+  base.write_text('{"schema_version": 5}')
+  override.write_text(
+    '{"schema_version": 5, "dev": {"resources": {"database": {"actions": '
+    '{"ensure": {"env": {"INKCRE_DATABASE_PROVIDER": "ssh", '
+    '"INKCRE_DATABASE_SSH_TARGET": "test-ssh", "INKCRE_UNUSED": "sensitive"}}}}}}}'
+  )
+  monkeypatch.setattr(provider, "BASE_CONFIG", base)
+  monkeypatch.setattr(provider, "LOCAL_CONFIG", override)
+  monkeypatch.setenv("INKCRE_DATABASE_SSH_DOCKER_BIN", "test Docker")
+  for key in (
+    "INKCRE_DATABASE_PROVIDER",
+    "INKCRE_DATABASE_SSH_TARGET",
+    "INKCRE_DATABASE_SSH_FORWARD_HOST",
+  ):
+    monkeypatch.delenv(key, raising=False)
+
+  selection, sources = provider.resolve_database_provider()
+  assert selection.kind == "ssh"
+  assert selection.target == "test-ssh"
+  assert selection.docker_bin == "test Docker"
+  assert sources == {
+    "INKCRE_DATABASE_PROVIDER": "svc.local.json",
+    "INKCRE_DATABASE_SSH_TARGET": "svc.local.json",
+    "INKCRE_DATABASE_SSH_DOCKER_BIN": "process environment",
+    "INKCRE_DATABASE_SSH_FORWARD_HOST": "default",
+  }
+
+  monkeypatch.setenv("INKCRE_DATABASE_PROVIDER", "local")
+  selection, sources = provider.resolve_database_provider()
+  assert selection == provider.DatabaseProvider(kind="local")
+  assert sources == {"INKCRE_DATABASE_PROVIDER": "process environment"}

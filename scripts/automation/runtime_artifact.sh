@@ -152,7 +152,7 @@ EOF
     elif [ "$DELIVERY_RESULT" = success ]; then
       result="官方 Demo 部署及探测通过。"
     else
-      result="官方 Demo 部署未完成。请核对数据库检查和已经执行的 Heroku 步骤。"
+      result="官方 Demo 部署未完成。先运行 Core production read-only preflight 核对当前 main、数据库和已执行的 Heroku 步骤。缺候选镜像时先核对同一提交的 Publish runtime artifact。确认线上状态后由发布负责人运行 impl-py deployment，流程会重新选择当前 main。"
     fi
     append_summary <<EOF
 ### 官方 Demo 部署结果
@@ -170,6 +170,23 @@ $result
 | 本作业拉取的候选不可变镜像 | \`${IMAGE_DIGEST:-未取得}\` |
 | 部署及线上探测 | \`$DELIVERY_RESULT\` |
 
+EOF
+    ;;
+  summarize-production-preflight)
+    require_env HEAD_SHA
+    version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+    append_summary <<EOF
+### 生产只读预检失败
+
+- 候选版本：\`$version\`
+- 源码提交：\`$HEAD_SHA\`
+- 当前 main 核对：\`${SOURCE_RESULT:-未执行}\`
+- 候选镜像检查：\`${ARTIFACT_RESULT:-未执行}\`，\`${IMAGE_DIGEST:-未取得}\`
+- 数据库与 Peer 清单：\`${INVENTORY_RESULT:-未执行}\`
+
+源提交已过期时，从当前 main 发起 Core production read-only preflight。
+镜像缺失时先核对同一提交的 Publish runtime artifact。
+环境核对失败时查看对应步骤，修复后重跑只读预检。
 EOF
     ;;
   pull-production)
