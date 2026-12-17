@@ -14,7 +14,7 @@ inputs:
 
 outputs:
   selected:
-    description: Whether the PR still selects this exact candidate
+    description: Whether the PR still selects this exact candidate and its required checks passed
     value: ${{ steps.checks.outputs.selected }}
 
 runs:

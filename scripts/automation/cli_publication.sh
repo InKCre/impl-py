@@ -22,11 +22,12 @@ case "${1:-}" in
     fi
     emit_output selected "$selected"
     ;;
-  check-build)
+  check|check-build)
+    bash scripts/automation/repository_check.sh cli-tools
+    export PDM_IGNORE_ACTIVE_VENV=1 PDM_CHECK_UPDATE=false
     pdm lock -p cli --check
-    pdm install -p cli --frozen-lockfile
     pdm run -p cli check
-    pdm build -p cli
+    if [ "$1" = check-build ]; then pdm build -p cli; fi
     ;;
   publish)
     pdm publish -p cli --no-build --skip-existing
