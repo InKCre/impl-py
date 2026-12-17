@@ -142,6 +142,7 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
   caldav_metadata = {
     "inkcre.caldav.delivered_versions": ["path-hash:version"],
     "inkcre.caldav.put.changed_fields": ["alarm"],
+    "inkcre.caldav.conflict.condition": "version",
     "inkcre.caldav.conflict.current_version": "a" * 64,
     "inkcre.caldav.conflict.current_completed": False,
     "inkcre.caldav.conflict.request_completed": True,
