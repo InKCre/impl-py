@@ -5,33 +5,40 @@ from collections.abc import Sequence
 from pydantic import ValidationError
 
 from inkcre_core.business.info_base.services import get_entity_records
-from inkcre_core.schemas.retrieval_program import (
+from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
+from inkcre_core.business.graph_retrieval import (
+  SemanticPropagation,
+  expand,
+  propagate,
+  seed_blocks,
+)
+from inkcre_core.business.retrieval import completed, fuse, split_ref
+from inkcre_core.schemas.retrieval import (
+  RetrievalItem,
+  RetrievalResult,
+  SeedReason,
+  StepStatus,
+)
+
+from .contracts import (
   ExpandStep,
   FeatureStep,
   FilterStep,
   FuseStep,
   PropagateStep,
-  RetrievalItem,
   RetrievalProgram,
   RetrievalProgramResult,
-  SeedReason,
   SeedStep,
   Step,
-  StepResult,
-  StepStatus,
   StepSummary,
 )
-
-from .feature import retrieve_features
-from .graph import expand, propagate, seed_blocks
-from .ranking import completed, fuse, split_ref
 
 
 class InvalidRetrievalProgram(ValueError):
   code = "invalid_arguments"
 
 
-async def _seed(step: SeedStep) -> StepResult:
+async def _seed(step: SeedStep) -> RetrievalResult:
   refs = {ref: split_ref(ref) for ref in step.entities}
   blocks, relations = await get_entity_records(
     {key for kind, key in refs.values() if kind == "block"},
@@ -50,7 +57,7 @@ async def _seed(step: SeedStep) -> StepResult:
   )
 
 
-async def _filter(step: FilterStep, prior: dict[str, StepResult]) -> StepResult:
+async def _filter(step: FilterStep, prior: dict[str, RetrievalResult]) -> RetrievalResult:
   excluded = {*step.exclude}
   for source in step.exclude_from:
     excluded.update(item.entity for item in prior[source].items)
@@ -77,24 +84,34 @@ async def _filter(step: FilterStep, prior: dict[str, StepResult]) -> StepResult:
   )
 
 
-async def _run_step(step: Step, prior: dict[str, StepResult]) -> StepResult:
+async def _run_step(
+  step: Step, prior: dict[str, RetrievalResult]
+) -> tuple[RetrievalResult, SemanticPropagation | None]:
   match step:
     case SeedStep():
-      return await _seed(step)
+      return await _seed(step), None
     case FeatureStep():
-      return await retrieve_features(step)
+      return await retrieve_features(step), None
     case PropagateStep() | ExpandStep():
       seeds = await seed_blocks(prior[step.source].items, step.seeds_limit)
       if isinstance(step, PropagateStep):
-        return await propagate(step, seeds)
-      return await expand(step, seeds)
+        strategy = None
+        if step.query is not None and (step.similarity or step.decision == "model"):
+          strategy = await SemanticPropagation.create(
+            step.query,
+            similarity=step.similarity,
+            profile=step.profile,
+            use_model=step.decision == "model",
+          )
+        return await propagate(step, seeds, strategy=strategy), strategy
+      return await expand(step, seeds), None
     case FuseStep():
       weights = step.weights if step.weights is not None else (1,) * len(step.inputs)
       return completed(
         fuse([prior[source].items for source in step.inputs], step.k, weights), step.limit
-      )
+      ), None
     case FilterStep():
-      return await _filter(step, prior)
+      return await _filter(step, prior), None
 
 
 def _status(steps: Sequence[StepSummary], items: list[RetrievalItem]) -> StepStatus:
@@ -113,17 +130,25 @@ async def run_retrieval_program(program: object) -> RetrievalProgramResult:
     request = RetrievalProgram.model_validate(program)
   except ValidationError as error:
     raise InvalidRetrievalProgram(str(error)) from error
-  prior: dict[str, StepResult] = {}
+  prior: dict[str, RetrievalResult] = {}
   summaries: list[StepSummary] = []
   for step in request.steps:
-    result = await _run_step(step, prior)
+    result, strategy = await _run_step(step, prior)
     prior[step.id] = result
     summaries.append(
       StepSummary(
         id=step.id,
         op=step.op,
         count=len(result.items),
-        **result.model_dump(exclude={"items"}),
+        status=result.status,
+        errors=result.errors if isinstance(result, FeatureResult) else None,
+        decision=(strategy.decision if strategy else "rules")
+        if isinstance(step, PropagateStep)
+        else None,
+        deterministic=(strategy.deterministic if strategy else True)
+        if isinstance(step, PropagateStep)
+        else None,
+        similarity_missing=strategy.similarity_missing if strategy else None,
       )
     )
   items = prior[request.output].items

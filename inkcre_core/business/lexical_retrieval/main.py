@@ -171,7 +171,7 @@ class LexicalRetrievalManager:
     *,
     filters: BlockQueryFilters | None = None,
     compact: bool = False,
-    matches_limit: int | None = None,
+    rank_evidence: bool = False,
   ) -> LexicalTargets:
     if not query.strip() or not 1 <= limit <= 50:
       raise ValueError(
@@ -199,7 +199,7 @@ class LexicalRetrievalManager:
     normalized = query.strip()
     async with lexical_uow() as repository:
       rows = await repository.targets(
-        normalized, limit, rules, compact=compact, matches_limit=matches_limit
+        normalized, limit, rules, compact=compact, rank_evidence=rank_evidence
       )
     groups: dict[
       int, tuple[BlockModel, str, list[LexicalRetrievalMatch | LexicalMatchSummary]]

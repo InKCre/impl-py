@@ -6508,11 +6508,6 @@
             "title": "Max Edges",
             "default": 2000
           },
-          "op": {
-            "type": "string",
-            "const": "propagate",
-            "title": "Op"
-          },
           "depth": {
             "type": "integer",
             "maximum": 3.0,
@@ -6554,6 +6549,11 @@
             "title": "Min Activation",
             "default": 1e-06
           },
+          "op": {
+            "type": "string",
+            "const": "propagate",
+            "title": "Op"
+          },
           "query": {
             "type": "string",
             "title": "Query"
@@ -6577,13 +6577,6 @@
             ],
             "title": "Decision",
             "default": "rules"
-          },
-          "max_model_calls": {
-            "type": "integer",
-            "maximum": 32.0,
-            "minimum": 1.0,
-            "title": "Max Model Calls",
-            "default": 8
           }
         },
         "additionalProperties": false,
@@ -6803,7 +6796,6 @@
               "$ref": "#/components/schemas/Reason"
             },
             "type": "array",
-            "maxItems": 8,
             "title": "Reasons"
           },
           "label": {
@@ -7446,17 +7438,6 @@
               }
             ],
             "title": "Deterministic"
-          },
-          "model_calls": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model Calls"
           },
           "similarity_missing": {
             "anyOf": [

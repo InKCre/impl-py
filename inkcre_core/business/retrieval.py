@@ -1,11 +1,14 @@
 from collections.abc import Iterable, Sequence
 
-from inkcre_core.schemas.retrieval_program import (
-  MAX_RETRIEVAL_REASONS,
+from inkcre_core.schemas.retrieval import (
   EntityType,
+  PropagationReason,
+  Reason,
   RetrievalItem,
-  StepResult,
+  RetrievalResult,
 )
+
+MAX_GRAPH_REASONS = 8
 
 
 def split_ref(ref: str) -> tuple[EntityType, int]:
@@ -17,8 +20,8 @@ def ranked(items: Iterable[RetrievalItem]) -> list[RetrievalItem]:
   return sorted(items, key=lambda item: (-item.score, *split_ref(item.entity)))
 
 
-def completed(items: list[RetrievalItem], limit: int | None = None) -> StepResult:
-  return StepResult(status="found" if items else "not_found", items=items[:limit])
+def completed(items: list[RetrievalItem], limit: int | None = None) -> RetrievalResult:
+  return RetrievalResult(status="found" if items else "not_found", items=items[:limit])
 
 
 def fuse(
@@ -38,8 +41,27 @@ def fuse(
       if combined.label is None:
         combined.label = item.label
       for reason in item.reasons:
-        if len(combined.reasons) == MAX_RETRIEVAL_REASONS:
-          break
         if reason not in combined.reasons:
           combined.reasons.append(reason)
+  for item in merged.values():
+    item.reasons = ordered_reasons(item.reasons)
   return ranked(merged.values())
+
+
+def ordered_reasons(reasons: list[Reason]) -> list[Reason]:
+  seeds = [reason for reason in reasons if reason.kind == "seed"]
+  features = [reason for reason in reasons if reason.kind == "feature"]
+  propagation = sorted(
+    (reason for reason in reasons if reason.kind == "propagation"),
+    key=_propagation_order,
+  )
+  structure = [reason for reason in reasons if reason.kind == "structure"]
+  return [*seeds, *features, *[*propagation, *structure][:MAX_GRAPH_REASONS]]
+
+
+def _propagation_order(reason: PropagationReason) -> tuple[float, int, tuple[int, ...]]:
+  return (
+    -reason.contribution,
+    len(reason.relations),
+    tuple(split_ref(ref)[1] for ref in reason.relations),
+  )

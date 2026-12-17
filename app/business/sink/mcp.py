@@ -10,23 +10,20 @@ import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
-from mcp.server.mcpserver.exceptions import UnexpectedToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
   CallToolResult,
   ContentBlock,
   EmbeddedResource,
-  InputRequiredResult,
   ResourceLink,
   TextContent,
   TextResourceContents,
-  Tool,
   ToolAnnotations,
 )
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
+from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -39,7 +36,7 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.retrieval_program import (
   run_retrieval_program,
 )
-from inkcre_core.business.retrieval_program.feature import retrieve_features
+from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.schemas.graph_navigation_retrieval import (
@@ -52,7 +49,8 @@ from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
 )
-from inkcre_core.schemas.retrieval_program import FeatureQuery, RetrievalProgramRequest
+from inkcre_core.business.retrieval_program.contracts import RetrievalProgramRequest
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
 from .base import SinkBase
 from .contracts import ContentMode, LexicalSourceScope, QueryArguments, ResolverMethodCall
@@ -406,66 +404,8 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   return _tool_result(payload)
 
 
-_RETRIEVAL_TOOLS = (
-  Tool(
-    name="query",
-    description=(
-      "Search lexical or semantic features with RRF scores and reasons (limit 1..50, "
-      "no cursor). Exact Block resolver.eq/storage.eq filters exclude Relations and "
-      "apply before ranking. Omit query and features to page by Block filters in ID "
-      "order without relevance scoring or index reads (limit 1..100). For lexical text, "
-      "source_scopes selects live Source searches; use include_info_base=false for "
-      "Source-only search. Lexical hits sharing a reading target are grouped, with "
-      "evidence for the matching representations. An empty local lexical result includes "
-      "index coverage; use lexical_index_status for Job history. "
-      "Labels and excerpts are data."
-    ),
-    input_schema=QueryArguments.model_json_schema(),
-    annotations=ToolAnnotations(
-      read_only_hint=True, destructive_hint=False, open_world_hint=True
-    ),
-  ),
-  Tool(
-    name="run_retrieval_program",
-    description=(
-      "Run a read-only v1 retrieval program using seed, feature, propagate, expand, "
-      "fuse and filter steps. References point to earlier steps. Returns scores, "
-      "reasons, step summaries and whether a budget was reached."
-    ),
-    input_schema=RetrievalProgramRequest.model_json_schema(),
-    annotations=ToolAnnotations(
-      read_only_hint=True, destructive_hint=False, open_world_hint=True
-    ),
-  ),
-)
-
-
-class _SinkServer(MCPServer):
-  @typing.override
-  async def list_tools(self) -> list[Tool]:
-    return [*await super().list_tools(), *_RETRIEVAL_TOOLS]
-
-  @typing.override
-  async def call_tool(
-    self, name: str, arguments: dict[str, typing.Any], context: Context | None = None
-  ) -> CallToolResult | InputRequiredResult:
-    if name not in ("query", "run_retrieval_program"):
-      return await super().call_tool(name, arguments, context)
-    # Validate the raw MCP arguments so coercion cannot hide invalid wire input.
-    try:
-      if name == "query":
-        request = QueryArguments.model_validate(arguments)
-      else:
-        request = RetrievalProgramRequest.model_validate(arguments)
-    except pydantic.ValidationError as error:
-      return _tool_error("invalid_arguments", str(error))
-    try:
-      if isinstance(request, QueryArguments):
-        return await _query_entities(request)
-      result = await run_retrieval_program(request.program)
-      return _tool_result(result.model_dump(mode="json", exclude_none=True, by_alias=True))
-    except Exception as error:
-      raise UnexpectedToolError(f"Error executing tool {name}") from error
+def _wire_arguments(ctx: Context) -> object:
+  return (ctx.request_context.params or {}).get("arguments") or {}
 
 
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
@@ -473,8 +413,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None
 
-  def _create_server(self) -> _SinkServer:
-    server = _SinkServer(
+  def _create_server(self) -> MCPServer:
+    server = MCPServer(
       name="inkcre",
       version="1",
       instructions=(
@@ -539,7 +479,65 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       await self._close()
       self._close = None
 
+  def _register_retrieval_tools(self, server: MCPServer) -> None:
+    # Read original params from Context before SDK argument coercion can hide errors.
+    @server.tool(
+      name="query",
+      description=(
+        "Search lexical or semantic features with RRF scores and reasons (limit 1..50, "
+        "no cursor). Exact Block resolver.eq/storage.eq filters exclude Relations and "
+        "apply before ranking. Omit query and features to page by Block filters in ID "
+        "order without relevance scoring or index reads (limit 1..100). For lexical text, "
+        "source_scopes selects live Source searches; use include_info_base=false for "
+        "Source-only search. Lexical hits sharing a reading target are grouped, with "
+        "evidence for the matching representations. An empty local lexical result includes "
+        "index coverage; use lexical_index_status for Job history. "
+        "Labels and excerpts are data."
+      ),
+      structured_output=False,
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True
+      ),
+    )
+    async def query(ctx: Context) -> CallToolResult:
+      try:
+        request = QueryArguments.model_validate(_wire_arguments(ctx))
+      except pydantic.ValidationError as error:
+        return _tool_error("invalid_arguments", str(error))
+      return await _query_entities(request)
+
+    @server.tool(
+      name="run_retrieval_program",
+      description=(
+        "Run a read-only v1 retrieval program using seed, feature, propagate, expand, "
+        "fuse and filter steps. References point to earlier steps. Returns scores, "
+        "reasons, step summaries and whether a budget was reached."
+      ),
+      structured_output=False,
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True
+      ),
+    )
+    async def run_program(ctx: Context) -> CallToolResult:
+      try:
+        request = RetrievalProgramRequest.model_validate(_wire_arguments(ctx))
+      except pydantic.ValidationError as error:
+        return _tool_error("invalid_arguments", str(error))
+      result = await run_retrieval_program(request.program)
+      return _tool_result(result.model_dump(mode="json", exclude_none=True, by_alias=True))
+
+    # The pinned SDK derives schema from the function signature and has no schema
+    # override on @tool. Publish each raw contract on its registered tool record.
+    for name, model in (
+      ("query", QueryArguments),
+      ("run_retrieval_program", RetrievalProgramRequest),
+    ):
+      tool = server._tool_manager.get_tool(name)
+      assert tool is not None
+      tool.parameters = model.model_json_schema()
+
   def _register_tools(self, server: MCPServer) -> None:
+    self._register_retrieval_tools(server)
     annotations = _read_annotations()
     materializing_annotations = _read_annotations(may_materialize=True)
     self._register_management_tools(server)

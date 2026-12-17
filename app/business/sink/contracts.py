@@ -4,7 +4,8 @@ import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.retrieval_program import FeatureName, QueryText
+from inkcre_core.schemas.feature_retrieval import QueryText
+from inkcre_core.schemas.retrieval import FeatureName
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]

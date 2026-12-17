@@ -69,7 +69,7 @@ class AgentQueryResultMissingError(RuntimeError):
   description=(
     "Submit the answer and its supporting entities. When retrieval tools are available, "
     "use retrieve for feature evidence, graph navigation for direct links, and "
-    "run_retrieval_program to compose steps. Cite entities supported by returned reasons "
+    "the retrieval program tool to compose steps. Cite entities with returned reasons "
     "and distinguish a reached budget from finding no evidence."
   ),
 )

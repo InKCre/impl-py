@@ -8,17 +8,15 @@ from inkcre_core.libs.obsrv.telemetry import emit_event
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.business.retrieval_program import run_retrieval_program
-from inkcre_core.business.retrieval_program.feature import retrieve_features
-from inkcre_core.schemas.retrieval_program import FeatureQuery, RetrievalProgramRequest
+from inkcre_core.business.feature_retrieval import retrieve_features
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
-from inkcre_core.business.retrieval_program.ranking import split_ref
+from inkcre_core.business.retrieval import split_ref
 
 from .main import InfoBaseManager
 
 RETRIEVE_TOOL = "retrieve"
 GET_ENTITIES_TOOL = "get_entities"
-RUN_RETRIEVAL_PROGRAM_TOOL = "run_retrieval_program"
 
 
 class EntityReference(pydantic.BaseModel):
@@ -44,8 +42,7 @@ class GetEntitiesInput(pydantic.BaseModel):
 @AgentManager.tool(
   RETRIEVE_TOOL,
   description=(
-    "Find entities by explicit lexical or semantic features, with fused scores "
-    "and reasons. Use run_retrieval_program for graph propagation or multiple steps."
+    "Find entities by explicit lexical or semantic features, with fused scores and reasons."
   ),
 )
 async def retrieve(input: FeatureQuery) -> JSONValue:
@@ -69,18 +66,6 @@ async def retrieve(input: FeatureQuery) -> JSONValue:
         "inkcre.retrieval.candidate_count": len(refs),
       },
     )
-  return project_json(result.model_dump(mode="json", exclude_none=True, by_alias=True))
-
-
-@AgentManager.tool(
-  RUN_RETRIEVAL_PROGRAM_TOOL,
-  description=(
-    "Run a read-only v1 retrieval program. Use earlier step IDs to compose seed, "
-    "feature, propagate, expand, fuse and filter. Preserve returned reasons as evidence."
-  ),
-)
-async def run_program(input: RetrievalProgramRequest) -> JSONValue:
-  result = await run_retrieval_program(input.program)
   return project_json(result.model_dump(mode="json", exclude_none=True, by_alias=True))
 
 

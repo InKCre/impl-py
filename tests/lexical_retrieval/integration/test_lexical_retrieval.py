@@ -376,7 +376,7 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
 @pytest.mark.parametrize(
   "custom_parts", [False, True], ids=["common", "registered-resolver"]
 )
-def test_retrieval_program_bounds_representation_reads_and_agent_reasons(
+def test_feature_retrieval_keeps_all_representation_evidence_for_agent(
   async_runner, monkeypatch, custom_parts
 ):
   from app.engine import ASYNC_DB_ENGINE
@@ -432,13 +432,13 @@ def test_retrieval_program_bounds_representation_reads_and_agent_reasons(
   # The Agent emits a candidate event. Its backend is disabled in this suite.
   assert len(reads) == 1
   sql, rows = reads[0]
-  assert sql.startswith("with hit as") and "join lateral" in sql and rows == 8
+  assert sql.startswith("with hit as") and rows == len(parts)
   (item,) = result["items"]
   assert item["entity"] == f"block:{owner.id}"
   assert item["label"] == "text <Reading target>"
   assert item["score"] == 1 / 61
   assert [reason["evidence"]["entity"] for reason in item["reasons"]] == [
-    f"block:{part.id}" for part in parts[:8]
+    f"block:{part.id}" for part in parts
   ]
 
 

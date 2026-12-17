@@ -218,8 +218,10 @@ def test_database_owned_timestamps_ignore_no_op_and_observe_row_changes(
 
 
 def test_retrieval_decision_model_config(client):
-  from inkcre_core.business.retrieval_program.decision import RETRIEVAL_CONFIG_SCHEMA
-  from inkcre_core.schemas.retrieval_program import RETRIEVAL_CONFIG_KEY
+  from inkcre_core.business.graph_retrieval.decision import (
+    RETRIEVAL_CONFIG_KEY,
+    RETRIEVAL_CONFIG_SCHEMA,
+  )
 
   url = f"/configs/{RETRIEVAL_CONFIG_KEY}"
   response = client.put(url, json={"schema": RETRIEVAL_CONFIG_SCHEMA, "value": {}})

@@ -19,7 +19,7 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
 )
-from inkcre_core.schemas.retrieval_program import (
+from inkcre_core.business.retrieval_program.contracts import (
   RETRIEVAL_PROGRAM_CAPABILITY,
   RetrievalProgramRequest,
   RetrievalProgramResult,

@@ -1,4 +1,4 @@
-"""Execute every shared retrieval-program case on isolated PostgreSQL test data."""
+"""Verify retrieval programs against local fixtures and isolated PostgreSQL test data."""
 
 import json
 from pathlib import Path
@@ -13,23 +13,19 @@ from inkcre_core.business.retrieval_program import (
   InvalidRetrievalProgram,
   run_retrieval_program,
 )
-from inkcre_core.business.retrieval_program.decision import configured_decision_model
+from inkcre_core.business.graph_retrieval.decision import configured_decision_model
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from tests.database import TestSession, seed_block, seed_blocks, seed_relation
 
-pytestmark = pytest.mark.database
-CORPUS: dict[str, Any] = json.loads(
-  (
-    Path(__file__).resolve().parents[2]
-    / "docs/_shared/contracts/retrieval-program.corpus.json"
-  ).read_text()
+CASES: dict[str, Any] = json.loads(
+  Path(__file__).with_name("program_cases.json").read_text()
 )
 
 
 @pytest.fixture(scope="module")
 def refs():
-  topology = CORPUS["topology"]
+  topology = CASES["topology"]
   with TestSession() as session, session.begin():
     blocks = {
       alias: cast(
@@ -80,8 +76,9 @@ def _assert_contract(actual, expected):
     assert actual == expected
 
 
-@pytest.mark.parametrize("scenario", CORPUS["scenarios"], ids=lambda case: case["name"])
-def test_corpus_scenario(async_runner, refs, scenario):
+@pytest.mark.database
+@pytest.mark.parametrize("scenario", CASES["scenarios"], ids=lambda case: case["name"])
+def test_program_scenario(async_runner, refs, scenario):
   assert async_runner.run(configured_decision_model()) is None
   result = async_runner.run(run_retrieval_program(_replace_refs(scenario["program"], refs)))
   actual = result.model_dump(mode="json", exclude_none=True, by_alias=True)
@@ -93,20 +90,35 @@ def test_corpus_scenario(async_runner, refs, scenario):
   assert all(
     ("deterministic" in step) == (step["op"] == "propagate") for step in actual["steps"]
   )
-  # The shared corpus compares every reason and every reason field.
+  # Check the complete item and reason shapes in addition to their values.
   for received, wanted in zip(actual["items"], expected["items"], strict=True):
     assert received.keys() == wanted.keys()
     for reason, expected_reason in zip(received["reasons"], wanted["reasons"], strict=True):
       assert reason.keys() == expected_reason.keys()
 
 
-@pytest.mark.parametrize("scenario", CORPUS["invalid"], ids=lambda case: case["name"])
-def test_corpus_rejects_invalid_program(async_runner, refs, scenario):
+@pytest.mark.parametrize("scenario", CASES["invalid"], ids=lambda case: case["name"])
+def test_rejects_invalid_program(async_runner, scenario, monkeypatch):
+  async def unexpected_read(*args, **kwargs):
+    pytest.fail("An invalid program must be rejected before reading")
+
+  monkeypatch.setattr(
+    "inkcre_core.business.retrieval_program.get_entity_records", unexpected_read
+  )
+  refs = {
+    f"{kind}:{alias}": f"{kind}:{index}"
+    for kind, aliases in (
+      ("block", CASES["topology"]["blocks"]),
+      ("relation", [row["alias"] for row in CASES["topology"]["relations"]]),
+    )
+    for index, alias in enumerate(aliases, 1)
+  }
   with pytest.raises(InvalidRetrievalProgram) as error:
     async_runner.run(run_retrieval_program(_replace_refs(scenario["program"], refs)))
   assert error.value.code == scenario["assert"]["error"]
 
 
+@pytest.mark.database
 def test_seed_skips_missing_and_duplicate_refs_before_ranking(async_runner, refs):
   alpha, beta = refs["block:alpha"], refs["block:beta"]
   result = async_runner.run(
@@ -127,6 +139,7 @@ def test_seed_skips_missing_and_duplicate_refs_before_ranking(async_runner, refs
   assert [(item.entity, item.score) for item in result.items] == [(beta, 1), (alpha, 0.5)]
 
 
+@pytest.mark.database
 @pytest.mark.parametrize("operation", ["expand", "propagate"])
 def test_high_fanout_reads_only_remaining_edges_plus_one(async_runner, operation):
   with TestSession() as session, session.begin():
@@ -183,6 +196,7 @@ def test_high_fanout_reads_only_remaining_edges_plus_one(async_runner, operation
   assert item.score == (1 if operation == "expand" else 0.5)
 
 
+@pytest.mark.database
 def test_sparse_frontier_batches_edges_and_similarities(async_runner, monkeypatch):
   with TestSession() as session, session.begin():
     root, sink, *leaves = [
@@ -252,6 +266,7 @@ def test_sparse_frontier_batches_edges_and_similarities(async_runner, monkeypatc
   assert reached.score == 0.5 / 999
 
 
+@pytest.mark.database
 def test_positive_activation_can_keep_zero_contribution_reason(async_runner):
   with TestSession() as session, session.begin():
     a, b, c = [

@@ -464,6 +464,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               annotations = tools[name].annotations
               assert annotations is not None and annotations.read_only_hint is True
               assert annotations.open_world_hint is True
+              assert annotations.destructive_hint is False
             skill = await client.read_resource(SKILL_URI)
             (resource,) = skill.contents
             content = resource.model_dump()["text"]
@@ -728,6 +729,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             )
             assert invalid.is_error and invalid.structured_content is not None
             assert invalid.structured_content["error"]["code"] == "invalid_arguments"
+            encoded = await client.call_tool(
+              "run_retrieval_program", {"program": json.dumps(program)}
+            )
+            assert encoded.is_error and encoded.structured_content is not None
+            assert encoded.structured_content["error"]["code"] == "invalid_arguments"
             opened = await call("open_entities", entities=refs)
             assert [row["entity"] for row in opened["results"]] == refs
             read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
@@ -849,6 +855,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               {"query": NEEDLE},
               {"query": NEEDLE, "features": []},
               {"query": NEEDLE, "features": ["lexical"], "limit": 51},
+              {"query": NEEDLE, "features": '["lexical"]'},
               {"query": NEEDLE, "features": ["lexical"], "modes": ["lexical"]},
               {"query": NEEDLE, "features": ["lexical"], "source_scopes": [scope] * 5},
               {

@@ -12,19 +12,18 @@ from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalNotConfiguredError,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.retrieval_program import (
-  MAX_RETRIEVAL_REASONS,
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.retrieval import (
   FeatureError,
   FeatureName,
-  FeatureQuery,
   FeatureReason,
   LexicalReasonEvidence,
   RetrievalItem,
-  StepResult,
+  RetrievalResult,
 )
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 
-from .ranking import fuse
+from inkcre_core.business.retrieval import fuse
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +42,7 @@ async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
     request.limit,
     filters=request.filters,
     compact=True,
-    matches_limit=MAX_RETRIEVAL_REASONS,
+    rank_evidence=True,
   )
   return [
     RetrievalItem(
@@ -95,7 +94,8 @@ async def _semantic(request: FeatureQuery) -> list[RetrievalItem]:
   return items
 
 
-class FeatureResult(StepResult):
+class FeatureResult(RetrievalResult):
+  errors: list[FeatureError] | None = None
   empty_lexical: bool = Field(exclude=True)
 
 

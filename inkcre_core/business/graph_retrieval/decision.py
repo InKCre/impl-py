@@ -1,7 +1,6 @@
 import json
 import logging
-from collections.abc import Callable
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
@@ -17,11 +16,21 @@ from inkcre_core.schemas.ai import (
   TextContentPart,
   UserMessage,
 )
-from inkcre_core.schemas.retrieval_program import (
-  RETRIEVAL_CONFIG_KEY,
-  EntityRef,
-  RetrievalConfig,
-)
+from inkcre_core.schemas.retrieval import EntityRef, RetrievalContract
+
+RETRIEVAL_CONFIG_KEY = "retrieval"
+
+
+class RetrievalConfig(RetrievalContract):
+  decision_model: Annotated[str, Field(pattern=r"^([1-9][0-9]{0,18})?$")] = ""
+
+  @field_validator("decision_model")
+  @classmethod
+  def valid_model_id(cls, value: str) -> str:
+    if value and int(value) > 2**63 - 1:
+      raise ValueError("AI model ID is out of range")
+    return value
+
 
 logger = logging.getLogger(__name__)
 RETRIEVAL_CONFIG_SCHEMA = "core.retrieval.v1"
@@ -81,9 +90,7 @@ async def configured_decision_model() -> int | None:
   return None
 
 
-async def decide(
-  model: int, request: DecisionInput, on_dispatch: Callable[[], None]
-) -> DecisionOutput | None:
+async def decide(model: int, request: DecisionInput) -> DecisionOutput | None:
   try:
     tool = FunctionTool(
       id="decide_propagation",
@@ -104,7 +111,6 @@ async def decide(
       ),
       tools=(tool,),
       tool_choice=NamedToolChoice(tool=tool.id),
-      on_dispatch=on_dispatch,
     )
     (call,) = response.tool_calls
     if call.tool != tool.id:

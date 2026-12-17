@@ -1,37 +1,22 @@
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-import logging
 import math
 from typing import Literal
 
-from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.services import get_entity_records
-from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
+from inkcre_core.business.retrieval import MAX_GRAPH_REASONS, completed, ranked, split_ref
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.retrieval_program import (
-  DecisionStatus,
-  ExpandStep,
-  MAX_RETRIEVAL_REASONS,
-  PropagateStep,
-  PropagationReason,
+from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
+from inkcre_core.schemas.retrieval import (
   Reason,
   RetrievalItem,
+  RetrievalResult,
+  PropagationReason,
   SeedReason,
-  StepResult,
   StructureReason,
 )
 
-from .decision import (
-  DecisionCandidate,
-  DecisionInput,
-  DecisionNode,
-  configured_decision_model,
-  decide,
-)
-from .ranking import completed, ranked, split_ref
-
-logger = logging.getLogger(__name__)
 PATH_TOLERANCE = 1e-15
 
 
@@ -70,7 +55,7 @@ class Edge:
 
 async def _edges(
   nodes: Sequence[int],
-  step: PropagateStep | ExpandStep,
+  step: ExpansionOptions,
   limit: int,
   disabled_contents: tuple[str, ...] = (),
 ) -> tuple[list[tuple[int, list[Edge]]], bool]:
@@ -103,7 +88,7 @@ async def _edges(
   return batch, overflow is not None
 
 
-async def expand(step: ExpandStep, seeds: dict[int, float]) -> StepResult:
+async def expand(step: ExpansionOptions, seeds: dict[int, float]) -> RetrievalResult:
   scores: dict[int, float] = {}
   reasons: dict[int, list[Reason]] = defaultdict(list)
   batch, limit_reached = await _edges(tuple(seeds), step, step.max_edges)
@@ -114,7 +99,7 @@ async def expand(step: ExpandStep, seeds: dict[int, float]) -> StepResult:
         continue
       scores[edge.neighbor] = max(scores.get(edge.neighbor, 0), score)
       evidence = reasons[edge.neighbor]
-      if len(evidence) < MAX_RETRIEVAL_REASONS:
+      if len(evidence) < MAX_GRAPH_REASONS:
         evidence.append(
           StructureReason(
             source=f"block:{node}", relation=edge.ref, direction=edge.direction
@@ -173,114 +158,6 @@ def best_path(paths: list[Path]) -> Path:
   )
 
 
-class _Similarity:
-  def __init__(self, step: PropagateStep) -> None:
-    self.query = step.query if step.similarity else None
-    self.profile = step.profile
-    self.missing = 0
-    self._reader: Callable[[tuple[int, ...]], Awaitable[dict[int, float]]] | None = None
-    self._attempted = False
-    self._cache: dict[int, float | None] = {}
-
-  async def read(self, edges: list[Edge]) -> dict[int, float]:
-    if self.query is None or not edges:
-      return {}
-    if not self._attempted:
-      self._attempted = True
-      try:
-        self._reader = await SemanticRetrievalManager.relation_similarity_reader(
-          self.query, self.profile
-        )
-      except Exception:
-        logger.warning(
-          "Relation similarity unavailable, using neutral factor", exc_info=True
-        )
-    ids = tuple(dict.fromkeys(edge.id for edge in edges if edge.id not in self._cache))
-    if ids:
-      try:
-        available = await self._reader(ids) if self._reader else {}
-      except Exception:
-        logger.warning(
-          "Relation similarities unavailable, using neutral factor", exc_info=True
-        )
-        available = {}
-      self._cache.update((identity, available.get(identity)) for identity in ids)
-    factors = {}
-    for edge in edges:
-      similarity = self._cache[edge.id]
-      if similarity is None:
-        self.missing += 1
-      else:
-        factors[edge.id] = (1 + similarity) / 2
-    return factors
-
-
-class _ModelDecisions:
-  def __init__(self, step: PropagateStep, model: int | None) -> None:
-    self.query = step.query if step.decision == "model" else None
-    self.model = model
-    self.budget = step.max_model_calls
-    self.calls = 0
-    self.used = False
-    self.fallback = self.query is not None and model is None
-
-  @property
-  def status(self) -> DecisionStatus:
-    if self.fallback:
-      return "rules_fallback"
-    return "model" if self.query is not None else "rules"
-
-  async def weights(self, node: int, edges: list[Edge]) -> dict[int, float] | None:
-    """None stops this node. An empty mapping applies the neutral model weights."""
-    if self.query is None or not edges:
-      return {}
-    if self.model is None or self.calls >= self.budget:
-      self.fallback = True
-      return {}
-    try:
-      request = await _decision_input(self.query, node, edges[:16])
-    except Exception:
-      logger.warning(
-        "Retrieval decision candidates unavailable, using rules", exc_info=True
-      )
-      self.fallback = True
-      return {}
-    result = await decide(self.model, request, self._count_dispatch)
-    if result is None:
-      self.fallback = True
-      return {}
-    self.used = True
-    if result.stop:
-      return None
-    return {split_ref(entry.relation)[1]: entry.weight for entry in result.weights}
-
-  def _count_dispatch(self) -> None:
-    self.calls += 1
-
-
-async def _decision_input(query: str, node: int, candidates: list[Edge]) -> DecisionInput:
-  identities = dict.fromkeys([node, *(edge.neighbor for edge in candidates)])
-  blocks, _ = await get_entity_records(identities.keys(), ())
-  nodes: dict[int, DecisionNode] = {}
-  for identity in identities:
-    ref = f"block:{identity}"
-    label = await ResolverManager.get(blocks[identity]).get_label()
-    nodes[identity] = DecisionNode(entity=ref, label=label or ref)
-  return DecisionInput(
-    query=query,
-    node=nodes[node],
-    candidates=[
-      DecisionCandidate(
-        relation=edge.ref,
-        content=edge.content,
-        direction=edge.direction,
-        neighbor=nodes[edge.neighbor],
-      )
-      for edge in candidates
-    ],
-  )
-
-
 class _Activation:
   def __init__(self, seeds: dict[int, float]) -> None:
     self.delta = seeds
@@ -292,14 +169,13 @@ class _Activation:
 
   def transmit(
     self,
-    step: PropagateStep,
+    step: PropagationOptions,
     node: int,
     edges: list[Edge],
     factors: dict[int, float],
-    weights: dict[int, float],
   ) -> None:
     for edge in edges:
-      factor = factors.get(edge.id, 1) * weights.get(edge.id, 1)
+      factor = factors.get(edge.id, 1)
       if factor == 0:
         continue
       weight = step.relation_weights.get(edge.content, 1)
@@ -325,7 +201,7 @@ class _Activation:
     self.delta, self.next_delta = self.next_delta, defaultdict(float)
     self.paths, self.next_paths = self.next_paths, defaultdict(list)
 
-  def items(self, seeds: dict[int, float], step: PropagateStep) -> list[RetrievalItem]:
+  def items(self, seeds: dict[int, float], step: PropagationOptions) -> list[RetrievalItem]:
     ranks = {node: rank for rank, node in enumerate(seeds, 1)}
     items = []
     for node, score in self.total.items():
@@ -340,10 +216,17 @@ class _Activation:
     return ranked(items)[: step.limit]
 
 
-async def propagate(step: PropagateStep, seeds: dict[int, float]) -> StepResult:
-  model = await configured_decision_model() if step.decision == "model" else None
-  decisions = _ModelDecisions(step, model)
-  similarity = _Similarity(step)
+type EdgeBatch = list[tuple[int, list[Edge]]]
+type WeightedEdges = tuple[int, list[Edge], dict[int, float]]
+type PropagationStrategy = Callable[[EdgeBatch], Awaitable[list[WeightedEdges]]]
+
+
+async def propagate(
+  step: PropagationOptions,
+  seeds: dict[int, float],
+  *,
+  strategy: PropagationStrategy | None = None,
+) -> RetrievalResult:
   state = _Activation(seeds)
   expansions = 0
   remaining = step.max_edges
@@ -360,18 +243,13 @@ async def propagate(step: PropagateStep, seeds: dict[int, float]) -> StepResult:
     if not nodes:
       break
     batch, limit_reached = await _edges(nodes, step, remaining, disabled_contents)
-    transmissions = []
-    for node, edges in batch:
-      remaining -= len(edges)
-      expansions += 1
-      weights = await decisions.weights(node, edges)
-      if weights is not None:
-        transmissions.append((node, edges, weights))
-    factors = await similarity.read(
-      [edge for _, edges, _ in transmissions for edge in edges]
+    remaining -= sum(len(edges) for _, edges in batch)
+    expansions += len(batch)
+    transmissions = (
+      await strategy(batch) if strategy else [(node, edges, {}) for node, edges in batch]
     )
-    for node, edges, weights in transmissions:
-      state.transmit(step, node, edges, factors, weights)
+    for node, edges, factors in transmissions:
+      state.transmit(step, node, edges, factors)
     try:
       state.advance()
     except ArithmeticError:
@@ -385,9 +263,4 @@ async def propagate(step: PropagateStep, seeds: dict[int, float]) -> StepResult:
     result.status = "limit_reached"
   elif failed:
     result.status = "failed"
-  result.decision = decisions.status
-  result.deterministic = not decisions.used
-  result.model_calls = decisions.calls
-  if step.similarity:
-    result.similarity_missing = similarity.missing
   return result

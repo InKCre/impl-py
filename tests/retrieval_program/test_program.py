@@ -11,14 +11,13 @@ from inkcre_core.business.retrieval_program import (
   InvalidRetrievalProgram,
   run_retrieval_program,
 )
-from inkcre_core.business.retrieval_program import graph
-from inkcre_core.business.retrieval_program import feature
-from inkcre_core.business.retrieval_program.ranking import fuse
+from inkcre_core.business.graph_retrieval import propagation as graph, semantic
+from inkcre_core.business import feature_retrieval as feature
+from inkcre_core.business.retrieval import fuse
 from inkcre_core.schemas.ai import AssistantMessage, ToolCall
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.retrieval_program import (
-  FeatureQuery,
-  PropagateStep,
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.retrieval import (
   RetrievalItem,
   SeedReason,
 )
@@ -137,34 +136,30 @@ def test_feature_projection_errors_use_public_codes_and_messages(
 )
 def test_invalid_decision_falls_back(output, monkeypatch):
   calls = _configure_model(monkeypatch, output)
-  result = asyncio.run(graph.propagate(_model_step(), {1: 1}))
+  result = asyncio.run(_run_model_program())
   assert calls == ["block:1", "block:2"]
-  assert result.decision == "rules_fallback"
+  assert result.steps[-1].decision == "rules_fallback"
   assert result.deterministic
-  assert result.model_calls == 2
   assert [item.score for item in result.items] == [0.5, 0.25]
 
 
-def test_model_budget_falls_back_only_after_actual_call(monkeypatch):
-  calls = _configure_model(
-    monkeypatch, {"weights": [{"relation": "relation:20", "weight": 0.5}], "stop": False}
-  )
-  result = asyncio.run(graph.propagate(_model_step(max_model_calls=1), {1: 1}))
-  assert calls == ["block:1"]
-  assert result.model_calls == 1
+def test_model_runs_for_every_expanded_node(monkeypatch):
+  calls = _configure_model(monkeypatch, {"weights": [], "stop": False})
+  result = asyncio.run(_run_model_program())
+  assert calls == ["block:1", "block:2"]
   assert not result.deterministic
-  assert result.decision == "rules_fallback"
-  assert [item.score for item in result.items] == [0.25, 0.125]
+  assert result.steps[-1].decision == "model"
+  assert [item.score for item in result.items] == [0.5, 0.25]
 
 
 @pytest.mark.parametrize("failure", ["read", "missing", "label", "dispatch"])
-def test_model_preparation_failure_leaves_budget_for_next_node(monkeypatch, failure):
+def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failure):
   calls = _configure_model(
     monkeypatch,
     {"weights": [{"relation": "relation:21", "weight": 0.5}], "stop": False},
   )
-  read_records = graph.get_entity_records
-  get_resolver = graph.ResolverManager.get
+  read_records = semantic.get_entity_records
+  get_resolver = semantic.ResolverManager.get
   chat = AIManager.chat
 
   async def records(nodes, relations):
@@ -189,13 +184,12 @@ def test_model_preparation_failure_leaves_budget_for_next_node(monkeypatch, fail
       raise RuntimeError("model target could not be loaded before dispatch")
     return await chat(model, messages, **kwargs)
 
-  monkeypatch.setattr(graph, "get_entity_records", records)
-  monkeypatch.setattr(graph.ResolverManager, "get", resolver)
+  monkeypatch.setattr(semantic, "get_entity_records", records)
+  monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", dispatch)
-  result = asyncio.run(graph.propagate(_model_step(max_model_calls=1), {1: 1}))
+  result = asyncio.run(_run_model_program())
   assert calls == ["block:2"]
-  assert result.model_calls == 1
-  assert result.decision == "rules_fallback"
+  assert result.steps[-1].decision == "rules_fallback"
   assert result.deterministic is False
   assert [(item.entity, item.score) for item in result.items] == [
     ("block:2", 0.5),
@@ -205,12 +199,11 @@ def test_model_preparation_failure_leaves_budget_for_next_node(monkeypatch, fail
 
 def test_model_stop_and_determinism(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": True})
-  result = asyncio.run(graph.propagate(_model_step(), {1: 1}))
+  result = asyncio.run(_run_model_program())
   assert calls == ["block:1"]
   assert result.status == "not_found"
-  assert result.decision == "model"
+  assert result.steps[-1].decision == "model"
   assert not result.deterministic
-  assert result.model_calls == 1
 
 
 def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkeypatch):
@@ -252,7 +245,7 @@ def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkey
   ]
   seed, propagation = result.steps
   assert seed.deterministic is None
-  assert propagation.decision == "model" and propagation.model_calls == 1
+  assert propagation.decision == "model"
   assert propagation.deterministic is False
   assert result.deterministic is False
   assert len(result.items) == 17
@@ -268,10 +261,9 @@ def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
     return [(node, []) for node in nodes], False
 
   monkeypatch.setattr(graph, "_edges", no_edges)
-  result = asyncio.run(graph.propagate(_model_step(), {1: 1}))
-  assert result.decision == "model"
+  result = asyncio.run(_run_model_program())
+  assert result.steps[-1].decision == "model"
   assert result.deterministic is True
-  assert result.model_calls == 0
   assert calls == []
 
 
@@ -289,23 +281,34 @@ def test_unavailable_model_uses_rules_even_at_zero_calls(
     incident = [graph.Edge(20, 2, "links", "out")] if has_edges else []
     return [(nodes[0], incident)], False
 
+  async def seed_records(nodes, relations):
+    return {1: object()}, {}
+
+  monkeypatch.setattr(retrieval_program, "get_entity_records", seed_records)
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(graph, "_edges", edges)
-  result = asyncio.run(graph.propagate(_model_step(depth=1), {1: 1}))
-  assert result.decision == "rules_fallback"
-  assert result.deterministic is True and result.model_calls == 0
+  result = asyncio.run(_run_model_program(depth=1))
+  assert result.steps[-1].decision == "rules_fallback"
+  assert result.deterministic is True
   assert [item.score for item in result.items] == ([0.5] if has_edges else [])
 
 
-def _model_step(**options):
-  return PropagateStep.model_validate(
+async def _run_model_program(**options):
+  return await run_retrieval_program(
     {
-      "id": "p",
-      "op": "propagate",
-      "from": "s",
-      "decision": "model",
-      "query": "q",
-      **options,
+      "version": 1,
+      "steps": [
+        {"id": "s", "op": "seed", "entities": ["block:1"]},
+        {
+          "id": "p",
+          "op": "propagate",
+          "from": "s",
+          "decision": "model",
+          "query": "q",
+          **options,
+        },
+      ],
+      "output": "p",
     }
   )
 
@@ -335,9 +338,8 @@ def _configure_model(monkeypatch, output, *, requests=None):
 
     return SimpleNamespace(get_label=label)
 
-  async def chat(model, messages, tools, tool_choice, *, on_dispatch):
+  async def chat(model, messages, tools, tool_choice):
     assert model == 9
-    on_dispatch()
     request = json.loads(messages[1].content[0].text)
     if requests is not None:
       requests.append(request)
@@ -350,10 +352,77 @@ def _configure_model(monkeypatch, output, *, requests=None):
       tool_calls=(ToolCall(id="decision", tool=tool_choice.tool, arguments=output),)
     )
 
-  monkeypatch.setattr(graph, "configured_decision_model", config)
+  monkeypatch.setattr(semantic, "configured_decision_model", config)
   monkeypatch.setattr(graph, "_edges", edges)
-  monkeypatch.setattr(graph, "get_entity_records", records)
+  monkeypatch.setattr(semantic, "get_entity_records", records)
   monkeypatch.setattr(retrieval_program, "get_entity_records", records)
-  monkeypatch.setattr(graph.ResolverManager, "get", resolver)
+  monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", chat)
   return calls
+
+
+def test_fuse_preserves_feature_evidence_and_ranks_graph_reasons(monkeypatch):
+  from inkcre_core.schemas.retrieval import FeatureReason, LexicalReasonEvidence
+
+  async def lexical(request):
+    offset = 10 if request.query == "first" else 20
+    return [
+      RetrievalItem(
+        entity="block:2",
+        score=0,
+        reasons=[
+          FeatureReason(
+            feature="lexical",
+            rank=1,
+            evidence=LexicalReasonEvidence(kind="text", entity=f"block:{offset + i}"),
+          )
+          for i in range(6)
+        ],
+      )
+    ]
+
+  async def records(nodes, relations):
+    return {node: object() for node in nodes}, {}
+
+  async def fanout(nodes, options, limit, disabled_contents=()):
+    return [
+      (node, [graph.Edge(edge, 2, "links", "out") for edge in range(10, 22)])
+      for node in nodes
+    ], False
+
+  monkeypatch.setattr(feature, "_lexical", lexical)
+  monkeypatch.setattr(retrieval_program, "get_entity_records", records)
+  monkeypatch.setattr(graph, "_edges", fanout)
+  steps = [
+    {"id": "s", "op": "seed", "entities": ["block:1"]},
+    {"id": "t", "op": "seed", "entities": ["block:2"]},
+    {"id": "first", "op": "feature", "features": ["lexical"], "query": "first"},
+    {"id": "second", "op": "feature", "features": ["lexical"], "query": "second"},
+    {"id": "x", "op": "expand", "from": "s"},
+    {"id": "weak", "op": "propagate", "from": "s", "depth": 1, "decay": 0.25},
+    {"id": "strong", "op": "propagate", "from": "s", "depth": 1, "decay": 1},
+    {"id": "out", "op": "fuse", "inputs": ["first", "x", "weak", "second", "strong", "t"]},
+  ]
+  result = asyncio.run(
+    run_retrieval_program({"version": 1, "steps": steps, "output": "out"})
+  )
+  (item,) = result.items
+  assert item.entity == "block:2"
+  assert [reason.kind for reason in item.reasons] == [
+    "seed",
+    *["feature"] * 12,
+    *["propagation"] * 2,
+    *["structure"] * 6,
+  ]
+  evidence_entities = []
+  for reason in item.reasons:
+    if reason.kind == "feature":
+      assert reason.evidence is not None
+      evidence_entities.append(reason.evidence.entity)
+  assert evidence_entities == [f"block:{i}" for i in (*range(10, 16), *range(20, 26))]
+  assert [
+    reason.contribution for reason in item.reasons if reason.kind == "propagation"
+  ] == [1 / 12, 0.25 / 12]
+  assert [reason.relation for reason in item.reasons if reason.kind == "structure"] == [
+    f"relation:{i}" for i in range(10, 16)
+  ]
