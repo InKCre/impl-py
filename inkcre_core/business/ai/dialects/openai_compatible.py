@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 import pydantic
 from openai import AsyncOpenAI
 from openai.types.chat import (
+  ChatCompletionAssistantMessageParam,
   ChatCompletionMessage,
   ChatCompletionMessageParam,
   ChatCompletionToolChoiceOptionParam,
@@ -187,27 +188,27 @@ class OpenAICompatibleDialect(AIDialectAdapter):
           )
         )
       elif message.type == "assistant":
-        result.append(
-          {
-            "role": "assistant",
-            "content": message.content,
-            "tool_calls": [
-              {
-                "id": call.id,
-                "type": "function",
-                "function": {
-                  "name": call.tool,
-                  "arguments": json.dumps(
-                    call.arguments,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                  ),
-                },
-              }
-              for call in message.tool_calls
-            ],
-          }
-        )
+        assistant: ChatCompletionAssistantMessageParam = {
+          "role": "assistant",
+          "content": message.content,
+        }
+        if message.tool_calls:
+          assistant["tool_calls"] = [
+            {
+              "id": call.id,
+              "type": "function",
+              "function": {
+                "name": call.tool,
+                "arguments": json.dumps(
+                  call.arguments,
+                  separators=(",", ":"),
+                  sort_keys=True,
+                ),
+              },
+            }
+            for call in message.tool_calls
+          ]
+        result.append(assistant)
       elif message.type == "tool_result":
         result.extend(
           {
