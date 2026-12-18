@@ -107,14 +107,23 @@ def validate_session_tree(
         f"Session entry {entry.id!r} references missing parent {entry.parent_id!r}"
       )
 
+  state: dict[str, int] = {}
   for entry in entries:
-    visited: set[str] = set()
+    if state.get(entry.id, 0) == 2:
+      continue
+    trail: list[str] = []
     cursor: SessionEntry | None = entry
     while cursor is not None:
-      if cursor.id in visited:
+      status = state.get(cursor.id, 0)
+      if status == 1:
         raise ValueError(f"Cycle detected in session tree at {cursor.id!r}")
-      visited.add(cursor.id)
+      if status == 2:
+        break
+      state[cursor.id] = 1
+      trail.append(cursor.id)
       cursor = by_id[cursor.parent_id] if cursor.parent_id is not None else None
+    for visited_id in trail:
+      state[visited_id] = 2
 
   resolved_leaf = entries[-1].id if leaf_id is None else leaf_id
   if resolved_leaf not in by_id:
@@ -125,15 +134,34 @@ def validate_session_tree(
 def get_branch(
   entries: Sequence[SessionEntry], leaf_id: str | None
 ) -> tuple[SessionEntry, ...]:
-  resolved_leaf = validate_session_tree(entries, leaf_id)
-  if resolved_leaf is None:
+  if not entries:
+    if leaf_id is not None:
+      raise ValueError(f"Session leaf_id {leaf_id!r} does not exist in empty tree")
     return ()
-  by_id = {entry.id: entry for entry in entries}
+  by_id: dict[str, SessionEntry] = {}
+  for entry in entries:
+    if entry.id in by_id:
+      raise ValueError(f"Duplicate session entry ID: {entry.id!r}")
+    by_id[entry.id] = entry
+  resolved_leaf = entries[-1].id if leaf_id is None else leaf_id
+  if resolved_leaf not in by_id:
+    raise ValueError(f"Session leaf_id {resolved_leaf!r} does not exist")
   chain: list[SessionEntry] = []
+  visited: set[str] = set()
   cursor: SessionEntry | None = by_id[resolved_leaf]
   while cursor is not None:
+    if cursor.id in visited:
+      raise ValueError(f"Cycle detected in session tree at {cursor.id!r}")
+    visited.add(cursor.id)
     chain.append(cursor)
-    cursor = by_id[cursor.parent_id] if cursor.parent_id is not None else None
+    if cursor.parent_id is None:
+      cursor = None
+    elif cursor.parent_id not in by_id:
+      raise ValueError(
+        f"Session entry {cursor.id!r} references missing parent {cursor.parent_id!r}"
+      )
+    else:
+      cursor = by_id[cursor.parent_id]
   chain.reverse()
   return tuple(chain)
 
