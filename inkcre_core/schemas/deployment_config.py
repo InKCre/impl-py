@@ -23,10 +23,11 @@ class DeploymentConfigModel(sqlmodel.SQLModel, table=True):
     sa_column=sqlalchemy.Column("schema", sqlalchemy.Text, nullable=False)
   )
   value: dict[str, typing.Any] = sqlmodel.Field(
+    repr=False,
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.JSONB,
       nullable=False,
-    )
+    ),
   )
   created_at: datetime.datetime = sqlmodel.Field(
     default=None,
@@ -52,7 +53,7 @@ class DeploymentConfigReplaceForm(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(populate_by_name=True)
 
   schema_id: DeploymentConfigSchemaID = pydantic.Field(alias="schema")
-  value: dict[str, typing.Any]
+  value: dict[str, typing.Any] = pydantic.Field(repr=False)
 
 
 class DeploymentConfigView(pydantic.BaseModel):
@@ -62,6 +63,6 @@ class DeploymentConfigView(pydantic.BaseModel):
 
   key: DeploymentConfigKey
   schema_id: DeploymentConfigSchemaID = pydantic.Field(alias="schema")
-  value: dict[str, typing.Any]
+  value: dict[str, typing.Any] = pydantic.Field(repr=False)
   created_at: datetime.datetime
   updated_at: datetime.datetime

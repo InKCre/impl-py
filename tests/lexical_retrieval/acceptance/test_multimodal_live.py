@@ -36,7 +36,12 @@ from inkcre_core.business.organization_media import (
 )
 from tests.database import TestSession
 from inkcre_core.schemas import AgentDefinitionModel
-from inkcre_core.schemas.ai import AIModelModel, AIProviderModel, ChatCapability
+from inkcre_core.schemas.ai import (
+  AIModelModel,
+  AIProviderModel,
+  ChatCapability,
+  OCRCapability,
+)
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
@@ -159,6 +164,7 @@ def test_real_multimodal_materialization_interpretation_and_recall(
             output_modalities=("text",),
             features=("tool_calling",),
           ),
+          OCRCapability(input_modalities=("image",), output_modalities=("text",)),
         ),
       )
       db.add(model)
@@ -229,6 +235,10 @@ def test_real_multimodal_materialization_interpretation_and_recall(
     )
     assert image.id is not None and audio.id is not None and video.id is not None
 
+    shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    assert shallow.failed == shallow.unavailable == 0
+    assert async_runner.run(_related(video.id, "subtitle")) is None
+
     first = async_runner.run(
       LexicalRetrievalManager.maintain(
         LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
@@ -238,7 +248,7 @@ def test_real_multimodal_materialization_interpretation_and_recall(
     image_text = async_runner.run(_related(image.id, "text"))
     audio_transcript = async_runner.run(_related(audio.id, "transcript"))
     video_subtitle = async_runner.run(_related(video.id, "subtitle"))
-    video_transcript = async_runner.run(_related(video.id, "transcript"))
+    assert async_runner.run(_related(video.id, "transcript")) is None
     video_text = async_runner.run(_related(video.id, "text"))
     assert all(
       block is not None
@@ -246,7 +256,6 @@ def test_real_multimodal_materialization_interpretation_and_recall(
         image_text,
         audio_transcript,
         video_subtitle,
-        video_transcript,
         video_text,
       )
     )
@@ -264,7 +273,9 @@ def test_real_multimodal_materialization_interpretation_and_recall(
     )
 
     image_recall = async_runner.run(LexicalRetrievalManager.retrieve_local("nasa.gov/gpm"))
-    assert image_recall.matches[0].block.id == typing.cast(BlockModel, image_text).id
+    image_recall_ids = {match.block.id for match in image_recall.matches}
+    assert typing.cast(BlockModel, image_text).id in image_recall_ids
+    assert typing.cast(BlockModel, video_text).id in image_recall_ids
     spoken_recall = async_runner.run(LexicalRetrievalManager.retrieve_local("Tanegashima"))
     assert typing.cast(BlockModel, audio_transcript).id in {
       match.block.id for match in spoken_recall.matches
@@ -276,7 +287,6 @@ def test_real_multimodal_materialization_interpretation_and_recall(
         image_text,
         audio_transcript,
         video_subtitle,
-        video_transcript,
         video_text,
       )
     }
@@ -286,7 +296,6 @@ def test_real_multimodal_materialization_interpretation_and_recall(
       typing.cast(BlockModel, async_runner.run(_related(image.id, "text"))).id,
       typing.cast(BlockModel, async_runner.run(_related(audio.id, "transcript"))).id,
       typing.cast(BlockModel, async_runner.run(_related(video.id, "subtitle"))).id,
-      typing.cast(BlockModel, async_runner.run(_related(video.id, "transcript"))).id,
       typing.cast(BlockModel, async_runner.run(_related(video.id, "text"))).id,
     }
 
