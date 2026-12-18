@@ -4857,6 +4857,18 @@
             "type": "array",
             "title": "Features",
             "default": []
+          },
+          "context_window_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1024.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Window Tokens"
           }
         },
         "additionalProperties": false,
