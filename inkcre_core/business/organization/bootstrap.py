@@ -9,6 +9,7 @@ def register_core_organization_behaviors() -> None:
   from .rumination import RuminationBehaviorResolver
   from .supersession import SupersessionBehaviorResolver
   from .synthesis import SynthesisBehaviorResolver
+  from .media_interpretation import MediaInterpretationBehaviorResolver
 
   for resolver_class in (
     RuminationBehaviorResolver,
@@ -18,5 +19,6 @@ def register_core_organization_behaviors() -> None:
     SynthesisBehaviorResolver,
     ExistingReferentAnchoringBehaviorResolver,
     DuplicateAssertionBehaviorResolver,
+    MediaInterpretationBehaviorResolver,
   ):
     ResolverManager.register_resolver(resolver_class)

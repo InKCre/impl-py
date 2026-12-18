@@ -1,7 +1,11 @@
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.job import JobHandler
 from inkcre_core.schemas.job import JobModel
-from inkcre_core.schemas.organization import RuminationRequest
+from inkcre_core.schemas.organization import (
+  MediaInterpretationJobParameters,
+  MediaInterpretationRequest,
+  RuminationRequest,
+)
 from inkcre_core.schemas.organization_behavior import AutomaticOrganizationJobParameters
 
 from ._shared import Exploration
@@ -12,6 +16,7 @@ from .refinement import RefinementBehaviorResolver
 from .rumination import RuminationBehaviorResolver
 from .supersession import SupersessionBehaviorResolver
 from .synthesis import SynthesisBehaviorResolver
+from .media_interpretation import MediaInterpretationBehaviorResolver
 
 RUMINATION_JOB_TYPE = contracts.RUMINATION.id
 EXPLICIT_RUMINATION_JOB_TYPE = contracts.EXPLICIT_RUMINATION.id
@@ -21,6 +26,8 @@ EVIDENCE_STANCE_JOB_TYPE = contracts.EVIDENCE_STANCE.id
 SYNTHESIS_JOB_TYPE = contracts.SYNTHESIS.id
 REFERENT_ANCHORING_JOB_TYPE = contracts.REFERENT_ANCHORING.id
 DUPLICATE_ASSERTION_JOB_TYPE = contracts.DUPLICATE_ASSERTION.id
+EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE = contracts.EXPLICIT_MEDIA_INTERPRETATION.id
+MEDIA_INTERPRETATION_JOB_TYPE = contracts.MEDIA_INTERPRETATION.id
 
 
 class ExplicitRuminationJobHandler(
@@ -35,6 +42,21 @@ class ExplicitRuminationJobHandler(
   async def handle(cls, job: JobModel, parameters: RuminationRequest) -> None:
     del job
     await RuminationBehaviorResolver.ruminate_local(parameters.block)
+
+
+class ExplicitMediaInterpretationJobHandler(
+  JobHandler[MediaInterpretationRequest], job_type=contracts.EXPLICIT_MEDIA_INTERPRETATION
+):
+  @classmethod
+  async def can_handle(cls, parameters: MediaInterpretationRequest) -> bool:
+    return await MediaInterpretationBehaviorResolver.can_handle_block(parameters.block)
+
+  @classmethod
+  async def handle(cls, job: JobModel, parameters: MediaInterpretationRequest) -> None:
+    del job
+    await MediaInterpretationBehaviorResolver.interpret_local(
+      parameters.block, recompute=parameters.recompute
+    )
 
 
 _AutomaticJob = JobHandler[AutomaticOrganizationJobParameters]
@@ -86,3 +108,20 @@ class DuplicateAssertionJobHandler(
   _Automatic, _AutomaticJob, job_type=contracts.DUPLICATE_ASSERTION
 ):
   behavior = DuplicateAssertionBehaviorResolver
+
+
+class MediaInterpretationJobHandler(
+  JobHandler[MediaInterpretationJobParameters], job_type=contracts.MEDIA_INTERPRETATION
+):
+  @classmethod
+  async def can_handle(cls, parameters: MediaInterpretationJobParameters) -> bool:
+    del parameters
+    return await MediaInterpretationBehaviorResolver.can_handle_automatic()
+
+  @classmethod
+  async def handle(
+    cls, job: JobModel, parameters: MediaInterpretationJobParameters
+  ) -> None:
+    del parameters
+    report = await MediaInterpretationBehaviorResolver.interpret_missing_media()
+    job.state = report.model_dump(mode="json")

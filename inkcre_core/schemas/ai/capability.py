@@ -3,7 +3,9 @@ import typing
 import pydantic
 
 
-AICapabilityType: typing.TypeAlias = typing.Literal["embedding", "chat"]
+AICapabilityType: typing.TypeAlias = typing.Literal[
+  "embedding", "chat", "transcription", "ocr"
+]
 AIModality: typing.TypeAlias = str
 AIFeature: typing.TypeAlias = str
 
@@ -49,8 +51,16 @@ class ChatCapability(AICapability):
   context_window_tokens: int | None = pydantic.Field(default=None, ge=1_024)
 
 
+class TranscriptionCapability(AICapability):
+  type: typing.Literal["transcription"] = "transcription"
+
+
+class OCRCapability(AICapability):
+  type: typing.Literal["ocr"] = "ocr"
+
+
 AIModelCapability: typing.TypeAlias = typing.Annotated[
-  EmbeddingCapability | ChatCapability,
+  EmbeddingCapability | ChatCapability | TranscriptionCapability | OCRCapability,
   pydantic.Field(discriminator="type"),
 ]
 
