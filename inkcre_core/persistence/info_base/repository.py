@@ -214,12 +214,15 @@ def _publication_member_projection(  # noqa: PLR0913
   )
 
 
-def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
-  return sqlalchemy.exists(
-    sqlmodel.select(RelationModel.id).where(
-      RelationModel.from_ == BlockModel.id, RelationModel.content == content
-    )
+def _has_outgoing(
+  content: str, *, target: BlockID | None = None
+) -> sqlalchemy.ColumnElement[bool]:
+  statement = sqlmodel.select(RelationModel.id).where(
+    RelationModel.from_ == BlockModel.id, RelationModel.content == content
   )
+  if target is not None:
+    statement = statement.where(RelationModel.to_ == target)
+  return sqlalchemy.exists(statement)
 
 
 class BlockRepository(Repository):
@@ -543,18 +546,21 @@ class BlockRepository(Repository):
     return tuple(await self._session.scalars(statement))
 
   async def without_outgoing_relation(
-    self, resolvers: typing.Collection[str], content: str, *, limit: int | None
+    self,
+    resolvers: typing.Collection[str],
+    content: str,
+    *,
+    limit: int | None,
+    prefer_outgoing_to: tuple[str, BlockID] | None = None,
   ) -> tuple[BlockModel, ...]:
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(BlockModel)
-        .where(
-          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
-        )
-        .order_by(sqlmodel.col(BlockModel.id))
-        .limit(limit)
-      )
+    statement = sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
     )
+    if prefer_outgoing_to is not None:
+      relation, target = prefer_outgoing_to
+      statement = statement.order_by(_has_outgoing(relation, target=target).desc())
+    statement = statement.order_by(sqlmodel.col(BlockModel.id)).limit(limit)
+    return tuple(await self._session.scalars(statement))
 
 
 class RelationRepository(Repository):
