@@ -254,14 +254,15 @@ class Thread:
     self._state_op_active = True
     try:
       old_branch = get_branch(self._state.entries, self._state.leaf_id)
-      self._state = await self._persistence.set_leaf(self.id, entry_id)
-      new_branch = get_branch(self._state.entries, self._state.leaf_id)
+      new_branch = get_branch(self._state.entries, entry_id)
       if not summarize_abandoned:
+        self._state = await self._persistence.set_leaf(self.id, entry_id)
         return self._state.leaf_id
 
       new_ids = {entry.id for entry in new_branch}
       abandoned = tuple(entry for entry in old_branch if entry.id not in new_ids)
       if not abandoned:
+        self._state = await self._persistence.set_leaf(self.id, entry_id)
         return self._state.leaf_id
 
       summary = await summarize_branch(
@@ -889,41 +890,43 @@ class Thread:
     try:
       tool_input = tool.input_model.model_validate(effective_call.arguments)
     except pydantic.ValidationError as error:
-      return ToolResult(
-        tool_call_id=effective_call.id,
-        content=typing.cast(JSONValue, json.loads(error.json())),
-        is_error=True,
-      ), None
-
-    try:
-      content = tool.handler(tool_input)
-      if inspect.isawaitable(content):
-        content = await content
-      result = ToolResult(tool_call_id=effective_call.id, content=content)
-    except ToolExecutionError as error:
       result = ToolResult(
         tool_call_id=effective_call.id,
-        content=error.content,
+        content=typing.cast(JSONValue, json.loads(error.json(include_input=False))),
         is_error=True,
       )
-    except Exception as error:
-      await trace(
-        "agent.tool.exception",
-        self.id,
-        turn=self._turn_index,
-        call=self._model_calls,
-        tool_call_id=effective_call.id,
-        tool=effective_call.tool,
-        error_type=type(error).__name__,
-        error=str(error),
-        traceback=traceback.format_exc(),
-      )
-      logger.exception("Unexpected Agent Tool failure", extra={"tool": effective_call.tool})
-      result = ToolResult(
-        tool_call_id=effective_call.id,
-        content={"error": "tool_execution_failed"},
-        is_error=True,
-      )
+    else:
+      try:
+        content = tool.handler(tool_input)
+        if inspect.isawaitable(content):
+          content = await content
+        result = ToolResult(tool_call_id=effective_call.id, content=content)
+      except ToolExecutionError as error:
+        result = ToolResult(
+          tool_call_id=effective_call.id,
+          content=error.content,
+          is_error=True,
+        )
+      except Exception as error:
+        await trace(
+          "agent.tool.exception",
+          self.id,
+          turn=self._turn_index,
+          call=self._model_calls,
+          tool_call_id=effective_call.id,
+          tool=effective_call.tool,
+          error_type=type(error).__name__,
+          error=str(error),
+          traceback=traceback.format_exc(),
+        )
+        logger.exception(
+          "Unexpected Agent Tool failure", extra={"tool": effective_call.tool}
+        )
+        result = ToolResult(
+          tool_call_id=effective_call.id,
+          content={"error": "tool_execution_failed"},
+          is_error=True,
+        )
 
     for extension in self._runtime.extensions:
       pending = extension.after_tool_call(self, effective_call, result)

@@ -859,3 +859,103 @@ def test_empty_later_summary_aborts_compaction_without_persisting(
     assert thread.entries == snapshot.entries
 
   async_runner.run(scenario())
+
+
+def test_branch_summary_failure_preserves_leaf_and_allows_retry(monkeypatch, async_runner):
+  backend = InMemoryThreadPersistenceBackend()
+  should_fail = True
+
+  async def chat(cls, model, messages, tools, tool_choice):
+    nonlocal should_fail
+    if should_fail:
+      should_fail = False
+      raise RuntimeError("summary model unavailable")
+    return AssistantMessage(content="Recovered abandoned branch summary.")
+
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+
+  async def scenario():
+    thread = await _make_thread((), backend=backend)
+    await backend.append(
+      thread.id,
+      (_user("root"), AssistantMessage(content="a1"), _user("abandoned")),
+    )
+    await thread.refresh()
+    root_user_id = thread.entries[1].id
+    original_leaf = thread.leaf_id
+
+    with pytest.raises(RuntimeError, match="summary model unavailable"):
+      await thread.branch(root_user_id, summarize_abandoned=True)
+
+    assert thread.leaf_id == original_leaf
+    assert (await backend.read(thread.id)).leaf_id == original_leaf
+
+    new_leaf = await thread.branch(root_user_id, summarize_abandoned=True)
+    assert new_leaf != root_user_id
+    assert any(
+      isinstance(entry, BranchSummaryEntry)
+      and entry.summary == "Recovered abandoned branch summary."
+      for entry in thread.get_branch()
+    )
+
+  async_runner.run(scenario())
+
+
+def test_json_line_count_and_validation_error_omits_input(monkeypatch, async_runner):
+  from inkcre_core.business.agent.truncation import (
+    serialize_tool_content,
+    truncate_tool_result,
+  )
+
+  serialized, total_lines, is_json = serialize_tool_content(["a\nb", "c\nd"])
+  assert is_json and total_lines == 6
+  truncated_result, record = truncate_tool_result(
+    "list_tool",
+    ToolResult(tool_call_id="c1", content=["a\nb", "c\nd"]),
+    lambda: "out_1",
+    ToolOutputTruncationConfig(max_chars=1_000, max_lines=4),
+  )
+  assert record is not None and record.total_lines == 6
+  assert isinstance(truncated_result.content, dict)
+  assert truncated_result.content["truncated"] is True
+
+  class _StrictInput(pydantic.BaseModel):
+    a: str
+    b: str
+
+  async def handler(input: pydantic.BaseModel) -> bool:
+    assert isinstance(input, _StrictInput)
+    return bool(input.a + input.b)
+
+  tool = BoundAgentTool(
+    definition=FunctionTool(
+      id="strict", description="strict", input_schema=_StrictInput.model_json_schema()
+    ),
+    input_model=_StrictInput,
+    handler=handler,
+  )
+
+  step = 0
+  seen_error: list[ToolResult] = []
+
+  async def chat(cls, model, messages, tools, tool_choice):
+    nonlocal step
+    step += 1
+    if step == 1:
+      return AssistantMessage(
+        tool_calls=(ToolCall(id="bad", tool="strict", arguments={"extra": "X" * 3_000}),)
+      )
+    assert isinstance(messages[-1], ToolResultMessage)
+    seen_error.extend(messages[-1].results)
+    return AssistantMessage(content="done")
+
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+
+  async def scenario():
+    thread = await _make_thread((tool,))
+    assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
+    assert len(seen_error) == 1 and seen_error[0].is_error
+    rendered = json.dumps(seen_error[0].content)
+    assert "X" * 100 not in rendered
+
+  async_runner.run(scenario())

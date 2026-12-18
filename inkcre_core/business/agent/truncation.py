@@ -73,21 +73,11 @@ def _line_break_ends(text: str, *, is_json: bool) -> list[int]:
   return ends
 
 
-def _embedded_text_lines(value: JSONValue) -> int:
-  if isinstance(value, str):
-    return value.count("\n") + 1
-  if isinstance(value, list):
-    return sum(_embedded_text_lines(item) for item in value)
-  if isinstance(value, dict):
-    return sum(_embedded_text_lines(item) for item in value.values())
-  return 0
-
-
 def serialize_tool_content(content: JSONValue) -> tuple[str, int, bool]:
   if isinstance(content, str):
-    return content, content.count("\n") + 1, False
+    return content, len(_line_break_ends(content, is_json=False)) + 1, False
   serialized = json.dumps(content, ensure_ascii=False, indent=2)
-  total_lines = max(serialized.count("\n") + 1, _embedded_text_lines(content))
+  total_lines = len(_line_break_ends(serialized, is_json=True)) + 1
   return serialized, total_lines, True
 
 
