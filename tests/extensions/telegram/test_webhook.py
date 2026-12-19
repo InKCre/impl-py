@@ -272,7 +272,8 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot):
 
 
 @pytest.mark.database
-def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot):
+@pytest.mark.parametrize("migrated", [False, True])
+def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot, migrated):
   async def scenario():
     source_id = await _new_source({**WEBHOOK_SETUP, "download_attachments": True})
     url = f"/telegram/webhook?source_id={source_id}"
@@ -296,13 +297,22 @@ def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot):
     assert content.file_metadata.media_type == "text/plain"
     assert bot.requested_files == ["file"]
 
+    file = {"file_id": "file", "file_unique_id": "legacy"}
+    if migrated:
+      payload = dict(
+        file,
+        message_id=None,
+        date=None,
+        has_media=True,
+        media_type="document",
+        pending_file={"filename": "legacy.txt"},
+      )
+    else:
+      payload = dict(file, kind="document", filename="legacy.txt")
     legacy = seed_block(
       BlockForm(
-        resolver=ATTACHMENT_RESOLVER,
-        content=(
-          '{"kind":"document","file_id":"file","file_unique_id":"legacy",'
-          '"filename":"legacy.txt"}'
-        ),
+        resolver=MESSAGE_RESOLVER if migrated else ATTACHMENT_RESOLVER,
+        content=json.dumps(payload),
       )
     )
     assert legacy.id is not None
@@ -318,6 +328,14 @@ def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot):
     assert success.status_code == 200, success.text
     assert success.json()["file_metadata"]["filename"] == "legacy.txt"
     assert bot.requested_files == ["file", "file", "file"]
+    if migrated:
+      root = read_block(legacy.id)
+      assert root is not None
+      saved = TelegramMessage.model_validate_json(root.content)
+      assert saved.message_id is None and saved.date is None
+      assert saved.file_unique_id == "legacy" and saved.pending_file is None
+      assert len(read_relations(legacy.id, content="content")) == 1
+      assert len(read_relations(legacy.id, content=SOURCE_RELATION)) == 1
 
   async_runner.run(scenario())
 

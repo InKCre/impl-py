@@ -94,7 +94,12 @@ class TelegramMessageResolver(
     message = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label(
       "telegram message",
-      message.text or message.caption or message.audio_title or str(message.message_id),
+      message.text
+      or message.caption
+      or message.audio_title
+      or (
+        str(message.message_id) if message.message_id is not None else message.media_type
+      ),
       first_line=True,
     )
 

@@ -18,8 +18,10 @@ class TelegramPendingFile(pydantic.BaseModel):
 class TelegramMessage(pydantic.BaseModel):
   """Telegram message data, including the published 0.1.0 shape."""
 
-  message_id: int
-  date: datetime.datetime
+  # Imported attachment-only records have no original message identity.
+  # Require explicit nulls so new producers cannot silently omit these fields.
+  message_id: int | None
+  date: datetime.datetime | None
   text: str | None = None
   caption: str | None = None
   reply_to_message_id: int | None = None
