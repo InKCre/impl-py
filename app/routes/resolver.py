@@ -34,11 +34,10 @@ def list_resolvers(
 
 
 def _methods(resolver_id: str, limit: int | None, cursor: str | None) -> dict:
-  if resolver_id not in ResolverManager.RESOLVER_CLS:
+  table = ResolverManager.method_table(resolver_id)
+  if table is None:
     raise fastapi.HTTPException(404, f"Resolver {resolver_id!r} not registered")
-  methods, after = name_page(
-    ResolverManager.get_method_contracts(resolver_id), limit, cursor, lambda item: item.name
-  )
+  methods, after = name_page(table.values(), limit, cursor, lambda item: item.name)
   return {
     "resolver": resolver_id,
     "methods": [item.describe() for item in methods],

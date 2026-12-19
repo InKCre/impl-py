@@ -142,25 +142,22 @@ async def _invoke(
 ) -> dict[str, JSONValue]:
   if block is None:
     return {"error": "not_found"}
-  if block.resolver not in ResolverManager.RESOLVER_CLS:
+  methods = ResolverManager.method_table(block.resolver)
+  if methods is None:
     return {
       "error": "resolver_unavailable",
       "message": f"Resolver {block.resolver!r} is not registered.",
     }
-  contract = ResolverManager.get_method_contract(block.resolver, call.method)
+  contract = methods.get(call.method)
   if contract is None:
     return {
       "error": "method_unavailable",
       "message": "Method does not exist; use describe for available method contracts.",
-      "available_methods": [
-        item.name for item in ResolverManager.get_method_contracts(block.resolver)
-      ],
+      "available_methods": list[JSONValue](methods),
     }
   try:
     # Repeated calls share one read, never a mutable Block or its hydration cache.
-    value = await ResolverManager.invoke_method(
-      BlockModel.model_validate(block), call.method, call.arguments
-    )
+    value = await contract.invoke(BlockModel.model_validate(block), call.arguments)
     projected = project_json(value)
   except pydantic.ValidationError as error:
     return {

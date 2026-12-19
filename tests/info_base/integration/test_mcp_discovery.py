@@ -20,7 +20,11 @@ from sqlalchemy.pool import NullPool
 from app.business.sink.mcp import MCPSink
 from app.database_contract.connection import normalized_database_url
 from inkcre_core import Core
-from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
+from inkcre_core.business.info_base.resolver import (
+  ResolverManager,
+  UnknownResolverMethodError,
+  register_core_resolvers,
+)
 from inkcre_core.business.info_base.resolver.text import TextResolver
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.source import SourceBase, SourceManager
@@ -123,6 +127,9 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             def read_local(self) -> str:
               self._block.content += "!"
               return self._block.content
+
+            def read_broken(self) -> str:
+              raise UnknownResolverMethodError("missing nested read")
 
           class Config(pydantic.BaseModel):
             token: str
@@ -314,6 +321,11 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
           assert first["result"] == last["result"] == "Readable evidence!"
           assert missing["error"]["code"] == "not_found"
           assert invalid["error"]["code"] == "invalid_arguments"
+          # Failure inside a local method must never trigger external discovery.
+          broken = await call(
+            "invoke_resolver_methods", calls=[{"block": 1, "method": "read_broken"}]
+          )
+          assert broken["results"][0]["error"]["code"] == "failed"
           statements.clear()
           searches = await call(
             "query",

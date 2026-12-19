@@ -274,9 +274,12 @@ async def _read_batch(reads: tuple[Read, ...]) -> CallToolResult:
       if isinstance(read, ResolverMethodCall):
         # Each invocation owns its Block and hydration cache, even for repeated IDs.
         block = BlockModel.model_validate(block)
-        if ResolverManager.get_method_contract(block.resolver, read.method) is None:
+        method = ResolverManager.get_method_contract(block.resolver, read.method)
+        if method is None:
           return {**ref, **await _external_read(block, read, len(reads))}, []
-      value = await read_value(block, read)
+        value = await method.invoke(block, read.arguments)
+      else:
+        value = await read_value(block, read)
       projected, content, uri = _content_delivery(value, read)
       if isinstance(read, BlockRead):
         ref.update(resolver=block.resolver, storage=block.storage, content=projected)
@@ -738,7 +741,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
             )
       results = []
       for resolver, resolver_blocks in grouped.items():
-        if resolver not in ResolverManager.RESOLVER_CLS:
+        methods = ResolverManager.method_table(resolver)
+        if methods is None:
           errors.append(
             {"resolver": resolver, **_error("unavailable", "Resolver is not registered")}
           )
@@ -747,9 +751,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           {
             "resolver": resolver,
             **({"blocks": resolver_blocks} if blocks else {}),
-            "methods": [
-              method.describe() for method in ResolverManager.get_method_contracts(resolver)
-            ],
+            "methods": [method.describe() for method in methods.values()],
           }
         )
       payload: dict[str, object] = {"results": results, "errors": errors}

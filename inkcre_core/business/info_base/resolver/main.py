@@ -6,6 +6,7 @@ from functools import cached_property
 import inspect
 import json
 from threading import RLock
+from types import MappingProxyType
 import typing
 from typing import Optional as Opt
 from weakref import WeakSet, WeakValueDictionary, ref
@@ -87,14 +88,32 @@ class ExternalResolverMethod(ResolverMethodContract):
 
 @dataclass(frozen=True)
 class _BoundRead(ResolverMethodContract):
-  title: str
+  owner: type["Resolver"]
   declaration: ResolverMethodContract
+
+  @property
+  def title(self) -> str:
+    return f"{self.owner.__name__}_{self.name}_Arguments"
 
   @property
   def input_schema(self) -> dict[str, pydantic.JsonValue]:
     schema = self.declaration.input_schema
     schema["title"] = self.title
     return schema
+
+  async def invoke(self, block: BlockModel, arguments: Mapping[str, object]) -> object:
+    resolver = self.owner(block)
+    try:
+      validated = self.input_model.model_validate(arguments)
+    except pydantic.ValidationError as error:
+      raise ResolverMethodInputError.from_exception_data(
+        self.title,
+        typing.cast(typing.Any, error.errors(include_url=False)),
+      ) from error
+    value = getattr(resolver, self.name)(
+      **{field: getattr(validated, field) for field in self.input_model.model_fields}
+    )
+    return await value if inspect.isawaitable(value) else value
 
 
 # Neither the key nor the value should keep an unloaded extension alive.
@@ -121,11 +140,10 @@ def _read_contract(
 ) -> _BoundRead:
   key = ref(function), name
   declaration = _declarations.get(key)
-  title = f"{owner.__name__}_{name}_Arguments"
   if declaration is None:
     declaration = _declarations[key] = _declare(owner, name, function)
   return _BoundRead(
-    name, declaration.description, declaration.input_model, title, declaration
+    name, declaration.description, declaration.input_model, owner, declaration
   )
 
 
@@ -210,12 +228,18 @@ class ResolverManager:
     raise UnknownDraftResolverError(resolver)
 
   @classmethod
+  def method_table(cls, resolver: ResolverType) -> Mapping[str, _BoundRead] | None:
+    """An empty method table is distinct from an unregistered Resolver."""
+    owner = cls.RESOLVER_CLS.get(resolver)
+    return owner._methods() if owner is not None else None
+
+  @classmethod
   def get_method_contracts(
     cls, resolver: ResolverType
   ) -> tuple[ResolverMethodContract, ...]:
     """List typed public reads in method name order."""
-    owner = cls.RESOLVER_CLS.get(resolver)
-    return tuple(owner._methods().values()) if owner is not None else ()
+    methods = cls.method_table(resolver)
+    return tuple(methods.values()) if methods is not None else ()
 
   @classmethod
   def get_common_method_contracts(cls) -> tuple[ResolverMethodContract, ...]:
@@ -234,11 +258,9 @@ class ResolverManager:
     return tuple(variants.values())
 
   @classmethod
-  def get_method_contract(
-    cls, resolver: ResolverType, name: str
-  ) -> ResolverMethodContract | None:
-    owner = cls.RESOLVER_CLS.get(resolver)
-    return owner._methods().get(name) if owner is not None else None
+  def get_method_contract(cls, resolver: ResolverType, name: str) -> _BoundRead | None:
+    methods = cls.method_table(resolver)
+    return methods.get(name) if methods is not None else None
 
   @classmethod
   async def get_external_methods(
@@ -271,23 +293,15 @@ class ResolverManager:
     arguments: Mapping[str, object],
   ) -> typing.Any:
     """Validate and invoke one projected read method on an exact Block Resolver."""
-    resolver = cls.get(block)
-    contract = type(resolver)._methods().get(name)
+    methods = cls.method_table(block.resolver)
+    if methods is None:
+      raise UnknownResolverError(block.resolver)
+    contract = methods.get(name)
     if contract is None:
       raise UnknownResolverMethodError(
         f"Resolver {block.resolver!r} has no method {name!r}"
       )
-    try:
-      validated = contract.input_model.model_validate(arguments)
-    except pydantic.ValidationError as error:
-      raise ResolverMethodInputError.from_exception_data(
-        contract.title,
-        typing.cast(typing.Any, error.errors(include_url=False)),
-      ) from error
-    value = getattr(resolver, name)(
-      **{field: getattr(validated, field) for field in contract.input_model.model_fields}
-    )
-    return await value if inspect.isawaitable(value) else value
+    return await contract.invoke(block, arguments)
 
   @classmethod
   def match_media_type(cls, media_type: str | None) -> ResolverType | None:
@@ -354,11 +368,11 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   has_external_methods: typing.ClassVar[bool] = False
   # Lexical text is independent of whether this read creates child blocks.
   materializes_lexical_children: typing.ClassVar[bool] = False
-  _read_methods: typing.ClassVar[dict[str, _BoundRead] | None] = None
+  _read_methods: typing.ClassVar[Mapping[str, _BoundRead] | None] = None
   _discovery_lock = RLock()
 
   @classmethod
-  def _methods(cls) -> dict[str, _BoundRead]:
+  def _methods(cls) -> Mapping[str, _BoundRead]:
     """Build once per concrete implementation, never per Block or persisted ID."""
     with cls._discovery_lock:
       if cls._read_methods is not None:
@@ -375,9 +389,10 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
           complete = False
         except (TypeError, pydantic.PydanticSchemaGenerationError):
           _unsupported.add(function)
+      table = MappingProxyType(methods)
       if complete:
-        cls._read_methods = methods
-      return methods
+        cls._read_methods = table
+      return table
 
   async def external_methods(self) -> tuple[ExternalResolverMethod, ...]:
     """Describe explicit external reads without contacting an external provider."""
