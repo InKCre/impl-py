@@ -275,6 +275,14 @@ class BlockRepository(Repository):
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
 
+  async def existing_ids(self, block_ids: typing.Collection[BlockID]) -> set[BlockID]:
+    """Check membership without transferring Block contents."""
+    if not block_ids:
+      return set()
+    key = sqlmodel.col(BlockModel.id)
+    statement = sqlmodel.select(key).where(key.in_(tuple(block_ids)))
+    return {value for value in await self._session.scalars(statement) if value is not None}
+
   async def without_outgoing_ids(
     self, block_ids: list[BlockID], content: str
   ) -> set[BlockID]:

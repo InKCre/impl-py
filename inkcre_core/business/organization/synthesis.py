@@ -5,7 +5,7 @@ import typing
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
   SynthesisProposal,
@@ -64,23 +64,25 @@ class SynthesisBehaviorResolver(
       previous_synthesis_block_id=previous_synthesis_block_id,
     )
     async with graph_uow() as uow:
-      found = {block.id for block in (await uow.blocks.get_many(proposal.source_block_ids))}
+      sources = set(proposal.source_block_ids)
+      previous = proposal.previous_synthesis_block_id
+      required = sources if previous is None else sources | {previous}
+      found = await uow.blocks.existing_ids(required)
       missing = tuple(source for source in proposal.source_block_ids if source not in found)
       if missing:
         raise ValueError(f"Synthesis source Blocks do not exist: {missing!r}")
-      if proposal.previous_synthesis_block_id is not None:
-        previous = await uow.blocks.get(proposal.previous_synthesis_block_id)
-        if previous is None:
+      if previous is not None:
+        if previous not in found:
           raise ValueError("Previous synthesis Block does not exist")
-        previous_basis = await cls._source_basis(previous, uow)
-        if len(set(previous_basis)) < 2:
+        if len(await cls._source_basis(previous, uow)) < 2:
           raise ValueError("Previous synthesis has no valid multi-source basis")
 
-      source_set = set(proposal.source_block_ids)
       text_candidates = await uow.blocks.matching_content("core.text.v1", proposal.text)
       synthesis = None
       for candidate in text_candidates:
-        if await cls._source_basis(candidate, uow) == source_set:
+        if (
+          candidate.id is not None and await cls._source_basis(candidate.id, uow) == sources
+        ):
           synthesis = candidate
           break
       synthesis_created = synthesis is None
@@ -92,7 +94,7 @@ class SynthesisBehaviorResolver(
         raise RuntimeError("Persisted synthesis Block has no ID")
 
       basis = []
-      for source_block_id in sorted(source_set):
+      for source_block_id in sorted(sources):
         relation, created = await fetchsert_relation(
           source_block_id,
           synthesis.id,
@@ -102,12 +104,9 @@ class SynthesisBehaviorResolver(
         basis.append(relation_result(relation, created))
 
       edited = None
-      if (
-        proposal.previous_synthesis_block_id is not None
-        and proposal.previous_synthesis_block_id != synthesis.id
-      ):
+      if previous is not None and previous != synthesis.id:
         relation, created = await fetchsert_relation(
-          proposal.previous_synthesis_block_id,
+          previous,
           synthesis.id,
           EDITED_RELATION,
           uow,
@@ -121,16 +120,11 @@ class SynthesisBehaviorResolver(
       )
 
   @staticmethod
-  async def _source_basis(
-    synthesis: BlockModel,
-    uow: GraphUnitOfWork,
-  ) -> set[BlockID]:
-    if synthesis.id is None:
-      return set()
+  async def _source_basis(synthesis_id: BlockID, uow: GraphUnitOfWork) -> set[BlockID]:
     return {
       relation.from_
       for relation in await uow.relations.get(
-        synthesis.id, include_out=False, content=SYNTHESIS_RELATION
+        synthesis_id, include_out=False, content=SYNTHESIS_RELATION
       )
     }
 

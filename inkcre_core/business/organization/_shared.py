@@ -75,7 +75,7 @@ async def record_candidate(
   block_id: BlockID,
 ) -> CandidateWriteResult:
   async with graph_uow() as uow:
-    if (await uow.blocks.get(block_id)) is None:
+    if not await uow.blocks.existing_ids((block_id,)):
       raise OrganizationBlockNotFoundError(f"Block {block_id} does not exist")
     descriptor = await get_or_create_descriptor(behavior, uow)
     descriptor_id = _block_id(descriptor)

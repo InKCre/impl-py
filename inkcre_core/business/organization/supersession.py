@@ -95,7 +95,7 @@ class SupersessionBehaviorResolver(
     if max_explored_blocks < 1 or max_explored_relations < 1:
       raise ValueError("exploration bounds must be positive")
     async with graph_uow() as uow:
-      if await uow.blocks.get(focal_block_id) is None:
+      if not await uow.blocks.existing_ids((focal_block_id,)):
         raise ValueError("Focal Block does not exist")
       search = ComponentSearch(
         uow,

@@ -235,8 +235,7 @@ class GraphNavigationRetrievalManager:
     if len(seeds) > max_explored_blocks:
       raise ValueError("seed blocks exceed max_explored_blocks")
     async with graph_uow() as uow:
-      existing_blocks = await uow.blocks.get_many(seeds)
-      pending = {block.id for block in existing_blocks if block.id is not None}
+      pending = await uow.blocks.existing_ids(seeds)
       missing = tuple(seed for seed in seeds if seed not in pending)
       search = ComponentSearch(
         uow, relation_contents, pending.copy(), max_explored_blocks, max_explored_relations
@@ -286,16 +285,18 @@ class GraphNavigationRetrievalManager:
         f"max_explored_blocks must be between 1 and {MAX_MAX_EXPLORED_BLOCKS}"
       )
     async with graph_uow() as uow:
-      endpoints = await uow.blocks.get_many((from_block, to_block))
-      if {block.id for block in endpoints} != {from_block, to_block}:
-        return PathNotFound()
       if from_block == to_block:
+        endpoints = await uow.blocks.get_many((from_block,))
+        if not endpoints:
+          return PathNotFound()
         return PathFound(
           graph=GraphModel(blocks=endpoints, relations=()),
           block_path=(from_block,),
           relation_path=(),
         )
 
+      if len(await uow.blocks.existing_ids((from_block, to_block))) != 2:
+        return PathNotFound()
       forward = _Frontier(from_block, direction)
       backward = _Frontier(to_block, _REVERSE[direction])
       # Each expansion increases the combined depth by exactly one hop.
