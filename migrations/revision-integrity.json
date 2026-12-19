@@ -3,6 +3,7 @@
   "baseline": "peer-database-runtime-v1",
   "previous_manifest_sha256": "077705815948319b03286fa8550478710f8964263be19c35432d2a3462e76ed8",
   "revisions": {
+    "02eb7591050f_retain_publication_snapshots.py": "11f9f16815f8cb391f4b4225c6cca5963f506821b1d2ccd53c1b79cdb69ad145",
     "09a921a95314_remove_peer_jwt_lifetime_cap.py": "c0b62fc9fbf7b2c6ec9c6c3c27c3e80dbbd6022b55e7ccdf5ba9910169dddec3",
     "0ab4b22c6d3b_add_block_discovery_index.py": "69efb9509bc5a92b415f645e947f6deb63290223246c94c16cfd9c3443e7411a",
     "143c4f4adc85_add_sink_catalog_and_instances.py": "dc5151df7c73ec84077f7698cfb1e7fdd5596978270055de2812da539d02043d",
