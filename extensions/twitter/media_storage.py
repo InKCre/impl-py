@@ -140,11 +140,10 @@ async def _read_media(
 async def _existing_content(
   uow: GraphUnitOfWork, block_id: int, resolver: str
 ) -> MaterializeMediaResult | None:
-  for relation in await uow.relations.get(
-    block_id, include_in=False, include_out=True, content=_CONTENT_RELATION
+  for relation, child in await uow.relations.get_outgoing_blocks(
+    (block_id,), _CONTENT_RELATION
   ):
-    child = await uow.blocks.get(relation.to_)
-    if child is None or child.resolver != resolver or child.storage is None:
+    if child.resolver != resolver or child.storage is None:
       continue
     storage = await uow.storage.get(child.storage)
     if storage.type != "http":
