@@ -46,6 +46,7 @@ class EmbeddingCapability(AICapability):
 
 class ChatCapability(AICapability):
   type: typing.Literal["chat"] = "chat"
+  context_window_tokens: int | None = pydantic.Field(default=None, ge=1_024)
 
 
 AIModelCapability: typing.TypeAlias = typing.Annotated[
