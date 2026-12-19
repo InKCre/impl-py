@@ -45,6 +45,43 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
     async_runner.run(result)
 
 
+def test_draft_tools_only_admit_requested_resolvers(
+  monkeypatch, application_core_scope, async_runner
+):
+  register_core_agent_tools()
+  monkeypatch.setattr(
+    ResolverManager, "RESOLVER_CLS", {TextResolver.__rsotype__: TextResolver}
+  )
+
+  class Selected(TextResolver, rso_type="test.selected.v1"):
+    pass
+
+  class Other(TextResolver, rso_type="test.other.v1"):
+    pass
+
+  schema, draft = AgentManager._bind_tools(("get_draft_graph_schema", "draft_graph"))
+  admitted = []
+
+  def admit(owner):
+    admitted.append(owner)
+    return nullcontext(True)
+
+  monkeypatch.setattr(application_core_scope, "admit", admit)
+  keys = [Selected.__rsotype__, TextResolver.__rsotype__, Selected.__rsotype__]
+  result = schema.handler(schema.input_model.model_validate({"resolver_types": keys}))
+  assert inspect.isawaitable(result)
+  response = async_runner.run(result)
+  assert [item["resolver_type"] for item in response["resolvers"]] == keys
+  assert sorted(owner.__rsotype__ for owner in admitted) == sorted(set(keys))
+
+  admitted.clear()
+  request = {"resolver_type": TextResolver.__rsotype__, "input": {"text": "sample"}}
+  result = draft.handler(draft.input_model.model_validate(request))
+  assert inspect.isawaitable(result)
+  async_runner.run(result)
+  assert admitted == [TextResolver]
+
+
 def test_resolver_binding_changes_only_for_distinct_call_signatures(monkeypatch):
   register_core_agent_tools()
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})

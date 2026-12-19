@@ -8,10 +8,7 @@ import pydantic
 from inkcre_core.business.agent import AgentManager, ToolExecutionError
 from inkcre_core.business.info_base import InfoBaseManager
 from inkcre_core.business.info_base.commands import submit_graph as persist_submitted_graph
-from inkcre_core.business.info_base.resolver import (
-  ResolverDraftCapability,
-  ResolverManager,
-)
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.organization import (
   DraftGraphInput,
@@ -27,7 +24,7 @@ from inkcre_core.schemas.organization_behavior import (
   SupersessionProposal,
   SynthesisProposal,
 )
-from ._shared import behavior_resolvers
+from ._shared import behavior_resolvers, is_behavior
 from .contracts import OrganizationError
 from .duplicate_assertion import (
   DUPLICATES_ASSERTION_RELATION,
@@ -52,11 +49,11 @@ RECORD_DUPLICATE_ASSERTION_TOOL = "record_duplicate_assertion"
 RECORD_ORGANIZATION_CANDIDATE_TOOL = "record_organization_candidate"
 
 
-def _draft_capability_snapshot() -> dict[str, ResolverDraftCapability]:
+def _draft_inputs() -> tuple[tuple[str, type[pydantic.BaseModel]], ...]:
   capabilities = ResolverManager.get_draft_capabilities()
   if not capabilities:
     raise RuntimeError("No Resolver graph-drafting capability is registered")
-  return {item.resolver: item for item in capabilities}
+  return tuple((item.resolver, item.input_model) for item in capabilities)
 
 
 @lru_cache(maxsize=1)
@@ -83,12 +80,6 @@ def _schema_discovery_input_model(
   return BoundGetDraftGraphSchemaInput
 
 
-def _draft_graph_input_model() -> type[DraftGraphInput]:
-  return _draft_model(
-    tuple((key, item.input_model) for key, item in _draft_capability_snapshot().items())
-  )
-
-
 @lru_cache(maxsize=1)
 def _draft_model(
   inputs: tuple[tuple[str, type[pydantic.BaseModel]], ...],
@@ -96,8 +87,8 @@ def _draft_model(
   snapshot = dict(inputs)
 
   @cache
-  def payload_model(resolver: str) -> type[pydantic.BaseModel]:
-    return pydantic.create_model("ResolverDraftPayload", input=(snapshot[resolver], ...))
+  def payload_model(model: type[pydantic.BaseModel]) -> type[pydantic.BaseModel]:
+    return pydantic.create_model("ResolverDraftPayload", input=(model, ...))
 
   def add_exact_ids(schema: dict[str, typing.Any]) -> None:
     schema["properties"]["resolver_type"] = {
@@ -117,7 +108,9 @@ def _draft_model(
 
     @pydantic.model_validator(mode="after")
     def validate_resolver_input(self) -> typing.Self:
-      payload = payload_model(self.resolver_type).model_validate({"input": self.input})
+      payload = payload_model(snapshot[self.resolver_type]).model_validate(
+        {"input": self.input}
+      )
       object.__setattr__(self, "_resolver_input", getattr(payload, "input"))
       return self
 
@@ -128,30 +121,25 @@ def _draft_model(
   GET_DRAFT_GRAPH_SCHEMA_TOOL,
   description="Describe graph-drafting inputs for selected Resolver types.",
   input_model_factory=lambda: _schema_discovery_input_model(
-    tuple(_draft_capability_snapshot())
+    tuple(key for key, _ in _draft_inputs())
   ),
 )
 async def get_draft_graph_schema(input: GetDraftGraphSchemaInput) -> JSONValue:
-  snapshot = {item.resolver: item for item in ResolverManager.get_draft_capabilities()}
-  return {
-    "resolvers": [
-      {
-        "resolver_type": resolver,
-        "description": snapshot[resolver].description,
-        "input_schema": typing.cast(
-          dict[str, JSONValue],
-          snapshot[resolver].input_model.model_json_schema(),
-        ),
-      }
-      for resolver in input.resolver_types
-    ]
+  schemas: dict[str, JSONValue] = {
+    item.resolver: {
+      "resolver_type": item.resolver,
+      "description": item.description,
+      "input_schema": item.input_model.model_json_schema(),
+    }
+    for item in ResolverManager.get_draft_capabilities(input.resolver_types)
   }
+  return {"resolvers": [schemas[key] for key in input.resolver_types]}
 
 
 @AgentManager.tool(
   DRAFT_GRAPH_TOOL,
   description="Draft one rooted GraphForm through an exact Resolver without persistence.",
-  input_model_factory=_draft_graph_input_model,
+  input_model_factory=lambda: _draft_model(_draft_inputs()),
 )
 async def draft_graph(input: DraftGraphInput) -> JSONValue:
   capability = ResolverManager.get_draft_capability(input.resolver_type)
@@ -335,7 +323,7 @@ async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONV
 async def record_organization_candidate(
   input: RecordOrganizationCandidateInput,
 ) -> JSONValue:
-  behavior = behavior_resolvers().get(input.behavior)
-  if behavior is None:
+  behavior = ResolverManager.RESOLVER_CLS.get(input.behavior)
+  if not is_behavior(behavior):
     raise ToolExecutionError({"error": "behavior_unavailable"})
   return await _exact_result(behavior.record_candidate(input.block_id))

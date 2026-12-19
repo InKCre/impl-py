@@ -200,32 +200,33 @@ class ResolverManager:
     return resolver_cls(block)
 
   @classmethod
-  def get_draft_capabilities(cls) -> tuple[ResolverDraftCapability, ...]:
-    """Snapshot currently registered Resolvers that can draft rooted graphs."""
-    capabilities = (
-      ResolverDraftCapability(
-        resolver=resolver_id,
-        description=resolver_cls.draft_description,
-        input_model=resolver_cls.draft_input_model,
-        resolver_cls=resolver_cls,
-      )
-      for resolver_id, resolver_cls in cls.RESOLVER_CLS.items()
-      if resolver_cls.draft_description is not None
-      and resolver_cls.draft_input_model is not None
-      and can_execute(resolver_cls)
+  def _draft(cls, key: ResolverType) -> ResolverDraftCapability | None:
+    owner = cls.RESOLVER_CLS.get(key)
+    if (
+      owner is None
+      or owner.draft_description is None
+      or owner.draft_input_model is None
+      or not can_execute(owner)
+    ):
+      return None
+    return ResolverDraftCapability(
+      key, owner.draft_description, owner.draft_input_model, owner
     )
-    return tuple(sorted(capabilities, key=lambda capability: capability.resolver))
 
   @classmethod
-  def get_draft_capability(
-    cls,
-    resolver: ResolverType,
-  ) -> ResolverDraftCapability:
-    """Select one exact graph-drafting contract without fallback."""
-    for capability in cls.get_draft_capabilities():
-      if capability.resolver == resolver:
-        return capability
-    raise UnknownDraftResolverError(resolver)
+  def get_draft_capabilities(
+    cls, resolvers: Collection[ResolverType] | None = None
+  ) -> tuple[ResolverDraftCapability, ...]:
+    """Snapshot currently executable drafts, optionally restricted to requested IDs."""
+    keys = cls.RESOLVER_CLS if resolvers is None else set(resolvers)
+    return tuple(draft for key in sorted(keys) if (draft := cls._draft(key)) is not None)
+
+  @classmethod
+  def get_draft_capability(cls, resolver: ResolverType) -> ResolverDraftCapability:
+    draft = cls._draft(resolver)
+    if draft is None:
+      raise UnknownDraftResolverError(resolver)
+    return draft
 
   @classmethod
   def method_table(cls, resolver: ResolverType) -> Mapping[str, _BoundRead] | None:

@@ -48,17 +48,20 @@ class _Behavior(typing.Protocol):
   async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult: ...
 
 
-def _is_behavior(cls: type[Resolver]) -> typing.TypeGuard[type[_Behavior]]:
+def is_behavior(cls: type[Resolver] | None) -> typing.TypeGuard[type[_Behavior]]:
   return (
-    issubclass(cls, Resolver)
+    cls is not None
     and isinstance(getattr(cls, "organization_description", None), str)
     and callable(getattr(cls, "record_candidate", None))
   )
 
 
 def behavior_resolvers() -> dict[ResolverType, type[_Behavior]]:
-  classes = sorted(ResolverManager.RESOLVER_CLS.values(), key=lambda cls: cls.__rsotype__)
-  return {cls.__rsotype__: cls for cls in classes if _is_behavior(cls)}
+  return {
+    key: cls
+    for key, cls in sorted(ResolverManager.RESOLVER_CLS.items())
+    if is_behavior(cls)
+  }
 
 
 async def get_or_create_descriptor(
