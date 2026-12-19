@@ -1,4 +1,5 @@
 from collections import deque
+from dataclasses import dataclass
 from itertools import batched
 import typing
 
@@ -83,6 +84,70 @@ class _Frontier:
       blocks.append(current)
       relations.append(relation)
     return blocks, relations
+
+
+@dataclass
+class ComponentSearch:
+  """Walk undirected components under one budget, reserving space for all seeds."""
+
+  uow: GraphUnitOfWork
+  contents: typing.Collection[str]
+  explored: set[BlockID]
+  max_blocks: int
+  remaining: int
+  truncated: bool = False
+
+  async def _incident(self, current: BlockID) -> typing.AsyncIterator[RelationModel]:
+    # Charge each direction in visit order, even when an edge was already seen.
+    for endpoint in _ENDPOINTS["both"]:
+      cursor: RelationID | None = None
+      while not self.truncated:
+        if not self.remaining:
+          self.truncated = True
+          return
+        requested = min(FRONTIER_QUERY_SIZE, self.remaining + 1)
+        page = await self.uow.relations.get_endpoint_page(
+          (current,),
+          endpoint=endpoint,
+          contents=self.contents,
+          cursor=cursor,
+          limit=requested,
+        )
+        if len(page) > self.remaining:
+          page = page[: self.remaining]
+          self.truncated = True
+        self.remaining -= len(page)
+        for edge in page:
+          yield edge
+        if len(page) < requested:
+          break
+        cursor = page[-1].id
+
+  async def walk(
+    self, seed: BlockID, *, keep: typing.Literal["tree", "all"]
+  ) -> tuple[set[BlockID], tuple[RelationModel, ...]]:
+    members = {seed}
+    frontier = deque((seed,))
+    edges: dict[RelationID, RelationModel] = {}
+    while frontier and not self.truncated:
+      current = frontier.popleft()
+      async for edge in self._incident(current):
+        if edge.id is None:
+          continue
+        if keep == "all":
+          edges[edge.id] = edge
+        neighbor = edge.to_ if edge.from_ == current else edge.from_
+        if neighbor in members:
+          continue
+        if neighbor not in self.explored and len(self.explored) >= self.max_blocks:
+          self.truncated = True
+          break
+        members.add(neighbor)
+        self.explored.add(neighbor)
+        frontier.append(neighbor)
+        if keep == "tree":
+          edges[edge.id] = edge
+    return members, tuple(edges.values())
 
 
 class GraphNavigationRetrievalManager:
@@ -171,61 +236,20 @@ class GraphNavigationRetrievalManager:
       raise ValueError("seed blocks exceed max_explored_blocks")
     async with graph_uow() as uow:
       existing_blocks = await uow.blocks.get_many(seeds)
-      existing_seed_ids = {block.id for block in existing_blocks if block.id is not None}
-      missing = tuple(seed for seed in seeds if seed not in existing_seed_ids)
-      assigned_seeds: set[BlockID] = set()
-      explored_blocks = set(existing_seed_ids)
-      remaining = max_explored_relations
+      pending = {block.id for block in existing_blocks if block.id is not None}
+      missing = tuple(seed for seed in seeds if seed not in pending)
+      search = ComponentSearch(
+        uow, relation_contents, pending.copy(), max_explored_blocks, max_explored_relations
+      )
       proof_relations: list[RelationModel] = []
       components: list[ConnectedSeedComponent] = []
-      truncated = False
-
       for seed in seeds:
-        if seed not in existing_seed_ids or seed in assigned_seeds:
+        if seed not in pending:
           continue
-
-        members = {seed}
-        frontier = deque((seed,))
-        while frontier and not truncated:
-          current = frontier.popleft()
-          for endpoint in _ENDPOINTS["both"]:
-            cursor: RelationID | None = None
-            while not truncated:
-              if remaining == 0:
-                truncated = True
-                break
-              requested = min(FRONTIER_QUERY_SIZE, remaining + 1)
-              page = await uow.relations.get_endpoint_page(
-                (current,),
-                endpoint=endpoint,
-                contents=relation_contents,
-                cursor=cursor,
-                limit=requested,
-              )
-              if len(page) > remaining:
-                page = page[:remaining]
-                truncated = True
-              remaining -= len(page)
-              for relation in page:
-                neighbor = relation.to_ if endpoint == "from" else relation.from_
-                if relation.id is None or neighbor in members:
-                  continue
-                if (
-                  neighbor not in explored_blocks
-                  and len(explored_blocks) >= max_explored_blocks
-                ):
-                  truncated = True
-                  break
-                members.add(neighbor)
-                explored_blocks.add(neighbor)
-                frontier.append(neighbor)
-                proof_relations.append(relation)
-              if truncated or len(page) < requested:
-                break
-              cursor = typing.cast(RelationID, page[-1].id)
-
+        members, tree = await search.walk(seed, keep="tree")
+        proof_relations.extend(tree)
+        pending.difference_update(members)
         component_seeds = tuple(seed_id for seed_id in seeds if seed_id in members)
-        assigned_seeds.update(component_seeds)
         components.append(
           ConnectedSeedComponent(
             seed_block_ids=component_seeds,
@@ -233,7 +257,7 @@ class GraphNavigationRetrievalManager:
           )
         )
 
-      proof_blocks = await uow.blocks.get_many(explored_blocks)
+      proof_blocks = await uow.blocks.get_many(search.explored)
       return ConnectedComponentsResult(
         components=tuple(components),
         proof_graph=GraphModel(
@@ -241,7 +265,7 @@ class GraphNavigationRetrievalManager:
           relations=tuple(proof_relations),
         ),
         missing_seed_block_ids=missing,
-        truncated=truncated,
+        truncated=search.truncated,
       )
 
   @classmethod

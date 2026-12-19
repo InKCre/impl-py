@@ -18,6 +18,7 @@ from inkcre_core.business.organization import (
   HAS_MENTION_RELATION,
   REFERS_TO_RELATION,
   RefinementBehaviorResolver,
+  SUPERSEDES_RELATION,
   SupersessionBehaviorResolver,
   SynthesisBehaviorResolver,
   register_core_organization_behaviors,
@@ -267,6 +268,36 @@ def test_anchor_keeps_first_path_without_scanning_each_fragment(async_runner, sq
     assert not result.has_mention.created and not result.refers_to.created
   finally:
     _cleanup(ids)
+
+
+def test_lineage_keeps_cycle_edges_beyond_the_spanning_tree(async_runner):
+  with TestSession() as db, db.begin():
+    a, b = seed_blocks(
+      (BlockForm(resolver="core.text.v1", content=s) for s in ("before", "after")), db
+    )
+    assert a.id is not None and b.id is not None
+    forward = seed_relation(b.id, a.id, SUPERSEDES_RELATION, db)
+  try:
+    read = SupersessionBehaviorResolver(a).read_lineage
+    # From b the final edge exhausts the budget. From a one direction remains unchecked.
+    complete = async_runner.run(read(b.id, max_explored_relations=2))
+    assert complete.current_block_ids == (b.id,) and not complete.truncated
+    assert async_runner.run(read(a.id, max_explored_relations=2)).truncated
+    back = seed_relation(a.id, b.id, SUPERSEDES_RELATION)
+    partial = async_runner.run(read(a.id, max_explored_relations=1))
+    assert partial.truncated and not partial.current_block_ids
+    assert [edge.id for edge in partial.graph.relations] == [back.id]
+    cycle = async_runner.run(read(a.id))
+    assert cycle.cycle_detected and not cycle.current_block_ids
+    assert [edge.id for edge in cycle.graph.relations] == [back.id, forward.id]
+    result = async_runner.run(
+      GraphNavigationRetrievalManager.get_connected_components(
+        (a.id, b.id), contents=(SUPERSEDES_RELATION,)
+      )
+    )
+    assert [edge.id for edge in result.proof_graph.relations] == [back.id]
+  finally:
+    _cleanup([a.id, b.id])
 
 
 def test_connected_component_reports_missing_and_bounded_incomplete_proof(
