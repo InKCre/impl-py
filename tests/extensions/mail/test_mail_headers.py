@@ -106,6 +106,59 @@ def test_replay_retains_unchanged_edges_and_header_order(async_runner, sql_reads
   async_runner.run(journey())
 
 
+def test_reply_graph_solves_each_email_once_per_read(async_runner, sql_reads):
+  async def journey():
+    async with source_uow() as uow:
+      graph = uow.graph
+      emails = [
+        await graph.blocks.create(
+          BlockForm(
+            resolver=EMAIL_RESOLVER,
+            content=CanonicalEmail(message_id=str(i)).model_dump_json(),
+          )
+        )
+        for i in range(6)
+      ]
+      ids = [block.id for block in emails if block.id is not None]
+      for i, key in enumerate(ids[1:], 1):
+        await graph.relations.create(key, ids[i - 1], "parent:0")
+        for j, ancestor in enumerate(ids[:i]):
+          await graph.relations.create(key, ancestor, f"reference:{j}")
+
+    def check(reply: CanonicalEmail | SolvedEmail, i: int, first: str) -> None:
+      assert isinstance(reply, SolvedEmail)
+      assert reply.root.message_id == (str(i) if i else first)
+      assert len(reply.parents) == int(i > 0)
+      assert len(reply.references) == i
+      if i:
+        check(reply.parents[0].solved_content, i - 1, first)
+      for index, reference in enumerate(reply.references):
+        check(reference.solved_content, index, first)
+
+    try:
+      reader = EmailResolver(emails[-1])
+      sql_reads.clear()
+      check(await reader.get_solved_content(), len(ids) - 1, "0")
+      assert 0 < len(sql_reads) <= len(ids) + 1
+      async with source_uow() as uow:
+        first = await uow.graph.blocks.get(ids[0])
+        assert first is not None
+        first.content = CanonicalEmail(message_id="edited").model_dump_json()
+      check(await reader.get_solved_content(refresh=True), len(ids) - 1, "edited")
+      async with source_uow() as uow:
+        await uow.graph.relations.create(ids[0], ids[-1], "parent:0")
+      sql_reads.clear()
+      with pytest.raises(RecursionError, match="Circular Mail reference"):
+        await reader.get_solved_content(refresh=True)
+      assert 0 < len(sql_reads) <= len(ids) + 1
+    finally:
+      async with source_uow() as uow:
+        for key in ids:
+          await uow.graph.blocks.delete(key)
+
+  async_runner.run(journey())
+
+
 def test_ambiguous_references_keep_their_own_anchors_on_replay(async_runner):
   async def journey():
     async with source_uow() as uow:

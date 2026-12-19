@@ -69,8 +69,20 @@ class MailMaterializationUnavailable(RuntimeError):
   """No exact live remote occurrence can supply the requested MIME content."""
 
 
-async def _solve_block(block: BlockModel, *, refresh: bool = False) -> SolvedBlock:
+class _MailThread:
+  """Share loaded blocks and completed replies within one top-level read."""
+
+  def __init__(self) -> None:
+    self.blocks: dict[int, BlockModel] = {}
+    self.solved: dict[int, SolvedEmail | None] = {}
+
+
+async def _solve_block(
+  block: BlockModel, *, refresh: bool = False, thread: _MailThread | None = None
+) -> SolvedBlock:
   resolver = ResolverManager.get(block)
+  if thread is not None and type(resolver) is EmailResolver:
+    resolver._thread = thread
   solved = await resolver.get_solved_content(
     refresh=refresh,
     materialize_missing=False,
@@ -200,6 +212,8 @@ class EmailResolver(
   Resolver[CanonicalEmail | SolvedEmail, str],
   rso_type=EMAIL_RESOLVER,
 ):
+  # Only fresh child resolvers inherit the current read.
+  _thread: _MailThread | None = None
   lexical_parts = {
     **{kind: ({"role": "body"}, 0) for kind in TEXT_BODY_RESOLVERS},
     **{kind: ({"role": "body"}, 1) for kind in HTML_BODY_RESOLVERS},
@@ -212,13 +226,24 @@ class EmailResolver(
     materialize_missing: bool = True,
   ) -> SolvedEmail:
     del materialize_missing
+    thread = self._thread or _MailThread()
+    if self.block_id in thread.solved:
+      previous = thread.solved[self.block_id]
+      if previous is None:
+        raise RecursionError(f"Circular Mail reference to block {self.block_id}")
+      return previous
+    thread.solved[self.block_id] = None
+    blocks = thread.blocks
+    blocks[self.block_id] = self._block
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
     relations = await self.get_relations(refresh=refresh)
     block_ids = {
       relation.to_ if relation.from_ == self.block_id else relation.from_
       for relation in relations
     }
-    blocks = {block.id: block for block in await BlockService.get_many(block_ids)}
+    if missing := block_ids - blocks.keys():
+      for block in await BlockService.get_many(missing):
+        blocks[_persisted_id(block)] = block
 
     bodies: list[SolvedBody] = []
     mailing_lists: list[SolvedBlock] = []
@@ -262,12 +287,11 @@ class EmailResolver(
           participants.append(
             {"relation": value, "address": await _solve_block(target, refresh=refresh)}
           )
-        elif relation.content.startswith("parent:") and target.resolver == EMAIL_RESOLVER:
-          parents.append(await _solve_block(target, refresh=refresh))
-        elif (
-          relation.content.startswith("reference:") and target.resolver == EMAIL_RESOLVER
+        elif target.resolver == EMAIL_RESOLVER and relation.content.startswith(
+          ("parent:", "reference:")
         ):
-          references.append(await _solve_block(target, refresh=refresh))
+          links = parents if relation.content.startswith("parent:") else references
+          links.append(await _solve_block(target, refresh=refresh, thread=thread))
       else:
         source = blocks.get(relation.from_)
         if source is None:
@@ -288,7 +312,7 @@ class EmailResolver(
           )
         elif relation.content == "tags" and source.resolver == MAIL_FLAG_RESOLVER:
           flags.append({"flag": await _solve_block(source, refresh=refresh)})
-    return SolvedEmail(
+    solved = SolvedEmail(
       root=root,
       bodies=tuple(bodies),
       mailing_lists=tuple(mailing_lists),
@@ -299,6 +323,8 @@ class EmailResolver(
       parents=tuple(parents),
       references=tuple(references),
     )
+    thread.solved[self.block_id] = solved
+    return solved
 
   async def get_text(
     self,
