@@ -26,6 +26,7 @@ from .chat import (
   UserMessage,
   VideoContentPart,
   validate_message_history,
+  validate_tool_pairs,
 )
 from .embedding import BlockEmbeddingModel, RelationEmbeddingModel
 from .main import (
@@ -75,4 +76,5 @@ __all__ = [
   "VideoContentPart",
   "normalize_capabilities",
   "validate_message_history",
+  "validate_tool_pairs",
 ]

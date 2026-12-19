@@ -348,8 +348,7 @@ class AIManager:
             f"chat modality {modality!r}"
           )
 
-      tool_ids = tuple(tool.id for tool in tools)
-      if len(tool_ids) != len(set(tool_ids)):
+      if len({tool.id for tool in tools}) != len(tools):
         raise ValueError("Tool IDs must be unique")
       if (tools or tool_choice is not None) and (
         "tool_calling" not in capability.features
