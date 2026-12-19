@@ -4698,6 +4698,16 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "file_metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -4729,6 +4739,16 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "file_metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "anyOf": [
@@ -4822,6 +4842,16 @@
               }
             ],
             "title": "Storage"
+          },
+          "file_metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -5391,6 +5421,71 @@
         ],
         "title": "ExtensionPeerStatusRow"
       },
+      "FileMetadata": {
+        "properties": {
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename"
+          },
+          "media_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Type"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "FileMetadata",
+        "description": "Optional file attributes for a block's own content."
+      },
       "FunctionTool": {
         "properties": {
           "id": {
@@ -5440,6 +5535,16 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "file_metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "type": "integer",

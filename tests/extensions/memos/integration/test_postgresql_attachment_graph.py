@@ -18,7 +18,7 @@ import sqlmodel
 from inkcre_core.business.info_base.storage import StorageManager, main as storage_manager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
@@ -27,12 +27,17 @@ from extensions.memos.family import (
   AttachmentApplicationService,
   AttachmentOwnershipError,
   SolvedAttachment,
+  CanonicalAttachment,
   CanonicalMemo,
   CanonicalMemoPatch,
   MemoApplicationService,
   MemoVisibility,
 )
-from extensions.memos.family.graph import MEMO_RESOLVER, owned_deletion_plan
+from extensions.memos.family.graph import (
+  ATTACHMENT_RESOLVER,
+  MEMO_RESOLVER,
+  owned_deletion_plan,
+)
 from app.persistence.info_base.uow import graph_uow
 from tests.extensions.runtime_support import publish_extension
 
@@ -84,6 +89,36 @@ def _track_attachment(
     pointer = PostgreSQLBlobPointer.model_validate_json(content_block.content)
   tracked_blob_ids.add(pointer.blob_id)
   return pointer.blob_id
+
+
+def _seed_legacy_attachment(
+  filename: str, data: bytes, tracked_block_ids: set[int], tracked_blob_ids: set[UUID]
+) -> tuple[int, int]:
+  metadata = CanonicalAttachment(
+    filename=filename,
+    media_type="image/png",
+    size=len(data),
+    created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
+  )
+  with TestSession() as session, session.begin():
+    blob = StorageBlobModel(data=data)
+    session.add(blob)
+    tracked_blob_ids.add(blob.id)
+    content = seed_block(
+      BlockForm(
+        resolver="core.image.v1",
+        storage=-4,
+        content=PostgreSQLBlobPointer(blob_id=blob.id).model_dump_json(),
+      ),
+      session,
+    )
+    attachment = seed_block(
+      BlockForm(resolver=ATTACHMENT_RESOLVER, content=metadata.to_block_content()), session
+    )
+    assert attachment.id is not None and content.id is not None
+    tracked_block_ids.update((attachment.id, content.id))
+    seed_relation(attachment.id, content.id, "content", session)
+  return attachment.id, content.id
 
 
 @pytest.fixture
@@ -256,12 +291,12 @@ def _attachment_content(name, tracked_block_ids):
   attachment_id = int(name.removeprefix("attachments/"))
   tracked_block_ids.add(attachment_id)
   with TestSession() as session:
-    (relation,) = read_relations(
+    assert not read_relations(
       attachment_id, include_in=False, content="content", db_session=session
     )
-    content = read_block(relation.to_, session)
-    assert content is not None and content.id is not None
-    tracked_block_ids.add(content.id)
+    content = read_block(attachment_id, session)
+    assert content is not None and content.file_metadata is not None
+    assert content.file_metadata.origin == "inkcre/memos"
     return content
 
 
@@ -335,15 +370,114 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
     assert external.status_code == 200
     assert external.content == image_bytes
     assert external.headers["Content-Type"] == "image/png"
-    legacy = memo_client.get(f"/memos/file/{previous_name}/previous.png", headers=headers)
-    assert legacy.status_code == 200
-    assert legacy.content == b"PostgreSQL"
+    previous_download = memo_client.get(
+      f"/memos/file/{previous_name}/previous.png", headers=headers
+    )
+    assert previous_download.status_code == 200
+    assert previous_download.content == b"PostgreSQL"
 
     assert (
       memo_client.delete(f"/memos/api/v1/{memo_name}", headers=headers).status_code == 200
     )
     assert memo_client.get(external_url, headers=headers).status_code == 404
     assert objects == {}
+  finally:
+    _cleanup(tracked_block_ids, tracked_blob_ids)
+
+
+def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_origins(
+  memo_client,
+):
+  assert memo_client.portal is not None
+  memo_client.portal.call(StorageManager.setup_builtin_storages_async)
+  headers = {"Authorization": f"Bearer {PAT}"}
+  tracked_block_ids: set[int] = set()
+  tracked_blob_ids: set[UUID] = set()
+  try:
+    legacy_id, target_id = _seed_legacy_attachment(
+      "legacy.png", b"legacy", tracked_block_ids, tracked_blob_ids
+    )
+    legacy_name = f"attachments/{legacy_id}"
+    direct = _upload(memo_client, "direct.png", b"direct")
+    assert direct.status_code == 200, direct.text
+    direct_name = direct.json()["name"]
+    content = _attachment_content(direct_name, tracked_block_ids)
+    tracked_blob_ids.add(PostgreSQLBlobPointer.model_validate_json(content.content).blob_id)
+
+    with TestSession() as session, session.begin():
+      foreign_blob = StorageBlobModel(data=b"foreign")
+      session.add(foreign_blob)
+      tracked_blob_ids.add(foreign_blob.id)
+      foreign = seed_block(
+        BlockForm(
+          resolver="core.image.v1",
+          storage=-4,
+          content=PostgreSQLBlobPointer(blob_id=foreign_blob.id).model_dump_json(),
+          file_metadata=FileMetadata(
+            filename="foreign.png", media_type="image/png", origin="inkcre/memos-other"
+          ),
+        ),
+        session,
+      )
+      assert foreign.id is not None
+      tracked_block_ids.add(foreign.id)
+    foreign_name = f"attachments/{foreign.id}"
+
+    listed = memo_client.get("/memos/api/v1/attachments", headers=headers)
+    assert listed.status_code == 200, listed.text
+    attachments = {item["name"]: item for item in listed.json()["attachments"]}
+    assert {legacy_name, direct_name} <= attachments.keys()
+    assert foreign_name not in attachments
+
+    created = memo_client.post(
+      "/memos/api/v1/memos",
+      headers=headers,
+      json={"content": "Mixed attachments", "attachments": [{"name": foreign_name}]},
+    )
+    assert created.status_code == 404
+    created = memo_client.post(
+      "/memos/api/v1/memos",
+      headers=headers,
+      json={
+        "content": "Mixed attachments",
+        "attachments": [{"name": legacy_name}, {"name": direct_name}],
+      },
+    )
+    assert created.status_code == 200, created.text
+    memo_name = created.json()["name"]
+    tracked_block_ids.add(int(memo_name.removeprefix("memos/")))
+    reread = memo_client.get(
+      "/memos/api/v1/memos", headers=headers, params={"filter": 'creator == "users/inkcre"'}
+    )
+    assert reread.status_code == 200, reread.text
+    memo = next(item for item in reread.json()["memos"] if item["name"] == memo_name)
+    assert [item["name"] for item in memo["attachments"]] == [legacy_name, direct_name]
+    for name, filename, data in (
+      (legacy_name, "legacy.png", b"legacy"),
+      (direct_name, "direct.png", b"direct"),
+    ):
+      download = memo_client.get(f"/memos/file/{name}/{filename}", headers=headers)
+      assert (download.status_code, download.content) == (200, data)
+      assert memo_client.delete(f"/memos/api/v1/{name}", headers=headers).status_code == 200
+      assert (
+        memo_client.get(f"/memos/file/{name}/{filename}", headers=headers).status_code
+        == 404
+      )
+
+    assert (
+      memo_client.get(
+        f"/memos/file/{foreign_name}/foreign.png", headers=headers
+      ).status_code
+      == 404
+    )
+    assert (
+      memo_client.delete(f"/memos/api/v1/{foreign_name}", headers=headers).status_code
+      == 404
+    )
+    with TestSession() as session:
+      assert read_block(target_id, session) is None
+      assert read_block(foreign.id, session) is not None
+      assert session.get(StorageBlobModel, foreign_blob.id) is not None
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
@@ -532,22 +666,19 @@ def test_memos_declared_media_type_selects_exact_semantic_content(
     )
     _track_attachment(solved, tracked_block_ids, tracked_blob_ids)
     with TestSession() as db_session:
-      metadata = read_block(solved.block_id, db_session)
-      semantic = read_block(solved.content_block_id, db_session)
-      assert metadata is not None and semantic is not None
-      assert metadata.storage is None
+      assert solved.block_id == solved.content_block_id
+      semantic = read_block(solved.block_id, db_session)
+      assert semantic is not None
       assert semantic.resolver == resolver_id
       assert semantic.storage == -4
-      assert (
-        read_relations(
-          solved.block_id,
-          include_in=False,
-          include_out=True,
-          content="content",
-          db_session=db_session,
-        )[0].to_
-        == solved.content_block_id
+      assert semantic.file_metadata == FileMetadata(
+        filename=filename,
+        media_type=media_type,
+        size=len((SEMANTIC_ASSETS / filename).read_bytes()),
+        created_at=solved.canonical.created_at,
+        origin="inkcre/memos",
       )
+      assert not read_relations(solved.block_id, db_session=db_session)
     assert async_runner.run(
       AttachmentApplicationService.download(solved.block_id, filename)
     ) == (media_type, (SEMANTIC_ASSETS / filename).read_bytes())
@@ -824,6 +955,51 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
 
+def test_generic_reference_preserves_direct_attachment_when_detached(async_runner):
+  Extension._init_resolvers()
+  async_runner.run(StorageManager.setup_builtin_storages_async())
+  tracked_block_ids: set[int] = set()
+  tracked_blob_ids: set[UUID] = set()
+  try:
+    attachment = async_runner.run(_png("referenced"))
+    blob_id = _track_attachment(attachment, tracked_block_ids, tracked_blob_ids)
+    memo = async_runner.run(
+      MemoApplicationService.create(
+        CanonicalMemo(body="Owner", created_at=None, updated_at=None),
+        attachment_ids=(attachment.block_id,),
+      )
+    )
+    tracked_block_ids.add(memo.block_id)
+    reference = seed_block(BlockForm(resolver="core.text.v1", content="Reference"))
+    assert reference.id is not None
+    tracked_block_ids.add(reference.id)
+    seed_relation(reference.id, attachment.block_id, "reference")
+
+    with pytest.raises(AttachmentOwnershipError, match="is referenced"):
+      async_runner.run(AttachmentApplicationService.delete(attachment.block_id))
+    assert [
+      relation.to_
+      for relation in read_relations(
+        memo.block_id, include_in=False, content="attachment:0"
+      )
+    ] == [attachment.block_id]
+
+    updated = async_runner.run(
+      MemoApplicationService.update(memo.block_id, None, attachment_ids=())
+    )
+    assert updated.attachment_ids == ()
+    assert async_runner.run(
+      AttachmentApplicationService.download(attachment.block_id, "referenced.png")
+    ) == ("image/png", b"referenced")
+    with TestSession() as session:
+      assert session.get(StorageBlobModel, blob_id) is not None
+      assert [
+        relation.to_ for relation in read_relations(reference.id, db_session=session)
+      ] == [attachment.block_id]
+  finally:
+    _cleanup(tracked_block_ids, tracked_blob_ids)
+
+
 def test_comment_http_round_trip_reads_committed_resolver_graph(
   memo_client,
 ):
@@ -906,8 +1082,9 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(async
   tracked_blob_ids = set()
 
   try:
-    attachment = async_runner.run(_png("residue"))
-    attachment_blob_id = _track_attachment(attachment, tracked_block_ids, tracked_blob_ids)
+    attachment_id, target_id = _seed_legacy_attachment(
+      "residue.png", b"residue", tracked_block_ids, tracked_blob_ids
+    )
     memo = async_runner.run(
       MemoApplicationService.create(
         CanonicalMemo(
@@ -915,19 +1092,20 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(async
           created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
           updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
         ),
-        attachment_ids=(attachment.block_id,),
+        attachment_ids=(attachment_id,),
       )
     )
     tracked_block_ids.add(memo.block_id)
 
     # Ambiguous content must prevent cleanup without rolling back the primary deletion.
-    seed_relation(attachment.block_id, attachment.content_block_id, "content")
+    seed_relation(attachment_id, target_id, "content")
     async_runner.run(MemoApplicationService.delete(memo.block_id))
 
     with TestSession() as db_session:
       assert read_block(memo.block_id, db_session) is None
-      assert read_block(attachment.block_id, db_session) is not None
-      assert db_session.get(StorageBlobModel, attachment_blob_id) is not None
+      assert read_block(attachment_id, db_session) is not None
+      assert read_block(target_id, db_session) is not None
+      assert all(db_session.get(StorageBlobModel, key) for key in tracked_blob_ids)
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
@@ -958,16 +1136,8 @@ def test_missing_raw_bytes_are_404_without_fabricating_attachment_success(
     tracked_block_ids.add(attachment_id)
 
     with TestSession() as db_session:
-      metadata_block = read_block(attachment_id, db_session)
-      assert metadata_block is not None
-      content_relations = read_relations(
-        attachment_id, include_in=False, content="content", db_session=db_session
-      )
-      assert len(content_relations) == 1
-      content_block = read_block(content_relations[0].to_, db_session)
+      content_block = read_block(attachment_id, db_session)
       assert content_block is not None
-      assert content_block.id is not None
-      tracked_block_ids.add(content_block.id)
       pointer = PostgreSQLBlobPointer.model_validate_json(content_block.content)
       tracked_blob_ids.add(pointer.blob_id)
       blob = db_session.get(StorageBlobModel, pointer.blob_id)

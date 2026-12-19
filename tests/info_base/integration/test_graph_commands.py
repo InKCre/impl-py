@@ -1,6 +1,7 @@
 """Real PostgreSQL proof for flat GraphForm submission semantics."""
 
 import asyncio
+import datetime
 import uuid
 
 import pytest
@@ -19,7 +20,7 @@ from inkcre_core.business.info_base.commands import (
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.info_base.main import (
   GraphBlockForm,
   GraphForm,
@@ -244,19 +245,43 @@ def test_blob_graph_transaction_and_hydration(async_runner):
     await StorageManager.setup_builtin_storages_async()
     storage = await StorageManager.get_storage_async(-4)
     assert isinstance(storage, WritableStorage)
+    origin = f"test/{uuid.uuid4().hex}"
+    metadata = FileMetadata(
+      filename="original.bin",
+      created_at=datetime.datetime(2026, 12, 19, tzinfo=datetime.UTC),
+      origin=origin,
+    )
     persisted_id = None
     pointer = None
     try:
       async with graph_uow() as uow:
         pointer = await storage.create_content(b"transactional bytes", uow.storage)
         block = await uow.blocks.create(
-          BlockForm(storage=-4, resolver="core.file.v1", content=pointer)
+          BlockForm(
+            storage=-4, resolver="core.file.v1", content=pointer, file_metadata=metadata
+          )
         )
         persisted_id = block.id
       assert persisted_id is not None
       loaded = await BlockService.get(persisted_id)
       assert loaded is not None
+      assert loaded.file_metadata == metadata
+      assert (loaded.storage, loaded.content) == (-4, pointer)
       assert await loaded.get_hydrated_content() == b"transactional bytes"
+      async with graph_uow() as uow:
+        assert [block.id for block in await uow.blocks.get_by_file_origin(origin)] == [
+          persisted_id
+        ]
+        assert await uow.blocks.get_by_file_origin(f"{origin}/other") == ()
+
+      assert (
+        await BlockService.edit_block(persisted_id, content=pointer)
+      ).file_metadata == metadata
+      assert (
+        await BlockService.edit_block(persisted_id, file_metadata=None)
+      ).file_metadata is None
+      async with graph_uow() as uow:
+        assert await uow.blocks.get_by_file_origin(origin) == ()
 
       rolled_back_pointer = None
       with pytest.raises(RuntimeError, match="abort graph"):
@@ -350,15 +375,20 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
             "/blocks", json={"resolver": "core.text.v1", "content": content}
           )
           assert response.status_code == 201
+          assert "file_metadata" not in response.json()
           ids.append(response.json()["id"])
         relation = await client.post(
           "/relations", json={"from_": ids[0], "to_": ids[1], "content": "next"}
         )
         assert relation.status_code == 200
         block_url = f"/blocks/{ids[0]}"
-        patched = await client.patch(block_url, json={"content": "updated"})
+        metadata = {"filename": "note.txt", "created_at": "2026-12-19T00:00:00Z"}
+        patched = await client.patch(
+          block_url, json={"content": "updated", "file_metadata": metadata}
+        )
         assert patched.status_code == 200
         assert patched.json()["content"] == "updated"
+        assert patched.json()["file_metadata"] == metadata
         assert (await client.patch(block_url, json={})).json() == patched.json()
         response = await client.post(
           "/entities/get",
@@ -369,6 +399,7 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
         )
         assert response.status_code == 200
         assert response.json()[0]["hydrated_content"] == "updated"
+        assert response.json()[0]["file_metadata"] == metadata
         relation_id = relation.json()["id"]
         refs = [
           {"type": "relation", "id": relation_id},
@@ -426,6 +457,9 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
           sqlalchemy.event.remove(engine, "before_cursor_execute", redirect_before_write)
         assert (await client.delete(url)).status_code == 204
         assert (await client.delete(url)).status_code == 404
+        cleared = await client.patch(block_url, json={"file_metadata": None})
+        assert cleared.status_code == 200
+        assert "file_metadata" not in cleared.json()
       finally:
         for block_id in ids:
           url = f"/blocks/{block_id}"

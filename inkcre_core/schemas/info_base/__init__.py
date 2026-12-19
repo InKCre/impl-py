@@ -1,4 +1,4 @@
-from .block import BlockForm, BlockModel, BlockID, ResolverType
+from .block import BlockForm, BlockModel, BlockID, FileMetadata, ResolverType
 from .query import BlockQueryFilters, ResolverEquality, StorageEquality
 from .relation import RelationCreateForm, RelationForm, RelationModel, RelationID
 from .storage import StorageBlobModel, StorageModel, StorageID, StorageTypesModel
@@ -20,6 +20,7 @@ __all__ = [
   "StorageEquality",
   "BlockForm",
   "BlockID",
+  "FileMetadata",
   "ResolverType",
   "RelationModel",
   "RelationForm",

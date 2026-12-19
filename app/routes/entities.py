@@ -38,6 +38,8 @@ async def get_entities(body: EntitiesGetForm) -> fastapi.Response:
       item.update(relation_record(record))
     elif not isinstance(record, BlockModel):
       item.update(record._asdict())
+      if item.get("file_metadata") is None:
+        item.pop("file_metadata", None)
     elif body.content == "raw":
       item.update(record.model_dump(mode="json"))
     else:

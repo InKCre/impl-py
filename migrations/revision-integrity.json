@@ -6,6 +6,7 @@
     "02eb7591050f_retain_publication_snapshots.py": "11f9f16815f8cb391f4b4225c6cca5963f506821b1d2ccd53c1b79cdb69ad145",
     "09a921a95314_remove_peer_jwt_lifetime_cap.py": "c0b62fc9fbf7b2c6ec9c6c3c27c3e80dbbd6022b55e7ccdf5ba9910169dddec3",
     "0ab4b22c6d3b_add_block_discovery_index.py": "69efb9509bc5a92b415f645e947f6deb63290223246c94c16cfd9c3443e7411a",
+    "108d9c7ef632_add_block_file_metadata.py": "22d127326c9c346c89b4d0325f9397c0cc8a33b5995ec7844e8aa13bfa3faf81",
     "143c4f4adc85_add_sink_catalog_and_instances.py": "dc5151df7c73ec84077f7698cfb1e7fdd5596978270055de2812da539d02043d",
     "1b7ce2f8145a_merge_source_anchors_and_extension_installations.py": "fdc3cbfdf8a0c2b0698c02ba87b5c155e102c2a3857088f674d847b19beda2e6",
     "1e4c7a9b2d5f_add_block_lexical_records.py": "20cd7c361b0f822811d52beb692a255078e3842fd64d74287ee0c13d0bc8df26",
