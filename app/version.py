@@ -1,7 +1,7 @@
 from pathlib import Path
 import tomllib
 
-CORE_VERSION = "0.3.15"
+CORE_VERSION = "0.3.16"
 APPLICATION_VERSION = tomllib.loads(
   (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
 )["project"]["version"]
