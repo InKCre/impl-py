@@ -55,53 +55,32 @@ class ResolverMetaToolInput(
 
 
 def _resolver_input_model() -> type[pydantic.BaseModel]:
-  common = ResolverManager.get_common_method_contracts()
-  names = {item.name for item in common}
-  methods = tuple(
-    method
-    for key in tuple(ResolverManager.RESOLVER_CLS)
-    for method in ResolverManager.get_method_contracts(key)
-    if method.name in names
-  )
-  return _bound_input(common, methods)
+  return _bound_input(ResolverManager.get_common_method_variants())
 
 
 @lru_cache(maxsize=1)
 def _bound_input(
-  common: tuple[ResolverMethodContract, ...], methods: tuple[ResolverMethodContract, ...]
+  methods: tuple[ResolverMethodContract, ...],
 ) -> type[ResolverMetaToolInput]:
-  variants: list[type[pydantic.BaseModel]] = []
-  seen: set[tuple[str, tuple[tuple[str, str, str, str], ...]]] = set()
-  for contract in common + methods:
-    signature = (
-      contract.name,
-      tuple(
-        (name, repr(field.annotation), repr(field.default), repr(field.metadata))
-        for name, field in contract.input_model.model_fields.items()
+  common = ResolverManager.get_common_method_contracts()
+  variants = [
+    pydantic.create_model(
+      f"{contract.name}_Call_{index}",
+      __config__=pydantic.ConfigDict(extra="forbid"),
+      block_id=(int, ...),
+      method=(
+        typing.cast(typing.Any, typing.Literal)[contract.name],
+        pydantic.Field(description=contract.description),
+      ),
+      arguments=(
+        contract.input_model,
+        ...
+        if any(field.is_required() for field in contract.input_model.model_fields.values())
+        else pydantic.Field(default_factory=contract.input_model),
       ),
     )
-    if signature in seen:
-      continue
-    seen.add(signature)
-    variants.append(
-      pydantic.create_model(
-        f"{contract.name}_Call_{len(variants)}",
-        __config__=pydantic.ConfigDict(extra="forbid"),
-        block_id=(int, ...),
-        method=(
-          typing.cast(typing.Any, typing.Literal)[contract.name],
-          pydantic.Field(description=contract.description),
-        ),
-        arguments=(
-          contract.input_model,
-          ...
-          if any(
-            field.is_required() for field in contract.input_model.model_fields.values()
-          )
-          else pydantic.Field(default_factory=contract.input_model),
-        ),
-      )
-    )
+    for index, contract in enumerate(methods)
+  ]
 
   variants.append(
     pydantic.create_model(
@@ -110,7 +89,7 @@ def _bound_input(
       method=(
         str,
         pydantic.Field(
-          json_schema_extra={"not": {"enum": [contract.name for contract in common]}}
+          json_schema_extra={"not": {"enum": [method.name for method in common]}}
         ),
       ),
     )

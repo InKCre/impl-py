@@ -43,3 +43,33 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   assert inspect.isawaitable(result)
   with pytest.raises(UnknownDraftResolverError):
     async_runner.run(result)
+
+
+def test_resolver_binding_changes_only_for_distinct_call_signatures(monkeypatch):
+  register_core_agent_tools()
+  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
+
+  def bind():
+    return AgentManager._bind_tools(("resolver",))[0].input_model
+
+  original = bind()
+  key = "test.label.v1"
+
+  class Same(TextResolver, rso_type=key):
+    async def get_label(self, *, refresh: bool = False) -> str:
+      return "same"
+
+  assert bind() is original
+  ResolverManager.RESOLVER_CLS.pop(key)
+
+  class Detailed(TextResolver, rso_type=key):
+    async def get_label(self, *, refresh: bool = False, detail: bool = False) -> str:
+      return "detailed"
+
+  expanded = bind()
+  definitions = expanded.model_json_schema()["$defs"]
+  assert len([name for name in definitions if name.startswith("get_label_Call_")]) == 2
+  assert "detail" in definitions["Detailed_get_label_Arguments"]["properties"]
+
+  ResolverManager.RESOLVER_CLS.pop(key)
+  assert bind().model_json_schema() == original.model_json_schema()

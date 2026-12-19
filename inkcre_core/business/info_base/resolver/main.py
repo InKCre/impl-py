@@ -4,9 +4,11 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cached_property
 import inspect
+import json
 from threading import RLock
 import typing
 from typing import Optional as Opt
+from weakref import WeakSet, WeakValueDictionary, ref
 
 import pydantic
 
@@ -51,6 +53,18 @@ class ResolverMethodContract:
   def _schema(self) -> dict[str, pydantic.JsonValue]:
     return self.input_model.model_json_schema()
 
+  @cached_property
+  def _call_key(self) -> str:
+    # The Agent offers one call per input shape, regardless of Resolver-specific docs.
+    schema = self.input_schema
+    schema["title"] = self.name
+    properties = schema["properties"]
+    if isinstance(properties, dict):
+      for parameter in properties.values():
+        if isinstance(parameter, dict):
+          parameter.pop("description", None)
+    return json.dumps(schema, sort_keys=True)
+
   @property
   def input_schema(self) -> dict[str, pydantic.JsonValue]:
     return deepcopy(self._schema)
@@ -71,6 +85,25 @@ class ExternalResolverMethod(ResolverMethodContract):
   accepts_text_query: bool = False
 
 
+@dataclass(frozen=True)
+class _BoundRead(ResolverMethodContract):
+  title: str
+  declaration: ResolverMethodContract
+
+  @property
+  def input_schema(self) -> dict[str, pydantic.JsonValue]:
+    schema = self.declaration.input_schema
+    schema["title"] = self.title
+    return schema
+
+
+# Neither the key nor the value should keep an unloaded extension alive.
+_declarations: WeakValueDictionary[
+  tuple[ref[Callable[..., object]], str], ResolverMethodContract
+] = WeakValueDictionary()
+_unsupported: WeakSet[Callable[..., object]] = WeakSet()
+
+
 def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
   annotation = parameter.annotation
   if annotation is parameter.empty or parameter.kind in (
@@ -85,6 +118,19 @@ def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
 
 def _read_contract(
   owner: type["Resolver"], name: str, function: Callable[..., object]
+) -> _BoundRead:
+  key = ref(function), name
+  declaration = _declarations.get(key)
+  title = f"{owner.__name__}_{name}_Arguments"
+  if declaration is None:
+    declaration = _declarations[key] = _declare(owner, name, function)
+  return _BoundRead(
+    name, declaration.description, declaration.input_model, title, declaration
+  )
+
+
+def _declare(
+  owner: type, name: str, function: Callable[..., object]
 ) -> ResolverMethodContract:
   fields = {
     key: _argument_field(parameter)
@@ -92,8 +138,9 @@ def _read_contract(
     if key != "self"
   }
   create: Callable[..., type[pydantic.BaseModel]] = pydantic.create_model
+  base = next((cls for cls in owner.__mro__ if name in vars(cls)), owner)
   model = create(
-    f"{owner.__name__}_{name}_Arguments",
+    f"{base.__name__}_{name}_Arguments",
     __config__=pydantic.ConfigDict(extra="forbid"),
     **fields,
   )
@@ -176,6 +223,17 @@ class ResolverManager:
     return tuple(Resolver._methods().values())
 
   @classmethod
+  def get_common_method_variants(cls) -> tuple[ResolverMethodContract, ...]:
+    """One call per distinct argument list, in base then registration order."""
+    common = Resolver._methods()
+    variants: dict[str, ResolverMethodContract] = {}
+    for owner in (Resolver, *cls.RESOLVER_CLS.values()):
+      for name, method in owner._methods().items():
+        if name in common:
+          variants.setdefault(method.declaration._call_key, method.declaration)
+    return tuple(variants.values())
+
+  @classmethod
   def get_method_contract(
     cls, resolver: ResolverType, name: str
   ) -> ResolverMethodContract | None:
@@ -223,7 +281,8 @@ class ResolverManager:
       validated = contract.input_model.model_validate(arguments)
     except pydantic.ValidationError as error:
       raise ResolverMethodInputError.from_exception_data(
-        error.title, typing.cast(typing.Any, error.errors(include_url=False))
+        contract.title,
+        typing.cast(typing.Any, error.errors(include_url=False)),
       ) from error
     value = getattr(resolver, name)(
       **{field: getattr(validated, field) for field in contract.input_model.model_fields}
@@ -295,19 +354,19 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   has_external_methods: typing.ClassVar[bool] = False
   # Lexical text is independent of whether this read creates child blocks.
   materializes_lexical_children: typing.ClassVar[bool] = False
-  _read_methods: typing.ClassVar[dict[str, ResolverMethodContract] | None] = None
+  _read_methods: typing.ClassVar[dict[str, _BoundRead] | None] = None
   _discovery_lock = RLock()
 
   @classmethod
-  def _methods(cls) -> dict[str, ResolverMethodContract]:
+  def _methods(cls) -> dict[str, _BoundRead]:
     """Build once per concrete implementation, never per Block or persisted ID."""
     with cls._discovery_lock:
       if cls._read_methods is not None:
         return cls._read_methods
-      methods: dict[str, ResolverMethodContract] = {}
+      methods: dict[str, _BoundRead] = {}
       complete = True
       for name, function in inspect.getmembers(cls, predicate=inspect.isfunction):
-        if not name.startswith(("get_", "read_")):
+        if not name.startswith(("get_", "read_")) or function in _unsupported:
           continue
         try:
           methods[name] = _read_contract(cls, name, function)
@@ -315,7 +374,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
           # A deferred annotation may resolve once its module finishes loading.
           complete = False
         except (TypeError, pydantic.PydanticSchemaGenerationError):
-          continue
+          _unsupported.add(function)
       if complete:
         cls._read_methods = methods
       return methods
@@ -326,7 +385,6 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
 
   def __init_subclass__(cls, rso_type: str, **kwargs) -> None:
     cls._read_methods = None
-    cls._discovery_lock = RLock()
     cls.__rsotype__ = rso_type
     ResolverManager.register_resolver(cls)
     return super().__init_subclass__(**kwargs)
