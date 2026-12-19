@@ -1038,6 +1038,23 @@ class RelationRepository(Repository):
     await self._session.flush()
     return relation
 
+  async def adjacent(
+    self,
+    block_id: BlockID,
+    *,
+    limit: int | None = None,
+    order: typing.Literal["asc", "desc"] | None = None,
+  ) -> tuple[RelationModel, ...]:
+    """Read a neighborhood in one query, counting self-loops once."""
+    statement = sqlmodel.select(RelationModel).where(
+      (sqlmodel.col(RelationModel.from_) == block_id)
+      | (sqlmodel.col(RelationModel.to_) == block_id)
+    )
+    if order:
+      key = sqlmodel.col(RelationModel.id)
+      statement = statement.order_by(key.desc() if order == "desc" else key)
+    return tuple(await self._session.scalars(statement.limit(limit)))
+
   async def get(
     self,
     block_id: BlockID,

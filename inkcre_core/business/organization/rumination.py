@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import typing
 
 import pydantic
@@ -14,15 +13,15 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.ai import JSONValue, TextContentPart, UserMessage
+from inkcre_core.schemas.ai import JSONValue, UserMessage
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization import RuminationConfig, RuminationRequest
 from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
 
 from ._shared import (
+  Neighborhood,
+  context_part,
   configured_agent_available,
   continue_after_seed_failure,
   record_candidate,
@@ -30,7 +29,6 @@ from ._shared import (
   select_seeds,
 )
 from .contracts import (
-  OrganizationBlockNotFoundError,
   OrganizationDelegationError,
   OrganizationExecutionError,
 )
@@ -138,24 +136,8 @@ class RuminationBehaviorResolver(
 
   @classmethod
   async def _build_initial_message(cls, block_id: BlockID) -> UserMessage | None:
-    async with graph_uow() as uow:
-      block = await uow.blocks.get(block_id)
-      if block is None:
-        raise OrganizationBlockNotFoundError(f"Block {block_id} does not exist")
-      relations = tuple(
-        sorted(
-          (await uow.relations.get(block_id)),
-          key=lambda relation: relation.id or 0,
-        )
-      )
-      neighbor_ids = {
-        relation.to_ if relation.from_ == block_id else relation.from_
-        for relation in relations
-      }
-      neighbors = {
-        neighbor.id: neighbor for neighbor in await uow.blocks.get_many(neighbor_ids)
-      }
-
+    neighborhood = await Neighborhood.load(block_id, "rumination")
+    block = neighborhood.block
     try:
       focal_text = await ResolverManager.get(block).get_text()
     except (UnknownResolverError, UnsupportedResolverCapability):
@@ -167,33 +149,6 @@ class RuminationBehaviorResolver(
     if focal_text is None or not focal_text.strip():
       return None
 
-    relation_context: list[dict[str, typing.Any]] = []
-    for relation in relations:
-      neighbor_id, direction = cls._neighbor_and_direction(block_id, relation)
-      neighbor = neighbors.get(neighbor_id)
-      label: str | None = None
-      if neighbor is not None:
-        try:
-          label = await ResolverManager.get(neighbor).get_label()
-        except Exception:
-          LOGGER.debug(
-            "Could not project rumination neighbor label",
-            exc_info=True,
-            extra={"block": neighbor_id},
-          )
-      relation_context.append(
-        {
-          "id": relation.id,
-          "direction": direction,
-          "property": relation.content,
-          "other_block": {
-            "id": neighbor_id,
-            "resolver": neighbor.resolver if neighbor is not None else None,
-            "label": label,
-          },
-        }
-      )
-
     context = {
       "request": "ruminate",
       "focal_block": {
@@ -201,7 +156,7 @@ class RuminationBehaviorResolver(
         "resolver": block.resolver,
         "text": focal_text,
       },
-      "direct_relations": relation_context,
+      "direct_relations": await neighborhood.describe(),
       "available_draft_resolvers": [
         {
           "resolver": capability.resolver,
@@ -210,26 +165,4 @@ class RuminationBehaviorResolver(
         for capability in ResolverManager.get_draft_capabilities()
       ],
     }
-    return UserMessage(
-      content=(
-        TextContentPart(
-          text=json.dumps(
-            context,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-          )
-        ),
-      )
-    )
-
-  @staticmethod
-  def _neighbor_and_direction(
-    block_id: BlockID,
-    relation: RelationModel,
-  ) -> tuple[BlockID, typing.Literal["incoming", "outgoing", "self"]]:
-    if relation.from_ == block_id and relation.to_ == block_id:
-      return block_id, "self"
-    if relation.from_ == block_id:
-      return relation.to_, "outgoing"
-    return relation.from_, "incoming"
+    return UserMessage(content=(context_part(context),))

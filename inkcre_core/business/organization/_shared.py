@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 import typing
@@ -244,32 +245,90 @@ async def run_configured_agent(
     )
 
 
+def context_part(context: typing.Mapping[str, object]) -> TextContentPart:
+  return TextContentPart(
+    text=json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+  )
+
+
+type ContextView = typing.Literal["seed", "rumination", "media"]
+
+
+@dataclass(frozen=True)
+class Neighborhood:
+  block: BlockModel
+  view: ContextView
+  relations: tuple[RelationModel, ...]
+  neighbors: dict[int, BlockModel]
+
+  @classmethod
+  async def load(cls, focal: BlockID | BlockModel, view: ContextView) -> Neighborhood:
+    """Load the selected edges now, then resolve labels outside the transaction."""
+    async with graph_uow() as uow:
+      block = await uow.blocks.get(focal) if isinstance(focal, int) else focal
+      if block is None:
+        raise OrganizationBlockNotFoundError(f"Block {focal} does not exist")
+      key = _block_id(block)
+      if view == "seed":
+        latest = await uow.relations.adjacent(
+          key, order="desc", limit=_CONTEXT_RELATION_LIMIT
+        )
+        relations = latest[::-1]
+      elif view == "media":
+        relations = await uow.relations.adjacent(key, limit=_CONTEXT_RELATION_LIMIT)
+      else:
+        relations = await uow.relations.adjacent(key, order="asc")
+      ids = {edge.to_ if edge.from_ == key else edge.from_ for edge in relations}
+      neighbors = {key: block}
+      neighbors.update(
+        (b.id, b) for b in await uow.blocks.get_many(ids - {key}) if b.id is not None
+      )
+      return cls(block, view, relations, neighbors)
+
+  async def describe(self, focal_label: str | None = None) -> list[dict[str, object]]:
+    context: list[dict[str, object]] = []
+    labels: dict[int, str | None] = {}
+    if focal_label is not None:
+      labels[_block_id(self.block)] = focal_label
+    for edge in self.relations:
+      outgoing = edge.from_ == self.block.id
+      key = edge.to_ if outgoing else edge.from_
+      other = self.neighbors.get(key)
+      if other is not None and key not in labels:
+        try:
+          labels[key] = await ResolverManager.get(other).get_label()
+        except (UnknownResolverError, UnsupportedResolverCapability):
+          labels[key] = None
+        except Exception:
+          if self.view == "seed":
+            raise
+          get_logger().debug(
+            "Could not project neighbor label", exc_info=True, extra={"block": key}
+          )
+      direction = "outgoing" if outgoing else "incoming"
+      if self.view == "rumination" and key == self.block.id:
+        direction = "self"
+      neighbor: dict[str, object] = {"id": key, "label": labels.get(key)}
+      row: dict[str, object] = {
+        "direction": direction,
+        "content" if self.view == "seed" else "property": edge.content,
+        "other_block": neighbor,
+      }
+      if self.view != "media":
+        row["id"] = edge.id
+        neighbor["resolver"] = other.resolver if other is not None else None
+      context.append(row)
+    return context
+
+
 async def build_seed_message(
   request: str,
   judgment_contract: tuple[str, ...],
   seed_id: BlockID,
 ) -> UserMessage | None:
   """Resolve one bounded seed neighborhood without holding a DB transaction."""
-  async with graph_uow() as uow:
-    block = await uow.blocks.get(seed_id)
-    if block is None:
-      raise OrganizationBlockNotFoundError(f"Block {seed_id} does not exist")
-    relations = tuple(
-      sorted(
-        (await uow.relations.get(seed_id)),
-        key=lambda relation: relation.id or 0,
-      )[-_CONTEXT_RELATION_LIMIT:]
-    )
-    neighbor_ids = {
-      relation.to_ if relation.from_ == seed_id else relation.from_
-      for relation in relations
-    }
-    neighbors = {
-      neighbor.id: neighbor
-      for neighbor in (await uow.blocks.get_many(neighbor_ids))
-      if neighbor.id is not None
-    }
-
+  neighborhood = await Neighborhood.load(seed_id, "seed")
+  block = neighborhood.block
   try:
     resolver = ResolverManager.get(block)
     text = await resolver.get_text(materialize_missing=False)
@@ -279,28 +338,6 @@ async def build_seed_message(
   if text is None or not text.strip():
     return None
 
-  relation_context: list[dict[str, object]] = []
-  for relation in relations:
-    other_id = relation.to_ if relation.from_ == seed_id else relation.from_
-    other = neighbors.get(other_id)
-    other_label = None
-    if other is not None:
-      try:
-        other_label = await ResolverManager.get(other).get_label()
-      except (UnknownResolverError, UnsupportedResolverCapability):
-        pass
-    relation_context.append(
-      {
-        "id": relation.id,
-        "direction": "outgoing" if relation.from_ == seed_id else "incoming",
-        "content": relation.content,
-        "other_block": {
-          "id": other_id,
-          "resolver": other.resolver if other is not None else None,
-          "label": other_label,
-        },
-      }
-    )
   context = {
     "request": request,
     "judgment_contract": judgment_contract,
@@ -310,25 +347,14 @@ async def build_seed_message(
       "label": label,
       "text": text,
     },
-    "direct_relations": relation_context,
+    "direct_relations": await neighborhood.describe(label),
     "exploration": (
       "The seed and its direct relations are only a starting point. Use the declared "
       "retrieval, Resolver, and graph tools when more evidence is needed. Persist only "
       "through the exact behavior tool, or cautiously mark a different behavior candidate."
     ),
   }
-  return UserMessage(
-    content=(
-      TextContentPart(
-        text=json.dumps(
-          context,
-          ensure_ascii=False,
-          sort_keys=True,
-          separators=(",", ":"),
-        )
-      ),
-    )
-  )
+  return UserMessage(content=(context_part(context),))
 
 
 async def fetchsert_relation(

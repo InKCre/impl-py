@@ -1,4 +1,3 @@
-import json
 import logging
 import typing
 
@@ -14,11 +13,11 @@ from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.resolver.audio import AudioSolvedContent
 from inkcre_core.business.info_base.resolver.image import ImageSolvedContent
 from inkcre_core.business.info_base.resolver.video import VideoSolvedContent
+from inkcre_core.business.organization._shared import Neighborhood, context_part
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import (
   AudioContentPart,
   ImageContentPart,
-  TextContentPart,
   UserContentPart,
   UserMessage,
   VideoContentPart,
@@ -92,40 +91,12 @@ async def _candidates() -> tuple[BlockModel, ...]:
     )
 
 
-async def _relation_context(block_id: int) -> list[dict[str, typing.Any]]:
-  async with graph_uow() as uow:
-    relations = (await uow.relations.get(block_id))[:20]
-    neighbor_ids = {
-      relation.to_ if relation.from_ == block_id else relation.from_
-      for relation in relations
-    }
-    neighbors = {block.id: block for block in await uow.blocks.get_many(neighbor_ids)}
-  context: list[dict[str, typing.Any]] = []
-  for relation in relations:
-    other_id = relation.to_ if relation.from_ == block_id else relation.from_
-    other = neighbors.get(other_id)
-    label = None
-    if other is not None:
-      try:
-        label = await ResolverManager.get(other).get_label()
-      except Exception:
-        logger.debug("Could not project media neighbor label", exc_info=True)
-    context.append(
-      {
-        "direction": "outgoing" if relation.from_ == block_id else "incoming",
-        "property": relation.content,
-        "other_block": {"id": other_id, "label": label},
-      }
-    )
-  return context
-
-
 async def _message(block: BlockModel) -> UserMessage | None:
   resolver = ResolverManager.get(block)
   solved = await resolver.get_solved_content(materialize_missing=False)
   transfer_url = await resolver.get_transfer_url()
   media: UserContentPart
-  facts: dict[str, typing.Any]
+  facts: dict[str, object]
   if isinstance(solved, ImageSolvedContent):
     media_type = solved.detected_media_type or (
       f"image/{solved.format}" if solved.format is not None else None
@@ -175,6 +146,7 @@ async def _message(block: BlockModel) -> UserMessage | None:
   else:
     return None
 
+  neighborhood = await Neighborhood.load(block, "media")
   context = {
     "request": "interpret media and submit only a useful additive graph",
     "focal_block": {
@@ -182,21 +154,9 @@ async def _message(block: BlockModel) -> UserMessage | None:
       "resolver": block.resolver,
       "facts": facts,
     },
-    "direct_relations": await _relation_context(typing.cast(int, block.id)),
+    "direct_relations": await neighborhood.describe(),
   }
-  return UserMessage(
-    content=(
-      TextContentPart(
-        text=json.dumps(
-          context,
-          ensure_ascii=False,
-          sort_keys=True,
-          separators=(",", ":"),
-        )
-      ),
-      media,
-    )
-  )
+  return UserMessage(content=(context_part(context), media))
 
 
 async def interpret_missing_media() -> MediaInterpretationReport:
