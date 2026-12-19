@@ -20,6 +20,7 @@ from inkcre_core.business.organization import (
   RefinementBehaviorResolver,
   SUPERSEDES_RELATION,
   SupersessionBehaviorResolver,
+  SYNTHESIS_RELATION,
   SynthesisBehaviorResolver,
   register_core_organization_behaviors,
 )
@@ -331,6 +332,31 @@ def test_connected_component_reports_missing_and_bounded_incomplete_proof(
     assert len(result.proof_graph.relations) <= 1
   finally:
     _cleanup(persisted)
+
+
+def test_synthesis_checks_same_text_candidates_together(async_runner, sql_reads):
+  marker = uuid.uuid4().hex
+  with TestSession() as db, db.begin():
+    blocks = seed_blocks(
+      (BlockForm(resolver="core.text.v1", content=marker) for _ in range(16)), db
+    )
+    ids = [b.id for b in blocks if b.id is not None]
+    a, b, extra, previous, *others, exact = ids
+    for target in (*others, previous, exact):
+      seed_relation(a, target, SYNTHESIS_RELATION, db)
+    seed_relation(b, previous, SYNTHESIS_RELATION, db)
+    seed_relation(extra, previous, SYNTHESIS_RELATION, db)
+    seed_relation(b, exact, SYNTHESIS_RELATION, db)
+  try:
+    sql_reads.clear()
+    result = async_runner.run(
+      SynthesisBehaviorResolver.create_synthesis(marker, (a, b), previous)
+    )
+    assert result.synthesis_block_id == exact and not result.synthesis_created
+    assert result.edited and result.edited.created
+    assert 0 < len(sql_reads) <= 6
+  finally:
+    _cleanup(ids)
 
 
 def test_synthesis_rolls_back_block_and_basis_on_write_failure(async_runner, monkeypatch):

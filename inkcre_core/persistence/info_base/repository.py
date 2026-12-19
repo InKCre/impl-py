@@ -638,6 +638,9 @@ class BlockRepository(Repository):
     )
 
 
+type RelationEndpoint = typing.Literal["from", "to", "both"]
+
+
 class RelationRepository(Repository):
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
@@ -667,25 +670,34 @@ class RelationRepository(Repository):
 
   @staticmethod
   def _for_endpoints(
-    block_ids: typing.Collection[BlockID], contents: typing.Collection[str]
+    block_ids: typing.Collection[BlockID],
+    contents: typing.Collection[str],
+    endpoint: RelationEndpoint = "both",
   ) -> sqlalchemy.Select[tuple[RelationModel]]:
-    endpoints = sqlalchemy.any_(
+    ids = sqlalchemy.any_(
       sqlalchemy.literal(list(block_ids), type_=ARRAY(sqlalchemy.Integer()))
     )
+    outgoing = sqlmodel.col(RelationModel.from_) == ids
+    incoming = sqlmodel.col(RelationModel.to_) == ids
+    if endpoint == "both":
+      condition = outgoing | incoming
+    else:
+      condition = outgoing if endpoint == "from" else incoming
     return sqlmodel.select(RelationModel).where(
-      sqlmodel.col(RelationModel.content).in_(tuple(contents)),
-      sqlalchemy.or_(
-        sqlmodel.col(RelationModel.from_) == endpoints,
-        sqlmodel.col(RelationModel.to_) == endpoints,
-      ),
+      sqlmodel.col(RelationModel.content).in_(tuple(contents)), condition
     )
 
   async def get_for_endpoints(
-    self, block_ids: typing.Collection[BlockID], *, contents: typing.Collection[str]
+    self,
+    block_ids: typing.Collection[BlockID],
+    *,
+    contents: typing.Collection[str],
+    endpoint: RelationEndpoint = "both",
   ) -> tuple[RelationModel, ...]:
     if not block_ids:
       return ()
-    return tuple(await self._session.scalars(self._for_endpoints(block_ids, contents)))
+    statement = self._for_endpoints(block_ids, contents, endpoint)
+    return tuple(await self._session.scalars(statement))
 
   async def scan_for_endpoints(
     self,
@@ -1006,7 +1018,7 @@ class RelationRepository(Repository):
     self,
     block_ids: typing.Collection[BlockID],
     *,
-    endpoint: typing.Literal["from", "to", "both"],
+    endpoint: RelationEndpoint,
     contents: typing.Collection[str] = (),
     cursor: RelationID | None = None,
     limit: int = 21,

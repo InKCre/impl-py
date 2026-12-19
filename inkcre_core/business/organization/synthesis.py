@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections import defaultdict
 import typing
 
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
@@ -14,6 +15,7 @@ from inkcre_core.schemas.organization_behavior import (
 
 from ._shared import (
   Exploration,
+  _block_id,
   fetchsert_relation,
   recent_relation_endpoint_ids,
   relation_result,
@@ -71,62 +73,53 @@ class SynthesisBehaviorResolver(
       missing = tuple(source for source in proposal.source_block_ids if source not in found)
       if missing:
         raise ValueError(f"Synthesis source Blocks do not exist: {missing!r}")
-      if previous is not None:
-        if previous not in found:
-          raise ValueError("Previous synthesis Block does not exist")
-        if len(await cls._source_basis(previous, uow)) < 2:
-          raise ValueError("Previous synthesis has no valid multi-source basis")
+      if previous is not None and previous not in found:
+        raise ValueError("Previous synthesis Block does not exist")
 
-      text_candidates = await uow.blocks.matching_content("core.text.v1", proposal.text)
-      synthesis = None
-      for candidate in text_candidates:
-        if (
-          candidate.id is not None and await cls._source_basis(candidate.id, uow) == sources
-        ):
-          synthesis = candidate
-          break
-      synthesis_created = synthesis is None
-      if synthesis is None:
+      candidates = await uow.blocks.matching_content("core.text.v1", proposal.text)
+      ids = [_block_id(block) for block in candidates]
+      targets = ids if previous is None else [*ids, previous]
+      origins: dict[BlockID, set[BlockID]] = defaultdict(set)
+      for edge in await uow.relations.get_for_endpoints(
+        targets, endpoint="to", contents=(SYNTHESIS_RELATION,)
+      ):
+        origins[edge.to_].add(edge.from_)
+      if previous is not None and len(origins[previous]) < 2:
+        raise ValueError("Previous synthesis has no valid multi-source basis")
+
+      synthesis_id = next((key for key in ids if origins[key] == sources), None)
+      synthesis_created = synthesis_id is None
+      if synthesis_id is None:
         synthesis = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.text)
         )
-      if synthesis.id is None:  # pragma: no cover - persisted Block invariant
-        raise RuntimeError("Persisted synthesis Block has no ID")
+        synthesis_id = _block_id(synthesis)
 
       basis = []
       for source_block_id in sorted(sources):
         relation, created = await fetchsert_relation(
           source_block_id,
-          synthesis.id,
+          synthesis_id,
           SYNTHESIS_RELATION,
           uow,
         )
         basis.append(relation_result(relation, created))
 
       edited = None
-      if previous is not None and previous != synthesis.id:
+      if previous is not None and previous != synthesis_id:
         relation, created = await fetchsert_relation(
           previous,
-          synthesis.id,
+          synthesis_id,
           EDITED_RELATION,
           uow,
         )
         edited = relation_result(relation, created)
       return SynthesisWriteResult(
-        synthesis_block_id=synthesis.id,
+        synthesis_block_id=synthesis_id,
         synthesis_created=synthesis_created,
         basis=tuple(basis),
         edited=edited,
       )
-
-  @staticmethod
-  async def _source_basis(synthesis_id: BlockID, uow: GraphUnitOfWork) -> set[BlockID]:
-    return {
-      relation.from_
-      for relation in await uow.relations.get(
-        synthesis_id, include_out=False, content=SYNTHESIS_RELATION
-      )
-    }
 
   @staticmethod
   async def _signals(limit: int) -> tuple[BlockID, ...]:
