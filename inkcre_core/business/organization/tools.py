@@ -120,6 +120,7 @@ def _draft_model(
 @AgentManager.tool(
   GET_DRAFT_GRAPH_SCHEMA_TOOL,
   description="Describe graph-drafting inputs for selected Resolver types.",
+  cache_by_input_model=True,
   input_model_factory=lambda: _schema_discovery_input_model(
     tuple(key for key, _ in _draft_inputs())
   ),
@@ -139,6 +140,7 @@ async def get_draft_graph_schema(input: GetDraftGraphSchemaInput) -> JSONValue:
 @AgentManager.tool(
   DRAFT_GRAPH_TOOL,
   description="Draft one rooted GraphForm through an exact Resolver without persistence.",
+  cache_by_input_model=True,
   input_model_factory=lambda: _draft_model(_draft_inputs()),
 )
 async def draft_graph(input: DraftGraphInput) -> JSONValue:
@@ -318,6 +320,7 @@ async def record_duplicate_assertion(input: DuplicateAssertionProposal) -> JSONV
 @AgentManager.tool(
   RECORD_ORGANIZATION_CANDIDATE_TOOL,
   description="Mark an organization candidate without executing the behavior.",
+  cache_by_input_model=True,
   input_model_factory=_candidate_input_model,
 )
 async def record_organization_candidate(

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import cached_property
+from dataclasses import dataclass, field
 import inspect
 import typing
 
@@ -36,30 +35,41 @@ from .debug import trace
 HandlerT = typing.TypeVar("HandlerT", bound=typing.Callable[..., object])
 
 
-@dataclass(frozen=True)
+@dataclass
 class _ToolRegistration:
+  _template: tuple[FunctionTool, type[pydantic.BaseModel]] | None = field(
+    init=False, default=None
+  )
+
   handler: AgentToolHandler
   description: str
   input_model: type[pydantic.BaseModel]
+  cache_by_input_model: bool
   input_model_factory: AgentToolInputModelFactory | None
 
-  @cached_property
-  def static_schema(self) -> dict[str, pydantic.JsonValue]:
-    return self.input_model.model_json_schema()
-
-  def resolve(self, tool_id: str) -> tuple[FunctionTool, type[pydantic.BaseModel]]:
-    if self.input_model_factory is None:
-      model, schema = self.input_model, self.static_schema
-    else:
+  def prepare(self, tool_id: str) -> tuple[FunctionTool, type[pydantic.BaseModel]]:
+    model = self.input_model
+    if self.input_model_factory is not None:
       model = self.input_model_factory()
       if not isinstance(model, type) or not issubclass(model, pydantic.BaseModel):
         raise AgentToolBindingError(
           f"Agent Tool {tool_id!r} did not produce a Pydantic input model"
         )
-      schema = model.model_json_schema()
-    return FunctionTool(
-      id=tool_id, description=self.description, input_schema=schema
-    ), model
+    previous = self._template
+    if previous is not None and previous[1] is model:
+      return previous
+    definition = FunctionTool(
+      id=tool_id, description=self.description, input_schema=model.model_json_schema()
+    )
+    prepared = definition, model
+    if self.input_model_factory is None or self.cache_by_input_model:
+      self._template = prepared
+    return prepared
+
+  def resolve(self, tool_id: str) -> tuple[FunctionTool, type[pydantic.BaseModel]]:
+    definition, model = self.prepare(tool_id)
+    # Frozen FunctionTools still contain a caller-owned mutable JSON tree.
+    return definition.model_copy(deep=True), model
 
   def bind(self, tool_id: str) -> BoundAgentTool:
     definition, model = self.resolve(tool_id)
@@ -124,11 +134,15 @@ class AgentManager:
     return [{"id": key, "description": cls._TOOLS[key].description} for key in ids], after
 
   @classmethod
-  def get_tool(cls, tool_id: str) -> FunctionTool:
+  def _registration(cls, tool_id: str) -> _ToolRegistration:
     registration = cls._TOOLS.get(tool_id)
     if registration is None:
       raise MissingAgentToolError(f"Agent Tool {tool_id!r} is not registered")
-    definition, _ = registration.resolve(tool_id)
+    return registration
+
+  @classmethod
+  def get_tool(cls, tool_id: str) -> FunctionTool:
+    definition, _ = cls._registration(tool_id).resolve(tool_id)
     return definition
 
   @classmethod
@@ -139,7 +153,7 @@ class AgentManager:
       return False
     try:
       for key in definition.tools:
-        cls.get_tool(key)
+        cls._registration(key).prepare(key)
     except MissingAgentToolError:
       return False
     requires_tools = bool(definition.tools) or definition.tool_choice is not None
@@ -160,9 +174,13 @@ class AgentManager:
     tool_id: str,
     *,
     description: str,
+    cache_by_input_model: bool = False,
     input_model_factory: AgentToolInputModelFactory | None = None,
   ) -> typing.Callable[[HandlerT], HandlerT]:
-    """Register one function as a typed Agent Tool and return it unchanged."""
+    """Register a Tool and return its handler unchanged.
+
+    Set cache_by_input_model only if a schema change always produces a new model class.
+    """
     if not tool_id:
       raise AgentToolBindingError("Agent Tool ID must not be empty")
 
@@ -183,6 +201,7 @@ class AgentManager:
         if (
           existing.handler is handler
           and existing.description == description
+          and existing.cache_by_input_model == cache_by_input_model
           and existing.input_model_factory is input_model_factory
         ):
           return handler
@@ -191,6 +210,7 @@ class AgentManager:
         )
 
       cls._TOOLS[tool_id] = _ToolRegistration(
+        cache_by_input_model=cache_by_input_model,
         handler=typing.cast(AgentToolHandler, handler),
         description=description,
         input_model=annotation,

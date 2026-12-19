@@ -1,15 +1,93 @@
+from collections.abc import Callable
 from contextlib import nullcontext
 import inspect
+from unittest.mock import AsyncMock, Mock
 
 import pydantic
 import pytest
 
-from inkcre_core.business.agent import AgentManager, register_core_agent_tools
+from inkcre_core.business.agent import (
+  AgentManager,
+  AgentToolBindingError,
+  register_core_agent_tools,
+)
+from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   TextResolver,
   UnknownDraftResolverError,
 )
+from inkcre_core.schemas.agent import AgentDefinitionModel
+
+
+def test_eligibility_reuses_descriptions_but_rechecks_local_binding(
+  monkeypatch, async_runner
+):
+  class Local(AgentManager):
+    _TOOLS = {}
+
+  class Input(pydantic.BaseModel):
+    query: str
+
+  schema = Mock(wraps=Input.model_json_schema)
+  monkeypatch.setattr(Input, "model_json_schema", schema)
+  factory = Mock(return_value=Input)
+
+  @Local.tool(
+    "search", description="Search", input_model_factory=factory, cache_by_input_model=True
+  )
+  def search(input: Input) -> str:
+    return input.query
+
+  agent = AgentDefinitionModel(
+    name="probe", system_prompt="", tools=("search",), model=1, max_model_calls_per_turn=1
+  )
+  monkeypatch.setattr(Local, "get_definition", AsyncMock(return_value=agent))
+  eligible = AsyncMock(side_effect=[True, False])
+  monkeypatch.setattr(AIManager, "can_execute", eligible)
+
+  assert async_runner.run(Local.can_execute(1, "text"))
+  assert not async_runner.run(Local.can_execute(1, "text"))
+  assert factory.call_count == 2
+  Local.get_tool("search").input_schema.clear()
+  assert Local._bind_tools(agent.tools)[0].definition.input_schema
+  schema.assert_called_once_with()
+
+  factory.return_value = None
+  with pytest.raises(AgentToolBindingError):
+    async_runner.run(Local.can_execute(1, "text"))
+
+  class Broken(pydantic.BaseModel):
+    callback: Callable[[], str]
+
+  factory.return_value = Broken
+  with pytest.raises(pydantic.PydanticInvalidForJsonSchema):
+    async_runner.run(Local.can_execute(1, "text"))
+
+  agent.tools = ("missing",)
+  assert not async_runner.run(Local.can_execute(1, "text"))
+  assert eligible.await_count == 2
+
+
+def test_dynamic_schema_can_change_without_a_new_model():
+  class Local(AgentManager):
+    _TOOLS = {}
+
+  title = "Before"
+
+  def describe(schema: dict[str, pydantic.JsonValue]) -> None:
+    schema["title"] = title
+
+  class Input(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(json_schema_extra=describe)
+
+  @Local.tool("live", description="Live", input_model_factory=lambda: Input)
+  def live(input: Input) -> None:
+    pass
+
+  assert Local.get_tool("live").input_schema["title"] == "Before"
+  title = "After"
+  assert Local.get_tool("live").input_schema["title"] == "After"
 
 
 def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(

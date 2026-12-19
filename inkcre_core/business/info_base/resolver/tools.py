@@ -1,9 +1,8 @@
-from copy import deepcopy
 from functools import lru_cache
 import typing
 
 import pydantic
-from pydantic.json_schema import JsonSchemaValue, model_json_schema
+from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from inkcre_core.business.agent import AgentManager
@@ -127,13 +126,6 @@ def _bound_input(
         "properties": schema(provider_envelope)["properties"],
       }
 
-    @classmethod
-    def model_json_schema(cls, *args, **kwargs) -> dict[str, JSONValue]:
-      if args or kwargs:
-        return super().model_json_schema(*args, **kwargs)
-      return deepcopy(default_schema)
-
-  default_schema = model_json_schema(BoundResolverInput)
   return BoundResolverInput
 
 
@@ -183,6 +175,7 @@ async def _invoke(
 
 @AgentManager.tool(
   RESOLVER_TOOL,
+  cache_by_input_model=True,
   input_model_factory=_resolver_input_model,
   description="Describe or invoke public typed read methods on exact Block Resolvers.",
 )
