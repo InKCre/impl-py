@@ -3069,6 +3069,47 @@
         }
       }
     },
+    "/retrieval/programs": {
+      "post": {
+        "tags": [
+          "retrieval"
+        ],
+        "summary": "Retrieve Program",
+        "operationId": "retrieve_program_retrieval_programs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrievalProgramRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalProgramResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/retrieval/lexical": {
       "post": {
         "tags": [
@@ -5033,6 +5074,14 @@
         "title": "CronUpdateForm",
         "description": "Optional submitted fields; null only clears the timeout override."
       },
+      "DecisionStatus": {
+        "type": "string",
+        "enum": [
+          "rules",
+          "model",
+          "rules_fallback"
+        ]
+      },
       "DeploymentConfigReplaceForm": {
         "properties": {
           "schema": {
@@ -5230,6 +5279,76 @@
         ],
         "title": "EntityReference"
       },
+      "EntityType": {
+        "type": "string",
+        "enum": [
+          "block",
+          "relation"
+        ]
+      },
+      "ExpandStep": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "from": {
+            "type": "string",
+            "title": "From"
+          },
+          "seeds_limit": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Seeds Limit",
+            "default": 5
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "in",
+              "out",
+              "both"
+            ],
+            "title": "Direction",
+            "default": "both"
+          },
+          "relation_contents": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Relation Contents"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          },
+          "max_edges": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Max Edges",
+            "default": 2000
+          },
+          "op": {
+            "type": "string",
+            "const": "expand",
+            "title": "Op"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "from",
+          "op"
+        ],
+        "title": "ExpandStep"
+      },
       "ExtensionPeerStatus": {
         "properties": {
           "peer_id": {
@@ -5391,6 +5510,220 @@
         ],
         "title": "ExtensionPeerStatusRow"
       },
+      "FeatureError": {
+        "properties": {
+          "feature": {
+            "$ref": "#/components/schemas/FeatureName"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "unavailable",
+              "failed"
+            ],
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "feature",
+          "code",
+          "message"
+        ],
+        "title": "FeatureError"
+      },
+      "FeatureName": {
+        "type": "string",
+        "enum": [
+          "lexical",
+          "semantic"
+        ]
+      },
+      "FeatureReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "feature",
+            "title": "Kind",
+            "default": "feature"
+          },
+          "feature": {
+            "$ref": "#/components/schemas/FeatureName"
+          },
+          "rank": {
+            "type": "integer",
+            "title": "Rank"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
+          },
+          "excerpt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Excerpt"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LexicalReasonEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "feature",
+          "rank"
+        ],
+        "title": "FeatureReason"
+      },
+      "FeatureStep": {
+        "properties": {
+          "query": {
+            "type": "string",
+            "title": "Query"
+          },
+          "features": {
+            "items": {
+              "$ref": "#/components/schemas/FeatureName"
+            },
+            "type": "array",
+            "maxItems": 2,
+            "minItems": 1,
+            "title": "Features"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          },
+          "filters": {
+            "$ref": "#/components/schemas/BlockQueryFilters",
+            "title": "Filters"
+          },
+          "profile": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Profile"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "op": {
+            "type": "string",
+            "const": "feature",
+            "title": "Op"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "query",
+          "features",
+          "id",
+          "op"
+        ],
+        "title": "FeatureStep"
+      },
+      "FilterStep": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "op": {
+            "type": "string",
+            "const": "filter",
+            "title": "Op"
+          },
+          "from": {
+            "type": "string",
+            "title": "From"
+          },
+          "entity_type": {
+            "$ref": "#/components/schemas/EntityType",
+            "title": "Entity Type"
+          },
+          "resolver": {
+            "type": "string",
+            "title": "Resolver"
+          },
+          "storage": {
+            "type": "integer",
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Storage"
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
+            },
+            "type": "array",
+            "title": "Exclude",
+            "default": []
+          },
+          "exclude_from": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Exclude From",
+            "default": []
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "op",
+          "from"
+        ],
+        "title": "FilterStep"
+      },
       "FunctionTool": {
         "properties": {
           "id": {
@@ -5419,6 +5752,61 @@
         ],
         "title": "FunctionTool",
         "description": "One caller-owned function Tool exposed to an AI model."
+      },
+      "FuseStep": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "op": {
+            "type": "string",
+            "const": "fuse",
+            "title": "Op"
+          },
+          "inputs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Inputs"
+          },
+          "k": {
+            "type": "number",
+            "maximum": 1000.0,
+            "minimum": 0.0,
+            "title": "K",
+            "default": 60
+          },
+          "weights": {
+            "items": {
+              "type": "number",
+              "maximum": 100.0,
+              "minimum": 0.0
+            },
+            "type": "array",
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Weights"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "op",
+          "inputs"
+        ],
+        "title": "FuseStep"
       },
       "GraphBlockForm": {
         "properties": {
@@ -5893,6 +6281,25 @@
         "title": "LexicalMatchSummary",
         "description": "A matching block can be opened by ID without sending its body with the target."
       },
+      "LexicalReasonEvidence": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "entity": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Entity"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "entity"
+        ],
+        "title": "LexicalReasonEvidence"
+      },
       "LexicalRetrievalMatch": {
         "properties": {
           "block": {
@@ -6053,6 +6460,202 @@
         "title": "NamedToolChoice",
         "description": "Require one exact caller-owned Tool."
       },
+      "PropagateStep": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "from": {
+            "type": "string",
+            "title": "From"
+          },
+          "seeds_limit": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Seeds Limit",
+            "default": 5
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "in",
+              "out",
+              "both"
+            ],
+            "title": "Direction",
+            "default": "both"
+          },
+          "relation_contents": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Relation Contents"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          },
+          "max_edges": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Max Edges",
+            "default": 2000
+          },
+          "depth": {
+            "type": "integer",
+            "maximum": 3.0,
+            "minimum": 1.0,
+            "title": "Depth",
+            "default": 2
+          },
+          "decay": {
+            "type": "number",
+            "maximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Decay",
+            "default": 0.5
+          },
+          "relation_weights": {
+            "additionalProperties": {
+              "type": "number",
+              "maximum": 100.0,
+              "minimum": -100.0
+            },
+            "type": "object",
+            "title": "Relation Weights"
+          },
+          "include_seeds": {
+            "type": "boolean",
+            "title": "Include Seeds",
+            "default": false
+          },
+          "max_expansions": {
+            "type": "integer",
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Max Expansions",
+            "default": 200
+          },
+          "min_activation": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Min Activation",
+            "default": 1e-06
+          },
+          "op": {
+            "type": "string",
+            "const": "propagate",
+            "title": "Op"
+          },
+          "query": {
+            "type": "string",
+            "title": "Query"
+          },
+          "similarity": {
+            "type": "boolean",
+            "title": "Similarity",
+            "default": false
+          },
+          "profile": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Profile"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "rules",
+              "model"
+            ],
+            "title": "Decision",
+            "default": "rules"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "from",
+          "op"
+        ],
+        "title": "PropagateStep"
+      },
+      "PropagationReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "propagation",
+            "title": "Kind",
+            "default": "propagation"
+          },
+          "seed": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Seed"
+          },
+          "blocks": {
+            "items": {
+              "type": "string",
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
+            },
+            "type": "array",
+            "title": "Blocks"
+          },
+          "relations": {
+            "items": {
+              "type": "string",
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
+            },
+            "type": "array",
+            "title": "Relations"
+          },
+          "contribution": {
+            "type": "number",
+            "title": "Contribution"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seed",
+          "blocks",
+          "relations",
+          "contribution"
+        ],
+        "title": "PropagationReason"
+      },
+      "Reason": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SeedReason"
+          },
+          {
+            "$ref": "#/components/schemas/FeatureReason"
+          },
+          {
+            "$ref": "#/components/schemas/PropagationReason"
+          },
+          {
+            "$ref": "#/components/schemas/StructureReason"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "kind",
+          "mapping": {
+            "feature": "#/components/schemas/FeatureReason",
+            "propagation": "#/components/schemas/PropagationReason",
+            "seed": "#/components/schemas/SeedReason",
+            "structure": "#/components/schemas/StructureReason"
+          }
+        }
+      },
       "RelationCreateForm": {
         "properties": {
           "content": {
@@ -6177,6 +6780,121 @@
         ],
         "title": "ResolverEquality"
       },
+      "RetrievalItem": {
+        "properties": {
+          "entity": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Entity"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score"
+          },
+          "reasons": {
+            "items": {
+              "$ref": "#/components/schemas/Reason"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "entity",
+          "score",
+          "reasons"
+        ],
+        "title": "RetrievalItem"
+      },
+      "RetrievalProgram": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "title": "Version"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            },
+            "type": "array",
+            "maxItems": 16,
+            "minItems": 1,
+            "title": "Steps"
+          },
+          "output": {
+            "type": "string",
+            "title": "Output"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "version",
+          "steps",
+          "output"
+        ],
+        "title": "RetrievalProgram"
+      },
+      "RetrievalProgramRequest": {
+        "properties": {
+          "program": {
+            "$ref": "#/components/schemas/RetrievalProgram"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "program"
+        ],
+        "title": "RetrievalProgramRequest"
+      },
+      "RetrievalProgramResult": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/StepStatus"
+          },
+          "deterministic": {
+            "type": "boolean",
+            "title": "Deterministic"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RetrievalItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/StepSummary"
+            },
+            "type": "array",
+            "title": "Steps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "deterministic",
+          "items",
+          "steps"
+        ],
+        "title": "RetrievalProgramResult"
+      },
       "RuminationRequest": {
         "properties": {
           "block": {
@@ -6191,6 +6909,56 @@
         ],
         "title": "RuminationRequest",
         "description": "Explicit request to reconsider one focal Block."
+      },
+      "SeedReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "seed",
+            "title": "Kind",
+            "default": "seed"
+          },
+          "rank": {
+            "type": "integer",
+            "title": "Rank"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rank"
+        ],
+        "title": "SeedReason"
+      },
+      "SeedStep": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "op": {
+            "type": "string",
+            "const": "seed",
+            "title": "Op"
+          },
+          "entities": {
+            "items": {
+              "type": "string",
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Entities"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "op",
+          "entities"
+        ],
+        "title": "SeedStep"
       },
       "SelectExtensionInput": {
         "properties": {
@@ -6589,6 +7357,121 @@
         "title": "SourceUpdateForm",
         "description": "Only submitted fields are written; config is replaced, not deep-merged."
       },
+      "Step": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SeedStep"
+          },
+          {
+            "$ref": "#/components/schemas/FeatureStep"
+          },
+          {
+            "$ref": "#/components/schemas/PropagateStep"
+          },
+          {
+            "$ref": "#/components/schemas/ExpandStep"
+          },
+          {
+            "$ref": "#/components/schemas/FuseStep"
+          },
+          {
+            "$ref": "#/components/schemas/FilterStep"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "op",
+          "mapping": {
+            "expand": "#/components/schemas/ExpandStep",
+            "feature": "#/components/schemas/FeatureStep",
+            "filter": "#/components/schemas/FilterStep",
+            "fuse": "#/components/schemas/FuseStep",
+            "propagate": "#/components/schemas/PropagateStep",
+            "seed": "#/components/schemas/SeedStep"
+          }
+        }
+      },
+      "StepStatus": {
+        "type": "string",
+        "enum": [
+          "found",
+          "not_found",
+          "limit_reached",
+          "failed"
+        ]
+      },
+      "StepSummary": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/StepStatus"
+          },
+          "errors": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/FeatureError"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Errors"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DecisionStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "deterministic": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deterministic"
+          },
+          "similarity_missing": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Similarity Missing"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "op": {
+            "type": "string",
+            "title": "Op"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "id",
+          "op",
+          "count"
+        ],
+        "title": "StepSummary"
+      },
       "StorageEquality": {
         "properties": {
           "eq": {
@@ -6604,6 +7487,41 @@
           "eq"
         ],
         "title": "StorageEquality"
+      },
+      "StructureReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "structure",
+            "title": "Kind",
+            "default": "structure"
+          },
+          "from": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "From"
+          },
+          "relation": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Relation"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "in",
+              "out"
+            ],
+            "title": "Direction"
+          }
+        },
+        "type": "object",
+        "required": [
+          "from",
+          "relation",
+          "direction"
+        ],
+        "title": "StructureReason"
       },
       "SubmitGraphResult": {
         "properties": {

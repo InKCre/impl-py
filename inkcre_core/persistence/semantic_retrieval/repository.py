@@ -107,12 +107,8 @@ class SemanticRetrievalRepository(Repository):
       statement = statement.where(distance <= 1 - options.min_score)
     return (await self._session.execute(statement)).all()
 
-  async def retrieve_relations(
-    self,
-    profile: EmbeddingProfileModel,
-    query_vector: Vector,
-    options: VectorRetrievalOptions,
-  ):
+  @staticmethod
+  def _fresh_relation_distances(profile: EmbeddingProfileModel, query_vector: Vector):
     from_block = sqlalchemy.orm.aliased(BlockModel)
     to_block = sqlalchemy.orm.aliased(BlockModel)
     embedding = col(RelationEmbeddingModel.embedding)
@@ -136,12 +132,27 @@ class SemanticRetrievalRepository(Repository):
         sqlalchemy.func.vector_dims(embedding) == profile.dimensions,
         sqlalchemy.func.vector_norm(embedding) > 0,
       )
-      .order_by(distance, col(RelationModel.id))
-      .limit(options.limit)
     )
+    return statement, distance
+
+  async def retrieve_relations(
+    self,
+    profile: EmbeddingProfileModel,
+    query_vector: Vector,
+    options: VectorRetrievalOptions,
+  ):
+    statement, distance = self._fresh_relation_distances(profile, query_vector)
+    statement = statement.order_by(distance, col(RelationModel.id)).limit(options.limit)
     if options.min_score is not None:
       statement = statement.where(distance <= 1 - options.min_score)
     return (await self._session.execute(statement)).all()
+
+  async def relation_distances(
+    self, profile: EmbeddingProfileModel, query_vector: Vector, ids: tuple[int, ...]
+  ) -> dict[int, float]:
+    statement, _ = self._fresh_relation_distances(profile, query_vector)
+    result = await self._session.execute(statement.where(col(RelationModel.id).in_(ids)))
+    return {cast(int, relation.id): distance for relation, distance in result}
 
   async def upsert(self, blocks: list[dict], relations: list[dict]) -> None:
     for model, key, rows in (

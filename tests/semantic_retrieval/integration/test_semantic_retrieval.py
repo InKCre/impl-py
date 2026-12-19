@@ -11,6 +11,7 @@ import sqlalchemy
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.retrieval_program import run_retrieval_program
 from inkcre_core.business.semantic_retrieval import (
   EmbeddingProfileNotFoundError,
   SEMANTIC_RETRIEVAL_CONFIG_KEY,
@@ -199,6 +200,35 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
     ]
     assert result.matches[0].score > result.matches[1].score > result.matches[2].score
 
+    propagation: dict[str, object] = {
+      "id": "p",
+      "op": "propagate",
+      "from": "s",
+      "direction": "out",
+      "depth": 1,
+      "similarity": True,
+      "query": f"find {ALPHA}",
+    }
+    similarity_program = {
+      "version": 1,
+      "steps": [
+        {"id": "s", "op": "seed", "entities": [f"block:{alpha_id}"]},
+        propagation,
+      ],
+      "output": "p",
+    }
+    attenuated = async_runner.run(run_retrieval_program(similarity_program))
+    assert attenuated.deterministic
+    assert attenuated.steps[-1].similarity_missing == 0
+    (item,) = attenuated.items
+    assert item.entity == f"block:{beta_id}"
+    assert item.score == pytest.approx(0.4875, abs=1e-7)
+    propagation["profile"] = 2**63 - 1
+    missing_profile = async_runner.run(run_retrieval_program(similarity_program))
+    assert missing_profile.steps[-1].similarity_missing == 1
+    assert missing_profile.items[0].score == 0.5
+    del propagation["profile"]
+
     blocks_only = async_runner.run(
       SemanticRetrievalManager.retrieve(
         f"find {ALPHA}",
@@ -242,6 +272,17 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
     assert ("block", alpha_id) not in stale_identities
     assert ("relation", relation_id) not in stale_identities
     assert ("block", beta_id) in stale_identities
+
+    stale_similarity = async_runner.run(run_retrieval_program(similarity_program))
+    assert stale_similarity.steps[-1].similarity_missing == 1
+    assert stale_similarity.items[0].score == 0.5
+    propagation.update(direction="both", depth=2, include_seeds=True)
+    repeated = async_runner.run(run_retrieval_program(similarity_program))
+    assert repeated.steps[-1].similarity_missing == 2
+    assert {item.entity: item.score for item in repeated.items} == {
+      f"block:{alpha_id}": 1.25,
+      f"block:{beta_id}": 0.5,
+    }
 
     refreshed = async_runner.run(
       SemanticRetrievalManager.maintain(

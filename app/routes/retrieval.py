@@ -1,8 +1,13 @@
 import typing
+from collections.abc import Callable, Coroutine
 
 import fastapi
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.business.peer import PeerHTTPInbound
+from inkcre_core.business.retrieval_program import run_retrieval_program
 from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
@@ -14,12 +19,54 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
 )
+from inkcre_core.business.retrieval_program.contracts import (
+  RETRIEVAL_PROGRAM_CAPABILITY,
+  RetrievalProgramRequest,
+  RetrievalProgramResult,
+)
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalRequest
 
 from .entities import relation_record
 
 
 ROUTER = fastapi.APIRouter(tags=["retrieval"])
+
+PROGRAMS_INBOUND = PeerHTTPInbound(
+  capability=RETRIEVAL_PROGRAM_CAPABILITY, method="POST", path="/retrieval/programs"
+)
+
+
+class _ProgramRoute(APIRoute):
+  @typing.override
+  def get_route_handler(
+    self,
+  ) -> Callable[[fastapi.Request], Coroutine[typing.Any, typing.Any, fastapi.Response]]:
+    handle = super().get_route_handler()
+
+    async def handle_program(request: fastapi.Request) -> fastapi.Response:
+      try:
+        return await handle(request)
+      except RequestValidationError as error:
+        # The submitted input can contain numbers that cannot be encoded as JSON.
+        raise RequestValidationError(
+          [
+            {"loc": issue["loc"], "msg": issue["msg"], "type": "invalid_arguments"}
+            for issue in error.errors()
+          ]
+        ) from error
+
+    return handle_program
+
+
+_PROGRAM_ROUTER = fastapi.APIRouter(route_class=_ProgramRoute)
+
+
+@_PROGRAM_ROUTER.post("/retrieval/programs", response_model_exclude_none=True)
+async def retrieve_program(body: RetrievalProgramRequest) -> RetrievalProgramResult:
+  return await run_retrieval_program(body.program)
+
+
+ROUTER.include_router(_PROGRAM_ROUTER)
 
 
 @ROUTER.post("/retrieval/lexical")

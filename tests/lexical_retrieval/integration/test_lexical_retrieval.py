@@ -2,6 +2,8 @@
 
 import asyncio
 import datetime
+import inspect
+from typing import cast
 
 from inkcre_core.business.info_base.services import BlockService
 from tests.database import seed_block, seed_blocks
@@ -9,6 +11,7 @@ from tests.database import seed_block, seed_blocks
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event
 
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.cron import CronManager
@@ -368,6 +371,75 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
   async_runner.run(BlockService.delete(plain))
   assert search("richonly")[0].block.id == email
   assert not search("revised")
+
+
+@pytest.mark.parametrize(
+  "custom_parts", [False, True], ids=["common", "registered-resolver"]
+)
+def test_feature_retrieval_keeps_all_representation_evidence_for_agent(
+  async_runner, monkeypatch, custom_parts
+):
+  from app.engine import ASYNC_DB_ENGINE
+  from inkcre_core.business.agent import AgentManager, register_core_agent_tools
+  from inkcre_core.business.info_base.resolver import ResolverManager
+  from inkcre_core.business.info_base.resolver.text import TextResolver
+  from tests.database import seed_relation
+
+  _reset()
+  register_core_resolvers()
+  register_core_agent_tools()
+  owner_kind, relation = "core.text.v1", "core.representation.original"
+  if custom_parts:
+
+    class CustomReadingTarget(TextResolver, rso_type="tests.reading-target.v1"):
+      lexical_parts = {"core.text.v1": ({"role": "reading-copy"}, 2)}
+
+    owner_kind = "tests.reading-target.v1"
+    relation = '{"role":"reading-copy","detail":"extension"}'
+    monkeypatch.setitem(ResolverManager.RESOLVER_CLS, owner_kind, CustomReadingTarget)
+  with TestSession() as db, db.begin():
+    owner, *parts = seed_blocks(
+      [BlockForm(resolver=owner_kind, content="Reading target")]
+      + [BlockForm(resolver="core.text.v1", content="groupedneedle")] * 24,
+      db,
+    )
+    assert owner.id is not None
+    for part in parts:
+      assert part.id is not None
+      seed_relation(owner.id, part.id, relation, db)
+  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 25
+
+  def capture(_connection, cursor, statement, _parameters, _context, _many):
+    reads.append((statement.lower(), cursor.rowcount))
+
+  reads = []
+  engine = ASYNC_DB_ENGINE.sync_engine
+  (tool,) = AgentManager._bind_tools(("retrieve",))
+  request = tool.input_model.model_validate(
+    {"query": "groupedneedle", "features": ["lexical"]}
+  )
+
+  async def retrieve():
+    response = tool.handler(request)
+    assert inspect.isawaitable(response)
+    return await response
+
+  event.listen(engine, "after_cursor_execute", capture)
+  try:
+    result = cast(dict, async_runner.run(retrieve()))
+  finally:
+    event.remove(engine, "after_cursor_execute", capture)
+  # The Agent emits a candidate event. Its backend is disabled in this suite.
+  assert len(reads) == 1
+  sql, rows = reads[0]
+  assert sql.startswith("with hit as") and rows == len(parts)
+  (item,) = result["items"]
+  assert item["entity"] == f"block:{owner.id}"
+  assert item["label"] == "text <Reading target>"
+  assert item["score"] == 1 / 61
+  assert [reason["evidence"]["entity"] for reason in item["reasons"]] == [
+    f"block:{part.id}" for part in parts
+  ]
 
 
 def test_compact_targets_only_replace_evidence_blocks_with_references(async_runner):

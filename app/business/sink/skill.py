@@ -19,16 +19,23 @@ name: {SKILL_FRONTMATTER["name"]}
 description: {SKILL_FRONTMATTER["description"]}
 ---
 
-# Use InKCre
+# 使用 InKCre
 
-Consult prior decisions, preferences or examples when they can improve the task,
-even without an explicit search request. Skip unrelated lookups.
+当用户此前收集的决策、偏好或示例能帮助当前任务时，查找这些资料。用 Block 和有方向的 Relation
+支撑结论，记录来源，并区分观察和推论。
 
-Use Blocks and directed Relations as evidence. Keep provenance and separate
-observations from your own conclusions.
+- **特征检索**：用 `query` 的 `features` 选择 `lexical`、`semantic` 或两者。
+  保存命中实体、融合分数和各特征理由。搜索指定 Source 时可用其外部读取方法，或在词法查询中
+  提供 `source_scopes`。保留 Source locator，查看空词法结果的索引覆盖信息。
+- **图检索**：用 `expand_entities` 查邻域，用 `find_path` 查路径。需要从种子沿关系
+  传递相关性时，在检索程序中用 `propagate`，并保留种子、经过的关系和路径贡献。
+- **检索程序**：用 `run_retrieval_program` 组合 `seed`、`feature`、`propagate`、
+  `expand`、`fuse`、`filter`。给步骤分配唯一 ID，在 `from` 或 `inputs` 中引用
+  更早的步骤，并指定 `output`。例如先用词法和语义找种子，再传导，最后融合两路证据。
 
-For a specific configured Source, use its discovered external read or include its
-anchor in lexical search. Preserve the Source locator.
+需要根据中间结果决定下一步时，逐次调用工具或提交下一段程序。保留每次实际提交的程序、
+步骤状态、实体与命中理由，用 `open_entities` 或 `read_blocks` 核对要引用的原文。
+`limit_reached` 表示搜索受预算截断，模型参与或临时编排的过程可能无法复现。
 """
 
 

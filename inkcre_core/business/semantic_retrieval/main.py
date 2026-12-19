@@ -30,6 +30,7 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
   EmbeddingMaintenanceDiagnostic,
@@ -258,14 +259,7 @@ class SemanticRetrievalManager:
     retrieval_options = options or VectorRetrievalOptions()
     selected = await cls._load_profile(profile)
     profile_id = cls._profile_id(selected)
-    query_vector = (
-      await AIManager.embed(
-        selected.ai_model,
-        (query,),
-        selected.dimensions,
-      )
-    )[0]
-    cls._require_non_zero_vector(query_vector)
+    query_vector = await cls._embed_query(selected, query)
 
     matches: list[SemanticRetrievalMatch] = []
     async with semantic_retrieval_uow() as repository:
@@ -297,6 +291,27 @@ class SemanticRetrievalManager:
       profile=profile_id,
       matches=tuple(matches[: retrieval_options.limit]),
     )
+
+  @classmethod
+  async def _embed_query(cls, profile: EmbeddingProfileModel, query: str) -> Vector:
+    vector = (await AIManager.embed(profile.ai_model, (query,), profile.dimensions))[0]
+    cls._require_non_zero_vector(vector)
+    return vector
+
+  @classmethod
+  async def relation_similarity_reader(
+    cls, query: str, profile: EmbeddingProfileID | None
+  ) -> typing.Callable[[tuple[int, ...]], typing.Awaitable[dict[int, float]]]:
+    """Embed once and compare only requested, current Relation projections."""
+    selected = await cls._load_profile(profile)
+    vector = await cls._embed_query(selected, query)
+
+    async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
+      async with semantic_retrieval_uow() as repository:
+        distances = await repository.relation_distances(selected, vector, ids)
+      return {identity: cls._score(distance) for identity, distance in distances.items()}
+
+    return similarities
 
   @classmethod
   async def maintain(

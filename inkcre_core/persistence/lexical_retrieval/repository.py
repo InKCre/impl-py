@@ -93,6 +93,7 @@ class LexicalRepository(Repository):
     rules: dict[str, dict[str, tuple[dict[str, str], int]]],
     *,
     compact: bool,
+    rank_evidence: bool = False,
   ):
     """Rank lightweight ids before hydration. A shared part keeps its own identity."""
     statement, evidence, rank, order = self._matching(normalized, None)
@@ -161,6 +162,7 @@ class LexicalRepository(Repository):
       .limit(limit)
       .subquery()
     )
+    evidence_order = (items.c.pos,) if rank_evidence else (items.c.priority, items.c.pos)
     label = aliased(BlockLexicalRecordModel)
     query = (
       sqlalchemy.select(
@@ -182,7 +184,7 @@ class LexicalRepository(Repository):
         ),
       )
       .join(BlockLexicalRecordModel, col(BlockLexicalRecordModel.block) == items.c.id)
-      .order_by(selected.c.best, items.c.priority, items.c.pos)
+      .order_by(selected.c.best, *evidence_order)
     )
     # The hit already carries the version-checked identity. Only full evidence
     # needs a second join to the blocks table for the matching body.

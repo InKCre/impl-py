@@ -363,6 +363,15 @@ def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatc
 
   headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
   try:
+    with TestSession() as db:
+      db.add(
+        PeerModel(
+          id=peer,
+          name="retrieval-snapshot-test",
+          config={"http_public_base_url": "https://peer.example/core/"},
+        )
+      )
+      db.commit()
     with TestClient(run.api_app) as client:
       deadline = time.monotonic() + 10
       while True:
@@ -373,6 +382,32 @@ def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatc
         assert runtime["phase"] != "failed", runtime
         assert time.monotonic() < deadline, runtime
         time.sleep(0.02)
+
+      snapshot = client.get("/peers/self", headers=headers)
+      assert snapshot.status_code == 200
+      assert {
+        "id": "core.retrieval_program.v1",
+        "inbound": {
+          "protocol": PEER_HTTP_PROTOCOL,
+          "parameters": {
+            "method": "POST",
+            "url": "https://peer.example/core/retrieval/programs",
+          },
+        },
+      } in snapshot.json()["capabilities"]
+      result = client.post(
+        "/retrieval/programs",
+        headers=headers,
+        json={
+          "program": {
+            "version": 1,
+            "steps": [{"id": "s", "op": "seed", "entities": ["block:2147483647"]}],
+            "output": "s",
+          }
+        },
+      )
+      assert result.status_code == 200
+      assert result.json()["status"] == "not_found"
 
       assert client.portal is not None
       job_ids = {job.id for job in client.portal.call(run.scheduler.get_jobs)}

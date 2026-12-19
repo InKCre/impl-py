@@ -309,7 +309,7 @@ class AIManager:
     tools: Sequence[FunctionTool] = (),
     tool_choice: ToolChoice | None = None,
   ) -> AssistantMessage:
-    """Execute one provider-neutral chat model call without owning history."""
+    """Execute one provider-neutral chat call."""
     with operation(
       "ai.chat",
       kind=SpanKind.CLIENT,

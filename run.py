@@ -41,6 +41,7 @@ from app.routes.ai import ROUTER as ai_router
 from app.routes.entities import ROUTER as entities_router
 from app.routes.resolver import ROUTER as resolver_router
 from app.routes.graph_navigation import ROUTER as graph_navigation_router
+from app.routes.retrieval import PROGRAMS_INBOUND as retrieval_programs_inbound
 from app.routes.retrieval import ROUTER as retrieval_router
 from app.routes.peer import ROUTER as peer_router
 from app.routes.deployment_config import ROUTER as deployment_config_router
@@ -138,6 +139,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
     PeerManager.register_inbound(semantic_retrieval_peer_inbound)
+    PeerManager.register_inbound(retrieval_programs_inbound)
     PeerManager.register_inbound(lexical_retrieval_peer_inbound)
     PeerManager.register_inbound(lexical_targets_inbound)
     PeerManager.register_inbound(organization_peer_inbound)
