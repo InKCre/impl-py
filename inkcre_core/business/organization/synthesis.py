@@ -124,13 +124,11 @@ class SynthesisBehaviorResolver(
   @staticmethod
   async def _signals(limit: int) -> tuple[BlockID, ...]:
     endpoints = await recent_relation_endpoint_ids(limit)
-    if not endpoints:
-      return ()
+    # These unique endpoints precede every affected synthesis in the seed queue.
+    if not endpoints or len(endpoints) >= limit:
+      return endpoints
     async with graph_uow() as uow:
-      affected = tuple(
-        relation.to_
-        for relation in await uow.relations.get_outgoing_many(
-          endpoints, content=SYNTHESIS_RELATION
-        )
+      affected = await uow.relations.get_outgoing_many(
+        endpoints, content=SYNTHESIS_RELATION
       )
-    return tuple(dict.fromkeys((*endpoints, *affected)))
+    return endpoints + tuple(edge.to_ for edge in affected)

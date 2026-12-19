@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 import json
 import logging
 import typing
@@ -132,10 +133,8 @@ def merge_seed_categories(
   *categories: typing.Collection[BlockID],
 ) -> tuple[BlockID, ...]:
   """Reserve one position per non-empty category, then fill in priority order."""
-  groups = [tuple(dict.fromkeys(group)) for group in categories if group]
-  first = [group[0] for group in groups]
-  rest = [item for group in groups for item in group[1:]]
-  return tuple(dict.fromkeys(first + rest))[:max_seeds]
+  first = (next(iter(group)) for group in categories if group)
+  return tuple(dict.fromkeys(chain(first, *categories)))[:max_seeds]
 
 
 async def select_seeds(

@@ -421,6 +421,31 @@ def test_connected_component_reports_missing_and_bounded_incomplete_proof(
     _cleanup(persisted)
 
 
+def test_synthesis_expands_only_when_recent_endpoints_leave_room(async_runner, sql_reads):
+  from inkcre_core.business.organization._shared import merge_seed_categories
+
+  with TestSession() as db, db.begin():
+    blocks = seed_blocks(
+      (BlockForm(resolver="core.text.v1", content=str(i)) for i in range(4)), db
+    )
+    a, b, c, target = (row.id for row in blocks if row.id is not None)
+    seed_relation(a, target, SYNTHESIS_RELATION, db)
+    for _ in range(3):
+      seed_relation(a, b, "recent", db)
+  try:
+    sql_reads.clear()
+    signals = async_runner.run(SynthesisBehaviorResolver._signals(3))
+    assert merge_seed_categories(3, signals, (a,)) == (a, b, target)
+    assert len(sql_reads) == 2
+    seed_relation(a, c, "recent")
+    sql_reads.clear()
+    signals = async_runner.run(SynthesisBehaviorResolver._signals(3))
+    assert merge_seed_categories(3, signals, (target, b)) == (a, target, c)
+    assert len(sql_reads) == 1
+  finally:
+    _cleanup([a, b, c, target])
+
+
 def test_synthesis_checks_same_text_candidates_together(async_runner, sql_reads):
   marker = uuid.uuid4().hex
   with TestSession() as db, db.begin():
