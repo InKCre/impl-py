@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
+import json
 import logging
 import random
 import typing
@@ -41,6 +42,13 @@ logger = logging.getLogger(__name__)
 class _Candidate:
   peer: PeerModel
   advertisement: PeerCapabilityAdvertisement
+
+
+@dataclass(frozen=True)
+class _ConfirmedPublication:
+  peer_id: PeerRef
+  fingerprint: bytes
+  capabilities_json: str
 
 
 class PeerManager:
@@ -136,25 +144,29 @@ class PeerManager:
     cls.register_outbound(PEER_HTTP_PROTOCOL, PeerHTTPOutbound)
 
   @classmethod
+  def _advertise(cls, raw_config: dict[str, JSONValue]) -> list[dict[str, JSONValue]]:
+    try:
+      config = cls._config_contract.validate(raw_config)
+    except pydantic.ValidationError as error:
+      raise ValueError("Current Peer config is invalid") from error
+    advertisements = normalize_capability_snapshot(
+      advertisement
+      for inbound in current_core().inbounds.values()
+      if (advertisement := inbound.advertise(config)) is not None
+    )
+    return [
+      typing.cast(dict[str, JSONValue], advertisement.model_dump(mode="json"))
+      for advertisement in advertisements
+    ]
+
+  @classmethod
   async def publish_self(cls) -> PeerModel:
     """Replace this Peer-owned capability snapshot from current config/registry."""
     async with peer_uow() as peers:
       peer = await peers.get(current_core().options.peer_id, for_update=True)
       if peer is None:
         raise RuntimeError("Current Peer must be registered before publication")
-      try:
-        config = cls._config_contract.validate(peer.config)
-      except pydantic.ValidationError as error:
-        raise ValueError("Current Peer config is invalid") from error
-      advertisements = normalize_capability_snapshot(
-        advertisement
-        for inbound in current_core().inbounds.values()
-        if (advertisement := inbound.advertise(config)) is not None
-      )
-      normalized = [
-        typing.cast(dict[str, JSONValue], advertisement.model_dump(mode="json"))
-        for advertisement in advertisements
-      ]
+      normalized = cls._advertise(peer.config)
       if peer.capabilities != normalized:
         peer.capabilities = normalized
         await peers.save(peer)
@@ -175,6 +187,27 @@ class PeerManager:
     peer = await cls.publish_self()
     peer.lease_expires_at = await cls.renew_self_lease(ttl_seconds)
     return peer
+
+  @classmethod
+  async def maintain_self(cls, ttl_seconds: int) -> None:
+    """Reconcile the published capabilities and renew the lease in one transaction."""
+    core = current_core()
+    peer_id = core.options.peer_id
+    async with peer_uow() as peers:
+      publication = await peers.lock_publication(peer_id)
+      if publication is None:
+        raise RuntimeError("Current Peer must be registered before publication")
+      config, fingerprint = publication
+      capabilities_json = json.dumps(
+        cls._advertise(config), sort_keys=True, separators=(",", ":")
+      )
+      observed = _ConfirmedPublication(peer_id, fingerprint, capabilities_json)
+      if observed != core._confirmed_peer_publication:
+        updated_fingerprint = await peers.sync_capabilities(peer_id, capabilities_json)
+        if updated_fingerprint is not None:
+          observed = replace(observed, fingerprint=updated_fingerprint)
+      await peers.renew_lease(peer_id, ttl_seconds)
+    core._confirmed_peer_publication = observed
 
   @classmethod
   async def clear_self_lease(cls) -> None:

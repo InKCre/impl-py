@@ -179,7 +179,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   if settings.peer_lease_renew_interval_seconds > 0:
     scheduler.add_job(
       with_trace_id(
-        "PeerManager.refresh_self", PeerManager.refresh_self, enable_backend=False
+        "PeerManager.refresh_self", PeerManager.maintain_self, enable_backend=False
       ),
       "interval",
       seconds=settings.peer_lease_renew_interval_seconds,

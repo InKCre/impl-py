@@ -2,12 +2,23 @@ import datetime
 from typing import Any
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
 import sqlmodel
 
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
+from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import PeerModel, PeerRef
+
+
+def _capabilities_fingerprint() -> sqlalchemy.ColumnElement[bytes]:
+  return sqlalchemy.func.sha256(
+    sqlalchemy.func.convert_to(
+      sqlalchemy.cast(PeerModel.capabilities, sqlalchemy.Text),
+      sqlalchemy.literal_column("'UTF8'"),
+    ),
+    type_=sqlalchemy.LargeBinary,
+  )
 
 
 class PeerRepository(Repository):
@@ -71,6 +82,35 @@ class PeerRepository(Repository):
 
   async def save(self, peer: PeerModel) -> None:
     await self._save_and_refresh(peer)
+
+  async def lock_publication(
+    self, peer_id: PeerRef
+  ) -> tuple[dict[str, JSONValue], bytes] | None:
+    statement = (
+      sqlalchemy.select(sqlmodel.col(PeerModel.config), _capabilities_fingerprint())
+      .where(sqlmodel.col(PeerModel.id) == peer_id)
+      .with_for_update()
+    )
+    row = (await self._session.execute(statement)).one_or_none()
+    return (row[0], row[1]) if row is not None else None
+
+  async def sync_capabilities(
+    self, peer_id: PeerRef, capabilities_json: str
+  ) -> bytes | None:
+    """Compare the full JSONB values on a publication miss."""
+    snapshot = sqlalchemy.cast(
+      sqlalchemy.bindparam("snapshot", capabilities_json, type_=sqlalchemy.Text), JSONB
+    )
+    statement = (
+      sqlalchemy.update(PeerModel)
+      .where(
+        sqlmodel.col(PeerModel.id) == peer_id,
+        sqlmodel.col(PeerModel.capabilities).is_distinct_from(snapshot),
+      )
+      .values(capabilities=snapshot)
+      .returning(_capabilities_fingerprint())
+    )
+    return (await self._session.execute(statement)).scalar_one_or_none()
 
   async def renew_lease(self, peer_id: PeerRef, ttl_seconds: int) -> datetime.datetime:
     statement = sqlalchemy.select(

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
   from .libs.obsrv.telemetry import _Runtime
   from .business.job import _Execution
   from .business.peer.contracts import PeerInbound, PeerOutboundFactory
+  from .business.peer.main import _ConfirmedPublication
   from .business.source.main import SourceBase
 
 
@@ -84,6 +85,7 @@ class Core:
     self.sources: dict[int, SourceBase] = {}
     self.inbounds: dict[str, PeerInbound] = {}
     self.outbounds: dict[str, PeerOutboundFactory] = {}
+    self._confirmed_peer_publication: _ConfirmedPublication | None = None
     self.active_jobs: dict[int, _Execution] = {}
     self.pending_jobs: dict[int, asyncio.Task[bool]] = {}
     self.accepting_jobs = False
