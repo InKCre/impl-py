@@ -726,7 +726,10 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
 
   event.listen(BlockModel, "load", record_load)
   try:
-    first_id, second_id = replay(first).block_id, replay(second).block_id
+    first_id = replay(first).block_id
+    loaded.clear()
+    second_id = replay(second).block_id
+    assert first_id not in loaded
     by_digest.clear()
     with mock.patch.object(
       CanonicalFeedItem, "model_validate_json", wraps=CanonicalFeedItem.model_validate_json
@@ -1026,7 +1029,7 @@ def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed, sq
   assert duplicate.state["enrichment"]["results"]["full_text_existing"] == 7
 
 
-def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
+def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner, sql_reads):
   feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
   assert feed.id is not None
   item = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
@@ -1037,9 +1040,11 @@ def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
       CanonicalEnclosure(family="rss", url="https://example.org/file", title=title)
       for title in titles
     )
+    sql_reads.clear()
     result = async_runner.run(
       FeedGraphReconciler.reconcile_item(feed.id, item, attachments)
     )
+    assert 0 < len(sql_reads) <= 3
     owned.add(result.block_id)
     links = read_relations(result.block_id, content=ENCLOSURE_RELATION)
     owned.update(link.to_ for link in links)
@@ -1060,6 +1065,15 @@ def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
     single = replay("five")
     assert single.keys() < original.keys() and list(single.values()) == ["five"]
     assert replay() == {}
+    (owner,) = read_relations(feed.id, content=FEED_RELATION)
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        sqlmodel.insert(RelationModel).values(
+          from_=owner.from_, to_=None, content=ENCLOSURE_RELATION
+        )
+      )
+    with pytest.raises(FeedGraphIntegrityError, match="exact metadata"):
+      replay()
   finally:
     with TestSession() as db, db.begin():
       for block_id in owned:

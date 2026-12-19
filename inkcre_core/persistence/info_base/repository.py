@@ -733,17 +733,29 @@ class RelationRepository(Repository):
     )
     return tuple(await self._session.scalars(statement))
 
+  async def related_blocks(
+    self,
+    block_id: BlockID,
+    content: str,
+    *,
+    outgoing: bool = True,
+  ) -> tuple[tuple[RelationID, BlockModel | None], ...]:
+    """Return one related block per edge, preserving duplicates and missing endpoints."""
+    endpoint = RelationModel.from_ if outgoing else RelationModel.to_
+    other = RelationModel.to_ if outgoing else RelationModel.from_
+    statement = (
+      sqlmodel.select(RelationModel.id, BlockModel)
+      .select_from(RelationModel)
+      .outerjoin(BlockModel, sqlmodel.col(BlockModel.id) == other)
+      .where(endpoint == block_id, RelationModel.content == content)
+    )
+    return tuple((key, block) for key, block in await self._session.execute(statement))
+
   async def outgoing_targets(
     self, source: BlockID, content: str
   ) -> tuple[BlockModel | None, ...]:
     """Keep one target per edge, including duplicates and null endpoints."""
-    statement = (
-      sqlmodel.select(BlockModel)
-      .select_from(RelationModel)
-      .outerjoin(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.to_)
-      .where(RelationModel.from_ == source, RelationModel.content == content)
-    )
-    return tuple(await self._session.scalars(statement))
+    return tuple(block for _, block in await self.related_blocks(source, content))
 
   async def incoming_source_digests(
     self, target: BlockID, content: str

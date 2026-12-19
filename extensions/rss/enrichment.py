@@ -11,7 +11,6 @@ from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.storage import StorageManager
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
-from app.schemas.info_base.relation import RelationModel
 
 from .http import HTTPFetchOptions, fetch_http_bytes
 from .reconcile import (
@@ -24,6 +23,7 @@ from .reconcile import (
   FULL_TEXT_RELATION,
   FeedGraphIntegrityError,
   persisted_id,
+  related_blocks,
 )
 from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem, FeedSourceConfig
 
@@ -47,20 +47,14 @@ class FullTextResult:
 async def _outgoing_block(
   block_id: int, content: str, uow: SourceUnitOfWork, *, missing: str
 ) -> BlockModel | None:
-  relations = uow.graph.relations
-  if hasattr(relations, "outgoing_targets"):
-    rows = await relations.outgoing_targets(block_id, content)
-  else:
-    rows = await relations.get(block_id, include_in=False, content=content)
+  rows = await related_blocks(uow.graph, block_id, content)
   if len(rows) > 1:
     raise FeedGraphIntegrityError(
       f"block {block_id} has more than one {content!r} relation"
     )
   if not rows:
     return None
-  target = rows[0]
-  if isinstance(target, RelationModel):  # Older hosts return the edge alone.
-    target = await uow.graph.blocks.get(target.to_)
+  _, target = rows[0]
   if target is None:
     raise FeedGraphIntegrityError(missing)
   return target

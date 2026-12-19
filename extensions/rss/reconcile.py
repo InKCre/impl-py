@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Sequence
 import dataclasses
 from hashlib import sha256
 from typing import Literal
@@ -8,7 +9,7 @@ from typing import Literal
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.persistence.source.uow import source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
-from app.schemas.info_base.relation import RelationCreateForm, RelationModel
+from app.schemas.info_base.relation import RelationCreateForm
 
 from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem
 
@@ -52,6 +53,30 @@ def _replace_content(block: BlockModel, content: str) -> Literal["updated", "unc
 class ItemMetadata:
   identity: tuple[str, str] | None
   alternate_url: str | None
+
+
+type RelatedBlocks = tuple[tuple[int | None, BlockModel | None], ...]
+
+
+async def related_blocks(
+  uow: GraphUnitOfWork, block_id: int, content: str, *, outgoing: bool = True
+) -> RelatedBlocks:
+  if hasattr(uow.relations, "related_blocks"):
+    return await uow.relations.related_blocks(block_id, content, outgoing=outgoing)
+  edges = await uow.relations.get(
+    block_id, include_in=not outgoing, include_out=outgoing, content=content
+  )
+  return await _endpoints(
+    uow, [(edge.id, edge.to_ if outgoing else edge.from_) for edge in edges]
+  )
+
+
+async def _endpoints(
+  uow: GraphUnitOfWork, pairs: Sequence[tuple[int | None, int | None]]
+) -> RelatedBlocks:
+  ids = {key for _, key in pairs if key is not None}
+  blocks = {b.id: b for b in await uow.blocks.get_many(ids)}
+  return tuple((link, blocks.get(key)) for link, key in pairs)
 
 
 class FeedGraphReconciler:
@@ -98,10 +123,9 @@ class FeedGraphReconciler:
       return None
 
     # Membership can change between item commits. Skip only validated non-matches.
-    candidates: list[tuple[int | None, int | None]]
     if by_digest and hasattr(uow.relations, "incoming_source_digests"):
       revisions = await uow.relations.incoming_source_digests(feed_block_id, FEED_RELATION)
-      candidates = [
+      pairs = [
         (link, source)
         for link, source, resolver, digest in revisions
         if resolver != FEED_ITEM_RESOLVER_ID
@@ -109,17 +133,11 @@ class FeedGraphReconciler:
         or digest not in by_digest
         or by_digest[digest].identity == identity
       ]
+      candidates = await _endpoints(uow, pairs)
     else:
-      relations = await uow.relations.get(
-        feed_block_id, include_out=False, content=FEED_RELATION
-      )
-      candidates = [(r.id, r.from_) for r in relations]
-
-    sources = {source for _, source in candidates if source is not None}
-    blocks = {b.id: b for b in await uow.blocks.get_many(sources)}
+      candidates = await related_blocks(uow, feed_block_id, FEED_RELATION, outgoing=False)
     matches: list[tuple[BlockModel, ItemMetadata]] = []
-    for link, source in candidates:
-      block = blocks.get(source)
+    for link, block in candidates:
       if block is None or block.resolver != FEED_ITEM_RESOLVER_ID:
         raise FeedGraphIntegrityError(
           f"feed relation {link} does not originate at an exact item root"
@@ -145,20 +163,15 @@ class FeedGraphReconciler:
   @staticmethod
   async def _reconcile_enclosures(
     item_block_id: int,
-    existing_relations: tuple[RelationModel, ...],
+    existing: RelatedBlocks,
     canonical_enclosures: tuple[CanonicalEnclosure, ...],
     uow: GraphUnitOfWork,
   ) -> None:
-    blocks = {
-      block.id: block
-      for block in await uow.blocks.get_many(tuple(r.to_ for r in existing_relations))
-    }
-    by_url: defaultdict[str, deque[RelationModel]] = defaultdict(deque)
-    for relation in existing_relations:
-      block = blocks.get(relation.to_)
+    by_url: defaultdict[str, deque[tuple[int | None, BlockModel]]] = defaultdict(deque)
+    for link, block in existing:
       if block is None or block.resolver != ENCLOSURE_RESOLVER_ID:
         raise FeedGraphIntegrityError(
-          f"enclosure relation {relation.id} does not target exact metadata"
+          f"enclosure relation {link} does not target exact metadata"
         )
       try:
         persisted = CanonicalEnclosure.model_validate_json(block.content)
@@ -166,13 +179,14 @@ class FeedGraphReconciler:
         raise FeedGraphIntegrityError(
           f"enclosure block {block.id} has invalid canonical content"
         ) from error
-      by_url[persisted.url].append(relation)
+      by_url[persisted.url].append((link, block))
 
     missing: list[BlockForm] = []
     for canonical in canonical_enclosures:
       content = canonical.model_dump_json()
       if candidates := by_url.get(canonical.url):
-        _replace_content(blocks[candidates.popleft().to_], content)
+        _, block = candidates.popleft()
+        _replace_content(block, content)
       else:
         missing.append(BlockForm(resolver=ENCLOSURE_RESOLVER_ID, content=content))
 
@@ -184,7 +198,7 @@ class FeedGraphReconciler:
       for block in created
     )
     await uow.relations.delete_many(
-      [r.id for remaining in by_url.values() for r in remaining if r.id is not None]
+      [link for remaining in by_url.values() for link, _ in remaining if link is not None]
     )
 
   @classmethod
@@ -219,11 +233,13 @@ class FeedGraphReconciler:
         item, previous = match
         item_id = persisted_id(item)
         action = _replace_content(item, content)
-        existing = await uow.relations.get(
-          item_id, include_in=False, content=ENCLOSURE_RELATION
-        )
+        existing = await related_blocks(uow, item_id, ENCLOSURE_RELATION)
         alternate_url_changed = previous.alternate_url != canonical.alternate_url
 
+      if by_digest is not None and action != "unchanged":
+        by_digest[sha256(content.encode()).hexdigest()] = ItemMetadata(
+          canonical.identity(), canonical.alternate_url
+        )
       if enclosures or existing:
         await cls._reconcile_enclosures(item_id, existing, enclosures, uow)
       return ReconcileResult(item_id, action, alternate_url_changed)
