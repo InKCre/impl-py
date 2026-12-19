@@ -4,6 +4,18 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.20.0 - 2026-12-19
+
+### Added
+
+- Core Host 0.3.14 在 PostgreSQL 内保留集合发布历史，供扩展在同一数据库的不同实例间比较成员变更。
+
+### Fixed
+
+- Core 定时刷新 Peer 时读取当前配置和能力声明的指纹，并在同一事务中同步变化与续租，减少常驻数据库流量。
+- 在元数据日志中保留 CalDAV 写入响应是否带有 ETag，便于区分客户端已获得版本与仍需取回版本的情况。
+
+
 ## 0.19.1 - 2026-12-18
 
 ### Fixed
