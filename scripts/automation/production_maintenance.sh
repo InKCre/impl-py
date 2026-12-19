@@ -151,23 +151,26 @@ case "${1:-}" in
     route="$(jq -er '.route | select(. == "regular" or . == "maintenance")' <<<"$inventory")"
     current="$(jq -er '.inventory.current_migration_heads[0]' <<<"$inventory")"
     target="$(jq -er '.inventory.candidate_migration_heads[0]' <<<"$inventory")"
-    if [[ "$route" == maintenance && "${MANUAL_MAINTENANCE:-}" != true ]]; then
-      # The old image knows which grants the old schema should have. Missing
-      # grants on objects introduced by the new revision are expected here.
-      require_env WEB_URL
-      if ! curl --fail --silent --show-error --max-time 90 "${WEB_URL}readyz" |
-        jq -e --arg current "$current" '
-          .status == "ready" and .database.status == "ok" and
-          .database.migration.current == [$current] and .database.privileges.status == "ok"
-        ' >/dev/null; then
-        echo 'Demo is not healthy on its current revision. Inspect the live contract before maintenance.' >&2
-        exit 1
-      fi
-    fi
     if [[ "${MANUAL_MAINTENANCE:-}" == true ]]; then route=maintenance; fi
     if [[ "$route" == maintenance && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
       echo 'Start a fresh maintenance run after inspecting the previous attempt.' >&2
       exit 1
+    fi
+    if [[ "$route" == maintenance && "${MANUAL_MAINTENANCE:-}" != true ]]; then
+      # The old image knows which grants the old schema should have. Missing
+      # grants on objects introduced by the new revision are expected here.
+      require_env WEB_URL
+      readiness_file="$(mktemp)"
+      trap 'rm -f "$readiness_file"' EXIT
+      if ! curl --fail --silent --show-error --retry 60 --retry-delay 5 \
+        --retry-max-time 300 --max-time 30 --output "$readiness_file" "${WEB_URL}readyz" ||
+        ! jq -e --arg current "$current" '
+          .status == "ready" and .database.status == "ok" and
+          .database.migration.current == [$current] and .database.privileges.status == "ok"
+        ' "$readiness_file" >/dev/null; then
+        echo 'Demo is not healthy on its current revision. Inspect the live contract before maintenance.' >&2
+        exit 1
+      fi
     fi
     emit_output route "$route"
     emit_output revision "$current"

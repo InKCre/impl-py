@@ -72,8 +72,9 @@ def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> Mem
 
 
 def is_attachment(block: BlockModel) -> bool:
-  if block.file_metadata is not None:
-    return block.file_metadata.origin == ATTACHMENT_FILE_ORIGIN
+  metadata = block.file_metadata
+  if metadata is not None:
+    return metadata.origin == ATTACHMENT_FILE_ORIGIN
   return block.resolver == ATTACHMENT_RESOLVER
 
 

@@ -99,10 +99,10 @@ async def semantic_value(block: BlockModel, uow: GraphUnitOfWork, *, lock=False)
     return block.content
   storage = StorageManager.from_record(await uow.storage.get(block.storage))
   if isinstance(storage, PostgreSQLBinaryStorage):
-    return await storage.read_content(block.content, uow.storage, lock=lock)
+    return await storage.read_content(block.storage_pointer, uow.storage, lock=lock)
   if not isinstance(storage, WritableStorage):
     raise ValueError("DAV embedded properties require writable storage")
-  return await storage.read_content(block.content, uow.storage)
+  return await storage.read_content(block.storage_pointer, uow.storage)
 
 
 class DAVGraph:

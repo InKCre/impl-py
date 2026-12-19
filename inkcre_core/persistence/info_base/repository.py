@@ -18,7 +18,7 @@ from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, BlockMetadata, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID, RelationMetadata
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
@@ -101,11 +101,27 @@ def _publication_changes(current, previous):
   )
 
 
-def _valid_json(
-  content: Mapped[str],
+def _safe_jsonb(
+  value: Mapped[str] | sqlalchemy.ColumnElement[str],
 ) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
   return sqlalchemy.case(
-    (sqlalchemy.func.pg_input_is_valid(content, "jsonb"), sqlalchemy.cast(content, JSONB))
+    (sqlalchemy.func.pg_input_is_valid(value, "jsonb"), sqlalchemy.cast(value, JSONB))
+  )
+
+
+def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
+  return _safe_jsonb(sqlmodel.col(BlockModel.content))
+
+
+def _is_file_content(content):
+  pointer = sqlalchemy.func.jsonb_extract_path(content, "pointer")
+  metadata = sqlalchemy.func.jsonb_extract_path(content, "file_metadata")
+  return sqlalchemy.and_(
+    sqlmodel.col(BlockModel.storage).is_not(None),
+    sqlalchemy.func.jsonb_typeof(pointer) == "string",
+    sqlalchemy.func.jsonb_typeof(metadata) == "object",
+    content
+    == sqlalchemy.func.jsonb_build_object("pointer", pointer, "file_metadata", metadata),
   )
 
 
@@ -116,7 +132,7 @@ def _inline_json_text(resolvers: typing.Collection[str], field: str):
         sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
         sqlmodel.col(BlockModel.storage).is_(None),
       ),
-      _valid_json(sqlmodel.col(BlockModel.content))[field].astext,
+      _block_json()[field].astext,
     )
   )
 
@@ -129,7 +145,7 @@ def _sha256_text(value):
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
   content = sqlmodel.col(BlockModel.content)
-  json_content = _valid_json(content)
+  json_content = _safe_jsonb(content)
   projected = sqlalchemy.case(
     (
       sqlalchemy.and_(
@@ -146,10 +162,14 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     ),
     else_=content,
   )
+  pointer_json = sqlalchemy.case(
+    (_is_file_content(json_content), _safe_jsonb(json_content["pointer"].astext)),
+    else_=json_content,
+  )
   pointer = sqlalchemy.case(
     (
       sqlmodel.col(StorageModel.type) == "postgresql_binary",
-      json_content["blob_id"].astext,
+      pointer_json["blob_id"].astext,
     )
   )
   blob_id = sqlalchemy.case(
@@ -321,7 +341,7 @@ async def _patch[Row: (BlockModel, RelationModel)](
   session: AsyncSession,
   model: type[Row],
   key: int,
-  **fields: str | int | FileMetadata | None | Undefined,
+  **fields: str | int | None | Undefined,
 ) -> Row:
   """Write only changes against the initial read. Return the database's whole row."""
   row = await session.get(model, key, populate_existing=True)
@@ -380,9 +400,7 @@ class BlockRepository(Repository):
   ) -> dict[BlockID, BlockMetadata]:
     if not block_ids:
       return {}
-    statement = _BLOCK_METADATA.add_columns(sqlmodel.col(BlockModel.file_metadata)).where(
-      sqlmodel.col(BlockModel.id).in_(set(block_ids))
-    )
+    statement = _BLOCK_METADATA.where(sqlmodel.col(BlockModel.id).in_(set(block_ids)))
     return {row.id: BlockMetadata(*row) for row in await self._session.execute(statement)}
 
   async def existing_ids(self, block_ids: typing.Collection[BlockID]) -> set[BlockID]:
@@ -475,13 +493,16 @@ class BlockRepository(Repository):
       await self._scan(self._by_resolvers(resolvers), visit)
 
   async def get_by_file_origin(self, origin: str) -> tuple[BlockModel, ...]:
-    metadata = sqlmodel.col(BlockModel.file_metadata)
-    json_metadata = sqlalchemy.type_coerce(metadata, JSONB)
+    content = _block_json()
     statement = sqlmodel.select(BlockModel).where(
-      metadata.is_not(None),
-      json_metadata[sqlalchemy.literal_column("'origin'")].astext == origin,
+      _is_file_content(content),
+      sqlalchemy.func.jsonb_extract_path_text(content, "file_metadata", "origin") == origin,
     )
-    return tuple(await self._session.scalars(statement))
+    return tuple(
+      block
+      for block in await self._session.scalars(statement)
+      if (metadata := block.file_metadata) is not None and metadata.origin == origin
+    )
 
   async def save_many(self, blocks: Iterable[BlockModel]) -> None:
     self._session.add_all(blocks)
@@ -533,7 +554,6 @@ class BlockRepository(Repository):
     content: Opt[str] = None,
     resolver: Opt[ResolverType] = None,
     storage: Opt[StorageID] | Undefined = _undefined,
-    file_metadata: FileMetadata | None | Undefined = _undefined,
   ) -> BlockModel:
     """编辑块"""
     return await _patch(
@@ -543,7 +563,6 @@ class BlockRepository(Repository):
       content=_undefined if content is None else content,
       resolver=_undefined if resolver is None else resolver,
       storage=storage,
-      file_metadata=file_metadata,
     )
 
   async def delete(self, block_id: BlockID) -> bool:
@@ -906,7 +925,7 @@ class RelationRepository(Repository):
     self, source: BlockID, field: str, value: int
   ) -> tuple[RelationModel, ...]:
     """Exclude only different integers. The caller checks all remaining JSON facts."""
-    key = _valid_json(sqlmodel.col(RelationModel.content))[field].astext
+    key = _safe_jsonb(sqlmodel.col(RelationModel.content))[field].astext
     # Keep missing or non-integer keys and payloads PostgreSQL cannot decode.
     other = sqlalchemy.func.nullif(key, str(value))
     statement = sqlmodel.select(RelationModel).where(

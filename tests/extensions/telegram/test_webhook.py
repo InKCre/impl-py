@@ -260,6 +260,12 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, s
       assert content.file_metadata is not None
       assert content.file_metadata.size == len(PHOTO_BYTES)
       assert content.file_metadata.origin == "inkcre/telegram"
+      result = response.json()
+      assert "file_metadata" not in result
+      assert json.loads(result["content"]) == {
+        "pointer": content.storage_pointer,
+        "file_metadata": {"size": len(PHOTO_BYTES), "origin": "inkcre/telegram"},
+      }
       assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
       assert bot.requested_files == ["file"]
       materialized_root = read_block(message_link.to_)
@@ -331,7 +337,8 @@ def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot, migr
       bot.file_available = True
       success = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
     assert success.status_code == 200, success.text
-    assert success.json()["file_metadata"]["filename"] == "legacy.txt"
+    materialized = json.loads(success.json()["content"])
+    assert materialized["file_metadata"]["filename"] == "legacy.txt"
     assert bot.requested_files == ["file", "file", "file"]
     if migrated:
       root = read_block(legacy.id)
