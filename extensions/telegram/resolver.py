@@ -309,8 +309,7 @@ async def _materialize_content(
       BlockForm(
         storage=storage.storage_id,
         resolver=resolver_id,
-        content=pointer,
-        file_metadata=file_metadata,
+        content=file_metadata.wrap(pointer),
       )
     )
     await uow.graph.relations.create(_id(root), _id(child), CONTENT_RELATION)

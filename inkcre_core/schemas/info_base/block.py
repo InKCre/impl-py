@@ -2,7 +2,6 @@ import datetime
 import typing
 import pydantic
 import sqlalchemy
-import sqlalchemy.dialects.postgresql
 import sqlmodel
 from pydantic import PrivateAttr
 from typing import Optional as Opt
@@ -43,20 +42,18 @@ class FileMetadata(pydantic.BaseModel):
   def serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
     return {key: value for key, value in handler(self).items() if value is not None}
 
+  def wrap(self, pointer: str) -> str:
+    """Store metadata alongside an unchanged pointer in Block content."""
+    return _FileContent(
+      pointer=pointer, file_metadata=self.model_dump(mode="json")
+    ).model_dump_json()
 
-class FileMetadataType(sqlalchemy.TypeDecorator):
-  """Round-trip validated file metadata through nullable PostgreSQL JSONB."""
 
-  impl = sqlalchemy.dialects.postgresql.JSONB(none_as_null=True)
-  cache_ok = True
+class _FileContent(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", strict=True)
 
-  def process_bind_param(self, value, dialect):
-    if value is None:
-      return None
-    return FileMetadata.model_validate(value).model_dump(mode="json") or None
-
-  def process_result_value(self, value, dialect):
-    return FileMetadata.model_validate(value) if value is not None else None
+  pointer: str
+  file_metadata: dict[str, typing.Any]
 
 
 class BlockForm(sqlmodel.SQLModel):
@@ -83,17 +80,29 @@ class BlockForm(sqlmodel.SQLModel):
   Block content stored as text in database.
   For runtime usage, use storage to get the raw content.
   """
-  file_metadata: FileMetadata | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(FileMetadataType(), nullable=True),
-  )
 
-  @pydantic.model_serializer(mode="wrap")
-  def serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
-    result = handler(self)
-    if not result.get("file_metadata"):
-      result.pop("file_metadata", None)
-    return result
+  def _file_content(self) -> _FileContent | None:
+    if self.storage is None:
+      return None
+    try:
+      return _FileContent.model_validate_json(self.content)
+    except pydantic.ValidationError:
+      return None
+
+  @property
+  def file_metadata(self) -> FileMetadata | None:
+    file = self._file_content()
+    if file is None:
+      return None
+    try:
+      return FileMetadata.model_validate(file.file_metadata)
+    except pydantic.ValidationError:
+      return None
+
+  @property
+  def storage_pointer(self) -> str:
+    file = self._file_content()
+    return file.pointer if file is not None else self.content
 
 
 class BlockModel(BlockForm, table=True):
@@ -101,11 +110,6 @@ class BlockModel(BlockForm, table=True):
   __table_args__ = (
     sqlalchemy.Index("blocks_resolver_id_idx", "resolver", "id"),
     sqlalchemy.Index("blocks_storage_id_idx", "storage", "id"),
-    sqlalchemy.Index(
-      "blocks_file_origin_idx",
-      sqlalchemy.text("(file_metadata ->> 'origin')"),
-      postgresql_where=sqlalchemy.text("file_metadata IS NOT NULL"),
-    ),
   )
 
   id: Opt[BlockID] = sqlmodel.Field(
@@ -136,7 +140,7 @@ class BlockModel(BlockForm, table=True):
     The cache belongs only to this block instance. It is keyed by the persisted
     storage pointer fields and is replaced when ``refresh`` is requested.
     """
-    source = (self.storage, self.content)
+    source = (self.storage, self.storage_pointer)
     private_state = self.__pydantic_private__
     if private_state is None:
       private_state = {}
@@ -154,7 +158,7 @@ class BlockModel(BlockForm, table=True):
       from inkcre_core.business.info_base.storage import StorageManager
 
       storage = await StorageManager.get_storage_async(self.storage)
-      stored_content = await storage.get_raw_content(self.content)
+      stored_content = await storage.get_raw_content(source[1])
       if not isinstance(stored_content, bytes):
         raise TypeError(
           f"Storage {storage.__class__.__name__} returned "

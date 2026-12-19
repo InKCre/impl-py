@@ -17,7 +17,7 @@ from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
@@ -100,10 +100,25 @@ def _publication_changes(current, previous):
   )
 
 
-def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  content = sqlmodel.col(BlockModel.content)
+def _safe_jsonb(value) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
   return sqlalchemy.case(
-    (sqlalchemy.func.pg_input_is_valid(content, "jsonb"), sqlalchemy.cast(content, JSONB))
+    (sqlalchemy.func.pg_input_is_valid(value, "jsonb"), sqlalchemy.cast(value, JSONB))
+  )
+
+
+def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
+  return _safe_jsonb(sqlmodel.col(BlockModel.content))
+
+
+def _is_file_content(content):
+  pointer = sqlalchemy.func.jsonb_extract_path(content, "pointer")
+  metadata = sqlalchemy.func.jsonb_extract_path(content, "file_metadata")
+  return sqlalchemy.and_(
+    sqlmodel.col(BlockModel.storage).is_not(None),
+    sqlalchemy.func.jsonb_typeof(pointer) == "string",
+    sqlalchemy.func.jsonb_typeof(metadata) == "object",
+    content
+    == sqlalchemy.func.jsonb_build_object("pointer", pointer, "file_metadata", metadata),
   )
 
 
@@ -144,10 +159,14 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     ),
     else_=content,
   )
+  pointer_json = sqlalchemy.case(
+    (_is_file_content(json_content), _safe_jsonb(json_content["pointer"].astext)),
+    else_=json_content,
+  )
   pointer = sqlalchemy.case(
     (
       sqlmodel.col(StorageModel.type) == "postgresql_binary",
-      json_content["blob_id"].astext,
+      pointer_json["blob_id"].astext,
     )
   )
   blob_id = sqlalchemy.case(
@@ -374,13 +393,16 @@ class BlockRepository(Repository):
     return tuple(await self._session.scalars(statement))
 
   async def get_by_file_origin(self, origin: str) -> tuple[BlockModel, ...]:
-    metadata = sqlmodel.col(BlockModel.file_metadata)
-    json_metadata = sqlalchemy.type_coerce(metadata, JSONB)
+    content = _block_json()
     statement = sqlmodel.select(BlockModel).where(
-      metadata.is_not(None),
-      json_metadata[sqlalchemy.literal_column("'origin'")].astext == origin,
+      _is_file_content(content),
+      sqlalchemy.func.jsonb_extract_path_text(content, "file_metadata", "origin") == origin,
     )
-    return tuple(await self._session.scalars(statement))
+    return tuple(
+      block
+      for block in await self._session.scalars(statement)
+      if (metadata := block.file_metadata) is not None and metadata.origin == origin
+    )
 
   async def save_many(self, blocks: Iterable[BlockModel]) -> None:
     self._session.add_all(blocks)
@@ -427,7 +449,6 @@ class BlockRepository(Repository):
     content: Opt[str] = None,
     resolver: Opt[ResolverType] = None,
     storage: Opt[StorageID] | Undefined = _undefined,
-    file_metadata: FileMetadata | None | Undefined = _undefined,
   ) -> BlockModel:
     """编辑块"""
     block = await self.get(block_id)
@@ -439,8 +460,6 @@ class BlockRepository(Repository):
       block.resolver = resolver
     if storage is not _undefined:
       block.storage = typing.cast(StorageID | None, storage)
-    if file_metadata is not _undefined:
-      block.file_metadata = typing.cast(FileMetadata | None, file_metadata)
     await self._save_and_refresh(block)
     return block
 

@@ -390,7 +390,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     from inkcre_core.business.info_base.storage import StorageManager
 
     storage = await StorageManager.get_storage_async(self._block.storage)
-    return storage.get_transfer_url(self._block.content)
+    return storage.get_transfer_url(self._block.storage_pointer)
 
   async def get_solved_content(
     self,

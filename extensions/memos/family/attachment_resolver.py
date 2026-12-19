@@ -54,10 +54,8 @@ class AttachmentResolver(
     content_block = page.blocks.get(target) if page else await BlockService.get(target)
     if content_block is None:
       raise ValueError(f"Attachment content block {target} does not exist")
-    if (
-      content_block.file_metadata is not None
-      and content_block.file_metadata.origin != ATTACHMENT_FILE_ORIGIN
-    ):
+    metadata = content_block.file_metadata
+    if metadata is not None and metadata.origin != ATTACHMENT_FILE_ORIGIN:
       raise ValueError(f"Attachment content block {target} belongs to another source")
     ResolverManager.get(content_block)
     return SolvedAttachment(

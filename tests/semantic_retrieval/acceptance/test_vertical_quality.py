@@ -438,7 +438,9 @@ def _cleanup_corpus(run: CorpusRun) -> None:
     for block_id in block_ids:
       block = db.get(BlockModel, block_id)
       if block is not None and block.storage == -4:
-        blob_ids.add(PostgreSQLBlobPointer.model_validate_json(block.content).blob_id)
+        blob_ids.add(
+          PostgreSQLBlobPointer.model_validate_json(block.storage_pointer).blob_id
+        )
     if block_ids:
       db.connection().execute(
         sqlalchemy.text(

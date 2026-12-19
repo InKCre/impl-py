@@ -63,7 +63,8 @@ async def solve_attachment(
 ) -> SolvedAttachment:
   if block.id is None or not is_attachment(block):
     raise TypeError(f"Block {block.id} is not a Memos attachment")
-  if block.file_metadata is None:
+  metadata = block.file_metadata
+  if metadata is None:
     solved = await page.resolver(block).get_solved_content(refresh=refresh)
     if not isinstance(solved, SolvedAttachment):
       raise TypeError("Attachment resolver returned an unexpected solved value")
@@ -74,7 +75,7 @@ async def solve_attachment(
     block_id=block.id,
     content_block_id=block.id,
     canonical=CanonicalAttachment.model_validate(
-      block.file_metadata.model_dump(include=set(CanonicalAttachment.model_fields))
+      metadata.model_dump(include=set(CanonicalAttachment.model_fields))
     ),
     owner_memo_id=_single_owner(block.id, page.relations[block.id]),
   )
@@ -187,7 +188,7 @@ async def _delete_component(
   if external and defer_external:
     return False
   await uow.blocks.delete(attachment_id)
-  removed = await storage.delete_content(content_block.content, uow.storage)
+  removed = await storage.delete_content(content_block.storage_pointer, uow.storage)
   if not removed and external:
     raise OSError("Attachment storage declined to delete the object")
   if content_id != attachment_id:
@@ -223,14 +224,12 @@ class AttachmentApplicationService:
         raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
       semantic = ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
       pointer = await write_pointer(uow.storage)
+      metadata = FileMetadata(**canonical.model_dump(), origin=ATTACHMENT_FILE_ORIGIN)
       block = await uow.blocks.create(
         BlockForm(
           resolver=semantic,
           storage=storage.storage_id,
-          content=pointer,
-          file_metadata=FileMetadata(
-            **canonical.model_dump(), origin=ATTACHMENT_FILE_ORIGIN
-          ),
+          content=metadata.wrap(pointer),
         )
       )
       if block.id is None:
