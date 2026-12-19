@@ -3,6 +3,7 @@ from app.business.info_base.resolver.label import format_label
 from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockForm
 
+from .attachment import solve_attachment
 from .graph import MEMO_RESOLVER, MemoRead, solve_memo_links
 from .schema import CanonicalMemo, SolvedAttachment, SolvedMemo
 
@@ -32,6 +33,7 @@ class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> SolvedMemo:
+    del materialize_missing
     if refresh:
       self._canonical = CanonicalMemo.from_block_content(
         await self.get_raw_content(refresh=True)
@@ -51,13 +53,7 @@ class MemoResolver(Resolver[SolvedMemo, str], rso_type=MEMO_RESOLVER):
       block = page.blocks.get(attachment_id)
       if block is None:
         raise ValueError(f"Attachment block {attachment_id} does not exist")
-      solved = await page.resolver(block).get_solved_content(
-        refresh=refresh,
-        materialize_missing=materialize_missing,
-      )
-      if not isinstance(solved, SolvedAttachment):
-        raise TypeError(f"Block {attachment_id} is not a solved attachment")
-      attachments.append(solved)
+      attachments.append(await solve_attachment(block, page, refresh=refresh))
     return SolvedMemo(
       block_id=self.block_id,
       canonical=self._canonical,

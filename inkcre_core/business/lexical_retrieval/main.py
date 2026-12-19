@@ -349,7 +349,8 @@ class LexicalRetrievalManager:
       raise RuntimeError("Persisted lexical candidate is missing its ID")
     try:
       resolver = ResolverManager.get(block)
-      label = await resolver.get_label()
+      filename = block.file_metadata.filename if block.file_metadata else None
+      label = (filename or "").strip() or await resolver.get_label()
       text = await resolver.get_text(
         context="lexical",
         materialize_missing=materialize_missing
