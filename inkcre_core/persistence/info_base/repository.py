@@ -275,6 +275,39 @@ class BlockRepository(Repository):
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
 
+  async def without_outgoing_ids(
+    self, block_ids: list[BlockID], content: str
+  ) -> set[BlockID]:
+    """Find requested sources without the given kind of edge."""
+    key = sqlmodel.col(BlockModel.id)
+    ids = sqlalchemy.literal(block_ids, type_=ARRAY(sqlalchemy.Integer()))
+    statement = sqlalchemy.select(key).where(
+      key == sqlalchemy.any_(ids), ~_has_outgoing(content)
+    )
+    return {value for value in await self._session.scalars(statement) if value is not None}
+
+  async def content_with_outgoing_ids(
+    self, block_ids: list[BlockID], content: str
+  ) -> dict[BlockID, tuple[ResolverType, str, tuple[BlockID | None, ...]]]:
+    """Project the edges beside each source, preserving duplicate and null targets."""
+    links = (
+      sqlalchemy.select(sqlalchemy.func.array_agg(sqlmodel.col(RelationModel.to_)))
+      .where(
+        sqlmodel.col(RelationModel.from_) == BlockModel.id,
+        sqlmodel.col(RelationModel.content) == content,
+      )
+      .scalar_subquery()
+    )
+    key = sqlmodel.col(BlockModel.id)
+    ids = sqlalchemy.literal(block_ids, type_=ARRAY(sqlalchemy.Integer()))
+    statement = sqlmodel.select(
+      BlockModel.id, BlockModel.resolver, BlockModel.content, links
+    ).where(key == sqlalchemy.any_(ids))
+    return {
+      source: (resolver, raw, tuple(targets or ()))
+      for source, resolver, raw, targets in await self._session.execute(statement)
+    }
+
   async def query_blocks(
     self,
     filters: BlockQueryFilters,

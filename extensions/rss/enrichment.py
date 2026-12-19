@@ -117,8 +117,45 @@ def _extract_main_text(body: bytes, url: str) -> str | None:
   return normalized or None
 
 
+@dataclasses.dataclass
 class FullTextEnrichmentService:
-  """Materialize a derived main-text child without changing primary authority."""
+  """Read through a predicted miss, and never reuse a page after a fetch."""
+
+  items: list[tuple[int, bool]] = dataclasses.field(default_factory=list)
+  _gaps: set[int] | None = dataclasses.field(default=None, init=False)
+  _rows: dict[int, tuple[str, str, tuple[int | None, ...]]] = dataclasses.field(
+    default_factory=dict, init=False
+  )
+
+  async def _read(
+    self, index: int, uow: SourceUnitOfWork
+  ) -> tuple[str, str, tuple[int | None, ...]] | None:
+    blocks = uow.graph.blocks
+    item_id, _ = self.items[index]
+    if not hasattr(blocks, "content_with_outgoing_ids"):
+      block = await blocks.get(item_id)
+      if block is None:
+        return None
+      links = await uow.graph.relations.get(
+        item_id, include_in=False, content=FULL_TEXT_RELATION
+      )
+      return block.resolver, block.content, tuple(edge.to_ for edge in links)
+
+    if item_id not in self._rows:
+      if self._gaps is None:
+        ids = [key for key, refresh in self.items if not refresh]
+        self._gaps = (
+          await blocks.without_outgoing_ids(ids, FULL_TEXT_RELATION)
+          if len(ids) > 1
+          else set()
+        )
+      page: list[int] = []
+      for key, refresh in self.items[index : index + 128]:
+        page.append(key)
+        if refresh or key in self._gaps:
+          break
+      self._rows = await blocks.content_with_outgoing_ids(page, FULL_TEXT_RELATION)
+    return self._rows.pop(item_id, None)
 
   @classmethod
   async def materialize(
@@ -128,21 +165,28 @@ class FullTextEnrichmentService:
     refresh: bool = False,
     require_enabled: bool = False,
   ) -> FullTextResult:
+    return await cls([(item_block_id, refresh)]).materialize_item(
+      0, require_enabled=require_enabled
+    )
+
+  async def materialize_item(
+    self, index: int, *, require_enabled: bool = False
+  ) -> FullTextResult:
+    item_block_id, refresh = self.items[index]
     async with source_uow() as uow:
-      item_block = await uow.graph.blocks.get(item_block_id)
-      if item_block is None or item_block.resolver != FEED_ITEM_RESOLVER_ID:
+      row = await self._read(index, uow)
+      if row is None or row[0] != FEED_ITEM_RESOLVER_ID:
         raise LookupError(f"feed item block {item_block_id} not found")
-      item = CanonicalFeedItem.model_validate_json(item_block.content)
-      # A cache hit needs only the ID, not the full article.
-      links = await uow.graph.relations.get(
-        item_block_id, include_in=False, content=FULL_TEXT_RELATION
-      )
+      _, content, links = row
+      item = CanonicalFeedItem.model_validate_json(content)
       if len(links) > 1:
         raise FeedGraphIntegrityError(
           f"block {item_block_id} has more than one {FULL_TEXT_RELATION!r} relation"
         )
       if links and not refresh:
-        return FullTextResult(item_block_id, links[0].to_, "existing")
+        return FullTextResult(item_block_id, links[0], "existing")
+      # A link can disappear since the gap scan. Recheck later articles after I/O.
+      self._rows.clear()
       source_config = await _source_config_for_item(item_block_id, uow)
 
     if require_enabled and not source_config.fetch_full_text:
@@ -176,7 +220,6 @@ class FullTextEnrichmentService:
           raise FeedGraphIntegrityError(invalid_text)
         if refresh and content_block.content != text:
           content_block.content = text
-          await uow.graph.blocks.save(content_block)
           status = "updated"
         else:
           status = "existing"

@@ -306,7 +306,7 @@ def _graph_block_ids(source_id: int) -> tuple[set[int], set[object]]:
       relations = read_relations(current, db_session=db_session)
       for relation in relations:
         other = relation.to_ if relation.from_ == current else relation.from_
-        if other not in block_ids:
+        if other is not None and other not in block_ids:
           block_ids.add(other)
           frontier.append(other)
     for block_id in block_ids:
@@ -896,9 +896,8 @@ def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, fam
     _cleanup({source_id})
 
 
-def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
-  feed_runtime, sql_reads
-):
+@pytest.fixture
+def replay_feed(feed_runtime, sql_reads):
   from extensions.rss.http import HTTPBytesResponse
 
   url = "https://example.org/feed"
@@ -906,9 +905,16 @@ def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
     "extensions.rss.rss.Source", FeedSourceConfig(feed_url=url, fetch_full_text=False)
   )
 
-  def collect(download: bool, *, attached: tuple[int, ...] = ()) -> JobModel:
+  def collect(
+    download: bool,
+    *,
+    attached: tuple[int, ...] = (),
+    text: bool = False,
+    changed: int | None = None,
+  ) -> JobModel:
     items = "".join(
       f'<item><guid isPermaLink="false">{i}</guid><title>Item {i}</title>'
+      + f"<link>{url}/article/{i}{'-edited' if i == changed else ''}</link>"
       + (
         f'<enclosure url="{url}/{i}" type="image/png" length="42"/>'
         if i in attached
@@ -929,10 +935,22 @@ def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
     )
     sql_reads.clear()
     with mock.patch("extensions.rss.service.fetch_http_bytes", return_value=response):
-      job = feed_runtime.run(_run_job(source_id, {"download_enclosures": download}))
+      job = feed_runtime.run(
+        _run_job(source_id, {"download_enclosures": download, "fetch_full_text": text})
+      )
     assert job.status == JobStatus.FINISHED
     return job
 
+  try:
+    yield url, collect
+  finally:
+    _cleanup({source_id})
+
+
+def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
+  replay_feed, sql_reads
+):
+  url, collect = replay_feed
   requested: list[str] = []
 
   async def download(media_url: str, *, options):
@@ -946,21 +964,66 @@ def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
         edge.from_ = ids[new]
     raise TimeoutError("simulated download failure")
 
-  try:
-    ids = collect(False).state["primary_item_block_ids"]
-    assert len(ids) == 8
-    collect(False)
-    without_download = len(sql_reads)
-    collect(True)
-    assert 0 < without_download and len(sql_reads) <= without_download + 2
+  ids = collect(False).state["primary_item_block_ids"]
+  assert len(ids) == 8
+  collect(False)
+  without_download = len(sql_reads)
+  collect(True)
+  assert 0 < without_download and len(sql_reads) <= without_download + 2
 
-    with mock.patch("extensions.rss.enrichment.fetch_http_bytes", download):
-      job = collect(True, attached=(2, 4, 7))
-    assert requested == [f"{url}/2", f"{url}/7", f"{url}/4"]
-    assert [d["item_index"] for d in job.state["diagnostics"]] == [2, 3, 6]
-    assert job.state["enrichment"]["results"]["failed"] == 3
-  finally:
-    _cleanup({source_id})
+  with mock.patch("extensions.rss.enrichment.fetch_http_bytes", download):
+    job = collect(True, attached=(2, 4, 7))
+  assert requested == [f"{url}/2", f"{url}/7", f"{url}/4"]
+  assert [d["item_index"] for d in job.state["diagnostics"]] == [2, 3, 6]
+  assert job.state["enrichment"]["results"]["failed"] == 3
+
+
+def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed, sql_reads):
+  url, collect = replay_feed
+  ids = collect(False).state["primary_item_block_ids"]
+  with TestSession() as db, db.begin():
+    child = seed_block(BlockForm(resolver="core.text.v1", content="cached"), db)
+    assert child.id is not None
+    for key in ids:
+      seed_relation(key, child.id, FULL_TEXT_RELATION, db)
+
+  collect(False)
+  baseline = len(sql_reads)
+  cached = collect(False, text=True)
+  assert cached.state["enrichment"]["results"]["full_text_existing"] == len(ids)
+  assert 0 < baseline and len(sql_reads) <= baseline + 2
+
+  requested: list[str] = []
+
+  async def fetch(article_url: str, *, options):
+    # The changed URL forces a read at 1. The gap at 3 was not predictable,
+    # and a second removal must invalidate the batch containing 5.
+    requested.append(article_url)
+    if len(requested) <= 2:
+      with TestSession() as db, db.begin():
+        key = ids[2 * len(requested) + 1]
+        (edge,) = read_relations(key, content=FULL_TEXT_RELATION, db_session=db)
+        db.delete(edge)
+    raise TimeoutError("article unavailable")
+
+  with mock.patch("extensions.rss.enrichment.fetch_http_bytes", fetch):
+    job = collect(False, text=True, changed=1)
+  assert requested == [f"{url}/article/{key}" for key in ("1-edited", "3", "5")]
+  assert [d["item_index"] for d in job.state["diagnostics"]] == [1, 3, 5]
+  assert job.state["enrichment"]["results"]["full_text_existing"] == 5
+
+  with TestSession() as db, db.begin():
+    seed_relation(ids[0], child.id, FULL_TEXT_RELATION, db)
+    db.connection().execute(
+      sqlmodel.insert(RelationModel).values(
+        from_=ids[3], to_=None, content=FULL_TEXT_RELATION
+      )
+    )
+    seed_relation(ids[5], child.id, FULL_TEXT_RELATION, db)
+  duplicate = collect(False, text=True, changed=1)
+  (error,) = duplicate.state["diagnostics"]
+  assert error["item_index"] == 0 and "more than one" in error["message"]
+  assert duplicate.state["enrichment"]["results"]["full_text_existing"] == 7
 
 
 def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):

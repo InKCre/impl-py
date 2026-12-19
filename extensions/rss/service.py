@@ -222,12 +222,12 @@ class FeedCollectionService:
     if effective.fetch_full_text:
       from .enrichment import FullTextEnrichmentService
 
-      for index, result in enumerate(reconciled_items):
+      full_text = FullTextEnrichmentService(
+        [(item.block_id, item.alternate_url_changed) for item in reconciled_items]
+      )
+      for index in range(len(reconciled_items)):
         try:
-          enriched = await FullTextEnrichmentService.materialize(
-            result.block_id,
-            refresh=result.alternate_url_changed,
-          )
+          enriched = await full_text.materialize_item(index)
           enrichment_counts[f"full_text_{enriched.status}"] += 1
         except Exception as error:
           enrichment_counts["failed"] += 1
