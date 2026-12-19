@@ -25,3 +25,14 @@ def get_repository_revisions() -> frozenset[str]:
 def migrate() -> None:
   """Upgrade the configured database to the artifact's sole head."""
   command.upgrade(Config(PROJECT_ROOT / "alembic.ini"), "head")
+
+
+def is_linear_upgrade(current: str, target: str) -> bool:
+  """Only the exact parents of a single, unbranched upgrade are eligible."""
+  revisions = _repository_script()
+  for step in revisions.walk_revisions(head=target):
+    if step.revision == current:
+      return True
+    if not isinstance(step.down_revision, str) or step.dependencies:
+      return False
+  return False
