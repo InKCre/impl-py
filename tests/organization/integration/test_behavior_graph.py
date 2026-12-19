@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 import sqlalchemy
+from sqlalchemy.exc import MultipleResultsFound
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
@@ -134,6 +135,10 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
     assert first_duplicate.created and second_duplicate.created
     assert replay.synthesis_block_id == synthesis.synthesis_block_id
     assert not replay.synthesis_created
+    assert [r.relation_id for r in replay.basis] == [r.relation_id for r in synthesis.basis]
+    assert all(r.created for r in synthesis.basis) and not any(
+      r.created for r in replay.basis
+    )
     assert changed.synthesis_block_id != synthesis.synthesis_block_id
     assert changed.edited is not None and changed.edited.created
     persisted.extend(
@@ -354,7 +359,11 @@ def test_synthesis_checks_same_text_candidates_together(async_runner, sql_reads)
     )
     assert result.synthesis_block_id == exact and not result.synthesis_created
     assert result.edited and result.edited.created
-    assert 0 < len(sql_reads) <= 6
+    assert len(sql_reads) == 4
+    assert all(not row.created for row in result.basis)
+    seed_relation(b, exact, SYNTHESIS_RELATION)
+    with pytest.raises(MultipleResultsFound):
+      async_runner.run(SynthesisBehaviorResolver.create_synthesis(marker, (a, b)))
   finally:
     _cleanup(ids)
 
@@ -376,16 +385,12 @@ def test_synthesis_rolls_back_block_and_basis_on_write_failure(async_runner, mon
 
   blocks = async_runner.run(prepare())
   ids = [block.id for block in blocks if block.id is not None]
-  original = RelationRepository.fetchsert
-  writes = 0
+  original = RelationRepository.create_many
 
-  async def fail_after_second_write(self, relation):
-    nonlocal writes
-    result = await original(self, relation)
-    writes += 1
-    if writes == 2:
-      raise RuntimeError("injected basis failure")
-    return result
+  async def fail_after_insert(self, forms):
+    written = await original(self, forms)
+    assert len(written) == 2 and all(row.id is not None for row in written)
+    raise RuntimeError("injected basis failure")
 
   async def verify_rollback():
     async with graph_uow() as uow:
@@ -394,10 +399,9 @@ def test_synthesis_rolls_back_block_and_basis_on_write_failure(async_runner, mon
       assert len(await uow.blocks.get_many(ids)) == 2
 
   try:
-    monkeypatch.setattr(RelationRepository, "fetchsert", fail_after_second_write)
+    monkeypatch.setattr(RelationRepository, "create_many", fail_after_insert)
     with pytest.raises(RuntimeError, match="injected basis failure"):
       async_runner.run(SynthesisBehaviorResolver.create_synthesis(marker, ids))
-    assert writes == 2
     async_runner.run(verify_rollback())
   finally:
     _cleanup(ids)

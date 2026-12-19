@@ -7,6 +7,7 @@ from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
+from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
   SynthesisProposal,
@@ -79,31 +80,38 @@ class SynthesisBehaviorResolver(
       candidates = await uow.blocks.matching_content("core.text.v1", proposal.text)
       ids = [_block_id(block) for block in candidates]
       targets = ids if previous is None else [*ids, previous]
-      origins: dict[BlockID, set[BlockID]] = defaultdict(set)
+      origins: dict[BlockID, dict[BlockID, list[RelationModel]]] = defaultdict(dict)
       for edge in await uow.relations.get_for_endpoints(
         targets, endpoint="to", contents=(SYNTHESIS_RELATION,)
       ):
-        origins[edge.to_].add(edge.from_)
+        origins[edge.to_].setdefault(edge.from_, []).append(edge)
       if previous is not None and len(origins[previous]) < 2:
         raise ValueError("Previous synthesis has no valid multi-source basis")
 
-      synthesis_id = next((key for key in ids if origins[key] == sources), None)
+      synthesis_id = next((key for key in ids if origins[key].keys() == sources), None)
       synthesis_created = synthesis_id is None
       if synthesis_id is None:
         synthesis = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.text)
         )
         synthesis_id = _block_id(synthesis)
-
-      basis = []
-      for source_block_id in sorted(sources):
-        relation, created = await fetchsert_relation(
-          source_block_id,
-          synthesis_id,
-          SYNTHESIS_RELATION,
-          uow,
+        rows = await uow.relations.create_many(
+          RelationCreateForm(from_=source, to_=synthesis_id, content=SYNTHESIS_RELATION)
+          for source in sorted(sources)
         )
-        basis.append(relation_result(relation, created))
+        basis = [relation_result(row, True) for row in rows]
+      else:
+        basis = []
+        for source in sorted(sources):
+          matches = origins[synthesis_id][source]
+          if len(matches) == 1:
+            basis.append(relation_result(matches[0], False))
+          else:
+            # Keep the repository's single-match check for ambiguous persisted edges.
+            row, created = await fetchsert_relation(
+              source, synthesis_id, SYNTHESIS_RELATION, uow
+            )
+            basis.append(relation_result(row, created))
 
       edited = None
       if previous is not None and previous != synthesis_id:
