@@ -127,6 +127,13 @@ class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
     ...
 
 
+async def _require_job_type(job_type: JobTypeID, uow: JobUnitOfWork) -> JobTypeModel:
+  persisted_type = await uow.jobs.get_type(job_type)
+  if persisted_type is None:
+    raise UnknownJobTypeError(f"Unknown Job type: {job_type}")
+  return persisted_type
+
+
 class JobManager:
   """Own Job Handler registration, typed creation, claim and terminal closure."""
 
@@ -162,15 +169,24 @@ class JobManager:
     parameters: dict[str, typing.Any],
     uow: JobUnitOfWork,
   ) -> dict[str, typing.Any]:
+    normalized, _ = await cls._prepare_parameters(job_type, parameters, uow)
+    return normalized
+
+  @classmethod
+  async def _prepare_parameters(
+    cls,
+    job_type: JobTypeID,
+    parameters: dict[str, object],
+    uow: JobUnitOfWork,
+  ) -> tuple[dict[str, object], JobTypeModel | None]:
+    """Keep the catalog row when it supplied the parameter schema."""
     handler = cls._handlers.get(job_type)
     if handler is not None:
-      return await handler.normalize_parameters(parameters, uow)
+      return await handler.normalize_parameters(parameters, uow), None
 
-    persisted_type = await uow.jobs.get_type(job_type)
-    if persisted_type is None:
-      raise UnknownJobTypeError(f"Unknown Job type: {job_type}")
+    persisted_type = await _require_job_type(job_type, uow)
     jsonschema.Draft202012Validator(persisted_type.parameters_schema).validate(parameters)
-    return parameters
+    return parameters, persisted_type
 
   @classmethod
   async def create(
@@ -194,10 +210,8 @@ class JobManager:
     *,
     uow: JobUnitOfWork,
   ) -> JobModel:
-    normalized = await cls.normalize_parameters(job_type, parameters, uow)
-    persisted_type = await uow.jobs.get_type(job_type)
-    if persisted_type is None:
-      raise UnknownJobTypeError(f"Unknown Job type: {job_type}")
+    normalized, catalog = await cls._prepare_parameters(job_type, parameters, uow)
+    persisted_type = catalog or await _require_job_type(job_type, uow)
     effective_timeout = (
       persisted_type.default_timeout_seconds if timeout_seconds is None else timeout_seconds
     )

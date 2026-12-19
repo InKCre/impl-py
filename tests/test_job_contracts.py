@@ -25,8 +25,10 @@ def test_serving_peer_binds_every_builtin_to_its_catalog_model():
 
 
 @pytest.mark.database
+@pytest.mark.usefixtures("job_execution")
+@pytest.mark.parametrize(("override", "expected"), [(None, 37), (45, 45)])
 def test_custom_job_submission_with_only_a_persisted_catalog(
-  async_runner, job_execution, monkeypatch
+  async_runner, monkeypatch, sql_reads, override, expected
 ):
   kind = f"test.{uuid.uuid4().hex}.v1"
   monkeypatch.setattr(JobManager, "_handlers", {})
@@ -54,8 +56,10 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
     profile = await JobManager.get_type(kind)
     assert profile is not None and profile.parameters_schema == Input.model_json_schema()
     JobManager._handlers.clear()
-    job = await JobManager.create(kind, {"value": 21})
-    assert job.id is not None and job.timeout_seconds == 37
+    sql_reads.clear()
+    job = await JobManager.create(kind, {"value": 21}, override)
+    assert sum("job_types" in sql for sql in sql_reads) == 1
+    assert job.id is not None and job.timeout_seconds == expected
     assert not await JobManager.run(job.id)
 
     JobManager.register_handler(Double)
