@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Barrier
 from typing import Any
 from uuid import uuid4
@@ -46,24 +47,24 @@ def calendar(summary="InKCre 测试"):
       "PRODID:-//InKCre//DAV integration//EN",
       "BEGIN:VEVENT",
       "UID:inkcre-roundtrip",
-      "DTSTAMP:20261020T000000Z",
       "DTSTART:20261020T010000Z",
       "DTEND:20261020T020000Z",
+      "DTSTAMP:20261020T000000Z",
       "RRULE:FREQ=DAILY;COUNT=3",
       f"SUMMARY:{summary}",
-      "X-INKCRE-TEST:preserved",
       "BEGIN:VALARM",
       "ACTION:DISPLAY",
-      "TRIGGER:-PT15M",
       "DESCRIPTION:提醒",
+      "TRIGGER:-PT15M",
       "END:VALARM",
+      "X-INKCRE-TEST:preserved",
       "END:VEVENT",
       "BEGIN:VEVENT",
       "UID:inkcre-roundtrip",
-      "DTSTAMP:20261020T000000Z",
       "RECURRENCE-ID:20261021T010000Z",
       "DTSTART:20261021T030000Z",
       "DTEND:20261021T040000Z",
+      "DTSTAMP:20261020T000000Z",
       "SUMMARY:单次例外",
       "END:VEVENT",
       "END:VCALENDAR",
@@ -79,7 +80,8 @@ def create_calendar(client):
   return path
 
 
-def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch):
+@pytest.mark.parametrize("line_ending", ("\r\n", "\n"), ids=("exact", "transformed"))
+def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch, line_ending):
   from extensions.caldav import sync_observation
 
   events = []
@@ -87,37 +89,55 @@ def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch):
   monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
   path = create_calendar(dav)
   resource = path + "roundtrip.ics"
-  created = dav.put(
-    resource,
-    content=calendar("initial title"),
-    headers={"If-None-Match": "*", "User-Agent": "dataaccessd/1.0"},
-  )
-  assert created.status_code == 201
-  updated = dav.put(
-    resource,
-    content=calendar("new title"),
-    headers={"If-Match": created.headers["etag"], "User-Agent": "dataaccessd/1.0"},
-  )
-  assert updated.status_code == 204
-  report = dav.request(
-    "REPORT",
-    path,
-    headers={"Depth": "1", "User-Agent": "DAVx5/test", "Accept-Encoding": "gzip"},
-    content=(
-      '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
-      f"<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{resource}</D:href>"
-      "</C:calendar-multiget>"
-    ),
-  )
-  assert report.status_code == 207
-  assert "new title" in report.text
-  _, write, read = events
-  assert write["inkcre.caldav.client"] == "apple-dav"
-  assert write["inkcre.caldav.if_match"] == created.headers["etag"].strip('"')
-  assert read["inkcre.caldav.client"] == "davx5"
-  assert read["inkcre.caldav.delivered_versions"] == [
-    f"{write['inkcre.caldav.path_key']}:{write['inkcre.caldav.version']}"
-  ]
+  apple = {"User-Agent": "dataaccessd/1.0"}
+  exact = line_ending == "\r\n"
+  try:
+    initial = calendar("initial title")
+    created = dav.put(
+      resource,
+      content=initial.replace("\r\n", line_ending),
+      headers={**apple, "If-None-Match": "*"},
+    )
+    assert created.status_code == 201
+    stored = dav.get(resource)
+    assert stored.content == initial.encode()
+    tag = stored.headers["etag"]
+    assert created.headers.get("etag") == (tag if exact else None)
+
+    amended = calendar("new title")
+    updated = dav.put(
+      resource,
+      content=amended.replace("\r\n", line_ending),
+      headers={**apple, "If-Match": tag},
+    )
+    version = sha256(amended.encode()).hexdigest()
+    assert updated.status_code == 204
+    assert updated.headers.get("etag") == (f'"{version}"' if exact else None)
+    report = dav.request(
+      "REPORT",
+      path,
+      headers={"Depth": "1", "User-Agent": "DAVx5/test", "Accept-Encoding": "gzip"},
+      content=(
+        '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+        f"<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{resource}</D:href>"
+        "</C:calendar-multiget>"
+      ),
+    )
+    assert report.status_code == 207
+    assert "new title" in report.text
+    create, _, write, read = events
+    assert create["inkcre.caldav.put.etag_returned"] is exact
+    assert create["inkcre.caldav.version"] == tag.strip('"')
+    assert write["inkcre.caldav.client"] == "apple-dav"
+    assert write["inkcre.caldav.if_match"] == tag.strip('"')
+    assert write["inkcre.caldav.put.etag_returned"] is exact
+    assert write["inkcre.caldav.version"] == version
+    assert read["inkcre.caldav.client"] == "davx5"
+    assert read["inkcre.caldav.delivered_versions"] == [
+      f"{write['inkcre.caldav.path_key']}:{write['inkcre.caldav.version']}"
+    ]
+  finally:
+    dav.delete(path)
 
 
 def collection_token(dav, path):
@@ -421,7 +441,9 @@ def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
     for href in ("plain.ics", "linked.ics"):
       text = calendar().replace("UID:inkcre-roundtrip", f"UID:{href}")
       if href == "linked.ics":
-        text = text.replace("X-INKCRE-TEST:preserved", f"URL:{url}")
+        text = text.replace("X-INKCRE-TEST:preserved\r\n", "").replace(
+          "BEGIN:VALARM", f"URL:{url}\r\nBEGIN:VALARM"
+        )
       response = dav.put(path + href, content=text, headers={"If-None-Match": "*"})
       assert response.status_code == 201, response.text
       expected[path + href] = response.headers["etag"]

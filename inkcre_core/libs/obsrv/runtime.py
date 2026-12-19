@@ -33,6 +33,7 @@ _METADATA = frozenset(
     "inkcre.caldav.version",
     "inkcre.caldav.if_match",
     "inkcre.caldav.put.changed_fields",
+    "inkcre.caldav.put.etag_returned",
     "inkcre.caldav.conflict.condition",
     "inkcre.caldav.conflict.current_version",
     "inkcre.caldav.conflict.current_completed",

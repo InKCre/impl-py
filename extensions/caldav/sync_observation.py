@@ -30,8 +30,11 @@ _MAX_VERSIONS = 32
 _MAX_TASK_DETAIL = 32 * 1024
 _TASK_FIELD_CATEGORIES = {
   "prodid": "producer",
+  "calscale": "calendar-scale",
+  "created": "creation-time",
   "dtstamp": "revision-time",
   "last-modified": "revision-time",
+  "sequence": "sequence",
   "summary": "title",
   "description": "description",
   "due": "schedule",
@@ -234,5 +237,11 @@ def observe_exchange(
     if method == "PUT":
       if response.status_code in (412, 428):
         attrs["inkcre.caldav.conflict.condition"] = _put_condition(request)
+      elif response.status_code in (201, 204):
+        state = put_state.get()
+        if state is not None and state.stored is not None:
+          attrs["inkcre.caldav.put.etag_returned"] = "etag" in response.headers
+          if version is None:
+            attrs["inkcre.caldav.version"] = sha256(state.stored.encode()).hexdigest()
       attrs.update(_put_details(body, response.status_code))
   emit_event("caldav.exchange", attrs)
