@@ -12,7 +12,7 @@ from inkcre_core.schemas.ai import (
   FunctionTool,
   Message,
   ToolChoice,
-  validate_message_history,
+  validate_tool_pairs,
 )
 
 
@@ -21,11 +21,7 @@ ThreadID: typing.TypeAlias = uuid.UUID
 
 def validate_thread_message_history(value: typing.Iterable[Message]) -> tuple[Message, ...]:
   """Allow strict history plus one recoverable trailing ToolCall message."""
-  messages = tuple(value)
-  if messages and isinstance(messages[-1], AssistantMessage) and messages[-1].tool_calls:
-    validate_message_history(messages[:-1])
-    return messages
-  return validate_message_history(messages)
+  return validate_tool_pairs(tuple(value), allow_pending=True)
 
 
 class ThreadState(pydantic.BaseModel):
@@ -42,8 +38,7 @@ class ThreadState(pydantic.BaseModel):
   @pydantic.field_validator("tools")
   @classmethod
   def unique_tools(cls, value: tuple[FunctionTool, ...]) -> tuple[FunctionTool, ...]:
-    tool_ids = tuple(tool.id for tool in value)
-    if len(tool_ids) != len(set(tool_ids)):
+    if len({tool.id for tool in value}) != len(value):
       raise ValueError("Thread Tool IDs must be unique")
     return value
 

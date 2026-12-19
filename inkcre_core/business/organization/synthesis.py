@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections import defaultdict
 import typing
 
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
+from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.schemas.info_base.block import BlockForm, BlockID
+from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
   SynthesisProposal,
@@ -14,6 +16,7 @@ from inkcre_core.schemas.organization_behavior import (
 
 from ._shared import (
   Exploration,
+  _block_id,
   fetchsert_relation,
   recent_relation_endpoint_ids,
   relation_result,
@@ -64,86 +67,68 @@ class SynthesisBehaviorResolver(
       previous_synthesis_block_id=previous_synthesis_block_id,
     )
     async with graph_uow() as uow:
-      found = {block.id for block in (await uow.blocks.get_many(proposal.source_block_ids))}
+      sources = set(proposal.source_block_ids)
+      previous = proposal.previous_synthesis_block_id
+      required = sources if previous is None else sources | {previous}
+      found = await uow.blocks.existing_ids(required)
       missing = tuple(source for source in proposal.source_block_ids if source not in found)
       if missing:
         raise ValueError(f"Synthesis source Blocks do not exist: {missing!r}")
-      if proposal.previous_synthesis_block_id is not None:
-        previous = await uow.blocks.get(proposal.previous_synthesis_block_id)
-        if previous is None:
-          raise ValueError("Previous synthesis Block does not exist")
-        previous_basis = await cls._source_basis(previous, uow)
-        if len(set(previous_basis)) < 2:
-          raise ValueError("Previous synthesis has no valid multi-source basis")
+      if previous is not None and previous not in found:
+        raise ValueError("Previous synthesis Block does not exist")
 
-      source_set = set(proposal.source_block_ids)
-      text_candidates = await uow.blocks.matching_content("core.text.v1", proposal.text)
-      synthesis = None
-      for candidate in text_candidates:
-        if await cls._source_basis(candidate, uow) == source_set:
-          synthesis = candidate
-          break
-      synthesis_created = synthesis is None
-      if synthesis is None:
+      ids = await uow.blocks.matching_content_ids("core.text.v1", proposal.text)
+      targets = ids if previous is None else (*ids, previous)
+      origins: dict[BlockID, dict[BlockID, list[RelationModel]]] = defaultdict(dict)
+      for edge in await uow.relations.get_for_endpoints(
+        targets, endpoint="to", contents=(SYNTHESIS_RELATION,)
+      ):
+        origins[edge.to_].setdefault(edge.from_, []).append(edge)
+      if previous is not None and len(origins[previous]) < 2:
+        raise ValueError("Previous synthesis has no valid multi-source basis")
+
+      synthesis_id = next((key for key in ids if origins[key].keys() == sources), None)
+      synthesis_created = synthesis_id is None
+      if synthesis_id is None:
         synthesis = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.text)
         )
-      if synthesis.id is None:  # pragma: no cover - persisted Block invariant
-        raise RuntimeError("Persisted synthesis Block has no ID")
-
-      basis = []
-      for source_block_id in sorted(source_set):
-        relation, created = await fetchsert_relation(
-          source_block_id,
-          synthesis.id,
-          SYNTHESIS_RELATION,
-          uow,
+        synthesis_id = _block_id(synthesis)
+        rows = await uow.relations.create_many(
+          RelationCreateForm(from_=source, to_=synthesis_id, content=SYNTHESIS_RELATION)
+          for source in sorted(sources)
         )
-        basis.append(relation_result(relation, created))
+        basis = [relation_result(row, True) for row in rows]
+      else:
+        basis = []
+        for source in sorted(sources):
+          matches = origins[synthesis_id][source]
+          if len(matches) == 1:
+            basis.append(relation_result(matches[0], False))
+          else:
+            # Keep the repository's single-match check for ambiguous persisted edges.
+            basis.append(
+              await fetchsert_relation(source, synthesis_id, SYNTHESIS_RELATION, uow)
+            )
 
       edited = None
-      if (
-        proposal.previous_synthesis_block_id is not None
-        and proposal.previous_synthesis_block_id != synthesis.id
-      ):
-        relation, created = await fetchsert_relation(
-          proposal.previous_synthesis_block_id,
-          synthesis.id,
-          EDITED_RELATION,
-          uow,
-        )
-        edited = relation_result(relation, created)
+      if previous is not None and previous != synthesis_id:
+        edited = await fetchsert_relation(previous, synthesis_id, EDITED_RELATION, uow)
       return SynthesisWriteResult(
-        synthesis_block_id=synthesis.id,
+        synthesis_block_id=synthesis_id,
         synthesis_created=synthesis_created,
         basis=tuple(basis),
         edited=edited,
       )
 
   @staticmethod
-  async def _source_basis(
-    synthesis: BlockModel,
-    uow: GraphUnitOfWork,
-  ) -> set[BlockID]:
-    if synthesis.id is None:
-      return set()
-    return {
-      relation.from_
-      for relation in await uow.relations.get(
-        synthesis.id, include_out=False, content=SYNTHESIS_RELATION
-      )
-    }
-
-  @staticmethod
   async def _signals(limit: int) -> tuple[BlockID, ...]:
     endpoints = await recent_relation_endpoint_ids(limit)
-    if not endpoints:
-      return ()
+    # These unique endpoints precede every affected synthesis in the seed queue.
+    if not endpoints or len(endpoints) >= limit:
+      return endpoints
     async with graph_uow() as uow:
-      affected = tuple(
-        relation.to_
-        for relation in await uow.relations.get_outgoing_many(
-          endpoints, content=SYNTHESIS_RELATION
-        )
+      affected = await uow.relations.get_outgoing_many(
+        endpoints, content=SYNTHESIS_RELATION
       )
-    return tuple(dict.fromkeys((*endpoints, *affected)))
+    return endpoints + tuple(edge.to_ for edge in affected)

@@ -12,7 +12,7 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigService,
 )
 from inkcre_core.business.job import JobManager
-from inkcre_core.persistence.cron.uow import cron_uow
+from inkcre_core.persistence.cron.uow import CronUnitOfWork, cron_uow
 from inkcre_core.schemas.cron import CronForm, CronID, CronModel, CronUpdateForm
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.libs.obsrv.main import get_logger
@@ -55,6 +55,32 @@ DeploymentConfigManager.register_schema(
 
 class InvalidCronTemplateError(ValueError):
   """A failed template must leave its complete transaction before discovery continues."""
+
+
+def _check_schedule(schedule: str) -> None:
+  if len(schedule.split()) != 5 or not croniter.croniter.is_valid(schedule):
+    raise InvalidCronScheduleError(
+      "Cron schedule must be a valid five-field UNIX expression"
+    )
+
+
+async def _save_template(
+  uow: CronUnitOfWork, form: CronForm, cron: CronModel | None = None
+) -> CronModel:
+  with input_path("job_parameters"):
+    parameters = await JobManager.normalize_parameters(
+      form.job_type, form.job_parameters, uow
+    )
+  if cron is None:
+    cron = CronModel(**form.model_dump())
+  else:
+    cron.schedule = form.schedule
+    cron.enabled = form.enabled
+    cron.job_type = form.job_type
+    cron.job_timeout_seconds = form.job_timeout_seconds
+  cron.job_parameters = parameters
+  await uow.crons.save(cron)
+  return cron
 
 
 class CronManager:
@@ -146,40 +172,19 @@ class CronManager:
   @classmethod
   async def create(cls, form: CronForm) -> CronModel:
     """Validate and create one Cron template."""
-    if len(form.schedule.split()) != 5 or not croniter.croniter.is_valid(form.schedule):
-      raise InvalidCronScheduleError(
-        "Cron schedule must be a valid five-field UNIX expression"
-      )
+    _check_schedule(form.schedule)
     async with cron_uow() as uow:
-      cron = CronModel(**form.model_dump())
-      with input_path("job_parameters"):
-        cron.job_parameters = await JobManager.normalize_parameters(
-          form.job_type, form.job_parameters, uow
-        )
-      await uow.crons.save(cron)
-      return cron
+      return await _save_template(uow, form)
 
   @classmethod
   async def update(cls, cron_id: CronID, form: CronForm) -> CronModel:
     """Validate and replace the editable fields of one Cron template."""
-    if len(form.schedule.split()) != 5 or not croniter.croniter.is_valid(form.schedule):
-      raise InvalidCronScheduleError(
-        "Cron schedule must be a valid five-field UNIX expression"
-      )
+    _check_schedule(form.schedule)
     async with cron_uow() as uow:
       cron = await uow.crons.get(cron_id)
       if cron is None:
         raise CronNotFoundError(f"Cron {cron_id} does not exist")
-      cron.schedule = form.schedule
-      cron.enabled = form.enabled
-      cron.job_type = form.job_type
-      with input_path("job_parameters"):
-        cron.job_parameters = await JobManager.normalize_parameters(
-          form.job_type, form.job_parameters, uow
-        )
-      cron.job_timeout_seconds = form.job_timeout_seconds
-      await uow.crons.save(cron)
-      return cron
+      return await _save_template(uow, form, cron)
 
   @classmethod
   async def get(cls, cron_id: CronID) -> CronModel | None:
@@ -200,27 +205,19 @@ class CronManager:
       if cron is None:
         raise CronNotFoundError(f"Cron {cron_id} does not exist")
       changes = form.model_dump(exclude_unset=True)
+      # A deleted Source must not prevent stopping its remaining schedule.
+      if changes == {"enabled": False}:
+        cron.enabled = False
+        await uow.crons.save(cron)
+        return cron
       candidate = CronForm.model_validate(
         {
           **{field: getattr(cron, field) for field in CronForm.model_fields},
           **changes,
         }
       )
-      if len(candidate.schedule.split()) != 5 or not croniter.croniter.is_valid(
-        candidate.schedule
-      ):
-        raise InvalidCronScheduleError(
-          "Cron schedule must be a valid five-field UNIX expression"
-        )
-      with input_path("job_parameters"):
-        parameters = await JobManager.normalize_parameters(
-          candidate.job_type, candidate.job_parameters, uow
-        )
-      for field in changes:
-        setattr(cron, field, getattr(candidate, field))
-      cron.job_parameters = parameters
-      await uow.crons.save(cron)
-      return cron
+      _check_schedule(candidate.schedule)
+      return await _save_template(uow, candidate, cron)
 
   @classmethod
   async def delete(cls, cron_id: CronID) -> bool:

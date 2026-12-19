@@ -121,12 +121,11 @@ class DAVGraph:
     self.changed = False
     self.collections: dict[str, Collection] = {}
     self.resources: dict[int, Resource] = {}
-    self.original: dict[int, tuple[str, str]] = {}
+    self.roots: dict[int, BlockModel] = {}
     self.collection_content: dict[int, CollectionContent] = {}
     self.members: dict[tuple[int, int], int] = {}
     self.properties: dict[int, list[BoundProperty]] = {}
     self.writeback: list[tuple[Collection, Resource]] = []
-    self.enqueued_writeback = False
     self._known_paths: set[str] = set()
     self._complete_members: set[int] = set()
     self._publication_digests: dict[int, str] = {}
@@ -171,7 +170,7 @@ class DAVGraph:
       if block_id in self.collection_content:
         continue
       content = CollectionContent.model_validate_json(block.content)
-      self.original[block_id] = (block.resolver, block.content)
+      self.roots[block_id] = block
       self.collection_content[block_id] = content
       self._known_paths.add(content.path)
       if not content.published:
@@ -344,7 +343,7 @@ class DAVGraph:
       self.properties.setdefault(relation.from_, []).append(BoundProperty(relation, field))
 
     for block_id, block in roots.items():
-      self.original[block_id] = (block.resolver, block.content)
+      self.roots[block_id] = block
       nextcloud = None
       if block.resolver in LEGACY_RESOURCES:
         content = ResourceContent.model_validate_json(block.content)
@@ -474,8 +473,8 @@ class DAVGraph:
       from .writeback import enqueue_writeback
 
       for collection, resource in self.writeback:
-        await enqueue_writeback(self.uow, collection, resource)
-      self.enqueued_writeback = True
+        await enqueue_writeback(self, collection, resource)
+    await self.uow.blocks.save_many(self.roots.values())
 
   def _extract_resource(self, resource: Resource) -> tuple[str, list[PropertyValue]]:
     existing = (
@@ -486,33 +485,29 @@ class DAVGraph:
   async def _save_collections(self) -> None:
     memberships = set()
     active_collections = set()
-    resources = dict(self.resources)
+    detached = dict(self.resources)
     for collection in self.collections.values():
       collection.block_id = await self._save_block(
         collection.block_id, COLLECTION, collection.content.model_dump_json()
       )
       active_collections.add(collection.block_id)
-      for resource in collection.items.values():
-        remainder, _ = self._extract_resource(resource)
-        resource.block_id = await self._save_resource_root(resource, remainder)
-        resources[resource.block_id] = resource
-        memberships.add((collection.block_id, resource.block_id))
-
-    scopes: dict[int, dict[str, list[int]]] = {}
-    for collection in self.collections.values():
+      fields: dict[int, list[PropertyValue]] = {}
       uids: dict[str, list[int]] = {}
       for resource in collection.items.values():
-        assert resource.block_id is not None
-        uid = resource_uid(resource.content.text)
-        if uid:
+        remainder, properties = self._extract_resource(resource)
+        resource.block_id = await self._save_resource_root(resource, remainder)
+        detached.pop(resource.block_id, None)
+        memberships.add((collection.block_id, resource.block_id))
+        fields[resource.block_id] = properties
+        if uid := resource_uid(resource.content.text):
           uids.setdefault(uid, []).append(resource.block_id)
-      for resource in collection.items.values():
-        assert resource.block_id is not None
-        scopes[resource.block_id] = uids
-    for block_id, resource in resources.items():
+      for block_id, properties in fields.items():
+        await self._save_properties(block_id, properties, uids)
+
+    for block_id, resource in detached.items():
       remainder, properties = self._extract_resource(resource)
       await self._save_resource_root(resource, remainder)
-      await self._save_properties(block_id, properties, scopes.get(block_id, {}))
+      await self._save_properties(block_id, properties, {})
 
     await self.uow.relations.delete_many(
       tuple(
@@ -523,7 +518,7 @@ class DAVGraph:
       await self.uow.relations.create(from_id, to_id, MEMBER)
     for block_id, content in self.collection_content.items():
       if block_id not in active_collections and (
-        content.published or self.original[block_id][0] == LEGACY_COLLECTION
+        content.published or self.roots[block_id].resolver == LEGACY_COLLECTION
       ):
         await self._save_block(
           block_id,
@@ -539,7 +534,7 @@ class DAVGraph:
     remainder, incoming = self._extract_resource(resource)
     if (
       resource.block_id is not None
-      and self.original[resource.block_id][0] in (CALENDAR, CONTACT)
+      and self.roots[resource.block_id].resolver in (CALENDAR, CONTACT)
       and _reference_counts(incoming)
       <= _reference_counts(
         prop.field for prop in self.properties.get(resource.block_id, [])
@@ -557,50 +552,48 @@ class DAVGraph:
       return
 
     members = await self._put_member_roots(collection)
-    legacy = [
-      (link, block)
+    legacy = {
+      link.to_: block
       for link, block in members
       if block.resolver in LEGACY_RESOURCES and block.id != resource.block_id
-    ]
-    await self._load_resources((block for _, block in legacy), lock=True)
-    resources = [resource, *(self.resources[link.to_] for link, _ in legacy)]
-    dirty_ids = {item.block_id for item in resources}
+    }
+    await self._load_resources(legacy.values(), lock=True)
+    peers = (
+      link.to_
+      for link, _ in members
+      if link.to_ != resource.block_id and link.to_ not in legacy
+    )
     reference_links = [
       link
-      for page in batched(
-        (link.to_ for link, _ in members if link.to_ not in dirty_ids), 1000
-      )
+      for page in batched(peers, 1000)
       for link in await self.uow.relations.get_outgoing_many(
         page, content_prefix=PROPERTY_PREFIX, lock=True
       )
       if json.loads(link.content[len(PROPERTY_PREFIX) :]).get("representation")
       == "reference"
     ]
-    fields = []
     new_resource = resource.block_id is None
-    for item in resources:
-      item_remainder, properties = (
-        (remainder, incoming) if item is resource else self._extract_resource(item)
-      )
-      item.block_id = await self._save_resource_root(item, item_remainder)
-      fields.append((item.block_id, properties))
+    resource.block_id = await self._save_resource_root(resource, remainder)
+    fields = {resource.block_id: incoming}
+    for peer_id in legacy:
+      peer = self.resources[peer_id]
+      remainder, fields[peer_id] = self._extract_resource(peer)
+      await self._save_resource_root(peer, remainder)
 
     uids: dict[str, list[int]] = {}
     if reference_links or any(
-      prop.link.representation == "reference" for _, props in fields for prop in props
+      prop.link.representation == "reference" for props in fields.values() for prop in props
     ):
       by_id = await self._put_member_uids(collection)
-      assert resource.block_id is not None
       by_id[resource.block_id] = resource_uid(resource.content.text)
       for block_id, uid in by_id.items():
         if uid:
           uids.setdefault(uid, []).append(block_id)
       await self._rebind_put_references(reference_links, by_id, uids)
 
-    for block_id, properties in fields:
+    for block_id, properties in fields.items():
       await self._save_properties(block_id, properties, uids)
     if new_resource:
-      assert resource.block_id is not None
       await self.uow.relations.create(collection.block_id, resource.block_id, MEMBER)
 
   async def _rebind_put_references(
@@ -615,18 +608,19 @@ class DAVGraph:
         by_id[block.id] = value
     for link in links:
       candidates = uids.get(by_id[link.to_], ())
-      if len(candidates) == 1 and candidates[0] != link.to_:
-        assert link.id is not None
-        await self.uow.relations.update(link.id, to_=candidates[0])
+      if len(candidates) == 1:
+        link.to_ = candidates[0]
 
-  async def _save_properties(self, root_id, properties, uids):
+  async def _save_properties(
+    self, root_id: int, properties: list[PropertyValue], uids: dict[str, list[int]]
+  ) -> None:
     old = list(self.properties.get(root_id, []))
     for field in properties:
       link = field.link
       identity = _property_identity(field)
       match = next((p for p in old if _property_identity(p.field) == identity), None)
       target_id = match.relation.to_ if match else None
-      if link.representation == "reference":
+      if link.representation == "reference" and isinstance(field.value, str):
         targets = uids.get(field.value, [])
         if len(targets) == 1:
           target_id = targets[0]
@@ -634,11 +628,8 @@ class DAVGraph:
         target_id = await self._create_value(field)
       if match is not None:
         old.remove(match)
-        if match.relation.content != link.to_relation() or match.relation.to_ != target_id:
-          assert match.relation.id is not None
-          await self.uow.relations.update(
-            match.relation.id, to_=target_id, content=link.to_relation()
-          )
+        match.relation.to_ = target_id
+        match.relation.content = link.to_relation()
       else:
         await self.uow.relations.create(root_id, target_id, link.to_relation())
     await self.uow.relations.delete_many(
@@ -674,11 +665,10 @@ class DAVGraph:
     if block_id is None:
       block = await self.uow.blocks.create(BlockForm(resolver=resolver, content=content))
       assert block.id is not None
-      self.original[block.id] = (resolver, content)
+      self.roots[block.id] = block
       return block.id
-    if self.original[block_id] != (resolver, content):
-      await self.uow.blocks.edit_block(block_id, content=content, resolver=resolver)
-      self.original[block_id] = (resolver, content)
+    block = self.roots[block_id]
+    block.resolver, block.content = resolver, content
     return block_id
 
   async def _save_resource_root(self, resource: Resource, remainder: str) -> int:

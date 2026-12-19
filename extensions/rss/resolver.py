@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Protocol, cast
+
 from lxml import html as lxml_html
 
 from app.business.info_base.services import BlockService
@@ -12,6 +14,7 @@ from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 
+from .enrichment import EnclosureMaterializationService, MaterializationResult
 from .reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
@@ -275,14 +278,35 @@ class EnclosureResolver(
     )
     return format_label("feed enclosure", root.title or root.url)
 
-  async def materialize_content(self, *, target_storage_id: int):
+  async def materialize_content(self, *, target_storage_id: int) -> MaterializationResult:
     """Execute the enclosure-specific lazy materialization command."""
-    from .enrichment import EnclosureMaterializationService
-
     return await EnclosureMaterializationService.materialize(
-      self.block_id,
-      target_storage_id=target_storage_id,
+      self.block_id, target_storage_id=target_storage_id
     )
+
+
+class _Download(Protocol):
+  async def materialize_content(
+    self, *, target_storage_id: int
+  ) -> MaterializationResult: ...
+
+
+async def load_enclosure(block_id: int) -> Resolver | None:
+  block = await BlockService.get(block_id)
+  return ResolverManager.get(block) if block is not None else None
+
+
+async def materialize_loaded(
+  resolver: Resolver, target_storage_id: int
+) -> MaterializationResult:
+  """Use only the resolver just loaded for this command. Plugins own their reads."""
+  if type(resolver) is EnclosureResolver:
+    return await EnclosureMaterializationService.materialize(
+      resolver._block, target_storage_id=target_storage_id
+    )
+  return await cast(_Download, resolver).materialize_content(
+    target_storage_id=target_storage_id
+  )
 
 
 __all__ = ["EnclosureResolver", "FeedItemResolver", "FeedResolver"]

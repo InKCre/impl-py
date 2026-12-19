@@ -33,7 +33,12 @@ from extensions.memos.family import (
   MemoApplicationService,
   MemoVisibility,
 )
-from extensions.memos.family.graph import ATTACHMENT_RESOLVER, MEMO_RESOLVER
+from extensions.memos.family.graph import (
+  ATTACHMENT_RESOLVER,
+  MEMO_RESOLVER,
+  owned_deletion_plan,
+)
+from app.persistence.info_base.uow import graph_uow
 from tests.extensions.runtime_support import publish_extension
 
 
@@ -682,7 +687,7 @@ def test_memos_declared_media_type_selects_exact_semantic_content(
 
 
 def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
-  async_runner, application_core_scope
+  async_runner, sql_reads
 ):
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
@@ -720,22 +725,10 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
     )
     assert reordered.attachment_ids == (second.block_id, first.block_id)
 
-    reads: list[str] = []
-
-    def count_reads(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
-      if sql.lstrip().upper().startswith(("SELECT ", "WITH ")):
-        reads.append(sql)
-
-    engine = application_core_scope.engine.sync_engine
-    event.listen(engine, "before_cursor_execute", count_reads)
-    try:
-      page = async_runner.run(
-        MemoApplicationService.list_top_level(archived=False, limit=50)
-      )
-    finally:
-      event.remove(engine, "before_cursor_execute", count_reads)
+    sql_reads.clear()
+    page = async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=50))
     assert reordered in page.memos
-    assert 0 < len(reads) <= 5
+    assert 0 < len(sql_reads) <= 5
 
     third = async_runner.run(_png("third", memo.block_id))
     third_blob_id = _track_attachment(third, tracked_block_ids, tracked_blob_ids)
@@ -759,17 +752,10 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
       assert db_session.get(StorageBlobModel, first_blob_id) is None
       assert read_block(third.block_id, db_session) is None
       assert db_session.get(StorageBlobModel, third_blob_id) is None
-      remaining_relations = tuple(
-        db_session.exec(
-          sqlmodel.select(RelationModel).where(
-            RelationModel.from_ == memo.block_id,
-            RelationModel.content.like(  # pyrefly: ignore[missing-attribute]
-              "attachment:%"
-            ),
-          )
-        ).all()
+      remaining_relations = read_relations(
+        memo.block_id, include_in=False, db_session=db_session
       )
-      assert [(relation.content, relation.to_) for relation in remaining_relations] == [
+      assert [(edge.content, edge.to_) for edge in remaining_relations] == [
         ("attachment:0", second.block_id)
       ]
 
@@ -830,7 +816,7 @@ def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data(async
 
 
 def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
-  async_runner,
+  async_runner, sql_reads
 ):
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
@@ -875,19 +861,12 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
     assert comment.canonical.visibility is MemoVisibility.PROTECTED
 
     nested = async_runner.run(
-      MemoApplicationService.create_comment(
-        comment.block_id,
-        canonical("nested"),
-      )
+      MemoApplicationService.create_comment(comment.block_id, canonical("nested"))
     )
-    tracked_block_ids.add(nested.block_id)
     sibling = async_runner.run(
-      MemoApplicationService.create_comment(
-        parent.block_id,
-        canonical("sibling"),
-      )
+      MemoApplicationService.create_comment(parent.block_id, canonical("sibling"))
     )
-    tracked_block_ids.add(sibling.block_id)
+    tracked_block_ids.update((nested.block_id, sibling.block_id))
 
     updated = async_runner.run(
       MemoApplicationService.update(
@@ -933,23 +912,28 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       assert read_block(sibling.block_id, db_session) is None
       assert read_block(parent.block_id, db_session) is not None
 
+    disputed = async_runner.run(MemoApplicationService.create(canonical("two parents")))
+    tracked_block_ids.add(disputed.block_id)
     with TestSession() as db_session:
-      seed_relation(
-        parent.block_id,
-        target.block_id,
-        "reference",
-        db_session,
-      )
-      seed_relation(
-        target.block_id,
-        shared.block_id,
-        "attachment:0",
-        db_session,
-      )
+      seed_relation(parent.block_id, target.block_id, "reference", db_session)
+      seed_relation(target.block_id, shared.block_id, "attachment:0", db_session)
+      seed_relation(disputed.block_id, parent.block_id, "parent", db_session)
+      seed_relation(disputed.block_id, target.block_id, "parent", db_session)
+      seed_relation(parent.block_id, nested.block_id, "parent", db_session)
       db_session.commit()
 
+    async def plan_deletion():
+      async with graph_uow() as uow:
+        return await owned_deletion_plan(parent.block_id, uow)
+
+    sql_reads.clear()
+    plan = async_runner.run(plan_deletion())
+    assert plan.comment_ids == (nested.block_id, comment.block_id)
+    assert set(plan.attachment_ids) == {exclusive.block_id, comment_owned.block_id}
+    assert 0 < len(sql_reads) <= 9
     async_runner.run(MemoApplicationService.delete(parent.block_id))
     with TestSession() as db_session:
+      assert read_block(disputed.block_id, db_session) is not None
       assert read_block(parent.block_id, db_session) is None
       assert read_block(comment.block_id, db_session) is None
       assert read_block(nested.block_id, db_session) is None
@@ -962,11 +946,7 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       assert read_block(shared.block_id, db_session) is not None
       assert db_session.get(StorageBlobModel, shared_blob_id) is not None
       surviving_owner = read_relations(
-        target.block_id,
-        include_in=False,
-        include_out=True,
-        content="attachment:0",
-        db_session=db_session,
+        target.block_id, include_in=False, content="attachment:0", db_session=db_session
       )
       assert [(item.from_, item.to_) for item in surviving_owner] == [
         (target.block_id, shared.block_id)

@@ -160,8 +160,7 @@ class AssistantMessage(pydantic.BaseModel):
 
   @pydantic.model_validator(mode="after")
   def unique_tool_call_ids(self) -> "AssistantMessage":
-    call_ids = tuple(call.id for call in self.tool_calls)
-    if len(call_ids) != len(set(call_ids)):
+    if len({call.id for call in self.tool_calls}) != len(self.tool_calls):
       raise ValueError("AssistantMessage ToolCall IDs must be unique")
     return self
 
@@ -174,8 +173,7 @@ class ToolResultMessage(pydantic.BaseModel):
 
   @pydantic.model_validator(mode="after")
   def unique_tool_call_ids(self) -> "ToolResultMessage":
-    call_ids = tuple(result.tool_call_id for result in self.results)
-    if len(call_ids) != len(set(call_ids)):
+    if len({result.tool_call_id for result in self.results}) != len(self.results):
       raise ValueError("ToolResultMessage ToolCall IDs must be unique")
     return self
 
@@ -188,25 +186,26 @@ Message: typing.TypeAlias = typing.Annotated[
 _MESSAGES_ADAPTER = pydantic.TypeAdapter(tuple[Message, ...])
 
 
-def validate_message_history(value: typing.Any) -> tuple[Message, ...]:
+def validate_message_history(value: object) -> tuple[Message, ...]:
   """Validate canonical types and every closed Assistant/ToolResult pair."""
-  messages = _MESSAGES_ADAPTER.validate_python(value)
-  index = 0
-  while index < len(messages):
-    message = messages[index]
+  return validate_tool_pairs(_MESSAGES_ADAPTER.validate_python(value))
+
+
+def validate_tool_pairs(
+  messages: tuple[Message, ...], *, allow_pending: bool = False
+) -> tuple[Message, ...]:
+  """Check adjacent calls and results in an already parsed message sequence."""
+  stream = iter(messages)
+  for message in stream:
     if isinstance(message, ToolResultMessage):
       raise ValueError("ToolResultMessage must follow an AssistantMessage with ToolCalls")
     if isinstance(message, AssistantMessage) and message.tool_calls:
-      if index + 1 >= len(messages) or not isinstance(
-        messages[index + 1], ToolResultMessage
-      ):
+      result = next(stream, None)
+      if result is None and allow_pending:
+        break
+      if not isinstance(result, ToolResultMessage):
         raise ValueError("AssistantMessage ToolCalls require an adjacent ToolResultMessage")
-      result_message = typing.cast(ToolResultMessage, messages[index + 1])
       call_ids = {call.id for call in message.tool_calls}
-      result_ids = {result.tool_call_id for result in result_message.results}
-      if result_ids != call_ids:
+      if {item.tool_call_id for item in result.results} != call_ids:
         raise ValueError("ToolResultMessage must exactly cover preceding ToolCall IDs")
-      index += 2
-      continue
-    index += 1
   return messages

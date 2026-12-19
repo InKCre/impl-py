@@ -38,10 +38,7 @@ def _fixture_transaction(
 def seed_blocks(
   forms: Iterable[BlockForm], session: sqlmodel.Session
 ) -> tuple[BlockModel, ...]:
-  rows = tuple(
-    BlockModel.model_validate(form.model_dump(include=set(BlockForm.model_fields)))
-    for form in forms
-  )
+  rows = tuple(BlockModel.from_form(form) for form in forms)
   session.add_all(rows)
   session.flush()
   return rows

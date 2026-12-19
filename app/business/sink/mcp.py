@@ -30,11 +30,12 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverMethodError,
   UnsupportedResolverCapability,
 )
-from inkcre_core.business.info_base.services import BlockService, get_entity_records
+from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
+from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphDirection,
   GraphModel,
@@ -273,9 +274,12 @@ async def _read_batch(reads: tuple[Read, ...]) -> CallToolResult:
       if isinstance(read, ResolverMethodCall):
         # Each invocation owns its Block and hydration cache, even for repeated IDs.
         block = BlockModel.model_validate(block)
-        if ResolverManager.get_method_contract(block.resolver, read.method) is None:
+        method = ResolverManager.get_method_contract(block.resolver, read.method)
+        if method is None:
           return {**ref, **await _external_read(block, read, len(reads))}, []
-      value = await read_value(block, read)
+        value = await method.invoke(block, read.arguments)
+      else:
+        value = await read_value(block, read)
       projected, content, uri = _content_delivery(value, read)
       if isinstance(read, BlockRead):
         ref.update(resolver=block.resolver, storage=block.storage, content=projected)
@@ -602,7 +606,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           continue
         parsed[entity] = kind, key
         ids[kind].add(key)
-      blocks, relations = await get_entity_records(ids["block"], ids["relation"])
+      async with graph_uow() as uow:
+        blocks = await uow.blocks.metadata(ids["block"])
+        relations = {row.id: row for row in await uow.relations.get_many(ids["relation"])}
       results = []
       for entity in entities:
         match parsed.get(entity):
@@ -704,35 +710,39 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     ) -> CallToolResult:
       if not blocks and not resolvers:
         raise ValueError("At least one Block or Resolver is required")
-      grouped: dict[str, list[int]] = {}
+      grouped: dict[str, list[int]] = {} if blocks else {key: [] for key in resolvers}
       errors: list[dict[str, object]] = []
       external_reads = []
       if blocks:
-        found = await _load_blocks(blocks)
-        for block_id in dict.fromkeys(blocks):
-          block = found.get(block_id)
-          if block is None:
-            errors.append(
-              {"block": block_id, **_error("not_found", "Block does not exist")}
+        # Instance-bound methods must see the same version as the metadata.
+        async with graph_uow(repeatable_read=True) as uow:
+          found = await uow.blocks.metadata(blocks)
+          ids = []
+          for key in dict.fromkeys(blocks):
+            if (row := found.get(key)) is None:
+              errors.append({"block": key, **_error("not_found", "Block does not exist")})
+              continue
+            grouped.setdefault(row.resolver, []).append(key)
+            owner = ResolverManager.RESOLVER_CLS.get(row.resolver)
+            if owner is not None and owner.has_external_methods:
+              ids.append(key)
+          instances = {row.id: row for row in await uow.blocks.get_many(ids)}
+        for key in ids:
+          methods = await ResolverManager.get_external_methods(instances[key])
+          if methods:
+            external_reads.append(
+              {
+                "block": key,
+                "methods": [
+                  {**method.describe(), "accepts_text_query": method.accepts_text_query}
+                  for method in methods
+                ],
+              }
             )
-          else:
-            grouped.setdefault(block.resolver, []).append(block_id)
-            methods = await ResolverManager.get_external_methods(block)
-            if methods:
-              external_reads.append(
-                {
-                  "block": block_id,
-                  "methods": [
-                    {**method.describe(), "accepts_text_query": method.accepts_text_query}
-                    for method in methods
-                  ],
-                }
-              )
-      else:
-        grouped = {resolver: [] for resolver in resolvers}
       results = []
       for resolver, resolver_blocks in grouped.items():
-        if resolver not in ResolverManager.RESOLVER_CLS:
+        methods = ResolverManager.method_table(resolver)
+        if methods is None:
           errors.append(
             {"resolver": resolver, **_error("unavailable", "Resolver is not registered")}
           )
@@ -741,9 +751,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           {
             "resolver": resolver,
             **({"blocks": resolver_blocks} if blocks else {}),
-            "methods": [
-              method.describe() for method in ResolverManager.get_method_contracts(resolver)
-            ],
+            "methods": [method.describe() for method in methods.values()],
           }
         )
       payload: dict[str, object] = {"results": results, "errors": errors}

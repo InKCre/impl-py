@@ -12,6 +12,7 @@ import uuid
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event
 import sqlmodel
 
 from inkcre_core.business.agent import AgentManager
@@ -60,6 +61,64 @@ async def _invoke(handler, input) -> JSONValue:
   if inspect.isawaitable(result):
     result = await result
   return typing.cast(JSONValue, result)
+
+
+def test_neighborhood_bounds_repeated_labels_and_self_loops(
+  async_runner, monkeypatch, sql_reads
+):
+  from inkcre_core.business.info_base.resolver.text import TextResolver
+  from inkcre_core.business.organization._shared import Neighborhood, build_seed_message
+
+  register_core_resolvers()
+  focal = seed_block(BlockForm(resolver="core.text.v1", content="seed"))
+  other = seed_block(BlockForm(resolver="core.text.v1", content="neighbor"))
+  assert focal.id is not None and other.id is not None
+  loads: list[int | None] = []
+  labels: list[int] = []
+  original = TextResolver.get_label
+
+  async def count_label(self, *, refresh=False):
+    labels.append(self.block_id)
+    return await original(self, refresh=refresh)
+
+  def loaded(edge: RelationModel, _context: object):
+    loads.append(edge.id)
+
+  monkeypatch.setattr(TextResolver, "get_label", count_label)
+  event.listen(RelationModel, "load", loaded)
+  try:
+    with TestSession() as db, db.begin():
+      for i in range(24):
+        seed_relation(focal.id, other.id, str(i), db)
+      seed_relation(focal.id, focal.id, "loop", db)
+
+    sql_reads.clear()
+    message = async_runner.run(build_seed_message("test", (), focal.id))
+    assert len(sql_reads) == 2
+    rows = json.loads(message.content[0].text)["direct_relations"]
+    assert len(loads) == 20 and labels == [focal.id, other.id]
+    assert [r["content"] for r in rows] == [str(i) for i in range(5, 24)] + ["loop"]
+    assert rows[-1]["direction"] == "outgoing"
+
+    loads.clear()
+    labels.clear()
+    sql_reads.clear()
+    media = async_runner.run(Neighborhood.load(focal, "media"))
+    assert len(sql_reads) == 2
+    rows = async_runner.run(media.describe())
+    assert len(loads) == len(rows) == 20 and labels.count(other.id) == 1
+    assert all(set(r) == {"direction", "property", "other_block"} for r in rows)
+    assert all(set(r["other_block"]) == {"id", "label"} for r in rows)
+
+    sql_reads.clear()
+    message = async_runner.run(RuminationBehaviorResolver._build_initial_message(focal.id))
+    assert len(sql_reads) == 2
+    rows = json.loads(message.content[0].text)["direct_relations"]
+    assert len(rows) == 25 and rows[-1]["direction"] == "self"
+    assert [r["property"] for r in rows[:-1]] == [str(i) for i in range(24)]
+  finally:
+    event.remove(RelationModel, "load", loaded)
+    _cleanup([focal.id, other.id])
 
 
 def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runner):

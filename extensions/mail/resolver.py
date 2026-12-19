@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import typing
 from contextlib import nullcontext
 from functools import partial
@@ -23,6 +22,7 @@ from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import source_uow
 from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base.relation import RelationModel
 from app.schemas.source import SourceModel
 
 from .adapter import MailAdapterError, create_mail_adapter, decode_part, decode_transfer
@@ -34,6 +34,8 @@ from .reconcile import (
   MAIL_FLAG_RESOLVER,
   MIME_PART_RESOLVER,
   TEXT_RESOLVER,
+  _json,
+  _persisted_id,
 )
 from .schema import (
   CanonicalEmail,
@@ -44,6 +46,7 @@ from .schema import (
   CanonicalMimePart,
   MailSourceConfig,
   MailSourceState,
+  PARTICIPANT_ROLES,
   SolvedBlock,
   SolvedBody,
   SolvedEmail,
@@ -66,22 +69,20 @@ class MailMaterializationUnavailable(RuntimeError):
   """No exact live remote occurrence can supply the requested MIME content."""
 
 
-def _json(content: str) -> dict[str, typing.Any] | None:
-  try:
-    value = json.loads(content)
-  except (TypeError, json.JSONDecodeError):
-    return None
-  return value if isinstance(value, dict) else None
+class _MailThread:
+  """Share loaded blocks and completed replies within one top-level read."""
+
+  def __init__(self) -> None:
+    self.blocks: dict[int, BlockModel] = {}
+    self.solved: dict[int, SolvedEmail | None] = {}
 
 
-def _persisted_id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("Persisted Block has no ID")
-  return block.id
-
-
-async def _solve_block(block: BlockModel, *, refresh: bool = False) -> SolvedBlock:
+async def _solve_block(
+  block: BlockModel, *, refresh: bool = False, thread: _MailThread | None = None
+) -> SolvedBlock:
   resolver = ResolverManager.get(block)
+  if thread is not None and type(resolver) is EmailResolver:
+    resolver._thread = thread
   solved = await resolver.get_solved_content(
     refresh=refresh,
     materialize_missing=False,
@@ -194,10 +195,25 @@ class MailingListResolver(
     return format_label("mailing list", root.name or root.list_id)
 
 
+def _header_order(edge: RelationModel) -> tuple[int, int]:
+  if edge.content.startswith(("parent:", "reference:")):
+    try:
+      return (0, int(edge.content.partition(":")[2]))
+    except ValueError:
+      return (0, 0)
+  value = _json(edge.content) or {}
+  role, order = value.get("role"), value.get("order")
+  if role in PARTICIPANT_ROLES and isinstance(order, int):
+    return (PARTICIPANT_ROLES.index(role), order)
+  return (0, 0)
+
+
 class EmailResolver(
   Resolver[CanonicalEmail | SolvedEmail, str],
   rso_type=EMAIL_RESOLVER,
 ):
+  # Only fresh child resolvers inherit the current read.
+  _thread: _MailThread | None = None
   lexical_parts = {
     **{kind: ({"role": "body"}, 0) for kind in TEXT_BODY_RESOLVERS},
     **{kind: ({"role": "body"}, 1) for kind in HTML_BODY_RESOLVERS},
@@ -210,13 +226,24 @@ class EmailResolver(
     materialize_missing: bool = True,
   ) -> SolvedEmail:
     del materialize_missing
+    thread = self._thread or _MailThread()
+    if self.block_id in thread.solved:
+      previous = thread.solved[self.block_id]
+      if previous is None:
+        raise RecursionError(f"Circular Mail reference to block {self.block_id}")
+      return previous
+    thread.solved[self.block_id] = None
+    blocks = thread.blocks
+    blocks[self.block_id] = self._block
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
     relations = await self.get_relations(refresh=refresh)
     block_ids = {
       relation.to_ if relation.from_ == self.block_id else relation.from_
       for relation in relations
     }
-    blocks = {block.id: block for block in await BlockService.get_many(block_ids)}
+    if missing := block_ids - blocks.keys():
+      for block in await BlockService.get_many(missing):
+        blocks[_persisted_id(block)] = block
 
     bodies: list[SolvedBody] = []
     mailing_lists: list[SolvedBlock] = []
@@ -226,7 +253,8 @@ class EmailResolver(
     flags: list[dict[str, typing.Any]] = []
     parents: list[SolvedBlock] = []
     references: list[SolvedBlock] = []
-    for relation in relations:
+    # Partial replays preserve existing rows. Insertion order is not header order.
+    for relation in sorted(relations, key=_header_order):
       if relation.from_ == self.block_id:
         target = blocks.get(relation.to_)
         if target is None:
@@ -253,26 +281,17 @@ class EmailResolver(
           mime_parts.append(await _solve_block(target, refresh=refresh))
         elif (
           value
-          and value.get("role")
-          in {
-            "from",
-            "sender",
-            "reply_to",
-            "to",
-            "cc",
-            "bcc",
-          }
+          and value.get("role") in PARTICIPANT_ROLES
           and target.resolver == EMAIL_ADDRESS_RESOLVER
         ):
           participants.append(
             {"relation": value, "address": await _solve_block(target, refresh=refresh)}
           )
-        elif relation.content.startswith("parent:") and target.resolver == EMAIL_RESOLVER:
-          parents.append(await _solve_block(target, refresh=refresh))
-        elif (
-          relation.content.startswith("reference:") and target.resolver == EMAIL_RESOLVER
+        elif target.resolver == EMAIL_RESOLVER and relation.content.startswith(
+          ("parent:", "reference:")
         ):
-          references.append(await _solve_block(target, refresh=refresh))
+          links = parents if relation.content.startswith("parent:") else references
+          links.append(await _solve_block(target, refresh=refresh, thread=thread))
       else:
         source = blocks.get(relation.from_)
         if source is None:
@@ -293,7 +312,7 @@ class EmailResolver(
           )
         elif relation.content == "tags" and source.resolver == MAIL_FLAG_RESOLVER:
           flags.append({"flag": await _solve_block(source, refresh=refresh)})
-    return SolvedEmail(
+    solved = SolvedEmail(
       root=root,
       bodies=tuple(bodies),
       mailing_lists=tuple(mailing_lists),
@@ -304,6 +323,8 @@ class EmailResolver(
       parents=tuple(parents),
       references=tuple(references),
     )
+    thread.solved[self.block_id] = solved
+    return solved
 
   async def get_text(
     self,

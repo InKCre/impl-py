@@ -5,11 +5,16 @@ from uuid import uuid4
 
 import pytest
 
+from inkcre_core.business.source import SourceManager
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.info_base.block import BlockForm
 from extensions.mail.reconcile import MAIL_FLAG_RESOLVER, MailGraphReconciler
 from extensions.mail.resolver import EmailResolver
+from extensions.mail.source import MailSourceBindingError, Source
 from extensions.mail.schema import (
+  FlagChangeFact,
+  IMAPCheckpoint,
+  MailAccessBinding,
   CanonicalEmail,
   CanonicalMailbox,
   MailboxFact,
@@ -161,5 +166,50 @@ def test_retiring_a_legacy_tag_preserves_other_owners_and_references(async_runne
       }
       for block_id in (*flags, email.id, inbox.id, archive.id, note.id):
         assert await graph.blocks.delete(block_id)
+
+  async_runner.run(journey())
+
+
+def test_source_lock_preserves_progress_and_detects_deletion(async_runner, sql_reads):
+  async def journey():
+    await SourceManager.sync_source_types_async()
+    source = await SourceManager.create(
+      f"{Source.__module__}.{Source.__qualname__}",
+      config={
+        "parameters": {"host": "mail.invalid", "username": "reader", "password": "test"}
+      },
+    )
+    assert source.id
+    reader = Source(_id=source.id)
+    binding = MailAccessBinding(
+      protocol="imap", host="mail.invalid", port=993, security="tls", username="reader"
+    )
+    state = await reader._bind(binding)
+    fact = MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=4)
+    mailbox_id = await reader._ensure_mailbox(source, fact, state)
+    cursor = IMAPCheckpoint(uid_validity=4, last_uid=7)
+    await reader._merge_checkpoint(mailbox_id, None, cursor)
+    assert (await reader._bind(binding)).checkpoints[str(mailbox_id)] == cursor
+    with pytest.raises(MailSourceBindingError):
+      await reader._bind(binding.model_copy(update={"username": "someone-else"}))
+
+    change = FlagChangeFact(uid=7, uid_validity=4, flags=())
+    sql_reads.clear()
+    assert not await reader._apply(source, mailbox_id, change)
+    [read] = [sql for sql in sql_reads if "FROM inkcre.sources " in sql]
+    assert "FOR UPDATE" in read
+    async with source_uow() as uow:
+      current = await uow.sources.get(source.id)
+      assert current and current.block
+      anchor = current.block
+    assert await SourceManager.delete(source.id)
+    assert not await reader._apply(source, mailbox_id, change)
+    with pytest.raises(ValueError, match="provenance"):
+      await reader._apply(
+        source, mailbox_id, MessageFact(uid=7, uid_validity=4, root=CanonicalEmail())
+      )
+    async with source_uow() as uow:
+      assert await uow.graph.blocks.delete(mailbox_id)
+      assert await uow.graph.blocks.delete(anchor)
 
   async_runner.run(journey())

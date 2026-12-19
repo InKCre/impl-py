@@ -9,9 +9,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 
 from .config import CalDAVConfig
+from .graph import DAVGraph, dav_transaction
 from .resolver import compose_resource
 from .schema import (
   CALENDAR,
@@ -280,13 +282,12 @@ async def readback_etag(client: httpx.AsyncClient, url: str, body: bytes) -> str
 
 
 async def enqueue_writeback(
-  uow: GraphUnitOfWork, collection: Collection, resource: Resource
+  graph: DAVGraph, collection: Collection, resource: Resource
 ) -> None:
   assert collection.block_id is not None and resource.block_id is not None
   assert resource.nextcloud is not None
-  block = await uow.blocks.get(resource.block_id)
-  assert block is not None
-  content = await compose_resource(block, uow)
+  block = graph.roots[resource.block_id]
+  content = await compose_resource(block, graph.uow)
   envelope = GraphContent.model_validate_json(block.content)
   envelope.nextcloud = resource.nextcloud
   parameters = WritebackParameters(
@@ -295,11 +296,14 @@ async def enqueue_writeback(
     predecessor_id=resource.nextcloud.job_id,
     content_sha256=sha256(content.text.encode()).hexdigest(),
   )
-  await record_writeback(uow, parameters, envelope)
+  await record_writeback(graph.uow, block, parameters, envelope)
 
 
 async def record_writeback(
-  uow: GraphUnitOfWork, parameters: WritebackParameters, envelope: GraphContent
+  uow: GraphUnitOfWork,
+  block: BlockModel,
+  parameters: WritebackParameters,
+  envelope: GraphContent,
 ) -> int:
   assert uow.job_admission is not None and envelope.nextcloud is not None
   job = await JobManager.create_in_uow(
@@ -307,16 +311,12 @@ async def record_writeback(
   )
   assert job.id is not None
   envelope.nextcloud.job_id = job.id
-  await uow.blocks.edit_block(
-    parameters.resource_id, content=envelope.model_dump_json(exclude_none=True)
-  )
+  block.content = envelope.model_dump_json(exclude_none=True)
   return job.id
 
 
 async def retry_writeback(job_id: int) -> int | None:
   """Append a retry for the current failed intent from an operator's bound Core."""
-  from .graph import dav_transaction
-
   async with dav_transaction("w", writeback_enabled=True) as graph:
     uow = graph.uow
     assert uow.job_admission is not None
@@ -339,4 +339,4 @@ async def retry_writeback(job_id: int) -> int | None:
     if envelope.nextcloud is None or envelope.nextcloud.job_id != job_id:
       return None
     parameters.predecessor_id = job_id
-    return await record_writeback(uow, parameters, envelope)
+    return await record_writeback(uow, block, parameters, envelope)

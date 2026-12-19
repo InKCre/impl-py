@@ -59,6 +59,15 @@ class FileMetadataType(sqlalchemy.TypeDecorator):
     return FileMetadata.model_validate(value) if value is not None else None
 
 
+class BlockMetadata(typing.NamedTuple):
+  id: BlockID
+  resolver: ResolverType
+  storage: StorageID | None
+  created_at: datetime.datetime | None
+  updated_at: datetime.datetime | None
+  file_metadata: FileMetadata | None
+
+
 class BlockForm(sqlmodel.SQLModel):
   """Producer-owned values for creating one Block."""
 
@@ -129,6 +138,16 @@ class BlockModel(BlockForm, table=True):
 
   _hydrated_content: HydratedContent | None = PrivateAttr(default=None)
   _hydrated_content_source: tuple[StorageID | None, str] | None = PrivateAttr(default=None)
+
+  @classmethod
+  def from_form(cls, form: BlockForm) -> typing.Self:
+    """Only producer fields belong on a new row, never a graph-local or persisted ID."""
+    return cls(
+      storage=form.storage,
+      resolver=form.resolver,
+      content=form.content,
+      file_metadata=form.file_metadata,
+    )
 
   async def get_hydrated_content(self, *, refresh: bool = False) -> HydratedContent:
     """Return inline content or bytes loaded through the configured storage.

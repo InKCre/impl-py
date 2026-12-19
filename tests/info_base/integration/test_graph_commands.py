@@ -6,10 +6,12 @@ import uuid
 
 import pytest
 import sqlalchemy
+import sqlalchemy.event
 import sqlalchemy.exc
 import psycopg.errors
 import sqlmodel
 
+from inkcre_core.business.info_base import InfoBaseManager
 from inkcre_core.business.info_base.commands import (
   persist_graph,
   submit_graph,
@@ -60,6 +62,7 @@ def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(asy
   try:
     result = async_runner.run(submit_graph(graph))
     persisted = [mapping.id for mapping in result.blocks]
+    assert all(identity > 0 for identity in persisted)
     mapping = {item.local_id: item.id for item in result.blocks}
 
     assert result.model_dump() == {
@@ -128,6 +131,12 @@ def test_recursive_stars_authoring_retains_reconciliation_and_direction(async_ru
       ),
     ),
   )
+
+  draft = InfoBaseManager.normalize_graph(stars, -11)
+  assert [(edge.from_, edge.to_, edge.content) for edge in draft.relations] == [
+    (-11, -12, "outgoing"),
+    (-13, -11, "incoming"),
+  ]
 
   try:
     first_root = async_runner.run(submit_stars(stars))
@@ -294,6 +303,30 @@ def test_blob_graph_transaction_and_hydration(async_runner):
   async_runner.run(scenario())
 
 
+def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it(async_runner):
+  async def scenario():
+    async with graph_uow() as graph:
+      left, right = await graph.blocks.create_many(
+        BlockForm(resolver="core.text.v1", content=value) for value in ("left", "right")
+      )
+      assert left.id and right.id
+      edge = await graph.relations.create(left.id, right.id, "stars")
+      assert edge.id
+      # Expanding either query as individual parameters exceeds PostgreSQL's limit.
+      endpoints = [left.id, right.id, *range(-40000, 0)]
+      found: list[RelationModel] = []
+      await graph.relations.scan_for_endpoints(
+        endpoints, contents=("stars",), visit=found.append
+      )
+      assert [row.id for row in found] == [edge.id]
+      await graph.relations.delete_many([edge.id, *range(-70000, 0)])
+      assert not await graph.relations.get_for_endpoints(endpoints, contents=("stars",))
+      assert await graph.blocks.delete(left.id)
+      assert await graph.blocks.delete(right.id)
+
+  async_runner.run(scenario())
+
+
 def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
   from extensions.github.resolver import GitHubAccountResolver, GitHubGraphIntegrityError
   from extensions.github.schema import GitHubAccount
@@ -316,15 +349,19 @@ def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
   async_runner.run(scenario())
 
 
-def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner):
+def test_async_entity_routes_preserve_crud_and_hydrated_projection(
+  async_runner, application_core_scope, sql_reads
+):
   import fastapi
   import httpx
   from app.routes.block import ROUTER as blocks
   from app.routes.entities import ROUTER as entities
   from app.routes.relation import ROUTER as relations
+  from app.routes.resolver import ROUTER as resolvers
+  from inkcre_core.business.info_base.resolver.tools import ResolverMetaToolInput, resolver
 
   app = fastapi.FastAPI()
-  for router in (blocks, entities, relations):
+  for router in (blocks, entities, relations, resolvers):
     app.include_router(router)
 
   async def scenario():
@@ -333,7 +370,7 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
       transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
       try:
-        for content in ("first", "second"):
+        for content in ("first", "second", "third"):
           response = await client.post(
             "/blocks", json={"resolver": "core.text.v1", "content": content}
           )
@@ -344,12 +381,15 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
           "/relations", json={"from_": ids[0], "to_": ids[1], "content": "next"}
         )
         assert relation.status_code == 200
+        block_url = f"/blocks/{ids[0]}"
         metadata = {"filename": "note.txt", "created_at": "2026-12-19T00:00:00Z"}
         patched = await client.patch(
-          f"/blocks/{ids[0]}", json={"content": "updated", "file_metadata": metadata}
+          block_url, json={"content": "updated", "file_metadata": metadata}
         )
         assert patched.status_code == 200
+        assert patched.json()["content"] == "updated"
         assert patched.json()["file_metadata"] == metadata
+        assert (await client.patch(block_url, json={})).json() == patched.json()
         response = await client.post(
           "/entities/get",
           json={
@@ -360,12 +400,70 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
         assert response.status_code == 200
         assert response.json()[0]["hydrated_content"] == "updated"
         assert response.json()[0]["file_metadata"] == metadata
-        cleared = await client.patch(f"/blocks/{ids[0]}", json={"file_metadata": None})
+        relation_id = relation.json()["id"]
+        refs = [
+          {"type": "relation", "id": relation_id},
+          {"type": "block", "id": ids[0]},
+          {"type": "block", "id": -1},
+          {"type": "block", "id": ids[0]},
+        ]
+        raw = (await client.post("/entities/get", json={"entities": refs})).json()
+        sql_reads.clear()
+        preview = await client.post(
+          "/entities/get", json={"entities": refs, "content": "none"}
+        )
+        assert preview.json() == [
+          {key: value for key, value in row.items() if key != "content"} for row in raw
+        ]
+        assert len(sql_reads) == 2
+        register_core_resolvers()
+        assert (await client.get(f"{block_url}/resolver/methods")).status_code == 200
+        assert (await client.get("/blocks/-1/resolver/methods")).status_code == 404
+        described = await resolver(
+          ResolverMetaToolInput.model_validate(
+            {"action": "describe", "block_ids": [ids[0], -1, ids[0]]}
+          )
+        )
+        assert isinstance(described, dict) and described["missing_blocks"] == [-1]
+        assert len(sql_reads) == 5 and all(".content" not in sql for sql in sql_reads)
+        url = f"/relations/{relation_id}"
+        engine = application_core_scope.engine.sync_engine
+        statements = []
+
+        def redirect_before_write(_conn, _cursor, sql: str, *_args):
+          statements.append(sql.split()[0])
+          if sql.startswith("UPDATE"):
+            with TestSession() as db:
+              db.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '1s'"))
+              current = db.get(RelationModel, relation_id)
+              assert current is not None
+              current.to_ = ids[2]
+              db.commit()
+
+        sqlalchemy.event.listen(engine, "before_cursor_execute", redirect_before_write)
+        try:
+          repeated = await client.patch(url, json={"content": "next"})
+          assert repeated.json()["updated_at"] == relation.json()["updated_at"]
+          assert statements == ["SELECT"]
+          statements.clear()
+          edited = await client.patch(
+            url, json={"content": "edited", "to_block_id": ids[1]}
+          )
+          assert statements == ["SELECT", "UPDATE"]
+          assert edited.json()["content"] == "edited"
+          assert edited.json()["to_block_id"] == ids[2]
+          assert edited.json()["updated_at"] != relation.json()["updated_at"]
+        finally:
+          sqlalchemy.event.remove(engine, "before_cursor_execute", redirect_before_write)
+        assert (await client.delete(url)).status_code == 204
+        assert (await client.delete(url)).status_code == 404
+        cleared = await client.patch(block_url, json={"file_metadata": None})
         assert cleared.status_code == 200
         assert "file_metadata" not in cleared.json()
       finally:
         for block_id in ids:
-          response = await client.delete(f"/blocks/{block_id}")
-          assert response.status_code == 204
+          url = f"/blocks/{block_id}"
+          assert (await client.delete(url)).status_code == 204
+          assert (await client.delete(url)).status_code == 404
 
   async_runner.run(scenario())

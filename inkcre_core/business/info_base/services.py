@@ -2,8 +2,12 @@ from collections.abc import Awaitable, Callable, Coroutine
 from functools import wraps
 import typing
 
-from inkcre_core.schemas.info_base.block import BlockModel, BlockID
-from inkcre_core.schemas.info_base.relation import RelationModel, RelationID
+from inkcre_core.schemas.info_base.block import BlockModel, BlockID, BlockMetadata
+from inkcre_core.schemas.info_base.relation import (
+  RelationModel,
+  RelationID,
+  RelationMetadata,
+)
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.repository import BlockRepository, RelationRepository
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
@@ -32,6 +36,7 @@ def _relations(uow: GraphUnitOfWork) -> RelationRepository:
 
 
 class BlockService:
+  metadata = classmethod(_graph_method(BlockRepository.metadata, _blocks))
   get_random_many = classmethod(_graph_method(BlockRepository.get_random_many, _blocks))
   get_random = classmethod(_graph_method(BlockRepository.get_random, _blocks))
   edit_block = classmethod(_graph_method(BlockRepository.edit_block, _blocks))
@@ -115,3 +120,10 @@ async def get_entity_records(
     {typing.cast(BlockID, block.id): block for block in blocks},
     {typing.cast(RelationID, row.id): row for row in relations},
   )
+
+
+async def get_entity_metadata(
+  block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
+) -> tuple[dict[BlockID, BlockMetadata], dict[RelationID, RelationMetadata]]:
+  async with graph_uow() as uow:
+    return await uow.blocks.metadata(block_ids), await uow.relations.metadata(relation_ids)

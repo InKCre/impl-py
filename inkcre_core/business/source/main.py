@@ -28,6 +28,15 @@ class SourceNotFoundError(LookupError):
   """A Source instance or persisted type does not exist."""
 
 
+async def _require_source(
+  uow: SourceUnitOfWork, source_id: SourceID, *, lock: bool = False
+) -> SourceModel:
+  source = await uow.sources.get(source_id, lock=lock)
+  if source is None:
+    raise SourceNotFoundError(f"Source {source_id} does not exist")
+  return source
+
+
 class UnsupportedSourceCommandError(ValueError):
   """The catalog explicitly does not support the requested collection mode."""
 
@@ -94,9 +103,7 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
   async def get_config(self) -> ConfigTV:
     """Read and validate current Source configuration in a short scope."""
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id)
-      if source is None:
-        raise SourceNotFoundError(f"Source {self._id} does not exist")
+      source = await _require_source(uow, self._id)
       return self.__configcls__.model_validate(source.config)
 
   def validate_collect_config(self, config: dict) -> pydantic.BaseModel:
@@ -109,18 +116,15 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
 
   async def get_state(self) -> dict:
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id)
-      if source is None:
-        raise SourceNotFoundError(f"Source {self._id} does not exist")
+      source = await _require_source(uow, self._id)
       return source.state or {}
 
   async def set_state(self, state: dict) -> None:
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id, lock=True)
-      if source is None:
-        raise SourceNotFoundError(f"Source {self._id} does not exist")
-      source.state = state
-      await uow.sources.save(source)
+      source = await _require_source(uow, self._id, lock=True)
+      if source.state != state:
+        source.state = state
+        await uow.sources.save(source)
 
 
 class SourceManager:
@@ -296,18 +300,17 @@ class SourceManager:
   @classmethod
   async def update(cls, source_id: SourceID, form: SourceUpdateForm) -> SourceModel:
     async with source_uow() as uow:
-      source = await uow.sources.get(source_id, lock=True)
-      if source is None:
-        raise SourceNotFoundError(f"Source {source_id} does not exist")
+      source = await _require_source(uow, source_id, lock=True)
       changes = form.model_dump(exclude_unset=True)
       if "config" in changes:
         with input_path("config"):
           changes["config"] = cls.normalize_config(
             source.type, changes["config"], await uow.sources.get_type(source.type)
           )
-      for field, value in changes.items():
-        setattr(source, field, value)
-      await uow.sources.save(source)
+      if any(getattr(source, field) != value for field, value in changes.items()):
+        for field, value in changes.items():
+          setattr(source, field, value)
+        await uow.sources.save(source)
       if "nickname" in changes and source.block is not None:
         await cls.ensure_block_async(source, uow)
       return source
@@ -330,9 +333,11 @@ class SourceManager:
     """Create/reuse a Source anchor in the caller's graph/state transaction."""
     if source.id is None:
       raise ValueError("Source must be persisted before creating its anchor")
-    locked = await uow.sources.get(source.id, lock=True)
-    if locked is None:
-      raise SourceNotFoundError(f"Source {source.id} does not exist")
+    locked = (
+      source
+      if uow.sources.can_reuse_lock(source)
+      else await _require_source(uow, source.id, lock=True)
+    )
     content = SourceContent(
       id=source.id, type=locked.type, nickname=locked.nickname
     ).model_dump_json()

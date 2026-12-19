@@ -10,7 +10,7 @@ import typing
 import pydantic
 
 from inkcre_core.business.info_base.resolver import ResolverManager
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 from .contracts import ContentMode, ResolverMethodCall
@@ -34,7 +34,7 @@ class Resource(typing.TypedDict):
   mime_type: typing.NotRequired[str]
 
 
-def block_preview(block: BlockModel) -> dict[str, pydantic.JsonValue]:
+def block_preview(block: BlockMetadata | BlockModel) -> dict[str, pydantic.JsonValue]:
   return {
     "id": block.id,
     "resolver": block.resolver,
