@@ -729,7 +729,7 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
     first_id = replay(first).block_id
     loaded.clear()
     second_id = replay(second).block_id
-    assert first_id not in loaded
+    assert first_id not in loaded and feed_id not in loaded
     by_digest.clear()
     with mock.patch.object(
       CanonicalFeedItem, "model_validate_json", wraps=CanonicalFeedItem.model_validate_json
@@ -767,6 +767,10 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
       )
     with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
       replay(first)
+    with TestSession() as db, db.begin():
+      db.get_one(BlockModel, feed_id).resolver = "core.text.v1"
+    with pytest.raises(FeedGraphIntegrityError, match="does not exist"):
+      replay(second)
   finally:
     event.remove(BlockModel, "load", record_load)
     with TestSession() as db, db.begin():

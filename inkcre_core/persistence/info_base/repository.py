@@ -393,6 +393,11 @@ class BlockRepository(Repository):
       )
     ).one()
 
+  async def lock_resolver(self, block_id: BlockID) -> ResolverType | None:
+    """Lock the block for update without retrieving its payload."""
+    statement = sqlmodel.select(BlockModel.resolver).where(BlockModel.id == block_id)
+    return await self._one_or_none(statement, lock=True)
+
   async def get(self, block_id: BlockID, *, lock: bool = False) -> Opt[BlockModel]:
     statement = sqlmodel.select(BlockModel).where(BlockModel.id == block_id)
     return await self._one_or_none(statement, lock=lock)

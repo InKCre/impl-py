@@ -22,6 +22,7 @@ from .reconcile import (
   FEED_RESOLVER_ID,
   FULL_TEXT_RELATION,
   FeedGraphIntegrityError,
+  lock_root,
   persisted_id,
   related_blocks,
 )
@@ -200,11 +201,7 @@ class FullTextEnrichmentService:
       return FullTextResult(item_block_id, None, "unavailable")
 
     async with source_uow() as uow:
-      locked = await uow.graph.blocks.get(item_block_id, lock=True)
-      if locked is None or locked.resolver != FEED_ITEM_RESOLVER_ID:
-        raise FeedGraphIntegrityError(
-          f"block {item_block_id} no longer has its expected resolver"
-        )
+      await lock_root(uow.graph, item_block_id, FEED_ITEM_RESOLVER_ID)
       invalid_text = f"full_text relation from item {item_block_id} targets invalid content"
       content_block = await _outgoing_block(
         item_block_id, FULL_TEXT_RELATION, uow, missing=invalid_text
@@ -305,11 +302,7 @@ class EnclosureMaterializationService:
     )
 
     async with storage.prepare_write(response.body) as write_pointer, source_uow() as uow:
-      locked = await uow.graph.blocks.get(enclosure_block_id, lock=True)
-      if locked is None or locked.resolver != ENCLOSURE_RESOLVER_ID:
-        raise FeedGraphIntegrityError(
-          f"block {enclosure_block_id} no longer has its expected resolver"
-        )
+      await lock_root(uow.graph, enclosure_block_id, ENCLOSURE_RESOLVER_ID)
       existing = await cls._existing_content(enclosure_block_id, uow)
       if existing is not None:
         return existing

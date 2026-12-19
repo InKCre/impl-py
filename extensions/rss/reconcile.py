@@ -41,6 +41,18 @@ def persisted_id(block: BlockModel) -> int:
   return block.id
 
 
+async def lock_root(uow: GraphUnitOfWork, block_id: int, expected: str) -> None:
+  if hasattr(uow.blocks, "lock_resolver"):
+    resolver = await uow.blocks.lock_resolver(block_id)
+  else:
+    block = await uow.blocks.get(block_id, lock=True)
+    resolver = block.resolver if block else None
+  if resolver != expected:
+    if expected == FEED_RESOLVER_ID:
+      raise FeedGraphIntegrityError(f"feed {block_id} does not exist")
+    raise FeedGraphIntegrityError(f"block {block_id} no longer has its expected resolver")
+
+
 def _replace_content(block: BlockModel, content: str) -> Literal["updated", "unchanged"]:
   # These rows belong to the active unit of work. Let it flush changes together.
   if block.content == content:
@@ -212,10 +224,7 @@ class FeedGraphReconciler:
   ) -> ReconcileResult:
     """Reconcile one item primary graph in its own serializable feed scope."""
     async with graph_uow() as uow:
-      feed = await uow.blocks.get(feed_block_id, lock=True)
-      if feed is None or feed.resolver != FEED_RESOLVER_ID:
-        raise FeedGraphIntegrityError(f"feed {feed_block_id} does not exist")
-
+      await lock_root(uow, feed_block_id, FEED_RESOLVER_ID)
       match = await cls._find_item(
         feed_block_id, canonical, uow, by_digest if by_digest is not None else {}
       )
