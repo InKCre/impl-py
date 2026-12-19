@@ -72,9 +72,17 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: bash scripts/automation/runtime_artifact.sh build-production-transports
 
+      - name: Skip a candidate superseded while preparing its images
+        id: latest
+        if: steps.selection.outputs.selected == 'true' && steps.scope.outputs.required != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: bash scripts/automation/github_delivery.sh select-current-main
+
       - name: Deliver production
         id: delivery
-        if: steps.selection.outputs.selected == 'true' && steps.scope.outputs.required != 'false'
+        if: steps.latest.outputs.selected == 'true'
         uses: ./.github/actions/production-delivery
         with:
           core_database_password: ${{ secrets.CORE_DATABASE_PASSWORD }}
@@ -96,7 +104,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           JOB_STATUS: ${{ job.status }}
           SELECTION_RESULT: ${{ steps.selection.outcome }}
-          SELECTED: ${{ steps.selection.outputs.selected }}
+          SELECTED: ${{ steps.latest.outputs.selected || steps.selection.outputs.selected }}
           APPLICATION_REQUIRED: ${{ steps.scope.outputs.required }}
           DEMO_BASELINE: ${{ steps.scope.outputs.baseline }}
           IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}

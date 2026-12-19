@@ -112,37 +112,12 @@ jobs:
         env:
           HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
           HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
+          POSTGREST_APP_NAME: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
           MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
           APP_DATABASE_IDENTITY_URL: ${{ steps.neon.outputs.pooled_owner_database_url }}
           CORE_IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
           HEAD_SHA: ${{ github.sha }}
-        run: |
-          core_config="$(heroku config --app "$HEROKU_APP_NAME" --json)"
-          postgrest_config="$(heroku config --app "${{ vars.POSTGREST_HEROKU_APP_NAME }}" --json)"
-          production_profile="$(cat deploy/profiles/production.json)"
-          while IFS= read -r secret_value; do
-            printf '::add-mask::%s\n' "$secret_value"
-          done < <(jq -r '[.DATABASE_URL, .JWT_SECRET] | .[] | select(type == "string" and length > 0)' <<<"$core_config")
-          while IFS= read -r secret_value; do
-            printf '::add-mask::%s\n' "$secret_value"
-          done < <(jq -r '[.PGRST_DB_URI, .PGRST_JWT_SECRET] | .[] | select(type == "string" and length > 0)' <<<"$postgrest_config")
-          export CORE_CONFIG_JSON="$core_config"
-          export POSTGREST_CONFIG_JSON="$postgrest_config"
-          export PRODUCTION_PROFILE_JSON="$production_profile"
-          core_peer_id="$(jq -r '.PEER_ID' <<<"$core_config")"
-          export CORE_PEER_ID="$core_peer_id"
-          docker run --rm \
-            --env MIGRATION_DATABASE_URL \
-            --env APP_DATABASE_IDENTITY_URL \
-            --env HEROKU_APP_NAME \
-            --env CORE_PEER_ID \
-            --env CORE_CONFIG_JSON \
-            --env POSTGREST_CONFIG_JSON \
-            --env PRODUCTION_PROFILE_JSON \
-            --env HEAD_SHA \
-            --env CORE_IMAGE_DIGEST \
-            "inkcre-production-web:$HEAD_SHA" \
-            python -m scripts.automation.production_preflight
+        run: bash scripts/automation/production_maintenance.sh read-only-inventory
 
       - name: Summarize failed read-only preflight
         if: ${{ failure() && steps.checkout.outcome == 'success' }}
