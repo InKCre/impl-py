@@ -4,6 +4,8 @@ import asyncio
 import datetime
 
 from inkcre_core.business.info_base.services import BlockService
+from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
+from inkcre_core.persistence.info_base.uow import graph_uow
 from tests.database import seed_block, seed_blocks
 
 
@@ -52,18 +54,35 @@ def _text(content: str) -> int:
 def test_original_filename_and_body_find_the_same_block(async_runner):
   _reset()
   register_core_resolvers()
-  original = seed_block(
-    BlockForm(
-      resolver="core.text.v1",
-      content="Content about stellar wind",
-      file_metadata=FileMetadata(filename="观测报表.txt", media_type="text/plain"),
-    )
-  )
-  report = async_runner.run(LexicalRetrievalManager.maintain(LexicalMaintenanceOptions()))
-  assert report.indexed == 1
-  for term in ("观测报表", "stellar wind"):
-    result = async_runner.run(LexicalRetrievalManager.retrieve_local(term))
-    assert [hit.block.id for hit in result.matches] == [original.id]
+
+  async def scenario():
+    await StorageManager.setup_builtin_storages_async()
+    storage = await StorageManager.get_storage_async(-4)
+    assert isinstance(storage, WritableStorage)
+    async with graph_uow() as uow:
+      pointer = await storage.create_content(b"Content about stellar wind", uow.storage)
+      original = await uow.blocks.create(
+        BlockForm(
+          storage=-4,
+          resolver="core.text.v1",
+          content=FileMetadata(filename="观测报表.txt", media_type="text/plain").wrap(
+            pointer
+          ),
+        )
+      )
+    assert original.id is not None
+    try:
+      report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+      assert report.indexed == 1
+      for term in ("观测报表", "stellar wind"):
+        result = await LexicalRetrievalManager.retrieve_local(term)
+        assert [hit.block.id for hit in result.matches] == [original.id]
+    finally:
+      async with graph_uow() as uow:
+        await uow.blocks.delete(original.id)
+        await storage.delete_content(pointer, uow.storage)
+
+  async_runner.run(scenario())
 
 
 def test_literal_chinese_ranking_freshness_and_cascade(

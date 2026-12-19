@@ -24,7 +24,7 @@ from inkcre_core.business.info_base.storage.postgresql import (
 )
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
@@ -225,6 +225,13 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
 
   async def cite():
     async with graph_uow() as uow:
+      assert photo.id is not None
+      await uow.blocks.edit_block(
+        photo.id,
+        content=FileMetadata(filename="contact.png", media_type="image/png").wrap(
+          photo.storage_pointer
+        ),
+      )
       note = await uow.blocks.create(
         BlockForm(resolver="core.text.v1", content="This contact photo is evidence.")
       )
@@ -235,6 +242,8 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
 
   citation, root_citation = dav.portal.call(cite)
   before = dav.get(path)
+  assert before.status_code == 200
+  assert vobject.readOne(before.text).photo.value == PHOTO
   reordered = card(uid, phones=(("HOME", "+8613900000000"), ("CELL", "+8613800000000")))
   assert (
     dav.put(
@@ -255,7 +264,7 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
     async with graph_uow() as uow:
       storage = StorageManager.from_record(await uow.storage.get(-4))
       assert isinstance(storage, PostgreSQLBinaryStorage)
-      await storage.update_content(photo.content, PHOTO + b"updated", uow.storage)
+      await storage.update_content(photo.storage_pointer, PHOTO + b"updated", uow.storage)
 
   before = dav.get(path)
   collection = "/caldav/inkcre/contacts/"
@@ -309,7 +318,7 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
       storage = StorageManager.from_record(await uow.storage.get(-4))
       assert isinstance(storage, PostgreSQLBinaryStorage)
       assert (
-        await storage.read_content(original_photo.content, uow.storage)
+        await storage.read_content(original_photo.storage_pointer, uow.storage)
         == PHOTO + b"updated"
       )
       assert await uow.blocks.get(root.id) is not None

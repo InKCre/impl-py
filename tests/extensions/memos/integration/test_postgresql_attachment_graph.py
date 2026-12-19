@@ -81,7 +81,7 @@ def _track_attachment(
   with TestSession() as db_session:
     content_block = read_block(solved.content_block_id, db_session)
     assert content_block is not None
-    pointer = PostgreSQLBlobPointer.model_validate_json(content_block.content)
+    pointer = PostgreSQLBlobPointer.model_validate_json(content_block.storage_pointer)
   tracked_blob_ids.add(pointer.blob_id)
   return pointer.blob_id
 
@@ -309,7 +309,7 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
     previous_block = _attachment_content(previous_name, tracked_block_ids)
     assert previous_block.storage == -4
     tracked_blob_ids.add(
-      PostgreSQLBlobPointer.model_validate_json(previous_block.content).blob_id
+      PostgreSQLBlobPointer.model_validate_json(previous_block.storage_pointer).blob_id
     )
 
     for unavailable_id in (-1, 2**31 - 1):
@@ -327,7 +327,7 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
     assert "memo" not in attachment
     content_block = _attachment_content(attachment["name"], tracked_block_ids)
     assert content_block.storage == storage_id
-    assert objects == {content_block.content: image_bytes}
+    assert objects == {content_block.storage_pointer: image_bytes}
 
     response = memo_client.post(
       "/memos/api/v1/memos",
@@ -346,7 +346,7 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
     )
     assert repeated.status_code == 200
     assert [item["name"] for item in repeated.json()["attachments"]] == [attachment["name"]]
-    assert objects == {content_block.content: image_bytes}
+    assert objects == {content_block.storage_pointer: image_bytes}
 
     new_pat = "memos_pat_" + "B" * 32
     _save_memos_config(personal_access_token=new_pat, attachment_storage_id=None)
@@ -397,7 +397,9 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
     assert direct.status_code == 200, direct.text
     direct_name = direct.json()["name"]
     content = _attachment_content(direct_name, tracked_block_ids)
-    tracked_blob_ids.add(PostgreSQLBlobPointer.model_validate_json(content.content).blob_id)
+    tracked_blob_ids.add(
+      PostgreSQLBlobPointer.model_validate_json(content.storage_pointer).blob_id
+    )
 
     with TestSession() as session, session.begin():
       foreign_blob = StorageBlobModel(data=b"foreign")
@@ -407,10 +409,9 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
         BlockForm(
           resolver="core.image.v1",
           storage=-4,
-          content=PostgreSQLBlobPointer(blob_id=foreign_blob.id).model_dump_json(),
-          file_metadata=FileMetadata(
+          content=FileMetadata(
             filename="foreign.png", media_type="image/png", origin="inkcre/memos-other"
-          ),
+          ).wrap(PostgreSQLBlobPointer(blob_id=foreign_blob.id).model_dump_json()),
         ),
         session,
       )
@@ -496,7 +497,7 @@ def test_external_attachment_failures_allow_upload_and_delete_retry(
     assert upload.status_code == 200, upload.text
     name = upload.json()["name"]
     content_block = _attachment_content(name, tracked_block_ids)
-    assert objects == {content_block.content: b"retry"}
+    assert objects == {content_block.storage_pointer: b"retry"}
     assert [
       item["name"]
       for item in memo_client.get("/memos/api/v1/attachments", headers=headers).json()[
@@ -564,10 +565,10 @@ def test_attachment_pool_persists_members_and_reads_after_membership_changes(
       assert content.storage == member_id
       if member_id == -4:
         tracked_blob_ids.add(
-          PostgreSQLBlobPointer.model_validate_json(content.content).blob_id
+          PostgreSQLBlobPointer.model_validate_json(content.storage_pointer).blob_id
         )
       else:
-        assert objects == {content.content: data}
+        assert objects == {content.storage_pointer: data}
     remaining_objects = dict(objects)
     rejected = _upload(memo_client, "missing.png", b"temporary", memo="memos/2147483647")
     assert rejected.status_code == 404
@@ -1158,7 +1159,7 @@ def test_missing_raw_bytes_are_404_without_fabricating_attachment_success(
     with TestSession() as db_session:
       content_block = read_block(attachment_id, db_session)
       assert content_block is not None
-      pointer = PostgreSQLBlobPointer.model_validate_json(content_block.content)
+      pointer = PostgreSQLBlobPointer.model_validate_json(content_block.storage_pointer)
       tracked_blob_ids.add(pointer.blob_id)
       blob = db_session.get(StorageBlobModel, pointer.blob_id)
       assert blob is not None
