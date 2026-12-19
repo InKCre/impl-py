@@ -213,10 +213,12 @@ def _reconcile_object_privileges(cursor) -> None:
       internal, sql.Identifier(CORE_RUNTIME_ROLE)
     )
   )
+  # Core can reset the graph with TRUNCATE blocks CASCADE. PostgreSQL
+  # checks the same privilege on each dependent table, including this cache.
   cursor.execute(
-    sql.SQL("GRANT SELECT, INSERT, DELETE ON TABLE {}.publication_snapshots TO {}").format(
-      internal, sql.Identifier(CORE_RUNTIME_ROLE)
-    )
+    sql.SQL(
+      "GRANT SELECT, INSERT, DELETE, TRUNCATE ON TABLE {}.publication_snapshots TO {}"
+    ).format(internal, sql.Identifier(CORE_RUNTIME_ROLE))
   )
   cursor.execute(
     sql.SQL("GRANT SELECT ON TABLE public.alembic_version TO {}").format(authenticated)

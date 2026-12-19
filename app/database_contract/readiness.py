@@ -368,6 +368,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
     "SELECT",
     "INSERT",
     "DELETE",
+    "TRUNCATE",
   }:
     problems.append(f"internal_table_acl:{history_table}:{CORE_RUNTIME_ROLE}")
   for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
