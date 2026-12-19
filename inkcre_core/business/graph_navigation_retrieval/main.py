@@ -108,37 +108,30 @@ class GraphNavigationRetrievalManager:
     if not 1 <= limit <= MAX_NEIGHBORHOOD_LIMIT:
       raise ValueError(f"limit must be between 1 and {MAX_NEIGHBORHOOD_LIMIT}")
     async with graph_uow() as uow:
-      focal = await uow.blocks.get(focal_block)
-      if focal is None:
-        return None
-
-      by_id: dict[RelationID, RelationModel] = {}
-      for endpoint in _ENDPOINTS[direction]:
-        rows = await uow.relations.get_endpoint_page(
-          (focal_block,),
-          endpoint=endpoint,
-          contents=contents,
-          cursor=cursor,
-          limit=limit + 1,
-        )
-        by_id.update((row.id, row) for row in rows if row.id is not None)
-      ids = sorted(by_id, reverse=True)
-      page = [by_id[key] for key in ids[:limit]]
+      rows = await uow.relations.get_endpoint_page(
+        (focal_block,),
+        endpoint="both" if direction == "both" else _ENDPOINTS[direction][0],
+        contents=contents,
+        cursor=cursor,
+        limit=limit + 1,
+      )
+      page = rows[:limit]
       endpoint_ids = {focal_block}
       for relation in page:
         endpoint_ids.update((relation.from_, relation.to_))
       blocks = await uow.blocks.get_many(endpoint_ids)
       existing_ids = {block.id for block in blocks}
+      if focal_block not in existing_ids:
+        return None
       closed_relations = tuple(
         relation
         for relation in page
         if relation.from_ in existing_ids and relation.to_ in existing_ids
       )
-      next_cursor = ids[limit - 1] if len(ids) > limit else None
       return BlockNeighborhood(
         focal_block=focal_block,
         graph=GraphModel(blocks=blocks, relations=closed_relations),
-        next_cursor=next_cursor,
+        next_cursor=page[-1].id if len(rows) > limit else None,
       )
 
   @classmethod

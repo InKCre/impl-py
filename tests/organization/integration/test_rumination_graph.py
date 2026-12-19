@@ -63,7 +63,9 @@ async def _invoke(handler, input) -> JSONValue:
   return typing.cast(JSONValue, result)
 
 
-def test_neighborhood_bounds_repeated_labels_and_self_loops(async_runner, monkeypatch):
+def test_neighborhood_bounds_repeated_labels_and_self_loops(
+  async_runner, monkeypatch, sql_reads
+):
   from inkcre_core.business.info_base.resolver.text import TextResolver
   from inkcre_core.business.organization._shared import Neighborhood, build_seed_message
 
@@ -90,7 +92,9 @@ def test_neighborhood_bounds_repeated_labels_and_self_loops(async_runner, monkey
         seed_relation(focal.id, other.id, str(i), db)
       seed_relation(focal.id, focal.id, "loop", db)
 
+    sql_reads.clear()
     message = async_runner.run(build_seed_message("test", (), focal.id))
+    assert len(sql_reads) == 2
     rows = json.loads(message.content[0].text)["direct_relations"]
     assert len(loads) == 20 and labels == [focal.id, other.id]
     assert [r["content"] for r in rows] == [str(i) for i in range(5, 24)] + ["loop"]
@@ -98,13 +102,17 @@ def test_neighborhood_bounds_repeated_labels_and_self_loops(async_runner, monkey
 
     loads.clear()
     labels.clear()
+    sql_reads.clear()
     media = async_runner.run(Neighborhood.load(focal, "media"))
+    assert len(sql_reads) == 2
     rows = async_runner.run(media.describe())
     assert len(loads) == len(rows) == 20 and labels.count(other.id) == 1
     assert all(set(r) == {"direction", "property", "other_block"} for r in rows)
     assert all(set(r["other_block"]) == {"id", "label"} for r in rows)
 
+    sql_reads.clear()
     message = async_runner.run(RuminationBehaviorResolver._build_initial_message(focal.id))
+    assert len(sql_reads) == 2
     rows = json.loads(message.content[0].text)["direct_relations"]
     assert len(rows) == 25 and rows[-1]["direction"] == "self"
     assert [r["property"] for r in rows[:-1]] == [str(i) for i in range(24)]

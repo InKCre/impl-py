@@ -69,7 +69,7 @@ def sql_reads(application_core_scope):
   statements: list[str] = []
 
   def count_reads(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
-    if sql.lstrip().upper().startswith(("SELECT ", "WITH ")):
+    if sql.lstrip(" \t\r\n(").upper().startswith(("SELECT ", "WITH ")):
       statements.append(sql)
 
   engine = application_core_scope.engine.sync_engine

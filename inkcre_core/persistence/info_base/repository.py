@@ -998,25 +998,30 @@ class RelationRepository(Repository):
     self,
     block_ids: typing.Collection[BlockID],
     *,
-    endpoint: typing.Literal["from", "to"],
+    endpoint: typing.Literal["from", "to", "both"],
     contents: typing.Collection[str] = (),
     cursor: RelationID | None = None,
     limit: int = 21,
   ) -> tuple[RelationModel, ...]:
-    """Read a bounded Relation page for one persisted endpoint direction."""
+    """Page by descending relation ID, counting each edge once across endpoints."""
     if not block_ids or limit <= 0:
       return ()
-    endpoint_column = RelationModel.from_ if endpoint == "from" else RelationModel.to_
-    statement = sqlmodel.select(RelationModel).where(
-      sqlmodel.col(endpoint_column).in_(tuple(block_ids))
-    )
+    key = sqlmodel.col(RelationModel.id)
+    page = sqlmodel.select(RelationModel).order_by(key.desc()).limit(limit)
     if contents:
-      statement = statement.where(sqlmodel.col(RelationModel.content).in_(tuple(contents)))
-    relation_id_column = sqlmodel.col(RelationModel.id)
+      page = page.where(sqlmodel.col(RelationModel.content).in_(tuple(contents)))
     if cursor is not None:
-      statement = statement.where(relation_id_column < cursor)
-    statement = statement.order_by(sqlmodel.desc(relation_id_column)).limit(limit)
-    return tuple((await self._session.scalars(statement)).all())
+      page = page.where(key < cursor)
+    ids = tuple(block_ids)
+    outgoing = page.where(sqlmodel.col(RelationModel.from_).in_(ids))
+    incoming = page.where(sqlmodel.col(RelationModel.to_).in_(ids))
+    if endpoint == "both":
+      # Bound each index scan before merging. UNION counts a self-loop only once.
+      merged = outgoing.union(incoming).order_by(key.desc()).limit(limit)
+      return tuple(
+        await self._session.scalars(sqlalchemy.select(RelationModel).from_statement(merged))
+      )
+    return tuple(await self._session.scalars(outgoing if endpoint == "from" else incoming))
 
   async def fetchsert(self, relation: RelationModel) -> RelationModel:
     """Create if not exists, else return the existing one.
@@ -1038,48 +1043,27 @@ class RelationRepository(Repository):
     await self._session.flush()
     return relation
 
-  async def adjacent(
-    self,
-    block_id: BlockID,
-    *,
-    limit: int | None = None,
-    order: typing.Literal["asc", "desc"] | None = None,
-  ) -> tuple[RelationModel, ...]:
-    """Read a neighborhood in one query, counting self-loops once."""
-    statement = sqlmodel.select(RelationModel).where(
-      (sqlmodel.col(RelationModel.from_) == block_id)
-      | (sqlmodel.col(RelationModel.to_) == block_id)
-    )
-    if order:
-      key = sqlmodel.col(RelationModel.id)
-      statement = statement.order_by(key.desc() if order == "desc" else key)
-    return tuple(await self._session.scalars(statement.limit(limit)))
-
   async def get(
     self,
     block_id: BlockID,
     include_in: bool = True,
     include_out: bool = True,
     content: Opt[str] = None,
+    *,
+    limit: int | None = None,
   ) -> tuple[RelationModel, ...]:
-    """Get relations from/to a block
-
-    :param include_in: Include the relations where the block is the target
-    :param include_out: Include the relations where the block is the source
-    :param content: If specified, filter relations by content (eq)
-    """
-    if not include_in and (not include_out):
+    """Read matching incident edges without imposing a page order."""
+    if not include_in and not include_out:
       return ()
-    directions: list[typing.Any] = []
+    directions: list[sqlalchemy.ColumnElement[bool]] = []
     if include_in:
-      directions.append(RelationModel.to_ == block_id)
+      directions.append(sqlmodel.col(RelationModel.to_) == block_id)
     if include_out:
-      directions.append(RelationModel.from_ == block_id)
+      directions.append(sqlmodel.col(RelationModel.from_) == block_id)
     statement = sqlmodel.select(RelationModel).where(sqlalchemy.or_(*directions))
     if content is not None:
       statement = statement.where(RelationModel.content == content)
-    res = (await self._session.scalars(statement)).all()
-    return tuple(res)
+    return tuple(await self._session.scalars(statement.limit(limit)))
 
   async def update(
     self,

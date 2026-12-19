@@ -187,6 +187,54 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
     _cleanup(persisted)
 
 
+def test_neighborhood_pages_across_both_directions(async_runner, sql_reads):
+  read = GraphNavigationRetrievalManager.get_block_neighborhood
+  with TestSession() as db, db.begin():
+    blocks = seed_blocks(
+      (BlockForm(resolver="core.text.v1", content=s) for s in ("center", "a", "b")), db
+    )
+    ids = [block.id for block in blocks if block.id is not None]
+    center, a, b = ids
+    older = seed_relation(center, a, "match", db)
+    incoming = seed_relation(b, center, "match", db)
+    loop = seed_relation(center, center, "match", db)
+    newer = seed_relation(center, a, "match", db)
+    seed_relation(center, b, "skip", db)
+
+  try:
+    sql_reads.clear()
+    first = async_runner.run(read(center, contents=("match",), limit=2))
+    assert first and [r.id for r in first.graph.relations] == [newer.id, loop.id]
+    assert {b.id for b in first.graph.blocks} == {center, a}
+    assert first.next_cursor == loop.id
+    assert len(sql_reads) == 2
+
+    last = async_runner.run(
+      read(center, contents=("match",), limit=2, cursor=first.next_cursor)
+    )
+    assert last and [r.id for r in last.graph.relations] == [incoming.id, older.id]
+    assert last.next_cursor is None
+    inbound = async_runner.run(read(center, direction="in"))
+    assert inbound and [r.id for r in inbound.graph.relations] == [loop.id, incoming.id]
+    empty = async_runner.run(read(b, direction="out", contents=("skip",)))
+    assert empty and not empty.graph.relations and [x.id for x in empty.graph.blocks] == [b]
+
+    with TestSession() as db, db.begin():
+      partial = db.connection().scalar(
+        sqlalchemy.text(
+          "INSERT INTO inkcre.relations(from_, content) VALUES (:id, 'x') RETURNING id"
+        ),
+        {"id": center},
+      )
+    incomplete = async_runner.run(read(center, limit=1))
+    assert (
+      incomplete and not incomplete.graph.relations and incomplete.next_cursor == partial
+    )
+  finally:
+    _cleanup(ids)
+  assert async_runner.run(read(center)) is None
+
+
 def test_anchor_keeps_first_path_without_scanning_each_fragment(async_runner, sql_reads):
   anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
   with TestSession() as db:

@@ -265,25 +265,28 @@ class Neighborhood:
   async def load(cls, focal: BlockID | BlockModel, view: ContextView) -> Neighborhood:
     """Load the selected edges now, then resolve labels outside the transaction."""
     async with graph_uow() as uow:
-      block = await uow.blocks.get(focal) if isinstance(focal, int) else focal
-      if block is None:
-        raise OrganizationBlockNotFoundError(f"Block {focal} does not exist")
-      key = _block_id(block)
+      if isinstance(focal, int):
+        key = focal
+        neighbors: dict[BlockID, BlockModel] = {}
+      else:
+        key = _block_id(focal)
+        neighbors = {key: focal}
       if view == "seed":
-        latest = await uow.relations.adjacent(
-          key, order="desc", limit=_CONTEXT_RELATION_LIMIT
+        latest = await uow.relations.get_endpoint_page(
+          (key,), endpoint="both", limit=_CONTEXT_RELATION_LIMIT
         )
         relations = latest[::-1]
       elif view == "media":
-        relations = await uow.relations.adjacent(key, limit=_CONTEXT_RELATION_LIMIT)
+        relations = await uow.relations.get(key, limit=_CONTEXT_RELATION_LIMIT)
       else:
-        relations = await uow.relations.adjacent(key, order="asc")
-      ids = {edge.to_ if edge.from_ == key else edge.from_ for edge in relations}
-      neighbors = {key: block}
-      neighbors.update(
-        (b.id, b) for b in await uow.blocks.get_many(ids - {key}) if b.id is not None
-      )
-      return cls(block, view, relations, neighbors)
+        relations = tuple(sorted(await uow.relations.get(key), key=_relation_id))
+      ids = {key}
+      ids.update(edge.to_ if edge.from_ == key else edge.from_ for edge in relations)
+      for block in await uow.blocks.get_many(ids - neighbors.keys()):
+        neighbors[_block_id(block)] = block
+      if key not in neighbors:
+        raise OrganizationBlockNotFoundError(f"Block {key} does not exist")
+      return cls(neighbors[key], view, relations, neighbors)
 
   async def describe(self, focal_label: str | None = None) -> list[dict[str, object]]:
     context: list[dict[str, object]] = []
