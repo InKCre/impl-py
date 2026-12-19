@@ -50,26 +50,6 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: bash scripts/automation/runtime_artifact.sh verify-main-source
 
-      - name: Install pinned Heroku CLI
-        run: npm install --global heroku@11.8.1
-
-      - name: Resolve the exact existing production apps
-        id: apps
-        env:
-          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
-          POSTGREST_APP_NAME: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
-          REQUIRE_EXISTING_APPS: "true"
-        run: bash scripts/automation/production_delivery.sh resolve-apps
-
-      - name: Resolve the configured Neon production branch
-        id: neon
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_BRANCH_ID: ${{ vars.NEON_BRANCH_ID }}
-          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
-        run: bash scripts/automation/production_delivery.sh resolve-neon
-
       - name: Pull the immutable image for this exact main source
         id: core
         env:
@@ -83,56 +63,6 @@ jobs:
         env:
           HEAD_SHA: ${{ github.sha }}
         run: bash scripts/automation/runtime_artifact.sh build-production-transports
-
-      - name: Record the pre-maintenance read-only inventory
-        env:
-          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
-          POSTGREST_APP_NAME: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
-          MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
-          APP_DATABASE_IDENTITY_URL: ${{ steps.neon.outputs.pooled_owner_database_url }}
-          CORE_IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
-          HEAD_SHA: ${{ github.sha }}
-        run: bash scripts/automation/production_maintenance.sh read-only-inventory
-
-      - name: Transfer exact candidate images before service shutdown
-        env:
-          APP_NAME: ${{ steps.apps.outputs.app_name }}
-          HEAD_SHA: ${{ github.sha }}
-          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          POSTGREST_APP_NAME: ${{ steps.apps.outputs.postgrest_app_name }}
-        run: bash scripts/automation/production_delivery.sh transfer-images
-
-      - name: Stop Core and PostgREST and verify zero Heroku dynos
-        id: stop
-        env:
-          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
-          POSTGREST_APP_NAME: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
-        run: bash scripts/automation/production_maintenance.sh stop-services
-
-      - name: Require the observed database session, Job, and Peer inventory to be quiescent
-        env:
-          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
-          POSTGREST_APP_NAME: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
-          MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
-          APP_DATABASE_IDENTITY_URL: ${{ steps.neon.outputs.pooled_owner_database_url }}
-          CORE_IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
-          HEAD_SHA: ${{ github.sha }}
-          REQUIRE_QUIESCENT_DATABASE: "true"
-        run: bash scripts/automation/production_maintenance.sh read-only-inventory
-
-      - name: Create and verify a no-compute Neon recovery branch at the stopped database LSN
-        id: backup
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_BRANCH_ID: ${{ vars.NEON_BRANCH_ID }}
-          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          HEAD_SHA: ${{ github.sha }}
-          MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
-        run: bash scripts/automation/production_maintenance.sh backup-branch
 
       - name: Migrate, release, and probe exact production images
         id: delivery
@@ -150,37 +80,3 @@ jobs:
           postgrest_app_name: ${{ vars.POSTGREST_HEROKU_APP_NAME }}
           postgrest_database_password: ${{ secrets.POSTGREST_DATABASE_PASSWORD }}
           maintenance_window: "true"
-          images_already_transferred: "true"
-
-      - name: Summarize maintenance outcome
-        if: always()
-        env:
-          JOB_STATUS: ${{ job.status }}
-          HEAD_SHA: ${{ github.sha }}
-          IMAGE_DIGEST: ${{ steps.core.outputs.digest_ref }}
-          BACKUP_BRANCH_ID: ${{ steps.backup.outputs.backup_branch_id }}
-          BACKUP_BRANCH_LSN: ${{ steps.backup.outputs.backup_branch_lsn }}
-          STOP_RESULT: ${{ steps.stop.outcome }}
-          BACKUP_RESULT: ${{ steps.backup.outcome }}
-          DELIVERY_RESULT: ${{ steps.delivery.outcome }}
-        run: |
-          {
-            echo "### Core production maintenance result"
-            echo
-            echo "Job state: \`$JOB_STATUS\`"
-            echo "Source: \`$HEAD_SHA\`"
-            echo "Immutable image: \`${IMAGE_DIGEST:-not pulled}\`"
-            echo "Heroku stop: \`${STOP_RESULT:-not run}\`"
-            echo "Neon recovery branch: \`${BACKUP_RESULT:-not run}\` / \`${BACKUP_BRANCH_ID:-not confirmed}\` at \`${BACKUP_BRANCH_LSN:-unknown LSN}\`"
-            echo "Migration and runtime probe: \`${DELIVERY_RESULT:-not run}\`"
-            echo
-            if [ "$DELIVERY_RESULT" = failure ]; then
-              echo "Delivery or runtime probe failed. The probe attempts to stop both apps again; verify their actual formations and inspect the database and recovery branch before recovery."
-            elif [ "$DELIVERY_RESULT" = success ]; then
-              echo "The migrated Demo passed its runtime probe."
-            elif [ "$STOP_RESULT" = success ] && [ "$DELIVERY_RESULT" != success ]; then
-              echo "Maintenance stopped the apps but did not complete a healthy runtime probe. Inspect both formations and the database before recovery."
-            else
-              echo "Do not rerun this workflow or restore an old image against a migrated database; inspect the observed database and recovery branch first."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"

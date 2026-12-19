@@ -39,6 +39,15 @@ if url.endswith('/projects/project-1'):
   body = {'project': {'owner': {'branches_limit': limit}}}
 elif url.endswith('/branches?limit=100'):
   body = {'branches': [{'id': 'br-production', 'name': 'production'}]}
+  if os.environ.get('EXISTING_BACKUP_PAGE') == 'true':
+    body['pagination'] = {'next': 'second+page'}
+elif url.endswith('/branches?limit=100&cursor=second%2Bpage'):
+  body = {'branches': [{
+    'id': 'br-old-backup',
+    'name': 'core-py-maintenance-40',
+    'parent_id': 'br-production',
+    'created_at': '2026-11-25T10:00:00Z',
+  }]}
 elif method == 'POST' and url.endswith('/branches'):
   if int(os.environ['CREATE_STATUS']) != 201:
     body = {'code': 'quota_exceeded', 'message': 'branch request rejected'}
@@ -62,9 +71,10 @@ elif url.endswith('/branches/br-backup'):
       'parent_id': 'br-production',
       'parent_lsn': '0/AB12CD34',
       'default': False,
+      'protected': False,
     }
   }
-elif url.endswith('/endpoints?limit=100'):
+elif url.endswith('/branches/br-backup/endpoints'):
   body = {'endpoints': []}
 else:
   raise SystemExit('unexpected Neon API request: ' + url)
@@ -125,7 +135,9 @@ def test_backup_branch_uses_exact_lsn_without_compute_or_expiry(tmp_path: Path) 
   }
   assert any(request["url"].endswith("/operations/op-1") for request in requests)
   assert any(request["url"].endswith("/branches/br-backup") for request in requests)
-  assert any(request["url"].endswith("/endpoints?limit=100") for request in requests)
+  assert any(
+    request["url"].endswith("/branches/br-backup/endpoints") for request in requests
+  )
   output = Path(_environment(tmp_path, bin_directory, calls_path)["GITHUB_OUTPUT"])
   assert "backup_branch_id=br-backup" in output.read_text(encoding="utf-8")
   assert "backup_branch_lsn=0/AB12CD34" in output.read_text(encoding="utf-8")
@@ -160,7 +172,8 @@ def test_backup_branch_requires_capacity_for_backup_and_preserved_recovery(
 ) -> None:
   bin_directory, calls_path = _write_stubs(tmp_path)
   environment = _environment(tmp_path, bin_directory, calls_path)
-  environment["BRANCH_LIMIT"] = "2"
+  environment["BRANCH_LIMIT"] = "3"
+  environment["EXISTING_BACKUP_PAGE"] = "true"
   result = subprocess.run(  # noqa: S603 - execute the checked-in script with a local API stub.
     ["bash", str(SCRIPT), "backup-branch"],
     check=False,
@@ -177,3 +190,6 @@ def test_backup_branch_requires_capacity_for_backup_and_preserved_recovery(
     json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()
   ]
   assert not any(request["method"] == "POST" for request in requests)
+  summary = Path(environment["GITHUB_STEP_SUMMARY"]).read_text(encoding="utf-8")
+  assert "core-py-maintenance-40" in summary
+  assert "br-old-backup" in summary
