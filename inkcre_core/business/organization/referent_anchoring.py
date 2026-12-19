@@ -15,7 +15,8 @@ from ._shared import (
   Exploration,
   fetchsert_relation,
   relation_result,
-  require_distinct_blocks,
+  require_distinct,
+  require_endpoints,
 )
 
 HAS_MENTION_RELATION = "has mention"
@@ -65,35 +66,39 @@ class ExistingReferentAnchoringBehaviorResolver(
       selected_text=selected_text,
       referent_block_id=referent_block_id,
     )
+    source_id, target_id = proposal.source_block_id, proposal.referent_block_id
+    require_distinct(source_id, target_id)
     async with graph_uow() as uow:
-      source_id, target_id = proposal.source_block_id, proposal.referent_block_id
-      source, _ = await require_distinct_blocks(source_id, target_id, uow)
-      source_is_fragment = (
-        source.resolver == "core.text.v1" and source.content == proposal.selected_text
+      matches = await uow.blocks.content_match_flags(
+        (source_id, target_id), "core.text.v1", proposal.selected_text
       )
+      require_endpoints(source_id, target_id, matches)
+      source_is_fragment = matches[source_id]
       existing = await cls._existing_path(proposal, source_is_fragment, uow)
       if existing is not None:
         mention, reference = existing
-        created = False
+        fragment_id = reference.from_
+        link = relation_result(reference, False)
       elif source_is_fragment:
         mention = None
-        reference, created = await fetchsert_relation(
-          source_id, target_id, REFERS_TO_RELATION, uow
-        )
+        fragment_id = source_id
+        link = await fetchsert_relation(source_id, target_id, REFERS_TO_RELATION, uow)
       else:
         fragment = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.selected_text)
         )
         assert fragment.id is not None
-        mention = await uow.relations.create(source_id, fragment.id, HAS_MENTION_RELATION)
-        reference = await uow.relations.create(fragment.id, target_id, REFERS_TO_RELATION)
-        created = True
+        fragment_id = fragment.id
+        mention = await uow.relations.create(source_id, fragment_id, HAS_MENTION_RELATION)
+        reference = await uow.relations.create(fragment_id, target_id, REFERS_TO_RELATION)
+        link = relation_result(reference, True)
 
+      created = link.created and mention is not None
       return ExistingReferentAnchorResult(
-        fragment_block_id=reference.from_,
-        fragment_created=created and mention is not None,
+        fragment_block_id=fragment_id,
+        fragment_created=created,
         has_mention=relation_result(mention, created) if mention is not None else None,
-        refers_to=relation_result(reference, created),
+        refers_to=link,
       )
 
   @staticmethod

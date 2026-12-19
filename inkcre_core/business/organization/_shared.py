@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 import logging
 import typing
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from inkcre_core.business.agent import AgentManager, AgentNotFoundError, TurnTermination
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -81,16 +81,11 @@ async def record_candidate(
     descriptor_id = _block_id(descriptor)
     if block_id == descriptor_id:
       raise ValueError("An Organization behavior cannot be its own candidate")
-    relation, created = await fetchsert_relation(
-      block_id,
-      descriptor_id,
-      CANDIDATE_RELATION,
-      uow,
-    )
+    link = await fetchsert_relation(block_id, descriptor_id, CANDIDATE_RELATION, uow)
     return CandidateWriteResult(
       descriptor_block_id=descriptor_id,
-      relation_id=_relation_id(relation),
-      created=created,
+      relation_id=link.relation_id,
+      created=link.created,
     )
 
 
@@ -365,28 +360,49 @@ async def fetchsert_relation(
   to_: BlockID,
   content: str,
   uow: GraphUnitOfWork,
-) -> tuple[RelationModel, bool]:
+) -> RelationWriteResult:
   proposed = RelationModel(from_=from_, to_=to_, content=content)
   relation = await uow.relations.fetchsert(proposed)
-  return relation, relation is proposed
+  return relation_result(relation, relation is proposed)
 
 
 def relation_result(relation: RelationModel, created: bool) -> RelationWriteResult:
   return RelationWriteResult(relation_id=_relation_id(relation), created=created)
 
 
-async def require_distinct_blocks(
-  left: BlockID,
-  right: BlockID,
-  uow: GraphUnitOfWork,
-) -> tuple[BlockModel, BlockModel]:
+def require_distinct(left: BlockID, right: BlockID) -> None:
   if left == right:
     raise ValueError("Organization relation endpoints must be different")
-  found = {block.id: block for block in await uow.blocks.get_many((left, right))}
+
+
+def require_endpoints(
+  left: BlockID, right: BlockID, found: typing.Container[BlockID]
+) -> None:
   missing = tuple(block_id for block_id in (left, right) if block_id not in found)
   if missing:
     raise OrganizationBlockNotFoundError(f"Blocks do not exist: {missing!r}")
-  return found[left], found[right]
+
+
+@asynccontextmanager
+async def relation_write(
+  left: BlockID, right: BlockID
+) -> typing.AsyncGenerator[GraphUnitOfWork, None]:
+  require_distinct(left, right)
+  async with graph_uow() as uow:
+    require_endpoints(left, right, await uow.blocks.existing_ids((left, right)))
+    yield uow
+
+
+async def record_predecessor(
+  source: BlockID,
+  predecessor: BlockID,
+  content: typing.Literal["refines", "supersedes"],
+  conflict: str,
+) -> RelationWriteResult:
+  async with relation_write(source, predecessor) as uow:
+    if await uow.relations.has_directed_path(predecessor, source, content):
+      raise ValueError(conflict)
+    return await fetchsert_relation(source, predecessor, content, uow)
 
 
 def _block_id(block: BlockModel) -> BlockID:
@@ -455,17 +471,3 @@ class Exploration:
             "reason": reason,
           },
         )
-
-
-async def has_directed_path(
-  start: BlockID, target: BlockID, content: str, uow: GraphUnitOfWork
-) -> bool:
-  frontier = {start}
-  visited = {start}
-  while frontier:
-    rows = await uow.relations.get_outgoing_many(frontier, content=content)
-    frontier = {row.to_ for row in rows} - visited
-    if target in frontier:
-      return True
-    visited.update(frontier)
-  return False

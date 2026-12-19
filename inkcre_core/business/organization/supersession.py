@@ -16,14 +16,7 @@ from inkcre_core.schemas.organization_behavior import (
   SupersessionLineage,
 )
 
-from ._shared import (
-  Exploration,
-  fetchsert_relation,
-  has_directed_path,
-  recent_relation_endpoint_ids,
-  relation_result,
-  require_distinct_blocks,
-)
+from ._shared import Exploration, recent_relation_endpoint_ids, record_predecessor
 
 SUPERSEDES_RELATION = "supersedes"
 EDITED_RELATION = "edited"
@@ -36,6 +29,10 @@ DeploymentConfigManager.register_schema(
   BehaviorAgentConfig,
   keys=(SUPERSESSION_CONFIG_KEY,),
 )
+
+
+async def recent_edit_endpoints(limit: int) -> tuple[BlockID, ...]:
+  return await recent_relation_endpoint_ids(limit, contents=(EDITED_RELATION,))
 
 
 class SupersessionBehaviorResolver(
@@ -64,25 +61,13 @@ class SupersessionBehaviorResolver(
     successor_block_id: BlockID,
     predecessor_block_id: BlockID,
   ) -> RelationWriteResult:
-    async with graph_uow() as uow:
-      await require_distinct_blocks(successor_block_id, predecessor_block_id, uow)
-      if await has_directed_path(
-        predecessor_block_id,
-        successor_block_id,
-        SUPERSEDES_RELATION,
-        uow,
-      ):
-        raise ValueError(
-          f"Cannot supersede: an existing supersedes path runs from predecessor "
-          f"{predecessor_block_id} to successor {successor_block_id}"
-        )
-      relation, created = await fetchsert_relation(
-        successor_block_id,
-        predecessor_block_id,
-        SUPERSEDES_RELATION,
-        uow,
-      )
-      return relation_result(relation, created)
+    return await record_predecessor(
+      successor_block_id,
+      predecessor_block_id,
+      SUPERSEDES_RELATION,
+      f"Cannot supersede: an existing supersedes path runs from predecessor "
+      f"{predecessor_block_id} to successor {successor_block_id}",
+    )
 
   async def read_lineage(
     self,
@@ -142,6 +127,4 @@ class SupersessionBehaviorResolver(
       return True
     return False
 
-  @staticmethod
-  async def _signals(limit: int) -> tuple[BlockID, ...]:
-    return await recent_relation_endpoint_ids(limit, contents=(EDITED_RELATION,))
+  _signals = staticmethod(recent_edit_endpoints)

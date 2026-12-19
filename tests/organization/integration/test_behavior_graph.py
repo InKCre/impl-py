@@ -1,12 +1,11 @@
 """Real PostgreSQL journey across exact Organization graph effects."""
 
-from tests.database import seed_block, seed_blocks, seed_relation
-
-
 import uuid
+from contextlib import contextmanager
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event
 from sqlalchemy.exc import MultipleResultsFound
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
@@ -17,6 +16,8 @@ from inkcre_core.business.organization import (
   EvidenceStanceBehaviorResolver,
   ExistingReferentAnchoringBehaviorResolver,
   HAS_MENTION_RELATION,
+  OrganizationBlockNotFoundError,
+  REFINES_RELATION,
   REFERS_TO_RELATION,
   RefinementBehaviorResolver,
   SUPERSEDES_RELATION,
@@ -25,11 +26,23 @@ from inkcre_core.business.organization import (
   SynthesisBehaviorResolver,
   register_core_organization_behaviors,
 )
-from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from tests.database import TestSession, seed_block, seed_blocks, seed_relation
 
 
 pytestmark = pytest.mark.database
+
+
+@contextmanager
+def _without_block_loads():
+  def unexpected(block: BlockModel, _context: object) -> None:
+    pytest.fail(f"Unexpected load of Block {block.id}")
+
+  event.listen(BlockModel, "load", unexpected)
+  try:
+    yield
+  finally:
+    event.remove(BlockModel, "load", unexpected)
 
 
 def _cleanup(block_ids: list[int]) -> None:
@@ -194,6 +207,75 @@ def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None
     _cleanup(persisted)
 
 
+@pytest.mark.parametrize(
+  ("record", "kind"),
+  [
+    (RefinementBehaviorResolver.record_refinement, REFINES_RELATION),
+    (SupersessionBehaviorResolver.record_supersession, SUPERSEDES_RELATION),
+  ],
+)
+def test_predecessor_checks_reachability_by_kind_on_cyclic_data(
+  async_runner, sql_reads, record, kind
+):
+  with TestSession() as db, db.begin():
+    blocks = seed_blocks(
+      (BlockForm(resolver="core.text.v1", content=str(i)) for i in range(12)), db
+    )
+    ids = [b.id for b in blocks if b.id is not None]
+    for left, right in zip(ids[:-2], ids[1:-1], strict=True):
+      seed_relation(left, right, kind, db)
+    seed_relation(ids[2], ids[1], kind, db)
+    seed_relation(ids[0], ids[1], kind, db)
+    seed_relation(ids[-2], ids[-1], "other", db)
+  try:
+    sql_reads.clear()
+    with pytest.raises(ValueError, match=f"existing {kind} path"):
+      async_runner.run(record(ids[-2], ids[0]))
+    assert len(sql_reads) == 2
+    sql_reads.clear()
+    written = async_runner.run(record(ids[-1], ids[0]))
+    assert written.created and len(sql_reads) == 3
+    replay = async_runner.run(record(ids[-1], ids[0]))
+    assert not replay.created and replay.relation_id == written.relation_id
+  finally:
+    _cleanup(ids)
+
+
+def test_relation_guards_preserve_input_order_and_skip_block_hydration(
+  async_runner, sql_reads
+):
+  duplicate = DuplicateAssertionBehaviorResolver.record_duplicate_assertion
+  stance = EvidenceStanceBehaviorResolver.record_evidence_stance
+  anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+  with TestSession() as db, db.begin():
+    rows = seed_blocks(
+      (BlockForm(resolver="core.text.v1", content=s) for s in ("exact", "target")), db
+    )
+    a, b = (r.id for r in rows if r.id is not None)
+  try:
+    with _without_block_loads():
+      assert async_runner.run(duplicate(b, a)).created
+      assert not async_runner.run(duplicate(a, b)).created
+      assert async_runner.run(stance(a, b, "challenges")).created
+      assert not async_runner.run(stance(a, b, "challenges")).created
+      result = async_runner.run(anchor(a, "exact", b))
+    assert result.fragment_block_id == a and not result.fragment_created
+    assert result.refers_to.created and result.has_mention is None
+    seed_relation(a, b, "supports")
+    with pytest.raises(ValueError, match="opposite stance"):
+      async_runner.run(stance(a, b, "supports"))
+  finally:
+    _cleanup([a, b])
+  sql_reads.clear()
+  with pytest.raises(ValueError, match="must be different"):
+    async_runner.run(duplicate(a, a))
+  assert not sql_reads
+  for operation in (duplicate(b, a), anchor(b, "text", a)):
+    with pytest.raises(OrganizationBlockNotFoundError) as error:
+      async_runner.run(operation)
+    assert str(error.value) == f"Blocks do not exist: {(b, a)}"
+
+
 def test_neighborhood_pages_across_both_directions(async_runner, sql_reads):
   read = GraphNavigationRetrievalManager.get_block_neighborhood
   with TestSession() as db, db.begin():
@@ -354,9 +436,10 @@ def test_synthesis_checks_same_text_candidates_together(async_runner, sql_reads)
     seed_relation(b, exact, SYNTHESIS_RELATION, db)
   try:
     sql_reads.clear()
-    result = async_runner.run(
-      SynthesisBehaviorResolver.create_synthesis(marker, (a, b), previous)
-    )
+    with _without_block_loads():
+      result = async_runner.run(
+        SynthesisBehaviorResolver.create_synthesis(marker, (a, b), previous)
+      )
     assert result.synthesis_block_id == exact and not result.synthesis_created
     assert result.edited and result.edited.created
     assert len(sql_reads) == 4

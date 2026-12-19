@@ -302,6 +302,14 @@ def _publication_member_projection(  # noqa: PLR0913
   )
 
 
+def _matches_content(
+  resolver: ResolverType, content: str
+) -> sqlalchemy.ColumnElement[bool]:
+  return (sqlmodel.col(BlockModel.resolver) == resolver) & (
+    sqlmodel.col(BlockModel.content) == content
+  )
+
+
 def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
   return sqlalchemy.exists(
     sqlmodel.select(RelationModel.id).where(
@@ -543,14 +551,32 @@ class BlockRepository(Repository):
     return (await self.create_many((form,)))[0]
 
   async def find_content(self, resolver: str, content: str) -> BlockModel | None:
-    return (
-      await self._session.scalars(
-        sqlmodel.select(BlockModel).where(
-          BlockModel.resolver == resolver,
-          BlockModel.content == content,
-        )
-      )
-    ).one_or_none()
+    statement = sqlmodel.select(BlockModel).where(_matches_content(resolver, content))
+    return (await self._session.scalars(statement)).one_or_none()
+
+  async def matching_content(self, resolver: str, content: str) -> tuple[BlockModel, ...]:
+    statement = sqlmodel.select(BlockModel).where(_matches_content(resolver, content))
+    return tuple(await self._session.scalars(statement))
+
+  async def matching_content_ids(
+    self, resolver: ResolverType, content: str
+  ) -> tuple[BlockID, ...]:
+    statement = sqlmodel.select(BlockModel.id).where(_matches_content(resolver, content))
+    return tuple(key for key in await self._session.scalars(statement) if key is not None)
+
+  async def content_match_flags(
+    self, block_ids: typing.Collection[BlockID], resolver: ResolverType, content: str
+  ) -> dict[BlockID, bool]:
+    """Keep non-matching blocks distinguishable from missing ones."""
+    key = sqlmodel.col(BlockModel.id)
+    statement = sqlalchemy.select(key, _matches_content(resolver, content)).where(
+      key.in_(tuple(block_ids))
+    )
+    return {
+      block_id: exact
+      for block_id, exact in await self._session.execute(statement)
+      if block_id is not None
+    }
 
   async def find_json_field(
     self,
@@ -646,15 +672,6 @@ class BlockRepository(Repository):
     return tuple(
       typing.cast(BlockID, value)
       for value in await self._session.scalars(statement.limit(limit))
-    )
-
-  async def matching_content(self, resolver: str, content: str) -> tuple[BlockModel, ...]:
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(BlockModel).where(
-          BlockModel.resolver == resolver, BlockModel.content == content
-        )
-      )
     )
 
   async def incoming_source_page(
@@ -812,6 +829,19 @@ class RelationRepository(Repository):
         )
       )
 
+  async def has_directed_path(self, start: BlockID, target: BlockID, content: str) -> bool:
+    """Check exact-content reachability without loading edges or materializing paths."""
+    reached = sqlalchemy.select(sqlalchemy.literal(start).label("node")).cte(recursive=True)
+    following = (
+      sqlalchemy.select(sqlmodel.col(RelationModel.to_))
+      .join(reached, sqlmodel.col(RelationModel.from_) == reached.c.node)
+      .where(sqlmodel.col(RelationModel.content) == content)
+    )
+    # UNION on the node ID alone visits each node once, even in cyclic data.
+    reached = reached.union(following)
+    match = sqlalchemy.select(reached.c.node).where(reached.c.node == target).exists()
+    return bool(await self._session.scalar(sqlalchemy.select(match)))
+
   async def get_outgoing_many(
     self,
     block_ids: typing.Collection[BlockID],
@@ -914,8 +944,7 @@ class RelationRepository(Repository):
         sqlmodel.col(RelationModel.from_) == sqlalchemy.any_(candidates),
         RelationModel.to_ == target,
         RelationModel.content == relation,
-        BlockModel.resolver == resolver,
-        BlockModel.content == content,
+        _matches_content(resolver, content),
       )
     )
     return set(await self._session.scalars(statement))
@@ -1298,20 +1327,24 @@ class RelationRepository(Repository):
       )
     return tuple(await self._session.scalars(outgoing if endpoint == "from" else incoming))
 
-  async def fetchsert(self, relation: RelationModel) -> RelationModel:
-    """Create if not exists, else return the existing one.
+  @staticmethod
+  def _exact(
+    source: BlockID, target: BlockID, content: str
+  ) -> sqlalchemy.Select[tuple[RelationModel]]:
+    return sqlmodel.select(RelationModel).where(
+      RelationModel.from_ == source,
+      RelationModel.to_ == target,
+      RelationModel.content == content,
+    )
 
-    Will NOT commit the session.
-    """
-    existing = (
-      await self._session.scalars(
-        sqlmodel.select(RelationModel).where(
-          RelationModel.content == relation.content,
-          RelationModel.from_ == relation.from_,
-          RelationModel.to_ == relation.to_,
-        )
-      )
-    ).one_or_none()
+  async def exists(self, source: BlockID, target: BlockID, content: str) -> bool:
+    match = self._exact(source, target, content).exists()
+    return bool(await self._session.scalar(sqlalchemy.select(match)))
+
+  async def fetchsert(self, relation: RelationModel) -> RelationModel:
+    """Reuse one exact match or insert, rejecting ambiguous duplicates."""
+    match = self._exact(relation.from_, relation.to_, relation.content)
+    existing = (await self._session.scalars(match.limit(2))).one_or_none()
     if existing is not None:
       return existing
     self._session.add(relation)

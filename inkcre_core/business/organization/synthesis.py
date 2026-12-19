@@ -77,9 +77,8 @@ class SynthesisBehaviorResolver(
       if previous is not None and previous not in found:
         raise ValueError("Previous synthesis Block does not exist")
 
-      candidates = await uow.blocks.matching_content("core.text.v1", proposal.text)
-      ids = [_block_id(block) for block in candidates]
-      targets = ids if previous is None else [*ids, previous]
+      ids = await uow.blocks.matching_content_ids("core.text.v1", proposal.text)
+      targets = ids if previous is None else (*ids, previous)
       origins: dict[BlockID, dict[BlockID, list[RelationModel]]] = defaultdict(dict)
       for edge in await uow.relations.get_for_endpoints(
         targets, endpoint="to", contents=(SYNTHESIS_RELATION,)
@@ -108,20 +107,13 @@ class SynthesisBehaviorResolver(
             basis.append(relation_result(matches[0], False))
           else:
             # Keep the repository's single-match check for ambiguous persisted edges.
-            row, created = await fetchsert_relation(
-              source, synthesis_id, SYNTHESIS_RELATION, uow
+            basis.append(
+              await fetchsert_relation(source, synthesis_id, SYNTHESIS_RELATION, uow)
             )
-            basis.append(relation_result(row, created))
 
       edited = None
       if previous is not None and previous != synthesis_id:
-        relation, created = await fetchsert_relation(
-          previous,
-          synthesis_id,
-          EDITED_RELATION,
-          uow,
-        )
-        edited = relation_result(relation, created)
+        edited = await fetchsert_relation(previous, synthesis_id, EDITED_RELATION, uow)
       return SynthesisWriteResult(
         synthesis_block_id=synthesis_id,
         synthesis_created=synthesis_created,

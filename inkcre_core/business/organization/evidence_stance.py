@@ -4,7 +4,6 @@ import typing
 
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
-from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
@@ -15,8 +14,7 @@ from ._shared import (
   Exploration,
   fetchsert_relation,
   recent_relation_endpoint_ids,
-  relation_result,
-  require_distinct_blocks,
+  relation_write,
 )
 
 SUPPORTS_RELATION = "supports"
@@ -62,18 +60,8 @@ class EvidenceStanceBehaviorResolver(
     assertion_block_id: BlockID,
     stance: typing.Literal["supports", "challenges"],
   ) -> RelationWriteResult:
-    async with graph_uow() as uow:
-      await require_distinct_blocks(evidence_block_id, assertion_block_id, uow)
+    async with relation_write(evidence_block_id, assertion_block_id) as uow:
       opposite = CHALLENGES_RELATION if stance == SUPPORTS_RELATION else SUPPORTS_RELATION
-      existing_opposite = await uow.relations.get_outgoing_many(
-        (evidence_block_id,), to_ids=(assertion_block_id,), content=opposite
-      )
-      if existing_opposite:
+      if await uow.relations.exists(evidence_block_id, assertion_block_id, opposite):
         raise ValueError("The evidence/assertion pair already has the opposite stance")
-      relation, created = await fetchsert_relation(
-        evidence_block_id,
-        assertion_block_id,
-        stance,
-        uow,
-      )
-      return relation_result(relation, created)
+      return await fetchsert_relation(evidence_block_id, assertion_block_id, stance, uow)
