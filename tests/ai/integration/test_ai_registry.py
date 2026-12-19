@@ -7,7 +7,7 @@ import pytest
 import sqlalchemy
 import sqlalchemy.exc
 
-from inkcre_core.business.ai import AIManager
+from inkcre_core.business.ai import AIManager, AIModelDisabledError, AIProviderDisabledError
 from tests.database import TestSession
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -43,7 +43,9 @@ def _cleanup(provider_id: int | None) -> None:
     db.commit()
 
 
-def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_runner):
+def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(
+  async_runner, sql_reads
+):
   async_runner.run(AIManager.sync_dialects_async())
   provider_id: int | None = None
   try:
@@ -95,8 +97,19 @@ def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_ru
       loaded = async_runner.run(AIManager.get_model(model.id))
       assert loaded is not None
       assert loaded.native_model_id == "integration-model"
+      sql_reads.clear()
       target = async_runner.run(AIManager._load_target_async(model.id))
-      assert target.model.id == model.id
+      assert (target.model.id, target.provider.id) == (model.id, provider_id)
+      assert len(sql_reads) == 1
+
+      provider.enabled = False
+      db.commit()
+      with pytest.raises(AIProviderDisabledError):
+        async_runner.run(AIManager._load_target_async(model.id))
+      model.enabled = False
+      db.commit()
+      with pytest.raises(AIModelDisabledError):
+        async_runner.run(AIManager._load_target_async(model.id))
 
       model.native_model_id = "forbidden-change"
       db.add(model)

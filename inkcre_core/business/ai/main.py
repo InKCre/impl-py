@@ -143,16 +143,10 @@ class AIManager:
   @classmethod
   async def _load_target_async(cls, model_id: AIModelID) -> _ExecutionTarget:
     async with ai_uow() as models:
-      model = await models.get_model(model_id)
-      provider = None if model is None else await models.get_provider(model.provider)
-    return cls._execution_target(model_id, model, provider)
-
-  @classmethod
-  def _execution_target(
-    cls, model_id: AIModelID, model: AIModelModel | None, provider: AIProviderModel | None
-  ) -> _ExecutionTarget:
-    if model is None:
+      target = await models.get_target(model_id)
+    if target is None:
       raise AIModelNotFoundError(f"AI model {model_id} does not exist")
+    model, provider = target
     if not model.enabled:
       raise AIModelDisabledError(f"AI model {model_id} is disabled")
     if provider is None:
