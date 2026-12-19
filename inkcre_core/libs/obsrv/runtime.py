@@ -28,6 +28,7 @@ _METADATA = frozenset(
     "inkcre.caldav.client",
     "inkcre.caldav.path_key",
     "inkcre.caldav.report",
+    "inkcre.caldav.sync",
     "inkcre.caldav.delivered_versions",
     "inkcre.caldav.versions_limited",
     "inkcre.caldav.version",

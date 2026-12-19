@@ -140,6 +140,7 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
   caldav_metadata = {
+    "inkcre.caldav.sync": "incremental",
     "inkcre.caldav.delivered_versions": ["path-hash:version"],
     "inkcre.caldav.put.changed_fields": ["alarm"],
     "inkcre.caldav.put.etag_returned": False,
