@@ -15,7 +15,7 @@ from inkcre_core.database_contract.constants import (
   INTERNAL_SCHEMA,
   PROTOCOL_SCHEMA,
 )
-from app.database_contract.migration import get_repository_heads
+from app.database_contract.migration import get_repository_heads, is_linear_upgrade
 
 
 def _json_value(value):
@@ -86,19 +86,6 @@ def verify_app_configuration(
     "jwt_secrets_match": jwt_matches,
     "core_peer_id": peer_id,
     "expected_core_peer_id": expected_peer_id,
-  }
-
-
-def checked_in_production_profile(profile_json: str) -> dict:
-  """Return the non-secret profile declarations from the checked-in source."""
-  profile = json.loads(profile_json)
-  return {
-    "environment": profile["environment"],
-    "contract_revision": profile["database_contract"]["revision"],
-    "migration_head": profile["database_contract"]["migration_head"],
-    "core_peer_id": profile["core"]["peer_id"],
-    "core_url": profile["core"]["url"],
-    "postgrest_url": profile["postgrest"]["url"],
   }
 
 
@@ -359,8 +346,7 @@ def collect_database_inventory(connection, core_peer_id: uuid.UUID) -> dict:
     }
 
 
-def quiescence_conflicts(inventory: dict, core_peer_id: uuid.UUID) -> list[str]:
-  """Return observed work that blocks a maintenance migration after app shutdown."""
+def writer_conflicts(inventory: dict, core_peer_id: uuid.UUID) -> list[str]:
   conflicts = []
   external_peers = [
     peer
@@ -371,6 +357,31 @@ def quiescence_conflicts(inventory: dict, core_peer_id: uuid.UUID) -> list[str]:
     conflicts.append("another Peer still has an active database lease")
   if any(job["status"] == "running" for job in inventory["active_jobs"]):
     conflicts.append("a database Job is still running")
+  return conflicts
+
+
+def demo_route(inventory: dict) -> str:
+  """Classify the actual database before comparing it to the new image's ACLs."""
+  current = inventory["current_migration_heads"]
+  target = inventory["candidate_migration_heads"]
+  contract = inventory["database_contract"]
+  if contract["environment"] != "production":
+    raise ValueError("refusing a non-production database")
+  if len(current) != 1 or len(target) != 1:
+    raise ValueError("expected exactly one installed and one candidate migration head")
+  if current == target:
+    return "regular"
+  if not is_linear_upgrade(current[0], target[0]):
+    raise ValueError("unknown, divergent or non-linear migration history")
+  conflicts = writer_conflicts(inventory, uuid.UUID(inventory["core_peer_id"]))
+  if conflicts:
+    raise ValueError(", ".join(conflicts))
+  return "maintenance"
+
+
+def quiescence_conflicts(inventory: dict, core_peer_id: uuid.UUID) -> list[str]:
+  """Return observed work that blocks a maintenance migration after app shutdown."""
+  conflicts = writer_conflicts(inventory, core_peer_id)
   idle_sessions = all(
     session.get("backend_type") == "client backend"
     and session.get("state") == "idle"
@@ -411,39 +422,27 @@ def main() -> int:
   database_url = os.environ.get("MIGRATION_DATABASE_URL")
   app_database_identity_url = os.environ.get("APP_DATABASE_IDENTITY_URL")
   core_app_name = os.environ.get("HEROKU_APP_NAME")
-  core_peer_id = os.environ.get("CORE_PEER_ID")
   core_config_json = os.environ.get("CORE_CONFIG_JSON")
   postgrest_config_json = os.environ.get("POSTGREST_CONFIG_JSON")
-  production_profile_json = os.environ.get("PRODUCTION_PROFILE_JSON")
-  if any(
-    value is None
-    for value in (
-      database_url,
-      app_database_identity_url,
-      core_app_name,
-      core_peer_id,
-      core_config_json,
-      postgrest_config_json,
-      production_profile_json,
-    )
+  if not (
+    database_url
+    and app_database_identity_url
+    and core_app_name
+    and core_config_json
+    and postgrest_config_json
   ):
     print("Production inventory inputs are incomplete", file=sys.stderr)
     return 2
-  assert database_url and app_database_identity_url and core_app_name
-  assert core_peer_id and core_config_json and postgrest_config_json
-  assert production_profile_json
   try:
-    parsed_peer_id = uuid.UUID(core_peer_id)
     app_configuration = verify_app_configuration(
       app_database_identity_url,
       core_config_json,
       postgrest_config_json,
       core_app_name,
     )
-    if str(parsed_peer_id) != app_configuration["core_peer_id"]:
-      raise ValueError("Core Peer ID does not match its application configuration")
+    core_peer_id = uuid.UUID(app_configuration["core_peer_id"])
     with database_connection(database_url) as connection:
-      inventory = collect_database_inventory(connection, parsed_peer_id)
+      inventory = collect_database_inventory(connection, core_peer_id)
   except Exception:
     print(
       "Production database inventory failed; no mutation was attempted.",
@@ -454,10 +453,15 @@ def main() -> int:
   report = {
     "source_revision": os.environ.get("HEAD_SHA", "unknown"),
     "image_digest": os.environ.get("CORE_IMAGE_DIGEST", "unknown"),
-    "checked_in_production_profile": checked_in_production_profile(production_profile_json),
     "application_configuration": app_configuration,
     "inventory": inventory,
   }
+  if os.environ.get("PLAN_DEMO_DELIVERY") == "true":
+    try:
+      report["route"] = demo_route(inventory)
+    except ValueError as error:
+      print(f"Demo deployment blocked before shutdown: {error}", file=sys.stderr)
+      return 1
   rendered = json.dumps(report, indent=2, sort_keys=True)
   print(rendered)
   summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -467,7 +471,10 @@ def main() -> int:
       summary.write(rendered)
       summary.write("\n```\n")
   if os.environ.get("REQUIRE_QUIESCENT_DATABASE") == "true":
-    conflicts = quiescence_conflicts(inventory, parsed_peer_id)
+    conflicts = quiescence_conflicts(inventory, core_peer_id)
+    planned = os.environ.get("PLANNED_REVISION")
+    if planned and inventory["current_migration_heads"] != [planned]:
+      conflicts.append("the migration revision changed during shutdown")
     if conflicts:
       print(
         "Database is not quiescent for migration: " + "; ".join(conflicts),

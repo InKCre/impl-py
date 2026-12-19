@@ -8,6 +8,7 @@ import uuid
 import psycopg
 import pytest
 
+from scripts.automation import production_preflight
 from scripts.automation.production_preflight import (
   quiescence_conflicts,
   read_flush_lsn,
@@ -261,3 +262,69 @@ def test_app_configuration_rejects_peer_id_outside_canonical_app_identity() -> N
 
   with pytest.raises(ValueError, match="selected deployment identity"):
     verify_app_configuration(owner_url, core_config, postgrest_config, CORE_APP_NAME)
+
+
+def test_inventory_command_uses_heroku_peer_identity_without_checked_in_profile(
+  monkeypatch, capsys, tmp_path
+) -> None:
+  database_url = "postgresql://owner:secret@ep-prod.neon.tech/neondb"
+  summary_path = tmp_path / "summary.md"
+  for name, value in {
+    "MIGRATION_DATABASE_URL": database_url,
+    "APP_DATABASE_IDENTITY_URL": database_url,
+    "HEROKU_APP_NAME": CORE_APP_NAME,
+    "CORE_CONFIG_JSON": json.dumps(
+      {
+        "DATABASE_URL": "postgresql://inkcre_core:secret@ep-prod.neon.tech/neondb",
+        "JWT_SECRET": "shared-jwt-secret",
+        "PEER_ID": str(CORE_PEER_ID),
+      }
+    ),
+    "POSTGREST_CONFIG_JSON": json.dumps(
+      {
+        "PGRST_DB_URI": "postgresql://authenticator:secret@ep-prod.neon.tech/neondb",
+        "PGRST_JWT_SECRET": "shared-jwt-secret",
+      }
+    ),
+    "HEAD_SHA": "source-revision",
+    "CORE_IMAGE_DIGEST": "image-digest",
+    "GITHUB_STEP_SUMMARY": str(summary_path),
+  }.items():
+    monkeypatch.setenv(name, value)
+  monkeypatch.delenv("PRODUCTION_PROFILE_JSON", raising=False)
+  monkeypatch.delenv("CORE_PEER_ID", raising=False)
+  monkeypatch.delenv("REQUIRE_QUIESCENT_DATABASE", raising=False)
+  monkeypatch.setattr(production_preflight.sys, "argv", ["production_preflight"])
+
+  inventory = {
+    "current_migration_heads": ["old-head"],
+    "candidate_migration_heads": ["new-head"],
+    "database_contract": {
+      "current_revision": "old-contract",
+      "candidate_revision": "new-contract",
+    },
+  }
+
+  def database_connection(url: str):
+    assert url == database_url
+    return nullcontext(connection)
+
+  def collect_database_inventory(actual_connection, peer_id: uuid.UUID) -> dict:
+    assert actual_connection is connection
+    assert peer_id == CORE_PEER_ID
+    return inventory
+
+  connection = object()
+  monkeypatch.setattr(production_preflight, "database_connection", database_connection)
+  monkeypatch.setattr(
+    production_preflight, "collect_database_inventory", collect_database_inventory
+  )
+
+  assert production_preflight.main() == 0
+  captured = capsys.readouterr()
+  assert captured.err == ""
+  report = json.loads(captured.out)
+  assert report["application_configuration"]["core_peer_id"] == str(CORE_PEER_ID)
+  assert report["inventory"] == inventory
+  assert "checked_in_production_profile" not in report
+  assert captured.out in summary_path.read_text(encoding="utf-8")
