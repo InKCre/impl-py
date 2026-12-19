@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.21.0 - 2026-12-20
+
+### Added
+
+- Core Host 0.3.15 支持在原件块上保存文件名、媒体类型、大小、时间和来源，词法检索可直接命中文件名。
+
+### Fixed
+
+- 官方 Demo 在发布前识别单线向前迁移，按需进入停机维护，成功后给本次恢复分支设置七天有效期。
+
+
 ## 0.20.0 - 2026-12-19
 
 ### Added

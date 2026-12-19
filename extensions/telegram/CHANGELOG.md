@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.2 - 2026-12-20
+
+### Changed
+
+- 新收件的 Telegram 媒体保留消息身份和 caption 关系，下载的原件保存通用文件元数据。已保存的旧附件仍可补取。 (#media-message-root)
+
+
 ## 0.4.1 - 2026-12-14
 
 ### Changed
