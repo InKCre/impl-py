@@ -30,8 +30,11 @@ _MAX_VERSIONS = 32
 _MAX_TASK_DETAIL = 32 * 1024
 _TASK_FIELD_CATEGORIES = {
   "prodid": "producer",
+  "calscale": "calendar-scale",
+  "created": "creation-time",
   "dtstamp": "revision-time",
   "last-modified": "revision-time",
+  "sequence": "sequence",
   "summary": "title",
   "description": "description",
   "due": "schedule",
@@ -153,30 +156,33 @@ def _client_family(user_agent: str) -> str:
   return "other"
 
 
-def _report_data(body: bytearray) -> tuple[str, bool]:
+def _report_request(body: bytearray) -> ElementTree.Element | None:
   if len(body) > _MAX_REPORT_REQUEST:
-    return "other", False
+    return None
   try:
-    report = ElementTree.fromstring(body)
+    return ElementTree.fromstring(body)
   except ElementTree.ParseError:
-    return "other", False
-  return _REPORTS.get(report.tag, "other"), (
-    report.find(f"{_DAV}prop/{_CALDAV}calendar-data") is not None
-  )
+    return None
 
 
-def _delivered_versions(response: Response, prefix: str) -> tuple[list[str], bool]:
+def _response_xml(response: Response) -> ElementTree.Element | None:
   body = response.body
   if len(body) > _MAX_XML:
-    return [], True
+    return None
   try:
     if response.headers.get("content-encoding") == "gzip":
       with GzipFile(fileobj=BytesIO(body)) as compressed:
         body = compressed.read(_MAX_XML + 1)
       if len(body) > _MAX_XML:
-        return [], True
-    root = ElementTree.fromstring(body)
+        return None
+    return ElementTree.fromstring(body)
   except (ElementTree.ParseError, OSError, EOFError, ZlibError):
+    return None
+
+
+def _delivered_versions(response: Response, prefix: str) -> tuple[list[str], bool]:
+  root = _response_xml(response)
+  if root is None:
     return [], True
   prefix = prefix.rstrip("/") + "/"
   versions = []
@@ -218,9 +224,24 @@ def observe_exchange(
     "inkcre.caldav.path_key": resource_key(dav_path),
   }
   if method == "REPORT":
-    report, calendar_data = _report_data(body)
-    attrs["inkcre.caldav.report"] = report
-    if calendar_data and response.status_code == 207:
+    report = _report_request(body)
+    attrs["inkcre.caldav.report"] = (
+      _REPORTS.get(report.tag, "other") if report is not None else "other"
+    )
+    if report is not None and report.tag == _DAV + "sync-collection":
+      if response.status_code == 207:
+        attrs["inkcre.caldav.sync"] = (
+          "incremental" if report.findtext(_DAV + "sync-token") else "initial"
+        )
+      elif response.status_code == 403:
+        error = _response_xml(response)
+        if error is not None and error.find(_DAV + "valid-sync-token") is not None:
+          attrs["inkcre.caldav.sync"] = "invalid-token"
+    if (
+      response.status_code == 207
+      and report is not None
+      and report.find(f"{_DAV}prop/{_CALDAV}calendar-data") is not None
+    ):
       versions, limited = _delivered_versions(response, script_name)
       attrs["inkcre.caldav.delivered_versions"] = versions
       attrs["inkcre.caldav.versions_limited"] = limited
@@ -234,5 +255,11 @@ def observe_exchange(
     if method == "PUT":
       if response.status_code in (412, 428):
         attrs["inkcre.caldav.conflict.condition"] = _put_condition(request)
+      elif response.status_code in (201, 204):
+        state = put_state.get()
+        if state is not None and state.stored is not None:
+          attrs["inkcre.caldav.put.etag_returned"] = "etag" in response.headers
+          if version is None:
+            attrs["inkcre.caldav.version"] = sha256(state.stored.encode()).hexdigest()
       attrs.update(_put_details(body, response.status_code))
   emit_event("caldav.exchange", attrs)

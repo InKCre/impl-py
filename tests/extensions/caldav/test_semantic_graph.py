@@ -328,10 +328,10 @@ def task(uid, parent=None):
       "VERSION:2.0",
       "PRODID:-//InKCre//test//EN",
       "BEGIN:VTODO",
-      f"UID:{uid}",
       "DTSTAMP:20261021T000000Z",
-      "SUMMARY:Graph task",
       *([f"RELATED-TO;RELTYPE=PARENT:{parent}"] if parent else []),
+      "SUMMARY:Graph task",
+      f"UID:{uid}",
       "END:VTODO",
       "END:VCALENDAR",
       "",
@@ -428,7 +428,7 @@ def test_task_completion_survives_timestamp_only_resave(dav):
     assert created.status_code == 201
     before = dav.get(href)
     etag = before.headers["etag"]
-    assert created.headers["etag"] == etag
+    assert "etag" not in created.headers
     token = collection_token(dav, path)
 
     resaved = before.text.replace("20261021T000000Z", "20261021T010000Z")
@@ -468,6 +468,9 @@ def test_task_completion_survives_timestamp_only_resave(dav):
       "alarm-acknowledgment",
     ),
     ("X-APPLE-SORT-ORDER:10", "X-APPLE-SORT-ORDER:11", "sort-order"),
+    ("CREATED:20261021T000000Z", "CREATED:20261020T000000Z", "creation-time"),
+    ("CALSCALE:GREGORIAN", "CALSCALE:JULIAN", "calendar-scale"),
+    ("SEQUENCE:1", "SEQUENCE:2", "sequence"),
     ("X-PRIVATE-PROPERTY:old", "X-PRIVATE-PROPERTY:new", "other"),
   ],
 )
@@ -481,12 +484,17 @@ def test_independent_task_edit_rejects_stale_completion(
   monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
   path = create_calendar(dav)
   href = path + "complete.ics"
-  original = task(uuid4().hex).replace(
-    "END:VTODO",
-    "DUE:20261021T010000Z\r\nX-APPLE-SORT-ORDER:10\r\nX-PRIVATE-PROPERTY:old\r\n"
-    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:PT0S\r\n"
-    "DESCRIPTION:private-alarm\r\nACKNOWLEDGED:20261021T000000Z\r\n"
-    "END:VALARM\r\nEND:VTODO",
+  original = (
+    task(uuid4().hex)
+    .replace("BEGIN:VTODO", "CALSCALE:GREGORIAN\r\nBEGIN:VTODO")
+    .replace(
+      "END:VTODO",
+      "CREATED:20261021T000000Z\r\nDUE:20261021T010000Z\r\nSEQUENCE:1\r\n"
+      "X-APPLE-SORT-ORDER:10\r\nX-PRIVATE-PROPERTY:old\r\n"
+      "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:PT0S\r\n"
+      "DESCRIPTION:private-alarm\r\nACKNOWLEDGED:20261021T000000Z\r\n"
+      "END:VALARM\r\nEND:VTODO",
+    )
   )
   try:
     created = dav.put(href, content=original, headers={"If-None-Match": "*"})
@@ -523,6 +531,7 @@ def test_independent_task_edit_rejects_stale_completion(
     assert rejected["inkcre.caldav.conflict.differing_fields"] == sorted(
       [category, "completion"]
     )
+    assert "X-PRIVATE-PROPERTY" not in repr(events)
     assert "private" not in repr(events).lower()
   finally:
     dav.delete(path)
@@ -864,7 +873,6 @@ def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch
       )
       downloaded = dav.get(own_path)
       assert downloaded.status_code == 200
-      assert downloaded.headers["etag"] == response.headers["etag"]
       assert downloaded.headers["etag"] != old.headers["etag"]
       assert "STATUS:COMPLETED" in downloaded.text
       assert references() == original_references

@@ -1,4 +1,5 @@
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 import random
 import typing
@@ -7,8 +8,12 @@ import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Executable
 import sqlmodel
 
+from inkcre_core.database_contract import INTERNAL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
@@ -19,6 +24,82 @@ from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationM
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+
+
+_PUBLICATION_HISTORY_LIMIT = 16
+_PUBLICATION_SNAPSHOTS = sqlalchemy.Table(
+  "publication_snapshots",
+  sqlalchemy.MetaData(),
+  sqlalchemy.Column("source", sqlalchemy.Integer),
+  sqlalchemy.Column("feed", sqlalchemy.Text),
+  sqlalchemy.Column("scope", sqlalchemy.Text),
+  sqlalchemy.Column("revision", sqlalchemy.Text),
+  sqlalchemy.Column("members", JSONB),
+  sqlalchemy.Column("captured_at", sqlalchemy.DateTime(timezone=True)),
+  schema=INTERNAL_SCHEMA,
+)
+
+
+@dataclass(frozen=True)
+class PublicationRevision:
+  scope: str
+  revision: str
+
+
+def _publication_keys(revisions: dict[BlockID, PublicationRevision]):
+  return [
+    (source, version.scope, version.revision) for source, version in revisions.items()
+  ]
+
+
+@dataclass(frozen=True)
+class PublicationFeed:
+  name: str
+  membership: str
+  property_prefix: str
+  projected_resolvers: tuple[str, ...]
+  ignored_content_keys: tuple[str, ...]
+  member_field: tuple[tuple[str, ...], str]
+
+  def _members(self, sources: typing.Collection[BlockID]):
+    rows = _publication_member_projection(
+      sources,
+      self.membership,
+      self.property_prefix,
+      self.projected_resolvers,
+      self.ignored_content_keys,
+      self.member_field,
+    )
+    compact_digest = sqlalchemy.func.encode(
+      sqlalchemy.func.decode(rows.c.digest, "hex"), "base64"
+    )
+    return (
+      sqlalchemy.select(
+        rows.c.collection_id,
+        sqlalchemy.func.jsonb_object_agg_unique(rows.c.address, compact_digest).label(
+          "members"
+        ),
+      )
+      .group_by(rows.c.collection_id)
+      .subquery()
+    )
+
+
+def _publication_changes(current, previous):
+  def entries(snapshot, alias):
+    return (
+      sqlalchemy.func.jsonb_each_text(snapshot).table_valued("key", "value").alias(alias)
+    )
+
+  before = entries(previous, "previous_members")
+  after = entries(current, "current_members")
+  address = sqlalchemy.func.coalesce(before.c.key, after.c.key)
+  return (
+    sqlalchemy.select(address)
+    .select_from(before.join(after, before.c.key == after.c.key, full=True))
+    .where(before.c.value.is_distinct_from(after.c.value))
+    .order_by(address)
+  )
 
 
 def _valid_json(
@@ -185,7 +266,7 @@ def _aggregate_publication_digests(dependencies):
 
 
 def _publication_member_projection(  # noqa: PLR0913
-  collection_id,
+  collection_ids,
   membership,
   property_prefix,
   projected_resolvers,
@@ -193,19 +274,23 @@ def _publication_member_projection(  # noqa: PLR0913
   member_field,
 ):
   _, dependencies = _publication_dependencies(
-    (collection_id,), membership, property_prefix, projected_resolvers, ignored_content_keys
+    collection_ids, membership, property_prefix, projected_resolvers, ignored_content_keys
   )
   fingerprints = (
     sqlalchemy.select(
+      dependencies.c.collection_id,
       dependencies.c.member_id,
       _sha256_text(_aggregate_publication_digests(dependencies)).label("digest"),
       sqlalchemy.func.bool_and(dependencies.c.snapshot_backed).label("snapshot_backed"),
     )
-    .group_by(dependencies.c.member_id, dependencies.c.membership_id)
+    .group_by(
+      dependencies.c.collection_id, dependencies.c.member_id, dependencies.c.membership_id
+    )
     .subquery()
   )
   return (
     sqlalchemy.select(
+      fingerprints.c.collection_id,
       _inline_json_text(*member_field).label("address"),
       fingerprints.c.digest,
       fingerprints.c.snapshot_backed,
@@ -642,6 +727,14 @@ type RelationEndpoint = typing.Literal["from", "to", "both"]
 
 
 class RelationRepository(Repository):
+  def __init__(
+    self,
+    session: AsyncSession,
+    write_publication: Callable[[Executable], Awaitable[bool]] | None = None,
+  ) -> None:
+    super().__init__(session)
+    self._publication_writer = write_publication
+
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
@@ -923,7 +1016,7 @@ class RelationRepository(Repository):
   ) -> tuple[tuple[str | None, bytes], ...]:
     """Project a member address and fingerprint without returning member bodies."""
     members = _publication_member_projection(
-      collection_id,
+      (collection_id,),
       membership,
       property_prefix,
       projected_resolvers,
@@ -935,6 +1028,168 @@ class RelationRepository(Repository):
       (address, bytes.fromhex(digest))
       for address, digest in await self._session.execute(statement)
     )
+
+  async def retained_publications(
+    self, feed: str, revisions: dict[BlockID, PublicationRevision]
+  ) -> set[BlockID]:
+    snapshots = _PUBLICATION_SNAPSHOTS
+    statement = sqlalchemy.select(snapshots.c.source).where(
+      snapshots.c.feed == feed,
+      sqlalchemy.tuple_(snapshots.c.source, snapshots.c.scope, snapshots.c.revision).in_(
+        _publication_keys(revisions)
+      ),
+    )
+    return set(await self._session.scalars(statement))
+
+  async def retain_publications(
+    self, feed: PublicationFeed, revisions: dict[BlockID, PublicationRevision]
+  ) -> None:
+    """Record all missing baselines advertised by one discovery snapshot."""
+    retained = await self.retained_publications(feed.name, revisions)
+    missing = {source: rev for source, rev in revisions.items() if source not in retained}
+    if not missing:
+      return
+    if await self._capture_publications(feed, missing):
+      await self._prune_publications(feed.name, missing)
+    elif len(missing) > 1:
+      # One concurrently captured revision can abort the batch under repeatable
+      # read. Retry the other inserts independently within the same snapshot.
+      captured = {}
+      for source, revision in sorted(missing.items()):
+        if await self._capture_publications(feed, {source: revision}):
+          captured[source] = revision
+      if captured:
+        await self._prune_publications(feed.name, captured)
+
+  async def _capture_publications(
+    self, feed: PublicationFeed, revisions: dict[BlockID, PublicationRevision]
+  ) -> bool:
+    requested = sqlalchemy.values(
+      sqlalchemy.column("source", sqlalchemy.Integer),
+      sqlalchemy.column("scope", sqlalchemy.Text),
+      sqlalchemy.column("revision", sqlalchemy.Text),
+      name="requested_publications",
+    ).data(sorted(_publication_keys(revisions)))
+    members = feed._members(revisions.keys())
+    rows = sqlalchemy.select(
+      requested.c.source,
+      sqlalchemy.literal(feed.name),
+      requested.c.scope,
+      requested.c.revision,
+      sqlalchemy.func.coalesce(members.c.members, sqlalchemy.literal({}, type_=JSONB)),
+    ).outerjoin(members, members.c.collection_id == requested.c.source)
+    insert = pg_insert(_PUBLICATION_SNAPSHOTS).from_select(
+      ("source", "feed", "scope", "revision", "members"), rows
+    )
+    return await self._write_publication(insert.on_conflict_do_nothing())
+
+  async def _prune_publications(
+    self, feed: str, revisions: dict[BlockID, PublicationRevision]
+  ) -> None:
+    snapshots = _PUBLICATION_SNAPSHOTS
+    key = sqlalchemy.tuple_(snapshots.c.source, snapshots.c.scope, snapshots.c.revision)
+    ranked = (
+      sqlalchemy.select(
+        snapshots.c.source,
+        snapshots.c.scope,
+        snapshots.c.revision,
+        sqlalchemy.func.row_number()
+        .over(
+          partition_by=snapshots.c.source,
+          order_by=(
+            snapshots.c.captured_at.desc(),
+            snapshots.c.scope.desc(),
+            snapshots.c.revision.desc(),
+          ),
+        )
+        .label("position"),
+      )
+      .where(
+        snapshots.c.feed == feed,
+        snapshots.c.source.in_(tuple(revisions)),
+        key.not_in(_publication_keys(revisions)),
+      )
+      .subquery()
+    )
+    expired = sqlalchemy.select(ranked.c.source, ranked.c.scope, ranked.c.revision).where(
+      ranked.c.position >= _PUBLICATION_HISTORY_LIMIT
+    )
+    await self._write_publication(
+      sqlalchemy.delete(snapshots).where(snapshots.c.feed == feed, key.in_(expired))
+    )
+
+  async def _write_publication(self, statement: Executable) -> bool:
+    if self._publication_writer is None:
+      raise RuntimeError("Archiving a publication requires a graph unit of work")
+    return await self._publication_writer(statement)
+
+  async def sync_publication(
+    self,
+    collection_id: BlockID,
+    *,
+    feed: PublicationFeed,
+    current_revision: PublicationRevision,
+    previous_revision: str,
+  ) -> tuple[str, ...]:
+    """Retain and compare member revisions in the caller's repeatable-read transaction.
+
+    An empty previous revision requests the initial member listing.
+    """
+    snapshots = _PUBLICATION_SNAPSHOTS
+    revision = current_revision.revision
+    scope = (
+      snapshots.c.source == collection_id,
+      snapshots.c.feed == feed.name,
+      snapshots.c.scope == current_revision.scope,
+    )
+    requested = {revision}
+    if previous_revision:
+      requested.add(previous_revision)
+    known = set(
+      await self._session.scalars(
+        sqlalchemy.select(snapshots.c.revision).where(
+          *scope, snapshots.c.revision.in_(requested)
+        )
+      )
+    )
+    if (
+      previous_revision and previous_revision != revision and previous_revision not in known
+    ):
+      raise ValueError("Unknown publication revision")
+
+    def members_at(key: str):
+      return (
+        sqlalchemy.select(snapshots.c.members)
+        .where(*scope, snapshots.c.revision == key)
+        .scalar_subquery()
+      )
+
+    current = members_at(revision)
+    revisions = {collection_id: current_revision}
+    captured = False
+    if revision not in known:
+      captured = await self._capture_publications(feed, revisions)
+      if not captured:
+        # A concurrent request can insert the same revision after our read
+        # snapshot began. Continue with the state this request actually read.
+        live = feed._members((collection_id,))
+        current = sqlalchemy.func.coalesce(
+          sqlalchemy.select(live.c.members).scalar_subquery(),
+          sqlalchemy.literal({}, type_=JSONB),
+        )
+    changed = ()
+    if previous_revision != revision:
+      previous = (
+        members_at(previous_revision)
+        if previous_revision
+        else sqlalchemy.literal({}, type_=JSONB)
+      )
+      changed = tuple(await self._session.scalars(_publication_changes(current, previous)))
+    if captured:
+      # Diff before pruning: the oldest retained revision can be this client's
+      # baseline. Keep the one we are about to advertise.
+      await self._prune_publications(feed.name, revisions)
+    return changed
 
   async def publication_member_revisions(  # noqa: PLR0913
     self,
@@ -948,7 +1203,7 @@ class RelationRepository(Repository):
   ) -> tuple[tuple[str | None, datetime, str | None], ...]:
     """Return member addresses, timestamps and revisions visible to the DB snapshot."""
     members = _publication_member_projection(
-      collection_id,
+      (collection_id,),
       membership,
       property_prefix,
       projected_resolvers,

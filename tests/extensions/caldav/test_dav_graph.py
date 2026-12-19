@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Barrier
 from typing import Any
 from uuid import uuid4
@@ -46,24 +47,24 @@ def calendar(summary="InKCre 测试"):
       "PRODID:-//InKCre//DAV integration//EN",
       "BEGIN:VEVENT",
       "UID:inkcre-roundtrip",
-      "DTSTAMP:20261020T000000Z",
       "DTSTART:20261020T010000Z",
       "DTEND:20261020T020000Z",
+      "DTSTAMP:20261020T000000Z",
       "RRULE:FREQ=DAILY;COUNT=3",
       f"SUMMARY:{summary}",
-      "X-INKCRE-TEST:preserved",
       "BEGIN:VALARM",
       "ACTION:DISPLAY",
-      "TRIGGER:-PT15M",
       "DESCRIPTION:提醒",
+      "TRIGGER:-PT15M",
       "END:VALARM",
+      "X-INKCRE-TEST:preserved",
       "END:VEVENT",
       "BEGIN:VEVENT",
       "UID:inkcre-roundtrip",
-      "DTSTAMP:20261020T000000Z",
       "RECURRENCE-ID:20261021T010000Z",
       "DTSTART:20261021T030000Z",
       "DTEND:20261021T040000Z",
+      "DTSTAMP:20261020T000000Z",
       "SUMMARY:单次例外",
       "END:VEVENT",
       "END:VCALENDAR",
@@ -79,7 +80,8 @@ def create_calendar(client):
   return path
 
 
-def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch):
+@pytest.mark.parametrize("line_ending", ("\r\n", "\n"), ids=("exact", "transformed"))
+def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch, line_ending):
   from extensions.caldav import sync_observation
 
   events = []
@@ -87,37 +89,55 @@ def test_sync_observation_correlates_real_write_and_multiget(dav, monkeypatch):
   monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
   path = create_calendar(dav)
   resource = path + "roundtrip.ics"
-  created = dav.put(
-    resource,
-    content=calendar("initial title"),
-    headers={"If-None-Match": "*", "User-Agent": "dataaccessd/1.0"},
-  )
-  assert created.status_code == 201
-  updated = dav.put(
-    resource,
-    content=calendar("new title"),
-    headers={"If-Match": created.headers["etag"], "User-Agent": "dataaccessd/1.0"},
-  )
-  assert updated.status_code == 204
-  report = dav.request(
-    "REPORT",
-    path,
-    headers={"Depth": "1", "User-Agent": "DAVx5/test", "Accept-Encoding": "gzip"},
-    content=(
-      '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
-      f"<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{resource}</D:href>"
-      "</C:calendar-multiget>"
-    ),
-  )
-  assert report.status_code == 207
-  assert "new title" in report.text
-  _, write, read = events
-  assert write["inkcre.caldav.client"] == "apple-dav"
-  assert write["inkcre.caldav.if_match"] == created.headers["etag"].strip('"')
-  assert read["inkcre.caldav.client"] == "davx5"
-  assert read["inkcre.caldav.delivered_versions"] == [
-    f"{write['inkcre.caldav.path_key']}:{write['inkcre.caldav.version']}"
-  ]
+  apple = {"User-Agent": "dataaccessd/1.0"}
+  exact = line_ending == "\r\n"
+  try:
+    initial = calendar("initial title")
+    created = dav.put(
+      resource,
+      content=initial.replace("\r\n", line_ending),
+      headers={**apple, "If-None-Match": "*"},
+    )
+    assert created.status_code == 201
+    stored = dav.get(resource)
+    assert stored.content == initial.encode()
+    tag = stored.headers["etag"]
+    assert created.headers.get("etag") == (tag if exact else None)
+
+    amended = calendar("new title")
+    updated = dav.put(
+      resource,
+      content=amended.replace("\r\n", line_ending),
+      headers={**apple, "If-Match": tag},
+    )
+    version = sha256(amended.encode()).hexdigest()
+    assert updated.status_code == 204
+    assert updated.headers.get("etag") == (f'"{version}"' if exact else None)
+    report = dav.request(
+      "REPORT",
+      path,
+      headers={"Depth": "1", "User-Agent": "DAVx5/test", "Accept-Encoding": "gzip"},
+      content=(
+        '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+        f"<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{resource}</D:href>"
+        "</C:calendar-multiget>"
+      ),
+    )
+    assert report.status_code == 207
+    assert "new title" in report.text
+    create, _, write, read = events
+    assert create["inkcre.caldav.put.etag_returned"] is exact
+    assert create["inkcre.caldav.version"] == tag.strip('"')
+    assert write["inkcre.caldav.client"] == "apple-dav"
+    assert write["inkcre.caldav.if_match"] == tag.strip('"')
+    assert write["inkcre.caldav.put.etag_returned"] is exact
+    assert write["inkcre.caldav.version"] == version
+    assert read["inkcre.caldav.client"] == "davx5"
+    assert read["inkcre.caldav.delivered_versions"] == [
+      f"{write['inkcre.caldav.path_key']}:{write['inkcre.caldav.version']}"
+    ]
+  finally:
+    dav.delete(path)
 
 
 def collection_token(dav, path):
@@ -129,17 +149,73 @@ def collection_token(dav, path):
   return token
 
 
-def sync_report(dav, path, token=""):
-  return dav.request(
-    "REPORT",
-    path,
-    content=(
-      '<D:sync-collection xmlns:D="DAV:">'
-      f"<D:sync-token>{token}</D:sync-token>"
-      "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
-      "</D:sync-collection>"
-    ),
+def sync_request(token=""):
+  return (
+    '<D:sync-collection xmlns:D="DAV:">'
+    f"<D:sync-token>{token}</D:sync-token>"
+    "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+    "</D:sync-collection>"
   )
+
+
+def sync_report(dav, path, token=""):
+  return dav.request("REPORT", path, content=sync_request(token))
+
+
+def test_sync_across_independent_dav_applications(dav):
+  from fastapi import APIRouter, FastAPI
+  from httpx import ASGITransport, AsyncClient
+
+  from app.core import CORE, CoreMiddleware
+  from extensions.caldav.protocol import register_protocol
+
+  peer = FastAPI()
+  peer.add_middleware(CoreMiddleware, core=CORE)
+  router = APIRouter(prefix="/caldav")
+  register_protocol(router)
+  peer.include_router(router)
+  path = create_calendar(dav)
+  created_href, deleted_href = path + "new.ics", path + "delete.ics"
+
+  def create(href):
+    text = calendar().replace("UID:inkcre-roundtrip", f"UID:{uuid4().hex}")
+    response = dav.put(href, content=text, headers={"If-None-Match": "*"})
+    assert response.status_code == 201, response.text
+    return response.headers["etag"]
+
+  async def report_on_peer(token):
+    async with AsyncClient(
+      transport=ASGITransport(app=peer),
+      base_url="http://testserver",
+      auth=("inkcre", PASSWORD),
+    ) as client:
+      return await client.request("REPORT", path, content=sync_request(token))
+
+  try:
+    create(path + "unchanged.ics")
+    deleted = create(deleted_href)
+    original = collection_token(dav, path)
+    assert dav.delete(deleted_href, headers={"If-Match": deleted}).is_success
+    created = create(created_href)
+    assert dav.portal is not None
+    response = dav.portal.call(report_on_peer, original)
+    assert response.status_code == 207, response.text
+    document = ET.fromstring(response.content)
+    current = document.findtext("{DAV:}sync-token")
+    assert current and current != original
+    members = {
+      node.findtext("{DAV:}href"): node for node in document.findall("{DAV:}response")
+    }
+    assert set(members) == {created_href, deleted_href}
+    assert members[created_href].findtext(".//{DAV:}getetag") == created
+    assert "404" in (members[deleted_href].findtext("{DAV:}status") or "")
+
+    assert dav.delete(created_href, headers={"If-Match": created}).is_success
+    response = sync_report(dav, path, current)
+    assert response.status_code == 207, response.text
+    assert ET.fromstring(response.content).findtext(".//{DAV:}href") == created_href
+  finally:
+    dav.delete(path)
 
 
 def test_sync_follows_external_property_edit_and_preserves_prior_tokens(dav):
@@ -194,16 +270,87 @@ def test_sync_follows_external_property_edit_and_preserves_prior_tokens(dav):
     dav.delete(path)
 
 
+def test_sync_token_stays_scoped_to_the_original_collection_path(dav):
+  from sqlmodel import col, select
+
+  from extensions.caldav.schema import COLLECTION, CollectionContent
+  from inkcre_core.schemas.info_base.block import BlockModel
+  from tests.database import TestSession
+
+  path = create_calendar(dav)
+  renamed = f"/caldav/inkcre/{uuid4().hex}/"
+  try:
+    created = dav.put(
+      path + "event.ics", content=calendar(), headers={"If-None-Match": "*"}
+    )
+    assert created.status_code == 201, created.text
+    old = collection_token(dav, path)
+    with TestSession() as session, session.begin():
+      row = session.exec(
+        select(BlockModel).where(
+          BlockModel.resolver == COLLECTION,
+          col(BlockModel.content).contains(path.removeprefix("/caldav/").rstrip("/")),
+        )
+      ).one()
+      value = CollectionContent.model_validate_json(row.content)
+      value.path = renamed.removeprefix("/caldav/").rstrip("/")
+      row.content = value.model_dump_json()
+      session.add(row)
+
+    stale = sync_report(dav, renamed, old)
+    assert stale.status_code == 403 and "valid-sync-token" in stale.text
+    initial = sync_report(dav, renamed)
+    assert initial.status_code == 207, initial.text
+    assert ET.fromstring(initial.content).findtext(".//{DAV:}href") == renamed + "event.ics"
+  finally:
+    dav.delete(renamed)
+    dav.delete(path)
+
+
+def test_sync_concurrent_capture_keeps_both_reports_consistent(dav, monkeypatch):
+  import anyio
+
+  from inkcre_core.persistence.info_base.repository import RelationRepository
+
+  path = create_calendar(dav)
+  resource = path + "new.ics"
+  barrier = Barrier(2, timeout=10)
+  capture = RelationRepository._capture_publications
+  captures = []
+
+  async def race(self, feed, revisions):
+    await anyio.to_thread.run_sync(barrier.wait)
+    captured = await capture(self, feed, revisions)
+    captures.append(captured)
+    return captured
+
+  try:
+    old = collection_token(dav, path)
+    created = dav.put(resource, content=calendar(), headers={"If-None-Match": "*"})
+    assert created.status_code == 201, created.text
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+      patch.setattr(RelationRepository, "_capture_publications", race)
+      responses = [pool.submit(sync_report, dav, path, old) for _ in range(2)]
+      first, second = [response.result(15) for response in responses]
+    assert sorted(captures) == [False, True]
+    assert first.status_code == second.status_code == 207
+    assert first.content == second.content
+    document = ET.fromstring(first.content)
+    assert document.findtext(".//{DAV:}href") == resource
+    current = document.findtext("{DAV:}sync-token")
+    assert current and current != old
+    assert dav.delete(resource, headers={"If-Match": created.headers["etag"]}).is_success
+    response = sync_report(dav, path, current)
+    assert response.status_code == 207, response.text
+    assert ET.fromstring(response.content).findtext(".//{DAV:}href") == resource
+  finally:
+    dav.delete(path)
+
+
 def test_sync_with_evicted_history_requests_new_baseline(dav, monkeypatch):
-  from extensions.caldav.storage import DAVCollection
+  from inkcre_core.persistence.info_base import repository
 
-  original = DAVCollection.sync
-
-  def small_history(self, old_token=""):
-    self.sync_history.max_entries = 1
-    return original(self, old_token)
-
-  monkeypatch.setattr(DAVCollection, "sync", small_history)
+  monkeypatch.setattr(repository, "_PUBLICATION_HISTORY_LIMIT", 1)
   path, other = create_calendar(dav), create_calendar(dav)
   resource = path + "new.ics"
   try:
@@ -222,7 +369,7 @@ def test_sync_with_evicted_history_requests_new_baseline(dav, monkeypatch):
     assert document.findtext(".//{DAV:}href") == resource
     assert document.findtext(".//{DAV:}getetag") == put.headers["etag"]
 
-    collection_token(dav, other)  # Evict even the current token for the test path.
+    collection_token(dav, other)  # Other collections have independent history.
     same = sync_report(dav, path, current_token)
     assert same.status_code == 207, same.text
     assert not ET.fromstring(same.content).findall("{DAV:}response")
@@ -249,8 +396,12 @@ def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypa
     "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>"
   )
   digests = []
+  retained = []
+  captured = []
   load_resources = DAVGraph._load_resources
   publication_digests = RelationRepository.publication_digests
+  retained_publications = RelationRepository.retained_publications
+  capture_publications = RelationRepository._capture_publications
 
   async def skip_resource_loading(self, objects, *, lock):
     assert not tuple(objects), (
@@ -261,6 +412,14 @@ def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypa
   async def count_digests(self, collection_ids, **options):
     digests.append(set(collection_ids))
     return await publication_digests(self, collection_ids, **options)
+
+  async def count_retained(self, feed, revisions):
+    retained.append(revisions)
+    return await retained_publications(self, feed, revisions)
+
+  async def count_capture(self, feed, revisions):
+    captured.append(revisions)
+    return await capture_publications(self, feed, revisions)
 
   try:
     expected = {}
@@ -274,6 +433,8 @@ def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypa
     with monkeypatch.context() as patch:
       patch.setattr(DAVGraph, "_load_resources", skip_resource_loading)
       patch.setattr(RelationRepository, "publication_digests", count_digests)
+      patch.setattr(RelationRepository, "retained_publications", count_retained)
+      patch.setattr(RelationRepository, "_capture_publications", count_capture)
       response = dav.request(
         "PROPFIND", "/caldav/inkcre/", content=request, headers={"Depth": "1"}
       )
@@ -283,6 +444,14 @@ def test_collection_discovery_and_empty_sync_skip_resource_loading(dav, monkeypa
         for node in ET.fromstring(response.content).findall("{DAV:}response")
       }
       assert len(digests) == 1 and len(digests[0]) >= len(paths)
+      assert len(retained) == 1 and len(retained[0]) >= len(paths)
+      assert len(captured) == 1 and len(captured[0]) >= len(paths)
+      repeated = dav.request(
+        "PROPFIND", "/caldav/inkcre/", content=request, headers={"Depth": "1"}
+      )
+      assert repeated.content == response.content
+      assert len(retained) == 2 and retained[0] == retained[1]
+      assert len(captured) == 1
       tokens = []
       markers = {}
       for path in paths:
@@ -421,7 +590,9 @@ def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
     for href in ("plain.ics", "linked.ics"):
       text = calendar().replace("UID:inkcre-roundtrip", f"UID:{href}")
       if href == "linked.ics":
-        text = text.replace("X-INKCRE-TEST:preserved", f"URL:{url}")
+        text = text.replace("X-INKCRE-TEST:preserved\r\n", "").replace(
+          "BEGIN:VALARM", f"URL:{url}\r\nBEGIN:VALARM"
+        )
       response = dav.put(path + href, content=text, headers={"If-None-Match": "*"})
       assert response.status_code == 201, response.text
       expected[path + href] = response.headers["etag"]

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from functools import partial
+import re
 import threading
 from typing import overload
 from uuid import uuid4
@@ -14,9 +15,9 @@ from radicale import item as dav_item
 from radicale import storage
 from radicale.item import filter as dav_filter
 
-from .graph import DAVGraph, dav_transaction
+from .graph import DAVGraph, SYNC_PREFIX, dav_transaction
 from .codec import CALENDAR_COMPONENTS, normalize, task_payload
-from .read_cache import DAVText, DAVTextCache, ReadCache, SyncHistory
+from .read_cache import DAVText, DAVTextCache
 from .schema import (
   CALENDAR,
   CONTACT,
@@ -73,7 +74,6 @@ class DAVCollection(storage.BaseCollection):
   def __init__(self, store: "Storage", value: Collection):
     self.graph = store.graph
     self.exports = store.exports
-    self.sync_history = store.sync_history
     self.item_texts = store.item_texts
     self.value = value
 
@@ -217,30 +217,20 @@ class DAVCollection(storage.BaseCollection):
       if path == self.path or path.startswith(self.path + "/"):
         del self.graph.collections[path]
 
-  def sync(self, old_token: str = "") -> tuple[str, Iterable[str]]:
-    assert self.value.block_id is not None
-    scope = (self.value.block_id, self.path)
-    token = "https://inkcre.dev/caldav/sync/v2/" + self.etag.strip('"')
-    previous = None
-    if old_token and old_token != token:
-      previous = self.sync_history.get((*scope, old_token))
-      if previous is None:
-        raise ValueError("DAV sync token expired")
-
-    # PROPFIND advertises the same token as REPORT. Record its baseline in the
-    # request's read snapshot even when the caller only wants the token.
-    key = (*scope, token)
-    current = self.sync_history.get(key)
-    if current is None:
-      current = anyio.from_thread.run(self.graph.member_fingerprints, self.value)
-      self.sync_history.remember(key, current)
-
-    if previous is not None:
-      changed = current.keys() | previous.keys()
-      return token, sorted(
-        href for href in changed if current.get(href) != previous.get(href)
-      )
-    return token, () if old_token else current
+  def sync(self, old_token: str | None = None) -> tuple[str, Iterable[str]]:
+    revision = self.etag.strip('"')
+    previous = old_token
+    if old_token:
+      if not old_token.startswith(SYNC_PREFIX):
+        raise ValueError("Invalid DAV sync token")
+      previous = old_token[len(SYNC_PREFIX) :]
+      if re.fullmatch("[0-9a-f]{64}", previous) is None:
+        raise ValueError("Invalid DAV sync token")
+    # Radicale omits the argument for PROPFIND and passes "" for initial REPORT.
+    changed = anyio.from_thread.run(
+      self.graph.sync_publication, self.value, revision, previous
+    )
+    return SYNC_PREFIX + revision, changed
 
 
 class Storage(storage.BaseStorage):
@@ -250,9 +240,8 @@ class Storage(storage.BaseStorage):
   def __init__(self, configuration):
     super().__init__(configuration)
     self._local = threading.local()
-    self.sync_history: SyncHistory = ReadCache(max_bytes=16 * 1024 * 1024, max_entries=128)
-    self.exports: DAVTextCache = ReadCache(max_bytes=8 * 1024 * 1024, max_entries=128)
-    self.item_texts: DAVTextCache = ReadCache(max_bytes=16 * 1024 * 1024, max_entries=8192)
+    self.exports = DAVTextCache(max_bytes=8 * 1024 * 1024, max_entries=128)
+    self.item_texts = DAVTextCache(max_bytes=16 * 1024 * 1024, max_entries=8192)
 
   @property
   def graph(self) -> DAVGraph:

@@ -2,7 +2,6 @@ import base64
 import binascii
 from datetime import UTC, datetime
 from functools import partial
-from hashlib import sha256
 import io
 import json
 import re
@@ -290,14 +289,14 @@ def register_protocol(router: APIRouter) -> None:
           headers={"Cache-Control": "no-store"},
         )
       if (
-        request.method == "PUT"
-        and response.status_code == 204
-        and (etag := response.headers.get("etag")) is not None
-        and etag == request.headers.get("if-match")
-        and etag != f'"{sha256(body).hexdigest()}"'
+        state is not None
+        and state.stored is not None
+        and response.status_code in (201, 204)
+        and state.stored.encode() != body
       ):
-        # A no-op PUT may keep a representation different from the submitted body.
+        # A PUT validator can identify the submitted bytes only if stored unchanged.
         del response.headers["etag"]
+        del response.headers["last-modified"]
       observe_exchange(
         request,
         dav_path,

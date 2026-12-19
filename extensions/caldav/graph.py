@@ -14,6 +14,10 @@ from app.business.info_base.storage.postgresql import PostgreSQLBinaryStorage
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
+from inkcre_core.persistence.info_base.repository import (
+  PublicationFeed,
+  PublicationRevision,
+)
 from inkcre_core.schemas.info_base.query import BlockQueryFilters, ResolverEquality
 from .codec import PropertyValue, compose, extract, resource_uid
 from .read_cache import DAVText, DAVTextCache
@@ -37,6 +41,15 @@ from .schema import (
 COLLECTION_RESOLVERS = (COLLECTION, LEGACY_COLLECTION)
 LEGACY_RESOURCES = (LEGACY_CALENDAR, LEGACY_CONTACT)
 RESOURCE_RESOLVERS = (CALENDAR, CONTACT, *LEGACY_RESOURCES)
+SYNC_PREFIX = "https://inkcre.dev/caldav/sync/v2/"
+SYNC_FEED = PublicationFeed(
+  name=SYNC_PREFIX,
+  membership=MEMBER,
+  property_prefix=PROPERTY_PREFIX,
+  projected_resolvers=(CALENDAR, CONTACT),
+  ignored_content_keys=("nextcloud",),
+  member_field=(RESOURCE_RESOLVERS, "href"),
+)
 
 
 @dataclass
@@ -57,6 +70,18 @@ def _reference_counts(properties: Iterable[PropertyValue]):
     for field in properties
     if field.link.representation == "reference"
   )
+
+
+def _collection_fingerprint(collection: Collection, digest: str) -> str:
+  content = collection.content
+  payload = (collection.block_id, content.path, content.props, digest)
+  encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+  return sha256(encoded).hexdigest()
+
+
+def _publication_revision(collection: Collection, revision: str) -> PublicationRevision:
+  scope = sha256(collection.content.path.encode()).hexdigest()
+  return PublicationRevision(scope, revision)
 
 
 def resource_text(block: BlockModel) -> str:
@@ -104,6 +129,7 @@ class DAVGraph:
     self._known_paths: set[str] = set()
     self._complete_members: set[int] = set()
     self._publication_digests: dict[int, str] = {}
+    self._checked_publications: set[int] = set()
     self._member_updates: dict[int, datetime | None] = {}
     self._owners: dict[int, int] = {}
     self._put_path: str | None = None
@@ -406,27 +432,36 @@ class DAVGraph:
           ignored_content_keys=("nextcloud",),
         )
       )
-    content = collection.content
-    payload = (block_id, content.path, content.props, digests[block_id])
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return sha256(encoded).hexdigest()
+    return _collection_fingerprint(collection, digests[block_id])
 
-  async def member_fingerprints(self, collection: Collection) -> dict[str, bytes]:
-    assert collection.block_id is not None
-    rows = await self.uow.relations.publication_member_digests(
-      collection.block_id,
-      membership=MEMBER,
-      property_prefix=PROPERTY_PREFIX,
-      projected_resolvers=(CALENDAR, CONTACT),
-      ignored_content_keys=("nextcloud",),
-      member_field=(RESOURCE_RESOLVERS, "href"),
+  async def sync_publication(
+    self, collection: Collection, revision: str, previous_revision: str | None
+  ) -> tuple[str, ...]:
+    block_id = collection.block_id
+    assert block_id is not None
+    if previous_revision is None:
+      if block_id not in self._checked_publications:
+        siblings = self._sibling_ids(collection, self._checked_publications)
+        # Depth-1 discovery already fingerprints sibling collections as a batch.
+        revisions = {
+          cid: _publication_revision(
+            candidate,
+            _collection_fingerprint(candidate, self._publication_digests[cid]),
+          )
+          for candidate in self.collections.values()
+          if (cid := candidate.block_id) is not None
+          and cid in siblings
+          and cid in self._publication_digests
+        }
+        await self.uow.relations.retain_publications(SYNC_FEED, revisions)
+        self._checked_publications.update(revisions)
+      return ()
+    return await self.uow.relations.sync_publication(
+      block_id,
+      feed=SYNC_FEED,
+      current_revision=_publication_revision(collection, revision),
+      previous_revision=previous_revision,
     )
-    fingerprints = {}
-    for href, digest in rows:
-      if href is None or href in fingerprints:
-        raise RuntimeError("DAV published resources must have one member per href")
-      fingerprints[href] = digest
-    return fingerprints
 
   async def save(self) -> None:
     if self.put_resource is not None:
