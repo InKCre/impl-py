@@ -9,6 +9,7 @@ import uuid
 import pytest
 import sqlalchemy
 from sqlalchemy import event, exc
+from sqlmodel import col
 
 from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from tests.database import TestSession
@@ -94,6 +95,18 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
     registered_again = async_runner.run(PeerManager.register_self())
     assert registered_again.name == "Human name"
     assert registered_again.application_version == APPLICATION_VERSION
+
+    version = (
+      sqlalchemy.select(sqlalchemy.column("ctid"))
+      .select_from(PeerModel)
+      .where(col(PeerModel.id) == local)
+    )
+    with TestSession() as db:
+      before = db.scalar(version)
+      unchanged = async_runner.run(PeerManager.register_self())
+      assert db.scalar(version) == before
+      assert unchanged.name == "Human name"
+      assert unchanged.config == registered_again.config
 
     published = async_runner.run(PeerManager.publish_self())
     assert published.capabilities == [

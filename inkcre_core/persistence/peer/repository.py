@@ -5,7 +5,7 @@ import sqlalchemy
 from sqlalchemy.dialects.postgresql import JSONB, insert
 import sqlmodel
 
-from inkcre_core.persistence.repository import Repository
+from inkcre_core.persistence.repository import Repository, publish_by_id
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import PeerModel, PeerRef
@@ -38,14 +38,12 @@ class PeerRepository(Repository):
       config_schema=schema,
       capabilities=[],
     )
-    statement = statement.on_conflict_do_update(
-      index_elements=["id"],
-      set_={
-        "application_version": statement.excluded.application_version,
-        "config_schema": statement.excluded.config_schema,
-      },
-    ).returning(PeerModel)
-    return (await self._session.scalars(statement)).one()
+    publish = publish_by_id(statement, "application_version", "config_schema")
+    changed = await self._session.scalar(publish.returning(PeerModel))
+    # An unchanged conflict stays locked but has no RETURNING row.
+    return (
+      changed if changed is not None else await self._session.get_one(PeerModel, peer_id)
+    )
 
   async def get(self, peer_id: PeerRef, *, for_update: bool = False) -> PeerModel | None:
     statement = sqlmodel.select(PeerModel).where(PeerModel.id == peer_id)

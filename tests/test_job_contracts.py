@@ -2,11 +2,13 @@ import uuid
 
 import pydantic
 import pytest
-from sqlmodel import select
+from sqlalchemy import column
+from sqlmodel import col, select
 
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.database_contract.jobs import BUILTINS
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
+from inkcre_core.persistence.job.repository import JobRepository
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 from tests.database import TestSession
 
@@ -22,6 +24,41 @@ def test_serving_peer_binds_every_builtin_to_its_catalog_model():
     assert handler.parameters_model.model_json_schema() == profile.parameters_schema
     assert handler.description == profile.description
     assert handler.default_timeout_seconds == profile.default_timeout_seconds
+
+
+@pytest.mark.database
+def test_catalog_sync_only_rewrites_changed_rows(async_runner, application_core_scope):
+  async def scenario():
+    async with application_core_scope.sessions() as session:
+      jobs = JobRepository(session)
+      rows = [
+        dict(
+          id=f"test.{uuid.uuid4().hex}",
+          description="Test",
+          parameters_schema={"type": "object", "properties": {}},
+          default_timeout_seconds=37,
+        )
+        for _ in range(2)
+      ]
+      # PostgreSQL assigns a new ctid even to an UPDATE with identical values.
+      versions = (
+        select(column("ctid"))
+        .select_from(JobTypeModel)
+        .where(col(JobTypeModel.id).in_([row["id"] for row in rows]))
+        .order_by(col(JobTypeModel.id))
+      )
+      await jobs.sync_types(rows)
+      before = (await session.scalars(versions)).all()
+      await jobs.sync_types(
+        [{**row, "parameters_schema": {"properties": {}, "type": "object"}} for row in rows]
+      )
+      assert (await session.scalars(versions)).all() == before
+      await jobs.sync_types([rows[0], {**rows[1], "default_timeout_seconds": 45}])
+      assert len(set(before) & set(await session.scalars(versions))) == 1
+      changed = await jobs.get_type(rows[1]["id"])
+      assert changed is not None and changed.default_timeout_seconds == 45
+
+  async_runner.run(scenario())
 
 
 @pytest.mark.database

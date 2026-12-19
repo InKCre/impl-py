@@ -1,10 +1,21 @@
 from collections.abc import Callable, Mapping, Sequence
 import datetime
 
-from sqlalchemy import Select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Select, or_
+from sqlalchemy.dialects.postgresql import Insert, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
+
+
+def publish_by_id(statement: Insert, *columns: str) -> Insert:
+  """Only rewrite rows whose publisher-owned fields changed."""
+  updates = {name: statement.excluded[name] for name in columns}
+  table = statement.table.c
+  return statement.on_conflict_do_update(
+    index_elements=["id"],
+    set_=updates,
+    where=or_(*(table[key].is_distinct_from(value) for key, value in updates.items())),
+  )
 
 
 class Repository:
@@ -69,10 +80,4 @@ class Repository:
     """Publish definitions by id, updating only the fields owned by the publisher."""
     if not rows:
       return
-    statement = insert(model).values(rows)
-    await self._session.execute(
-      statement.on_conflict_do_update(
-        index_elements=["id"],
-        set_={name: statement.excluded[name] for name in columns},
-      )
-    )
+    await self._session.execute(publish_by_id(insert(model).values(rows), *columns))
