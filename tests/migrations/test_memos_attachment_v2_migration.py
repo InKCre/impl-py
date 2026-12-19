@@ -1,6 +1,6 @@
 """Memos migration round trips in their own historical PostgreSQL database."""
 
-from tests.database import read_block, read_relations
+from tests.database import read_relations
 
 
 import asyncio
@@ -29,6 +29,33 @@ V1 = "extensions.memos.attachment.v1"
 V2 = "extensions.memos.attachment.v2"
 ATTACHMENT_REVISION = "e1f4a5b6c7d8"
 PREVIOUS_REVISION = "d0e3f4a5b6c7"
+
+
+_HISTORICAL_BLOCKS = sqlalchemy.Table(
+  "blocks",
+  sqlalchemy.MetaData(),
+  sqlalchemy.Column("id", sqlalchemy.Integer, primary_key=True),
+  sqlalchemy.Column("resolver", sqlalchemy.Text),
+  sqlalchemy.Column("content", sqlalchemy.Text),
+  sqlalchemy.Column("storage", sqlalchemy.Integer),
+  sqlalchemy.Column("created_at", sqlalchemy.DateTime(timezone=True)),
+  sqlalchemy.Column("updated_at", sqlalchemy.DateTime(timezone=True)),
+  schema="inkcre",
+)
+
+
+def _insert_historical_block(db, resolver, content, storage=None) -> int:
+  return db.execute(
+    _HISTORICAL_BLOCKS.insert()
+    .values(resolver=resolver, content=content, storage=storage)
+    .returning(_HISTORICAL_BLOCKS.c.id)
+  ).scalar_one()
+
+
+def _read_historical_block(block_id, db):
+  return db.execute(
+    _HISTORICAL_BLOCKS.select().where(_HISTORICAL_BLOCKS.c.id == block_id)
+  ).one_or_none()
 
 
 @pytest.fixture
@@ -70,9 +97,7 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
     blob = StorageBlobModel(data=b"migration bytes")
     db_session.add(blob)
     db_session.flush()
-    memo = BlockModel(resolver="extensions.memos.memo.v1", content="{}")
-    db_session.add(memo)
-    db_session.flush()
+    memo_id = _insert_historical_block(db_session, "extensions.memos.memo.v1", "{}")
     canonical_v1 = {
       "filename": "migration.png",
       "media_type": "image/png",
@@ -80,29 +105,21 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
       "created_at": "2026-08-01T08:00:00Z",
       "blob_id": str(blob.id),
     }
-    attachment = BlockModel(
-      resolver=V1,
-      storage=-4,
-      content=json.dumps(canonical_v1, separators=(",", ":")),
+    attachment_id = _insert_historical_block(
+      db_session, V1, json.dumps(canonical_v1, separators=(",", ":")), -4
     )
-    db_session.add(attachment)
-    db_session.flush()
-    assert memo.id is not None and attachment.id is not None
     relation = RelationModel(
-      from_=memo.id,
-      to_=attachment.id,
+      from_=memo_id,
+      to_=attachment_id,
       content="attachment:0",
     )
     db_session.add(relation)
     db_session.commit()
-    attachment_id = attachment.id
-    memo_id = memo.id
     blob_id = blob.id
 
   command.upgrade(config, ATTACHMENT_REVISION)
-  Extension._init_resolvers()
   with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
-    metadata = read_block(attachment_id, db_session)
+    metadata = _read_historical_block(attachment_id, db_session)
     assert metadata is not None
     assert metadata.resolver == V2
     assert metadata.storage is None
@@ -117,7 +134,7 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
     )
     assert len(content_relations) == 1
     semantic_id = content_relations[0].to_
-    semantic = read_block(semantic_id, db_session)
+    semantic = _read_historical_block(semantic_id, db_session)
     assert semantic is not None
     assert semantic.resolver == "core.image.v1"
     assert semantic.storage == -4
@@ -130,20 +147,17 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
       db_session=db_session,
     )
     assert [(item.from_, item.to_) for item in owner] == [(memo_id, attachment_id)]
-  assert asyncio.run(
-    AttachmentApplicationService.download(attachment_id, "migration.png")
-  ) == ("image/png", b"migration bytes")
 
   command.downgrade(config, PREVIOUS_REVISION)
   with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
-    metadata = read_block(attachment_id, db_session)
+    metadata = _read_historical_block(attachment_id, db_session)
     assert metadata is not None
     assert metadata.resolver == V1
     assert metadata.storage == -4
     restored = json.loads(metadata.content)
     assert restored["blob_id"] == str(blob_id)
     assert db_session.get(StorageBlobModel, blob_id).data == b"migration bytes"  # type: ignore[union-attr]
-    assert read_block(semantic_id, db_session) is None
+    assert _read_historical_block(semantic_id, db_session) is None
     assert (
       read_relations(
         attachment_id,
@@ -163,6 +177,17 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
     )
     assert [(item.from_, item.to_) for item in owner] == [(memo_id, attachment_id)]
 
+  command.upgrade(config, "head")
+  with sqlmodel.Session(engine) as db_session:
+    for block_id in (memo_id, attachment_id):
+      block = db_session.get(BlockModel, block_id)
+      assert block is not None and block.file_metadata is None
+
+  Extension._init_resolvers()
+  assert asyncio.run(
+    AttachmentApplicationService.download(attachment_id, "migration.png")
+  ) == ("image/png", b"migration bytes")
+
 
 def test_failed_downgrade_preserves_shared_semantic_content(attachment_database):
   config, engine = attachment_database
@@ -171,37 +196,32 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
     blob = StorageBlobModel(data=b"shared")
     db_session.add(blob)
     db_session.flush()
-    semantic = BlockModel(
-      resolver="core.file.v1",
-      storage=-4,
-      content=PostgreSQLBlobPointer(blob_id=blob.id).model_dump_json(),
+    semantic_id = _insert_historical_block(
+      db_session,
+      "core.file.v1",
+      PostgreSQLBlobPointer(blob_id=blob.id).model_dump_json(),
+      -4,
     )
-    db_session.add(semantic)
-    db_session.flush()
     canonical = CanonicalAttachment(
       filename="shared.bin",
       media_type="application/octet-stream",
       size=6,
       created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
     )
-    metadata = [
-      BlockModel(resolver=V2, content=canonical.to_block_content()),
-      BlockModel(resolver=V2, content=canonical.to_block_content()),
-    ]
-    db_session.add_all(metadata)
-    db_session.flush()
-    assert semantic.id is not None and all(item.id is not None for item in metadata)
-    for item in metadata:
-      db_session.add(RelationModel(from_=item.id, to_=semantic.id, content="content"))
+    metadata_ids = tuple(
+      _insert_historical_block(db_session, V2, canonical.to_block_content())
+      for _ in range(2)
+    )
+    for metadata_id in metadata_ids:
+      db_session.add(RelationModel(from_=metadata_id, to_=semantic_id, content="content"))
     db_session.commit()
-    metadata_ids = tuple(item.id for item in metadata if item.id is not None)
 
   with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     original_blocks = []
-    for block_id in (semantic.id, *metadata_ids):
-      block = db_session.get(BlockModel, block_id)
+    for block_id in (semantic_id, *metadata_ids):
+      block = _read_historical_block(block_id, db_session)
       assert block is not None
-      original_blocks.append(block.model_dump())
+      original_blocks.append(block)
     original_relations = [
       relation.model_dump()
       for relation in db_session.exec(
@@ -218,11 +238,9 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
 
   with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
     for block_id, original in zip(
-      (semantic.id, *metadata_ids), original_blocks, strict=True
+      (semantic_id, *metadata_ids), original_blocks, strict=True
     ):
-      block = db_session.get(BlockModel, block_id)
-      assert block is not None
-      assert block.model_dump() == original
+      assert _read_historical_block(block_id, db_session) == original
     assert [
       relation.model_dump()
       for relation in db_session.exec(

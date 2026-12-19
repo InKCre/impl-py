@@ -5,12 +5,13 @@ from sqlalchemy.exc import NoResultFound
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.storage import StorageManager, WritableStorage
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.business.info_base.storage.external import ExternalWritableStorage
 from libs.obsrv.main import get_logger
 
 from .graph import (
+  ATTACHMENT_FILE_ORIGIN,
   ATTACHMENT_RELATION_PREFIX,
   ATTACHMENT_RESOLVER,
   CONTENT_RELATION,
@@ -19,6 +20,7 @@ from .graph import (
   attachment_owners,
   attachment_positions,
   find_root,
+  is_attachment,
 )
 from .schema import CanonicalAttachment, SolvedAttachment
 
@@ -53,7 +55,29 @@ async def _attachment(
   key: int, uow: GraphUnitOfWork, *, lock: bool = False
 ) -> BlockModel | None:
   block = await uow.blocks.get(key, lock=lock)
-  return block if block and block.resolver == ATTACHMENT_RESOLVER else None
+  return block if block and is_attachment(block) else None
+
+
+async def solve_attachment(
+  block: BlockModel, page: MemoRead, *, refresh: bool = False
+) -> SolvedAttachment:
+  if block.id is None or not is_attachment(block):
+    raise TypeError(f"Block {block.id} is not a Memos attachment")
+  if block.file_metadata is None:
+    solved = await page.resolver(block).get_solved_content(refresh=refresh)
+    if not isinstance(solved, SolvedAttachment):
+      raise TypeError("Attachment resolver returned an unexpected solved value")
+    return solved
+
+  ResolverManager.get(block)
+  return SolvedAttachment(
+    block_id=block.id,
+    content_block_id=block.id,
+    canonical=CanonicalAttachment.model_validate(
+      block.file_metadata.model_dump(include=set(CanonicalAttachment.model_fields))
+    ),
+    owner_memo_id=_single_owner(block.id, page.relations[block.id]),
+  )
 
 
 async def memo_attachments(memo_id: int, uow: GraphUnitOfWork) -> tuple[RelationModel, ...]:
@@ -69,14 +93,14 @@ async def _check_claims(
   ids: tuple[int, ...],
   uow: GraphUnitOfWork,
   current: tuple[RelationModel, ...] = (),
-) -> set[int]:
+) -> dict[int, BlockModel]:
   """Lock all affected attachments together and return only exclusive removals."""
   requested = set(ids)
   if len(requested) != len(ids):
     raise AttachmentOwnershipError("Attachment list contains duplicate identities")
   affected = requested | {edge.to_ for edge in current}
   blocks = await attachment_blocks(uow, affected, lock=True)
-  valid = {key for key, block in blocks.items() if block.resolver == ATTACHMENT_RESOLVER}
+  valid = {key for key, block in blocks.items() if is_attachment(block)}
   owners = await attachment_owners(uow, valid)
   for key in sorted(requested):
     if key not in valid:
@@ -85,7 +109,9 @@ async def _check_claims(
     if owner is not None and owner != memo_id:
       raise AttachmentOwnershipError(f"Attachment attachments/{key} already has an owner")
   return {
-    key for key in valid - requested if all(edge.from_ == memo_id for edge in owners[key])
+    key: blocks[key]
+    for key in valid - requested
+    if all(edge.from_ == memo_id for edge in owners[key])
   }
 
 
@@ -108,28 +134,49 @@ async def set_memo_attachments(
   )
   deferred = []
   for key in sorted(removed):
-    if not await _delete_component(key, uow, defer_external=True):
+    if not await _delete_component(removed[key], uow, defer_external=True):
       deferred.append(key)
   return tuple(deferred)
 
 
 async def _delete_component(
-  attachment_id: int, uow: GraphUnitOfWork, *, defer_external: bool = False
+  block: BlockModel,
+  uow: GraphUnitOfWork,
+  *,
+  defer_external: bool = False,
+  explicit: bool = False,
 ) -> bool:
-  """Delete a locked attachment after verifying its ownership."""
-  targets = await uow.relations.get_outgoing_blocks(
-    (attachment_id,), CONTENT_RELATION, lock=True
-  )
-  if len(targets) != 1:
-    raise AttachmentOwnershipError(
-      f"Attachment attachments/{attachment_id} must have exactly one content relation"
-    )
-  link, content_block = targets[0]
-  ResolverManager.get(content_block)
-  owners = await uow.relations.get(link.to_, include_out=False, content=CONTENT_RELATION)
-  if any(edge.from_ != attachment_id for edge in owners):
-    return await uow.blocks.delete(attachment_id)
+  """Clean up a verified, locked attachment. False defers an external delete."""
+  attachment_id = block.id
+  if attachment_id is None:
+    raise ValueError("Attachment block has no identity")
+  if await uow.relations.get(attachment_id, include_out=False):
+    if explicit:
+      raise AttachmentOwnershipError(
+        f"Attachment attachments/{attachment_id} is referenced"
+      )
+    return True
 
+  content_block = block
+  content_id = attachment_id
+  if block.file_metadata is None:
+    targets = await uow.relations.get_outgoing_blocks(
+      (attachment_id,), CONTENT_RELATION, lock=True
+    )
+    if len(targets) != 1:
+      raise AttachmentOwnershipError(
+        f"Attachment attachments/{attachment_id} must have exactly one content relation"
+      )
+    link, content_block = targets[0]
+    content_id = link.to_
+    references = await uow.relations.get(content_id, include_out=False)
+    if content_block.file_metadata is not None or any(
+      edge.id != link.id for edge in references
+    ):
+      await uow.blocks.delete(attachment_id)
+      return True
+
+  ResolverManager.get(content_block)
   if content_block.storage is None:
     raise TypeError("Attachment semantic content must use writable storage")
   record = await uow.storage.get(content_block.storage)
@@ -139,12 +186,13 @@ async def _delete_component(
   external = isinstance(storage, ExternalWritableStorage)
   if external and defer_external:
     return False
-  deleted = await uow.blocks.delete(attachment_id)
+  await uow.blocks.delete(attachment_id)
   removed = await storage.delete_content(content_block.content, uow.storage)
   if not removed and external:
     raise OSError("Attachment storage declined to delete the object")
-  await uow.blocks.delete(link.to_)
-  return deleted
+  if content_id != attachment_id:
+    await uow.blocks.delete(content_id)
+  return True
 
 
 class AttachmentApplicationService:
@@ -175,15 +223,18 @@ class AttachmentApplicationService:
         raise AttachmentNotFoundError(f"Memo memos/{memo_id} not found")
       semantic = ResolverManager.match_media_type(canonical.media_type) or "core.file.v1"
       pointer = await write_pointer(uow.storage)
-      block, target = await uow.blocks.create_many(
-        (
-          BlockForm(resolver=ATTACHMENT_RESOLVER, content=canonical.to_block_content()),
-          BlockForm(resolver=semantic, storage=storage.storage_id, content=pointer),
+      block = await uow.blocks.create(
+        BlockForm(
+          resolver=semantic,
+          storage=storage.storage_id,
+          content=pointer,
+          file_metadata=FileMetadata(
+            **canonical.model_dump(), origin=ATTACHMENT_FILE_ORIGIN
+          ),
         )
       )
-      if block.id is None or target.id is None:
-        raise RuntimeError("Persisted attachment graph contains an unassigned block ID")
-      await uow.relations.create(block.id, target.id, CONTENT_RELATION)
+      if block.id is None:
+        raise RuntimeError("Persisted attachment has no block ID")
       if memo_id is not None:
         current = await memo_attachments(memo_id, uow)
         await _check_claims(memo_id, tuple(edge.to_ for edge in current), uow)
@@ -191,19 +242,26 @@ class AttachmentApplicationService:
           memo_id, block.id, f"{ATTACHMENT_RELATION_PREFIX}{len(current)}"
         )
 
-    return await cls._solve(block)
+    return SolvedAttachment(
+      block_id=block.id,
+      content_block_id=block.id,
+      canonical=canonical,
+      owner_memo_id=memo_id,
+    )
 
   @classmethod
   async def list(cls) -> tuple[SolvedAttachment, ...]:
     async with graph_uow(repeatable_read=True) as uow:
+      direct = await uow.blocks.get_by_file_origin(ATTACHMENT_FILE_ORIGIN)
+      legacy = await uow.blocks.get_by_resolvers((ATTACHMENT_RESOLVER,))
       blocks = sorted(
-        await uow.blocks.get_by_resolvers((ATTACHMENT_RESOLVER,)),
+        (*direct, *(block for block in legacy if block.file_metadata is None)),
         key=lambda block: (block.created_at, block.id or 0),
         reverse=True,
       )
       page = MemoRead()
-      await page.load_edges(uow, {b.id for b in blocks if b.id is not None})
-    return tuple([await cls._solve(block, page) for block in blocks])
+      await page.load_attachment_blocks(uow, blocks)
+    return tuple([await solve_attachment(block, page) for block in blocks])
 
   @classmethod
   async def download(cls, attachment_id: int, filename: str) -> tuple[str, bytes]:
@@ -212,8 +270,8 @@ class AttachmentApplicationService:
       if block is None:
         raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
       page = MemoRead()
-      await page.load_edges(uow, {attachment_id})
-    solved = await cls._solve(block, page)
+      await page.load_attachment_blocks(uow, (block,))
+    solved = await solve_attachment(block, page)
     if solved.canonical.filename != filename:
       raise AttachmentNotFoundError(
         f"Attachment filename does not match attachments/{attachment_id}"
@@ -233,41 +291,37 @@ class AttachmentApplicationService:
   async def delete(cls, attachment_id: int) -> None:
     async with graph_uow() as uow:
       # Lock the memo first, as in replacement. Recheck ownership after waiting.
-      owner = await _owner_id(attachment_id, uow)
-      if owner is not None:
-        await uow.blocks.get(owner, lock=True)
-      if await _attachment(attachment_id, uow, lock=True) is None:
+      owners = (await attachment_owners(uow, {attachment_id}))[attachment_id]
+      owner = owners[0].from_ if len(owners) == 1 else None
+      memo = await find_root(owner, uow, lock=True) if owner is not None else None
+      block = await _attachment(attachment_id, uow, lock=True)
+      if block is None:
         raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
       if await _owner_id(attachment_id, uow) != owner:
         raise AttachmentOwnershipError("Attachment owner changed during deletion")
       if owner is not None:
+        if memo is None:
+          raise AttachmentOwnershipError("Attachment owner is not a memo")
         current = await memo_attachments(owner, uow)
-        for i, edge in enumerate(edge for edge in current if edge.to_ != attachment_id):
-          edge.content = f"{ATTACHMENT_RELATION_PREFIX}{i}"
-      await _delete_component(attachment_id, uow)
+        position = 0
+        for edge in current:
+          if edge.to_ == attachment_id:
+            await uow.relations.remove(edge)
+          else:
+            edge.content = f"{ATTACHMENT_RELATION_PREFIX}{position}"
+            position += 1
+      await _delete_component(block, uow, explicit=True)
 
   @classmethod
   async def cleanup_detached(cls, attachment_ids: tuple[int, ...], memo_id: int) -> None:
     for attachment_id in attachment_ids:
       try:
         async with graph_uow() as uow:
-          if (
-            await _attachment(attachment_id, uow, lock=True)
-            and await _owner_id(attachment_id, uow) is None
-          ):
-            await _delete_component(attachment_id, uow)
+          block = await _attachment(attachment_id, uow, lock=True)
+          if block is not None:
+            await _delete_component(block, uow)
       except Exception:
         logger.exception(
           "Best-effort memo attachment cleanup failed",
           extra={"memo_id": memo_id, "attachment_id": attachment_id},
         )
-
-  @classmethod
-  async def _solve(
-    cls, block: BlockModel, page: MemoRead | None = None
-  ) -> SolvedAttachment:
-    resolver = page.resolver(block) if page else ResolverManager.get(block)
-    solved = await resolver.get_solved_content()
-    if not isinstance(solved, SolvedAttachment):
-      raise TypeError("Attachment resolver returned an unexpected solved value")
-    return solved

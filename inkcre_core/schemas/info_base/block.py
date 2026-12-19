@@ -1,6 +1,8 @@
 import datetime
 import typing
+import pydantic
 import sqlalchemy
+import sqlalchemy.dialects.postgresql
 import sqlmodel
 from pydantic import PrivateAttr
 from typing import Optional as Opt
@@ -15,6 +17,46 @@ BlockID: typing.TypeAlias = int
 HydratedContent: typing.TypeAlias = str | bytes
 ResolverTV = typing.TypeVar("ResolverTV", bound="ResolverType")
 """Resolver type variable"""
+
+
+class FileMetadata(pydantic.BaseModel):
+  """Optional file attributes for a block's own content."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, strict=True)
+
+  filename: str | None = None
+  media_type: str | None = None
+  size: int | None = pydantic.Field(default=None, ge=0)
+  created_at: datetime.datetime | None = None
+  origin: str | None = None
+
+  @pydantic.field_validator("created_at", mode="before")
+  @classmethod
+  def parse_created_at(cls, value: object) -> object:
+    if isinstance(value, str):
+      if "T" not in value and " " not in value:
+        raise ValueError("created_at must include a date and time")
+      return datetime.datetime.fromisoformat(value)
+    return value
+
+  @pydantic.model_serializer(mode="wrap")
+  def serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class FileMetadataType(sqlalchemy.TypeDecorator):
+  """Round-trip validated file metadata through nullable PostgreSQL JSONB."""
+
+  impl = sqlalchemy.dialects.postgresql.JSONB(none_as_null=True)
+  cache_ok = True
+
+  def process_bind_param(self, value, dialect):
+    if value is None:
+      return None
+    return FileMetadata.model_validate(value).model_dump(mode="json") or None
+
+  def process_result_value(self, value, dialect):
+    return FileMetadata.model_validate(value) if value is not None else None
 
 
 class BlockForm(sqlmodel.SQLModel):
@@ -41,6 +83,17 @@ class BlockForm(sqlmodel.SQLModel):
   Block content stored as text in database.
   For runtime usage, use storage to get the raw content.
   """
+  file_metadata: FileMetadata | None = sqlmodel.Field(
+    default=None,
+    sa_column=sqlalchemy.Column(FileMetadataType(), nullable=True),
+  )
+
+  @pydantic.model_serializer(mode="wrap")
+  def serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+    result = handler(self)
+    if not result.get("file_metadata"):
+      result.pop("file_metadata", None)
+    return result
 
 
 class BlockModel(BlockForm, table=True):
@@ -48,6 +101,11 @@ class BlockModel(BlockForm, table=True):
   __table_args__ = (
     sqlalchemy.Index("blocks_resolver_id_idx", "resolver", "id"),
     sqlalchemy.Index("blocks_storage_id_idx", "storage", "id"),
+    sqlalchemy.Index(
+      "blocks_file_origin_idx",
+      sqlalchemy.text("(file_metadata ->> 'origin')"),
+      postgresql_where=sqlalchemy.text("file_metadata IS NOT NULL"),
+    ),
   )
 
   id: Opt[BlockID] = sqlmodel.Field(

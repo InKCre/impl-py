@@ -13,9 +13,9 @@ from app.middleware import require_peer_jwt
 from app.schemas.info_base.block import BlockModel
 
 from .resolver import (
-  ATTACHMENT_RESOLVER,
   TelegramAttachmentResolver,
   TelegramMaterializationUnavailable,
+  TelegramMessageResolver,
 )
 from .schema import TelegramAttachmentMaterializeRequest, TelegramSourceConfig
 
@@ -106,11 +106,9 @@ class Extension(
       if block is None:
         raise fastapi.HTTPException(status_code=404, detail="attachment Block not found")
       resolver = ResolverManager.get(block)
-      if resolver.__rsotype__ != ATTACHMENT_RESOLVER:
-        raise fastapi.HTTPException(
-          status_code=422, detail="Block is not a Telegram attachment"
-        )
+      if not isinstance(resolver, (TelegramAttachmentResolver, TelegramMessageResolver)):
+        raise fastapi.HTTPException(status_code=422, detail="Block is not Telegram media")
       try:
-        return await TelegramAttachmentResolver(block).materialize_content()
+        return await resolver.materialize_content()
       except TelegramMaterializationUnavailable as error:
         raise fastapi.HTTPException(status_code=409, detail=str(error)) from error

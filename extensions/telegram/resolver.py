@@ -13,14 +13,22 @@ from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.resolver.label import format_label
 from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from app.schemas.info_base.main import StarsGraphForm
 from app.schemas.source import SourceModel
 
-from .schema import SolvedTelegramAttachment, TelegramAttachment, TelegramMessage
+from .schema import (
+  SolvedTelegramAttachment,
+  TelegramAttachment,
+  TelegramMessage,
+  TelegramPendingFile,
+  TelegramSourceConfig,
+  TelegramSourceState,
+)
 
 
 ATTACHMENT_RESOLVER = "extensions.telegram.attachment.v1"
+MESSAGE_RESOLVER = "extensions.telegram.message.v1"
 CONTENT_RELATION = "content"
 SOURCE_RELATION = "collects"
 
@@ -37,9 +45,9 @@ def _id(block: BlockModel) -> int:
 
 class TelegramMessageResolver(
   Resolver[TelegramMessage, str],
-  rso_type="extensions.telegram.message.v1",
+  rso_type=MESSAGE_RESOLVER,
 ):
-  """Read-only decoder for published 0.1.0 Telegram message Blocks."""
+  """Resolve a Telegram media message or a published 0.1.0 message."""
 
   def __post_init__(self, raw_content):
     if raw_content is not None:
@@ -52,11 +60,16 @@ class TelegramMessageResolver(
     return TelegramMessage.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   @classmethod
-  def create_graph(cls, message: TelegramMessage) -> StarsGraphForm:
-    """Legacy fixture seam; new collection never calls it."""
-    return StarsGraphForm(
-      block=BlockForm(resolver=cls.__rsotype__, content=message.model_dump_json())
+  def create_block(cls, content: TelegramMessage, storage: int | None = None) -> BlockForm:
+    return BlockForm(
+      resolver=cls.__rsotype__,
+      content=content.model_dump_json(exclude_defaults=True),
+      storage=storage,
     )
+
+  @classmethod
+  def create_graph(cls, message: TelegramMessage) -> StarsGraphForm:
+    return StarsGraphForm(block=cls.create_block(message))
 
   async def get_text(
     self,
@@ -70,6 +83,9 @@ class TelegramMessageResolver(
       refresh=refresh, materialize_missing=materialize_missing
     )
     parts = [message.text or message.caption]
+    if message.pending_file is not None:
+      parts.extend((message.pending_file.filename, message.pending_file.mime_type))
+    parts.extend((message.audio_title, message.audio_performer, message.sticker_emoji))
     if message.has_media and message.media_type:
       parts.append(f"[{message.media_type}]")
     return "\n".join(part for part in parts if part) or None
@@ -78,8 +94,18 @@ class TelegramMessageResolver(
     message = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label(
       "telegram message",
-      message.text or message.caption or str(message.message_id),
+      message.text or message.caption or message.audio_title or str(message.message_id),
       first_line=True,
+    )
+
+  async def materialize_content(self) -> BlockModel:
+    message = await self.get_solved_content(materialize_missing=False)
+    return await _materialize_content(
+      self.block_id,
+      self.__rsotype__,
+      message.file_id,
+      message.media_type,
+      message.pending_file,
     )
 
 
@@ -87,7 +113,7 @@ class TelegramAttachmentResolver(
   Resolver[SolvedTelegramAttachment, str],
   rso_type=ATTACHMENT_RESOLVER,
 ):
-  """Project useful remote-file metadata without implicit network effects."""
+  """Read and materialize legacy attachment roots without creating new ones."""
 
   async def _get_solved_content(
     self, *, refresh: bool = False, materialize_missing: bool = True
@@ -108,14 +134,6 @@ class TelegramAttachmentResolver(
       )
     content = await BlockService.get(content_ids[0]) if content_ids else None
     return SolvedTelegramAttachment(root=root, content=content)
-
-  @classmethod
-  def create_block(
-    cls, content: TelegramAttachment, storage: int | None = None
-  ) -> BlockForm:
-    return BlockForm(
-      resolver=cls.__rsotype__, content=content.model_dump_json(), storage=storage
-    )
 
   async def get_text(
     self,
@@ -144,104 +162,151 @@ class TelegramAttachmentResolver(
     )
     return format_label(f"telegram {root.kind}", root.filename or root.title or root.emoji)
 
-  async def _source(self) -> SourceModel:
-    async with source_uow() as uow:
-      relations = await uow.graph.relations.get(
-        self.block_id, include_out=False, content=SOURCE_RELATION
-      )
-      sources = [
-        source
-        for relation in relations
-        if (source := await uow.sources.get_by_block(relation.from_)) is not None
-      ]
-      if len(sources) != 1:
-        raise TelegramMaterializationUnavailable(
-          "Telegram attachment has no unique live owning Source"
-        )
-      return sources[0]
-
-  async def _get_materialized_content(self, uow: SourceUnitOfWork) -> BlockModel | None:
-    relations = await uow.graph.relations.get(
-      self.block_id, include_in=False, content=CONTENT_RELATION
-    )
-    if len(relations) > 1:
-      raise RuntimeError("Telegram attachment has multiple content children")
-    if not relations:
-      return None
-    content = await uow.graph.blocks.get(relations[0].to_)
-    if content is None:
-      raise RuntimeError("Telegram attachment content child is missing")
-    return content
-
   async def materialize_content(self) -> BlockModel:
-    existing = await self.get_solved_content(materialize_missing=False)
-    if existing.content is not None:
-      return existing.content
-    source = await self._source()
-    from .schema import TelegramSourceConfig, TelegramSourceState
-
-    setup = TelegramSourceConfig.model_validate(source.config)
-    state = TelegramSourceState.model_validate(source.state or {})
-    if state.bot_id is None:
-      raise TelegramMaterializationUnavailable("Telegram Source has no pinned bot identity")
     root = TelegramAttachment.model_validate_json(await self.get_raw_content())
-    try:
-      async with telegram.Bot(setup.bot_token) as bot:
-        identity = await bot.get_me()
-        if identity.id != state.bot_id:
-          raise TelegramMaterializationUnavailable("Telegram Source bot identity changed")
-        remote = await bot.get_file(root.file_id)
-        body = bytes(await remote.download_as_bytearray())
-    except TelegramMaterializationUnavailable:
-      raise
-    except telegram.error.BadRequest as error:
-      raise TelegramMaterializationUnavailable(str(error)) from error
-
-    declared = ResolverManager.match_media_type(root.mime_type)
-    detected = ResolverManager.match_media_type(detect_media_type(body))
-    guessed = ResolverManager.match_media_type(
-      mimetypes.guess_type(Path(root.filename).name)[0] if root.filename else None
+    return await _materialize_content(
+      self.block_id,
+      self.__rsotype__,
+      root.file_id,
+      root.kind,
+      TelegramPendingFile(
+        filename=root.filename, mime_type=root.mime_type, size=root.file_size
+      ),
     )
-    by_kind = {
-      "photo": "core.image.v1",
-      "sticker": "core.image.v1",
-      "animation": "core.video.v1",
-      "video": "core.video.v1",
-      "video_note": "core.video.v1",
-      "audio": "core.audio.v1",
-      "voice": "core.audio.v1",
-    }.get(root.kind)
-    resolver_id = detected or declared or guessed or by_kind or "core.file.v1"
 
-    source_id = source.id
-    async with source_uow() as uow:
-      existing = await self._get_materialized_content(uow)
-      if existing is not None:
-        return existing
-      if source_id is None:
-        raise TelegramMaterializationUnavailable("Telegram Source has no identity")
-      live_source = await uow.sources.get(source_id)
-      if live_source is None:
-        raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
-      storage = await resolve_writable_storage_async(live_source, uow)
 
-    write = (
-      storage.prepare_write(body)
-      if hasattr(storage, "prepare_write")
-      else nullcontext(partial(storage.create_content, body))
+async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceModel:
+  relations = await uow.graph.relations.get(
+    block_id, include_out=False, content=SOURCE_RELATION
+  )
+  sources = [
+    source
+    for relation in relations
+    if (source := await uow.sources.get_by_block(relation.from_)) is not None
+  ]
+  if len(sources) != 1:
+    raise TelegramMaterializationUnavailable(
+      "Telegram media has no unique live owning Source"
     )
-    async with write as write_pointer, source_uow() as uow:
-      metadata = await uow.graph.blocks.get(self.block_id, lock=True)
-      if metadata is None or metadata.resolver != ATTACHMENT_RESOLVER:
-        raise TelegramMaterializationUnavailable("Telegram attachment no longer exists")
-      existing = await self._get_materialized_content(uow)
-      if existing is not None:
-        return existing
-      if await uow.sources.get(source_id) is None:
-        raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
-      pointer = await write_pointer(uow.graph.storage)
-      child = await uow.graph.blocks.create(
-        BlockForm(storage=storage.storage_id, resolver=resolver_id, content=pointer)
+  return sources[0]
+
+
+async def _get_materialized_content(
+  block_id: int, uow: SourceUnitOfWork
+) -> BlockModel | None:
+  relations = await uow.graph.relations.get(
+    block_id, include_in=False, content=CONTENT_RELATION
+  )
+  if len(relations) > 1:
+    raise RuntimeError("Telegram media has multiple content children")
+  if not relations:
+    return None
+  content = await uow.graph.blocks.get(relations[0].to_)
+  if content is None:
+    raise RuntimeError("Telegram media content child is missing")
+  return content
+
+
+async def _materialize_content(
+  block_id: int,
+  root_resolver: str,
+  file_id: str | None,
+  kind: str | None,
+  pending: TelegramPendingFile | None,
+) -> BlockModel:
+  async with source_uow() as uow:
+    existing = await _get_materialized_content(block_id, uow)
+    if existing is not None:
+      return existing
+    if file_id is None:
+      raise TelegramMaterializationUnavailable(
+        "Telegram message has no saved file reference"
       )
-      await uow.graph.relations.create(_id(metadata), _id(child), CONTENT_RELATION)
-      return child
+    source = await _get_owning_source(block_id, uow)
+
+  setup = TelegramSourceConfig.model_validate(source.config)
+  state = TelegramSourceState.model_validate(source.state or {})
+  if state.bot_id is None:
+    raise TelegramMaterializationUnavailable("Telegram Source has no pinned bot identity")
+  try:
+    async with telegram.Bot(setup.bot_token) as bot:
+      identity = await bot.get_me()
+      if identity.id != state.bot_id:
+        raise TelegramMaterializationUnavailable("Telegram Source bot identity changed")
+      remote = await bot.get_file(file_id)
+      body = bytes(await remote.download_as_bytearray())
+  except telegram.error.BadRequest as error:
+    raise TelegramMaterializationUnavailable(str(error)) from error
+
+  filename = pending.filename if pending is not None else None
+  declared = pending.mime_type if pending is not None else None
+  detected = detect_media_type(body)
+  guessed = mimetypes.guess_type(Path(filename).name)[0] if filename else None
+  by_kind = {
+    "photo": "core.image.v1",
+    "sticker": "core.image.v1",
+    "animation": "core.video.v1",
+    "video": "core.video.v1",
+    "video_note": "core.video.v1",
+    "audio": "core.audio.v1",
+    "voice": "core.audio.v1",
+  }
+  resolver_id = (
+    ResolverManager.match_media_type(detected)
+    or ResolverManager.match_media_type(declared)
+    or ResolverManager.match_media_type(guessed)
+    or by_kind.get(kind or "")
+    or "core.file.v1"
+  )
+  file_metadata = FileMetadata(
+    filename=filename,
+    media_type=detected or declared or guessed,
+    size=len(body),
+    origin="inkcre/telegram",
+  )
+
+  source_id = source.id
+  async with source_uow() as uow:
+    existing = await _get_materialized_content(block_id, uow)
+    if existing is not None:
+      return existing
+    if source_id is None:
+      raise TelegramMaterializationUnavailable("Telegram Source has no identity")
+    live_source = await uow.sources.get(source_id)
+    if live_source is None:
+      raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
+    storage = await resolve_writable_storage_async(live_source, uow)
+
+  write = (
+    storage.prepare_write(body)
+    if hasattr(storage, "prepare_write")
+    else nullcontext(partial(storage.create_content, body))
+  )
+  async with write as write_pointer, source_uow() as uow:
+    root = await uow.graph.blocks.get(block_id, lock=True)
+    if root is None or root.resolver != root_resolver:
+      raise TelegramMaterializationUnavailable("Telegram media block no longer exists")
+    existing = await _get_materialized_content(block_id, uow)
+    if existing is not None:
+      return existing
+    if await uow.sources.get(source_id) is None:
+      raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
+    if root_resolver == MESSAGE_RESOLVER:
+      message = TelegramMessage.model_validate_json(root.content)
+      if message.file_id != file_id or message.pending_file != pending:
+        raise TelegramMaterializationUnavailable("Telegram message file reference changed")
+      if message.pending_file is not None:
+        message.pending_file = None
+        root.content = message.model_dump_json(exclude_defaults=True)
+        await uow.graph.blocks.save(root)
+    pointer = await write_pointer(uow.graph.storage)
+    child = await uow.graph.blocks.create(
+      BlockForm(
+        storage=storage.storage_id,
+        resolver=resolver_id,
+        content=pointer,
+        file_metadata=file_metadata,
+      )
+    )
+    await uow.graph.relations.create(_id(root), _id(child), CONTENT_RELATION)
+    return child

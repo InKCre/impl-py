@@ -16,10 +16,11 @@ from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
-from .resolver import SOURCE_RELATION, TelegramAttachmentResolver
+from .resolver import SOURCE_RELATION, TelegramMessageResolver
 from .schema import (
   AttachmentKind,
-  TelegramAttachment,
+  TelegramMessage,
+  TelegramPendingFile,
   TelegramSourceConfig,
   TelegramSourceState,
 )
@@ -33,13 +34,13 @@ UPDATE_RECEIPT_LIFETIME = 48 * 60 * 60
 @dataclass(frozen=True)
 class PersistedUpdate:
   status: typing.Literal["saved", "unsupported", "duplicate"]
-  attachment_id: int | None = None
+  media_message_id: int | None = None
 
 
 @dataclass(frozen=True)
 class UpdateContent:
   text: BlockForm | None = None
-  attachment: TelegramAttachment | None = None
+  media_message: TelegramMessage | None = None
   caption: BlockForm | None = None
 
 
@@ -74,7 +75,7 @@ def _duration(value: typing.Any) -> int | None:
   return value if isinstance(value, int) else None
 
 
-def _attachment(message: telegram.Message) -> TelegramAttachment | None:
+def _media_message(message: telegram.Message) -> TelegramMessage | None:
   kind: AttachmentKind
   value: typing.Any
   if message.photo:
@@ -94,19 +95,28 @@ def _attachment(message: telegram.Message) -> TelegramAttachment | None:
     if selected is None:
       return None
     kind, value = selected
-  return TelegramAttachment(
-    kind=kind,
+  return TelegramMessage(
+    message_id=message.message_id,
+    date=message.date,
+    chat_id=message.chat_id,
+    reply_to_message_id=(
+      message.reply_to_message.message_id if message.reply_to_message else None
+    ),
+    has_media=True,
+    media_type=kind,
     file_id=value.file_id,
     file_unique_id=value.file_unique_id,
-    filename=getattr(value, "file_name", None),
-    mime_type=getattr(value, "mime_type", None),
-    file_size=getattr(value, "file_size", None),
-    width=getattr(value, "width", None),
-    height=getattr(value, "height", None),
-    duration=_duration(getattr(value, "duration", None)),
-    title=getattr(value, "title", None),
-    performer=getattr(value, "performer", None),
-    emoji=getattr(value, "emoji", None),
+    pending_file=TelegramPendingFile(
+      filename=getattr(value, "file_name", None),
+      mime_type=getattr(value, "mime_type", None),
+      size=getattr(value, "file_size", None),
+    ),
+    declared_width=getattr(value, "width", None),
+    declared_height=getattr(value, "height", None),
+    declared_duration=_duration(getattr(value, "duration", None)),
+    audio_title=getattr(value, "title", None),
+    audio_performer=getattr(value, "performer", None),
+    sticker_emoji=getattr(value, "emoji", None),
   )
 
 
@@ -161,20 +171,20 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
 
       if not duplicate and content.text is not None:
         await uow.graph.blocks.create(content.text)
-      attachment_id = None
-      if not duplicate and content.attachment is not None:
+      media_message_id = None
+      if not duplicate and content.media_message is not None:
         source_anchor = await SourceManager.ensure_block_async(source, uow)
-        metadata = await uow.graph.blocks.create(
-          TelegramAttachmentResolver.create_block(content.attachment)
+        message_block = await uow.graph.blocks.create(
+          TelegramMessageResolver.create_block(content.media_message)
         )
-        attachment_id = _block_id(metadata)
+        media_message_id = _block_id(message_block)
         await uow.graph.relations.create(
-          _block_id(source_anchor), attachment_id, SOURCE_RELATION
+          _block_id(source_anchor), media_message_id, SOURCE_RELATION
         )
         if content.caption is not None:
           caption_block = await uow.graph.blocks.create(content.caption)
           await uow.graph.relations.create(
-            attachment_id, _block_id(caption_block), "caption"
+            media_message_id, _block_id(caption_block), "caption"
           )
 
       recent[update_id] = now
@@ -188,10 +198,10 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
         return PersistedUpdate("duplicate")
       status = (
         "saved"
-        if content.text is not None or content.attachment is not None
+        if content.text is not None or content.media_message is not None
         else "unsupported"
       )
-      return PersistedUpdate(status, attachment_id)
+      return PersistedUpdate(status, media_message_id)
 
   @staticmethod
   def _diagnostic(
@@ -258,14 +268,14 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
 
     is_start = message.text == "/start"
     try:
-      attachment = _attachment(message) if not is_start else None
-      text = _semantic_text(message) if not is_start and attachment is None else None
-      caption = _semantic_text(message, caption=True) if attachment is not None else None
+      media_message = _media_message(message) if not is_start else None
+      text = _semantic_text(message) if not is_start and media_message is None else None
+      caption = _semantic_text(message, caption=True) if media_message is not None else None
       result = await self._persist_update(
         update_id,
         setup,
         bot.id,
-        UpdateContent(text=text, attachment=attachment, caption=caption),
+        UpdateContent(text=text, media_message=media_message, caption=caption),
       )
     except Exception as error:
       self._diagnostic(diagnostics, update_id, "primary", str(error))
@@ -287,12 +297,12 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
       await self._notify(bot, message, "start", diagnostics, update_id)
       return "start"
     outcome = result.status
-    if setup.download_attachments and result.attachment_id is not None:
+    if setup.download_attachments and result.media_message_id is not None:
       try:
-        block = await BlockService.get(result.attachment_id)
+        block = await BlockService.get(result.media_message_id)
         if block is None:
-          raise RuntimeError("persisted Telegram attachment disappeared")
-        await TelegramAttachmentResolver(block).materialize_content()
+          raise RuntimeError("persisted Telegram media message disappeared")
+        await TelegramMessageResolver(block).materialize_content()
       except Exception as error:
         LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
         self._diagnostic(diagnostics, update_id, "materialization", str(error))

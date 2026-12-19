@@ -2,6 +2,7 @@ import typing
 
 import pydantic
 
+from inkcre_core.schemas.info_base.block import FileMetadata
 from inkcre_core.schemas.graph_navigation_retrieval import (
   DEFAULT_MAX_HOPS,
   MAX_MAX_HOPS,
@@ -29,6 +30,7 @@ class BlockUpdateForm(pydantic.BaseModel):
   content: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
   resolver: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
   storage: int | None = None
+  file_metadata: FileMetadata | None = None
 
 
 class RelationUpdateForm(pydantic.BaseModel):
