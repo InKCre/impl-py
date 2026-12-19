@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 import pytest
 
 from app.business.extension.errors import ExtensionStateConflictError
+from app.business.extension.main import ExtensionHost
 from app.business.extension.state import ExtensionStateService
 from app.database_contract.connection import psycopg_database_url
 from inkcre_core.schemas.extension import ExtensionModel
@@ -157,9 +158,8 @@ def extension_identity():
       session.commit()
 
 
-def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
-  extension_identity, async_runner
-):
+@pytest.fixture
+def legacy_selection(extension_identity):
   peer, name = extension_identity
   with psycopg.connect(
     psycopg_database_url(os.environ["MIGRATION_DATABASE_URL"])
@@ -181,6 +181,32 @@ def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
         name,
       ),
     )
+
+  return peer, name
+
+
+def test_disable_unresolved_extension_without_installing_it(legacy_selection, async_runner):
+  peer, name = legacy_selection
+
+  async def scenario():
+    host = ExtensionHost()
+    stopped = await host.disable(name, peer_id=peer)
+    assert not stopped.enabled and stopped.identity == (None, "0.7.4", None)
+    assert await host.disable(name, peer_id=peer) == stopped
+    with pytest.raises(ExtensionStateConflictError, match="unresolved"):
+      await host.store.set_participation_enabled(peer, name, True)
+    with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
+      await host.store.resolve_legacy_python_participation(peer, name, "0.7.4")
+    await host.unselect(name, peer_id=peer)
+    assert await host.store.get_participation(peer, name) is None
+
+  async_runner.run(scenario())
+
+
+def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
+  legacy_selection, async_runner
+):
+  peer, name = legacy_selection
 
   async def scenario():
     store = ExtensionStateService()

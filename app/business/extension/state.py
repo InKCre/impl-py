@@ -280,7 +280,7 @@ class ExtensionStateService:
       current = await repository.get_participation(name, peer_id, lock=True)
       if current is None:
         raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if current["distribution"] is None and (enabled or current["enabled"]):
+      if enabled and current["distribution"] is None:
         raise ExtensionStateConflictError(
           f"{name} has unresolved legacy distribution; select its exact distribution first"
         )
