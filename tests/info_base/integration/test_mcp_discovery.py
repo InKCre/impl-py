@@ -283,6 +283,14 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
               )
               assert failed.is_error
 
+          opened = await call("open_entities", entities=["block:2", "block:2", "block:-1"])
+          first_block, repeated, missing_block = opened["results"]
+          assert first_block == repeated
+          assert first_block["block"]["resolver"] == "legacy/unloaded"
+          assert first_block["block"]["created_at"] is None
+          assert missing_block["error"]["code"] == "not_found"
+          methods = await call("resolver_methods", blocks=[2])
+          assert methods["errors"][0]["error"]["code"] == "unavailable"
           assert statements and all(
             statement.lstrip().startswith("SELECT") for statement in statements
           )
@@ -321,10 +329,6 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             "not_found",
           ]
           sqlalchemy.event.remove(read_engine.sync_engine, "before_cursor_execute", capture)
-          opened = await call("open_entities", entities=["block:2"])
-          assert opened["results"][0]["block"]["resolver"] == "legacy/unloaded"
-          methods = await call("resolver_methods", blocks=[2])
-          assert methods["errors"][0]["error"]["code"] == "unavailable"
           assert (await call("read_blocks", blocks=[1], content="solved"))["results"][0][
             "content"
           ] == "Readable evidence"

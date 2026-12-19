@@ -17,6 +17,14 @@ ResolverTV = typing.TypeVar("ResolverTV", bound="ResolverType")
 """Resolver type variable"""
 
 
+class BlockMetadata(typing.NamedTuple):
+  id: BlockID
+  resolver: ResolverType
+  storage: StorageID | None
+  created_at: datetime.datetime | None
+  updated_at: datetime.datetime | None
+
+
 class BlockForm(sqlmodel.SQLModel):
   """Producer-owned values for creating one Block."""
 

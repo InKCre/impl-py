@@ -317,16 +317,18 @@ def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
 
 
 def test_async_entity_routes_preserve_crud_and_hydrated_projection(
-  async_runner, application_core_scope
+  async_runner, application_core_scope, sql_reads
 ):
   import fastapi
   import httpx
   from app.routes.block import ROUTER as blocks
   from app.routes.entities import ROUTER as entities
   from app.routes.relation import ROUTER as relations
+  from app.routes.resolver import ROUTER as resolvers
+  from inkcre_core.business.info_base.resolver.tools import ResolverMetaToolInput, resolver
 
   app = fastapi.FastAPI()
-  for router in (blocks, entities, relations):
+  for router in (blocks, entities, relations, resolvers):
     app.include_router(router)
 
   async def scenario():
@@ -360,6 +362,31 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
         assert response.status_code == 200
         assert response.json()[0]["hydrated_content"] == "updated"
         relation_id = relation.json()["id"]
+        refs = [
+          {"type": "relation", "id": relation_id},
+          {"type": "block", "id": ids[0]},
+          {"type": "block", "id": -1},
+          {"type": "block", "id": ids[0]},
+        ]
+        raw = (await client.post("/entities/get", json={"entities": refs})).json()
+        sql_reads.clear()
+        preview = await client.post(
+          "/entities/get", json={"entities": refs, "content": "none"}
+        )
+        assert preview.json() == [
+          {key: value for key, value in row.items() if key != "content"} for row in raw
+        ]
+        assert len(sql_reads) == 2
+        register_core_resolvers()
+        assert (await client.get(f"{block_url}/resolver/methods")).status_code == 200
+        assert (await client.get("/blocks/-1/resolver/methods")).status_code == 404
+        described = await resolver(
+          ResolverMetaToolInput.model_validate(
+            {"action": "describe", "block_ids": [ids[0], -1, ids[0]]}
+          )
+        )
+        assert isinstance(described, dict) and described["missing_blocks"] == [-1]
+        assert len(sql_reads) == 5 and all(".content" not in sql for sql in sql_reads)
         url = f"/relations/{relation_id}"
         engine = application_core_scope.engine.sync_engine
         statements = []

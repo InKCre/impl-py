@@ -9,6 +9,13 @@ from inkcre_core.schemas.info_base.block import BlockID
 RelationID: typing.TypeAlias = int
 
 
+class RelationMetadata(typing.NamedTuple):
+  id: RelationID
+  from_block_id: BlockID | None
+  to_block_id: BlockID | None
+  updated_at: datetime.datetime | None
+
+
 class RelationForm(sqlmodel.SQLModel):
   """Producer-owned values for creating one Relation."""
 

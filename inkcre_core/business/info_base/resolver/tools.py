@@ -203,9 +203,9 @@ async def _invoke(
 async def resolver(input: ResolverMetaToolInput) -> JSONValue:
   request = input.root
   if request.action == "describe":
-    found = await BlockService.get_many(request.block_ids)
+    found = await BlockService.metadata(request.block_ids)
     registered = ResolverManager.RESOLVER_CLS.keys()
-    ids = set(request.resolver_types) | {block.resolver for block in found}
+    ids = set(request.resolver_types) | {block.resolver for block in found.values()}
     if not request.block_ids and not request.resolver_types:
       ids.update(registered)
     return typing.cast(
@@ -221,7 +221,7 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
           }
           for resolver_id in sorted(ids & registered)
         ],
-        "missing_blocks": sorted(set(request.block_ids) - {block.id for block in found}),
+        "missing_blocks": sorted(set(request.block_ids).difference(found)),
         "missing_resolvers": sorted(ids - registered),
       },
     )

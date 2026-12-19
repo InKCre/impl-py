@@ -544,8 +544,13 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               "query", filters={"resolver": {"eq": "core.source.v1"}}
             )
             assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
-            methods = await call("resolver_methods", blocks=[anchor.id])
-            (method,) = methods["external_reads"][0]["methods"]
+            methods = await call(
+              "resolver_methods", blocks=[mapping[-8], anchor.id, mapping[-1], anchor.id]
+            )
+            assert methods["errors"][0]["resolver"] == "legacy/unloaded"
+            (external,) = methods["external_reads"]
+            assert external["block"] == anchor.id
+            (method,) = external["methods"]
             assert method["accepts_text_query"]
             assert "organization" in method["input_schema"]["required"]
             options = {"organization": "example"}

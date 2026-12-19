@@ -61,7 +61,7 @@ async def block_resolver_methods(
   limit: int | None = fastapi.Query(None, gt=0),
   cursor: str | None = None,
 ) -> dict:
-  block = await BlockService.get(block_id)
+  block = (await BlockService.metadata((block_id,))).get(block_id)
   if block is None:
     raise fastapi.HTTPException(404, f"Block {block_id} not found")
   return _methods(block.resolver, limit, cursor)

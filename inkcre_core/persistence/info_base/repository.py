@@ -5,7 +5,6 @@ import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -16,8 +15,8 @@ import sqlmodel
 from inkcre_core.database_contract import INTERNAL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
-from inkcre_core.schemas.info_base.block import BlockID, ResolverType
-from inkcre_core.schemas.info_base.relation import RelationID
+from inkcre_core.schemas.info_base.block import BlockID, BlockMetadata, ResolverType
+from inkcre_core.schemas.info_base.relation import RelationID, RelationMetadata
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
@@ -343,6 +342,15 @@ async def _patch[Row: (BlockModel, RelationModel)](
   return row
 
 
+_BLOCK_METADATA = sqlalchemy.select(
+  sqlmodel.col(BlockModel.id),
+  sqlmodel.col(BlockModel.resolver),
+  sqlmodel.col(BlockModel.storage),
+  sqlmodel.col(BlockModel.created_at),
+  sqlmodel.col(BlockModel.updated_at),
+)
+
+
 class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
     """Insert producer fields and load database identities in one flush."""
@@ -367,6 +375,14 @@ class BlockRepository(Repository):
     if lock:
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
+
+  async def metadata(
+    self, block_ids: typing.Collection[BlockID]
+  ) -> dict[BlockID, BlockMetadata]:
+    if not block_ids:
+      return {}
+    statement = _BLOCK_METADATA.where(sqlmodel.col(BlockModel.id).in_(set(block_ids)))
+    return {row.id: BlockMetadata(*row) for row in await self._session.execute(statement)}
 
   async def existing_ids(self, block_ids: typing.Collection[BlockID]) -> set[BlockID]:
     """Check membership without transferring Block contents."""
@@ -418,13 +434,7 @@ class BlockRepository(Repository):
   ) -> list[dict]:
     return await metadata_page(
       self._session,
-      sqlalchemy.select(
-        sqlmodel.col(BlockModel.id),
-        sqlmodel.col(BlockModel.resolver),
-        sqlmodel.col(BlockModel.storage),
-        sqlmodel.col(BlockModel.created_at),
-        sqlmodel.col(BlockModel.updated_at),
-      ).where(*block_predicates(filters)),
+      _BLOCK_METADATA.where(*block_predicates(filters)),
       BlockModel.id,
       limit=limit,
       after=after,
@@ -768,15 +778,25 @@ class RelationRepository(Repository):
     """Return the existing Relations from a bounded identity set."""
     if not relation_ids:
       return ()
-    return tuple(
-      (
-        await self._session.scalars(
-          sqlmodel.select(RelationModel).where(
-            sqlmodel.col(RelationModel.id).in_(tuple(relation_ids))
-          )
-        )
-      ).all()
+    statement = sqlmodel.select(RelationModel).where(
+      sqlmodel.col(RelationModel.id).in_(tuple(relation_ids))
     )
+    return tuple(await self._session.scalars(statement))
+
+  async def metadata(
+    self, relation_ids: typing.Collection[RelationID]
+  ) -> dict[RelationID, RelationMetadata]:
+    if not relation_ids:
+      return {}
+    statement = sqlalchemy.select(
+      sqlmodel.col(RelationModel.id),
+      sqlmodel.col(RelationModel.from_),
+      sqlmodel.col(RelationModel.to_),
+      sqlmodel.col(RelationModel.updated_at),
+    ).where(sqlmodel.col(RelationModel.id).in_(set(relation_ids)))
+    return {
+      row.id: RelationMetadata(*row) for row in await self._session.execute(statement)
+    }
 
   @staticmethod
   def _for_endpoints(
