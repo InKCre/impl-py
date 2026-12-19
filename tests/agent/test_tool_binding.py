@@ -67,7 +67,15 @@ def test_resolver_binding_changes_only_for_distinct_call_signatures(monkeypatch)
       return "detailed"
 
   expanded = bind()
-  definitions = expanded.model_json_schema()["$defs"]
+  schema = expanded.model_json_schema(ref_template="#/components/schemas/{model}")
+  definitions = schema["$defs"]
+  advertised = schema["properties"]["calls"]["items"]
+  assert (
+    advertised == definitions["BoundResolverInvokeInput"]["properties"]["calls"]["items"]
+  )
+  for entry in advertised["anyOf"]:
+    assert entry["$ref"].startswith("#/components/schemas/")
+    assert entry["$ref"].split("/")[-1] in definitions
   assert len([name for name in definitions if name.startswith("get_label_Call_")]) == 2
   assert "detail" in definitions["Detailed_get_label_Arguments"]["properties"]
 

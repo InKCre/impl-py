@@ -3,6 +3,8 @@ from functools import lru_cache
 import typing
 
 import pydantic
+from pydantic.json_schema import JsonSchemaValue, model_json_schema
+from pydantic_core import CoreSchema
 
 from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
@@ -110,20 +112,28 @@ def _bound_input(
     typing.Annotated[ResolverDescribeInput | invoke, pydantic.Field(discriminator="action")]
   ]
 
-  def schema(*args, **kwargs) -> dict[str, JSONValue]:
-    result = method_contract.model_json_schema(*args, **kwargs)
-    envelope = provider_envelope.model_json_schema(*args, **kwargs)
-    result.update(type="object", properties=envelope["properties"])
-    result.setdefault("$defs", {}).update(envelope.get("$defs", {}))
-    return result
-
-  default_schema = schema()
-
   class BoundResolverInput(ResolverMetaToolInput):
     @classmethod
-    def model_json_schema(cls, *args, **kwargs) -> dict[str, JSONValue]:
-      return schema(*args, **kwargs) if args or kwargs else deepcopy(default_schema)
+    def __get_pydantic_json_schema__(
+      cls, core_schema: CoreSchema, handler: pydantic.GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+      # One generator owns the references shared by the union and provider properties.
+      def schema(model: type[pydantic.BaseModel]) -> JsonSchemaValue:
+        return handler.resolve_ref_schema(handler(model.__pydantic_core_schema__))
 
+      return {
+        **schema(method_contract),
+        "type": "object",
+        "properties": schema(provider_envelope)["properties"],
+      }
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs) -> dict[str, JSONValue]:
+      if args or kwargs:
+        return super().model_json_schema(*args, **kwargs)
+      return deepcopy(default_schema)
+
+  default_schema = model_json_schema(BoundResolverInput)
   return BoundResolverInput
 
 
