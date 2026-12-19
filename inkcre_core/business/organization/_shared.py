@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, contextmanager
 
 from inkcre_core.business.agent import AgentManager, AgentNotFoundError, TurnTermination
 from inkcre_core.business.deployment_config import DeploymentConfigService
+from inkcre_core.business.info_base.commands import reconcile_block
 from inkcre_core.business.info_base.resolver import (
   Resolver,
   ResolverManager,
@@ -63,11 +64,7 @@ async def get_or_create_descriptor(
   behavior: ResolverType,
   uow: GraphUnitOfWork,
 ) -> BlockModel:
-  form = BlockForm(resolver=behavior, content="")
-  existing = await ResolverManager.get(BlockModel.model_validate(form)).get_existing_async(
-    uow.blocks
-  )
-  return existing if existing is not None else await uow.blocks.create(form)
+  return await reconcile_block(BlockForm(resolver=behavior, content=""), uow.blocks)
 
 
 async def record_candidate(
