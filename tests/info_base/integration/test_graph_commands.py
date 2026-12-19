@@ -10,6 +10,7 @@ import sqlalchemy.exc
 import psycopg.errors
 import sqlmodel
 
+from inkcre_core.business.info_base import InfoBaseManager
 from inkcre_core.business.info_base.commands import (
   persist_graph,
   submit_graph,
@@ -60,6 +61,7 @@ def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(asy
   try:
     result = async_runner.run(submit_graph(graph))
     persisted = [mapping.id for mapping in result.blocks]
+    assert all(identity > 0 for identity in persisted)
     mapping = {item.local_id: item.id for item in result.blocks}
 
     assert result.model_dump() == {
@@ -128,6 +130,12 @@ def test_recursive_stars_authoring_retains_reconciliation_and_direction(async_ru
       ),
     ),
   )
+
+  draft = InfoBaseManager.normalize_graph(stars, -11)
+  assert [(edge.from_, edge.to_, edge.content) for edge in draft.relations] == [
+    (-11, -12, "outgoing"),
+    (-13, -11, "incoming"),
+  ]
 
   try:
     first_root = async_runner.run(submit_stars(stars))

@@ -82,8 +82,8 @@ class GraphForm(sqlmodel.SQLModel):
 
   @pydantic.model_validator(mode="after")
   def validate_local_block_references(self) -> "GraphForm":
-    local_ids = [block.id for block in self.blocks]
-    if len(local_ids) != len(set(local_ids)):
+    local_ids = {block.id for block in self.blocks}
+    if len(local_ids) != len(self.blocks):
       raise ValueError("GraphForm new Block IDs must be unique")
 
     unresolved = {

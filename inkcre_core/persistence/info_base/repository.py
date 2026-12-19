@@ -354,13 +354,9 @@ _BLOCK_METADATA = sqlalchemy.select(
 class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
     """Insert producer fields and load database identities in one flush."""
-    blocks = tuple(
-      BlockModel.model_validate(form.model_dump(include=set(BlockForm.model_fields)))
-      for form in forms
-    )
+    blocks = tuple(BlockModel.from_form(form) for form in forms)
     if blocks:
-      self._session.add_all(blocks)
-      await self._session.flush()
+      await self.save_many(blocks)
     return blocks
 
   async def get_many(
@@ -766,7 +762,9 @@ class RelationRepository(Repository):
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
     """Insert directed relations without committing the surrounding operation."""
-    relations = tuple(RelationModel.model_validate(form) for form in forms)
+    relations = tuple(
+      RelationModel(from_=form.from_, to_=form.to_, content=form.content) for form in forms
+    )
     if relations:
       self._session.add_all(relations)
       await self._session.flush()
