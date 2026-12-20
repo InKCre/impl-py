@@ -135,7 +135,7 @@ class Source(
             changes = None
             messages = await adapter.read_backfill(fact, interval)
           for message in messages:
-            await self._apply(source, mailbox_id, message)
+            await self._apply(source, mailbox_id, message, organize=interval is None)
             counts["messages"] += 1
             if mark_seen:
               seen = await self._mark_seen(adapter, name, message, diagnostics)
@@ -239,7 +239,11 @@ class Source(
 
   @staticmethod
   async def _apply(
-    source: SourceModel, mailbox_id: int, change: MessageFact | FlagChangeFact | _Expunge
+    source: SourceModel,
+    mailbox_id: int,
+    change: MessageFact | FlagChangeFact | _Expunge,
+    *,
+    organize: bool = False,
   ) -> bool:
     async with source_uow() as uow:
       mailbox = await uow.graph.blocks.get(mailbox_id)
@@ -256,7 +260,7 @@ class Source(
         return False
       match change:
         case MessageFact():
-          await reconciler.reconcile_message(mailbox, change)
+          await reconciler.reconcile_message(mailbox, change, organize=organize)
           return True
         case FlagChangeFact():
           return await reconciler.reconcile_flag_change(

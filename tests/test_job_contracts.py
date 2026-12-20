@@ -125,6 +125,9 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
   [
     ({"block": 42}, True),
     ({"references_of": 42}, True),
+    ({"references_of": 42, "urls": ["https://example.org/read"]}, True),
+    ({"references_of": 42, "urls": []}, False),
+    ({"block": 42, "urls": ["https://example.org/read"]}, False),
     ({}, False),
     ({"block": 42, "references_of": 42}, False),
   ],
@@ -136,7 +139,12 @@ def test_summary_selection_is_enforced_even_without_local_handler(selection, val
     jsonschema.Draft202012Validator(profile.parameters_schema).is_valid(params) is valid
   )
   if valid:
-    assert MATERIAL_SUMMARY.parameters_model.model_validate(params).model_dump() == params
+    assert (
+      MATERIAL_SUMMARY.parameters_model.model_validate(params).model_dump(
+        exclude_unset=True
+      )
+      == params
+    )
   else:
     with pytest.raises(pydantic.ValidationError):
       MATERIAL_SUMMARY.parameters_model.model_validate(params)

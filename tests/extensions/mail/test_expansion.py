@@ -3,18 +3,21 @@
 import inspect
 import json
 import os
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
 
 from inkcre_core.business.source import materials
-from extensions.mail.reconcile import MailGraphReconciler
+from extensions.mail.reconcile import MAILING_LIST_RESOLVER, MailGraphReconciler
 from extensions.mail.schema import (
   BodyFact,
   CanonicalEmail,
   CanonicalMailbox,
   CanonicalMailingList,
+  IMAPCheckpoint,
+  MailAccessBinding,
+  MailboxChanges,
   MailCollectConfig,
   MailboxFact,
   MessageFact,
@@ -25,12 +28,18 @@ from inkcre_core.business.agent import (
   register_core_agent_tools,
 )
 from inkcre_core.business.ai import AIManager
+from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.organization import SynthesisBehaviorResolver
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.source import SourceManager
 from inkcre_core.business.job import JobManager
-from inkcre_core.database_contract.jobs import REFERENCE_EXPANSION, MATERIAL_SUMMARY
+from inkcre_core.database_contract.jobs import (
+  MATERIAL_SUMMARY,
+  REFERENCE_EXPANSION,
+  SOURCE_COLLECT,
+)
+from inkcre_core.business.organization.reference_policy import CONFIG_KEY, CONFIG_SCHEMA
 from inkcre_core.business.organization.summary import current_summary
 from inkcre_core.business.source.webpage import Webpage, WebpageError
 from inkcre_core.persistence.source.uow import source_uow
@@ -229,6 +238,7 @@ def test_expand_one_issue_and_resume_missing_work(async_runner, monkeypatch):
       assert json.loads(rec.content) == {
         "type": "material reference",
         "role": "recommendation",
+        "kind": "web",
         "title": "First",
         "url": FIRST,
         "context": {"section": "Studies", "note": "The editor's opinion."},
@@ -266,3 +276,157 @@ async def _job(kind, **options):
   stored = await JobManager.get(job.id)
   assert stored is not None
   return stored
+
+
+@pytest.mark.acceptance
+@pytest.mark.usefixtures("job_execution")
+@pytest.mark.skipif(
+  "mail_acceptance" not in os.getenv("INKCRE_TEST_DATABASE_URL", ""),
+  reason="requires a disposable mail_acceptance database",
+)
+def test_archive_automatically_processes_only_the_configured_publication(
+  async_runner, monkeypatch
+):
+  _reset_acceptance_database()
+  publication = "studies.example.org"
+  box = MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
+  markdown = (
+    ISSUE
+    + """
+### [Registration](https://calendly.com/example/demo)
+### [Third](https://author.example/third)
+
+The release includes (#42 [https://github.com/org/tool/pull/42] by
+https://github.com/contributor).
+
+## Sponsored
+### [Offer](https://sponsor.example/offer)
+"""
+  )
+  adapter = MagicMock()
+  adapter.binding = MailAccessBinding(
+    protocol="imap", host="mail.invalid", port=993, security="tls", username="me"
+  )
+  adapter.discover_mailboxes = AsyncMock(return_value=[box])
+  adapter.read_ordinary_changes = AsyncMock()
+  adapter.mark_seen = AsyncMock()
+  monkeypatch.setattr(
+    "extensions.mail.source.create_mail_adapter", lambda *a, **kw: adapter
+  )
+
+  fetches = []
+  prompts = []
+
+  async def fetch(url):
+    fetches.append(url)
+    if url == SECOND:
+      raise WebpageError("timeout")
+    return Webpage(url, "Original", "Material that can be summarized.")
+
+  async def chat(model, messages, tools):
+    assert not tools and model == 3
+    prompts.append(messages[-1].content[0].text)
+    return AssistantMessage(content='{"summary":"The original describes material."}')
+
+  monkeypatch.setattr(materials, "fetch_webpage", fetch)
+  monkeypatch.setattr(AIManager, "can_execute", AsyncMock(return_value=True))
+  monkeypatch.setattr(AIManager, "chat", chat)
+
+  def message(uid, list_id):
+    return MessageFact(
+      uid=uid,
+      uid_validity=1,
+      root=CanonicalEmail(message_id=f"{uid}@example.org"),
+      mailing_list=CanonicalMailingList(list_id=list_id),
+      bodies=(BodyFact(part_id="1", media_type="text/plain", content=markdown),),
+    )
+
+  async def journey():
+    await _bootstrap_runtime_catalogs()
+    await DeploymentConfigService.delete(CONFIG_KEY)
+    source = await SourceManager.create(
+      MAIL_SOURCE_TYPE,
+      config={"parameters": {"host": "mail.invalid", "username": "me", "password": "test"}},
+    )
+
+    async def archive(*messages):
+      adapter.read_ordinary_changes.return_value = MailboxChanges(
+        messages=messages,
+        next_checkpoint=IMAPCheckpoint(uid_validity=1, last_uid=messages[-1].uid),
+      )
+      result = await _job(SOURCE_COLLECT.id, source=source.id)
+      assert result.status == JobStatus.FINISHED
+      assert not result.state["diagnostics"]
+
+    async def expansion_jobs():
+      return (await JobManager.list_jobs(type_=REFERENCE_EXPANSION.id))[0]
+
+    await archive(message(1, publication))
+    assert not await expansion_jobs()
+    async with source_uow() as uow:
+      (collection,) = await uow.graph.blocks.find_json_field(
+        MAILING_LIST_RESOLVER, "list_id", publication
+      )
+    assert collection.id is not None
+    await DeploymentConfigService.replace(
+      CONFIG_KEY,
+      CONFIG_SCHEMA,
+      {"collections": {str(collection.id): {"max_references": 2, "summary_model": 3}}},
+    )
+
+    try:
+      await archive(message(2, publication), message(3, "other.example.org"))
+      await archive(message(2, publication), message(3, "other.example.org"))
+      (queued,) = await expansion_jobs()
+      assert queued.parameters["automatic_collection"] == collection.id
+      assert not fetches and not prompts
+      assert queued.id is not None and await JobManager.run(queued.id)
+      expansion = await JobManager.get(queued.id)
+      assert expansion is not None and expansion.status == JobStatus.FINISHED
+      collected, failed = expansion.state["items"]
+      assert collected["url"] == FIRST and collected["status"] == "collected"
+      assert failed["url"] == SECOND and failed["reason"] == "timeout"
+      assert sorted(fetches) == [FIRST, SECOND]
+
+      summary_id = expansion.state["summary_job"]
+      assert await JobManager.run(summary_id)
+      summary = await JobManager.get(summary_id)
+      assert summary is not None
+      (item,) = summary.state["items"]
+      assert item["original"] == collected["original"] and item["status"] == "summarized"
+      assert len(prompts) == 1
+
+      # A publisher can turn off processing after a new archive, before it is fetched.
+      await archive(message(4, publication))
+      pending, _ = await expansion_jobs()
+      await DeploymentConfigService.delete(CONFIG_KEY)
+      assert pending.id is not None and await JobManager.run(pending.id)
+      skipped = await JobManager.get(pending.id)
+      assert skipped is not None and skipped.state == {"items": []}
+      assert sorted(fetches) == [FIRST, SECOND]
+
+      await DeploymentConfigService.replace(
+        CONFIG_KEY, CONFIG_SCHEMA, {"collections": {str(collection.id): {}}}
+      )
+      create_in_uow = JobManager.create_in_uow
+
+      async def fail_admission(job_type, *args, **kwargs):
+        job = await create_in_uow(job_type, *args, **kwargs)
+        if job_type == REFERENCE_EXPANSION.id:
+          raise RuntimeError("Job admission failed after flush")
+        return job
+
+      with monkeypatch.context() as isolated:
+        isolated.setattr(JobManager, "create_in_uow", fail_admission)
+        await archive(message(5, publication))
+
+      assert len(await expansion_jobs()) == 2
+      async with source_uow() as uow:
+        archived = await uow.graph.relations.get_outgoing_many(
+          [collection.id], content="publishes"
+        )
+      assert len(archived) == 4
+    finally:
+      await DeploymentConfigService.delete(CONFIG_KEY)
+
+  async_runner.run(journey())

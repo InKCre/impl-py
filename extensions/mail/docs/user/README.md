@@ -22,7 +22,7 @@ inkcre-cli job create --type extensions.mail.manage_mailing_list.v1 \
 
 ## 从一期刊物补采推荐原文
 
-使用支持引用读取的 Mail 和 Python Host SDK 0.3.18 或以上的兼容版本。以下例子假定单期邮件块为 215。先离线发现推荐。
+使用支持引用读取的 Mail 和 Python Host SDK 0.3.19 或以上的兼容版本。以下例子假定单期邮件块为 215。先离线查看直接引用。
 
 ```sh
 inkcre-cli job create --type core.organization.expand-references.v1 \
@@ -30,9 +30,9 @@ inkcre-cli job create --type core.organization.expand-references.v1 \
 inkcre-cli job wait <任务编号> --json
 ```
 
-在任务的 `state.items` 核对候选的标题、栏目和链接。只使用能从归档正文识别的直达推荐。HTML 与纯文本的有效目标冲突时跳过该标题。某些刊物没有可识别的地址，广告也可能混入结果。无需原 Mail Source 在线。
+在任务的 `state.items` 核对链接、用途（`role`）、目标种类（`kind`）、栏目和相邻文字。可以发现正文内联链接、发布说明中的 PR、贡献者主页、活动和推广。识别到的跟踪、退订与凭据地址会被跳过。同一标题在 HTML 和纯文本中指向两个不同的直达地址时跳过该推荐。此步骤只读取归档正文。
 
-把示例地址替换成上一步的完整 `url`。省略 `urls` 会展开本期所有直接推荐。已保存的原件可以复用。
+把示例地址替换成上一步的完整 `url`。省略 `urls` 会展开本期的直接推荐。补采 PR、内联引用、署名链接、推广或活动需要列出相应 URL。已保存的原件可以复用。
 
 ```sh
 inkcre-cli job create --type core.organization.expand-references.v1 \
@@ -59,4 +59,20 @@ inkcre-cli job create --type core.organization.summarize.v1 \
 | fetch_failed | 未取得原文，查看 reason |
 | summary_failed | 原文已保留，查看 reason |
 
-重提采集任务只补缺失的原件。重提摘要任务只处理没有当前摘要的原件。摘要不会触发采集。订阅、收信、定时计划与后续综合都不会因此改变。
+重提采集任务只补缺失的原件。重提摘要任务只处理没有当前摘要的原件。
+
+## 为选定刊物开启自动整理
+
+在刊物归档找到刊物块 ID。自动规则按刊物块生效，只处理普通收信首次归档的新一期。历史回填可以用上面的显式任务。下面为 42 号刊物开启自动补采，每期最多选 8 条，并用模型 3 为已取得的原件生成摘要。
+
+```sh
+inkcre-cli config replace core.organization.reference-expansion \
+  --schema-id core.organization.reference-expansion.v1 \
+  --input-json '{"collections":{"42":{"max_references":8,"summary_model":3}}}'
+```
+
+默认选择 `recommendation` 用途下的 `web`、`repository` 或 `post` 类型。若刊物把原文放在段落内，可设置 `"roles":["recommendation","inline"]`。用 `kinds` 指定该刊物需要的目标种类。例如仅选 `web`，或明确增加 `pull_request`。可用 `hosts` 限定候选地址的域名和子域名。默认每期最多 10 条，可设置为 1 至 30。省略 `summary_model` 时只补采。自动采集沿用匿名网页读取，可复用已有原件。摘要可能产生模型费用。
+
+使用 `inkcre-cli config get core.organization.reference-expansion` 查看当前规则。`replace` 会替换整个配置，向已有配置加刊物时保留其他刊物的规则。移除该刊物的规则后，尚未执行的展开任务会跳过它。
+
+在展开任务的 `parameters.block` 查看来源邮件，在 `state.items` 查看所选链接和失败原因。若派发了摘要任务，`state.summary_job` 指向该任务。可从原邮件显式补采失败链接，再手动请求摘要。

@@ -158,7 +158,9 @@ class MailGraphReconciler:
     if legacy_email_ids:
       await self._delete_legacy_tags(mailbox_id, legacy_email_ids)
 
-  async def reconcile_message(self, mailbox: BlockModel, fact: MessageFact) -> BlockModel:
+  async def reconcile_message(
+    self, mailbox: BlockModel, fact: MessageFact, *, organize: bool = False
+  ) -> BlockModel:
     mailbox_id = _persisted_id(mailbox)
     matches = await self._occurrences(mailbox_id, fact.uid_validity, fact.uid)
     email = None
@@ -169,6 +171,7 @@ class MailGraphReconciler:
     elif not self._identity_compatible(email, fact.root):
       email = None
 
+    new_email = email is None
     if email is None:
       email = await self.uow.graph.blocks.create(
         BlockForm(resolver=EMAIL_RESOLVER, content=fact.root.model_dump_json())
@@ -186,20 +189,24 @@ class MailGraphReconciler:
     else:
       await self._replace_flags(membership, fact.flags)
 
-    as_newsletter = await self._reconcile_mailing_list(email, fact)
+    publication = await self._reconcile_mailing_list(email, fact)
     outgoing = await self.uow.graph.relations.get(email_id, include_in=False)
     part_blocks, html_bodies = await self._reconcile_components(
-      email_id, fact, outgoing, as_newsletter=as_newsletter
+      email_id, fact, outgoing, as_newsletter=publication is not None
     )
     await self._reconcile_headers(email_id, fact, outgoing)
     await self._reconcile_embedded_references(html_bodies, part_blocks)
+    if organize and new_email and publication is not None:
+      from inkcre_core.business.organization.reference_policy import admit_archived_member
+
+      await admit_archived_member(email_id, publication, uow=self.uow)
     return email
 
   async def _reconcile_mailing_list(
     self, email_block: BlockModel, fact: MessageFact
-  ) -> bool:
+  ) -> int | None:
     if fact.mailing_list is None:
-      return False
+      return None
     matches = await self.uow.graph.blocks.find_json_field(
       MAILING_LIST_RESOLVER, "list_id", fact.mailing_list.list_id
     )
@@ -220,7 +227,9 @@ class MailGraphReconciler:
         content="publishes",
       )
     )
-    return CanonicalMailingList.model_validate_json(publication.content).as_newsletter
+    if CanonicalMailingList.model_validate_json(publication.content).as_newsletter:
+      return _persisted_id(publication)
+    return None
 
   async def reconcile_flag_change(
     self,
