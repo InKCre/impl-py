@@ -27,7 +27,9 @@ from tests.test_extension_startup_provision import (
 
 
 @pytest.mark.database
-def test_concurrent_peer_selections_preserve_each_others_installation(async_runner):
+def test_concurrent_peer_selections_preserve_each_others_installation(
+  async_runner, sql_reads
+):
   python_peer, native_peer = uuid.uuid4(), uuid.uuid4()
   name = f"inkcre/concurrent-{python_peer.hex}"
   source = "https://github.com/InKCre/impl-py"
@@ -61,7 +63,22 @@ def test_concurrent_peer_selections_preserve_each_others_installation(async_runn
     assert configured.config_schema == {"type": "object"}
     with pytest.raises(ExtensionStateConflictError, match="Cannot change"):
       await store.select_participation(python_peer, name, "python", "1.2.3")
+    host = ExtensionHost()
+    sql_reads.clear()
+    snapshot = await host.status(native_peer)
+    installed = next(row for row in snapshot.extensions if row.name == name)
+    assert installed.version == native.version
+    assert installed.config_schema == configured.config_schema
+    assert len(sql_reads) == 1
+    assert (
+      "extensions.config" not in sql_reads[0] and "extensions.state" not in sql_reads[0]
+    )
+
     await store.remove_participation(native_peer, name)
+    sql_reads.clear()
+    (unselected,) = (await host.status(native_peer, name)).extensions
+    assert unselected.version is None and not unselected.enabled
+    assert len(sql_reads) == 1
     assert await store.list_participations(native_peer) == ()
     assert await store.list_participations(python_peer) == (enabled,)
 

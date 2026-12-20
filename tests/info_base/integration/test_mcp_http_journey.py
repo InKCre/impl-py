@@ -298,6 +298,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               },
             )
           )
+          db.add(ExtensionModel(name="test/unselected"))
           telegram_type = "extensions.telegram.source.Source"
           db.add(
             SourceTypesModel(
@@ -493,7 +494,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert second_page["next_cursor"] is None
             sinks = await call("system_resources", collection="sinks", id=str(sink_id))
             assert sinks["results"][0]["running_locally"]
-            extensions = await call("system_resources", collection="extensions")
+            extensions = await call("system_resources", collection="extensions", limit=1)
             assert extensions["results"] == [
               {
                 "id": "test/telegram",
@@ -507,6 +508,17 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 "running_version_locally": None,
               }
             ]
+            assert extensions["next_cursor"] == "test/telegram"
+            page = await call(
+              "system_resources", collection="extensions", cursor=extensions["next_cursor"]
+            )
+            assert page["next_cursor"] is None
+            (unselected,) = page["results"]
+            assert unselected["id"] == "test/unselected"
+            assert unselected["local_selection"] is None
+            assert page == await call(
+              "system_resources", collection="extensions", id="test/unselected"
+            )
             for value in (sources, telegram, first_page, second_page, sinks, extensions):
               serialized = json.dumps(value)
               assert all(secret not in serialized for secret in (source_secret, pat))

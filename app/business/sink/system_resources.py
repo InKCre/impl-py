@@ -5,11 +5,7 @@ import uuid
 import pydantic
 
 from app.business.extension import EXTENSION_HOST
-from app.business.extension.state import (
-  ExtensionParticipation,
-  ExtensionStateService,
-  InstalledExtension,
-)
+from app.business.extension.state import ExtensionStateService, PeerExtension
 from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.cron import CronManager
@@ -222,7 +218,8 @@ def _sink(row: SinkModel) -> dict:
   }
 
 
-def _extension(row: InstalledExtension, selected: ExtensionParticipation | None) -> dict:
+def _extension(row: PeerExtension) -> dict:
+  selected = row.selection
   running = EXTENSION_HOST.running.get(row.name)
   return {
     "id": row.name,
@@ -300,21 +297,10 @@ async def read_system_resources(
     raise ValueError("Job filters apply only to jobs")
 
   if collection == "extensions":
-    store = ExtensionStateService()
-    if id_ is not None:
-      extension = await store.get(id_)
-      extensions, next_cursor = (extension,) if extension else (), None
-    else:
-      extensions, next_cursor = await store.page(limit=limit, cursor=cursor)
-    if not extensions:
-      return _page([], next_cursor)
-    selections = await store.list_participations(
-      PeerManager.get_current_peer_ref(), names=tuple(row.name for row in extensions)
+    extensions, next_cursor = await ExtensionStateService().peer_extensions(
+      PeerManager.get_current_peer_ref(), name=id_, limit=limit, cursor=cursor
     )
-    selected = {row.name: row for row in selections}
-    return _page(
-      [_extension(row, selected.get(row.name)) for row in extensions], next_cursor
-    )
+    return _page([_extension(row) for row in extensions], next_cursor)
 
   if collection == "peers":
     if id_ is not None:

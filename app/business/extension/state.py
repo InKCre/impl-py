@@ -48,6 +48,12 @@ class ExtensionParticipation(pydantic.BaseModel):
     return self.distribution, self.version, self.source_repository
 
 
+class PeerExtension(typing.NamedTuple):
+  name: str
+  nickname: str | None
+  selection: ExtensionParticipation | None
+
+
 StateMutation: typing.TypeAlias = Callable[[dict[str, typing.Any]], dict[str, typing.Any]]
 ConfigStateMutation: typing.TypeAlias = Callable[
   [dict[str, typing.Any], dict[str, typing.Any]],
@@ -97,12 +103,28 @@ class ExtensionStateService:
     async with extension_uow() as repository:
       return tuple(self._extension(row) for row in await repository.list())
 
-  async def page(
-    self, *, limit: int, cursor: str | None
-  ) -> tuple[typing.Sequence[InstalledExtension], str | None]:
+  async def peer_extensions(
+    self,
+    peer_id: uuid.UUID,
+    *,
+    name: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+  ) -> tuple[typing.Sequence[PeerExtension], str | None]:
     async with extension_uow() as repository:
-      rows, next_cursor = await repository.page(limit, cursor)
-      return [self._extension(row) for row in rows], next_cursor
+      rows, next_cursor = await repository.peer_extensions(
+        peer_id, name=name, limit=limit, cursor=cursor
+      )
+    return [
+      PeerExtension(
+        name,
+        nickname,
+        self._participation(name, peer_id, installation)
+        if installation is not None
+        else None,
+      )
+      for name, nickname, installation in rows
+    ], next_cursor
 
   async def get(self, name: str) -> InstalledExtension | None:
     async with extension_uow() as repository:
@@ -194,10 +216,10 @@ class ExtensionStateService:
       return dict(row.config), dict(row.state)
 
   async def list_participations(
-    self, peer_id: uuid.UUID, *, names: tuple[str, ...] | None = None
+    self, peer_id: uuid.UUID
   ) -> tuple[ExtensionParticipation, ...]:
     async with extension_uow() as repository:
-      rows = await repository.list_participations(peer_id, names=names)
+      rows = await repository.list_participations(peer_id)
       return tuple(
         self._participation(name, peer_id, installation) for name, installation in rows
       )

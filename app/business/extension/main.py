@@ -296,21 +296,14 @@ class ExtensionHost:
     peer_id: PeerRef,
     extension: str | None = None,
   ) -> ExtensionPeerStatus:
-    if extension is None:
-      shared = await self.store.list()
-    else:
+    if extension is not None:
       validate_coordinate(extension)
-      state = await self.store.get(extension)
-      shared = (state,) if state else ()
-    participations = {
-      row.name: row for row in await self.store.list_participations(peer_id)
-    }
+    shared, _ = await self.store.peer_extensions(peer_id, name=extension)
     supported = ("python",)
     rows = []
-    for state in shared:
-      selected = participations.get(state.name)
-      loaded = self._loaded.get(state.name)
-      attempt = self._operations.get(state.name)
+    for name, _, selected in shared:
+      loaded = self._loaded.get(name)
+      attempt = self._operations.get(name)
       if isinstance(attempt, Failure):
         operation = "failed" if attempt.stage == "install" else None
         error = attempt.message
@@ -333,7 +326,7 @@ class ExtensionHost:
             error = error or str(failure)
       rows.append(
         ExtensionPeerStatusRow(
-          name=state.name,
+          name=name,
           peer_id=peer_id,
           distribution=distribution,
           version=version,
@@ -342,7 +335,7 @@ class ExtensionHost:
           config_schema=schema,
           supported_distributions=supported,
           loaded_version=loaded[0] if loaded else None,
-          running=state.name in self.running,
+          running=name in self.running,
           restart_required=restart_required,
           operation=operation,
           error=error,
