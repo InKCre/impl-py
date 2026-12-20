@@ -4,6 +4,8 @@ import asyncio
 import json
 from typing import Any
 
+import pydantic
+
 from inkcre_core.business.info_base.resolver import Resolver, ResolverManager
 from inkcre_core.business.info_base.resolver.contracts import TextProjectionContext
 from inkcre_core.business.info_base.resolver.references import MaterialReference
@@ -15,21 +17,23 @@ from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
 from ._shared import fetchsert_relation, record_candidate
 
+_REFERENCES = pydantic.TypeAdapter(list[MaterialReference])
 REFERENCE_PREFIX = '{"type":"material reference",'
 
 
 async def _read(block_id: int) -> list[MaterialReference]:
   async with graph_uow() as uow:
     block = await uow.blocks.get(block_id)
-  if block is None or not ResolverManager.get_method_contract(
-    block.resolver, "read_references"
+  if (
+    block is None
+    or (method := ResolverManager.get_method_contract(block.resolver, "read_references"))
+    is None
   ):
     raise ValueError("Block does not expose references")
-  with execution_scope(type(ResolverManager.get(block))) as active:
+  with execution_scope(method.owner) as active:
     if not active:
       raise ValueError("Inactive Resolver")
-    items = await ResolverManager.invoke_method(block, "read_references", {})
-  return [MaterialReference.model_validate(item) for item in items]
+    return _REFERENCES.validate_python(await method.invoke(block, {}))
 
 
 async def collected_references(block_id: int) -> dict[str, int]:
@@ -65,6 +69,8 @@ async def expand_references(
     if not urls or set(urls).difference(candidates):
       raise ValueError("Select only direct references of this Block")
     candidates = {url: candidates[url] for url in urls}
+  if not candidates:
+    return []
   existing = await collected_references(block_id)
   missing = candidates.keys() - existing.keys()
   shared = (

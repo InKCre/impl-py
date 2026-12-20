@@ -53,9 +53,11 @@ def material(monkeypatch):
       and relation.content.startswith(content_prefix)
     )
 
-  async def fetchsert(relation):
+  async def link(source, target, content):
     assert in_transaction
-    relation.id = len(relations) + 1
+    relation = RelationModel(
+      id=len(relations) + 1, from_=source, to_=target, content=content
+    )
     relations.append(relation)
     return relation
 
@@ -66,7 +68,7 @@ def material(monkeypatch):
       create=AsyncMock(side_effect=create),
     ),
     relations=SimpleNamespace(
-      get_outgoing_many=outgoing, fetchsert=AsyncMock(side_effect=fetchsert)
+      get_outgoing_many=outgoing, create=AsyncMock(side_effect=link)
     ),
   )
 
@@ -110,7 +112,7 @@ def material(monkeypatch):
 
 def assert_no_summary_written(material):
   material.graph.blocks.create.assert_not_awaited()
-  material.graph.relations.fetchsert.assert_not_awaited()
+  material.graph.relations.create.assert_not_awaited()
 
 
 def test_summary_is_grounded_linked_and_reused(material, async_runner):
@@ -137,7 +139,7 @@ def test_summary_is_grounded_linked_and_reused(material, async_runner):
   (form,) = material.graph.blocks.create.await_args.args
   assert form.resolver == "core.text.v1"
   assert form.content == "作者仅在四月主张限流。"
-  (relation,) = material.graph.relations.fetchsert.await_args.args
+  (relation,) = material.relations
   assert (relation.from_, relation.to_) == (4, result)
   assert json.loads(relation.content) == {
     "type": "material summary",

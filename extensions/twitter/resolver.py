@@ -24,13 +24,15 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     *,
     refresh: bool = False,
     materialize_missing: bool = True,
+    include_media: bool = True,
   ) -> Tweet:
     tweet = await self._tweet(refresh)
 
     links = [
       edge
       for edge in await self.get_relations(include_in=False, refresh=refresh)
-      if edge.content.startswith("attachment:") or edge.content == "entities:url"
+      if edge.content == "entities:url"
+      or (include_media and edge.content.startswith("attachment:"))
     ]
     blocks = {
       block.id: block for block in await BlockService.get_many({edge.to_ for edge in links})
@@ -53,7 +55,7 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
 
   async def read_references(self) -> list[MaterialReference]:
     """Read persisted URL entities on earlier archived tweets."""
-    tweet = await self.get_solved_content(materialize_missing=False)
+    tweet = await self._get_solved_content(include_media=False, materialize_missing=False)
     return [MaterialReference(url=url) for url in tweet.links or () if url]
 
   async def get_text(

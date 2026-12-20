@@ -11,7 +11,7 @@ from inkcre_core.schemas.ai import SystemMessage, TextContentPart, UserMessage
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
-from ._shared import fetchsert_relation, record_candidate
+from ._shared import record_candidate
 from .contracts import OrganizationBlockNotFoundError, OrganizationExecutionError
 
 
@@ -138,7 +138,7 @@ async def summarize_material(block_id: int, *, model: int) -> int:
     result = await uow.blocks.create(BlockForm(resolver="core.text.v1", content=summary))
     assert result.id is not None
     relation = f'{version_prefix}"model":{json.dumps(model)}}}'
-    await fetchsert_relation(block_id, result.id, relation, uow)
+    await uow.relations.create(block_id, result.id, relation)
     return result.id
 
 
