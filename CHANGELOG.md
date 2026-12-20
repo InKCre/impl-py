@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.24.0 - 2026-12-20
+
+### Added
+
+- - Core Host 0.3.17 支持仅读取没有关联属性的集合成员指定字段，减少列表查询传输的图数据。
+
+### Fixed
+
+- - 默认观测记录保留 CalDAV 正文缓存计数、同步令牌摘要和拒绝分类，便于对照慢查询与客户端重新获取清单的原因。
+
+
 ## 0.23.0 - 2026-12-20
 
 ### Added
