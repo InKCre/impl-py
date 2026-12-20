@@ -12,7 +12,6 @@ import typing
 import pytest
 import sqlalchemy
 
-from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.resolver.audio import (
   AUDIO_RESOLVER_CONFIG_KEY,
@@ -130,7 +129,6 @@ def test_real_multimodal_materialization_interpretation_and_recall(
   _reset_runtime_rows()
   register_core_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(AIManager.sync_dialects_async())
   backup = _backup_configs()
   provider_id: int | None = None
   model_id: int | None = None

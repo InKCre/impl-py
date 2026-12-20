@@ -59,7 +59,6 @@ OpenAIResponsesClientFactory: typing.TypeAlias = Callable[
 
 @AIManager.register_dialect(
   _DIALECT,
-  description="OpenAI Responses API with function calling and reasoning.",
   config_model=OpenAIResponsesConfig,
 )
 class OpenAIResponsesDialect(AIDialectAdapter):

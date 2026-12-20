@@ -66,7 +66,6 @@ from inkcre_core.business.lexical_retrieval.job import (
 )
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.peer import PeerManager
-from inkcre_core.business.ai import AIManager
 from app.business.sink import SinkManager
 
 # Register the media and organization Job handlers in the serving Peer.
@@ -166,9 +165,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("job_types"):
     await JobManager.sync_job_types()
     JobManager.start()
-
-  with bootstrap_step("ai_dialects"):
-    await AIManager.sync_dialects_async()
 
   with bootstrap_step("peer_publication"):
     await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
