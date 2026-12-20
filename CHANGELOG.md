@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.27.0 - 2026-12-21
+
+### Added
+
+- Organization 可按归档集合的规则选择直达引用、补采原件，并为已取得的所选原件排队摘要。Python Host SDK 0.3.19 增加新归档块的整理任务入口。
+
+### Fixed
+
+- 媒体解读 Job 支持通过 `after_block` 和 `next_after_block` 逐批处理积压，即使前一批全部失败也能继续。远端 HTTP 失败诊断会区分 403 和 404，失败原因只记录状态码。
+
+
 ## 0.26.0 - 2026-12-20
 
 ### Added
