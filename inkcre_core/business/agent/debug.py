@@ -9,9 +9,12 @@ import pydantic
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.schemas.ai import AssistantMessage
 
 
 def _json_value(value: object) -> object:
+  if isinstance(value, AssistantMessage):
+    return value.model_dump(mode="python", exclude={"continuation"})
   if isinstance(value, pydantic.BaseModel):
     return value.model_dump(mode="python")
   if isinstance(value, bytes):
