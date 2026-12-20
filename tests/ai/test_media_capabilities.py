@@ -81,11 +81,11 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
   }
 
   class Catalog:
-    async def get_model(self, id_: int) -> AIModelModel | None:
-      return models.get(id_)
-
-    async def get_provider(self, id_: int) -> AIProviderModel | None:
-      return providers.get(id_)
+    async def get_target(
+      self, model_id: int
+    ) -> tuple[AIModelModel, AIProviderModel | None] | None:
+      model = models.get(model_id)
+      return None if model is None else (model, providers.get(model.provider))
 
   @asynccontextmanager
   async def uow():
