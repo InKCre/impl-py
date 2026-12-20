@@ -7,6 +7,7 @@ from functools import partial
 
 from bs4 import BeautifulSoup
 
+from inkcre_core import context as core_context
 from app.business.info_base.services import BlockService
 from app.business.info_base.commands import get_related_block
 from app.business.info_base.resolver import (
@@ -90,7 +91,12 @@ async def _solve_block(
   return SolvedBlock(block=block, solved_content=solved)
 
 
-def reading_bodies(bodies: tuple[SolvedBody, ...]) -> list[SolvedBody]:
+class _Body(typing.NamedTuple):
+  block: BlockModel
+  relation: ComponentRelation
+
+
+def reading_bodies[T: _Body | SolvedBody](bodies: typing.Iterable[T]) -> list[T]:
   ordered = sorted(
     bodies, key=lambda body: tuple(map(int, body.relation.part_id.split(".")))
   )
@@ -197,13 +203,19 @@ class MailingListResolver(
     return format_label("mailing list", root.display_name or root.name or root.list_id)
 
 
-def _header_order(edge: RelationModel) -> tuple[int, int]:
+class _Link(typing.NamedTuple):
+  edge: RelationModel
+  block: BlockModel
+  value: dict[str, object]
+
+
+def _header_order(link: _Link) -> tuple[int, int]:
+  edge, _, value = link
   if edge.content.startswith(("parent:", "reference:")):
     try:
       return (0, int(edge.content.partition(":")[2]))
     except ValueError:
       return (0, 0)
-  value = _json(edge.content) or {}
   role, order = value.get("role"), value.get("order")
   if role in PARTICIPANT_ROLES and isinstance(order, int):
     return (PARTICIPANT_ROLES.index(role), order)
@@ -221,6 +233,37 @@ class EmailResolver(
     **{kind: ({"role": "body"}, 1) for kind in HTML_BODY_RESOLVERS},
   }
 
+  async def _parts(
+    self, *, refresh: bool, thread: _MailThread | None = None
+  ) -> tuple[list[_Body], list[_Link]]:
+    # Only the full thread needs headers, attachments and incoming relations.
+    edges = await self.get_relations(refresh=refresh, include_in=thread is not None)
+    links: list[tuple[RelationModel, int, dict[str, object]]] = []
+    for edge in edges:
+      value = _json(edge.content) or {}
+      if thread is None and value.get("role") != "body":
+        continue
+      other = edge.to_ if edge.from_ == self.block_id else edge.from_
+      links.append((edge, other, value))
+
+    blocks = thread.blocks if thread is not None else {}
+    if missing := {other for _, other, _ in links} - blocks.keys():
+      for block in await BlockService.get_many(missing):
+        blocks[_persisted_id(block)] = block
+
+    bodies: list[_Body] = []
+    details: list[_Link] = []
+    for edge, other, value in links:
+      block = blocks.get(other)
+      if block is None:
+        continue
+      if edge.from_ == self.block_id and value.get("role") == "body":
+        if block.resolver in TEXT_BODY_RESOLVERS | HTML_BODY_RESOLVERS:
+          bodies.append(_Body(block, ComponentRelation.model_validate(value)))
+      else:
+        details.append(_Link(edge, block, value))
+    return bodies, details
+
   async def _get_solved_content(
     self,
     *,
@@ -235,19 +278,19 @@ class EmailResolver(
         raise RecursionError(f"Circular Mail reference to block {self.block_id}")
       return previous
     thread.solved[self.block_id] = None
-    blocks = thread.blocks
-    blocks[self.block_id] = self._block
+    thread.blocks[self.block_id] = self._block
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
-    relations = await self.get_relations(refresh=refresh)
-    block_ids = {
-      relation.to_ if relation.from_ == self.block_id else relation.from_
-      for relation in relations
-    }
-    if missing := block_ids - blocks.keys():
-      for block in await BlockService.get_many(missing):
-        blocks[_persisted_id(block)] = block
-
-    bodies: list[SolvedBody] = []
+    parts, details = await self._parts(refresh=refresh, thread=thread)
+    bodies = [
+      SolvedBody(
+        block=block,
+        relation=relation,
+        solved_content=await ResolverManager.get(block).get_solved_content(
+          refresh=refresh, materialize_missing=False
+        ),
+      )
+      for block, relation in parts
+    ]
     mailing_lists: list[SolvedBlock] = []
     mime_parts: list[SolvedBlock] = []
     participants: list[dict[str, typing.Any]] = []
@@ -256,64 +299,33 @@ class EmailResolver(
     parents: list[SolvedBlock] = []
     references: list[SolvedBlock] = []
     # Partial replays preserve existing rows. Insertion order is not header order.
-    for relation in sorted(relations, key=_header_order):
-      if relation.from_ == self.block_id:
-        target = blocks.get(relation.to_)
-        if target is None:
-          continue
-        value = _json(relation.content)
-        if (
-          value
-          and value.get("role") == "body"
-          and target.resolver in TEXT_BODY_RESOLVERS | HTML_BODY_RESOLVERS
-        ):
-          solved_body = await _solve_block(target, refresh=refresh)
-          bodies.append(
-            SolvedBody(
-              block=target,
-              solved_content=solved_body.solved_content,
-              relation=ComponentRelation.model_validate(value),
-            )
-          )
-        elif (
-          value
-          and value.get("role") in {"attachment", "inline"}
-          and target.resolver == MIME_PART_RESOLVER
-        ):
-          mime_parts.append(await _solve_block(target, refresh=refresh))
-        elif (
-          value
-          and value.get("role") in PARTICIPANT_ROLES
-          and target.resolver == EMAIL_ADDRESS_RESOLVER
-        ):
+    for edge, block, value in sorted(details, key=_header_order):
+      if edge.from_ == self.block_id:
+        role = value.get("role")
+        if role in ("attachment", "inline") and block.resolver == MIME_PART_RESOLVER:
+          mime_parts.append(await _solve_block(block, refresh=refresh))
+        elif role in PARTICIPANT_ROLES and block.resolver == EMAIL_ADDRESS_RESOLVER:
           participants.append(
-            {"relation": value, "address": await _solve_block(target, refresh=refresh)}
+            {"relation": value, "address": await _solve_block(block, refresh=refresh)}
           )
-        elif target.resolver == EMAIL_RESOLVER and relation.content.startswith(
+        elif block.resolver == EMAIL_RESOLVER and edge.content.startswith(
           ("parent:", "reference:")
         ):
-          links = parents if relation.content.startswith("parent:") else references
-          links.append(await _solve_block(target, refresh=refresh, thread=thread))
-      else:
-        source = blocks.get(relation.from_)
-        if source is None:
-          continue
-        value = _json(relation.content)
-        if relation.content == "publishes" and source.resolver == MAILING_LIST_RESOLVER:
-          mailing_lists.append(
-            SolvedBlock(
-              block=source,
-              solved_content=CanonicalMailingList.model_validate_json(source.content),
-            )
+          links = parents if edge.content.startswith("parent:") else references
+          links.append(await _solve_block(block, refresh=refresh, thread=thread))
+      elif edge.content == "publishes" and block.resolver == MAILING_LIST_RESOLVER:
+        mailing_lists.append(
+          SolvedBlock(
+            block=block,
+            solved_content=CanonicalMailingList.model_validate_json(block.content),
           )
-        if (
-          value and value.get("type") == "contains" and source.resolver == MAILBOX_RESOLVER
-        ):
-          mailboxes.append(
-            {"relation": value, "mailbox": await _solve_block(source, refresh=refresh)}
-          )
-        elif relation.content == "tags" and source.resolver == MAIL_FLAG_RESOLVER:
-          flags.append({"flag": await _solve_block(source, refresh=refresh)})
+        )
+      elif value.get("type") == "contains" and block.resolver == MAILBOX_RESOLVER:
+        mailboxes.append(
+          {"relation": value, "mailbox": await _solve_block(block, refresh=refresh)}
+        )
+      elif edge.content == "tags" and block.resolver == MAIL_FLAG_RESOLVER:
+        flags.append({"flag": await _solve_block(block, refresh=refresh)})
     solved = SolvedEmail(
       root=root,
       bodies=tuple(bodies),
@@ -335,29 +347,19 @@ class EmailResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
+    root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
     if context == "lexical":
-      root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
       return root.subject or root.message_id or "email"
 
-    solved = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
-    if isinstance(solved, CanonicalEmail):
-      return solved.subject or solved.message_id or "email"
-    body_texts = [
-      text
-      for body in reading_bodies(solved.bodies)
-      if (
-        text := await ResolverManager.get(body.block).get_text(
-          refresh=refresh,
-          materialize_missing=False,
+    bodies, _ = await self._parts(refresh=refresh)
+    texts = [root.subject]
+    for body in reading_bodies(bodies):
+      texts.append(
+        await ResolverManager.get(body.block).get_text(
+          refresh=refresh, materialize_missing=False
         )
       )
-    ]
-    return "\n\n".join(item for item in (solved.root.subject, *body_texts) if item) or (
-      solved.root.message_id or "email"
-    )
+    return "\n\n".join(item for item in texts if item) or root.message_id or "email"
 
   async def get_label(self, *, refresh: bool = False) -> str:
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
@@ -456,25 +458,38 @@ class MailMimePartResolver(
   Resolver[SolvedMimePart, str],
   rso_type=MIME_PART_RESOLVER,
 ):
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> SolvedMimePart:
+  async def materialize_content(self) -> BlockModel | None:
+    # Hosts before execution_scope did not have a draining phase.
+    scope = (
+      core_context.execution_scope(type(self))
+      if hasattr(core_context, "execution_scope")
+      else nullcontext(True)
+    )
+    with scope as active:
+      _, child = await self._read_part(materialize_missing=active)
+      return child
+
+  async def _read_part(
+    self, *, materialize_missing: bool, refresh: bool = False
+  ) -> tuple[CanonicalMimePart, BlockModel | None]:
     root = CanonicalMimePart.model_validate_json(
       await self.get_raw_content(refresh=refresh)
     )
-    existing = await get_related_block(self.block_id, content="content")
-    if existing is not None:
-      return SolvedMimePart(
-        root=root,
-        content=await _solve_block(existing, refresh=refresh),
-      )
-    if not materialize_missing:
-      return SolvedMimePart(root=root)
-    child = await self._materialize(root)
-    return SolvedMimePart(root=root, content=await _solve_block(child, refresh=refresh))
+    child = await get_related_block(self.block_id, content="content")
+    if child is None and materialize_missing:
+      child = await self._materialize(root)
+    return root, child
+
+  async def _get_solved_content(
+    self, *, refresh: bool = False, materialize_missing: bool = True
+  ) -> SolvedMimePart:
+    root, child = await self._read_part(
+      refresh=refresh, materialize_missing=materialize_missing
+    )
+    return SolvedMimePart(
+      root=root,
+      content=await _solve_block(child, refresh=refresh) if child is not None else None,
+    )
 
   async def _materialize(self, root: CanonicalMimePart) -> BlockModel:
     context = await self._resolve_remote_context()
@@ -490,9 +505,11 @@ class MailMimePartResolver(
     except MailAdapterError as error:
       raise MailMaterializationUnavailable(str(error)) from error
     content = decode_transfer(raw, root.transfer_encoding)
-    declared = ResolverManager.match_media_type(root.media_type)
-    detected = ResolverManager.match_media_type(detect_media_type(content))
-    resolver_id = declared or detected or "core.file.v1"
+    resolver_id = (
+      ResolverManager.match_media_type(root.media_type)
+      or ResolverManager.match_media_type(detect_media_type(content))
+      or "core.file.v1"
+    )
     if resolver_id in {TEXT_RESOLVER, HTML_RESOLVER}:
       content = decode_part(content, root.charset).encode("utf-8")
 

@@ -58,6 +58,8 @@ class Extension(
 
   @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:
+    from .resolver import MailMimePartResolver
+
     @router.post("/mime-parts/materialize")
     async def materialize_mime_part(
       body: MimePartMaterializeRequest,
@@ -66,10 +68,9 @@ class Extension(
       if block is None:
         raise fastapi.HTTPException(status_code=404, detail="MIME part Block not found")
       resolver = ResolverManager.get(block)
-      if resolver.__rsotype__ != "extensions.mail.mime_part.v1":
+      if not isinstance(resolver, MailMimePartResolver):
         raise fastapi.HTTPException(status_code=422, detail="Block is not a Mail MIME part")
-      solved = await resolver.get_solved_content(materialize_missing=True)
-      child = getattr(solved, "content", None)
+      child = await resolver.materialize_content()
       if child is None:
         raise fastapi.HTTPException(status_code=409, detail="MIME part is unavailable")
-      return child.block
+      return child

@@ -1,10 +1,11 @@
-"""Email lexical maintenance needs only the indexed Block, including on refresh."""
+"""Text projections read only the message fields they present."""
 
 import pytest
 
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from extensions.mail.reconcile import EMAIL_RESOLVER
 from extensions.mail.resolver import EmailResolver
 
@@ -38,3 +39,35 @@ def test_email_lexical_reads_only_its_own_content(
     )
     == expected
   )
+
+
+def test_email_text_reads_only_the_chosen_body(async_runner, monkeypatch):
+  email = BlockModel(id=1, resolver=EMAIL_RESOLVER, content='{"subject":"Report"}')
+  plain = BlockModel(id=2, resolver="core.text.v1", content="Fallback")
+  html = BlockModel(id=3, resolver="core.html.v1", content="<p>Selected</p>")
+  edges = (
+    RelationModel(from_=1, to_=1, content="parent:0"),
+    RelationModel(from_=1, to_=4, content='{"role":"attachment","part_id":"2"}'),
+    RelationModel(
+      from_=1, to_=2, content='{"role":"body","part_id":"1.1","alternative_groups":["1"]}'
+    ),
+    RelationModel(
+      from_=1, to_=3, content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}'
+    ),
+  )
+  reads = []
+  hydrate = BlockModel.get_hydrated_content
+
+  async def trace(block, *, refresh=False):
+    reads.append(block.id)
+    return await hydrate(block, refresh=refresh)
+
+  async def bodies(ids):
+    assert set(ids) == {2, 3}
+    return html, plain
+
+  monkeypatch.setattr(BlockModel, "get_hydrated_content", trace)
+  monkeypatch.setattr(BlockService, "get_many", bodies)
+  reader = EmailResolver(email, edges)
+  assert async_runner.run(reader.get_text()).strip() == "Report\n\nSelected"
+  assert reads == [1, 3]
