@@ -142,7 +142,6 @@ def test_media_textualization_interpretation_and_lexical_recall(
   _reset_runtime_rows()
   register_core_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(AIManager.sync_dialects_async())
   backup = _backup_configs()
   provider_id: int | None = None
   model_id: int | None = None

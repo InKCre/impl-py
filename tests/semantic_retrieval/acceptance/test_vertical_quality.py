@@ -857,7 +857,6 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
     nonlocal provider_id, model_ids, profile_id, agent_id
     run = await _ingest_corpus(manifest)
     try:
-      await AIManager.sync_dialects_async()
       (
         provider_id,
         embedding_model_id,
@@ -916,7 +915,6 @@ def test_real_provider_quality_and_rumination_gain(
     nonlocal provider_id, model_ids, profile_id, agent_id
     run = await _ingest_corpus(manifest)
     try:
-      await AIManager.sync_dialects_async()
       (
         provider_id,
         embedding_model_id,

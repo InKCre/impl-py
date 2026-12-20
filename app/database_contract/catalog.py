@@ -15,7 +15,6 @@ from .constants import (
   PROTOCOL_SCHEMA,
 )
 from .profile import (
-  BUILTIN_AI_DIALECTS,
   BUILTIN_JOB_TYPES,
   BUILTIN_STORAGES,
   BUILTIN_STORAGE_TYPES,
@@ -60,20 +59,6 @@ def reconcile_builtins(database_url: str | None = None) -> None:
   """Upsert artifact-owned catalogs without starting any runtime service."""
   with database_connection(database_url) as connection:
     with connection.cursor() as cursor:
-      for dialect in BUILTIN_AI_DIALECTS:
-        cursor.execute(
-          sql.SQL(
-            """
-            INSERT INTO {}.ai_dialects (id, description, config_schema)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (id) DO UPDATE
-            SET description = EXCLUDED.description,
-                config_schema = EXCLUDED.config_schema
-            """
-          ).format(sql.Identifier(PROTOCOL_SCHEMA)),
-          (dialect.id, dialect.description, Jsonb(dialect.config_schema)),
-        )
-
       for storage_type in BUILTIN_STORAGE_TYPES:
         cursor.execute(
           sql.SQL(
@@ -211,12 +196,6 @@ def development_baseline_fingerprint(
       _require_development(cursor)
       document: dict[str, object] = {}
       for key, query in (
-        (
-          "ai_dialects",
-          sql.SQL(
-            "SELECT id, description, config_schema FROM {}.ai_dialects ORDER BY id"
-          ).format(sql.Identifier(PROTOCOL_SCHEMA)),
-        ),
         (
           "extensions",
           sql.SQL("SELECT name, nickname FROM {}.extensions ORDER BY name").format(

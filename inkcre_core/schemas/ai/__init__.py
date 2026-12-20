@@ -31,7 +31,6 @@ from .chat import (
 from .embedding import BlockEmbeddingModel, RelationEmbeddingModel
 from .main import (
   AIDialectID,
-  AIDialectModel,
   AIModelID,
   AIModelModel,
   AIProviderID,
@@ -44,7 +43,6 @@ __all__ = [
   "AICapability",
   "AICapabilityType",
   "AIDialectID",
-  "AIDialectModel",
   "AIFeature",
   "AIModality",
   "AIModelCapability",

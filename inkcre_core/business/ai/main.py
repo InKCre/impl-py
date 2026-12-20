@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import pydantic
 from opentelemetry.trace import SpanKind
 
-from inkcre_core.database_contract.profile import BUILTIN_AI_DIALECTS_BY_ID
 from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.persistence.ai.uow import ai_uow
 from inkcre_core.schemas.ai import (
@@ -41,7 +40,6 @@ from .contracts import (
 )
 from .telemetry import model_attributes
 
-ConfigModelT = typing.TypeVar("ConfigModelT", bound=pydantic.BaseModel)
 AdapterT = typing.TypeVar("AdapterT", bound=type[AIDialectAdapter])
 
 
@@ -50,7 +48,6 @@ class _DialectRegistration:
   adapter: AIDialectAdapter
   adapter_type: type[AIDialectAdapter]
   config_model: type[pydantic.BaseModel]
-  description: str
 
 
 @dataclass(frozen=True)
@@ -84,19 +81,14 @@ class AIManager:
     cls,
     dialect_id: AIDialectID,
     *,
-    description: str,
-    config_model: type[ConfigModelT],
+    config_model: type[pydantic.BaseModel],
   ) -> typing.Callable[[AdapterT], AdapterT]:
     """Bind one adapter class to an exact ID and return it unchanged."""
 
     def decorator(adapter_type: AdapterT) -> AdapterT:
       existing = cls._DIALECTS.get(dialect_id)
       if existing is not None:
-        if (
-          existing.adapter_type is adapter_type
-          and existing.config_model is config_model
-          and existing.description == description
-        ):
+        if existing.adapter_type is adapter_type and existing.config_model is config_model:
           return adapter_type
         raise DuplicateAIDialectRegistrationError(
           f"AI dialect {dialect_id!r} is already registered by "
@@ -106,30 +98,10 @@ class AIManager:
         adapter=adapter_type(),
         adapter_type=adapter_type,
         config_model=config_model,
-        description=description,
       )
       return adapter_type
 
     return decorator
-
-  @classmethod
-  async def sync_dialects_async(cls) -> None:
-    records = []
-    for dialect_id, registration in cls._DIALECTS.items():
-      builtin = BUILTIN_AI_DIALECTS_BY_ID.get(dialect_id)
-      records.append(
-        {
-          "id": dialect_id,
-          "description": builtin.description
-          if builtin is not None
-          else registration.description,
-          "config_schema": builtin.config_schema
-          if builtin is not None
-          else registration.config_model.model_json_schema(),
-        }
-      )
-    async with ai_uow() as models:
-      await models.sync_dialects(records)
 
   @classmethod
   def _registration(cls, dialect_id: AIDialectID) -> _DialectRegistration:
