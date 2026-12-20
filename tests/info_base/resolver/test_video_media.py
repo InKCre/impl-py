@@ -33,6 +33,7 @@ def _make_video(
   audio: bool = False,
   audio_start_ms: int = 0,
   colors: tuple[int, ...] = (16, 224, 16),
+  highlight_seconds: tuple[int, ...] = (),
   subtitles: str = "",
 ) -> bytes:
   output = BytesIO()
@@ -52,7 +53,10 @@ def _make_video(
     subtitle_out = container.add_stream_from_template(subtitle_in) if subtitles else None
     for index in range(len(colors) * fps):
       grayscale = colors[index // fps]
-      frame = av.VideoFrame.from_image(Image.new("RGB", (96, 64), (grayscale,) * 3))
+      image = Image.new("RGB", (96, 64), (grayscale,) * 3)
+      if index // fps in highlight_seconds:
+        image.paste((224, 224, 224), (36, 24, 48, 32))
+      frame = av.VideoFrame.from_image(image)
       frame.pts = index
       frame.time_base = Fraction(1, fps)
       container.mux(video.encode(frame))
@@ -238,6 +242,12 @@ def test_keyframes_keep_a_single_static_frame_across_the_video():
   video = _make_video(colors=(48,) * 12)
   (frame,) = extract_keyframes(video, min_interval_seconds=2)
   assert frame.timestamp_ms == 0
+
+
+def test_keyframes_keep_local_changes_and_suppress_repeated_views():
+  video = _make_video(colors=(48,) * 6, highlight_seconds=(2, 3))
+  frames = extract_keyframes(video, min_interval_seconds=1)
+  assert [frame.timestamp_ms for frame in frames] == [0, 2000, 4000]
 
 
 def test_keyframes_budget_covers_a_video_with_frequent_scene_changes():
