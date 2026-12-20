@@ -185,13 +185,15 @@ class MailingListResolver(
     root = CanonicalMailingList.model_validate_json(
       await self.get_raw_content(refresh=refresh)
     )
-    return "\n".join(value for value in (root.name, root.list_id) if value)
+    return "\n".join(
+      value for value in (root.display_name, root.name, root.list_id) if value
+    )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     root = CanonicalMailingList.model_validate_json(
       await self.get_raw_content(refresh=refresh)
     )
-    return format_label("mailing list", root.name or root.list_id)
+    return format_label("mailing list", root.display_name or root.name or root.list_id)
 
 
 class EmailResolver(

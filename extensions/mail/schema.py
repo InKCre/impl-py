@@ -126,6 +126,8 @@ class CanonicalMailingList(pydantic.BaseModel):
 
   list_id: str
   name: str | None = None
+  display_name: str | None = None
+  as_newsletter: bool = True
 
 
 class CanonicalEmailAddress(pydantic.BaseModel):
