@@ -8,11 +8,11 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 ### Added
 
-- Python Host SDK 0.3.18 支持 Resolver 读出引用和 Source 补采指定原件。Organization 可以独立展开引用，或按正文版本生成单篇摘要。 (#public-material)
+- Python Host SDK 0.3.18 支持 Resolver 读出引用和 Source 补采指定原件。Organization 可以独立展开引用，或按正文版本生成单篇摘要。 (#344)
 
 ### Removed
 
-- 移除数据库中的 AI 协议目录及其 Python ORM 模型。保留 Provider 协议标识、配置和模型关系，由各 Peer 的本地适配器校验配置。数据库升级后，回退旧 Core 需要恢复迁移前备份。
+- 移除数据库中的 AI 协议目录及其 Python ORM 模型。保留 Provider 协议标识、配置和模型关系，由各 Peer 的本地适配器校验配置。数据库升级后，回退旧 Core 需要恢复迁移前备份。 (#346)
 
 ### Fixed
 

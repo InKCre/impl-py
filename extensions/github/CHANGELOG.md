@@ -13,7 +13,7 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 ### Changed
 
-- 简化 GitHub 收藏扩展的使用和维护入口。 (#orthogonal-knowledge)
+- 简化 GitHub 收藏扩展的使用和维护入口。
 
 
 ## 0.3.2 - 2026-09-23
