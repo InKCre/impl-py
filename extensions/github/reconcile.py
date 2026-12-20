@@ -27,6 +27,9 @@ from .schema import (
 )
 
 
+_GITHUB_WRITE_LOCK = "extensions.github.reconcile"
+
+
 class GitHubSourceBindingError(RuntimeError):
   """A Source token resolved to another GitHub Account."""
 
@@ -72,6 +75,11 @@ class GitHubGraphReconciler:
     self.relations_created = 0
     self.relations_deleted = 0
 
+  async def persist_repository(self, repository: GitHubRepository) -> int:
+    """Save the repository itself with the same identity as a Stars snapshot."""
+    nodes = await self._upsert_blocks(repository)
+    return nodes[REPOSITORY_RESOLVER_ID][repository.node_id]
+
   async def reconcile(
     self, source_id: int, snapshot: GitHubSnapshot
   ) -> GitHubReconcileReport:
@@ -103,14 +111,10 @@ class GitHubGraphReconciler:
       relations_deleted=self.relations_deleted,
     )
 
-  async def _upsert_blocks(self, snapshot: GitHubSnapshot) -> _NodeIDs:
+  async def _upsert_blocks(self, data: GitHubSnapshot | GitHubRepository) -> _NodeIDs:
+    blocks = self.uow.graph.blocks
+    await blocks.acquire_transaction_lock(_GITHUB_WRITE_LOCK)
     pending: dict[str, dict[str, _Node]] = {resolver: {} for resolver in _RESOLVERS}
-    for fact in snapshot.repositories:
-      pending[REPOSITORY_RESOLVER_ID][fact.repository.node_id] = fact.repository
-      pending[ACCOUNT_RESOLVER_ID][fact.owner.node_id] = fact.owner
-    pending[ACCOUNT_RESOLVER_ID][snapshot.account.node_id] = snapshot.account
-    for item in snapshot.lists:
-      pending[LIST_RESOLVER_ID][item.list.node_id] = item.list
     nodes: _NodeIDs = {resolver: {} for resolver in _RESOLVERS}
     changed: list[tuple[BlockModel, str]] = []
 
@@ -134,14 +138,26 @@ class GitHubGraphReconciler:
         if block.content != content or block.storage is not None:
           changed.append((block, content))
 
-    blocks = self.uow.graph.blocks
-    if hasattr(blocks, "scan_by_resolvers"):
-      await blocks.scan_by_resolvers(tuple(_RESOLVERS), observe)
-    else:
-      for block in await blocks.get_by_resolvers(tuple(_RESOLVERS)):
+    if isinstance(data, GitHubRepository):
+      pending[REPOSITORY_RESOLVER_ID][data.node_id] = data
+      for block in await blocks.find_json_field_many(
+        (REPOSITORY_RESOLVER_ID,), "node_id", (data.node_id,)
+      ):
         observe(block)
+    else:
+      for fact in data.repositories:
+        pending[REPOSITORY_RESOLVER_ID][fact.repository.node_id] = fact.repository
+        pending[ACCOUNT_RESOLVER_ID][fact.owner.node_id] = fact.owner
+      pending[ACCOUNT_RESOLVER_ID][data.account.node_id] = data.account
+      for item in data.lists:
+        pending[LIST_RESOLVER_ID][item.list.node_id] = item.list
+      # A complete snapshot also validates unrelated identities before any writes.
+      if hasattr(blocks, "scan_by_resolvers"):
+        await blocks.scan_by_resolvers(tuple(_RESOLVERS), observe)
+      else:
+        for block in await blocks.get_by_resolvers(tuple(_RESOLVERS)):
+          observe(block)
 
-    # Validate even unrelated identities before changing any GitHub blocks.
     for batch in batched(changed, _WRITE_BATCH_SIZE):
       for block, content in batch:
         block.content = content

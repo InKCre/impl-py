@@ -21,6 +21,7 @@ from ._shared import (
   recent_relation_endpoint_ids,
   relation_result,
 )
+from .summary import MATERIAL_SUMMARY_RELATION_PREFIX
 from .supersession import EDITED_RELATION
 
 SYNTHESIS_RELATION = "synthesis"
@@ -50,6 +51,8 @@ class SynthesisBehaviorResolver(
     "Source disagreements, uncertainty, and speaker attribution remain visible.",
     "Scopes are compatible or their differences are explicitly preserved.",
     "Duplicate-connected copies do not multiply independent corroboration.",
+    "Use summaries to find originals. Read and cite those originals for claims.",
+    "Distinguish inference from observation and what evidence could change the judgment.",
     "No existing synthesis already provides the same reusable distinction.",
     "Observed past use and recurrence make future reuse plausible.",
   )
@@ -77,6 +80,10 @@ class SynthesisBehaviorResolver(
       if previous is not None and previous not in found:
         raise ValueError("Previous synthesis Block does not exist")
 
+      if await uow.relations.get_outgoing_many(
+        sources, to_ids=sources, content_prefix=MATERIAL_SUMMARY_RELATION_PREFIX
+      ):
+        raise ValueError("A material and its summary cannot be independent sources")
       ids = await uow.blocks.matching_content_ids("core.text.v1", proposal.text)
       targets = ids if previous is None else (*ids, previous)
       origins: dict[BlockID, dict[BlockID, list[RelationModel]]] = defaultdict(dict)

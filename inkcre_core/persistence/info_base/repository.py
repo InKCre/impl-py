@@ -637,19 +637,25 @@ class BlockRepository(Repository):
       statement = statement.where(sqlmodel.col(BlockModel.id).in_(tuple(block_ids)))
     return tuple(await self._session.scalars(statement))
 
-  async def find_json_field_many(
+  async def find_json_field_many(  # noqa: PLR0913
     self,
     resolvers: typing.Collection[str],
     field: str,
     values: typing.Collection[str] = (),
     *,
     prefix: str | None = None,
+    case_sensitive: bool = True,
     lock: bool = False,
   ) -> tuple[BlockModel, ...]:
     """Match exact values or a literal prefix in resolver-owned inline JSON."""
     if not resolvers or (not values and prefix is None):
       return ()
     value = _inline_json_text(resolvers, field)
+    if not case_sensitive:
+      value = sqlalchemy.func.lower(value)
+      values = tuple(item.lower() for item in values)
+      if prefix is not None:
+        prefix = prefix.lower()
     matches: list[sqlalchemy.ColumnElement[bool]] = (
       [value.in_(tuple(values))] if values else []
     )
@@ -903,6 +909,23 @@ class RelationRepository(Repository):
       sqlmodel.col(RelationModel.content).in_(contents),
     )
     return contents.difference(await self._session.scalars(links))
+
+  async def find_json_field_many(
+    self, content_prefix: str, field: str, values: typing.Collection[str]
+  ) -> tuple[RelationModel, ...]:
+    """Look up a set of exact keys on typed edges in one pass."""
+    if not values:
+      return ()
+    content = sqlmodel.col(RelationModel.content)
+    statement = (
+      sqlmodel.select(RelationModel)
+      .where(
+        content.startswith(content_prefix, autoescape=True),
+        _safe_jsonb(content)[field].astext.in_(tuple(values)),
+      )
+      .order_by(sqlmodel.col(RelationModel.id))
+    )
+    return tuple(await self._session.scalars(statement))
 
   async def get_outgoing_many(
     self,

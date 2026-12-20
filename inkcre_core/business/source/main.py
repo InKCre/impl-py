@@ -20,6 +20,7 @@ from inkcre_core.schemas.source import (
 from inkcre_core.validation import input_path
 from .resolver import SOURCE_RESOLVER_ID, SourceContent
 from .search import SearchableSource
+from .linked import ReferenceSource
 
 ConfigTV = typing.TypeVar("ConfigTV", bound=pydantic.BaseModel)
 
@@ -168,6 +169,18 @@ class SourceManager:
   @classmethod
   def source_class(cls, source_type: str) -> type[SourceBase] | None:
     return cls._SOURCE_CLASSES.get(source_type)
+
+  @classmethod
+  def reference_sources(cls, url: str) -> tuple[type[ReferenceSource], ...]:
+    """Identify local native readers for a reference, without opening an account."""
+
+    return tuple(
+      owner
+      for owner in cls._SOURCE_CLASSES.values()
+      if issubclass(owner, ReferenceSource)
+      and can_execute(owner)
+      and owner.accepts_reference(url)
+    )
 
   @classmethod
   def has_source_type(cls, source_type: str) -> bool:
