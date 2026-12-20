@@ -6,11 +6,17 @@ import pydantic
 from app.business.extension import (
   EXTENSION_HOST,
   EXTENSION_MANAGEMENT_CAPABILITY,
+  ExtensionDelegationError,
   InstalledExtension,
 )
 from app.business.extension.errors import ExtensionHostError
 from inkcre_core.utils.pagination import name_page
-from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
+from inkcre_core.business.peer import (
+  CapabilityDelegationUnavailable,
+  PeerHTTPInbound,
+  PeerManager,
+  PeerProtocolError,
+)
 from inkcre_core.schemas.extension import (
   DisableExtensionCommand,
   EnableExtensionCommand,
@@ -47,6 +53,31 @@ def _raise_http_error(error: ExtensionHostError) -> typing.NoReturn:
   raise fastapi.HTTPException(status_code=status_code, detail=str(error)) from error
 
 
+async def _manage_extension(
+  command: ExtensionManagementCommand, route_to_peer: PeerRef | None
+) -> ExtensionPeerStatus:
+  target = route_to_peer or PeerManager.get_current_peer_ref()
+  try:
+    return await EXTENSION_HOST.manage(command, route_to_peer=target)
+  except CapabilityDelegationUnavailable as error:
+    raise fastapi.HTTPException(
+      status_code=fastapi.status.HTTP_503_SERVICE_UNAVAILABLE,
+      detail=f"Peer {target} is unavailable for extension management",
+    ) from error
+  except PeerProtocolError as error:
+    raise fastapi.HTTPException(
+      status_code=fastapi.status.HTTP_502_BAD_GATEWAY,
+      detail=f"Could not confirm the extension management result on Peer {target}",
+    ) from error
+  except ExtensionDelegationError as error:
+    raise fastapi.HTTPException(
+      status_code=error.status_code or fastapi.status.HTTP_502_BAD_GATEWAY,
+      detail=error.detail,
+    ) from error
+  except ExtensionHostError as error:
+    _raise_http_error(error)
+
+
 @ROUTER.get("/extensions")
 async def list_extensions(
   limit: int | None = fastapi.Query(None, gt=0), cursor: str | None = None
@@ -70,39 +101,31 @@ async def select_extension(
   body: SelectExtensionInput,
   route_to_peer: PeerRef | None = None,
 ) -> ExtensionPeerStatus:
-  try:
-    source = (
-      {"source_repository": body.source_repository}
-      if "source_repository" in body.model_fields_set
-      else {}
-    )
-    command = SelectExtensionCommand(
+  source = (
+    {"source_repository": body.source_repository}
+    if "source_repository" in body.model_fields_set
+    else {}
+  )
+  return await _manage_extension(
+    SelectExtensionCommand(
       action="select",
       extension=_coordinate(namespace, name),
       distribution=body.distribution,
       version=body.version,
       **source,
-    )
-    return await EXTENSION_HOST.manage(
-      command, route_to_peer=route_to_peer or PeerManager.get_current_peer_ref()
-    )
-  except ExtensionHostError as error:
-    _raise_http_error(error)
+    ),
+    route_to_peer,
+  )
 
 
 @ROUTER.delete("/extensions/{namespace}/{name}/selection")
 async def unselect_extension(
   namespace: str, name: str, route_to_peer: PeerRef | None = None
 ) -> ExtensionPeerStatus:
-  try:
-    command = UnselectExtensionCommand(
-      action="unselect", extension=_coordinate(namespace, name)
-    )
-    return await EXTENSION_HOST.manage(
-      command, route_to_peer=route_to_peer or PeerManager.get_current_peer_ref()
-    )
-  except ExtensionHostError as error:
-    _raise_http_error(error)
+  return await _manage_extension(
+    UnselectExtensionCommand(action="unselect", extension=_coordinate(namespace, name)),
+    route_to_peer,
+  )
 
 
 @ROUTER.put("/extensions/{namespace}/{name}/config")
@@ -141,26 +164,20 @@ async def patch_extension_config(
 async def enable_extension(
   namespace: str, name: str, route_to_peer: PeerRef | None = None
 ) -> ExtensionPeerStatus:
-  try:
-    return await EXTENSION_HOST.manage(
-      EnableExtensionCommand(action="enable", extension=_coordinate(namespace, name)),
-      route_to_peer=route_to_peer or PeerManager.get_current_peer_ref(),
-    )
-  except ExtensionHostError as error:
-    _raise_http_error(error)
+  return await _manage_extension(
+    EnableExtensionCommand(action="enable", extension=_coordinate(namespace, name)),
+    route_to_peer,
+  )
 
 
 @ROUTER.post("/extensions/{namespace}/{name}/disable")
 async def disable_extension(
   namespace: str, name: str, route_to_peer: PeerRef | None = None
 ) -> ExtensionPeerStatus:
-  try:
-    return await EXTENSION_HOST.manage(
-      DisableExtensionCommand(action="disable", extension=_coordinate(namespace, name)),
-      route_to_peer=route_to_peer or PeerManager.get_current_peer_ref(),
-    )
-  except ExtensionHostError as error:
-    _raise_http_error(error)
+  return await _manage_extension(
+    DisableExtensionCommand(action="disable", extension=_coordinate(namespace, name)),
+    route_to_peer,
+  )
 
 
 @ROUTER.post("/extension-management/v2", include_in_schema=False)
