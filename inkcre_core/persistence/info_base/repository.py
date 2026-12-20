@@ -1030,6 +1030,41 @@ class RelationRepository(Repository):
       await self._prune_publications(feed.name, revisions)
     return changed
 
+  async def inline_publication_values(
+    self, collection_id: BlockID, *, feed: PublicationFeed, resolver: str, field: str
+  ) -> tuple[tuple[str, str], ...]:
+    """Project one text field for self-contained members of a publication."""
+    source = sqlmodel.col(RelationModel.from_)
+    target = sqlmodel.col(RelationModel.to_)
+    content = sqlmodel.col(RelationModel.content)
+    has_properties = (
+      sqlalchemy.select(sqlmodel.col(RelationModel.id))
+      .where(
+        source == sqlmodel.col(BlockModel.id),
+        content.startswith(feed.property_prefix, autoescape=True),
+      )
+      .correlate(BlockModel)
+      .exists()
+    )
+    address = _inline_json_text(*feed.member_field)
+    value = _inline_json_text((resolver,), field)
+    statement = (
+      sqlalchemy.select(address, value)
+      .select_from(RelationModel)
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == target)
+      .where(
+        source == collection_id,
+        content == feed.membership,
+        ~has_properties,
+        sqlmodel.col(BlockModel.resolver) == resolver,
+      )
+    )
+    return tuple(
+      (key, body)
+      for key, body in await self._session.execute(statement)
+      if key is not None and body is not None
+    )
+
   async def publication_member_revisions(  # noqa: PLR0913
     self,
     collection_id: BlockID,

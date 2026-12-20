@@ -140,6 +140,9 @@ def extract(
 
 
 def compose(remainder: str, properties: list[PropertyValue]) -> str:
+  # extract() has already validated the components and serialized this calendar.
+  if not properties and remainder.startswith("BEGIN:VCALENDAR\r\n"):
+    return remainder
   document = vobject.readOne(remainder)
   targets = components(document)
   seen = set()
