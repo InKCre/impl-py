@@ -120,13 +120,16 @@ class TelegramAttachmentResolver(
 ):
   """Read and materialize legacy attachment roots without creating new ones."""
 
+  async def _root(self, refresh: bool = False) -> TelegramAttachment:
+    return TelegramAttachment.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
+
   async def _get_solved_content(
     self, *, refresh: bool = False, materialize_missing: bool = True
   ) -> SolvedTelegramAttachment:
     del materialize_missing
-    root = TelegramAttachment.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._root(refresh)
     relations = await self.get_relations(
       include_in=False, include_out=True, refresh=refresh
     )
@@ -140,6 +143,10 @@ class TelegramAttachmentResolver(
     content = await BlockService.get(content_ids[0]) if content_ids else None
     return SolvedTelegramAttachment(root=root, content=content)
 
+  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str | None, str]:
+    root = await self._root()
+    return self._text(root), self._label(root)
+
   async def get_text(
     self,
     *,
@@ -148,9 +155,10 @@ class TelegramAttachmentResolver(
     materialize_missing: bool = True,
   ) -> str | None:
     del context, materialize_missing
-    root = TelegramAttachment.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    return self._text(await self._root(refresh))
+
+  @staticmethod
+  def _text(root: TelegramAttachment) -> str | None:
     values = [
       root.filename,
       root.title,
@@ -162,13 +170,14 @@ class TelegramAttachmentResolver(
     return "\n".join(value for value in values if value) or None
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    root = TelegramAttachment.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    return self._label(await self._root(refresh))
+
+  @staticmethod
+  def _label(root: TelegramAttachment) -> str:
     return format_label(f"telegram {root.kind}", root.filename or root.title or root.emoji)
 
   async def materialize_content(self) -> BlockModel:
-    root = TelegramAttachment.model_validate_json(await self.get_raw_content())
+    root = await self._root()
     return await _materialize_content(
       self.block_id,
       self.__rsotype__,

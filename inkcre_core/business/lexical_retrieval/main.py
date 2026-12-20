@@ -348,14 +348,12 @@ class LexicalRetrievalManager:
     try:
       resolver = ResolverManager.get(block)
       metadata = block.file_metadata
-      filename = metadata.filename if metadata else None
-      # Lexical text can also supply the facts used for the label.
-      text = await resolver.get_text(
-        context="lexical",
-        materialize_missing=materialize_missing
-        and not resolver.materializes_lexical_children,
-      )
-      label = (filename or "").strip() or await resolver.get_label()
+      label = (metadata.filename or "").strip() if metadata else ""
+      extract = materialize_missing and not resolver.materializes_lexical_children
+      if label:
+        text = await resolver.get_text(context="lexical", materialize_missing=extract)
+      else:
+        text, label = await resolver.lexical_fields(materialize_missing=extract)
     except UnknownResolverError as error:
       raise _ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:
