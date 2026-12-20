@@ -7,11 +7,15 @@ from tests.database import read_relations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 import typing
 
+import aiohttp
+from multidict import CIMultiDict, CIMultiDictProxy
 import pytest
 import sqlalchemy
+from yarl import URL
 
 import inkcre_core.business.organization_job  # noqa: F401  # exact Job registration
 from inkcre_core.business.ai import AIManager
@@ -36,13 +40,17 @@ from inkcre_core.business.info_base.storage import (
 )
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.organization import SUBMIT_GRAPH_TOOL
+from inkcre_core.business.organization import (
+  SUBMIT_GRAPH_TOOL,
+  MediaInterpretationBehaviorResolver,
+  media_interpretation,
+)
 from inkcre_core.business.organization_media import (
   MEDIA_INTERPRETATION_CONFIG_KEY,
   MEDIA_INTERPRETATION_CONFIG_SCHEMA,
   MEDIA_INTERPRETATION_JOB_TYPE,
 )
-from tests.database import TestSession
+from tests.database import TestSession, seed_blocks
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -61,8 +69,10 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.relation import RelationCreateForm
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
+from inkcre_core.schemas.organization import MediaInterpretationConfig
 
 
 pytestmark = pytest.mark.database
@@ -444,6 +454,98 @@ def test_media_textualization_interpretation_and_lexical_recall(
         if stored_provider is not None:
           db.delete(stored_provider)
       db.commit()
+    _reset_runtime_rows()
+
+
+def test_media_job_scan_advances_past_failed_first_batch(
+  async_runner, job_execution, monkeypatch, caplog
+):
+  _reset_runtime_rows()
+  register_core_resolvers()
+  url = URL("https://media.invalid/image?signature=secret-value")
+  request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+  with TestSession() as db, db.begin():
+    *images, video = seed_blocks(
+      [
+        *(BlockForm(resolver="core.image.v1", content=f"image {i}") for i in range(20)),
+        BlockForm(resolver="core.video.v1", content="video"),
+      ],
+      db,
+    )
+    (interpretation,) = seed_blocks(
+      [BlockForm(resolver="core.text.v1", content="interpretation")], db
+    )
+  assert video.id is not None and interpretation.id is not None
+  async_runner.run(MediaInterpretationBehaviorResolver.record_candidate(video.id))
+
+  async def config():
+    return MediaInterpretationConfig(image_agent=5, audio_agent=6, video_agent=7)
+
+  async def can_execute(agent, modality):
+    return (agent, modality) in {(5, "image"), (7, "video")}
+
+  async def run_agent(block, agent):
+    if block.id == video.id:
+      assert agent == 7
+      async with graph_uow() as uow:
+        await uow.relations.create_many(
+          [
+            RelationCreateForm(
+              from_=video.id, to_=interpretation.id, content="interpretation"
+            )
+          ]
+        )
+      return "completed"
+    if block.id == images[2].id:
+      raise ValueError("corrupt image")
+    raise aiohttp.ClientResponseError(
+      request, (), status=403 if block.id == images[1].id else 404
+    )
+
+  monkeypatch.setattr(media_interpretation, "_config", config)
+  monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
+  monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
+  # Capture this module's records independently of process-wide logging configuration.
+  logger = logging.Logger(media_interpretation.__name__)
+  logger.addHandler(caplog.handler)
+  monkeypatch.setattr(media_interpretation, "logger", logger)
+
+  async def job_state(after_block):
+    job = await JobManager.create(
+      MEDIA_INTERPRETATION_JOB_TYPE, {"after_block": after_block}
+    )
+    assert job.id is not None and await JobManager.run(job.id)
+    with TestSession() as db:
+      persisted = db.get(JobModel, job.id)
+      assert persisted is not None and persisted.status == JobStatus.FINISHED
+      return persisted.state
+
+  try:
+    default = async_runner.run(media_interpretation._candidates(None))
+    assert [block.id for block in default] == [video.id, *(b.id for b in images[:-1])]
+
+    async_runner.run(JobManager.sync_job_types())
+    first = async_runner.run(job_state(0))
+    assert first["selected"] == first["failed"] == 20
+    assert first["next_after_block"] == images[-1].id
+    assert [d["block"] for d in first["diagnostics"]] == [b.id for b in images]
+    assert [d["reason"] for d in first["diagnostics"][:3]] == [
+      "http_404",
+      "http_403",
+      "ValueError",
+    ]
+    assert "http_403" in caplog.text and "http_404" in caplog.text
+    assert "ValueError: corrupt image" in caplog.text
+    assert "secret-value" not in json.dumps(first) + caplog.text
+    assert "media.invalid" not in json.dumps(first) + caplog.text
+
+    second = async_runner.run(job_state(first["next_after_block"]))
+    assert second["selected"] == second["interpreted"] == 1
+    assert second["failed"] == 0 and "next_after_block" not in second
+    assert [block.id for block in _related(video.id, "interpretation")] == [
+      interpretation.id
+    ]
+  finally:
     _reset_runtime_rows()
 
 

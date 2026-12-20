@@ -674,14 +674,18 @@ class BlockRepository(Repository):
     *,
     limit: int | None,
     prefer_outgoing_to: tuple[str, BlockID] | None = None,
+    after_block: BlockID | None = None,
   ) -> tuple[BlockModel, ...]:
+    key = sqlmodel.col(BlockModel.id)
     statement = sqlmodel.select(BlockModel).where(
       sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
     )
+    if after_block is not None:
+      statement = statement.where(key > after_block)
     if prefer_outgoing_to is not None:
       relation, target = prefer_outgoing_to
       statement = statement.order_by(_has_outgoing(relation, target=target).desc())
-    statement = statement.order_by(sqlmodel.col(BlockModel.id)).limit(limit)
+    statement = statement.order_by(key).limit(limit)
     return tuple(await self._session.scalars(statement))
 
 
