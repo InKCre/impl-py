@@ -5,6 +5,17 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.0 - 2026-12-20
+
+### Added
+
+- 可直接复用已收录的 GitHub 仓库作为跨来源引用，也可以显式指定 GitHub 来源补采仓库首页。需要 Python Host SDK 0.3.18。 (#344)
+
+### Changed
+
+- 简化 GitHub 收藏扩展的使用和维护入口。 (#orthogonal-knowledge)
+
+
 ## 0.3.2 - 2026-09-23
 
 ### Changed

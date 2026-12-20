@@ -4,6 +4,21 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.25.0 - 2026-12-20
+
+### Added
+
+- Python Host SDK 0.3.18 支持 Resolver 读出引用和 Source 补采指定原件。Organization 可以独立展开引用，或按正文版本生成单篇摘要。 (#public-material)
+
+### Removed
+
+- 移除数据库中的 AI 协议目录及其 Python ORM 模型。保留 Provider 协议标识、配置和模型关系，由各 Peer 的本地适配器校验配置。数据库升级后，回退旧 Core 需要恢复迁移前备份。
+
+### Fixed
+
+- 官方 Demo 在数据库迁移版本相同且仅内置目录有差异时，会自动同步目录并复检，避免新增内置项阻塞后续发布。 (#345)
+
+
 ## 0.24.0 - 2026-12-20
 
 ### Added
