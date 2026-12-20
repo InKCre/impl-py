@@ -76,13 +76,21 @@ def nasa_assets(directory: Path) -> tuple[Path, Path, Path, bytes]:
   return embedded, spoken, large, "\n".join(subtitles).encode()
 
 
-def render_slides(path: Path, topics: tuple[tuple[str, str], ...] = SLIDE_TOPICS) -> Path:
+def render_slides(
+  path: Path,
+  topics: tuple[tuple[str, str], ...] = SLIDE_TOPICS,
+  *,
+  seconds_per_slide: int = 3,
+  rate: int = 12,
+  gop_size: int = 1,
+) -> Path:
   """Render repeated frames with distinct slide layouts and readable text."""
-  rate = 12
   with av.open(str(path), "w") as output:
-    # Frequent independently coded frames also make the short capture large enough
-    # to send its genuine moviehash to OpenSubtitles.
-    stream = output.add_stream("libx264", rate=rate, options={"g": "1", "crf": "16"})
+    # Default gop_size=1 keeps short captures large enough to send a genuine
+    # moviehash to OpenSubtitles; longer lecture fixtures use lower fps / larger GOP.
+    stream = output.add_stream(
+      "libx264", rate=rate, options={"g": str(gop_size), "crf": "16"}
+    )
     stream.width, stream.height, stream.pix_fmt = 960, 540, "yuv420p"
     for index, (title, detail) in enumerate(topics):
       background, foreground = (("#122137", "white"), ("#ece8d9", "black"))[index % 2]
@@ -91,8 +99,9 @@ def render_slides(path: Path, topics: tuple[tuple[str, str], ...] = SLIDE_TOPICS
       draw.rectangle((42, 80, 918, 460), outline=foreground, width=5)
       draw.text((80, 150), title, font=ImageFont.load_default(size=62), fill=foreground)
       draw.text((80, 270), detail, font=ImageFont.load_default(size=43), fill=foreground)
-      for _ in range(3 * rate):
-        for packet in stream.encode(av.VideoFrame.from_image(image)):
+      frame = av.VideoFrame.from_image(image)
+      for _ in range(seconds_per_slide * rate):
+        for packet in stream.encode(frame):
           output.mux(packet)
     for packet in stream.encode(None):
       output.mux(packet)

@@ -859,9 +859,17 @@ def test_long_subtitle_paginated_reading(
     "handoff the calibration log to the night crew. The launch authorization "
     "codeword is QUARTZ-LANTERN."
   )
+
+  def srt_timestamp(total_seconds: int) -> str:
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},000"
+
+  # 97 cues x 18 s (~29 min) match lecture pacing inside the 30-minute video.
+  cue_seconds = 18
   srt = "\n\n".join(
-    f"{index + 1}\n00:00:{index * 80 // 1000:02d},{index * 80 % 1000:03d} --> "
-    f"00:00:{(index + 1) * 80 // 1000:02d},{(index + 1) * 80 % 1000:03d}\n{caption}"
+    f"{index + 1}\n{srt_timestamp(index * cue_seconds)} --> "
+    f"{srt_timestamp((index + 1) * cue_seconds)}\n{caption}"
     for index, caption in enumerate(captions)
   ).encode()
   faithful = format_timestamped_subtitles(parse_subtitles(srt))
@@ -875,7 +883,12 @@ def test_long_subtitle_paginated_reading(
         ("Calibration Tolerance Checks", "Station sampling and handoff log"),
         ("Field Review Summary", "Night crew operational handoff"),
       ),
+      seconds_per_slide=600,
+      rate=1,
+      gop_size=60,
     )
+    media = _inspect(path)
+    assert media["duration_ms"] >= len(captions) * cue_seconds * 1000
     video, _ = await _store(path, title="Tidal pressure calibration lecture", srt=srt)
     await MediaInterpretationBehaviorResolver.interpret_local(video)
     initial = next(event for event in calls.chat if event.get("video") == video)
