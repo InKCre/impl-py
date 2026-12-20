@@ -109,7 +109,7 @@ def test_reads_github_readme_without_project_chrome(serve_page):
     content_type="text/html",
     text="""
       <title>GitHub - lab/observatory</title><main>
-      <div>Project files and release history are listed here.</div>
+      <div class="markdown-body">Project files and release history are listed here.</div>
       <div id="readme">
         <header>README</header>
         <article class="markdown-body"><h1>Observatory</h1>
@@ -126,6 +126,36 @@ def test_reads_github_readme_without_project_chrome(serve_page):
   assert "daily cycles" in result.text
   assert "observatory collect --station north" in result.text
   assert "release history" not in result.text
+
+
+@pytest.mark.parametrize("host", ["github.com", "article.example"])
+def test_reads_opening_markdown_from_main_without_discussion(serve_page, host):
+  response = web.Response(
+    content_type="text/html",
+    text="""
+      <title>Document the tide sensor calibration</title>
+      <main>
+        <div>Project files and release history are listed here.</div>
+        <div class="markdown-body" hidden>This draft has not been published.</div>
+        <div class="comment-body markdown-body d-block">
+          <h2>Summary</h2>
+          <p>The tide sensor calibration is now recorded every morning.</p>
+          <pre><code>interval = "daily"</code></pre>
+        </div>
+        <div class="comment-body markdown-body">
+          <p>A reviewer suggested waiting until the next tidal cycle.</p>
+        </div>
+      </main>
+    """,
+  )
+  path = "/lab/observatory/pull/12"
+  result, _ = serve_page({path: response}, host=host, path=path)
+  assert result.title == "Document the tide sensor calibration"
+  assert 'interval = "daily"' in result.text
+  assert "calibration is now recorded every morning" in result.text
+  assert "release history" not in result.text
+  assert "not been published" not in result.text
+  assert "A reviewer suggested" not in result.text
 
 
 @pytest.mark.parametrize(
@@ -207,6 +237,15 @@ def test_reads_markdown_title_and_body_after_frontmatter(serve_page):
       "github.com",
       "text/html",
       b"<main><p>Browse history, issues and files for this software project.</p></main>",
+      "no_readable_content",
+    ),
+    (
+      "github.com",
+      "text/html",
+      b"<main><div class='markdown-body'><em>No description provided.</em></div>"
+      b"<div class='markdown-body'>A reviewer suggested waiting until the next tidal cycle."
+      b"</div>"
+      b"</main>",
       "no_readable_content",
     ),
     ("article.example", "application/pdf", b"%PDF-1.7", "unsupported_media_type"),
