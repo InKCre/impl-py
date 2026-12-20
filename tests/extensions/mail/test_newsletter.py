@@ -298,3 +298,22 @@ def test_nested_alternatives_select_each_level_without_losing_mixed_parts():
     if not isinstance(part, MimePartFact)
   )
   assert [body.relation.part_id for body in reading_bodies(bodies)] == ["1.2.1.2", "2"]
+
+
+def test_management_requires_explicit_reading_mode_and_name_or_reset():
+  from pydantic import ValidationError
+
+  from extensions.mail.management import MailingListSettings
+
+  valid = {"block": 42, "display_name": None, "as_newsletter": False}
+  assert MailingListSettings.model_validate(valid).display_name is None
+  for patch in (
+    {"display_name": "  "},
+    {"block": 0},
+    {"as_newsletter": "false"},
+    {"list_id": "reassigned.example"},
+  ):
+    with pytest.raises(ValidationError):
+      MailingListSettings.model_validate(valid | patch)
+  with pytest.raises(ValidationError):
+    MailingListSettings.model_validate({"block": 42, "display_name": "Name"})

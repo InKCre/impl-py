@@ -151,3 +151,124 @@ def test_publication_grouping_replay_and_historical_body_upgrade(async_runner):
     assert len(archive.emails) == 5
 
   async_runner.run(journey())
+
+
+@pytest.mark.usefixtures("job_execution")
+def test_manage_existing_list_round_trip(async_runner, monkeypatch):
+  from app.business.extension import EXTENSION_HOST
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+  from inkcre_core.schemas.job import JobStatus
+  from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
+  from extensions.mail.management import ManageMailingList
+  from extensions.mail.newsletter import NEWSLETTER_TEXT_RESOLVER
+
+  _reset_acceptance_database()
+  monkeypatch.setitem(EXTENSION_HOST.running, "inkcre/mail", object())
+
+  async def journey():
+    await _bootstrap_runtime_catalogs()
+    source = await SourceManager.create(
+      MAIL_SOURCE_TYPE,
+      config={
+        "parameters": {"host": "mail.invalid", "username": "reader", "password": "test"}
+      },
+    )
+    declared = CanonicalMailingList(list_id="news.example.org", name="Publisher Ltd")
+    plain = "Article\nUnsubscribe: https://example.org/remove"
+
+    async def collect(uid):
+      async with source_uow() as uow:
+        reconciler = await MailGraphReconciler.for_source(uow, source)
+        mailbox = await reconciler.ensure_mailbox(
+          MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
+        )
+        return await reconciler.reconcile_message(
+          mailbox,
+          MessageFact(
+            uid=uid,
+            uid_validity=1,
+            root=CanonicalEmail(message_id=f"notice-{uid}@example.org", subject="Notice"),
+            mailing_list=declared,
+            bodies=(
+              BodyFact(part_id="1", media_type="text/plain", content=plain),
+              BodyFact(part_id="2", media_type="text/html", content=HTML),
+            ),
+          ),
+        )
+
+    first = await collect(1)
+    async with source_uow() as uow:
+      (publication,) = await uow.graph.blocks.find_json_field(
+        MAILING_LIST_RESOLVER, "list_id", declared.list_id
+      )
+      assert publication.id is not None
+      second = await uow.graph.blocks.create(
+        BlockForm(resolver=MAILING_LIST_RESOLVER, content='{"list_id":"news.example.org"}')
+      )
+      # An attachment with the same payload must never follow the body mode.
+      unrelated = await uow.graph.blocks.create(
+        BlockForm(resolver="core.text.v1", content=plain)
+      )
+      assert first.id is not None and unrelated.id is not None
+      await uow.graph.relations.create(first.id, unrelated.id, '{"role":"attachment"}')
+
+    async def manage(name, enabled):
+      job = await JobManager.create(
+        ManageMailingList.type,
+        {"block": second.id, "display_name": name, "as_newsletter": enabled},
+      )
+      assert job.id is not None
+      assert await JobManager.run(job.id)
+      result = await JobManager.get(job.id)
+      assert result is not None and result.status == JobStatus.FINISHED
+      return result.state
+
+    async def read(message):
+      return await ResolverManager.get(message).get_solved_content(
+        refresh=True, materialize_missing=False
+      )
+
+    async def indexed():
+      result = await LexicalRetrievalManager.maintain(
+        LexicalMaintenanceOptions(max_records=500)
+      )
+      assert result.failed == 0
+      hits = await LexicalRetrievalManager.retrieve_local("Studio Dispatch")
+      return {hit.block.id for hit in hits.matches}
+
+    original = await read(first)
+    body_ids = {b.block.id for b in original.bodies}
+    assert not await indexed()
+    assert await manage(" Studio Dispatch ", True) == {"lists": 2, "bodies_changed": 0}
+    assert await indexed() == {publication.id, second.id}
+    current = (await read(first)).mailing_lists[0]
+    renamed = current.solved_content
+    assert renamed.name == "Publisher Ltd" and renamed.display_name == "Studio Dispatch"
+    label = await ResolverManager.get(current.block).get_label()
+    assert "Studio Dispatch" in label
+
+    assert (await manage("Studio Dispatch", False))["bodies_changed"] == 2
+    assert (await manage("Studio Dispatch", False))["bodies_changed"] == 0
+    assert (await collect(1)).id == first.id
+    new = await collect(2)
+    for message in (first, new):
+      ordinary = await read(message)
+      assert ordinary.mailing_lists[0].solved_content.as_newsletter is False
+      assert {b.block.resolver for b in ordinary.bodies} == {"core.text.v1", "core.html.v1"}
+      assert {b.block.content for b in ordinary.bodies} == {plain, HTML}
+
+    assert (await manage(None, True))["bodies_changed"] == 4
+    assert not await indexed()
+    restored = await read(first)
+    assert restored.mailing_lists[0].solved_content == declared
+    assert {b.block.id for b in restored.bodies} == body_ids
+    assert {b.block.resolver for b in restored.bodies} == {
+      NEWSLETTER_TEXT_RESOLVER,
+      NEWSLETTER_HTML_RESOLVER,
+    }
+    async with source_uow() as uow:
+      attachment = await uow.graph.blocks.get(unrelated.id)
+      assert attachment is not None and attachment.resolver == "core.text.v1"
+
+  async_runner.run(journey())

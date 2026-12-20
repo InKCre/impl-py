@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -28,13 +29,32 @@ from .schema import (
 
 EXTENSION_NAME = "inkcre/caldav"
 _UNKNOWN_PUT_RESULTS = frozenset({"transport_error", "missing_etag"})
+_TRANSIENT_HTTP_FAILURES = frozenset({500, 502, 503, 504})
+_TRANSIENT_TRANSPORT_ERRORS = (
+  httpx.TimeoutException,
+  httpx.NetworkError,
+  httpx.ProxyError,
+  httpx.RemoteProtocolError,
+)
+_PUT_SUCCESS = frozenset({200, 201, 204})
+_RETRY_DELAY_SECONDS = 1
+
+
+class _TransientNextcloudError(RuntimeError):
+  pass
+
+
+def _transport_failure(error: httpx.HTTPError, message: str) -> RuntimeError:
+  if isinstance(error, _TRANSIENT_TRANSPORT_ERRORS):
+    return _TransientNextcloudError(message)
+  return RuntimeError(message)
 
 
 def _unknown_put(job: JobModel) -> bool:
   # A gateway can lose the upstream response after the origin committed a PUT.
   result = job.state.get("result")
   return result in _UNKNOWN_PUT_RESULTS or (
-    result == "http_error" and job.state.get("http_status") in {500, 502, 503, 504}
+    result == "http_error" and job.state.get("http_status") in _TRANSIENT_HTTP_FAILURES
   )
 
 
@@ -127,17 +147,9 @@ class NextcloudWriteback(
       job.state = {"result": "disabled"}
       raise ValueError("Nextcloud writeback binding is disabled or changed")
     previous = await cls.predecessor_version(job, parameters, binding.etag)
-    etag = previous.etag
     url = binding.collection_url + quote(binding.href, safe="!$&'()*+,;=:@")
     async with httpx.AsyncClient(auth=auth, follow_redirects=False, timeout=15) as client:
-      if previous.uncertain or previous.conflict:
-        etag, already_current = await reconcile_version(
-          client, url, job, previous, parameters.content_sha256
-        )
-        if already_current:
-          job.state = {"result": "applied", "etag": etag}
-          return
-      await put_version(client, url, job, etag, body)
+      await write_version(client, url, job, previous, body)
 
   @classmethod
   async def predecessor_version(
@@ -189,6 +201,41 @@ def confirmed_etag(value: object) -> str | None:
   raise ValueError("Previous Nextcloud writeback has no usable ETag")
 
 
+async def write_version(
+  client: httpx.AsyncClient,
+  url: str,
+  job: JobModel,
+  previous: PreviousVersion,
+  body: bytes,
+) -> None:
+  current_digest = sha256(body).hexdigest()
+  etag = previous.etag
+  pending_put = None
+  for retry in (False, True):
+    try:
+      if previous.uncertain or previous.conflict:
+        try:
+          etag, already_current = await reconcile_version(
+            client, url, job, previous, current_digest
+          )
+        finally:
+          # Keep the uncertain PUT visible to a successor if readback is interrupted.
+          if pending_put is not None and job.state.get("result") == "recovery_unverified":
+            job.state = pending_put
+        if already_current:
+          job.state = {"result": "applied", "etag": etag}
+          return
+      await put_version(client, url, job, etag, body)
+      return
+    except _TransientNextcloudError:
+      if retry:
+        raise
+      if _unknown_put(job):
+        pending_put = job.state
+        previous = PreviousVersion(etag, {current_digest})
+      await asyncio.sleep(_RETRY_DELAY_SECONDS)
+
+
 async def reconcile_version(
   client: httpx.AsyncClient,
   url: str,
@@ -197,31 +244,33 @@ async def reconcile_version(
   current_digest: str,
 ) -> tuple[str | None, bool]:
   job.state = {"result": "recovery_unverified", "reason": "interrupted"}
+  observed = None
   try:
     async with client.stream("GET", url) as response:
       status = response.status_code
       etag = response.headers.get("etag", "")
-      if status == 404 and previous.etag is None and not previous.conflict:
-        return None, False
       if status == 200 and is_strong_etag(etag):
         digest = sha256()
         async for chunk in response.aiter_bytes():
           digest.update(chunk)
         observed = digest.hexdigest()
-        if observed == current_digest:
-          return etag, True
-        if not previous.conflict and (
-          etag == previous.etag or observed in previous.uncertain
-        ):
-          return etag, False
-        job.state = {"result": "conflict", "reason": "unexpected_remote_version"}
-        raise ValueError(
-          "Nextcloud has independent changes; compare the local and remote versions"
-        )
-  except httpx.HTTPError:
+  except httpx.HTTPError as error:
     job.state = {"result": "recovery_unverified", "reason": "transport_error"}
-    raise RuntimeError("Could not read the Nextcloud version; retry recovery") from None
+    raise _transport_failure(
+      error, "Could not read the Nextcloud version; retry recovery"
+    ) from None
+  if observed is not None:
+    if observed == current_digest:
+      return etag, True
+    if not previous.conflict and (etag == previous.etag or observed in previous.uncertain):
+      return etag, False
+    job.state = {"result": "conflict", "reason": "unexpected_remote_version"}
+    raise ValueError(
+      "Nextcloud has independent changes; compare the local and remote versions"
+    )
   if status == 404:
+    if previous.etag is None and not previous.conflict:
+      return None, False
     job.state = {"result": "conflict", "reason": "remote_missing", "http_status": status}
     raise ValueError(
       "Nextcloud resource was removed; compare the local and remote versions"
@@ -231,9 +280,8 @@ async def reconcile_version(
     "reason": "missing_strong_etag" if status == 200 else "http_error",
     "http_status": status,
   }
-  raise RuntimeError(
-    "Could not verify a strong Nextcloud ETag; retry after checking the remote"
-  )
+  failure = _TransientNextcloudError if status in _TRANSIENT_HTTP_FAILURES else RuntimeError
+  raise failure("Could not verify a strong Nextcloud ETag; retry after checking the remote")
 
 
 async def put_version(
@@ -246,20 +294,28 @@ async def put_version(
     headers["If-Match"] = etag
   # Cancellation may arrive after the remote has committed the PUT.
   job.state = {"result": "transport_error", "base_etag": etag}
+  status = None
+  remote_etag = ""
   try:
     async with client.stream("PUT", url, content=body, headers=headers) as response:
       status = response.status_code
       remote_etag = response.headers.get("etag", "")
-    if status in (200, 201, 204) and not is_strong_etag(remote_etag):
+    if status in _PUT_SUCCESS and not is_strong_etag(remote_etag):
       remote_etag = await readback_etag(client, url, body)
-  except httpx.HTTPError:
-    raise RuntimeError("Nextcloud writeback request failed") from None
+  except httpx.HTTPError as error:
+    # Keep an already received rejection if closing its response failed.
+    if status is None or status in _PUT_SUCCESS:
+      raise _transport_failure(error, "Nextcloud writeback request failed") from None
   if status == 412:
     job.state = {"result": "conflict", "http_status": status}
     raise ValueError("Nextcloud resource changed since the last known ETag")
-  if status not in (200, 201, 204):
+  if status not in _PUT_SUCCESS:
     job.state = {"result": "http_error", "http_status": status}
-    raise RuntimeError(f"Nextcloud rejected writeback with HTTP {status}")
+    failure = RuntimeError
+    if status in _TRANSIENT_HTTP_FAILURES:
+      job.state["base_etag"] = etag
+      failure = _TransientNextcloudError
+    raise failure(f"Nextcloud rejected writeback with HTTP {status}")
   if not is_strong_etag(remote_etag):
     job.state = {"result": "missing_etag", "http_status": status, "base_etag": etag}
     raise RuntimeError("Nextcloud accepted writeback without a verified strong ETag")

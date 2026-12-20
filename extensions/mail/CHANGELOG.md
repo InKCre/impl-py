@@ -5,6 +5,17 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.6.0 - 2026-12-20
+
+### Added
+
+- 支持为已有邮件列表设置可检索的常用名，在刊物和普通邮件阅读之间切换。设置同时作用于历史和新邮件，保留原文、附件及来源关系。管理前请先更新使用同一信息库的 Mail 阅读插件。 (#mailing-list-settings)
+
+### Changed
+
+- 批量读取 IMAP 邮件头，按 UID 顺序处理正文。保留附件按需下载、已读标记和回填时间范围。 (#imap-reads)
+
+
 ## 0.5.0 - 2026-12-14
 
 ### Added

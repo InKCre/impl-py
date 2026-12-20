@@ -44,6 +44,15 @@ class Extension(
     from .source import Source  # noqa: F401
 
   @classmethod
+  async def on_start_async(cls, app):
+    from inkcre_core.business.job import JobManager
+
+    from . import management  # noqa: F401
+
+    await super().on_start_async(app)
+    await JobManager.sync_job_types()
+
+  @classmethod
   def peer_inbounds(cls):
     return (MAIL_MIME_PART_INBOUND,)
 
