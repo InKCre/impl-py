@@ -419,9 +419,10 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
   async def get_many(ids):
     return ()
 
-  async def select(resolvers, relation, *, limit, prefer_outgoing_to):
+  async def select(resolvers, relation, *, limit, prefer_outgoing_to, after_block):
     assert set(resolvers) == {"core.image.v1", "core.audio.v1", "core.video.v1"}
     assert relation == "interpretation"
+    assert limit == 20 and after_block is None
     assert prefer_outgoing_to == ("candidate for", 3)
     return (block,)
 
@@ -520,7 +521,8 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
       relations=SimpleNamespace(get_endpoint_page=get_page),
     )
 
-  async def candidates():
+  async def candidates(after_block):
+    assert after_block is None
     return (block,)
 
   async def config(key):
@@ -619,7 +621,8 @@ def test_automatic_media_interpretation_terminal_outcomes(
   block = BlockModel(id=1, resolver="core.image.v1", content="pic.png")
   submitted: list[GraphForm] = []
 
-  async def candidates():
+  async def candidates(after_block):
+    assert after_block is None
     return (block,)
 
   async def config(key):

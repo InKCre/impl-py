@@ -69,6 +69,14 @@ class EmbeddingMaintenanceJobParameters(pydantic.BaseModel):
 class MediaInterpretationJobParameters(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
+  after_block: int | None = pydantic.Field(
+    default=None,
+    ge=0,
+    le=2147483647,
+    description="Scan missing media by Block ID, starting strictly after this ID.",
+    exclude_if=lambda value: value is None,
+  )
+
 
 class RuminationRequest(pydantic.BaseModel):
   """Explicit request to reconsider one focal Block."""

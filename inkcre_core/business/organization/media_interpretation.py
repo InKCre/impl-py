@@ -3,6 +3,7 @@ import logging
 import typing
 
 
+import aiohttp
 import pydantic
 
 from inkcre_core.database_contract import jobs as contracts
@@ -178,14 +179,18 @@ def _agent(
   }[modality]
 
 
-async def _candidates() -> tuple[BlockModel, ...]:
+async def _candidates(after_block: BlockID | None) -> tuple[BlockModel, ...]:
   async with graph_uow() as uow:
-    descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+    preferred = None
+    if after_block is None:
+      descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+      preferred = (CANDIDATE_RELATION, _block_id(descriptor))
     return await uow.blocks.without_outgoing_relation(
       tuple(_RESOLVER_MODALITIES),
       _INTERPRETATION,
-      limit=_CANDIDATE_LIMIT,
-      prefer_outgoing_to=(CANDIDATE_RELATION, _block_id(descriptor)),
+      limit=_CANDIDATE_LIMIT if after_block is None else _CANDIDATE_LIMIT + 1,
+      prefer_outgoing_to=preferred,
+      after_block=after_block,
     )
 
 
@@ -548,11 +553,15 @@ class MediaInterpretationBehaviorResolver(
     await _run_agent(block, agent, recompute=recompute, previous=previous)
 
   @classmethod
-  async def interpret_missing_media(cls) -> MediaInterpretationReport:
-    return await _interpret_missing_media()
+  async def interpret_missing_media(
+    cls, *, after_block: BlockID | None = None
+  ) -> MediaInterpretationReport:
+    return await _interpret_missing_media(after_block)
 
 
-async def _interpret_missing_media() -> MediaInterpretationReport:
+async def _interpret_missing_media(
+  after_block: BlockID | None,
+) -> MediaInterpretationReport:
   config = await _config()
   if config is None:
     return MediaInterpretationReport()
@@ -572,7 +581,9 @@ async def _interpret_missing_media() -> MediaInterpretationReport:
         )
       )
 
-  for block in await _candidates():
+  candidates = await _candidates(after_block)
+  batch = candidates[:_CANDIDATE_LIMIT]
+  for block in batch:
     block_id = _block_id(block)
     modality = _RESOLVER_MODALITIES[block.resolver]
     agent = _agent(config, modality)
@@ -596,8 +607,15 @@ async def _interpret_missing_media() -> MediaInterpretationReport:
         interpretation = await _latest_interpretation(block_id, uow)
     except Exception as error:
       failed += 1
-      logger.exception("Media interpretation failed", extra={"block": block_id})
-      diagnostic(block_id, modality, "failed", type(error).__name__)
+      reason = type(error).__name__
+      if isinstance(error, aiohttp.ClientResponseError):
+        # aiohttp's exception text can include a signed media URL.
+        if error.status:
+          reason = f"http_{error.status}"
+        logger.warning("Media interpretation failed: %s", reason, extra={"block": block_id})
+      else:
+        logger.exception("Media interpretation failed", extra={"block": block_id})
+      diagnostic(block_id, modality, "failed", reason)
       continue
     if interpretation is None:
       no_output += 1
@@ -617,4 +635,5 @@ async def _interpret_missing_media() -> MediaInterpretationReport:
     failed=failed,
     no_output=no_output,
     diagnostics=tuple(diagnostics),
+    next_after_block=_block_id(batch[-1]) if len(candidates) > len(batch) else None,
   )

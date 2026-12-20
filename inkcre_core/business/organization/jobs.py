@@ -236,6 +236,7 @@ class MediaInterpretationJobHandler(
   async def handle(
     cls, job: JobModel, parameters: MediaInterpretationJobParameters
   ) -> None:
-    del parameters
-    report = await MediaInterpretationBehaviorResolver.interpret_missing_media()
+    report = await MediaInterpretationBehaviorResolver.interpret_missing_media(
+      after_block=parameters.after_block
+    )
     job.state = report.model_dump(mode="json")
