@@ -352,7 +352,10 @@ def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
       await first.enable(name, peer_id=peers[0])
       assert await JobManager.run(jobs[1])
       assert collect.await_count == 3
-      await SourceManager.delete(source_id)
+      with cores[1].bind():
+        assert await SourceManager.delete(source_id)
+      with pytest.raises(SourceNotFoundError, match="does not exist"):
+        await SourceManager.get_source_ins(source_id)
 
   with TestSession() as session:
     for peer in peers:

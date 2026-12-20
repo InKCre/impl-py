@@ -193,22 +193,19 @@ class SourceManager:
 
   @classmethod
   async def get_source_ins(cls, source_id: SourceID) -> SourceBase:
-    def require_active(owner: type[SourceBase]) -> None:
-      if not can_execute(owner):
-        raise SourceNotFoundError("Source is inactive on this Peer")
-
-    cache = current_core().sources
-    if source_id in cache:
-      require_active(type(cache[source_id]))
-      return cache[source_id]
+    """Reuse an instance only for a live Source and its current plugin class."""
     source = await cls.get(source_id)
+    cache = current_core().sources
     if source is None:
+      cache.pop(source_id, None)
       raise SourceNotFoundError(f"Source {source_id} does not exist")
     source_class = cls.source_class(source.type)
     if source_class is None:
       raise ValueError(f"Source class {source.type} not registered.")
-    require_active(source_class)
-    cache[source_id] = source_class(_id=source_id)
+    if not can_execute(source_class):
+      raise SourceNotFoundError("Source is inactive on this Peer")
+    if type(cache.get(source_id)) is not source_class:
+      cache[source_id] = source_class(_id=source_id)
     return cache[source_id]
 
   @classmethod

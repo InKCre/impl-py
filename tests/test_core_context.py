@@ -42,6 +42,31 @@ def test_concurrent_instances_keep_their_identity_and_restore_nested_scope(async
       pass
 
 
+def test_source_instances_follow_the_registered_class(async_runner, monkeypatch):
+  from inkcre_core.business.source import SourceBase, SourceManager
+  from inkcre_core.business.source.main import EmptySourceCommandConfig
+  from inkcre_core.schemas.source import SourceModel
+
+  monkeypatch.setattr(SourceManager, "_SOURCE_CLASSES", {})
+  monkeypatch.setattr(current_core(), "sources", {})
+
+  def register():
+    class Plugin(SourceBase[EmptySourceCommandConfig], config_cls=EmptySourceCommandConfig):
+      async def collect(self, job, config):
+        pass
+
+    return Plugin
+
+  original = register()
+  row = SourceModel(id=1, type=f"{original.__module__}.{original.__qualname__}")
+  monkeypatch.setattr(SourceManager, "get", AsyncMock(return_value=row))
+  first = async_runner.run(SourceManager.get_source_ins(1))
+  assert type(first) is original
+  assert async_runner.run(SourceManager.get_source_ins(1)) is first
+  replacement = register()
+  assert type(async_runner.run(SourceManager.get_source_ins(1))) is replacement
+
+
 def test_borrowed_engine_is_not_disposed_and_options_are_explicit(async_runner):
   engine = create_async_engine("postgresql+psycopg://borrowed:x@127.0.0.1:1/test")
   options = CoreOptions(peer_name="external-consumer")
