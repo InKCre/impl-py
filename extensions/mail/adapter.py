@@ -12,6 +12,7 @@ from heapq import nlargest
 from itertools import batched
 import quopri
 import re
+from threading import Event
 import typing
 from urllib.parse import urlsplit, urlunsplit
 
@@ -45,6 +46,7 @@ from .schema import (
 
 _MESSAGE_ID = re.compile(r"<\s*([^<>\s]+)\s*>")
 _SPECIAL_USES = frozenset({"\\Sent", "\\Drafts", "\\Junk", "\\Trash", "\\Archive"})
+_SEARCH_WINDOW = 4096
 
 
 class MailAdapterError(RuntimeError):
@@ -377,7 +379,7 @@ class IMAPAdapter:
     del exc_type, exc, traceback
     await self._run(self._disconnect)
 
-  async def _run(self, function, *args):
+  async def _run(self, function, *args, cancel_event: Event | None = None):
     async with self._lock:
       operation = asyncio.create_task(asyncio.to_thread(function, *args))
       cancellation: asyncio.CancelledError | None = None
@@ -386,6 +388,8 @@ class IMAPAdapter:
           await asyncio.shield(operation)
         except asyncio.CancelledError as error:
           cancellation = error
+          if cancel_event is not None:
+            cancel_event.set()
         except Exception:
           break
       try:
@@ -438,16 +442,16 @@ class IMAPAdapter:
     self,
     excluded: MailboxExclusionPolicy,
   ) -> tuple[MailboxFact, ...]:
-    return await self._run(self._discover_mailboxes, excluded)
+    return tuple(fact for fact, _ in await self._run(self._discover_mailboxes, excluded))
 
   def _discover_mailboxes(
     self,
     excluded: MailboxExclusionPolicy,
     only_mailbox: str | None = None,
-  ) -> tuple[MailboxFact, ...]:
+  ) -> tuple[tuple[MailboxFact, int], ...]:
     client = self._connected()
     capabilities = _capabilities(client)
-    discovered: list[MailboxFact] = []
+    discovered: list[tuple[MailboxFact, int]] = []
     for attributes, _delimiter, name in client.list_folders():
       normalized_name = str(name)
       if only_mailbox is not None and not (
@@ -478,35 +482,52 @@ class IMAPAdapter:
         except Exception:
           mailbox_id = None
       special_uses = tuple(sorted(rendered_attributes & _SPECIAL_USES))
-      discovered.append(
-        MailboxFact(
-          mailbox=CanonicalMailbox(
-            name=normalized_name,
-            special_uses=special_uses,
-            mailbox_id=mailbox_id,
-          ),
-          uid_validity=uid_validity,
-        )
+      fact = MailboxFact(
+        mailbox=CanonicalMailbox(
+          name=normalized_name,
+          special_uses=special_uses,
+          mailbox_id=mailbox_id,
+        ),
+        uid_validity=uid_validity,
       )
+      discovered.append((fact, _number(selected[b"EXISTS"])))
     return tuple(discovered)
 
   async def search_mailbox(
     self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
   ) -> SourceSearchPage:
-    return await self._run(self._search_mailbox, mailbox, query, limit, exclusions)
+    stop = Event()
+    return await self._run(
+      self._search_mailbox, mailbox, query, limit, exclusions, stop, cancel_event=stop
+    )
 
   def _search_mailbox(
-    self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
+    self,
+    mailbox: str,
+    query: str,
+    limit: int,
+    exclusions: MailboxExclusionPolicy,
+    stop: Event,
   ) -> SourceSearchPage:
     matches = self._discover_mailboxes(exclusions, mailbox)
     if not matches:
       raise SourceSearchError("unavailable", "Mailbox is unavailable within this Source")
-    (selected,) = matches
+    ((selected, message_count),) = matches
     client = self._connected()
-    uids = nlargest(
-      limit + 1,
-      client.search(["TEXT", query], charset=None if query.isascii() else "UTF-8"),
-    )
+    charset = None if query.isascii() else "UTF-8"
+    matches_seen: set[int] = set()
+    # UID SEARCH returns UIDs, but a bare sequence set bounds the number of
+    # matching messages even when UIDs are sparse. Visit the newest window first.
+    for end in range(message_count, 0, -_SEARCH_WINDOW):
+      if stop.is_set():
+        break
+      start = max(1, end - _SEARCH_WINDOW + 1)
+      matches_seen.update(client.search([f"{start}:{end}", "TEXT", query], charset=charset))
+      if len(matches_seen) > limit:
+        break
+    if stop.is_set():
+      raise InterruptedError("Mailbox search cancelled")
+    uids = nlargest(limit + 1, matches_seen)
     hits = []
     if uids:
       client.normalise_times = False
