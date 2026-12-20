@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.0 - 2026-12-21
+
+### Added
+
+- 从刊物的标题、段落和更新列表离线识别直达链接，区分原文、PR、贡献者、活动和推广。可为选定刊物开启自动补采及摘要，需要 Python Host SDK 0.3.19。
+
+
 ## 0.7.0 - 2026-12-20
 
 ### Added
