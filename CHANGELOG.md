@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.23.0 - 2026-12-20
+
+### Added
+
+- 新增 OpenAI Responses 接入，支持配置推理强度、文本与图片输入，以及无服务端存储的多轮工具调用。
+
+
 ## 0.22.0 - 2026-12-20
 
 ### Removed
