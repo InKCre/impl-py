@@ -11,6 +11,7 @@ from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AIManager, AlibabaModelStudioDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import video_faithful
+from inkcre_core.business.info_base.resolver.subtitle_lookup import SubtitleLookupMatch
 from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
@@ -52,7 +53,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 from inkcre_core.schemas.organization import MediaInterpretationRequest
 from inkcre_core.business.info_base.resolver.video_media import SubtitleCue
@@ -107,22 +108,37 @@ def isolated_video_graph():
       db.commit()
 
 
-async def _store_video(data: bytes) -> int:
+async def _store_file(
+  data: bytes, *, resolver: str = "core.file.v1", filename: str | None = None
+):
   async with graph_uow() as uow:
     storage = StorageManager.from_record(await uow.storage.get(-4))
     assert isinstance(storage, WritableStorage)
     pointer = await storage.create_content(data, uow.storage)
+    content = FileMetadata(filename=filename).wrap(pointer) if filename else pointer
     block = await uow.blocks.create(
-      BlockForm(resolver="core.video.v1", storage=-4, content=pointer)
+      BlockForm(resolver=resolver, storage=-4, content=content)
     )
     assert block.id is not None
-    return block.id
+    return block
+
+
+async def _store_video(data: bytes, *, filename: str | None = None) -> int:
+  block = await _store_file(data, resolver="core.video.v1", filename=filename)
+  assert block.id is not None
+  return block.id
 
 
 async def _children(block: int, role: str):
   async with graph_uow() as uow:
-    rows = await uow.relations.get_outgoing_blocks((block,), role)
-  return tuple(child for _, child in sorted(rows, key=lambda row: row[0].id or 0))
+    rows = await uow.relations.get_outgoing_blocks(
+      (block,), role, include_prefixed=role in {"subtitle", "transcript", "text"}
+    )
+  return tuple(
+    child
+    for _, child in sorted(rows, key=lambda row: row[0].id or 0)
+    if role != "subtitle" or child.resolver == "core.text.v1"
+  )
 
 
 async def _execute_job(job_type: str, parameters: dict) -> JobModel:
@@ -198,6 +214,7 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
   # A synthetic spoken sentence muxed with a plain video track, without subtitles.
   spoken = (Path(__file__).parent / "fixtures" / "spoken-video.mp4").read_bytes()
   chat_calls = []
+  video_contexts = {}
   pages = []
   asr_calls = []
   lookup_calls = []
@@ -249,6 +266,7 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
 
     if isinstance(last, UserMessage):
       chat_calls.append((block, [channel["role"] for channel in channels]))
+      video_contexts[block] = data
       if long_channel := next(
         (channel for channel in channels if channel["total_chars"] > 12_000), None
       ):
@@ -277,7 +295,16 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
       assert isinstance(result.content, dict)
       graph = dict(result.content)
       relations = cast(list[JSONValue], graph["relations"])
-      relations.append({"from_": block, "to_": -1, "content": "interpretation"})
+      blocks = cast(list[JSONValue], graph["blocks"])
+      blocks.append(
+        {"id": -2, "resolver": "core.markdown.v1", "content": "# Orbital checkout"}
+      )
+      relations.extend(
+        (
+          {"from_": block, "to_": -1, "content": "interpretation"},
+          {"from_": -1, "to_": -2, "content": "discusses"},
+        )
+      )
       if previous is not None:
         relations.append({"from_": previous, "to_": -1, "content": "edited"})
       return call(SUBMIT_GRAPH_TOOL, graph=graph)
@@ -301,7 +328,16 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
 
     async def lookup(self, data, *, query, video_duration_ms):
       lookup_calls.append(data)
-      return (SubtitleCue(0, 1000, "Matched public caption"),) if data == silent else ()
+      if data not in (silent, spoken):
+        return None
+      return SubtitleLookupMatch(
+        cues=(SubtitleCue(0, 1000, "Matched public caption"),),
+        match_method="title_query",
+        external_file_id=7,
+        language="en",
+        query=query,
+        video_duration_ms=video_duration_ms,
+      )
 
   monkeypatch.setattr(AlibabaModelStudioDialect, "chat", chat)
   monkeypatch.setattr(AlibabaModelStudioDialect, "transcribe", transcribe)
@@ -345,21 +381,37 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
     assert restored.subtitle_lookup.api_key.get_secret_value() == "offline-subtitle-key"
     assert await MediaInterpretationBehaviorResolver.can_handle_automatic()
 
-    subtitled_id, spoken_id, linked_id = [
-      await _store_video(data) for data in (embedded, spoken, silent)
-    ]
+    subtitled_id = await _store_video(embedded)
+    spoken_id = await _store_video(spoken, filename="Telemetry.mp4")
+    linked_id = await _store_video(silent)
     parent = seed_block(
       BlockForm(resolver="core.text.v1", content='{"title":"Recovery drill"}')
     )
-    srt = seed_block(
-      BlockForm(
-        resolver="core.text.v1",
-        content="1\n00:00:01,000 --> 00:00:02,000\nIndependent sibling cue",
-      )
+    srt = await _store_file(
+      b"1\n00:00:01,000 --> 00:00:02,000\nExplicit linked cue\n",
+      filename="Explicit.srt",
     )
     assert parent.id is not None and srt.id is not None
     seed_relation(parent.id, linked_id, "attachment")
-    seed_relation(parent.id, srt.id, "Recovery drill.srt")
+    seed_relation(linked_id, srt.id, "subtitle")
+    sibling = await _store_file(
+      b"1\n00:00:01,000 --> 00:00:02,000\nUnlinked sibling cue\n",
+      filename="Recovery drill.srt",
+    )
+    assert sibling.id is not None
+    seed_relation(parent.id, sibling.id, "Recovery drill.srt")
+    seed_relation(linked_id, sibling.id, "attachment")
+
+    # Prefix matching must preserve the colon delimiter and escape LIKE wildcards.
+    for content in ("caption_%/", "caption_%/:v1", "caption_%/suffix", "caption_AX/:v1"):
+      seed_relation(linked_id, sibling.id, content)
+    async with graph_uow() as uow:
+      exact = await uow.relations.get_outgoing_blocks((linked_id,), "caption_%/")
+      prefixed = await uow.relations.get_outgoing_blocks(
+        (linked_id,), "caption_%/", include_prefixed=True
+      )
+    assert {edge.content for edge, _ in exact} == {"caption_%/"}
+    assert {edge.content for edge, _ in prefixed} == {"caption_%/", "caption_%/:v1"}
 
     for video_id in (subtitled_id, spoken_id, linked_id):
       await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video_id})
@@ -368,9 +420,27 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
     assert lookup_calls == [spoken]
     assert _SUBTITLE in (await _children(subtitled_id, "subtitle"))[0].content
     assert _TRANSCRIPT in (await _children(spoken_id, "transcript"))[0].content
-    assert "Independent sibling cue" in (await _children(linked_id, "subtitle"))[0].content
+    (linked,) = await _children(linked_id, "subtitle")
+    assert linked.content == "[00:01] Explicit linked cue"
+    linked_channel = video_contexts[linked_id]["faithful_text_channels"][0]
+    assert linked_channel["source"] == "linked_subtitle"
+    assert linked_channel["provenance"] == {
+      "source_block_id": srt.id,
+      "source_updated_at": srt.updated_at.isoformat(),
+    }
+    assert video_contexts[linked_id]["focal_block"]["facts"]["title_hint"] is None
+    spoken_context = video_contexts[spoken_id]
+    assert spoken_context["focal_block"]["facts"]["title_hint"] == "Telemetry.mp4"
+    external, transcript, _ = spoken_context["faithful_text_channels"]
+    assert external["source"] == "external_lookup"
+    assert external["provenance"]["match_method"] == "title_query"
+    assert external["provenance"]["query"] == "Telemetry.mp4"
+    assert transcript["source"] == "asr" and transcript["complete"]
     (old,) = await _children(subtitled_id, "interpretation")
     assert old.resolver == "core.markdown.v1" and old.id is not None
+    (entity,) = await _children(old.id, "discusses")
+    assert entity.resolver == "core.markdown.v1" and entity.content == "# Orbital checkout"
+    assert not read_relations(old.id, content="edited")
     (old_ocr,) = await _children(subtitled_id, "text")
     await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id})
     assert len(chat_calls) == 3

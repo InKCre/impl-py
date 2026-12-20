@@ -68,7 +68,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
 from inkcre_core.schemas.job import JobModel, JobStatus
 from tests.database import TestSession
 
@@ -200,7 +200,8 @@ def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
         event["channels"] = payload["faithful_text_channels"]
     result = None
     for attempt in range(4):
-      await model_studio_slot()
+      if not os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
+        await model_studio_slot()
       try:
         result = await chat(model, messages, *args, **kwargs)
         break
@@ -247,27 +248,41 @@ def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
 
 @pytest.fixture(scope="module")
 def models() -> dict[str, str]:
-  return {
+  models = {
     role: os.getenv(f"INKCRE_ACCEPTANCE_VIDEO_{role.upper()}_MODEL", default)
     for role, default in MODEL_DEFAULTS.items()
   }
+  if os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
+    models["chat"] = os.getenv("INKCRE_ACCEPTANCE_OPENAI_MODEL", "gpt-6-luna")
+  return models
 
 
 @pytest.fixture(scope="module")
 def run_report(models) -> Iterator[dict[str, Any]]:
-  result: dict[str, Any] = {"models": models, "scenarios": {}}
+  result: dict[str, Any] = {
+    "models": models,
+    "chat_dialect": (
+      "core.openai-responses.v1"
+      if os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY")
+      else "core.alibaba-model-studio.v1"
+    ),
+    "scenarios": {},
+  }
   yield result["scenarios"]
+  rendered = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+  for name in (
+    "INKCRE_ACCEPTANCE_AI_API_KEY",
+    "INKCRE_ACCEPTANCE_OPENAI_API_KEY",
+    "INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY",
+    "INKCRE_ACCEPTANCE_OPENSUBTITLES_USERNAME",
+    "INKCRE_ACCEPTANCE_OPENSUBTITLES_PASSWORD",
+    "INKCRE_TEST_DATABASE_URL",
+  ):
+    if value := os.getenv(name):
+      assert json.dumps(value, ensure_ascii=False)[1:-1] not in rendered, (
+        "Evidence contains an environment credential"
+      )
   if output := os.getenv("INKCRE_ACCEPTANCE_VIDEO_EVIDENCE_PATH"):
-    rendered = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
-    for name in (
-      "INKCRE_ACCEPTANCE_AI_API_KEY",
-      "INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY",
-      "INKCRE_ACCEPTANCE_OPENSUBTITLES_USERNAME",
-      "INKCRE_ACCEPTANCE_OPENSUBTITLES_PASSWORD",
-      "INKCRE_TEST_DATABASE_URL",
-    ):
-      if value := os.getenv(name):
-        assert value not in rendered, "Evidence contains an environment credential"
     Path(output).write_text(rendered, encoding="utf-8")
 
 
@@ -318,36 +333,59 @@ def video_agent(async_runner, models):
       ),
       "ocr": OCRCapability(input_modalities=("image",), output_modalities=("text",)),
     }
-    rows = {}
-    for native_id in dict.fromkeys(models.values()):
+    providers = {"studio": provider}
+    if api_key := os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
+      config = {
+        "api_key": api_key,
+        "reasoning_effort": os.getenv("INKCRE_ACCEPTANCE_OPENAI_REASONING_EFFORT", "high"),
+      }
+      if base_url := os.getenv("INKCRE_ACCEPTANCE_OPENAI_BASE_URL"):
+        config["base_url"] = base_url
+      providers["responses"] = AIProviderModel(
+        name="L3 live video OpenAI Responses",
+        dialect="core.openai-responses.v1",
+        config=config,
+      )
+      db.add(providers["responses"])
+      db.flush()
+
+    model_groups = {}
+    for role, native_id in models.items():
+      provider_key = (
+        "responses" if role == "chat" and "responses" in providers else "studio"
+      )
+      model_groups.setdefault((provider_key, native_id), []).append(role)
+
+    rows: dict[str, AIModelModel] = {}
+    model_rows = []
+    for (provider_key, native_id), roles in model_groups.items():
       row = AIModelModel(
-        provider=provider.id,
+        provider=_id(providers[provider_key].id),
         native_model_id=native_id,
-        capabilities=tuple(
-          capabilities[role]
-          for role, configured in models.items()
-          if native_id == configured
-        ),
+        capabilities=tuple(capabilities[role] for role in roles),
       )
       db.add(row)
-      rows[native_id] = row
+      model_rows.append(row)
+      rows.update((role, row) for role in roles)
     db.flush()
     agent = AgentDefinitionModel(
       name="L3 live video organization",
-      model=_id(rows[models["chat"]].id),
+      model=_id(rows["chat"].id),
       system_prompt=(
         "You are a media interpretation Agent. Always use tools to complete the task; "
         "plain text replies alone are not saved. First, read each faithful_text_channels "
         'entry by calling the resolver tool with action="invoke" and '
         'calls=[{"block_id": <channel.block_id>, "method": "get_text"}]; if any tool '
         "output is truncated, call read_tool_output with its output_id and next_offset "
-        "until has_more is false. Then call submit_graph once with graph.blocks "
-        "containing only the new English Markdown Block (id=-1, "
+        "until has_more is false. Then call submit_graph once with an additive graph. "
+        "Write a primary English Markdown interpretation Block (id=-1, "
         "resolver='core.markdown.v1', at least 50 words with a title, concrete "
-        "observations, timestamps, concluding decisions, and source "
-        "attribution) and graph.relations non-empty linking focal_block.id -> -1 with "
-        "content='interpretation' (plus previous_interpretation_block_id -> -1 with "
-        "content='edited' ONLY when previous_interpretation_block_id is non-null). "
+        "observations, timestamps, concluding decisions, and source attribution). "
+        "Link focal_block.id -> -1 with content='interpretation'. You may include "
+        "additional Blocks (-2, -3, ...) for independently reusable entities or claims. "
+        "Connect each to the graph with meaningful directed relations. Include "
+        "previous_interpretation_block_id -> -1 with content='edited' when "
+        "previous_interpretation_block_id is non-null. "
         "Confirm briefly only after submit_graph succeeds."
       ),
       tools=(
@@ -386,8 +424,8 @@ def video_agent(async_runner, models):
         VIDEO_RESOLVER_CONFIG_KEY,
         VIDEO_RESOLVER_CONFIG_SCHEMA,
         {
-          "transcript_model": _id(rows[models["asr"]].id),
-          "text_model": _id(rows[models["ocr"]].id),
+          "transcript_model": _id(rows["asr"].id),
+          "text_model": _id(rows["ocr"].id),
           "subtitle_lookup": {
             "api_key": os.environ["INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY"],
             "username": username,
@@ -407,10 +445,11 @@ def video_agent(async_runner, models):
           db.delete(record)
       db.delete(agent)
       db.flush()
-      for row in rows.values():
+      for row in model_rows:
         db.delete(row)
       db.flush()
-      db.delete(provider)
+      for provider_row in providers.values():
+        db.delete(provider_row)
       db.commit()
 
 
@@ -443,34 +482,45 @@ async def _store(
     storage = StorageManager.from_record(await uow.storage.get(-4))
     assert isinstance(storage, WritableStorage)
     pointer = await storage.create_content(path.read_bytes(), uow.storage)
+    content = FileMetadata(filename=title).wrap(pointer) if title else pointer
     video = await uow.blocks.create(
-      BlockForm(resolver="core.video.v1", storage=-4, content=pointer)
+      BlockForm(resolver="core.video.v1", storage=-4, content=content)
     )
     edges: list[dict[str, Any]] = []
-    if title is not None:
+    if srt is not None:
       parent = await uow.blocks.create(
-        BlockForm(resolver="core.text.v1", content=json.dumps({"title": title}))
+        BlockForm(resolver="core.text.v1", content="Shared attachment collection")
       )
-      relation = await uow.relations.create(_id(parent.id), _id(video.id), "attachment")
+      parent_edge = await uow.relations.create(_id(parent.id), _id(video.id), "attachment")
       edges.append(
-        {"id": relation.id, "from": parent.id, "to": video.id, "role": "attachment"}
+        {"id": parent_edge.id, "from": parent.id, "to": video.id, "role": "attachment"}
       )
-      if srt is not None:
-        pointer = await storage.create_content(srt, uow.storage)
-        sibling = await uow.blocks.create(
-          BlockForm(resolver="core.file.v1", storage=-4, content=pointer)
+      for filename, data, source, role in (
+        ("Captions.srt", srt, video, "subtitle"),
+        (
+          "Unlinked.srt",
+          b"1\n00:00:00,000 --> 00:00:01,000\nUnlinked sibling caption.\n",
+          parent,
+          "Unlinked.srt",
+        ),
+      ):
+        pointer = await storage.create_content(data, uow.storage)
+        attachment = await uow.blocks.create(
+          BlockForm(
+            resolver="core.file.v1",
+            storage=-4,
+            content=FileMetadata(filename=filename).wrap(pointer),
+          )
         )
-        relation = await uow.relations.create(
-          _id(parent.id), _id(sibling.id), "Captions.srt"
-        )
+        relation = await uow.relations.create(_id(source.id), _id(attachment.id), role)
         edges.append(
           {
             "id": relation.id,
-            "from": parent.id,
-            "to": sibling.id,
-            "role": "Captions.srt",
-            "resolver": sibling.resolver,
-            "storage": sibling.storage,
+            "from": source.id,
+            "to": attachment.id,
+            "role": role,
+            "resolver": attachment.resolver,
+            "storage": attachment.storage,
           }
         )
     return _id(video.id), edges
@@ -495,10 +545,13 @@ async def _graph(video: int) -> dict[str, list[dict[str, Any]]]:
   graph: dict[str, list[dict[str, Any]]] = {}
   async with graph_uow() as uow:
     for role in ROLES:
-      rows = await uow.relations.get_outgoing_blocks((video,), role)
+      rows = await uow.relations.get_outgoing_blocks(
+        (video,), role, include_prefixed=role in {"subtitle", "transcript", "text"}
+      )
       graph[role] = [
         {
           "edge": edge.id,
+          "relation_content": edge.content,
           "from": video,
           "id": child.id,
           "resolver": child.resolver,
@@ -510,8 +563,7 @@ async def _graph(video: int) -> dict[str, list[dict[str, Any]]]:
 
 
 def _faithful(graph, role: str) -> str:
-  (child,) = graph[role]
-  assert child["resolver"] == "core.text.v1"
+  (child,) = (child for child in graph[role] if child["resolver"] == "core.text.v1")
   assert TIMESTAMP.search(child["content"])
   return child["content"]
 
@@ -638,9 +690,17 @@ def test_large_video_automatic_linked_srt_and_revision(
     first = await _job(MEDIA_INTERPRETATION_JOB_TYPE, {})
     initial = await _graph(video)
     assert "flight software" in _faithful(initial, "subtitle").casefold()
-    assert initial["subtitle"][0]["content"] == format_timestamped_subtitles(
+    assert _faithful(initial, "subtitle") == format_timestamped_subtitles(
       parse_subtitles(srt)
     )
+    raw, normalized = initial["subtitle"]
+    assert raw["relation_content"] == "subtitle" and raw["resolver"] == "core.file.v1"
+    linked_prefix = "subtitle:linked:v1:"
+    assert normalized["relation_content"].startswith(linked_prefix)
+    provenance = json.loads(normalized["relation_content"].removeprefix(linked_prefix))
+    assert provenance["source_block_id"] == raw["id"]
+    assert isinstance(provenance.get("source_updated_at"), str)
+    assert any(edge["role"] == "Unlinked.srt" for edge in links)
     assert not initial["transcript"]
     (previous,) = initial["interpretation"]
     _markdown(previous, GPM_CONCEPTS)
@@ -704,15 +764,31 @@ def test_opensubtitles_real_download_and_personal_capture_rejection(
     ]
     assert visual_samples[-1] >= movie_media["duration_ms"] * 0.8
     _markdown(movie_graph["interpretation"][0], ("sintel", "dragon", "scales", "journey"))
-    assert not movie_graph["transcript"] and not calls.ai["asr"]
+    (external,) = movie_graph["subtitle"]
+    prefix = "subtitle:external:v1:"
+    assert external["relation_content"].startswith(prefix)
+    provenance = json.loads(external["relation_content"].removeprefix(prefix))
+    assert provenance["provider"] == "opensubtitles"
+    assert provenance["match_method"] in {"moviehash", "title_query"}
+    if provenance["match_method"] == "title_query":
+      assert provenance["query"] == "Sintel"
+    else:
+      assert provenance["moviehash"]
+    assert provenance["external_file_id"] > 0
+    assert provenance["subtitle_end_ms"] > 0
+    assert abs(provenance["video_duration_ms"] - movie_media["duration_ms"]) < 1_000
+    assert "text" in calls.ai["asr"], calls.ai["asr"]
+    assert _faithful(movie_graph, "transcript")
     positive_requests = list(calls.subtitles)
     assert any(
       event.get("mode") == "moviehash" and event["status"] == 200
       for event in positive_requests
     )
-    assert any(
-      event.get("mode") == "query" and event["status"] == 200 for event in positive_requests
-    )
+    if provenance["match_method"] == "title_query":
+      assert any(
+        event.get("mode") == "query" and event["status"] == 200
+        for event in positive_requests
+      )
     assert any(
       event["endpoint"] == "download" and event["status"] == 200
       for event in positive_requests
@@ -738,7 +814,6 @@ def test_opensubtitles_real_download_and_personal_capture_rejection(
     assert negative_requests
     assert all(event.get("mode") == "moviehash" for event in negative_requests)
     assert negative_requests[-1]["status"] == 200
-    assert negative_requests[-1]["hits"] == 0
     run_report["opensubtitles"] = {
       "movie": {
         "input": movie_media,
@@ -796,12 +871,12 @@ def test_long_subtitle_paginated_reading(
     path = render_slides(
       tmp_path / "lecture.mp4",
       topics=(
-        ("Field calibration", "Reference gauges"),
-        ("Station checks", "Sampling and logging"),
-        ("Field review", "Handoff to the next crew"),
+        ("Tidal Pressure Calibration", "Reference gauge drift baseline"),
+        ("Calibration Tolerance Checks", "Station sampling and handoff log"),
+        ("Field Review Summary", "Night crew operational handoff"),
       ),
     )
-    video, _ = await _store(path, title="Field calibration lecture", srt=srt)
+    video, _ = await _store(path, title="Tidal pressure calibration lecture", srt=srt)
     await MediaInterpretationBehaviorResolver.interpret_local(video)
     initial = next(event for event in calls.chat if event.get("video") == video)
     channel = next(item for item in initial["channels"] if item["role"] == "subtitle")

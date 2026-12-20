@@ -18,7 +18,12 @@ from inkcre_core.business.agent import AgentManager, TurnTermination
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import VideoResolver, register_core_resolvers
 from inkcre_core.business.info_base.resolver.tools import BlockService, RESOLVER_TOOL
-from inkcre_core.business.info_base.resolver.video import PreparedVideo, VideoFaithfulText
+from inkcre_core.business.info_base.resolver.video import (
+  PreparedVideo,
+  VideoChannelCoverage,
+  VideoFaithfulText,
+  VideoTextChannel,
+)
 from inkcre_core.business.info_base.resolver.audio import AudioResolver, AudioSolvedContent
 from inkcre_core.business.info_base.resolver.image import ImageResolver, ImageSolvedContent
 from inkcre_core.business.info_base.resolver.video_media import VideoKeyframe
@@ -85,7 +90,12 @@ def test_video_uses_text_and_optional_frames_on_recompute(
 
   async def submit(graph: GraphForm):
     submissions.append(graph)
-    return SubmitGraphResult(blocks=(GraphBlockIDMapping(local_id=-1, id=56),))
+    return SubmitGraphResult(
+      blocks=(
+        GraphBlockIDMapping(local_id=-1, id=56),
+        GraphBlockIDMapping(local_id=-2, id=57),
+      )
+    )
 
   monkeypatch.setattr(BlockService, "get_many", load_channels)
   monkeypatch.setattr(tools, "persist_submitted_graph", submit)
@@ -133,7 +143,24 @@ def test_video_uses_text_and_optional_frames_on_recompute(
       VideoFaithfulText(
         subtitle=caption.content, transcript="Transcript", text="On-screen text"
       ),
-      {"subtitle": 4, "transcript": 5, "text": 6},
+      (
+        VideoTextChannel(
+          role="subtitle",
+          block_id=4,
+          total_chars=13_500,
+          source="external_lookup",
+          provenance={"provider": "opensubtitles", "match_method": "title_query"},
+        ),
+        VideoTextChannel(
+          role="transcript",
+          block_id=5,
+          total_chars=10,
+          source="asr",
+          complete=False,
+          coverage=VideoChannelCoverage(completed_units=1, failed_units=1, total_units=2),
+        ),
+        VideoTextChannel(role="text", block_id=6, total_chars=14, source="ocr"),
+      ),
       None,
       "Clip from Resolver",
       (VideoKeyframe(1000, b"frame", "image/jpeg"),) if include_keyframes else (),
@@ -176,14 +203,20 @@ def test_video_uses_text_and_optional_frames_on_recompute(
         "input": {"text": "# New interpretation"},
       },
     )
+    draft["blocks"].append(
+      {"id": -2, "resolver": "core.markdown.v1", "content": "# Flight software"}
+    )
     draft["relations"].extend(
       (
         {"from_": 1, "to_": -1, "content": "interpretation"},
+        {"from_": -1, "to_": -2, "content": "discusses"},
         {"from_": 3, "to_": -1, "content": "edited"},
       )
     )
     submission = await invoke(SUBMIT_GRAPH_TOOL, {"graph": draft})
-    assert submission == {"blocks": [{"local_id": -1, "id": 56}]}
+    assert submission == {
+      "blocks": [{"local_id": -1, "id": 56}, {"local_id": -2, "id": 57}]
+    }
     return SimpleNamespace(current_turn=_finished())
 
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
@@ -200,8 +233,10 @@ def test_video_uses_text_and_optional_frames_on_recompute(
   async_runner.run(MediaInterpretationBehaviorResolver.interpret_local(1, recompute=True))
   assert calls == [(True, image_agent)]
   (submitted,) = submissions
+  assert [block.id for block in submitted.blocks] == [-1, -2]
   assert [(edge.from_, edge.to_, edge.content) for edge in submitted.relations] == [
     (1, -1, "interpretation"),
+    (-1, -2, "discusses"),
     (3, -1, "edited"),
   ]
   (message,) = messages
@@ -216,9 +251,41 @@ def test_video_uses_text_and_optional_frames_on_recompute(
     "role": "subtitle",
     "block_id": 4,
     "total_chars": 13_500,
+    "source": "external_lookup",
+    "complete": True,
+    "provenance": {"provider": "opensubtitles", "match_method": "title_query"},
   }
-  assert transcript == {"role": "transcript", "block_id": 5, "total_chars": 10}
-  assert on_screen == {"role": "text", "block_id": 6, "total_chars": 14}
+  assert transcript == {
+    "role": "transcript",
+    "block_id": 5,
+    "total_chars": 10,
+    "source": "asr",
+    "complete": False,
+    "coverage": {"completed_units": 1, "failed_units": 1, "total_units": 2},
+  }
+  assert on_screen == {
+    "role": "text",
+    "block_id": 6,
+    "total_chars": 14,
+    "source": "ocr",
+    "complete": True,
+  }
+  assert (
+    payload["request"]
+    == "Interpret this media and submit a useful additive information graph."
+  )
+  guidance = " ".join(payload["guidance"])
+  for detail in (
+    "external_lookup",
+    "cross-check",
+    "coverage",
+    "incomplete",
+    "id=-2",
+    "clear directed relations",
+  ):
+    assert detail in guidance
+  assert '"content": "edited"' in guidance
+  assert '"content": "edited"' not in media_interpretation._graph_guidance(1, None)
   assert "get_text" in " ".join(payload["guidance"])
   assert "read_tool_output" in " ".join(payload["guidance"])
   assert "submit_graph" in " ".join(payload["guidance"])
@@ -455,7 +522,9 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
       VideoFaithfulText(subtitle="A caption")
       if input_type == "text"
       else VideoFaithfulText(),
-      {"subtitle": 3} if input_type == "text" else {},
+      (VideoTextChannel(role="subtitle", block_id=3, total_chars=9, source="confirmed"),)
+      if input_type == "text"
+      else (),
       None,
       None,
       (VideoKeyframe(1000, b"frame", "image/jpeg"),) if include_keyframes else (),

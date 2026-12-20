@@ -772,16 +772,24 @@ class RelationRepository(Repository):
     *,
     target_field: tuple[typing.Collection[str], str, typing.Collection[str]] | None = None,
     lock: bool = False,
+    include_prefixed: bool = False,
   ) -> tuple[tuple[RelationModel, BlockModel], ...]:
     """Read outgoing edges with their targets, optionally matching inline JSON values."""
     if not from_ids:
       return ()
+    content_column = sqlmodel.col(RelationModel.content)
+    content_match = content_column == content
+    if include_prefixed:
+      content_match = sqlalchemy.or_(
+        content_match,
+        content_column.startswith(f"{content}:", autoescape=True),
+      )
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
       .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
       .where(
         sqlmodel.col(RelationModel.from_).in_(tuple(from_ids)),
-        RelationModel.content == content,
+        content_match,
       )
     )
     if target_field is not None:

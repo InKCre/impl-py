@@ -11,6 +11,7 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigService,
 )
 from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
 from inkcre_core.schemas.info_base.main import StarsGraphForm
 
@@ -28,8 +29,15 @@ from .inspection import (
   inspect_bytes,
 )
 from .main import Resolver, ResolverManager
-from .materialization import latest_text_child, materialize_text_child
+from .materialization import materialize_text_child
 from .subtitle_lookup import OpenSubtitlesLookupConfig
+from .video_faithful import (
+  VideoChannelCoverage,
+  VideoChannelRelation,
+  VideoChannelSource,
+  VideoTextRole,
+  parse_video_channel_relation,
+)
 from .video_media import (
   SubtitleCue,
   extract_embedded_subtitle_cues,
@@ -75,16 +83,16 @@ class VideoFaithfulText(pydantic.BaseModel):
   text: str | None = None
 
 
-VideoTextRole = Literal["subtitle", "transcript", "text"]
-_FAITHFUL_ROLES: tuple[VideoTextRole, ...] = ("subtitle", "transcript", "text")
-
-
 class VideoTextChannel(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   role: VideoTextRole
   block_id: BlockID
   total_chars: int
+  source: VideoChannelSource
+  complete: bool = True
+  coverage: VideoChannelCoverage | None = None
+  provenance: dict[str, JSONValue] | None = None
 
 
 class VideoFaithfulTextIndex(pydantic.BaseModel):
@@ -96,23 +104,13 @@ class VideoFaithfulTextIndex(pydantic.BaseModel):
 @dataclass(frozen=True, slots=True)
 class PreparedVideo:
   faithful_text: VideoFaithfulText
-  channel_blocks: dict[VideoTextRole, BlockID]
+  channels: tuple[VideoTextChannel, ...]
   solved: VideoSolvedContent | None
   title_hint: str | None
   keyframes: tuple[VideoKeyframe, ...]
 
   def text_channels(self) -> VideoFaithfulTextIndex:
-    channels = []
-    for role, block_id in self.channel_blocks.items():
-      text = getattr(self.faithful_text, role) or ""
-      channels.append(
-        VideoTextChannel(
-          role=role,
-          block_id=block_id,
-          total_chars=len(text),
-        )
-      )
-    return VideoFaithfulTextIndex(channels=tuple(channels))
+    return VideoFaithfulTextIndex(channels=self.channels)
 
 
 _RELATION_LIMIT = 20
@@ -165,82 +163,121 @@ class VideoResolver(
 
   _get_solved_content = inspect_bytes(_inspect_video)
 
-  async def _read_faithful_children(self) -> dict[VideoTextRole, BlockModel]:
+  async def _read_faithful_children(
+    self, *, refresh: bool = False
+  ) -> tuple[
+    dict[VideoTextRole, tuple[tuple[VideoChannelRelation, BlockModel], ...]],
+    tuple[BlockModel, ...],
+  ]:
+    children: dict[VideoTextRole, tuple[tuple[VideoChannelRelation, BlockModel], ...]] = {}
+    files: list[tuple[int, BlockModel]] = []
+    active_files: dict[BlockID, BlockModel] = {}
+    normalized_sources: set[BlockID] = set()
     async with graph_uow() as uow:
-      return {
-        role: child
-        for role in _FAITHFUL_ROLES
-        if (child := await latest_text_child(self.block_id, role, uow)) is not None
-      }
+      for role in video_faithful.ROLE_SOURCES:
+        outgoing = await uow.relations.get_outgoing_blocks(
+          (self.block_id,), role, include_prefixed=True
+        )
+        if role == "subtitle":
+          for edge, child in outgoing:
+            if (
+              child.resolver != "core.text.v1"
+              and edge.content == "subtitle"
+              and child.id is not None
+              and child.id != self.block_id
+            ):
+              files.append((edge.id or 0, child))
+              active_files[child.id] = child
+        candidates = []
+        for edge, child in outgoing:
+          if child.resolver != "core.text.v1":
+            continue
+          if relation := parse_video_channel_relation(edge.content):
+            if relation.source == "linked_subtitle" and relation.provenance is not None:
+              source_id = cast(BlockID, relation.provenance["source_block_id"])
+              active_source = active_files.get(source_id)
+              if active_source is None:
+                continue
+              recorded_version = relation.provenance.get("source_updated_at")
+              current_version = video_faithful.source_version(active_source)
+              if recorded_version != current_version:
+                continue
+              normalized_sources.add(source_id)
+            candidates.append((edge.id or 0, relation, child))
+        if candidates:
+          candidates.sort(key=lambda item: (item[1].preferred, item[0]), reverse=True)
+          children[role] = tuple((relation, child) for _, relation, child in candidates)
+    return children, tuple(
+      child
+      for _, child in sorted(files, key=lambda item: item[0])
+      if refresh or child.id not in normalized_sources
+    )
 
   async def _child_text(self, role: str, child: BlockModel) -> str | None:
-    if child.resolver == "core.text.v1" and child.storage is None:
+    if child.storage is None:
       return child.content if child.content.strip() else None
     with video_faithful.channel_attempt(self.block_id, role):
       text = await ResolverManager.get(child).get_text(materialize_missing=False)
       return text if text and text.strip() else None
+    return None
 
-  async def _subtitle_context(
-    self, *, include_subtitle_neighbors: bool
-  ) -> tuple[tuple[BlockModel, ...], str | None, dict[BlockID, str]]:
-    block_id = self.block_id
-    async with graph_uow() as uow:
-      incoming = await uow.relations.get_endpoint_page(
-        (block_id,), endpoint="to", limit=_RELATION_LIMIT
-      )
-      outgoing = await uow.relations.get_endpoint_page(
-        (block_id,), endpoint="from", limit=_RELATION_LIMIT
-      )
-      parents = tuple(
-        dict.fromkeys(edge.from_ for edge in incoming if edge.from_ != block_id)
-      )
-      siblings = (
-        await uow.relations.get_endpoint_page(
-          parents, endpoint="from", limit=_RELATION_LIMIT
+  async def _title_hint(self) -> str | None:
+    if hint := video_faithful.title_hint(self._block):
+      return hint
+    cursor = None
+    while True:
+      async with graph_uow() as uow:
+        outgoing = await uow.relations.get_endpoint_page(
+          (self.block_id,), endpoint="from", limit=_RELATION_LIMIT, cursor=cursor
         )
-        if include_subtitle_neighbors
-        else ()
-      )
-      direct_ids = tuple(dict.fromkeys((*[edge.to_ for edge in outgoing], *parents)))
-      title_ids = (
-        *parents,
-        *(
+        title_ids = tuple(
           edge.to_
           for edge in outgoing
-          if edge.content.casefold() in {"title", "filename", "file name"}
-        ),
-      )
-      derived_ids = {edge.to_ for edge in outgoing if edge.content in _FAITHFUL_ROLES}
-      excluded = {block_id} | {
-        edge.to_ for edge in outgoing if edge.content == "interpretation"
-      }
-      subtitle_ids = (
-        tuple(
-          other
-          for other in dict.fromkeys((*direct_ids, *(edge.to_ for edge in siblings)))
-          if other not in excluded
+          if edge.to_ != self.block_id
+          and edge.content.casefold() in {"title", "filename", "file name"}
         )
-        if include_subtitle_neighbors
-        else ()
-      )
-      blocks = {
-        item.id: item for item in await uow.blocks.get_many((*title_ids, *subtitle_ids))
-      }
-    labels = {}
-    for other in dict.fromkeys((*title_ids, *subtitle_ids)):
-      if other in blocks:
-        with video_faithful.channel_attempt(block_id, "neighbor_label"):
-          labels[other] = (await ResolverManager.get(blocks[other]).get_label())[:256]
-    title = video_faithful.title_hint(
-      self._block, (blocks[other] for other in title_ids if other in blocks), labels
-    )
-    neighbors = tuple(
-      blocks[other]
-      for other in subtitle_ids
-      if other in blocks
-      and (other not in derived_ids or blocks[other].resolver != "core.text.v1")
-    )
-    return neighbors, title, labels
+        titles = {item.id: item for item in await uow.blocks.get_many(title_ids)}
+      for title_id in title_ids:
+        if title_id in titles and (
+          hint := await video_faithful.linked_title_hint(self.block_id, titles[title_id])
+        ):
+          return hint
+      if len(outgoing) < _RELATION_LIMIT:
+        return None
+      cursor = outgoing[-1].id
+      assert cursor is not None
+
+  async def _prepare_channels(
+    self,
+    candidates_by_role: dict[
+      VideoTextRole, tuple[tuple[VideoChannelRelation, BlockModel], ...]
+    ],
+  ) -> tuple[
+    dict[VideoTextRole, tuple[VideoChannelRelation, BlockModel]],
+    dict[VideoTextRole, str],
+    tuple[VideoTextChannel, ...],
+  ]:
+    selected: dict[VideoTextRole, tuple[VideoChannelRelation, BlockModel]] = {}
+    channels = []
+    text = {}
+    for role, candidates in candidates_by_role.items():
+      for relation, child in candidates:
+        if value := await self._child_text(role, child):
+          selected[role] = relation, child
+          text[role] = value
+          channels.append(
+            VideoTextChannel(
+              role=role,
+              block_id=cast(BlockID, child.id),
+              total_chars=len(value),
+              source=relation.source,
+              complete=relation.complete,
+              coverage=relation.coverage,
+              provenance=relation.provenance,
+            )
+          )
+          break
+    return selected, text, tuple(channels)
 
   async def get_faithful_text(
     self,
@@ -300,55 +337,83 @@ class VideoResolver(
     include_keyframes: bool = False,
     solved: VideoSolvedContent | None = None,
   ) -> PreparedVideo:
-    children = await self._read_faithful_children()
-    text = {role: await self._child_text(role, child) for role, child in children.items()}
+    candidates_by_role, subtitle_files = await self._read_faithful_children(refresh=refresh)
+    children, text, channels = await self._prepare_channels(candidates_by_role)
 
     def needs(role: VideoTextRole) -> bool:
-      return refresh or not text.get(role)
+      return refresh or role not in text or not children[role][0].complete
 
-    async def save(role: VideoTextRole, extracted: str) -> None:
-      if cleaned := extracted.strip():
-        existing_text = text.get(role)
-        previous = (
-          (children[role], existing_text.strip() if existing_text is not None else None)
-          if role in children
-          else None
-        )
-        retained = await materialize_text_child(
-          self._block, role, cleaned, refresh=refresh, previous=previous
-        )
-        if retained is not None:
-          children[role] = retained
-          text[role] = await self._child_text(role, retained)
-
-    def channel_blocks() -> dict[VideoTextRole, BlockID]:
-      return {
-        role: cast(BlockID, children[role].id) for role in _FAITHFUL_ROLES if text.get(role)
-      }
-
+    confirmed_subtitle = "subtitle" in text and children["subtitle"][0].preferred
     if not materialize_missing or not (
-      include_media_facts or any(needs(role) for role in _FAITHFUL_ROLES)
+      include_media_facts
+      or subtitle_files
+      or any(needs(role) for role in video_faithful.ROLE_SOURCES)
     ):
-      return PreparedVideo(VideoFaithfulText(**text), channel_blocks(), solved, None, ())
+      return PreparedVideo(VideoFaithfulText(**text), channels, solved, None, ())
 
-    title = None
-    linked_subtitle = ""
-    if needs("subtitle") or include_media_facts:
-      neighbors, title, labels = await self._subtitle_context(
-        include_subtitle_neighbors=needs("subtitle")
+    saved = False
+
+    async def save(
+      role: VideoTextRole,
+      extracted: str,
+      relation_content: str,
+      *,
+      relation_prefix: str | None = None,
+    ) -> bool:
+      nonlocal saved
+      if not (cleaned := extracted.strip()):
+        return False
+      previous = (children[role][1], text[role].strip()) if role in text else None
+      retained = await materialize_text_child(
+        self._block,
+        role,
+        cleaned,
+        refresh=refresh or relation_prefix is not None,
+        relation_content=relation_content,
+        relation_prefix=relation_prefix,
+        relation_filter=lambda content: parse_video_channel_relation(content) is not None,
+        previous=previous,
       )
-      if needs("subtitle"):
-        linked_subtitle = await video_faithful.linked_subtitles(
-          self.block_id, neighbors, labels
-        )
-        await save("subtitle", linked_subtitle)
+      saved |= retained is not None
+      return retained is not None
 
+    async def save_extraction(
+      role: Literal["transcript", "text"], outcome: video_faithful.ExtractionOutcome
+    ) -> None:
+      await save(
+        role,
+        outcome.text,
+        outcome.relation_content(role),
+        relation_prefix=f"{role}:partial:v1" if outcome.failed_units else None,
+      )
+
+    linked = False
+    for subtitle_file in subtitle_files:
+      if extracted := await video_faithful.linked_subtitle(
+        self.block_id, subtitle_file, refresh=refresh
+      ):
+        relation = video_faithful.video_channel_relation(
+          "subtitle:linked:v1",
+          {
+            "source_block_id": subtitle_file.id,
+            "source_updated_at": video_faithful.source_version(subtitle_file),
+          },
+        )
+        if await save(
+          "subtitle", extracted, relation, relation_prefix="subtitle:linked:v1"
+        ):
+          linked = confirmed_subtitle = True
+
+    needs_media_subtitle = needs("subtitle") and not linked
+    title = (
+      await self._title_hint() if needs_media_subtitle or include_media_facts else None
+    )
     value = await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY)
     config = value if isinstance(value, VideoResolverConfig) else VideoResolverConfig()
 
     def transcript_model() -> int | None:
       if needs("transcript") and (
-        refresh or include_transcript_with_subtitle or not text.get("subtitle")
+        refresh or include_transcript_with_subtitle or not confirmed_subtitle
       ):
         return config.transcript_model
       return None
@@ -359,7 +424,6 @@ class VideoResolver(
     ):
       ocr_model = None
 
-    needs_media_subtitle = needs("subtitle") and not linked_subtitle
     if solved is None and (
       include_media_facts
       or needs_media_subtitle
@@ -371,27 +435,35 @@ class VideoResolver(
 
     frames = ()
     if solved is not None:
-      if needs_media_subtitle:
-        await save(
-          "subtitle",
-          await video_faithful.media_subtitles(
-            self.block_id, solved, config.subtitle_lookup, title
-          ),
+      if needs_media_subtitle and (
+        subtitle := await video_faithful.media_subtitles(
+          self.block_id,
+          solved,
+          None if confirmed_subtitle else config.subtitle_lookup,
+          title,
         )
+      ):
+        extracted, relation = subtitle
+        prefix = "subtitle:external:v1" if relation != "subtitle" else None
+        if await save("subtitle", extracted, relation, relation_prefix=prefix):
+          confirmed_subtitle |= relation == "subtitle"
       if solved.has_audio and (model := transcript_model()) is not None:
-        await save(
+        await save_extraction(
           "transcript", await video_faithful.transcribe(self.block_id, solved, model)
         )
       if include_keyframes or ocr_model is not None:
         frames = await video_faithful.keyframes(self.block_id, solved)
       if ocr_model is not None and frames:
-        await save(
+        await save_extraction(
           "text", await video_faithful.recognize_text(self.block_id, frames, ocr_model)
         )
 
+    if saved:
+      candidates_by_role, _ = await self._read_faithful_children()
+      _, text, channels = await self._prepare_channels(candidates_by_role)
     return PreparedVideo(
       VideoFaithfulText(**text),
-      channel_blocks(),
+      channels,
       solved,
       title,
       video_faithful.select_visual_frames(frames) if include_keyframes else (),

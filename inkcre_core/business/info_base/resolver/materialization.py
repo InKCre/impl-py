@@ -1,8 +1,10 @@
+from collections.abc import Callable
 import logging
 from typing import TYPE_CHECKING
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.ai import SystemMessage, UserContentPart, UserMessage
 
 if TYPE_CHECKING:
@@ -30,27 +32,49 @@ async def generate_faithful_text(
   return text or None
 
 
-async def latest_text_child(
-  block_id: int, role: str, uow: "GraphUnitOfWork"
-) -> "BlockModel | None":
-  children = await uow.relations.get_outgoing_blocks((block_id,), role)
-  latest = max(
-    ((link.id or 0, block) for link, block in children if block.resolver == "core.text.v1"),
-    key=lambda pair: pair[0],
+async def _latest_text_child(
+  block_id: int,
+  content: str,
+  uow: "GraphUnitOfWork",
+  *,
+  include_prefixed: bool,
+  relation_filter: Callable[[str], bool] | None = None,
+) -> tuple[RelationModel, BlockModel] | None:
+  if include_prefixed:
+    children = await uow.relations.get_outgoing_blocks(
+      (block_id,), content, include_prefixed=True
+    )
+  else:
+    children = await uow.relations.get_outgoing_blocks((block_id,), content)
+  return max(
+    (
+      (link, block)
+      for link, block in children
+      if block.resolver == "core.text.v1"
+      and (block.storage is not None or block.content.strip())
+      and (relation_filter is None or relation_filter(link.content))
+    ),
+    key=lambda pair: pair[0].id or 0,
     default=None,
   )
-  return latest[1] if latest is not None else None
 
 
-async def materialize_text_child(
+async def materialize_text_child(  # noqa: PLR0913
   block: BlockModel,
   role: str,
   text: str,
   *,
   refresh: bool = False,
+  relation_content: str | None = None,
+  relation_prefix: str | None = None,
+  relation_filter: Callable[[str], bool] | None = None,
   previous: tuple["BlockModel", str | None] | None = None,
 ) -> "BlockModel | None":
-  """Write one role in a short transaction or return the retained child."""
+  """Write one text child or retain the latest matching child.
+
+  A prefix groups revisions whose relation metadata can change between extractions.
+  """
+  content = role if relation_content is None else relation_content
   from inkcre_core.schemas.info_base.main import (
     GraphBlockForm,
     GraphForm,
@@ -66,10 +90,17 @@ async def materialize_text_child(
     parent = await uow.blocks.get(block_id, lock=True)
     if parent is None or parent.updated_at != block.updated_at:
       return None
-    latest = await latest_text_child(block_id, role, uow)
-    if latest is not None:
-      if not refresh:
-        return latest
+    latest_pair = await _latest_text_child(
+      block_id,
+      relation_prefix or content,
+      uow,
+      include_prefixed=relation_prefix is not None,
+      relation_filter=relation_filter,
+    )
+    if latest_pair is not None and not refresh:
+      return latest_pair[1]
+    if latest_pair is not None and latest_pair[0].content == content:
+      _, latest = latest_pair
       if (latest.storage is None and latest.content.strip() == text) or (
         previous is not None
         and (latest.id, latest.storage, latest.content)
@@ -80,7 +111,7 @@ async def materialize_text_child(
     result = await persist_graph(
       GraphForm(
         blocks=(GraphBlockForm(id=-1, resolver="core.text.v1", content=text),),
-        relations=(GraphRelationForm(from_=block_id, to_=-1, content=role),),
+        relations=(GraphRelationForm(from_=block_id, to_=-1, content=content),),
       ),
       uow,
     )

@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 import re
 from struct import iter_unpack
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 import pydantic
@@ -35,6 +35,22 @@ class OpenSubtitlesLookupConfig(pydantic.BaseModel):
     return str(value)
 
 
+@dataclass(frozen=True, slots=True)
+class SubtitleLookupMatch:
+  cues: tuple[SubtitleCue, ...]
+  match_method: Literal["moviehash", "title_query"]
+  external_file_id: int
+  provider: Literal["opensubtitles"] = "opensubtitles"
+  language: str | None = None
+  matched_title: str | None = None
+  feature_type: str | None = None
+  release: str | None = None
+  query: str | None = None
+  moviehash: str | None = None
+  subtitle_end_ms: int | None = None
+  video_duration_ms: int | None = None
+
+
 class SubtitleLookupProvider(Protocol):
   async def lookup(
     self,
@@ -42,7 +58,7 @@ class SubtitleLookupProvider(Protocol):
     *,
     query: str | None = None,
     video_duration_ms: int | None = None,
-  ) -> tuple[SubtitleCue, ...]: ...
+  ) -> SubtitleLookupMatch | None: ...
 
 
 _HASH_WINDOW = 65_536
@@ -83,7 +99,8 @@ class _SubtitleAttributes(pydantic.BaseModel):
   moviehash_match: bool = pydantic.Field(default=False, strict=True)
   moviehash: str | None = None
   feature_details: _FeatureDetails | None = None
-  foreign_parts_only: bool = False
+  language: str | None = None
+  release: str | None = None
 
 
 class _SearchHit(pydantic.BaseModel):
@@ -106,11 +123,11 @@ class _DownloadResponse(pydantic.BaseModel):
 @dataclass(frozen=True)
 class _CandidateFile:
   id: int
-  exact_movie: bool
+  attributes: _SubtitleAttributes
 
 
 def _candidate_files(
-  hits: tuple[_SearchHit, ...], *, moviehash: str | None = None, title: str | None = None
+  hits: tuple[_SearchHit, ...], *, moviehash: str | None = None
 ) -> Iterator[_CandidateFile]:
   seen: set[int] = set()
   for hit in hits:
@@ -119,19 +136,10 @@ def _candidate_files(
       attrs.moviehash_match or (attrs.moviehash or "").lower() == moviehash
     ):
       continue
-    feature = attrs.feature_details
-    exact_movie = (
-      title is not None
-      and feature is not None
-      and feature.feature_type == "Movie"
-      and feature.title is not None
-      and feature.title.casefold() == title.casefold()
-      and not attrs.foreign_parts_only
-    )
     for file in attrs.files:
       if file.file_id not in seen:
         seen.add(file.file_id)
-        yield _CandidateFile(file.file_id, exact_movie)
+        yield _CandidateFile(file.file_id, attrs)
         if len(seen) == _MAX_CANDIDATES:
           return
 
@@ -167,7 +175,7 @@ class OpenSubtitlesLookupProvider:
     *,
     query: str | None = None,
     video_duration_ms: int | None = None,
-  ) -> tuple[SubtitleCue, ...]:
+  ) -> SubtitleLookupMatch | None:
     moviehash = compute_opensubtitles_hash(video_bytes)
     title = (
       _meaningful_query(query)
@@ -175,7 +183,7 @@ class OpenSubtitlesLookupProvider:
       else None
     )
     if moviehash is None and title is None:
-      return ()
+      return None
 
     try:
       headers = {"Api-Key": self._config.api_key.get_secret_value()}
@@ -188,20 +196,24 @@ class OpenSubtitlesLookupProvider:
         if moviehash is not None:
           hits = await self._search(client, headers, {"moviehash": moviehash})
           files = tuple(_candidate_files(hits, moviehash=moviehash))
-          if files:
-            return await self._find_subtitle(client, headers, files)
+          match = await self._find_subtitle(
+            client, headers, files, moviehash=moviehash, duration_ms=video_duration_ms
+          )
+          if match is not None:
+            return match
 
         if title is not None and video_duration_ms is not None:
           hits = await self._search(client, headers, {"query": title})
           return await self._find_subtitle(
             client,
             headers,
-            tuple(_candidate_files(hits, title=title)),
+            tuple(_candidate_files(hits)),
+            query=title,
             duration_ms=video_duration_ms,
           )
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-      return ()
-    return ()
+      return None
+    return None
 
   async def _search(
     self, client: httpx.AsyncClient, headers: dict[str, str], params: dict[str, str]
@@ -217,16 +229,18 @@ class OpenSubtitlesLookupProvider:
     response.raise_for_status()
     return _SearchResponse.model_validate_json(response.content).data
 
-  async def _find_subtitle(
+  async def _find_subtitle(  # noqa: PLR0913
     self,
     client: httpx.AsyncClient,
     headers: dict[str, str],
     files: tuple[_CandidateFile, ...],
     *,
     duration_ms: int | None = None,
-  ) -> tuple[SubtitleCue, ...]:
+    moviehash: str | None = None,
+    query: str | None = None,
+  ) -> SubtitleLookupMatch | None:
     if not files:
-      return ()
+      return None
     download_url = client.base_url.join("download")
     if self._config.username and self._config.password is not None:
       response = await client.post(
@@ -273,21 +287,28 @@ class OpenSubtitlesLookupProvider:
       cues = parse_subtitles(bytes(content))
       if not cues:
         continue
-      if duration_ms is None:
-        return cues
       end_ms = max((cue.end_ms for cue in cues if cue.end_ms is not None), default=None)
-      if end_ms is None:
-        continue
-      if abs(end_ms - duration_ms) <= max(20_000, duration_ms // 5):
-        return cues
-      # A full subtitle track for an exact movie can end before a long credit
-      # sequence. Require cues near the beginning as well as late in the movie.
       if (
-        candidate.exact_movie
-        and 0 < duration_ms - end_ms <= min(300_000, duration_ms * 3 // 10)
-        and any(
-          cue.start_ms is not None and cue.start_ms <= duration_ms // 5 for cue in cues
+        moviehash is None
+        and duration_ms is not None
+        and (
+          end_ms is None or abs(end_ms - duration_ms) > max(20_000, duration_ms * 3 // 10)
         )
       ):
-        return cues
-    return ()
+        continue
+      attrs = candidate.attributes
+      feature = attrs.feature_details
+      return SubtitleLookupMatch(
+        cues=cues,
+        match_method="moviehash" if moviehash is not None else "title_query",
+        external_file_id=candidate.id,
+        language=attrs.language,
+        matched_title=feature.title if feature else None,
+        feature_type=feature.feature_type if feature else None,
+        release=attrs.release,
+        query=query,
+        moviehash=moviehash,
+        subtitle_end_ms=end_ms,
+        video_duration_ms=duration_ms,
+      )
+    return None

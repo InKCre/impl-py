@@ -112,9 +112,13 @@ def _graph_guidance(block_id: BlockID, previous: BlockID | None) -> str:
   base = (
     "If the evidence supports a grounded interpretation, save it with submit_graph. "
     "In GraphForm, positive IDs reference existing Blocks and must not appear in "
-    "graph.blocks; negative IDs declare new Blocks. Call submit_graph with graph.blocks "
-    "containing only the new interpretation Block (id=-1) and graph.relations containing "
-    f"{interpretation_edge}."
+    "graph.blocks; negative IDs declare new Blocks. Anchor the additive graph with a "
+    "primary interpretation Block (id=-1) and include "
+    f"{interpretation_edge} in graph.relations. You may create additional Blocks "
+    "(id=-2, -3, ...) for distinct, independently reusable entities, claims, concepts, "
+    "or references. "
+    f"Connect them with clear directed relations to -1, {block_id}, or one another. "
+    "Avoid empty or trivial filler Blocks."
   )
   if previous is not None:
     edited_edge = json.dumps({"from_": previous, "to_": -1, "content": "edited"})
@@ -122,7 +126,7 @@ def _graph_guidance(block_id: BlockID, previous: BlockID | None) -> str:
       f"{base} This revises existing interpretation Block {previous}: also include "
       f"{edited_edge} in the same graph.relations list."
     )
-  return f"{base} Do not create extra empty Blocks or edited relations."
+  return f"{base} Do not create edited relations for a first interpretation."
 
 
 _SOURCE_GUIDANCE = (
@@ -138,7 +142,11 @@ _VIDEO_CHANNEL_READ_GUIDANCE = (
 _VIDEO_ATTRIBUTION_GUIDANCE = (
   "Ground the interpretation in the supplied faithful_text_channels (subtitle, "
   "transcript, on-screen text) and any sampled keyframes, preserving timestamps, "
-  "source channel attribution, and uncertainty or disagreement."
+  "source channel attribution, and uncertainty or disagreement. Use each channel's "
+  "source and provenance to assess attribution. Treat external_lookup subtitles as "
+  "heuristic external matches and cross-check them against the transcript and sampled "
+  "keyframes when present. Use complete and coverage to explicitly identify incomplete "
+  "channels. Abstain if missing evidence prevents a reliable interpretation."
 )
 _Modality = typing.Literal["image", "audio", "video"]
 _AgentRunOutcome = typing.Literal["unavailable", "abstained", "completed"]
@@ -299,7 +307,7 @@ async def _message(
       "title_hint": prepared.title_hint,
       "keyframe_timestamps_ms": [frame.timestamp_ms for frame in prepared.keyframes],
     }
-    video_channels = channels.model_dump(mode="json")["channels"]
+    video_channels = channels.model_dump(mode="json", exclude_none=True)["channels"]
     video_steps = (
       (_VIDEO_CHANNEL_READ_GUIDANCE, _VIDEO_ATTRIBUTION_GUIDANCE)
       if channels.channels and has_resolver
@@ -326,7 +334,7 @@ async def _message(
     parts = (media,)
 
   context: dict[str, typing.Any] = {
-    "request": "Distill this media into a useful structured interpretation.",
+    "request": "Interpret this media and submit a useful additive information graph.",
     "guidance": (*guidance, _ABSTENTION_GUIDANCE),
     "focal_block": {"id": block_id, "resolver": block.resolver, "facts": facts},
     "direct_relations": await _relation_context(block_id),
@@ -337,6 +345,46 @@ async def _message(
     context["faithful_text_channels"] = video_channels
   return UserMessage(
     content=(TextContentPart(text=json.dumps(context, ensure_ascii=False)), *parts)
+  )
+
+
+def _parse_int_id(raw: object) -> int | None:
+  if isinstance(raw, bool):
+    return None
+  if isinstance(raw, int):
+    return raw
+  if isinstance(raw, str):
+    try:
+      return int(raw.strip())
+    except ValueError:
+      return None
+  return None
+
+
+def _submitted_interpretation(
+  graph: object, block_id: BlockID, previous: BlockID | None
+) -> bool:
+  if not isinstance(graph, dict) or not isinstance(rels := graph.get("relations"), list):
+    return False
+  targets = [
+    target
+    for rel in rels
+    if isinstance(rel, dict)
+    and rel.get("content") == _INTERPRETATION
+    and _matches_block_id(rel.get("from_"), block_id)
+    and (target := _parse_int_id(rel.get("to_"))) is not None
+  ]
+  if not targets:
+    return False
+  if previous is None:
+    return True
+  new_targets = {target for target in targets if target < 0}
+  return any(
+    isinstance(rel, dict)
+    and rel.get("content") == "edited"
+    and _matches_block_id(rel.get("from_"), previous)
+    and _parse_int_id(rel.get("to_")) in new_targets
+    for rel in rels
   )
 
 
@@ -365,15 +413,12 @@ async def _run_agent(
         and event.tool_call.tool == SUBMIT_GRAPH_TOOL
         and not event.result.is_error
       ):
-        graph = event.tool_call.arguments.get("graph")
-        if isinstance(graph, dict) and isinstance(rels := graph.get("relations"), list):
-          if any(
-            isinstance(rel, dict)
-            and rel.get("content") == _INTERPRETATION
-            and _matches_block_id(rel.get("from_"), block_id)
-            for rel in rels
-          ):
-            submitted_ok = True
+        if _submitted_interpretation(
+          event.tool_call.arguments.get("graph"),
+          block_id,
+          previous if recompute else None,
+        ):
+          submitted_ok = True
       elif (
         isinstance(event, TurnEndEvent) and event.tool_call_count == 0 and not submitted_ok
       ):
