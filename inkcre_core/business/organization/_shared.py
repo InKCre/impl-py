@@ -271,7 +271,13 @@ class Neighborhood:
         )
         relations = latest[::-1]
       elif view == "media":
-        relations = await uow.relations.get(key, limit=_CONTEXT_RELATION_LIMIT)
+        outgoing = await uow.relations.get_endpoint_page(
+          (key,), endpoint="from", limit=_CONTEXT_RELATION_LIMIT
+        )
+        incoming = await uow.relations.get_endpoint_page(
+          (key,), endpoint="to", limit=_CONTEXT_RELATION_LIMIT
+        )
+        relations = outgoing + tuple(edge for edge in incoming if edge.from_ != key)
       else:
         relations = tuple(sorted(await uow.relations.get(key), key=_relation_id))
       ids = {key}

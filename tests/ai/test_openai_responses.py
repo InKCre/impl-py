@@ -257,6 +257,41 @@ def test_tool_choice_and_optional_reasoning(choice):
     assert request["tool_choice"] == choice
 
 
+def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
+  dialect, requests, clients = _wire_dialect(
+    [_reasoning_item(), _output_message(" FIRST LINE\nSECOND LINE ")]
+  )
+  usage = []
+  monkeypatch.setattr(
+    openai_responses, "record_response_usage", lambda *args: usage.append(args)
+  )
+
+  result = asyncio.run(
+    dialect.ocr(
+      _config(reasoning_effort="high"),
+      _MODEL,
+      ImageContentPart(data=b"frame", mime_type="image/jpeg"),
+    )
+  )
+
+  assert result.text == "FIRST LINE\nSECOND LINE"
+  (request,) = requests
+  assert request["model"] == _MODEL
+  assert request["reasoning"] == {"effort": "high"}
+  assert request["input"][0]["role"] == "system"
+  assert "visible text verbatim" in request["input"][0]["content"]
+  assert request["input"][1]["content"] == [
+    {
+      "type": "input_image",
+      "image_url": "data:image/jpeg;base64,ZnJhbWU=",
+      "detail": "auto",
+    }
+  ]
+  assert request["store"] is False and "tools" not in request
+  assert clients[0].is_closed()
+  assert usage[0][0] == "ocr"
+
+
 def test_responses_reasoning_config_is_separate_from_chat_completions():
   config = {"api_key": "test-only", "reasoning_effort": "xhigh"}
   dialect, requests, _ = _wire_dialect([_output_message("Done")])

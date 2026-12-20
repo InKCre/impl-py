@@ -88,6 +88,7 @@ def test_neighborhood_bounds_repeated_labels_and_self_loops(
   event.listen(RelationModel, "load", loaded)
   try:
     with TestSession() as db, db.begin():
+      seed_relation(other.id, focal.id, "reply", db)
       for i in range(24):
         seed_relation(focal.id, other.id, str(i), db)
       seed_relation(focal.id, focal.id, "loop", db)
@@ -104,9 +105,11 @@ def test_neighborhood_bounds_repeated_labels_and_self_loops(
     labels.clear()
     sql_reads.clear()
     media = async_runner.run(Neighborhood.load(focal, "media"))
-    assert len(sql_reads) == 2
+    assert len(sql_reads) == 3
     rows = async_runner.run(media.describe())
-    assert len(loads) == len(rows) == 20 and labels.count(other.id) == 1
+    assert len(loads) == len(rows) == 21 and labels.count(other.id) == 1
+    assert rows[0]["property"] == "loop"
+    assert rows[-1]["property"] == "reply" and rows[-1]["direction"] == "incoming"
     assert all(set(r) == {"direction", "property", "other_block"} for r in rows)
     assert all(set(r["other_block"]) == {"id", "label"} for r in rows)
 
@@ -114,8 +117,8 @@ def test_neighborhood_bounds_repeated_labels_and_self_loops(
     message = async_runner.run(RuminationBehaviorResolver._build_initial_message(focal.id))
     assert len(sql_reads) == 2
     rows = json.loads(message.content[0].text)["direct_relations"]
-    assert len(rows) == 25 and rows[-1]["direction"] == "self"
-    assert [r["property"] for r in rows[:-1]] == [str(i) for i in range(24)]
+    assert len(rows) == 26 and rows[-1]["direction"] == "self"
+    assert [r["property"] for r in rows[:-1]] == ["reply", *map(str, range(24))]
   finally:
     event.remove(RelationModel, "load", loaded)
     _cleanup([focal.id, other.id])

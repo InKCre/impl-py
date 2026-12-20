@@ -3870,6 +3870,40 @@
         }
       }
     },
+    "/organization/media-interpretation": {
+      "post": {
+        "tags": [
+          "organization"
+        ],
+        "summary": "Interpret Media",
+        "operationId": "interpret_media_organization_media_interpretation_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MediaInterpretationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/semantic-retrieval": {
       "post": {
         "tags": [
@@ -4453,13 +4487,21 @@
                 },
                 {
                   "$ref": "#/components/schemas/ChatCapability"
+                },
+                {
+                  "$ref": "#/components/schemas/TranscriptionCapability"
+                },
+                {
+                  "$ref": "#/components/schemas/OCRCapability"
                 }
               ],
               "discriminator": {
                 "propertyName": "type",
                 "mapping": {
                   "chat": "#/components/schemas/ChatCapability",
-                  "embedding": "#/components/schemas/EmbeddingCapability"
+                  "embedding": "#/components/schemas/EmbeddingCapability",
+                  "ocr": "#/components/schemas/OCRCapability",
+                  "transcription": "#/components/schemas/TranscriptionCapability"
                 }
               }
             },
@@ -6031,6 +6073,26 @@
         ],
         "title": "LexicalTargets"
       },
+      "MediaInterpretationRequest": {
+        "properties": {
+          "block": {
+            "type": "integer",
+            "title": "Block"
+          },
+          "recompute": {
+            "type": "boolean",
+            "title": "Recompute",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "block"
+        ],
+        "title": "MediaInterpretationRequest",
+        "description": "Interpret one media Block, optionally revising an existing interpretation."
+      },
       "NamedToolChoice": {
         "properties": {
           "type": {
@@ -6052,6 +6114,45 @@
         ],
         "title": "NamedToolChoice",
         "description": "Require one exact caller-owned Tool."
+      },
+      "OCRCapability": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "ocr",
+            "title": "Type",
+            "default": "ocr"
+          },
+          "input_modalities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Input Modalities"
+          },
+          "output_modalities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Output Modalities"
+          },
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Features",
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "input_modalities",
+          "output_modalities"
+        ],
+        "title": "OCRCapability"
       },
       "RelationCreateForm": {
         "properties": {
@@ -6621,6 +6722,45 @@
         ],
         "title": "SubmitGraphResult",
         "description": "Minimal successful graph-command result used by producers and Agent Tools."
+      },
+      "TranscriptionCapability": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "transcription",
+            "title": "Type",
+            "default": "transcription"
+          },
+          "input_modalities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Input Modalities"
+          },
+          "output_modalities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Output Modalities"
+          },
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Features",
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "input_modalities",
+          "output_modalities"
+        ],
+        "title": "TranscriptionCapability"
       },
       "ValidationError": {
         "properties": {

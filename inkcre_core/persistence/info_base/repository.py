@@ -329,12 +329,15 @@ def _matches_content(
   )
 
 
-def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
-  return sqlalchemy.exists(
-    sqlmodel.select(RelationModel.id).where(
-      RelationModel.from_ == BlockModel.id, RelationModel.content == content
-    )
+def _has_outgoing(
+  content: str, *, target: BlockID | None = None
+) -> sqlalchemy.ColumnElement[bool]:
+  statement = sqlmodel.select(RelationModel.id).where(
+    RelationModel.from_ == BlockModel.id, RelationModel.content == content
   )
+  if target is not None:
+    statement = statement.where(RelationModel.to_ == target)
+  return sqlalchemy.exists(statement)
 
 
 async def _patch[Row: (BlockModel, RelationModel)](
@@ -773,18 +776,21 @@ class BlockRepository(Repository):
     return tuple(await self._session.scalars(statement))
 
   async def without_outgoing_relation(
-    self, resolvers: typing.Collection[str], content: str, *, limit: int | None
+    self,
+    resolvers: typing.Collection[str],
+    content: str,
+    *,
+    limit: int | None,
+    prefer_outgoing_to: tuple[str, BlockID] | None = None,
   ) -> tuple[BlockModel, ...]:
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(BlockModel)
-        .where(
-          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
-        )
-        .order_by(sqlmodel.col(BlockModel.id))
-        .limit(limit)
-      )
+    statement = sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
     )
+    if prefer_outgoing_to is not None:
+      relation, target = prefer_outgoing_to
+      statement = statement.order_by(_has_outgoing(relation, target=target).desc())
+    statement = statement.order_by(sqlmodel.col(BlockModel.id)).limit(limit)
+    return tuple(await self._session.scalars(statement))
 
 
 type RelationEndpoint = typing.Literal["from", "to", "both"]
@@ -1041,16 +1047,24 @@ class RelationRepository(Repository):
     *,
     target_field: tuple[typing.Collection[str], str, typing.Collection[str]] | None = None,
     lock: bool = False,
+    include_prefixed: bool = False,
   ) -> tuple[tuple[RelationModel, BlockModel], ...]:
     """Read outgoing edges with their targets, optionally matching inline JSON values."""
     if not from_ids:
       return ()
+    content_column = sqlmodel.col(RelationModel.content)
+    content_match = content_column == content
+    if include_prefixed:
+      content_match = sqlalchemy.or_(
+        content_match,
+        content_column.startswith(f"{content}:", autoescape=True),
+      )
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
       .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
       .where(
         sqlmodel.col(RelationModel.from_).in_(tuple(from_ids)),
-        RelationModel.content == content,
+        content_match,
       )
     )
     if target_field is not None:
@@ -1477,8 +1491,6 @@ class RelationRepository(Repository):
     include_in: bool = True,
     include_out: bool = True,
     content: Opt[str] = None,
-    *,
-    limit: int | None = None,
   ) -> tuple[RelationModel, ...]:
     """Read matching incident edges without imposing a page order."""
     if not include_in and not include_out:
@@ -1491,7 +1503,7 @@ class RelationRepository(Repository):
     statement = sqlmodel.select(RelationModel).where(sqlalchemy.or_(*directions))
     if content is not None:
       statement = statement.where(RelationModel.content == content)
-    return tuple(await self._session.scalars(statement.limit(limit)))
+    return tuple(await self._session.scalars(statement))
 
   async def update(
     self,
