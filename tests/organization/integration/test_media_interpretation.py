@@ -55,7 +55,8 @@ from inkcre_core.schemas.ai import (
   ToolCall,
   ToolResultMessage,
   UserMessage,
-  VideoContentPart,
+  OCRCapability,
+  OCRResult,
 )
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
@@ -166,10 +167,11 @@ def test_media_textualization_interpretation_and_lexical_recall(
         native_model_id="media-acceptance-model",
         capabilities=(
           ChatCapability(
-            input_modalities=["text", "image", "audio", "video"],
+            input_modalities=["text", "image", "audio"],
             output_modalities=["text"],
             features=["tool_calling"],
           ),
+          OCRCapability(input_modalities=("image",), output_modalities=("text",)),
         ),
       )
       db.add(model)
@@ -251,14 +253,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
           return AssistantMessage(content="optical flight software checklist")
         if isinstance(media, AudioContentPart):
           return AssistantMessage(content="spoken verification gate")
-        assert isinstance(media, VideoContentPart)
-        return AssistantMessage(
-          content=(
-            "simulation interface rehearsal"
-            if "speech" in instruction
-            else "integration status display"
-          )
-        )
+        raise AssertionError(f"Unexpected media for faithful chat: {media.type}")
 
       assert tool_choice == "auto"
       if isinstance(messages[-1], UserMessage):
@@ -266,8 +261,16 @@ def test_media_textualization_interpretation_and_lexical_recall(
         assert isinstance(text_part, TextContentPart)
         context = json.loads(text_part.text)
         focal = context["focal_block"]
-        media = messages[-1].content[1]
-        modality = media.type
+        if focal["resolver"] == "core.video.v1":
+          channels = context["faithful_text_channels"]
+          assert any(channel["role"] == "subtitle" for channel in channels)
+          assert all(channel["block_id"] > 0 for channel in channels)
+          assert all(
+            isinstance(part, ImageContentPart) for part in messages[-1].content[1:]
+          )
+          modality = "video"
+        else:
+          modality = messages[-1].content[1].type
         agent_modalities.append(modality)
         return AssistantMessage(
           tool_calls=(
@@ -301,7 +304,13 @@ def test_media_textualization_interpretation_and_lexical_recall(
       assert not messages[-1].results[0].is_error
       return AssistantMessage(content="complete")
 
+    async def ocr(_cls, model, image):
+      assert model == model_id and image.mime_type == "image/jpeg"
+      faithful_calls.append((model, "video keyframe OCR"))
+      return OCRResult(text="integration status display")
+
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+    monkeypatch.setattr(AIManager, "ocr", classmethod(ocr))
 
     # Automatic indexing must not use a model, nor consume explicit permission.
     shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
@@ -321,10 +330,10 @@ def test_media_textualization_interpretation_and_lexical_recall(
       )
     )
     assert first_maintenance.failed == first_maintenance.unavailable == 0
-    expected_roles = {
+    expected_roles: dict[int, tuple[str, ...]] = {
       image.id: ("text",),
       audio.id: ("transcript",),
-      video.id: ("subtitle", "transcript", "text"),
+      video.id: ("subtitle", "text"),
     }
     for parent, roles in expected_roles.items():
       for role in roles:
@@ -345,6 +354,8 @@ def test_media_textualization_interpretation_and_lexical_recall(
       LexicalRetrievalManager.retrieve_local("authoritative write-ahead log")
     )
     assert pdf_body.matches[0].block.id == pdf.id
+
+    assert not _related(video.id, "transcript")
 
     faithful_call_count = len(faithful_calls)
     rebuild = async_runner.run(

@@ -79,17 +79,24 @@ class Thread:
     self._state = await self._persistence.read(self.id)
     return self._state
 
-  def start_turn(self, input: UserMessage) -> asyncio.Task[TurnTermination]:
-    """Schedule one complete model/Tool turn and return its cancellation handle."""
+  def start_turn(
+    self, input: UserMessage, *, model_call_limit: int | None = None
+  ) -> asyncio.Task[TurnTermination]:
+    """Schedule one model/Tool turn with an optional lower model-call limit."""
     if self.current_turn is not None and not self.current_turn.done():
       raise AgentTurnActiveError(f"Thread {self.id} already has an active Turn")
+    limit = self.max_model_calls_per_turn
+    if model_call_limit is not None:
+      if model_call_limit < 1:
+        raise ValueError("Turn model-call limit must be positive")
+      limit = min(limit, model_call_limit)
     self.current_turn = asyncio.create_task(
-      self._run_turn(input),
+      self._run_turn(input, limit),
       name=f"agent-thread-{self.id}",
     )
     return self.current_turn
 
-  async def _run_turn(self, input: UserMessage) -> TurnTermination:
+  async def _run_turn(self, input: UserMessage, model_call_limit: int) -> TurnTermination:
     self._turn_index += 1
     self._model_calls = 0
     with operation(
@@ -107,7 +114,7 @@ class Thread:
         turn=self._turn_index,
         input=input,
         model=self.model,
-        max_model_calls=self.max_model_calls_per_turn,
+        max_model_calls=model_call_limit,
       )
 
       async def finish(outcome: str, **details: object) -> None:
@@ -123,7 +130,7 @@ class Thread:
         )
 
       try:
-        outcome = await self._execute_turn(input)
+        outcome = await self._execute_turn(input, model_call_limit)
       except asyncio.CancelledError:
         await finish("cancelled")
         raise
@@ -139,7 +146,9 @@ class Thread:
       span.set_attribute("inkcre.agent.model_calls", self._model_calls)
       return outcome
 
-  async def _execute_turn(self, input: UserMessage) -> TurnTermination:
+  async def _execute_turn(
+    self, input: UserMessage, model_call_limit: int
+  ) -> TurnTermination:
     self._state = await self._persistence.discard_trailing_incomplete_tool_calls(self.id)
     self._state = await self._persistence.append(self.id, (input,))
 
@@ -183,7 +192,7 @@ class Thread:
           self.id,
           (assistant, ToolResultMessage(results=results)),
         )
-        if self._model_calls >= self._state.max_model_calls_per_turn:
+        if self._model_calls >= model_call_limit:
           return TurnTermination.MAX_MODEL_CALLS
 
   async def _execute_tool_batch(

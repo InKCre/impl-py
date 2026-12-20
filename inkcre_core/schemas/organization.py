@@ -4,6 +4,7 @@ import pydantic
 
 from inkcre_core.database_contract.jobs import (
   MediaInterpretationJobParameters as MediaInterpretationJobParameters,
+  MediaInterpretationRequest as MediaInterpretationRequest,
   RuminationRequest as RuminationRequest,
 )
 from inkcre_core.schemas.ai import JSONValue

@@ -42,6 +42,7 @@ __all__ = [
   "ImageResolver",
   "PDFResolver",
   "VideoResolver",
+  "VideoFaithfulText",
   "TextResolver",
   "MarkdownResolver",
   "HTMLResolver",
@@ -53,7 +54,7 @@ from .epub import EPUBResolver
 from .file import FileResolver
 from .image import ImageResolver
 from .pdf import PDFResolver
-from .video import VideoResolver
+from .video import VideoFaithfulText, VideoResolver
 from .text import TextResolver
 from .markdown import MarkdownResolver
 from .html import HTMLResolver

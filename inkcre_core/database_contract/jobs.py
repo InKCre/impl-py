@@ -78,6 +78,15 @@ class RuminationRequest(pydantic.BaseModel):
   block: int
 
 
+class MediaInterpretationRequest(pydantic.BaseModel):
+  """Interpret one media Block, optionally revising an existing interpretation."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: int
+  recompute: bool = False
+
+
 class AutomaticOrganizationJobParameters(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -238,6 +247,12 @@ MATERIAL_SUMMARY = JobDefinition(
   MaterialSummaryParameters,
   1800,
 )
+EXPLICIT_MEDIA_INTERPRETATION = JobDefinition(
+  "core.organization.media_interpretation.explicit.v1",
+  "Interpret one explicitly selected media Block, with optional recomputation.",
+  MediaInterpretationRequest,
+  1800,
+)
 AGENT_QUERY = JobDefinition(
   "core.sink.agent-query.v1",
   "Answer one information need through an enabled Agent Query Sink.",
@@ -264,5 +279,6 @@ BUILTINS = (
   DUPLICATE_ASSERTION,
   REFERENCE_EXPANSION,
   MATERIAL_SUMMARY,
+  EXPLICIT_MEDIA_INTERPRETATION,
   AGENT_QUERY,
 )
