@@ -334,9 +334,7 @@ class LexicalRetrievalManager:
       if block is None:
         continue
       try:
-        await ResolverManager.get(block).get_text(
-          context="lexical", materialize_missing=True
-        )
+        await ResolverManager.get(block).materialize_lexical_children()
       except Exception:
         logger.exception("Lexical child extraction failed", extra={"block": block_id})
 

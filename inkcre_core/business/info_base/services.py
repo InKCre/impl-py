@@ -73,6 +73,9 @@ class BlockService:
 class RelationService:
   get_many = classmethod(_graph_method(RelationRepository.get_many, _relations))
   get_by_id = classmethod(_graph_method(RelationRepository.get_by_id, _relations))
+  missing_targets = classmethod(
+    _graph_method(RelationRepository.missing_targets, _relations)
+  )
   get_endpoint_page = classmethod(
     _graph_method(RelationRepository.get_endpoint_page, _relations)
   )

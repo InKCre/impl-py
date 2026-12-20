@@ -5,12 +5,8 @@ import zipfile
 
 from lxml import etree
 
-from .contracts import (
-  ResolverContentError,
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
-from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes
+from .contracts import ResolverContentError
+from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes, lexical_text
 from .label import format_label
 from .main import Resolver
 
@@ -35,6 +31,20 @@ class EPUBSolvedContent(ByteContentFacts):
   manifest_count: int
   spine_count: int
   has_navigation: bool
+
+  def lexical_text(self) -> str:
+    return format_lexical_facts(
+      "EPUB",
+      (
+        ("media type", self.detected_media_type),
+        ("title", self.title),
+        ("creators", ", ".join(self.creators) or None),
+        ("languages", ", ".join(self.languages) or None),
+        ("EPUB version", self.epub_version),
+        ("manifest items", self.manifest_count),
+        ("spine items", self.spine_count),
+      ),
+    )
 
 
 def _local_name(element: etree._Element) -> str:
@@ -172,30 +182,7 @@ class EPUBResolver(
   rso_type="core.epub.v1",
 ):
   _get_solved_content = inspect_bytes(_inspect_epub)
-
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    del materialize_missing
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    return format_lexical_facts(
-      "EPUB",
-      (
-        ("media type", solved.detected_media_type),
-        ("title", solved.title),
-        ("creators", ", ".join(solved.creators) or None),
-        ("languages", ", ".join(solved.languages) or None),
-        ("EPUB version", solved.epub_version),
-        ("manifest items", solved.manifest_count),
-        ("spine items", solved.spine_count),
-      ),
-    )
+  get_text = lexical_text
 
   async def get_label(self, *, refresh: bool = False) -> str:
     solved = await self.get_solved_content(

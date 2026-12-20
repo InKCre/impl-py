@@ -348,6 +348,15 @@ def test_media_textualization_interpretation_and_lexical_recall(
     assert pdf_body.matches[0].block.id == pdf.id
 
     faithful_call_count = len(faithful_calls)
+    reads = 0
+    read = PostgreSQLBinaryStorage.read_content
+
+    async def count_read(*args, **kwargs):
+      nonlocal reads
+      reads += 1
+      return await read(*args, **kwargs)
+
+    monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
     rebuild = async_runner.run(
       LexicalRetrievalManager.rebuild(
         LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
@@ -355,6 +364,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
     )
     assert rebuild.failed == rebuild.unavailable == 0
     assert len(faithful_calls) == faithful_call_count
+    assert reads == 4  # One metadata read per file. All children are already present.
     for parent, roles in expected_roles.items():
       for role in roles:
         assert len(_related(parent, role)) == 1
@@ -456,6 +466,31 @@ def image_for_extraction(async_runner, semantic_content_assets):
   finally:
     _restore_configs(backup)
     _reset_runtime_rows()
+
+
+def test_extraction_without_models_reads_only_video_for_embedded_subtitles(
+  async_runner, image_for_extraction, semantic_content_assets, monkeypatch, sql_reads
+):
+  async def unconfigured(key):
+    return None
+
+  monkeypatch.setattr(DeploymentConfigService, "get", unconfigured)
+
+  async def scenario():
+    await _stored_media(
+      "core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes()
+    )
+    video = await _stored_media(
+      "core.video.v1", (semantic_content_assets / "video-subtitled.mkv").read_bytes()
+    )
+    report = await LexicalRetrievalManager.maintain(materialize_missing=False)
+    assert report.indexed == 3
+    sql_reads.clear()
+    await LexicalRetrievalManager.maintain()
+    assert sum("storage_blobs" in sql for sql in sql_reads) == 1
+    assert video.id and len(_related(video.id, "subtitle")) == 1
+
+  async_runner.run(scenario())
 
 
 def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(

@@ -3,11 +3,15 @@ from collections.abc import Callable, Iterable
 import asyncio
 import codecs
 import re
-from typing import Literal
+from typing import Literal, Protocol
 
 import puremagic
 
-from .contracts import ResolverContentError
+from .contracts import (
+  ResolverContentError,
+  TextProjectionContext,
+  UnsupportedResolverCapability,
+)
 from .main import Resolver
 
 
@@ -120,6 +124,29 @@ def decode_text(decode: Callable[[bytes, str], str]):
     return content if isinstance(content, str) else decode(content, self.__rsotype__)
 
   return solve
+
+
+class _LexicalFacts(Protocol):
+  def lexical_text(self) -> str: ...
+
+
+async def lexical_text[T: _LexicalFacts](
+  self: Resolver[T, bytes],
+  *,
+  context: TextProjectionContext = "default",
+  refresh: bool = False,
+  materialize_missing: bool = True,
+) -> str:
+  if context == "default":
+    raise UnsupportedResolverCapability(self.__rsotype__, "text")
+  solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  if materialize_missing and self.materializes_lexical_children:
+    await self.materialize_lexical_children()
+  return solved.lexical_text()
+
+
+# A module-level implementation does not inherit the method description for discovery.
+lexical_text.__doc__ = Resolver.get_text.__doc__
 
 
 def format_lexical_facts(

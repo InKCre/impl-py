@@ -10,21 +10,19 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
 )
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import VideoContentPart
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.main import StarsGraphForm
 
 from .audio import _container_name, _duration_ms, _primary_stream
-from .contracts import (
-  ResolverContentError,
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
+from .contracts import ResolverContentError
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
   inspect_bytes,
+  lexical_text,
 )
 from .main import Resolver
 from .materialization import materialize_text_child, try_materialize_model_text
@@ -55,6 +53,21 @@ class VideoSolvedContent(ByteContentFacts):
   height: int | None
   frame_rate: float | None
   subtitles: tuple[str, ...]
+
+  def lexical_text(self) -> str:
+    return format_lexical_facts(
+      "video",
+      (
+        ("media type", self.detected_media_type),
+        ("container", self.container),
+        ("codec", self.video_codec),
+        ("duration ms", self.duration_ms),
+        ("width", self.width),
+        ("height", self.height),
+        ("frame rate", self.frame_rate),
+        ("subtitle cues", len(self.subtitles) or None),
+      ),
+    )
 
 
 def _frame_rate(rate: Fraction | None) -> float | None:
@@ -123,64 +136,49 @@ class VideoResolver(
     )
 
   _get_solved_content = inspect_bytes(_inspect_video)
+  get_text = lexical_text
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    if materialize_missing:
-      if solved.subtitles:
-        await materialize_text_child(self._block, "subtitle", "\n\n".join(solved.subtitles))
-      config = typing.cast(
-        VideoResolverConfig | None,
-        await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY),
-      )
-      media_type = solved.media_type("video", solved.container)
-      if config is not None and media_type is not None:
-        media = VideoContentPart(
-          data=solved.content,
-          mime_type=media_type,
-          transfer_url=await self.get_transfer_url(),
-        )
-        await try_materialize_model_text(
-          block=self._block,
-          role="transcript",
-          model=config.transcript_model,
-          instruction=(
-            "Transcribe only speech and authored spoken language in the video. "
-            "Return plain text with no summary or visual description."
-          ),
-          media=media,
-        )
-        await try_materialize_model_text(
-          block=self._block,
-          role="text",
-          model=config.text_model,
-          instruction=(
-            "Transcribe only written text visibly present in the video. "
-            "Return plain text with no summary or scene description."
-          ),
-          media=media,
-        )
-    return format_lexical_facts(
-      "video",
-      (
-        ("media type", solved.detected_media_type),
-        ("container", solved.container),
-        ("codec", solved.video_codec),
-        ("duration ms", solved.duration_ms),
-        ("width", solved.width),
-        ("height", solved.height),
-        ("frame rate", solved.frame_rate),
-        ("subtitle cues", len(solved.subtitles) or None),
-      ),
+  async def materialize_lexical_children(self) -> None:
+    config = typing.cast(
+      VideoResolverConfig | None,
+      await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY),
     )
+    roles = {"subtitle", "transcript", "text"} if config else {"subtitle"}
+    missing = await RelationService.missing_targets(self.block_id, roles)
+    if not missing:
+      return
+    solved = await self.get_solved_content(materialize_missing=False)
+    if "subtitle" in missing and solved.subtitles:
+      await materialize_text_child(self._block, "subtitle", "\n\n".join(solved.subtitles))
+    if config is None or missing == {"subtitle"}:
+      return
+    media_type = solved.media_type("video", solved.container)
+    if media_type is not None:
+      media = VideoContentPart(
+        data=solved.content,
+        mime_type=media_type,
+        transfer_url=await self.get_transfer_url(),
+      )
+      await try_materialize_model_text(
+        block=self._block,
+        role="transcript",
+        model=config.transcript_model,
+        instruction=(
+          "Transcribe only speech and authored spoken language in the video. "
+          "Return plain text with no summary or visual description."
+        ),
+        media=media,
+      )
+      await try_materialize_model_text(
+        block=self._block,
+        role="text",
+        model=config.text_model,
+        instruction=(
+          "Transcribe only written text visibly present in the video. "
+          "Return plain text with no summary or scene description."
+        ),
+        media=media,
+      )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

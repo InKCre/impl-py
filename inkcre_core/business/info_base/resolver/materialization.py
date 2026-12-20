@@ -44,7 +44,7 @@ async def materialize_text_child(block: BlockModel, role: str, text: str) -> Non
     parent = await uow.blocks.get(block_id, lock=True)
     if parent is None or parent.updated_at != block.updated_at:
       return
-    if await uow.blocks.get_related(block_id, content=role) is not None:
+    if not await uow.relations.missing_targets(block_id, {role}):
       return
     await persist_graph(
       GraphForm(
@@ -64,11 +64,12 @@ async def try_materialize_model_text(
   media: UserContentPart,
 ) -> None:
   """Keep one unavailable derivation shallow while preserving diagnostic evidence."""
-  from inkcre_core.business.info_base.commands import get_related_block
+  from inkcre_core.business.info_base.services import RelationService
 
   block_id = block.id
   assert block_id is not None
-  if await get_related_block(block_id, content=role) is not None:
+  # Storage I/O may have overlapped another Peer. Recheck before a paid call.
+  if not await RelationService.missing_targets(block_id, {role}):
     return
   try:
     text = await generate_faithful_text(

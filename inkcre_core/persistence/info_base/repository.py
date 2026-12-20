@@ -895,6 +895,15 @@ class RelationRepository(Repository):
     match = sqlalchemy.select(reached.c.node).where(reached.c.node == target).exists()
     return bool(await self._session.scalar(sqlalchemy.select(match)))
 
+  async def missing_targets(self, source: BlockID, contents: set[str]) -> set[str]:
+    """A relation with a null target does not supply content."""
+    links = sqlmodel.select(RelationModel.content).where(
+      RelationModel.from_ == source,
+      sqlmodel.col(RelationModel.to_).is_not(None),
+      sqlmodel.col(RelationModel.content).in_(contents),
+    )
+    return contents.difference(await self._session.scalars(links))
+
   async def get_outgoing_many(
     self,
     block_ids: typing.Collection[BlockID],

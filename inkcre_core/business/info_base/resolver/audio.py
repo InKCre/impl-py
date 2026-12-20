@@ -10,18 +10,16 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
 )
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import AudioContentPart
 
-from .contracts import (
-  ResolverContentError,
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
+from .contracts import ResolverContentError
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
   inspect_bytes,
+  lexical_text,
 )
 from .main import Resolver
 from .materialization import try_materialize_model_text
@@ -50,6 +48,20 @@ class AudioSolvedContent(ByteContentFacts):
   channels: int | None
   sample_rate_hz: int | None
   bitrate_bps: int | None
+
+  def lexical_text(self) -> str:
+    return format_lexical_facts(
+      "audio",
+      (
+        ("media type", self.detected_media_type),
+        ("container", self.container),
+        ("codec", self.codec),
+        ("duration ms", self.duration_ms),
+        ("channels", self.channels),
+        ("sample rate Hz", self.sample_rate_hz),
+        ("bitrate bps", self.bitrate_bps),
+      ),
+    )
 
 
 def _container_name(format_name: str | None) -> str | None:
@@ -108,50 +120,34 @@ class AudioResolver(
   materializes_lexical_children = True
 
   _get_solved_content = inspect_bytes(_inspect_audio)
+  get_text = lexical_text
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    if materialize_missing:
-      config = typing.cast(
-        AudioResolverConfig | None,
-        await DeploymentConfigService.get(AUDIO_RESOLVER_CONFIG_KEY),
-      )
-      media_type = solved.media_type("audio", solved.container)
-      if config is not None and media_type is not None:
-        await try_materialize_model_text(
-          block=self._block,
-          role="transcript",
-          model=config.transcript_model,
-          instruction=(
-            "Transcribe only speech and authored spoken language in the audio. "
-            "Return plain text with no summary or explanation."
-          ),
-          media=AudioContentPart(
-            data=solved.content,
-            mime_type=media_type,
-            transfer_url=await self.get_transfer_url(),
-          ),
-        )
-    return format_lexical_facts(
-      "audio",
-      (
-        ("media type", solved.detected_media_type),
-        ("container", solved.container),
-        ("codec", solved.codec),
-        ("duration ms", solved.duration_ms),
-        ("channels", solved.channels),
-        ("sample rate Hz", solved.sample_rate_hz),
-        ("bitrate bps", solved.bitrate_bps),
-      ),
+  async def materialize_lexical_children(self) -> None:
+    config = typing.cast(
+      AudioResolverConfig | None,
+      await DeploymentConfigService.get(AUDIO_RESOLVER_CONFIG_KEY),
     )
+    if config is None or not await RelationService.missing_targets(
+      self.block_id, {"transcript"}
+    ):
+      return
+    solved = await self.get_solved_content(materialize_missing=False)
+    media_type = solved.media_type("audio", solved.container)
+    if media_type is not None:
+      await try_materialize_model_text(
+        block=self._block,
+        role="transcript",
+        model=config.transcript_model,
+        instruction=(
+          "Transcribe only speech and authored spoken language in the audio. "
+          "Return plain text with no summary or explanation."
+        ),
+        media=AudioContentPart(
+          data=solved.content,
+          mime_type=media_type,
+          transfer_url=await self.get_transfer_url(),
+        ),
+      )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

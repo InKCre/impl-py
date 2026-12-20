@@ -536,6 +536,10 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   @classmethod
   def create_graph(cls, *args, **kwargs) -> StarsGraphForm: ...
 
+  async def materialize_lexical_children(self) -> None:
+    """Older extensions implement extraction as a side effect of lexical text."""
+    await self.get_text(context="lexical", materialize_missing=True)
+
   @abc.abstractmethod
   async def get_text(
     self,
