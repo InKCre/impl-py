@@ -58,6 +58,8 @@ def test_remove_ai_dialects_keeps_providers_and_model_relationships(historical_d
       before = [connection.exec_driver_sql(query).all() for query in snapshots]
 
     command.upgrade(config, _REMOVE_AI_DIALECTS)
+    with pytest.raises(RuntimeError, match="Restore a pre-upgrade backup"):
+      command.downgrade(config, _PREVIOUS)
 
     inspector = sa.inspect(engine)
     assert not inspector.has_table("ai_dialects", schema="inkcre")
