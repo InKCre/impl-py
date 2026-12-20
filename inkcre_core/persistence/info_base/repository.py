@@ -520,19 +520,25 @@ class BlockRepository(Repository):
       statement = statement.where(sqlmodel.col(BlockModel.id).in_(tuple(block_ids)))
     return tuple(await self._session.scalars(statement))
 
-  async def find_json_field_many(
+  async def find_json_field_many(  # noqa: PLR0913
     self,
     resolvers: typing.Collection[str],
     field: str,
     values: typing.Collection[str] = (),
     *,
     prefix: str | None = None,
+    case_sensitive: bool = True,
     lock: bool = False,
   ) -> tuple[BlockModel, ...]:
     """Match exact values or a literal prefix in resolver-owned inline JSON."""
     if not resolvers or (not values and prefix is None):
       return ()
     value = _inline_json_text(resolvers, field)
+    if not case_sensitive:
+      value = sqlalchemy.func.lower(value)
+      values = tuple(item.lower() for item in values)
+      if prefix is not None:
+        prefix = prefix.lower()
     matches: list[sqlalchemy.ColumnElement[bool]] = (
       [value.in_(tuple(values))] if values else []
     )
@@ -732,6 +738,23 @@ class RelationRepository(Repository):
           sqlmodel.col(RelationModel.id).in_(tuple(relation_ids))
         )
       )
+
+  async def find_json_field_many(
+    self, content_prefix: str, field: str, values: typing.Collection[str]
+  ) -> tuple[RelationModel, ...]:
+    """Look up a set of exact keys on typed edges in one pass."""
+    if not values:
+      return ()
+    content = sqlmodel.col(RelationModel.content)
+    statement = (
+      sqlmodel.select(RelationModel)
+      .where(
+        content.startswith(content_prefix, autoescape=True),
+        _safe_jsonb(content)[field].astext.in_(tuple(values)),
+      )
+      .order_by(sqlmodel.col(RelationModel.id))
+    )
+    return tuple(await self._session.scalars(statement))
 
   async def get_outgoing_many(
     self,
@@ -1029,6 +1052,41 @@ class RelationRepository(Repository):
       # baseline. Keep the one we are about to advertise.
       await self._prune_publications(feed.name, revisions)
     return changed
+
+  async def inline_publication_values(
+    self, collection_id: BlockID, *, feed: PublicationFeed, resolver: str, field: str
+  ) -> tuple[tuple[str, str], ...]:
+    """Project one text field for self-contained members of a publication."""
+    source = sqlmodel.col(RelationModel.from_)
+    target = sqlmodel.col(RelationModel.to_)
+    content = sqlmodel.col(RelationModel.content)
+    has_properties = (
+      sqlalchemy.select(sqlmodel.col(RelationModel.id))
+      .where(
+        source == sqlmodel.col(BlockModel.id),
+        content.startswith(feed.property_prefix, autoescape=True),
+      )
+      .correlate(BlockModel)
+      .exists()
+    )
+    address = _inline_json_text(*feed.member_field)
+    value = _inline_json_text((resolver,), field)
+    statement = (
+      sqlalchemy.select(address, value)
+      .select_from(RelationModel)
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == target)
+      .where(
+        source == collection_id,
+        content == feed.membership,
+        ~has_properties,
+        sqlmodel.col(BlockModel.resolver) == resolver,
+      )
+    )
+    return tuple(
+      (key, body)
+      for key, body in await self._session.execute(statement)
+      if key is not None and body is not None
+    )
 
   async def publication_member_revisions(  # noqa: PLR0913
     self,

@@ -261,14 +261,16 @@ class DAVGraph:
 
   async def read_item_texts(
     self, collection: Collection, cache: DAVTextCache
-  ) -> list[tuple[str, datetime, DAVText]]:
+  ) -> tuple[list[tuple[str, datetime, DAVText]], int | None]:
+    """Return the rows and cache hits, or None if no cache lookup was needed."""
     block_id = collection.block_id
     assert block_id is not None
     if block_id in self._complete_members:
-      return [
+      rows = [
         (href, resource.modified, DAVText(resource.content.text))
         for href, resource in sorted(collection.items.items())
       ]
+      return rows, None
     resolvers = (
       (CONTACT, LEGACY_CONTACT)
       if collection.content.props.get("tag") == "VADDRESSBOOK"
@@ -295,18 +297,33 @@ class DAVGraph:
         bodies[href] = body
 
     missing = revisions.keys() - bodies.keys()
+    # Only project the whole collection on a cold read. Sparse misses should
+    # still load just the changed members, even in a very large collection.
+    inline = {}
+    if missing and not bodies and CALENDAR in resolvers:
+      inline = {
+        href: text
+        for href, text in await self.uow.relations.inline_publication_values(
+          block_id, feed=SYNC_FEED, resolver=CALENDAR, field="remainder"
+        )
+        if text.startswith("BEGIN:VCALENDAR\r\n")
+      }
+    full = missing - inline.keys()
     await self.get_items(
       (collection,),
-      None if missing and len(missing) == len(revisions) else tuple(missing),
+      None if full and len(full) == len(revisions) else tuple(full),
     )
     for href in missing:
       _, revision = revisions[href]
-      body = DAVText(collection.items[href].content.text)
+      body = DAVText(
+        inline[href] if href in inline else collection.items[href].content.text
+      )
       bodies[href] = body
       if revision is not None:
         cache.remember(revision, body)
     self._member_updates[block_id] = max((row[1] for row in members), default=None)
-    return [(href, revisions[href][0], bodies[href]) for href in sorted(bodies)]
+    rows = [(href, revisions[href][0], bodies[href]) for href in sorted(bodies)]
+    return rows, len(rows) - len(missing)
 
   async def _load_resources(self, objects: Iterable[BlockModel], *, lock: bool) -> None:
     roots = {}
