@@ -1,18 +1,23 @@
-"""Summarize one readable material Block with a direct source relation."""
+"""Summarize the effective text of one readable Block."""
 
 import json
+from hashlib import sha256
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.info_base.resolver import ResolverManager
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.business.info_base.resolver import Resolver, ResolverManager
+from inkcre_core.business.info_base.resolver.contracts import TextProjectionContext
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import SystemMessage, TextContentPart, UserMessage
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
-from ._shared import fetchsert_relation
+from ._shared import fetchsert_relation, record_candidate
 from .contracts import OrganizationBlockNotFoundError, OrganizationExecutionError
 
 
 MATERIAL_SUMMARY_RELATION = "material summary"
+MATERIAL_SUMMARY_RELATION_PREFIX = f'{{"type":{json.dumps(MATERIAL_SUMMARY_RELATION)},'
+MATERIAL_SUMMARY_BEHAVIOR = "core.organization.behavior.material-summary.v1"
 MATERIAL_SUMMARY_MAX_SOURCE_BYTES = 96 * 1024
 
 _SYSTEM_MESSAGE = SystemMessage(
@@ -61,16 +66,11 @@ async def _generate_summary(text: str, *, block_id: int, model: int) -> str:
   return summary.strip()
 
 
-async def summarize_material(block_id: int, *, model: int) -> int:
-  """Return the source's existing summary or generate and link one atomically."""
+async def _read_source(block_id: int) -> tuple[BlockModel, str]:
   async with graph_uow() as uow:
     source = await uow.blocks.get(block_id)
     if source is None:
       raise OrganizationBlockNotFoundError(f"Block {block_id} does not exist")
-    existing = await uow.blocks.get_related(block_id, content=MATERIAL_SUMMARY_RELATION)
-    if existing is not None:
-      assert existing.id is not None
-      return existing.id
 
   try:
     text = await ResolverManager.get(source).get_text(materialize_missing=False)
@@ -78,31 +78,92 @@ async def summarize_material(block_id: int, *, model: int) -> int:
     raise MaterialSourceUnavailableError(f"Could not read Block {block_id}") from error
   if text is None or not text.strip():
     raise MaterialSourceUnavailableError(f"No readable text for Block {block_id}")
-  if len(text.encode("utf-8")) > MATERIAL_SUMMARY_MAX_SOURCE_BYTES:
+  return source, text
+
+
+def _version_prefix(source_bytes: bytes) -> str:
+  digest = sha256(source_bytes).hexdigest()
+  return f'{MATERIAL_SUMMARY_RELATION_PREFIX}"source_sha256":"{digest}",'
+
+
+async def _summary_for_version(
+  block_id: int, version_prefix: str, uow: GraphUnitOfWork
+) -> int | None:
+  matches = await uow.relations.get_outgoing_many(
+    (block_id,), content_prefix=version_prefix
+  )
+  return matches[0].to_ if matches else None
+
+
+async def current_summary(block_id: int) -> int | None:
+  """Find an existing summary of the text currently readable from this Block."""
+  try:
+    _, text = await _read_source(block_id)
+  except (OrganizationBlockNotFoundError, MaterialSourceUnavailableError):
+    return None
+  async with graph_uow() as uow:
+    return await _summary_for_version(block_id, _version_prefix(text.encode("utf-8")), uow)
+
+
+async def summarize_material(block_id: int, *, model: int) -> int:
+  """Reuse a summary of this text version or atomically publish a new one."""
+  _, text = await _read_source(block_id)
+  source_bytes = text.encode("utf-8")
+  if len(source_bytes) > MATERIAL_SUMMARY_MAX_SOURCE_BYTES:
     raise MaterialSourceTooLongError(
       f"Block {block_id} has more than {MATERIAL_SUMMARY_MAX_SOURCE_BYTES} bytes of text"
     )
+  version_prefix = _version_prefix(source_bytes)
+  async with graph_uow() as uow:
+    existing = await _summary_for_version(block_id, version_prefix, uow)
+    if existing is not None:
+      return existing
 
   summary = await _generate_summary(text, block_id=block_id, model=model)
+  # An interpretation can change without an update to the source Block itself.
+  verified_source, verified_text = await _read_source(block_id)
 
   async with graph_uow() as uow:
     current = await uow.blocks.get(block_id, lock=True)
     if current is None:
       raise OrganizationBlockNotFoundError(f"Block {block_id} no longer exists")
-    # Another invocation may have published a summary during the model call.
-    existing = await uow.blocks.get_related(block_id, content=MATERIAL_SUMMARY_RELATION)
-    if existing is not None:
-      assert existing.id is not None
-      return existing.id
-    if current.updated_at != source.updated_at:
+    if verified_text != text or current.updated_at != verified_source.updated_at:
       raise OrganizationExecutionError(f"Block {block_id} changed during summarization")
 
-    result = await uow.blocks.create(
-      BlockForm(
-        resolver="core.text.v1",
-        content=f"模型生成的材料摘要（模型 #{model}，来源 Block #{block_id}）\n\n{summary}",
-      )
-    )
+    # Concurrent runs serialize publication on the source row.
+    existing = await _summary_for_version(block_id, version_prefix, uow)
+    if existing is not None:
+      return existing
+
+    result = await uow.blocks.create(BlockForm(resolver="core.text.v1", content=summary))
     assert result.id is not None
-    await fetchsert_relation(block_id, result.id, MATERIAL_SUMMARY_RELATION, uow)
+    relation = f'{version_prefix}"model":{json.dumps(model)}}}'
+    await fetchsert_relation(block_id, result.id, relation, uow)
     return result.id
+
+
+class MaterialSummaryBehaviorResolver(
+  Resolver[str, str], rso_type=MATERIAL_SUMMARY_BEHAVIOR
+):
+  organization_description = (
+    "Create a source-linked summary of one Block's readable text for later review."
+  )
+
+  async def get_text(
+    self,
+    *,
+    context: TextProjectionContext = "default",
+    refresh: bool = False,
+    materialize_missing: bool = True,
+  ) -> str:
+    return self.organization_description
+
+  async def get_label(self, *, refresh: bool = False) -> str:
+    return "organization behavior: material summary"
+
+  @classmethod
+  async def record_candidate(cls, block_id: int) -> CandidateWriteResult:
+    return await record_candidate(cls.__rsotype__, block_id)
+
+  summarize_material = staticmethod(summarize_material)
+  current_summary = staticmethod(current_summary)

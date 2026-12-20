@@ -22,31 +22,41 @@ inkcre-cli job create --type extensions.mail.manage_mailing_list.v1 \
 
 ## 从一期刊物补采推荐原文
 
-需要 Python Host SDK 0.3.17 及支持补采的 Mail。先找到该期邮件块的 ID 和投递它的 Mail Source ID。例如 Source 为 7、邮件块为 215 时，用以下命令查看候选。这里用的是单封邮件，不是刊物列表块。
+使用支持引用读取的 Mail 和 Python Host SDK 0.3.17 或以上的兼容版本。以下例子假定单期邮件块为 215。先离线发现推荐。
 
 ```sh
-inkcre-cli source collect 7 --input-json '{"newsletter":{"issue":215}}'
+inkcre-cli job create --type core.organization.expand-references.v1 \
+  --input-json '{"parameters":{"block":215}}'
 inkcre-cli job wait <任务编号> --json
 ```
 
-此步只读库中已保存的刊物正文，不连接邮箱、打开网站或调用模型。查看任务的 `state.items`，核对标题、栏目、编者说明和直达链接。标题或列表项里的明确推荐才作为候选。纯文本和 HTML 指向不同的有效目标时跳过该标题。没有直达链接的期次可能返回空列表。发现逻辑不能保证识别每一种广告或跳转，请按需选择。
+在任务的 `state.items` 核对候选的标题、栏目和链接。只使用能从归档正文识别的直达推荐。HTML 与纯文本的有效目标冲突时跳过该标题。某些刊物没有可识别的地址，广告也可能混入结果。无需原 Mail Source 在线。
 
-要补采单条，把下面的示例地址替换成结果里的完整 `url`。省略 `urls` 会尝试本期全部候选。明确指定 `summary_model` 才会把所获原文交给对应模型并可能产生费用。只想保存原文时省略它。
+把示例地址替换成上一步的完整 `url`。省略 `urls` 会展开本期所有直接推荐。已保存的原件可以复用。
 
 ```sh
-inkcre-cli source collect 7 --timeout-seconds 600 \
-  --input-json '{"newsletter":{"issue":215,"action":"collect","urls":["https://example.org/article"],"summary_model":3}}'
+inkcre-cli job create --type core.organization.expand-references.v1 \
+  --input-json '{"parameters":{"block":215,"action":"collect","urls":["https://example.org/article"]}}'
 ```
 
-`original` 指向独立保存的正文，`summary` 指向模型生成的摘要。任务完成只表示这一轮处理结束，请逐项核对 `status`。
+默认匿名读取公开网页、纯文本、Markdown 或仓库页面的 README，不使用浏览器登录态。视频、登录墙和依赖脚本的内容可能读不到。若想获取 GitHub 原生仓库信息，可在 `parameters` 里给出 `"source":7`，其中 7 是你选定的 GitHub Source ID。只在选择的链接都是该来源支持的仓库首页时使用。不会把仓库变为已加星。
+
+等待采集结束后，可以单独请求摘要。将 3 换成有权使用的模型编号。调用模型可能产生费用。只想概括某一篇时，将 `"references_of":215` 替换为 `"block":原文编号`。两个范围只能选一个。
+
+```sh
+inkcre-cli job create --type core.organization.summarize.v1 \
+  --input-json '{"parameters":{"references_of":215,"model":3}}'
+```
+
+任务完成后检查每一项的 `status`。成功时 `original` 是原件编号，`summary` 是摘要编号。
 
 | 状态 | 含义 |
 | --- | --- |
-| discovered | 已发现，尚未取得正文 |
-| collected | 已保存原文，可以再请求摘要 |
-| summarized | 原文和摘要都已保存 |
-| unsupported | 暂不处理的媒体 |
-| fetch_failed | 未取得可读原文，查看 reason |
-| summary_failed | 已保留原文，摘要未完成，查看 reason |
+| discovered | 已发现，尚无本期关联原件 |
+| collected | 已关联原件 |
+| summarized | 已有当前正文的摘要 |
+| unsupported | 目标或所选来源暂不支持 |
+| fetch_failed | 未取得原文，查看 reason |
+| summary_failed | 原文已保留，查看 reason |
 
-重新提交同一期可复用已有原文和摘要。已成功的项目也可以再次用发现命令查看，失败原因在当次任务结果中。读取器只匿名获取公开网页、纯文本、Markdown 和 GitHub 仓库页面里的 README，不使用浏览器登录态，不递归采集。视频、登录墙、依赖执行脚本的页面或只提供文件下载的链接可能没有结果。默认收信和现有定时计划不会自动跟随链接。
+重提采集任务只补缺失的原件。重提摘要任务只处理没有当前摘要的原件。摘要不会触发采集。订阅、收信、定时计划与后续综合都不会因此改变。

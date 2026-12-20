@@ -18,7 +18,7 @@ from ._shared import (
   recent_relation_endpoint_ids,
   relation_result,
 )
-from .summary import MATERIAL_SUMMARY_RELATION
+from .summary import MATERIAL_SUMMARY_RELATION_PREFIX
 from .supersession import EDITED_RELATION
 
 SYNTHESIS_RELATION = "synthesis"
@@ -81,7 +81,7 @@ class SynthesisBehaviorResolver(
 
       source_set = set(proposal.source_block_ids)
       summaries = await uow.relations.get_outgoing_many(
-        source_set, to_ids=source_set, content=MATERIAL_SUMMARY_RELATION
+        source_set, to_ids=source_set, content_prefix=MATERIAL_SUMMARY_RELATION_PREFIX
       )
       if summaries:
         raise ValueError("A material and its summary cannot be independent sources")

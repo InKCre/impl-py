@@ -1,6 +1,7 @@
 """Built-in Job inputs and catalog facts. Importing them never registers executors."""
 
 from dataclasses import dataclass
+from typing import Literal, Self
 
 import pydantic
 
@@ -81,6 +82,35 @@ class AutomaticOrganizationJobParameters(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   max_seeds: int = pydantic.Field(default=10, ge=3, le=100)
+
+
+class ReferenceExpansionParameters(pydantic.BaseModel):
+  """Omit URLs to select all direct references. Only collect can perform network I/O."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: pydantic.PositiveInt
+  action: Literal["discover", "collect"] = "discover"
+  urls: list[str] | None = pydantic.Field(default=None, min_length=1)
+  source: pydantic.PositiveInt | None = pydantic.Field(
+    default=None, description="Explicit destination Source for missing originals."
+  )
+
+
+class MaterialSummaryParameters(pydantic.BaseModel):
+  """Summarize a Block or the distinct originals already linked from a Block."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: pydantic.PositiveInt | None = None
+  references_of: pydantic.PositiveInt | None = None
+  model: pydantic.PositiveInt
+
+  @pydantic.model_validator(mode="after")
+  def select_one(self) -> Self:
+    if (self.block is None) == (self.references_of is None):
+      raise ValueError("Select either block or references_of")
+    return self
 
 
 class AgentQueryJobParameters(pydantic.BaseModel):
@@ -194,6 +224,18 @@ DUPLICATE_ASSERTION = JobDefinition(
   AutomaticOrganizationJobParameters,
   1800,
 )
+REFERENCE_EXPANSION = JobDefinition(
+  "core.organization.expand-references.v1",
+  "Discover direct references or collect selected originals of a Block.",
+  ReferenceExpansionParameters,
+  1800,
+)
+MATERIAL_SUMMARY = JobDefinition(
+  "core.organization.summarize.v1",
+  "Summarize existing material independently of collection.",
+  MaterialSummaryParameters,
+  1800,
+)
 AGENT_QUERY = JobDefinition(
   "core.sink.agent-query.v1",
   "Answer one information need through an enabled Agent Query Sink.",
@@ -218,5 +260,7 @@ BUILTINS = (
   SYNTHESIS,
   REFERENT_ANCHORING,
   DUPLICATE_ASSERTION,
+  REFERENCE_EXPANSION,
+  MATERIAL_SUMMARY,
   AGENT_QUERY,
 )

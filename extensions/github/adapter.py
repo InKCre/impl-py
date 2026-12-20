@@ -87,6 +87,14 @@ query GitHubListItems($id: ID!, $cursor: String) {{
 }}
 """
 
+_REPOSITORY_QUERY = f"""
+query GitHubRepository($owner: String!, $name: String!) {{
+  repository(owner: $owner, name: $name, followRenames: false) {{
+    {_REPOSITORY_FIELDS}
+  }}
+}}
+"""
+
 _REPOSITORIES_QUERY = f"""
 query GitHubRepositories($ids: [ID!]!) {{
   nodes(ids: $ids) {{
@@ -168,7 +176,7 @@ def _repository(value: dict[str, typing.Any]) -> GitHubRepositoryFact:
 
 
 class GitHubGraphQLAdapter:
-  """Fetch one complete GitHub Stars/Lists snapshot."""
+  """Fetch GitHub repository facts and complete Stars/Lists snapshots."""
 
   def __init__(self, token: str, *, client: httpx.AsyncClient | None = None):
     self._owned_client = client is None
@@ -194,6 +202,8 @@ class GitHubGraphQLAdapter:
     self,
     query: str,
     variables: dict[str, typing.Any],
+    *,
+    optional_root: str | None = None,
   ) -> dict[str, typing.Any]:
     response = await self._client.post(
       "/graphql",
@@ -203,6 +213,18 @@ class GitHubGraphQLAdapter:
     payload = _object(response.json(), "response")
     errors = payload.get("errors")
     if errors:
+      data = payload.get("data")
+      if (
+        optional_root is not None
+        and (data is None or isinstance(data, dict) and data.get(optional_root) is None)
+        and all(
+          isinstance(error, dict)
+          and error.get("type") == "NOT_FOUND"
+          and error.get("path") == [optional_root]
+          for error in errors
+        )
+      ):
+        return {optional_root: None}
       messages = [
         error.get("message", "unknown GraphQL error")
         for error in errors
@@ -210,6 +232,13 @@ class GitHubGraphQLAdapter:
       ]
       raise GitHubGraphQLError("; ".join(messages) or "GitHub GraphQL request failed")
     return _object(payload.get("data"), "data")
+
+  async def fetch_repository(self, owner: str, name: str) -> GitHubRepositoryFact | None:
+    data = await self._execute(
+      _REPOSITORY_QUERY, {"owner": owner, "name": name}, optional_root="repository"
+    )
+    repository = data["repository"]
+    return None if repository is None else _repository(_object(repository, "repository"))
 
   async def fetch_snapshot(self) -> GitHubSnapshot:
     repositories: dict[str, GitHubRepositoryFact] = {}

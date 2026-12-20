@@ -25,6 +25,8 @@ from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.source import SourceModel
 
+from inkcre_core.business.info_base.resolver.references import MaterialReference
+
 from .adapter import MailAdapterError, create_mail_adapter, decode_part, decode_transfer
 from .reconcile import (
   EMAIL_ADDRESS_RESOLVER,
@@ -205,6 +207,35 @@ class EmailResolver(
     **{kind: ({"role": "body"}, 1) for kind in HTML_BODY_RESOLVERS},
   }
 
+  async def read_references(self) -> list[MaterialReference]:
+    """Read editorial links from the archived body alternatives, without using IMAP."""
+    from .recommendations import discover_recommendations
+
+    parts = [
+      edge.to_
+      for edge in await self.get_relations(include_in=False)
+      if (_json(edge.content) or {}).get("role") == "body"
+    ]
+    bodies = await BlockService.get_many(parts)
+
+    def body(resolver: str) -> str:
+      return "\n".join(b.content for b in bodies if b.resolver == resolver)
+
+    items = await asyncio.to_thread(
+      discover_recommendations,
+      html=body(NEWSLETTER_HTML_RESOLVER),
+      text=body(NEWSLETTER_TEXT_RESOLVER),
+    )
+    return [
+      MaterialReference(
+        url=item.url,
+        title=item.title,
+        role="recommendation",
+        context={k: v for k, v in (("section", item.section), ("note", item.note)) if v},
+      )
+      for item in items
+    ]
+
   async def _get_solved_content(
     self,
     *,
@@ -218,7 +249,7 @@ class EmailResolver(
       relation.to_ if relation.from_ == self.block_id else relation.from_
       for relation in relations
       # A recommendation is an independent document, never a MIME body.
-      if (_json(relation.content) or {}).get("type") != "recommends"
+      if (_json(relation.content) or {}).get("type") != "material reference"
     }
     blocks = {block.id: block for block in await BlockService.get_many(block_ids)}
 

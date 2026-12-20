@@ -12,7 +12,6 @@ from inkcre_core.business.source import (
   SourceSearchPage,
   SourceTextSearchInput,
 )
-from inkcre_core.business.source.linked import LinkedMaterialSource
 from app.persistence.source.uow import source_uow
 from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
@@ -27,7 +26,6 @@ from .schema import (
   MailboxExclusionPolicy,
   MailSourceConfig,
   MailSourceState,
-  NewsletterExpansion,
 )
 
 
@@ -64,7 +62,6 @@ async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
 class Source(
   SourceBase[MailSourceConfig],
   SearchableSource,
-  LinkedMaterialSource,
   config_cls=MailSourceConfig,
   collect_config_cls=MailCollectConfig,
   backfill_config_cls=MailBackfillConfig,
@@ -90,24 +87,7 @@ class Source(
         options.mailbox, options.query, options.limit, exclusions
       )
 
-  async def linked_materials(
-    self, block_id: int, *, url: str | None
-  ) -> list[dict[str, typing.Any]]:
-    from .expansion import expand_newsletter
-
-    request = NewsletterExpansion(issue=block_id)
-    if url is not None:
-      request = NewsletterExpansion(issue=block_id, action="collect", urls=[url])
-    return await expand_newsletter(self._id, request)
-
   async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
-    expansion = typing.cast(MailCollectConfig, config).newsletter
-    if expansion is not None:
-      from .expansion import expand_newsletter
-
-      items = await expand_newsletter(self._id, expansion)
-      job.state = {"issue": expansion.issue, "items": items}
-      return
     source, setup = await self._load_effective_source()
     state = MailSourceState.model_validate(source.state or {})
     diagnostics: list[dict[str, typing.Any]] = []
