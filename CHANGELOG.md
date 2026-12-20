@@ -4,6 +4,15 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.27.1 - 2026-12-21
+
+### Fixed
+
+- Extension 管理请求在目标 Peer 无法执行时返回 503，响应无法确认时返回 502。请求到达目标 Peer 后，保留扩展管理返回的业务错误状态和说明。
+- 匿名读取公开引用时，支持提取主区内渲染的 Markdown 正文，例如公开拉取请求的开篇说明。
+- 视频关键帧按区域比较画面变化，能保留屏幕录制中的局部变化。近似重复画面仍会被抑制，OCR 与媒体解读沿用各自的帧数上限。
+
+
 ## 0.27.0 - 2026-12-21
 
 ### Added
