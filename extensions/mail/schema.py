@@ -108,10 +108,6 @@ class CanonicalEmail(pydantic.BaseModel):
   subject: str | None = None
   authored_at: datetime.datetime | None = None
 
-  @property
-  def title(self) -> str | None:
-    return self.subject or self.message_id
-
 
 class CanonicalMailbox(pydantic.BaseModel):
   """Source-scoped Mailbox projection retained for use and rename continuity."""

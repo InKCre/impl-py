@@ -160,14 +160,11 @@ class NewsletterTextResolver(TextResolver, rso_type=NEWSLETTER_TEXT_RESOLVER):
 class MailingListResolver(
   Resolver[CanonicalMailingList | SolvedMailingList, str], rso_type=MAILING_LIST_RESOLVER
 ):
-  async def _root(self, refresh: bool = False) -> CanonicalMailingList:
-    return CanonicalMailingList.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-
   async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
     del materialize_missing
-    root = await self._root(refresh)
+    root = CanonicalMailingList.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     async with graph_uow() as uow:
       publications = await uow.blocks.find_json_field(
         MAILING_LIST_RESOLVER, "list_id", root.list_id
@@ -185,10 +182,6 @@ class MailingListResolver(
     )
     return SolvedMailingList(root=root, emails=emails)
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str, str]:
-    root = await self._root()
-    return self._text(root), self._label(root)
-
   async def get_text(
     self,
     *,
@@ -196,19 +189,17 @@ class MailingListResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
-    return self._text(await self._root(refresh))
-
-  @staticmethod
-  def _text(root: CanonicalMailingList) -> str:
+    root = CanonicalMailingList.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     return "\n".join(
       value for value in (root.display_name, root.name, root.list_id) if value
     )
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    return self._label(await self._root(refresh))
-
-  @staticmethod
-  def _label(root: CanonicalMailingList) -> str:
+    root = CanonicalMailingList.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     return format_label("mailing list", root.display_name or root.name or root.list_id)
 
 
@@ -304,9 +295,6 @@ class EmailResolver(
       for item in items
     ]
 
-  async def _root(self, refresh: bool = False) -> CanonicalEmail:
-    return CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
-
   async def _get_solved_content(
     self,
     *,
@@ -322,7 +310,7 @@ class EmailResolver(
       return previous
     thread.solved[self.block_id] = None
     thread.blocks[self.block_id] = self._block
-    root = await self._root(refresh)
+    root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
     parts, details = await self._parts(refresh=refresh, thread=thread)
     bodies = [
       SolvedBody(
@@ -383,10 +371,6 @@ class EmailResolver(
     thread.solved[self.block_id] = solved
     return solved
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str, str]:
-    title = (await self._root()).title
-    return title or "email", format_label("email", title)
-
   async def get_text(
     self,
     *,
@@ -394,9 +378,9 @@ class EmailResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
-    root = await self._root(refresh)
+    root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
     if context == "lexical":
-      return root.title or "email"
+      return root.subject or root.message_id or "email"
 
     bodies, _ = await self._parts(refresh=refresh)
     texts = [root.subject]
@@ -409,7 +393,8 @@ class EmailResolver(
     return "\n\n".join(item for item in texts if item) or root.message_id or "email"
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    return format_label("email", (await self._root(refresh)).title)
+    root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
+    return format_label("email", root.subject or root.message_id)
 
 
 class MailboxResolver(
@@ -504,11 +489,6 @@ class MailMimePartResolver(
   Resolver[SolvedMimePart, str],
   rso_type=MIME_PART_RESOLVER,
 ):
-  async def _root(self, refresh: bool = False) -> CanonicalMimePart:
-    return CanonicalMimePart.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-
   async def materialize_content(self) -> BlockModel | None:
     with execution_scope(type(self)) as active:
       _, child = await self._read_part(materialize_missing=active)
@@ -517,7 +497,9 @@ class MailMimePartResolver(
   async def _read_part(
     self, *, materialize_missing: bool, refresh: bool = False
   ) -> tuple[CanonicalMimePart, BlockModel | None]:
-    root = await self._root(refresh)
+    root = CanonicalMimePart.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     child = await get_related_block(self.block_id, content="content")
     if child is None and materialize_missing:
       child = await self._materialize(root)
@@ -642,10 +624,6 @@ class MailMimePartResolver(
           return source, mailbox_content.name, locator["uid"], part_id
     raise MailMaterializationUnavailable("No live exact Mail occurrence is available")
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str, str]:
-    root = await self._root()
-    return self._text(root), self._label(root)
-
   async def get_text(
     self,
     *,
@@ -654,19 +632,23 @@ class MailMimePartResolver(
     materialize_missing: bool = True,
   ) -> str:
     del context, materialize_missing
-    return self._text(await self._root(refresh))
-
-  @staticmethod
-  def _text(root: CanonicalMimePart) -> str:
+    root = CanonicalMimePart.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     return "\n".join(
-      item for item in (root.filename, root.description, root.media_type) if item
+      item
+      for item in (
+        root.filename,
+        root.description,
+        root.media_type,
+      )
+      if item
     )
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    return self._label(await self._root(refresh))
-
-  @staticmethod
-  def _label(root: CanonicalMimePart) -> str:
+    root = CanonicalMimePart.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     return format_label(
       "mail MIME part", root.filename or root.description or root.media_type
     )

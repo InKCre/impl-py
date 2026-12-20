@@ -73,9 +73,7 @@ class SynthesisBehaviorResolver(
       sources = set(proposal.source_block_ids)
       previous = proposal.previous_synthesis_block_id
       required = sources if previous is None else sources | {previous}
-      found = await uow.blocks.content_match_flags(
-        required, "core.text.v1", proposal.text, include_all_matches=True
-      )
+      found = await uow.blocks.existing_ids(required)
       missing = tuple(source for source in proposal.source_block_ids if source not in found)
       if missing:
         raise ValueError(f"Synthesis source Blocks do not exist: {missing!r}")
@@ -86,7 +84,7 @@ class SynthesisBehaviorResolver(
         sources, to_ids=sources, content_prefix=MATERIAL_SUMMARY_RELATION_PREFIX
       ):
         raise ValueError("A material and its summary cannot be independent sources")
-      ids = tuple(key for key, matches in found.items() if matches)
+      ids = await uow.blocks.matching_content_ids("core.text.v1", proposal.text)
       targets = ids if previous is None else (*ids, previous)
       origins: dict[BlockID, dict[BlockID, list[RelationModel]]] = defaultdict(dict)
       for edge in await uow.relations.get_for_endpoints(

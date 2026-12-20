@@ -18,7 +18,6 @@ import inkcre_core.business.organization_job  # noqa: F401  # exact Job registra
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
-from inkcre_core.business.info_base.resolver import pdf as pdf_module
 from inkcre_core.business.info_base.resolver.audio import (
   AUDIO_RESOLVER_CONFIG_KEY,
   AUDIO_RESOLVER_CONFIG_SCHEMA,
@@ -140,23 +139,23 @@ def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
   async_runner.run(StorageManager.setup_builtin_storages_async())
   content = (semantic_content_assets / "document.pdf").read_bytes()
   block = async_runner.run(_stored_media("core.pdf.v1", content))
-  with patch.object(pdf_module, "PdfReader", wraps=pdf_module.PdfReader) as parse:
-    record = async_runner.run(LexicalRetrievalManager._project(block))
-    assert "InKCre semantic content" in record.label
-    parse.assert_called_once()
+  record = async_runner.run(LexicalRetrievalManager._project(block))
+  assert "InKCre semantic content" in record.label
+  assert record.text and "authoritative write-ahead log" in record.text
 
-  resolver = pdf_module.PDFResolver(block)
-  with (
-    patch.object(resolver, "get_raw_content", wraps=resolver.get_raw_content) as read,
-    patch.object(pdf_module, "PdfReader", wraps=pdf_module.PdfReader) as parse,
+  resolver = ResolverManager.get(block)
+  assert async_runner.run(resolver.get_label()) == record.label
+  # A storage pointer can return a different document between reads.
+  updated = content.replace(b"semantic", b"modified").replace(
+    b"write-ahead", b"transaction"
+  )
+  with patch.object(
+    PostgreSQLBinaryStorage, "get_raw_content", side_effect=[updated, content]
   ):
     text = async_runner.run(resolver.get_text(context="lexical", refresh=True))
-    assert text == record.text
-    assert text and "authoritative write-ahead log" in text
-    assert "title: InKCre semantic content" in text
-    assert "InKCre semantic content" in async_runner.run(resolver.get_label())
-    read.assert_awaited_once_with(refresh=True)
-    parse.assert_called_once()
+    assert text and "authoritative transaction log" in text
+    assert "title: InKCre modified content" in text
+    assert "InKCre modified content" in async_runner.run(resolver.get_label())
 
 
 def test_media_textualization_interpretation_and_lexical_recall(

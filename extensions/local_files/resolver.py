@@ -45,11 +45,6 @@ class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
       ),
     )
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str, str]:
-    metadata = await self._metadata(False)
-    _, path = file_location(metadata.location)
-    return self._text(metadata, path), self._label(path)
-
   async def get_text(
     self,
     *,
@@ -60,7 +55,12 @@ class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
     if context == "lexical":
       metadata = await self._metadata(refresh)
       _, path = file_location(metadata.location)
-      return self._text(metadata, path)
+      parts = [path]
+      if not metadata.available:
+        parts.append("原件已失效")
+      if metadata.issue:
+        parts.append(f"提取失败：{metadata.issue}")
+      return "\n".join(parts)
 
     solved = await self._get_solved_content(refresh=refresh, materialize_missing=False)
     metadata = solved.metadata
@@ -75,22 +75,9 @@ class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
       parts.append(solved.text)
     return "\n\n".join(parts)
 
-  @staticmethod
-  def _text(metadata: FileMetadata, path: str) -> str:
-    parts = [path]
-    if not metadata.available:
-      parts.append("原件已失效")
-    if metadata.issue:
-      parts.append(f"提取失败：{metadata.issue}")
-    return "\n".join(parts)
-
   async def get_label(self, *, refresh: bool = False) -> str:
     metadata = await self._metadata(refresh)
     _, path = file_location(metadata.location)
-    return self._label(path)
-
-  @staticmethod
-  def _label(path: str) -> str:
     return format_label("本地文件", PurePosixPath(path).name)
 
 

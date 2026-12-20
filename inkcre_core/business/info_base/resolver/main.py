@@ -536,11 +536,6 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   @classmethod
   def create_graph(cls, *args, **kwargs) -> StarsGraphForm: ...
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str | None, str]:
-    """Read index text and label together when both are needed."""
-    text = await self.get_text(context="lexical", materialize_missing=materialize_missing)
-    return text, await self.get_label()
-
   async def materialize_lexical_children(self) -> None:
     """Older extensions implement extraction as a side effect of lexical text."""
     await self.get_text(context="lexical", materialize_missing=True)

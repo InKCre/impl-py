@@ -599,20 +599,19 @@ class BlockRepository(Repository):
     statement = sqlmodel.select(BlockModel).where(_matches_content(resolver, content))
     return tuple(await self._session.scalars(statement))
 
+  async def matching_content_ids(
+    self, resolver: ResolverType, content: str
+  ) -> tuple[BlockID, ...]:
+    statement = sqlmodel.select(BlockModel.id).where(_matches_content(resolver, content))
+    return tuple(key for key in await self._session.scalars(statement) if key is not None)
+
   async def content_match_flags(
-    self,
-    block_ids: typing.Collection[BlockID],
-    resolver: ResolverType,
-    content: str,
-    *,
-    include_all_matches: bool = False,
+    self, block_ids: typing.Collection[BlockID], resolver: ResolverType, content: str
   ) -> dict[BlockID, bool]:
-    """Include the requested IDs that exist and, optionally, every matching candidate."""
+    """Keep non-matching blocks distinguishable from missing ones."""
     key = sqlmodel.col(BlockModel.id)
-    requested = key.in_(tuple(block_ids))
-    match = _matches_content(resolver, content)
-    statement = sqlalchemy.select(key, match).where(
-      requested | match if include_all_matches else requested
+    statement = sqlalchemy.select(key, _matches_content(resolver, content)).where(
+      key.in_(tuple(block_ids))
     )
     return {
       block_id: exact

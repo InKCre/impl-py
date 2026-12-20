@@ -2,7 +2,7 @@
 
 import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -147,11 +147,7 @@ def test_file_projection_needs_no_neighbors(local_file, monkeypatch, async_runne
   load = AsyncMock()
   monkeypatch.setattr(RelationService, "get", relations)
   monkeypatch.setattr(BlockService, "get", load)
-  with patch.object(
-    FileMetadata, "model_validate_json", wraps=FileMetadata.model_validate_json
-  ) as decode:
-    record = async_runner.run(LexicalRetrievalManager._project(root))
-    decode.assert_called_once()
+  record = async_runner.run(LexicalRetrievalManager._project(root))
   assert record.label == "本地文件 <中 A.txt>"
   assert record.text == "/Notes/中 A.txt\n原件已失效\n提取失败：文件损坏"
   relations.assert_not_awaited()

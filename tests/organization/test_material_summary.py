@@ -43,12 +43,6 @@ def material(monkeypatch):
     blocks[block_id] = block
     return block
 
-  async def content_match_flags(ids, resolver, content, *, include_all_matches):
-    assert in_transaction and include_all_matches
-    return {
-      key: b.resolver == resolver and b.content == content for key, b in blocks.items()
-    }
-
   async def outgoing(from_ids, *, to_ids=None, content_prefix):
     assert in_transaction
     return tuple(
@@ -70,7 +64,7 @@ def material(monkeypatch):
   uow = SimpleNamespace(
     blocks=SimpleNamespace(
       get=AsyncMock(side_effect=get),
-      content_match_flags=content_match_flags,
+      existing_ids=AsyncMock(side_effect=lambda ids: blocks.keys() & set(ids)),
       create=AsyncMock(side_effect=create),
     ),
     relations=SimpleNamespace(

@@ -100,24 +100,11 @@ class FeedResolver(Resolver[CanonicalFeed, str], rso_type=FEED_RESOLVER_ID):
     return format_label("feed", feed.title or feed.configured_url)
 
 
-def _authored_text(root: CanonicalFeedItem) -> str | None:
-  return _plain_text(root.authored_content, root.authored_content_type)
-
-
-def _item_identifier(root: CanonicalFeedItem) -> str | None:
-  return root.title or root.source_native_id or root.alternate_url
-
-
 class FeedItemResolver(
   Resolver[SolvedFeedItem, str],
   rso_type=FEED_ITEM_RESOLVER_ID,
 ):
   """Resolve an item root with feed, enclosure, and full-text graph references."""
-
-  async def _root(self, refresh: bool = False) -> CanonicalFeedItem:
-    return CanonicalFeedItem.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
 
   async def _get_solved_content(
     self,
@@ -125,7 +112,9 @@ class FeedItemResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> SolvedFeedItem:
-    root = await self._root(refresh)
+    root = CanonicalFeedItem.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     relations = await self.get_relations(
       include_in=False,
       include_out=True,
@@ -185,18 +174,6 @@ class FeedItemResolver(
       materialize_missing=materialize_missing,
     )
 
-  @staticmethod
-  def _text(root: CanonicalFeedItem, body: str | None) -> str | None:
-    parts = _plain_text(root.title), _plain_text(root.summary, "text/html"), body
-    return "\n\n".join(part for part in parts if part) or None
-
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str | None, str]:
-    root = await self._root()
-    body = _authored_text(root)
-    return self._text(root, body), format_label(
-      "feed item", _item_identifier(root) or body, first_line=True
-    )
-
   async def get_text(
     self,
     *,
@@ -206,7 +183,9 @@ class FeedItemResolver(
   ) -> str | None:
     full_text = None
     if context == "lexical":
-      root = await self._root(refresh)
+      root = CanonicalFeedItem.model_validate_json(
+        await self.get_raw_content(refresh=refresh)
+      )
     else:
       solved = await self.get_solved_content(
         refresh=refresh, materialize_missing=materialize_missing
@@ -215,13 +194,24 @@ class FeedItemResolver(
       full_text = await self._full_text(
         solved, refresh=refresh, materialize_missing=materialize_missing
       )
-    return self._text(root, full_text or _authored_text(root))
+    parts = [
+      _plain_text(root.title),
+      _plain_text(root.summary, "text/html"),
+      full_text or _plain_text(root.authored_content, root.authored_content_type),
+    ]
+    return "\n\n".join(part for part in parts if part) or None
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    root = await self._root(refresh)
-    return format_label(
-      "feed item", _item_identifier(root) or _authored_text(root), first_line=True
+    root = CanonicalFeedItem.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
     )
+    identifier = (
+      root.title
+      or root.source_native_id
+      or root.alternate_url
+      or _plain_text(root.authored_content, root.authored_content_type)
+    )
+    return format_label("feed item", identifier, first_line=True)
 
 
 class EnclosureResolver(
@@ -230,11 +220,6 @@ class EnclosureResolver(
 ):
   """Resolve protocol metadata and an optional materialized semantic child."""
 
-  async def _root(self, refresh: bool = False) -> CanonicalEnclosure:
-    return CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-
   async def _get_solved_content(
     self,
     *,
@@ -242,7 +227,9 @@ class EnclosureResolver(
     materialize_missing: bool = True,
   ) -> SolvedEnclosure:
     del materialize_missing
-    root = await self._root(refresh)
+    root = CanonicalEnclosure.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     relations = await self.get_relations(
       include_in=False,
       include_out=True,
@@ -272,10 +259,6 @@ class EnclosureResolver(
   def create_graph(cls, content: CanonicalEnclosure) -> StarsGraphForm:
     return StarsGraphForm(block=cls.create_block(content))
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str | None, str]:
-    root = await self._root()
-    return root.title, self._label(root)
-
   async def get_text(
     self,
     *,
@@ -284,13 +267,15 @@ class EnclosureResolver(
     materialize_missing: bool = True,
   ) -> str | None:
     del context, materialize_missing
-    return (await self._root(refresh)).title
+    root = CanonicalEnclosure.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
+    return root.title
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    return self._label(await self._root(refresh))
-
-  @staticmethod
-  def _label(root: CanonicalEnclosure) -> str:
+    root = CanonicalEnclosure.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
     return format_label("feed enclosure", root.title or root.url)
 
   async def materialize_content(self, *, target_storage_id: int) -> MaterializationResult:

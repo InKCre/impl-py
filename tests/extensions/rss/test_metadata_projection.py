@@ -6,6 +6,17 @@ from extensions.rss.resolver import FeedItemResolver, EnclosureResolver
 from inkcre_core.schemas.info_base.block import BlockModel
 
 
+def test_feed_label_uses_body_only_when_the_title_and_ids_are_missing(async_runner):
+  block = BlockModel(
+    id=1,
+    resolver=FeedItemResolver.__rsotype__,
+    content='{"authored_content":"<p>Only</p>"}',
+  )
+  assert async_runner.run(FeedItemResolver(block).get_label()) == "feed item <Only>"
+  block.content = '{"title":"Next","authored_content":"<p>Only</p>"}'
+  assert async_runner.run(FeedItemResolver(block).get_label()) == "feed item <Next>"
+
+
 @pytest.mark.parametrize(
   ("reader", "content", "expected"),
   [

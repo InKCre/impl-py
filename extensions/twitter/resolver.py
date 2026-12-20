@@ -58,10 +58,6 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     tweet = await self._get_solved_content(include_media=False, materialize_missing=False)
     return [MaterialReference(url=url) for url in tweet.links or () if url]
 
-  async def lexical_fields(self, *, materialize_missing: bool) -> tuple[str, str]:
-    root = await self._tweet(False)
-    return root.text, self._label(root)
-
   async def get_text(
     self,
     *,
@@ -73,10 +69,7 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     return (await self._tweet(refresh)).text
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    return self._label(await self._tweet(refresh))
-
-  @staticmethod
-  def _label(root: Tweet) -> str:
+    root = await self._tweet(refresh)
     return format_label(
       "tweet",
       root.text or str(root.id),

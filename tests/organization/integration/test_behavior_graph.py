@@ -467,7 +467,8 @@ def test_synthesis_checks_same_text_candidates_together(async_runner, sql_reads)
       )
     assert result.synthesis_block_id == exact and not result.synthesis_created
     assert result.edited and result.edited.created
-    assert len(sql_reads) == 4
+    # Source checks, candidate IDs, their bases and the edit link are batched.
+    assert len(sql_reads) <= 5
     assert all(not row.created for row in result.basis)
     seed_relation(b, exact, SYNTHESIS_RELATION)
     with pytest.raises(MultipleResultsFound):
