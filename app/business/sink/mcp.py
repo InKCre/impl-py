@@ -63,9 +63,9 @@ from .projection import (
   decode_selector,
   method_read,
   project_value,
-  read_value,
+  read_content,
   relation_preview,
-  resource_prefix,
+  resource_info,
   select_value,
 )
 from .skill import SKILL_CONTENT, SKILL_URI, InkCreSkillsExtension
@@ -185,14 +185,20 @@ async def _selected(read: Read, selector: str) -> object:
   block = await BlockService.get(read.block)
   if block is None:
     raise ValueError("Block does not exist")
-  return select_value(await read_value(block, read), decode_selector(selector))
+  if isinstance(read, BlockRead):
+    value = await read_content(block, read.mode)
+  else:
+    # Resource URIs only replay local reads. They never initiate external access.
+    value = await ResolverManager.invoke_method(block, read.method, read.arguments)
+  return select_value(value, decode_selector(selector))
 
 
 async def _text_resource(read: Read, selector: str) -> str:
   value = await _selected(read, selector)
   if isinstance(value, str):
     return value
-  projected, _ = project_value(value, prefix=resource_prefix(read))
+  prefix, _ = resource_info(read)
+  projected, _ = project_value(value, prefix=prefix)
   return json.dumps(projected, ensure_ascii=False)
 
 
@@ -207,13 +213,7 @@ async def _blob_resource(read: Read, selector: str) -> bytes:
 def _content_delivery(
   value: object, read: Read
 ) -> tuple[pydantic.JsonValue, list[ContentBlock], str]:
-  prefix = resource_prefix(read)
-  label = (
-    f"{read.mode} content"
-    if isinstance(read, BlockRead)
-    else f"Resolver method {read.method}"
-  )
-  title = f"Block {read.block} {label}"
+  prefix, title = resource_info(read)
   if isinstance(value, bytes):
     uri = f"{prefix}/blob/root"
     link = ResourceLink(name=title, uri=uri, size=len(value))
@@ -260,45 +260,13 @@ async def _external_read(
     return _error("failed", "External method failed")
 
 
-async def _read_batch(reads: tuple[Read, ...]) -> CallToolResult:
-  blocks = await _load_blocks(read.block for read in reads)
+type _ReadResult = tuple[dict[str, object], list[ContentBlock]]
 
-  async def run(index: int, read: Read) -> tuple[dict[str, object], list[ContentBlock]]:
-    ref: dict[str, object] = {"block": read.block}
-    if isinstance(read, ResolverMethodCall):
-      ref = {"index": index, "block": read.block, "method": read.method}
-    block = blocks.get(read.block)
-    if block is None:
-      return {**ref, **_error("not_found", "Block does not exist")}, []
-    try:
-      if isinstance(read, ResolverMethodCall):
-        # Each invocation owns its Block and hydration cache, even for repeated IDs.
-        block = BlockModel.model_validate(block)
-        method = ResolverManager.get_method_contract(block.resolver, read.method)
-        if method is None:
-          return {**ref, **await _external_read(block, read, len(reads))}, []
-        value = await method.invoke(block, read.arguments)
-      else:
-        value = await read_value(block, read)
-      projected, content, uri = _content_delivery(value, read)
-      if isinstance(read, BlockRead):
-        ref.update(resolver=block.resolver, storage=block.storage, content=projected)
-      else:
-        ref["result"] = projected
-      return {**ref, "resource": uri}, content
-    except UnsupportedResolverCapability as error:
-      return {**ref, **_error("unavailable", str(error))}, []
-    except Exception as error:
-      code = "failed"
-      if isinstance(read, BlockRead) and isinstance(error, UnknownResolverError):
-        code = "unavailable"
-      if isinstance(read, ResolverMethodCall) and isinstance(
-        error, pydantic.ValidationError
-      ):
-        code = "invalid_arguments"
-      return {**ref, **_error(code, str(error))}, []
 
-  items = await asyncio.gather(*(run(i, read) for i, read in enumerate(reads)))
+async def _collect_reads(
+  reads: typing.Iterable[typing.Awaitable[_ReadResult]],
+) -> CallToolResult:
+  items = await asyncio.gather(*reads)
   return _tool_result(
     {"results": [result for result, _ in items]},
     [part for _, parts in items for part in parts],
@@ -635,7 +603,28 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       blocks: tuple[int, ...],
       content: ContentMode = "solved",
     ) -> CallToolResult:
-      return await _read_batch(tuple(BlockRead(block, content) for block in blocks))
+      rows = await _load_blocks(blocks)
+
+      async def read(key: int) -> _ReadResult:
+        block = rows.get(key)
+        if block is None:
+          return {"block": key, **_error("not_found", "Block does not exist")}, []
+        try:
+          value = await read_content(block, content)
+          projected, parts, uri = _content_delivery(value, BlockRead(key, content))
+        except (UnknownResolverError, UnsupportedResolverCapability) as error:
+          return {"block": key, **_error("unavailable", str(error))}, []
+        except Exception as error:
+          return {"block": key, **_error("failed", str(error))}, []
+        return {
+          "block": key,
+          "resolver": block.resolver,
+          "storage": block.storage,
+          "content": projected,
+          "resource": uri,
+        }, parts
+
+      return await _collect_reads(read(key) for key in blocks)
 
     @server.tool(
       name="expand_entities",
@@ -773,7 +762,30 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     async def invoke_resolver_methods(
       calls: tuple[ResolverMethodCall, ...],
     ) -> CallToolResult:
-      return await _read_batch(calls)
+      rows = await _load_blocks(call.block for call in calls)
+
+      async def invoke(index: int, call: ResolverMethodCall) -> _ReadResult:
+        ref = {"index": index, "block": call.block, "method": call.method}
+        row = rows.get(call.block)
+        if row is None:
+          return {**ref, **_error("not_found", "Block does not exist")}, []
+        try:
+          # Each call owns its Block and hydration cache, even for repeated IDs.
+          block = BlockModel.model_validate(row)
+          method = ResolverManager.get_method_contract(block.resolver, call.method)
+          if method is None:
+            return {**ref, **await _external_read(block, call, len(calls))}, []
+          value = await method.invoke(block, call.arguments)
+          result, parts, uri = _content_delivery(value, call)
+          return {**ref, "result": result, "resource": uri}, parts
+        except UnsupportedResolverCapability as error:
+          return {**ref, **_error("unavailable", str(error))}, []
+        except pydantic.ValidationError as error:
+          return {**ref, **_error("invalid_arguments", str(error))}, []
+        except Exception as error:
+          return {**ref, **_error("failed", str(error))}, []
+
+      return await _collect_reads(invoke(i, call) for i, call in enumerate(calls))
 
   def _register_management_tools(self, server: MCPServer) -> None:
     @server.tool(

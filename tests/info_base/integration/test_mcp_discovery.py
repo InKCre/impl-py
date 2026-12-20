@@ -340,14 +340,28 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             "failed",
             "not_found",
           ]
+          statements.clear()
+          batch = await call("read_blocks", blocks=[1, -1, 3, 1], content="solved")
+          assert len(statements) == 1
+          solved, absent, unloaded, repeated = batch["results"]
+          assert solved == repeated
+          assert solved == {
+            "block": 1,
+            "resolver": LocalText.__rsotype__,
+            "storage": None,
+            "content": "Readable evidence",
+            "resource": "inkcre://blocks/1/content/solved/text/root",
+          }
+          assert absent["block"] == -1 and absent["error"]["code"] == "not_found"
+          assert unloaded["block"] == 3 and unloaded["error"]["code"] == "unavailable"
+          assert (await call("read_blocks", blocks=[]))["results"] == []
           sqlalchemy.event.remove(read_engine.sync_engine, "before_cursor_execute", capture)
-          assert (await call("read_blocks", blocks=[1], content="solved"))["results"][0][
-            "content"
-          ] == "Readable evidence"
           with engine.begin() as connection:
             connection.execute(
               sqlalchemy.update(BlockModel).filter_by(id=1).values(content="Changed")
             )
+          content = await client.read_resource(solved["resource"])
+          assert content.contents[0].model_dump()["text"] == "Changed"
           content = await client.read_resource(first["resource"])
           assert content.contents[0].model_dump()["text"] == "Changed!"
     finally:

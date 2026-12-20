@@ -84,11 +84,15 @@ def decode_selector(selector: str) -> Selector:
   return tuple(value)
 
 
-def resource_prefix(read: Read) -> str:
+def resource_info(read: Read) -> tuple[str, str]:
+  """URI prefix and display name of a replayable local read."""
   base = f"inkcre://blocks/{read.block}"
   if isinstance(read, BlockRead):
-    return f"{base}/content/{read.mode}"
-  return f"{base}/resolver/{read.method}/{encode_json(read.arguments)}"
+    return f"{base}/content/{read.mode}", f"Block {read.block} {read.mode} content"
+  return (
+    f"{base}/resolver/{read.method}/{encode_json(read.arguments)}",
+    f"Block {read.block} Resolver method {read.method}",
+  )
 
 
 def method_read(block_id: int, method: str, arguments: str) -> ResolverMethodCall:
@@ -98,13 +102,10 @@ def method_read(block_id: int, method: str, arguments: str) -> ResolverMethodCal
   return ResolverMethodCall(block=block_id, method=method, arguments=decoded)
 
 
-async def read_value(block: BlockModel, read: Read) -> object:
-  """Only local reads can be replayed via a resource URI."""
-  if isinstance(read, ResolverMethodCall):
-    return await ResolverManager.invoke_method(block, read.method, read.arguments)
-  if read.mode == "raw":
+async def read_content(block: BlockModel, mode: ContentMode) -> object:
+  if mode == "raw":
     return block.content
-  if read.mode == "hydrated":
+  if mode == "hydrated":
     return await block.get_hydrated_content()
   return await ResolverManager.get(block).get_solved_content()
 
