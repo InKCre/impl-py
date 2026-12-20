@@ -1,6 +1,14 @@
 import pytest
 
-from extensions.mail.recommendations import Recommendation, discover_recommendations
+from extensions.mail.recommendations import Reference, discover_references
+
+
+def discover_recommendations(*, html, text):
+  return [
+    entry
+    for entry in discover_references(html=html, text=text)
+    if entry.role == "recommendation"
+  ]
 
 
 def test_dual_body_uses_direct_urls_and_preserves_editorial_context():
@@ -27,13 +35,13 @@ A note from the editor.
 """
 
   assert discover_recommendations(html=html, text=text) == [
-    Recommendation(
+    Reference(
       "Paging & the keyboard",
       "https://publisher.example.org/paging?edition=2",
       "Engineering Dispatch",
       "Includes a keyboard example.",
     ),
-    Recommendation(
+    Reference(
       "Layout review",
       "https://publisher.example.org/design?id=7",
       "Engineering Dispatch",
@@ -60,13 +68,13 @@ def test_html_only_keeps_structured_links_and_ignores_embedded_references():
   """
 
   assert discover_recommendations(html=html, text=None) == [
-    Recommendation(
+    Reference(
       "Field guide",
       "https://example.org/field-guide",
       "Research",
       "A tour of common patterns.",
     ),
-    Recommendation(
+    Reference(
       "Archive index", "https://example.org/archive", "Research", "browse older issues."
     ),
   ]
@@ -95,19 +103,19 @@ A normal paragraph refers to [the release](https://example.org/release).
 """
 
   assert discover_recommendations(html=None, text=text) == [
-    Recommendation(
+    Reference(
       "Library [2026]",
       "https://example.org/wiki/Library_(2026)?lang=en",
       "Tools",
       "An overview of stable releases. Use the examples to get started.",
     ),
-    Recommendation(
+    Reference(
       "Cheat sheet",
       "https://example.org/cheat-sheet",
       "Tools",
       "Keyboard table.",
     ),
-    Recommendation("Reference", "https://example.org/reference#syntax", "Tools", None),
+    Reference("Reference", "https://example.org/reference#syntax", "Tools", None),
   ]
 
 
@@ -144,7 +152,9 @@ def test_non_editorial_or_private_destinations_are_excluded(url):
 def test_advertising_and_control_labels_override_the_other_body():
   html = """
   <div class="sponsor-card">
-    <h3><a href="https://example.org/partner">A flattering description</a></h3>
+    <h3><a href="https://relay.example.org/CL0/encoded-destination/1/identifier">
+      A flattering description
+    </a></h3>
   </div>
   <h2>Articles</h2>
   <h3><a href="https://example.org/article">A keepsake</a></h3>
@@ -163,7 +173,7 @@ def test_advertising_and_control_labels_override_the_other_body():
 """
 
   assert discover_recommendations(html=html, text=text) == [
-    Recommendation("A keepsake", "https://example.org/article", "Articles", None),
+    Reference("A keepsake", "https://example.org/article", "Articles", None),
   ]
 
 
@@ -180,11 +190,45 @@ def test_complementary_bodies_drop_conflicts_and_keep_unambiguous_destinations()
 """
 
   assert discover_recommendations(html=html, text=text) == [
-    Recommendation("Same destination", "https://publisher.example.org", None, None),
-    Recommendation("Text only", "https://publisher.example.org/text-only", None, None),
-    Recommendation("HTML only", "https://publisher.example.org/html-only", None, None),
+    Reference("Same destination", "https://publisher.example.org", None, None, kind="site"),
+    Reference("Text only", "https://publisher.example.org/text-only", None, None),
+    Reference("HTML only", "https://publisher.example.org/html-only", None, None),
   ]
 
 
 def test_missing_bodies_are_empty():
   assert discover_recommendations(html=None, text=None) == []
+
+
+def test_discover_links_by_purpose_across_issue_formats():
+  html = """
+  <h2>Updates</h2>
+  <div>There’s more in <a href="https://writer.example/notes">the article</a>.</div>
+  <p><a href="https://calendly.com/example/demo">Book a demo</a></p>
+  <p><a href="https://www.youtube.com/watch?v=abc">Demo video</a></p>
+  <p>Take our <a href="https://survey.example/contact">survey</a>.</p>
+  <div class="sponsor-card"><a href="https://sponsor.example/offer">Get a discount</a></div>
+  <a href="https://reader.example/account">Unsubscribe</a>
+  <a href="https://mailer.example/CL0/https:%2F%2Fgithub.com%2Feditor%2Ftool%2Fpull%2F42/1/identifier">#42</a>
+  <a href="https://reader.example/article?subscriber_id=reader">Private link</a>
+  """
+  text = """
+    Fixed an issue with layout. (#42 [https://github.com/editor/tool/pull/42] by
+    https://github.com/contributor)
+    See [the maintainer's post](https://x.com/contributor/status/123) for details.
+  """
+  found = {item.url: item for item in discover_references(html=html, text=text)}
+  assert {key: (item.role, item.kind) for key, item in found.items()} == {
+    "https://github.com/editor/tool/pull/42": ("inline", "pull_request"),
+    "https://github.com/contributor": ("credit", "profile"),
+    "https://x.com/contributor/status/123": ("inline", "post"),
+    "https://writer.example/notes": ("inline", "web"),
+    "https://calendly.com/example/demo": ("action", "event"),
+    "https://www.youtube.com/watch?v=abc": ("inline", "video"),
+    "https://survey.example/contact": ("action", "survey"),
+    "https://sponsor.example/offer": ("promotion", "web"),
+  }
+  assert found["https://writer.example/notes"].section == "Updates"
+  assert found["https://writer.example/notes"].note == "There’s more in the article."
+  note = found["https://github.com/editor/tool/pull/42"].note
+  assert note and "Fixed an issue" in note

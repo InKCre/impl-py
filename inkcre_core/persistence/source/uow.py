@@ -1,3 +1,5 @@
+from contextlib import AbstractAsyncContextManager
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +17,7 @@ class SourceUnitOfWork:
   sources: SourceRepository
   graph: GraphUnitOfWork
   configuration: DeploymentConfigRepository
+  savepoint: Callable[[], AbstractAsyncContextManager]
 
 
 @unit_of_work
@@ -27,4 +30,5 @@ def source_uow(session: AsyncSession) -> SourceUnitOfWork:
       JobUnitOfWork(JobRepository(session), sources),
     ),
     DeploymentConfigRepository(session),
+    session.begin_nested,
   )

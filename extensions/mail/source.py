@@ -112,7 +112,7 @@ class Source(
             source.created_at,
           )
           for message in changes.messages:
-            await self._persist_message(mailbox_id, message)
+            await self._persist_message(mailbox_id, message, organize=True)
             counts["messages"] += 1
             if setup.ordinary_mark_as_seen and "\\seen" not in {
               flag.casefold() for flag in message.flags
@@ -254,14 +254,16 @@ class Source(
         await reconciler.clear_stale_epoch(mailbox.id, fact.uid_validity)
       return mailbox.id
 
-  async def _persist_message(self, mailbox_id: int, fact) -> None:
+  async def _persist_message(
+    self, mailbox_id: int, fact, *, organize: bool = False
+  ) -> None:
     async with source_uow() as uow:
       source = await uow.sources.get(self._id)
       mailbox = await uow.graph.blocks.get(mailbox_id)
       if source is None or mailbox is None:
         raise ValueError("Mail graph provenance is no longer available")
       reconciler = await MailGraphReconciler.for_source(uow, source)
-      await reconciler.reconcile_message(mailbox, fact)
+      await reconciler.reconcile_message(mailbox, fact, organize=organize)
 
   async def _persist_seen(self, mailbox_id: int, fact) -> None:
     flags = tuple((*fact.flags, "\\Seen"))

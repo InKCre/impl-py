@@ -1,4 +1,4 @@
-"""Discover editorial links from existing newsletter body alternatives."""
+"""Discover direct links and their uses in archived publication bodies."""
 
 from __future__ import annotations
 
@@ -15,11 +15,13 @@ from .newsletter import clean_link, clean_newsletter_html
 
 
 @dataclass(frozen=True)
-class Recommendation:
+class Reference:
   title: str
   url: str
   section: str | None
   note: str | None
+  role: str = "recommendation"
+  kind: str = "web"
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ class _Entry:
   section: str | None
   note: str | None
   excluded: bool
+  role: str = "recommendation"
 
 
 _HTML_HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
@@ -40,7 +43,7 @@ _MD_LINK = re.compile(
   r"""(?:\s+["'][^"']*["'])?\s*\)"""
 )
 _INLINE_NOTE = re.compile(r"(?:\s+[–—-]\s+|:\s+)(.+)")
-_PLAIN_URL = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+_PLAIN_URL = re.compile(r"""https?://[^\s<>\[\]"']+""", re.IGNORECASE)
 _CONTROL_LABEL = re.compile(
   r"(?:unsubscribe|manage (?:your )?(?:email )?(?:preferences|subscriptions?)|"
   r"(?:update )?(?:email|subscription) preferences|read (?:more|online)|"
@@ -65,7 +68,7 @@ _PROMOTIONAL_PREFIX = re.compile(
 _CONTROL_PATH = re.compile(
   r"^(?:unsubscribe|opt[-_]?out|subscribe|preferences|manage[-_]subscription|"
   r"share|sharer(?:\.php)?|sharing|intent|forward|view[-_](?:email|online|in[-_]browser)|"
-  r"clicks?|trk|track(?:ing)?|redirect|ads?|affiliate|auth|oauth|"
+  r"clicks?|cl[0-9]+|trk|track(?:ing)?|redirect|ads?|affiliate|auth|oauth|"
   r"login|logout|reset[-_]password|magic[-_]link|token)(?:/|$)",
   re.IGNORECASE,
 )
@@ -126,6 +129,7 @@ def _direct_url(value: str) -> str | None:
     or host.partition(".")[0]
     in {"ad", "ads", "click", "clicks", "trk", "track", "tracking", "redirect"}
     or _CONTROL_PATH.match(path)
+    or bool(re.search(r"/(?:comment|poll)/(?:share|vote)(?:/|$)", "/" + path))
     or re.search(r"(?:^|/)[\w.~=-]{96,}(?:/|$)", path)
   ):
     return None
@@ -156,14 +160,16 @@ def _url_identity(value: str) -> tuple[str, str, str, str, str]:
   return url.scheme, url.netloc.lower(), url.path or "/", url.query, url.fragment
 
 
-def _html_excluded(element: Tag) -> bool:
+def _html_control(element: Tag) -> bool:
+  return any(
+    tag.name in {"footer", "nav", "pre", "code"}
+    or tag.get("role") in {"contentinfo", "navigation"}
+    for tag in (element, *element.parents)
+  )
+
+
+def _html_promotion(element: Tag) -> bool:
   for tag in (element, *element.parents):
-    if tag.name in {"aside", "footer", "nav", "pre"} or tag.get("role") in {
-      "complementary",
-      "contentinfo",
-      "navigation",
-    }:
-      return True
     labels = [*tag.get_attribute_list("class"), tag.get("id")]
     if any(
       _PROMOTIONAL.fullmatch(word)
@@ -196,7 +202,7 @@ def _html_note(heading: Tag) -> str | None:
     next_row = _next_content_sibling(row)
     if next_row and next_row.name == "tr":
       paragraph = next_row.find([*_HTML_HEADINGS, "p", "li", "hr"])
-  if paragraph and paragraph.name == "p" and not _html_excluded(paragraph):
+  if paragraph and paragraph.name == "p" and not _html_control(paragraph):
     return _note(paragraph.get_text())
   return None
 
@@ -205,32 +211,41 @@ def _html_entries(source: str) -> list[_Entry]:
   soup = BeautifulSoup(clean_newsletter_html(source), "html.parser")
   entries = []
   section = None
-  for block in soup.find_all([*_HTML_HEADINGS, "li"]):
+  blocks = (*_HTML_HEADINGS, "li", "p", "div", "td")
+  for element in soup.find_all([*_HTML_HEADINGS, "a"]):
+    if element.name in _HTML_HEADINGS:
+      if not element.find("a", href=True) and not element.find_parent("a", href=True):
+        if not _html_control(element) and not _html_promotion(element):
+          section = _space(element.get_text(" ", strip=True)) or section
+      continue
+    if not element.has_attr("href"):
+      continue
+    block = element.find(_HTML_HEADINGS) or element.find_parent(blocks) or element
     heading = block.name in _HTML_HEADINGS
+    title = _space(element.get_text(" ", strip=True))
+    if not title:
+      continue
     title_block = _space(block.get_text())
-    if not title_block:
-      continue
-    excluded = _html_excluded(block)
-    links = block.find_all("a", href=True)
-    if heading and not links:
-      enclosing_link = block.find_parent("a", href=True)
-      if enclosing_link is None:
-        if not excluded:
-          section = title_block
-        continue
-      links = [enclosing_link]
-    if len(links) != 1:
-      continue
-    link = links[0]
-    title = _space(link.get_text())
-    if not title or not title_block.startswith(title):
-      continue
-    suffix = title_block[len(title) :]
-    inline = _INLINE_NOTE.fullmatch(suffix) if not heading else None
-    if suffix and inline is None:
-      continue
-    note = _note(inline[1]) if inline else _html_note(block) if heading else None
-    entries.append(_Entry(title, str(link["href"]), section, note, excluded))
+    suffix = title_block[len(title) :] if title_block.startswith(title) else ""
+    inline = _INLINE_NOTE.fullmatch(suffix) if block.name == "li" else None
+    structured = (
+      (heading or block.name == "li")
+      and title_block.startswith(title)
+      and (not suffix or inline is not None)
+      and len(block.find_all("a", href=True)) <= 1
+    )
+    if structured:
+      note = _note(inline[1]) if inline else _html_note(block) if heading else None
+    else:
+      note = _note(title_block)
+    role = (
+      "promotion"
+      if _html_promotion(element)
+      else ("recommendation" if structured else "inline")
+    )
+    entries.append(
+      _Entry(title, str(element["href"]), section, note, _html_control(element), role)
+    )
   return entries
 
 
@@ -256,73 +271,190 @@ def _markdown_note(lines: list[str], start: int) -> str | None:
   return _note(_markdown_label(" ".join(parts)))
 
 
+def _bare_link(match: re.Match) -> str:
+  url = match[0].rstrip(".,;!。")
+  while url.endswith(")") and url.count(")") > url.count("("):
+    url = url[:-1]
+  return url
+
+
 def _text_entries(source: str) -> list[_Entry]:
   entries = []
   section = None
   fence = None
   lines = source.splitlines()
   for index, line in enumerate(lines):
-    marker = re.match(r" {0,3}(\x60{3,}|~{3,})", line)
+    marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
     if marker:
       if fence is None:
         fence = marker[1]
       elif marker[1].startswith(fence) and not line[marker.end() :].strip():
         fence = None
       continue
-    if fence is not None:
+    if fence is not None or line.lstrip().startswith(">"):
       continue
+
     heading = _MD_HEADING.fullmatch(line)
     item = heading or _MD_LIST_ITEM.fullmatch(line)
-    if item is None:
-      continue
-    content = item[1].strip()
+    content = item[1].strip() if item else line.strip()
     if len(content) > 4 and content[:2] in {"**", "__"} and content.endswith(content[:2]):
       content = content[2:-2].strip()
-    link = _MD_LINK.match(content)
-    if link is None:
-      if heading and not content.startswith("["):
-        section = _space(_PLAIN_URL.sub("", _markdown_label(_MD_LINK.sub(r"\1", content))))
+    links = list(_MD_LINK.finditer(content))
+    prose = _MD_LINK.sub(r"\1", content)
+    if heading and not links and not _PLAIN_URL.search(content):
+      section = _markdown_label(content) or section
       continue
-    suffix = content[link.end() :]
-    inline = _INLINE_NOTE.fullmatch(suffix) if not heading else None
-    if suffix and inline is None:
-      continue
-    title = _markdown_label(link[1])
-    note = _note(_markdown_label(inline[1])) if inline else None
-    if heading:
-      note = _markdown_note(lines, index + 1)
-    entries.append(_Entry(title, unescape(link[2] or link[3]), section, note, False))
+
+    paragraph = _note(_markdown_label(prose).strip(" []()–—-"))
+    if paragraph is None and index and lines[index - 1].strip():
+      paragraph = _note(_markdown_label(_MD_LINK.sub(r"\1", lines[index - 1])))
+
+    for link in links:
+      suffix = content[link.end() :]
+      inline = _INLINE_NOTE.fullmatch(suffix) if not heading else None
+      structured = bool(
+        item and not link.start() and len(links) == 1 and (not suffix or inline is not None)
+      )
+      note = paragraph
+      if structured:
+        note = (
+          _markdown_note(lines, index + 1)
+          if heading
+          else (_note(_markdown_label(inline[1])) if inline else None)
+        )
+      entries.append(
+        _Entry(
+          _markdown_label(link[1]),
+          unescape(link[2] or link[3]),
+          section,
+          note,
+          False,
+          "recommendation" if structured else "inline",
+        )
+      )
+
+    remaining = _MD_LINK.sub("", content)
+    for match in _PLAIN_URL.finditer(remaining):
+      url = _bare_link(match)
+      entries.append(_Entry("", unescape(url), section, paragraph, False, "inline"))
   return entries
 
 
-def discover_recommendations(*, html: str | None, text: str | None) -> list[Recommendation]:
-  """Return title links with a direct destination and nearby editorial context."""
-  grouped: dict[str, list[_Entry]] = defaultdict(list)
-  # The plain-text alternative often carries direct links and their reading order.
+_PROMOTION_TEXT = re.compile(
+  r"(?:\b(?:discount|sale ends|promo code|special offer|% off)\b|\d+\s*%\s+off\b)",
+  re.IGNORECASE,
+)
+_SURVEY = re.compile(r"\b(?:survey|questionnaire)\b|问卷|問卷", re.IGNORECASE)
+_EVENT = re.compile(
+  r"\b(?:webinar|workshop|live stream|livestream|meetup|register|registration|"
+  r"book (?:a|your) (?:call|demo)|schedule (?:a|your) (?:call|demo))\b",
+  re.IGNORECASE,
+)
+
+
+def _destination_kind(url: str, label: str) -> str:
+  parts = urlsplit(url)
+  host = (parts.hostname or "").removeprefix("www.")
+  path = parts.path.strip("/").split("/")
+  if host == "github.com":
+    if len(path) >= 4 and path[2] == "pull" and path[3].isdigit():
+      return "pull_request"
+    if len(path) == 2:
+      return "repository"
+    if len(path) == 1 and path[0]:
+      return "profile"
+  if host in {"x.com", "twitter.com", "bsky.app"}:
+    return "post" if ("status" in path or "post" in path) else "profile"
+  if host in {"youtu.be", "youtube.com", "vimeo.com", "loom.com"} or host.endswith(
+    (".youtube.com", ".loom.com")
+  ):
+    return "video"
+  if (
+    host == "forms.gle"
+    or host.endswith((".typeform.com", ".surveymonkey.com"))
+    or _SURVEY.search(label)
+  ):
+    return "survey"
+  if host in {
+    "cal.com",
+    "calendly.com",
+    "calendar.app.google",
+    "calendar.google.com",
+    "lu.ma",
+    "luma.com",
+    "eventbrite.com",
+  } or _EVENT.search(label):
+    return "event"
+  return "site" if not parts.path.strip("/") and not parts.query else "web"
+
+
+def _role(entry: _Entry) -> str | None:
+  if entry.excluded or _CONTROL_LABEL.fullmatch(entry.title.rstrip("!。.")):
+    return None
+  if entry.role == "promotion" or any(
+    _PROMOTIONAL.fullmatch(text)
+    or _PROMOTIONAL_PREFIX.match(text)
+    or _PROMOTION_TEXT.search(text)
+    for text in (entry.title, entry.section or "", entry.note or "")
+  ):
+    return "promotion"
+  return entry.role
+
+
+def discover_references(*, html: str | None, text: str | None) -> list[Reference]:
+  """Read the archive offline and merge appearances of the same direct URL."""
   entries = [*_text_entries(text or ""), *_html_entries(html or "")]
+  titled: dict[str, list[_Entry]] = defaultdict(list)
+  found: dict[tuple[str, str, str, str, str], Reference] = {}
   for entry in entries:
     if entry.title:
-      grouped[_key(entry.title)].append(entry)
+      titled[_key(entry.title)].append(entry)
 
-  recommendations = []
-  seen_urls = set()
-  for matches in grouped.values():
-    if any(
-      entry.excluded or _excluded_label(entry.title) or _excluded_label(entry.section or "")
-      for entry in matches
-    ):
+  for entry in entries:
+    role = _role(entry)
+    if role is None or (url := _direct_url(entry.url)) is None:
       continue
-    urls = {}
-    for entry in matches:
-      if (url := _direct_url(entry.url)) is not None:
-        urls.setdefault(_url_identity(url), url)
-    if len(urls) != 1:
-      continue
-    ((identity, url),) = urls.items()
-    if identity in seen_urls:
-      continue
-    seen_urls.add(identity)
-    section = next((entry.section for entry in matches if entry.section), None)
-    note = next((entry.note for entry in matches if entry.note), None)
-    recommendations.append(Recommendation(matches[0].title, url, section, note))
-  return recommendations
+    identity = _url_identity(url)
+    matches = titled.get(_key(entry.title), [])
+    kind = _destination_kind(url, entry.title or entry.note or "")
+    promoted = role == "promotion" or any(_role(other) == "promotion" for other in matches)
+    if role == "recommendation":
+      if any(
+        other.role == "recommendation"
+        and (alternate := _direct_url(other.url)) is not None
+        and _url_identity(alternate) != identity
+        for other in matches
+      ):
+        continue
+      matches = [other for other in matches if other.role == "recommendation"]
+    if promoted:
+      role = "promotion"
+    elif kind == "profile":
+      role = "credit"
+    elif kind in {"event", "survey"}:
+      role = "action"
+    old = found.get(identity)
+    if old is not None:
+      if old.role == "promotion" or role == "inline":
+        role = old.role
+      if kind == "web":
+        kind = old.kind
+    section = (
+      (old.section if old else None)
+      or entry.section
+      or next((other.section for other in matches if other.section), None)
+    )
+    note = (
+      (old.note if old else None)
+      or entry.note
+      or next((other.note for other in matches if other.note), None)
+    )
+    found[identity] = Reference(
+      (old.title if old and old.title != old.url else entry.title) or url,
+      old.url if old else url,
+      section,
+      note[:800] if note else None,
+      role,
+      kind,
+    )
+  return list(found.values())

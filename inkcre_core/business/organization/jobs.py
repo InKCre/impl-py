@@ -3,7 +3,7 @@ import asyncio
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.info_base.resolver import ResolverManager
-from inkcre_core.business.job import JobHandler
+from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.business.source import SourceManager
 from inkcre_core.context import can_execute
 from inkcre_core.persistence.info_base.uow import graph_uow
@@ -19,6 +19,7 @@ from ._shared import Exploration
 from .duplicate_assertion import DuplicateAssertionBehaviorResolver
 from .evidence_stance import EvidenceStanceBehaviorResolver
 from .referent_anchoring import ExistingReferentAnchoringBehaviorResolver
+from .reference_policy import collection_rule
 from .references import ReferenceExpansionBehaviorResolver, collected_references
 from .summary import (
   MaterialSummaryBehaviorResolver,
@@ -146,13 +147,28 @@ class ReferenceExpansionJobHandler(
   async def handle(
     cls, job: JobModel, parameters: contracts.ReferenceExpansionParameters
   ) -> None:
+    rule = None
+    if parameters.automatic_collection is not None:
+      rule = await collection_rule(parameters.automatic_collection)
+      if rule is None:
+        job.state = {"items": []}
+        return
     items = await ReferenceExpansionBehaviorResolver.expand_references(
       parameters.block,
       collect=parameters.action == "collect",
       urls=parameters.urls,
       source_id=parameters.source,
+      rule=rule,
     )
     job.state = {"items": items}
+    if rule is not None and rule.summary_model is not None:
+      urls = [item["url"] for item in items if item["status"] == "collected"]
+      if urls:
+        summary = await JobManager.create(
+          contracts.MATERIAL_SUMMARY.id,
+          {"references_of": parameters.block, "model": rule.summary_model, "urls": urls},
+        )
+        job.state["summary_job"] = summary.id
 
 
 class MaterialSummaryJobHandler(
@@ -178,7 +194,12 @@ class MaterialSummaryJobHandler(
       targets = [selection.block]
     else:
       references = await collected_references(selection.references_of)
-      targets = list(dict.fromkeys(references.values()))
+      if selection.urls is not None:
+        if set(selection.urls).difference(references):
+          raise ValueError("Summarize only collected references of this Block")
+        targets = list(dict.fromkeys(references[url] for url in selection.urls))
+      else:
+        targets = list(dict.fromkeys(references.values()))
 
     slots = asyncio.Semaphore(3)
 

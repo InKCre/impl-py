@@ -94,7 +94,7 @@ class AutomaticOrganizationJobParameters(pydantic.BaseModel):
 
 
 class ReferenceExpansionParameters(pydantic.BaseModel):
-  """Omit URLs to select all direct references. Only collect can perform network I/O."""
+  """Discover direct references or collect a selection of them."""
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -104,6 +104,15 @@ class ReferenceExpansionParameters(pydantic.BaseModel):
   source: pydantic.PositiveInt | None = pydantic.Field(
     default=None, description="Explicit destination Source for missing originals."
   )
+  automatic_collection: pydantic.PositiveInt | None = None
+
+  @pydantic.model_validator(mode="after")
+  def validate_selection(self):
+    if self.automatic_collection is not None and (
+      self.action != "collect" or self.urls is not None or self.source is not None
+    ):
+      raise ValueError("Automatic selection uses the collection rule")
+    return self
 
 
 class SummarizeBlock(pydantic.BaseModel):
@@ -118,6 +127,7 @@ class SummarizeReferences(pydantic.BaseModel):
 
   references_of: pydantic.PositiveInt
   model: pydantic.PositiveInt
+  urls: list[str] | None = pydantic.Field(default=None, min_length=1)
 
 
 class MaterialSummaryParameters(pydantic.RootModel[SummarizeBlock | SummarizeReferences]):
