@@ -7,6 +7,7 @@ from tests.database import read_relations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 import typing
 
@@ -504,6 +505,10 @@ def test_media_job_scan_advances_past_failed_first_batch(
   monkeypatch.setattr(media_interpretation, "_config", config)
   monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
+  # Capture this module's records independently of process-wide logging configuration.
+  logger = logging.Logger(media_interpretation.__name__)
+  logger.addHandler(caplog.handler)
+  monkeypatch.setattr(media_interpretation, "logger", logger)
 
   async def job_state(after_block):
     job = await JobManager.create(
