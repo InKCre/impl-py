@@ -162,6 +162,72 @@ def sync_report(dav, path, token=""):
   return dav.request("REPORT", path, content=sync_request(token))
 
 
+def test_sync_observation_links_discovery_reports_and_token_rejections(dav, monkeypatch):
+  from extensions.caldav import protocol, sync_observation
+  from extensions.caldav.graph import SYNC_PREFIX
+
+  events = []
+  monkeypatch.setattr(protocol, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+
+  path = create_calendar(dav)
+  other = create_calendar(dav)
+  try:
+    discovered = dav.request(
+      "PROPFIND",
+      "/caldav/inkcre/",
+      headers={"Depth": "1"},
+      content='<d:propfind xmlns:d="DAV:"><d:prop><d:sync-token/></d:prop></d:propfind>',
+    )
+    assert discovered.status_code == 207
+    token = next(
+      entry.findtext(".//{DAV:}sync-token")
+      for entry in ET.fromstring(discovered.content)
+      if entry.findtext("{DAV:}href") == path
+    )
+    assert token
+    discovery = events[-1]
+    assert discovery["http.request.method"] == "PROPFIND"
+
+    with monkeypatch.context() as bounded:
+      bounded.setattr(sync_observation, "_MAX_XML", 1)
+      assert sync_report(dav, path, " \n ").status_code == 207
+    initial = events[-1]
+    assert initial["inkcre.caldav.sync"] == "initial"
+    collection_key = initial["inkcre.caldav.path_key"]
+    [returned_token] = initial["inkcre.caldav.sync.returned_tokens"]
+    assert returned_token in discovery["inkcre.caldav.sync.returned_tokens"]
+
+    assert sync_report(dav, path, f" \n{token}\t ").status_code == 207
+    incremental = events[-1]
+    assert incremental["inkcre.caldav.sync"] == "incremental"
+    token_key = incremental["inkcre.caldav.sync.request_token_key"]
+    assert returned_token == f"{collection_key}:{token_key}"
+
+    for rejected, reason in (
+      (token, "revision-rejected"),
+      (SYNC_PREFIX + "private-malformed", "invalid-format"),
+      ("private-unrecognized", "unrecognized-prefix"),
+    ):
+      denial = sync_report(dav, other, rejected)
+      assert denial.status_code == 403 and "valid-sync-token" in denial.text
+      observation = events[-1]
+      assert observation["inkcre.caldav.sync"] == "invalid-token"
+      assert observation["inkcre.caldav.sync.rejection_reason"] == reason
+      assert observation.get("inkcre.caldav.sync.request_token_key") == (
+        token_key if rejected == token else None
+      )
+      assert "inkcre.caldav.sync.returned_tokens" not in observation
+    assert token not in repr(events)
+    assert path.removeprefix("/caldav/").rstrip("/") not in repr(events)
+    assert other.removeprefix("/caldav/").rstrip("/") not in repr(events)
+    assert "private-" not in repr(events)
+  finally:
+    dav.delete(path)
+    dav.delete(other)
+
+
 def test_sync_across_independent_dav_applications(dav):
   from fastapi import APIRouter, FastAPI
   from httpx import ASGITransport, AsyncClient
@@ -543,6 +609,55 @@ def test_collection_export_is_shared_by_allprop_get_and_head(dav, monkeypatch):
     dav.delete(path)
 
 
+def test_cold_task_listing_reuses_inline_calendar_after_timezone(dav, monkeypatch):
+  from extensions.caldav import codec, protocol, sync_observation
+
+  path = create_calendar(dav)
+  resource = path + "task.ics"
+  task = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//InKCre//test//EN\r\n"
+    f"BEGIN:VTODO\r\nUID:{uuid4()}\r\nDTSTAMP:20261020T000000Z\r\n"
+    "DUE;TZID=Asia/Shanghai:20261021T080000\r\n"
+    "SUMMARY:日程与任务\r\nDESCRIPTION:普通文本\\nBEGIN:VEVENT\r\n"
+    "END:VTODO\r\nEND:VCALENDAR\r\n"
+  )
+  query = (
+    '<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+    '<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR">'
+    '<C:comp-filter name="{}"/></C:comp-filter></C:filter></C:calendar-query>'
+  )
+  events = []
+
+  def skip_parse(*args, **kwargs):
+    raise AssertionError("An inline task listing should not reparse calendar text")
+
+  try:
+    created = dav.put(resource, content=task, headers={"If-None-Match": "*"})
+    assert created.status_code == 201, created.text
+    stored = dav.get(resource)
+    assert stored.text.index("BEGIN:VTIMEZONE") < stored.text.index("BEGIN:VTODO")
+    expected = {resource: '"' + sha256(stored.content).hexdigest() + '"'}
+    assert stored.headers["etag"] == expected[resource]
+    with monkeypatch.context() as patch:
+      patch.setattr(codec.vobject, "readOne", skip_parse)
+      patch.setattr(protocol, "current_observability", lambda: object())
+      patch.setattr(sync_observation, "current_observability", lambda: object())
+      patch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+      for tag, result, hits in (("VTODO", expected, 0), ("VEVENT", {}, 1)):
+        response = dav.request(
+          "REPORT", path, content=query.format(tag), headers={"Depth": "1"}
+        )
+        assert response.status_code == 207, response.text
+        assert {
+          node.findtext("{DAV:}href"): node.findtext(".//{DAV:}getetag")
+          for node in ET.fromstring(response.content).findall("{DAV:}response")
+        } == result
+        assert events[-1]["inkcre.caldav.cache_hits"] == hits
+        assert events[-1]["inkcre.caldav.cache_misses"] == 1 - hits
+  finally:
+    dav.delete(path)
+
+
 def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
   from radicale.item import Item
 
@@ -599,8 +714,13 @@ def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
 
     monkeypatch.setattr(DAVGraph, "_load_resources", record_load)
     assert etags("REPORT", path, report.format("")) == expected
-    assert set(rebuilt) == {"plain.ics", "linked.ics"}
+    assert rebuilt == ["linked.ics"]
     rebuilt.clear()
+
+    async def skip_projection(*args, **kwargs):
+      raise AssertionError("A partially cached collection must not reload all bodies")
+
+    monkeypatch.setattr(RelationRepository, "inline_publication_values", skip_projection)
 
     def skip_parse(_self):
       raise AssertionError("A warm component-only REPORT should use cached component names")

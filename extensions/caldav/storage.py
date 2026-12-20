@@ -1,10 +1,11 @@
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from functools import partial
+from hashlib import sha256
 import re
 import threading
 from typing import overload
@@ -47,6 +48,36 @@ class PutState:
 put_state: ContextVar[PutState | None] = ContextVar("caldav_put_state", default=None)
 
 
+def resource_key(path: str) -> str:
+  return sha256(path.strip("/").encode()).hexdigest()[:24]
+
+
+@dataclass
+class SyncState:
+  cache_hits: int = 0
+  cache_misses: int = 0
+  request_token_key: str | None = None
+  rejection_reason: str | None = None
+  returned_tokens: dict[str, str] = field(default_factory=dict)
+  returned_tokens_limited: bool = False
+
+  def record_token(self, path: str, token: str) -> None:
+    path_key = resource_key(path)
+    if path_key in self.returned_tokens:
+      return
+    if len(self.returned_tokens) == 32:
+      self.returned_tokens_limited = True
+      return
+    self.returned_tokens[path_key] = _sync_token_key(token)
+
+
+sync_state: ContextVar[SyncState | None] = ContextVar("caldav_sync_state", default=None)
+
+
+def _sync_token_key(token: str) -> str:
+  return sha256(token.encode()).hexdigest()[:24]
+
+
 class DAVPreconditionError(RuntimeError):
   pass
 
@@ -64,7 +95,15 @@ class DAVReadItem(dav_item.Item):
   def component_name(self) -> str:
     name = self._body.component_name
     if name is None:
-      name = super().component_name
+      # In a canonical resource all instances share one component type.
+      # An exact line skips time zones, folded lines and escaped newlines.
+      text = self._body.text
+      if text.startswith("BEGIN:VCALENDAR\r\n"):
+        component = re.search(r"\r\nBEGIN:(VEVENT|VTODO|VJOURNAL)\r\n", text)
+        if component:
+          name = component[1]
+      if name is None:
+        name = super().component_name
       if not name or name in CALENDAR_COMPONENTS:
         self._body.component_name = name
     return name
@@ -138,7 +177,13 @@ class DAVCollection(storage.BaseCollection):
 
   def get_all(self):
     if not self.graph.writable and self.value.block_id is not None and self.tag:
-      rows = anyio.from_thread.run(self.graph.read_item_texts, self.value, self.item_texts)
+      rows, hits = anyio.from_thread.run(
+        self.graph.read_item_texts, self.value, self.item_texts
+      )
+      state = sync_state.get()
+      if state is not None and hits is not None:
+        state.cache_hits += hits
+        state.cache_misses += len(rows) - hits
       for href, modified, body in rows:
         yield DAVReadItem(
           self, href, format_datetime(modified.astimezone(UTC), usegmt=True), body
@@ -220,17 +265,32 @@ class DAVCollection(storage.BaseCollection):
   def sync(self, old_token: str | None = None) -> tuple[str, Iterable[str]]:
     revision = self.etag.strip('"')
     previous = old_token
+    state = sync_state.get()
     if old_token:
       if not old_token.startswith(SYNC_PREFIX):
+        if state is not None:
+          state.rejection_reason = "unrecognized-prefix"
         raise ValueError("Invalid DAV sync token")
       previous = old_token[len(SYNC_PREFIX) :]
       if re.fullmatch("[0-9a-f]{64}", previous) is None:
+        if state is not None:
+          state.rejection_reason = "invalid-format"
         raise ValueError("Invalid DAV sync token")
+      if state is not None:
+        state.request_token_key = _sync_token_key(old_token)
     # Radicale omits the argument for PROPFIND and passes "" for initial REPORT.
-    changed = anyio.from_thread.run(
-      self.graph.sync_publication, self.value, revision, previous
-    )
-    return SYNC_PREFIX + revision, changed
+    try:
+      changed = anyio.from_thread.run(
+        self.graph.sync_publication, self.value, revision, previous
+      )
+    except ValueError:
+      if state is not None and previous:
+        state.rejection_reason = "revision-rejected"
+      raise
+    token = SYNC_PREFIX + revision
+    if state is not None:
+      state.record_token(self.path, token)
+    return token, changed
 
 
 class Storage(storage.BaseStorage):
