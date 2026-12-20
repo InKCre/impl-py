@@ -45,8 +45,27 @@ class MailSourceConfig(pydantic.BaseModel):
   synchronize_deletions: bool = False
 
 
+class NewsletterExpansion(pydantic.BaseModel):
+  """Only an explicit collect request may follow a newsletter recommendation."""
+
+  model_config = pydantic.ConfigDict(extra="forbid")
+
+  issue: pydantic.PositiveInt
+  action: typing.Literal["discover", "collect"] = "discover"
+  urls: list[str] | None = pydantic.Field(default=None, min_length=1)
+  summary_model: pydantic.PositiveInt | None = None
+
+  @pydantic.model_validator(mode="after")
+  def validate_action(self) -> "NewsletterExpansion":
+    if self.action == "discover" and self.summary_model is not None:
+      raise ValueError("Request collection before selecting a summary model")
+    return self
+
+
 class MailCollectConfig(pydantic.BaseModel):
-  """Ordinary Mail collection currently needs no per-command policy."""
+  """Empty config keeps ordinary IMAP synchronization unchanged."""
+
+  newsletter: NewsletterExpansion | None = None
 
   model_config = pydantic.ConfigDict(extra="forbid")
 

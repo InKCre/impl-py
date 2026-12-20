@@ -217,6 +217,8 @@ class EmailResolver(
     block_ids = {
       relation.to_ if relation.from_ == self.block_id else relation.from_
       for relation in relations
+      # A recommendation is an independent document, never a MIME body.
+      if (_json(relation.content) or {}).get("type") != "recommends"
     }
     blocks = {block.id: block for block in await BlockService.get_many(block_ids)}
 
