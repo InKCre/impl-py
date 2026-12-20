@@ -14,7 +14,7 @@ import vobject  # pyrefly: ignore[untyped-import]
 from inkcre_core.libs.obsrv.runtime import current_observability
 from inkcre_core.libs.obsrv.telemetry import emit_event
 
-from .storage import put_state
+from .storage import put_state, resource_key, sync_state
 
 _DAV = "{DAV:}"
 _CALDAV = "{urn:ietf:params:xml:ns:caldav}"
@@ -136,10 +136,6 @@ def _put_details(body: bytearray, status: int):
   return details
 
 
-def resource_key(path: str) -> str:
-  return sha256(path.strip("/").encode()).hexdigest()[:24]
-
-
 def _version(etag: str) -> str | None:
   match = _ETAG.fullmatch(etag)
   return match[1] if match else None
@@ -214,7 +210,16 @@ def observe_exchange(
   resource_request = (
     method in {"GET", "PUT", "DELETE", "PATCH"} and dav_path.strip("/").count("/") >= 2
   )
-  if (method != "REPORT" and not resource_request) or current_observability() is None:
+  sync = sync_state.get()
+  sync_discovery = (
+    method == "PROPFIND"
+    and response.status_code == 207
+    and sync is not None
+    and bool(sync.returned_tokens)
+  )
+  if (
+    method != "REPORT" and not resource_request and not sync_discovery
+  ) or current_observability() is None:
     return
   attrs: dict[str, int | bool | str | list[str]] = {
     "inkcre.operation": "caldav.exchange",
@@ -225,18 +230,34 @@ def observe_exchange(
   }
   if method == "REPORT":
     report = _report_request(body)
-    attrs["inkcre.caldav.report"] = (
-      _REPORTS.get(report.tag, "other") if report is not None else "other"
-    )
-    if report is not None and report.tag == _DAV + "sync-collection":
+    report_name = _REPORTS.get(report.tag, "other") if report is not None else "other"
+    if sync is not None and (sync.returned_tokens or sync.rejection_reason):
+      report_name = "sync-collection"
+    attrs["inkcre.caldav.report"] = report_name
+    if sync is not None and (sync.cache_hits or sync.cache_misses):
+      attrs["inkcre.caldav.cache_hits"] = sync.cache_hits
+      attrs["inkcre.caldav.cache_misses"] = sync.cache_misses
+    if report_name == "sync-collection":
       if response.status_code == 207:
-        attrs["inkcre.caldav.sync"] = (
-          "incremental" if report.findtext(_DAV + "sync-token") else "initial"
+        had_token = (
+          sync.request_token_key is not None
+          if sync is not None
+          else report is not None and bool(report.findtext(_DAV + "sync-token", "").strip())
         )
+        attrs["inkcre.caldav.sync"] = "incremental" if had_token else "initial"
       elif response.status_code == 403:
         error = _response_xml(response)
         if error is not None and error.find(_DAV + "valid-sync-token") is not None:
           attrs["inkcre.caldav.sync"] = "invalid-token"
+          attrs["inkcre.caldav.sync.rejection_reason"] = (
+            sync.rejection_reason if sync and sync.rejection_reason else "unclassified"
+          )
+      if (
+        sync is not None
+        and sync.request_token_key is not None
+        and "inkcre.caldav.sync" in attrs
+      ):
+        attrs["inkcre.caldav.sync.request_token_key"] = sync.request_token_key
     if (
       response.status_code == 207
       and report is not None
@@ -245,7 +266,7 @@ def observe_exchange(
       versions, limited = _delivered_versions(response, script_name)
       attrs["inkcre.caldav.delivered_versions"] = versions
       attrs["inkcre.caldav.versions_limited"] = limited
-  else:
+  elif resource_request:
     version = _version(response.headers.get("etag", ""))
     if version is not None:
       attrs["inkcre.caldav.version"] = version
@@ -262,4 +283,10 @@ def observe_exchange(
           if version is None:
             attrs["inkcre.caldav.version"] = sha256(state.stored.encode()).hexdigest()
       attrs.update(_put_details(body, response.status_code))
+  if sync is not None and sync.returned_tokens and response.status_code == 207:
+    attrs["inkcre.caldav.sync.returned_tokens"] = [
+      f"{path_key}:{token_key}" for path_key, token_key in sync.returned_tokens.items()
+    ]
+    if sync.returned_tokens_limited:
+      attrs["inkcre.caldav.sync.returned_tokens_limited"] = True
   emit_event("caldav.exchange", attrs)

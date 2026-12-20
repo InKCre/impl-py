@@ -1,1 +1,1 @@
-Organization 支持独立展开已有块的直接引用、对可读原件生成带版本的摘要。可复用本地原件，或明确选择目标来源补采。
+Python Host SDK 0.3.18 支持 Resolver 读出引用和 Source 补采指定原件。Organization 可以独立展开引用，或按正文版本生成单篇摘要。

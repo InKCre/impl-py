@@ -22,7 +22,7 @@ inkcre-cli job create --type extensions.mail.manage_mailing_list.v1 \
 
 ## 从一期刊物补采推荐原文
 
-使用支持引用读取的 Mail 和 Python Host SDK 0.3.17 或以上的兼容版本。以下例子假定单期邮件块为 215。先离线发现推荐。
+使用支持引用读取的 Mail 和 Python Host SDK 0.3.18 或以上的兼容版本。以下例子假定单期邮件块为 215。先离线发现推荐。
 
 ```sh
 inkcre-cli job create --type core.organization.expand-references.v1 \

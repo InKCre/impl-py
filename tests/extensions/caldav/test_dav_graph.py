@@ -162,6 +162,72 @@ def sync_report(dav, path, token=""):
   return dav.request("REPORT", path, content=sync_request(token))
 
 
+def test_sync_observation_links_discovery_reports_and_token_rejections(dav, monkeypatch):
+  from extensions.caldav import protocol, sync_observation
+  from extensions.caldav.graph import SYNC_PREFIX
+
+  events = []
+  monkeypatch.setattr(protocol, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+
+  path = create_calendar(dav)
+  other = create_calendar(dav)
+  try:
+    discovered = dav.request(
+      "PROPFIND",
+      "/caldav/inkcre/",
+      headers={"Depth": "1"},
+      content='<d:propfind xmlns:d="DAV:"><d:prop><d:sync-token/></d:prop></d:propfind>',
+    )
+    assert discovered.status_code == 207
+    token = next(
+      entry.findtext(".//{DAV:}sync-token")
+      for entry in ET.fromstring(discovered.content)
+      if entry.findtext("{DAV:}href") == path
+    )
+    assert token
+    discovery = events[-1]
+    assert discovery["http.request.method"] == "PROPFIND"
+
+    with monkeypatch.context() as bounded:
+      bounded.setattr(sync_observation, "_MAX_XML", 1)
+      assert sync_report(dav, path, " \n ").status_code == 207
+    initial = events[-1]
+    assert initial["inkcre.caldav.sync"] == "initial"
+    collection_key = initial["inkcre.caldav.path_key"]
+    [returned_token] = initial["inkcre.caldav.sync.returned_tokens"]
+    assert returned_token in discovery["inkcre.caldav.sync.returned_tokens"]
+
+    assert sync_report(dav, path, f" \n{token}\t ").status_code == 207
+    incremental = events[-1]
+    assert incremental["inkcre.caldav.sync"] == "incremental"
+    token_key = incremental["inkcre.caldav.sync.request_token_key"]
+    assert returned_token == f"{collection_key}:{token_key}"
+
+    for rejected, reason in (
+      (token, "revision-rejected"),
+      (SYNC_PREFIX + "private-malformed", "invalid-format"),
+      ("private-unrecognized", "unrecognized-prefix"),
+    ):
+      denial = sync_report(dav, other, rejected)
+      assert denial.status_code == 403 and "valid-sync-token" in denial.text
+      observation = events[-1]
+      assert observation["inkcre.caldav.sync"] == "invalid-token"
+      assert observation["inkcre.caldav.sync.rejection_reason"] == reason
+      assert observation.get("inkcre.caldav.sync.request_token_key") == (
+        token_key if rejected == token else None
+      )
+      assert "inkcre.caldav.sync.returned_tokens" not in observation
+    assert token not in repr(events)
+    assert path.removeprefix("/caldav/").rstrip("/") not in repr(events)
+    assert other.removeprefix("/caldav/").rstrip("/") not in repr(events)
+    assert "private-" not in repr(events)
+  finally:
+    dav.delete(path)
+    dav.delete(other)
+
+
 def test_sync_across_independent_dav_applications(dav):
   from fastapi import APIRouter, FastAPI
   from httpx import ASGITransport, AsyncClient
@@ -543,6 +609,55 @@ def test_collection_export_is_shared_by_allprop_get_and_head(dav, monkeypatch):
     dav.delete(path)
 
 
+def test_cold_task_listing_reuses_inline_calendar_after_timezone(dav, monkeypatch):
+  from extensions.caldav import codec, protocol, sync_observation
+
+  path = create_calendar(dav)
+  resource = path + "task.ics"
+  task = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//InKCre//test//EN\r\n"
+    f"BEGIN:VTODO\r\nUID:{uuid4()}\r\nDTSTAMP:20261020T000000Z\r\n"
+    "DUE;TZID=Asia/Shanghai:20261021T080000\r\n"
+    "SUMMARY:日程与任务\r\nDESCRIPTION:普通文本\\nBEGIN:VEVENT\r\n"
+    "END:VTODO\r\nEND:VCALENDAR\r\n"
+  )
+  query = (
+    '<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+    '<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR">'
+    '<C:comp-filter name="{}"/></C:comp-filter></C:filter></C:calendar-query>'
+  )
+  events = []
+
+  def skip_parse(*args, **kwargs):
+    raise AssertionError("An inline task listing should not reparse calendar text")
+
+  try:
+    created = dav.put(resource, content=task, headers={"If-None-Match": "*"})
+    assert created.status_code == 201, created.text
+    stored = dav.get(resource)
+    assert stored.text.index("BEGIN:VTIMEZONE") < stored.text.index("BEGIN:VTODO")
+    expected = {resource: '"' + sha256(stored.content).hexdigest() + '"'}
+    assert stored.headers["etag"] == expected[resource]
+    with monkeypatch.context() as patch:
+      patch.setattr(codec.vobject, "readOne", skip_parse)
+      patch.setattr(protocol, "current_observability", lambda: object())
+      patch.setattr(sync_observation, "current_observability", lambda: object())
+      patch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+      for tag, result, hits in (("VTODO", expected, 0), ("VEVENT", {}, 1)):
+        response = dav.request(
+          "REPORT", path, content=query.format(tag), headers={"Depth": "1"}
+        )
+        assert response.status_code == 207, response.text
+        assert {
+          node.findtext("{DAV:}href"): node.findtext(".//{DAV:}getetag")
+          for node in ET.fromstring(response.content).findall("{DAV:}response")
+        } == result
+        assert events[-1]["inkcre.caldav.cache_hits"] == hits
+        assert events[-1]["inkcre.caldav.cache_misses"] == 1 - hits
+  finally:
+    dav.delete(path)
+
+
 def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
   from radicale.item import Item
 
@@ -599,8 +714,13 @@ def test_bulk_reads_recompose_only_changed_resource_versions(dav, monkeypatch):
 
     monkeypatch.setattr(DAVGraph, "_load_resources", record_load)
     assert etags("REPORT", path, report.format("")) == expected
-    assert set(rebuilt) == {"plain.ics", "linked.ics"}
+    assert rebuilt == ["linked.ics"]
     rebuilt.clear()
+
+    async def skip_projection(*args, **kwargs):
+      raise AssertionError("A partially cached collection must not reload all bodies")
+
+    monkeypatch.setattr(RelationRepository, "inline_publication_values", skip_projection)
 
     def skip_parse(_self):
       raise AssertionError("A warm component-only REPORT should use cached component names")
@@ -1011,6 +1131,7 @@ def nextcloud(dav, monkeypatch, job_execution):
   from app.business.extension import EXTENSION_HOST
   from inkcre_core.business.job import JobManager
   from inkcre_core.schemas.extension import ExtensionModel
+  from extensions.caldav import writeback
   from extensions.caldav.writeback import NextcloudWriteback
   from tests.database import TestSession
 
@@ -1018,6 +1139,7 @@ def nextcloud(dav, monkeypatch, job_execution):
   monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_USERNAME", "nextcloud-test")
   monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_PASSWORD", "nextcloud-test-only")
   monkeypatch.setattr(JobManager, "notify_worker", AsyncMock())
+  monkeypatch.setattr(writeback, "_RETRY_DELAY_SECONDS", 0)
   remote = "https://nextcloud.invalid/remote.php/dav/calendars/test/original/"
   calls = []
   responses: list[tuple[int, str | None] | Callable[[httpx.Request], httpx.Response]] = []
@@ -1278,6 +1400,99 @@ def edit_nextcloud(dav, nextcloud, resource, summary):
   return nextcloud.jobs()[0]
 
 
+def unavailable_readback(request):
+  import httpx
+
+  assert request.method == "GET"
+  raise httpx.ConnectError("injected readback outage")
+
+
+@pytest.mark.parametrize("create", [False, True], ids=["update", "create"])
+def test_nextcloud_retries_current_write_after_reading_the_original_version(
+  dav, nextcloud, create
+):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "transient.ics"
+  conditional_header = "if-none-match" if create else "if-match"
+  expected_validator = "*" if create else '"initial"'
+  try:
+    if not create:
+      initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+      nextcloud.responses.append((201, '"initial"'))
+      assert nextcloud.run(initial).state["result"] == "applied"
+    start = len(nextcloud.calls)
+
+    def failed_put(request):
+      assert request.headers[conditional_header] == expected_validator
+      if create:
+        raise httpx.ConnectError("injected before send")
+      return httpx.Response(503)
+
+    def readback(request):
+      assert request.method == "GET"
+      if create:
+        return httpx.Response(404)
+      return httpx.Response(
+        200, headers={"ETag": '"initial"'}, content=nextcloud.calls[0].content
+      )
+
+    job = edit_nextcloud(dav, nextcloud, resource, "retry this edit")
+    nextcloud.responses.extend([failed_put, readback, (204, '"retried"')])
+    finished = nextcloud.run(job)
+    assert finished.status == JobStatus.FINISHED
+    assert finished.state == {"result": "applied", "etag": '"retried"'}
+    first, checked, retry = nextcloud.calls[start:]
+    assert [first.method, checked.method, retry.method] == ["PUT", "GET", "PUT"]
+    assert first.url == checked.url == retry.url
+    assert retry.headers[conditional_header] == expected_validator
+    assert retry.content == first.content
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["independent", "landed"])
+def test_nextcloud_reconciles_ambiguous_timeout_without_a_second_put(
+  dav, nextcloud, landed
+):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "timeout.ics"
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+
+    def timeout(_):
+      raise httpx.ReadTimeout("injected lost response")
+
+    def readback(_):
+      content = nextcloud.calls[1].content if landed else calendar("someone else").encode()
+      return httpx.Response(200, headers={"ETag": '"new"'}, content=content)
+
+    job = edit_nextcloud(dav, nextcloud, resource, "local edit")
+    nextcloud.responses.extend([timeout, readback])
+    outcome = nextcloud.run(job)
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET"]
+    if landed:
+      assert outcome.status == JobStatus.FINISHED
+      assert outcome.state == {"result": "applied", "etag": '"new"'}
+    else:
+      assert outcome.status == JobStatus.FAILED
+      assert outcome.state["result"] == "conflict"
+      assert outcome.state["reason"] == "unexpected_remote_version"
+  finally:
+    dav.delete(path)
+
+
 @pytest.mark.parametrize(
   ("put_landed", "gateway_error"),
   [(False, False), (True, False), (False, True), (True, True)],
@@ -1305,11 +1520,11 @@ def test_nextcloud_recovers_latest_edited_version(
       raise httpx.ConnectError("injected before send")
 
     uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
-    nextcloud.responses.append(failed_put)
-    assert nextcloud.run(uncertain).state["result"] == (
-      "http_error" if gateway_error else "transport_error"
-    )
-    uncertain_request = nextcloud.calls[-1]
+    nextcloud.responses.extend([failed_put, unavailable_readback])
+    failed = nextcloud.run(uncertain)
+    assert failed.state["result"] == ("http_error" if gateway_error else "transport_error")
+    assert failed.state["base_etag"] == '"initial"'
+    uncertain_request = nextcloud.calls[1]
     if put_landed:
       previous_etag, previous_content = '"uncertain"', uncertain_request.content
     else:
@@ -1329,9 +1544,16 @@ def test_nextcloud_recovers_latest_edited_version(
     skipped = edit_nextcloud(dav, nextcloud, resource, "superseded")
     latest = edit_nextcloud(dav, nextcloud, resource, "latest")
     assert nextcloud.run(skipped).state == {"result": "superseded"}
-    nextcloud.responses.extend([read_remote, guarded_put])
+    nextcloud.responses.extend([unavailable_readback, read_remote, guarded_put])
     assert nextcloud.run(latest).state == {"result": "applied", "etag": '"latest"'}
-    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET", "PUT"]
+    assert [call.method for call in nextcloud.calls] == [
+      "PUT",
+      "PUT",
+      "GET",
+      "GET",
+      "GET",
+      "PUT",
+    ]
 
     later = edit_nextcloud(dav, nextcloud, resource, "later")
     nextcloud.responses.append((204, '"later"'))
@@ -1358,7 +1580,7 @@ def test_nextcloud_recovery_requires_a_safe_remote_version(dav, nextcloud, remot
       raise httpx.ReadTimeout("injected lost response")
 
     uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
-    nextcloud.responses.append(lost_response)
+    nextcloud.responses.extend([lost_response, unavailable_readback])
     assert nextcloud.run(uncertain).state["result"] == "transport_error"
 
     def read_remote(request):
@@ -1396,7 +1618,7 @@ def test_nextcloud_recovery_requires_a_safe_remote_version(dav, nextcloud, remot
         "race": None,
       }[remote]
     )
-    assert [call.method for call in nextcloud.calls[2:]] == (
+    assert [call.method for call in nextcloud.calls[3:]] == (
       ["GET", "PUT"] if remote == "race" else ["GET"]
     )
     assert "SUMMARY:latest" in dav.get(resource).text
@@ -1460,7 +1682,7 @@ def test_nextcloud_operator_retry_preserves_history_and_avoids_duplicate_put(
       raise httpx.ReadTimeout("injected lost response")
 
     initial = edit_nextcloud(dav, nextcloud, resource, "uncertain")
-    nextcloud.responses.append(lost_response)
+    nextcloud.responses.extend([lost_response, unavailable_readback])
     failed = nextcloud.run(initial)
     assert failed.state["result"] == "transport_error"
     assert initial.parameters["predecessor_id"] is None
@@ -1516,7 +1738,7 @@ def test_nextcloud_operator_retry_preserves_history_and_avoids_duplicate_put(
     assert dav.portal.call(retry_writeback, previous.id) is None
     assert dav.portal.call(retry_writeback, replay) is None
     assert [call.method for call in nextcloud.calls] == (
-      ["PUT", "GET", "PUT"] if legacy_blocked else ["PUT", "GET"]
+      ["PUT", "GET", "GET", "PUT"] if legacy_blocked else ["PUT", "GET", "GET"]
     )
     history = {job.id: job.state["result"] for job in nextcloud.jobs() if job.state}
     assert history[initial.id] == "transport_error"

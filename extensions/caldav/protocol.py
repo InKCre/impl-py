@@ -17,13 +17,16 @@ from radicale.app.base import Access
 from radicale.config import load
 
 from app.business.extension import EXTENSION_HOST
+from inkcre_core.libs.obsrv.runtime import current_observability
 from .codec import complete_task
 from .config import CalDAVConfig
 from .sync_observation import observe_exchange
 from .storage import (
   DAVPreconditionError,
   PutState,
+  SyncState,
   put_state,
+  sync_state,
   attachment_storage_id,
   move_etag,
   writeback_collections,
@@ -271,6 +274,11 @@ def register_protocol(router: APIRouter) -> None:
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
     state = PutState() if request.method == "PUT" else None
     put_token = put_state.set(state)
+    sync_token = sync_state.set(
+      SyncState()
+      if request.method in {"REPORT", "PROPFIND"} and current_observability() is not None
+      else None
+    )
     try:
       response = await anyio.to_thread.run_sync(partial(invoke, application, environ))
       # Radicale's strict mode also reports 412 for an unconditional overwrite.
@@ -306,6 +314,7 @@ def register_protocol(router: APIRouter) -> None:
       )
       return response
     finally:
+      sync_state.reset(sync_token)
       put_state.reset(put_token)
       attachment_storage_id.reset(storage_token)
       writeback_collections.reset(token)
