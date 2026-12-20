@@ -16,6 +16,7 @@ from .schema import (
   CanonicalEmail,
   CanonicalEmailAddress,
   CanonicalMailFlag,
+  CanonicalMailingList,
   ComponentRelation,
   ContainsRelation,
   EmbeddedReferenceRelation,
@@ -186,8 +187,10 @@ class MailGraphReconciler:
       )
       await self.uow.graph.relations.create(mailbox_id, email_id, compact_json(contains))
 
-    part_blocks, html_bodies = await self._reconcile_components(email_block, fact)
-    await self._reconcile_mailing_list(email_block, fact)
+    as_newsletter = await self._reconcile_mailing_list(email_block, fact)
+    part_blocks, html_bodies = await self._reconcile_components(
+      email_block, fact, as_newsletter=as_newsletter
+    )
     await self._reconcile_participants(email_block, fact)
     await self._reconcile_references(email_block, fact)
     await self._reconcile_embedded_references(html_bodies, part_blocks)
@@ -195,9 +198,9 @@ class MailGraphReconciler:
 
   async def _reconcile_mailing_list(
     self, email_block: BlockModel, fact: MessageFact
-  ) -> None:
+  ) -> bool:
     if fact.mailing_list is None:
-      return
+      return False
     matches = await self.uow.graph.blocks.find_json_field(
       MAILING_LIST_RESOLVER, "list_id", fact.mailing_list.list_id
     )
@@ -206,7 +209,8 @@ class MailGraphReconciler:
       if matches
       else await self.uow.graph.blocks.create(
         BlockForm(
-          resolver=MAILING_LIST_RESOLVER, content=fact.mailing_list.model_dump_json()
+          resolver=MAILING_LIST_RESOLVER,
+          content=fact.mailing_list.model_dump_json(exclude_defaults=True),
         )
       )
     )
@@ -217,6 +221,7 @@ class MailGraphReconciler:
         content="publishes",
       )
     )
+    return CanonicalMailingList.model_validate_json(publication.content).as_newsletter
 
   async def reconcile_flag_change(
     self,
@@ -430,6 +435,8 @@ class MailGraphReconciler:
     self,
     email_block: BlockModel,
     fact: MessageFact,
+    *,
+    as_newsletter: bool,
   ) -> tuple[dict[str, BlockModel], list[tuple[BlockModel, str]]]:
     email_id = _persisted_id(email_block)
     existing = await self.uow.graph.relations.get(email_id, include_in=False)
@@ -444,7 +451,7 @@ class MailGraphReconciler:
     html_bodies: list[tuple[BlockModel, str]] = []
     for body in fact.bodies:
       resolver = TEXT_RESOLVER if body.media_type == "text/plain" else HTML_RESOLVER
-      if fact.mailing_list is not None:
+      if as_newsletter:
         resolver = (
           NEWSLETTER_TEXT_RESOLVER
           if body.media_type == "text/plain"
