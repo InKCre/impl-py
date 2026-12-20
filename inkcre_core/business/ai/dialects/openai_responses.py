@@ -17,8 +17,10 @@ from openai.types.shared_params import Reasoning
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   FunctionTool,
+  ImageContentPart,
   Message,
   NamedToolChoice,
+  OCRResult,
   ToolCall,
   ToolChoice,
   UserContentPart,
@@ -65,7 +67,10 @@ class OpenAIResponsesDialect(AIDialectAdapter):
   """Translate canonical chat and replay provider items for stateless reasoning."""
 
   supported_features = {"chat": frozenset({"tool_calling"})}
-  supported_input_modalities = {"chat": frozenset({"text", "image"})}
+  supported_input_modalities = {
+    "chat": frozenset({"text", "image"}),
+    "ocr": frozenset({"image"}),
+  }
 
   def __init__(self, client_factory: OpenAIResponsesClientFactory | None = None) -> None:
     self._client_factory = client_factory or self._create_client
@@ -81,7 +86,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     inputs: Sequence[str],
     dimensions: int,
   ) -> tuple[Vector, ...]:
-    raise AICapabilityUnavailableError("OpenAI Responses supports chat only")
+    raise AICapabilityUnavailableError("OpenAI Responses does not support embeddings")
 
   @staticmethod
   def _content_part(part: UserContentPart) -> ResponseInputContentParam:
@@ -206,6 +211,39 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     tools: Sequence[FunctionTool],
     tool_choice: ToolChoice | None,
   ) -> AssistantMessage:
+    response = await self._respond(
+      config, native_model_id, messages, tools=tools, tool_choice=tool_choice
+    )
+    return self._assistant_message(response)
+
+  async def ocr(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    image: ImageContentPart,
+    *,
+    prompt: str | None = None,
+  ) -> OCRResult:
+    response = await self._respond(
+      config,
+      native_model_id,
+      OpenAICompatibleDialect._ocr_messages(image, prompt),
+      operation_name="ocr",
+    )
+    if response.status != "completed":
+      raise AIOutputContractError(f"OpenAI Responses did not complete: {response.status!r}")
+    return OCRResult(text=response.output_text.strip())
+
+  async def _respond(  # noqa: PLR0913
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    messages: Sequence[Message],
+    *,
+    tools: Sequence[FunctionTool] = (),
+    tool_choice: ToolChoice | None = None,
+    operation_name: typing.Literal["chat", "ocr"] = "chat",
+  ) -> Response:
     config = typing.cast(OpenAIResponsesConfig, config)
     items = self._input_items(messages)
     tool_params: list[ToolParam] = [
@@ -242,7 +280,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
       )
       usage = response.usage
       finish_reasons = (self._finish_reason(response),)
-      return self._assistant_message(response)
+      return response
     finally:
-      record_response_usage("chat", usage, finish_reasons)
+      record_response_usage(operation_name, usage, finish_reasons)
       await client.close()
