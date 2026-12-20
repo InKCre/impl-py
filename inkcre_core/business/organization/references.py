@@ -14,6 +14,7 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
 from ._shared import fetchsert_relation, record_candidate
+from .reference_policy import CollectionRule
 
 REFERENCE_PREFIX = '{"type":"material reference",'
 
@@ -57,6 +58,7 @@ async def expand_references(
   collect: bool = False,
   urls: list[str] | None = None,
   source_id: int | None = None,
+  rule: CollectionRule | None = None,
 ) -> list[dict[str, Any]]:
   candidates: dict[str, MaterialReference] = {}
   for item in await _read(block_id):
@@ -65,6 +67,16 @@ async def expand_references(
     if not urls or set(urls).difference(candidates):
       raise ValueError("Select only direct references of this Block")
     candidates = {url: candidates[url] for url in urls}
+  if rule is not None:
+    selected = [item for item in candidates.values() if rule.accepts(item)]
+    candidates = {item.url: item for item in selected[: rule.max_references]}
+  elif collect and urls is None:
+    candidates = {
+      url: item
+      for url, item in candidates.items()
+      if item.role not in {"inline", "credit", "promotion", "action"}
+      and item.kind != "pull_request"
+    }
   existing = await collected_references(block_id)
   missing = candidates.keys() - existing.keys()
   shared = (

@@ -208,8 +208,8 @@ class EmailResolver(
   }
 
   async def read_references(self) -> list[MaterialReference]:
-    """Read editorial links from the archived body alternatives, without using IMAP."""
-    from .recommendations import discover_recommendations
+    """Read direct references from the archived publication bodies, without using IMAP."""
+    from .recommendations import discover_references
 
     parts = [
       edge.to_
@@ -222,7 +222,7 @@ class EmailResolver(
       return "\n".join(b.content for b in bodies if b.resolver == resolver)
 
     items = await asyncio.to_thread(
-      discover_recommendations,
+      discover_references,
       html=body(NEWSLETTER_HTML_RESOLVER),
       text=body(NEWSLETTER_TEXT_RESOLVER),
     )
@@ -230,7 +230,8 @@ class EmailResolver(
       MaterialReference(
         url=item.url,
         title=item.title,
-        role="recommendation",
+        role=item.role,
+        kind=item.kind,
         context={k: v for k, v in (("section", item.section), ("note", item.note)) if v},
       )
       for item in items
