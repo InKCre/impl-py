@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import typing
-from contextlib import nullcontext
-from functools import partial
 
 from bs4 import BeautifulSoup
 
-from inkcre_core import context as core_context
+from inkcre_core.context import execution_scope
 from app.business.info_base.services import BlockService
 from app.business.info_base.commands import get_related_block
 from app.business.info_base.resolver import (
@@ -492,13 +490,7 @@ class MailMimePartResolver(
   rso_type=MIME_PART_RESOLVER,
 ):
   async def materialize_content(self) -> BlockModel | None:
-    # Hosts before execution_scope did not have a draining phase.
-    scope = (
-      core_context.execution_scope(type(self))
-      if hasattr(core_context, "execution_scope")
-      else nullcontext(True)
-    )
-    with scope as active:
+    with execution_scope(type(self)) as active:
       _, child = await self._read_part(materialize_missing=active)
       return child
 
@@ -558,12 +550,7 @@ class MailMimePartResolver(
         raise MailMaterializationUnavailable("Mail Source no longer exists")
       storage = await resolve_writable_storage_async(live_source, uow)
 
-    write = (
-      storage.prepare_write(content)
-      if hasattr(storage, "prepare_write")
-      else nullcontext(partial(storage.create_content, content))
-    )
-    async with write as write_pointer, source_uow() as uow:
+    async with storage.prepare_write(content) as write_pointer, source_uow() as uow:
       metadata = await uow.graph.blocks.get(self.block_id, lock=True)
       if metadata is None:
         raise MailMaterializationUnavailable("MIME part no longer exists")
