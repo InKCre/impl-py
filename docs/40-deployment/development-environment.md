@@ -2,14 +2,14 @@
 
 ## 启动与识别 Core
 
-按[贡献入口](../../CONTRIBUTING.md#development-setup)准备当前工作树，使用 SVC 1!1.0.0 的 schema 5 声明。
+按[贡献入口](../../CONTRIBUTING.md#development-setup)准备当前工作树，使用 SVC schema 6 声明。
 
 ```bash
-svc dev ensure database --repo . --json
+svc dev start database --workspace .
 pdm run dev:database status
 ```
 
-状态报告显示当前工作树和提交、实际构建的 Core 来源、数据库 provider 与配置来源、Core 和 PostgREST 的访问地址以及停止命令。默认使用本机 Docker Compose。SSH 机器在当前工作树的 `svc.local.json` 中配置 `dev.resources.database.actions.ensure.env`，设置 `INKCRE_DATABASE_PROVIDER=ssh`、`INKCRE_DATABASE_SSH_TARGET`，Docker 不在远端 PATH 时设置 `INKCRE_DATABASE_SSH_DOCKER_BIN`。本机覆盖使用 schema 5。停止操作同时删除该实例的开发数据库卷，只在实例可以丢弃时执行。
+状态报告显示当前工作树和提交、实际构建的 Core 来源、数据库 provider 与配置来源、Core 和 PostgREST 的访问地址以及停止命令。默认使用本机 Docker Compose。SSH 机器在主工作树或当前工作树的 `.svc.env.local` 中设置 `INKCRE_DATABASE_PROVIDER=ssh` 与 `INKCRE_DATABASE_SSH_TARGET`（主工作树的 `.svc.env.local` 会自动被 linked worktree 继承，当前工作树的同名文件可按需覆盖）；仅当远端 `docker` 不在默认 `PATH` 中时才设置 `INKCRE_DATABASE_SSH_DOCKER_BIN`。停止操作（`svc dev stop database --workspace .`）同时删除该实例的开发数据库卷，只在实例可以丢弃时执行。
 
 ## 跨仓消费者
 

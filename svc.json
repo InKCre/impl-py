@@ -1,45 +1,22 @@
 {
-  "schema_version": 5,
-  "dev": {
-    "resources": {
-      "database": {
-        "scope": "worktree",
-        "observations": {
-          "ready": {
-            "purpose": "runtime-readiness",
-            "probe": {
-              "kind": "exec",
-              "argv": ["pdm", "run", "dev:database", "probe", "${dev.instance}"],
-              "cwd": ".",
-              "output_limit": 4096,
-              "timeout": 15
-            }
-          }
+  "schema_version": 6,
+  "services": {
+    "database": {
+      "label": "Development database and Core",
+      "scope": "worktree",
+      "external": {
+        "start": {
+          "argv": ["pdm", "run", "dev:database", "ensure"],
+          "cwd": "."
         },
-        "actions": {
-          "ensure": {
-            "kind": "exec",
-            "intent": "启动或更新本工作树的数据库与 Core",
-            "traits": ["runtime", "provision"],
-            "effect_scope": "本工作树的 Compose 实例、卷与隧道",
-            "data_effect": "modify",
-            "argv": ["pdm", "run", "dev:database", "ensure", "${dev.instance}"],
-            "cwd": ".",
-            "completion": "exit",
-            "conditions": ["ready"],
-            "convergent": true
-          },
-          "stop": {
-            "kind": "exec",
-            "intent": "停止本工作树的数据库与 Core，并删除开发数据卷",
-            "traits": ["runtime"],
-            "effect_scope": "本工作树的 Compose 实例、卷与隧道",
-            "data_effect": "delete",
-            "argv": ["pdm", "run", "dev:database", "stop", "${dev.instance}"],
-            "cwd": ".",
-            "completion": "exit"
-          }
+        "stop": {
+          "argv": ["pdm", "run", "dev:database", "stop"],
+          "cwd": "."
         }
+      },
+      "ready": {
+        "cmd": ["python3", "scripts/dev_database.py", "probe"],
+        "timeout": 600
       }
     }
   }

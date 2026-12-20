@@ -2,7 +2,20 @@ from io import BytesIO
 import subprocess
 import tarfile
 
+import pytest
+
+from scripts import dev_database
 from scripts import dev_database_provider as provider
+
+
+def _clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
+  for key in (
+    "INKCRE_DATABASE_PROVIDER",
+    "INKCRE_DATABASE_SSH_TARGET",
+    "INKCRE_DATABASE_SSH_DOCKER_BIN",
+    "INKCRE_DATABASE_SSH_FORWARD_HOST",
+  ):
+    monkeypatch.delenv(key, raising=False)
 
 
 def test_remote_build_context_carries_the_sdk_and_required_license(tmp_path):
@@ -35,34 +48,38 @@ def test_compose_failure_keeps_both_streams_and_redacts_credentials(tmp_path):
   assert "[REDACTED]" in diagnostic
 
 
-def test_provider_selection_reports_only_selected_configuration_sources(
+def test_provider_selection_reads_local_env_and_inherits_main_worktree(
   tmp_path, monkeypatch
 ):
-  base = tmp_path / "svc.json"
-  override = tmp_path / "svc.local.json"
-  base.write_text('{"schema_version": 5}')
-  override.write_text(
-    '{"schema_version": 5, "dev": {"resources": {"database": {"actions": '
-    '{"ensure": {"env": {"INKCRE_DATABASE_PROVIDER": "ssh", '
-    '"INKCRE_DATABASE_SSH_TARGET": "test-ssh", "INKCRE_UNUSED": "sensitive"}}}}}}}'
+  main_root = tmp_path / "main"
+  worktree_root = tmp_path / "worktree"
+  main_root.mkdir()
+  worktree_root.mkdir()
+  base = worktree_root / "svc.json"
+  base.write_text('{"schema_version": 6}')
+  (main_root / ".svc.env.local").write_text(
+    "# Shared machine-local Docker provider\n"
+    "INKCRE_DATABASE_PROVIDER=ssh\n"
+    "INKCRE_DATABASE_SSH_TARGET=main-ssh\n"
+    "INKCRE_UNUSED=sensitive\n"
   )
+  worktree_env = worktree_root / ".svc.env.local"
+  worktree_env.write_text("INKCRE_DATABASE_SSH_TARGET=worktree-ssh # override\n")
+
   monkeypatch.setattr(provider, "BASE_CONFIG", base)
-  monkeypatch.setattr(provider, "LOCAL_CONFIG", override)
+  monkeypatch.setattr(provider, "LOCAL_ENV_FILE", worktree_env)
+  monkeypatch.setattr(provider, "LOCAL_CONFIG", worktree_root / "svc.local.json")
+  monkeypatch.setattr(provider, "_main_worktree_root", lambda _root: main_root)
+  _clear_provider_env(monkeypatch)
   monkeypatch.setenv("INKCRE_DATABASE_SSH_DOCKER_BIN", "test Docker")
-  for key in (
-    "INKCRE_DATABASE_PROVIDER",
-    "INKCRE_DATABASE_SSH_TARGET",
-    "INKCRE_DATABASE_SSH_FORWARD_HOST",
-  ):
-    monkeypatch.delenv(key, raising=False)
 
   selection, sources = provider.resolve_database_provider()
   assert selection.kind == "ssh"
-  assert selection.target == "test-ssh"
+  assert selection.target == "worktree-ssh"
   assert selection.docker_bin == "test Docker"
   assert sources == {
-    "INKCRE_DATABASE_PROVIDER": "svc.local.json",
-    "INKCRE_DATABASE_SSH_TARGET": "svc.local.json",
+    "INKCRE_DATABASE_PROVIDER": "main worktree .svc.env.local",
+    "INKCRE_DATABASE_SSH_TARGET": ".svc.env.local",
     "INKCRE_DATABASE_SSH_DOCKER_BIN": "process environment",
     "INKCRE_DATABASE_SSH_FORWARD_HOST": "default",
   }
@@ -71,3 +88,48 @@ def test_provider_selection_reports_only_selected_configuration_sources(
   selection, sources = provider.resolve_database_provider()
   assert selection == provider.DatabaseProvider(kind="local")
   assert sources == {"INKCRE_DATABASE_PROVIDER": "process environment"}
+
+
+def test_provider_selection_keeps_legacy_svc_local_json_fallback(tmp_path, monkeypatch):
+  base = tmp_path / "svc.json"
+  override = tmp_path / "svc.local.json"
+  base.write_text('{"schema_version": 6}')
+  override.write_text(
+    '{"schema_version": 5, "dev": {"resources": {"database": {"actions": '
+    '{"ensure": {"env": {"INKCRE_DATABASE_PROVIDER": "ssh", '
+    '"INKCRE_DATABASE_SSH_TARGET": "legacy-ssh"}}}}}}}'
+  )
+  monkeypatch.setattr(provider, "BASE_CONFIG", base)
+  monkeypatch.setattr(provider, "LOCAL_ENV_FILE", tmp_path / ".svc.env.local")
+  monkeypatch.setattr(provider, "LOCAL_CONFIG", override)
+  monkeypatch.setattr(provider, "_main_worktree_root", lambda _root: None)
+  _clear_provider_env(monkeypatch)
+
+  selection, sources = provider.resolve_database_provider()
+  assert selection == provider.DatabaseProvider(
+    kind="ssh",
+    target="legacy-ssh",
+    docker_bin="docker",
+    forward_host="127.0.0.1",
+  )
+  assert sources == {
+    "INKCRE_DATABASE_PROVIDER": "svc.local.json",
+    "INKCRE_DATABASE_SSH_TARGET": "svc.local.json",
+    "INKCRE_DATABASE_SSH_DOCKER_BIN": "default",
+    "INKCRE_DATABASE_SSH_FORWARD_HOST": "default",
+  }
+
+
+def test_svc_instance_accepts_svc_status_exit_0_and_3(monkeypatch):
+  for exit_code in (0, 3):
+    monkeypatch.setattr(
+      dev_database.subprocess,
+      "run",
+      lambda *_args, code=exit_code, **_kwargs: subprocess.CompletedProcess(
+        args=("svc", "status"),
+        returncode=code,
+        stdout='{"workspace": {"instance": "0123456789abcdef"}}',
+        stderr="",
+      ),
+    )
+    assert dev_database._svc_instance() == "0123456789abcdef"
