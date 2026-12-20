@@ -3,6 +3,7 @@ import re
 
 from openai.types.completion_usage import CompletionUsage
 from openai.types.create_embedding_response import Usage as EmbeddingUsage
+from openai.types.responses.response_usage import ResponseUsage
 from opentelemetry import trace
 from opentelemetry.util.types import AttributeValue
 
@@ -23,6 +24,7 @@ def model_attributes(
     "inkcre.ai.dialect": dialect if _IDENTIFIER.fullmatch(dialect) else "other",
     "gen_ai.provider.name": {
       "core.openai-compatible.v1": "openai",
+      "core.openai-responses.v1": "openai",
       "core.alibaba-model-studio.v1": "alibaba",
     }.get(dialect, "other"),
   }
@@ -33,15 +35,19 @@ def model_attributes(
 
 def record_response_usage(
   operation: str,
-  usage: CompletionUsage | EmbeddingUsage | None,
+  usage: CompletionUsage | EmbeddingUsage | ResponseUsage | None,
   finish_reasons: Sequence[str] = (),
 ) -> None:
   """Record one response's totals once; absent or invalid totals stay unknown."""
   if not is_enabled():
     return
   span = trace.get_current_span()
-  input_tokens = getattr(usage, "prompt_tokens", None)
-  output_tokens = getattr(usage, "completion_tokens", None)
+  if isinstance(usage, ResponseUsage):
+    input_tokens = usage.input_tokens
+    output_tokens = usage.output_tokens
+  else:
+    input_tokens = getattr(usage, "prompt_tokens", None)
+    output_tokens = getattr(usage, "completion_tokens", None)
   input_tokens = (
     input_tokens if type(input_tokens) is int and 0 <= input_tokens < 2**63 else None
   )
@@ -55,15 +61,21 @@ def record_response_usage(
     )
     if value is not None:
       span.set_attribute(f"gen_ai.usage.{direction}_tokens", value)
-  if isinstance(usage, CompletionUsage):
+  if isinstance(usage, (ResponseUsage, CompletionUsage)):
+    if isinstance(usage, ResponseUsage):
+      input_details = usage.input_tokens_details
+      output_details = usage.output_tokens_details
+    else:
+      input_details = usage.prompt_tokens_details
+      output_details = usage.completion_tokens_details
     for key, value in (
       (
         "gen_ai.usage.cache_read.input_tokens",
-        getattr(usage.prompt_tokens_details, "cached_tokens", None),
+        getattr(input_details, "cached_tokens", None),
       ),
       (
         "gen_ai.usage.reasoning.output_tokens",
-        getattr(usage.completion_tokens_details, "reasoning_tokens", None),
+        getattr(output_details, "reasoning_tokens", None),
       ),
     ):
       if type(value) is int and 0 <= value < 2**63:

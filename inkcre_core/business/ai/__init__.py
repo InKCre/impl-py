@@ -19,6 +19,8 @@ from .dialects import (
   AlibabaModelStudioDialect,
   OpenAICompatibleConfig,
   OpenAICompatibleDialect,
+  OpenAIResponsesConfig,
+  OpenAIResponsesDialect,
 )
 
 __all__ = [
@@ -38,5 +40,7 @@ __all__ = [
   "InvalidAIProviderConfigError",
   "OpenAICompatibleConfig",
   "OpenAICompatibleDialect",
+  "OpenAIResponsesConfig",
+  "OpenAIResponsesDialect",
   "UnknownAIDialectError",
 ]

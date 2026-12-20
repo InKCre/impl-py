@@ -189,6 +189,26 @@ OPENAI_COMPATIBLE_DIALECT_SCHEMA = {
   "type": "object",
 }
 
+OPENAI_RESPONSES_DIALECT_SCHEMA = _object_schema(
+  "OpenAIResponsesConfig",
+  "Connection and reasoning options for one OpenAI Responses provider.",
+  {
+    **OPENAI_COMPATIBLE_DIALECT_SCHEMA["properties"],
+    "reasoning_effort": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        },
+        {"type": "null"},
+      ],
+      "default": None,
+      "title": "Reasoning Effort",
+    },
+  },
+  required=("api_key",),
+)
+
 BUILTIN_AI_DIALECTS = (
   TypeProfile(
     "core.openai-compatible.v1",
@@ -199,6 +219,11 @@ BUILTIN_AI_DIALECTS = (
     "core.alibaba-model-studio.v1",
     "Alibaba Model Studio OpenAI-compatible multimodal chat protocol.",
     OPENAI_COMPATIBLE_DIALECT_SCHEMA,
+  ),
+  TypeProfile(
+    "core.openai-responses.v1",
+    "OpenAI Responses API with function calling and reasoning.",
+    OPENAI_RESPONSES_DIALECT_SCHEMA,
   ),
 )
 

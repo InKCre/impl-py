@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.3 - 2026-12-20
+
+### Changed
+
+- Telegram 下载媒体后将文件信息与存储指针一起保存为原件块的内容。需要 Python Core Host 0.3.16 或更新版本。 (#materialized-file-content)
+
+
 ## 0.4.2 - 2026-12-20
 
 ### Changed

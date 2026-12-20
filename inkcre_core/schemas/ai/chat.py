@@ -151,12 +151,24 @@ class UserMessage(pydantic.BaseModel):
   content: tuple[UserContentPart, ...] = pydantic.Field(min_length=1)
 
 
+class AssistantContinuation(pydantic.BaseModel):
+  """Opaque provider items retained in history for stateless continuation."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  dialect: str
+  items: tuple[dict[str, JSONValue], ...] = pydantic.Field(min_length=1, repr=False)
+
+
 class AssistantMessage(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: typing.Literal["assistant"] = "assistant"
   content: str | None = None
   tool_calls: tuple[ToolCall, ...] = ()
+  continuation: AssistantContinuation | None = pydantic.Field(
+    default=None, repr=False, exclude_if=lambda value: value is None
+  )
 
   @pydantic.model_validator(mode="after")
   def unique_tool_call_ids(self) -> "AssistantMessage":
