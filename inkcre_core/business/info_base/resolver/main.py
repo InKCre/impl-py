@@ -412,9 +412,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     :param relations: Relations of the block.
     """
     self._block = block
-    self.__relations: dict[tuple[bool, bool], tuple[RelationModel, ...]] = {}
-    if relations is not None:
-      self.__relations[(True, True)] = relations
+    self.__relations = relations
     self.__solved_content: SolvedContentTV | object = _UNSET
     """Solved content is the content the resolver really works with,
     commonly from raw content.
@@ -511,23 +509,26 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     refresh: bool = False,
   ) -> tuple[RelationModel, ...]:
     """Read direct relations of this Block."""
-    key = (include_in, include_out)
-    if refresh or key not in self.__relations:
-      all_relations = None if refresh else self.__relations.get((True, True))
-      if all_relations is not None:
-        self.__relations[key] = tuple(
-          relation
-          for relation in all_relations
-          if (include_in and relation.to_ == self.block_id)
-          or (include_out and relation.from_ == self.block_id)
-        )
-      else:
-        self.__relations[key] = await RelationService.get(
-          block_id=self.block_id,
-          include_in=include_in,
-          include_out=include_out,
-        )
-    return self.__relations[key]
+    if not include_in and not include_out:
+      return ()
+    both = include_in and include_out
+    if not refresh and self.__relations is not None:
+      if both:
+        return self.__relations
+      return tuple(
+        edge
+        for edge in self.__relations
+        if (edge.to_ if include_in else edge.from_) == self.block_id
+      )
+
+    relations = await RelationService.get(
+      block_id=self.block_id, include_in=include_in, include_out=include_out
+    )
+    if both:
+      self.__relations = relations
+    elif refresh:
+      self.__relations = None
+    return relations
 
   @classmethod
   def create_block(cls, content, storage: Opt[StorageID] = None) -> BlockForm: ...
