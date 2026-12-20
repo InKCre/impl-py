@@ -157,10 +157,11 @@ runs:
         bash scripts/automation/production_delivery.sh require-stopped-apps
         bash scripts/automation/production_delivery.sh migrate-database
 
-    - name: Verify the database contract and prepare runtime connections
+    - name: Sync Demo built-ins when needed and verify the database contract
       id: database
       shell: bash
       env:
+        DEMO_ROUTE: ${{ steps.plan.outputs.route }}
         CORE_DATABASE_PASSWORD: ${{ inputs.core_database_password }}
         HEAD_SHA: ${{ inputs.head_sha }}
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
