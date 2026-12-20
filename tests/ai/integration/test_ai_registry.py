@@ -7,7 +7,12 @@ import pytest
 import sqlalchemy
 import sqlalchemy.exc
 
-from inkcre_core.business.ai import AIManager
+from inkcre_core.business.ai import (
+  AIExecutionRequirement,
+  AIManager,
+  InvalidAIProviderConfigError,
+  UnknownAIDialectError,
+)
 from tests.database import TestSession
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -44,7 +49,6 @@ def _cleanup(provider_id: int | None) -> None:
 
 
 def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_runner):
-  async_runner.run(AIManager.sync_dialects_async())
   provider_id: int | None = None
   try:
     with TestSession() as db:
@@ -103,5 +107,52 @@ def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_ru
       with pytest.raises(sqlalchemy.exc.IntegrityError):
         db.commit()
       db.rollback()
+  finally:
+    _cleanup(provider_id)
+
+
+@pytest.mark.parametrize(
+  ("dialect", "config", "execution_error"),
+  [
+    ("custom.remote-ai.v1", {"custom_setting": True}, UnknownAIDialectError),
+    ("core.openai-compatible.v1", {"api_key": ""}, InvalidAIProviderConfigError),
+    ("core.alibaba-model-studio.v1", {"api_key": ""}, InvalidAIProviderConfigError),
+    ("core.openai-responses.v1", {"api_key": ""}, InvalidAIProviderConfigError),
+  ],
+)
+def test_persisted_provider_must_have_valid_local_adapter_to_execute(
+  async_runner, dialect, config, execution_error
+):
+  provider_id = None
+  try:
+    with TestSession() as db:
+      provider = AIProviderModel(
+        name="peer-specific provider", dialect=dialect, config=config
+      )
+      db.add(provider)
+      db.flush()
+      provider_id = provider.id
+      assert provider_id is not None
+      model = AIModelModel(
+        provider=provider_id,
+        native_model_id="peer-specific-model",
+        capabilities=(
+          ChatCapability(input_modalities=["text"], output_modalities=["text"]),
+        ),
+      )
+      db.add(model)
+      db.flush()
+      model_id = model.id
+      assert model_id is not None
+      db.commit()
+      db.refresh(provider)
+      assert provider.dialect == dialect
+      assert provider.config == config
+
+    assert async_runner.run(AIManager.get_model(model_id)) is not None
+    requirement = AIExecutionRequirement("chat", frozenset({"text"}), frozenset({"text"}))
+    assert not async_runner.run(AIManager.can_execute(model_id, requirement))
+    with pytest.raises(execution_error):
+      async_runner.run(AIManager.chat(model_id, ()))
   finally:
     _cleanup(provider_id)

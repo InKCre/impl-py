@@ -27,7 +27,6 @@ RESET_CONFIRMATION = "reset-development-data"
 
 APPLICATION_TABLES = (
   "agents",
-  "ai_dialects",
   "ai_models",
   "ai_providers",
   "block_embeddings",

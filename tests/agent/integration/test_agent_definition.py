@@ -72,7 +72,6 @@ def _cleanup(provider_id: int | None) -> None:
 
 
 def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, async_runner):
-  async_runner.run(AIManager.sync_dialects_async())
   provider_id: int | None = None
   try:
     with TestSession() as db:

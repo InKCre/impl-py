@@ -56,7 +56,7 @@ class OpenAICompatibleConfig(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
-  api_key: pydantic.SecretStr
+  api_key: pydantic.SecretStr = pydantic.Field(min_length=1)
   base_url: str | None = pydantic.Field(default=None, min_length=1)
 
 
@@ -65,7 +65,6 @@ OpenAIClientFactory: typing.TypeAlias = Callable[[OpenAICompatibleConfig], Async
 
 @AIManager.register_dialect(
   "core.openai-compatible.v1",
-  description="OpenAI-compatible embedding and chat protocol.",
   config_model=OpenAICompatibleConfig,
 )
 class OpenAICompatibleDialect(AIDialectAdapter):

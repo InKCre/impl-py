@@ -19,7 +19,6 @@ from .constants import (
   PROTOCOL_SCHEMA,
 )
 from .profile import (
-  BUILTIN_AI_DIALECTS,
   BUILTIN_JOB_TYPES,
   BUILTIN_STORAGES,
   BUILTIN_STORAGE_TYPES,
@@ -446,13 +445,6 @@ def _catalog_component(cursor) -> dict[str, Any]:
       label = "storage" if table == "storages" else table
       problems.append(f"{label}:{identity}")
 
-  for dialect in BUILTIN_AI_DIALECTS:
-    check(
-      "ai_dialects",
-      dialect.id,
-      description=dialect.description,
-      config_schema=dialect.config_schema,
-    )
   for kind in BUILTIN_STORAGE_TYPES:
     check(
       "storage_types",

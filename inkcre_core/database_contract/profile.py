@@ -8,13 +8,6 @@ JsonObject = dict[str, Any]
 
 
 @dataclass(frozen=True)
-class TypeProfile:
-  id: str
-  description: str
-  config_schema: JsonObject
-
-
-@dataclass(frozen=True)
 class StorageTypeProfile:
   id: str
   description: str
@@ -166,67 +159,6 @@ IPFS_STORAGE_SCHEMA = _object_schema(
   },
   required=("endpoint",),
 )
-OPENAI_COMPATIBLE_DIALECT_SCHEMA = {
-  "additionalProperties": False,
-  "description": "Connection values for one OpenAI-compatible provider instance.",
-  "properties": {
-    "api_key": {
-      "minLength": 1,
-      "title": "Api Key",
-      "type": "string",
-    },
-    "base_url": {
-      "anyOf": [
-        {"minLength": 1, "type": "string"},
-        {"type": "null"},
-      ],
-      "default": None,
-      "title": "Base Url",
-    },
-  },
-  "required": ["api_key"],
-  "title": "OpenAICompatibleConfig",
-  "type": "object",
-}
-
-OPENAI_RESPONSES_DIALECT_SCHEMA = _object_schema(
-  "OpenAIResponsesConfig",
-  "Connection and reasoning options for one OpenAI Responses provider.",
-  {
-    **OPENAI_COMPATIBLE_DIALECT_SCHEMA["properties"],
-    "reasoning_effort": {
-      "anyOf": [
-        {
-          "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
-        },
-        {"type": "null"},
-      ],
-      "default": None,
-      "title": "Reasoning Effort",
-    },
-  },
-  required=("api_key",),
-)
-
-BUILTIN_AI_DIALECTS = (
-  TypeProfile(
-    "core.openai-compatible.v1",
-    "OpenAI-compatible embedding and chat protocol.",
-    OPENAI_COMPATIBLE_DIALECT_SCHEMA,
-  ),
-  TypeProfile(
-    "core.alibaba-model-studio.v1",
-    "Alibaba Model Studio OpenAI-compatible multimodal chat protocol.",
-    OPENAI_COMPATIBLE_DIALECT_SCHEMA,
-  ),
-  TypeProfile(
-    "core.openai-responses.v1",
-    "OpenAI Responses API with function calling and reasoning.",
-    OPENAI_RESPONSES_DIALECT_SCHEMA,
-  ),
-)
-
 WRITE_POOL_STORAGE_TYPE = StorageTypeProfile(
   "writable_pool",
   "Distribute new objects uniformly across configured writable Storage instances.",
@@ -317,7 +249,6 @@ BUILTIN_STORAGES = (
   StorageProfile(-4, "postgresql_binary", "PostgreSQL Binary", {}),
 )
 
-BUILTIN_AI_DIALECTS_BY_ID = {item.id: item for item in BUILTIN_AI_DIALECTS}
 BUILTIN_STORAGE_TYPES_BY_ID = {item.id: item for item in BUILTIN_STORAGE_TYPES}
 BUILTIN_JOB_TYPES_BY_ID = {item.id: item for item in BUILTIN_JOB_TYPES}
 

@@ -15,7 +15,6 @@ import pytest
 import sqlalchemy
 import sqlmodel
 
-from inkcre_core.business.ai import AIManager
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.graph_navigation_retrieval.tools import (
   FIND_PATH_TOOL,
@@ -213,7 +212,6 @@ async def _maintain_lexical_projection() -> None:
 
 
 async def _create_provider_and_model() -> tuple[int, int]:
-  await AIManager.sync_dialects_async()
   config = {"api_key": os.environ["INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY"]}
   if base_url := os.getenv("INKCRE_ORGANIZATION_ACCEPTANCE_AI_BASE_URL"):
     config["base_url"] = base_url

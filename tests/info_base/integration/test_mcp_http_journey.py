@@ -189,9 +189,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   calls = []
 
-  @AIManager.register_dialect(
-    "test.mcp-journey.v1", description="Deterministic vectors", config_model=Config
-  )
+  @AIManager.register_dialect("test.mcp-journey.v1", config_model=Config)
   class DeterministicEmbedding(AIDialectAdapter):
     supported_input_modalities = {"embedding": frozenset({"text"})}
 
@@ -255,7 +253,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         await StorageManager.setup_builtin_storages_async()
         await SourceManager.sync_source_types_async()
         await JobManager.sync_job_types()
-        await AIManager.sync_dialects_async()
         with owner.begin() as connection:
           provider = connection.execute(
             sqlalchemy.insert(AIProviderModel)

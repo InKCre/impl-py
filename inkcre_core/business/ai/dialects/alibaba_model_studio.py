@@ -36,7 +36,6 @@ class _StreamCall:
 
 @AIManager.register_dialect(
   "core.alibaba-model-studio.v1",
-  description="Alibaba Model Studio OpenAI-compatible multimodal chat protocol.",
   config_model=OpenAICompatibleConfig,
 )
 class AlibabaModelStudioDialect(OpenAICompatibleDialect):

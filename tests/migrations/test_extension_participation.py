@@ -313,7 +313,7 @@ def test_single_table_cutover_keeps_versions_and_independent_writes(historical_d
         (name, peer, version, repository),
       )
 
-  command.upgrade(config, "head")
+  command.upgrade(config, "ab95bd82a1c4")
 
   def patch_choice(peer, patch, expected):
     with psycopg.connect(url) as connection:
