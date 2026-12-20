@@ -139,7 +139,7 @@ class MaterialSummaryJobHandler(
   @classmethod
   async def can_handle(cls, parameters: contracts.MaterialSummaryParameters) -> bool:
     return await AIManager.can_execute(
-      parameters.model,
+      parameters.root.model,
       AIExecutionRequirement(
         capability="chat",
         input_modalities=frozenset({"text"}),
@@ -151,11 +151,11 @@ class MaterialSummaryJobHandler(
   async def handle(
     cls, job: JobModel, parameters: contracts.MaterialSummaryParameters
   ) -> None:
-    if parameters.references_of is None:
-      assert parameters.block is not None
-      targets = [parameters.block]
+    selection = parameters.root
+    if isinstance(selection, contracts.SummarizeBlock):
+      targets = [selection.block]
     else:
-      references = await collected_references(parameters.references_of)
+      references = await collected_references(selection.references_of)
       targets = list(dict.fromkeys(references.values()))
 
     slots = asyncio.Semaphore(3)
@@ -164,7 +164,7 @@ class MaterialSummaryJobHandler(
       async with slots:
         try:
           summary = await MaterialSummaryBehaviorResolver.summarize_material(
-            original, model=parameters.model
+            original, model=selection.model
           )
         except MaterialSourceUnavailableError:
           reason = "no_readable_content"

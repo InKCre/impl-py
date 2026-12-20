@@ -1,7 +1,7 @@
 """Built-in Job inputs and catalog facts. Importing them never registers executors."""
 
 from dataclasses import dataclass
-from typing import Literal, Self
+from typing import Literal
 
 import pydantic
 
@@ -97,20 +97,22 @@ class ReferenceExpansionParameters(pydantic.BaseModel):
   )
 
 
-class MaterialSummaryParameters(pydantic.BaseModel):
-  """Summarize a Block or the distinct originals already linked from a Block."""
-
+class SummarizeBlock(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  block: pydantic.PositiveInt | None = None
-  references_of: pydantic.PositiveInt | None = None
+  block: pydantic.PositiveInt
   model: pydantic.PositiveInt
 
-  @pydantic.model_validator(mode="after")
-  def select_one(self) -> Self:
-    if (self.block is None) == (self.references_of is None):
-      raise ValueError("Select either block or references_of")
-    return self
+
+class SummarizeReferences(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  references_of: pydantic.PositiveInt
+  model: pydantic.PositiveInt
+
+
+class MaterialSummaryParameters(pydantic.RootModel[SummarizeBlock | SummarizeReferences]):
+  """Summarize a Block or the distinct originals already linked from a Block."""
 
 
 class AgentQueryJobParameters(pydantic.BaseModel):
