@@ -9,6 +9,7 @@ from io import BytesIO
 from itertools import chain
 import math
 import re
+from typing import cast
 import wave
 
 import av
@@ -427,11 +428,14 @@ def extract_keyframes(
     interval = max(min_interval_seconds, duration / max_frames)
     for timestamp_ms, frame in _sample_video_frames(container, stream, interval):
       image = frame.to_image()
-      thumb = image.resize((16, 16), Image.Resampling.BILINEAR).convert("L")
+      thumb = image.resize((64, 64), Image.Resampling.BILINEAR).convert("L")
       if previous is not None:
-        histogram = ImageChops.difference(previous, thumb).histogram()
-        difference = sum(level * count for level, count in enumerate(histogram))
-        if difference == 0 or difference / (16 * 16 * 255) < diff_threshold:
+        # Average the difference in 8-by-8 pixel tiles so the background does not
+        # drown out local changes, while individual changed pixels are smoothed out.
+        difference = ImageChops.difference(previous, thumb)
+        tiles = difference.resize((8, 8), Image.Resampling.BOX)
+        _, strongest_tile = cast(tuple[int, int], tiles.getextrema())
+        if strongest_tile == 0 or strongest_tile / 255 < diff_threshold:
           continue
       previous = thumb
       image.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
