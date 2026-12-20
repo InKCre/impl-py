@@ -92,7 +92,7 @@ class GitHubAccountResolver(
     return f"{account.name} (@{account.login})" if account.name else f"@{account.login}"
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    account = GitHubAccount.model_validate_json(await self.get_raw_content(refresh=refresh))
+    account = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label(f"github {account.kind}", account.login)
 
 
@@ -145,9 +145,7 @@ class GitHubRepositoryResolver(
     return "\n".join(parts)
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    repository = GitHubRepository.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    repository = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label("github repository", repository.name_with_owner)
 
 
@@ -206,7 +204,7 @@ class GitHubListResolver(
     return "\n".join(part for part in (list_.name, list_.description) if part)
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    list_ = GitHubList.model_validate_json(await self.get_raw_content(refresh=refresh))
+    list_ = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label("github list", list_.name)
 
 
