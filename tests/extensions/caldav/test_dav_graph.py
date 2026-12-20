@@ -1011,6 +1011,7 @@ def nextcloud(dav, monkeypatch, job_execution):
   from app.business.extension import EXTENSION_HOST
   from inkcre_core.business.job import JobManager
   from inkcre_core.schemas.extension import ExtensionModel
+  from extensions.caldav import writeback
   from extensions.caldav.writeback import NextcloudWriteback
   from tests.database import TestSession
 
@@ -1018,6 +1019,7 @@ def nextcloud(dav, monkeypatch, job_execution):
   monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_USERNAME", "nextcloud-test")
   monkeypatch.setenv("INKCRE_NEXTCLOUD_CALDAV_PASSWORD", "nextcloud-test-only")
   monkeypatch.setattr(JobManager, "notify_worker", AsyncMock())
+  monkeypatch.setattr(writeback, "_RETRY_DELAY_SECONDS", 0)
   remote = "https://nextcloud.invalid/remote.php/dav/calendars/test/original/"
   calls = []
   responses: list[tuple[int, str | None] | Callable[[httpx.Request], httpx.Response]] = []
@@ -1278,6 +1280,99 @@ def edit_nextcloud(dav, nextcloud, resource, summary):
   return nextcloud.jobs()[0]
 
 
+def unavailable_readback(request):
+  import httpx
+
+  assert request.method == "GET"
+  raise httpx.ConnectError("injected readback outage")
+
+
+@pytest.mark.parametrize("create", [False, True], ids=["update", "create"])
+def test_nextcloud_retries_current_write_after_reading_the_original_version(
+  dav, nextcloud, create
+):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "transient.ics"
+  conditional_header = "if-none-match" if create else "if-match"
+  expected_validator = "*" if create else '"initial"'
+  try:
+    if not create:
+      initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+      nextcloud.responses.append((201, '"initial"'))
+      assert nextcloud.run(initial).state["result"] == "applied"
+    start = len(nextcloud.calls)
+
+    def failed_put(request):
+      assert request.headers[conditional_header] == expected_validator
+      if create:
+        raise httpx.ConnectError("injected before send")
+      return httpx.Response(503)
+
+    def readback(request):
+      assert request.method == "GET"
+      if create:
+        return httpx.Response(404)
+      return httpx.Response(
+        200, headers={"ETag": '"initial"'}, content=nextcloud.calls[0].content
+      )
+
+    job = edit_nextcloud(dav, nextcloud, resource, "retry this edit")
+    nextcloud.responses.extend([failed_put, readback, (204, '"retried"')])
+    finished = nextcloud.run(job)
+    assert finished.status == JobStatus.FINISHED
+    assert finished.state == {"result": "applied", "etag": '"retried"'}
+    first, checked, retry = nextcloud.calls[start:]
+    assert [first.method, checked.method, retry.method] == ["PUT", "GET", "PUT"]
+    assert first.url == checked.url == retry.url
+    assert retry.headers[conditional_header] == expected_validator
+    assert retry.content == first.content
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["independent", "landed"])
+def test_nextcloud_reconciles_ambiguous_timeout_without_a_second_put(
+  dav, nextcloud, landed
+):
+  import httpx
+
+  from inkcre_core.schemas.job import JobStatus
+
+  path = create_calendar(dav)
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  resource = path + "timeout.ics"
+  try:
+    initial = edit_nextcloud(dav, nextcloud, resource, "initial")
+    nextcloud.responses.append((201, '"initial"'))
+    assert nextcloud.run(initial).state["result"] == "applied"
+
+    def timeout(_):
+      raise httpx.ReadTimeout("injected lost response")
+
+    def readback(_):
+      content = nextcloud.calls[1].content if landed else calendar("someone else").encode()
+      return httpx.Response(200, headers={"ETag": '"new"'}, content=content)
+
+    job = edit_nextcloud(dav, nextcloud, resource, "local edit")
+    nextcloud.responses.extend([timeout, readback])
+    outcome = nextcloud.run(job)
+    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET"]
+    if landed:
+      assert outcome.status == JobStatus.FINISHED
+      assert outcome.state == {"result": "applied", "etag": '"new"'}
+    else:
+      assert outcome.status == JobStatus.FAILED
+      assert outcome.state["result"] == "conflict"
+      assert outcome.state["reason"] == "unexpected_remote_version"
+  finally:
+    dav.delete(path)
+
+
 @pytest.mark.parametrize(
   ("put_landed", "gateway_error"),
   [(False, False), (True, False), (False, True), (True, True)],
@@ -1305,11 +1400,11 @@ def test_nextcloud_recovers_latest_edited_version(
       raise httpx.ConnectError("injected before send")
 
     uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
-    nextcloud.responses.append(failed_put)
-    assert nextcloud.run(uncertain).state["result"] == (
-      "http_error" if gateway_error else "transport_error"
-    )
-    uncertain_request = nextcloud.calls[-1]
+    nextcloud.responses.extend([failed_put, unavailable_readback])
+    failed = nextcloud.run(uncertain)
+    assert failed.state["result"] == ("http_error" if gateway_error else "transport_error")
+    assert failed.state["base_etag"] == '"initial"'
+    uncertain_request = nextcloud.calls[1]
     if put_landed:
       previous_etag, previous_content = '"uncertain"', uncertain_request.content
     else:
@@ -1329,9 +1424,16 @@ def test_nextcloud_recovers_latest_edited_version(
     skipped = edit_nextcloud(dav, nextcloud, resource, "superseded")
     latest = edit_nextcloud(dav, nextcloud, resource, "latest")
     assert nextcloud.run(skipped).state == {"result": "superseded"}
-    nextcloud.responses.extend([read_remote, guarded_put])
+    nextcloud.responses.extend([unavailable_readback, read_remote, guarded_put])
     assert nextcloud.run(latest).state == {"result": "applied", "etag": '"latest"'}
-    assert [call.method for call in nextcloud.calls] == ["PUT", "PUT", "GET", "PUT"]
+    assert [call.method for call in nextcloud.calls] == [
+      "PUT",
+      "PUT",
+      "GET",
+      "GET",
+      "GET",
+      "PUT",
+    ]
 
     later = edit_nextcloud(dav, nextcloud, resource, "later")
     nextcloud.responses.append((204, '"later"'))
@@ -1358,7 +1460,7 @@ def test_nextcloud_recovery_requires_a_safe_remote_version(dav, nextcloud, remot
       raise httpx.ReadTimeout("injected lost response")
 
     uncertain = edit_nextcloud(dav, nextcloud, resource, "uncertain")
-    nextcloud.responses.append(lost_response)
+    nextcloud.responses.extend([lost_response, unavailable_readback])
     assert nextcloud.run(uncertain).state["result"] == "transport_error"
 
     def read_remote(request):
@@ -1396,7 +1498,7 @@ def test_nextcloud_recovery_requires_a_safe_remote_version(dav, nextcloud, remot
         "race": None,
       }[remote]
     )
-    assert [call.method for call in nextcloud.calls[2:]] == (
+    assert [call.method for call in nextcloud.calls[3:]] == (
       ["GET", "PUT"] if remote == "race" else ["GET"]
     )
     assert "SUMMARY:latest" in dav.get(resource).text
@@ -1460,7 +1562,7 @@ def test_nextcloud_operator_retry_preserves_history_and_avoids_duplicate_put(
       raise httpx.ReadTimeout("injected lost response")
 
     initial = edit_nextcloud(dav, nextcloud, resource, "uncertain")
-    nextcloud.responses.append(lost_response)
+    nextcloud.responses.extend([lost_response, unavailable_readback])
     failed = nextcloud.run(initial)
     assert failed.state["result"] == "transport_error"
     assert initial.parameters["predecessor_id"] is None
@@ -1516,7 +1618,7 @@ def test_nextcloud_operator_retry_preserves_history_and_avoids_duplicate_put(
     assert dav.portal.call(retry_writeback, previous.id) is None
     assert dav.portal.call(retry_writeback, replay) is None
     assert [call.method for call in nextcloud.calls] == (
-      ["PUT", "GET", "PUT"] if legacy_blocked else ["PUT", "GET"]
+      ["PUT", "GET", "GET", "PUT"] if legacy_blocked else ["PUT", "GET", "GET"]
     )
     history = {job.id: job.state["result"] for job in nextcloud.jobs() if job.state}
     assert history[initial.id] == "transport_error"
