@@ -101,6 +101,11 @@ class VideoFaithfulTextIndex(pydantic.BaseModel):
   channels: tuple[VideoTextChannel, ...]
 
 
+VideoOCRStatus = Literal[
+  "extracted", "partial", "no_visible_text", "unconfigured", "failed", "reused"
+]
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedVideo:
   faithful_text: VideoFaithfulText
@@ -108,6 +113,8 @@ class PreparedVideo:
   solved: VideoSolvedContent | None
   title_hint: str | None
   keyframes: tuple[VideoKeyframe, ...]
+  sampled_keyframe_count: int = 0
+  ocr_status: VideoOCRStatus | None = None
 
   def text_channels(self) -> VideoFaithfulTextIndex:
     return VideoFaithfulTextIndex(channels=self.channels)
@@ -418,11 +425,15 @@ class VideoResolver(
         return config.transcript_model
       return None
 
+    ocr_status: VideoOCRStatus | None = None
     ocr_model = config.text_model if needs("text") else None
-    if ocr_model is not None and not await video_faithful.can_recognize_text(
+    if not needs("text"):
+      ocr_status = "reused"
+    elif ocr_model is None or not await video_faithful.can_recognize_text(
       self.block_id, ocr_model
     ):
       ocr_model = None
+      ocr_status = "unconfigured"
 
     if solved is None and (
       include_media_facts
@@ -433,8 +444,11 @@ class VideoResolver(
       with video_faithful.channel_attempt(self.block_id, "video_inspection"):
         solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
 
-    frames = ()
-    if solved is not None:
+    frames: tuple[VideoKeyframe, ...] = ()
+    if solved is None:
+      if ocr_model is not None:
+        ocr_status = "failed"
+    else:
       if needs_media_subtitle and (
         subtitle := await video_faithful.media_subtitles(
           self.block_id,
@@ -451,12 +465,25 @@ class VideoResolver(
         await save_extraction(
           "transcript", await video_faithful.transcribe(self.block_id, solved, model)
         )
+      keyframes_failed = False
       if include_keyframes or ocr_model is not None:
-        frames = await video_faithful.keyframes(self.block_id, solved)
+        extracted_frames = await video_faithful.keyframes(self.block_id, solved)
+        if extracted_frames is None:
+          keyframes_failed = True
+          frames = ()
+        else:
+          frames = extracted_frames
       if ocr_model is not None and frames:
-        await save_extraction(
-          "text", await video_faithful.recognize_text(self.block_id, frames, ocr_model)
-        )
+        outcome = await video_faithful.recognize_text(self.block_id, frames, ocr_model)
+        await save_extraction("text", outcome)
+        if outcome.text.strip():
+          ocr_status = "partial" if outcome.failed_units else "extracted"
+        elif outcome.failed_units:
+          ocr_status = "failed"
+        else:
+          ocr_status = "no_visible_text"
+      elif ocr_model is not None:
+        ocr_status = "failed" if keyframes_failed else "no_visible_text"
 
     if saved:
       candidates_by_role, _ = await self._read_faithful_children()
@@ -467,6 +494,8 @@ class VideoResolver(
       solved,
       title,
       video_faithful.select_visual_frames(frames) if include_keyframes else (),
+      sampled_keyframe_count=len(frames),
+      ocr_status=ocr_status,
     )
 
   async def get_text(

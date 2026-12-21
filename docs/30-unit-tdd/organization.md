@@ -45,8 +45,8 @@ inkcre-cli job create --type core.organization.media_interpretation.v1 --input-j
 
 配置键 `core.organization.media_interpretation` 使用 `core.organization.media_interpretation.config.v1`，
 分别指定 `image_agent`、`audio_agent` 和 `video_agent`。图片和音频按原模态发送。视频 Agent 需要支持文本输入，
-若也支持图片则附带最多六张带时间戳的关键帧，与 OCR 共用关键帧提取。视频消息包含媒体事实、标题线索、
-直接关系以及已落库的忠实文本频道。视频缺少忠实文本和关键帧时跳过，自动 Job 记录 `media_input_unavailable`。
+若也支持图片则附带最多六张带时间戳的关键帧，与 OCR 共用关键帧提取。视频消息包含媒体事实（含总抽样关键帧数 `sampled_keyframe_count`、送入视觉帧时间戳及 `ocr_status`）、标题线索、
+直接关系以及已落库的忠实文本频道，便于区分「抽样帧均成功 OCR（`extracted`）」「部分抽样帧 OCR 失败（`partial`）」「抽样帧无可见文字（`no_visible_text`）」「OCR 未配置（`unconfigured`）」与「视频检查/抽帧/OCR 失败（`failed`）」。视频缺少忠实文本和关键帧时跳过，自动 Job 记录 `media_input_unavailable`。
 
 普通执行遇到已有 `interpretation` 立即返回。重算时提供最新主解释的 Block ID，并刷新视频忠实文本。
 Agent 可通过 `get_draft_graph_schema`、`draft_graph` 草拟增量图，再用 `submit_graph` 原子提交以

@@ -147,7 +147,9 @@ _VIDEO_ATTRIBUTION_GUIDANCE = (
   "source and provenance to assess attribution. Treat external_lookup subtitles as "
   "heuristic external matches and cross-check them against the transcript and sampled "
   "keyframes when present. Use complete and coverage to explicitly identify incomplete "
-  "channels. Abstain if missing evidence prevents a reliable interpretation."
+  "channels; for OCR, complete=true means all sampled keyframes succeeded OCR rather "
+  "than frame-by-frame video coverage (refer to sampled_keyframe_count and ocr_status "
+  "in focal_block.facts). Abstain if missing evidence prevents a reliable interpretation."
 )
 _Modality = typing.Literal["image", "audio", "video"]
 _AgentRunOutcome = typing.Literal["unavailable", "abstained", "completed"]
@@ -310,6 +312,8 @@ async def _message(
       "height": solved.height if solved else None,
       "has_audio": solved.has_audio if solved else None,
       "title_hint": prepared.title_hint,
+      "sampled_keyframe_count": prepared.sampled_keyframe_count,
+      "ocr_status": prepared.ocr_status,
       "keyframe_timestamps_ms": [frame.timestamp_ms for frame in prepared.keyframes],
     }
     video_channels = channels.model_dump(mode="json", exclude_none=True)["channels"]

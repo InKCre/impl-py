@@ -164,6 +164,8 @@ def test_video_uses_text_and_optional_frames_on_recompute(
       None,
       "Clip from Resolver",
       (VideoKeyframe(1000, b"frame", "image/jpeg"),) if include_keyframes else (),
+      sampled_keyframe_count=8,
+      ocr_status="extracted",
     )
 
   async def run_agent(agent, message):
@@ -245,6 +247,8 @@ def test_video_uses_text_and_optional_frames_on_recompute(
   payload = json.loads(text.text)
   assert payload["previous_interpretation_block_id"] == 3
   assert payload["focal_block"]["facts"]["title_hint"] == "Clip from Resolver"
+  assert payload["focal_block"]["facts"]["sampled_keyframe_count"] == 8
+  assert payload["focal_block"]["facts"]["ocr_status"] == "extracted"
   assert payload["direct_relations"][1]["other_block"]["label"] == "text <Collection>"
   subtitle, transcript, on_screen = payload["faithful_text_channels"]
   assert subtitle == {
