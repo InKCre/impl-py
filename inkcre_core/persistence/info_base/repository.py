@@ -329,6 +329,18 @@ def _has_outgoing(
   return sqlalchemy.exists(statement)
 
 
+def _has_active_outgoing_prefix(
+  prefix: str, *, target: BlockID
+) -> sqlalchemy.ColumnElement[bool]:
+  statement = sqlmodel.select(RelationModel.id).where(
+    RelationModel.from_ == BlockModel.id,
+    RelationModel.to_ == target,
+    sqlmodel.col(RelationModel.content).startswith(prefix, autoescape=True),
+    sqlmodel.col(RelationModel.updated_at) >= sqlmodel.col(BlockModel.updated_at),
+  )
+  return sqlalchemy.exists(statement)
+
+
 class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
     """Insert producer fields and load database identities in one flush."""
@@ -667,19 +679,23 @@ class BlockRepository(Repository):
     statement = sqlmodel.select(BlockModel).where(key.in_(candidates)).order_by(key)
     return tuple(await self._session.scalars(statement))
 
-  async def without_outgoing_relation(
+  async def without_outgoing_relation(  # noqa: PLR0913
     self,
     resolvers: typing.Collection[str],
     content: str,
     *,
     limit: int | None,
     prefer_outgoing_to: tuple[str, BlockID] | None = None,
+    exclude_outgoing_prefix_to: tuple[str, BlockID] | None = None,
     after_block: BlockID | None = None,
   ) -> tuple[BlockModel, ...]:
     key = sqlmodel.col(BlockModel.id)
     statement = sqlmodel.select(BlockModel).where(
       sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
     )
+    if exclude_outgoing_prefix_to is not None:
+      prefix, target = exclude_outgoing_prefix_to
+      statement = statement.where(~_has_active_outgoing_prefix(prefix, target=target))
     if after_block is not None:
       statement = statement.where(key > after_block)
     if prefer_outgoing_to is not None:
@@ -748,6 +764,15 @@ class RelationRepository(Repository):
           sqlmodel.col(RelationModel.id).in_(tuple(relation_ids))
         )
       )
+
+  async def delete_outgoing_prefix(self, from_: BlockID, to_: BlockID, prefix: str) -> None:
+    await self._session.execute(
+      sqlalchemy.delete(RelationModel).where(
+        sqlmodel.col(RelationModel.from_) == from_,
+        sqlmodel.col(RelationModel.to_) == to_,
+        sqlmodel.col(RelationModel.content).startswith(prefix, autoescape=True),
+      )
+    )
 
   async def find_json_field_many(
     self, content_prefix: str, field: str, values: typing.Collection[str]

@@ -551,6 +551,141 @@ def test_media_job_scan_advances_past_failed_first_batch(
     _reset_runtime_rows()
 
 
+def test_automatic_media_job_defers_permanent_and_abstained_items(
+  async_runner, job_execution, monkeypatch
+):
+  _reset_runtime_rows()
+  register_core_resolvers()
+  url = URL("https://media.invalid/item")
+  request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+  with TestSession() as db, db.begin():
+    dead_404, transient_503, abstained_video, ok_image = seed_blocks(
+      [
+        BlockForm(resolver="core.image.v1", content="dead"),
+        BlockForm(resolver="core.image.v1", content="transient"),
+        BlockForm(resolver="core.video.v1", content="abstained"),
+        BlockForm(resolver="core.image.v1", content="ok"),
+      ],
+      db,
+    )
+    (interp_ok, interp_retried) = seed_blocks(
+      [
+        BlockForm(resolver="core.text.v1", content="ok interpretation"),
+        BlockForm(resolver="core.text.v1", content="retried interpretation"),
+      ],
+      db,
+    )
+  assert (
+    dead_404.id is not None
+    and transient_503.id is not None
+    and abstained_video.id is not None
+    and ok_image.id is not None
+    and interp_ok.id is not None
+    and interp_retried.id is not None
+  )
+
+  async def config():
+    return MediaInterpretationConfig(image_agent=5, audio_agent=6, video_agent=7)
+
+  async def can_execute(agent, modality):
+    return (agent, modality) in {(5, "image"), (7, "video")}
+
+  succeed_abstained = False
+  attempts: list[int] = []
+
+  async def run_agent(block, agent, *, recompute=False, previous=None):
+    del agent, recompute, previous
+    assert block.id is not None
+    attempts.append(block.id)
+    if block.id == dead_404.id:
+      raise aiohttp.ClientResponseError(request, (), status=404)
+    if block.id == transient_503.id:
+      raise aiohttp.ClientResponseError(request, (), status=503)
+    if block.id == abstained_video.id:
+      if not succeed_abstained:
+        return "abstained"
+      async with graph_uow() as uow:
+        await uow.relations.create_many(
+          [
+            RelationCreateForm(
+              from_=abstained_video.id, to_=interp_retried.id, content="interpretation"
+            )
+          ]
+        )
+      return "completed"
+    async with graph_uow() as uow:
+      await uow.relations.create_many(
+        [RelationCreateForm(from_=ok_image.id, to_=interp_ok.id, content="interpretation")]
+      )
+    return "completed"
+
+  monkeypatch.setattr(media_interpretation, "_config", config)
+  monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
+  monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
+
+  async def run_job(parameters: dict) -> dict:
+    job = await JobManager.create(MEDIA_INTERPRETATION_JOB_TYPE, parameters)
+    assert job.id is not None and await JobManager.run(job.id)
+    with TestSession() as db:
+      persisted = db.get(JobModel, job.id)
+      assert persisted is not None and persisted.status == JobStatus.FINISHED
+      return persisted.state
+
+  try:
+    async_runner.run(JobManager.sync_job_types())
+    first = async_runner.run(run_job({}))
+    assert first["selected"] == 4
+    assert first["interpreted"] == 1
+    assert first["failed"] == 2
+    assert first["no_output"] == 1
+
+    # Internal deferral edges are hidden from Agent relation context.
+    ctx = async_runner.run(media_interpretation._relation_context(abstained_video.id))
+    assert not any(
+      item["property"].startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
+      for item in ctx
+    )
+
+    # Second default run skips 404 and abstained, retrying only transient 503.
+    attempts.clear()
+    second = async_runner.run(run_job({}))
+    assert second["selected"] == 1 and second["failed"] == 1
+    assert attempts == [transient_503.id]
+
+    # Re-marking candidate clears deferral and re-selects abstained_video.
+    async_runner.run(
+      MediaInterpretationBehaviorResolver.record_candidate(abstained_video.id)
+    )
+    candidate_ids = [b.id for b in async_runner.run(media_interpretation._candidates(None))]
+    assert abstained_video.id in candidate_ids and dead_404.id not in candidate_ids
+
+    # Updating dead_404's block timestamp invalidates its deferral automatically.
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        sqlalchemy.text(
+          "UPDATE inkcre.blocks SET updated_at = updated_at + INTERVAL '5 seconds' "
+          "WHERE id = :id"
+        ),
+        {"id": dead_404.id},
+      )
+    refreshed_ids = [b.id for b in async_runner.run(media_interpretation._candidates(None))]
+    assert dead_404.id in refreshed_ids
+
+    # Explicit retry_deferred includes deferred items; succeeding clears deferral.
+    succeed_abstained = True
+    attempts.clear()
+    retried = async_runner.run(run_job({"retry_deferred": True}))
+    assert abstained_video.id in attempts
+    assert retried["interpreted"] == 1
+    assert _related(abstained_video.id, "interpretation")
+    assert not any(
+      edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
+      for edge in read_relations(abstained_video.id, include_in=False)
+    )
+  finally:
+    _reset_runtime_rows()
+
+
 @pytest.fixture
 def image_for_extraction(async_runner, semantic_content_assets):
   _reset_runtime_rows()
