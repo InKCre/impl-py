@@ -172,7 +172,7 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       )
     )
 
-    async def embed(_cls, model, inputs, dimensions):
+    async def embed(_cls, model, inputs, dimensions, *, records=None):
       assert dimensions == 3
       return tuple(_vector(text) for text in inputs)
 

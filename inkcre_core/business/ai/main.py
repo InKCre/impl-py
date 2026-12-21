@@ -7,7 +7,7 @@ import pydantic
 from opentelemetry.trace import SpanKind
 
 from inkcre_core.libs.obsrv.telemetry import operation
-from inkcre_core.persistence.ai.uow import ai_uow
+from inkcre_core.persistence.ai.uow import ai_read_uow, ai_uow
 from inkcre_core.schemas.ai import (
   AICapabilityType,
   AIDialectID,
@@ -118,9 +118,8 @@ class AIManager:
 
   @classmethod
   async def _load_target_async(cls, model_id: AIModelID) -> _ExecutionTarget:
-    async with ai_uow() as models:
-      model = await models.get_model(model_id)
-      provider = None if model is None else await models.get_provider(model.provider)
+    async with ai_read_uow() as models:
+      model, provider = await models.execution_records(model_id)
     return cls._execution_target(model_id, model, provider)
 
   @classmethod
@@ -237,6 +236,8 @@ class AIManager:
     model: AIModelID,
     inputs: Sequence[str],
     dimensions: int,
+    *,
+    records: tuple[AIModelModel | None, AIProviderModel | None] | None = None,
   ) -> tuple[Vector, ...]:
     """Embed one ordered non-empty text batch through the selected model."""
     with operation(
@@ -254,7 +255,11 @@ class AIManager:
         raise ValueError("embedding inputs must not be empty")
       if dimensions <= 0:
         raise ValueError("embedding dimensions must be positive")
-      target = await cls._load_target_async(model)
+      target = (
+        await cls._load_target_async(model)
+        if records is None
+        else cls._execution_target(model, *records)
+      )
       span.set_attributes(
         model_attributes(
           target.model.native_model_id, target.provider.dialect, target.model.provider

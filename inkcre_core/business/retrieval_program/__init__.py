@@ -10,6 +10,7 @@ import os
 import re
 from typing import Any
 from uuid import UUID, uuid4
+import zlib
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_monty import (
@@ -29,6 +30,7 @@ from pydantic_monty import (
 )
 
 from inkcre_core.persistence.retrieval_program.repository import session_uow
+from inkcre_core.persistence.uow import statement_scope
 from inkcre_core.schemas.retrieval import RetrievalItem
 from inkcre_core.schemas.retrieval_program import (
   ProgramDiagnostic,
@@ -48,6 +50,7 @@ STUB = script_api()
 REQUEST_SECONDS = 15.0
 SESSION_TTL = timedelta(hours=1)
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
 MAX_OUTPUT_BYTES = 256 * 1024
 LIMITS: ResourceLimits = {
   "max_memory": 8 * 1024 * 1024,
@@ -192,10 +195,17 @@ async def _run(
         await _feed(session, PRELUDE, bindings, internal=True)
       else:
         try:
+          if snapshot.startswith(COMPRESSED_SNAPSHOT):
+            decompressor = zlib.decompressobj()
+            snapshot = decompressor.decompress(
+              snapshot[len(COMPRESSED_SNAPSHOT) :], MAX_SNAPSHOT_BYTES + 1
+            )
+            if len(snapshot) > MAX_SNAPSHOT_BYTES or not decompressor.eof:
+              raise _expired()
           await session.load_session(snapshot)
         except MontyCrashedError:
           raise
-        except MontyError as error:
+        except (MontyError, zlib.error) as error:
           raise _expired() from error
       result = await _feed(session, request.script, bindings, inputs={"_live_queries": []})
       if _is_class(result, "Query"):
@@ -215,7 +225,11 @@ async def _run(
     await host.close()
   async with session_uow() as repo:
     await repo.save(
-      output.session, blob, host.dump_projections(), MONTY_VERSION, SESSION_TTL
+      output.session,
+      COMPRESSED_SNAPSHOT + zlib.compress(blob, 1),
+      host.dump_projections(),
+      MONTY_VERSION,
+      SESSION_TTL,
     )
   return output
 
@@ -237,7 +251,7 @@ async def run_retrieval_program(
   pool: RetrievalPool = POOL,
 ) -> RetrievalProgramResult:
   try:
-    async with asyncio.timeout(REQUEST_SECONDS):
+    async with asyncio.timeout(REQUEST_SECONDS), statement_scope():
       return await _run(request, pool)
   except ProgramError:
     raise

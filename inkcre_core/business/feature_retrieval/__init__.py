@@ -36,7 +36,9 @@ async def read_label(block: BlockModel) -> str | None:
     return None
 
 
-async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
+async def _lexical(
+  request: FeatureQuery, blocks: dict[int, BlockModel] | None
+) -> list[RetrievalItem]:
   result = await LexicalRetrievalManager.retrieve_targets(
     request.query,
     request.limit,
@@ -45,6 +47,10 @@ async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
     matches_limit=request.matches_limit,
     rank_evidence=True,
   )
+  if blocks is not None:
+    for group in result.groups:
+      if group.block.id is not None:
+        blocks[group.block.id] = group.block
   return [
     RetrievalItem(
       entity=f"block:{group.block.id}",
@@ -70,7 +76,9 @@ async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
   ]
 
 
-async def _semantic(request: FeatureQuery) -> list[RetrievalItem]:
+async def _semantic(
+  request: FeatureQuery, blocks: dict[int, BlockModel] | None
+) -> list[RetrievalItem]:
   result = await SemanticRetrievalManager.retrieve_local(
     request.query,
     request.profile,
@@ -79,6 +87,8 @@ async def _semantic(request: FeatureQuery) -> list[RetrievalItem]:
   items = []
   for rank, match in enumerate(result.matches, 1):
     if match.type == "block":
+      if blocks is not None and match.entity.id is not None:
+        blocks[match.entity.id] = match.entity
       label = await read_label(match.entity) or f"block:{match.entity.id}"
     else:
       relation = match.entity
@@ -103,10 +113,13 @@ class FeatureResult(RetrievalResult):
   empty_lexical: bool = Field(exclude=True)
 
 
-async def retrieve_features(request: FeatureQuery) -> FeatureResult:
+async def retrieve_features(
+  request: FeatureQuery, *, blocks: dict[int, BlockModel] | None = None
+) -> FeatureResult:
   async def run(feature: FeatureName) -> list[RetrievalItem] | FeatureError:
     try:
-      return await (_lexical(request) if feature == "lexical" else _semantic(request))
+      retrieve = _lexical if feature == "lexical" else _semantic
+      return await retrieve(request, blocks)
     except Exception as error:
       if isinstance(
         error, (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError)

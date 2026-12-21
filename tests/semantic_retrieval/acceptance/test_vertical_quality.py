@@ -776,7 +776,7 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
   agent_id: int | None = None
   rumination_backup = async_runner.run(DeploymentConfigService.read(RUMINATION_CONFIG_KEY))
 
-  async def embed(_cls, _model, inputs, dimensions):
+  async def embed(_cls, _model, inputs, dimensions, *, records=None):
     assert dimensions == 5
     return tuple(_deterministic_vector(text) for text in inputs)
 

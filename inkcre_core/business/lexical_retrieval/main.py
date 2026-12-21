@@ -15,7 +15,7 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
-from inkcre_core.persistence.lexical_retrieval.uow import lexical_uow
+from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
@@ -140,7 +140,7 @@ class LexicalRetrievalManager:
     cls, query: str, limit: int, filters: BlockQueryFilters | None
   ) -> LexicalRetrievalResult:
     normalized = query.strip()
-    async with lexical_uow() as repository:
+    async with lexical_read_uow() as repository:
       rows = await repository.search(normalized, limit, filters)
 
     return LexicalRetrievalResult(
@@ -202,7 +202,7 @@ class LexicalRetrievalManager:
       if reader.lexical_parts
     }
     normalized = query.strip()
-    async with lexical_uow() as repository:
+    async with lexical_read_uow() as repository:
       rows = await repository.targets(
         normalized,
         limit,

@@ -6,7 +6,7 @@ from sqlalchemy import ColumnElement, and_, or_, select
 from sqlmodel import col
 
 from inkcre_core.persistence.repository import Repository
-from inkcre_core.persistence.uow import unit_of_work
+from inkcre_core.persistence.uow import statement_unit_of_work
 from inkcre_core.schemas.info_base.block import BlockModel
 
 COMPARISONS = {
@@ -61,4 +61,4 @@ class ScanRepository(Repository):
     }
 
 
-scan_uow = unit_of_work(ScanRepository)
+scan_uow = statement_unit_of_work(ScanRepository)

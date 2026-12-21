@@ -4,7 +4,10 @@ import dataclasses
 import pydantic
 
 from inkcre_core.utils.pagination import name_page
-from inkcre_core.persistence.deployment_config.uow import configuration_transaction
+from inkcre_core.persistence.deployment_config.uow import (
+  configuration_read,
+  configuration_transaction,
+)
 from inkcre_core.configuration import ConfigContract, PERSIST_CONFIG_SECRETS
 from inkcre_core.schemas.deployment_config import (
   DeploymentConfigKey,
@@ -72,7 +75,7 @@ class DeploymentConfigManager:
       ) from error
 
   @classmethod
-  def _restore_record(
+  def restore_record(
     cls,
     record: DeploymentConfigModel,
   ) -> pydantic.BaseModel:
@@ -119,9 +122,9 @@ class DeploymentConfigService:
 
   @staticmethod
   async def get(key: DeploymentConfigKey) -> pydantic.BaseModel | None:
-    async with configuration_transaction() as configs:
+    async with configuration_read() as configs:
       record = await configs.get(key)
-      return None if record is None else DeploymentConfigManager._restore_record(record)
+      return None if record is None else DeploymentConfigManager.restore_record(record)
 
   @staticmethod
   async def read(key: DeploymentConfigKey) -> DeploymentConfigView | None:

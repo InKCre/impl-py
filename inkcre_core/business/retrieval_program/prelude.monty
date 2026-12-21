@@ -173,6 +173,14 @@ def _execute(op, args):
     return _host_top([hit._row() for hit in fetch(query)], count)
   if op == "fuse":
     left, right = args
+    if (
+      left._op == "feature" and right._op == "feature"
+      and left._hits is None and right._hits is None
+      and left._args[0] != right._args[0]
+    ):
+      left_rows, right_rows = _host_feature_pair(left._args, right._args)
+      left._hits = [Hit(row) for row in left_rows]
+      right._hits = [Hit(row) for row in right_rows]
     return _host_fuse([hit._row() for hit in fetch(left)], [hit._row() for hit in fetch(right)])
   if op == "expand":
     query, via = args

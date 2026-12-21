@@ -8,7 +8,7 @@ from typing import Literal
 
 from inkcre_core.business.info_base.services import get_entity_records
 from inkcre_core.business.retrieval import MAX_GRAPH_REASONS, completed, ranked, split_ref
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.retrieval import (
   Reason,
@@ -63,7 +63,7 @@ async def _edges(
 ) -> tuple[list[tuple[int, list[Edge]]], bool]:
   if not nodes:
     return [], False
-  async with graph_uow() as uow:
+  async with graph_read_uow() as uow:
     relations = await uow.relations.read_incident_edges(
       nodes,
       direction=step.direction,

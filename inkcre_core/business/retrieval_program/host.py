@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 import json
@@ -24,6 +25,7 @@ from inkcre_core.business.retrieval import fuse, ranked, split_ref
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.persistence.retrieval_program.scan import COMPARISONS, scan_uow
+from inkcre_core.persistence.uow import statement_scope
 from inkcre_core.schemas.ai import (
   NamedToolChoice,
   SystemMessage,
@@ -143,6 +145,7 @@ class RetrievalHost:
   def bindings(self) -> dict[str, Callable]:
     return {
       "_host_feature": self.feature,
+      "_host_feature_pair": self.feature_pair,
       "_host_scan": self.scan,
       "_host_where": self.where,
       "_host_top": self.top,
@@ -199,11 +202,36 @@ class RetrievalHost:
         features=(kind,),
         limit=50,
         matches_limit=_count(matches_limit, 50),
-      )
+      ),
+      blocks=self.blocks,
     )
     if result.errors:
       raise ValueError(result.errors[0].message)
     return await self._pack(result.items)
+
+  async def feature_pair(
+    self, left: tuple[FeatureName, str, int], right: tuple[FeatureName, str, int]
+  ) -> tuple[list[HitRow], list[HitRow]]:
+    # The two feature leaves are independent. A second scope keeps their statements
+    # from serializing on the request's connection while the model is in flight.
+    async def separate_scope(args: tuple[FeatureName, str, int]) -> list[HitRow]:
+      async with statement_scope():
+        return await self.feature(*args)
+
+    if left[0] == "lexical":
+      first, second = await asyncio.gather(
+        self.feature(*right), separate_scope(left), return_exceptions=True
+      )
+      first, second = second, first
+    else:
+      first, second = await asyncio.gather(
+        self.feature(*left), separate_scope(right), return_exceptions=True
+      )
+    if isinstance(first, BaseException):
+      raise first
+    if isinstance(second, BaseException):
+      raise second
+    return first, second
 
   async def scan(self, tree: Condition, limit: int) -> list[HitRow]:
     async with scan_uow() as repository:
@@ -221,8 +249,17 @@ class RetrievalHost:
   async def where(self, rows: list[HitRow], tree: Condition) -> list[HitRow]:
     refs = {row[0]: split_ref(row[0]) for row in rows}
     ids = [identity for kind, identity in refs.values() if kind == "block"]
-    async with scan_uow() as repository:
-      matches = await repository.matching_ids(tree, ids)
+    if tree[:2] == ("eq", "block.resolver"):
+      await self._load(set(ids))
+      value = str(tree[2])
+      matches = {
+        identity
+        for identity in ids
+        if (block := self.blocks.get(identity)) is not None and block.resolver == value
+      }
+    else:
+      async with scan_uow() as repository:
+        matches = await repository.matching_ids(tree, ids)
     return [
       row for row in rows if refs[row[0]][0] == "block" and refs[row[0]][1] in matches
     ]

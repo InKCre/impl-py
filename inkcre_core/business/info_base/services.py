@@ -6,7 +6,7 @@ from inkcre_core.schemas.info_base.block import BlockModel, BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel, RelationID
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.repository import BlockRepository, RelationRepository
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_read_uow, graph_uow
 
 
 def _graph_method[R, T, **P](
@@ -108,7 +108,7 @@ async def get_entity_records(
   block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
 ) -> tuple[dict[BlockID, BlockModel], dict[RelationID, RelationModel]]:
   """Read both entity kinds in one short scope before any content hydration."""
-  async with graph_uow() as uow:
+  async with graph_read_uow() as uow:
     blocks = await uow.blocks.get_many(block_ids)
     relations = await uow.relations.get_many(relation_ids)
   return (
