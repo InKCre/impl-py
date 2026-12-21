@@ -101,7 +101,9 @@ class VideoFaithfulTextIndex(pydantic.BaseModel):
   channels: tuple[VideoTextChannel, ...]
 
 
-VideoOCRStatus = Literal["extracted", "no_visible_text", "unconfigured", "failed", "reused"]
+VideoOCRStatus = Literal[
+  "extracted", "partial", "no_visible_text", "unconfigured", "failed", "reused"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,8 +444,11 @@ class VideoResolver(
       with video_faithful.channel_attempt(self.block_id, "video_inspection"):
         solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
 
-    frames = ()
-    if solved is not None:
+    frames: tuple[VideoKeyframe, ...] = ()
+    if solved is None:
+      if ocr_model is not None:
+        ocr_status = "failed"
+    else:
       if needs_media_subtitle and (
         subtitle := await video_faithful.media_subtitles(
           self.block_id,
@@ -460,19 +465,25 @@ class VideoResolver(
         await save_extraction(
           "transcript", await video_faithful.transcribe(self.block_id, solved, model)
         )
+      keyframes_failed = False
       if include_keyframes or ocr_model is not None:
-        frames = await video_faithful.keyframes(self.block_id, solved)
+        extracted_frames = await video_faithful.keyframes(self.block_id, solved)
+        if extracted_frames is None:
+          keyframes_failed = True
+          frames = ()
+        else:
+          frames = extracted_frames
       if ocr_model is not None and frames:
         outcome = await video_faithful.recognize_text(self.block_id, frames, ocr_model)
         await save_extraction("text", outcome)
         if outcome.text.strip():
-          ocr_status = "extracted"
+          ocr_status = "partial" if outcome.failed_units else "extracted"
         elif outcome.failed_units:
           ocr_status = "failed"
         else:
           ocr_status = "no_visible_text"
-      elif ocr_model is not None and not frames:
-        ocr_status = "no_visible_text"
+      elif ocr_model is not None:
+        ocr_status = "failed" if keyframes_failed else "no_visible_text"
 
     if saved:
       candidates_by_role, _ = await self._read_faithful_children()

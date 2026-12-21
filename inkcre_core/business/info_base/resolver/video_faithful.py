@@ -297,13 +297,13 @@ async def transcribe(
 
 async def keyframes(
   block_id: BlockID, solved: VideoSolvedContent
-) -> tuple[VideoKeyframe, ...]:
+) -> tuple[VideoKeyframe, ...] | None:
   with channel_attempt(block_id, "keyframes"):
     frames = await asyncio.to_thread(extract_keyframes, solved.content)
     if not frames:
       warn_channel(block_id, "keyframes", "no_frames")
     return frames
-  return ()
+  return None
 
 
 async def can_recognize_text(block_id: BlockID, model: int) -> bool:

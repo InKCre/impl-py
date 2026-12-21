@@ -896,6 +896,7 @@ def test_generic_file_label_is_not_used_as_title_hint(scene, async_runner):
     (None, (), "unconfigured"),
     (20, ("", ""), "no_visible_text"),
     (20, ("Detected title", ""), "extracted"),
+    (20, ("Detected title", RuntimeError("boom")), "partial"),
     (20, (RuntimeError("boom"), RuntimeError("boom")), "failed"),
   ],
 )
@@ -928,3 +929,30 @@ def test_prepare_for_interpretation_reports_sampling_and_ocr_status(  # noqa: PL
       assert reused.ocr_status == "reused"
 
   async_runner.run(verify())
+
+
+def test_prepare_reports_failed_ocr_status_when_inspection_or_keyframes_fail(
+  scene, async_runner, monkeypatch
+):
+  scene.config = VideoResolverConfig(text_model=20)
+  scene.seed_child("subtitle", "[00:01] Fallback subtitle")
+
+  async def fail_keyframes(_block_id, _solved):
+    return None
+
+  monkeypatch.setattr(video_faithful, "keyframes", fail_keyframes)
+  prepared_kf_fail = async_runner.run(
+    scene.resolver.prepare_for_interpretation(include_keyframes=True)
+  )
+  assert prepared_kf_fail.sampled_keyframe_count == 0
+  assert prepared_kf_fail.ocr_status == "failed"
+
+  async def fail_solve(*_args, **_kwargs):
+    raise RuntimeError("storage unavailable")
+
+  monkeypatch.setattr(scene.resolver, "get_solved_content", fail_solve)
+  prepared_solve_fail = async_runner.run(
+    scene.resolver.prepare_for_interpretation(include_keyframes=True)
+  )
+  assert prepared_solve_fail.sampled_keyframe_count == 0
+  assert prepared_solve_fail.ocr_status == "failed"
