@@ -15,7 +15,7 @@ PEER_INBOUND = PeerHTTPInbound(
 _MAX_BYTES = 256 * 1024
 
 
-@ROUTER.post("/observability")
+@ROUTER.post(PEER_INBOUND.path)
 async def observability(request: fastapi.Request):
   runtime = current_observability()
   if runtime is None:

@@ -1,12 +1,45 @@
+from collections.abc import Generator
+from contextlib import contextmanager
 import typing
 
 import fastapi
 
-from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer import (
+  CapabilityDelegationUnavailable,
+  PeerManager,
+  PeerProtocolError,
+)
+from inkcre_core.business.peer.delegation import ERROR_HEADER, PeerCall
 from inkcre_core.schemas.peer import PeerRef
 
 
 ROUTER = fastapi.APIRouter(prefix="/peers", tags=["peer"])
+
+
+@contextmanager
+def peer_errors(call: PeerCall, target: PeerRef | None = None) -> Generator[None]:
+  try:
+    yield
+  except CapabilityDelegationUnavailable as error:
+    if target is None:
+      raise
+    raise fastapi.HTTPException(
+      503, f"Peer {target} is unavailable for {call.name.lower()}"
+    ) from error
+  except PeerProtocolError as error:
+    if target is None:
+      raise
+    raise fastapi.HTTPException(
+      502, f"Could not confirm the {call.name.lower()} result on Peer {target}"
+    ) from error
+  except call.error as error:
+    raise fastapi.HTTPException(502, str(error)) from error
+  except RuntimeError as error:
+    declared = call.failures.get(type(error))
+    if declared is None:
+      raise
+    status, code = declared
+    raise fastapi.HTTPException(status, str(error), headers={ERROR_HEADER: code}) from error
 
 
 @ROUTER.get("")

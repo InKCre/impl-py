@@ -2,9 +2,7 @@ import json
 import logging
 import typing
 
-
 import aiohttp
-import pydantic
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.agent import AgentManager, Thread, TurnTermination
@@ -18,6 +16,7 @@ from inkcre_core.business.info_base.resolver.image import ImageSolvedContent
 from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.business.info_base.resolver.video import VideoResolver
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import (
   AssistantMessage,
@@ -27,7 +26,6 @@ from inkcre_core.schemas.ai import (
   ToolResultMessage,
   UserContentPart,
   UserMessage,
-  JSONValue,
 )
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
 from inkcre_core.schemas.organization import (
@@ -39,7 +37,7 @@ from inkcre_core.schemas.organization import (
 
 
 from inkcre_core.schemas.organization_behavior import CandidateWriteResult
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 
 from ._shared import (
   CANDIDATE_RELATION,
@@ -50,6 +48,7 @@ from ._shared import (
   record_candidate,
 )
 from .contracts import (
+  ORGANIZATION_ERRORS,
   OrganizationAgentNotFoundError,
   OrganizationBlockNotFoundError,
   OrganizationBudgetExceededError,
@@ -428,6 +427,13 @@ async def _run_agent(
 class MediaInterpretationBehaviorResolver(
   Resolver[str, str], rso_type=MEDIA_INTERPRETATION_BEHAVIOR
 ):
+  peer_call = PeerCall(
+    MEDIA_INTERPRETATION_CAPABILITY,
+    "Media interpretation",
+    OrganizationDelegationError,
+    failures=ORGANIZATION_ERRORS,
+  )
+
   organization_description = "Interpret image, audio, or video content into a useful graph."
 
   async def get_text(
@@ -476,24 +482,7 @@ class MediaInterpretationBehaviorResolver(
       await cls.interpret_local(request.block, recompute=request.recompute)
       return
 
-    payload = PeerProtocolRequest(
-      body=typing.cast(JSONValue, request.model_dump(mode="json"))
-    )
-    result = await PeerManager.delegate(
-      MEDIA_INTERPRETATION_CAPABILITY,
-      typing.cast(JSONValue, payload.model_dump(mode="json", exclude_unset=True)),
-      route_to_peer=route_to_peer,
-    )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-    except pydantic.ValidationError as error:
-      raise OrganizationDelegationError(
-        "Media interpretation Peer returned an invalid response"
-      ) from error
-    if response.status != 204 or "body" in response.model_fields_set:
-      raise OrganizationDelegationError(
-        f"Media interpretation Peer returned HTTP {response.status}"
-      )
+    await cls.peer_call.empty(route_to_peer, request.model_dump(mode="json"))
 
   @classmethod
   async def interpret_local(cls, block_id: BlockID, *, recompute: bool = False) -> None:

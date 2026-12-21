@@ -19,6 +19,7 @@ import pydantic
 from packaging.utils import canonicalize_name
 
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.context import current_core
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import JSONValue
@@ -33,7 +34,7 @@ from inkcre_core.schemas.extension import (
   SelectExtensionCommand,
   UnselectExtensionCommand,
 )
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerProtocolResponse, PeerRef
 from app.settings import settings
 from app.version import CORE_VERSION
 from app.runtime import request_process_restart
@@ -114,6 +115,13 @@ class ExtensionDelegationError(RuntimeError):
     super().__init__(detail)
     self.detail = detail
     self.status_code = status_code
+
+
+def _management_error(response: PeerProtocolResponse) -> ExtensionDelegationError | None:
+  match response.status, response.body:
+    case (404 | 409 | 422) as status, {"detail": detail}:
+      return ExtensionDelegationError(detail, status_code=status)
+  return None
 
 
 class _BoundConfig:
@@ -224,6 +232,13 @@ type Operation = typing.Literal["downloading", "applying", "restarting"] | Failu
 
 class ExtensionHost:
   """Core’s Python-only runtime over shared identities and Peer selections."""
+
+  peer_call = PeerCall(
+    EXTENSION_MANAGEMENT_CAPABILITY,
+    "Extension management",
+    ExtensionDelegationError,
+    decode_error=_management_error,
+  )
 
   def __init__(
     self,
@@ -361,29 +376,11 @@ class ExtensionHost:
   ) -> ExtensionPeerStatus:
     if route_to_peer == PeerManager.get_current_peer_ref():
       return await self.manage_local(command)
-    request = PeerProtocolRequest(body=command.model_dump(mode="json", exclude_unset=True))
-    result = await PeerManager.delegate(
-      EXTENSION_MANAGEMENT_CAPABILITY,
-      request.model_dump(mode="json", exclude_unset=True),
-      route_to_peer=route_to_peer,
+    return await self.peer_call.result(
+      route_to_peer,
+      command.model_dump(mode="json", exclude_unset=True),
+      ExtensionPeerStatus,
     )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-      if (
-        response.status in {404, 409, 422}
-        and isinstance(response.body, dict)
-        and "detail" in response.body
-      ):
-        raise ExtensionDelegationError(response.body["detail"], status_code=response.status)
-      if response.status != 200 or "body" not in response.model_fields_set:
-        raise ExtensionDelegationError(
-          f"Extension management Peer returned HTTP {response.status}"
-        )
-      return ExtensionPeerStatus.model_validate(response.body)
-    except pydantic.ValidationError as error:
-      raise ExtensionDelegationError(
-        "Extension management Peer returned an invalid response"
-      ) from error
 
   async def manage_local(self, command: ExtensionManagementCommand) -> ExtensionPeerStatus:
     peer_id = PeerManager.get_current_peer_ref()

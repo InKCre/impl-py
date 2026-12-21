@@ -1,5 +1,7 @@
 __all__ = [
   "Vector",
+  "BlockRow",
+  "RelationRow",
   "OutArcForm",
   "InArcForm",
   "StarsGraphForm",
@@ -15,10 +17,20 @@ import typing
 import pydantic
 import sqlmodel
 
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID
-from inkcre_core.schemas.info_base.relation import RelationForm
+from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
+from inkcre_core.schemas.info_base.relation import RelationForm, RelationModel
 
 
+def _nested_row[T: sqlmodel.SQLModel](model: type[T]) -> pydantic.BeforeValidator:
+  # Nested SQLModel table constructors skip field validation for dictionaries.
+  def parse(value: object) -> T:
+    return value if isinstance(value, model) else model.model_validate(value)
+
+  return pydantic.BeforeValidator(parse)
+
+
+BlockRow: typing.TypeAlias = typing.Annotated[BlockModel, _nested_row(BlockModel)]
+RelationRow: typing.TypeAlias = typing.Annotated[RelationModel, _nested_row(RelationModel)]
 Vector: typing.TypeAlias = tuple[float, ...]
 NegativeBlockID: typing.TypeAlias = typing.Annotated[int, pydantic.Field(lt=0)]
 NonZeroBlockID: typing.TypeAlias = int

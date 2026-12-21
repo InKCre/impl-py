@@ -410,7 +410,7 @@ def test_compact_targets_only_replace_evidence_blocks_with_references(async_runn
   import fastapi
   import httpx
 
-  from app.routes.lexical_retrieval import ROUTER
+  from app.routes.retrieval import ROUTER
   from tests.database import seed_relation
 
   _reset()

@@ -41,17 +41,15 @@ from app.routes.ai import ROUTER as ai_router
 from app.routes.entities import ROUTER as entities_router
 from app.routes.resolver import ROUTER as resolver_router
 from app.routes.graph_navigation import ROUTER as graph_navigation_router
-from app.routes.retrieval import ROUTER as retrieval_router
+from app.routes.retrieval import (
+  ROUTER as retrieval_router,
+  PEER_INBOUNDS as retrieval_peer_inbounds,
+)
 from app.routes.peer import ROUTER as peer_router
 from app.routes.deployment_config import ROUTER as deployment_config_router
 from app.routes.info_base import ROUTER as info_base_router
-from app.routes.lexical_retrieval import PEER_INBOUND as lexical_retrieval_peer_inbound
-from app.routes.lexical_retrieval import ROUTER as lexical_retrieval_router
-from app.routes.lexical_retrieval import TARGETS_INBOUND as lexical_targets_inbound
 from app.routes.organization import PEER_INBOUNDS as organization_peer_inbounds
 from app.routes.organization import ROUTER as organization_router
-from app.routes.semantic_retrieval import PEER_INBOUND as semantic_retrieval_peer_inbound
-from app.routes.semantic_retrieval import ROUTER as semantic_retrieval_router
 from app.routes.sink import ROUTER as sink_router
 from app.routes.telemetry import ROUTER as telemetry_router
 from app.routes.observability import (
@@ -135,13 +133,13 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("peer_registration"):
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
-    PeerManager.register_inbound(semantic_retrieval_peer_inbound)
-    PeerManager.register_inbound(lexical_retrieval_peer_inbound)
-    PeerManager.register_inbound(lexical_targets_inbound)
-    for inbound in organization_peer_inbounds:
+    for inbound in (
+      *retrieval_peer_inbounds,
+      *organization_peer_inbounds,
+      extension_peer_inbound,
+      observability_peer_inbound,
+    ):
       PeerManager.register_inbound(inbound)
-    PeerManager.register_inbound(extension_peer_inbound)
-    PeerManager.register_inbound(observability_peer_inbound)
 
   await initialize_telemetry()
 
@@ -423,8 +421,6 @@ core_router.include_router(peer_router)
 core_router.include_router(deployment_config_router)
 core_router.include_router(info_base_router)
 core_router.include_router(organization_router)
-core_router.include_router(semantic_retrieval_router)
-core_router.include_router(lexical_retrieval_router)
 core_router.include_router(sink_router)
 core_router.include_router(telemetry_router)
 core_router.include_router(observability_router)

@@ -12,7 +12,7 @@ from inkcre_core.database_contract.jobs import (
   LexicalMaintenanceOptions as LexicalMaintenanceOptions,
   LexicalMaintenanceJobParameters as LexicalMaintenanceJobParameters,
 )
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.main import BlockRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
 
@@ -133,7 +133,7 @@ class _LexicalMatch[T](pydantic.BaseModel):
     return value
 
 
-class LexicalRetrievalMatch(_LexicalMatch[BlockModel]):
+class LexicalRetrievalMatch(_LexicalMatch[BlockRow]):
   pass
 
 
@@ -157,7 +157,7 @@ class LexicalRetrievalResult(pydantic.BaseModel):
 class LexicalTarget(pydantic.BaseModel):
   """A full reading target with version-checked evidence, compact on request."""
 
-  block: BlockModel
+  block: BlockRow
   label: str
   matches: tuple[LexicalRetrievalMatch | LexicalMatchSummary, ...] = pydantic.Field(
     min_length=1

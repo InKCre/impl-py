@@ -3,44 +3,36 @@ __all__ = ["ROUTER"]
 import fastapi
 
 from inkcre_core.business.organization import (
-  RUMINATION_CAPABILITY,
-  MEDIA_INTERPRETATION_CAPABILITY,
   RuminationBehaviorResolver,
   MediaInterpretationBehaviorResolver,
 )
 from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.schemas.organization import RuminationRequest, MediaInterpretationRequest
 
+from .peer import peer_errors
+
 
 ROUTER = fastapi.APIRouter(tags=["organization"])
 PEER_INBOUND = PeerHTTPInbound(
-  capability=RUMINATION_CAPABILITY,
-  method="POST",
-  path="/organization/ruminate",
+  RuminationBehaviorResolver.peer_call.capability, "POST", "/organization/ruminate"
 )
-PEER_INBOUNDS = (
-  PEER_INBOUND,
-  PeerHTTPInbound(
-    capability=MEDIA_INTERPRETATION_CAPABILITY,
-    method="POST",
-    path="/organization/media-interpretation",
-  ),
-)
-
-
-@ROUTER.post(
-  "/organization/ruminate",
-  status_code=fastapi.status.HTTP_204_NO_CONTENT,
-)
-async def ruminate(body: RuminationRequest) -> None:
-  await RuminationBehaviorResolver.ruminate_local(body.block)
-
-
-@ROUTER.post(
+MEDIA = PeerHTTPInbound(
+  MediaInterpretationBehaviorResolver.peer_call.capability,
+  "POST",
   "/organization/media-interpretation",
-  status_code=fastapi.status.HTTP_204_NO_CONTENT,
 )
+PEER_INBOUNDS = (PEER_INBOUND, MEDIA)
+
+
+@ROUTER.post(PEER_INBOUND.path, status_code=204)
+async def ruminate(body: RuminationRequest) -> None:
+  with peer_errors(RuminationBehaviorResolver.peer_call):
+    await RuminationBehaviorResolver.ruminate_local(body.block)
+
+
+@ROUTER.post(MEDIA.path, status_code=204)
 async def interpret_media(body: MediaInterpretationRequest) -> None:
-  await MediaInterpretationBehaviorResolver.interpret_local(
-    body.block, recompute=body.recompute
-  )
+  with peer_errors(MediaInterpretationBehaviorResolver.peer_call):
+    await MediaInterpretationBehaviorResolver.interpret_local(
+      body.block, recompute=body.recompute
+    )

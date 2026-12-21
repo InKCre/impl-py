@@ -26,7 +26,6 @@ from .contracts import (
   CapabilityDelegationUnavailable,
   DuplicatePeerRegistrationError,
   PeerInbound,
-  PeerOutcomeUnknown,
   PeerOutboundFactory,
   PeerProtocolConfigurationError,
   PeerRequestNotExecuted,
@@ -243,8 +242,6 @@ class PeerManager:
         if route_to_peer is not None:
           break
         continue
-      except PeerOutcomeUnknown:
-        raise
     raise CapabilityDelegationUnavailable(
       f"No eligible Peer completed capability {capability!r}; attempted={attempted}"
     )

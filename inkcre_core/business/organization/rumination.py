@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import typing
 
-import pydantic
-
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import (
   Resolver,
@@ -12,12 +10,13 @@ from inkcre_core.business.info_base.resolver import (
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.schemas.ai import JSONValue, UserMessage
+from inkcre_core.schemas.ai import UserMessage
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization import RuminationConfig, RuminationRequest
 from inkcre_core.schemas.organization_behavior import CandidateWriteResult
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 
 from ._shared import (
   Neighborhood,
@@ -29,6 +28,7 @@ from ._shared import (
   select_seeds,
 )
 from .contracts import (
+  ORGANIZATION_ERRORS,
   OrganizationDelegationError,
   OrganizationExecutionError,
 )
@@ -49,6 +49,13 @@ class RuminationBehaviorResolver(
   Resolver[str, str],
   rso_type=RUMINATION_BEHAVIOR,
 ):
+  peer_call = PeerCall(
+    RUMINATION_CAPABILITY,
+    "Rumination",
+    OrganizationDelegationError,
+    failures=ORGANIZATION_ERRORS,
+  )
+
   organization_description = (
     "Open-ended reconsideration of one information Block that may add a useful graph."
   )
@@ -106,22 +113,7 @@ class RuminationBehaviorResolver(
       await cls.ruminate_local(request.block)
       return
 
-    payload = PeerProtocolRequest(
-      body=typing.cast(JSONValue, request.model_dump(mode="json"))
-    )
-    result = await PeerManager.delegate(
-      RUMINATION_CAPABILITY,
-      typing.cast(JSONValue, payload.model_dump(mode="json", exclude_unset=True)),
-      route_to_peer=route_to_peer,
-    )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-    except pydantic.ValidationError as error:
-      raise OrganizationDelegationError(
-        "Rumination Peer returned an invalid response"
-      ) from error
-    if response.status != 204 or "body" in response.model_fields_set:
-      raise OrganizationDelegationError(f"Rumination Peer returned HTTP {response.status}")
+    await cls.peer_call.empty(route_to_peer, request.model_dump(mode="json"))
 
   @classmethod
   async def ruminate_local(cls, block_id: BlockID) -> None:

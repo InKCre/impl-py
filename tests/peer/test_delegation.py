@@ -7,6 +7,7 @@ import pytest
 from inkcre_core import current_core
 from inkcre_core.business.peer import PeerHTTPOutbound, PeerManager, PeerOutcomeUnknown
 from inkcre_core.business.peer.main import _Candidate
+from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import (
   PEER_HTTP_PROTOCOL,
   PeerCapabilityAdvertisement,
@@ -47,3 +48,25 @@ def test_only_retry_when_execution_cannot_have_started(monkeypatch, async_runner
     with pytest.raises(PeerOutcomeUnknown):
       async_runner.run(save)
     request.assert_awaited_once()
+
+
+def test_http_distinguishes_omitted_body_from_json_null(monkeypatch, async_runner):
+  requests = []
+
+  async def send(_client, request, **_kwargs):
+    requests.append((request.content, request.headers.get("content-type")))
+    return httpx.Response(204)
+
+  monkeypatch.setattr(httpx.AsyncClient, "send", send)
+  outbound = PeerHTTPOutbound(
+    PeerModel(id=uuid4(), name="target"),
+    {"method": "POST", "url": "http://peer.test/action"},
+  )
+  payloads: tuple[JSONValue, ...] = ({}, {"body": None}, {"body": {"x": None}})
+  for payload in payloads:
+    async_runner.run(outbound.execute(payload))
+  assert requests == [
+    (b"", None),
+    (b"null", "application/json"),
+    (b'{"x":null}', "application/json"),
+  ]

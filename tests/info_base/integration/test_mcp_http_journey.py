@@ -32,7 +32,7 @@ from app.business.sink.mcp import MCPSink
 from app.core import CoreMiddleware
 from app.database_contract import INTERNAL_SCHEMA
 from app.database_contract.connection import normalized_database_url
-from app.routes import lexical_retrieval, retrieval, semantic_retrieval
+from app.routes import retrieval
 from inkcre_core import Core
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.ai.contracts import AIDialectAdapter
@@ -243,8 +243,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     app = fastapi.FastAPI(lifespan=lifespan)
     app.add_middleware(CoreMiddleware, core=core)
     app.include_router(retrieval.ROUTER)
-    app.include_router(lexical_retrieval.ROUTER)
-    app.include_router(semantic_retrieval.ROUTER)
     server = ReadyServer(uvicorn.Config(app, log_level="error", lifespan="on"))
     transport_logger = logging.getLogger("uvicorn.error")
     transport_logger.addHandler(caplog.handler)

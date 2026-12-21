@@ -6,8 +6,6 @@ import logging
 import math
 import typing
 
-import pydantic
-
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
@@ -20,6 +18,7 @@ from inkcre_core.business.info_base.resolver import (
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.persistence.semantic_retrieval.uow import semantic_retrieval_uow
 from inkcre_core.schemas.ai import (
   BlockEmbeddingModel,
@@ -29,7 +28,7 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
   EmbeddingMaintenanceDiagnostic,
@@ -145,6 +144,16 @@ DeploymentConfigManager.register_schema(
 class SemanticRetrievalManager:
   """Single use-domain owner for projection, records, ranking and defaults."""
 
+  peer_call = PeerCall(
+    SEMANTIC_RETRIEVAL_CAPABILITY,
+    "Semantic retrieval",
+    SemanticRetrievalDelegationError,
+    failures={
+      EmbeddingProfileNotFoundError: (404, "embedding-profile-not-found"),
+      SemanticRetrievalNotConfiguredError: (409, "semantic-retrieval-not-configured"),
+    },
+  )
+
   @classmethod
   async def get_profile(
     cls, profile_id: EmbeddingProfileID
@@ -222,28 +231,11 @@ class SemanticRetrievalManager:
         request.options,
       )
 
-    payload = PeerProtocolRequest(
-      body=typing.cast(
-        typing.Any,
-        request.model_dump(mode="json", exclude_none=True),
-      )
+    return await cls.peer_call.result(
+      route_to_peer,
+      request.model_dump(mode="json", exclude_none=True),
+      SemanticRetrievalResult,
     )
-    result = await PeerManager.delegate(
-      SEMANTIC_RETRIEVAL_CAPABILITY,
-      typing.cast(typing.Any, payload.model_dump(mode="json", exclude_unset=True)),
-      route_to_peer=route_to_peer,
-    )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-      if response.status != 200 or "body" not in response.model_fields_set:
-        raise SemanticRetrievalDelegationError(
-          f"Semantic retrieval Peer returned HTTP {response.status}"
-        )
-      return SemanticRetrievalResult.model_validate(response.body)
-    except pydantic.ValidationError as error:
-      raise SemanticRetrievalDelegationError(
-        "Semantic retrieval Peer returned an invalid response"
-      ) from error
 
   @classmethod
   async def retrieve_local(

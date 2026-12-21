@@ -110,3 +110,18 @@ def test_delegated_selection_preserves_repository_intent(
     "extension": "example/reader",
     **body,
   }
+
+
+@pytest.mark.parametrize(
+  "path", ["/extensions/example/reader/disable", "/extension-management/v2"]
+)
+def test_management_not_found_is_typed(management_client, monkeypatch, path):
+  from app.business.extension.errors import ExtensionNotInstalledError
+
+  local = AsyncMock(side_effect=ExtensionNotInstalledError("unknown reader"))
+  monkeypatch.setattr(EXTENSION_HOST, "manage_local", local)
+  command = {"action": "disable", "extension": "example/reader"}
+  response = management_client.post(path, json=command)
+  assert response.status_code == 404
+  assert response.json() == {"detail": "unknown reader"}
+  local.assert_awaited_once()
