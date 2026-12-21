@@ -10,7 +10,10 @@ from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.database_contract.jobs import BUILTINS, MATERIAL_SUMMARY
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
 from inkcre_core.persistence.job.repository import JobRepository
+from inkcre_core.persistence.job.uow import JobUnitOfWork
+from inkcre_core.persistence.source.repository import SourceRepository
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
+from inkcre_core.schemas.source import SourceModel, SourceTypesModel
 from tests.database import TestSession
 
 
@@ -148,3 +151,37 @@ def test_summary_selection_is_enforced_even_without_local_handler(selection, val
   else:
     with pytest.raises(pydantic.ValidationError):
       MATERIAL_SUMMARY.parameters_model.model_validate(params)
+
+
+@pytest.mark.database
+def test_source_commands_use_their_own_catalog_schema_without_a_plugin(
+  async_runner, application_core_scope
+):
+  from inkcre_core.business.source import SourceBackfillJobHandler, SourceCollectJobHandler
+
+  async def scenario():
+    async with application_core_scope.sessions() as session:
+      uow = JobUnitOfWork(JobRepository(session), SourceRepository(session))
+      catalog = SourceTypesModel(
+        id=f"test.{uuid.uuid4().hex}",
+        description="Remote Source",
+        config_schema={},
+        collect_config_schema={"properties": {"limit": {"maximum": 10}}},
+        backfill_config_schema={"properties": {"limit": {"minimum": 11}}},
+      )
+      session.add(catalog)
+      await session.flush()
+      source = SourceModel(type=catalog.id, config={})
+      await uow.sources.save(source)
+      for handler, valid, invalid in (
+        (SourceCollectJobHandler, 10, 11),
+        (SourceBackfillJobHandler, 11, 10),
+      ):
+        params = {"source": source.id, "config": {"limit": valid}}
+        assert await JobManager.normalize_parameters(handler.type, params, uow) == params
+        params["config"] = {"limit": invalid}
+        with pytest.raises(jsonschema.ValidationError) as error:
+          await JobManager.normalize_parameters(handler.type, params, uow)
+        assert list(error.value.absolute_path) == ["config", "limit"]
+
+  async_runner.run(scenario())

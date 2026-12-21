@@ -8,6 +8,8 @@ import pydantic
 import typing
 from typing import Optional as Opt
 
+from inkcre_core.database_contract.jobs import SourceCommand
+from inkcre_core.persistence.source.repository import SourceRepository
 from inkcre_core.persistence.source.uow import SourceUnitOfWork, source_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.job import JobModel
@@ -30,9 +32,9 @@ class SourceNotFoundError(LookupError):
 
 
 async def _require_source(
-  uow: SourceUnitOfWork, source_id: SourceID, *, lock: bool = False
+  sources: SourceRepository, source_id: SourceID, *, lock: bool = False
 ) -> SourceModel:
-  source = await uow.sources.get(source_id, lock=lock)
+  source = await sources.get(source_id, lock=lock)
   if source is None:
     raise SourceNotFoundError(f"Source {source_id} does not exist")
   return source
@@ -104,7 +106,7 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
   async def get_config(self) -> ConfigTV:
     """Read and validate current Source configuration in a short scope."""
     async with source_uow() as uow:
-      source = await _require_source(uow, self._id)
+      source = await _require_source(uow.sources, self._id)
       return self.__configcls__.model_validate(source.config)
 
   def validate_collect_config(self, config: dict) -> pydantic.BaseModel:
@@ -117,12 +119,12 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
 
   async def get_state(self) -> dict:
     async with source_uow() as uow:
-      source = await _require_source(uow, self._id)
+      source = await _require_source(uow.sources, self._id)
       return source.state or {}
 
   async def set_state(self, state: dict) -> None:
     async with source_uow() as uow:
-      source = await _require_source(uow, self._id, lock=True)
+      source = await _require_source(uow.sources, self._id, lock=True)
       if source.state != state:
         source.state = state
         await uow.sources.save(source)
@@ -234,7 +236,7 @@ class SourceManager:
     config: dict,
     catalog: SourceTypesModel | None,
     *,
-    command: typing.Literal["collect", "backfill"] | None = None,
+    command: SourceCommand | None = None,
   ) -> dict:
     """Accept catalog-only input without requiring local execution capability."""
     if catalog is None:
@@ -310,7 +312,7 @@ class SourceManager:
   @classmethod
   async def update(cls, source_id: SourceID, form: SourceUpdateForm) -> SourceModel:
     async with source_uow() as uow:
-      source = await _require_source(uow, source_id, lock=True)
+      source = await _require_source(uow.sources, source_id, lock=True)
       changes = form.model_dump(exclude_unset=True)
       if "config" in changes:
         with input_path("config"):
@@ -346,7 +348,7 @@ class SourceManager:
     locked = (
       source
       if uow.sources.can_reuse_lock(source)
-      else await _require_source(uow, source.id, lock=True)
+      else await _require_source(uow.sources, source.id, lock=True)
     )
     content = SourceContent(
       id=source.id, type=locked.type, nickname=locked.nickname

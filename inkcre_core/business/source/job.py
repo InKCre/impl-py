@@ -3,27 +3,37 @@ from inkcre_core.business.job import JobHandler
 from inkcre_core.context import can_execute
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.job import JobModel
-from inkcre_core.schemas.source import (
-  SourceBackfillParameters,
-  SourceCollectParameters,
-)
-
+from inkcre_core.schemas.source import SourceBackfillParameters, SourceCollectParameters
 from inkcre_core.validation import input_path
 
-from .main import SourceManager, SourceNotFoundError
+from .main import SourceManager, _require_source
 
 
 SOURCE_COLLECT_JOB_TYPE = contracts.SOURCE_COLLECT.id
 SOURCE_BACKFILL_JOB_TYPE = contracts.SOURCE_BACKFILL.id
 
 
+async def _normalize[P: SourceCollectParameters](
+  cls: type[JobHandler[P]], parameters: dict[str, object], uow: JobUnitOfWork
+) -> dict[str, object]:
+  request = cls.validate_parameters(parameters)
+  normalized = request.model_dump(mode="json")
+  source = await _require_source(uow.sources, request.source)
+  with input_path("config"):
+    normalized["config"] = SourceManager.normalize_config(
+      source.type,
+      normalized["config"],
+      await uow.sources.get_type(source.type),
+      command=request.command,
+    )
+  return normalized
+
+
 async def _owner(parameters: SourceCollectParameters) -> type | None:
   source = await SourceManager.get(parameters.source)
   if source is None:
     return None
-  if isinstance(
-    parameters, SourceBackfillParameters
-  ) and not SourceManager.supports_backfill(source.type):
+  if parameters.command == "backfill" and not SourceManager.supports_backfill(source.type):
     return None
   return SourceManager.source_class(source.type)
 
@@ -36,21 +46,7 @@ async def _available(parameters: SourceCollectParameters) -> bool:
 class SourceCollectJobHandler(
   JobHandler[SourceCollectParameters], job_type=contracts.SOURCE_COLLECT
 ):
-  @classmethod
-  async def normalize_parameters(cls, parameters: dict, uow: JobUnitOfWork) -> dict:
-    normalized = await super().normalize_parameters(parameters, uow)
-    source = await uow.sources.get(normalized["source"])
-    if source is None:
-      raise SourceNotFoundError(f"Source {normalized['source']} does not exist")
-    with input_path("config"):
-      normalized["config"] = SourceManager.normalize_config(
-        source.type,
-        normalized["config"],
-        await uow.sources.get_type(source.type),
-        command="collect",
-      )
-    return normalized
-
+  normalize_parameters = classmethod(_normalize)
   execution_owner = staticmethod(_owner)
   can_handle = staticmethod(_available)
 
@@ -64,21 +60,7 @@ class SourceCollectJobHandler(
 class SourceBackfillJobHandler(
   JobHandler[SourceBackfillParameters], job_type=contracts.SOURCE_BACKFILL
 ):
-  @classmethod
-  async def normalize_parameters(cls, parameters: dict, uow: JobUnitOfWork) -> dict:
-    normalized = await super().normalize_parameters(parameters, uow)
-    source = await uow.sources.get(normalized["source"])
-    if source is None:
-      raise SourceNotFoundError(f"Source {normalized['source']} does not exist")
-    with input_path("config"):
-      normalized["config"] = SourceManager.normalize_config(
-        source.type,
-        normalized["config"],
-        await uow.sources.get_type(source.type),
-        command="backfill",
-      )
-    return normalized
-
+  normalize_parameters = classmethod(_normalize)
   execution_owner = staticmethod(_owner)
   can_handle = staticmethod(_available)
 

@@ -1,9 +1,12 @@
 """Built-in Job inputs and catalog facts. Importing them never registers executors."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import pydantic
+
+
+type SourceCommand = Literal["collect", "backfill"]
 
 
 class SourceCollectParameters(pydantic.BaseModel):
@@ -11,12 +14,15 @@ class SourceCollectParameters(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
+  command: ClassVar[SourceCommand] = "collect"
   source: int
   config: dict[str, object] = pydantic.Field(default_factory=dict)
 
 
 class SourceBackfillParameters(SourceCollectParameters):
   """Parameters of the exact historical Source Job type."""
+
+  command = "backfill"
 
 
 class LexicalMaintenanceOptions(pydantic.BaseModel):
