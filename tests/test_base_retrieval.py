@@ -63,7 +63,7 @@ def test_feature_projection_errors_use_public_codes_and_messages(
 
   cause = DatabaseError("internal projection detail")
 
-  async def lookup(request):
+  async def lookup(request, blocks):
     assert request.query == "needle"
     raise ProgrammingError("secret SELECT", {}, cause)
 
