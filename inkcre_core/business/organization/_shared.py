@@ -37,6 +37,7 @@ from .contracts import (
 )
 
 CANDIDATE_RELATION = "candidate for"
+DEFERRED_RELATION_PREFIX = "media_interpretation:deferred:v1:"
 _CONTEXT_RELATION_LIMIT = 20
 
 
@@ -277,7 +278,11 @@ class Neighborhood:
         incoming = await uow.relations.get_endpoint_page(
           (key,), endpoint="to", limit=_CONTEXT_RELATION_LIMIT
         )
-        relations = outgoing + tuple(edge for edge in incoming if edge.from_ != key)
+        relations = tuple(
+          edge
+          for edge in outgoing + tuple(edge for edge in incoming if edge.from_ != key)
+          if not edge.content.startswith(DEFERRED_RELATION_PREFIX)
+        )
       else:
         relations = tuple(sorted(await uow.relations.get(key), key=_relation_id))
       ids = {key}

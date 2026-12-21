@@ -10,7 +10,7 @@ from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.agent import AgentID, AgentForm, AgentTools, AgentUpdateForm
-from inkcre_core.schemas.ai import FunctionTool, SystemMessage, UserMessage
+from inkcre_core.schemas.ai import ChatCapability, FunctionTool, SystemMessage, UserMessage
 
 from inkcre_core.persistence.agent.uow import agent_uow
 from inkcre_core.validation import input_path
@@ -24,6 +24,7 @@ from .contracts import (
   DuplicateAgentToolRegistrationError,
   MissingAgentToolError,
 )
+from .hooks import AgentRuntimeConfig
 from .persistence import (
   InMemoryThreadPersistenceBackend,
   ThreadPersistenceBackend,
@@ -48,6 +49,7 @@ class _ToolRegistration:
   input_model: type[pydantic.BaseModel]
   cache_by_input_model: bool
   input_model_factory: AgentToolInputModelFactory | None
+  truncate_output: bool = True
 
   def prepare(self, tool_id: str) -> tuple[FunctionTool, type[pydantic.BaseModel]]:
     model = self.input_model
@@ -75,7 +77,12 @@ class _ToolRegistration:
 
   def bind(self, tool_id: str) -> BoundAgentTool:
     definition, model = self.resolve(tool_id)
-    return BoundAgentTool(definition, model, self.handler)
+    return BoundAgentTool(
+      definition,
+      model,
+      self.handler,
+      truncate_output=self.truncate_output,
+    )
 
 
 class AgentManager:
@@ -178,6 +185,7 @@ class AgentManager:
     description: str,
     cache_by_input_model: bool = False,
     input_model_factory: AgentToolInputModelFactory | None = None,
+    truncate_output: bool = True,
   ) -> typing.Callable[[HandlerT], HandlerT]:
     """Register a Tool and return its handler unchanged.
 
@@ -205,6 +213,7 @@ class AgentManager:
           and existing.description == description
           and existing.cache_by_input_model == cache_by_input_model
           and existing.input_model_factory is input_model_factory
+          and existing.truncate_output is truncate_output
         ):
           return handler
         raise DuplicateAgentToolRegistrationError(
@@ -217,21 +226,38 @@ class AgentManager:
         description=description,
         input_model=annotation,
         input_model_factory=input_model_factory,
+        truncate_output=truncate_output,
       )
       return handler
 
     return decorator
 
   @classmethod
-  async def run(cls, agent_id: AgentID, initial_message: UserMessage) -> Thread:
-    """Create one active Thread from a persisted Agent definition snapshot."""
+  async def create_thread(
+    cls,
+    agent_id: AgentID,
+    *,
+    runtime: AgentRuntimeConfig | None = None,
+  ) -> Thread:
+    """Create one idle Thread from a persisted Agent definition snapshot."""
     definition = await cls.get_definition(agent_id)
     if definition is None:
       raise AgentNotFoundError(f"Agent {agent_id} does not exist")
 
     bound_tools = cls._bind_tools(definition.tools)
+    model = await AIManager.get_model(definition.model)
+    capabilities = model.capabilities if model is not None else ()
+    context_window_tokens = next(
+      (
+        capability.context_window_tokens
+        for capability in capabilities
+        if isinstance(capability, ChatCapability)
+      ),
+      None,
+    )
     state = ThreadState(
       model=definition.model,
+      context_window_tokens=context_window_tokens,
       tools=tuple(tool.definition for tool in bound_tools),
       tool_choice=definition.tool_choice,
       max_model_calls_per_turn=definition.max_model_calls_per_turn,
@@ -245,7 +271,18 @@ class AgentManager:
       agent_name=definition.name,
       state=persisted,
     )
-    thread = Thread(thread_id, persisted, cls._persistence, bound_tools)
+    return Thread(thread_id, persisted, cls._persistence, bound_tools, runtime=runtime)
+
+  @classmethod
+  async def run(
+    cls,
+    agent_id: AgentID,
+    initial_message: UserMessage,
+    *,
+    runtime: AgentRuntimeConfig | None = None,
+  ) -> Thread:
+    """Create one active Thread from a persisted Agent definition snapshot."""
+    thread = await cls.create_thread(agent_id, runtime=runtime)
     thread.start_turn(initial_message)
     return thread
 

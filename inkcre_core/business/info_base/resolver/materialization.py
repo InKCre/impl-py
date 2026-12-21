@@ -3,33 +3,35 @@ import logging
 from typing import TYPE_CHECKING
 
 from inkcre_core.business.ai import AIManager
+from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.ai import SystemMessage, UserContentPart, UserMessage
 
 if TYPE_CHECKING:
   from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 
 
 logger = logging.getLogger(__name__)
+_EMPTY_OCR_SENTINELS = frozenset(
+  {
+    "no text",
+    "no text found",
+    "no text detected",
+    "no visible text",
+    "no_visible_text",
+    "无文字",
+    "未检测到文字",
+  }
+)
 
 
-async def generate_faithful_text(
-  *,
-  model: int,
-  instruction: str,
-  media: UserContentPart,
-) -> str | None:
-  """Ask one exact configured Model for source-faithful text, without graph access."""
-  response = await AIManager.chat(
-    model,
-    (
-      SystemMessage(content=instruction),
-      UserMessage(content=(media,)),
-    ),
-  )
-  text = (response.content or "").strip()
-  return text or None
+def clean_ocr_text(text: str) -> str | None:
+  """Strip whitespace and filter sentinel replies indicating no visible text."""
+  cleaned = text.strip()
+  normalized = " ".join(cleaned.split()).casefold().strip(" .![]()")
+  if not normalized or normalized in _EMPTY_OCR_SENTINELS:
+    return None
+  return cleaned
 
 
 async def _latest_text_child(
@@ -118,33 +120,56 @@ async def materialize_text_child(  # noqa: PLR0913
     return await uow.blocks.get(result.blocks[0].id)
 
 
-async def try_materialize_model_text(
+async def try_materialize_ocr_text(
   *,
   block: BlockModel,
-  role: str,
   model: int,
-  instruction: str,
-  media: UserContentPart,
+  image: ImageContentPart,
+  refresh: bool = False,
 ) -> None:
-  """Keep one unavailable derivation shallow while preserving diagnostic evidence."""
+  """Extract visible image text via canonical OCR without failing lexical projection."""
   from inkcre_core.business.info_base.services import RelationService
 
   block_id = block.id
   assert block_id is not None
-  # Storage I/O may have overlapped another Peer. Recheck before a paid call.
-  if not await RelationService.missing_targets(block_id, {role}):
+  if not refresh and not await RelationService.missing_targets(block_id, {"text"}):
     return
   try:
-    text = await generate_faithful_text(
-      model=model,
-      instruction=instruction,
-      media=media,
-    )
-    if text is not None:
-      await materialize_text_child(block, role, text)
+    result = await AIManager.ocr(model, image)
+    if text := clean_ocr_text(result.text):
+      await materialize_text_child(block, "text", text, refresh=refresh)
   except Exception:
     logger.warning(
-      "Resolver text materialization unavailable",
+      "Resolver OCR materialization unavailable",
       exc_info=True,
-      extra={"block": block_id, "role": role, "model": model},
+      extra={"block": block_id, "role": "text", "model": model},
+    )
+
+
+async def try_materialize_transcript_text(
+  *,
+  block: BlockModel,
+  model: int,
+  audio: AudioContentPart,
+  refresh: bool = False,
+) -> None:
+  """Transcribe audio via canonical transcription without failing lexical projection."""
+  from inkcre_core.business.info_base.services import RelationService
+
+  block_id = block.id
+  assert block_id is not None
+  if not refresh and not await RelationService.missing_targets(block_id, {"transcript"}):
+    return
+  try:
+    result = await AIManager.transcribe(model, audio)
+    text = result.text.strip() or "\n".join(
+      segment.text.strip() for segment in result.segments if segment.text.strip()
+    )
+    if text:
+      await materialize_text_child(block, "transcript", text, refresh=refresh)
+  except Exception:
+    logger.warning(
+      "Resolver transcription materialization unavailable",
+      exc_info=True,
+      extra={"block": block_id, "role": "transcript", "model": model},
     )

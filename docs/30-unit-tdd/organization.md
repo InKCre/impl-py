@@ -31,22 +31,26 @@ Agent 只有在分配了 `linked_materials` 后才能通过此工具选取材料
 Peer HTTP 入口为 `POST /organization/media-interpretation`，成功返回空正文的 204。
 自动 Job `core.organization.media_interpretation.v1` 每批最多选择 20 个缺少 `interpretation` 的媒体 Block，
 优先考虑指向该行为描述 Block 的 `candidate for` 标记。Job 报告解读、不可用、失败和无输出的数量。
+对明确弃权（`insufficient_evidence`）或永久读取/解码失败（`http_403`、`http_404`、`http_410`、`ResolverContentError`）的媒体，
+自动批次会在媒体块指向行为描述块的 `media_interpretation:deferred:v1:<json>` 关系上记录暂缓标记，
+避免后续默认/定时批次重复消耗模型与远端请求额度；瞬态错误（如 `http_429`、`http_5xx`、`agent_not_locally_executable`、`media_input_unavailable`）不会写入暂缓标记。
+当媒体块自身更新（`updated_at` 晚于暂缓关系）、重新标记 `candidate for`、显式执行 `interpret` 成功，或手动传入 `retry_deferred: true` 时，该项自动恢复或纳入重算。
 
-同一数据库中能认领该 Job 的 Peer 都支持 `after_block` 后，可在 Python Peer 上手动按 Block ID 递增处理积压。
+同一数据库中能认领该 Job 的 Peer 都支持 `after_block` / `retry_deferred` 后，可在 Python Peer 上手动按 Block ID 递增处理积压或重扫暂缓项。
 首次使用 `after_block: 0`，后续把 Job 状态中的 `next_after_block` 作为下一次的 `after_block`，
 直到状态不再包含该字段。每轮仍最多尝试 20 个 Block，游标跨过本轮已尝试的 Block，包括失败、不可用和无输出的项。
-以后可以从头扫描，重试仍缺少解读的项。
 
 ```bash
-inkcre-cli job create --type core.organization.media_interpretation.v1 --input-json '{"parameters":{"after_block":0}}'
+inkcre-cli organization interpret 18238 --recompute
+inkcre-cli job create --type core.organization.media_interpretation.v1 --input-json '{"parameters":{"after_block":0,"retry_deferred":true}}'
 ```
 
 媒体整理遇到远端 HTTP 错误时，Job 诊断与日志使用 `http_404`、`http_403` 等固定格式的失败原因。
 
 配置键 `core.organization.media_interpretation` 使用 `core.organization.media_interpretation.config.v1`，
 分别指定 `image_agent`、`audio_agent` 和 `video_agent`。图片和音频按原模态发送。视频 Agent 需要支持文本输入，
-若也支持图片则附带最多六张带时间戳的关键帧，与 OCR 共用关键帧提取。视频消息包含媒体事实、标题线索、
-直接关系以及已落库的忠实文本频道。视频缺少忠实文本和关键帧时跳过，自动 Job 记录 `media_input_unavailable`。
+若也支持图片则附带最多六张带时间戳的关键帧，与 OCR 共用关键帧提取。视频消息包含媒体事实（含总抽样关键帧数 `sampled_keyframe_count`、送入视觉帧时间戳及 `ocr_status`）、标题线索、
+直接关系以及已落库的忠实文本频道，便于区分「抽样帧均成功 OCR（`extracted`）」「部分抽样帧 OCR 失败（`partial`）」「抽样帧无可见文字（`no_visible_text`）」「OCR 未配置（`unconfigured`）」与「视频检查/抽帧/OCR 失败（`failed`）」。视频缺少忠实文本和关键帧时跳过，自动 Job 记录 `media_input_unavailable`。
 
 普通执行遇到已有 `interpretation` 立即返回。重算时提供最新主解释的 Block ID，并刷新视频忠实文本。
 Agent 可通过 `get_draft_graph_schema`、`draft_graph` 草拟增量图，再用 `submit_graph` 原子提交以
@@ -69,6 +73,6 @@ Agent 将频道正文与图标签当作来源数据处理，保留时间戳、�
 单个频道不可用时继续处理其他频道。媒体解析、提供方调用和 Agent Turn 在图事务外执行。
 
 `get_faithful_text_channels` 返回每个频道的角色、持久化 Block ID、总字符数、来源（`confirmed`、`linked_subtitle`、`external_lookup`、`asr`、`ocr`）、完整性标记（`complete`）及可选覆盖统计（`coverage`）与出处元数据（`provenance`），不在首轮消息内联大段预览。
-Agent 通过 `resolver` 工具调用各频道 Block ID 的 `get_text_page` 读取正文，每页最多 8,000 个字符。
-将返回的 `next_offset` 作为下一页的 `offset`，直到 `next_offset` 为 `null`。
+Agent 通过 `resolver` 工具调用各频道 Block ID 的 `get_text` 读取正文；单次工具输出超过运行时阈值（默认 8,000 字符 / 200 行）时会被确定性截断并持久化，
+Agent 可按返回的 `output_id` 与 `next_offset` 调用 `read_tool_output` 翻页续读，直到 `has_more` 为 `false`。
 视频本块以媒体事实参与词法检索，忠实文本和解读子块分别独立索引。

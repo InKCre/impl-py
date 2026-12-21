@@ -292,6 +292,64 @@ def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
   assert usage[0][0] == "ocr"
 
 
+def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypatch):
+  requests = []
+  clients = []
+
+  def handle(request: httpx.Request) -> httpx.Response:
+    requests.append(request)
+    return httpx.Response(
+      200,
+      json={
+        "text": "Hello from responses provider",
+        "language": "en",
+        "segments": [{"start": 0.5, "end": 2.25, "text": "Hello from responses provider"}],
+      },
+    )
+
+  def factory(config: OpenAIResponsesConfig) -> AsyncOpenAI:
+    client = AsyncOpenAI(
+      api_key=config.api_key.get_secret_value(),
+      base_url="https://responses.invalid/v1",
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    )
+    clients.append(client)
+    return client
+
+  dialect = OpenAIResponsesDialect(factory)
+  usage = []
+  from inkcre_core.business.ai.dialects import openai_compatible
+
+  monkeypatch.setattr(
+    openai_compatible, "record_response_usage", lambda *args: usage.append(args)
+  )
+
+  result = asyncio.run(
+    dialect.transcribe(
+      _config(reasoning_effort="high"),
+      "gpt-4o-transcribe",
+      AudioContentPart(data=b"RIFFdata", mime_type="audio/wav"),
+      language="en",
+      prompt="technical terms",
+    )
+  )
+
+  assert result.text == "Hello from responses provider"
+  assert result.language == "en"
+  assert len(result.segments) == 1
+  assert result.segments[0].start_ms == 500
+  assert result.segments[0].end_ms == 2250
+  (request,) = requests
+  assert request.method == "POST"
+  assert request.url.path == "/v1/audio/transcriptions"
+  assert b"gpt-4o-transcribe" in request.content
+  assert b'filename="audio.wav"' in request.content
+  assert clients[0].is_closed()
+  assert usage == [("transcription", None)]
+  assert "audio" in dialect.supported_input_modalities["transcription"]
+  assert "timestamps" in dialect.supported_features["transcription"]
+
+
 def test_responses_reasoning_config_is_separate_from_chat_completions():
   config = {"api_key": "test-only", "reasoning_effort": "xhigh"}
   dialect, requests, _ = _wire_dialect([_output_message("Done")])

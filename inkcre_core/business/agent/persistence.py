@@ -15,6 +15,18 @@ from inkcre_core.schemas.ai import (
   validate_tool_pairs,
 )
 
+from .session import (
+  MessageEntry,
+  SessionEntry,
+  branch_messages,
+  entries_from_messages,
+  get_branch,
+  new_entry_id,
+  validate_session_tree,
+)
+
+from .truncation import StoredToolOutput
+
 
 ThreadID: typing.TypeAlias = uuid.UUID
 
@@ -33,7 +45,20 @@ class ThreadState(pydantic.BaseModel):
   tools: tuple[FunctionTool, ...]
   tool_choice: ToolChoice | None
   max_model_calls_per_turn: int = pydantic.Field(gt=0)
-  messages: tuple[Message, ...]
+  messages: tuple[Message, ...] = ()
+  entries: tuple[SessionEntry, ...] = ()
+  leaf_id: str | None = None
+  tool_outputs: tuple[StoredToolOutput, ...] = ()
+  context_window_tokens: int | None = pydantic.Field(default=None, ge=1_024)
+
+  @pydantic.field_validator("tool_outputs")
+  @classmethod
+  def unique_tool_outputs(
+    cls, value: tuple[StoredToolOutput, ...]
+  ) -> tuple[StoredToolOutput, ...]:
+    if len(value) != len({output.output_id for output in value}):
+      raise ValueError("Thread tool output IDs must be unique")
+    return value
 
   @pydantic.field_validator("tools")
   @classmethod
@@ -42,10 +67,22 @@ class ThreadState(pydantic.BaseModel):
       raise ValueError("Thread Tool IDs must be unique")
     return value
 
-  @pydantic.field_validator("messages")
-  @classmethod
-  def closed_or_recoverable_history(cls, value: tuple[Message, ...]) -> tuple[Message, ...]:
-    return validate_thread_message_history(value)
+  @pydantic.model_validator(mode="after")
+  def sync_session_tree(self) -> typing.Self:
+    if self.entries:
+      resolved_leaf = validate_session_tree(self.entries, self.leaf_id)
+      projected = branch_messages(self.entries, resolved_leaf)
+      validate_thread_message_history(projected)
+      object.__setattr__(self, "leaf_id", resolved_leaf)
+      object.__setattr__(self, "messages", projected)
+    elif self.messages:
+      validate_thread_message_history(self.messages)
+      synthesized = entries_from_messages(self.messages)
+      object.__setattr__(self, "entries", synthesized)
+      object.__setattr__(self, "leaf_id", synthesized[-1].id)
+    elif self.leaf_id is not None:
+      raise ValueError(f"Session leaf_id {self.leaf_id!r} does not exist in empty tree")
+    return self
 
 
 class ThreadPersistenceBackend(ABC):
@@ -64,6 +101,8 @@ class ThreadPersistenceBackend(ABC):
     self,
     thread_id: ThreadID,
     messages: tuple[Message, ...],
+    *,
+    tool_outputs: tuple[StoredToolOutput, ...] = (),
   ) -> ThreadState:
     raise NotImplementedError
 
@@ -74,9 +113,23 @@ class ThreadPersistenceBackend(ABC):
   ) -> ThreadState:
     raise NotImplementedError
 
+  async def append_entries(
+    self,
+    thread_id: ThreadID,
+    entries: tuple[SessionEntry, ...],
+  ) -> ThreadState:
+    raise NotImplementedError
+
+  async def set_leaf(
+    self,
+    thread_id: ThreadID,
+    leaf_id: str | None,
+  ) -> ThreadState:
+    raise NotImplementedError
+
 
 class InMemoryThreadPersistenceBackend(ThreadPersistenceBackend):
-  """Process-local backend preserving atomic Thread message updates."""
+  """Process-local backend preserving atomic Thread message and tree updates."""
 
   def __init__(self) -> None:
     self._states: dict[ThreadID, ThreadState] = {}
@@ -96,15 +149,23 @@ class InMemoryThreadPersistenceBackend(ThreadPersistenceBackend):
       raise KeyError(f"Thread {thread_id} does not exist") from error
 
   def _replace(
-    self, thread_id: ThreadID, state: ThreadState, messages: tuple[Message, ...]
+    self,
+    thread_id: ThreadID,
+    state: ThreadState,
+    *,
+    entries: tuple[SessionEntry, ...],
+    leaf_id: str | None,
+    new_tool_outputs: tuple[StoredToolOutput, ...] = (),
   ) -> ThreadState:
-    # Each in-memory update runs without yielding, including history validation.
     updated = ThreadState(
       model=state.model,
       tools=state.tools,
       tool_choice=state.tool_choice,
       max_model_calls_per_turn=state.max_model_calls_per_turn,
-      messages=messages,
+      entries=entries,
+      leaf_id=leaf_id,
+      tool_outputs=state.tool_outputs + new_tool_outputs,
+      context_window_tokens=state.context_window_tokens,
     )
     self._states[thread_id] = updated
     return updated
@@ -113,15 +174,85 @@ class InMemoryThreadPersistenceBackend(ThreadPersistenceBackend):
     self,
     thread_id: ThreadID,
     messages: tuple[Message, ...],
+    *,
+    tool_outputs: tuple[StoredToolOutput, ...] = (),
+  ) -> ThreadState:
+    if not messages and not tool_outputs:
+      return self._get(thread_id)
+    current = self._get(thread_id)
+    existing_ids = {entry.id for entry in current.entries}
+    parent_id = current.leaf_id
+    new_entries: list[SessionEntry] = []
+    for message in messages:
+      entry_id = new_entry_id(existing_ids)
+      existing_ids.add(entry_id)
+      new_entries.append(MessageEntry(id=entry_id, parent_id=parent_id, message=message))
+      parent_id = entry_id
+    return self._replace(
+      thread_id,
+      current,
+      entries=current.entries + tuple(new_entries),
+      leaf_id=parent_id,
+      new_tool_outputs=tool_outputs,
+    )
+
+  async def append_entries(
+    self,
+    thread_id: ThreadID,
+    entries: tuple[SessionEntry, ...],
+  ) -> ThreadState:
+    if not entries:
+      return self._get(thread_id)
+    current = self._get(thread_id)
+    return self._replace(
+      thread_id,
+      current,
+      entries=current.entries + entries,
+      leaf_id=entries[-1].id,
+    )
+
+  async def set_leaf(
+    self,
+    thread_id: ThreadID,
+    leaf_id: str | None,
   ) -> ThreadState:
     current = self._get(thread_id)
-    return self._replace(thread_id, current, current.messages + messages)
+    return self._replace(
+      thread_id,
+      current,
+      entries=current.entries,
+      leaf_id=leaf_id,
+    )
 
   async def discard_trailing_incomplete_tool_calls(
     self, thread_id: ThreadID
   ) -> ThreadState:
     current = self._get(thread_id)
-    last = current.messages[-1] if current.messages else None
-    if isinstance(last, AssistantMessage) and last.tool_calls:
-      return self._replace(thread_id, current, current.messages[:-1])
+    branch = get_branch(current.entries, current.leaf_id)
+    for entry in reversed(branch):
+      if isinstance(entry, MessageEntry):
+        if isinstance(entry.message, AssistantMessage) and entry.message.tool_calls:
+          if entry.parent_id is None:
+            has_other_children = any(
+              other.id != entry.id and other.parent_id == entry.id
+              for other in current.entries
+            )
+            remaining = (
+              current.entries
+              if has_other_children
+              else tuple(other for other in current.entries if other.id != entry.id)
+            )
+            return self._replace(
+              thread_id,
+              current,
+              entries=remaining,
+              leaf_id=None,
+            )
+          return self._replace(
+            thread_id,
+            current,
+            entries=current.entries,
+            leaf_id=entry.parent_id,
+          )
+        break
     return current

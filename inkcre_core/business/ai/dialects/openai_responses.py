@@ -16,6 +16,7 @@ from openai.types.shared_params import Reasoning
 
 from inkcre_core.schemas.ai import (
   AssistantMessage,
+  AudioContentPart,
   FunctionTool,
   ImageContentPart,
   Message,
@@ -23,6 +24,7 @@ from inkcre_core.schemas.ai import (
   OCRResult,
   ToolCall,
   ToolChoice,
+  TranscriptionResult,
   UserContentPart,
 )
 from inkcre_core.schemas.ai.chat import AssistantContinuation
@@ -66,9 +68,13 @@ OpenAIResponsesClientFactory: typing.TypeAlias = Callable[
 class OpenAIResponsesDialect(AIDialectAdapter):
   """Translate canonical chat and replay provider items for stateless reasoning."""
 
-  supported_features = {"chat": frozenset({"tool_calling"})}
+  supported_features = {
+    "chat": frozenset({"tool_calling"}),
+    "transcription": frozenset({"timestamps"}),
+  }
   supported_input_modalities = {
     "chat": frozenset({"text", "image"}),
+    "transcription": frozenset({"audio"}),
     "ocr": frozenset({"image"}),
   }
 
@@ -215,6 +221,24 @@ class OpenAIResponsesDialect(AIDialectAdapter):
       config, native_model_id, messages, tools=tools, tool_choice=tool_choice
     )
     return self._assistant_message(response)
+
+  async def transcribe(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    client = self._client_factory(typing.cast(OpenAIResponsesConfig, config))
+    return await OpenAICompatibleDialect.transcribe_audio(
+      client,
+      native_model_id,
+      audio,
+      language=language,
+      prompt=prompt,
+    )
 
   async def ocr(
     self,

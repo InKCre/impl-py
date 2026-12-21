@@ -55,3 +55,4 @@ class BoundAgentTool:
   definition: FunctionTool
   input_model: type[pydantic.BaseModel]
   handler: AgentToolHandler
+  truncate_output: bool = True

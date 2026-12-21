@@ -22,7 +22,7 @@ from .inspection import (
   lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_model_text
+from .materialization import try_materialize_transcript_text
 
 
 AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
@@ -122,27 +122,24 @@ class AudioResolver(
   _get_solved_content = inspect_bytes(_inspect_audio)
   get_text = lexical_text
 
-  async def materialize_lexical_children(self) -> None:
+  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
     config = typing.cast(
       AudioResolverConfig | None,
       await DeploymentConfigService.get(AUDIO_RESOLVER_CONFIG_KEY),
     )
-    if config is None or not await RelationService.missing_targets(
-      self.block_id, {"transcript"}
+    if config is None or (
+      not refresh
+      and not await RelationService.missing_targets(self.block_id, {"transcript"})
     ):
       return
     solved = await self.get_solved_content(materialize_missing=False)
     media_type = solved.media_type("audio", solved.container)
     if media_type is not None:
-      await try_materialize_model_text(
+      await try_materialize_transcript_text(
         block=self._block,
-        role="transcript",
         model=config.transcript_model,
-        instruction=(
-          "Transcribe only speech and authored spoken language in the audio. "
-          "Return plain text with no summary or explanation."
-        ),
-        media=AudioContentPart(
+        refresh=refresh,
+        audio=AudioContentPart(
           data=solved.content,
           mime_type=media_type,
           transfer_url=await self.get_transfer_url(),

@@ -129,6 +129,30 @@ def ruminate(inv: Invocation, block_id, timeout_seconds):
     )
 
 
+@organization.command()
+@click.argument("block_id", type=int)
+@click.option(
+    "--recompute", is_flag=True, help="刷新忠实文本并重算已有媒体解读，建立 edited 修订链。"
+)
+@click.option("--timeout-seconds", type=click.IntRange(min=1))
+@common
+@click.pass_obj
+def interpret(inv: Invocation, block_id, recompute, timeout_seconds):
+    """为一个媒体 Block 派发 explicit media interpretation Job，不直接调用 Peer inbound。"""
+    inv.show(
+        inv.send(
+            "POST",
+            "/jobs",
+            body={
+                "type": "core.organization.media_interpretation.explicit.v1",
+                "parameters": {"block": block_id, "recompute": recompute},
+                "timeout_seconds": timeout_seconds,
+            },
+            selectors={"parameters": "block_id"},
+        )
+    )
+
+
 @click.group(cls=Group)
 def cron():
     """配置服务端定期派发的 Job 模板；CLI 不运行 scheduler。"""

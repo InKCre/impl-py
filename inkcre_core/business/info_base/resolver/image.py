@@ -24,7 +24,7 @@ from .inspection import (
   lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_model_text
+from .materialization import try_materialize_ocr_text
 
 
 IMAGE_RESOLVER_CONFIG_KEY = "core.resolver.image"
@@ -107,25 +107,23 @@ class ImageResolver(
   _get_solved_content = inspect_bytes(_inspect_image)
   get_text = lexical_text
 
-  async def materialize_lexical_children(self) -> None:
+  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
     config = typing.cast(
       ImageResolverConfig | None,
       await DeploymentConfigService.get(IMAGE_RESOLVER_CONFIG_KEY),
     )
-    if config is None or not await RelationService.missing_targets(self.block_id, {"text"}):
+    if config is None or (
+      not refresh and not await RelationService.missing_targets(self.block_id, {"text"})
+    ):
       return
     solved = await self.get_solved_content(materialize_missing=False)
     media_type = solved.media_type("image", solved.format)
     if media_type is not None:
-      await try_materialize_model_text(
+      await try_materialize_ocr_text(
         block=self._block,
-        role="text",
         model=config.text_model,
-        instruction=(
-          "Transcribe only written text visibly present in the image. "
-          "Return plain text with no explanation; return no content when none exists."
-        ),
-        media=ImageContentPart(
+        refresh=refresh,
+        image=ImageContentPart(
           data=solved.content,
           mime_type=media_type,
           transfer_url=await self.get_transfer_url(),

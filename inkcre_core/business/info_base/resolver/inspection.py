@@ -141,7 +141,7 @@ async def lexical_text[T: _LexicalFacts](
     raise UnsupportedResolverCapability(self.__rsotype__, "text")
   solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
   if materialize_missing and self.materializes_lexical_children:
-    await self.materialize_lexical_children()
+    await self.materialize_lexical_children(refresh=refresh)
   return solved.lexical_text()
 
 

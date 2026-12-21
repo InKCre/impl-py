@@ -237,6 +237,7 @@ class MediaInterpretationJobHandler(
     cls, job: JobModel, parameters: MediaInterpretationJobParameters
   ) -> None:
     report = await MediaInterpretationBehaviorResolver.interpret_missing_media(
-      after_block=parameters.after_block
+      after_block=parameters.after_block,
+      retry_deferred=parameters.retry_deferred,
     )
     job.state = report.model_dump(mode="json")
