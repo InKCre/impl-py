@@ -94,8 +94,8 @@ async def _cleanup_archive(owned_ids: dict[str, tuple[str, ...]]) -> None:
     for relation in db.exec(
       sqlmodel.select(RelationModel).where(
         sqlalchemy.or_(
-          sqlmodel.col(RelationModel.from_).in_(tracked_ids),
-          sqlmodel.col(RelationModel.to_).in_(tracked_ids),
+          sqlmodel.col(RelationModel.from_block_id).in_(tracked_ids),
+          sqlmodel.col(RelationModel.to_block_id).in_(tracked_ids),
         )
       )
     ).all():
@@ -198,8 +198,8 @@ def test_real_http_submit_query_preserves_native_wire_payload(monkeypatch):
         assert (
           db.exec(
             sqlmodel.select(RelationModel).where(
-              sqlmodel.col(RelationModel.from_) == simple_root.id,
-              sqlmodel.col(RelationModel.to_) == shared_author_block_id,
+              sqlmodel.col(RelationModel.from_block_id) == simple_root.id,
+              sqlmodel.col(RelationModel.to_block_id) == shared_author_block_id,
             )
           ).first()
           is not None

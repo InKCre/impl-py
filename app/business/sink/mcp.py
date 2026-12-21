@@ -351,7 +351,8 @@ async def _query_results(
             else:
               relation = match.entity
               entity["label"] = (
-                f"block:{relation.from_} → {relation.content[:160]} → block:{relation.to_}"
+                f"block:{relation.from_block_id} → {relation.content[:160]} → "
+                f"block:{relation.to_block_id}"
               )
           except Exception:
             # A missing preview must not discard a ranked reference.

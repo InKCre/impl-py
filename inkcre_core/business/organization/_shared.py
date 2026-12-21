@@ -127,7 +127,9 @@ async def recent_relation_endpoint_ids(
     relations = await uow.relations.recent(limit, contents=contents)
   return tuple(
     dict.fromkeys(
-      endpoint for relation in relations for endpoint in (relation.from_, relation.to_)
+      endpoint
+      for relation in relations
+      for endpoint in (relation.from_block_id, relation.to_block_id)
     )
   )
 
@@ -280,13 +282,17 @@ class Neighborhood:
         )
         relations = tuple(
           edge
-          for edge in outgoing + tuple(edge for edge in incoming if edge.from_ != key)
+          for edge in outgoing
+          + tuple(edge for edge in incoming if edge.from_block_id != key)
           if not edge.content.startswith(DEFERRED_RELATION_PREFIX)
         )
       else:
         relations = tuple(sorted(await uow.relations.get(key), key=_relation_id))
       ids = {key}
-      ids.update(edge.to_ if edge.from_ == key else edge.from_ for edge in relations)
+      ids.update(
+        edge.to_block_id if edge.from_block_id == key else edge.from_block_id
+        for edge in relations
+      )
       for block in await uow.blocks.get_many(ids - neighbors.keys()):
         neighbors[_block_id(block)] = block
       if key not in neighbors:
@@ -299,8 +305,8 @@ class Neighborhood:
     if focal_label is not None:
       labels[_block_id(self.block)] = focal_label
     for edge in self.relations:
-      outgoing = edge.from_ == self.block.id
-      key = edge.to_ if outgoing else edge.from_
+      outgoing = edge.from_block_id == self.block.id
+      key = edge.to_block_id if outgoing else edge.from_block_id
       other = self.neighbors.get(key)
       if other is not None and key not in labels:
         try:
@@ -366,12 +372,14 @@ async def build_seed_message(
 
 
 async def fetchsert_relation(
-  from_: BlockID,
-  to_: BlockID,
+  from_block_id: BlockID,
+  to_block_id: BlockID,
   content: str,
   uow: GraphUnitOfWork,
 ) -> RelationWriteResult:
-  proposed = RelationModel(from_=from_, to_=to_, content=content)
+  proposed = RelationModel(
+    from_block_id=from_block_id, to_block_id=to_block_id, content=content
+  )
   relation = await uow.relations.fetchsert(proposed)
   return relation_result(relation, relation is proposed)
 

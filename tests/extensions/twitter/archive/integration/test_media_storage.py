@@ -177,7 +177,10 @@ def test_media_save_writes_one_copy_and_reuses_it_after_reingest(
         updated = await uow.blocks.get(photo_root)
         assert updated is not None and "A later caption" in updated.content
         relations = await uow.relations.get(photo_root, include_in=False, content="content")
-        assert {relation.to_ for relation in relations} == {photo_child, _block_id(legacy)}
+        assert {relation.to_block_id for relation in relations} == {
+          photo_child,
+          _block_id(legacy),
+        }
         for block_id, resolver, data in (
           (photo_child, "core.image.v1", photo),
           (mp4.json()["content_block_id"], "core.video.v1", video),
@@ -191,10 +194,10 @@ def test_media_save_writes_one_copy_and_reuses_it_after_reingest(
         for block_id in (photo_root, video_root):
           relations = await uow.relations.get(block_id, include_in=False, content="content")
           for relation in relations:
-            child = await uow.blocks.get(relation.to_)
+            child = await uow.blocks.get(relation.to_block_id)
             if child is not None and child.storage == -4:
               await storage.delete_content(child.content, uow.storage)
-            await uow.blocks.delete(relation.to_)
+            await uow.blocks.delete(relation.to_block_id)
           await uow.blocks.delete(block_id)
       with TestSession() as db:
         db.delete(pool)

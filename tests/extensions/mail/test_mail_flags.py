@@ -86,7 +86,7 @@ def test_mailbox_snapshots_replace_without_crossing_occurrences(async_runner):
       assert await mail.remove_occurrence(inbox, 4, 7)
       assert not await mail.remove_occurrence(inbox, 4, 7)
       [remaining] = await graph.relations.get(email.id)
-      assert remaining.from_ == archive.id
+      assert remaining.from_block_id == archive.id
       assert json.loads(remaining.content)["flags"][0]["name"] == "\\Draft"
       await mail.clear_stale_epoch(archive.id, 5)
       assert not await graph.relations.get(email.id)
@@ -159,7 +159,7 @@ def test_retiring_a_legacy_tag_preserves_other_owners_and_references(async_runne
       else:
         await mail.clear_stale_epoch(inbox.id, 5)
       tags = await graph.relations.get(email.id, include_out=False, content="tags")
-      assert {edge.from_ for edge in tags} == {flags[1], flags[2], note.id}
+      assert {edge.from_block_id for edge in tags} == {flags[1], flags[2], note.id}
       assert {edge.content for edge in await graph.relations.get(flags[0])} == {
         "has",
         "references",

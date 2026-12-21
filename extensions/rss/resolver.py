@@ -120,9 +120,9 @@ class FeedItemResolver(
       include_out=True,
       refresh=refresh,
     )
-    feed_ids = [r.to_ for r in relations if r.content == FEED_RELATION]
-    enclosure_ids = [r.to_ for r in relations if r.content == ENCLOSURE_RELATION]
-    full_text_ids = [r.to_ for r in relations if r.content == FULL_TEXT_RELATION]
+    feed_ids = [r.to_block_id for r in relations if r.content == FEED_RELATION]
+    enclosure_ids = [r.to_block_id for r in relations if r.content == ENCLOSURE_RELATION]
+    full_text_ids = [r.to_block_id for r in relations if r.content == FULL_TEXT_RELATION]
     if len(feed_ids) > 1 or len(full_text_ids) > 1:
       raise FeedGraphIntegrityError(
         f"feed item {self.block_id} has ambiguous graph-owned projections"
@@ -236,7 +236,7 @@ class EnclosureResolver(
       refresh=refresh,
     )
     content_ids = [
-      relation.to_ for relation in relations if relation.content == CONTENT_RELATION
+      relation.to_block_id for relation in relations if relation.content == CONTENT_RELATION
     ]
     if len(content_ids) > 1:
       raise FeedGraphIntegrityError(

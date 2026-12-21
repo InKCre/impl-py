@@ -82,3 +82,31 @@ def test_patch_errors_identify_only_the_submitted_field() -> None:
     response = client.patch(path, json={field: value})
     assert response.status_code == 422
     assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
+
+
+def test_relation_names_are_canonical_for_new_and_existing_producers() -> None:
+  from inspect import signature
+
+  from inkcre_core.schemas.info_base.main import GraphRelationForm
+  from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
+
+  legacy = {"from_": 11, "to_": 22, "content": "next"}
+  current = {"from_block_id": 11, "to_block_id": 22, "content": "next"}
+  for model in (RelationCreateForm, GraphRelationForm, RelationModel):
+    assert signature(model).parameters.keys() == model.model_fields.keys()
+  for model in (RelationCreateForm, GraphRelationForm):
+    assert set(model.model_json_schema()["properties"]) == current.keys()
+    assert model.model_validate(legacy).model_dump() == current
+    assert model.model_validate(current).model_dump() == current
+
+  # Previously distributed extensions still pass the old constructor keywords.
+  row = RelationModel(**legacy)
+  assert (row.from_, row.to_) == (row.from_block_id, row.to_block_id) == (11, 22)
+  assert row.model_dump(exclude={"id", "updated_at"}) == current
+
+
+def test_contradictory_relation_names_do_not_silently_change_the_graph() -> None:
+  app = FastAPI()
+  app.include_router(relation.ROUTER)
+  conflict = {"from_": 1, "from_block_id": 2, "to_block_id": 3, "content": "next"}
+  assert TestClient(app).post("/relations", json=conflict).status_code == 422

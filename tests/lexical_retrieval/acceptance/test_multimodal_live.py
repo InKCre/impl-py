@@ -181,7 +181,7 @@ def test_real_multimodal_materialization_interpretation_and_recall(
           "Blocks and MUST NOT be repeated in graph.blocks; negative IDs declare new "
           "Blocks. Therefore graph.blocks contains only the new Block with id -1, "
           "while the Relation uses the positive focal Block id from the user message "
-          "as from_. After a successful Tool result, return done without another "
+          "as from_block_id. After a successful Tool result, return done without another "
           "ToolCall."
         ),
         tools=(SUBMIT_GRAPH_TOOL,),

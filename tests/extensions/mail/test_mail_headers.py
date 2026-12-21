@@ -56,7 +56,7 @@ def test_replay_retains_unchanged_edges_and_header_order(async_runner, sql_reads
       assert email.id and mail.source_block.id
       await uow.graph.relations.create(email.id, mail.source_block.id, "user link")
       edges = await uow.graph.relations.get(email.id, include_in=False)
-      assert len(edges) == 17 and len({r.to_ for r in edges}) == 14
+      assert len(edges) == 17 and len({r.to_block_id for r in edges}) == 14
       original = {r.content: r.id for r in edges}
       source = mail.source_block
 
@@ -100,7 +100,7 @@ def test_replay_retains_unchanged_edges_and_header_order(async_runner, sql_reads
     )
     assert inbox.id and source.id
     async with source_uow() as uow:
-      for block_id in {r.to_ for r in edges} | {email.id, inbox.id, source.id}:
+      for block_id in {r.to_block_id for r in edges} | {email.id, inbox.id, source.id}:
         assert await uow.graph.blocks.delete(block_id)
 
   async_runner.run(journey())
@@ -181,7 +181,7 @@ def test_ambiguous_references_keep_their_own_anchors_on_replay(async_runner):
       email = await mail.reconcile_message(inbox, message)
       assert email.id and inbox.id and mail.source_block.id
       edges = await graph.relations.get(email.id, include_in=False)
-      anchors = {r.to_ for r in edges}
+      anchors = {r.to_block_id for r in edges}
       assert len(anchors) == 3 and anchors.isdisjoint(b.id for b in candidates)
       [membership] = await graph.relations.get(inbox.id, include_in=False)
       await graph.relations.create(inbox.id, email.id, membership.content)
@@ -278,7 +278,9 @@ def test_mime_reuse_checks_membership_beyond_first_page(async_runner):
         inbox.id, used.id, '{"type":"contains","uid_validity":4,"uid":8}'
       )
       await graph.relations.create_many(
-        RelationCreateForm(from_=mail.source_block.id, to_=used.id, content=f"note {i}")
+        RelationCreateForm(
+          from_block_id=mail.source_block.id, to_block_id=used.id, content=f"note {i}"
+        )
         for i in range(256)
       )
       part = MimePartFact(
@@ -288,7 +290,13 @@ def test_mime_reuse_checks_membership_beyond_first_page(async_runner):
       email = await mail.reconcile_message(inbox, message)
       assert email.id and email.id == free.id
       [attachment] = await graph.relations.get(email.id, include_in=False)
-      for block_id in (attachment.to_, email.id, used.id, inbox.id, mail.source_block.id):
+      for block_id in (
+        attachment.to_block_id,
+        email.id,
+        used.id,
+        inbox.id,
+        mail.source_block.id,
+      ):
         assert await graph.blocks.delete(block_id)
 
   async_runner.run(journey())

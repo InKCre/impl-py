@@ -35,14 +35,15 @@ class AttachmentResolver(
       page.relations[self.block_id] if page else await self.get_relations(refresh=refresh)
     )
     owners = [
-      edge.from_
+      edge.from_block_id
       for edge in relations
-      if edge.to_ == self.block_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
+      if edge.to_block_id == self.block_id
+      and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
     ]
     targets = [
-      edge.to_
+      edge.to_block_id
       for edge in relations
-      if edge.from_ == self.block_id and edge.content == CONTENT_RELATION
+      if edge.from_block_id == self.block_id and edge.content == CONTENT_RELATION
     ]
     if len(owners) > 1:
       raise ValueError(f"Attachment attachments/{self.block_id} has multiple owners")

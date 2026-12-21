@@ -2,8 +2,9 @@ import typing
 
 import pydantic
 
-from inkcre_core.schemas.info_base.block import BlockID, BlockModel
-from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
+from inkcre_core.schemas.info_base.block import BlockID
+from inkcre_core.schemas.info_base.relation import RelationID
+from inkcre_core.schemas.info_base.main import BlockRow, RelationRow
 
 
 GraphDirection: typing.TypeAlias = typing.Literal["in", "out", "both"]
@@ -22,8 +23,8 @@ class GraphModel(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  blocks: tuple[BlockModel, ...]
-  relations: tuple[RelationModel, ...]
+  blocks: tuple[BlockRow, ...]
+  relations: tuple[RelationRow, ...]
 
 
 class BlockNeighborhood(pydantic.BaseModel):

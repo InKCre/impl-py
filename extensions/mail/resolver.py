@@ -172,7 +172,9 @@ class MailingListResolver(
       relations = await uow.relations.get_outgoing_many(
         tuple(_persisted_id(block) for block in publications)
       )
-      ids = {relation.to_ for relation in relations if relation.content == "publishes"}
+      ids = {
+        relation.to_block_id for relation in relations if relation.content == "publishes"
+      }
     emails = tuple(
       SolvedBlock(
         block=block, solved_content=CanonicalEmail.model_validate_json(block.content)
@@ -245,7 +247,9 @@ class EmailResolver(
         continue
       if thread is None and value.get("role") != "body":
         continue
-      other = edge.to_ if edge.from_ == self.block_id else edge.from_
+      other = (
+        edge.to_block_id if edge.from_block_id == self.block_id else edge.from_block_id
+      )
       links.append((edge, other, value))
 
     blocks = thread.blocks if thread is not None else {}
@@ -259,7 +263,7 @@ class EmailResolver(
       block = blocks.get(other)
       if block is None:
         continue
-      if edge.from_ == self.block_id and value.get("role") == "body":
+      if edge.from_block_id == self.block_id and value.get("role") == "body":
         if block.resolver in TEXT_BODY_RESOLVERS | HTML_BODY_RESOLVERS:
           bodies.append(_Body(block, ComponentRelation.model_validate(value)))
       else:
@@ -271,7 +275,7 @@ class EmailResolver(
     from .recommendations import discover_references
 
     parts = [
-      edge.to_
+      edge.to_block_id
       for edge in await self.get_relations(include_in=False)
       if (_json(edge.content) or {}).get("role") == "body"
     ]
@@ -332,7 +336,7 @@ class EmailResolver(
     references: list[SolvedBlock] = []
     # Partial replays preserve existing rows. Insertion order is not header order.
     for edge, block, value in sorted(details, key=_header_order):
-      if edge.from_ == self.block_id:
+      if edge.from_block_id == self.block_id:
         role = value.get("role")
         if role in ("attachment", "inline") and block.resolver == MIME_PART_RESOLVER:
           mime_parts.append(await _solve_block(block, refresh=refresh))
@@ -581,12 +585,14 @@ class MailMimePartResolver(
       owner_relations = await uow.graph.relations.get(self.block_id, include_out=False)
       owner_blocks = {
         b.id: b
-        for b in await uow.graph.blocks.get_many(tuple(r.from_ for r in owner_relations))
+        for b in await uow.graph.blocks.get_many(
+          tuple(r.from_block_id for r in owner_relations)
+        )
       }
       owners: list[tuple[int, str]] = []
       for relation in owner_relations:
         value = _json(relation.content)
-        owner = owner_blocks.get(relation.from_)
+        owner = owner_blocks.get(relation.from_block_id)
         if (
           value
           and value.get("role") in {"attachment", "inline"}
@@ -601,11 +607,13 @@ class MailMimePartResolver(
       occurrences = await uow.graph.relations.get(email_id, include_out=False)
       mailboxes = {
         b.id: b
-        for b in await uow.graph.blocks.get_many(tuple(r.from_ for r in occurrences))
+        for b in await uow.graph.blocks.get_many(
+          tuple(r.from_block_id for r in occurrences)
+        )
       }
       for occurrence in occurrences:
         locator = _json(occurrence.content)
-        mailbox = mailboxes.get(occurrence.from_)
+        mailbox = mailboxes.get(occurrence.from_block_id)
         if (
           not locator
           or locator.get("type") != "contains"
@@ -618,7 +626,7 @@ class MailMimePartResolver(
           _persisted_id(mailbox), include_out=False, content="manages"
         )
         for manages_relation in manages:
-          source = await uow.sources.get_by_block(manages_relation.from_)
+          source = await uow.sources.get_by_block(manages_relation.from_block_id)
           if source is None or source.type != "extensions.mail.source.Source":
             continue
           mailbox_content = CanonicalMailbox.model_validate_json(mailbox.content)

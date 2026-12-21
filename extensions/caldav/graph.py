@@ -341,7 +341,7 @@ class DAVGraph:
     property_relations = [
       link for link in relations if link.content.startswith(PROPERTY_PREFIX)
     ]
-    target_ids = sorted({r.to_ for r in property_relations} - roots.keys())
+    target_ids = sorted({r.to_block_id for r in property_relations} - roots.keys())
     dependencies = {
       block.id: block
       for page in batched(target_ids, 1000)
@@ -350,14 +350,16 @@ class DAVGraph:
     if len(dependencies) != len(target_ids):
       raise ValueError("DAV property target is missing")
     values = {}
-    for target_id in sorted({r.to_ for r in property_relations}):
+    for target_id in sorted({r.to_block_id for r in property_relations}):
       block = roots.get(target_id) or dependencies[target_id]
       values[target_id] = await semantic_value(block, self.uow, lock=lock)
     for relation in property_relations:
       field = PropertyValue(
-        PropertyLink.from_relation(relation.content), values[relation.to_]
+        PropertyLink.from_relation(relation.content), values[relation.to_block_id]
       )
-      self.properties.setdefault(relation.from_, []).append(BoundProperty(relation, field))
+      self.properties.setdefault(relation.from_block_id, []).append(
+        BoundProperty(relation, field)
+      )
 
     for block_id, block in roots.items():
       self.roots[block_id] = block
@@ -384,16 +386,16 @@ class DAVGraph:
   def _attach_members(self, relations: Iterable[RelationModel]) -> None:
     by_id = {collection.block_id: collection for collection in self.collections.values()}
     for relation in relations:
-      pair = (relation.from_, relation.to_)
-      collection = by_id.get(relation.from_)
+      pair = (relation.from_block_id, relation.to_block_id)
+      collection = by_id.get(relation.from_block_id)
       if collection is None:
         continue
       if pair in self.members:
         if self.members[pair] != relation.id:
           raise ValueError("Duplicate DAV membership")
         continue
-      resource = self.resources.get(relation.to_)
-      if resource is None or relation.to_ in self._owners:
+      resource = self.resources.get(relation.to_block_id)
+      if resource is None or relation.to_block_id in self._owners:
         raise ValueError("DAV published resource must have one collection owner")
       if resource.content.href in collection.items:
         raise ValueError("Duplicate DAV resource href")
@@ -404,7 +406,7 @@ class DAVGraph:
         raise ValueError("DAV resource type differs from collection")
       collection.items[resource.content.href] = resource
       collection.modified = max(collection.modified, resource.modified)
-      self._owners[relation.to_] = relation.from_
+      self._owners[relation.to_block_id] = relation.from_block_id
       assert relation.id is not None
       self.members[pair] = relation.id
 
@@ -570,15 +572,15 @@ class DAVGraph:
 
     members = await self._put_member_roots(collection)
     legacy = {
-      link.to_: block
+      link.to_block_id: block
       for link, block in members
       if block.resolver in LEGACY_RESOURCES and block.id != resource.block_id
     }
     await self._load_resources(legacy.values(), lock=True)
     peers = (
-      link.to_
+      link.to_block_id
       for link, _ in members
-      if link.to_ != resource.block_id and link.to_ not in legacy
+      if link.to_block_id != resource.block_id and link.to_block_id not in legacy
     )
     reference_links = [
       link
@@ -616,7 +618,7 @@ class DAVGraph:
   async def _rebind_put_references(
     self, links: list[RelationModel], by_id: dict[int, str], uids: dict[str, list[int]]
   ) -> None:
-    external_ids = sorted({link.to_ for link in links} - by_id.keys())
+    external_ids = sorted({link.to_block_id for link in links} - by_id.keys())
     for page in batched(external_ids, 1000):
       for block in await self.uow.blocks.get_many(page, lock=True):
         value = await semantic_value(block, self.uow, lock=True)
@@ -624,9 +626,9 @@ class DAVGraph:
           raise ValueError("DAV reference requires a UID value")
         by_id[block.id] = value
     for link in links:
-      candidates = uids.get(by_id[link.to_], ())
+      candidates = uids.get(by_id[link.to_block_id], ())
       if len(candidates) == 1:
-        link.to_ = candidates[0]
+        link.to_block_id = candidates[0]
 
   async def _save_properties(
     self, root_id: int, properties: list[PropertyValue], uids: dict[str, list[int]]
@@ -636,7 +638,7 @@ class DAVGraph:
       link = field.link
       identity = _property_identity(field)
       match = next((p for p in old if _property_identity(p.field) == identity), None)
-      target_id = match.relation.to_ if match else None
+      target_id = match.relation.to_block_id if match else None
       if link.representation == "reference" and isinstance(field.value, str):
         targets = uids.get(field.value, [])
         if len(targets) == 1:
@@ -645,7 +647,7 @@ class DAVGraph:
         target_id = await self._create_value(field)
       if match is not None:
         old.remove(match)
-        match.relation.to_ = target_id
+        match.relation.to_block_id = target_id
         match.relation.content = link.to_relation()
       else:
         await self.uow.relations.create(root_id, target_id, link.to_relation())

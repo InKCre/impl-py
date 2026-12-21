@@ -55,7 +55,7 @@ async def _next_enclosures(page: list[int]) -> tuple[int, tuple[int, ...]]:
   async with graph_uow() as graph:
     blocks = {b.id: b for b in await graph.blocks.get_many(page)}
     for edge in await graph.relations.get_outgoing_many(page):
-      outgoing[edge.from_].append(edge)
+      outgoing[edge.from_block_id].append(edge)
 
   for count, item_id in enumerate(page, 1):
     block = blocks.get(item_id)

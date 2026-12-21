@@ -148,7 +148,7 @@ async def _existing_content(
     storage = await uow.storage.get(child.storage)
     if storage.type != "http":
       return MaterializeMediaResult(
-        content_block_id=relation.to_, storage_id=child.storage, status="existing"
+        content_block_id=relation.to_block_id, storage_id=child.storage, status="existing"
       )
   return None
 

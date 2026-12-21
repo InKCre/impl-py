@@ -212,24 +212,42 @@ class GitHubGraphReconciler:
     managed_lists = set(lists.values())
     if known_lists != managed_lists:
       previous = await relations.get(account, include_in=False, content="owns")
-      managed_lists.update(edge.to_ for edge in previous if edge.to_ in known_lists)
+      managed_lists.update(
+        edge.to_block_id for edge in previous if edge.to_block_id in known_lists
+      )
     current_repos = set(repos.values())
     removed: list[int] = []
 
     def observe(edge: RelationModel) -> None:
-      key = (edge.from_, edge.to_, edge.content)
+      key = (edge.from_block_id, edge.to_block_id, edge.content)
       if key in missing:
         missing.remove(key)
       elif (
-        (edge.content == "collects" and edge.from_ == source and edge.to_ in accounts)
-        or (edge.content == "stars" and edge.from_ == account and edge.to_ in repositories)
-        or (edge.content == "owns" and edge.from_ == account and edge.to_ in known_lists)
+        (
+          edge.content == "collects"
+          and edge.from_block_id == source
+          and edge.to_block_id in accounts
+        )
+        or (
+          edge.content == "stars"
+          and edge.from_block_id == account
+          and edge.to_block_id in repositories
+        )
+        or (
+          edge.content == "owns"
+          and edge.from_block_id == account
+          and edge.to_block_id in known_lists
+        )
         or (
           edge.content == "contains"
-          and edge.from_ in managed_lists
-          and edge.to_ in repositories
+          and edge.from_block_id in managed_lists
+          and edge.to_block_id in repositories
         )
-        or (edge.content == "owns" and edge.from_ in accounts and edge.to_ in current_repos)
+        or (
+          edge.content == "owns"
+          and edge.from_block_id in accounts
+          and edge.to_block_id in current_repos
+        )
       ):
         if edge.id is not None:
           removed.append(edge.id)
@@ -245,7 +263,7 @@ class GitHubGraphReconciler:
     await relations.delete_many(removed)
     for batch in batched(missing, _WRITE_BATCH_SIZE):
       await relations.create_many(
-        RelationCreateForm(from_=start, to_=end, content=content)
+        RelationCreateForm(from_block_id=start, to_block_id=end, content=content)
         for start, end, content in batch
       )
     self.relations_created += len(missing)

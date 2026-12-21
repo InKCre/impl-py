@@ -1,6 +1,8 @@
+from datetime import datetime
 import typing
 
 import fastapi
+import pydantic
 
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.peer import PeerHTTPInbound
@@ -13,11 +15,11 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.semantic_retrieval import (
+  BlockSemanticRetrievalMatch,
   SemanticRetrievalRequest,
   SemanticRetrievalResult,
 )
 
-from .entities import relation_record
 from .peer import peer_errors
 
 
@@ -59,30 +61,51 @@ async def retrieve_targets(
   )
 
 
-async def _semantic(
-  body: SemanticRetrievalRequest, target: PeerRef | None = None
-) -> SemanticRetrievalResult:
-  with peer_errors(SemanticRetrievalManager.peer_call, target):
-    return await SemanticRetrievalManager.retrieve(
-      body.query, body.profile, body.options, route_to_peer=target
-    )
-
-
-@ROUTER.post(SEMANTIC.path, name="retrieve", tags=["semantic-retrieval"])
-async def semantic_local(body: SemanticRetrievalRequest) -> SemanticRetrievalResult:
-  return await _semantic(body)
-
-
 @ROUTER.post("/retrieval/semantic", tags=["retrieval"])
 async def retrieve_semantic(
   body: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
-) -> dict[str, typing.Any]:
-  result = await _semantic(body, route_to_peer)
-  projected = result.model_dump(mode="json")
-  for match, output in zip(result.matches, projected["matches"]):
-    if match.type == "relation":
-      output["entity"] = relation_record(match.entity)
-  return projected
+) -> SemanticRetrievalResult:
+  with peer_errors(SemanticRetrievalManager.peer_call, route_to_peer):
+    return await SemanticRetrievalManager.retrieve(
+      body.query, body.profile, body.options, route_to_peer=route_to_peer
+    )
+
+
+# core.semantic_retrieval.v1 consumers require the original endpoint names.
+class PeerRelationV1(pydantic.BaseModel):
+  id: int | None
+  from_block_id: int = pydantic.Field(serialization_alias="from_")
+  to_block_id: int = pydantic.Field(serialization_alias="to_")
+  content: str
+  updated_at: datetime
+
+
+class PeerRelationMatchV1(pydantic.BaseModel):
+  type: typing.Literal["relation"]
+  entity: PeerRelationV1
+  score: float = pydantic.Field(ge=-1, le=1)
+
+
+class PeerSemanticResultV1(pydantic.BaseModel):
+  profile: int
+  metric: typing.Literal["cosine"]
+  matches: tuple[
+    typing.Annotated[
+      BlockSemanticRetrievalMatch | PeerRelationMatchV1,
+      pydantic.Field(discriminator="type"),
+    ],
+    ...,
+  ]
+
+
+@ROUTER.post(
+  SEMANTIC.path,
+  name="retrieve",
+  tags=["semantic-retrieval"],
+  response_model=PeerSemanticResultV1,
+)
+async def semantic_local(body: SemanticRetrievalRequest) -> SemanticRetrievalResult:
+  return await retrieve_semantic(body)
 
 
 @ROUTER.get("/embedding-profiles", tags=["retrieval"])

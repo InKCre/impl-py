@@ -1087,13 +1087,13 @@ def test_collection_delete_serializes_direct_peer_membership_writes(
           assert source_id is not None and target_id is not None
           member = session.exec(
             sqlmodel.select(RelationModel).where(
-              RelationModel.from_ == source_id, RelationModel.content == "member"
+              RelationModel.from_block_id == source_id, RelationModel.content == "member"
             )
           ).one()
           session.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '150ms'"))
           with pytest.raises(OperationalError) as failed:
             if change == "move":
-              member.from_ = target_id
+              member.from_block_id = target_id
               session.add(member)
             else:
               item = BlockModel(
@@ -1104,7 +1104,11 @@ def test_collection_delete_serializes_direct_peer_membership_writes(
               )
               session.add(item)
               session.flush()
-              session.add(RelationModel(from_=source_id, to_=item.id, content="member"))
+              session.add(
+                RelationModel(
+                  from_block_id=source_id, to_block_id=item.id, content="member"
+                )
+              )
             session.flush()
           assert getattr(failed.value.orig, "sqlstate", None) == "55P03"
           session.rollback()

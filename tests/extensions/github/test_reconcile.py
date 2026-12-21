@@ -71,15 +71,16 @@ def test_replay_preserves_foreign_edges_and_retires_previous_lists(
       assert (first.blocks_created, first.relations_created) == (4, 5)
       assert source.block
       [collects] = await graph.relations.get(source.block, include_in=False)
-      account = collects.to_
+      account = collects.to_block_id
       [star] = await graph.relations.get(account, content="stars")
       [owns] = await graph.relations.get(account, content="owns")
-      project, folder = star.to_, owns.to_
+      project, folder = star.to_block_id, owns.to_block_id
       [owner_edge] = await graph.relations.get(project, content="owns")
-      other = owner_edge.from_
+      other = owner_edge.from_block_id
       foreign = await graph.relations.create(other, project, "stars")
       await graph.relations.create_many(
-        RelationCreateForm(from_=account, to_=project, content="stars") for _ in range(300)
+        RelationCreateForm(from_block_id=account, to_block_id=project, content="stars")
+        for _ in range(300)
       )
       sql_reads.clear()
       replay = await GitHubGraphReconciler(uow).reconcile(source.id, snapshot)
@@ -101,7 +102,10 @@ def test_replay_preserves_foreign_edges_and_retires_previous_lists(
         4,
       )
       edges = await graph.relations.get(project)
-      assert {(e.from_, e.content) for e in edges} == {(other, "stars"), (account, "owns")}
+      assert {(e.from_block_id, e.content) for e in edges} == {
+        (other, "stars"),
+        (account, "owns"),
+      }
       assert foreign.id in {e.id for e in edges}
       assert not await graph.relations.get(folder)
       await GitHubGraphReconciler(uow).reconcile(source.id, GitHubSnapshot(account=owner))

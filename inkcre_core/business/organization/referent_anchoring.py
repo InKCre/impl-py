@@ -77,7 +77,7 @@ class ExistingReferentAnchoringBehaviorResolver(
       existing = await cls._existing_path(proposal, source_is_fragment, uow)
       if existing is not None:
         mention, reference = existing
-        fragment_id = reference.from_
+        fragment_id = reference.from_block_id
         link = relation_result(reference, False)
       elif source_is_fragment:
         mention = None
@@ -113,7 +113,7 @@ class ExistingReferentAnchoringBehaviorResolver(
       links = await uow.relations.get(
         block_id, include_in=False, content=REFERS_TO_RELATION
       )
-      return next((link for link in links if link.to_ == target), None)
+      return next((link for link in links if link.to_block_id == target), None)
 
     if source_is_fragment and (direct := await reference(source)):
       return None, direct
@@ -123,13 +123,15 @@ class ExistingReferentAnchoringBehaviorResolver(
       source, include_in=False, content=HAS_MENTION_RELATION
     )
     candidates = await uow.relations.matching_source_ids(
-      {link.to_ for link in mentions},
+      {link.to_block_id for link in mentions},
       target,
       REFERS_TO_RELATION,
       resolver="core.text.v1",
       content=proposal.selected_text,
     )
     for mention in mentions:
-      if mention.to_ in candidates and (link := await reference(mention.to_)):
+      if mention.to_block_id in candidates and (
+        link := await reference(mention.to_block_id)
+      ):
         return mention, link
     return None

@@ -323,7 +323,7 @@ def _snapshot_graph(block_ids_before: set[int]) -> dict[str, typing.Any]:
   visible_relations = [
     relation
     for relation in relations
-    if relation.from_ in visible_ids or relation.to_ in visible_ids
+    if relation.from_block_id in visible_ids or relation.to_block_id in visible_ids
   ]
   return {
     "blocks": [
@@ -333,9 +333,9 @@ def _snapshot_graph(block_ids_before: set[int]) -> dict[str, typing.Any]:
     "relations": [
       {
         "id": relation.id,
-        "from": relation.from_,
+        "from": relation.from_block_id,
         "content": relation.content,
-        "to": relation.to_,
+        "to": relation.to_block_id,
       }
       for relation in visible_relations
     ],
@@ -371,7 +371,7 @@ async def _use_readback() -> dict[str, typing.Any]:
       dict.fromkeys(
         endpoint
         for relation in duplicate_edges
-        for endpoint in (relation.from_, relation.to_)
+        for endpoint in (relation.from_block_id, relation.to_block_id)
       )
     )
     duplicate_components = (
@@ -386,7 +386,7 @@ async def _use_readback() -> dict[str, typing.Any]:
     lineage = await ResolverManager.invoke_method(
       descriptor,
       "read_lineage",
-      {"focal_block_id": supersession_edges[0].from_},
+      {"focal_block_id": supersession_edges[0].from_block_id},
     )
     lineage = lineage.model_dump(mode="json")
 

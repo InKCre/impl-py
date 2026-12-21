@@ -35,12 +35,13 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
       or (include_media and edge.content.startswith("attachment:"))
     ]
     blocks = {
-      block.id: block for block in await BlockService.get_many({edge.to_ for edge in links})
+      block.id: block
+      for block in await BlockService.get_many({edge.to_block_id for edge in links})
     }
     tweet.attachments = []
     tweet.links = []
     for edge in links:
-      block = blocks.get(edge.to_)
+      block = blocks.get(edge.to_block_id)
       if block is None:
         continue
       solved = await ResolverManager.get(block).get_solved_content(
@@ -152,7 +153,7 @@ class ArchivePostResolver(
           continue
         if reference != {"schema": REFERENCE_SCHEMA, "type": "author"}:
           continue
-        author = await BlockService.get(relation.to_)
+        author = await BlockService.get(relation.to_block_id)
         if author is not None and author.resolver == USER_RESOLVER:
           value = json.loads(author.content)
           if set(value) != {"id"}:

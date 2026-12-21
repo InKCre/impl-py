@@ -55,10 +55,15 @@ def read_block(block_id: int, session: sqlmodel.Session | None = None) -> BlockM
 
 
 def seed_relation(
-  from_: int, to_: int, content: str, db_session: sqlmodel.Session | None = None
+  from_block_id: int,
+  to_block_id: int,
+  content: str,
+  db_session: sqlmodel.Session | None = None,
 ) -> RelationModel:
   with _fixture_transaction(db_session) as db:
-    row = RelationModel(from_=from_, to_=to_, content=content)
+    row = RelationModel(
+      from_block_id=from_block_id, to_block_id=to_block_id, content=content
+    )
     db.add(row)
     db.flush()
     return row
@@ -73,9 +78,9 @@ def read_relations(
 ) -> tuple[RelationModel, ...]:
   directions = []
   if include_in:
-    directions.append(sqlmodel.col(RelationModel.to_) == block_id)
+    directions.append(sqlmodel.col(RelationModel.to_block_id) == block_id)
   if include_out:
-    directions.append(sqlmodel.col(RelationModel.from_) == block_id)
+    directions.append(sqlmodel.col(RelationModel.from_block_id) == block_id)
   if not directions:
     return ()
   statement = sqlmodel.select(RelationModel).where(sqlalchemy.or_(*directions))

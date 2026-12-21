@@ -380,7 +380,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               ),
             ]
           ),
-          relations=(GraphRelationForm(from_=-3, to_=-4, content="supports"),),
+          relations=(
+            GraphRelationForm(from_block_id=-3, to_block_id=-4, content="supports"),
+          ),
         )
         mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
         target_ids = {mapping[-1], mapping[-2]}

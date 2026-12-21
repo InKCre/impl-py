@@ -309,10 +309,10 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
     )
     feed_id = _required_id(feed.id)
     item_ids = [
-      relation.from_
+      relation.from_block_id
       for relation in db.exec(
         sqlmodel.select(RelationModel).where(
-          RelationModel.to_ == feed_id,
+          RelationModel.to_block_id == feed_id,
           RelationModel.content == FEED_RELATION,
         )
       ).all()
@@ -390,7 +390,11 @@ def _connected_blocks(roots: set[int]) -> set[int]:
     while frontier:
       current = frontier.pop()
       for relation in read_relations(current, db_session=db):
-        other = relation.to_ if relation.from_ == current else relation.from_
+        other = (
+          relation.to_block_id
+          if relation.from_block_id == current
+          else relation.from_block_id
+        )
         if other not in connected:
           connected.add(other)
           frontier.add(other)
@@ -484,17 +488,17 @@ def _assert_ingested_graph(run: CorpusRun) -> None:
     assert rss_item.resolver == atom_item.resolver == FEED_ITEM_RESOLVER_ID
     enclosure = db.exec(
       sqlmodel.select(RelationModel).where(
-        RelationModel.from_ == _required_id(rss_item.id),
+        RelationModel.from_block_id == _required_id(rss_item.id),
         RelationModel.content == ENCLOSURE_RELATION,
       )
     ).one()
     materialized = db.exec(
       sqlmodel.select(RelationModel).where(
-        RelationModel.from_ == enclosure.to_,
+        RelationModel.from_block_id == enclosure.to_block_id,
         RelationModel.content == CONTENT_RELATION,
       )
     ).one()
-    image = db.get_one(BlockModel, materialized.to_)
+    image = db.get_one(BlockModel, materialized.to_block_id)
     assert image.resolver == "core.image.v1"
     sqlite_root = db.get_one(BlockModel, run.aliases["sqlite.architecture-source"])
     assert (sqlite_root.resolver, sqlite_root.storage) == ("core.html.v1", -1)
@@ -701,7 +705,7 @@ async def _exercise_quality(
     ),
     key=lambda relation: _required_id(relation.id),
   )
-  pager = read_block(interpretation.to_)
+  pager = read_block(interpretation.to_block_id)
   assert pager is not None
   assert "pager" in pager.content.casefold()
   run.aliases["sqlite.pager"] = _required_id(pager.id)
@@ -834,8 +838,8 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
       relations.append(
         {
           "content": "interpretation",
-          "from_": focal_id,
-          "to_": -1,
+          "from_block_id": focal_id,
+          "to_block_id": -1,
         }
       )
       return AssistantMessage(

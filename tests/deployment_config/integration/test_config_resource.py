@@ -143,8 +143,8 @@ def test_database_owned_timestamps_ignore_no_op_and_observe_row_changes(
       assert first.id is not None and second.id is not None
       block_ids.extend((first.id, second.id))
       relation = RelationModel(
-        from_=first.id,
-        to_=second.id,
+        from_block_id=first.id,
+        to_block_id=second.id,
         content="related",
       )
       db.add(relation)

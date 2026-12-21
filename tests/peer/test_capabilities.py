@@ -91,7 +91,7 @@ def test_semantic_failure_survives_round_trip(
     async_runner.run(SemanticRetrievalManager.retrieve("probe", route_to_peer=remote))
 
 
-def test_semantic_relation_is_projected_only_at_public_edge(
+def test_only_peer_v1_serializes_legacy_relation_names(
   client, remote, monkeypatch, async_runner
 ):
   entity = {
@@ -120,6 +120,7 @@ def test_semantic_relation_is_projected_only_at_public_edge(
   public = delegated.json()["matches"][0]["entity"]
   assert (public["from_block_id"], public["to_block_id"]) == (1, 2)
   assert "from_" not in public and "to_" not in public
+  assert sdk.model_dump(mode="json") == local.json()
 
 
 @pytest.mark.parametrize(

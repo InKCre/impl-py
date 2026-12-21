@@ -57,8 +57,8 @@ def _cleanup(tracked_block_ids: set[int], tracked_blob_ids: set[UUID]) -> None:
   with TestSession() as db_session:
     relations = sqlmodel.select(RelationModel).where(
       sqlalchemy.or_(
-        sqlmodel.col(RelationModel.from_).in_(tracked_block_ids),
-        sqlmodel.col(RelationModel.to_).in_(tracked_block_ids),
+        sqlmodel.col(RelationModel.from_block_id).in_(tracked_block_ids),
+        sqlmodel.col(RelationModel.to_block_id).in_(tracked_block_ids),
       )
     )
     blocks = sqlmodel.select(BlockModel).where(
@@ -756,7 +756,7 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(
       remaining_relations = read_relations(
         memo.block_id, include_in=False, db_session=db_session
       )
-      assert [(edge.content, edge.to_) for edge in remaining_relations] == [
+      assert [(edge.content, edge.to_block_id) for edge in remaining_relations] == [
         ("attachment:0", second.block_id)
       ]
 
@@ -949,7 +949,7 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       surviving_owner = read_relations(
         target.block_id, include_in=False, content="attachment:0", db_session=db_session
       )
-      assert [(item.from_, item.to_) for item in surviving_owner] == [
+      assert [(item.from_block_id, item.to_block_id) for item in surviving_owner] == [
         (target.block_id, shared.block_id)
       ]
   finally:
@@ -979,7 +979,7 @@ def test_generic_reference_preserves_direct_attachment_when_detached(async_runne
     with pytest.raises(AttachmentOwnershipError, match="is referenced"):
       async_runner.run(AttachmentApplicationService.delete(attachment.block_id))
     assert [
-      relation.to_
+      relation.to_block_id
       for relation in read_relations(
         memo.block_id, include_in=False, content="attachment:0"
       )
@@ -995,7 +995,8 @@ def test_generic_reference_preserves_direct_attachment_when_detached(async_runne
     with TestSession() as session:
       assert session.get(StorageBlobModel, blob_id) is not None
       assert [
-        relation.to_ for relation in read_relations(reference.id, db_session=session)
+        relation.to_block_id
+        for relation in read_relations(reference.id, db_session=session)
       ] == [attachment.block_id]
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)
@@ -1237,7 +1238,7 @@ def test_concurrent_memos_cannot_claim_the_same_attachment(async_runner):
       owners = read_relations(
         attachment.block_id, include_out=False, content="attachment:0", db_session=db
       )
-      assert len(owners) == 1 and owners[0].from_ == winners[0].block_id
+      assert len(owners) == 1 and owners[0].from_block_id == winners[0].block_id
 
   try:
     async_runner.run(scenario())

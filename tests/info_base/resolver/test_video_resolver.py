@@ -202,7 +202,9 @@ class _Scene:
 
   def link(self, source: int, target: int, role: str):
     self.relations.append(
-      RelationModel(id=len(self.relations) + 1, from_=source, to_=target, content=role)
+      RelationModel(
+        id=len(self.relations) + 1, from_block_id=source, to_block_id=target, content=role
+      )
     )
 
   @asynccontextmanager
@@ -230,28 +232,32 @@ class _Scene:
     return tuple(
       edge
       for edge in reversed(self.relations)
-      if (edge.from_ if endpoint == "from" else edge.to_) in ids
+      if (edge.from_block_id if endpoint == "from" else edge.to_block_id) in ids
       and (not contents or edge.content in contents)
       and (cursor is None or edge.id < cursor)
     )[:limit]
 
   async def get_outgoing_blocks(self, ids, content, *, include_prefixed=False):
     return tuple(
-      (edge, self.blocks[edge.to_])
+      (edge, self.blocks[edge.to_block_id])
       for edge in self.relations
-      if edge.from_ in ids
+      if edge.from_block_id in ids
       and (
         edge.content == content
         or (include_prefixed and edge.content.startswith(f"{content}:"))
       )
-      and edge.to_ in self.blocks
+      and edge.to_block_id in self.blocks
     )
 
   async def persist(self, graph, _uow):
     assert self.in_transaction
     (block,) = graph.blocks
     (edge,) = graph.relations
-    assert (edge.from_, edge.to_, block.resolver) == (1, block.id, "core.text.v1")
+    assert (edge.from_block_id, edge.to_block_id, block.resolver) == (
+      1,
+      block.id,
+      "core.text.v1",
+    )
     child = self.seed_child(edge.content, block.content)
     self.writes.append((edge.content, child))
     return SubmitGraphResult(blocks=(GraphBlockIDMapping(local_id=block.id, id=child.id),))
@@ -849,7 +855,7 @@ def test_linked_subtitle_invalidation_on_update_and_unlink(scene, async_runner):
     scene.relations = [
       edge
       for edge in scene.relations
-      if not (edge.to_ == 20 and edge.content == "subtitle")
+      if not (edge.to_block_id == 20 and edge.content == "subtitle")
     ]
     unlinked = await scene.resolver.get_faithful_text(materialize_missing=False)
     assert unlinked.subtitle is None

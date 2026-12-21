@@ -151,7 +151,7 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       assert beta.id is not None
       assert distractor.id is not None
       block_ids.extend((unavailable.id, alpha.id, beta.id, distractor.id))
-      relation = RelationModel(from_=alpha.id, to_=beta.id, content="owns")
+      relation = RelationModel(from_block_id=alpha.id, to_block_id=beta.id, content="owns")
       db.add(relation)
       db.commit()
       db.refresh(relation)
@@ -218,8 +218,8 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       RelationService.get_text(
         RelationModel(
           id=relation_id,
-          from_=alpha_id,
-          to_=beta_id,
+          from_block_id=alpha_id,
+          to_block_id=beta_id,
           content="owns",
         )
       )

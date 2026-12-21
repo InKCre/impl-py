@@ -141,7 +141,7 @@ def _related(block: int, role: str) -> tuple[BlockModel, ...]:
     return tuple(
       target
       for relation in relations
-      if (target := db.get(BlockModel, relation.to_)) is not None
+      if (target := db.get(BlockModel, relation.to_block_id)) is not None
     )
 
 
@@ -319,8 +319,8 @@ def test_media_textualization_interpretation_and_lexical_recall(
                   ],
                   "relations": [
                     {
-                      "from_": focal["id"],
-                      "to_": -1,
+                      "from_block_id": focal["id"],
+                      "to_block_id": -1,
                       "content": "interpretation",
                     }
                   ],
@@ -529,7 +529,9 @@ def test_media_job_scan_advances_past_failed_first_batch(
         await uow.relations.create_many(
           [
             RelationCreateForm(
-              from_=video.id, to_=interpretation.id, content="interpretation"
+              from_block_id=video.id,
+              to_block_id=interpretation.id,
+              content="interpretation",
             )
           ]
         )
@@ -644,14 +646,20 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
         await uow.relations.create_many(
           [
             RelationCreateForm(
-              from_=abstained_video.id, to_=interp_retried.id, content="interpretation"
+              from_block_id=abstained_video.id,
+              to_block_id=interp_retried.id,
+              content="interpretation",
             )
           ]
         )
       return "completed"
     async with graph_uow() as uow:
       await uow.relations.create_many(
-        [RelationCreateForm(from_=ok_image.id, to_=interp_ok.id, content="interpretation")]
+        [
+          RelationCreateForm(
+            from_block_id=ok_image.id, to_block_id=interp_ok.id, content="interpretation"
+          )
+        ]
       )
     return "completed"
 

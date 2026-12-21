@@ -90,7 +90,7 @@ class SynthesisBehaviorResolver(
       for edge in await uow.relations.get_for_endpoints(
         targets, endpoint="to", contents=(SYNTHESIS_RELATION,)
       ):
-        origins[edge.to_].setdefault(edge.from_, []).append(edge)
+        origins[edge.to_block_id].setdefault(edge.from_block_id, []).append(edge)
       if previous is not None and len(origins[previous]) < 2:
         raise ValueError("Previous synthesis has no valid multi-source basis")
 
@@ -102,7 +102,9 @@ class SynthesisBehaviorResolver(
         )
         synthesis_id = _block_id(synthesis)
         rows = await uow.relations.create_many(
-          RelationCreateForm(from_=source, to_=synthesis_id, content=SYNTHESIS_RELATION)
+          RelationCreateForm(
+            from_block_id=source, to_block_id=synthesis_id, content=SYNTHESIS_RELATION
+          )
           for source in sorted(sources)
         )
         basis = [relation_result(row, True) for row in rows]
@@ -138,4 +140,4 @@ class SynthesisBehaviorResolver(
       affected = await uow.relations.get_outgoing_many(
         endpoints, content=SYNTHESIS_RELATION
       )
-    return endpoints + tuple(edge.to_ for edge in affected)
+    return endpoints + tuple(edge.to_block_id for edge in affected)

@@ -109,9 +109,9 @@ class MailGraphReconciler:
       return await graph.relations.outgoing_targets(source, content)
     # Older hosts expose edges and blocks separately. Keep repeated edges.
     edges = await graph.relations.get_outgoing_many((source,), content=content)
-    blocks = await graph.blocks.get_many({edge.to_ for edge in edges})
+    blocks = await graph.blocks.get_many({edge.to_block_id for edge in edges})
     by_id = {b.id: b for b in blocks}
-    return tuple(by_id.get(edge.to_) for edge in edges)
+    return tuple(by_id.get(edge.to_block_id) for edge in edges)
 
   async def ensure_mailbox(self, fact: MailboxFact) -> BlockModel:
     source_block_id = _persisted_id(self.source_block)
@@ -153,7 +153,7 @@ class MailGraphReconciler:
         and value.get("uid_validity") != uid_validity
       ):
         if "flags" not in value:
-          legacy_email_ids.add(relation.to_)
+          legacy_email_ids.add(relation.to_block_id)
         await self.uow.graph.relations.remove(relation)
     if legacy_email_ids:
       await self._delete_legacy_tags(mailbox_id, legacy_email_ids)
@@ -165,7 +165,7 @@ class MailGraphReconciler:
     matches = await self._occurrences(mailbox_id, fact.uid_validity, fact.uid)
     email = None
     if len(matches) == 1:
-      email = await self.uow.graph.blocks.get(matches[0].to_, lock=True)
+      email = await self.uow.graph.blocks.get(matches[0].to_block_id, lock=True)
     if email is None or email.resolver != EMAIL_RESOLVER:
       email = await self._locate_email(mailbox_id, fact)
     elif not self._identity_compatible(email, fact.root):
@@ -180,7 +180,7 @@ class MailGraphReconciler:
       await self._complete_email(email, fact.root)
 
     email_id = _persisted_id(email)
-    membership = next((edge for edge in matches if edge.to_ == email_id), None)
+    membership = next((edge for edge in matches if edge.to_block_id == email_id), None)
     if membership is None:
       contains = ContainsRelation(
         uid_validity=fact.uid_validity, uid=fact.uid, flags=_flag_snapshot(fact.flags)
@@ -222,8 +222,8 @@ class MailGraphReconciler:
     )
     await self.uow.graph.relations.fetchsert(
       RelationModel(
-        from_=_persisted_id(publication),
-        to_=_persisted_id(email_block),
+        from_block_id=_persisted_id(publication),
+        to_block_id=_persisted_id(email_block),
         content="publishes",
       )
     )
@@ -242,7 +242,7 @@ class MailGraphReconciler:
     if len(matches) != 1:
       return False
     [target] = matches
-    email = await self.uow.graph.blocks.get(target.to_)
+    email = await self.uow.graph.blocks.get(target.to_block_id)
     if email is None or email.resolver != EMAIL_RESOLVER:
       return False
     await self._replace_flags(target, flags)
@@ -260,14 +260,14 @@ class MailGraphReconciler:
       return False
     [target] = matches
     if "flags" not in json.loads(target.content):
-      await self._delete_legacy_tags(mailbox_id, {target.to_})
+      await self._delete_legacy_tags(mailbox_id, {target.to_block_id})
     await self.uow.graph.relations.remove(target)
     return True
 
   async def _replace_flags(self, relation: RelationModel, flags: tuple[str, ...]) -> None:
     membership = ContainsRelation.model_validate_json(relation.content)
     if "flags" not in membership.model_fields_set:
-      await self._delete_legacy_tags(relation.from_, {relation.to_})
+      await self._delete_legacy_tags(relation.from_block_id, {relation.to_block_id})
     membership.flags = _flag_snapshot(flags, membership.flags)
     content = compact_json(membership)
     if content != relation.content:
@@ -283,7 +283,9 @@ class MailGraphReconciler:
       if block is not None and block.resolver == MAIL_FLAG_RESOLVER
     }
     owners = await relations.get_for_endpoints(owned, contents=("has",))
-    owned.difference_update(edge.to_ for edge in owners if edge.from_ != mailbox_id)
+    owned.difference_update(
+      edge.to_block_id for edge in owners if edge.from_block_id != mailbox_id
+    )
     for tag in await relations.get_outgoing_many(owned, to_ids=email_ids, content="tags"):
       await relations.remove(tag)
 
@@ -331,7 +333,7 @@ class MailGraphReconciler:
         )
         for edge in page:
           if (_json(edge.content) or {}).get("type") == "contains":
-            eligible.pop(edge.to_, None)
+            eligible.pop(edge.to_block_id, None)
         if len(page) < 256:
           break
         cursor = page[-1].id
@@ -343,7 +345,7 @@ class MailGraphReconciler:
           and value.get("type") == "contains"
           and (value.get("uid_validity"), value.get("uid")) != (fact.uid_validity, fact.uid)
         ):
-          eligible.pop(edge.to_, None)
+          eligible.pop(edge.to_block_id, None)
     return next(iter(eligible.values())) if len(eligible) == 1 else None
 
   def _identity_compatible(
@@ -411,9 +413,9 @@ class MailGraphReconciler:
       _persisted_id(self.source_block), include_in=False, content="manages"
     )
     memberships = await graph.relations.get_outgoing_many(
-      {edge.to_ for edge in managed}, to_ids=[_persisted_id(c) for c in candidates]
+      {edge.to_block_id for edge in managed}, to_ids=[_persisted_id(c) for c in candidates]
     )
-    scoped = {edge.to_ for edge in memberships}
+    scoped = {edge.to_block_id for edge in memberships}
     return [c for c in candidates if c.id in scoped]
 
   async def _reconcile_components(
@@ -432,7 +434,7 @@ class MailGraphReconciler:
       and "part_id" in value
     }
     part_ids = {part.part_id for part in (*fact.bodies, *fact.mime_parts)}
-    targets = {r.to_ for key, r in by_part_id.items() if key in part_ids}
+    targets = {r.to_block_id for key, r in by_part_id.items() if key in part_ids}
     blocks = {b.id: b for b in await self.uow.graph.blocks.get_many(targets)}
     part_blocks: dict[str, BlockModel] = {}
     html_bodies: list[tuple[BlockModel, str]] = []
@@ -445,7 +447,7 @@ class MailGraphReconciler:
           else NEWSLETTER_HTML_RESOLVER
         )
       relation = by_part_id.get(body.part_id)
-      block = blocks.get(relation.to_) if relation is not None else None
+      block = blocks.get(relation.to_block_id) if relation is not None else None
       component = compact_json(
         ComponentRelation(
           role="body",
@@ -479,7 +481,7 @@ class MailGraphReconciler:
 
     for part in fact.mime_parts:
       relation = by_part_id.get(part.part_id)
-      block = blocks.get(relation.to_) if relation is not None else None
+      block = blocks.get(relation.to_block_id) if relation is not None else None
       content = part.metadata.model_dump_json()
       if block is None or block.resolver != MIME_PART_RESOLVER:
         block = await self.uow.graph.blocks.create(
@@ -524,7 +526,7 @@ class MailGraphReconciler:
         or (_json(edge.content) or {}).get("role") in PARTICIPANT_ROLES
       ):
         stale.add(edge.id)
-        linked[edge.content].setdefault(edge.to_, edge.id)
+        linked[edge.content].setdefault(edge.to_block_id, edge.id)
 
     target_ids = {target for ids in linked.values() for target in ids}
     targets = {b.id: b for b in await graph.blocks.get_many(target_ids)}
@@ -590,7 +592,7 @@ class MailGraphReconciler:
       for block, (_, contents) in zip(created, new, strict=True)
     )
     return [
-      RelationCreateForm(from_=email_id, to_=target, content=content)
+      RelationCreateForm(from_block_id=email_id, to_block_id=target, content=content)
       for target, contents in resolved
       for content in contents
     ]
@@ -619,8 +621,8 @@ class MailGraphReconciler:
           continue
         await self.uow.graph.relations.fetchsert(
           RelationModel(
-            from_=html_id,
-            to_=_persisted_id(target),
+            from_block_id=html_id,
+            to_block_id=_persisted_id(target),
             content=compact_json(EmbeddedReferenceRelation(reference=reference)),
           ),
         )

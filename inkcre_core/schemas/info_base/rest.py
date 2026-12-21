@@ -34,10 +34,8 @@ class BlockUpdateForm(pydantic.BaseModel):
 
 class RelationUpdateForm(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
-  from_block_id: Omittable[int] = pydantic.Field(
-    default=MISSING, serialization_alias="from_"
-  )
-  to_block_id: Omittable[int] = pydantic.Field(default=MISSING, serialization_alias="to_")
+  from_block_id: Omittable[int] = MISSING
+  to_block_id: Omittable[int] = MISSING
   content: Omittable[str] = MISSING
 
 

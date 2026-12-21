@@ -4,6 +4,7 @@ import logging
 import typing
 
 import aiohttp
+import pydantic
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.agent import (
@@ -40,6 +41,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
+from inkcre_core.schemas.info_base.main import GraphForm, GraphRelationForm
 from inkcre_core.schemas.organization import (
   MediaInterpretationConfig,
   MediaInterpretationDiagnostic,
@@ -100,23 +102,10 @@ def _abstention_reason(text: str | None) -> str | None:
   return None
 
 
-def _matches_block_id(raw: object, block_id: BlockID) -> bool:
-  if isinstance(raw, bool):
-    return False
-  if isinstance(raw, int):
-    return raw == block_id
-  if isinstance(raw, str):
-    try:
-      return int(raw.strip()) == block_id
-    except ValueError:
-      return False
-  return False
-
-
 def _graph_guidance(block_id: BlockID, previous: BlockID | None) -> str:
-  interpretation_edge = json.dumps(
-    {"from_": block_id, "to_": -1, "content": _INTERPRETATION}
-  )
+  interpretation_edge = GraphRelationForm(
+    from_block_id=block_id, to_block_id=-1, content=_INTERPRETATION
+  ).model_dump_json()
   base = (
     "If the evidence supports a grounded interpretation, save it with submit_graph. "
     "In GraphForm, positive IDs reference existing Blocks and must not appear in "
@@ -129,7 +118,9 @@ def _graph_guidance(block_id: BlockID, previous: BlockID | None) -> str:
     "Avoid empty or trivial filler Blocks."
   )
   if previous is not None:
-    edited_edge = json.dumps({"from_": previous, "to_": -1, "content": "edited"})
+    edited_edge = GraphRelationForm(
+      from_block_id=previous, to_block_id=-1, content="edited"
+    ).model_dump_json()
     return (
       f"{base} This revises existing interpretation Block {previous}: also include "
       f"{edited_edge} in the same graph.relations list."
@@ -231,7 +222,7 @@ async def _record_deferred(
       (block_id,), endpoint="from", contents=(CANDIDATE_RELATION,), limit=5
     )
     if any(
-      edge.to_ == descriptor_id
+      edge.to_block_id == descriptor_id
       and edge.updated_at is not None
       and edge.updated_at >= attempt_started_at
       for edge in recent_candidates
@@ -270,7 +261,7 @@ async def _latest_interpretation(block_id: BlockID, uow: GraphUnitOfWork) -> Blo
   relations = await uow.relations.get_endpoint_page(
     (block_id,), endpoint="from", contents=(_INTERPRETATION,), limit=1
   )
-  return relations[0].to_ if relations else None
+  return relations[0].to_block_id if relations else None
 
 
 async def _can_execute(agent: int, modality: _Modality) -> bool:
@@ -386,43 +377,27 @@ async def _message(
   return UserMessage(content=(context_part(context), *parts))
 
 
-def _parse_int_id(raw: object) -> int | None:
-  if isinstance(raw, bool):
-    return None
-  if isinstance(raw, int):
-    return raw
-  if isinstance(raw, str):
-    try:
-      return int(raw.strip())
-    except ValueError:
-      return None
-  return None
-
-
 def _submitted_interpretation(
   graph: object, block_id: BlockID, previous: BlockID | None
 ) -> bool:
-  if not isinstance(graph, dict) or not isinstance(rels := graph.get("relations"), list):
+  # The transcript retains the original JSON, including legacy endpoint names.
+  try:
+    relations = GraphForm.model_validate(graph).relations
+  except pydantic.ValidationError:
     return False
-  targets = [
-    target
-    for rel in rels
-    if isinstance(rel, dict)
-    and rel.get("content") == _INTERPRETATION
-    and _matches_block_id(rel.get("from_"), block_id)
-    and (target := _parse_int_id(rel.get("to_"))) is not None
-  ]
-  if not targets:
-    return False
+  targets = {
+    edge.to_block_id
+    for edge in relations
+    if edge.from_block_id == block_id and edge.content == _INTERPRETATION
+  }
   if previous is None:
-    return True
-  new_targets = {target for target in targets if target < 0}
+    return bool(targets)
   return any(
-    isinstance(rel, dict)
-    and rel.get("content") == "edited"
-    and _matches_block_id(rel.get("from_"), previous)
-    and _parse_int_id(rel.get("to_")) in new_targets
-    for rel in rels
+    edge.content == "edited"
+    and edge.from_block_id == previous
+    and edge.to_block_id < 0
+    and edge.to_block_id in targets
+    for edge in relations
   )
 
 

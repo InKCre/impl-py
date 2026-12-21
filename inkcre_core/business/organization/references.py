@@ -42,7 +42,7 @@ async def collected_references(block_id: int) -> dict[str, int]:
     edges = await uow.relations.get_outgoing_many(
       [block_id], content_prefix=REFERENCE_PREFIX
     )
-  return {json.loads(edge.content)["url"]: edge.to_ for edge in edges}
+  return {json.loads(edge.content)["url"]: edge.to_block_id for edge in edges}
 
 
 async def _shared_originals(urls: set[str]) -> dict[str, tuple[int, str]]:
@@ -52,7 +52,7 @@ async def _shared_originals(urls: set[str]) -> dict[str, tuple[int, str]]:
   result = {}
   for edge in edges:
     data = json.loads(edge.content)
-    result[data["url"]] = edge.to_, data["final_url"]
+    result[data["url"]] = edge.to_block_id, data["final_url"]
   return result
 
 

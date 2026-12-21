@@ -131,7 +131,7 @@ class TelegramAttachmentResolver(
       include_in=False, include_out=True, refresh=refresh
     )
     content_ids = [
-      relation.to_ for relation in relations if relation.content == CONTENT_RELATION
+      relation.to_block_id for relation in relations if relation.content == CONTENT_RELATION
     ]
     if len(content_ids) > 1:
       raise RuntimeError(
@@ -187,7 +187,7 @@ async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceMode
   sources = [
     source
     for relation in relations
-    if (source := await uow.sources.get_by_block(relation.from_)) is not None
+    if (source := await uow.sources.get_by_block(relation.from_block_id)) is not None
   ]
   if len(sources) != 1:
     raise TelegramMaterializationUnavailable(
@@ -206,7 +206,7 @@ async def _get_materialized_content(
     raise RuntimeError("Telegram media has multiple content children")
   if not relations:
     return None
-  content = await uow.graph.blocks.get(relations[0].to_)
+  content = await uow.graph.blocks.get(relations[0].to_block_id)
   if content is None:
     raise RuntimeError("Telegram media content child is missing")
   return content

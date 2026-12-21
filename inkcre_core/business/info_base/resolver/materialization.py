@@ -113,7 +113,9 @@ async def materialize_text_child(  # noqa: PLR0913
     result = await persist_graph(
       GraphForm(
         blocks=(GraphBlockForm(id=-1, resolver="core.text.v1", content=text),),
-        relations=(GraphRelationForm(from_=block_id, to_=-1, content=content),),
+        relations=(
+          GraphRelationForm(from_block_id=block_id, to_block_id=-1, content=content),
+        ),
       ),
       uow,
     )

@@ -57,16 +57,16 @@ def attachment_positions(relations: tuple[RelationModel, ...]) -> tuple[Relation
 
 
 def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> MemoLinks:
-  outgoing = tuple(edge for edge in relations if edge.from_ == block_id)
+  outgoing = tuple(edge for edge in relations if edge.from_block_id == block_id)
   positions = attachment_positions(outgoing)
-  parents = [edge.to_ for edge in outgoing if edge.content == PARENT_RELATION]
+  parents = [edge.to_block_id for edge in outgoing if edge.content == PARENT_RELATION]
   if len(parents) > 1:
     raise ValueError("Memo has more than one parent relation")
   return MemoLinks(
-    attachment_ids=tuple(edge.to_ for edge in positions),
+    attachment_ids=tuple(edge.to_block_id for edge in positions),
     parent_id=parents[0] if parents else None,
     reference_ids=tuple(
-      edge.to_ for edge in outgoing if edge.content == REFERENCE_RELATION
+      edge.to_block_id for edge in outgoing if edge.content == REFERENCE_RELATION
     ),
   )
 
@@ -103,7 +103,7 @@ async def attachment_owners(
       )
       for edge in rows:
         if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
-          owners[edge.to_].append(edge)
+          owners[edge.to_block_id].append(edge)
       if len(rows) < 1000:
         break
       cursor = rows[-1].id
@@ -136,7 +136,7 @@ class MemoRead:
     ids = tuple(block.id for block in roots if block.id is not None)
     outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
     for edge in await uow.relations.get_outgoing_many(ids):
-      outgoing[edge.from_].append(edge)
+      outgoing[edge.from_block_id].append(edge)
     rows.links = {key: solve_memo_links(key, tuple(outgoing[key])) for key in ids}
     await rows.load_attachments(
       uow, {key for links in rows.links.values() for key in links.attachment_ids}
@@ -158,8 +158,8 @@ class MemoRead:
     )
     for page in batched(legacy_ids, 1000):
       for edge, target in await uow.relations.get_outgoing_blocks(page, CONTENT_RELATION):
-        self.relations[edge.from_].append(edge)
-        self.blocks[edge.to_] = target
+        self.relations[edge.from_block_id].append(edge)
+        self.blocks[edge.to_block_id] = target
 
 
 class MemoNotFoundError(LookupError):
@@ -215,7 +215,9 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
   tree = {root_id: None}
   while level:
     children = {
-      edge.from_ for edge in links if edge.content == PARENT_RELATION and edge.to_ in level
+      edge.from_block_id
+      for edge in links
+      if edge.content == PARENT_RELATION and edge.to_block_id in level
     } - tree.keys()
     # Either endpoint can return a row. Keep distinct rows, even for the same parent.
     edges = {
@@ -226,7 +228,7 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
     links = tuple(edges.values())
     parents: defaultdict[int, list[int]] = defaultdict(list)
     for edge in links:
-      parents[edge.from_].append(edge.to_)
+      parents[edge.from_block_id].append(edge.to_block_id)
     level = {
       block.id
       for page in batched(children, 1000)
@@ -240,11 +242,11 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
 
   comments = tuple(tree)[1:]
   candidates = {
-    edge.to_
+    edge.to_block_id
     for edge in root_links
-    if edge.from_ == root_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
+    if edge.from_block_id == root_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
   } | {
-    edge.to_
+    edge.to_block_id
     for page in batched(comments, 1000)
     for edge in await uow.relations.get_outgoing_many(
       page, content_prefix=ATTACHMENT_RELATION_PREFIX
@@ -257,7 +259,9 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
     attachment_ids=tuple(
       key
       for key, block in blocks.items()
-      if is_attachment(block) and len(owners[key]) == 1 and owners[key][0].from_ in tree
+      if is_attachment(block)
+      and len(owners[key]) == 1
+      and owners[key][0].from_block_id in tree
     ),
   )
 

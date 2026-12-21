@@ -22,8 +22,8 @@ async def persist_graph(graph: GraphForm, uow: GraphUnitOfWork) -> SubmitGraphRe
   persisted_ids = {mapping.local_id: mapping.id for mapping in mappings}
   await uow.relations.create_many(
     RelationCreateForm(
-      from_=persisted_ids.get(form.from_, form.from_),
-      to_=persisted_ids.get(form.to_, form.to_),
+      from_block_id=persisted_ids.get(form.from_block_id, form.from_block_id),
+      to_block_id=persisted_ids.get(form.to_block_id, form.to_block_id),
       content=form.content,
     )
     for form in graph.relations
@@ -64,12 +64,16 @@ async def persist_stars(graph: StarsGraphForm, uow: GraphUnitOfWork) -> BlockMod
     for arc in star.out_arcs:
       _, target = await visit(arc.to_graph)
       await uow.relations.fetchsert(
-        RelationModel(from_=block.id, to_=target, content=arc.relation.content)
+        RelationModel(
+          from_block_id=block.id, to_block_id=target, content=arc.relation.content
+        )
       )
     for arc in star.in_arcs:
       _, source = await visit(arc.from_graph)
       await uow.relations.fetchsert(
-        RelationModel(from_=source, to_=block.id, content=arc.relation.content)
+        RelationModel(
+          from_block_id=source, to_block_id=block.id, content=arc.relation.content
+        )
       )
     return block, block.id
 

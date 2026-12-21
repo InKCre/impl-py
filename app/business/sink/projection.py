@@ -47,8 +47,8 @@ def block_preview(block: BlockMetadata | BlockModel) -> dict[str, pydantic.JsonV
 def relation_preview(relation: RelationModel) -> dict[str, pydantic.JsonValue]:
   return {
     "id": relation.id,
-    "from_block_id": relation.from_,
-    "to_block_id": relation.to_,
+    "from_block_id": relation.from_block_id,
+    "to_block_id": relation.to_block_id,
     "content": relation.content,
     "updated_at": relation.updated_at.isoformat(),
   }

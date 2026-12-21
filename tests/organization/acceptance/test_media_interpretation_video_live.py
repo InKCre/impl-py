@@ -727,7 +727,7 @@ def test_large_video_automatic_linked_srt_and_revision(
       (edited,) = await uow.relations.get_endpoint_page(
         (previous["id"],), endpoint="from", contents=("edited",), limit=2
       )
-    assert edited.to_ == new["id"]
+    assert edited.to_block_id == new["id"]
     run_report["large_linked_srt"] = {
       "input": media,
       "attachments": links,
@@ -736,7 +736,7 @@ def test_large_video_automatic_linked_srt_and_revision(
       "automatic_replay_unchanged": True,
       "unmarked_discovery": discovered,
       "graph": updated,
-      "edited": {"id": edited.id, "from": edited.from_, "to": edited.to_},
+      "edited": {"id": edited.id, "from": edited.from_block_id, "to": edited.to_block_id},
       "recognition": calls.ai,
       "chat": calls.chat,
     }

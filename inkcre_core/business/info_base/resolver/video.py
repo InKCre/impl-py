@@ -238,9 +238,9 @@ class VideoResolver(
           (self.block_id,), endpoint="from", limit=_RELATION_LIMIT, cursor=cursor
         )
         title_ids = tuple(
-          edge.to_
+          edge.to_block_id
           for edge in outgoing
-          if edge.to_ != self.block_id
+          if edge.to_block_id != self.block_id
           and edge.content.casefold() in {"title", "filename", "file name"}
         )
         titles = {item.id: item for item in await uow.blocks.get_many(title_ids)}

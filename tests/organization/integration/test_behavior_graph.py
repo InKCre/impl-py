@@ -346,13 +346,13 @@ def test_anchor_keeps_first_path_without_scanning_each_fragment(async_runner, sq
     mentions = async_runner.run(
       RelationService.get(source, include_in=False, content=HAS_MENTION_RELATION)
     )
-    expected = next(edge for edge in mentions if edge.to_ in matches)
+    expected = next(edge for edge in mentions if edge.to_block_id in matches)
     sql_reads.clear()
     result = async_runner.run(anchor(source, "name", target))
     assert 0 < len(sql_reads) <= 4
-    assert result.fragment_block_id == expected.to_ and not result.fragment_created
+    assert result.fragment_block_id == expected.to_block_id and not result.fragment_created
     assert result.has_mention and result.has_mention.relation_id == expected.id
-    assert result.refers_to.relation_id == references[expected.to_].id
+    assert result.refers_to.relation_id == references[expected.to_block_id].id
     assert not result.has_mention.created and not result.refers_to.created
   finally:
     _cleanup(ids)

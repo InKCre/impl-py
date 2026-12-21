@@ -160,7 +160,7 @@ def _locator(mailbox_id: int, uid: int) -> RelationModel | None:
   with TestSession() as db:
     matches = []
     for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_ == mailbox_id)
+      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == mailbox_id)
     ).all():
       try:
         content = json.loads(relation.content)
@@ -176,7 +176,7 @@ def _components(email_id: int) -> list[tuple[RelationModel, BlockModel, dict]]:
   with TestSession() as db:
     result = []
     for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_ == email_id)
+      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == email_id)
     ).all():
       try:
         content = json.loads(relation.content)
@@ -184,7 +184,7 @@ def _components(email_id: int) -> list[tuple[RelationModel, BlockModel, dict]]:
         continue
       if content.get("role") not in {"body", "attachment", "inline"}:
         continue
-      block = db.get(BlockModel, relation.to_)
+      block = db.get(BlockModel, relation.to_block_id)
       assert block is not None
       result.append((relation, block, content))
     return result
@@ -297,8 +297,8 @@ def test_mail_collection_backfill_and_materialization(
     assert removal is not None and removal.id is not None
     assert sparse_parent is not None and sparse_parent.id is not None
     assert CanonicalEmail.model_validate_json(sparse_parent.content).subject is None
-    assert _locator(inbox.id, reply_uid).to_ == reply.id  # type: ignore[union-attr]
-    assert _locator(inbox.id, removal_uid).to_ == removal.id  # type: ignore[union-attr]
+    assert _locator(inbox.id, reply_uid).to_block_id == reply.id  # type: ignore[union-attr]
+    assert _locator(inbox.id, removal_uid).to_block_id == removal.id  # type: ignore[union-attr]
     assert "\\Seen" in dovecot.flags("INBOX", reply_uid)
     assert {"\\Flagged", "\\Seen"} <= _flag_names(inbox.id, reply_uid)
 
@@ -316,10 +316,10 @@ def test_mail_collection_backfill_and_materialization(
       participant_roles = {
         json.loads(relation.content)["role"]
         for relation in db.exec(
-          sqlmodel.select(RelationModel).where(RelationModel.from_ == reply.id)
+          sqlmodel.select(RelationModel).where(RelationModel.from_block_id == reply.id)
         ).all()
         if (
-          (target := db.get(BlockModel, relation.to_)) is not None
+          (target := db.get(BlockModel, relation.to_block_id)) is not None
           and target.resolver == EMAIL_ADDRESS_RESOLVER
         )
       }
@@ -342,7 +342,7 @@ def test_mail_collection_backfill_and_materialization(
     completed_parent = _email("deep-module-parent@inkcre.acceptance")
     assert completed_parent is not None and completed_parent.id == sparse_parent.id
     assert CanonicalEmail.model_validate_json(completed_parent.content).subject
-    assert _locator(inbox.id, parent_uid).to_ == completed_parent.id  # type: ignore[union-attr]
+    assert _locator(inbox.id, parent_uid).to_block_id == completed_parent.id  # type: ignore[union-attr]
     assert _flag_names(inbox.id, reply_uid) == {"\\Answered"}
 
     solved = await ResolverManager.get(reply).get_solved_content(materialize_missing=False)
@@ -373,7 +373,7 @@ def test_mail_collection_backfill_and_materialization(
       assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
       assert not db.exec(
         sqlmodel.select(RelationModel).where(
-          RelationModel.from_ == attachment.id,
+          RelationModel.from_block_id == attachment.id,
           RelationModel.content == "content",
         )
       ).all()

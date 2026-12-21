@@ -55,7 +55,7 @@ def test_failed_current_file_keeps_successful_body_readable(monkeypatch, async_r
   monkeypatch.setattr(
     reader,
     "get_relations",
-    AsyncMock(return_value=(SimpleNamespace(content="body", to_=20),)),
+    AsyncMock(return_value=(SimpleNamespace(content="body", to_block_id=20),)),
   )
   monkeypatch.setattr(
     BlockService,
@@ -103,7 +103,7 @@ def test_v2_uses_the_body_format(monkeypatch, async_runner, resolver, content, e
   monkeypatch.setattr(
     reader,
     "get_relations",
-    AsyncMock(return_value=(SimpleNamespace(content="body", to_=20),)),
+    AsyncMock(return_value=(SimpleNamespace(content="body", to_block_id=20),)),
   )
   block = BlockModel(
     id=20, resolver=resolver, content=content, storage=None, created_at=now, updated_at=now

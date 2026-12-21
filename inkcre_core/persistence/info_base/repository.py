@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 import random
 import typing
 from typing import Optional as Opt
@@ -16,10 +17,15 @@ from inkcre_core.database_contract import INTERNAL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, BlockMetadata, ResolverType
-from inkcre_core.schemas.info_base.relation import RelationID, RelationMetadata
+from inkcre_core.schemas.info_base.relation import (
+  RelationCreateForm,
+  RelationID,
+  RelationMetadata,
+  RelationModel,
+  normalize_relation_keywords,
+)
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
@@ -219,25 +225,25 @@ def _publication_dependencies(
   ).cte("publication_collections")
   members = (
     sqlalchemy.select(
-      sqlmodel.col(RelationModel.from_).label("collection_id"),
-      sqlmodel.col(RelationModel.to_).label("block_id"),
+      sqlmodel.col(RelationModel.from_block_id).label("collection_id"),
+      sqlmodel.col(RelationModel.to_block_id).label("block_id"),
       sqlmodel.col(RelationModel.id).label("relation_id"),
     )
     .where(
-      sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(requested.c.id)),
+      sqlmodel.col(RelationModel.from_block_id).in_(sqlalchemy.select(requested.c.id)),
       sqlmodel.col(RelationModel.content) == membership,
     )
     .cte("publication_members")
   )
   properties = (
     sqlalchemy.select(
-      sqlmodel.col(RelationModel.from_).label("member_id"),
-      sqlmodel.col(RelationModel.to_).label("target_id"),
+      sqlmodel.col(RelationModel.from_block_id).label("member_id"),
+      sqlmodel.col(RelationModel.to_block_id).label("target_id"),
       sqlmodel.col(RelationModel.id).label("relation_id"),
       sqlmodel.col(RelationModel.content).label("content"),
     )
     .where(
-      sqlmodel.col(RelationModel.from_).in_(sqlalchemy.select(members.c.block_id)),
+      sqlmodel.col(RelationModel.from_block_id).in_(sqlalchemy.select(members.c.block_id)),
       sqlmodel.col(RelationModel.content).startswith(property_prefix, autoescape=True),
     )
     .cte("publication_properties")
@@ -333,10 +339,10 @@ def _has_outgoing(
   content: str, *, target: BlockID | None = None
 ) -> sqlalchemy.ColumnElement[bool]:
   statement = sqlmodel.select(RelationModel.id).where(
-    RelationModel.from_ == BlockModel.id, RelationModel.content == content
+    RelationModel.from_block_id == BlockModel.id, RelationModel.content == content
   )
   if target is not None:
-    statement = statement.where(RelationModel.to_ == target)
+    statement = statement.where(RelationModel.to_block_id == target)
   return sqlalchemy.exists(statement)
 
 
@@ -381,8 +387,8 @@ def _has_active_outgoing_prefix(
   prefix: str, *, target: BlockID
 ) -> sqlalchemy.ColumnElement[bool]:
   statement = sqlmodel.select(RelationModel.id).where(
-    RelationModel.from_ == BlockModel.id,
-    RelationModel.to_ == target,
+    RelationModel.from_block_id == BlockModel.id,
+    RelationModel.to_block_id == target,
     sqlmodel.col(RelationModel.content).startswith(prefix, autoescape=True),
     sqlmodel.col(RelationModel.updated_at) >= sqlmodel.col(BlockModel.updated_at),
   )
@@ -442,9 +448,9 @@ class BlockRepository(Repository):
   ) -> dict[BlockID, tuple[ResolverType, str, tuple[BlockID | None, ...]]]:
     """Project the edges beside each source, preserving duplicate and null targets."""
     links = (
-      sqlalchemy.select(sqlalchemy.func.array_agg(sqlmodel.col(RelationModel.to_)))
+      sqlalchemy.select(sqlalchemy.func.array_agg(sqlmodel.col(RelationModel.to_block_id)))
       .where(
-        sqlmodel.col(RelationModel.from_) == BlockModel.id,
+        sqlmodel.col(RelationModel.from_block_id) == BlockModel.id,
         sqlmodel.col(RelationModel.content) == content,
       )
       .scalar_subquery()
@@ -701,8 +707,8 @@ class BlockRepository(Repository):
   async def get_related(
     self, block_id: BlockID, *, content: str, outgoing: bool = True
   ) -> BlockModel | None:
-    endpoint = RelationModel.from_ if outgoing else RelationModel.to_
-    other = RelationModel.to_ if outgoing else RelationModel.from_
+    endpoint = RelationModel.from_block_id if outgoing else RelationModel.to_block_id
+    other = RelationModel.to_block_id if outgoing else RelationModel.from_block_id
     statement = (
       sqlmodel.select(BlockModel)
       .join(RelationModel, sqlmodel.col(BlockModel.id) == other)
@@ -747,8 +753,8 @@ class BlockRepository(Repository):
   ) -> tuple[tuple[BlockModel, ...], int]:
     """Count distinct matching sources before applying the cursor, even on an empty page."""
     key = sqlmodel.col(BlockModel.id)
-    sources = sqlmodel.select(RelationModel.from_).where(
-      RelationModel.to_ == target, RelationModel.content == content
+    sources = sqlmodel.select(RelationModel.from_block_id).where(
+      RelationModel.to_block_id == target, RelationModel.content == content
     )
     matches = (BlockModel.resolver == resolver, key.in_(sources))
     total = await self._session.scalar(
@@ -816,6 +822,19 @@ class BlockRepository(Repository):
 type RelationEndpoint = typing.Literal["from", "to", "both"]
 
 
+def _accept_legacy_endpoints[**P](
+  write: Callable[P, Awaitable[RelationModel]],
+) -> Callable[P, typing.Coroutine[object, object, RelationModel]]:
+  """Keep the typed SDK signature while accepting pre-0.3.20 extension calls."""
+
+  @wraps(write)
+  async def invoke(*args: P.args, **kwargs: P.kwargs) -> RelationModel:
+    normalize_relation_keywords(kwargs)
+    return await write(*args, **kwargs)
+
+  return invoke
+
+
 class RelationRepository(Repository):
   def __init__(
     self,
@@ -830,7 +849,10 @@ class RelationRepository(Repository):
   ) -> tuple[RelationModel, ...]:
     """Insert directed relations without committing the surrounding operation."""
     relations = tuple(
-      RelationModel(from_=form.from_, to_=form.to_, content=form.content) for form in forms
+      RelationModel(
+        from_block_id=form.from_block_id, to_block_id=form.to_block_id, content=form.content
+      )
+      for form in forms
     )
     if relations:
       self._session.add_all(relations)
@@ -855,8 +877,8 @@ class RelationRepository(Repository):
       return {}
     statement = sqlalchemy.select(
       sqlmodel.col(RelationModel.id),
-      sqlmodel.col(RelationModel.from_),
-      sqlmodel.col(RelationModel.to_),
+      sqlmodel.col(RelationModel.from_block_id),
+      sqlmodel.col(RelationModel.to_block_id),
       sqlmodel.col(RelationModel.updated_at),
     ).where(sqlmodel.col(RelationModel.id).in_(set(relation_ids)))
     return {
@@ -872,8 +894,8 @@ class RelationRepository(Repository):
     ids = sqlalchemy.any_(
       sqlalchemy.literal(list(block_ids), type_=ARRAY(sqlalchemy.Integer()))
     )
-    outgoing = sqlmodel.col(RelationModel.from_) == ids
-    incoming = sqlmodel.col(RelationModel.to_) == ids
+    outgoing = sqlmodel.col(RelationModel.from_block_id) == ids
+    incoming = sqlmodel.col(RelationModel.to_block_id) == ids
     if endpoint == "both":
       condition = outgoing | incoming
     else:
@@ -918,8 +940,8 @@ class RelationRepository(Repository):
     """Check exact-content reachability without loading edges or materializing paths."""
     reached = sqlalchemy.select(sqlalchemy.literal(start).label("node")).cte(recursive=True)
     following = (
-      sqlalchemy.select(sqlmodel.col(RelationModel.to_))
-      .join(reached, sqlmodel.col(RelationModel.from_) == reached.c.node)
+      sqlalchemy.select(sqlmodel.col(RelationModel.to_block_id))
+      .join(reached, sqlmodel.col(RelationModel.from_block_id) == reached.c.node)
       .where(sqlmodel.col(RelationModel.content) == content)
     )
     # UNION on the node ID alone visits each node once, even in cyclic data.
@@ -930,17 +952,19 @@ class RelationRepository(Repository):
   async def missing_targets(self, source: BlockID, contents: set[str]) -> set[str]:
     """A relation with a null target does not supply content."""
     links = sqlmodel.select(RelationModel.content).where(
-      RelationModel.from_ == source,
-      sqlmodel.col(RelationModel.to_).is_not(None),
+      RelationModel.from_block_id == source,
+      sqlmodel.col(RelationModel.to_block_id).is_not(None),
       sqlmodel.col(RelationModel.content).in_(contents),
     )
     return contents.difference(await self._session.scalars(links))
 
-  async def delete_outgoing_prefix(self, from_: BlockID, to_: BlockID, prefix: str) -> None:
+  async def delete_outgoing_prefix(
+    self, from_block_id: BlockID, to_block_id: BlockID, prefix: str
+  ) -> None:
     await self._session.execute(
       sqlalchemy.delete(RelationModel).where(
-        sqlmodel.col(RelationModel.from_) == from_,
-        sqlmodel.col(RelationModel.to_) == to_,
+        sqlmodel.col(RelationModel.from_block_id) == from_block_id,
+        sqlmodel.col(RelationModel.to_block_id) == to_block_id,
         sqlmodel.col(RelationModel.content).startswith(prefix, autoescape=True),
       )
     )
@@ -974,10 +998,12 @@ class RelationRepository(Repository):
     if not block_ids:
       return ()
     statement = sqlmodel.select(RelationModel).where(
-      sqlmodel.col(RelationModel.from_).in_(tuple(block_ids))
+      sqlmodel.col(RelationModel.from_block_id).in_(tuple(block_ids))
     )
     if to_ids is not None:
-      statement = statement.where(sqlmodel.col(RelationModel.to_).in_(tuple(to_ids)))
+      statement = statement.where(
+        sqlmodel.col(RelationModel.to_block_id).in_(tuple(to_ids))
+      )
     if content is not None:
       statement = statement.where(RelationModel.content == content)
     if content_prefix is not None:
@@ -996,7 +1022,7 @@ class RelationRepository(Repository):
     # Keep missing or non-integer keys and payloads PostgreSQL cannot decode.
     other = sqlalchemy.func.nullif(key, str(value))
     statement = sqlmodel.select(RelationModel).where(
-      RelationModel.from_ == source,
+      RelationModel.from_block_id == source,
       sqlalchemy.func.pg_input_is_valid(other, "bigint").is_not(True),
     )
     return tuple(await self._session.scalars(statement))
@@ -1009,8 +1035,8 @@ class RelationRepository(Repository):
     outgoing: bool = True,
   ) -> tuple[tuple[RelationID, BlockModel | None], ...]:
     """Return one related block per edge, preserving duplicates and missing endpoints."""
-    endpoint = RelationModel.from_ if outgoing else RelationModel.to_
-    other = RelationModel.to_ if outgoing else RelationModel.from_
+    endpoint = RelationModel.from_block_id if outgoing else RelationModel.to_block_id
+    other = RelationModel.to_block_id if outgoing else RelationModel.from_block_id
     statement = (
       sqlmodel.select(RelationModel.id, BlockModel)
       .select_from(RelationModel)
@@ -1032,12 +1058,12 @@ class RelationRepository(Repository):
     statement = (
       sqlmodel.select(
         RelationModel.id,
-        RelationModel.from_,
+        RelationModel.from_block_id,
         BlockModel.resolver,
         _sha256_text(sqlmodel.col(BlockModel.content)),
       )
-      .outerjoin(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
-      .where(RelationModel.to_ == target, RelationModel.content == content)
+      .outerjoin(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_block_id)
+      .where(RelationModel.to_block_id == target, RelationModel.content == content)
     )
     return tuple(
       (link, source, resolver, digest)
@@ -1058,11 +1084,11 @@ class RelationRepository(Repository):
       return set()
     candidates = sqlalchemy.literal(list(ids), type_=ARRAY(sqlalchemy.Integer()))
     statement = (
-      sqlmodel.select(RelationModel.from_)
-      .join(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
+      sqlmodel.select(RelationModel.from_block_id)
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_block_id)
       .where(
-        sqlmodel.col(RelationModel.from_) == sqlalchemy.any_(candidates),
-        RelationModel.to_ == target,
+        sqlmodel.col(RelationModel.from_block_id) == sqlalchemy.any_(candidates),
+        RelationModel.to_block_id == target,
         RelationModel.content == relation,
         _matches_content(resolver, content),
       )
@@ -1090,9 +1116,12 @@ class RelationRepository(Repository):
       )
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
-      .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
+      .join(
+        RelationModel,
+        sqlmodel.col(RelationModel.to_block_id) == sqlmodel.col(BlockModel.id),
+      )
       .where(
-        sqlmodel.col(RelationModel.from_).in_(tuple(from_ids)),
+        sqlmodel.col(RelationModel.from_block_id).in_(tuple(from_ids)),
         content_match,
       )
     )
@@ -1112,10 +1141,13 @@ class RelationRepository(Repository):
     self, from_ids: typing.Collection[BlockID], content: str
   ) -> dict[BlockID, datetime]:
     """Return the latest target update per source without loading target bodies."""
-    source = sqlmodel.col(RelationModel.from_)
+    source = sqlmodel.col(RelationModel.from_block_id)
     statement = (
       sqlalchemy.select(source, sqlalchemy.func.max(sqlmodel.col(BlockModel.updated_at)))
-      .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
+      .join(
+        RelationModel,
+        sqlmodel.col(RelationModel.to_block_id) == sqlmodel.col(BlockModel.id),
+      )
       .select_from(BlockModel)
       .where(source.in_(tuple(from_ids)), sqlmodel.col(RelationModel.content) == content)
       .group_by(source)
@@ -1352,8 +1384,8 @@ class RelationRepository(Repository):
     self, collection_id: BlockID, *, feed: PublicationFeed, resolver: str, field: str
   ) -> tuple[tuple[str, str], ...]:
     """Project one text field for self-contained members of a publication."""
-    source = sqlmodel.col(RelationModel.from_)
-    target = sqlmodel.col(RelationModel.to_)
+    source = sqlmodel.col(RelationModel.from_block_id)
+    target = sqlmodel.col(RelationModel.to_block_id)
     content = sqlmodel.col(RelationModel.content)
     has_properties = (
       sqlalchemy.select(sqlmodel.col(RelationModel.id))
@@ -1423,8 +1455,8 @@ class RelationRepository(Repository):
   ) -> bool:
     """Check for legacy members or matching links that point outside the membership."""
     members = (
-      sqlmodel.select(sqlmodel.col(RelationModel.to_).label("id"))
-      .where(RelationModel.from_ == from_id, RelationModel.content == membership)
+      sqlmodel.select(sqlmodel.col(RelationModel.to_block_id).label("id"))
+      .where(RelationModel.from_block_id == from_id, RelationModel.content == membership)
       .cte("members")
     )
     member_ids = sqlalchemy.select(members.c.id)
@@ -1441,8 +1473,8 @@ class RelationRepository(Repository):
     )
     field, value = link_match
     external = sqlmodel.select(RelationModel.id).where(
-      sqlmodel.col(RelationModel.from_).in_(member_ids),
-      sqlmodel.col(RelationModel.to_).not_in(member_ids),
+      sqlmodel.col(RelationModel.from_block_id).in_(member_ids),
+      sqlmodel.col(RelationModel.to_block_id).not_in(member_ids),
       sqlalchemy.cast(payload, JSONB)[field].astext == value,
     )
     return bool(
@@ -1480,8 +1512,8 @@ class RelationRepository(Repository):
     if cursor is not None:
       page = page.where(key < cursor)
     ids = tuple(block_ids)
-    outgoing = page.where(sqlmodel.col(RelationModel.from_).in_(ids))
-    incoming = page.where(sqlmodel.col(RelationModel.to_).in_(ids))
+    outgoing = page.where(sqlmodel.col(RelationModel.from_block_id).in_(ids))
+    incoming = page.where(sqlmodel.col(RelationModel.to_block_id).in_(ids))
     if endpoint == "both":
       # Bound each index scan before merging. UNION counts a self-loop only once.
       merged = outgoing.union(incoming).order_by(key.desc()).limit(limit)
@@ -1495,8 +1527,8 @@ class RelationRepository(Repository):
     source: BlockID, target: BlockID, content: str
   ) -> sqlalchemy.Select[tuple[RelationModel]]:
     return sqlmodel.select(RelationModel).where(
-      RelationModel.from_ == source,
-      RelationModel.to_ == target,
+      RelationModel.from_block_id == source,
+      RelationModel.to_block_id == target,
       RelationModel.content == content,
     )
 
@@ -1506,7 +1538,7 @@ class RelationRepository(Repository):
 
   async def fetchsert(self, relation: RelationModel) -> RelationModel:
     """Reuse one exact match or insert, rejecting ambiguous duplicates."""
-    match = self._exact(relation.from_, relation.to_, relation.content)
+    match = self._exact(relation.from_block_id, relation.to_block_id, relation.content)
     existing = (await self._session.scalars(match.limit(2))).one_or_none()
     if existing is not None:
       return existing
@@ -1526,25 +1558,31 @@ class RelationRepository(Repository):
       return ()
     directions: list[sqlalchemy.ColumnElement[bool]] = []
     if include_in:
-      directions.append(sqlmodel.col(RelationModel.to_) == block_id)
+      directions.append(sqlmodel.col(RelationModel.to_block_id) == block_id)
     if include_out:
-      directions.append(sqlmodel.col(RelationModel.from_) == block_id)
+      directions.append(sqlmodel.col(RelationModel.from_block_id) == block_id)
     statement = sqlmodel.select(RelationModel).where(sqlalchemy.or_(*directions))
     if content is not None:
       statement = statement.where(RelationModel.content == content)
     return tuple(await self._session.scalars(statement))
 
+  @_accept_legacy_endpoints
   async def update(
     self,
     relation_id: RelationID,
     *,
-    from_: BlockID | Undefined = _undefined,
-    to_: BlockID | Undefined = _undefined,
+    from_block_id: BlockID | Undefined = _undefined,
+    to_block_id: BlockID | Undefined = _undefined,
     content: str | Undefined = _undefined,
   ) -> RelationModel:
     """Update selected relation facts in the surrounding transaction."""
     return await _patch(
-      self._session, RelationModel, relation_id, from_=from_, to_=to_, content=content
+      self._session,
+      RelationModel,
+      relation_id,
+      from_block_id=from_block_id,
+      to_block_id=to_block_id,
+      content=content,
     )
 
   async def delete(self, relation_id: RelationID) -> bool:
@@ -1553,18 +1591,22 @@ class RelationRepository(Repository):
     statement = sqlalchemy.delete(RelationModel).where(key == relation_id).returning(key)
     return await self._session.scalar(statement) is not None
 
-  async def create(self, from_: BlockID, to_: BlockID, content: str) -> RelationModel:
-    return (
-      await self.create_many((RelationCreateForm(from_=from_, to_=to_, content=content),))
-    )[0]
+  @_accept_legacy_endpoints
+  async def create(
+    self, from_block_id: BlockID, to_block_id: BlockID, content: str
+  ) -> RelationModel:
+    form = RelationCreateForm(
+      from_block_id=from_block_id, to_block_id=to_block_id, content=content
+    )
+    return (await self.create_many((form,)))[0]
 
   async def random_incoming_sources(
     self, block_id: BlockID, content: str, limit: int
   ) -> tuple[BlockID, ...]:
     return tuple(
       await self._session.scalars(
-        sqlmodel.select(RelationModel.from_)
-        .where(RelationModel.to_ == block_id, RelationModel.content == content)
+        sqlmodel.select(RelationModel.from_block_id)
+        .where(RelationModel.to_block_id == block_id, RelationModel.content == content)
         .order_by(sqlalchemy.func.random())
         .limit(limit)
       )

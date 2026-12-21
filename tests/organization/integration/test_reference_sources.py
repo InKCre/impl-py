@@ -94,7 +94,7 @@ def test_twitter_to_github_without_star_membership(async_runner, monkeypatch):
       assert after and after.state == source.state and after.block == source.block
       async with graph_uow() as uow:
         edges = await uow.relations.get_outgoing_many(stored)
-        assert {(e.from_, e.to_) for e in edges} == {
+        assert {(e.from_block_id, e.to_block_id) for e in edges} == {
           (post.id, known.id),
           (post.id, fetched),
         }

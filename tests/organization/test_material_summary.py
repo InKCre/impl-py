@@ -48,15 +48,15 @@ def material(monkeypatch):
     return tuple(
       relation
       for relation in relations
-      if relation.from_ in from_ids
-      and (to_ids is None or relation.to_ in to_ids)
+      if relation.from_block_id in from_ids
+      and (to_ids is None or relation.to_block_id in to_ids)
       and relation.content.startswith(content_prefix)
     )
 
   async def link(source, target, content):
     assert in_transaction
     relation = RelationModel(
-      id=len(relations) + 1, from_=source, to_=target, content=content
+      id=len(relations) + 1, from_block_id=source, to_block_id=target, content=content
     )
     relations.append(relation)
     return relation
@@ -140,7 +140,7 @@ def test_summary_is_grounded_linked_and_reused(material, async_runner):
   assert form.resolver == "core.text.v1"
   assert form.content == "作者仅在四月主张限流。"
   (relation,) = material.relations
-  assert (relation.from_, relation.to_) == (4, result)
+  assert (relation.from_block_id, relation.to_block_id) == (4, result)
   assert json.loads(relation.content) == {
     "type": "material summary",
     "source_sha256": sha256(material.source.content.encode("utf-8")).hexdigest(),
@@ -222,8 +222,8 @@ def test_uses_summary_published_while_model_was_running(material, async_runner):
     material.blocks[8] = BlockModel(id=8, resolver="core.text.v1", content="已生成的摘要")
     material.relations.append(
       RelationModel(
-        from_=4,
-        to_=8,
+        from_block_id=4,
+        to_block_id=8,
         content=json.dumps(
           {
             "type": "material summary",
@@ -271,7 +271,7 @@ def test_changed_source_keeps_old_summary_and_its_basis(material, async_runner):
   current = async_runner.run(summary.summarize_material(4, model=17))
   assert current != previous
   assert async_runner.run(summary.current_summary(4)) == current
-  assert [relation.to_ for relation in material.relations] == [previous, current]
+  assert [relation.to_block_id for relation in material.relations] == [previous, current]
   assert previous in material.blocks
   assert (
     json.loads(material.relations[0].content)["source_sha256"]

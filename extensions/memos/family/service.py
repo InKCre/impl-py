@@ -89,7 +89,7 @@ class MemoApplicationService:
         if len(parents) > 1:
           raise ValueError(f"Memo memos/{block_id} has multiple parent relations")
         if parents:
-          parent = await graph.find_root(parents[0].to_, uow)
+          parent = await graph.find_root(parents[0].to_block_id, uow)
           if parent is None:
             raise ValueError(f"Memo memos/{block_id} has a missing parent")
           parent_canonical = CanonicalMemo.from_block_content(parent.content)

@@ -300,12 +300,14 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
       )
       relations.extend(
         (
-          {"from_": block, "to_": -1, "content": "interpretation"},
-          {"from_": -1, "to_": -2, "content": "discusses"},
+          {"from_block_id": block, "to_block_id": -1, "content": "interpretation"},
+          {"from_block_id": -1, "to_block_id": -2, "content": "discusses"},
         )
       )
       if previous is not None:
-        relations.append({"from_": previous, "to_": -1, "content": "edited"})
+        relations.append(
+          {"from_block_id": previous, "to_block_id": -1, "content": "edited"}
+        )
       return call(SUBMIT_GRAPH_TOOL, graph=graph)
     assert result.tool_call_id.startswith("submit_graph-")
     return AssistantMessage(content="Saved.")
@@ -464,7 +466,8 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
       first.id == old.id and revised.id != old.id and revised.resolver == "core.markdown.v1"
     )
     assert [
-      edge.to_ for edge in read_relations(old.id, include_in=False, content="edited")
+      edge.to_block_id
+      for edge in read_relations(old.id, include_in=False, content="edited")
     ] == [revised.id]
     assert new_ocr.id != old_ocr.id and ocr_text in new_ocr.content
     assert len(await _children(subtitled_id, "subtitle")) == 1

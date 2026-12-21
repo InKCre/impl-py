@@ -35,12 +35,14 @@ async def _change_reading_mode(
 ) -> int:
   # Keep the original publishes edges so changing back needs no IMAP replay.
   edges = await graph.relations.get_outgoing_many(list_ids, content="publishes")
-  emails = await graph.blocks.get_many({edge.to_ for edge in edges})
+  emails = await graph.blocks.get_many({edge.to_block_id for edge in edges})
   components = await graph.relations.get_outgoing_many(
     {_persisted_id(email) for email in emails if email.resolver == EMAIL_RESOLVER}
   )
   body_ids = {
-    edge.to_ for edge in components if (_json(edge.content) or {}).get("role") == "body"
+    edge.to_block_id
+    for edge in components
+    if (_json(edge.content) or {}).get("role") == "body"
   }
   replacements = {
     TEXT_RESOLVER: NEWSLETTER_TEXT_RESOLVER,

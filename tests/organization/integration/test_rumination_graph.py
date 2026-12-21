@@ -189,7 +189,9 @@ def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runne
       assert isinstance(graph, dict)
       relations = graph["relations"]
       assert isinstance(relations, list)
-      relations.append({"content": "interpretation", "from_": focal.id, "to_": -11})
+      relations.append(
+        {"content": "interpretation", "from_block_id": focal.id, "to_block_id": -11}
+      )
       submit = tools[SUBMIT_GRAPH_TOOL]
       submit_input = submit.input_model.model_validate({"graph": graph})
       return await _invoke(submit.handler, submit_input)
@@ -322,7 +324,9 @@ def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
         assert isinstance(graph, dict)
         relations = graph["relations"]
         assert isinstance(relations, list)
-        relations.append({"content": "interpretation", "from_": focal.id, "to_": -1})
+        relations.append(
+          {"content": "interpretation", "from_block_id": focal.id, "to_block_id": -1}
+        )
         return AssistantMessage(
           tool_calls=(
             ToolCall(
@@ -350,12 +354,12 @@ def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
       block_ids.extend(derived_ids)
       relations = db.exec(
         sqlmodel.select(RelationModel).where(
-          RelationModel.from_ == focal.id,
+          RelationModel.from_block_id == focal.id,
           RelationModel.content == "interpretation",
         )
       ).all()
     assert len(derived_ids) == 2
-    assert {relation.to_ for relation in relations} == set(derived_ids)
+    assert {relation.to_block_id for relation in relations} == set(derived_ids)
   finally:
     with TestSession() as db:
       current_config = db.get(DeploymentConfigModel, RUMINATION_CONFIG_KEY)

@@ -70,8 +70,10 @@ def test_video_uses_text_and_optional_frames_on_recompute(
 ):
   block = BlockModel(id=1, resolver="core.video.v1", content="Clip.mp4")
   parent = BlockModel(id=2, resolver="core.text.v1", content="Collection")
-  neighbor = RelationModel(id=1, from_=2, to_=1, content="attachment")
-  interpretation = RelationModel(id=2, from_=1, to_=3, content="interpretation")
+  neighbor = RelationModel(id=1, from_block_id=2, to_block_id=1, content="attachment")
+  interpretation = RelationModel(
+    id=2, from_block_id=1, to_block_id=3, content="interpretation"
+  )
   calls = []
   messages = []
   submissions: list[GraphForm] = []
@@ -113,9 +115,11 @@ def test_video_uses_text_and_optional_frames_on_recompute(
     assert ids == (1,)
     return (neighbor,) if endpoint == "to" else (interpretation,)
 
-  async def delete_prefix(from_, to_, prefix):
+  async def delete_prefix(from_block_id, to_block_id, prefix):
     assert (
-      from_ == 1 and to_ == 9 and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
+      from_block_id == 1
+      and to_block_id == 9
+      and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
     )
 
   async def descriptor(behavior, uow):
@@ -221,9 +225,9 @@ def test_video_uses_text_and_optional_frames_on_recompute(
     )
     draft["relations"].extend(
       (
-        {"from_": 1, "to_": -1, "content": "interpretation"},
-        {"from_": -1, "to_": -2, "content": "discusses"},
-        {"from_": 3, "to_": -1, "content": "edited"},
+        {"from_block_id": 1, "to_block_id": -1, "content": "interpretation"},
+        {"from_block_id": -1, "to_block_id": -2, "content": "discusses"},
+        {"from_block_id": 3, "to_block_id": -1, "content": "edited"},
       )
     )
     submission = await invoke(SUBMIT_GRAPH_TOOL, {"graph": draft})
@@ -250,7 +254,9 @@ def test_video_uses_text_and_optional_frames_on_recompute(
   assert calls == [(True, image_agent)]
   (submitted,) = submissions
   assert [block.id for block in submitted.blocks] == [-1, -2]
-  assert [(edge.from_, edge.to_, edge.content) for edge in submitted.relations] == [
+  assert [
+    (edge.from_block_id, edge.to_block_id, edge.content) for edge in submitted.relations
+  ] == [
     (1, -1, "interpretation"),
     (-1, -2, "discusses"),
     (3, -1, "edited"),
@@ -302,8 +308,9 @@ def test_video_uses_text_and_optional_frames_on_recompute(
     "clear directed relations",
   ):
     assert detail in guidance
-  assert '"content": "edited"' in guidance
-  assert '"content": "edited"' not in media_interpretation._graph_guidance(1, None)
+  assert '"from_block_id":3,"to_block_id":-1' in guidance
+  assert '"content":"edited"' in guidance
+  assert '"content":"edited"' not in media_interpretation._graph_guidance(1, None)
   assert "get_text" in guidance
   assert "read_tool_output" in guidance
   assert "submit_graph" in " ".join(payload["guidance"])
@@ -413,7 +420,9 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
 
   async def get_page(ids, *, endpoint, contents=(), limit):
     if endpoint == "from" and already_interpreted:
-      return (RelationModel(id=4, from_=1, to_=2, content="interpretation"),)
+      return (
+        RelationModel(id=4, from_block_id=1, to_block_id=2, content="interpretation"),
+      )
     return ()
 
   async def get_many(ids):
@@ -435,9 +444,11 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
     assert exclude_outgoing_prefix_to == ("media_interpretation:deferred:v1:", 3)
     return (block,)
 
-  async def delete_prefix(from_, to_, prefix):
+  async def delete_prefix(from_block_id, to_block_id, prefix):
     assert (
-      from_ == 1 and to_ == 3 and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
+      from_block_id == 1
+      and to_block_id == 3
+      and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
     )
 
   @asynccontextmanager
@@ -488,7 +499,7 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
     await behavior.interpret_local(1, recompute=True)
     already_interpreted_payload = json.loads(messages[1].content[0].text)
     assert already_interpreted_payload["previous_interpretation_block_id"] == 2
-    assert '"content": "edited"' in " ".join(already_interpreted_payload["guidance"])
+    assert '"content":"edited"' in " ".join(already_interpreted_payload["guidance"])
 
   async_runner.run(verify())
   already_interpreted = False
@@ -526,19 +537,21 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
 
   async def get_page(ids, *, endpoint, contents=(), limit):
     return (
-      (RelationModel(id=1, from_=1, to_=2, content="interpretation"),)
+      (RelationModel(id=1, from_block_id=1, to_block_id=2, content="interpretation"),)
       if invoked and contents
       else ()
     )
 
   deferred_records: list[tuple[int, str, str]] = []
 
-  async def delete_prefix(from_, to_, prefix):
-    assert from_ == 1 and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
+  async def delete_prefix(from_block_id, to_block_id, prefix):
+    assert from_block_id == 1 and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
 
-  async def create_rel(from_, to_, content):
-    deferred_records.append((from_, str(to_), content))
-    return RelationModel(id=99, from_=from_, to_=to_, content=content)
+  async def create_rel(from_block_id, to_block_id, content):
+    deferred_records.append((from_block_id, str(to_block_id), content))
+    return RelationModel(
+      id=99, from_block_id=from_block_id, to_block_id=to_block_id, content=content
+    )
 
   async def descriptor(behavior, uow):
     return BlockModel(id=9, resolver=behavior, content="")
@@ -677,7 +690,7 @@ def test_automatic_media_interpretation_terminal_outcomes(
     assert ids == (1,) and endpoint == "from"
     if contents == ("interpretation",):
       return (
-        (RelationModel(id=1, from_=1, to_=77, content="interpretation"),)
+        (RelationModel(id=1, from_block_id=1, to_block_id=77, content="interpretation"),)
         if submitted
         else ()
       )
@@ -685,12 +698,14 @@ def test_automatic_media_interpretation_terminal_outcomes(
 
   deferred: list[str] = []
 
-  async def delete_prefix(from_, to_, prefix):
-    assert from_ == 1 and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
+  async def delete_prefix(from_block_id, to_block_id, prefix):
+    assert from_block_id == 1 and prefix == media_interpretation.DEFERRED_RELATION_PREFIX
 
-  async def create_rel(from_, to_, content):
+  async def create_rel(from_block_id, to_block_id, content):
     deferred.append(content)
-    return RelationModel(id=88, from_=from_, to_=to_, content=content)
+    return RelationModel(
+      id=88, from_block_id=from_block_id, to_block_id=to_block_id, content=content
+    )
 
   async def descriptor(behavior, uow):
     return BlockModel(id=9, resolver=behavior, content="")
@@ -743,7 +758,9 @@ def test_automatic_media_interpretation_terminal_outcomes(
           arguments={
             "graph": {
               "blocks": [{"id": -1, "resolver": "core.text.v1", "content": "ok"}],
-              "relations": [{"from_": 1, "to_": -1, "content": "interpretation"}],
+              "relations": [
+                {"from_block_id": 1, "to_block_id": -1, "content": "interpretation"}
+              ],
             }
           },
         ),
@@ -884,9 +901,11 @@ def test_record_deferred_skips_when_block_deleted_or_edited_mid_batch(
       return None
     return BlockModel(id=55, resolver="core.image.v1", content="new", updated_at=t1)
 
-  async def create_rel(from_, to_, content):
-    created.append((from_, to_, content))
-    return RelationModel(id=1, from_=from_, to_=to_, content=content)
+  async def create_rel(from_block_id, to_block_id, content):
+    created.append((from_block_id, to_block_id, content))
+    return RelationModel(
+      id=1, from_block_id=from_block_id, to_block_id=to_block_id, content=content
+    )
 
   @asynccontextmanager
   async def graph():

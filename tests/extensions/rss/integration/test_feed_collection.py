@@ -278,15 +278,15 @@ def _feed_items(feed_block_id: int) -> list[tuple[BlockModel, CanonicalFeedItem]
   with TestSession() as db_session:
     relations = db_session.exec(
       sqlmodel.select(RelationModel).where(
-        RelationModel.to_ == feed_block_id,
+        RelationModel.to_block_id == feed_block_id,
         RelationModel.content == FEED_RELATION,
       )
     ).all()
     return [
       (
-        db_session.get_one(BlockModel, relation.from_),
+        db_session.get_one(BlockModel, relation.from_block_id),
         CanonicalFeedItem.model_validate_json(
-          db_session.get_one(BlockModel, relation.from_).content
+          db_session.get_one(BlockModel, relation.from_block_id).content
         ),
       )
       for relation in relations
@@ -305,7 +305,11 @@ def _graph_block_ids(source_id: int) -> tuple[set[int], set[object]]:
       current = frontier.pop()
       relations = read_relations(current, db_session=db_session)
       for relation in relations:
-        other = relation.to_ if relation.from_ == current else relation.from_
+        other = (
+          relation.to_block_id
+          if relation.from_block_id == current
+          else relation.from_block_id
+        )
         if other is not None and other not in block_ids:
           block_ids.add(other)
           frontier.append(other)
@@ -434,10 +438,10 @@ async def _exercise_rss() -> None:
     assert len(enclosure_relations) == 7
     enclosure_ids: dict[str, int] = {}
     for relation in enclosure_relations:
-      enclosure_block = read_block(relation.to_)
+      enclosure_block = read_block(relation.to_block_id)
       assert enclosure_block is not None
       enclosure = CanonicalEnclosure.model_validate_json(enclosure_block.content)
-      enclosure_ids[enclosure.url.rsplit("/", 1)[-1]] = relation.to_
+      enclosure_ids[enclosure.url.rsplit("/", 1)[-1]] = relation.to_block_id
     expected_resolvers = {
       "image.png": "core.image.v1",
       "audio.wav": "core.audio.v1",
@@ -510,7 +514,7 @@ async def _exercise_rss() -> None:
         content=CONTENT_RELATION,
       )
       assert len(content_relations) == 1
-      content_block = read_block(content_relations[0].to_)
+      content_block = read_block(content_relations[0].to_block_id)
       assert content_block is not None
       expected_bytes = (ASSETS / name).read_bytes()
       assert await content_block.get_hydrated_content() == expected_bytes
@@ -686,13 +690,13 @@ async def _exercise_atom_and_failures() -> None:
     )
     assert len(enclosure) == 1
     content = read_relations(
-      enclosure[0].to_,
+      enclosure[0].to_block_id,
       include_in=False,
       include_out=True,
       content=CONTENT_RELATION,
     )
     assert len(content) == 1
-    semantic = read_block(content[0].to_)
+    semantic = read_block(content[0].to_block_id)
     assert semantic is not None
     assert semantic.resolver == "core.image.v1"
     assert await semantic.get_hydrated_content() == (ASSETS / "image.png").read_bytes()
@@ -763,7 +767,7 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
       db.connection().execute(
         sqlmodel.update(RelationModel)
         .where(sqlmodel.col(RelationModel.id) == duplicate.id)
-        .values(from_=None)
+        .values(from_block_id=None)
       )
     with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
       replay(first)
@@ -775,7 +779,9 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
     event.remove(BlockModel, "load", record_load)
     with TestSession() as db, db.begin():
       links = read_relations(feed_id, include_out=False, db_session=db)
-      for source in {link.from_ for link in links if link.from_ is not None}:
+      for source in {
+        link.from_block_id for link in links if link.from_block_id is not None
+      }:
         db.delete(db.get_one(BlockModel, source))
       db.delete(db.get_one(BlockModel, feed_id))
 
@@ -808,7 +814,7 @@ def test_materialize_preserves_missing_targets_and_per_item_results(
     with TestSession() as db, db.begin():
       db.connection().execute(
         sqlmodel.insert(RelationModel).values(
-          from_=broken.id, to_=None, content=CONTENT_RELATION
+          from_block_id=broken.id, to_block_id=None, content=CONTENT_RELATION
         )
       )
     sql_reads.clear()
@@ -968,7 +974,7 @@ def test_enclosure_discovery_batches_empty_items_and_rechecks_after_download(
       old, new = moves[media_url]
       with TestSession() as db, db.begin():
         (edge,) = read_relations(ids[old], content=ENCLOSURE_RELATION, db_session=db)
-        edge.from_ = ids[new]
+        edge.from_block_id = ids[new]
     raise TimeoutError("simulated download failure")
 
   ids = collect(False).state["primary_item_block_ids"]
@@ -1023,7 +1029,7 @@ def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed, sq
     seed_relation(ids[0], child.id, FULL_TEXT_RELATION, db)
     db.connection().execute(
       sqlmodel.insert(RelationModel).values(
-        from_=ids[3], to_=None, content=FULL_TEXT_RELATION
+        from_block_id=ids[3], to_block_id=None, content=FULL_TEXT_RELATION
       )
     )
     seed_relation(ids[5], child.id, FULL_TEXT_RELATION, db)
@@ -1051,11 +1057,11 @@ def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner, 
     assert 0 < len(sql_reads) <= 3
     owned.add(result.block_id)
     links = read_relations(result.block_id, content=ENCLOSURE_RELATION)
-    owned.update(link.to_ for link in links)
+    owned.update(link.to_block_id for link in links)
     with TestSession() as db:
       return {
-        link.to_: CanonicalEnclosure.model_validate_json(
-          db.get_one(BlockModel, link.to_).content
+        link.to_block_id: CanonicalEnclosure.model_validate_json(
+          db.get_one(BlockModel, link.to_block_id).content
         ).title
         for link in links
       }
@@ -1073,7 +1079,7 @@ def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner, 
     with TestSession() as db, db.begin():
       db.connection().execute(
         sqlmodel.insert(RelationModel).values(
-          from_=owner.from_, to_=None, content=ENCLOSURE_RELATION
+          from_block_id=owner.from_block_id, to_block_id=None, content=ENCLOSURE_RELATION
         )
       )
     with pytest.raises(FeedGraphIntegrityError, match="exact metadata"):

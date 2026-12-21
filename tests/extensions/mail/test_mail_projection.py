@@ -46,13 +46,19 @@ def test_email_text_reads_only_the_chosen_body(async_runner, monkeypatch):
   plain = BlockModel(id=2, resolver="core.text.v1", content="Fallback")
   html = BlockModel(id=3, resolver="core.html.v1", content="<p>Selected</p>")
   edges = (
-    RelationModel(from_=1, to_=1, content="parent:0"),
-    RelationModel(from_=1, to_=4, content='{"role":"attachment","part_id":"2"}'),
+    RelationModel(from_block_id=1, to_block_id=1, content="parent:0"),
     RelationModel(
-      from_=1, to_=2, content='{"role":"body","part_id":"1.1","alternative_groups":["1"]}'
+      from_block_id=1, to_block_id=4, content='{"role":"attachment","part_id":"2"}'
     ),
     RelationModel(
-      from_=1, to_=3, content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}'
+      from_block_id=1,
+      to_block_id=2,
+      content='{"role":"body","part_id":"1.1","alternative_groups":["1"]}',
+    ),
+    RelationModel(
+      from_block_id=1,
+      to_block_id=3,
+      content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}',
     ),
   )
   reads = []

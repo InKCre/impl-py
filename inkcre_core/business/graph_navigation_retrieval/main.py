@@ -60,7 +60,7 @@ class _Frontier:
           chunk, endpoint=endpoint, contents=contents, limit=MAX_MAX_EXPLORED_BLOCKS
         )
         for relation in relations:
-          current, neighbor = relation.from_, relation.to_
+          current, neighbor = relation.from_block_id, relation.to_block_id
           if endpoint == "to":
             current, neighbor = neighbor, current
           if neighbor in self.depth or relation.id is None:
@@ -136,7 +136,7 @@ class ComponentSearch:
           continue
         if keep == "all":
           edges[edge.id] = edge
-        neighbor = edge.to_ if edge.from_ == current else edge.from_
+        neighbor = edge.to_block_id if edge.from_block_id == current else edge.from_block_id
         if neighbor in members:
           continue
         if neighbor not in self.explored and len(self.explored) >= self.max_blocks:
@@ -183,7 +183,7 @@ class GraphNavigationRetrievalManager:
       page = rows[:limit]
       endpoint_ids = {focal_block}
       for relation in page:
-        endpoint_ids.update((relation.from_, relation.to_))
+        endpoint_ids.update((relation.from_block_id, relation.to_block_id))
       blocks = await uow.blocks.get_many(endpoint_ids)
       existing_ids = {block.id for block in blocks}
       if focal_block not in existing_ids:
@@ -191,7 +191,7 @@ class GraphNavigationRetrievalManager:
       closed_relations = tuple(
         relation
         for relation in page
-        if relation.from_ in existing_ids and relation.to_ in existing_ids
+        if relation.from_block_id in existing_ids and relation.to_block_id in existing_ids
       )
       return BlockNeighborhood(
         focal_block=focal_block,
@@ -208,8 +208,8 @@ class GraphNavigationRetrievalManager:
       relation = await uow.relations.get_by_id(focal_relation)
       if relation is None:
         return None
-      blocks = await uow.blocks.get_many((relation.from_, relation.to_))
-      if {block.id for block in blocks} != {relation.from_, relation.to_}:
+      blocks = await uow.blocks.get_many((relation.from_block_id, relation.to_block_id))
+      if {block.id for block in blocks} != {relation.from_block_id, relation.to_block_id}:
         return None
       return RelationNeighborhood(
         focal_relation=focal_relation,

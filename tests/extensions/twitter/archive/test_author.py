@@ -26,7 +26,9 @@ async def test_author_renames_affect_reading_but_never_lexical_text(monkeypatch)
     ),
   )
   edge = RelationModel(
-    from_=1, to_=2, content=json.dumps({"schema": REFERENCE_SCHEMA, "type": "author"})
+    from_block_id=1,
+    to_block_id=2,
+    content=json.dumps({"schema": REFERENCE_SCHEMA, "type": "author"}),
   )
   resolver = ArchivePostResolver(post)
   relations = AsyncMock(return_value=(edge,))

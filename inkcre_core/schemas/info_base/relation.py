@@ -1,7 +1,9 @@
 import typing
 from typing import Optional as Opt
 import datetime
+import pydantic
 import sqlalchemy
+from sqlalchemy import event
 import sqlmodel
 
 from inkcre_core.schemas.info_base.block import BlockID
@@ -16,10 +18,31 @@ class RelationMetadata(typing.NamedTuple):
   updated_at: datetime.datetime | None
 
 
+_LEGACY_ENDPOINT_NAMES = {"from_block_id": "from_", "to_block_id": "to_"}
+
+
+def normalize_relation_keywords(kwargs: dict[str, object]) -> None:
+  """Accept pre-0.3.20 extension keywords without advertising them in signatures."""
+  for name, old in _LEGACY_ENDPOINT_NAMES.items():
+    if old in kwargs:
+      if name in kwargs:
+        raise TypeError(f"multiple values for {name}")
+      kwargs[name] = kwargs.pop(old)
+
+
 class RelationForm(sqlmodel.SQLModel):
   """Producer-owned values for creating one Relation."""
 
-  model_config = {"extra": "forbid"}
+  model_config = {
+    "extra": "forbid",
+    "alias_generator": pydantic.AliasGenerator(
+      validation_alias=lambda name: (
+        pydantic.AliasChoices(name, _LEGACY_ENDPOINT_NAMES[name])
+        if name in _LEGACY_ENDPOINT_NAMES
+        else name
+      ),
+    ),
+  }
 
   content: str = sqlmodel.Field(
     sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
@@ -29,8 +52,8 @@ class RelationForm(sqlmodel.SQLModel):
 class RelationCreateForm(RelationForm):
   """Standalone Relation creation command with persisted Block endpoints."""
 
-  from_: BlockID
-  to_: BlockID
+  from_block_id: BlockID
+  to_block_id: BlockID
 
 
 class RelationModel(RelationForm, table=True):
@@ -59,17 +82,44 @@ class RelationModel(RelationForm, table=True):
       server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
     ),
   )
-  from_: int = sqlmodel.Field(
+  from_block_id: BlockID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
+      "from_",
       sqlalchemy.Integer,
       sqlalchemy.ForeignKey("blocks.id", ondelete="CASCADE", onupdate="CASCADE"),
     ),
     default=0,
   )
-  to_: int = sqlmodel.Field(
+  to_block_id: BlockID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
+      "to_",
       sqlalchemy.Integer,
       sqlalchemy.ForeignKey("blocks.id", ondelete="CASCADE", onupdate="CASCADE"),
     ),
     default=0,
   )
+
+  # Older extension wheels still read and assign these attributes.
+  @property
+  def from_(self) -> BlockID:
+    return self.from_block_id
+
+  @from_.setter
+  def from_(self, value: BlockID) -> None:
+    self.from_block_id = value
+
+  @property
+  def to_(self) -> BlockID:
+    return self.to_block_id
+
+  @to_.setter
+  def to_(self, value: BlockID) -> None:
+    self.to_block_id = value
+
+
+@event.listens_for(RelationModel, "init")
+def _legacy_row_keywords(
+  target: RelationModel, args: tuple[object, ...], kwargs: dict[str, object]
+) -> None:
+  # Direct SQLModel table construction skips Pydantic validation aliases.
+  normalize_relation_keywords(kwargs)

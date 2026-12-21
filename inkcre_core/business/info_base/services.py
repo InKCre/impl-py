@@ -96,10 +96,12 @@ class RelationService:
     async with graph_uow() as uow:
       endpoints = {
         block.id: block
-        for block in await uow.blocks.get_many((relation.from_, relation.to_))
+        for block in await uow.blocks.get_many(
+          (relation.from_block_id, relation.to_block_id)
+        )
       }
-    from_block = endpoints.get(relation.from_)
-    to_block = endpoints.get(relation.to_)
+    from_block = endpoints.get(relation.from_block_id)
+    to_block = endpoints.get(relation.to_block_id)
     if from_block is None or to_block is None:
       return None
 

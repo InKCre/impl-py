@@ -55,8 +55,8 @@ def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(asy
       GraphBlockForm(id=-5, resolver="core.text.v1", content="second"),
     ),
     relations=(
-      GraphRelationForm(from_=-4, to_=-5, content="next"),
-      GraphRelationForm(from_=-5, to_=-4, content="reference"),
+      GraphRelationForm(from_block_id=-4, to_block_id=-5, content="next"),
+      GraphRelationForm(from_block_id=-5, to_block_id=-4, content="reference"),
     ),
   )
 
@@ -75,13 +75,15 @@ def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(asy
     with TestSession() as db:
       blocks = tuple(db.get(BlockModel, block_id) for block_id in persisted)
       relations = db.exec(
-        sqlmodel.select(RelationModel).where(RelationModel.from_.in_(persisted))  # pyrefly: ignore[missing-attribute]
+        sqlmodel.select(RelationModel).where(
+          sqlmodel.col(RelationModel.from_block_id).in_(persisted)
+        )
       ).all()
     assert [block.content for block in blocks if block is not None] == [
       "first",
       "second",
     ]
-    assert {(item.from_, item.content, item.to_) for item in relations} == {
+    assert {(item.from_block_id, item.content, item.to_block_id) for item in relations} == {
       (mapping[-4], "next", mapping[-5]),
       (mapping[-5], "reference", mapping[-4]),
     }
@@ -134,7 +136,9 @@ def test_recursive_stars_authoring_retains_reconciliation_and_direction(async_ru
   )
 
   draft = InfoBaseManager.normalize_graph(stars, -11)
-  assert [(edge.from_, edge.to_, edge.content) for edge in draft.relations] == [
+  assert [
+    (edge.from_block_id, edge.to_block_id, edge.content) for edge in draft.relations
+  ] == [
     (-11, -12, "outgoing"),
     (-13, -11, "incoming"),
   ]
@@ -153,12 +157,12 @@ def test_recursive_stars_authoring_retains_reconciliation_and_direction(async_ru
       by_content = {block.content: block.id for block in blocks}
       relations = db.exec(
         sqlmodel.select(RelationModel).where(
-          RelationModel.from_.in_(block_ids)  # pyrefly: ignore[missing-attribute]
+          sqlmodel.col(RelationModel.from_block_id).in_(block_ids)
         )
       ).all()
 
     assert len(blocks) == 3
-    assert {(item.from_, item.content, item.to_) for item in relations} == {
+    assert {(item.from_block_id, item.content, item.to_block_id) for item in relations} == {
       (by_content[contents["root"]], "outgoing", by_content[contents["out"]]),
       (by_content[contents["in"]], "incoming", by_content[contents["root"]]),
     }
@@ -191,7 +195,9 @@ def test_composed_graph_failure_rolls_back_earlier_graph(async_runner):
         GraphForm(
           relations=(
             GraphRelationForm(
-              from_=created.blocks[0].id, to_=2_147_483_647, content="invalid target"
+              from_block_id=created.blocks[0].id,
+              to_block_id=2_147_483_647,
+              content="invalid target",
             ),
           )
         ),
@@ -397,12 +403,14 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
   import httpx
   from app.routes.block import ROUTER as blocks
   from app.routes.entities import ROUTER as entities
+  from app.routes.graph_navigation import ROUTER as navigation
+  from app.routes.info_base import ROUTER as graphs
   from app.routes.relation import ROUTER as relations
   from app.routes.resolver import ROUTER as resolvers
   from inkcre_core.business.info_base.resolver.tools import ResolverMetaToolInput, resolver
 
   app = fastapi.FastAPI()
-  for router in (blocks, entities, relations, resolvers):
+  for router in (blocks, entities, relations, resolvers, navigation, graphs):
     app.include_router(router)
 
   async def scenario():
@@ -422,6 +430,20 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
           "/relations", json={"from_": ids[0], "to_": ids[1], "content": "next"}
         )
         assert relation.status_code == 200
+        edge = relation.json()
+        assert (edge["from_block_id"], edge["to_block_id"]) == (ids[0], ids[1])
+        assert "from_" not in edge and "to_" not in edge
+        assert (await client.get(f"/relations/by_block/{ids[0]}")).json() == [edge]
+        neighborhood = await client.get(f"/relations/{edge['id']}/neighborhood")
+        assert neighborhood.json()["graph"]["relations"] == [edge]
+        components = await client.post(
+          "/graph/components", json={"seed_block_ids": ids[:2], "contents": ["next"]}
+        )
+        assert components.json()["proof_graph"]["relations"] == [edge]
+        path = await client.post(
+          "/graph/path", json={"from_block_id": ids[0], "to_block_id": ids[1]}
+        )
+        assert path.json()["graph"]["relations"] == [edge]
         block_url = f"/blocks/{ids[0]}"
         metadata = {"filename": "note.txt", "created_at": "2026-12-19T00:00:00Z"}
         rejected = await client.patch(block_url, json={"file_metadata": metadata})
@@ -479,7 +501,7 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
               db.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '1s'"))
               current = db.get(RelationModel, relation_id)
               assert current is not None
-              current.to_ = ids[2]
+              current.to_block_id = ids[2]
               db.commit()
 
         sqlalchemy.event.listen(engine, "before_cursor_execute", redirect_before_write)
@@ -499,6 +521,14 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
           sqlalchemy.event.remove(engine, "before_cursor_execute", redirect_before_write)
         assert (await client.delete(url)).status_code == 204
         assert (await client.delete(url)).status_code == 404
+        current = {"from_block_id": ids[1], "to_block_id": ids[2], "content": "next"}
+        created = await client.post("/relations", json=current)
+        assert created.status_code == 200 and created.json().items() >= current.items()
+        for endpoints in ({"from_": ids[2], "to_": ids[0]}, current):
+          saved = await client.post(
+            "/graph", json={"relations": [{"content": "next", **endpoints}]}
+          )
+          assert saved.status_code == 200
         cleared = await client.patch(block_url, json={"content": "plain text"})
         assert cleared.status_code == 200
         assert cleared.json()["content"] == "plain text"
@@ -507,5 +537,40 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
           url = f"/blocks/{block_id}"
           assert (await client.delete(url)).status_code == 204
           assert (await client.delete(url)).status_code == 404
+
+  async_runner.run(scenario())
+
+
+def test_legacy_extension_writes_reach_the_same_columns(async_runner):
+  """Released CalDAV updates by keyword, Memos mutates the managed edge."""
+
+  async def scenario():
+    async with graph_uow() as uow:
+      blocks = await uow.blocks.create_many(
+        BlockForm(resolver="core.text.v1", content=text)
+        for text in ("source", "first", "second")
+      )
+      source, first, second = (block.id for block in blocks)
+      assert source is not None and first is not None and second is not None
+      ids = [source, first, second]
+    try:
+      async with graph_uow() as uow:
+        legacy: dict[str, int] = {"from_": source, "to_": first}
+        edge = await uow.relations.create(**legacy, content="next")
+        assert edge.id is not None
+        key = edge.id
+        redirect: dict[str, int] = {"to_": second}
+        await uow.relations.update(key, content="redirect", **redirect)
+      async with graph_uow() as uow:
+        loaded = await uow.relations.get_by_id(key)
+        assert loaded is not None and loaded.to_block_id == second
+        loaded.to_ = first
+      with TestSession() as db:
+        assert db.connection().execute(
+          sqlalchemy.text("SELECT from_, to_ FROM inkcre.relations WHERE id = :id"),
+          {"id": key},
+        ).one() == (source, first)
+    finally:
+      _cleanup(ids)
 
   async_runner.run(scenario())

@@ -121,7 +121,7 @@ class NextcloudWriteback(
       if (
         collection is None
         or collection.resolver != COLLECTION
-        or not any(link.from_ == parameters.collection_id for link in membership)
+        or not any(link.from_block_id == parameters.collection_id for link in membership)
       ):
         job.state = {"result": "withdrawn"}
         return

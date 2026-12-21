@@ -230,16 +230,18 @@ async def persist_twitter(
       desired.add((_block_id(post), _block_id(roots["users", uid]), author_edge))
   stale: list[int] = []
   for relation in await uow.relations.get_outgoing_many(post_ids | linked_posts):
-    if not _is_reference(relation.content, author_only=relation.from_ in linked_posts):
+    if not _is_reference(
+      relation.content, author_only=relation.from_block_id in linked_posts
+    ):
       continue
-    identity = (relation.from_, relation.to_, relation.content)
+    identity = (relation.from_block_id, relation.to_block_id, relation.content)
     if identity in desired:
       desired.remove(identity)
     elif relation.id is not None:
       stale.append(relation.id)
   await uow.relations.delete_many(stale)
   await uow.relations.create_many(
-    RelationCreateForm(from_=source, to_=target, content=content)
+    RelationCreateForm(from_block_id=source, to_block_id=target, content=content)
     for source, target, content in sorted(desired)
   )
   if batch.media and uow.job_admission is not None:

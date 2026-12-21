@@ -25,8 +25,8 @@ def test_legacy_references_do_not_open_media_or_replace_full_content(
   )
   link = BlockModel(id=2, resolver="core.text.v1", content="https://example.org/item")
   edges = (
-    RelationModel(from_=1, to_=2, content="entities:url"),
-    RelationModel(from_=1, to_=3, content="attachment:photo"),
+    RelationModel(from_block_id=1, to_block_id=2, content="entities:url"),
+    RelationModel(from_block_id=1, to_block_id=3, content="attachment:photo"),
   )
   reads = []
 

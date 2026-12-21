@@ -79,7 +79,7 @@ async def related_blocks(
     block_id, include_in=not outgoing, include_out=outgoing, content=content
   )
   return await _endpoints(
-    uow, [(edge.id, edge.to_ if outgoing else edge.from_) for edge in edges]
+    uow, [(edge.id, edge.to_block_id if outgoing else edge.from_block_id) for edge in edges]
   )
 
 
@@ -205,7 +205,9 @@ class FeedGraphReconciler:
     created = await uow.blocks.create_many(missing)
     await uow.relations.create_many(
       RelationCreateForm(
-        from_=item_block_id, to_=persisted_id(block), content=ENCLOSURE_RELATION
+        from_block_id=item_block_id,
+        to_block_id=persisted_id(block),
+        content=ENCLOSURE_RELATION,
       )
       for block in created
     )

@@ -236,7 +236,7 @@ def test_native_roundtrip_projection_and_media_are_lazy(async_runner, native, tr
     media_id = result.block_ids["media"][batch.media[0].id]
     relations = db.exec(
       sqlmodel.select(RelationModel).where(
-        RelationModel.from_ == media_id, RelationModel.content == "content"
+        RelationModel.from_block_id == media_id, RelationModel.content == "content"
       )
     ).all()
     assert relations == []
@@ -303,14 +303,14 @@ def test_sparse_counter_history_and_managed_edges(async_runner, native, tracked)
     assert db.get(RelationModel, user_link.id) is not None
     media_refs = []
     for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_ == root_id)
+      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == root_id)
     ).all():
       try:
         grammar = json.loads(relation.content)
       except ValueError:
         continue
       if grammar.get("schema") == REFERENCE_SCHEMA and grammar["type"] == "media":
-        target = db.get(BlockModel, relation.to_)
+        target = db.get(BlockModel, relation.to_block_id)
         assert target is not None
         media_refs.append((grammar["position"], json.loads(target.content)["id"]))
     expected = list(
@@ -337,7 +337,7 @@ def test_bookmark_joins_legacy_and_native_identity_without_overwriting_text(
   assert result.block_ids["posts"][post["id"]] == legacy.id
   with TestSession() as db:
     persisted_reference = db.get(RelationModel, reference.id)
-    assert persisted_reference is not None and persisted_reference.to_ == legacy.id
+    assert persisted_reference is not None and persisted_reference.to_block_id == legacy.id
     assert db.get(RelationModel, old_attachment.id) is not None
 
   source_type = f"{Source.__module__}.{Source.__qualname__}"
@@ -524,7 +524,9 @@ def test_media_metadata_roundtrips_without_content_blocks(async_runner, native, 
   with TestSession() as db:
     content = db.exec(
       sqlmodel.select(RelationModel).where(
-        sqlmodel.col(RelationModel.from_).in_(tuple(result.block_ids["media"].values())),
+        sqlmodel.col(RelationModel.from_block_id).in_(
+          tuple(result.block_ids["media"].values())
+        ),
         RelationModel.content == "content",
       )
     ).all()
@@ -578,7 +580,9 @@ def test_representative_batch_keeps_database_round_trips_bounded(
   with TestSession() as db:
     contents = db.exec(
       sqlmodel.select(RelationModel).where(
-        sqlmodel.col(RelationModel.from_).in_(tuple(result.block_ids["media"].values())),
+        sqlmodel.col(RelationModel.from_block_id).in_(
+          tuple(result.block_ids["media"].values())
+        ),
         RelationModel.content == "content",
       )
     ).all()

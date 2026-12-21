@@ -393,7 +393,7 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
   assert search("asideonly")[0].block.id == original
   with TestSession() as session, session.begin():
     session.connection().execute(
-      sqlalchemy.delete(RelationModel).where(col(RelationModel.to_) == original)
+      sqlalchemy.delete(RelationModel).where(col(RelationModel.to_block_id) == original)
     )
   assert edge.id is not None
   assert len(search("webneedle")) == 2

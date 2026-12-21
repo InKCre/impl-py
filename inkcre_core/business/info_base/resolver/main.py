@@ -518,7 +518,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       return tuple(
         edge
         for edge in self.__relations
-        if (edge.to_ if include_in else edge.from_) == self.block_id
+        if (edge.to_block_id if include_in else edge.from_block_id) == self.block_id
       )
 
     relations = await RelationService.get(

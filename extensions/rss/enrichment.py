@@ -93,7 +93,7 @@ async def _source_config_for_enclosure(
     raise FeedGraphIntegrityError(
       f"enclosure {enclosure_block_id} must have exactly one feed item owner"
     )
-  return await _source_config_for_item(owner_relations[0].from_, uow)
+  return await _source_config_for_item(owner_relations[0].from_block_id, uow)
 
 
 def _extract_main_text(body: bytes, url: str) -> str | None:
@@ -134,7 +134,7 @@ class FullTextEnrichmentService:
       links = await uow.graph.relations.get(
         item_id, include_in=False, content=FULL_TEXT_RELATION
       )
-      return block.resolver, block.content, tuple(edge.to_ for edge in links)
+      return block.resolver, block.content, tuple(edge.to_block_id for edge in links)
 
     if item_id not in self._rows:
       if self._gaps is None:

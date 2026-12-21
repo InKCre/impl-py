@@ -220,7 +220,7 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, s
     source = await SourceManager.get(source_id)
     assert source is not None and source.block is not None
     (message_link,) = read_relations(source.block, content=SOURCE_RELATION)
-    message_block = read_block(message_link.to_)
+    message_block = read_block(message_link.to_block_id)
     assert message_block is not None and message_block.resolver == MESSAGE_RESOLVER
     saved = json.loads(message_block.content)
     assert "caption" not in saved and "attachment" not in saved
@@ -231,9 +231,9 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, s
     assert message.file_id == "file" and message.file_unique_id == "unique"
     assert message.pending_file is not None and message.pending_file.size == 1
     assert bot.requested_files == []
-    assert read_relations(message_link.to_, content="content") == ()
-    (caption_link,) = read_relations(message_link.to_, content="caption")
-    caption_block = read_block(caption_link.to_)
+    assert read_relations(message_link.to_block_id, content="content") == ()
+    (caption_link,) = read_relations(message_link.to_block_id, content="caption")
+    caption_block = read_block(caption_link.to_block_id)
     assert caption_block is not None and caption_block.content == caption
     assert bot.reactions == [12, 800]
     assert _copies(text) == 1
@@ -248,12 +248,16 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, s
     try:
       auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
       async with _client() as client:
-        response = await client.post(SAVE, json={"block": message_link.to_}, headers=auth)
+        response = await client.post(
+          SAVE, json={"block": message_link.to_block_id}, headers=auth
+        )
         assert response.status_code == 200, response.text
-        repeated = await client.post(SAVE, json={"block": message_link.to_}, headers=auth)
+        repeated = await client.post(
+          SAVE, json={"block": message_link.to_block_id}, headers=auth
+        )
       assert repeated.status_code == 200 and repeated.json()["id"] == response.json()["id"]
-      (content_link,) = read_relations(message_link.to_, content="content")
-      content = read_block(content_link.to_)
+      (content_link,) = read_relations(message_link.to_block_id, content="content")
+      content = read_block(content_link.to_block_id)
       assert content is not None and content.id == response.json()["id"]
       assert content.storage == -4
       assert content.resolver == "core.image.v1"
@@ -268,7 +272,7 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, s
       }
       assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
       assert bot.requested_files == ["file"]
-      materialized_root = read_block(message_link.to_)
+      materialized_root = read_block(message_link.to_block_id)
       assert materialized_root is not None
       assert json.loads(materialized_root.content) == {
         key: value for key, value in saved.items() if key != "pending_file"
@@ -301,8 +305,8 @@ def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot, migr
     source = await SourceManager.get(source_id)
     assert source is not None and source.block is not None
     (message_link,) = read_relations(source.block, content=SOURCE_RELATION)
-    (content_link,) = read_relations(message_link.to_, content="content")
-    content = read_block(content_link.to_)
+    (content_link,) = read_relations(message_link.to_block_id, content="content")
+    content = read_block(content_link.to_block_id)
     assert content is not None and content.file_metadata is not None
     assert content.file_metadata.filename == "original.txt"
     assert content.file_metadata.media_type == "text/plain"

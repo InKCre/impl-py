@@ -91,7 +91,7 @@ class SupersessionBehaviorResolver(
       )
       visited, relations = await search.walk(focal_block_id, keep="all")
       cycle_detected = self._cycle_detected(visited, relations)
-      incoming = {relation.to_ for relation in relations}
+      incoming = {relation.to_block_id for relation in relations}
       current_block_ids = (
         ()
         if search.truncated or cycle_detected
@@ -102,7 +102,7 @@ class SupersessionBehaviorResolver(
       closed_relations = tuple(
         relation
         for relation in relations
-        if relation.from_ in existing and relation.to_ in existing
+        if relation.from_block_id in existing and relation.to_block_id in existing
       )
     return SupersessionLineage(
       graph=GraphModel(blocks=blocks, relations=closed_relations),
@@ -120,7 +120,7 @@ class SupersessionBehaviorResolver(
     for block_id in blocks:
       sorter.add(block_id)
     for relation in relations:
-      sorter.add(relation.to_, relation.from_)
+      sorter.add(relation.to_block_id, relation.from_block_id)
     try:
       sorter.prepare()
     except CycleError:

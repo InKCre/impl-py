@@ -145,9 +145,9 @@ def roots(*resolvers):
 def evidence(origin):
   with TestSession() as db:
     rows = db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_ == origin)
+      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == origin)
     ).all()
-    result = {(relation.to_, relation.content): relation.id for relation in rows}
+    result = {(relation.to_block_id, relation.content): relation.id for relation in rows}
     assert len(result) == len(rows), "Evidence contains duplicate relations"
     return result
 
@@ -165,7 +165,7 @@ def assert_no_source_provenance(*source_ids):
       ] == [source.block]
       assert (
         db.exec(
-          sqlmodel.select(RelationModel).where(RelationModel.from_ == source.block)
+          sqlmodel.select(RelationModel).where(RelationModel.from_block_id == source.block)
         ).first()
         is None
       )

@@ -1,5 +1,3 @@
-import typing
-
 import fastapi
 
 from inkcre_core.business.info_base.services import get_entity_metadata, get_entity_records
@@ -13,11 +11,6 @@ from .content import CONTENT_RESPONSES, content_response
 
 ROUTER = fastapi.APIRouter(tags=["info-base"])
 LOGGER = get_logger().getChild(__name__)
-
-
-def relation_record(relation: RelationModel) -> dict[str, typing.Any]:
-  record = relation.model_dump(mode="json", exclude={"from_", "to_"})
-  return {**record, "from_block_id": relation.from_, "to_block_id": relation.to_}
 
 
 @ROUTER.post("/entities/get", responses=CONTENT_RESPONSES)
@@ -34,11 +27,9 @@ async def get_entities(body: EntitiesGetForm) -> fastapi.Response:
     results.append(item)
     if record is None:
       item["error"] = {"code": "not_found", "message": f"{ref.type} {ref.id} not found"}
-    elif isinstance(record, RelationModel):
-      item.update(relation_record(record))
-    elif not isinstance(record, BlockModel):
+    elif not isinstance(record, (BlockModel, RelationModel)):
       item.update(record._asdict())
-    elif body.content == "raw":
+    elif isinstance(record, RelationModel) or body.content == "raw":
       item.update(record.model_dump(mode="json"))
     else:
       try:

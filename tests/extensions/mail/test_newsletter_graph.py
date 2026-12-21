@@ -91,7 +91,9 @@ def test_publication_grouping_replay_and_historical_body_upgrade(async_runner):
       legacy = await reconciler.reconcile_message(mailbox, legacy_fact)
       assert legacy.id is not None
       relations = await uow.graph.relations.get(legacy.id, include_in=False)
-      old_body_id = next(item.to_ for item in relations if '"role":"body"' in item.content)
+      old_body_id = next(
+        item.to_block_id for item in relations if '"role":"body"' in item.content
+      )
       old_body = await uow.graph.blocks.get(old_body_id)
       assert old_body is not None
       assert old_body.resolver == "core.html.v1"
@@ -110,7 +112,7 @@ def test_publication_grouping_replay_and_historical_body_upgrade(async_runner):
       published = await uow.graph.relations.get(
         publications[0].id, include_in=False, content="publishes"
       )
-      assert {item.to_ for item in published} == {
+      assert {item.to_block_id for item in published} == {
         first.id,
         second.id,
         duplicate.id,

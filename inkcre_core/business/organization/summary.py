@@ -92,7 +92,7 @@ async def _summary_for_version(
   matches = await uow.relations.get_outgoing_many(
     (block_id,), content_prefix=version_prefix
   )
-  return matches[0].to_ if matches else None
+  return matches[0].to_block_id if matches else None
 
 
 async def current_summary(block_id: int) -> int | None:
