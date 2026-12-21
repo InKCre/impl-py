@@ -606,8 +606,7 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
     assert not invoked and report.unavailable == 1
     (diagnostic,) = report.diagnostics
     assert diagnostic.reason == "media_input_unavailable"
-    assert len(deferred_records) == 1
-    assert '"reason":"media_input_unavailable"' in deferred_records[0][2]
+    assert deferred_records == []
   else:
     assert invoked and report.interpreted == 1
     assert deferred_records == []
@@ -664,11 +663,19 @@ def test_automatic_media_interpretation_terminal_outcomes(
   async def can_execute(agent, modality):
     return agent == 5 and modality == "image"
 
+  async def get_block(block_id: int, *, lock: bool = False):
+    assert block_id == 1
+    return block
+
   async def get_page(ids, *, endpoint, contents, limit):
-    assert ids == (1,) and endpoint == "from" and contents == ("interpretation",)
-    return (
-      (RelationModel(id=1, from_=1, to_=77, content="interpretation"),) if submitted else ()
-    )
+    assert ids == (1,) and endpoint == "from"
+    if contents == ("interpretation",):
+      return (
+        (RelationModel(id=1, from_=1, to_=77, content="interpretation"),)
+        if submitted
+        else ()
+      )
+    return ()
 
   deferred: list[str] = []
 
@@ -685,11 +692,12 @@ def test_automatic_media_interpretation_terminal_outcomes(
   @asynccontextmanager
   async def graph():
     yield SimpleNamespace(
+      blocks=SimpleNamespace(get=get_block),
       relations=SimpleNamespace(
         get_endpoint_page=get_page,
         delete_outgoing_prefix=delete_prefix,
         create=create_rel,
-      )
+      ),
     )
 
   async def submit(graph: GraphForm):
@@ -851,3 +859,40 @@ def test_media_interpretation_recognizes_coerced_from_id_and_final_step_submit(
   outcome = async_runner.run(media_interpretation._run_agent(block, 5))
   assert outcome == "completed"
   assert calls == 2 and len(submitted) == 1
+
+
+@pytest.mark.parametrize("scenario", ["deleted", "edited"])
+def test_record_deferred_skips_when_block_deleted_or_edited_mid_batch(
+  async_runner, monkeypatch, scenario
+):
+  import datetime
+
+  t0 = datetime.datetime(2026, 12, 21, 0, 0, tzinfo=datetime.timezone.utc)
+  t1 = datetime.datetime(2026, 12, 21, 0, 5, tzinfo=datetime.timezone.utc)
+  original = BlockModel(id=55, resolver="core.image.v1", content="old", updated_at=t0)
+  created: list[tuple[int, int, str]] = []
+
+  async def get_block(block_id: int, *, lock: bool = False):
+    assert block_id == 55 and lock is True
+    if scenario == "deleted":
+      return None
+    return BlockModel(id=55, resolver="core.image.v1", content="new", updated_at=t1)
+
+  async def create_rel(from_, to_, content):
+    created.append((from_, to_, content))
+    return RelationModel(id=1, from_=from_, to_=to_, content=content)
+
+  @asynccontextmanager
+  async def graph():
+    yield SimpleNamespace(
+      blocks=SimpleNamespace(get=get_block),
+      relations=SimpleNamespace(create=create_rel),
+    )
+
+  monkeypatch.setattr(media_interpretation, "graph_uow", graph)
+  async_runner.run(
+    media_interpretation._record_deferred(
+      original, "failed", "http_404", attempt_started_at=t0
+    )
+  )
+  assert created == []

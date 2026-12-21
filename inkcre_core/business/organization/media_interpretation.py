@@ -1,3 +1,4 @@
+import datetime
 import json
 import logging
 import typing
@@ -210,10 +211,32 @@ async def _clear_deferred(block_id: BlockID, uow: GraphUnitOfWork) -> None:
   )
 
 
-async def _record_deferred(block_id: BlockID, outcome: str, reason: str) -> None:
+async def _record_deferred(
+  block: BlockModel,
+  outcome: str,
+  reason: str,
+  *,
+  attempt_started_at: datetime.datetime,
+) -> None:
+  block_id = _block_id(block)
   async with graph_uow() as uow:
+    current = await uow.blocks.get(block_id, lock=True)
+    if current is None or current.updated_at != block.updated_at:
+      return
+    if await _latest_interpretation(block_id, uow) is not None:
+      return
     descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
     descriptor_id = _block_id(descriptor)
+    recent_candidates = await uow.relations.get_endpoint_page(
+      (block_id,), endpoint="from", contents=(CANDIDATE_RELATION,), limit=5
+    )
+    if any(
+      edge.to_ == descriptor_id
+      and edge.updated_at is not None
+      and edge.updated_at >= attempt_started_at
+      for edge in recent_candidates
+    ):
+      return
     await uow.relations.delete_outgoing_prefix(
       block_id, descriptor_id, DEFERRED_RELATION_PREFIX
     )
@@ -678,6 +701,7 @@ async def _interpret_missing_media(
     modality = _RESOLVER_MODALITIES[block.resolver]
     agent = _agent(config, modality)
     selected += 1
+    attempt_started_at = datetime.datetime.now(datetime.timezone.utc)
     try:
       async with graph_uow() as uow:
         previous = await _latest_interpretation(block_id, uow)
@@ -694,7 +718,6 @@ async def _interpret_missing_media(
       if outcome == "unavailable":
         unavailable += 1
         diagnostic(block_id, modality, "unavailable", "media_input_unavailable")
-        await _record_deferred(block_id, "unavailable", "media_input_unavailable")
         continue
       async with graph_uow() as uow:
         interpretation = await _latest_interpretation(block_id, uow)
@@ -712,7 +735,9 @@ async def _interpret_missing_media(
         logger.exception("Media interpretation failed", extra={"block": block_id})
       diagnostic(block_id, modality, "failed", reason)
       if permanent:
-        await _record_deferred(block_id, "failed", reason)
+        await _record_deferred(
+          block, "failed", reason, attempt_started_at=attempt_started_at
+        )
       continue
     if interpretation is None:
       no_output += 1
@@ -723,7 +748,9 @@ async def _interpret_missing_media(
       )
       diagnostic(block_id, modality, "no_output", reason)
       if outcome == "abstained":
-        await _record_deferred(block_id, "no_output", reason)
+        await _record_deferred(
+          block, "no_output", reason, attempt_started_at=attempt_started_at
+        )
     else:
       interpreted += 1
       async with graph_uow() as uow:
