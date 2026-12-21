@@ -31,14 +31,18 @@ Agent 只有在分配了 `linked_materials` 后才能通过此工具选取材料
 Peer HTTP 入口为 `POST /organization/media-interpretation`，成功返回空正文的 204。
 自动 Job `core.organization.media_interpretation.v1` 每批最多选择 20 个缺少 `interpretation` 的媒体 Block，
 优先考虑指向该行为描述 Block 的 `candidate for` 标记。Job 报告解读、不可用、失败和无输出的数量。
+对明确弃权（`insufficient_evidence`）或永久读取/解码失败（`http_403`、`http_404`、`http_410`、`ResolverContentError`）的媒体，
+自动批次会在媒体块指向行为描述块的 `media_interpretation:deferred:v1:<json>` 关系上记录暂缓标记，
+避免后续默认/定时批次重复消耗模型与远端请求额度；瞬态错误（如 `http_429`、`http_5xx`、`agent_not_locally_executable`、`media_input_unavailable`）不会写入暂缓标记。
+当媒体块自身更新（`updated_at` 晚于暂缓关系）、重新标记 `candidate for`、显式执行 `interpret` 成功，或手动传入 `retry_deferred: true` 时，该项自动恢复或纳入重算。
 
-同一数据库中能认领该 Job 的 Peer 都支持 `after_block` 后，可在 Python Peer 上手动按 Block ID 递增处理积压。
+同一数据库中能认领该 Job 的 Peer 都支持 `after_block` / `retry_deferred` 后，可在 Python Peer 上手动按 Block ID 递增处理积压或重扫暂缓项。
 首次使用 `after_block: 0`，后续把 Job 状态中的 `next_after_block` 作为下一次的 `after_block`，
 直到状态不再包含该字段。每轮仍最多尝试 20 个 Block，游标跨过本轮已尝试的 Block，包括失败、不可用和无输出的项。
-以后可以从头扫描，重试仍缺少解读的项。
 
 ```bash
-inkcre-cli job create --type core.organization.media_interpretation.v1 --input-json '{"parameters":{"after_block":0}}'
+inkcre-cli organization interpret 18238 --recompute
+inkcre-cli job create --type core.organization.media_interpretation.v1 --input-json '{"parameters":{"after_block":0,"retry_deferred":true}}'
 ```
 
 媒体整理遇到远端 HTTP 错误时，Job 诊断与日志使用 `http_404`、`http_403` 等固定格式的失败原因。

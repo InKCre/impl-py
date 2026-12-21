@@ -76,6 +76,14 @@ class MediaInterpretationJobParameters(pydantic.BaseModel):
     description="Scan missing media by Block ID, starting strictly after this ID.",
     exclude_if=lambda value: value is None,
   )
+  retry_deferred: bool = pydantic.Field(
+    default=False,
+    description=(
+      "Include media previously deferred after abstention, unavailable input, or "
+      "permanent media errors."
+    ),
+    exclude_if=lambda value: not value,
+  )
 
 
 class RuminationRequest(pydantic.BaseModel):

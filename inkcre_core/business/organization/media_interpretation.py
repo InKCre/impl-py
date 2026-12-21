@@ -1,3 +1,4 @@
+import datetime
 import json
 import logging
 import typing
@@ -19,7 +20,11 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
 )
-from inkcre_core.business.info_base.resolver import Resolver, ResolverManager
+from inkcre_core.business.info_base.resolver import (
+  Resolver,
+  ResolverContentError,
+  ResolverManager,
+)
 from inkcre_core.business.info_base.resolver.audio import AudioSolvedContent
 from inkcre_core.business.info_base.resolver.image import ImageSolvedContent
 from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
@@ -76,6 +81,8 @@ _CANDIDATE_LIMIT = 20
 _DIAGNOSTIC_LIMIT = 20
 _RELATION_LIMIT = 20
 _INTERPRETATION = "interpretation"
+DEFERRED_RELATION_PREFIX = "media_interpretation:deferred:v1:"
+_PERMANENT_HTTP_STATUSES = frozenset({403, 404, 410})
 _NO_INTERPRETATION_PREFIX = "NO_INTERPRETATION:"
 _ABSTENTION_GUIDANCE = (
   "If the evidence is insufficient or too unreliable to support a valuable "
@@ -187,17 +194,74 @@ def _agent(
   }[modality]
 
 
-async def _candidates(after_block: BlockID | None) -> tuple[BlockModel, ...]:
+def _deferred_content(outcome: str, reason: str) -> str:
+  payload = json.dumps(
+    {"outcome": outcome, "reason": reason},
+    ensure_ascii=False,
+    sort_keys=True,
+    separators=(",", ":"),
+  )
+  return f"{DEFERRED_RELATION_PREFIX}{payload}"
+
+
+async def _clear_deferred(block_id: BlockID, uow: GraphUnitOfWork) -> None:
+  descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+  await uow.relations.delete_outgoing_prefix(
+    block_id, _block_id(descriptor), DEFERRED_RELATION_PREFIX
+  )
+
+
+async def _record_deferred(
+  block: BlockModel,
+  outcome: str,
+  reason: str,
+  *,
+  attempt_started_at: datetime.datetime,
+) -> None:
+  block_id = _block_id(block)
+  async with graph_uow() as uow:
+    current = await uow.blocks.get(block_id, lock=True)
+    if current is None or current.updated_at != block.updated_at:
+      return
+    if await _latest_interpretation(block_id, uow) is not None:
+      return
+    descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+    descriptor_id = _block_id(descriptor)
+    recent_candidates = await uow.relations.get_endpoint_page(
+      (block_id,), endpoint="from", contents=(CANDIDATE_RELATION,), limit=5
+    )
+    if any(
+      edge.to_ == descriptor_id
+      and edge.updated_at is not None
+      and edge.updated_at >= attempt_started_at
+      for edge in recent_candidates
+    ):
+      return
+    await uow.relations.delete_outgoing_prefix(
+      block_id, descriptor_id, DEFERRED_RELATION_PREFIX
+    )
+    await uow.relations.create(block_id, descriptor_id, _deferred_content(outcome, reason))
+
+
+async def _candidates(
+  after_block: BlockID | None, *, retry_deferred: bool = False
+) -> tuple[BlockModel, ...]:
   async with graph_uow() as uow:
     preferred = None
-    if after_block is None:
+    excluded = None
+    if after_block is None or not retry_deferred:
       descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
-      preferred = (CANDIDATE_RELATION, _block_id(descriptor))
+      descriptor_id = _block_id(descriptor)
+      if after_block is None:
+        preferred = (CANDIDATE_RELATION, descriptor_id)
+      if not retry_deferred:
+        excluded = (DEFERRED_RELATION_PREFIX, descriptor_id)
     return await uow.blocks.without_outgoing_relation(
       tuple(_RESOLVER_MODALITIES),
       _INTERPRETATION,
       limit=_CANDIDATE_LIMIT if after_block is None else _CANDIDATE_LIMIT + 1,
       prefer_outgoing_to=preferred,
+      exclude_outgoing_prefix_to=excluded,
       after_block=after_block,
     )
 
@@ -221,7 +285,11 @@ async def _relation_context(block_id: int) -> list[dict[str, typing.Any]]:
     incoming = await uow.relations.get_endpoint_page(
       (block_id,), endpoint="to", limit=_RELATION_LIMIT
     )
-    relations = outgoing + tuple(edge for edge in incoming if edge.from_ != block_id)
+    relations = tuple(
+      edge
+      for edge in outgoing + tuple(edge for edge in incoming if edge.from_ != block_id)
+      if not edge.content.startswith(DEFERRED_RELATION_PREFIX)
+    )
     neighbor_ids = {
       relation.to_ if relation.from_ == block_id else relation.from_
       for relation in relations
@@ -517,7 +585,12 @@ class MediaInterpretationBehaviorResolver(
 
   @classmethod
   async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult:
-    return await record_candidate(cls.__rsotype__, block_id)
+    result = await record_candidate(cls.__rsotype__, block_id)
+    async with graph_uow() as uow:
+      await uow.relations.delete_outgoing_prefix(
+        block_id, result.descriptor_block_id, DEFERRED_RELATION_PREFIX
+      )
+    return result
 
   @classmethod
   async def can_handle_automatic(cls) -> bool:
@@ -588,16 +661,19 @@ class MediaInterpretationBehaviorResolver(
         f"Media interpretation Agent {agent} cannot interpret {modality}"
       )
     await _run_agent(block, agent, recompute=recompute, previous=previous)
+    async with graph_uow() as uow:
+      if await _latest_interpretation(block_id, uow) is not None:
+        await _clear_deferred(block_id, uow)
 
   @classmethod
   async def interpret_missing_media(
-    cls, *, after_block: BlockID | None = None
+    cls, *, after_block: BlockID | None = None, retry_deferred: bool = False
   ) -> MediaInterpretationReport:
-    return await _interpret_missing_media(after_block)
+    return await _interpret_missing_media(after_block, retry_deferred=retry_deferred)
 
 
 async def _interpret_missing_media(
-  after_block: BlockID | None,
+  after_block: BlockID | None, *, retry_deferred: bool = False
 ) -> MediaInterpretationReport:
   config = await _config()
   if config is None:
@@ -618,18 +694,21 @@ async def _interpret_missing_media(
         )
       )
 
-  candidates = await _candidates(after_block)
+  candidates = await _candidates(after_block, retry_deferred=retry_deferred)
   batch = candidates[:_CANDIDATE_LIMIT]
   for block in batch:
     block_id = _block_id(block)
     modality = _RESOLVER_MODALITIES[block.resolver]
     agent = _agent(config, modality)
     selected += 1
+    attempt_started_at = datetime.datetime.now(datetime.timezone.utc)
     try:
       async with graph_uow() as uow:
         previous = await _latest_interpretation(block_id, uow)
       if previous is not None:
         interpreted += 1
+        async with graph_uow() as uow:
+          await _clear_deferred(block_id, uow)
         continue
       if not await _can_execute(agent, modality):
         unavailable += 1
@@ -645,14 +724,20 @@ async def _interpret_missing_media(
     except Exception as error:
       failed += 1
       reason = type(error).__name__
+      permanent = isinstance(error, ResolverContentError)
       if isinstance(error, aiohttp.ClientResponseError):
         # aiohttp's exception text can include a signed media URL.
         if error.status:
           reason = f"http_{error.status}"
+          permanent = error.status in _PERMANENT_HTTP_STATUSES
         logger.warning("Media interpretation failed: %s", reason, extra={"block": block_id})
       else:
         logger.exception("Media interpretation failed", extra={"block": block_id})
       diagnostic(block_id, modality, "failed", reason)
+      if permanent:
+        await _record_deferred(
+          block, "failed", reason, attempt_started_at=attempt_started_at
+        )
       continue
     if interpretation is None:
       no_output += 1
@@ -662,8 +747,14 @@ async def _interpret_missing_media(
         else "missing_interpretation_relation"
       )
       diagnostic(block_id, modality, "no_output", reason)
+      if outcome == "abstained":
+        await _record_deferred(
+          block, "no_output", reason, attempt_started_at=attempt_started_at
+        )
     else:
       interpreted += 1
+      async with graph_uow() as uow:
+        await _clear_deferred(block_id, uow)
 
   return MediaInterpretationReport(
     selected=selected,
