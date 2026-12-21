@@ -1,3 +1,4 @@
+from functools import cache
 from typing import Literal
 from uuid import UUID
 
@@ -40,6 +41,7 @@ def limit_error(limit: str, message: str) -> ProgramError:
   return ProgramError(ProgramDiagnostic(kind="limit", limit=limit, message=message))
 
 
+@cache
 def script_api() -> str:
   from importlib.resources import files
 
@@ -50,8 +52,9 @@ def script_api() -> str:
   )
 
 
-SCRIPT_HELP = (
-  "Run a read-only Python retrieval script. The following names are preloaded. "
-  "Return a Query, a list of Hit, or a JSON value as the final expression. "
-  "Pass the returned session to continue with the saved variables.\n\n" + script_api()
-)
+def script_help() -> str:
+  return (
+    "Run a read-only Python retrieval script. The following names are preloaded. "
+    "Return a Query, a list of Hit, or a JSON value as the final expression. "
+    "Pass the returned session to continue with the saved variables.\n\n" + script_api()
+  )

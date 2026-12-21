@@ -456,6 +456,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert set(tools) == TOOLS
             assert "features" in tools["query"].input_schema["properties"]
             assert "modes" not in tools["query"].input_schema["properties"]
+            assert "class Query:" in (tools["run_retrieval_program"].description or "")
             for name in ("query", "run_retrieval_program"):
               assert tools[name].input_schema["additionalProperties"] is False
               annotations = tools[name].annotations

@@ -502,6 +502,14 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
   )
   monkeypatch.setattr(run, "check_database_readiness", lambda: SimpleNamespace(ready=True))
   monkeypatch.setattr(run, "bootstrap_runtime", bootstrap)
+
+  def connect():
+    assert run.RUNTIME_STATUS.ready
+    return connection
+
+  connection = AsyncMock()
+  engine = SimpleNamespace(connect=Mock(side_effect=connect))
+  monkeypatch.setattr(run, "CORE", SimpleNamespace(engine=engine))
   monkeypatch.setattr(run, "request_process_restart", restart)
   monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus())
   app = extension_main.fastapi.FastAPI()
@@ -509,6 +517,7 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
   async_runner.run(run.bootstrap_when_database_is_ready(app))
   assert restart.call_count == int(code == 0)
   assert bootstrap.await_count == int(code == ENVIRONMENT_UNCHANGED)
+  assert engine.connect.call_count == 2 * int(code == ENVIRONMENT_UNCHANGED)
   assert (run.RUNTIME_STATUS.phase == RuntimePhase.FAILED) == (
     code not in (0, ENVIRONMENT_UNCHANGED)
   )

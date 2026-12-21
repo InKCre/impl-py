@@ -2,13 +2,13 @@ from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.retrieval_program import (
-  SCRIPT_HELP,
   ProgramError,
   RetrievalProgramRequest,
+  script_help,
 )
 
 
-@AgentManager.tool("run_retrieval_program", description=SCRIPT_HELP)
+@AgentManager.tool("run_retrieval_program", description=script_help)
 async def run_program(input: RetrievalProgramRequest) -> JSONValue:
   from inkcre_core.business.retrieval_program import run_retrieval_program
 

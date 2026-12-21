@@ -28,12 +28,24 @@ def test_import_does_not_start_peer_or_connect(tmp_path: Path) -> None:
       "-c",
       """
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
 sys.modules["inkcre_core.business.retrieval_program"] = None
-with patch("socket.socket.connect") as connect, patch("socket.socket.listen") as listen:
+read_text = Path.read_text
+def read_startup_resource(path, *args, **kwargs):
+  assert path.name != "retrieval.pyi"
+  return read_text(path, *args, **kwargs)
+
+with (
+  patch("socket.socket.connect") as connect,
+  patch("socket.socket.listen") as listen,
+  patch.object(Path, "read_text", read_startup_resource),
+):
   from run import CORE, scheduler
+  from inkcre_core.business.agent import register_core_agent_tools
+  register_core_agent_tools()
   connect.assert_not_called()
   listen.assert_not_called()
   assert not scheduler.running and not CORE.accepting_jobs

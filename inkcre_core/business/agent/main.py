@@ -40,10 +40,14 @@ HandlerT = typing.TypeVar("HandlerT", bound=typing.Callable[..., object])
 @dataclass(frozen=True)
 class _ToolRegistration:
   handler: AgentToolHandler
-  description: str
+  description: str | typing.Callable[[], str]
   input_model: type[pydantic.BaseModel]
   input_model_factory: AgentToolInputModelFactory | None
   truncate_output: bool = True
+
+  @cached_property
+  def resolved_description(self) -> str:
+    return self.description() if callable(self.description) else self.description
 
   @cached_property
   def static_schema(self) -> dict[str, pydantic.JsonValue]:
@@ -60,7 +64,7 @@ class _ToolRegistration:
         )
       schema = model.model_json_schema()
     return FunctionTool(
-      id=tool_id, description=self.description, input_schema=schema
+      id=tool_id, description=self.resolved_description, input_schema=schema
     ), model
 
   def bind(self, tool_id: str) -> BoundAgentTool:
@@ -128,7 +132,9 @@ class AgentManager:
     cls, *, limit: int | None = None, cursor: str | None = None
   ) -> tuple[list[dict[str, str]], str | None]:
     ids, after = name_page(cls._TOOLS, limit, cursor, str)
-    return [{"id": key, "description": cls._TOOLS[key].description} for key in ids], after
+    return [
+      {"id": key, "description": cls._TOOLS[key].resolved_description} for key in ids
+    ], after
 
   @classmethod
   def get_tool(cls, tool_id: str) -> FunctionTool:
@@ -166,7 +172,7 @@ class AgentManager:
     cls,
     tool_id: str,
     *,
-    description: str,
+    description: str | typing.Callable[[], str],
     input_model_factory: AgentToolInputModelFactory | None = None,
     truncate_output: bool = True,
   ) -> typing.Callable[[HandlerT], HandlerT]:

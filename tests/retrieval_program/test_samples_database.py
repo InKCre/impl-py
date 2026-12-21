@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -246,7 +246,7 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
 
         for field, value in [
           ("version", "incompatible"),
-          ("expires_at", datetime.now(timezone.utc) - timedelta(seconds=1)),
+          ("expires_at", datetime(2000, 1, 1, tzinfo=timezone.utc)),
         ]:
           with Session(owner_engine) as db, db.begin():
             row = db.get(RetrievalSession, UUID(second["session"]))

@@ -18,6 +18,7 @@ from mcp_types import (
   ResourceLink,
   TextContent,
   TextResourceContents,
+  Tool as MCPTool,
   ToolAnnotations,
 )
 from starlette.routing import Mount
@@ -47,10 +48,10 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
 )
 from inkcre_core.schemas.retrieval_program import (
-  SCRIPT_HELP,
   ProgramDiagnostic,
   ProgramError,
   RetrievalProgramRequest,
+  script_help,
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
@@ -410,13 +411,23 @@ def _wire_arguments(ctx: Context) -> object:
   return (ctx.request_context.params or {}).get("arguments") or {}
 
 
+class _SinkMCPServer(MCPServer):
+  @typing.override
+  async def list_tools(self) -> list[MCPTool]:
+    tools = await super().list_tools()
+    for tool in tools:
+      if tool.name == "run_retrieval_program":
+        tool.description = script_help()
+    return tools
+
+
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
   """Expose InKCre evidence and graph navigation through MCP."""
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None
 
   def _create_server(self) -> MCPServer:
-    server = MCPServer(
+    server = _SinkMCPServer(
       name="inkcre",
       version="1",
       instructions=(
@@ -510,7 +521,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
     @server.tool(
       name="run_retrieval_program",
-      description=SCRIPT_HELP,
       structured_output=False,
       annotations=ToolAnnotations(
         read_only_hint=True, destructive_hint=False, open_world_hint=True

@@ -13,6 +13,7 @@ import time
 import fastapi
 import uvicorn
 from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from inkcre_core.libs.obsrv.main import setup_obsrv
 
@@ -280,6 +281,14 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 
   RUNTIME_STATUS.set(RuntimePhase.READY, "ready")
   logger.info("Runtime bootstrap completed")
+
+  # Retrieval Programs can run semantic and lexical statements in parallel.
+  # Hold both checkouts briefly so the second uses a separate connection.
+  try:
+    async with asyncio.timeout(5), CORE.engine.connect(), CORE.engine.connect():
+      pass
+  except (SQLAlchemyError, TimeoutError):
+    logger.warning("Could not warm retrieval database connections", exc_info=True)
 
 
 @contextlib.asynccontextmanager
