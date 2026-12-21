@@ -4,6 +4,19 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.28.0 - 2026-12-21
+
+### Added
+
+- - Agent 运行时支持转向和追问、会话分支、上下文压缩以及可分页读取的持久化工具输出。
+- 视频媒体解释在 `focal_block.facts` 中显式提供抽样关键帧总数 `sampled_keyframe_count` 与 `ocr_status`（`extracted`、`partial`、`no_visible_text`、`unconfigured`、`failed`、`reused`），并在提示词中区分 OCR 抽样完成度与逐帧全片覆盖。
+
+### Fixed
+
+- 支持 `core.openai-responses.v1` 方言执行音频转写（`transcription`），并将 `ImageResolver` / `AudioResolver` 对齐至规范 `AIManager.ocr()` 与 `AIManager.transcribe()` 能力且支持 `refresh` 与 OCR 空文本哨兵过滤。
+- 自动媒体解读对明确弃权及永久远端/解码错误记录版本绑定暂缓标记（带并发删除/编辑保护），避免定时批次无限空转并支持 `retry_deferred` 重扫；同时为 `inkcre-cli` 增加 `organization interpret [--recompute]` 命令。
+
+
 ## 0.27.1 - 2026-12-21
 
 ### Fixed
