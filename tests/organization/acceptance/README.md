@@ -39,7 +39,7 @@ pdm run pytest tests/organization/acceptance/test_media_interpretation_video_liv
 | 无声技术简报 | 三张静态幻灯片从 108 帧缩减到三次 OCR，保存三张画面的文字和综合解读 |
 | 大视频与图谱外挂字幕 | 大于 7.5 MiB 的二进制视频经显式 `subtitle` 边关联 SRT，共享父 Block 下另有一份未关联的 SRT 用来验证归属。视频标题来自文件元数据。自动 Job 优先整理已标记的视频，再发现未标记视频。重跑跳过已解读视频，显式重算写入 `edited` 修订 |
 | OpenSubtitles | 完整《Sintel》经真实标题查询、字幕下载和解析产生带来源依据的外部字幕，同时执行 ASR。三秒仿录屏参与真实 moviehash 查询，没有附加字幕 |
-| 超长字幕分页 | 真实 Agent 通过 `resolver.get_text_page` 按返回的 `next_offset` 翻页续读并通过 `submit_graph` 写入同时涵盖开场主题和尾部决策的 Markdown |
+| 超长字幕分页 | 真实 Agent 通过 `resolver.get_text` 触发运行时截断后调用 `read_tool_output` 翻页续读并通过 `submit_graph` 写入同时涵盖开场主题和尾部决策的 Markdown |
 
 NASA 素材沿用[词法检索验收的固定版本](../../lexical_retrieval/acceptance/README.md)。短片《Sintel》由 Blender Foundation / Durian Open Movie Project 制作，采用 CC BY 3.0。用例从 Internet Archive 下载全片并校验 SHA-256。下载缓存位于 Git 忽略的 `.assets/`，派生视频位于 pytest 临时目录。[素材和许可](https://durian.blender.org/about/)
 

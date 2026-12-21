@@ -16,6 +16,7 @@ import openai
 import pytest
 import sqlalchemy
 
+from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AIOutputContractError, AIManager
 from inkcre_core.business.ai.dialects.openai_compatible import INLINE_MEDIA_MAX_BYTES
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -220,17 +221,6 @@ def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
         raise
     assert result is not None
     event["tool_calls"] = [call.tool for call in result.tool_calls]
-    page_calls = []
-    for tool_call in result.tool_calls:
-      raw_calls = tool_call.arguments.get("calls")
-      if tool_call.tool != RESOLVER_TOOL or not isinstance(raw_calls, list):
-        continue
-      for call in raw_calls:
-        if isinstance(call, dict) and call.get("method") == "get_text_page":
-          arguments = call.get("arguments")
-          offset = arguments.get("offset", 0) if isinstance(arguments, dict) else 0
-          page_calls.append((call.get("block_id"), offset))
-    event["text_page_calls"] = page_calls
     event["submit_graph_calls"] = sum(
       call.tool == SUBMIT_GRAPH_TOOL for call in result.tool_calls
     )
@@ -384,10 +374,9 @@ def video_agent(async_runner, models):
         "You are a media interpretation Agent. Always use tools to complete the task; "
         "plain text replies alone are not saved. First, read each faithful_text_channels "
         'entry by calling the resolver tool with action="invoke" and '
-        'calls=[{"block_id": <channel.block_id>, "method": "get_text_page"}]; '
-        'pass each result.next_offset back as arguments={"offset": <next_offset>} '
-        "for the same block until next_offset is null. Then call submit_graph once "
-        "with an additive graph. "
+        'calls=[{"block_id": <channel.block_id>, "method": "get_text"}]; if any tool '
+        "output is truncated, call read_tool_output with its output_id and next_offset "
+        "until has_more is false. Then call submit_graph once with an additive graph. "
         "Write a primary English Markdown interpretation Block (id=-1, "
         "resolver='core.markdown.v1', at least 50 words with a title, concrete "
         "observations, timestamps, concluding decisions, and source attribution). "
@@ -908,13 +897,7 @@ def test_long_subtitle_paginated_reading(
       tool_name for event in calls.chat for tool_name in event.get("tool_calls", [])
     ]
     assert RESOLVER_TOOL in tool_sequence
-    page_offsets = {
-      offset
-      for event in calls.chat
-      for block_id, offset in event.get("text_page_calls", [])
-      if block_id == channel["block_id"]
-    }
-    assert 0 in page_offsets and max(page_offsets) >= 24_000
+    assert tool_sequence.count(READ_TOOL_OUTPUT_TOOL) >= 2
     graph = await _graph(video)
     (interpretation,) = graph["interpretation"]
     assert interpretation["resolver"] == "core.markdown.v1"

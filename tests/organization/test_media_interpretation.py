@@ -189,31 +189,13 @@ def test_video_uses_text_and_optional_frames_on_recompute(
         "action": "invoke",
         "calls": [
           {
-            "method": "get_text_page",
+            "method": "get_text",
             "block_id": channel["block_id"],
           }
         ],
       },
     )
-    first = result["results"][0]["result"]
-    assert first == {"text": caption.content[:8000], "next_offset": 8000}
-    result = await invoke(
-      RESOLVER_TOOL,
-      {
-        "action": "invoke",
-        "calls": [
-          {
-            "method": "get_text_page",
-            "block_id": channel["block_id"],
-            "arguments": {"offset": first["next_offset"]},
-          }
-        ],
-      },
-    )
-    assert result["results"][0]["result"] == {
-      "text": caption.content[8000:],
-      "next_offset": None,
-    }
+    assert result["results"][0]["result"] == caption.content
     draft = await invoke(
       DRAFT_GRAPH_TOOL,
       {
@@ -304,8 +286,8 @@ def test_video_uses_text_and_optional_frames_on_recompute(
     assert detail in guidance
   assert '"content": "edited"' in guidance
   assert '"content": "edited"' not in media_interpretation._graph_guidance(1, None)
-  assert "get_text_page" in guidance
-  assert "next_offset" in guidance
+  assert "get_text" in guidance
+  assert "read_tool_output" in guidance
   assert "submit_graph" in " ".join(payload["guidance"])
   if image_agent:
     (image,) = images

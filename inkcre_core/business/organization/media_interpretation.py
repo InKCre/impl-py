@@ -7,7 +7,14 @@ import aiohttp
 import pydantic
 
 from inkcre_core.database_contract import jobs as contracts
-from inkcre_core.business.agent import AgentManager, Thread, TurnTermination
+from inkcre_core.business.agent import (
+  READ_TOOL_OUTPUT_TOOL,
+  AgentManager,
+  MessageEndEvent,
+  Thread,
+  ToolExecutionEndEvent,
+  TurnTermination,
+)
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
@@ -129,10 +136,9 @@ _SOURCE_GUIDANCE = (
 _VIDEO_CHANNEL_READ_GUIDANCE = (
   "Before calling submit_graph, read each faithful_text_channels entry by calling the "
   'resolver tool with action="invoke" and '
-  'calls=[{"block_id": <channel.block_id>, "method": "get_text_page"}]. '
-  "If result.next_offset is not null, call the same method on that block with "
-  'arguments={"offset": <result.next_offset>} until next_offset is null. '
-  "You may batch pages from different channels in one call."
+  'calls=[{"block_id": <channel.block_id>, "method": "get_text"}]. '
+  "If a tool output is truncated, call "
+  f"{READ_TOOL_OUTPUT_TOOL} with its output_id and next_offset until has_more is false."
 )
 _VIDEO_ATTRIBUTION_GUIDANCE = (
   "Ground the interpretation in the supplied faithful_text_channels (subtitle, "
@@ -422,35 +428,62 @@ async def _run_agent(
   if turn is None:
     raise OrganizationExecutionError("Media interpretation Agent did not start a Turn")
 
-  termination = await turn
+  abstained_reason: str | None = None
   if isinstance(thread, Thread):
     revised_block = previous if recompute else None
-    if _thread_submitted(thread, block_id, revised_block):
+    submitted = False
+    nudged = False
+    has_submit = any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
+
+    def on_event(event) -> None:
+      nonlocal submitted, nudged, abstained_reason
+      if isinstance(event, ToolExecutionEndEvent):
+        if (
+          event.tool_call.tool == SUBMIT_GRAPH_TOOL
+          and not event.result.is_error
+          and _submitted_interpretation(
+            event.tool_call.arguments.get("graph"), block_id, revised_block
+          )
+        ):
+          submitted = True
+      elif (
+        isinstance(event, MessageEndEvent)
+        and isinstance(event.message, AssistantMessage)
+        and not event.message.tool_calls
+      ):
+        reason = _abstention_reason(event.message.content)
+        if reason is not None:
+          abstained_reason = reason
+        elif not submitted and not nudged and has_submit:
+          nudged = True
+          thread.follow_up(
+            UserMessage(
+              content=(
+                TextContentPart(
+                  text=(
+                    "If you have a grounded interpretation, call submit_graph now so "
+                    f"it is saved. {_ABSTENTION_GUIDANCE}"
+                  )
+                ),
+              )
+            )
+          )
+
+    unsubscribe = thread.subscribe(on_event)
+    try:
+      termination = await turn
+    finally:
+      unsubscribe()
+    if submitted or _thread_submitted(thread, block_id, revised_block):
       return "completed"
-    reason = _thread_abstention(thread)
-    remaining = thread.max_model_calls_per_turn - sum(
-      isinstance(message, AssistantMessage) for message in thread.messages
-    )
-    if (
-      reason is None
-      and remaining > 0
-      and any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
-    ):
-      nudge = (
-        "If you have a grounded interpretation, call submit_graph now so it is saved. "
-        f"{_ABSTENTION_GUIDANCE}"
-      )
-      termination = await thread.start_turn(
-        UserMessage(content=(TextContentPart(text=nudge),)), model_call_limit=remaining
-      )
-      if _thread_submitted(thread, block_id, revised_block):
-        return "completed"
-      reason = _thread_abstention(thread)
-    if reason is not None:
+    final_reason = abstained_reason or _thread_abstention(thread)
+    if final_reason is not None:
       logger.info(
-        "Media interpretation abstained", extra={"block": block_id, "reason": reason}
+        "Media interpretation abstained", extra={"block": block_id, "reason": final_reason}
       )
       return "abstained"
+  else:
+    termination = await turn
 
   if termination == TurnTermination.MAX_MODEL_CALLS:
     raise OrganizationBudgetExceededError(

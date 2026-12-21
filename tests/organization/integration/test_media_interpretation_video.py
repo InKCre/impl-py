@@ -7,6 +7,7 @@ from typing import Any, cast
 import pytest
 import sqlalchemy
 
+from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AlibabaModelStudioDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import video_faithful
@@ -32,7 +33,6 @@ from inkcre_core.business.organization.jobs import (
   EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE,
   MEDIA_INTERPRETATION_JOB_TYPE,
 )
-from inkcre_core.business.info_base.resolver.text import TextPage
 from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas import AgentDefinitionModel
@@ -214,7 +214,7 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
   spoken = (Path(__file__).parent / "fixtures" / "spoken-video.mp4").read_bytes()
   chat_calls = []
   video_contexts = {}
-  pages: list[TextPage] = []
+  read_pages: list[dict[str, Any]] = []
   asr_calls = []
   lookup_calls = []
   ocr_text = _OCR
@@ -239,17 +239,11 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
         tool_calls=(ToolCall(id=f"{tool}-{len(messages)}", tool=tool, arguments=arguments),)
       )
 
-    def read_channel(channel_id, offset=0):
+    def read_channel(channel_id):
       return call(
         RESOLVER_TOOL,
         action="invoke",
-        calls=[
-          {
-            "block_id": channel_id,
-            "method": "get_text_page",
-            "arguments": {"offset": offset},
-          }
-        ],
+        calls=[{"block_id": channel_id, "method": "get_text"}],
       )
 
     def draft(suffix=""):
@@ -276,16 +270,25 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
     assert not result.is_error
     if result.tool_call_id.startswith("resolver-"):
       assert isinstance(result.content, dict)
-      entries = cast(list[dict[str, Any]], result.content["results"])
-      (entry,) = entries
-      page = TextPage.model_validate(entry["result"])
-      pages.append(page)
-      if len(pages) == 1:
-        assert _OPENING in page.text
-        assert _TAIL not in page.text
-      if page.next_offset is not None:
-        return read_channel(entry["block_id"], page.next_offset)
-      assert _TAIL in page.text
+      assert result.content.get("truncated") is True
+      assert _OPENING in str(result.content["content"])
+      assert _TAIL not in str(result.content["content"])
+      read_pages.append(result.content)
+      return call(
+        READ_TOOL_OUTPUT_TOOL,
+        output_id=result.content["output_id"],
+        offset=result.content["next_offset"],
+      )
+    if result.tool_call_id.startswith(f"{READ_TOOL_OUTPUT_TOOL}-"):
+      assert isinstance(result.content, dict)
+      read_pages.append(result.content)
+      if result.content.get("has_more"):
+        return call(
+          READ_TOOL_OUTPUT_TOOL,
+          output_id=result.content["output_id"],
+          offset=result.content["next_offset"],
+        )
+      assert _TAIL in str(result.content["content"])
       return draft(f"{_OPENING}. {_TAIL}.")
     if result.tool_call_id.startswith("draft_graph-"):
       assert isinstance(result.content, dict)
@@ -488,7 +491,9 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
     seed_relation(long_video, subtitle.id, "subtitle")
     await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": long_video})
     assert (
-      len(pages) >= 2 and pages[0].next_offset == 8000 and pages[-1].next_offset is None
+      len(read_pages) >= 3
+      and read_pages[0]["truncated"] is True
+      and read_pages[-1]["has_more"] is False
     )
     (long_interpretation,) = await _children(long_video, "interpretation")
     assert _OPENING in long_interpretation.content and _TAIL in long_interpretation.content
