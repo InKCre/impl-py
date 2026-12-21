@@ -101,18 +101,11 @@ async def select_extension(
   body: SelectExtensionInput,
   route_to_peer: PeerRef | None = None,
 ) -> ExtensionPeerStatus:
-  source = (
-    {"source_repository": body.source_repository}
-    if "source_repository" in body.model_fields_set
-    else {}
-  )
   return await _manage_extension(
     SelectExtensionCommand(
       action="select",
       extension=_coordinate(namespace, name),
-      distribution=body.distribution,
-      version=body.version,
-      **source,
+      **body.model_dump(exclude_unset=True),
     ),
     route_to_peer,
   )

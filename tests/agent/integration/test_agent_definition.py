@@ -16,6 +16,7 @@ from inkcre_core.business.agent import (
 from inkcre_core.business.ai import AIManager
 from tests.database import TestSession
 from inkcre_core.schemas import AgentDefinitionModel
+from inkcre_core.schemas.agent import AgentUpdateForm
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
@@ -128,6 +129,17 @@ def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, asy
       assert agent.updated_at > previous_updated_at
 
     async def scenario():
+      update = _IntegrationAgentManager.update_definition
+      with pytest.raises(pydantic.ValidationError) as error:
+        await update(agent_id, AgentUpdateForm(tools=("alpha", "alpha")))
+      assert error.value.errors()[0]["loc"] == ("tools",)
+      cleared = await update(agent_id, AgentUpdateForm(tools=(), tool_choice=None))
+      assert cleared.tools == () and cleared.tool_choice is None
+      choice = NamedToolChoice(tool="alpha")
+      await update(agent_id, AgentUpdateForm(tool_choice=choice))
+      edited = await update(agent_id, AgentUpdateForm(tools=("zeta", "alpha")))
+      assert edited.tools == ("alpha", "zeta") and edited.tool_choice == choice
+
       async def chat(_cls, model, messages, tools, tool_choice):
         assert [tool.id for tool in tools] == ["alpha", "zeta"]
         assert isinstance(tool_choice, NamedToolChoice)

@@ -40,14 +40,9 @@ async def get_relations_by_block(
 
 @ROUTER.patch("/{relation_id}")
 async def update_relation(relation_id: int, body: RelationUpdateForm) -> dict:
-  changes = body.model_dump(exclude_unset=True)
-  if "from_block_id" in changes:
-    changes["from_"] = changes.pop("from_block_id")
-  if "to_block_id" in changes:
-    changes["to_"] = changes.pop("to_block_id")
   try:
     with database_write():
-      updated = await RelationService.update(relation_id, **changes)
+      updated = await RelationService.update(relation_id, **body.model_dump(by_alias=True))
   except ValueError as error:
     raise fastapi.HTTPException(404, str(error)) from error
   return {"type": "relation", **relation_record(updated)}

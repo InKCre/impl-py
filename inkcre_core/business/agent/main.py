@@ -9,10 +9,11 @@ import pydantic
 from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.schemas import AgentDefinitionModel
-from inkcre_core.schemas.agent import AgentID, AgentForm, AgentUpdateForm
+from inkcre_core.schemas.agent import AgentID, AgentForm, AgentTools, AgentUpdateForm
 from inkcre_core.schemas.ai import FunctionTool, SystemMessage, UserMessage
 
 from inkcre_core.persistence.agent.uow import agent_uow
+from inkcre_core.validation import input_path
 
 from .contracts import (
   AgentNotFoundError,
@@ -32,6 +33,7 @@ from .thread import Thread
 from .debug import trace
 
 
+_AGENT_TOOLS = pydantic.TypeAdapter(AgentTools)
 HandlerT = typing.TypeVar("HandlerT", bound=typing.Callable[..., object])
 
 
@@ -108,12 +110,12 @@ class AgentManager:
       record = await agents.get(agent_id, for_update=True)
       if record is None:
         raise AgentNotFoundError(f"Agent {agent_id} does not exist")
-      changes = form.model_dump(exclude_unset=True)
-      candidate = AgentForm.model_validate(
-        {**{field: getattr(record, field) for field in AgentForm.model_fields}, **changes}
-      )
-      for field in changes:
-        setattr(record, field, getattr(candidate, field))
+      for key in form.model_fields_set:
+        value = getattr(form, key)
+        if key == "tools":
+          with input_path("tools"):
+            value = _AGENT_TOOLS.validate_python(form.tools)
+        setattr(record, key, value)
       await agents.save(record)
     return record
 

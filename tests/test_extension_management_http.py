@@ -86,3 +86,27 @@ def test_delegated_extension_management_errors(
 
   assert (response.status_code, response.json()["detail"]) == expected
   dispatch.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+  "source",
+  [{}, {"source_repository": None}, {"source_repository": "https://github.com/owner/repo"}],
+)
+def test_delegated_selection_preserves_repository_intent(
+  management_client, monkeypatch, source
+):
+  dispatch = AsyncMock(return_value={"status": 409, "body": {"detail": "enabled"}})
+  monkeypatch.setattr(PeerManager, "delegate", dispatch)
+  body = {"distribution": "python", "version": "1.2.3", **source}
+  response = management_client.post(
+    "/extensions/example/reader/selection",
+    params={"route_to_peer": str(TARGET_PEER)},
+    json=body,
+  )
+  assert response.status_code == 409
+  (call,) = dispatch.await_args_list
+  assert call.args[1]["body"] == {
+    "action": "select",
+    "extension": "example/reader",
+    **body,
+  }

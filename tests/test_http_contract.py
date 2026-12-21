@@ -4,7 +4,10 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+from app.routes import agent, block, cron, relation
 
 from run import api_app
 
@@ -62,3 +65,20 @@ def test_peer_routes_require_authentication_before_validation_or_dispatch(
       response = client.request(method, path)
       assert response.status_code == 401, (method, path, response.status_code)
       assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_patch_errors_identify_only_the_submitted_field() -> None:
+  app = FastAPI()
+  for route in (agent, block, cron, relation):
+    app.include_router(route.ROUTER)
+  client = TestClient(app)
+  for path, field, value in (
+    ("/blocks/1", "content", None),
+    ("/relations/1", "from_block_id", None),
+    ("/agents/1", "max_model_calls_per_turn", 0),
+    ("/crons/1", "enabled", None),
+    ("/crons/1", "schedule", ""),
+  ):
+    response = client.patch(path, json={field: value})
+    assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]

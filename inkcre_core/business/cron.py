@@ -15,6 +15,7 @@ from inkcre_core.business.job import JobManager
 from inkcre_core.persistence.cron.uow import CronUnitOfWork, cron_uow
 from inkcre_core.schemas.cron import CronForm, CronID, CronModel, CronUpdateForm
 from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.patch import MISSING
 from inkcre_core.libs.obsrv.main import get_logger
 from inkcre_core.libs.obsrv.telemetry import operation, emit_event
 from inkcre_core.validation import input_path
@@ -65,20 +66,22 @@ def _check_schedule(schedule: str) -> None:
 
 
 async def _save_template(
-  uow: CronUnitOfWork, form: CronForm, cron: CronModel | None = None
+  uow: CronUnitOfWork, cron: CronModel, form: CronForm | CronUpdateForm
 ) -> CronModel:
-  with input_path("job_parameters"):
-    parameters = await JobManager.normalize_parameters(
-      form.job_type, form.job_parameters, uow
-    )
-  if cron is None:
-    cron = CronModel(**form.model_dump())
-  else:
-    cron.schedule = form.schedule
-    cron.enabled = form.enabled
-    cron.job_type = form.job_type
-    cron.job_timeout_seconds = form.job_timeout_seconds
-  cron.job_parameters = parameters
+  changes = form.model_dump()
+  # A deleted Source must not prevent stopping its remaining schedule.
+  if changes != {"enabled": False}:
+    if isinstance(form, CronUpdateForm):
+      _check_schedule(cron.schedule if form.schedule is MISSING else form.schedule)
+    # Validate the effective pair before a database lookup can flush partial edits.
+    with input_path("job_parameters"):
+      changes["job_parameters"] = await JobManager.normalize_parameters(
+        cron.job_type if form.job_type is MISSING else form.job_type,
+        cron.job_parameters if form.job_parameters is MISSING else form.job_parameters,
+        uow,
+      )
+  for field, value in changes.items():
+    setattr(cron, field, value)
   await uow.crons.save(cron)
   return cron
 
@@ -174,7 +177,7 @@ class CronManager:
     """Validate and create one Cron template."""
     _check_schedule(form.schedule)
     async with cron_uow() as uow:
-      return await _save_template(uow, form)
+      return await _save_template(uow, CronModel(), form)
 
   @classmethod
   async def update(cls, cron_id: CronID, form: CronForm) -> CronModel:
@@ -184,7 +187,7 @@ class CronManager:
       cron = await uow.crons.get(cron_id)
       if cron is None:
         raise CronNotFoundError(f"Cron {cron_id} does not exist")
-      return await _save_template(uow, form, cron)
+      return await _save_template(uow, cron, form)
 
   @classmethod
   async def get(cls, cron_id: CronID) -> CronModel | None:
@@ -204,20 +207,7 @@ class CronManager:
       cron = await uow.crons.get(cron_id, lock=True)
       if cron is None:
         raise CronNotFoundError(f"Cron {cron_id} does not exist")
-      changes = form.model_dump(exclude_unset=True)
-      # A deleted Source must not prevent stopping its remaining schedule.
-      if changes == {"enabled": False}:
-        cron.enabled = False
-        await uow.crons.save(cron)
-        return cron
-      candidate = CronForm.model_validate(
-        {
-          **{field: getattr(cron, field) for field in CronForm.model_fields},
-          **changes,
-        }
-      )
-      _check_schedule(candidate.schedule)
-      return await _save_template(uow, candidate, cron)
+      return await _save_template(uow, cron, form)
 
   @classmethod
   async def delete(cls, cron_id: CronID) -> bool:

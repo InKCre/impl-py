@@ -48,9 +48,7 @@ async def edit_block(
   """编辑块（部分更新），只更新请求中提供的字段。"""
   try:
     with database_write():
-      updated = await BlockService.edit_block(
-        block_id, **{field: getattr(body, field) for field in body.model_fields_set}
-      )
+      updated = await BlockService.edit_block(block_id, **body.model_dump())
   except ValueError:
     raise fastapi.HTTPException(
       status_code=fastapi.status.HTTP_404_NOT_FOUND,

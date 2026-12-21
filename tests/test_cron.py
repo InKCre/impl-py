@@ -5,9 +5,14 @@ from inkcre_core.business.cron import (
   CronNotFoundError,
   InvalidCronScheduleError,
 )
+from inkcre_core.business.job import UnknownJobTypeError
+from inkcre_core.business.lexical_retrieval import (
+  LEXICAL_MAINTAIN_JOB_TYPE,
+  LEXICAL_REBUILD_JOB_TYPE,
+)
 from inkcre_core.business.source.main import SourceNotFoundError
 from inkcre_core.database_contract.jobs import SOURCE_COLLECT
-from inkcre_core.schemas.cron import CronModel, CronUpdateForm
+from inkcre_core.schemas.cron import CronForm, CronModel, CronUpdateForm
 from tests.database import TestSession
 
 
@@ -44,5 +49,37 @@ def test_disable_cron_after_source_deletion(async_runner):
       await CronManager.delete(cron_id)
     with pytest.raises(CronNotFoundError):
       await CronManager.patch(cron_id, stop)
+
+  async_runner.run(scenario())
+
+
+@pytest.mark.database
+def test_patch_validates_effective_job_before_writing(async_runner):
+  async def scenario():
+    cron = await CronManager.create(
+      CronForm(
+        schedule="* * * * *",
+        job_type=LEXICAL_REBUILD_JOB_TYPE,
+        job_parameters={"options": {"max_records": 10}},
+        job_timeout_seconds=60,
+      )
+    )
+    assert cron.id is not None
+    try:
+      with pytest.raises(UnknownJobTypeError):
+        await CronManager.patch(cron.id, CronUpdateForm(job_type="unknown"))
+      changed = await CronManager.patch(
+        cron.id, CronUpdateForm(job_type=LEXICAL_MAINTAIN_JOB_TYPE)
+      )
+      assert changed.job_parameters == cron.job_parameters
+      assert changed.job_timeout_seconds == 60
+      cleared = await CronManager.patch(
+        cron.id, CronUpdateForm(job_timeout_seconds=None, job_parameters={})
+      )
+      assert cleared.job_type == LEXICAL_MAINTAIN_JOB_TYPE
+      assert cleared.job_timeout_seconds is None
+      assert cleared.job_parameters["options"]["max_records"] == 100
+    finally:
+      await CronManager.delete(cron.id)
 
   async_runner.run(scenario())
