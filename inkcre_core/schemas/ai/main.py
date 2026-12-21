@@ -24,7 +24,8 @@ class AICapabilitiesType(sqlalchemy.TypeDecorator):
   def process_bind_param(self, value, dialect):
     del dialect
     return [
-      capability.model_dump(mode="json") for capability in normalize_capabilities(value)
+      capability.model_dump(mode="json", exclude_none=True)
+      for capability in normalize_capabilities(value)
     ]
 
   def process_result_value(self, value, dialect):
