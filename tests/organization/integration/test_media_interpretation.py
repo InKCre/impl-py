@@ -630,13 +630,13 @@ def test_peer_without_source_handler_leaves_extraction_for_another_peer(
     reads += 1
     return await read(*args, **kwargs)
 
-  async def extract(*args, **kwargs):
+  async def extract(_cls, *args, **kwargs):
     nonlocal calls
     calls += 1
-    return AssistantMessage(content="another peer transcribed this")
+    return OCRResult(text="another peer transcribed this")
 
   monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
-  monkeypatch.setattr(AIManager, "chat", extract)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
   with monkeypatch.context() as peer:
     if missing == "storage":
       peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
@@ -670,10 +670,10 @@ def test_legacy_writer_invalidates_shallow_projection(
       {"block": image.id},
     )
 
-  async def unexpected(*args, **kwargs):
+  async def unexpected(_cls, *args, **kwargs):
     pytest.fail("An older writer's completed projection cannot be used to start extraction")
 
-  monkeypatch.setattr(AIManager, "chat", unexpected)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(unexpected))
   async_runner.run(LexicalRetrievalManager.maintain())
   assert async_runner.run(LexicalRetrievalManager.retrieve_local("legacy image")).matches
 
@@ -683,12 +683,12 @@ def test_extraction_cannot_attach_stale_text_after_an_edit(
 ):
   image = image_for_extraction
 
-  async def edit_during_call(*args, **kwargs):
+  async def edit_during_call(_cls, *args, **kwargs):
     async with graph_uow() as uow:
       await uow.blocks.edit_block(image.id, "replacement", "core.text.v1", None)
-    return AssistantMessage(content="outdated transcript")
+    return OCRResult(text="outdated transcript")
 
-  monkeypatch.setattr(AIManager, "chat", edit_during_call)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(edit_during_call))
   async_runner.run(LexicalRetrievalManager.maintain())
   assert not _related(image.id, "text")
   async_runner.run(LexicalRetrievalManager.maintain())
@@ -700,10 +700,10 @@ def test_child_uses_next_batch_when_parent_exhausts_budget(
 ):
   image = image_for_extraction
 
-  async def extract(*args, **kwargs):
-    return AssistantMessage(content="bounded extraction")
+  async def extract(_cls, *args, **kwargs):
+    return OCRResult(text="bounded extraction")
 
-  monkeypatch.setattr(AIManager, "chat", extract)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
   batch = async_runner.run(
     LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
   )
@@ -727,7 +727,7 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
   calls = 0
   project = LexicalRetrievalManager._project
 
-  async def cancelled(*args, **kwargs):
+  async def cancelled(_cls, *args, **kwargs):
     nonlocal calls
     calls += 1
     raise asyncio.CancelledError
@@ -739,7 +739,7 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
         await LexicalRetrievalManager.maintain()
     return projection
 
-  monkeypatch.setattr(AIManager, "chat", cancelled)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(cancelled))
   monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(delay_auto_write))
   late = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
   assert late.indexed == 0 and late.deferred == 1
