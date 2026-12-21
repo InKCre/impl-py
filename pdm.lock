@@ -5,7 +5,7 @@
 groups = ["default", "app", "dev", "extension-preview", "extension-publisher"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:cb7b1840c6b3b9f0adf6b0bb67b2c20f53220ea032f9de32c5a0131e254bd8bd"
+content_hash = "sha256:89231d7b3695c3a826df5df74150a3c6d5f0d9da1062498e89cef32886de0831"
 
 [[metadata.targets]]
 requires_python = ">=3.12,<3.13"
@@ -1879,6 +1879,68 @@ files = [
     {file = "pydantic_core-2.46.4-cp312-cp312-win_amd64.whl", hash = "sha256:e9c26f834c65f5752f3f06cb08cb86a913ceb7274d0db6e267808a708b46bc89"},
     {file = "pydantic_core-2.46.4-cp312-cp312-win_arm64.whl", hash = "sha256:4fc73cb559bdb54b1134a706a2802a4cddd27a0633f5abb7e53056268751ac6a"},
     {file = "pydantic_core-2.46.4.tar.gz", hash = "sha256:62f875393d7f270851f20523dd2e29f082bcc82292d66db2b64ea71f64b6e1c1"},
+]
+
+[[package]]
+name = "pydantic-monty"
+version = "1.7.0"
+requires_python = ">=3.11"
+summary = "Monty, the Python sandbox: bindings plus the worker binary"
+groups = ["default"]
+dependencies = [
+    "pydantic-monty-client==1.7.0",
+    "pydantic-monty-runtime==1.7.0",
+]
+files = [
+    {file = "pydantic_monty-1.7.0-py3-none-any.whl", hash = "sha256:e74fb9dc4f0b28dc600816ffc39a5aae5e67275b5b71152cb9e21a1dfd6e0665"},
+    {file = "pydantic_monty-1.7.0.tar.gz", hash = "sha256:f55ba221e9e30ad010ec415fa88c97f159698e95983b1afded3b277f8b67dcb6"},
+]
+
+[[package]]
+name = "pydantic-monty-client"
+version = "1.7.0"
+requires_python = ">=3.11"
+summary = "Python client for the Monty sandbox"
+groups = ["default"]
+dependencies = [
+    "typing-extensions>=4.5",
+]
+files = [
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:5521be6b3fa714b31700793d6a0e3efbe60f4dc5fe9ee606b85b9287d83db2a2"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:398002a45d79d62c3617e90def02a1fe6b19b0baf80610043aaef8fdf46a39bf"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:88d01f15996f0cdc42cc4e2abec6b308bef1b1baf7a5ec7799d35a5ab6e4d4d6"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_armv7l.whl", hash = "sha256:c30c1d80c29d6480a3f017cded685f66f3df2e9ea3f9cc2dd08d50ede6baf840"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_i686.whl", hash = "sha256:ceee5731f7c21bd01b0d3f7477f428771a8f2ef3e3787253cbeb4b0cda07f6c6"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_ppc64le.whl", hash = "sha256:49e9f8da4b55b26273163172af0529d24972d960af33ba7628884054e646a102"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_s390x.whl", hash = "sha256:71160fcff8788760a7558c8a395abb236bb3edd6b6ba674680ff30b05ac862ba"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:74e62e316ce48dbf433411b6f499442743532741dde443881f136565ea481a6e"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-musllinux_1_1_aarch64.whl", hash = "sha256:6121f5f5169dcd1e2e14bc0e4fbafbe1f4d1e6279cc97993d4ddcd1693e300bd"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:b955e046562decd7ea96d0ef4b81014663fe8e606925c522d632fef45436dcce"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-win32.whl", hash = "sha256:6cae83899da5f25327bc8d3d6dd704026c8292e9d474ee5552b35f78875989f0"},
+    {file = "pydantic_monty_client-1.7.0-cp312-cp312-win_amd64.whl", hash = "sha256:659bffd06a122c6e507cdb7b097ecf7d3fa15cd7ba3a51399c3201f71b0735f5"},
+    {file = "pydantic_monty_client-1.7.0.tar.gz", hash = "sha256:5c98a1475012d9768604b15ae18a660e1a46e8abe90aea5b96e6d58b003b05db"},
+]
+
+[[package]]
+name = "pydantic-monty-runtime"
+version = "1.7.0"
+requires_python = ">=3.11"
+summary = "The monty CLI binary — spawned as worker subprocesses by pydantic-monty"
+groups = ["default"]
+files = [
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:ebc0d9ece29d99917a2754b48c7ba3ec746011403ab1dc2bd073527c38f8c1fd"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:206a7533bdb1743f6ac1d55dd608dbaca509da7d0c865a9ebc0ea3244d2ca112"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:061c3fc7a3a66726571b467c76aca4b0994b075332d6ce3915e6f79739df3580"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_armv7l.whl", hash = "sha256:9109c8a37bafc7f37266744279db4f92f8a363cea1a8c66cfc06c0e56013f56f"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_i686.whl", hash = "sha256:facb17473bfa7ee7173fb1f85f49af74cf6c9c3b8d787d4d048ca3d4550c413f"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_ppc64le.whl", hash = "sha256:0d4f9e2fae70c60e7f2c88cdf2236a7acf0f3864f21fd12d89966ac3509a4307"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_s390x.whl", hash = "sha256:44f4661f7200e47d44702711821a0e007082f76a8e458950e9d9d5b306fa3d8a"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:e7636925b62abb56d411ca49c9be243858e2725c70658d8bd8bd87414901024a"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-musllinux_1_1_aarch64.whl", hash = "sha256:31b168519fdd68a81003891f9225fa414b1e06c200c2c21ad332ac33202ea10f"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-musllinux_1_1_x86_64.whl", hash = "sha256:fb89f20c007c60d600236475025529357eede86cafa279d9b2bc502efdd67fc4"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-win32.whl", hash = "sha256:86f338bda51e90785f641d22dd90f1e143fd9d9e9b78c6016447229e896e6c14"},
+    {file = "pydantic_monty_runtime-1.7.0-py3-none-win_amd64.whl", hash = "sha256:ab2e7c3403d1be3add579959ea0810ac9c7279164d60b01d5a8589b7482d1569"},
+    {file = "pydantic_monty_runtime-1.7.0.tar.gz", hash = "sha256:d01cf0c702993ce6bfc41a12218fe1b202fb6cc8a183280823b92accd9fae9cb"},
 ]
 
 [[package]]

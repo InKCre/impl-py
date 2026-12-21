@@ -56,7 +56,8 @@ def ordered_reasons(reasons: list[Reason]) -> list[Reason]:
     key=_propagation_order,
   )
   structure = [reason for reason in reasons if reason.kind == "structure"]
-  return [*seeds, *features, *[*propagation, *structure][:MAX_GRAPH_REASONS]]
+  scripted = [reason for reason in reasons if reason.kind == "script"]
+  return [*seeds, *features, *scripted, *[*propagation, *structure][:MAX_GRAPH_REASONS]]
 
 
 def _propagation_order(reason: PropagationReason) -> tuple[float, int, tuple[int, ...]]:

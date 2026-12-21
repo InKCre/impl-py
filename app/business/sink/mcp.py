@@ -33,9 +33,6 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.services import BlockService, get_entity_records
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.retrieval_program import (
-  run_retrieval_program,
-)
 from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
@@ -49,7 +46,12 @@ from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
 )
-from inkcre_core.business.retrieval_program.contracts import RetrievalProgramRequest
+from inkcre_core.schemas.retrieval_program import (
+  SCRIPT_HELP,
+  ProgramDiagnostic,
+  ProgramError,
+  RetrievalProgramRequest,
+)
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
 from .base import SinkBase
@@ -508,23 +510,25 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
     @server.tool(
       name="run_retrieval_program",
-      description=(
-        "Run a read-only v1 retrieval program using seed, feature, propagate, expand, "
-        "fuse and filter steps. References point to earlier steps. Returns scores, "
-        "reasons, step summaries and whether a budget was reached."
-      ),
+      description=SCRIPT_HELP,
       structured_output=False,
       annotations=ToolAnnotations(
         read_only_hint=True, destructive_hint=False, open_world_hint=True
       ),
     )
     async def run_program(ctx: Context) -> CallToolResult:
+      from inkcre_core.business.retrieval_program import run_retrieval_program
+
       try:
         request = RetrievalProgramRequest.model_validate(_wire_arguments(ctx))
+        result = await run_retrieval_program(request)
       except pydantic.ValidationError as error:
-        return _tool_error("invalid_arguments", str(error))
-      result = await run_retrieval_program(request.program)
-      return _tool_result(result.model_dump(mode="json", exclude_none=True, by_alias=True))
+        diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
+      except ProgramError as error:
+        diagnostic = error.diagnostic
+      else:
+        return _tool_result(result.model_dump(mode="json", by_alias=True))
+      return _tool_result(diagnostic.model_dump(exclude_none=True), is_error=True)
 
     # The pinned SDK derives schema from the function signature and has no schema
     # override on @tool. Publish each raw contract on its registered tool record.

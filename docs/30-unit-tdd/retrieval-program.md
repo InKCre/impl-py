@@ -1,17 +1,87 @@
 # Python 检索程序
 
-共享[检索程序合同](../_shared/contracts/retrieval-program.md)定义参数、排序、证据和传播顺序。[本地场景测试](../../tests/retrieval_program/test_contract_cases.py)使用仓库内的测试夹具，覆盖 PostgreSQL 上的执行结果与读取前的程序校验。
+`POST /retrieval/programs` 与 MCP、Agent 的 `run_retrieval_program` 接收
+`{script, session?}`。脚本在 Monty 中使用预加载的 `retrieval` API。以
+[生成的类型存根](../../inkcre_core/business/retrieval_program/retrieval.pyi) 为准，
+HTTP 的 `GET /retrieval/programs/help` 和工具帮助提供同一份文本。Peer 能力公告为
+`core.retrieval_program.v2`。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
 
-## 执行与状态
+Monty 在任何脚本表达式求值前用存根完成类型检查。预检诊断用一基行列号。
+脚本末表达式是 Query 时自动执行，是 Hit 列表（包括空列表）时返回 `items`，
+其余 JSON 值返回 `value`。Graph 和 Feature 的独立 API 延续
+`found`、`not_found`、`limit_reached` 和 `failed` 四种状态。脚本将耗尽的
+执行预算呈现为 `kind=limit`，按 `top(n)` 选前 n 条属于正常排序。
 
-Core 在读取前验证完整程序，拒绝未知字段、显式空值、非法引用和超出合同上限的输入。`feature.filters` 中的 `resolver` 与 `storage` 各用 `{"eq": 值}` 指定条件，`filter` 步骤直接接收非空 Resolver 字符串与正整数 Storage ID。特征和 Source 使用去掉首尾空白的查询文本。特征检索复用词法和语义投影，按名次融合。词法按读取目标排名并保留命中表示件的证据。每个条目保留全部种子与特征理由，图理由合计至多 8 条，先按贡献排序的传导理由，再按生成顺序的结构理由。特征未配置、Profile 不存在或索引不可用时返回 `unavailable`，其他执行错误返回 `failed`。错误明细使用通用说明。
+## 特征证据与融合
 
-图检索提供邻域、路径、结构扩展和传导。传导按层读取图，在内存累加分数与路径证据，可使用语义策略调整每条边的因子。`max_expansions` 统计已处理节点，包含无可用边的节点。传导和结构扩展都用 `max_edges` 限制读取，数据库对符合条件的边按关系 ID 排序，每个节点最多返回剩余预算加一条。探测到超额时保留已算出的结果，在当前节点之前停止并返回 `limit_reached`。相似度复用语义管理器的 Relation 投影有效性判断，包含端点版本。每次检查到缺失或过期的相似度时使用中性因子并计数。检索程序只读业务数据和索引，可以记录观测事件。
+词法先把匹配表示件归到读取目标，再按目标的最佳证据排序。单一查询按目标保留
+前 8 条证据，可设为 1–50。SQL 统计全部匹配，并在 LATERAL 子查询内依证据等级、
+词项分数和 Block ID 取前若干条，再读取正文和标题。词法目标响应给出
+`matches_total`。词法理由给出 `matches_total`、`matches_shown` 和
+「共 N 条，显示 M 条」。同一个语义 Profile 下，Block 和 Relation 各按
+`(profile, block)` 和 `(profile, relation)` 唯一存放一个向量。
 
-部署配置键为 `retrieval`，Schema 为 `core.retrieval.v1`，字段 `decision_model` 为本部署 AI 模型 ID 的十进制字符串。请求模型时，未配置、配置读取失败或任一节点退回规则都会返回 `rules_fallback`。已配置但无需调用时返回 `model`。Core 在有可用边时将前 16 条候选交给 AI 执行层，其余边仍计入分母。模型决策受传导的扩展预算与请求时限约束。只有程序结果和传导步骤包含 `deterministic`，采纳过模型判断时取 `false`。
+RRF 默认 `k=60`，每一路第 i 名贡献 `1/(60+i)`。脚本的二元 `|`
+分别对左右两路排名。融合把相同实体合并，并去掉完全相同的理由。
+种子、特征和脚本理由全部保留。图理由合计最多 8 条，先按贡献降序、路径长度
+升序、关系 ID 序列排序传导理由，再接结构扩展理由。条目按分数降序、实体类型
+及数字 ID 排序。
 
-## API 与工具
+## 图传导与结构导航
 
-已授权的 Peer 可以调用 `POST /retrieval/programs`，请求体是 `{"program": {...}}`。成功执行返回程序状态、最终条目及所有步骤的摘要。配置了对外 HTTP 基址的 Peer 在能力快照中公告 `core.retrieval_program.v1` 及对应地址。程序参数错误返回 HTTP 422，验证明细的 `type` 为 `invalid_arguments`。字段和示例所需的结构见 [OpenAPI](../../contracts/http/openapi.json)。
+基础图 API 提供结构扩展、邻域、路径和传导。脚本的 `expand` 和
+`propagate` 从命中沿出边执行，`Hit.edges` 也支持入边和双向查询。
 
-MCP 与 Agent 都公开只读工具 `run_retrieval_program`。MCP `query` 校验原始工具参数，拒绝旧 `modes`，Source 搜索按请求顺序返回各来源的结果或错误。Agent 定义可在 `tools` 中选择程序工具，Agent Query 用程序里的理由和路径核对最终提交的实体引用。Agent `retrieve` 返回带原因的特征结果。原有邻域和路径工具仍用于结构型图检索。
+1. 按命中顺序取种子，Relation 依次展开为起点和终点。去重后的第 i 个种子
+   初始激活为 `1/i`。脚本最多使用 50 个种子。
+2. 选择方向与关系条件匹配的边，排除自环和规则权重小于等于零的边。
+   平行边单独计数，`n_u` 是节点 u 的可用边数。
+3. 按层同步推进。每层按 Block ID 升序处理上一层增量大于 `min_activation`
+   的节点，每个节点的边按关系 ID 升序参与累加。每边传递
+   `delta(u) * decay * w * f / n_u`，`w` 是关系规则权重，缺省为 1。
+   总激活为各层增量之和。
+4. 默认最多处理 200 个节点、读取 2,000 条边、推进 3 层。
+   无可用边的已处理节点也计扩展次数。数据库按剩余边预算读取并多取一条探测
+   超额。遇到无法完整展开的节点，在该节点之前停止，保留已经完成的结果。
+   脚本的显式边读取、扩展和传导共用一轮的边读取预算。相等和 `in_` 条件
+   进入 SQL，其余关系条件在预算内读取后筛选，分母使用筛选后的边数。
+5. 结果只保留高于激活阈值的节点。基础 API 可选择带回种子，脚本默认排除。
+   每个有传导贡献的节点取单路径贡献最大的解释。路径贡献相差至多
+   `1e-15` 时先选较短路径，再按关系 ID 序列比较。
+6. 自定义 `conduct(edge)` 在 Monty 中对当前层的边计算 0–1 因子，宿主将
+   因子交给同一个按层传导实现。因子为 0 的边仍计入分母。
+
+### 语义策略与决策模型
+
+基础图检索可开启关系语义相似度。宿主对查询做一次嵌入，使用指定 Profile
+或部署默认 Profile 读取当前 Relation 投影。相似度因子为
+`(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）
+或不可用时使用因子 1，并递增 `similarity_missing`。
+
+部署配置键 `retrieval` 使用 `core.retrieval.v1`，其中 `decision_model`
+是模型 ID 的十进制字符串。对每个有可用边的扩展节点，可以向模型提交查询、
+当前节点 `{entity, label}`，以及按关系 ID 取前 16 条的候选
+`{relation, content, direction, neighbor: {entity, label}}`。模型以工具调用
+返回 `{weights: [{relation, weight}], stop}`。权重允许 0、0.5 或 1，
+未列出的边按 1 处理。模型权重乘到语义因子上，分母按全部可用边计算。
+`stop=true` 停止该节点在本层的传导。无模型、配置读取失败、候选准备失败、
+调用失败或非法输出时，该节点按规则传导。策略记录 `rules`、
+`rules_fallback` 或 `model`，采纳过模型判断时 `deterministic=false`。
+脚本的 `judge` 使用同一部署模型，对候选文本按输入顺序给出指定选项之一。
+模型调用由总时限约束。
+
+## 执行生命周期
+
+每个 Web 进程首次接到脚本时创建 Monty 池，默认最多 2 个 worker，由
+`INKCRE_RETRIEVAL_MAX_PROCESSES` 配置。进程关停时关闭池。容器用虚拟环境内
+的绝对路径定位 Monty。执行限额包括 8 MiB VM 堆、2 秒 feed、0.5 秒 turn、
+4 秒 worker 请求及 15 秒整体请求。整体时限覆盖等候 worker、查询、模型
+和持久化。每轮最大 100 个输出条目、256 KiB JSON 和 2 MiB 快照。超限错误
+包含 `limit` 字段标记触发的预算。
+
+程序宿主读取资料、关系与现有索引。临时投影的数据保存在 Monty 会话中，
+随快照保存。成功结果序列化后，先把快照提交至
+`inkcre_internal.retrieval_program_sessions`，再返回新的会话 ID。调用方保留
+这个 ID 以继续最新一轮；同一 ID 的并发调用可各自派生新会话。快照保存
+Monty 版本，TTL 为一小时。版本不匹配、已过期或未知的标识都返回
+`session_expired`。每次成功写入时清理一批过期记录。

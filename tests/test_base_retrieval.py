@@ -5,12 +5,8 @@ import pytest
 from sqlalchemy.exc import ProgrammingError
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business import retrieval_program
 from inkcre_core.business.deployment_config import DeploymentConfigService
-from inkcre_core.business.retrieval_program import (
-  InvalidRetrievalProgram,
-  run_retrieval_program,
-)
+from inkcre_core.schemas.graph_retrieval import PropagationOptions
 from inkcre_core.business.graph_retrieval import propagation as graph, semantic
 from inkcre_core.business import feature_retrieval as feature
 from inkcre_core.business.retrieval import fuse
@@ -18,6 +14,9 @@ from inkcre_core.schemas.ai import AssistantMessage, ToolCall
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.retrieval import (
+  FeatureReason,
+  PropagationReason,
+  StructureReason,
   RetrievalItem,
   SeedReason,
 )
@@ -42,47 +41,6 @@ def test_path_tie_can_appear_after_attenuation():
   evidence = [path.through(edge, lambda value: value * 1e-16) for path in paths]
   assert graph.best_path(evidence).relations == (1, 3)
   assert graph.best_path([*evidence, graph.Path((2, 3), (4,), 1e-17)]).relations == (4,)
-
-
-@pytest.mark.parametrize(
-  "step",
-  [
-    {"op": "seed", "entities": ["block:9999999999999999999999"]},
-    {"op": "seed", "entities": ["block:0"]},
-    {"op": "seed", "entities": ["relation:-2"]},
-    {"op": "seed", "entities": ["block:02"]},
-    {"op": "seed", "entities": []},
-    {"op": "seed", "entities": ["block:1"] * 101},
-    {"op": "propagate", "from": "first", "similarity": True},
-    {"op": "propagate", "from": "first", "decision": "model"},
-    {"op": "propagate", "from": "first", "decay": True},
-    {"op": "propagate", "from": "first", "query": None},
-    {"op": "propagate", "from": "first", "profile": 0},
-    {"op": "expand", "from": "first", "relation_contents": None},
-    {"op": "feature", "query": "q", "features": ["lexical", "lexical"]},
-    {"op": "filter", "from": "first", "storage": 0},
-    {"op": "filter", "from": "first", "resolver": " "},
-    {"op": "filter", "from": "first", "entity_type": None},
-    {"op": "fuse", "inputs": ["first"], "weights": [1, 2]},
-    {"op": "fuse", "inputs": ["first"], "k": 1001},
-    {"op": "fuse", "inputs": ["first", "first"], "k": 0, "weights": [1e308, 1e308]},
-  ],
-)
-def test_entire_program_is_checked_before_reading(step, monkeypatch):
-  async def unexpected_read(*args, **kwargs):
-    pytest.fail("Validation must precede reads")
-
-  monkeypatch.setattr(retrieval_program, "get_entity_records", unexpected_read)
-  program = {
-    "version": 1,
-    "steps": [
-      {"id": "first", "op": "seed", "entities": ["block:1"]},
-      {"id": "last", **step},
-    ],
-    "output": "last",
-  }
-  with pytest.raises(InvalidRetrievalProgram, match="validation error"):
-    asyncio.run(run_retrieval_program(program))
 
 
 @pytest.mark.parametrize("feature_name", ["lexical", "semantic"])
@@ -136,19 +94,19 @@ def test_feature_projection_errors_use_public_codes_and_messages(
 )
 def test_invalid_decision_falls_back(output, monkeypatch):
   calls = _configure_model(monkeypatch, output)
-  result = asyncio.run(_run_model_program())
+  result, strategy = asyncio.run(_run_model())
   assert calls == ["block:1", "block:2"]
-  assert result.steps[-1].decision == "rules_fallback"
-  assert result.deterministic
+  assert strategy.decision == "rules_fallback"
+  assert strategy.deterministic
   assert [item.score for item in result.items] == [0.5, 0.25]
 
 
 def test_model_runs_for_every_expanded_node(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": False})
-  result = asyncio.run(_run_model_program())
+  result, strategy = asyncio.run(_run_model())
   assert calls == ["block:1", "block:2"]
-  assert not result.deterministic
-  assert result.steps[-1].decision == "model"
+  assert not strategy.deterministic
+  assert strategy.decision == "model"
   assert [item.score for item in result.items] == [0.5, 0.25]
 
 
@@ -187,10 +145,10 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
   monkeypatch.setattr(semantic, "get_entity_records", records)
   monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", dispatch)
-  result = asyncio.run(_run_model_program())
+  result, strategy = asyncio.run(_run_model())
   assert calls == ["block:2"]
-  assert result.steps[-1].decision == "rules_fallback"
-  assert result.deterministic is False
+  assert strategy.decision == "rules_fallback"
+  assert strategy.deterministic is False
   assert [(item.entity, item.score) for item in result.items] == [
     ("block:2", 0.5),
     ("block:3", 0.125),
@@ -199,11 +157,11 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
 
 def test_model_stop_and_determinism(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": True})
-  result = asyncio.run(_run_model_program())
+  result, strategy = asyncio.run(_run_model())
   assert calls == ["block:1"]
   assert result.status == "not_found"
-  assert result.steps[-1].decision == "model"
-  assert not result.deterministic
+  assert strategy.decision == "model"
+  assert not strategy.deterministic
 
 
 def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkeypatch):
@@ -220,34 +178,13 @@ def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkey
     ], False
 
   monkeypatch.setattr(graph, "_edges", fanout)
-  result = asyncio.run(
-    run_retrieval_program(
-      {
-        "version": 1,
-        "steps": [
-          {"id": "s", "op": "seed", "entities": ["block:1"]},
-          {
-            "id": "p",
-            "op": "propagate",
-            "from": "s",
-            "depth": 1,
-            "decision": "model",
-            "query": " q ",
-          },
-        ],
-        "output": "p",
-      }
-    )
-  )
+  result, strategy = asyncio.run(_run_model(depth=1))
   assert calls == ["block:1"]
   assert [row["relation"] for row in requests[0]["candidates"]] == [
     f"relation:{identity}" for identity in range(20, 36)
   ]
-  seed, propagation = result.steps
-  assert seed.deterministic is None
-  assert propagation.decision == "model"
-  assert propagation.deterministic is False
-  assert result.deterministic is False
+  assert strategy.decision == "model"
+  assert not strategy.deterministic
   assert len(result.items) == 17
   scores = {item.entity: item.score for item in result.items}
   assert scores["block:2"] == 0.25 / 17
@@ -261,9 +198,9 @@ def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
     return [(node, []) for node in nodes], False
 
   monkeypatch.setattr(graph, "_edges", no_edges)
-  result = asyncio.run(_run_model_program())
-  assert result.steps[-1].decision == "model"
-  assert result.deterministic is True
+  result, strategy = asyncio.run(_run_model())
+  assert strategy.decision == "model"
+  assert strategy.deterministic is True
   assert calls == []
 
 
@@ -281,36 +218,20 @@ def test_unavailable_model_uses_rules_even_at_zero_calls(
     incident = [graph.Edge(20, 2, "links", "out")] if has_edges else []
     return [(nodes[0], incident)], False
 
-  async def seed_records(nodes, relations):
-    return {1: object()}, {}
-
-  monkeypatch.setattr(retrieval_program, "get_entity_records", seed_records)
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(graph, "_edges", edges)
-  result = asyncio.run(_run_model_program(depth=1))
-  assert result.steps[-1].decision == "rules_fallback"
-  assert result.deterministic is True
+  result, strategy = asyncio.run(_run_model(depth=1))
+  assert strategy.decision == "rules_fallback"
+  assert strategy.deterministic is True
   assert [item.score for item in result.items] == ([0.5] if has_edges else [])
 
 
-async def _run_model_program(**options):
-  return await run_retrieval_program(
-    {
-      "version": 1,
-      "steps": [
-        {"id": "s", "op": "seed", "entities": ["block:1"]},
-        {
-          "id": "p",
-          "op": "propagate",
-          "from": "s",
-          "decision": "model",
-          "query": "q",
-          **options,
-        },
-      ],
-      "output": "p",
-    }
+async def _run_model(**options):
+  strategy = await semantic.SemanticPropagation.create(
+    "q", similarity=False, profile=None, use_model=True
   )
+  result = await graph.propagate(PropagationOptions(**options), {1: 1.0}, strategy=strategy)
+  return result, strategy
 
 
 def _configure_model(monkeypatch, output, *, requests=None):
@@ -355,74 +276,36 @@ def _configure_model(monkeypatch, output, *, requests=None):
   monkeypatch.setattr(semantic, "configured_decision_model", config)
   monkeypatch.setattr(graph, "_edges", edges)
   monkeypatch.setattr(semantic, "get_entity_records", records)
-  monkeypatch.setattr(retrieval_program, "get_entity_records", records)
   monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", chat)
   return calls
 
 
-def test_fuse_preserves_feature_evidence_and_ranks_graph_reasons(monkeypatch):
-  from inkcre_core.schemas.retrieval import FeatureReason, LexicalReasonEvidence
-
-  async def lexical(request):
-    offset = 10 if request.query == "first" else 20
-    return [
-      RetrievalItem(
-        entity="block:2",
-        score=0,
-        reasons=[
-          FeatureReason(
-            feature="lexical",
-            rank=1,
-            evidence=LexicalReasonEvidence(kind="text", entity=f"block:{offset + i}"),
-          )
-          for i in range(6)
-        ],
-      )
-    ]
-
-  async def records(nodes, relations):
-    return {node: object() for node in nodes}, {}
-
-  async def fanout(nodes, options, limit, disabled_contents=()):
-    return [
-      (node, [graph.Edge(edge, 2, "links", "out") for edge in range(10, 22)])
-      for node in nodes
-    ], False
-
-  monkeypatch.setattr(feature, "_lexical", lexical)
-  monkeypatch.setattr(retrieval_program, "get_entity_records", records)
-  monkeypatch.setattr(graph, "_edges", fanout)
-  steps = [
-    {"id": "s", "op": "seed", "entities": ["block:1"]},
-    {"id": "t", "op": "seed", "entities": ["block:2"]},
-    {"id": "first", "op": "feature", "features": ["lexical"], "query": "first"},
-    {"id": "second", "op": "feature", "features": ["lexical"], "query": "second"},
-    {"id": "x", "op": "expand", "from": "s"},
-    {"id": "weak", "op": "propagate", "from": "s", "depth": 1, "decay": 0.25},
-    {"id": "strong", "op": "propagate", "from": "s", "depth": 1, "decay": 1},
-    {"id": "out", "op": "fuse", "inputs": ["first", "x", "weak", "second", "strong", "t"]},
+def test_fuse_preserves_feature_evidence_and_ranks_graph_reasons():
+  features = [FeatureReason(feature="lexical", rank=rank) for rank in range(1, 13)]
+  structural = [
+    StructureReason(source="block:1", relation=f"relation:{i}", direction="out")
+    for i in range(10, 18)
   ]
-  result = asyncio.run(
-    run_retrieval_program({"version": 1, "steps": steps, "output": "out"})
+  propagation = [
+    PropagationReason(
+      seed="block:1",
+      blocks=("block:1", "block:2"),
+      relations=("relation:10",),
+      contribution=score,
+    )
+    for score in (0.25 / 12, 1 / 12)
+  ]
+  left = RetrievalItem(
+    entity="block:2", score=1, reasons=[SeedReason(rank=1), *features[:6], *structural]
   )
-  (item,) = result.items
-  assert item.entity == "block:2"
-  assert [reason.kind for reason in item.reasons] == [
-    "seed",
-    *["feature"] * 12,
-    *["propagation"] * 2,
-    *["structure"] * 6,
-  ]
-  evidence_entities = []
-  for reason in item.reasons:
-    if reason.kind == "feature":
-      assert reason.evidence is not None
-      evidence_entities.append(reason.evidence.entity)
-  assert evidence_entities == [f"block:{i}" for i in (*range(10, 16), *range(20, 26))]
-  assert [
-    reason.contribution for reason in item.reasons if reason.kind == "propagation"
-  ] == [1 / 12, 0.25 / 12]
-  assert [reason.relation for reason in item.reasons if reason.kind == "structure"] == [
-    f"relation:{i}" for i in range(10, 16)
+  right = RetrievalItem(
+    entity="block:2", score=1, reasons=[*features[6:], *propagation, structural[0]]
+  )
+  (item,) = fuse(([left], [right]), 60, [1, 1])
+  assert item.reasons == [
+    SeedReason(rank=1),
+    *features,
+    *reversed(propagation),
+    *structural[:6],
   ]

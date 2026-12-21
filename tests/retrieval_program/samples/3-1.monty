@@ -1,0 +1,7 @@
+seeds = fetch(semantic("Postgres 升级决策").top(5))   # 显式执行
+scores = {}
+for s in seeds:
+    for e in s.edges(direction="out", via=Relation.content.in_(["supersedes", "decided_by"])):
+        bonus = 2.0 if "决定" in e.target.text() else 1.0   # 正文是方法
+        scores[e.target] = scores.get(e.target, 0) + s.score * bonus
+ranked(scores, reason="决策链加权")

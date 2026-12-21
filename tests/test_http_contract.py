@@ -31,6 +31,7 @@ import sys
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
+sys.modules["inkcre_core.business.retrieval_program"] = None
 with patch("socket.socket.connect") as connect, patch("socket.socket.listen") as listen:
   from run import CORE, scheduler
   connect.assert_not_called()
@@ -68,57 +69,30 @@ def test_peer_routes_require_authentication_before_validation_or_dispatch(
 
 
 @pytest.mark.parametrize(
-  "step",
+  "body",
   [
-    {"op": "filter", "from": "s", "resolver": {"eq": "core.text.v1"}},
-    {"op": "filter", "from": "s", "storage": {"eq": -2}},
-    {"op": "filter", "from": "s", "storage": "-2"},
-    {"op": "filter", "from": "s", "resolver": None},
-    {"op": "filter", "from": "s", "storage": None},
-    {"op": "feature", "features": ["lexical"], "query": "q", "filters": {"storage": -2}},
-    {"op": "feature", "features": ["lexical"], "query": "q", "filters": {"resolver": "r"}},
-    {
-      "op": "feature",
-      "features": ["lexical"],
-      "query": "q",
-      "filters": {"storage": {"eq": True}},
-    },
-    {"op": "feature", "features": ["lexical"], "query": "q", "filters": None},
-    {"op": "feature", "features": ["semantic"], "query": "q", "profile": "3"},
-    {"op": "feature", "features": ["semantic"], "query": "q", "profile": None},
-    {"op": "fuse", "inputs": ["s"], "weights": [-1]},
-    {"op": "fuse", "inputs": ["s"], "weights": None},
-    {"op": "propagate", "from": "s", "decay": float("inf")},
+    {},
+    {"script": []},
+    {"script": 12},
+    {"script": ""},
+    {"script": "42", "session": "invalid"},
+    {"script": "42", "unexpected": True},
+    {"program": {"version": 1, "steps": [], "output": "unused"}},
   ],
 )
-def test_retrieval_program_parameter_errors_are_422(step, monkeypatch):
+def test_retrieval_program_parameter_errors_are_422(body, monkeypatch):
   monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
 
-  async def unexpected_read(*args, **kwargs):
-    pytest.fail("Invalid programs must be rejected before reading")
+  async def unexpected(*args, **kwargs):
+    pytest.fail("Invalid requests must be rejected before calling the program")
 
   monkeypatch.setattr(
-    "inkcre_core.business.retrieval_program.get_entity_records", unexpected_read
+    "inkcre_core.business.retrieval_program.run_retrieval_program", unexpected
   )
-  client = TestClient(api_app)
-  response = client.post(
+  response = TestClient(api_app).post(
     "/retrieval/programs",
-    headers={
-      "Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}",
-      "Content-Type": "application/json",
-    },
-    content=json.dumps(
-      {
-        "program": {
-          "version": 1,
-          "steps": [
-            {"id": "s", "op": "seed", "entities": ["block:1"]},
-            {"id": "q", **step},
-          ],
-          "output": "q",
-        },
-      }
-    ).replace("Infinity", "1e400"),
+    headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"},
+    json=body,
   )
   assert response.status_code == 422
-  assert response.json()["detail"][0]["type"] == "invalid_arguments"
+  assert response.json()["kind"] == "preflight"

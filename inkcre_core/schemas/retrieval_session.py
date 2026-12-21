@@ -1,0 +1,20 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import Column, DateTime, LargeBinary
+from sqlmodel import Field, SQLModel
+
+from inkcre_core.database_contract import INTERNAL_SCHEMA
+
+
+class RetrievalSession(SQLModel, table=True):
+  __tablename__ = "retrieval_program_sessions"  # type: ignore
+
+  __table_args__ = {"schema": INTERNAL_SCHEMA}
+
+  id: UUID = Field(primary_key=True)
+  version: str
+  expires_at: datetime = Field(
+    sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+  )
+  snapshot: bytes = Field(sa_column=Column(LargeBinary, nullable=False))

@@ -1,0 +1,3 @@
+cands = fetch((lexical("回滚 步骤") | semantic("回滚操作说明")).top(20))
+verdicts = judge("这份资料是否给出了可执行的回滚步骤？", cands, choices=["是", "部分", "否"])
+[c for c, v in zip(cands, verdicts) if v != "否"][:8]

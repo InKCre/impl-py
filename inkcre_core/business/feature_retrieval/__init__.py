@@ -42,6 +42,7 @@ async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
     request.limit,
     filters=request.filters,
     compact=True,
+    matches_limit=request.matches_limit,
     rank_evidence=True,
   )
   return [
@@ -55,6 +56,9 @@ async def _lexical(request: FeatureQuery) -> list[RetrievalItem]:
           rank=rank,
           score=match.rank,
           excerpt=match.excerpt,
+          matches_total=group.matches_total,
+          matches_shown=len(group.matches),
+          summary=f"共 {group.matches_total} 条，显示 {len(group.matches)} 条",
           evidence=LexicalReasonEvidence(
             kind=match.evidence, entity=f"block:{match.block.id}"
           ),

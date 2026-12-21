@@ -17,12 +17,14 @@ RUN pip install --no-cache-dir "pdm==${PDM_VERSION}" "unearth==0.18.3" "hishel==
 
 COPY pyproject.toml pdm.lock README.md LICENSE ./
 COPY inkcre_core/ inkcre_core/
-RUN pdm install -G app --prod --no-editable --frozen-lockfile
+RUN pdm install -G app --prod --no-editable --frozen-lockfile \
+    && test -x /app/.venv/bin/monty
 
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
 
 ENV INKCRE_ENV_FILE="" \
+    MONTY_BIN="/app/.venv/bin/monty" \
     PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

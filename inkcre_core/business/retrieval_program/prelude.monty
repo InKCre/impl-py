@@ -1,0 +1,192 @@
+# This source runs inside Monty. Annotations on public members generate retrieval.pyi.
+_live_queries = None
+
+
+class Condition:
+  def __init__(self, tree):
+    self._tree = tree
+
+  def __and__(self, other: Condition) -> Condition:
+    return Condition(("and", self._tree, other._tree))
+
+  def __or__(self, other: Condition) -> Condition:
+    return Condition(("or", self._tree, other._tree))
+
+
+class Field:
+  def __init__(self, name):
+    self._name = name
+
+  def __eq__(self, value: str) -> Condition:
+    return Condition(("eq", self._name, value))
+
+  def ge(self, value: str) -> Condition:
+    return Condition(("ge", self._name, value))
+
+  def le(self, value: str) -> Condition:
+    return Condition(("le", self._name, value))
+
+  def gt(self, value: str) -> Condition:
+    return Condition(("gt", self._name, value))
+
+  def lt(self, value: str) -> Condition:
+    return Condition(("lt", self._name, value))
+
+  def in_(self, values: list[str]) -> Condition:
+    return Condition(("in", self._name, values))
+
+
+class Block:
+  resolver: Field = Field("block.resolver")
+  created_at: Field = Field("block.created_at")
+
+
+class Relation:
+  content: Field = Field("relation.content")
+
+
+class Hit:
+  entity: str
+  title: str
+  resolver: str
+  created_at: str
+  score: float
+  reasons: list[dict[str, object]]
+
+  def __init__(self, row):
+    self.entity, self.title, self.resolver, self.created_at, self.score, self.reasons = row
+
+  def __hash__(self):
+    return hash(self.entity)
+
+  def __eq__(self, other):
+    return isinstance(other, Hit) and self.entity == other.entity
+
+  def text(self) -> str:
+    return _host_text(self.entity)
+
+  def edges(
+    self, direction: Literal["out", "in", "both"] = "out", via: Condition | None = None
+  ) -> list[Edge]:
+    return [Edge(row) for row in _host_edges(self.entity, direction, _tree(via))]
+
+  def _row(self):
+    return self.entity, self.title, self.resolver, self.created_at, self.score, self.reasons
+
+
+class Edge:
+  content: str
+  source: Hit
+  target: Hit
+  weight: float
+
+  def __init__(self, row):
+    self.content, source, target, self.weight = row
+    self.source = Hit(source)
+    self.target = Hit(target)
+
+
+class Query:
+  def __init__(self, op, args):
+    self._op = op
+    self._args = args
+    self._hits = None
+    if _live_queries is not None:
+      _live_queries.append(self)
+
+  def where(self, cond: Condition) -> Query:
+    return Query("where", (self, cond))
+
+  def top(self, count: int) -> Query:
+    return Query("top", (self, count))
+
+  def __or__(self, other: Query) -> Query:
+    return Query("fuse", (self, other))
+
+  def propagate(
+    self,
+    depth: int = 1,
+    decay: float = 0.8,
+    via: Condition | None = None,
+    conduct: Callable[[Edge], float] | None = None,
+  ) -> Query:
+    return Query("propagate", (self, depth, decay, via, conduct))
+
+  def expand(self, via: Condition | None = None) -> Query:
+    return Query("expand", (self, via))
+
+
+class Index:
+  def __init__(self, index):
+    self._index = index
+
+  def search(self, text: str) -> Query:
+    return Query("projection", (self._index, text))
+
+
+def lexical(text: str, matches_limit: int = 8) -> Query:
+  return Query("feature", ("lexical", text, matches_limit))
+
+
+def semantic(text: str) -> Query:
+  return Query("feature", ("semantic", text, 8))
+
+
+def scan(cond: Condition, limit: int = 100) -> Query:
+  return Query("scan", (_tree(cond), limit))
+
+
+def fetch(query: Query) -> list[Hit]:
+  if query._hits is None:
+    query._hits = [Hit(row) for row in _execute(query._op, query._args)]
+  return query._hits
+
+
+def judge(question: str, hits: list[Hit], choices: list[str]) -> list[str]:
+  return _host_judge(question, [hit.entity for hit in hits], choices)
+
+
+def project(
+  hits: list[Hit], text: Callable[[Hit], str], kind: Literal["lexical", "semantic"]
+) -> Index:
+  return Index(_host_project([(hit.entity, text(hit)) for hit in hits], kind))
+
+
+def ranked(scores: dict[Hit, float], reason: str) -> list[Hit]:
+  return [Hit(row) for row in _host_ranked([(hit.entity, score) for hit, score in scores.items()], reason)]
+
+
+def _tree(cond):
+  return None if cond is None else cond._tree
+
+
+def _execute(op, args):
+  if op == "feature":
+    return _host_feature(*args)
+  if op == "scan":
+    return _host_scan(*args)
+  if op == "where":
+    query, cond = args
+    return _host_where([hit._row() for hit in fetch(query)], cond._tree)
+  if op == "top":
+    query, count = args
+    return _host_top([hit._row() for hit in fetch(query)], count)
+  if op == "fuse":
+    left, right = args
+    return _host_fuse([hit._row() for hit in fetch(left)], [hit._row() for hit in fetch(right)])
+  if op == "expand":
+    query, via = args
+    return _host_expand([hit._row() for hit in fetch(query)], _tree(via))
+  if op == "propagate":
+    query, depth, decay, via, conduct = args
+    refs = [hit._row() for hit in fetch(query)]
+    if conduct is None:
+      return _host_propagate(refs, depth, decay, _tree(via))
+    handle, batch, result = _host_conduct_start(refs, depth, decay, _tree(via))
+    while batch is not None:
+      factors = [conduct(Edge(edge)) for edge in batch]
+      batch, result = _host_conduct_next(handle, factors)
+    return result
+  if op == "projection":
+    return _host_search_projection(*args)
+  raise ValueError("Unknown retrieval query")

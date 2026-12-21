@@ -470,7 +470,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             content = resource.model_dump()["text"]
             assert all(
               token in content
-              for token in ("run_retrieval_program", "features", "limit_reached")
+              for token in ("run_retrieval_program", "features", "retrieval.pyi")
             )
 
             async def call(tool, **arguments):
@@ -669,71 +669,38 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             )
             assert [row["id"] for row in historical["results"]] == [mapping[-8]]
             refs = [f"block:{identity}" for identity in sorted(target_ids)]
-            program = {
-              "version": 1,
-              "steps": [
-                {"id": "s", "op": "seed", "entities": refs},
-                {
-                  "id": "empty",
-                  "op": "expand",
-                  "from": "s",
-                  "relation_contents": ["absent", "absent"],
-                },
-                {
-                  "id": "f",
-                  "op": "filter",
-                  "from": "s",
-                  "exclude": [f"block:{mapping[-3]}"] * 2,
-                  "exclude_from": ["empty", "empty"],
-                },
-              ],
-              "output": "f",
-            }
-            executed = await call("run_retrieval_program", program=program)
-            assert [item["entity"] for item in executed["items"]] == refs
-            assert executed["items"][0]["reasons"] == [{"kind": "seed", "rank": 1}]
-            assert executed["deterministic"] is True
+            script = "21 * 2"
+            executed = await call("run_retrieval_program", script=script)
+            assert executed["value"] == 42
+            assert executed["session"]
             async with httpx.AsyncClient() as http:
               response = await http.post(
-                f"{base}/retrieval/programs", json={"program": program}
+                f"{base}/retrieval/programs", json={"script": script}
               )
               assert response.status_code == 200
-              assert response.json() == executed
-              invalid_program = {**program, "output": "missing"}
+              assert response.json()["value"] == executed["value"]
+              help_response = await http.get(f"{base}/retrieval/programs/help")
+              assert help_response.status_code == 200
+              assert help_response.text in (
+                tools["run_retrieval_program"].description or ""
+              )
+              invalid = "for item in lexical('q'):\n  pass"
               response = await http.post(
-                f"{base}/retrieval/programs", json={"program": invalid_program}
+                f"{base}/retrieval/programs", json={"script": invalid}
               )
               assert response.status_code == 422
-              for resolver in ("", " "):
-                invalid_filters = {
-                  "version": 1,
-                  "steps": [
-                    {
-                      "id": "s",
-                      "op": "feature",
-                      "query": NEEDLE,
-                      "features": ["lexical"],
-                      "filters": {"resolver": {"eq": resolver}},
-                    }
-                  ],
-                  "output": "s",
-                }
-                arguments = {"program": invalid_filters}
-                response = await http.post(f"{base}/retrieval/programs", json=arguments)
-                assert response.status_code == 422
-                bad_filter = await client.call_tool("run_retrieval_program", arguments)
-                assert bad_filter.is_error
-                assert bad_filter.structured_content["error"]["code"] == "invalid_arguments"
-            invalid = await client.call_tool(
-              "run_retrieval_program", {"program": invalid_program}
-            )
-            assert invalid.is_error and invalid.structured_content is not None
-            assert invalid.structured_content["error"]["code"] == "invalid_arguments"
-            encoded = await client.call_tool(
-              "run_retrieval_program", {"program": json.dumps(program)}
-            )
-            assert encoded.is_error and encoded.structured_content is not None
-            assert encoded.structured_content["error"]["code"] == "invalid_arguments"
+              assert response.json()["kind"] == "preflight"
+              assert response.json()["line"] == 1
+              bad_script = await client.call_tool(
+                "run_retrieval_program", {"script": invalid}
+              )
+              assert bad_script.is_error
+              assert bad_script.structured_content == response.json()
+
+            # The remaining ordinary search and graph tools run with Program unavailable.
+            import sys
+
+            monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
             opened = await call("open_entities", entities=refs)
             assert [row["entity"] for row in opened["results"]] == refs
             read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
@@ -792,62 +759,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert "Target evidence" in row["label"]
               assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
 
-            filtered = await call(
-              "run_retrieval_program",
-              program={
-                "version": 1,
-                "steps": [
-                  {
-                    "id": "search",
-                    "op": "feature",
-                    "query": NEEDLE,
-                    "features": ["lexical", "semantic"],
-                    "filters": and_filter,
-                    "limit": 2,
-                  },
-                  {
-                    "id": "exact",
-                    "op": "filter",
-                    "from": "search",
-                    "resolver": "core.text.v1",
-                    "limit": 1,
-                  },
-                ],
-                "output": "exact",
-              },
-            )
-            assert filtered["status"] == "found"
-            assert filtered["items"] == combined["results"][:1]
-            assert [step["count"] for step in filtered["steps"]] == [2, 1]
-            assert all("deterministic" not in step for step in filtered["steps"])
-
-            for features in (["lexical", "semantic"], ["semantic"]):
-              result = await call(
-                "run_retrieval_program",
-                program={
-                  "version": 1,
-                  "steps": [
-                    {
-                      "id": "search",
-                      "op": "feature",
-                      "query": NEEDLE,
-                      "features": features,
-                      "filters": and_filter,
-                      "profile": 2**63 - 1,
-                    }
-                  ],
-                  "output": "search",
-                },
-              )
-              assert result["status"] == ("found" if "lexical" in features else "failed")
-              assert result["steps"][0]["errors"] == [
-                {
-                  "feature": "semantic",
-                  "code": "unavailable",
-                  "message": "Feature retrieval unavailable",
-                }
-              ]
-
             for arguments in (
               {},
               {"filters": {}},
@@ -888,18 +799,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert response.is_error
             assert response.structured_content is None
             assert response.content[0].model_dump()["text"] == "Error executing tool query"
-            with monkeypatch.context() as patch:
-              patch.setattr(
-                "inkcre_core.business.retrieval_program.get_entity_records", broken_metadata
-              )
-              response = await client.call_tool(
-                "run_retrieval_program", {"program": program}
-              )
-            assert response.is_error
-            assert response.structured_content is None
-            assert response.content[0].model_dump()["text"] == (
-              "Error executing tool run_retrieval_program"
-            )
             for collection in ("sources", "blocks"):
               assert (
                 await client.call_tool("meta_discover", {"collection": collection})

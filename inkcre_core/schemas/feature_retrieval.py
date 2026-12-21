@@ -24,6 +24,7 @@ class FeatureQuery(RetrievalContract):
   query: QueryText
   features: tuple[FeatureName, ...] = Field(min_length=1, max_length=2)
   limit: int = Field(default=20, strict=True, ge=1, le=50)
+  matches_limit: int = Field(default=8, strict=True, ge=1, le=50)
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
   profile: ProfileID | SkipJsonSchema[None] = None
 

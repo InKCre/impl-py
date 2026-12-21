@@ -1,13 +1,12 @@
 import typing
-from collections.abc import Callable, Coroutine
 
 import fastapi
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.peer import PeerHTTPInbound
-from inkcre_core.business.retrieval_program import run_retrieval_program
 from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
@@ -19,10 +18,13 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
 )
-from inkcre_core.business.retrieval_program.contracts import (
+from inkcre_core.schemas.retrieval_program import (
   RETRIEVAL_PROGRAM_CAPABILITY,
   RetrievalProgramRequest,
   RetrievalProgramResult,
+  ProgramDiagnostic,
+  ProgramError,
+  script_api,
 )
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalRequest
 
@@ -38,22 +40,29 @@ PROGRAMS_INBOUND = PeerHTTPInbound(
 
 class _ProgramRoute(APIRoute):
   @typing.override
-  def get_route_handler(
-    self,
-  ) -> Callable[[fastapi.Request], Coroutine[typing.Any, typing.Any, fastapi.Response]]:
+  def get_route_handler(self):
     handle = super().get_route_handler()
 
     async def handle_program(request: fastapi.Request) -> fastapi.Response:
       try:
         return await handle(request)
       except RequestValidationError as error:
-        # The submitted input can contain numbers that cannot be encoded as JSON.
-        raise RequestValidationError(
-          [
-            {"loc": issue["loc"], "msg": issue["msg"], "type": "invalid_arguments"}
-            for issue in error.errors()
-          ]
-        ) from error
+        if any(issue["type"] == "string_too_long" for issue in error.errors()):
+          return _program_error(
+            ProgramDiagnostic(
+              kind="limit",
+              limit="script_size",
+              message="Script exceeds 32 KiB",
+            ),
+            429,
+          )
+        return _program_error(
+          ProgramDiagnostic(
+            kind="preflight",
+            message="Expected {script: string, session?: UUID}",
+          ),
+          422,
+        )
 
     return handle_program
 
@@ -61,9 +70,35 @@ class _ProgramRoute(APIRoute):
 _PROGRAM_ROUTER = fastapi.APIRouter(route_class=_ProgramRoute)
 
 
-@_PROGRAM_ROUTER.post("/retrieval/programs", response_model_exclude_none=True)
-async def retrieve_program(body: RetrievalProgramRequest) -> RetrievalProgramResult:
-  return await run_retrieval_program(body.program)
+def _program_error(diagnostic: ProgramDiagnostic, status_code: int) -> JSONResponse:
+  return JSONResponse(diagnostic.model_dump(exclude_none=True), status_code=status_code)
+
+
+@ROUTER.get("/retrieval/programs/help", response_class=PlainTextResponse)
+async def retrieval_program_help() -> str:
+  return script_api()
+
+
+@_PROGRAM_ROUTER.post(
+  "/retrieval/programs",
+  response_model=RetrievalProgramResult,
+  responses={status: {"model": ProgramDiagnostic} for status in (410, 422, 429, 504)},
+)
+async def retrieve_program(
+  body: RetrievalProgramRequest,
+) -> RetrievalProgramResult | JSONResponse:
+  from inkcre_core.business.retrieval_program import run_retrieval_program
+
+  try:
+    return await run_retrieval_program(body)
+  except ProgramError as error:
+    diagnostic = error.diagnostic
+    status = {"preflight": 422, "runtime": 422, "limit": 429, "session_expired": 410}[
+      diagnostic.kind
+    ]
+    if diagnostic.limit in {"request_time", "worker_timeout"}:
+      status = 504
+    return _program_error(diagnostic, status)
 
 
 ROUTER.include_router(_PROGRAM_ROUTER)

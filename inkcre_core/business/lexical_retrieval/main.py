@@ -164,19 +164,22 @@ class LexicalRetrievalManager:
     )
 
   @classmethod
-  async def retrieve_targets(
+  async def retrieve_targets(  # noqa: PLR0913
     cls,
     query: str,
     limit: int = 20,
     *,
     filters: BlockQueryFilters | None = None,
     compact: bool = False,
+    matches_limit: int = 8,
     rank_evidence: bool = False,
   ) -> LexicalTargets:
     if not query.strip() or not 1 <= limit <= 50:
       raise ValueError(
         "Lexical target retrieval requires text and a limit between 1 and 50"
       )
+    if not 1 <= matches_limit <= 50:
+      raise ValueError("matches_limit must be between 1 and 50")
     if filters and filters.has_conditions:
       raw = await cls._search(query, limit, filters)
       return LexicalTargets(
@@ -184,6 +187,7 @@ class LexicalRetrievalManager:
           LexicalTarget(
             block=m.block,
             label=m.label,
+            matches_total=1,
             matches=(
               LexicalMatchSummary.model_validate(m, from_attributes=True) if compact else m,
             ),
@@ -199,18 +203,27 @@ class LexicalRetrievalManager:
     normalized = query.strip()
     async with lexical_uow() as repository:
       rows = await repository.targets(
-        normalized, limit, rules, compact=compact, rank_evidence=rank_evidence
+        normalized,
+        limit,
+        rules,
+        compact=compact,
+        matches_limit=matches_limit,
+        rank_evidence=rank_evidence,
       )
     groups: dict[
-      int, tuple[BlockModel, str, list[LexicalRetrievalMatch | LexicalMatchSummary]]
+      int, tuple[BlockModel, str, int, list[LexicalRetrievalMatch | LexicalMatchSummary]]
     ] = {}
     for row in rows:
-      group = groups.setdefault(row.owner.id, (row.owner, row.owner_label or row.label, []))
-      group[2].append(cls._match(normalized, row, compact=compact))
+      group = groups.setdefault(
+        row.owner.id, (row.owner, row.owner_label or row.label, row.matches_total, [])
+      )
+      group[3].append(cls._match(normalized, row, compact=compact))
     return LexicalTargets(
       groups=tuple(
-        LexicalTarget(block=target, label=title, matches=tuple(matches))
-        for target, title, matches in groups.values()
+        LexicalTarget(
+          block=target, label=title, matches_total=total, matches=tuple(matches)
+        )
+        for target, title, total, matches in groups.values()
       )
     )
 

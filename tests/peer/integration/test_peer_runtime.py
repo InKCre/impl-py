@@ -267,7 +267,7 @@ def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatc
       snapshot = client.get("/peers/self", headers=headers)
       assert snapshot.status_code == 200
       assert {
-        "id": "core.retrieval_program.v1",
+        "id": "core.retrieval_program.v2",
         "inbound": {
           "protocol": PEER_HTTP_PROTOCOL,
           "parameters": {
@@ -279,16 +279,11 @@ def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatc
       result = client.post(
         "/retrieval/programs",
         headers=headers,
-        json={
-          "program": {
-            "version": 1,
-            "steps": [{"id": "s", "op": "seed", "entities": ["block:2147483647"]}],
-            "output": "s",
-          }
-        },
+        json={"script": "42"},
       )
       assert result.status_code == 200
-      assert result.json()["status"] == "not_found"
+      assert result.json()["value"] == 42
+      assert result.json()["session"]
 
       assert client.portal is not None
       job_ids = {job.id for job in client.portal.call(run.scheduler.get_jobs)}

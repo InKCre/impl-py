@@ -1,0 +1,2 @@
+cands = fetch(semantic("发布事故复盘").top(30))
+[(c.title, c.resolver) for c in cands]

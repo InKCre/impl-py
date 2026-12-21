@@ -6,4 +6,4 @@
 
 `query` 用 `features` 选择 `lexical` 和 `semantic`，文本查询返回带 `score` 和 `reasons` 的 `results`，各特征错误在 `errors` 中报告。可继续查询指定 Source，并用空词法结果的覆盖信息判断索引是否齐备。只用精确 Block 条件时省略 `features`，继续按 ID 分页。
 
-`expand_entities` 与 `find_path` 读取图结构。`run_retrieval_program` 提供复合检索和图传导，`use-inkcre` Skill 说明编排多步检索以及如何记录每步理由。[Python 检索程序](retrieval-program.md)
+`expand_entities` 与 `find_path` 读取图结构。`run_retrieval_program` 提供复合检索和图传导，`use-inkcre` Skill 指向工具帮助中的生成类型存根，用它编写脚本并读取命中理由。[Python 检索程序](retrieval-program.md)

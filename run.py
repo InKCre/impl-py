@@ -314,7 +314,12 @@ async def lifespan(app: fastapi.FastAPI):
       if runtime_was_ready:
         await PeerManager.clear_self_lease()
     finally:
-      await CORE.aclose()
+      try:
+        program = sys.modules.get("inkcre_core.business.retrieval_program")
+        if program is not None:
+          await program.close_retrieval_pool()
+      finally:
+        await CORE.aclose()
 
 
 api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)

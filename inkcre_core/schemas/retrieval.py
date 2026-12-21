@@ -65,6 +65,9 @@ class FeatureReason(BaseModel):
   profile: int | None = None
   excerpt: str | None = None
   evidence: LexicalReasonEvidence | None = None
+  matches_total: int | None = None
+  matches_shown: int | None = None
+  summary: str | None = None
 
 
 class PropagationReason(BaseModel):
@@ -82,8 +85,13 @@ class StructureReason(BaseModel):
   direction: Literal["in", "out"]
 
 
+class ScriptReason(BaseModel):
+  kind: Literal["script"] = "script"
+  summary: str
+
+
 type Reason = Annotated[
-  SeedReason | FeatureReason | PropagationReason | StructureReason,
+  SeedReason | FeatureReason | PropagationReason | StructureReason | ScriptReason,
   Field(discriminator="kind"),
 ]
 
@@ -103,4 +111,7 @@ class FeatureError(BaseModel):
 
 class RetrievalResult(BaseModel):
   status: StepStatus
+  budget: Literal["graph_edges", "graph_expansions"] | None = Field(
+    default=None, exclude=True
+  )
   items: list[RetrievalItem]

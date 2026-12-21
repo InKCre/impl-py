@@ -206,6 +206,11 @@ def _reconcile_object_privileges(cursor) -> None:
   cursor.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(internal, restricted))
   cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(internal, authenticated))
   cursor.execute(
+    sql.SQL(
+      "GRANT SELECT, INSERT, DELETE ON TABLE {}.retrieval_program_sessions TO {}"
+    ).format(internal, sql.Identifier(CORE_RUNTIME_ROLE))
+  )
+  cursor.execute(
     sql.SQL("GRANT SELECT ON TABLE {}.contract_state TO {}").format(internal, authenticated)
   )
   cursor.execute(

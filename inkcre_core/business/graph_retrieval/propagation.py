@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 import math
 from typing import Literal
@@ -88,11 +90,16 @@ async def _edges(
   return batch, overflow is not None
 
 
-async def expand(step: ExpansionOptions, seeds: dict[int, float]) -> RetrievalResult:
+async def expand(
+  step: ExpansionOptions,
+  seeds: dict[int, float],
+  *,
+  filter_frontier: Callable[[EdgeBatch], EdgeBatch] | None = None,
+) -> RetrievalResult:
   scores: dict[int, float] = {}
   reasons: dict[int, list[Reason]] = defaultdict(list)
   batch, limit_reached = await _edges(tuple(seeds), step, step.max_edges)
-  for node, edges in batch:
+  for node, edges in filter_frontier(batch) if filter_frontier else batch:
     score = seeds[node]
     for edge in edges:
       if edge.neighbor in seeds:
@@ -114,6 +121,7 @@ async def expand(step: ExpansionOptions, seeds: dict[int, float]) -> RetrievalRe
   )
   if limit_reached:
     result.status = "limit_reached"
+    result.budget = "graph_edges"
   return result
 
 
@@ -227,6 +235,24 @@ async def propagate(
   *,
   strategy: PropagationStrategy | None = None,
 ) -> RetrievalResult:
+  turns = propagation_turns(step, seeds)
+  try:
+    turn = await anext(turns)
+    while not isinstance(turn, RetrievalResult):
+      transmissions = (
+        await strategy(turn) if strategy else [(node, edges, {}) for node, edges in turn]
+      )
+      turn = await turns.asend(transmissions)
+    return turn
+  finally:
+    await turns.aclose()
+
+
+async def propagation_turns(
+  step: PropagationOptions,
+  seeds: dict[int, float],
+) -> AsyncGenerator[EdgeBatch | RetrievalResult, list[WeightedEdges]]:
+  """Expose each frontier before applying the caller's edge factors."""
   state = _Activation(seeds)
   expansions = 0
   remaining = step.max_edges
@@ -245,9 +271,7 @@ async def propagate(
     batch, limit_reached = await _edges(nodes, step, remaining, disabled_contents)
     remaining -= sum(len(edges) for _, edges in batch)
     expansions += len(batch)
-    transmissions = (
-      await strategy(batch) if strategy else [(node, edges, {}) for node, edges in batch]
-    )
+    transmissions = yield batch
     for node, edges, factors in transmissions:
       state.transmit(step, node, edges, factors)
     try:
@@ -261,6 +285,7 @@ async def propagate(
   result = completed(items)
   if limit_reached or expansions == step.max_expansions:
     result.status = "limit_reached"
+    result.budget = "graph_edges" if limit_reached else "graph_expansions"
   elif failed:
     result.status = "failed"
-  return result
+  yield result

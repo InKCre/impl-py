@@ -48,12 +48,15 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
 def test_agent_binds_feature_query_and_read_only_retrieval_program(
   async_runner, monkeypatch
 ):
-  async def missing_entities(blocks, relations):
-    assert blocks == {1} and not relations
-    return {}, {}
+  from uuid import UUID
+  from inkcre_core.schemas.retrieval_program import RetrievalProgramResult
+
+  async def run_script(request):
+    assert request.script == "21 * 2"
+    return RetrievalProgramResult(value=42, session=UUID(int=1))
 
   monkeypatch.setattr(
-    "inkcre_core.business.retrieval_program.get_entity_records", missing_entities
+    "inkcre_core.business.retrieval_program.run_retrieval_program", run_script
   )
   register_core_agent_tools()
   retrieve, run_program = AgentManager._bind_tools(("retrieve", "run_retrieval_program"))
@@ -62,20 +65,8 @@ def test_agent_binds_feature_query_and_read_only_retrieval_program(
   )
   assert query.model_dump()["features"] == ("lexical",)
   assert query.model_dump()["query"] == "example"
-  request = run_program.input_model.model_validate(
-    {
-      "program": {
-        "version": 1,
-        "steps": [{"id": "s", "op": "seed", "entities": ["block:1"]}],
-        "output": "s",
-      }
-    }
-  )
+  assert "class Query:" in run_program.definition.description
+  request = run_program.input_model.model_validate({"script": "21 * 2"})
   response = run_program.handler(request)
   assert inspect.isawaitable(response)
-  assert async_runner.run(response) == {
-    "status": "not_found",
-    "deterministic": True,
-    "items": [],
-    "steps": [{"id": "s", "op": "seed", "status": "not_found", "count": 0}],
-  }
+  assert async_runner.run(response)["value"] == 42

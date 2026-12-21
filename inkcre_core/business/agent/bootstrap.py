@@ -9,6 +9,6 @@ def register_core_agent_tools() -> None:
   from inkcre_core.business.info_base import tools as _info_base_tools
   from inkcre_core.business.info_base.resolver import tools as _resolver_tools
   from inkcre_core.business.organization import tools as _organization_tools
-  from inkcre_core.business.retrieval_program import tools as _program_tools
+  from inkcre_core.business.agent import retrieval_program_tool as _program_tools
 
   del _program_tools, _graph_tools, _info_base_tools, _resolver_tools, _organization_tools

@@ -20,6 +20,7 @@ __all__ = [
   "AgentDefinitionModel",
   "PeerModel",
   "DeploymentConfigModel",
+  "RetrievalSession",
   "SinkModel",
   "SinkTypeModel",
 ]
@@ -53,3 +54,4 @@ from .peer import PeerModel
 from .deployment_config import DeploymentConfigModel
 from .lexical_retrieval import BlockLexicalRecordModel
 from .sink import SinkModel, SinkTypeModel
+from .retrieval_session import RetrievalSession

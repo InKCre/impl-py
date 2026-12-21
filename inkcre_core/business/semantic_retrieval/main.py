@@ -159,6 +159,10 @@ class SemanticRetrievalManager:
       return await repository.list_profiles(limit=limit, cursor=cursor)
 
   @classmethod
+  async def get_default_profile(cls) -> EmbeddingProfileModel:
+    return await cls._load_profile(None)
+
+  @classmethod
   async def _configured_profile_id(cls) -> EmbeddingProfileID:
     value = await DeploymentConfigService.get(SEMANTIC_RETRIEVAL_CONFIG_KEY)
     if value is None:
