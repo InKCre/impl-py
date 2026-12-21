@@ -40,6 +40,7 @@ from inkcre_core.schemas.ai import (
   AIProviderModel,
   ChatCapability,
   OCRCapability,
+  TranscriptionCapability,
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
@@ -163,6 +164,7 @@ def test_real_multimodal_materialization_interpretation_and_recall(
             features=("tool_calling",),
           ),
           OCRCapability(input_modalities=("image",), output_modalities=("text",)),
+          TranscriptionCapability(input_modalities=("audio",), output_modalities=("text",)),
         ),
       )
       db.add(model)

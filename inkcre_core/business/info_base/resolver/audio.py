@@ -24,7 +24,7 @@ from .inspection import (
   inspect_bytes,
 )
 from .main import Resolver
-from .materialization import try_materialize_model_text
+from .materialization import try_materialize_transcript_text
 
 
 AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
@@ -126,19 +126,15 @@ class AudioResolver(
       )
       media_type = solved.media_type("audio", solved.container)
       if config is not None and media_type is not None:
-        await try_materialize_model_text(
+        await try_materialize_transcript_text(
           block=self._block,
-          role="transcript",
           model=config.transcript_model,
-          instruction=(
-            "Transcribe only speech and authored spoken language in the audio. "
-            "Return plain text with no summary or explanation."
-          ),
-          media=AudioContentPart(
+          audio=AudioContentPart(
             data=solved.content,
             mime_type=media_type,
             transfer_url=await self.get_transfer_url(),
           ),
+          refresh=refresh,
         )
     return format_lexical_facts(
       "audio",

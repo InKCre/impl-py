@@ -56,7 +56,6 @@ from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   AssistantMessage,
-  AudioContentPart,
   ChatCapability,
   ImageContentPart,
   TextContentPart,
@@ -65,6 +64,8 @@ from inkcre_core.schemas.ai import (
   UserMessage,
   OCRCapability,
   OCRResult,
+  TranscriptionCapability,
+  TranscriptionResult,
 )
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
@@ -182,6 +183,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
             features=["tool_calling"],
           ),
           OCRCapability(input_modalities=("image",), output_modalities=("text",)),
+          TranscriptionCapability(input_modalities=("audio",), output_modalities=("text",)),
         ),
       )
       db.add(model)
@@ -255,16 +257,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
 
     async def chat(_cls, model, messages, tools=(), tool_choice=None):
       assert model == model_id
-      if not tools:
-        instruction = messages[0].content
-        media = messages[-1].content[0]
-        faithful_calls.append((model, instruction))
-        if isinstance(media, ImageContentPart):
-          return AssistantMessage(content="optical flight software checklist")
-        if isinstance(media, AudioContentPart):
-          return AssistantMessage(content="spoken verification gate")
-        raise AssertionError(f"Unexpected media for faithful chat: {media.type}")
-
+      assert tools
       assert tool_choice == "auto"
       if isinstance(messages[-1], UserMessage):
         text_part = messages[-1].content[0]
@@ -315,12 +308,21 @@ def test_media_textualization_interpretation_and_lexical_recall(
       return AssistantMessage(content="complete")
 
     async def ocr(_cls, model, image):
-      assert model == model_id and image.mime_type == "image/jpeg"
-      faithful_calls.append((model, "video keyframe OCR"))
-      return OCRResult(text="integration status display")
+      assert model == model_id
+      if image.mime_type == "image/jpeg":
+        faithful_calls.append((model, "video keyframe OCR"))
+        return OCRResult(text="integration status display")
+      faithful_calls.append((model, "image OCR"))
+      return OCRResult(text="optical flight software checklist")
+
+    async def transcribe(_cls, model, audio):
+      assert model == model_id and audio.mime_type == "audio/wav"
+      faithful_calls.append((model, "audio transcription"))
+      return TranscriptionResult(text="spoken verification gate")
 
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
     monkeypatch.setattr(AIManager, "ocr", classmethod(ocr))
+    monkeypatch.setattr(AIManager, "transcribe", classmethod(transcribe))
 
     # Automatic indexing must not use a model, nor consume explicit permission.
     shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
@@ -584,14 +586,14 @@ def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
     release = asyncio.Event()
     calls = 0
 
-    async def slow_chat(*args, **kwargs):
+    async def slow_ocr(_cls, *args, **kwargs):
       nonlocal calls
       calls += 1
       started.set()
       await release.wait()
-      return AssistantMessage(content=" ")
+      return OCRResult(text=" ")
 
-    monkeypatch.setattr(AIManager, "chat", slow_chat)
+    monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
     maintenance = asyncio.create_task(
       LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
     )
