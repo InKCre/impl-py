@@ -27,6 +27,9 @@ from .schema import (
 )
 
 
+_GITHUB_WRITE_LOCK = "extensions.github.reconcile"
+
+
 class GitHubSourceBindingError(RuntimeError):
   """A Source token resolved to another GitHub Account."""
 
@@ -67,6 +70,19 @@ class GitHubGraphReconciler:
     self.relations_created = 0
     self.relations_deleted = 0
 
+  async def persist_repository(self, repository: GitHubRepository) -> int:
+    """Save the repository itself with the same identity as a Stars snapshot."""
+    await self.uow.graph.blocks.acquire_transaction_lock(_GITHUB_WRITE_LOCK)
+    existing = self._index_github_blocks(
+      await self.uow.graph.blocks.find_json_field_many(
+        (REPOSITORY_RESOLVER_ID,), "node_id", (repository.node_id,)
+      )
+    )
+    blocks = await self._upsert_many(
+      GitHubRepositoryResolver, {repository.node_id: repository}, existing
+    )
+    return _id(blocks[repository.node_id])
+
   async def reconcile(
     self, source_id: int, snapshot: GitHubSnapshot
   ) -> GitHubReconcileReport:
@@ -83,6 +99,7 @@ class GitHubGraphReconciler:
       )
 
     source_anchor = await SourceManager.ensure_block_async(source, self.uow)
+    await self.uow.graph.blocks.acquire_transaction_lock(_GITHUB_WRITE_LOCK)
     existing = await self._load_github_blocks()
     repositories = {
       fact.repository.node_id: fact.repository for fact in snapshot.repositories
@@ -152,6 +169,11 @@ class GitHubGraphReconciler:
 
   async def _load_github_blocks(self) -> dict[tuple[str, str], BlockModel]:
     blocks = await self.uow.graph.blocks.get_by_resolvers(tuple(self._resolver_models))
+    return self._index_github_blocks(blocks)
+
+  def _index_github_blocks(
+    self, blocks: tuple[BlockModel, ...]
+  ) -> dict[tuple[str, str], BlockModel]:
     indexed: dict[tuple[str, str], BlockModel] = {}
     for block in blocks:
       resolver_id = block.resolver

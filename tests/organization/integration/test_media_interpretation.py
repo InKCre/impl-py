@@ -7,11 +7,15 @@ from tests.database import read_relations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 import typing
 
+import aiohttp
+from multidict import CIMultiDict, CIMultiDictProxy
 import pytest
 import sqlalchemy
+from yarl import URL
 
 import inkcre_core.business.organization_job  # noqa: F401  # exact Job registration
 from inkcre_core.business.ai import AIManager
@@ -36,32 +40,40 @@ from inkcre_core.business.info_base.storage import (
 )
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.organization import SUBMIT_GRAPH_TOOL
+from inkcre_core.business.organization import (
+  SUBMIT_GRAPH_TOOL,
+  MediaInterpretationBehaviorResolver,
+  media_interpretation,
+)
 from inkcre_core.business.organization_media import (
   MEDIA_INTERPRETATION_CONFIG_KEY,
   MEDIA_INTERPRETATION_CONFIG_SCHEMA,
   MEDIA_INTERPRETATION_JOB_TYPE,
 )
-from tests.database import TestSession
+from tests.database import TestSession, seed_blocks
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   AssistantMessage,
-  AudioContentPart,
   ChatCapability,
   ImageContentPart,
   TextContentPart,
   ToolCall,
   ToolResultMessage,
   UserMessage,
-  VideoContentPart,
+  OCRCapability,
+  OCRResult,
+  TranscriptionCapability,
+  TranscriptionResult,
 )
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.relation import RelationCreateForm
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
+from inkcre_core.schemas.organization import MediaInterpretationConfig
 
 
 pytestmark = pytest.mark.database
@@ -142,7 +154,6 @@ def test_media_textualization_interpretation_and_lexical_recall(
   _reset_runtime_rows()
   register_core_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(AIManager.sync_dialects_async())
   backup = _backup_configs()
   provider_id: int | None = None
   model_id: int | None = None
@@ -167,10 +178,12 @@ def test_media_textualization_interpretation_and_lexical_recall(
         native_model_id="media-acceptance-model",
         capabilities=(
           ChatCapability(
-            input_modalities=["text", "image", "audio", "video"],
+            input_modalities=["text", "image", "audio"],
             output_modalities=["text"],
             features=["tool_calling"],
           ),
+          OCRCapability(input_modalities=("image",), output_modalities=("text",)),
+          TranscriptionCapability(input_modalities=("audio",), output_modalities=("text",)),
         ),
       )
       db.add(model)
@@ -244,31 +257,23 @@ def test_media_textualization_interpretation_and_lexical_recall(
 
     async def chat(_cls, model, messages, tools=(), tool_choice=None):
       assert model == model_id
-      if not tools:
-        instruction = messages[0].content
-        media = messages[-1].content[0]
-        faithful_calls.append((model, instruction))
-        if isinstance(media, ImageContentPart):
-          return AssistantMessage(content="optical flight software checklist")
-        if isinstance(media, AudioContentPart):
-          return AssistantMessage(content="spoken verification gate")
-        assert isinstance(media, VideoContentPart)
-        return AssistantMessage(
-          content=(
-            "simulation interface rehearsal"
-            if "speech" in instruction
-            else "integration status display"
-          )
-        )
-
+      assert tools
       assert tool_choice == "auto"
       if isinstance(messages[-1], UserMessage):
         text_part = messages[-1].content[0]
         assert isinstance(text_part, TextContentPart)
         context = json.loads(text_part.text)
         focal = context["focal_block"]
-        media = messages[-1].content[1]
-        modality = media.type
+        if focal["resolver"] == "core.video.v1":
+          channels = context["faithful_text_channels"]
+          assert any(channel["role"] == "subtitle" for channel in channels)
+          assert all(channel["block_id"] > 0 for channel in channels)
+          assert all(
+            isinstance(part, ImageContentPart) for part in messages[-1].content[1:]
+          )
+          modality = "video"
+        else:
+          modality = messages[-1].content[1].type
         agent_modalities.append(modality)
         return AssistantMessage(
           tool_calls=(
@@ -302,7 +307,22 @@ def test_media_textualization_interpretation_and_lexical_recall(
       assert not messages[-1].results[0].is_error
       return AssistantMessage(content="complete")
 
+    async def ocr(_cls, model, image):
+      assert model == model_id
+      if image.mime_type == "image/jpeg":
+        faithful_calls.append((model, "video keyframe OCR"))
+        return OCRResult(text="integration status display")
+      faithful_calls.append((model, "image OCR"))
+      return OCRResult(text="optical flight software checklist")
+
+    async def transcribe(_cls, model, audio):
+      assert model == model_id and audio.mime_type == "audio/wav"
+      faithful_calls.append((model, "audio transcription"))
+      return TranscriptionResult(text="spoken verification gate")
+
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+    monkeypatch.setattr(AIManager, "ocr", classmethod(ocr))
+    monkeypatch.setattr(AIManager, "transcribe", classmethod(transcribe))
 
     # Automatic indexing must not use a model, nor consume explicit permission.
     shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
@@ -322,10 +342,10 @@ def test_media_textualization_interpretation_and_lexical_recall(
       )
     )
     assert first_maintenance.failed == first_maintenance.unavailable == 0
-    expected_roles = {
+    expected_roles: dict[int, tuple[str, ...]] = {
       image.id: ("text",),
       audio.id: ("transcript",),
-      video.id: ("subtitle", "transcript", "text"),
+      video.id: ("subtitle", "text"),
     }
     for parent, roles in expected_roles.items():
       for role in roles:
@@ -346,6 +366,8 @@ def test_media_textualization_interpretation_and_lexical_recall(
       LexicalRetrievalManager.retrieve_local("authoritative write-ahead log")
     )
     assert pdf_body.matches[0].block.id == pdf.id
+
+    assert not _related(video.id, "transcript")
 
     faithful_call_count = len(faithful_calls)
     rebuild = async_runner.run(
@@ -437,6 +459,233 @@ def test_media_textualization_interpretation_and_lexical_recall(
     _reset_runtime_rows()
 
 
+def test_media_job_scan_advances_past_failed_first_batch(
+  async_runner, job_execution, monkeypatch, caplog
+):
+  _reset_runtime_rows()
+  register_core_resolvers()
+  url = URL("https://media.invalid/image?signature=secret-value")
+  request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+  with TestSession() as db, db.begin():
+    *images, video = seed_blocks(
+      [
+        *(BlockForm(resolver="core.image.v1", content=f"image {i}") for i in range(20)),
+        BlockForm(resolver="core.video.v1", content="video"),
+      ],
+      db,
+    )
+    (interpretation,) = seed_blocks(
+      [BlockForm(resolver="core.text.v1", content="interpretation")], db
+    )
+  assert video.id is not None and interpretation.id is not None
+  async_runner.run(MediaInterpretationBehaviorResolver.record_candidate(video.id))
+
+  async def config():
+    return MediaInterpretationConfig(image_agent=5, audio_agent=6, video_agent=7)
+
+  async def can_execute(agent, modality):
+    return (agent, modality) in {(5, "image"), (7, "video")}
+
+  async def run_agent(block, agent):
+    if block.id == video.id:
+      assert agent == 7
+      async with graph_uow() as uow:
+        await uow.relations.create_many(
+          [
+            RelationCreateForm(
+              from_=video.id, to_=interpretation.id, content="interpretation"
+            )
+          ]
+        )
+      return "completed"
+    if block.id == images[2].id:
+      raise ValueError("corrupt image")
+    raise aiohttp.ClientResponseError(
+      request, (), status=403 if block.id == images[1].id else 404
+    )
+
+  monkeypatch.setattr(media_interpretation, "_config", config)
+  monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
+  monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
+  # Capture this module's records independently of process-wide logging configuration.
+  logger = logging.Logger(media_interpretation.__name__)
+  logger.addHandler(caplog.handler)
+  monkeypatch.setattr(media_interpretation, "logger", logger)
+
+  async def job_state(after_block):
+    job = await JobManager.create(
+      MEDIA_INTERPRETATION_JOB_TYPE, {"after_block": after_block}
+    )
+    assert job.id is not None and await JobManager.run(job.id)
+    with TestSession() as db:
+      persisted = db.get(JobModel, job.id)
+      assert persisted is not None and persisted.status == JobStatus.FINISHED
+      return persisted.state
+
+  try:
+    default = async_runner.run(media_interpretation._candidates(None))
+    assert [block.id for block in default] == [video.id, *(b.id for b in images[:-1])]
+
+    async_runner.run(JobManager.sync_job_types())
+    first = async_runner.run(job_state(0))
+    assert first["selected"] == first["failed"] == 20
+    assert first["next_after_block"] == images[-1].id
+    assert [d["block"] for d in first["diagnostics"]] == [b.id for b in images]
+    assert [d["reason"] for d in first["diagnostics"][:3]] == [
+      "http_404",
+      "http_403",
+      "ValueError",
+    ]
+    assert "http_403" in caplog.text and "http_404" in caplog.text
+    assert "ValueError: corrupt image" in caplog.text
+    assert "secret-value" not in json.dumps(first) + caplog.text
+    assert "media.invalid" not in json.dumps(first) + caplog.text
+
+    second = async_runner.run(job_state(first["next_after_block"]))
+    assert second["selected"] == second["interpreted"] == 1
+    assert second["failed"] == 0 and "next_after_block" not in second
+    assert [block.id for block in _related(video.id, "interpretation")] == [
+      interpretation.id
+    ]
+  finally:
+    _reset_runtime_rows()
+
+
+def test_automatic_media_job_defers_permanent_and_abstained_items(
+  async_runner, job_execution, monkeypatch
+):
+  _reset_runtime_rows()
+  register_core_resolvers()
+  url = URL("https://media.invalid/item")
+  request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+  with TestSession() as db, db.begin():
+    dead_404, transient_503, abstained_video, ok_image = seed_blocks(
+      [
+        BlockForm(resolver="core.image.v1", content="dead"),
+        BlockForm(resolver="core.image.v1", content="transient"),
+        BlockForm(resolver="core.video.v1", content="abstained"),
+        BlockForm(resolver="core.image.v1", content="ok"),
+      ],
+      db,
+    )
+    (interp_ok, interp_retried) = seed_blocks(
+      [
+        BlockForm(resolver="core.text.v1", content="ok interpretation"),
+        BlockForm(resolver="core.text.v1", content="retried interpretation"),
+      ],
+      db,
+    )
+  assert (
+    dead_404.id is not None
+    and transient_503.id is not None
+    and abstained_video.id is not None
+    and ok_image.id is not None
+    and interp_ok.id is not None
+    and interp_retried.id is not None
+  )
+
+  async def config():
+    return MediaInterpretationConfig(image_agent=5, audio_agent=6, video_agent=7)
+
+  async def can_execute(agent, modality):
+    return (agent, modality) in {(5, "image"), (7, "video")}
+
+  succeed_abstained = False
+  attempts: list[int] = []
+
+  async def run_agent(block, agent, *, recompute=False, previous=None):
+    del agent, recompute, previous
+    assert block.id is not None
+    attempts.append(block.id)
+    if block.id == dead_404.id:
+      raise aiohttp.ClientResponseError(request, (), status=404)
+    if block.id == transient_503.id:
+      raise aiohttp.ClientResponseError(request, (), status=503)
+    if block.id == abstained_video.id:
+      if not succeed_abstained:
+        return "abstained"
+      async with graph_uow() as uow:
+        await uow.relations.create_many(
+          [
+            RelationCreateForm(
+              from_=abstained_video.id, to_=interp_retried.id, content="interpretation"
+            )
+          ]
+        )
+      return "completed"
+    async with graph_uow() as uow:
+      await uow.relations.create_many(
+        [RelationCreateForm(from_=ok_image.id, to_=interp_ok.id, content="interpretation")]
+      )
+    return "completed"
+
+  monkeypatch.setattr(media_interpretation, "_config", config)
+  monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
+  monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
+
+  async def run_job(parameters: dict) -> dict:
+    job = await JobManager.create(MEDIA_INTERPRETATION_JOB_TYPE, parameters)
+    assert job.id is not None and await JobManager.run(job.id)
+    with TestSession() as db:
+      persisted = db.get(JobModel, job.id)
+      assert persisted is not None and persisted.status == JobStatus.FINISHED
+      return persisted.state
+
+  try:
+    async_runner.run(JobManager.sync_job_types())
+    first = async_runner.run(run_job({}))
+    assert first["selected"] == 4
+    assert first["interpreted"] == 1
+    assert first["failed"] == 2
+    assert first["no_output"] == 1
+
+    # Internal deferral edges are hidden from Agent relation context.
+    ctx = async_runner.run(media_interpretation._relation_context(abstained_video.id))
+    assert not any(
+      item["property"].startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
+      for item in ctx
+    )
+
+    # Second default run skips 404 and abstained, retrying only transient 503.
+    attempts.clear()
+    second = async_runner.run(run_job({}))
+    assert second["selected"] == 1 and second["failed"] == 1
+    assert attempts == [transient_503.id]
+
+    # Re-marking candidate clears deferral and re-selects abstained_video.
+    async_runner.run(
+      MediaInterpretationBehaviorResolver.record_candidate(abstained_video.id)
+    )
+    candidate_ids = [b.id for b in async_runner.run(media_interpretation._candidates(None))]
+    assert abstained_video.id in candidate_ids and dead_404.id not in candidate_ids
+
+    # Updating dead_404's block timestamp invalidates its deferral automatically.
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        sqlalchemy.text(
+          "UPDATE inkcre.blocks SET updated_at = updated_at + INTERVAL '5 seconds' "
+          "WHERE id = :id"
+        ),
+        {"id": dead_404.id},
+      )
+    refreshed_ids = [b.id for b in async_runner.run(media_interpretation._candidates(None))]
+    assert dead_404.id in refreshed_ids
+
+    # Explicit retry_deferred includes deferred items; succeeding clears deferral.
+    succeed_abstained = True
+    attempts.clear()
+    retried = async_runner.run(run_job({"retry_deferred": True}))
+    assert abstained_video.id in attempts
+    assert retried["interpreted"] == 1
+    assert _related(abstained_video.id, "interpretation")
+    assert not any(
+      edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
+      for edge in read_relations(abstained_video.id, include_in=False)
+    )
+  finally:
+    _reset_runtime_rows()
+
+
 @pytest.fixture
 def image_for_extraction(async_runner, semantic_content_assets):
   _reset_runtime_rows()
@@ -472,14 +721,14 @@ def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
     release = asyncio.Event()
     calls = 0
 
-    async def slow_chat(*args, **kwargs):
+    async def slow_ocr(_cls, *args, **kwargs):
       nonlocal calls
       calls += 1
       started.set()
       await release.wait()
-      return AssistantMessage(content=" ")
+      return OCRResult(text=" ")
 
-    monkeypatch.setattr(AIManager, "chat", slow_chat)
+    monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
     maintenance = asyncio.create_task(
       LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
     )
@@ -516,13 +765,13 @@ def test_peer_without_source_handler_leaves_extraction_for_another_peer(
     reads += 1
     return await read(*args, **kwargs)
 
-  async def extract(*args, **kwargs):
+  async def extract(_cls, *args, **kwargs):
     nonlocal calls
     calls += 1
-    return AssistantMessage(content="another peer transcribed this")
+    return OCRResult(text="another peer transcribed this")
 
   monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
-  monkeypatch.setattr(AIManager, "chat", extract)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
   with monkeypatch.context() as peer:
     if missing == "storage":
       peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
@@ -556,10 +805,10 @@ def test_legacy_writer_invalidates_shallow_projection(
       {"block": image.id},
     )
 
-  async def unexpected(*args, **kwargs):
+  async def unexpected(_cls, *args, **kwargs):
     pytest.fail("An older writer's completed projection cannot be used to start extraction")
 
-  monkeypatch.setattr(AIManager, "chat", unexpected)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(unexpected))
   async_runner.run(LexicalRetrievalManager.maintain())
   assert async_runner.run(LexicalRetrievalManager.retrieve_local("legacy image")).matches
 
@@ -569,12 +818,12 @@ def test_extraction_cannot_attach_stale_text_after_an_edit(
 ):
   image = image_for_extraction
 
-  async def edit_during_call(*args, **kwargs):
+  async def edit_during_call(_cls, *args, **kwargs):
     async with graph_uow() as uow:
       await uow.blocks.edit_block(image.id, "replacement", "core.text.v1", None)
-    return AssistantMessage(content="outdated transcript")
+    return OCRResult(text="outdated transcript")
 
-  monkeypatch.setattr(AIManager, "chat", edit_during_call)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(edit_during_call))
   async_runner.run(LexicalRetrievalManager.maintain())
   assert not _related(image.id, "text")
   async_runner.run(LexicalRetrievalManager.maintain())
@@ -586,10 +835,10 @@ def test_child_uses_next_batch_when_parent_exhausts_budget(
 ):
   image = image_for_extraction
 
-  async def extract(*args, **kwargs):
-    return AssistantMessage(content="bounded extraction")
+  async def extract(_cls, *args, **kwargs):
+    return OCRResult(text="bounded extraction")
 
-  monkeypatch.setattr(AIManager, "chat", extract)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
   batch = async_runner.run(
     LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
   )
@@ -613,7 +862,7 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
   calls = 0
   project = LexicalRetrievalManager._project
 
-  async def cancelled(*args, **kwargs):
+  async def cancelled(_cls, *args, **kwargs):
     nonlocal calls
     calls += 1
     raise asyncio.CancelledError
@@ -625,7 +874,7 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
         await LexicalRetrievalManager.maintain()
     return projection
 
-  monkeypatch.setattr(AIManager, "chat", cancelled)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(cancelled))
   monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(delay_auto_write))
   late = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
   assert late.indexed == 0 and late.deferred == 1

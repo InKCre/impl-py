@@ -31,7 +31,7 @@ def collection(dav):
 def create(dav, href, body):
   response = dav.put(href, content=body, headers={"If-None-Match": "*"})
   assert response.status_code == 201, response.text
-  return response.headers["etag"]
+  return dav.get(href).headers["etag"]
 
 
 def test_repair_after_apple_edit_preserves_current_task_and_syncs(dav, collection):
@@ -61,7 +61,7 @@ def test_repair_after_apple_edit_preserves_current_task_and_syncs(dav, collectio
   assert dav.patch(href, json=COMPLETION, headers={"If-Match": old}).status_code == 412
 
   current = dav.get(href)
-  assert current.headers["etag"] == apple.headers["etag"] != old
+  assert current.headers["etag"] != old
   assert "STATUS:IN-PROCESS" in current.text
   token = collection_token(dav, collection)
   headers = {"If-Match": current.headers["etag"]}

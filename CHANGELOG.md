@@ -4,6 +4,116 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.28.0 - 2026-12-21
+
+### Added
+
+- - Agent 运行时支持转向和追问、会话分支、上下文压缩以及可分页读取的持久化工具输出。
+- 视频媒体解释在 `focal_block.facts` 中显式提供抽样关键帧总数 `sampled_keyframe_count` 与 `ocr_status`（`extracted`、`partial`、`no_visible_text`、`unconfigured`、`failed`、`reused`），并在提示词中区分 OCR 抽样完成度与逐帧全片覆盖。
+
+### Fixed
+
+- 支持 `core.openai-responses.v1` 方言执行音频转写（`transcription`），并将 `ImageResolver` / `AudioResolver` 对齐至规范 `AIManager.ocr()` 与 `AIManager.transcribe()` 能力且支持 `refresh` 与 OCR 空文本哨兵过滤。
+- 自动媒体解读对明确弃权及永久远端/解码错误记录版本绑定暂缓标记（带并发删除/编辑保护），避免定时批次无限空转并支持 `retry_deferred` 重扫；同时为 `inkcre-cli` 增加 `organization interpret [--recompute]` 命令。
+
+
+## 0.27.1 - 2026-12-21
+
+### Fixed
+
+- Extension 管理请求在目标 Peer 无法执行时返回 503，响应无法确认时返回 502。请求到达目标 Peer 后，保留扩展管理返回的业务错误状态和说明。
+- 匿名读取公开引用时，支持提取主区内渲染的 Markdown 正文，例如公开拉取请求的开篇说明。
+- 视频关键帧按区域比较画面变化，能保留屏幕录制中的局部变化。近似重复画面仍会被抑制，OCR 与媒体解读沿用各自的帧数上限。
+
+
+## 0.27.0 - 2026-12-21
+
+### Added
+
+- Organization 可按归档集合的规则选择直达引用、补采原件，并为已取得的所选原件排队摘要。Python Host SDK 0.3.19 增加新归档块的整理任务入口。
+
+### Fixed
+
+- 媒体解读 Job 支持通过 `after_block` 和 `next_after_block` 逐批处理积压，即使前一批全部失败也能继续。远端 HTTP 失败诊断会区分 403 和 404，失败原因只记录状态码。
+
+
+## 0.26.0 - 2026-12-20
+
+### Added
+
+- Core 支持通过指定 AI 模型转写音频与识别图像文字，并支持草拟 Markdown。统一的媒体解读覆盖图片、音频与视频，提供自动 Job、显式 Job 和 Peer HTTP 入口。视频 Agent 通过通用 Resolver 分页读取字幕、转写与画面文字，通过图工具写入解读及修订关系。忠实文本和解读均可独立检索。OpenAI Responses 可用现有视觉模型进行文字识别。
+
+
+## 0.25.0 - 2026-12-20
+
+### Added
+
+- Python Host SDK 0.3.18 支持 Resolver 读出引用和 Source 补采指定原件。Organization 可以独立展开引用，或按正文版本生成单篇摘要。 (#344)
+
+### Removed
+
+- 移除数据库中的 AI 协议目录及其 Python ORM 模型。保留 Provider 协议标识、配置和模型关系，由各 Peer 的本地适配器校验配置。数据库升级后，回退旧 Core 需要恢复迁移前备份。 (#346)
+
+### Fixed
+
+- 官方 Demo 在数据库迁移版本相同且仅内置目录有差异时，会自动同步目录并复检，避免新增内置项阻塞后续发布。 (#345)
+
+
+## 0.24.0 - 2026-12-20
+
+### Added
+
+- Core Host 0.3.17 支持仅读取没有关联属性的集合成员指定字段，减少列表查询传输的图数据。
+
+### Fixed
+
+- 默认观测记录保留 CalDAV 正文缓存计数、同步令牌摘要和拒绝分类，便于对照慢查询与客户端重新获取清单的原因。
+
+
+## 0.23.0 - 2026-12-20
+
+### Added
+
+- 新增 OpenAI Responses 接入，支持配置推理强度、文本与图片输入，以及无服务端存储的多轮工具调用。
+
+
+## 0.22.0 - 2026-12-20
+
+### Removed
+
+- 移除块与 HTTP 接口顶层的 file_metadata 字段。Core Host 0.3.16 将原件的存储指针与文件属性合存于 content，读写层兼容原有指针。迁移会转存已有文件属性并移除独立列和来源索引。
+
+
+## 0.21.0 - 2026-12-20
+
+### Added
+
+- Core Host 0.3.15 支持在原件块上保存文件名、媒体类型、大小、时间和来源，词法检索可直接命中文件名。
+
+### Fixed
+
+- 官方 Demo 在发布前识别单线向前迁移，按需进入停机维护，成功后给本次恢复分支设置七天有效期。
+
+
+## 0.20.0 - 2026-12-19
+
+### Added
+
+- Core Host 0.3.14 在 PostgreSQL 内保留集合发布历史，供扩展在同一数据库的不同实例间比较成员变更。
+
+### Fixed
+
+- Core 定时刷新 Peer 时读取当前配置和能力声明的指纹，并在同一事务中同步变化与续租，减少常驻数据库流量。
+- 在元数据日志中保留 CalDAV 写入响应是否带有 ETag，便于区分客户端已获得版本与仍需取回版本的情况。
+
+
+## 0.19.1 - 2026-12-18
+
+### Fixed
+
+- 在元数据日志中保留 CalDAV 拒绝写入时的条件类别，便于区分缺少版本、版本不匹配和其他写入条件。
+
+
 ## 0.19.0 - 2026-12-15
 
 ### Added

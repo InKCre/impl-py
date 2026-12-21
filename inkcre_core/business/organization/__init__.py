@@ -1,3 +1,5 @@
+from inkcre_core.schemas.organization import MediaInterpretationRequest
+
 from .bootstrap import register_core_organization_behaviors
 from .contracts import (
   OrganizationAgentNotFoundError,
@@ -35,6 +37,13 @@ from .supersession import (
   SupersessionBehaviorResolver,
 )
 from .synthesis import SYNTHESIS_RELATION, SynthesisBehaviorResolver
+from .media_interpretation import (
+  MEDIA_INTERPRETATION_BEHAVIOR,
+  MEDIA_INTERPRETATION_CAPABILITY,
+  MEDIA_INTERPRETATION_CONFIG_KEY,
+  MEDIA_INTERPRETATION_CONFIG_SCHEMA,
+  MediaInterpretationBehaviorResolver,
+)
 from .tools import (
   ANCHOR_EXISTING_REFERENT_TOOL,
   CREATE_SYNTHESIS_TOOL,
@@ -86,5 +95,11 @@ __all__ = [
   "SupersessionBehaviorResolver",
   "SynthesisBehaviorResolver",
   "RefinementBehaviorResolver",
+  "MEDIA_INTERPRETATION_BEHAVIOR",
+  "MEDIA_INTERPRETATION_CAPABILITY",
+  "MEDIA_INTERPRETATION_CONFIG_KEY",
+  "MEDIA_INTERPRETATION_CONFIG_SCHEMA",
+  "MediaInterpretationBehaviorResolver",
+  "MediaInterpretationRequest",
   "register_core_organization_behaviors",
 ]

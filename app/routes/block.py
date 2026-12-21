@@ -49,7 +49,7 @@ async def edit_block(
   try:
     with database_write():
       updated = await BlockService.edit_block(
-        block_id, **body.model_dump(exclude_unset=True)
+        block_id, **{field: getattr(body, field) for field in body.model_fields_set}
       )
   except ValueError:
     raise fastapi.HTTPException(

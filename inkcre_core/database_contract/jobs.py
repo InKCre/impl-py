@@ -1,6 +1,7 @@
 """Built-in Job inputs and catalog facts. Importing them never registers executors."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 import pydantic
 
@@ -68,6 +69,22 @@ class EmbeddingMaintenanceJobParameters(pydantic.BaseModel):
 class MediaInterpretationJobParameters(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
+  after_block: int | None = pydantic.Field(
+    default=None,
+    ge=0,
+    le=2147483647,
+    description="Scan missing media by Block ID, starting strictly after this ID.",
+    exclude_if=lambda value: value is None,
+  )
+  retry_deferred: bool = pydantic.Field(
+    default=False,
+    description=(
+      "Include media previously deferred after abstention, unavailable input, or "
+      "permanent media errors."
+    ),
+    exclude_if=lambda value: not value,
+  )
+
 
 class RuminationRequest(pydantic.BaseModel):
   """Explicit request to reconsider one focal Block."""
@@ -77,10 +94,60 @@ class RuminationRequest(pydantic.BaseModel):
   block: int
 
 
+class MediaInterpretationRequest(pydantic.BaseModel):
+  """Interpret one media Block, optionally revising an existing interpretation."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: int
+  recompute: bool = False
+
+
 class AutomaticOrganizationJobParameters(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   max_seeds: int = pydantic.Field(default=10, ge=3, le=100)
+
+
+class ReferenceExpansionParameters(pydantic.BaseModel):
+  """Discover direct references or collect a selection of them."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: pydantic.PositiveInt
+  action: Literal["discover", "collect"] = "discover"
+  urls: list[str] | None = pydantic.Field(default=None, min_length=1)
+  source: pydantic.PositiveInt | None = pydantic.Field(
+    default=None, description="Explicit destination Source for missing originals."
+  )
+  automatic_collection: pydantic.PositiveInt | None = None
+
+  @pydantic.model_validator(mode="after")
+  def validate_selection(self):
+    if self.automatic_collection is not None and (
+      self.action != "collect" or self.urls is not None or self.source is not None
+    ):
+      raise ValueError("Automatic selection uses the collection rule")
+    return self
+
+
+class SummarizeBlock(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  block: pydantic.PositiveInt
+  model: pydantic.PositiveInt
+
+
+class SummarizeReferences(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  references_of: pydantic.PositiveInt
+  model: pydantic.PositiveInt
+  urls: list[str] | None = pydantic.Field(default=None, min_length=1)
+
+
+class MaterialSummaryParameters(pydantic.RootModel[SummarizeBlock | SummarizeReferences]):
+  """Summarize a Block or the distinct originals already linked from a Block."""
 
 
 class AgentQueryJobParameters(pydantic.BaseModel):
@@ -194,6 +261,24 @@ DUPLICATE_ASSERTION = JobDefinition(
   AutomaticOrganizationJobParameters,
   1800,
 )
+REFERENCE_EXPANSION = JobDefinition(
+  "core.organization.expand-references.v1",
+  "Discover direct references or collect selected originals of a Block.",
+  ReferenceExpansionParameters,
+  1800,
+)
+MATERIAL_SUMMARY = JobDefinition(
+  "core.organization.summarize.v1",
+  "Summarize existing material independently of collection.",
+  MaterialSummaryParameters,
+  1800,
+)
+EXPLICIT_MEDIA_INTERPRETATION = JobDefinition(
+  "core.organization.media_interpretation.explicit.v1",
+  "Interpret one explicitly selected media Block, with optional recomputation.",
+  MediaInterpretationRequest,
+  1800,
+)
 AGENT_QUERY = JobDefinition(
   "core.sink.agent-query.v1",
   "Answer one information need through an enabled Agent Query Sink.",
@@ -218,5 +303,8 @@ BUILTINS = (
   SYNTHESIS,
   REFERENT_ANCHORING,
   DUPLICATE_ASSERTION,
+  REFERENCE_EXPANSION,
+  MATERIAL_SUMMARY,
+  EXPLICIT_MEDIA_INTERPRETATION,
   AGENT_QUERY,
 )

@@ -22,6 +22,7 @@ from inkcre_core.schemas.ai import (
   AssistantMessage,
   ChatCapability,
   NamedToolChoice,
+  SystemMessage,
   TextContentPart,
   UserMessage,
 )
@@ -72,7 +73,6 @@ def _cleanup(provider_id: int | None) -> None:
 
 
 def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, async_runner):
-  async_runner.run(AIManager.sync_dialects_async())
   provider_id: int | None = None
   try:
     with TestSession() as db:
@@ -94,6 +94,7 @@ def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, asy
             input_modalities=["text"],
             output_modalities=["text"],
             features=["tool_calling"],
+            context_window_tokens=2_048,
           ),
         ),
       )
@@ -139,8 +140,12 @@ def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, asy
         agent_id,
         UserMessage(content=(TextContentPart(text="initial input"),)),
       )
+      assert thread.context_window_tokens == 2_048
+      persisted = await _IntegrationAgentManager._persistence.read(thread.id)
+      assert persisted.context_window_tokens == 2_048
       assert thread.current_turn is not None
       assert await thread.current_turn == TurnTermination.COMPLETED
+      assert isinstance(thread.messages[0], SystemMessage)
       assert thread.messages[0].content == "Original system prompt"
       assert [message.type for message in thread.messages] == [
         "system",

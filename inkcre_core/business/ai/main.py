@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import pydantic
 from opentelemetry.trace import SpanKind
 
-from inkcre_core.database_contract.profile import BUILTIN_AI_DIALECTS_BY_ID
 from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.persistence.ai.uow import ai_uow
 from inkcre_core.schemas.ai import (
@@ -18,8 +17,12 @@ from inkcre_core.schemas.ai import (
   AIProviderModel,
   AssistantMessage,
   FunctionTool,
+  ImageContentPart,
   Message,
+  OCRResult,
+  AudioContentPart,
   ToolChoice,
+  TranscriptionResult,
   validate_message_history,
 )
 from inkcre_core.schemas.info_base.main import Vector
@@ -41,7 +44,6 @@ from .contracts import (
 )
 from .telemetry import model_attributes
 
-ConfigModelT = typing.TypeVar("ConfigModelT", bound=pydantic.BaseModel)
 AdapterT = typing.TypeVar("AdapterT", bound=type[AIDialectAdapter])
 
 
@@ -50,7 +52,6 @@ class _DialectRegistration:
   adapter: AIDialectAdapter
   adapter_type: type[AIDialectAdapter]
   config_model: type[pydantic.BaseModel]
-  description: str
 
 
 @dataclass(frozen=True)
@@ -84,19 +85,14 @@ class AIManager:
     cls,
     dialect_id: AIDialectID,
     *,
-    description: str,
-    config_model: type[ConfigModelT],
+    config_model: type[pydantic.BaseModel],
   ) -> typing.Callable[[AdapterT], AdapterT]:
     """Bind one adapter class to an exact ID and return it unchanged."""
 
     def decorator(adapter_type: AdapterT) -> AdapterT:
       existing = cls._DIALECTS.get(dialect_id)
       if existing is not None:
-        if (
-          existing.adapter_type is adapter_type
-          and existing.config_model is config_model
-          and existing.description == description
-        ):
+        if existing.adapter_type is adapter_type and existing.config_model is config_model:
           return adapter_type
         raise DuplicateAIDialectRegistrationError(
           f"AI dialect {dialect_id!r} is already registered by "
@@ -106,30 +102,10 @@ class AIManager:
         adapter=adapter_type(),
         adapter_type=adapter_type,
         config_model=config_model,
-        description=description,
       )
       return adapter_type
 
     return decorator
-
-  @classmethod
-  async def sync_dialects_async(cls) -> None:
-    records = []
-    for dialect_id, registration in cls._DIALECTS.items():
-      builtin = BUILTIN_AI_DIALECTS_BY_ID.get(dialect_id)
-      records.append(
-        {
-          "id": dialect_id,
-          "description": builtin.description
-          if builtin is not None
-          else registration.description,
-          "config_schema": builtin.config_schema
-          if builtin is not None
-          else registration.config_model.model_json_schema(),
-        }
-      )
-    async with ai_uow() as models:
-      await models.sync_dialects(records)
 
   @classmethod
   def _registration(cls, dialect_id: AIDialectID) -> _DialectRegistration:
@@ -199,6 +175,17 @@ class AIManager:
     ):
       raise AICapabilityUnavailableError(
         f"AI model {model.id} {capability.type!r} does not support {input_!r} -> {output!r}"
+      )
+
+  @classmethod
+  def _require_text_output(
+    cls, target: _ExecutionTarget, capability: AIModelCapability, input_: str
+  ) -> None:
+    cls._require_modalities(target.model, capability, input_=input_, output="text")
+    if not target.adapter.supports_input_modality(capability.type, input_):
+      raise AIInputUnavailableError(
+        f"AI dialect {target.provider.dialect!r} cannot convey "
+        f"{capability.type} modality {input_!r}"
       )
 
   @classmethod
@@ -336,17 +323,7 @@ class AIManager:
         for part in message.content
       }
       for modality in sorted(input_modalities):
-        cls._require_modalities(
-          target.model,
-          capability,
-          input_=modality,
-          output="text",
-        )
-        if not target.adapter.supports_input_modality("chat", modality):
-          raise AIInputUnavailableError(
-            f"AI dialect {target.provider.dialect!r} cannot convey "
-            f"chat modality {modality!r}"
-          )
+        cls._require_text_output(target, capability, modality)
 
       tool_ids = tuple(tool.id for tool in tools)
       if len(tool_ids) != len(set(tool_ids)):
@@ -373,4 +350,71 @@ class AIManager:
         history,
         tuple(tools),
         tool_choice,
+      )
+
+  @classmethod
+  async def transcribe(
+    cls,
+    model: AIModelID,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    """Recognize speech through the exact configured model."""
+    with operation(
+      "ai.transcribe",
+      kind=SpanKind.CLIENT,
+      attributes={
+        "gen_ai.operation.name": "transcription",
+        "inkcre.ai.model.id": model,
+        "inkcre.ai.usage.input.source": "unavailable",
+        "inkcre.ai.usage.output.source": "unavailable",
+      },
+    ) as observation:
+      if not isinstance(audio, AudioContentPart):
+        raise AIInputUnavailableError("Transcription requires an AudioContentPart")
+      target = await cls._load_target_async(model)
+      observation.span.set_attributes(
+        model_attributes(
+          target.model.native_model_id, target.provider.dialect, target.model.provider
+        )
+      )
+      capability = cls._capability(target.model, "transcription")
+      cls._require_text_output(target, capability, "audio")
+      return await target.adapter.transcribe(
+        target.config, target.model.native_model_id, audio, language=language, prompt=prompt
+      )
+
+  @classmethod
+  async def ocr(
+    cls,
+    model: AIModelID,
+    image: ImageContentPart,
+    *,
+    prompt: str | None = None,
+  ) -> OCRResult:
+    """Recognize visible text through the exact configured model."""
+    with operation(
+      "ai.ocr",
+      kind=SpanKind.CLIENT,
+      attributes={
+        "gen_ai.operation.name": "ocr",
+        "inkcre.ai.model.id": model,
+        "inkcre.ai.usage.input.source": "unavailable",
+        "inkcre.ai.usage.output.source": "unavailable",
+      },
+    ) as observation:
+      if not isinstance(image, ImageContentPart):
+        raise AIInputUnavailableError("OCR requires an ImageContentPart")
+      target = await cls._load_target_async(model)
+      observation.span.set_attributes(
+        model_attributes(
+          target.model.native_model_id, target.provider.dialect, target.model.provider
+        )
+      )
+      capability = cls._capability(target.model, "ocr")
+      cls._require_text_output(target, capability, "image")
+      return await target.adapter.ocr(
+        target.config, target.model.native_model_id, image, prompt=prompt
       )

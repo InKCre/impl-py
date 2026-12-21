@@ -1,6 +1,8 @@
 """Real PostgreSQL proof for flat GraphForm submission semantics."""
 
 import asyncio
+import datetime
+import json
 import uuid
 
 import pytest
@@ -17,7 +19,7 @@ from inkcre_core.business.info_base.commands import (
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.info_base.main import (
   GraphBlockForm,
   GraphForm,
@@ -235,19 +237,83 @@ def test_blob_graph_transaction_and_hydration(async_runner):
     await StorageManager.setup_builtin_storages_async()
     storage = await StorageManager.get_storage_async(-4)
     assert isinstance(storage, WritableStorage)
-    persisted_id = None
+    origin = f"test/{uuid.uuid4().hex}"
+    metadata = FileMetadata(
+      filename="original.bin",
+      created_at=datetime.datetime(2026, 12, 19, tzinfo=datetime.UTC),
+      origin=origin,
+    )
+    created_ids: list[int] = []
     pointer = None
     try:
       async with graph_uow() as uow:
         pointer = await storage.create_content(b"transactional bytes", uow.storage)
+        content = metadata.wrap(pointer)
         block = await uow.blocks.create(
-          BlockForm(storage=-4, resolver="core.file.v1", content=pointer)
+          BlockForm(storage=-4, resolver="core.file.v1", content=content)
         )
+        assert block.id is not None
         persisted_id = block.id
-      assert persisted_id is not None
+        created_ids.append(persisted_id)
+        for storage_id, decoy in (
+          (None, content),
+          (-4, "bare pointer"),
+          (-4, '{"pointer":'),
+          (
+            -4,
+            json.dumps(
+              {"pointer": pointer, "file_metadata": {"origin": origin, "size": -1}}
+            ),
+          ),
+        ):
+          block = await uow.blocks.create(
+            BlockForm(storage=storage_id, resolver="core.file.v1", content=decoy)
+          )
+          assert block.id is not None
+          created_ids.append(block.id)
+        collection = await uow.blocks.create(
+          BlockForm(resolver="core.text.v1", content="collection")
+        )
+        assert collection.id is not None
+        collection_id = collection.id
+        created_ids.append(collection_id)
+        await uow.relations.create(collection_id, persisted_id, "member")
+
       loaded = await BlockService.get(persisted_id)
       assert loaded is not None
+      assert loaded.file_metadata == metadata
+      assert (loaded.storage, loaded.content, loaded.storage_pointer) == (
+        -4,
+        content,
+        pointer,
+      )
       assert await loaded.get_hydrated_content() == b"transactional bytes"
+      async with graph_uow() as uow:
+        assert [block.id for block in await uow.blocks.get_by_file_origin(origin)] == [
+          persisted_id
+        ]
+        assert await uow.blocks.get_by_file_origin(f"{origin}/other") == ()
+
+        projection = {
+          "membership": "member",
+          "property_prefix": "property/",
+          "projected_resolvers": (),
+        }
+        before = await uow.relations.publication_digests([collection_id], **projection)
+        assert await storage.update_content(pointer, b"replacement bytes", uow.storage)
+        after = await uow.relations.publication_digests([collection_id], **projection)
+        assert before.keys() == after.keys() == {collection_id}
+        assert before != after
+      assert await loaded.get_hydrated_content(refresh=True) == b"replacement bytes"
+
+      assert (
+        await BlockService.edit_block(persisted_id, resolver="core.file.v1")
+      ).file_metadata == metadata
+      cleared = await BlockService.edit_block(persisted_id, content=pointer)
+      assert cleared.file_metadata is None
+      assert await cleared.get_hydrated_content() == b"replacement bytes"
+      async with graph_uow() as uow:
+        assert await uow.blocks.get_by_file_origin(origin) == ()
 
       rolled_back_pointer = None
       with pytest.raises(RuntimeError, match="abort graph"):
@@ -261,8 +327,8 @@ def test_blob_graph_transaction_and_hydration(async_runner):
         assert db.get(StorageBlobModel, blob_id) is None
     finally:
       async with graph_uow() as uow:
-        if persisted_id is not None:
-          await uow.blocks.delete(persisted_id)
+        for block_id in reversed(created_ids):
+          await uow.blocks.delete(block_id)
         if pointer is not None:
           await storage.delete_content(pointer, uow.storage)
 
@@ -313,13 +379,20 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
             "/blocks", json={"resolver": "core.text.v1", "content": content}
           )
           assert response.status_code == 201
+          assert "file_metadata" not in response.json()
           ids.append(response.json()["id"])
         relation = await client.post(
           "/relations", json={"from_": ids[0], "to_": ids[1], "content": "next"}
         )
         assert relation.status_code == 200
-        patched = await client.patch(f"/blocks/{ids[0]}", json={"content": "updated"})
+        metadata = {"filename": "note.txt", "created_at": "2026-12-19T00:00:00Z"}
+        rejected = await client.patch(f"/blocks/{ids[0]}", json={"file_metadata": metadata})
+        assert rejected.status_code == 422
+        content = FileMetadata.model_validate(metadata).wrap("updated")
+        patched = await client.patch(f"/blocks/{ids[0]}", json={"content": content})
         assert patched.status_code == 200
+        assert patched.json()["content"] == content
+        assert "file_metadata" not in patched.json()
         response = await client.post(
           "/entities/get",
           json={
@@ -328,7 +401,11 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(async_runner)
           },
         )
         assert response.status_code == 200
-        assert response.json()[0]["hydrated_content"] == "updated"
+        assert response.json()[0]["hydrated_content"] == content
+        assert "file_metadata" not in response.json()[0]
+        cleared = await client.patch(f"/blocks/{ids[0]}", json={"content": "plain text"})
+        assert cleared.status_code == 200
+        assert cleared.json()["content"] == "plain text"
       finally:
         for block_id in ids:
           response = await client.delete(f"/blocks/{block_id}")

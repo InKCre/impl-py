@@ -19,7 +19,6 @@ from .constants import (
   PROTOCOL_SCHEMA,
 )
 from .profile import (
-  BUILTIN_AI_DIALECTS,
   BUILTIN_JOB_TYPES,
   BUILTIN_STORAGES,
   BUILTIN_STORAGE_TYPES,
@@ -147,7 +146,9 @@ def _acl_rows(cursor) -> dict[tuple[str, str], set[str]]:
   return rows
 
 
-def _relation_acl_rows(cursor, relation_kind: str) -> dict[tuple[str, str], set[str]]:
+def _relation_acl_rows(
+  cursor, relation_kind: str, schema: str = PROTOCOL_SCHEMA
+) -> dict[tuple[str, str], set[str]]:
   cursor.execute(
     """
     SELECT
@@ -172,7 +173,7 @@ def _relation_acl_rows(cursor, relation_kind: str) -> dict[tuple[str, str], set[
     WHERE namespace.nspname = %s
       AND class.relkind = %s
     """,
-    (PROTOCOL_SCHEMA, relation_kind),
+    (schema, relation_kind),
   )
   return _acl_rows(cursor)
 
@@ -360,6 +361,19 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   for function_name in ("check_jwt", "update_updated_at_column", "memo_v1_key"):
     check_acl("internal_function", internal_functions, function_name, {"EXECUTE"})
 
+  internal_tables = _relation_acl_rows(cursor, "r", INTERNAL_SCHEMA)
+  history_table = "publication_snapshots"
+  if internal_tables.get((history_table, CORE_RUNTIME_ROLE)) != {
+    "SELECT",
+    "INSERT",
+    "DELETE",
+    "TRUNCATE",
+  }:
+    problems.append(f"internal_table_acl:{history_table}:{CORE_RUNTIME_ROLE}")
+  for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
+    if internal_tables.get((history_table, denied)):
+      problems.append(f"internal_table_acl:{history_table}:{denied}")
+
   cursor.execute(
     """
     SELECT
@@ -431,13 +445,6 @@ def _catalog_component(cursor) -> dict[str, Any]:
       label = "storage" if table == "storages" else table
       problems.append(f"{label}:{identity}")
 
-  for dialect in BUILTIN_AI_DIALECTS:
-    check(
-      "ai_dialects",
-      dialect.id,
-      description=dialect.description,
-      config_schema=dialect.config_schema,
-    )
   for kind in BUILTIN_STORAGE_TYPES:
     check(
       "storage_types",

@@ -24,33 +24,13 @@ class AICapabilitiesType(sqlalchemy.TypeDecorator):
   def process_bind_param(self, value, dialect):
     del dialect
     return [
-      capability.model_dump(mode="json") for capability in normalize_capabilities(value)
+      capability.model_dump(mode="json", exclude_none=True)
+      for capability in normalize_capabilities(value)
     ]
 
   def process_result_value(self, value, dialect):
     del dialect
     return CAPABILITIES_ADAPTER.validate_python(value or ())
-
-
-class AIDialectModel(sqlmodel.SQLModel, table=True):
-  """One exact shared AI wire/config dialect contract."""
-
-  __tablename__ = "ai_dialects"  # type: ignore
-
-  id: AIDialectID = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True)
-  )
-  description: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  config_schema: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
 
 
 class AIProviderModel(sqlmodel.SQLModel, table=True):
@@ -68,11 +48,7 @@ class AIProviderModel(sqlmodel.SQLModel, table=True):
   )
   name: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False))
   dialect: AIDialectID = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Text,
-      sqlalchemy.ForeignKey("ai_dialects.id", onupdate="CASCADE", ondelete="RESTRICT"),
-      nullable=False,
-    )
+    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
   )
   config: dict[str, typing.Any] = sqlmodel.Field(
     default_factory=dict,

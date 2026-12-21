@@ -14,6 +14,10 @@ from app.business.info_base.storage.postgresql import PostgreSQLBinaryStorage
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
+from inkcre_core.persistence.info_base.repository import (
+  PublicationFeed,
+  PublicationRevision,
+)
 from inkcre_core.schemas.info_base.query import BlockQueryFilters, ResolverEquality
 from .codec import PropertyValue, compose, extract, resource_uid
 from .read_cache import DAVText, DAVTextCache
@@ -37,6 +41,15 @@ from .schema import (
 COLLECTION_RESOLVERS = (COLLECTION, LEGACY_COLLECTION)
 LEGACY_RESOURCES = (LEGACY_CALENDAR, LEGACY_CONTACT)
 RESOURCE_RESOLVERS = (CALENDAR, CONTACT, *LEGACY_RESOURCES)
+SYNC_PREFIX = "https://inkcre.dev/caldav/sync/v2/"
+SYNC_FEED = PublicationFeed(
+  name=SYNC_PREFIX,
+  membership=MEMBER,
+  property_prefix=PROPERTY_PREFIX,
+  projected_resolvers=(CALENDAR, CONTACT),
+  ignored_content_keys=("nextcloud",),
+  member_field=(RESOURCE_RESOLVERS, "href"),
+)
 
 
 @dataclass
@@ -59,6 +72,18 @@ def _reference_counts(properties: Iterable[PropertyValue]):
   )
 
 
+def _collection_fingerprint(collection: Collection, digest: str) -> str:
+  content = collection.content
+  payload = (collection.block_id, content.path, content.props, digest)
+  encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+  return sha256(encoded).hexdigest()
+
+
+def _publication_revision(collection: Collection, revision: str) -> PublicationRevision:
+  scope = sha256(collection.content.path.encode()).hexdigest()
+  return PublicationRevision(scope, revision)
+
+
 def resource_text(block: BlockModel) -> str:
   if block.resolver in LEGACY_RESOURCES:
     return ResourceContent.model_validate_json(block.content).text
@@ -74,10 +99,10 @@ async def semantic_value(block: BlockModel, uow: GraphUnitOfWork, *, lock=False)
     return block.content
   storage = StorageManager.from_record(await uow.storage.get(block.storage))
   if isinstance(storage, PostgreSQLBinaryStorage):
-    return await storage.read_content(block.content, uow.storage, lock=lock)
+    return await storage.read_content(block.storage_pointer, uow.storage, lock=lock)
   if not isinstance(storage, WritableStorage):
     raise ValueError("DAV embedded properties require writable storage")
-  return await storage.read_content(block.content, uow.storage)
+  return await storage.read_content(block.storage_pointer, uow.storage)
 
 
 class DAVGraph:
@@ -105,6 +130,7 @@ class DAVGraph:
     self._known_paths: set[str] = set()
     self._complete_members: set[int] = set()
     self._publication_digests: dict[int, str] = {}
+    self._checked_publications: set[int] = set()
     self._member_updates: dict[int, datetime | None] = {}
     self._owners: dict[int, int] = {}
     self._put_path: str | None = None
@@ -235,14 +261,16 @@ class DAVGraph:
 
   async def read_item_texts(
     self, collection: Collection, cache: DAVTextCache
-  ) -> list[tuple[str, datetime, DAVText]]:
+  ) -> tuple[list[tuple[str, datetime, DAVText]], int | None]:
+    """Return the rows and cache hits, or None if no cache lookup was needed."""
     block_id = collection.block_id
     assert block_id is not None
     if block_id in self._complete_members:
-      return [
+      rows = [
         (href, resource.modified, DAVText(resource.content.text))
         for href, resource in sorted(collection.items.items())
       ]
+      return rows, None
     resolvers = (
       (CONTACT, LEGACY_CONTACT)
       if collection.content.props.get("tag") == "VADDRESSBOOK"
@@ -269,18 +297,33 @@ class DAVGraph:
         bodies[href] = body
 
     missing = revisions.keys() - bodies.keys()
+    # Only project the whole collection on a cold read. Sparse misses should
+    # still load just the changed members, even in a very large collection.
+    inline = {}
+    if missing and not bodies and CALENDAR in resolvers:
+      inline = {
+        href: text
+        for href, text in await self.uow.relations.inline_publication_values(
+          block_id, feed=SYNC_FEED, resolver=CALENDAR, field="remainder"
+        )
+        if text.startswith("BEGIN:VCALENDAR\r\n")
+      }
+    full = missing - inline.keys()
     await self.get_items(
       (collection,),
-      None if missing and len(missing) == len(revisions) else tuple(missing),
+      None if full and len(full) == len(revisions) else tuple(full),
     )
     for href in missing:
       _, revision = revisions[href]
-      body = DAVText(collection.items[href].content.text)
+      body = DAVText(
+        inline[href] if href in inline else collection.items[href].content.text
+      )
       bodies[href] = body
       if revision is not None:
         cache.remember(revision, body)
     self._member_updates[block_id] = max((row[1] for row in members), default=None)
-    return [(href, revisions[href][0], bodies[href]) for href in sorted(bodies)]
+    rows = [(href, revisions[href][0], bodies[href]) for href in sorted(bodies)]
+    return rows, len(rows) - len(missing)
 
   async def _load_resources(self, objects: Iterable[BlockModel], *, lock: bool) -> None:
     roots = {}
@@ -407,27 +450,36 @@ class DAVGraph:
           ignored_content_keys=("nextcloud",),
         )
       )
-    content = collection.content
-    payload = (block_id, content.path, content.props, digests[block_id])
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return sha256(encoded).hexdigest()
+    return _collection_fingerprint(collection, digests[block_id])
 
-  async def member_fingerprints(self, collection: Collection) -> dict[str, bytes]:
-    assert collection.block_id is not None
-    rows = await self.uow.relations.publication_member_digests(
-      collection.block_id,
-      membership=MEMBER,
-      property_prefix=PROPERTY_PREFIX,
-      projected_resolvers=(CALENDAR, CONTACT),
-      ignored_content_keys=("nextcloud",),
-      member_field=(RESOURCE_RESOLVERS, "href"),
+  async def sync_publication(
+    self, collection: Collection, revision: str, previous_revision: str | None
+  ) -> tuple[str, ...]:
+    block_id = collection.block_id
+    assert block_id is not None
+    if previous_revision is None:
+      if block_id not in self._checked_publications:
+        siblings = self._sibling_ids(collection, self._checked_publications)
+        # Depth-1 discovery already fingerprints sibling collections as a batch.
+        revisions = {
+          cid: _publication_revision(
+            candidate,
+            _collection_fingerprint(candidate, self._publication_digests[cid]),
+          )
+          for candidate in self.collections.values()
+          if (cid := candidate.block_id) is not None
+          and cid in siblings
+          and cid in self._publication_digests
+        }
+        await self.uow.relations.retain_publications(SYNC_FEED, revisions)
+        self._checked_publications.update(revisions)
+      return ()
+    return await self.uow.relations.sync_publication(
+      block_id,
+      feed=SYNC_FEED,
+      current_revision=_publication_revision(collection, revision),
+      previous_revision=previous_revision,
     )
-    fingerprints = {}
-    for href, digest in rows:
-      if href is None or href in fingerprints:
-        raise RuntimeError("DAV published resources must have one member per href")
-      fingerprints[href] = digest
-    return fingerprints
 
   async def save(self) -> None:
     if self.put_resource is not None:

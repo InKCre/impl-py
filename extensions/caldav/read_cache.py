@@ -12,15 +12,15 @@ class DAVText:
   component_name: str | None = None
 
 
-class ReadCache[K, V: (DAVText, dict[str, bytes])]:
+class DAVTextCache:
   def __init__(self, *, max_bytes: int, max_entries: int):
     self._lock = Lock()
-    self._entries: OrderedDict[K, tuple[V, int]] = OrderedDict()
+    self._entries: OrderedDict[str, tuple[DAVText, int]] = OrderedDict()
     self._size = 0
     self.max_bytes = max_bytes
     self.max_entries = max_entries
 
-  def get(self, key: K) -> V | None:
+  def get(self, key: str) -> DAVText | None:
     with self._lock:
       entry = self._entries.get(key)
       if entry is None:
@@ -28,13 +28,10 @@ class ReadCache[K, V: (DAVText, dict[str, bytes])]:
       self._entries.move_to_end(key)
       return entry[0]
 
-  def remember(self, key: K, value: V) -> None:
+  def remember(self, key: str, value: DAVText) -> None:
     size = getsizeof(key) + getsizeof(value)
-    if isinstance(value, DAVText):
-      # Only fixed component names are remembered after the first parse.
-      size += getsizeof(value.text) + 64
-    else:
-      size += sum(getsizeof(href) + getsizeof(digest) for href, digest in value.items())
+    # Only fixed component names are remembered after the first parse.
+    size += getsizeof(value.text) + 64
     if size > self.max_bytes:
       return
     with self._lock:
@@ -46,7 +43,3 @@ class ReadCache[K, V: (DAVText, dict[str, bytes])]:
       while self._size > self.max_bytes or len(self._entries) > self.max_entries:
         _, (_, evicted_size) = self._entries.popitem(last=False)
         self._size -= evicted_size
-
-
-type DAVTextCache = ReadCache[str, DAVText]
-type SyncHistory = ReadCache[tuple[int, str, str], dict[str, bytes]]

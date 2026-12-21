@@ -1,17 +1,22 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 import json
 import os
+import subprocess
 import sys
 
 import fastapi
 import httpx
+from mcp.client import Client
 import pytest
 from sqlalchemy import create_engine, delete
 from sqlmodel import Session, col
 
+from app.business.sink.mcp import MCPSink
 from app.routes.retrieval import ROUTER
+from inkcre_core.auth import create_peer_jwt
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.graph_retrieval import (
@@ -40,6 +45,7 @@ from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.retrieval_session import RetrievalSession
+from inkcre_core.schemas.sink import SinkModel
 from tests.database import TestSession, seed_blocks, seed_relation
 
 pytestmark = pytest.mark.database
@@ -76,9 +82,8 @@ def graph_fixture(async_runner, monkeypatch):
 
 
 @pytest.fixture
-def models(async_runner, monkeypatch, graph_fixture):
+def models(monkeypatch, graph_fixture):
   source, _, _, _ = graph_fixture
-  async_runner.run(AIManager.sync_dialects_async())
   with TestSession() as db, db.begin():
     provider = AIProviderModel(
       name="Monty samples",
@@ -127,19 +132,13 @@ def models(async_runner, monkeypatch, graph_fixture):
       )
     )
 
-  async def decision_model():
-    return model_id
-
   monkeypatch.setattr(
     SemanticRetrievalManager, "_configured_profile_id", classmethod(configured)
   )
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
   monkeypatch.setattr(AIManager, "chat", chat)
-  monkeypatch.setattr(
-    "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
-  )
   try:
-    yield
+    yield model_id
   finally:
     with TestSession() as db, db.begin():
       db.connection().execute(
@@ -154,9 +153,15 @@ def models(async_runner, monkeypatch, graph_fixture):
       )
 
 
-def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models):
+def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, monkeypatch):
   from inkcre_core.business.retrieval_program import close_retrieval_pool
 
+  async def decision_model():
+    return models
+
+  monkeypatch.setattr(
+    "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
+  )
   source, dest, memo, _ = graph_fixture
   app = fastapi.FastAPI()
   app.include_router(ROUTER)
@@ -202,12 +207,38 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models):
         assert second["items"][0]["entity"] == f"block:{source}"
         assert second["session"] != first["session"]
 
+        projection = await client.post(
+          "/retrieval/programs",
+          json={
+            "script": (
+              'candidates = fetch(lexical("迁移"))\n'
+              'idx = project(candidates, lambda hit: hit.title, "semantic")\n1'
+            )
+          },
+        )
+        assert projection.status_code == 200, projection.text
+        projection_session = projection.json()["session"]
+        sessions.append(UUID(projection_session))
+        with Session(owner_engine) as db:
+          stored = db.get(RetrievalSession, sessions[-1])
+          assert stored is not None
+          assert len(stored.projection_data) > 2
+          assert len(stored.snapshot) < 2 * 1024 * 1024
+        await close_retrieval_pool()
+        resumed = await client.post(
+          "/retrieval/programs",
+          json={"script": 'idx.search("迁移").top(1)', "session": projection_session},
+        )
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["items"][0]["entity"] == f"block:{source}"
+        sessions.append(UUID(resumed.json()["session"]))
+
         for field, value in [
           ("version", "incompatible"),
           ("expires_at", datetime.now(timezone.utc) - timedelta(seconds=1)),
         ]:
           with Session(owner_engine) as db, db.begin():
-            row = db.get(RetrievalSession, sessions[-1])
+            row = db.get(RetrievalSession, UUID(second["session"]))
             original = getattr(row, field)
             setattr(row, field, value)
           expired = await client.post(
@@ -219,7 +250,7 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models):
             "message": "会话已过期，请重新开始",
           }
           with Session(owner_engine) as db, db.begin():
-            row = db.get(RetrievalSession, sessions[-1])
+            row = db.get(RetrievalSession, UUID(second["session"]))
             setattr(row, field, original)
     finally:
       await close_retrieval_pool()
@@ -232,9 +263,48 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models):
   async_runner.run(run())
 
 
-def test_foundations_with_program_import_disabled(async_runner, graph_fixture, monkeypatch):
+def test_foundations_with_program_import_disabled():
+  subprocess.run(  # noqa: S603
+    [
+      sys.executable,
+      "-c",
+      """
+import importlib.abc
+import sys
+
+blocked = "inkcre_core.business.retrieval_program"
+def is_program(name):
+    return name == blocked or name.startswith(blocked + ".")
+
+assert not any(map(is_program, sys.modules))
+attempted = []
+class ForbidProgram(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if is_program(fullname):
+            attempted.append(fullname)
+            raise ImportError(f"Unexpected Program import: {fullname}")
+
+sys.meta_path.insert(0, ForbidProgram())
+import pytest
+code = pytest.main([
+    "-q", "-o", "python_functions=program_independent_journey", sys.argv[1],
+])
+assert not attempted, attempted
+assert not any(map(is_program, sys.modules))
+raise SystemExit(code)
+""",
+      f"{Path(__file__).resolve()}::program_independent_journey",
+    ],
+    check=True,
+    timeout=60,
+  )
+
+
+def program_independent_journey(async_runner, graph_fixture, models, monkeypatch):
+  import run as web
+
+  monkeypatch.setattr(web, "RUNTIME_STATUS", SimpleNamespace(ready=True))
   source, target, _, relation = graph_fixture
-  monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
 
   async def configured():
     return 1
@@ -277,11 +347,15 @@ def test_foundations_with_program_import_disabled(async_runner, graph_fixture, m
         "direction": "out",
       }
     ]
+    propagation = PropagationOptions(direction="out", relation_contents=("cites",), depth=1)
+    structural = await propagate(propagation, {source: 1.0})
+    assert structural.items[0].entity == f"block:{target}"
+    assert structural.items[0].reasons[0].kind == "propagation"
     strategy = await SemanticPropagation.create(
       "q", similarity=False, profile=None, use_model=True
     )
     result = await propagate(
-      PropagationOptions(direction="out", relation_contents=("cites",), depth=1),
+      propagation,
       {source: 1.0},
       strategy=strategy,
     )
@@ -296,5 +370,39 @@ def test_foundations_with_program_import_disabled(async_runner, graph_fixture, m
       source, target, contents=("cites",)
     )
     assert path.status == "found" and path.relation_path == (relation,)
+
+    headers = {"Authorization": f"Bearer {create_peer_jwt(web.settings.jwt_secret)}"}
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=web.api_app),
+      base_url="http://test",
+      headers=headers,
+    ) as http:
+      lexical_result = await http.post(
+        "/lexical-retrieval/targets", json={"query": "迁移 回滚"}
+      )
+      assert lexical_result.status_code == 200, lexical_result.text
+      lexical_hit = lexical_result.json()["groups"][0]
+      assert lexical_hit["block"]["id"] == source
+      assert lexical_hit["matches_total"] == 1
+      assert lexical_hit["matches"][0]["evidence"] == "label_substring"
+      semantic_result = await http.post("/retrieval/semantic", json={"query": "迁移 回滚"})
+      assert semantic_result.status_code == 200, semantic_result.text
+      semantic_hit = semantic_result.json()["matches"][0]
+      assert semantic_hit["type"] == "block" and semantic_hit["entity"]["id"] == source
+      assert semantic_hit["score"] == pytest.approx(1.0)
+
+    sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "test-only"}))
+    async with Client(sink._create_server(), mode="legacy") as client:
+      for feature in ("lexical", "semantic"):
+        response = await client.call_tool(
+          "query", {"query": "迁移 回滚", "features": [feature]}
+        )
+        assert not response.is_error and response.structured_content is not None, response
+        body = response.structured_content
+        assert not body["errors"]
+        hit = body["results"][0]
+        assert hit["entity"] == f"block:{source}"
+        assert hit["reasons"][0]["kind"] == "feature"
+        assert hit["reasons"][0]["feature"] == feature
 
   async_runner.run(run())

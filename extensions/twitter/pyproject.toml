@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inkcre-ext-twitter"
-version = "0.8.1"
+version = "0.9.0"
 description = "Twitter extension for InKCre"
 authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 dependencies = [
@@ -29,7 +29,7 @@ twitter = "extensions.twitter:Extension"
 name = "inkcre/twitter"
 nickname = "Twitter"
 host-sdk = "core-py"
-host-sdk-version = ">=0.3.12 <0.4.0"
+host-sdk-version = ">=0.3.18 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.twitter"]

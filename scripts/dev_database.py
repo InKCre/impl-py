@@ -9,7 +9,6 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import argparse
 import json
-import jwt
 import re
 import shutil
 import subprocess
@@ -20,14 +19,6 @@ import time
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from inkcre_core.database_contract.constants import (
-  CONTRACT_REVISION,
-  JWT_ALGORITHM,
-  JWT_AUDIENCE,
-  JWT_ISSUER,
-  JWT_ROLE,
-)
-from app.database_contract.readiness import get_repository_heads
 from scripts.dev_database_provider import (
   DatabaseProvider,
   ProviderDiagnostics,
@@ -102,6 +93,9 @@ def _source_fingerprint() -> str:
 
 
 def _refresh_artifact_state(state: dict[str, Any]) -> None:
+  from app.database_contract.readiness import get_repository_heads
+  from inkcre_core.database_contract.constants import CONTRACT_REVISION
+
   source_revision = _source_revision()
   state["contract_revision"] = CONTRACT_REVISION
   state["migration_head"] = get_repository_heads()[0]
@@ -310,6 +304,15 @@ def _wait_for_runtime(state: Mapping[str, Any], timeout: int = 180) -> None:
 
 
 def _peer_authorization(credentials: Mapping[str, Any]) -> str:
+  import jwt
+
+  from inkcre_core.database_contract.constants import (
+    JWT_ALGORITHM,
+    JWT_AUDIENCE,
+    JWT_ISSUER,
+    JWT_ROLE,
+  )
+
   now = int(time.time())
   token = jwt.encode(
     {
@@ -453,7 +456,7 @@ def _describe_instance(instance: str) -> dict[str, Any]:
     "worktree": str(PROJECT_ROOT),
     "checkout_revision": _source_revision(),
     "runtime_file": str(directory / "runtime.json"),
-    "stop_command": ["svc", "dev", "stop", "database", "--repo", str(PROJECT_ROOT)],
+    "stop_command": ["svc", "dev", "stop", "database", "--workspace", str(PROJECT_ROOT)],
     "stop_data_effect": "deletes the development database volume",
   }
 
@@ -465,8 +468,8 @@ def _diagnose_provider(provider: DatabaseProvider, sources: Mapping[str, str]):
     source = sources["INKCRE_DATABASE_PROVIDER"]
     raise RuntimeError(
       f"Selected {provider.kind} database provider from {source}: {error}. "
-      "Check Docker Compose for the selected provider or set the database ensure "
-      "environment in svc.local.json."
+      "Check Docker Compose for the selected provider or configure "
+      "INKCRE_DATABASE_* in .svc.env.local."
     ) from error
 
 
@@ -597,7 +600,7 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
     elif not ready:
       result["reason"] = "Core or PostgREST is not reachable on the runtime endpoints"
   except FileNotFoundError:
-    result["reason"] = "runtime files are missing; run svc dev ensure database --repo ."
+    result["reason"] = "runtime files are missing; run svc dev start database --workspace ."
   except (ValueError, RuntimeError) as error:
     result["reason"] = str(error)
   return (0 if result["status"] == "ok" or not probe else 1), result
@@ -657,9 +660,9 @@ def stop(instance: str) -> dict[str, Any]:
 def _svc_instance() -> str:
   try:
     result = subprocess.run(  # noqa: S603
-      ("svc", "dev", "identity", "--repo", str(PROJECT_ROOT), "--json"),
+      ("svc", "status", str(PROJECT_ROOT), "--json"),
       cwd=PROJECT_ROOT,
-      check=True,
+      check=False,
       capture_output=True,
       text=True,
     )
@@ -668,13 +671,27 @@ def _svc_instance() -> str:
       "SVC is required to select this worktree's database instance; "
       "see https://github.com/xiaoland/svc or pass the known instance ID for status."
     ) from error
+  if result.returncode in (0, 3):
+    try:
+      status_payload = json.loads(result.stdout)
+      return _validate_instance(status_payload["workspace"]["instance"])
+    except (KeyError, TypeError, ValueError):
+      pass
+  try:
+    legacy = subprocess.run(  # noqa: S603
+      ("svc", "dev", "identity", "--repo", str(PROJECT_ROOT), "--json"),
+      cwd=PROJECT_ROOT,
+      check=True,
+      capture_output=True,
+      text=True,
+    )
   except subprocess.CalledProcessError as error:
     raise RuntimeError(
       "SVC could not determine the worktree identity; run "
-      "svc dev identity --repo . --json to inspect the error."
+      "svc status . --json to inspect the error."
     ) from error
   try:
-    identity = json.loads(result.stdout)
+    identity = json.loads(legacy.stdout)
     return _validate_instance(identity["workspace"]["instance"])
   except (KeyError, TypeError, ValueError) as error:
     raise RuntimeError("SVC did not return a valid database worktree instance") from error
@@ -691,11 +708,28 @@ def _parser() -> argparse.ArgumentParser:
   return parser
 
 
+def _single_runtime_instance() -> str | None:
+  root = PROJECT_ROOT / ".runtime" / "database"
+  if not root.is_dir():
+    return None
+  candidates = [
+    entry.name
+    for entry in root.iterdir()
+    if entry.is_dir()
+    and INSTANCE_PATTERN.fullmatch(entry.name) is not None
+    and (entry / "runtime.json").is_file()
+  ]
+  return candidates[0] if len(candidates) == 1 else None
+
+
 def main(argv: list[str] | None = None) -> int:
   """Execute the development runtime owner command surface."""
   arguments = _parser().parse_args(argv)
   try:
-    instance = _validate_instance(arguments.instance or _svc_instance())
+    raw_instance = arguments.instance
+    if raw_instance is None and arguments.command == "probe":
+      raw_instance = _single_runtime_instance()
+    instance = _validate_instance(raw_instance or _svc_instance())
     if arguments.command == "ensure":
       result = ensure(instance)
       exit_code = 0

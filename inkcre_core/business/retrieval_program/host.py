@@ -3,9 +3,11 @@ from dataclasses import dataclass
 import json
 import math
 import re
+from struct import Struct
+from uuid import uuid4
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.feature_retrieval import read_label, retrieve_features
@@ -46,6 +48,7 @@ MAX_ROWS = 500
 MAX_RESULTS = 100
 MAX_TEXT = 32768
 MAX_EDGES = 2000
+MAX_PROJECTION_VECTOR_BYTES = 12 * 1024 * 1024
 
 type HitRow = tuple[str, str, str, str, float, list[dict[str, Any]]]
 type EdgeRow = tuple[str, HitRow, HitRow, float]
@@ -116,8 +119,21 @@ class Verdicts(BaseModel):
   choices: list[str]
 
 
+class SemanticProjection(BaseModel):
+  model_config = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64")
+
+  model: int
+  dimensions: int
+  refs: tuple[str, ...]
+  vectors: bytes
+
+
+PROJECTIONS = TypeAdapter(dict[str, SemanticProjection])
+
+
 class RetrievalHost:
-  def __init__(self) -> None:
+  def __init__(self, projection_data: bytes = b"{}") -> None:
+    self.projections = PROJECTIONS.validate_json(projection_data)
     self.blocks: dict[int, BlockModel] = {}
     self.titles: dict[int, str] = {}
     self.conduct: dict[int, ConductTurn] = {}
@@ -438,38 +454,53 @@ class RetrievalHost:
     texts = [_bounded_text(text) for _, text in documents]
     if sum(len(text.encode()) for text in texts) > 1024 * 1024:
       raise limit_error("projection_size", "Projection text exceeds 1 MiB")
-    if kind == "lexical" or not documents:
+    if kind == "lexical":
       return kind, None, documents
+    if not documents:
+      return kind, None, []
     profile = await SemanticRetrievalManager.get_default_profile()
+    layout = Struct(f"<{profile.dimensions}f")
+    existing_size = sum(len(projection.vectors) for projection in self.projections.values())
+    if existing_size + len(documents) * layout.size > MAX_PROJECTION_VECTOR_BYTES:
+      raise limit_error("projection_size", "Session semantic vectors exceed 12 MiB")
     vectors = await AIManager.embed(profile.ai_model, texts, profile.dimensions)
-    return (
-      kind,
-      (profile.ai_model, profile.dimensions),
-      [(ref, list(vector)) for (ref, _), vector in zip(documents, vectors, strict=True)],
+    key = str(uuid4())
+    self.projections[key] = SemanticProjection(
+      model=profile.ai_model,
+      dimensions=profile.dimensions,
+      refs=tuple(ref for ref, _ in documents),
+      vectors=b"".join(
+        layout.pack(*vector) for _, vector in zip(documents, vectors, strict=True)
+      ),
     )
+    return kind, key, []
+
+  def dump_projections(self) -> bytes:
+    return PROJECTIONS.dump_json(self.projections)
 
   async def search_projection(self, index: tuple, text: str) -> list[HitRow]:
-    kind, model, documents = index
+    kind, key, documents = index
     _bounded_text(text, 4096)
-    if not documents:
-      return []
     if kind == "lexical":
       terms = set(re.findall(r"\w+", text.casefold()))
       scores = [
         (ref, sum(term in doc.casefold() for term in terms)) for ref, doc in documents
       ]
+    elif key is not None:
+      projection = self.projections[key]
+      (query,) = await AIManager.embed(projection.model, (text,), projection.dimensions)
+      query_norm = math.hypot(*query)
+      if not query_norm:
+        return []
+      vectors = Struct(f"<{projection.dimensions}f").iter_unpack(projection.vectors)
+      scores = []
+      for ref, vector in zip(projection.refs, vectors, strict=True):
+        norm = math.hypot(*vector)
+        if norm:
+          score = sum(left * right for left, right in zip(query, vector, strict=True))
+          scores.append((ref, score / (query_norm * norm)))
     else:
-      profile, dimensions = model
-      (query,) = await AIManager.embed(profile, (text,), dimensions)
-      scores = [
-        (
-          ref,
-          sum(left * right for left, right in zip(query, vector, strict=True))
-          / (math.hypot(*query) * math.hypot(*vector)),
-        )
-        for ref, vector in documents
-        if math.hypot(*query) and math.hypot(*vector)
-      ]
+      return []
     return await self.rank(
       [(ref, score) for ref, score in scores if score > 0], f"{kind} 投影"
     )

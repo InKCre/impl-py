@@ -23,6 +23,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
   TextContentPart,
 )
+from inkcre_core.schemas.ai.chat import AssistantContinuation
 from dataclasses import replace
 from inkcre_core import current_core
 from inkcre_core.libs.obsrv.log_record import TRACE_ID
@@ -51,10 +52,13 @@ def test_trace_retains_tool_errors_and_actual_budget_outcome(monkeypatch, caplog
     calls += 1
     if calls == 1:
       return AssistantMessage(
+        continuation=AssistantContinuation(
+          dialect="test", items=({"encrypted_content": "private-continuation"},)
+        ),
         tool_calls=(
           ToolCall(id="bad-input", tool="sample", arguments={"value": "invalid"}),
           ToolCall(id="failure", tool="sample", arguments={"value": 7}),
-        )
+        ),
       )
     return AssistantMessage(content="finished")
 
@@ -90,6 +94,7 @@ def test_trace_retains_tool_errors_and_actual_budget_outcome(monkeypatch, caplog
 
   outcome, ident = asyncio.run(run())
   assert invoked == [7]
+  assert "private-continuation" not in caplog.text
   assert outcome == (
     TurnTermination.MAX_MODEL_CALLS if budget == 1 else TurnTermination.COMPLETED
   )

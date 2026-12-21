@@ -1,11 +1,12 @@
 import uuid
 
+import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 import pytest
 from sqlmodel import select
 
 from inkcre_core.business.job import JobHandler, JobManager
-from inkcre_core.database_contract.jobs import BUILTINS
+from inkcre_core.database_contract.jobs import BUILTINS, MATERIAL_SUMMARY
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 from tests.database import TestSession
@@ -76,3 +77,33 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
       if profile is not None:
         db.delete(profile)
       db.commit()
+
+
+@pytest.mark.parametrize(
+  ("selection", "valid"),
+  [
+    ({"block": 42}, True),
+    ({"references_of": 42}, True),
+    ({"references_of": 42, "urls": ["https://example.org/read"]}, True),
+    ({"references_of": 42, "urls": []}, False),
+    ({"block": 42, "urls": ["https://example.org/read"]}, False),
+    ({}, False),
+    ({"block": 42, "references_of": 42}, False),
+  ],
+)
+def test_summary_selection_is_enforced_even_without_local_handler(selection, valid):
+  params = {"model": 1, **selection}
+  profile = BUILTIN_JOB_TYPES_BY_ID[MATERIAL_SUMMARY.id]
+  assert (
+    jsonschema.Draft202012Validator(profile.parameters_schema).is_valid(params) is valid
+  )
+  if valid:
+    assert (
+      MATERIAL_SUMMARY.parameters_model.model_validate(params).model_dump(
+        exclude_unset=True
+      )
+      == params
+    )
+  else:
+    with pytest.raises(pydantic.ValidationError):
+      MATERIAL_SUMMARY.parameters_model.model_validate(params)

@@ -7,16 +7,36 @@ import pydantic
 from app.schemas.info_base.block import BlockModel
 
 
-class TelegramMessage(pydantic.BaseModel):
-  """Published 0.1.0 content shape retained for read compatibility."""
+class TelegramPendingFile(pydantic.BaseModel):
+  """Telegram's file description until the original content is saved."""
 
-  message_id: int
-  date: datetime.datetime
+  filename: str | None = None
+  mime_type: str | None = None
+  size: int | None = pydantic.Field(default=None, ge=0)
+
+
+class TelegramMessage(pydantic.BaseModel):
+  """Telegram message data, including the published 0.1.0 shape."""
+
+  # Imported attachment-only records have no original message identity.
+  # Require explicit nulls so new producers cannot silently omit these fields.
+  message_id: int | None
+  date: datetime.datetime | None
   text: str | None = None
   caption: str | None = None
   reply_to_message_id: int | None = None
   has_media: bool = False
   media_type: str | None = None
+  chat_id: int | None = None
+  file_id: str | None = pydantic.Field(default=None, min_length=1)
+  file_unique_id: str | None = pydantic.Field(default=None, min_length=1)
+  pending_file: TelegramPendingFile | None = None
+  declared_width: int | None = pydantic.Field(default=None, ge=0)
+  declared_height: int | None = pydantic.Field(default=None, ge=0)
+  declared_duration: int | None = pydantic.Field(default=None, ge=0)
+  audio_title: str | None = None
+  audio_performer: str | None = None
+  sticker_emoji: str | None = None
 
   __resolver__: typing.ClassVar[typing.Any] = None
 

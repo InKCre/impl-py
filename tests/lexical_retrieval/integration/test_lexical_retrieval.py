@@ -6,6 +6,8 @@ import inspect
 from typing import cast
 
 from inkcre_core.business.info_base.services import BlockService
+from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
+from inkcre_core.persistence.info_base.uow import graph_uow
 from tests.database import seed_block, seed_blocks
 
 
@@ -23,7 +25,7 @@ from inkcre_core.business.lexical_retrieval import (
 )
 from inkcre_core.business.lexical_retrieval import job as lexical_job
 from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
 from inkcre_core.schemas.cron import CronForm
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
@@ -50,6 +52,40 @@ def _text(content: str) -> int:
   block = seed_block(BlockForm(resolver="core.text.v1", content=content))
   assert block.id is not None
   return block.id
+
+
+def test_original_filename_and_body_find_the_same_block(async_runner):
+  _reset()
+  register_core_resolvers()
+
+  async def scenario():
+    await StorageManager.setup_builtin_storages_async()
+    storage = await StorageManager.get_storage_async(-4)
+    assert isinstance(storage, WritableStorage)
+    async with graph_uow() as uow:
+      pointer = await storage.create_content(b"Content about stellar wind", uow.storage)
+      original = await uow.blocks.create(
+        BlockForm(
+          storage=-4,
+          resolver="core.text.v1",
+          content=FileMetadata(filename="观测报表.txt", media_type="text/plain").wrap(
+            pointer
+          ),
+        )
+      )
+    assert original.id is not None
+    try:
+      report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+      assert report.indexed == 1
+      for term in ("观测报表", "stellar wind"):
+        result = await LexicalRetrievalManager.retrieve_local(term)
+        assert [hit.block.id for hit in result.matches] == [original.id]
+    finally:
+      async with graph_uow() as uow:
+        await uow.blocks.delete(original.id)
+        await storage.delete_content(pointer, uow.storage)
+
+  async_runner.run(scenario())
 
 
 def test_literal_chinese_ranking_freshness_and_cascade(

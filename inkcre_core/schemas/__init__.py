@@ -10,7 +10,6 @@ __all__ = [
   "JobModel",
   "CronModel",
   "ExtensionModel",
-  "AIDialectModel",
   "AIProviderModel",
   "AIModelModel",
   "EmbeddingProfileModel",
@@ -42,7 +41,6 @@ from .job import JobModel, JobTypeModel
 from .cron import CronModel
 from .extension.main import ExtensionModel
 from .ai import (
-  AIDialectModel,
   AIModelModel,
   AIProviderModel,
   BlockEmbeddingModel,

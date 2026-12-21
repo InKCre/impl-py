@@ -1,7 +1,5 @@
-from collections.abc import Mapping, Sequence
-
 from inkcre_core.persistence.repository import Repository
-from inkcre_core.schemas.ai import AIDialectModel, AIModelModel, AIProviderModel
+from inkcre_core.schemas.ai import AIModelModel, AIProviderModel
 
 
 class AIRepository(Repository):
@@ -15,6 +13,3 @@ class AIRepository(Repository):
     self, *, limit: int | None, cursor: int | None
   ) -> tuple[list[AIModelModel], int | None]:
     return await self._page(AIModelModel, lambda row: row.id, limit, cursor)
-
-  async def sync_dialects(self, records: Sequence[Mapping[str, object]]) -> None:
-    await self._sync_catalog(AIDialectModel, records, "description", "config_schema")

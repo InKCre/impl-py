@@ -36,11 +36,7 @@ inputs:
     description: Production PostgREST authenticator role password
     required: true
   maintenance_window:
-    description: True only when called by the protected, confirmed maintenance workflow
-    required: false
-    default: "false"
-  images_already_transferred:
-    description: Exact candidate process images were pushed before the maintenance window
+    description: Force the manual maintenance path even at the current migration head
     required: false
     default: "false"
 
@@ -70,8 +66,84 @@ runs:
         REQUIRE_EXISTING_APPS: "true"
       run: bash scripts/automation/production_delivery.sh resolve-apps
 
+    - name: Select Demo delivery path from the live database and candidate
+      id: plan
+      shell: bash
+      env:
+        PLAN_DEMO_DELIVERY: "true"
+        MANUAL_MAINTENANCE: ${{ inputs.maintenance_window }}
+        WEB_URL: ${{ steps.heroku.outputs.web_url }}
+        HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        HEROKU_APP_NAME: ${{ inputs.heroku_app_name }}
+        POSTGREST_APP_NAME: ${{ inputs.postgrest_app_name }}
+        MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
+        APP_DATABASE_IDENTITY_URL: ${{ steps.neon.outputs.pooled_owner_database_url }}
+        CORE_IMAGE_DIGEST: ${{ inputs.core_image_digest }}
+        HEAD_SHA: ${{ inputs.head_sha }}
+      run: bash scripts/automation/production_maintenance.sh read-only-inventory
+
+    - name: Transfer exact candidate images before service shutdown
+      if: steps.plan.outputs.route == 'maintenance'
+      shell: bash
+      env:
+        APP_NAME: ${{ steps.heroku.outputs.app_name }}
+        HEAD_SHA: ${{ inputs.head_sha }}
+        HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        POSTGREST_APP_NAME: ${{ steps.heroku.outputs.postgrest_app_name }}
+      run: bash scripts/automation/production_delivery.sh transfer-images
+
+    - name: Stop Core and PostgREST and verify zero Heroku dynos
+      if: steps.plan.outputs.route == 'maintenance'
+      shell: bash
+      id: stop
+      env:
+        HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        HEROKU_APP_NAME: ${{ inputs.heroku_app_name }}
+        POSTGREST_APP_NAME: ${{ inputs.postgrest_app_name }}
+      run: bash scripts/automation/production_maintenance.sh stop-services
+
+    - name: Require the observed database session, Job, and Peer inventory to be quiescent
+      if: steps.plan.outputs.route == 'maintenance'
+      shell: bash
+      env:
+        HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        HEROKU_APP_NAME: ${{ inputs.heroku_app_name }}
+        POSTGREST_APP_NAME: ${{ inputs.postgrest_app_name }}
+        MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
+        APP_DATABASE_IDENTITY_URL: ${{ steps.neon.outputs.pooled_owner_database_url }}
+        CORE_IMAGE_DIGEST: ${{ inputs.core_image_digest }}
+        HEAD_SHA: ${{ inputs.head_sha }}
+        PLANNED_REVISION: ${{ steps.plan.outputs.revision }}
+        REQUIRE_QUIESCENT_DATABASE: "true"
+      run: bash scripts/automation/production_maintenance.sh read-only-inventory
+
+    - name: Create and verify a no-compute Neon recovery branch at the stopped database LSN
+      if: steps.plan.outputs.route == 'maintenance'
+      shell: bash
+      id: backup
+      env:
+        NEON_API_KEY: ${{ inputs.neon_api_key }}
+        NEON_BRANCH_ID: ${{ inputs.neon_branch_id }}
+        NEON_PROJECT_ID: ${{ inputs.neon_project_id }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        HEAD_SHA: ${{ inputs.head_sha }}
+        MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
+      run: bash scripts/automation/production_maintenance.sh backup-branch
+
+    - name: Resume the previous Demo if shutdown or backup failed before migration
+      if: >-
+        failure() && inputs.maintenance_window != 'true' &&
+        (steps.stop.outcome == 'success' || steps.stop.outcome == 'failure')
+      shell: bash
+      env:
+        HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
+        HEROKU_APP_NAME: ${{ inputs.heroku_app_name }}
+        POSTGREST_APP_NAME: ${{ inputs.postgrest_app_name }}
+      run: bash scripts/automation/production_maintenance.sh resume-before-migration
+
     - name: Apply the database contract during maintenance
-      if: inputs.maintenance_window == 'true'
+      if: steps.plan.outputs.route == 'maintenance' && steps.backup.outcome == 'success'
+      id: migrate
       shell: bash
       env:
         APP_NAME: ${{ steps.heroku.outputs.app_name }}
@@ -85,10 +157,11 @@ runs:
         bash scripts/automation/production_delivery.sh require-stopped-apps
         bash scripts/automation/production_delivery.sh migrate-database
 
-    - name: Verify the database contract and prepare runtime connections
+    - name: Sync Demo built-ins when needed and verify the database contract
       id: database
       shell: bash
       env:
+        DEMO_ROUTE: ${{ steps.plan.outputs.route }}
         CORE_DATABASE_PASSWORD: ${{ inputs.core_database_password }}
         HEAD_SHA: ${{ inputs.head_sha }}
         MIGRATION_DATABASE_URL: ${{ steps.neon.outputs.direct_owner_database_url }}
@@ -105,7 +178,7 @@ runs:
         HEAD_SHA: ${{ inputs.head_sha }}
         HEROKU_API_KEY: ${{ inputs.heroku_api_key }}
         JWT_SECRET: ${{ inputs.jwt_secret }}
-        IMAGES_ALREADY_TRANSFERRED: ${{ inputs.images_already_transferred }}
+        IMAGES_ALREADY_TRANSFERRED: ${{ steps.plan.outputs.route == 'maintenance' }}
         POSTGREST_APP_NAME: ${{ steps.heroku.outputs.postgrest_app_name }}
         POSTGREST_DATABASE_URL: ${{ steps.database.outputs.postgrest_database_url }}
       run: bash scripts/automation/production_delivery.sh release
@@ -120,6 +193,7 @@ runs:
       run: bash scripts/automation/production_delivery.sh advertise
 
     - name: Probe production peers
+      id: probe
       shell: bash
       env:
         APP_NAME: ${{ steps.heroku.outputs.app_name }}
@@ -131,7 +205,44 @@ runs:
         POSTGREST_APP_NAME: ${{ steps.heroku.outputs.postgrest_app_name }}
         POSTGREST_RELEASE: ${{ steps.release.outputs.postgrest_release }}
         POSTGREST_URL: ${{ steps.heroku.outputs.postgrest_url }}
-        MAINTENANCE_WINDOW: ${{ inputs.maintenance_window }}
+        MAINTENANCE_WINDOW: ${{ steps.plan.outputs.route == 'maintenance' }}
         WEB_RELEASE: ${{ steps.release.outputs.web_release }}
         WEB_URL: ${{ steps.heroku.outputs.web_url }}
       run: bash scripts/automation/production_delivery.sh probe
+
+    - name: Limit the verified recovery branch lifetime after successful probes
+      if: success() && steps.backup.outcome == 'success'
+      shell: bash
+      env:
+        NEON_API_KEY: ${{ inputs.neon_api_key }}
+        NEON_BRANCH_ID: ${{ inputs.neon_branch_id }}
+        NEON_PROJECT_ID: ${{ inputs.neon_project_id }}
+        BACKUP_BRANCH_ID: ${{ steps.backup.outputs.backup_branch_id }}
+        BACKUP_BRANCH_LSN: ${{ steps.backup.outputs.backup_branch_lsn }}
+      run: |
+        if ! bash scripts/automation/production_maintenance.sh expire-backup-branch; then
+          echo "::warning::Demo 已通过探测，未能确认本次恢复分支的到期时间。请核对 Neon 权限和分支状态。"
+          echo "Demo 已上线。恢复分支 \`$BACKUP_BRANCH_ID\` 的到期状态待核对，无需重跑部署。" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Summarize the maintenance window
+      if: always() && steps.plan.outputs.route == 'maintenance'
+      shell: bash
+      env:
+        HEAD_SHA: ${{ inputs.head_sha }}
+        IMAGE_DIGEST: ${{ inputs.core_image_digest }}
+        STOP_RESULT: ${{ steps.stop.outcome }}
+        BACKUP_BRANCH_ID: ${{ steps.backup.outputs.backup_branch_id }}
+        BACKUP_LSN: ${{ steps.backup.outputs.backup_branch_lsn }}
+        MIGRATION_RESULT: ${{ steps.migrate.outcome }}
+        PROBE_RESULT: ${{ steps.probe.outcome }}
+      run: |
+        {
+          echo "### 官方 Demo 维护"
+          echo "提交 \`$HEAD_SHA\`，候选镜像 \`$IMAGE_DIGEST\`。"
+          echo "停机 \`$STOP_RESULT\`，迁移 \`$MIGRATION_RESULT\`，线上探测 \`$PROBE_RESULT\`。"
+          echo "恢复分支 \`${BACKUP_BRANCH_ID:-未确认}\`，LSN \`${BACKUP_LSN:-未确认}\`。"
+          if [ "$PROBE_RESULT" != success ]; then
+            echo "维护未完成。请核对两项 Heroku 服务、数据库版本和恢复分支，不要直接回退旧镜像。"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"

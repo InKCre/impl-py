@@ -1,3 +1,5 @@
+from typing import Annotated
+
 import pydantic
 
 from .inspection import decode_text, decode_unicode_bytes
@@ -11,6 +13,11 @@ class TextDraftInput(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   text: str
+
+
+class TextPage(pydantic.BaseModel):
+  text: str
+  next_offset: int | None
 
 
 class TextResolver(Resolver[str, str | bytes], rso_type="core.text.v1"):
@@ -39,6 +46,14 @@ class TextResolver(Resolver[str, str | bytes], rso_type="core.text.v1"):
       refresh=refresh,
       materialize_missing=materialize_missing,
     )
+
+  async def get_text_page(
+    self, *, offset: Annotated[int, pydantic.Field(ge=0)] = 0
+  ) -> TextPage:
+    """Read up to 8,000 characters at offset. Continue at next_offset until null."""
+    text = await self.get_text(materialize_missing=False)
+    end = offset + 8000
+    return TextPage(text=text[offset:end], next_offset=end if end < len(text) else None)
 
   async def get_label(self, *, refresh: bool = False) -> str:
     return format_label(

@@ -5,6 +5,17 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.0 - 2026-12-20
+
+### Added
+
+- 可从已归档帖子的 URL 实体发现引用，不调用 X API。需要 Python Host SDK 0.3.18。 (#344)
+
+### Changed
+
+- 归档接口与本地模型复用一致的 V1 字段校验，保持归档格式和存储格式兼容。
+
+
 ## 0.8.1 - 2026-12-14
 
 ### Changed

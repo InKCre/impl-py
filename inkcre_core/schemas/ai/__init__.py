@@ -6,6 +6,8 @@ from .capability import (
   AIModelCapability,
   ChatCapability,
   EmbeddingCapability,
+  OCRCapability,
+  TranscriptionCapability,
   normalize_capabilities,
 )
 from .chat import (
@@ -30,7 +32,6 @@ from .chat import (
 from .embedding import BlockEmbeddingModel, RelationEmbeddingModel
 from .main import (
   AIDialectID,
-  AIDialectModel,
   AIModelID,
   AIModelModel,
   AIProviderID,
@@ -38,12 +39,12 @@ from .main import (
   EmbeddingProfileID,
   EmbeddingProfileModel,
 )
+from .media import OCRResult, TranscriptionResult, TranscriptionSegment
 
 __all__ = [
   "AICapability",
   "AICapabilityType",
   "AIDialectID",
-  "AIDialectModel",
   "AIFeature",
   "AIModality",
   "AIModelCapability",
@@ -63,6 +64,8 @@ __all__ = [
   "JSONValue",
   "Message",
   "NamedToolChoice",
+  "OCRCapability",
+  "OCRResult",
   "RelationEmbeddingModel",
   "SystemMessage",
   "TextContentPart",
@@ -70,6 +73,9 @@ __all__ = [
   "ToolChoice",
   "ToolResult",
   "ToolResultMessage",
+  "TranscriptionCapability",
+  "TranscriptionResult",
+  "TranscriptionSegment",
   "UserContentPart",
   "UserMessage",
   "VideoContentPart",

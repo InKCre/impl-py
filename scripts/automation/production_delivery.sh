@@ -163,13 +163,30 @@ migrate_database() {
       --environment "${DATABASE_ENVIRONMENT:-production}"
 }
 
-read_database_contract() {
+candidate_database() {
+  docker run --rm --env MIGRATION_DATABASE_URL "inkcre-production-web:$HEAD_SHA" \
+    python scripts/container.py db "$@"
+}
+
+ensure_database_contract() {
   for name in HEAD_SHA MIGRATION_DATABASE_URL; do require_env "$name"; done
   local report status=0
-  report="$(
-    docker run --rm --env MIGRATION_DATABASE_URL "inkcre-production-web:$HEAD_SHA" \
-      python scripts/container.py db ready --profile runtime --json
-  )" || status=$?
+  report="$(candidate_database ready --profile runtime --json)" || status=$?
+  # Only the candidate defines its built-in rows. Any other failed or unknown
+  # check must block delivery before the first write.
+  if [[ "${DEMO_ROUTE:-}" == regular && "$status" == 1 ]] && jq -e '
+    .format == 1 and .profile == "runtime" and .status == "error" and
+    .database.environment == "production" and (.catalog.problems | arrays | length > 0) and
+    (map_values(objects | select(has("status")) | .status) == {
+      database: "ok", migration: "ok", roles: "ok", privileges: "ok",
+      catalog: "error", seed: "not_required"
+    })
+  ' <<<"$report" >/dev/null; then
+    jq -r '"Demo 同步候选内置目录 \(.catalog.problems | join(", "))"' <<<"$report" | append_summary
+    candidate_database reconcile-builtins
+    status=0
+    report="$(candidate_database ready --profile runtime --json)" || status=$?
+  fi
   printf '%s\n' "$report"
   if [ -n "$report" ]; then
     jq -r --arg source "$HEAD_SHA" '
@@ -177,7 +194,9 @@ read_database_contract() {
       "",
       "- Result: `\(.status)`",
       "- Applied migration heads: `\(.migration.current | join(", "))`",
-      "- Required migration heads: `\(.migration.expected | join(", "))`"
+      "- Required migration heads: `\(.migration.expected | join(", "))`",
+      (to_entries[] | select(.value | objects | .status == "error") |
+        "- \(.key): \(.value.problems // [.value.reason // "error"] | join(", "))")
     ' <<<"$report" | append_summary
   fi
   return "$status"
@@ -187,7 +206,7 @@ prepare_database() {
   for name in CORE_DATABASE_PASSWORD POOLED_OWNER_DATABASE_URL POSTGREST_DATABASE_PASSWORD; do
     require_env "$name"
   done
-  read_database_contract
+  ensure_database_contract
   local core_database_url postgrest_database_url
   core_database_url="$(
     docker run --rm --env SOURCE_DATABASE_URL="$POOLED_OWNER_DATABASE_URL" \

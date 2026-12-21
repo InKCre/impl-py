@@ -24,7 +24,7 @@ from inkcre_core.business.info_base.storage.postgresql import (
 )
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
@@ -51,6 +51,7 @@ from tests.extensions.caldav.test_dav_graph import (
   collection_token,
   create_calendar,
   dav as dav,
+  sync_report,
 )
 
 pytestmark = pytest.mark.database
@@ -224,6 +225,13 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
 
   async def cite():
     async with graph_uow() as uow:
+      assert photo.id is not None
+      await uow.blocks.edit_block(
+        photo.id,
+        content=FileMetadata(filename="contact.png", media_type="image/png").wrap(
+          photo.storage_pointer
+        ),
+      )
       note = await uow.blocks.create(
         BlockForm(resolver="core.text.v1", content="This contact photo is evidence.")
       )
@@ -234,6 +242,8 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
 
   citation, root_citation = dav.portal.call(cite)
   before = dav.get(path)
+  assert before.status_code == 200
+  assert vobject.readOne(before.text).photo.value == PHOTO
   reordered = card(uid, phones=(("HOME", "+8613900000000"), ("CELL", "+8613800000000")))
   assert (
     dav.put(
@@ -254,7 +264,7 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
     async with graph_uow() as uow:
       storage = StorageManager.from_record(await uow.storage.get(-4))
       assert isinstance(storage, PostgreSQLBinaryStorage)
-      await storage.update_content(photo.content, PHOTO + b"updated", uow.storage)
+      await storage.update_content(photo.storage_pointer, PHOTO + b"updated", uow.storage)
 
   before = dav.get(path)
   collection = "/caldav/inkcre/contacts/"
@@ -308,7 +318,7 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
       storage = StorageManager.from_record(await uow.storage.get(-4))
       assert isinstance(storage, PostgreSQLBinaryStorage)
       assert (
-        await storage.read_content(original_photo.content, uow.storage)
+        await storage.read_content(original_photo.storage_pointer, uow.storage)
         == PHOTO + b"updated"
       )
       assert await uow.blocks.get(root.id) is not None
@@ -327,15 +337,90 @@ def task(uid, parent=None):
       "VERSION:2.0",
       "PRODID:-//InKCre//test//EN",
       "BEGIN:VTODO",
-      f"UID:{uid}",
       "DTSTAMP:20261021T000000Z",
-      "SUMMARY:Graph task",
       *([f"RELATED-TO;RELTYPE=PARENT:{parent}"] if parent else []),
+      "SUMMARY:Graph task",
+      f"UID:{uid}",
       "END:VTODO",
       "END:VCALENDAR",
       "",
     ]
   )
+
+
+def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
+  dav, monkeypatch
+):
+  from extensions.caldav import sync_observation
+
+  path = create_calendar(dav)
+  href = path + "resave.ics"
+  apple = {"User-Agent": "dataaccessd/1.0"}
+  events = []
+  original = task(uuid4().hex).replace(
+    "END:VTODO", "DESCRIPTION:private-first\\nprivate-second\r\nEND:VTODO"
+  )
+  try:
+    assert dav.put(href, content=original).status_code == 201
+    stored = dav.get(href)
+    tag = stored.headers["etag"]
+    token = collection_token(dav, path)
+    resave = stored.text.replace("20261021T000000Z", "20261021T010000Z")
+    saved = dav.put(href, content=resave, headers={**apple, "If-Match": tag})
+    assert saved.status_code == 204 and "etag" not in saved.headers
+
+    note = resave.replace(
+      "private-first\\nprivate-second", "- [ ] private-first\\n[ ] private-second"
+    )
+    assert note != resave
+    # No telemetry or body sampling should be required for correct HTTP handling.
+    monkeypatch.setattr(sync_observation, "current_observability", lambda: None)
+    missing = dav.put(href, content=note, headers=apple)
+    assert missing.status_code == 428
+    assert "If-Match" in missing.text and missing.headers["cache-control"] == "no-store"
+    monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+    monkeypatch.setattr(
+      sync_observation, "emit_event", lambda _, attrs: events.append(attrs)
+    )
+    for condition, status, kind in (
+      ({}, 428, "missing"),
+      ({"If-None-Match": "*"}, 412, "create"),
+      ({"If-Match": "*"}, 412, "wildcard"),
+      ({"If-Match": '"private-tag"'}, 412, "other"),
+      ({"If-Match": '"' + "0" * 64 + '"'}, 412, "version"),
+    ):
+      assert (
+        dav.put(href, content=note, headers={**apple, **condition}).status_code == status
+      )
+      event = events[-1]
+      assert event["inkcre.caldav.conflict.condition"] == kind
+      assert event["inkcre.caldav.conflict.current_version"] == tag.strip('"')
+      assert "description" in event["inkcre.caldav.conflict.differing_fields"]
+    assert "private" not in repr(events)
+    current = dav.get(href)
+    assert current.content == stored.content and current.headers["etag"] == tag
+    assert collection_token(dav, path) == token
+    edited = dav.put(
+      href, content=note, headers={**apple, "If-Match": current.headers["etag"]}
+    )
+    assert edited.status_code == 204
+    assert edited.headers["etag"] != tag
+    assert (
+      dav.put(href, content=stored.content, headers={"If-Match": tag}).status_code == 412
+    )
+    final = dav.get(href)
+    assert final.headers["etag"] == edited.headers["etag"]
+    changes = sync_report(dav, path, token)
+    assert changes.status_code == 207
+    changed = ET.fromstring(changes.content).find("{DAV:}response")
+    assert changed is not None and changed.findtext("{DAV:}href") == href
+    assert changed.findtext(".//{DAV:}getetag") == final.headers["etag"]
+    assert (
+      vobject.readOne(final.text).vtodo.description.value
+      == "- [ ] private-first\n[ ] private-second"
+    )
+  finally:
+    dav.delete(path)
 
 
 def test_task_completion_survives_timestamp_only_resave(dav):
@@ -352,7 +437,7 @@ def test_task_completion_survives_timestamp_only_resave(dav):
     assert created.status_code == 201
     before = dav.get(href)
     etag = before.headers["etag"]
-    assert created.headers["etag"] == etag
+    assert "etag" not in created.headers
     token = collection_token(dav, path)
 
     resaved = before.text.replace("20261021T000000Z", "20261021T010000Z")
@@ -392,6 +477,9 @@ def test_task_completion_survives_timestamp_only_resave(dav):
       "alarm-acknowledgment",
     ),
     ("X-APPLE-SORT-ORDER:10", "X-APPLE-SORT-ORDER:11", "sort-order"),
+    ("CREATED:20261021T000000Z", "CREATED:20261020T000000Z", "creation-time"),
+    ("CALSCALE:GREGORIAN", "CALSCALE:JULIAN", "calendar-scale"),
+    ("SEQUENCE:1", "SEQUENCE:2", "sequence"),
     ("X-PRIVATE-PROPERTY:old", "X-PRIVATE-PROPERTY:new", "other"),
   ],
 )
@@ -405,12 +493,17 @@ def test_independent_task_edit_rejects_stale_completion(
   monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
   path = create_calendar(dav)
   href = path + "complete.ics"
-  original = task(uuid4().hex).replace(
-    "END:VTODO",
-    "DUE:20261021T010000Z\r\nX-APPLE-SORT-ORDER:10\r\nX-PRIVATE-PROPERTY:old\r\n"
-    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:PT0S\r\n"
-    "DESCRIPTION:private-alarm\r\nACKNOWLEDGED:20261021T000000Z\r\n"
-    "END:VALARM\r\nEND:VTODO",
+  original = (
+    task(uuid4().hex)
+    .replace("BEGIN:VTODO", "CALSCALE:GREGORIAN\r\nBEGIN:VTODO")
+    .replace(
+      "END:VTODO",
+      "CREATED:20261021T000000Z\r\nDUE:20261021T010000Z\r\nSEQUENCE:1\r\n"
+      "X-APPLE-SORT-ORDER:10\r\nX-PRIVATE-PROPERTY:old\r\n"
+      "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:PT0S\r\n"
+      "DESCRIPTION:private-alarm\r\nACKNOWLEDGED:20261021T000000Z\r\n"
+      "END:VALARM\r\nEND:VTODO",
+    )
   )
   try:
     created = dav.put(href, content=original, headers={"If-None-Match": "*"})
@@ -447,6 +540,7 @@ def test_independent_task_edit_rejects_stale_completion(
     assert rejected["inkcre.caldav.conflict.differing_fields"] == sorted(
       [category, "completion"]
     )
+    assert "X-PRIVATE-PROPERTY" not in repr(events)
     assert "private" not in repr(events).lower()
   finally:
     dav.delete(path)
@@ -788,7 +882,6 @@ def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch
       )
       downloaded = dav.get(own_path)
       assert downloaded.status_code == 200
-      assert downloaded.headers["etag"] == response.headers["etag"]
       assert downloaded.headers["etag"] != old.headers["etag"]
       assert "STATUS:COMPLETED" in downloaded.text
       assert references() == original_references

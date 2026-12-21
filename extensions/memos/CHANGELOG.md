@@ -5,6 +5,20 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.4 - 2026-12-20
+
+### Changed
+
+- Memos 新上传的附件将文件信息与存储指针一起保存为原件块的内容，附件 ID 和下载地址保持兼容。需要 Python Core Host 0.3.16 或更新版本。 (#attachment-file-content)
+
+
+## 0.4.3 - 2026-12-20
+
+### Changed
+
+- 新上传的 Memos 附件直接使用语义原件的块 ID，文件信息和存储位置保存在同一个块上。旧附件继续沿用原有 ID，笔记中的附件顺序和下载地址保持兼容。新版本需要 Python Core Host 0.3.15 或更新版本。 (#attachment-original)
+
+
 ## 0.4.2 - 2026-12-16
 
 ### Changed

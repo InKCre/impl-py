@@ -10,7 +10,8 @@ from app.business.info_base.services import BlockService
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 from .schema import Tweet
-from .model import TwitterIdentity, TwitterMedia, TwitterPost, TwitterUser
+from .model import TwitterIdentity, TwitterMedia, TwitterPost, TwitterUser, UrlEntity
+from inkcre_core.business.info_base.resolver.references import MaterialReference
 from .reconcile import MEDIA_RESOLVER, POST_RESOLVER, REFERENCE_SCHEMA, USER_RESOLVER
 
 
@@ -55,6 +56,11 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
             tweet.links.append(solved)
 
     return tweet
+
+  async def read_references(self) -> list[MaterialReference]:
+    """Read persisted URL entities on earlier archived tweets."""
+    tweet = await self.get_solved_content(materialize_missing=False)
+    return [MaterialReference(url=url) for url in tweet.links or () if url]
 
   async def get_text(
     self,
@@ -123,6 +129,17 @@ class ArchivePostResolver(
   ) -> TwitterPost | TwitterIdentity:
     del materialize_missing
     return await _native_content(self, TwitterPost, refresh=refresh)
+
+  async def read_references(self) -> list[MaterialReference]:
+    """Read the expanded destinations in the saved post, without querying X."""
+    post = await self.get_solved_content(materialize_missing=False)
+    if not isinstance(post, TwitterPost) or not post.text:
+      return []
+    return [
+      MaterialReference(url=entity.expanded)
+      for entity in post.text.entities or ()
+      if isinstance(entity, UrlEntity) and entity.expanded
+    ]
 
   async def get_text(
     self,

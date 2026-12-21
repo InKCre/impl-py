@@ -1,6 +1,6 @@
 import datetime
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from heapq import nlargest
 from itertools import batched
@@ -17,6 +17,7 @@ from .schema import CanonicalMemo, MemoCursor
 
 MEMO_RESOLVER = "extensions.memos.memo.v1"
 ATTACHMENT_RESOLVER = "extensions.memos.attachment.v2"
+ATTACHMENT_FILE_ORIGIN = "inkcre/memos"
 ATTACHMENT_RELATION_PREFIX = "attachment:"
 CONTENT_RELATION = "content"
 PARENT_RELATION = "parent"
@@ -68,6 +69,13 @@ def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> Mem
       edge.to_ for edge in outgoing if edge.content == REFERENCE_RELATION
     ),
   )
+
+
+def is_attachment(block: BlockModel) -> bool:
+  metadata = block.file_metadata
+  if metadata is not None:
+    return metadata.origin == ATTACHMENT_FILE_ORIGIN
+  return block.resolver == ATTACHMENT_RESOLVER
 
 
 async def attachment_blocks(
@@ -136,12 +144,19 @@ class MemoRead:
     return rows
 
   async def load_attachments(self, uow: GraphUnitOfWork, ids: set[int]) -> None:
-    self.blocks = await attachment_blocks(uow, ids)
-    await self.load_edges(uow, ids)
+    await self.load_attachment_blocks(uow, (await attachment_blocks(uow, ids)).values())
 
-  async def load_edges(self, uow: GraphUnitOfWork, ids: set[int]) -> None:
-    self.relations = await attachment_owners(uow, ids)
-    for page in batched(ids, 1000):
+  async def load_attachment_blocks(
+    self, uow: GraphUnitOfWork, blocks: Iterable[BlockModel]
+  ) -> None:
+    self.blocks = {block.id: block for block in blocks if block.id is not None}
+    self.relations = await attachment_owners(uow, set(self.blocks))
+    legacy_ids = tuple(
+      key
+      for key, block in self.blocks.items()
+      if block.file_metadata is None and block.resolver == ATTACHMENT_RESOLVER
+    )
+    for page in batched(legacy_ids, 1000):
       for edge, target in await uow.relations.get_outgoing_blocks(page, CONTENT_RELATION):
         self.relations[edge.from_].append(edge)
         self.blocks[edge.to_] = target
@@ -182,20 +197,9 @@ async def list_comment_roots(
     raise ValueError("comment page limit must be positive")
   await require_root(parent_id, uow)
 
-  if hasattr(uow.blocks, "incoming_source_page"):
-    roots, total = await uow.blocks.incoming_source_page(
-      parent_id, PARENT_RELATION, MEMO_RESOLVER, before=after_block_id, limit=limit + 1
-    )
-  else:  # Host 0.3.12 has no source pagination.
-    edges = await uow.relations.get(parent_id, include_out=False, content=PARENT_RELATION)
-    sources = await uow.blocks.get_many({edge.from_ for edge in edges})
-    by_id = {b.id: b for b in sources if b.id is not None and b.resolver == MEMO_RESOLVER}
-    total = len(by_id)
-    roots = tuple(
-      by_id[key]
-      for key in sorted(by_id, reverse=True)
-      if after_block_id is None or key < after_block_id
-    )
+  roots, total = await uow.blocks.incoming_source_page(
+    parent_id, PARENT_RELATION, MEMO_RESOLVER, before=after_block_id, limit=limit + 1
+  )
   selected = roots[:limit]
   return selected, selected[-1].id if len(roots) > limit else None, total
 
@@ -227,7 +231,7 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
     blocks = await attachment_blocks(uow, set(candidates))
     owners = await attachment_owners(uow, set(blocks))
     for key in candidates:
-      if key not in blocks or blocks[key].resolver != ATTACHMENT_RESOLVER:
+      if key not in blocks or not is_attachment(blocks[key]):
         continue
       if len(owners[key]) == 1 and owners[key][0].from_ == memo_id:
         attachment_ids.append(key)
@@ -270,27 +274,22 @@ async def select_top_level_roots(
     raise ValueError("memo page limit must be positive")
 
   cursor = (after.created_at or _MINIMUM, after.block_id) if after else None
-  if hasattr(uow.blocks, "indexed_page_candidates"):
-    # memo_v1_key stores the archive bit followed by a fixed-width UTC timestamp.
-    prefix = f"{int(archived)}/"
-    before = (f"{int(archived) + 1}/", 0)
-    if cursor:
-      instant, key = cursor
-      stamp = instant.replace(tzinfo=None).isoformat(timespec="microseconds")
-      before = prefix + stamp, key
-    blocks = await uow.blocks.indexed_page_candidates(
-      MEMO_RESOLVER,
-      PARENT_RELATION,
-      sa.func.inkcre_internal.memo_v1_key(
-        sqlmodel.col(BlockModel.content).collate("C"), type_=sa.Text()
-      ),
-      bounds=(prefix, before),
-      limit=limit + 1,
-    )
-  else:  # Host 0.3.12
-    blocks = await uow.blocks.without_outgoing_relation(
-      (MEMO_RESOLVER,), PARENT_RELATION, limit=None
-    )
+  # memo_v1_key stores the archive bit followed by a fixed-width UTC timestamp.
+  prefix = f"{int(archived)}/"
+  before = (f"{int(archived) + 1}/", 0)
+  if cursor:
+    instant, key = cursor
+    stamp = instant.replace(tzinfo=None).isoformat(timespec="microseconds")
+    before = prefix + stamp, key
+  blocks = await uow.blocks.indexed_page_candidates(
+    MEMO_RESOLVER,
+    PARENT_RELATION,
+    sa.func.inkcre_internal.memo_v1_key(
+      sqlmodel.col(BlockModel.content).collate("C"), type_=sa.Text()
+    ),
+    bounds=(prefix, before),
+    limit=limit + 1,
+  )
 
   def candidates() -> Iterator[tuple[datetime.datetime, int, BlockModel]]:
     for block in blocks:

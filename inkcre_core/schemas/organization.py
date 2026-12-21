@@ -4,6 +4,7 @@ import pydantic
 
 from inkcre_core.database_contract.jobs import (
   MediaInterpretationJobParameters as MediaInterpretationJobParameters,
+  MediaInterpretationRequest as MediaInterpretationRequest,
   RuminationRequest as RuminationRequest,
 )
 from inkcre_core.schemas.ai import JSONValue
@@ -47,6 +48,9 @@ class MediaInterpretationReport(pydantic.BaseModel):
   failed: int = 0
   no_output: int = 0
   diagnostics: tuple[MediaInterpretationDiagnostic, ...] = ()
+  next_after_block: int | None = pydantic.Field(
+    default=None, exclude_if=lambda value: value is None
+  )
 
 
 class GetDraftGraphSchemaInput(pydantic.BaseModel):

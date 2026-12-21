@@ -1,12 +1,17 @@
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Executable
 import sqlmodel
 
+from inkcre_core.database_contract import INTERNAL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
@@ -20,10 +25,101 @@ from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 
 
-def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  content = sqlmodel.col(BlockModel.content)
+_PUBLICATION_HISTORY_LIMIT = 16
+_PUBLICATION_SNAPSHOTS = sqlalchemy.Table(
+  "publication_snapshots",
+  sqlalchemy.MetaData(),
+  sqlalchemy.Column("source", sqlalchemy.Integer),
+  sqlalchemy.Column("feed", sqlalchemy.Text),
+  sqlalchemy.Column("scope", sqlalchemy.Text),
+  sqlalchemy.Column("revision", sqlalchemy.Text),
+  sqlalchemy.Column("members", JSONB),
+  sqlalchemy.Column("captured_at", sqlalchemy.DateTime(timezone=True)),
+  schema=INTERNAL_SCHEMA,
+)
+
+
+@dataclass(frozen=True)
+class PublicationRevision:
+  scope: str
+  revision: str
+
+
+def _publication_keys(revisions: dict[BlockID, PublicationRevision]):
+  return [
+    (source, version.scope, version.revision) for source, version in revisions.items()
+  ]
+
+
+@dataclass(frozen=True)
+class PublicationFeed:
+  name: str
+  membership: str
+  property_prefix: str
+  projected_resolvers: tuple[str, ...]
+  ignored_content_keys: tuple[str, ...]
+  member_field: tuple[tuple[str, ...], str]
+
+  def _members(self, sources: typing.Collection[BlockID]):
+    rows = _publication_member_projection(
+      sources,
+      self.membership,
+      self.property_prefix,
+      self.projected_resolvers,
+      self.ignored_content_keys,
+      self.member_field,
+    )
+    compact_digest = sqlalchemy.func.encode(
+      sqlalchemy.func.decode(rows.c.digest, "hex"), "base64"
+    )
+    return (
+      sqlalchemy.select(
+        rows.c.collection_id,
+        sqlalchemy.func.jsonb_object_agg_unique(rows.c.address, compact_digest).label(
+          "members"
+        ),
+      )
+      .group_by(rows.c.collection_id)
+      .subquery()
+    )
+
+
+def _publication_changes(current, previous):
+  def entries(snapshot, alias):
+    return (
+      sqlalchemy.func.jsonb_each_text(snapshot).table_valued("key", "value").alias(alias)
+    )
+
+  before = entries(previous, "previous_members")
+  after = entries(current, "current_members")
+  address = sqlalchemy.func.coalesce(before.c.key, after.c.key)
+  return (
+    sqlalchemy.select(address)
+    .select_from(before.join(after, before.c.key == after.c.key, full=True))
+    .where(before.c.value.is_distinct_from(after.c.value))
+    .order_by(address)
+  )
+
+
+def _safe_jsonb(value) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
   return sqlalchemy.case(
-    (sqlalchemy.func.pg_input_is_valid(content, "jsonb"), sqlalchemy.cast(content, JSONB))
+    (sqlalchemy.func.pg_input_is_valid(value, "jsonb"), sqlalchemy.cast(value, JSONB))
+  )
+
+
+def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
+  return _safe_jsonb(sqlmodel.col(BlockModel.content))
+
+
+def _is_file_content(content):
+  pointer = sqlalchemy.func.jsonb_extract_path(content, "pointer")
+  metadata = sqlalchemy.func.jsonb_extract_path(content, "file_metadata")
+  return sqlalchemy.and_(
+    sqlmodel.col(BlockModel.storage).is_not(None),
+    sqlalchemy.func.jsonb_typeof(pointer) == "string",
+    sqlalchemy.func.jsonb_typeof(metadata) == "object",
+    content
+    == sqlalchemy.func.jsonb_build_object("pointer", pointer, "file_metadata", metadata),
   )
 
 
@@ -64,10 +160,14 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     ),
     else_=content,
   )
+  pointer_json = sqlalchemy.case(
+    (_is_file_content(json_content), _safe_jsonb(json_content["pointer"].astext)),
+    else_=json_content,
+  )
   pointer = sqlalchemy.case(
     (
       sqlmodel.col(StorageModel.type) == "postgresql_binary",
-      json_content["blob_id"].astext,
+      pointer_json["blob_id"].astext,
     )
   )
   blob_id = sqlalchemy.case(
@@ -183,7 +283,7 @@ def _aggregate_publication_digests(dependencies):
 
 
 def _publication_member_projection(  # noqa: PLR0913
-  collection_id,
+  collection_ids,
   membership,
   property_prefix,
   projected_resolvers,
@@ -191,19 +291,23 @@ def _publication_member_projection(  # noqa: PLR0913
   member_field,
 ):
   _, dependencies = _publication_dependencies(
-    (collection_id,), membership, property_prefix, projected_resolvers, ignored_content_keys
+    collection_ids, membership, property_prefix, projected_resolvers, ignored_content_keys
   )
   fingerprints = (
     sqlalchemy.select(
+      dependencies.c.collection_id,
       dependencies.c.member_id,
       _sha256_text(_aggregate_publication_digests(dependencies)).label("digest"),
       sqlalchemy.func.bool_and(dependencies.c.snapshot_backed).label("snapshot_backed"),
     )
-    .group_by(dependencies.c.member_id, dependencies.c.membership_id)
+    .group_by(
+      dependencies.c.collection_id, dependencies.c.member_id, dependencies.c.membership_id
+    )
     .subquery()
   )
   return (
     sqlalchemy.select(
+      fingerprints.c.collection_id,
       _inline_json_text(*member_field).label("address"),
       fingerprints.c.digest,
       fingerprints.c.snapshot_backed,
@@ -215,12 +319,27 @@ def _publication_member_projection(  # noqa: PLR0913
   )
 
 
-def _has_outgoing(content: str) -> sqlalchemy.ColumnElement[bool]:
-  return sqlalchemy.exists(
-    sqlmodel.select(RelationModel.id).where(
-      RelationModel.from_ == BlockModel.id, RelationModel.content == content
-    )
+def _has_outgoing(
+  content: str, *, target: BlockID | None = None
+) -> sqlalchemy.ColumnElement[bool]:
+  statement = sqlmodel.select(RelationModel.id).where(
+    RelationModel.from_ == BlockModel.id, RelationModel.content == content
   )
+  if target is not None:
+    statement = statement.where(RelationModel.to_ == target)
+  return sqlalchemy.exists(statement)
+
+
+def _has_active_outgoing_prefix(
+  prefix: str, *, target: BlockID
+) -> sqlalchemy.ColumnElement[bool]:
+  statement = sqlmodel.select(RelationModel.id).where(
+    RelationModel.from_ == BlockModel.id,
+    RelationModel.to_ == target,
+    sqlmodel.col(RelationModel.content).startswith(prefix, autoescape=True),
+    sqlmodel.col(RelationModel.updated_at) >= sqlmodel.col(BlockModel.updated_at),
+  )
+  return sqlalchemy.exists(statement)
 
 
 class BlockRepository(Repository):
@@ -288,6 +407,18 @@ class BlockRepository(Repository):
     if lock:
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
+
+  async def get_by_file_origin(self, origin: str) -> tuple[BlockModel, ...]:
+    content = _block_json()
+    statement = sqlmodel.select(BlockModel).where(
+      _is_file_content(content),
+      sqlalchemy.func.jsonb_extract_path_text(content, "file_metadata", "origin") == origin,
+    )
+    return tuple(
+      block
+      for block in await self._session.scalars(statement)
+      if (metadata := block.file_metadata) is not None and metadata.origin == origin
+    )
 
   async def save_many(self, blocks: Iterable[BlockModel]) -> None:
     self._session.add_all(blocks)
@@ -405,19 +536,25 @@ class BlockRepository(Repository):
       statement = statement.where(sqlmodel.col(BlockModel.id).in_(tuple(block_ids)))
     return tuple(await self._session.scalars(statement))
 
-  async def find_json_field_many(
+  async def find_json_field_many(  # noqa: PLR0913
     self,
     resolvers: typing.Collection[str],
     field: str,
     values: typing.Collection[str] = (),
     *,
     prefix: str | None = None,
+    case_sensitive: bool = True,
     lock: bool = False,
   ) -> tuple[BlockModel, ...]:
     """Match exact values or a literal prefix in resolver-owned inline JSON."""
     if not resolvers or (not values and prefix is None):
       return ()
     value = _inline_json_text(resolvers, field)
+    if not case_sensitive:
+      value = sqlalchemy.func.lower(value)
+      values = tuple(item.lower() for item in values)
+      if prefix is not None:
+        prefix = prefix.lower()
     matches: list[sqlalchemy.ColumnElement[bool]] = (
       [value.in_(tuple(values))] if values else []
     )
@@ -543,22 +680,41 @@ class BlockRepository(Repository):
     statement = sqlmodel.select(BlockModel).where(key.in_(candidates)).order_by(key)
     return tuple(await self._session.scalars(statement))
 
-  async def without_outgoing_relation(
-    self, resolvers: typing.Collection[str], content: str, *, limit: int | None
+  async def without_outgoing_relation(  # noqa: PLR0913
+    self,
+    resolvers: typing.Collection[str],
+    content: str,
+    *,
+    limit: int | None,
+    prefer_outgoing_to: tuple[str, BlockID] | None = None,
+    exclude_outgoing_prefix_to: tuple[str, BlockID] | None = None,
+    after_block: BlockID | None = None,
   ) -> tuple[BlockModel, ...]:
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(BlockModel)
-        .where(
-          sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
-        )
-        .order_by(sqlmodel.col(BlockModel.id))
-        .limit(limit)
-      )
+    key = sqlmodel.col(BlockModel.id)
+    statement = sqlmodel.select(BlockModel).where(
+      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)), ~_has_outgoing(content)
     )
+    if exclude_outgoing_prefix_to is not None:
+      prefix, target = exclude_outgoing_prefix_to
+      statement = statement.where(~_has_active_outgoing_prefix(prefix, target=target))
+    if after_block is not None:
+      statement = statement.where(key > after_block)
+    if prefer_outgoing_to is not None:
+      relation, target = prefer_outgoing_to
+      statement = statement.order_by(_has_outgoing(relation, target=target).desc())
+    statement = statement.order_by(key).limit(limit)
+    return tuple(await self._session.scalars(statement))
 
 
 class RelationRepository(Repository):
+  def __init__(
+    self,
+    session: AsyncSession,
+    write_publication: Callable[[Executable], Awaitable[bool]] | None = None,
+  ) -> None:
+    super().__init__(session)
+    self._publication_writer = write_publication
+
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
@@ -655,6 +811,32 @@ class RelationRepository(Repository):
         )
       )
 
+  async def delete_outgoing_prefix(self, from_: BlockID, to_: BlockID, prefix: str) -> None:
+    await self._session.execute(
+      sqlalchemy.delete(RelationModel).where(
+        sqlmodel.col(RelationModel.from_) == from_,
+        sqlmodel.col(RelationModel.to_) == to_,
+        sqlmodel.col(RelationModel.content).startswith(prefix, autoescape=True),
+      )
+    )
+
+  async def find_json_field_many(
+    self, content_prefix: str, field: str, values: typing.Collection[str]
+  ) -> tuple[RelationModel, ...]:
+    """Look up a set of exact keys on typed edges in one pass."""
+    if not values:
+      return ()
+    content = sqlmodel.col(RelationModel.content)
+    statement = (
+      sqlmodel.select(RelationModel)
+      .where(
+        content.startswith(content_prefix, autoescape=True),
+        _safe_jsonb(content)[field].astext.in_(tuple(values)),
+      )
+      .order_by(sqlmodel.col(RelationModel.id))
+    )
+    return tuple(await self._session.scalars(statement))
+
   async def get_outgoing_many(
     self,
     block_ids: typing.Collection[BlockID],
@@ -688,16 +870,24 @@ class RelationRepository(Repository):
     *,
     target_field: tuple[typing.Collection[str], str, typing.Collection[str]] | None = None,
     lock: bool = False,
+    include_prefixed: bool = False,
   ) -> tuple[tuple[RelationModel, BlockModel], ...]:
     """Read outgoing edges with their targets, optionally matching inline JSON values."""
     if not from_ids:
       return ()
+    content_column = sqlmodel.col(RelationModel.content)
+    content_match = content_column == content
+    if include_prefixed:
+      content_match = sqlalchemy.or_(
+        content_match,
+        content_column.startswith(f"{content}:", autoescape=True),
+      )
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
       .join(RelationModel, sqlmodel.col(RelationModel.to_) == sqlmodel.col(BlockModel.id))
       .where(
         sqlmodel.col(RelationModel.from_).in_(tuple(from_ids)),
-        RelationModel.content == content,
+        content_match,
       )
     )
     if target_field is not None:
@@ -777,7 +967,7 @@ class RelationRepository(Repository):
   ) -> tuple[tuple[str | None, bytes], ...]:
     """Project a member address and fingerprint without returning member bodies."""
     members = _publication_member_projection(
-      collection_id,
+      (collection_id,),
       membership,
       property_prefix,
       projected_resolvers,
@@ -788,6 +978,203 @@ class RelationRepository(Repository):
     return tuple(
       (address, bytes.fromhex(digest))
       for address, digest in await self._session.execute(statement)
+    )
+
+  async def retained_publications(
+    self, feed: str, revisions: dict[BlockID, PublicationRevision]
+  ) -> set[BlockID]:
+    snapshots = _PUBLICATION_SNAPSHOTS
+    statement = sqlalchemy.select(snapshots.c.source).where(
+      snapshots.c.feed == feed,
+      sqlalchemy.tuple_(snapshots.c.source, snapshots.c.scope, snapshots.c.revision).in_(
+        _publication_keys(revisions)
+      ),
+    )
+    return set(await self._session.scalars(statement))
+
+  async def retain_publications(
+    self, feed: PublicationFeed, revisions: dict[BlockID, PublicationRevision]
+  ) -> None:
+    """Record all missing baselines advertised by one discovery snapshot."""
+    retained = await self.retained_publications(feed.name, revisions)
+    missing = {source: rev for source, rev in revisions.items() if source not in retained}
+    if not missing:
+      return
+    if await self._capture_publications(feed, missing):
+      await self._prune_publications(feed.name, missing)
+    elif len(missing) > 1:
+      # One concurrently captured revision can abort the batch under repeatable
+      # read. Retry the other inserts independently within the same snapshot.
+      captured = {}
+      for source, revision in sorted(missing.items()):
+        if await self._capture_publications(feed, {source: revision}):
+          captured[source] = revision
+      if captured:
+        await self._prune_publications(feed.name, captured)
+
+  async def _capture_publications(
+    self, feed: PublicationFeed, revisions: dict[BlockID, PublicationRevision]
+  ) -> bool:
+    requested = sqlalchemy.values(
+      sqlalchemy.column("source", sqlalchemy.Integer),
+      sqlalchemy.column("scope", sqlalchemy.Text),
+      sqlalchemy.column("revision", sqlalchemy.Text),
+      name="requested_publications",
+    ).data(sorted(_publication_keys(revisions)))
+    members = feed._members(revisions.keys())
+    rows = sqlalchemy.select(
+      requested.c.source,
+      sqlalchemy.literal(feed.name),
+      requested.c.scope,
+      requested.c.revision,
+      sqlalchemy.func.coalesce(members.c.members, sqlalchemy.literal({}, type_=JSONB)),
+    ).outerjoin(members, members.c.collection_id == requested.c.source)
+    insert = pg_insert(_PUBLICATION_SNAPSHOTS).from_select(
+      ("source", "feed", "scope", "revision", "members"), rows
+    )
+    return await self._write_publication(insert.on_conflict_do_nothing())
+
+  async def _prune_publications(
+    self, feed: str, revisions: dict[BlockID, PublicationRevision]
+  ) -> None:
+    snapshots = _PUBLICATION_SNAPSHOTS
+    key = sqlalchemy.tuple_(snapshots.c.source, snapshots.c.scope, snapshots.c.revision)
+    ranked = (
+      sqlalchemy.select(
+        snapshots.c.source,
+        snapshots.c.scope,
+        snapshots.c.revision,
+        sqlalchemy.func.row_number()
+        .over(
+          partition_by=snapshots.c.source,
+          order_by=(
+            snapshots.c.captured_at.desc(),
+            snapshots.c.scope.desc(),
+            snapshots.c.revision.desc(),
+          ),
+        )
+        .label("position"),
+      )
+      .where(
+        snapshots.c.feed == feed,
+        snapshots.c.source.in_(tuple(revisions)),
+        key.not_in(_publication_keys(revisions)),
+      )
+      .subquery()
+    )
+    expired = sqlalchemy.select(ranked.c.source, ranked.c.scope, ranked.c.revision).where(
+      ranked.c.position >= _PUBLICATION_HISTORY_LIMIT
+    )
+    await self._write_publication(
+      sqlalchemy.delete(snapshots).where(snapshots.c.feed == feed, key.in_(expired))
+    )
+
+  async def _write_publication(self, statement: Executable) -> bool:
+    if self._publication_writer is None:
+      raise RuntimeError("Archiving a publication requires a graph unit of work")
+    return await self._publication_writer(statement)
+
+  async def sync_publication(
+    self,
+    collection_id: BlockID,
+    *,
+    feed: PublicationFeed,
+    current_revision: PublicationRevision,
+    previous_revision: str,
+  ) -> tuple[str, ...]:
+    """Retain and compare member revisions in the caller's repeatable-read transaction.
+
+    An empty previous revision requests the initial member listing.
+    """
+    snapshots = _PUBLICATION_SNAPSHOTS
+    revision = current_revision.revision
+    scope = (
+      snapshots.c.source == collection_id,
+      snapshots.c.feed == feed.name,
+      snapshots.c.scope == current_revision.scope,
+    )
+    requested = {revision}
+    if previous_revision:
+      requested.add(previous_revision)
+    known = set(
+      await self._session.scalars(
+        sqlalchemy.select(snapshots.c.revision).where(
+          *scope, snapshots.c.revision.in_(requested)
+        )
+      )
+    )
+    if (
+      previous_revision and previous_revision != revision and previous_revision not in known
+    ):
+      raise ValueError("Unknown publication revision")
+
+    def members_at(key: str):
+      return (
+        sqlalchemy.select(snapshots.c.members)
+        .where(*scope, snapshots.c.revision == key)
+        .scalar_subquery()
+      )
+
+    current = members_at(revision)
+    revisions = {collection_id: current_revision}
+    captured = False
+    if revision not in known:
+      captured = await self._capture_publications(feed, revisions)
+      if not captured:
+        # A concurrent request can insert the same revision after our read
+        # snapshot began. Continue with the state this request actually read.
+        live = feed._members((collection_id,))
+        current = sqlalchemy.func.coalesce(
+          sqlalchemy.select(live.c.members).scalar_subquery(),
+          sqlalchemy.literal({}, type_=JSONB),
+        )
+    changed = ()
+    if previous_revision != revision:
+      previous = (
+        members_at(previous_revision)
+        if previous_revision
+        else sqlalchemy.literal({}, type_=JSONB)
+      )
+      changed = tuple(await self._session.scalars(_publication_changes(current, previous)))
+    if captured:
+      # Diff before pruning: the oldest retained revision can be this client's
+      # baseline. Keep the one we are about to advertise.
+      await self._prune_publications(feed.name, revisions)
+    return changed
+
+  async def inline_publication_values(
+    self, collection_id: BlockID, *, feed: PublicationFeed, resolver: str, field: str
+  ) -> tuple[tuple[str, str], ...]:
+    """Project one text field for self-contained members of a publication."""
+    source = sqlmodel.col(RelationModel.from_)
+    target = sqlmodel.col(RelationModel.to_)
+    content = sqlmodel.col(RelationModel.content)
+    has_properties = (
+      sqlalchemy.select(sqlmodel.col(RelationModel.id))
+      .where(
+        source == sqlmodel.col(BlockModel.id),
+        content.startswith(feed.property_prefix, autoescape=True),
+      )
+      .correlate(BlockModel)
+      .exists()
+    )
+    address = _inline_json_text(*feed.member_field)
+    value = _inline_json_text((resolver,), field)
+    statement = (
+      sqlalchemy.select(address, value)
+      .select_from(RelationModel)
+      .join(BlockModel, sqlmodel.col(BlockModel.id) == target)
+      .where(
+        source == collection_id,
+        content == feed.membership,
+        ~has_properties,
+        sqlmodel.col(BlockModel.resolver) == resolver,
+      )
+    )
+    return tuple(
+      (key, body)
+      for key, body in await self._session.execute(statement)
+      if key is not None and body is not None
     )
 
   async def publication_member_revisions(  # noqa: PLR0913
@@ -802,7 +1189,7 @@ class RelationRepository(Repository):
   ) -> tuple[tuple[str | None, datetime, str | None], ...]:
     """Return member addresses, timestamps and revisions visible to the DB snapshot."""
     members = _publication_member_projection(
-      collection_id,
+      (collection_id,),
       membership,
       property_prefix,
       projected_resolvers,

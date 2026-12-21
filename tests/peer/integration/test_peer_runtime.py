@@ -8,6 +8,7 @@ import uuid
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event, exc
 
 from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from tests.database import TestSession
@@ -140,6 +141,124 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       db.connection().execute(
         sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = ANY(:ids)"),
         {"ids": list(peer_ids)},
+      )
+      db.commit()
+
+
+def test_periodic_peer_maintenance_reconciles_routes_and_renews_in_one_checkout(
+  monkeypatch, async_runner
+):
+  core = current_core()
+  local, observer = uuid.uuid4(), uuid.uuid4()
+  monkeypatch.setattr(core, "options", replace(core.options, peer_id=local))
+  monkeypatch.setattr(core, "inbounds", {})
+  monkeypatch.setattr(core, "outbounds", {})
+  PeerManager.setup_builtin_outbounds()
+  PeerManager.register_inbound(PeerHTTPInbound(CAPABILITY, "POST", "/integration-action"))
+
+  def edit_peer(**fields):
+    with TestSession() as db:
+      peer = db.get(PeerModel, local)
+      assert peer is not None
+      for name, value in fields.items():
+        setattr(peer, name, value)
+      db.commit()
+
+  async def candidates():
+    # Ask from a different Peer, as real discovery excludes the local instance.
+    monkeypatch.setattr(core, "options", replace(core.options, peer_id=observer))
+    try:
+      return await PeerManager._candidates(CAPABILITY, local)
+    finally:
+      monkeypatch.setattr(core, "options", replace(core.options, peer_id=local))
+
+  try:
+    async_runner.run(PeerManager.register_self())
+    edit_peer(config={"http_public_base_url": "https://initial.example"})
+    async_runner.run(PeerManager.refresh_self(45))
+    async_runner.run(PeerManager.maintain_self(45))
+
+    edit_peer(config={"http_public_base_url": "https://updated.example/core/"})
+    async_runner.run(PeerManager.clear_self_lease())
+    assert async_runner.run(candidates()) == ()
+    async_runner.run(PeerManager.maintain_self(45))
+    (candidate,) = async_runner.run(candidates())
+    assert candidate.advertisement.inbound.parameters["url"] == (
+      "https://updated.example/core/integration-action"
+    )
+    previous_expiry = candidate.peer.lease_expires_at
+
+    # An unchanged advertisement needs just the fingerprint and renewal queries.
+    checkouts = []
+    statements = []
+
+    def record_checkout(*_):
+      checkouts.append(1)
+
+    def record_statement(_conn, _cursor, statement, *_):
+      statements.append(statement)
+
+    engine = core.engine.sync_engine
+    event.listen(engine, "checkout", record_checkout)
+    event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+      async_runner.run(PeerManager.maintain_self(90))
+    finally:
+      event.remove(engine, "checkout", record_checkout)
+      event.remove(engine, "before_cursor_execute", record_statement)
+    assert len(checkouts) == 1
+    assert len(statements) == 2
+    assert "sha256(" in statements[0] and "FOR UPDATE" in statements[0]
+    assert "renew_peer_lease(" in statements[1]
+    (candidate,) = async_runner.run(candidates())
+    renewed_expiry = candidate.peer.lease_expires_at
+    assert previous_expiry is not None and renewed_expiry is not None
+    assert renewed_expiry > previous_expiry
+
+    # Invalid external configuration still blocks both publication and renewal.
+    edit_peer(config={"http_public_base_url": "not-an-http-url"})
+    with pytest.raises(ValueError, match="Current Peer config is invalid"):
+      async_runner.run(PeerManager.maintain_self(90))
+    (candidate,) = async_runner.run(candidates())
+    assert candidate.peer.lease_expires_at == renewed_expiry
+    assert candidate.advertisement.inbound.parameters["url"] == (
+      "https://updated.example/core/integration-action"
+    )
+
+    # An external edit to the snapshot is repaired even with unchanged local inputs.
+    edit_peer(config={"http_public_base_url": "https://updated.example/core/"})
+    edit_peer(capabilities=[])
+    assert async_runner.run(candidates()) == ()
+    async_runner.run(PeerManager.maintain_self(90))
+    (candidate,) = async_runner.run(candidates())
+    assert candidate.advertisement.inbound.parameters["url"] == (
+      "https://updated.example/core/integration-action"
+    )
+    renewed_expiry = candidate.peer.lease_expires_at
+
+    edit_peer(config={"http_public_base_url": "https://recovered.example"})
+    with pytest.raises(exc.IntegrityError, match="peer lease TTL must be positive"):
+      async_runner.run(PeerManager.maintain_self(0))
+    (candidate,) = async_runner.run(candidates())
+    assert candidate.peer.lease_expires_at == renewed_expiry
+    assert candidate.advertisement.inbound.parameters["url"] == (
+      "https://updated.example/core/integration-action"
+    )
+    async_runner.run(PeerManager.maintain_self(90))
+    (candidate,) = async_runner.run(candidates())
+    assert candidate.advertisement.inbound.parameters["url"] == (
+      "https://recovered.example/integration-action"
+    )
+
+    PeerManager.unregister_inbound(CAPABILITY)
+    async_runner.run(PeerManager.maintain_self(90))
+    assert async_runner.run(candidates()) == ()
+    peer = async_runner.run(PeerManager.get_with_lease(local))
+    assert peer is not None and peer["lease_active"] and peer["capabilities"] == []
+  finally:
+    with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": local}
       )
       db.commit()
 

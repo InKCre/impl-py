@@ -140,8 +140,17 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
   caldav_metadata = {
+    "inkcre.caldav.cache_hits": 17,
+    "inkcre.caldav.cache_misses": 2,
+    "inkcre.caldav.sync": "incremental",
+    "inkcre.caldav.sync.request_token_key": "b" * 24,
+    "inkcre.caldav.sync.rejection_reason": "revision-rejected",
+    "inkcre.caldav.sync.returned_tokens": [f"{'a' * 24}:{'b' * 24}"],
+    "inkcre.caldav.sync.returned_tokens_limited": True,
     "inkcre.caldav.delivered_versions": ["path-hash:version"],
     "inkcre.caldav.put.changed_fields": ["alarm"],
+    "inkcre.caldav.put.etag_returned": False,
+    "inkcre.caldav.conflict.condition": "version",
     "inkcre.caldav.conflict.current_version": "a" * 64,
     "inkcre.caldav.conflict.current_completed": False,
     "inkcre.caldav.conflict.request_completed": True,

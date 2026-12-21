@@ -181,6 +181,7 @@ class LexicalRetrievalManager:
     if not 1 <= matches_limit <= 50:
       raise ValueError("matches_limit must be between 1 and 50")
     if filters and filters.has_conditions:
+      # Filtered search returns Blocks directly, each with at most one lexical record.
       raw = await cls._search(query, limit, filters)
       return LexicalTargets(
         groups=tuple(
@@ -374,7 +375,9 @@ class LexicalRetrievalManager:
       raise RuntimeError("Persisted lexical candidate is missing its ID")
     try:
       resolver = ResolverManager.get(block)
-      label = await resolver.get_label()
+      metadata = block.file_metadata
+      filename = metadata.filename if metadata else None
+      label = (filename or "").strip() or await resolver.get_label()
       text = await resolver.get_text(
         context="lexical",
         materialize_missing=materialize_missing

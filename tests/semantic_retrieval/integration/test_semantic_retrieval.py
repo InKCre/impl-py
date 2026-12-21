@@ -101,7 +101,6 @@ async def _cleanup(
 def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypatch):
   monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
   register_core_resolvers()
-  async_runner.run(AIManager.sync_dialects_async())
   previous_config = async_runner.run(
     DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
   )

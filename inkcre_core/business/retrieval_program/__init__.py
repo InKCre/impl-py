@@ -94,7 +94,7 @@ def _expired() -> ProgramError:
   )
 
 
-async def _load(identity: UUID) -> bytes:
+async def _load(identity: UUID) -> tuple[bytes, bytes]:
   async with session_uow() as repo:
     snapshot = await repo.load(identity, MONTY_VERSION)
   if snapshot is None:
@@ -175,8 +175,10 @@ async def _run(
 ) -> RetrievalProgramResult:
   if len(request.script.encode()) > 32768:
     raise limit_error("script_size", "Script exceeds 32 KiB")
-  snapshot = await _load(request.session) if request.session is not None else None
-  host = RetrievalHost()
+  snapshot, projections = (
+    await _load(request.session) if request.session is not None else (None, b"{}")
+  )
+  host = RetrievalHost(projections)
   bindings = host.bindings()
   try:
     async with (await pool.get()).checkout(
@@ -212,7 +214,9 @@ async def _run(
   finally:
     await host.close()
   async with session_uow() as repo:
-    await repo.save(output.session, blob, MONTY_VERSION, SESSION_TTL)
+    await repo.save(
+      output.session, blob, host.dump_projections(), MONTY_VERSION, SESSION_TTL
+    )
   return output
 
 

@@ -5,6 +5,38 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.1 - 2026-12-21
+
+### Fixed
+
+- Meetup 的单场活动链接会归为活动，普通刊物的默认自动补采规则会跳过这些链接。
+
+
+## 0.8.0 - 2026-12-21
+
+### Added
+
+- 从刊物的标题、段落和更新列表离线识别直达链接，区分原文、PR、贡献者、活动和推广。可为选定刊物开启自动补采及摘要，需要 Python Host SDK 0.3.19。
+
+
+## 0.7.0 - 2026-12-20
+
+### Added
+
+- 邮件 Resolver 可离线读出归档刊物的推荐链接、栏目与编者按，供整理行为选择。需要 Python Host SDK 0.3.18。 (#344)
+
+
+## 0.6.0 - 2026-12-20
+
+### Added
+
+- 支持为已有邮件列表设置可检索的常用名，在刊物和普通邮件阅读之间切换。设置同时作用于历史和新邮件，保留原文、附件及来源关系。管理前请先更新使用同一信息库的 Mail 阅读插件。 (#mailing-list-settings)
+
+### Changed
+
+- 批量读取 IMAP 邮件头，按 UID 顺序处理正文。保留附件按需下载、已读标记和回填时间范围。 (#imap-reads)
+
+
 ## 0.5.0 - 2026-12-14
 
 ### Added

@@ -18,4 +18,5 @@ class RetrievalSession(SQLModel, table=True):
   id: UUID = Field(primary_key=True)
   version: str
   expires_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+  projection_data: bytes = Field(sa_column=Column(LargeBinary, nullable=False))
   snapshot: bytes = Field(sa_column=Column(LargeBinary, nullable=False))

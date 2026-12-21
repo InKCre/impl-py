@@ -49,7 +49,7 @@ from app.routes.info_base import ROUTER as info_base_router
 from app.routes.lexical_retrieval import PEER_INBOUND as lexical_retrieval_peer_inbound
 from app.routes.lexical_retrieval import ROUTER as lexical_retrieval_router
 from app.routes.lexical_retrieval import TARGETS_INBOUND as lexical_targets_inbound
-from app.routes.organization import PEER_INBOUND as organization_peer_inbound
+from app.routes.organization import PEER_INBOUNDS as organization_peer_inbounds
 from app.routes.organization import ROUTER as organization_router
 from app.routes.semantic_retrieval import PEER_INBOUND as semantic_retrieval_peer_inbound
 from app.routes.semantic_retrieval import ROUTER as semantic_retrieval_router
@@ -67,11 +67,9 @@ from inkcre_core.business.lexical_retrieval.job import (
 )
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.peer import PeerManager
-from inkcre_core.business.ai import AIManager
 from app.business.sink import SinkManager
 
 # Register the media and organization Job handlers in the serving Peer.
-from inkcre_core.business import organization_job  # noqa: F401
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from app.middleware import LoggingMiddleware, require_peer_jwt
 from app.observability import TelemetryMiddleware, initialize_telemetry
@@ -142,7 +140,8 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     PeerManager.register_inbound(retrieval_programs_inbound)
     PeerManager.register_inbound(lexical_retrieval_peer_inbound)
     PeerManager.register_inbound(lexical_targets_inbound)
-    PeerManager.register_inbound(organization_peer_inbound)
+    for inbound in organization_peer_inbounds:
+      PeerManager.register_inbound(inbound)
     PeerManager.register_inbound(extension_peer_inbound)
     PeerManager.register_inbound(observability_peer_inbound)
 
@@ -169,9 +168,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     await JobManager.sync_job_types()
     JobManager.start()
 
-  with bootstrap_step("ai_dialects"):
-    await AIManager.sync_dialects_async()
-
   with bootstrap_step("peer_publication"):
     await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
 
@@ -181,7 +177,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   if settings.peer_lease_renew_interval_seconds > 0:
     scheduler.add_job(
       with_trace_id(
-        "PeerManager.refresh_self", PeerManager.refresh_self, enable_backend=False
+        "PeerManager.refresh_self", PeerManager.maintain_self, enable_backend=False
       ),
       "interval",
       seconds=settings.peer_lease_renew_interval_seconds,

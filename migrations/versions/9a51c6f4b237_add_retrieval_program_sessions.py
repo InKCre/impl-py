@@ -6,7 +6,7 @@ import sqlalchemy as sa
 from inkcre_core.database_contract import INTERNAL_SCHEMA
 
 revision = "9a51c6f4b237"
-down_revision = "93e5dab244ce"
+down_revision = "7d3c1fb0a286"
 branch_labels = None
 depends_on = None
 
@@ -17,6 +17,7 @@ def upgrade() -> None:
     sa.Column("id", sa.Uuid(), primary_key=True),
     sa.Column("version", sa.String(), nullable=False),
     sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("projection_data", sa.LargeBinary(), nullable=False),
     sa.Column("snapshot", sa.LargeBinary(), nullable=False),
     schema=INTERNAL_SCHEMA,
   )

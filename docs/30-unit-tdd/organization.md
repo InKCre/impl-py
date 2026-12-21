@@ -3,3 +3,76 @@
 整理的目标是改善将来使用。应能回到已有材料和推断依据。对资料的订正、不同意见、联系、内容综合、现有对象指认与重复断言有不同意义。尤其不能把同一来源的多个副本当作独立佐证，或把单纯相关的材料当作合并理由。
 
 自动工作沿用户同意的范围和额度执行，可以基于有据的新补充再整理；无实质改变时保持旧事实。发生取消、后续失败或预算耗尽时保留已经单独成立的效果，并能判定剩余工作。通用失败处理不能替具体整理操作决定重做、覆盖或补偿。
+
+## 选择引用与获取原件
+
+1. Resolver 可提供只读的 `read_references()`。候选保留链接与上下文，不建立占位块。Mail 读取刊物的标题、内联引用与更新说明，Twitter 读取归档的链接实体。用途与目标种类可以随候选一并返回。发现过程不联网。
+2. 引用展开行为接受指定块和显式选择的直接引用。省略选择时，手动采集会跳过内联、署名、推广、活动及 PR 候选。开始采集前再次读取候选并核对整个选择。先复用已有关系。默认也可复用其他块已取得的同一地址，或由已加载的目标 Source 按原生身份找到本地材料。
+3. 缺少材料时，默认只由公开网页读取器匿名取得所选页面。用户可明确选择**目标** Source，由它依自身能力取得单项原件。GitHub 可按仓库首页查找或补采仓库元数据，不写入 Star、列表归属或采集进度。用户指定的 Source 不支持目标或执行失败时，保留失败信息，不换账号或退回网页读取。
+4. 取得原件后，引用块以 `material reference` 关系指向原件。关系保留原始链接、落地地址和这一处引用的语境。公开正文使用 `core.text.v1`，原生仓库沿用 GitHub Resolver。该关系说明引用，不表示赞同、收藏或独立佐证。同一地址再次展开沿用本地版本，不探测远端更新。
+
+自动处理在首次归档集合成员时由归档来源提供集合与成员 ID。Organization 只为 `core.organization.reference-expansion` 中有规则的集合登记展开任务，在任务执行时读取当前规则，并限制每次选择的数量。Mail 的归档事务保存邮件、刊物、正文关系和任务；任务登记失败时保留邮件，记录诊断。补采原件与摘要继续使用既有任务。摘要任务只处理此次成功取得或复用的所选原件。配置和启动方式见 [Mail 使用指南](../../extensions/mail/docs/user/README.md#为选定刊物开启自动整理)。
+
+Agent 只有在分配了 `linked_materials` 后才能通过此工具选取材料。单给 `block_id` 只列出候选，加一个精确的 `url` 只处理该项。工具没有账号或模型参数。候选内容与页面均按外部资料处理。
+
+## 单篇摘要与多来源综合
+
+单篇摘要行为可直接接受已有块，也可对一个块已取得的原件逐个执行。每份原件通过自身 Resolver 读取正文，不自动补采或生成缺失的解释。模型没有工具权限。正文缺失、只剩访问提示或超过单次输入上限时保留失败原因，不用编者按代替正文。
+
+原件以 `material summary` 关系指向独立的文本摘要。关系记录模型 ID 和实际送入模型的文本指纹。相同正文沿用已生成的结果，换模型不会强制重算。正文发生变化后保留历史版本，当前摘要以正文指纹为准。摘要失败不会回滚原文，重提摘要任务也不会下载网页。
+
+已有综合行为可以先用摘要筛选材料，再回读原文。判断应说明哪些来自原文、哪些属于推断、什么证据会改变判断。沿 `synthesis` 入边回到实际使用的材料。同一份原文及其摘要不能作为两份独立依据。自动衔接取决于集合规则。多来源综合仍通过自身入口运行。参见[命令示例](../../extensions/mail/docs/user/README.md#从一期刊物补采推荐原文)。
+
+## 媒体解读
+
+`core.organization.behavior.media-interpretation.v1` 处理 `core.image.v1`、`core.audio.v1` 和 `core.video.v1`。
+显式 Job `core.organization.media_interpretation.explicit.v1` 与 Peer 能力
+`core.organization.media_interpretation.v1` 共用请求 `{block, recompute=false}`。
+Peer HTTP 入口为 `POST /organization/media-interpretation`，成功返回空正文的 204。
+自动 Job `core.organization.media_interpretation.v1` 每批最多选择 20 个缺少 `interpretation` 的媒体 Block，
+优先考虑指向该行为描述 Block 的 `candidate for` 标记。Job 报告解读、不可用、失败和无输出的数量。
+对明确弃权（`insufficient_evidence`）或永久读取/解码失败（`http_403`、`http_404`、`http_410`、`ResolverContentError`）的媒体，
+自动批次会在媒体块指向行为描述块的 `media_interpretation:deferred:v1:<json>` 关系上记录暂缓标记，
+避免后续默认/定时批次重复消耗模型与远端请求额度；瞬态错误（如 `http_429`、`http_5xx`、`agent_not_locally_executable`、`media_input_unavailable`）不会写入暂缓标记。
+当媒体块自身更新（`updated_at` 晚于暂缓关系）、重新标记 `candidate for`、显式执行 `interpret` 成功，或手动传入 `retry_deferred: true` 时，该项自动恢复或纳入重算。
+
+同一数据库中能认领该 Job 的 Peer 都支持 `after_block` / `retry_deferred` 后，可在 Python Peer 上手动按 Block ID 递增处理积压或重扫暂缓项。
+首次使用 `after_block: 0`，后续把 Job 状态中的 `next_after_block` 作为下一次的 `after_block`，
+直到状态不再包含该字段。每轮仍最多尝试 20 个 Block，游标跨过本轮已尝试的 Block，包括失败、不可用和无输出的项。
+
+```bash
+inkcre-cli organization interpret 18238 --recompute
+inkcre-cli job create --type core.organization.media_interpretation.v1 --input-json '{"parameters":{"after_block":0,"retry_deferred":true}}'
+```
+
+媒体整理遇到远端 HTTP 错误时，Job 诊断与日志使用 `http_404`、`http_403` 等固定格式的失败原因。
+
+配置键 `core.organization.media_interpretation` 使用 `core.organization.media_interpretation.config.v1`，
+分别指定 `image_agent`、`audio_agent` 和 `video_agent`。图片和音频按原模态发送。视频 Agent 需要支持文本输入，
+若也支持图片则附带最多六张带时间戳的关键帧，与 OCR 共用关键帧提取。视频消息包含媒体事实（含总抽样关键帧数 `sampled_keyframe_count`、送入视觉帧时间戳及 `ocr_status`）、标题线索、
+直接关系以及已落库的忠实文本频道，便于区分「抽样帧均成功 OCR（`extracted`）」「部分抽样帧 OCR 失败（`partial`）」「抽样帧无可见文字（`no_visible_text`）」「OCR 未配置（`unconfigured`）」与「视频检查/抽帧/OCR 失败（`failed`）」。视频缺少忠实文本和关键帧时跳过，自动 Job 记录 `media_input_unavailable`。
+
+普通执行遇到已有 `interpretation` 立即返回。重算时提供最新主解释的 Block ID，并刷新视频忠实文本。
+Agent 可通过 `get_draft_graph_schema`、`draft_graph` 草拟增量图，再用 `submit_graph` 原子提交以
+`媒体 --interpretation--> 主解释` 锚定的增量信息图；除主解释外，可为值得独立复用的实体、论断、概念或出处创建额外资料块并以有向关系连接，同时避免空块或无意义填充块。重算时在同一次提交加入 `旧主解释 --edited--> 新主解释`。
+Agent 将频道正文与图标签当作来源数据处理，保留时间戳、渠道归属、出处置信度与不完整性；对 `external_lookup` 字幕视为外部启发式匹配并在有转写或关键帧时交叉核对。
+证据不足或关键频道缺失以致无法支持可靠解读时，Agent 以 `NO_INTERPRETATION:` 开头简述原因，直接结束且不提交图。
+若 Agent 结束时既未提交解读，也未明确弃权，且仍有调用额度，系统只提醒一次，可保存有据的解读或明确弃权。
+未保存解读时，自动 Job 保留 `no_output`，用 `insufficient_evidence` 标记明确弃权，其余记为
+`missing_interpretation_relation`。
+
+### 视频忠实文本与分页读取
+
+`core.resolver.video` 使用 `core.resolver.video.config.v1`，可独立配置 `transcript_model`、`text_model`
+和 `subtitle_lookup`。部署配置保留 OpenSubtitles 凭据原值，默认输出掩码，频道不可用日志记录失败类别。
+`get_faithful_text` 优先复用已确认且完整的物化文本。图内字幕仅采信显式出站 `video --subtitle-->` 边（`core.text.v1` 直接作为已确认字幕，字幕文件块规范化后以 `subtitle:linked:v1:{"source_block_id":...}` 落库），绝不把同父节点或非 `subtitle` 邻接块当作字幕归属。
+内嵌字幕落库为裸 `subtitle` 边；公网字幕匹配（OpenSubtitles）落库为 `subtitle:external:v1:<json>`，在关系上保留提供方、匹配方式（`moviehash` 或 `title_query`）、外部文件 ID、语言、匹配标题及查询或哈希依据。
+仅已确认字幕（裸 `subtitle` 或 `subtitle:linked:v1:`）默认跳过音频分段转写；外部匹配字幕可复用但不会压制已配置的音频转写，也可通过 `include_transcript_with_subtitle` 或 `refresh=True` 显式请求转写。
+音频分段转写与关键帧 OCR 独立执行：全部单元成功时以裸 `transcript` / `text` 边连接 `core.text.v1` 子块；若部分单元失败但已有非空文本，则以 `transcript:partial:v1:<json>` / `text:partial:v1:<json>` 落库，记录 `completed_units`、`failed_units` 与 `total_units`。
+读取时完整通道优先于部分通道，已确认字幕优先于外部匹配字幕。常规物化遇到仅有部分结果的通道会重试补全（成功则升级为完整边，结果相同则去重，重试为空则保留既有部分结果）；`materialize_missing=False` 仅读取已物化子块并如实返回 `complete=false` 及覆盖统计。刷新会追加有变化的非空文本。
+单个频道不可用时继续处理其他频道。媒体解析、提供方调用和 Agent Turn 在图事务外执行。
+
+`get_faithful_text_channels` 返回每个频道的角色、持久化 Block ID、总字符数、来源（`confirmed`、`linked_subtitle`、`external_lookup`、`asr`、`ocr`）、完整性标记（`complete`）及可选覆盖统计（`coverage`）与出处元数据（`provenance`），不在首轮消息内联大段预览。
+Agent 通过 `resolver` 工具调用各频道 Block ID 的 `get_text` 读取正文；单次工具输出超过运行时阈值（默认 8,000 字符 / 200 行）时会被确定性截断并持久化，
+Agent 可按返回的 `output_id` 与 `next_offset` 调用 `read_tool_output` 翻页续读，直到 `has_more` 为 `false`。
+视频本块以媒体事实参与词法检索，忠实文本和解读子块分别独立索引。

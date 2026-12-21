@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inkcre-ext-github"
-version = "0.3.2"
+version = "0.4.0"
 description = "GitHub extension for InKCre"
 authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 dependencies = [
@@ -24,7 +24,7 @@ github = "extensions.github:Extension"
 name = "inkcre/github"
 nickname = "GitHub"
 host-sdk = "core-py"
-host-sdk-version = ">=0.2.0 <0.4.0"
+host-sdk-version = ">=0.3.18 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.github"]

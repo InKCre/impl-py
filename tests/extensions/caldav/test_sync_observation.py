@@ -3,6 +3,8 @@ from gzip import compress
 from fastapi import Request, Response
 
 from extensions.caldav import sync_observation as obs
+from extensions.caldav.graph import SYNC_PREFIX
+from extensions.caldav.storage import SyncState, sync_state
 
 
 _VERSION = "a" * 64
@@ -77,3 +79,70 @@ def test_oversized_report_preserves_status_and_marks_version_coverage(monkeypatc
   assert events[0]["http.response.status_code"] == 207
   assert events[0]["inkcre.caldav.versions_limited"] is True
   assert events[0]["inkcre.caldav.delivered_versions"] == []
+
+
+def test_sync_reports_distinguish_token_rejection_from_other_denials(monkeypatch):
+  events = []
+  monkeypatch.setattr(obs, "current_observability", lambda: object())
+  monkeypatch.setattr(obs, "emit_event", lambda _, attrs: events.append(attrs))
+
+  def observe(token: str, response: Response):
+    body = (
+      '<D:sync-collection xmlns:D="DAV:">'
+      f"<D:sync-token>{token}</D:sync-token></D:sync-collection>"
+    )
+    obs.observe_exchange(
+      _request("REPORT", b"dataaccessd"),
+      "inkcre/tasks",
+      "/caldav",
+      bytearray(body.encode()),
+      response,
+    )
+    return events[-1].get("inkcre.caldav.sync")
+
+  rejection = b'<D:error xmlns:D="DAV:"><D:valid-sync-token/></D:error>'
+  denied = Response(compress(rejection), 403, {"Content-Encoding": "gzip"})
+  assert observe("private", denied) == "invalid-token"
+  assert events[-1]["inkcre.caldav.sync.rejection_reason"] == "unclassified"
+  assert observe("private", Response("Forbidden", 403)) is None
+  assert "inkcre.caldav.sync.rejection_reason" not in events[-1]
+  assert observe("", Response(status_code=207)) == "initial"
+  assert observe("  \n\t", Response(status_code=207)) == "initial"
+  assert observe("private", Response(status_code=207)) == "incremental"
+  assert "private" not in repr(events)
+
+
+def test_discovery_observes_only_successful_responses_and_bounds_metadata(monkeypatch):
+  events = []
+  monkeypatch.setattr(obs, "current_observability", lambda: object())
+  monkeypatch.setattr(obs, "emit_event", lambda _, attrs: events.append(attrs))
+  state = SyncState()
+
+  def observe(status: int) -> None:
+    obs.observe_exchange(
+      _request("PROPFIND", b"dataaccessd"),
+      "inkcre",
+      "/caldav",
+      bytearray(),
+      Response(status_code=status),
+    )
+
+  context = sync_state.set(state)
+  try:
+    observe(207)
+    assert not events
+
+    for index in range(33):
+      state.record_token(f"inkcre/collection-{index}", SYNC_PREFIX + f"{index:064x}")
+    observe(403)
+    assert not events
+
+    observe(207)
+    assert len(events) == 1
+    event = events[0]
+    assert len(event["inkcre.caldav.sync.returned_tokens"]) == 32
+    assert event["inkcre.caldav.sync.returned_tokens_limited"] is True
+    assert "collection-" not in repr(event)
+    assert SYNC_PREFIX not in repr(event)
+  finally:
+    sync_state.reset(context)

@@ -2,6 +2,10 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Executable
+
 from inkcre_core.context import current_core
 from inkcre_core.persistence.job.repository import JobRepository
 from inkcre_core.persistence.job.uow import JobUnitOfWork
@@ -18,6 +22,29 @@ class GraphUnitOfWork:
   storage: StorageRepository
   job_admission: JobUnitOfWork | None = None
 
+  @classmethod
+  def from_session(
+    cls, session: AsyncSession, job_admission: JobUnitOfWork | None
+  ) -> "GraphUnitOfWork":
+    async def write_publication(statement: Executable) -> bool:
+      # A concurrent capture or prune can conflict with this repeatable-read
+      # snapshot. Roll back only the archival statement in that case.
+      try:
+        async with session.begin_nested():
+          await session.execute(statement)
+      except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) != "40001":
+          raise
+        return False
+      return True
+
+    return cls(
+      BlockRepository(session),
+      RelationRepository(session, write_publication),
+      StorageRepository(session),
+      job_admission,
+    )
+
 
 @asynccontextmanager
 async def graph_uow(
@@ -27,10 +54,8 @@ async def graph_uow(
   async with current_core().sessions.begin() as session:
     if repeatable_read:
       await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-    yield GraphUnitOfWork(
-      BlockRepository(session),
-      RelationRepository(session),
-      StorageRepository(session),
+    yield GraphUnitOfWork.from_session(
+      session,
       JobUnitOfWork(JobRepository(session), SourceRepository(session))
       if admit_jobs
       else None,
