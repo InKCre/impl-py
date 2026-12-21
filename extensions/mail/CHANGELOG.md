@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.1 - 2026-12-21
+
+### Fixed
+
+- Meetup 的单场活动链接会归为活动，普通刊物的默认自动补采规则会跳过这些链接。
+
+
 ## 0.8.0 - 2026-12-21
 
 ### Added

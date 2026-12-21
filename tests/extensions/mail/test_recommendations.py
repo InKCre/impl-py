@@ -200,6 +200,23 @@ def test_missing_bodies_are_empty():
   assert discover_recommendations(html=None, text=None) == []
 
 
+def test_meetup_event_urls_identify_actions_without_a_label_hint():
+  text = """
+  - [Python Night](https://www.meetup.com/example-python/events/123456789/)
+  - [Data group calendar](https://meetup.com/example-data/events/)
+  - [Conference report](https://writer.example/example-data/events/123456789/)
+  """
+
+  found = {
+    item.url: (item.role, item.kind) for item in discover_references(html=None, text=text)
+  }
+  assert found == {
+    "https://www.meetup.com/example-python/events/123456789/": ("action", "event"),
+    "https://meetup.com/example-data/events/": ("recommendation", "web"),
+    "https://writer.example/example-data/events/123456789/": ("recommendation", "web"),
+  }
+
+
 def test_discover_links_by_purpose_across_issue_formats():
   html = """
   <h2>Updates</h2>

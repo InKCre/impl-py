@@ -21,6 +21,7 @@ from packaging.utils import canonicalize_name
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.context import current_core
 from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.extension import (
   DisableExtensionCommand,
   EnableExtensionCommand,
@@ -107,7 +108,12 @@ _REVIEWED_READERS = {
 
 
 class ExtensionDelegationError(RuntimeError):
-  """The selected Peer did not return the Extension management contract."""
+  """The selected Peer returned an error or an invalid management response."""
+
+  def __init__(self, detail: JSONValue, *, status_code: int | None = None) -> None:
+    super().__init__(detail)
+    self.detail = detail
+    self.status_code = status_code
 
 
 class _BoundConfig:
@@ -363,6 +369,12 @@ class ExtensionHost:
     )
     try:
       response = PeerProtocolResponse.model_validate(result)
+      if (
+        response.status in {404, 409, 422}
+        and isinstance(response.body, dict)
+        and "detail" in response.body
+      ):
+        raise ExtensionDelegationError(response.body["detail"], status_code=response.status)
       if response.status != 200 or "body" not in response.model_fields_set:
         raise ExtensionDelegationError(
           f"Extension management Peer returned HTTP {response.status}"

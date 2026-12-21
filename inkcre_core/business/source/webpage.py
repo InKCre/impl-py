@@ -63,10 +63,10 @@ _CHROME = (
   "//noscript | //form | //dialog | //iframe | //svg | //canvas | //video | //audio | "
   "//*[@hidden or @aria-hidden='true' or @role='navigation']"
 )
+_MARKDOWN_BODY = "contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ')"
 _README = (
   "(//*[@id='readme']//article | "
-  "//*[contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ') "
-  "and (self::article or ancestor::*[@id='readme'])])[1]"
+  f"//*[{_MARKDOWN_BODY} and (self::article or ancestor::*[@id='readme'])])[1]"
 )
 _BODY_TEXT = (
   ".//text()[not(ancestor::a or ancestor::h1 or ancestor::h2 or ancestor::h3 or "
@@ -210,17 +210,20 @@ def _html_page(url: URL, source: str) -> Webpage:
         raise WebpageError("no_readable_content")
       element.drop_tree()
 
-    host = url.host or ""
-    if host.rstrip(".") in {"github.com", "www.github.com"}:
-      candidates = document.xpath(_README)
+    main = document.xpath("//main | //*[@role='main']")
+    # Preserve the opening document separately from subsequent discussion blocks.
+    markdown = main[0].xpath(f"(.//*[{_MARKDOWN_BODY}])[1]") if len(main) == 1 else []
+    if (url.host or "").rstrip(".") in {"github.com", "www.github.com"}:
+      candidates = document.xpath(_README) or markdown
       if not candidates:
         raise WebpageError("no_readable_content")
       body = candidates[0]
     else:
       articles = document.xpath("//article[not(ancestor::article)]")
-      main = document.xpath("//main | //*[@role='main']")
       if len(articles) == 1:
         body = articles[0]
+      elif markdown:
+        body = markdown[0]
       elif len(main) == 1:
         body = main[0]
       else:

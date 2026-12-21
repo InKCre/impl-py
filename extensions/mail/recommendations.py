@@ -375,6 +375,8 @@ def _destination_kind(url: str, label: str) -> str:
     or _SURVEY.search(label)
   ):
     return "survey"
+  if host == "meetup.com" and len(path) == 3 and path[1] == "events" and path[2].isdigit():
+    return "event"
   if host in {
     "cal.com",
     "calendly.com",
