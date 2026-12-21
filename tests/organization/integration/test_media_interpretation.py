@@ -56,7 +56,6 @@ from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   AssistantMessage,
-  AudioContentPart,
   ChatCapability,
   ImageContentPart,
   TextContentPart,
@@ -65,6 +64,8 @@ from inkcre_core.schemas.ai import (
   UserMessage,
   OCRCapability,
   OCRResult,
+  TranscriptionCapability,
+  TranscriptionResult,
 )
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
@@ -182,6 +183,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
             features=["tool_calling"],
           ),
           OCRCapability(input_modalities=("image",), output_modalities=("text",)),
+          TranscriptionCapability(input_modalities=("audio",), output_modalities=("text",)),
         ),
       )
       db.add(model)
@@ -255,16 +257,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
 
     async def chat(_cls, model, messages, tools=(), tool_choice=None):
       assert model == model_id
-      if not tools:
-        instruction = messages[0].content
-        media = messages[-1].content[0]
-        faithful_calls.append((model, instruction))
-        if isinstance(media, ImageContentPart):
-          return AssistantMessage(content="optical flight software checklist")
-        if isinstance(media, AudioContentPart):
-          return AssistantMessage(content="spoken verification gate")
-        raise AssertionError(f"Unexpected media for faithful chat: {media.type}")
-
+      assert tools
       assert tool_choice == "auto"
       if isinstance(messages[-1], UserMessage):
         text_part = messages[-1].content[0]
@@ -315,12 +308,21 @@ def test_media_textualization_interpretation_and_lexical_recall(
       return AssistantMessage(content="complete")
 
     async def ocr(_cls, model, image):
-      assert model == model_id and image.mime_type == "image/jpeg"
-      faithful_calls.append((model, "video keyframe OCR"))
-      return OCRResult(text="integration status display")
+      assert model == model_id
+      if image.mime_type == "image/jpeg":
+        faithful_calls.append((model, "video keyframe OCR"))
+        return OCRResult(text="integration status display")
+      faithful_calls.append((model, "image OCR"))
+      return OCRResult(text="optical flight software checklist")
+
+    async def transcribe(_cls, model, audio):
+      assert model == model_id and audio.mime_type == "audio/wav"
+      faithful_calls.append((model, "audio transcription"))
+      return TranscriptionResult(text="spoken verification gate")
 
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
     monkeypatch.setattr(AIManager, "ocr", classmethod(ocr))
+    monkeypatch.setattr(AIManager, "transcribe", classmethod(transcribe))
 
     # Automatic indexing must not use a model, nor consume explicit permission.
     shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
@@ -584,14 +586,14 @@ def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
     release = asyncio.Event()
     calls = 0
 
-    async def slow_chat(*args, **kwargs):
+    async def slow_ocr(_cls, *args, **kwargs):
       nonlocal calls
       calls += 1
       started.set()
       await release.wait()
-      return AssistantMessage(content=" ")
+      return OCRResult(text=" ")
 
-    monkeypatch.setattr(AIManager, "chat", slow_chat)
+    monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
     maintenance = asyncio.create_task(
       LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
     )
@@ -628,13 +630,13 @@ def test_peer_without_source_handler_leaves_extraction_for_another_peer(
     reads += 1
     return await read(*args, **kwargs)
 
-  async def extract(*args, **kwargs):
+  async def extract(_cls, *args, **kwargs):
     nonlocal calls
     calls += 1
-    return AssistantMessage(content="another peer transcribed this")
+    return OCRResult(text="another peer transcribed this")
 
   monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
-  monkeypatch.setattr(AIManager, "chat", extract)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
   with monkeypatch.context() as peer:
     if missing == "storage":
       peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
@@ -668,10 +670,10 @@ def test_legacy_writer_invalidates_shallow_projection(
       {"block": image.id},
     )
 
-  async def unexpected(*args, **kwargs):
+  async def unexpected(_cls, *args, **kwargs):
     pytest.fail("An older writer's completed projection cannot be used to start extraction")
 
-  monkeypatch.setattr(AIManager, "chat", unexpected)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(unexpected))
   async_runner.run(LexicalRetrievalManager.maintain())
   assert async_runner.run(LexicalRetrievalManager.retrieve_local("legacy image")).matches
 
@@ -681,12 +683,12 @@ def test_extraction_cannot_attach_stale_text_after_an_edit(
 ):
   image = image_for_extraction
 
-  async def edit_during_call(*args, **kwargs):
+  async def edit_during_call(_cls, *args, **kwargs):
     async with graph_uow() as uow:
       await uow.blocks.edit_block(image.id, "replacement", "core.text.v1", None)
-    return AssistantMessage(content="outdated transcript")
+    return OCRResult(text="outdated transcript")
 
-  monkeypatch.setattr(AIManager, "chat", edit_during_call)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(edit_during_call))
   async_runner.run(LexicalRetrievalManager.maintain())
   assert not _related(image.id, "text")
   async_runner.run(LexicalRetrievalManager.maintain())
@@ -698,10 +700,10 @@ def test_child_uses_next_batch_when_parent_exhausts_budget(
 ):
   image = image_for_extraction
 
-  async def extract(*args, **kwargs):
-    return AssistantMessage(content="bounded extraction")
+  async def extract(_cls, *args, **kwargs):
+    return OCRResult(text="bounded extraction")
 
-  monkeypatch.setattr(AIManager, "chat", extract)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
   batch = async_runner.run(
     LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
   )
@@ -725,7 +727,7 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
   calls = 0
   project = LexicalRetrievalManager._project
 
-  async def cancelled(*args, **kwargs):
+  async def cancelled(_cls, *args, **kwargs):
     nonlocal calls
     calls += 1
     raise asyncio.CancelledError
@@ -737,7 +739,7 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
         await LexicalRetrievalManager.maintain()
     return projection
 
-  monkeypatch.setattr(AIManager, "chat", cancelled)
+  monkeypatch.setattr(AIManager, "ocr", classmethod(cancelled))
   monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(delay_auto_write))
   late = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
   assert late.indexed == 0 and late.deferred == 1

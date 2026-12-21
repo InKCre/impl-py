@@ -351,9 +351,9 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       raise AIOutputContractError("OpenAI-compatible chat response has no choices")
     return response
 
-  async def transcribe(
-    self,
-    config: pydantic.BaseModel,
+  @staticmethod
+  async def transcribe_audio(
+    client: AsyncOpenAI,
     native_model_id: str,
     audio: AudioContentPart,
     *,
@@ -363,9 +363,14 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     suffix = {
       "audio/mpeg": ".mp3",
       "audio/mp3": ".mp3",
+      "audio/wav": ".wav",
       "audio/x-wav": ".wav",
+      "audio/mp4": ".m4a",
+      "audio/x-m4a": ".m4a",
+      "audio/webm": ".webm",
+      "audio/ogg": ".ogg",
+      "audio/flac": ".flac",
     }.get(audio.mime_type) or mimetypes.guess_extension(audio.mime_type)
-    client = self._client_factory(self._config(config))
     usage = None
     try:
       response = await client.audio.transcriptions.create(
@@ -396,6 +401,24 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     finally:
       record_response_usage("transcription", usage)
       await client.close()
+
+  async def transcribe(
+    self,
+    config: pydantic.BaseModel,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    client = self._client_factory(self._config(config))
+    return await self.transcribe_audio(
+      client,
+      native_model_id,
+      audio,
+      language=language,
+      prompt=prompt,
+    )
 
   @staticmethod
   def _ocr_messages(

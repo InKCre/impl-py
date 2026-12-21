@@ -23,6 +23,7 @@ from PIL import Image, ImageChops
 from inkcre_core.schemas.ai import TranscriptionResult
 
 from .audio import _primary_stream
+from .materialization import clean_ocr_text
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,20 +227,13 @@ def format_timestamped_ocr(frames_and_text: Iterable[tuple[int, str]]) -> str:
   lines: list[str] = []
   previous = ""
   for timestamp_ms, text in frames_and_text:
-    text = " ".join(text.split())
-    normalized = text.casefold().strip(" .![]()")
-    if not normalized or normalized in {
-      "no text",
-      "no text found",
-      "no text detected",
-      "no visible text",
-      "无文字",
-      "未检测到文字",
-    }:
+    cleaned = clean_ocr_text(text)
+    if cleaned is None:
       continue
-    if text != previous:
-      lines.append(_timestamped_line(timestamp_ms, text))
-    previous = text
+    collapsed = " ".join(cleaned.split())
+    if collapsed != previous:
+      lines.append(_timestamped_line(timestamp_ms, collapsed))
+    previous = collapsed
   return "\n".join(lines)
 
 
