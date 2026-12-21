@@ -888,3 +888,43 @@ def test_generic_file_label_is_not_used_as_title_hint(scene, async_runner):
     assert await scene.resolver._title_hint() == "Sintel"
 
   async_runner.run(verify())
+
+
+@pytest.mark.parametrize(
+  ("text_model", "ocr_outputs", "expected_status"),
+  [
+    (None, (), "unconfigured"),
+    (20, ("", ""), "no_visible_text"),
+    (20, ("Detected title", ""), "extracted"),
+    (20, (RuntimeError("boom"), RuntimeError("boom")), "failed"),
+  ],
+)
+def test_prepare_for_interpretation_reports_sampling_and_ocr_status(  # noqa: PLR0913
+  scene, async_runner, monkeypatch, text_model, ocr_outputs, expected_status
+):
+  scene.config = VideoResolverConfig(text_model=text_model)
+  scene.frames = tuple(
+    VideoKeyframe(timestamp_ms=index * 2000, data=b"jpeg", mime_type="image/jpeg")
+    for index in range(8)
+  )
+  outputs = iter(ocr_outputs)
+
+  async def fake_ocr(_cls, _model, _image):
+    value = next(outputs, "")
+    if isinstance(value, Exception):
+      raise value
+    return OCRResult(text=value)
+
+  monkeypatch.setattr(AIManager, "ocr", classmethod(fake_ocr))
+
+  async def verify():
+    prepared = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
+    assert prepared.sampled_keyframe_count == 8
+    assert len(prepared.keyframes) == 6
+    assert prepared.ocr_status == expected_status
+    if expected_status == "extracted":
+      reused = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
+      assert reused.sampled_keyframe_count == 8
+      assert reused.ocr_status == "reused"
+
+  async_runner.run(verify())
