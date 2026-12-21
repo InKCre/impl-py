@@ -32,7 +32,6 @@ from .contracts import (
   OrganizationAgentNotFoundError,
   OrganizationBlockNotFoundError,
   OrganizationBudgetExceededError,
-  OrganizationExecutionError,
   OrganizationNotConfiguredError,
 )
 
@@ -227,15 +226,12 @@ async def run_configured_agent(
       f"Organization behavior {config_key!r} is not configured"
     )
   try:
-    thread = await AgentManager.run(agent_id, message)
+    thread = await AgentManager.create_thread(agent_id)
   except AgentNotFoundError as error:
     raise OrganizationAgentNotFoundError(
       f"Configured Organization Agent {agent_id} does not exist"
     ) from error
-  turn = thread.current_turn
-  if turn is None:  # pragma: no cover - AgentManager.run invariant
-    raise OrganizationExecutionError("Organization Agent did not start a Turn")
-  outcome = await turn
+  outcome = await thread.start_turn(message)
   if outcome == TurnTermination.MAX_MODEL_CALLS:
     raise OrganizationBudgetExceededError(
       "Organization Agent exceeded its per-Turn model-call budget"

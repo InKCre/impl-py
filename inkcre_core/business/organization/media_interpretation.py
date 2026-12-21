@@ -4,15 +4,12 @@ import logging
 import typing
 
 import aiohttp
-import pydantic
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.agent import (
   READ_TOOL_OUTPUT_TOOL,
+  AgentEvent,
   AgentManager,
-  MessageEndEvent,
-  Thread,
-  ToolExecutionEndEvent,
   TurnTermination,
 )
 from inkcre_core.business.deployment_config import (
@@ -36,7 +33,6 @@ from inkcre_core.schemas.ai import (
   AudioContentPart,
   ImageContentPart,
   TextContentPart,
-  ToolResultMessage,
   UserContentPart,
   UserMessage,
 )
@@ -47,6 +43,7 @@ from inkcre_core.schemas.organization import (
   MediaInterpretationDiagnostic,
   MediaInterpretationReport,
   MediaInterpretationRequest,
+  SubmitGraphInput,
 )
 
 
@@ -68,7 +65,6 @@ from .contracts import (
   OrganizationBlockNotFoundError,
   OrganizationBudgetExceededError,
   OrganizationDelegationError,
-  OrganizationExecutionError,
   OrganizationNotConfiguredError,
 )
 from .tools import SUBMIT_GRAPH_TOOL
@@ -378,13 +374,9 @@ async def _message(
 
 
 def _submitted_interpretation(
-  graph: object, block_id: BlockID, previous: BlockID | None
+  graph: GraphForm, block_id: BlockID, previous: BlockID | None
 ) -> bool:
-  # The transcript retains the original JSON, including legacy endpoint names.
-  try:
-    relations = GraphForm.model_validate(graph).relations
-  except pydantic.ValidationError:
-    return False
+  relations = graph.relations
   targets = {
     edge.to_block_id
     for edge in relations
@@ -401,28 +393,6 @@ def _submitted_interpretation(
   )
 
 
-def _thread_submitted(thread: Thread, block_id: BlockID, previous: BlockID | None) -> bool:
-  for assistant, results in zip(thread.messages, thread.messages[1:], strict=False):
-    if not isinstance(assistant, AssistantMessage) or not isinstance(
-      results, ToolResultMessage
-    ):
-      continue
-    completed = {result.tool_call_id for result in results.results if not result.is_error}
-    if any(
-      call.id in completed
-      and call.tool == SUBMIT_GRAPH_TOOL
-      and _submitted_interpretation(call.arguments.get("graph"), block_id, previous)
-      for call in assistant.tool_calls
-    ):
-      return True
-  return False
-
-
-def _thread_abstention(thread: Thread) -> str | None:
-  last = thread.messages[-1]
-  return _abstention_reason(last.content) if isinstance(last, AssistantMessage) else None
-
-
 async def _run_agent(
   block: BlockModel, agent: int, *, recompute: bool = False, previous: BlockID | None = None
 ) -> _AgentRunOutcome:
@@ -431,68 +401,57 @@ async def _run_agent(
     logger.info("Media interpretation input unavailable", extra={"block": block.id})
     return "unavailable"
   block_id = _block_id(block)
-  thread = await AgentManager.run(agent, message)
-  turn = thread.current_turn
-  if turn is None:
-    raise OrganizationExecutionError("Media interpretation Agent did not start a Turn")
-
+  thread = await AgentManager.create_thread(agent)
+  revised_block = previous if recompute else None
+  has_submit = any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
+  submitted = nudged = False
   abstained_reason: str | None = None
-  if isinstance(thread, Thread):
-    revised_block = previous if recompute else None
-    submitted = False
-    nudged = False
-    has_submit = any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
 
-    def on_event(event) -> None:
-      nonlocal submitted, nudged, abstained_reason
-      if isinstance(event, ToolExecutionEndEvent):
-        if (
-          event.tool_call.tool == SUBMIT_GRAPH_TOOL
-          and not event.result.is_error
-          and _submitted_interpretation(
-            event.tool_call.arguments.get("graph"), block_id, revised_block
-          )
-        ):
-          submitted = True
-      elif (
-        isinstance(event, MessageEndEvent)
-        and isinstance(event.message, AssistantMessage)
-        and not event.message.tool_calls
-      ):
-        reason = _abstention_reason(event.message.content)
-        if reason is not None:
-          abstained_reason = reason
-        elif not submitted and not nudged and has_submit:
-          nudged = True
-          thread.follow_up(
-            UserMessage(
-              content=(
-                TextContentPart(
-                  text=(
-                    "If you have a grounded interpretation, call submit_graph now so "
-                    f"it is saved. {_ABSTENTION_GUIDANCE}"
-                  )
-                ),
-              )
+  def on_event(event: AgentEvent) -> None:
+    nonlocal submitted, nudged, abstained_reason
+    if submitted:
+      return
+    if event.type == "turn_end":
+      submitted = any(
+        item.call.tool == SUBMIT_GRAPH_TOOL
+        and isinstance(item.successful_input, SubmitGraphInput)
+        and _submitted_interpretation(item.successful_input.graph, block_id, revised_block)
+        for item in event.tool_executions
+      )
+    elif (
+      event.type == "message_end"
+      and isinstance(event.message, AssistantMessage)
+      and not event.message.tool_calls
+    ):
+      abstained_reason = _abstention_reason(event.message.content)
+      if abstained_reason is None and has_submit and not nudged:
+        nudged = True
+        thread.follow_up(
+          UserMessage(
+            content=(
+              TextContentPart(
+                text=(
+                  "If you have a grounded interpretation, call submit_graph now so "
+                  f"it is saved. {_ABSTENTION_GUIDANCE}"
+                )
+              ),
             )
           )
+        )
 
-    unsubscribe = thread.subscribe(on_event)
-    try:
-      termination = await turn
-    finally:
-      unsubscribe()
-    if submitted or _thread_submitted(thread, block_id, revised_block):
-      return "completed"
-    final_reason = abstained_reason or _thread_abstention(thread)
-    if final_reason is not None:
-      logger.info(
-        "Media interpretation abstained", extra={"block": block_id, "reason": final_reason}
-      )
-      return "abstained"
-  else:
-    termination = await turn
-
+  unsubscribe = thread.subscribe(on_event)
+  try:
+    termination = await thread.start_turn(message)
+  finally:
+    unsubscribe()
+  if submitted:
+    return "completed"
+  if abstained_reason is not None:
+    logger.info(
+      "Media interpretation abstained",
+      extra={"block": block_id, "reason": abstained_reason},
+    )
+    return "abstained"
   if termination == TurnTermination.MAX_MODEL_CALLS:
     raise OrganizationBudgetExceededError(
       "Media interpretation exceeded its model-call budget"

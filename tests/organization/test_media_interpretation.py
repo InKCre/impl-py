@@ -13,8 +13,14 @@ from fastapi.testclient import TestClient
 import pydantic
 import pytest
 
+from tests.agent.runtime import install_agent
 from app.routes.organization import PEER_INBOUNDS, ROUTER
-from inkcre_core.business.agent import AgentManager, TurnTermination
+from inkcre_core.business.agent import (
+  AgentExtension,
+  AgentManager,
+  BeforeToolCallDecision,
+  ToolExecutionError,
+)
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import VideoResolver, register_core_resolvers
 from inkcre_core.business.info_base.resolver.tools import BlockService, RESOLVER_TOOL
@@ -33,6 +39,7 @@ from inkcre_core.business.organization import (
   MEDIA_INTERPRETATION_CAPABILITY,
   MEDIA_INTERPRETATION_CONFIG_KEY,
   OrganizationDelegationError,
+  OrganizationBudgetExceededError,
   MediaInterpretationBehaviorResolver,
   _shared,
   jobs,
@@ -41,7 +48,16 @@ from inkcre_core.business.organization import (
 )
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
-from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart, TextContentPart
+from inkcre_core.schemas.ai import (
+  AssistantMessage,
+  AudioContentPart,
+  ImageContentPart,
+  TextContentPart,
+  ToolCall,
+  ToolResult,
+  ToolResultMessage,
+  UserMessage,
+)
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.main import (
@@ -51,10 +67,6 @@ from inkcre_core.schemas.info_base.main import (
 )
 from inkcre_core.schemas.organization import MediaInterpretationConfig
 from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, CorePeerConfig
-
-
-async def _finished():
-  return TurnTermination.COMPLETED
 
 
 def test_media_interpretation_config_only_selects_agents():
@@ -183,7 +195,8 @@ def test_video_uses_text_and_optional_frames_on_recompute(
       ocr_status="extracted",
     )
 
-  async def run_agent(agent, message):
+  async def chat(cls, agent, history, tool_defs, tool_choice):
+    message = history[-1]
     assert agent == 7 and not in_transaction
     messages.append(message)
     channel = json.loads(message.content[0].text)["faithful_text_channels"][0]
@@ -234,7 +247,7 @@ def test_video_uses_text_and_optional_frames_on_recompute(
     assert submission == {
       "blocks": [{"local_id": -1, "id": 56}, {"local_id": -2, "id": 57}]
     }
-    return SimpleNamespace(current_turn=_finished())
+    return AssistantMessage(content="Done.")
 
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
   monkeypatch.setattr(_shared, "graph_uow", graph)
@@ -246,7 +259,7 @@ def test_video_uses_text_and_optional_frames_on_recompute(
   monkeypatch.setattr(
     VideoResolver, "prepare_for_interpretation", prepare_for_interpretation
   )
-  monkeypatch.setattr(AgentManager, "run", run_agent)
+  install_agent(monkeypatch, chat)
 
   async_runner.run(MediaInterpretationBehaviorResolver.interpret_local(1))
   assert not calls and not messages
@@ -476,12 +489,13 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
     assert not kwargs["materialize_missing"]
     return solved
 
-  async def run(agent_id, message):
+  async def chat(cls, agent_id, history, tool_defs, tool_choice):
+    message = history[-1]
     nonlocal already_interpreted
     assert agent_id == agent
     messages.append(message)
     already_interpreted = True
-    return SimpleNamespace(current_turn=_finished())
+    return AssistantMessage(content="Done.")
 
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
   monkeypatch.setattr(_shared, "graph_uow", graph)
@@ -489,7 +503,7 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
   monkeypatch.setattr(owner, "get_solved_content", solve)
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(AgentManager, "can_execute", can_execute)
-  monkeypatch.setattr(AgentManager, "run", run)
+  install_agent(monkeypatch, chat)
 
   async def verify():
     behavior = MediaInterpretationBehaviorResolver
@@ -596,7 +610,8 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
       (VideoKeyframe(1000, b"frame", "image/jpeg"),) if include_keyframes else (),
     )
 
-  async def run(agent, message):
+  async def chat(cls, agent, history, tool_defs, tool_choice):
+    message = history[-1]
     nonlocal invoked
     assert agent == 7
     text, *media = message.content
@@ -606,7 +621,7 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
     assert len(media) == (input_type == "frames")
     assert all(isinstance(part, ImageContentPart) for part in media)
     invoked = True
-    return SimpleNamespace(current_turn=_finished())
+    return AssistantMessage(content="Done.")
 
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
   monkeypatch.setattr(_shared, "graph_uow", graph)
@@ -616,7 +631,7 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(AgentManager, "can_execute", can_execute)
   monkeypatch.setattr(AgentManager, "get_definition", get_definition)
-  monkeypatch.setattr(AgentManager, "run", run)
+  install_agent(monkeypatch, chat)
   monkeypatch.setattr(VideoResolver, "prepare_for_interpretation", prepare)
 
   report = async_runner.run(MediaInterpretationBehaviorResolver.interpret_missing_media())
@@ -655,20 +670,6 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
 def test_automatic_media_interpretation_terminal_outcomes(
   async_runner, monkeypatch, replies, reason
 ):
-  from inkcre_core.business.agent import (
-    InMemoryThreadPersistenceBackend,
-    Thread,
-    ThreadState,
-  )
-  from inkcre_core.business.ai import AIManager
-  from inkcre_core.schemas.ai import (
-    AssistantMessage,
-    SystemMessage,
-    ToolCall,
-    ToolResultMessage,
-    UserMessage,
-  )
-
   block = BlockModel(id=1, resolver="core.image.v1", content="pic.png")
   submitted: list[GraphForm] = []
 
@@ -767,25 +768,7 @@ def test_automatic_media_interpretation_terminal_outcomes(
       )
     )
 
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  async def run_agent(agent, message):
-    backend = InMemoryThreadPersistenceBackend()
-    bound = AgentManager._bind_tools((SUBMIT_GRAPH_TOOL,))
-    tid, state = await backend.create(
-      ThreadState(
-        model=1,
-        tools=tuple(t.definition for t in bound),
-        tool_choice="auto",
-        max_model_calls_per_turn=5,
-        messages=(SystemMessage(content="sys"),),
-      )
-    )
-    thread = Thread(tid, state, backend, bound)
-    thread.start_turn(message)
-    return thread
-
-  monkeypatch.setattr(AgentManager, "run", run_agent)
+  install_agent(monkeypatch, chat, tools=(SUBMIT_GRAPH_TOOL,), budget=5)
 
   report = async_runner.run(MediaInterpretationBehaviorResolver.interpret_missing_media())
   assert report.selected == 1 and report.failed == report.unavailable == 0
@@ -808,26 +791,19 @@ def test_automatic_media_interpretation_terminal_outcomes(
       assert deferred == []
 
 
-def test_media_interpretation_recognizes_coerced_from_id_and_final_step_submit(
-  async_runner, monkeypatch
+@pytest.mark.parametrize(
+  ("requested", "executed", "failed"),
+  [("1", "1", False), ("9", "1", False), ("1", "9", False), ("1", "1", True)],
+)
+def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
+  async_runner, monkeypatch, requested, executed, failed
 ):
-  from inkcre_core.business.agent import (
-    InMemoryThreadPersistenceBackend,
-    Thread,
-    ThreadState,
-  )
-  from inkcre_core.business.ai import AIManager
-  from inkcre_core.schemas.ai import (
-    AssistantMessage,
-    SystemMessage,
-    ToolCall,
-    UserMessage,
-  )
-
   block = BlockModel(id=1, resolver="core.image.v1", content="pic.png")
   submitted: list[GraphForm] = []
 
   async def submit(graph: GraphForm):
+    if failed:
+      raise ToolExecutionError("not saved")
     submitted.append(graph)
     return SubmitGraphResult(blocks=(GraphBlockIDMapping(local_id=-1, id=77),))
 
@@ -839,6 +815,25 @@ def test_media_interpretation_recognizes_coerced_from_id_and_final_step_submit(
 
   calls = 0
 
+  def graph_for(source):
+    return {
+      "graph": {
+        "blocks": [{"id": -1, "resolver": "core.text.v1", "content": "saved"}],
+        "relations": [{"from_": source, "to_": -1, "content": "interpretation"}],
+      }
+    }
+
+  class Rewrite(AgentExtension):
+    def before_tool_call(self, thread, call):
+      if requested != executed:
+        return BeforeToolCallDecision(action="modify", arguments=graph_for(executed))
+      return None
+
+    def after_tool_call(self, thread, call, result):
+      if failed:
+        return ToolResult(tool_call_id=call.id, content="masked")
+      return None
+
   async def chat(cls, model, messages, tool_defs, tool_choice):
     nonlocal calls
     calls += 1
@@ -846,42 +841,23 @@ def test_media_interpretation_recognizes_coerced_from_id_and_final_step_submit(
       return AssistantMessage(content="Forgot to save on step 1.")
     return AssistantMessage(
       tool_calls=(
-        ToolCall(
-          id="s1",
-          tool=SUBMIT_GRAPH_TOOL,
-          arguments={
-            "graph": {
-              "blocks": [{"id": -1, "resolver": "core.text.v1", "content": "saved"}],
-              "relations": [{"from_": "1", "to_": -1, "content": "interpretation"}],
-            }
-          },
-        ),
+        ToolCall(id="s1", tool=SUBMIT_GRAPH_TOOL, arguments=graph_for(requested)),
       )
     )
 
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  install_agent(
+    monkeypatch, chat, tools=(SUBMIT_GRAPH_TOOL,), budget=2, extensions=(Rewrite(),)
+  )
 
-  async def run_agent(agent, message):
-    backend = InMemoryThreadPersistenceBackend()
-    bound = AgentManager._bind_tools((SUBMIT_GRAPH_TOOL,))
-    tid, state = await backend.create(
-      ThreadState(
-        model=1,
-        tools=tuple(t.definition for t in bound),
-        tool_choice="auto",
-        max_model_calls_per_turn=2,
-        messages=(SystemMessage(content="sys"),),
-      )
-    )
-    thread = Thread(tid, state, backend, bound)
-    thread.start_turn(message)
-    return thread
-
-  monkeypatch.setattr(AgentManager, "run", run_agent)
-
-  outcome = async_runner.run(media_interpretation._run_agent(block, 5))
-  assert outcome == "completed"
-  assert calls == 2 and len(submitted) == 1
+  if executed == "1" and not failed:
+    assert async_runner.run(media_interpretation._run_agent(block, 5)) == "completed"
+  else:
+    with pytest.raises(OrganizationBudgetExceededError):
+      async_runner.run(media_interpretation._run_agent(block, 5))
+  assert calls == 2
+  assert [graph.relations[0].from_block_id for graph in submitted] == (
+    [] if failed else [int(executed)]
+  )
 
 
 @pytest.mark.parametrize("scenario", ["deleted", "edited"])

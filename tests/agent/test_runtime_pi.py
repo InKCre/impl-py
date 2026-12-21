@@ -382,6 +382,9 @@ def test_session_tree_branching_custom_entries_and_fork(monkeypatch, async_runne
 
 
 def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
+  ended = []
+  committed = []
+
   class _Hook(AgentExtension):
     def __init__(self) -> None:
       self.events: list[str] = []
@@ -408,6 +411,10 @@ def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
 
     def on_event(self, thread, event):
       self.events.append(event.type)
+      if event.type == "tool_execution_end":
+        ended.append(event.tool_call)
+      if event.type == "turn_end":
+        committed.append(event)
 
   hook = _Hook()
   calls = 0
@@ -461,6 +468,16 @@ def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
     by_id = {r.tool_call_id: r for r in tool_msg.results}
     assert by_id["e1"].content == {"seen": {"arg": "modified"}}
     assert by_id["b1"].is_error and by_id["b1"].content == {"reason": "denied"}
+    original = next(m for m in thread.messages if isinstance(m, AssistantMessage))
+    assert original.tool_calls[0].arguments == {"value": "orig"}
+    assert next(call for call in ended if call.id == "e1").arguments == {
+      "value": "modified"
+    }
+    assert "tool_executions" not in committed[0].model_dump()
+    echo_call, blocked_call = committed[0].tool_executions
+    assert echo_call.successful_input == _TextInput(value="modified")
+    assert echo_call.result == by_id["e1"]
+    assert blocked_call.successful_input is None
     assert "agent_start" in hook.events and "agent_end" in hook.events
     assert await thread.compact(min_messages_to_compact=1) is None
 

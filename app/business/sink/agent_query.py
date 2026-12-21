@@ -8,15 +8,13 @@ from starlette.routing import BaseRoute
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.database_contract.jobs import AgentQueryJobParameters
-from inkcre_core.business.agent import AgentManager
+from inkcre_core.business.agent import AgentEvent, AgentManager
 from inkcre_core.business.job import JobHandler, JobManager
 from app.middleware import require_peer_jwt
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.ai import (
-  AssistantMessage,
   JSONValue,
   TextContentPart,
-  ToolResultMessage,
   UserMessage,
 )
 from inkcre_core.schemas.job import JobModel
@@ -129,17 +127,27 @@ class AgentQuerySink(
     return await AgentManager.can_execute(self.config.agent, "text")
 
   async def execute(self, job: JobModel, query: str) -> None:
-    thread = await AgentManager.run(
-      self.config.agent,
-      UserMessage(content=(TextContentPart(text=query),)),
-    )
-    turn = thread.current_turn
-    if turn is None:  # pragma: no cover - AgentManager.run invariant
-      raise RuntimeError("Agent Query Thread has no active Turn")
+    thread = await AgentManager.create_thread(self.config.agent)
+    result: dict[str, JSONValue] | None = None
+
+    def on_event(event: AgentEvent) -> None:
+      nonlocal result
+      if event.type == "turn_end":
+        for item in event.tool_executions:
+          if (
+            item.call.tool == SUBMIT_QUERY_RESULT_TOOL
+            and item.successful_input is not None
+            and not item.result.is_error
+          ):
+            result = typing.cast(dict[str, JSONValue], item.result.content)
+
+    unsubscribe = thread.subscribe(on_event)
     try:
-      termination = await turn
+      termination = await thread.start_turn(
+        UserMessage(content=(TextContentPart(text=query),))
+      )
     finally:
-      result = _last_query_result(thread.messages)
+      unsubscribe()
       if result is not None:
         job.state = {**job.state, "result": result}
         references = typing.cast(list[dict[str, JSONValue]], result["references"])
@@ -198,23 +206,3 @@ class AgentQueryJobHandler(
     if not isinstance(sink, AgentQuerySink):
       raise SinkNotFoundError(f"Agent Query Sink {parameters.sink} is not running")
     await sink.execute(job, parameters.query)
-
-
-def _last_query_result(
-  messages: typing.Iterable[typing.Any],
-) -> dict[str, JSONValue] | None:
-  sequence = tuple(messages)
-  selected: dict[str, JSONValue] | None = None
-  for index, message in enumerate(sequence[:-1]):
-    if not isinstance(message, AssistantMessage) or not message.tool_calls:
-      continue
-    results = sequence[index + 1]
-    if not isinstance(results, ToolResultMessage):
-      continue
-    submitted = {
-      call.id for call in message.tool_calls if call.tool == SUBMIT_QUERY_RESULT_TOOL
-    }
-    for result in results.results:
-      if result.tool_call_id in submitted and not result.is_error:
-        selected = typing.cast(dict[str, JSONValue], result.content)
-  return selected

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 import datetime
 import typing
 
@@ -45,6 +46,16 @@ class TurnStartEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
+@dataclass(frozen=True, slots=True)
+class ToolExecution:
+  """One effective call and its model-facing result, in declaration order."""
+
+  call: ToolCall
+  result: ToolResult
+  # Only a successful handler can attest to execution. Hooks may rewrite the result.
+  successful_input: pydantic.BaseModel | None = None
+
+
 class TurnEndEvent(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -53,6 +64,10 @@ class TurnEndEvent(pydantic.BaseModel):
   turn_index: int
   step: int
   tool_call_count: int
+  # Available to live subscribers only, after the whole batch has been appended.
+  tool_executions: tuple[ToolExecution, ...] = pydantic.Field(
+    default=(), exclude=True, repr=False
+  )
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
