@@ -6,7 +6,7 @@ import logging
 import math
 import typing
 
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
+from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
@@ -200,14 +200,7 @@ class SemanticRetrievalManager:
       selected = await cls._load_profile(profile)
     except (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError):
       return False
-    return await AIManager.can_execute(
-      selected.ai_model,
-      AIExecutionRequirement(
-        capability="embedding",
-        input_modalities=frozenset({"text"}),
-        output_modalities=frozenset({"vector"}),
-      ),
-    )
+    return await AIManager.can_execute(selected.ai_model, requirements.EMBEDDING)
 
   @classmethod
   async def retrieve(

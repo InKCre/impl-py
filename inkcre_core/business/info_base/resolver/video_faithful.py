@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 import pydantic
 
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
+from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.libs.obsrv.main import get_logger
 from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart, JSONValue
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
@@ -47,10 +47,6 @@ _VIDEO_SUFFIXES = (
   ".webm",
   ".wmv",
 )
-_ASR_REQUIREMENT = AIExecutionRequirement(
-  "transcription", frozenset({"audio"}), frozenset({"text"})
-)
-_OCR_REQUIREMENT = AIExecutionRequirement("ocr", frozenset({"image"}), frozenset({"text"}))
 
 
 VideoTextRole = Literal["subtitle", "transcript", "text"]
@@ -273,7 +269,7 @@ async def transcribe(
   block_id: BlockID, solved: VideoSolvedContent, model: int
 ) -> ExtractionOutcome:
   with channel_attempt(block_id, "transcript"):
-    if not await AIManager.can_execute(model, _ASR_REQUIREMENT):
+    if not await AIManager.can_execute(model, requirements.TRANSCRIPTION):
       warn_channel(block_id, "transcript", "model_unavailable")
       return ExtractionOutcome("", 0, 0, 0)
     chunks = await asyncio.to_thread(extract_audio_chunks, solved.content)
@@ -308,7 +304,7 @@ async def keyframes(
 
 async def can_recognize_text(block_id: BlockID, model: int) -> bool:
   with channel_attempt(block_id, "ocr"):
-    if await AIManager.can_execute(model, _OCR_REQUIREMENT):
+    if await AIManager.can_execute(model, requirements.OCR):
       return True
     warn_channel(block_id, "ocr", "model_unavailable")
   return False

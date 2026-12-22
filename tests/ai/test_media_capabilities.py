@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 from openai import AsyncOpenAI
@@ -13,9 +13,16 @@ import pydantic
 import pytest
 
 from app.schemas.ai import OCRResult as LegacyOCRResult
+from inkcre_core.business.agent import (
+  READ_TOOL_OUTPUT_TOOL,
+  AgentManager,
+  AgentRuntimeConfig,
+  ToolOutputTruncationConfig,
+)
 from inkcre_core.business.ai import (
   AICapabilityUnavailableError,
   AIExecutionRequirement,
+  AIFeatureUnavailableError,
   AIInputUnavailableError,
   AIManager,
   AIModelDisabledError,
@@ -29,12 +36,16 @@ from inkcre_core.business.ai import (
   OpenAICompatibleDialect,
   UnknownAIDialectError,
 )
-from inkcre_core.business.ai import main as ai
+from inkcre_core.business.ai import main as ai, requirements
 from inkcre_core.business.ai.dialects import alibaba_model_studio, openai_compatible
+from inkcre_core.schemas.agent import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
+  AssistantMessage,
   AudioContentPart,
+  ChatCapability,
+  EmbeddingCapability,
   FunctionTool,
   ImageContentPart,
   OCRCapability,
@@ -81,6 +92,9 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
   }
 
   class Catalog:
+    async def get_model(self, model_id: int) -> AIModelModel | None:
+      return models.get(model_id)
+
     async def get_target(
       self, model_id: int
     ) -> tuple[AIModelModel, AIProviderModel | None] | None:
@@ -227,6 +241,60 @@ def test_media_type_required_and_alibaba_has_no_timestamps(async_runner, catalog
     async_runner.run(AIManager.transcribe(41, cast(AudioContentPart, IMAGE)))
   with pytest.raises(AIInputUnavailableError, match="ImageContentPart"):
     async_runner.run(AIManager.ocr(42, cast(ImageContentPart, AUDIO)))
+
+
+def test_chat_checks_the_whole_history_and_effective_tools(
+  async_runner, catalog, monkeypatch
+):
+  models, _ = catalog
+  chat = ChatCapability(input_modalities=("text",), output_modalities=("text",))
+  models[41].capabilities = (chat,)
+  agent = AgentDefinitionModel(
+    name="reader", system_prompt="sys", model=41, tools=(), max_model_calls_per_turn=1
+  )
+  monkeypatch.setattr(AgentManager, "get_definition", AsyncMock(return_value=agent))
+  send = AsyncMock(return_value=AssistantMessage(content="done"))
+  monkeypatch.setattr(AIManager._registration(OPENAI).adapter, "chat", send)
+  text = UserMessage(content=(TextContentPart(text="question"),))
+  history = (UserMessage(content=(IMAGE,)), AssistantMessage(content="seen"), text)
+  assert async_runner.run(AgentManager.can_execute(1, "text"))
+  assert not async_runner.run(AgentManager.can_execute(1, "image"))
+  with pytest.raises(AICapabilityUnavailableError):
+    async_runner.run(AIManager.chat(41, history))
+
+  async def run(runtime: AgentRuntimeConfig):
+    thread = await AgentManager.create_thread(1, runtime=runtime)
+    await thread.start_turn(text)
+
+  reader = AgentRuntimeConfig(truncation=ToolOutputTruncationConfig(expose_reader="always"))
+  with pytest.raises(AIFeatureUnavailableError):
+    async_runner.run(run(reader))
+  agent.tool_choice = "auto"
+  assert not async_runner.run(AgentManager.can_execute(1, "text"))
+  models[41].capabilities = (chat.model_copy(update={"features": ("tool_calling",)}),)
+  assert async_runner.run(AgentManager.can_execute(1, "text"))
+  with pytest.raises(ValueError, match="requires at least one Tool"):
+    async_runner.run(run(AgentRuntimeConfig()))
+  send.assert_not_awaited()
+  async_runner.run(run(reader))
+  (call,) = send.await_args_list
+  assert [tool.id for tool in call.args[3]] == [READ_TOOL_OUTPUT_TOOL]
+
+
+def test_embedding_advertisement_only_gates_preflight(async_runner, catalog, monkeypatch):
+  models, _ = catalog
+  models[41].capabilities = (
+    EmbeddingCapability(input_modalities=("text",), output_modalities=("vector",)),
+  )
+  adapter = AIManager._registration(OPENAI).adapter
+  embed = AsyncMock(return_value=((1.0, 0.0),))
+  monkeypatch.setattr(adapter, "embed", embed)
+  monkeypatch.setattr(adapter, "supported_input_modalities", {})
+  assert not async_runner.run(AIManager.can_execute(41, requirements.EMBEDDING))
+  embed.assert_not_awaited()
+  assert async_runner.run(AIManager.embed(41, ("text",), 2)) == ((1.0, 0.0),)
+  with pytest.raises(AIOutputContractError, match="dimension"):
+    async_runner.run(AIManager.embed(41, ("text",), 3))
 
 
 def _chat_response(content: str | None) -> dict:

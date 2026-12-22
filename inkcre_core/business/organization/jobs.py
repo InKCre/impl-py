@@ -1,7 +1,7 @@
 import asyncio
 
 from inkcre_core.database_contract import jobs as contracts
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
+from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.business.source import SourceManager
@@ -176,14 +176,7 @@ class MaterialSummaryJobHandler(
 ):
   @classmethod
   async def can_handle(cls, parameters: contracts.MaterialSummaryParameters) -> bool:
-    return await AIManager.can_execute(
-      parameters.root.model,
-      AIExecutionRequirement(
-        capability="chat",
-        input_modalities=frozenset({"text"}),
-        output_modalities=frozenset({"text"}),
-      ),
-    )
+    return await AIManager.can_execute(parameters.root.model, requirements.chat())
 
   @classmethod
   async def handle(

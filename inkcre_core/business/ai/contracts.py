@@ -20,7 +20,7 @@ from inkcre_core.schemas.info_base.main import Vector
 
 @dataclass(frozen=True)
 class AIExecutionRequirement:
-  """Static capability shape used for peer-local execution eligibility."""
+  """Capabilities needed by an operation, independent of the selected model."""
 
   capability: AICapabilityType
   input_modalities: frozenset[str]

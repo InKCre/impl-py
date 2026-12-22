@@ -1,18 +1,50 @@
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 import re
 
 from openai.types.completion_usage import CompletionUsage
 from openai.types.responses.response_usage import ResponseUsage
 from opentelemetry import trace
+from opentelemetry.trace import SpanKind
 from opentelemetry.util.types import AttributeValue
 
-from inkcre_core.libs.obsrv.telemetry import is_enabled, record_ai_usage
+from inkcre_core.libs.obsrv.telemetry import (
+  Operation,
+  is_enabled,
+  operation,
+  record_ai_usage,
+)
+from inkcre_core.schemas.ai import AICapabilityType, AIModelID
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 _FINISH_REASONS = frozenset(
   {"stop", "length", "tool_calls", "content_filter", "function_call"}
 )
+
+
+_OPERATIONS: dict[AICapabilityType, tuple[str, str]] = {
+  "embedding": ("ai.embed", "embeddings"),
+  "chat": ("ai.chat", "chat"),
+  "transcription": ("ai.transcribe", "transcription"),
+  "ocr": ("ai.ocr", "ocr"),
+}
+
+
+def model_operation(
+  model: AIModelID, capability: AICapabilityType
+) -> AbstractContextManager[Operation]:
+  name, operation_name = _OPERATIONS[capability]
+  return operation(
+    name,
+    kind=SpanKind.CLIENT,
+    attributes={
+      "gen_ai.operation.name": operation_name,
+      "inkcre.ai.model.id": model,
+      "inkcre.ai.usage.input.source": "unavailable",
+      "inkcre.ai.usage.output.source": "unavailable",
+    },
+  )
 
 
 def model_attributes(

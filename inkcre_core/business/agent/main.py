@@ -7,7 +7,7 @@ import typing
 import pydantic
 
 from inkcre_core.utils.pagination import name_page
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
+from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.agent import AgentID, AgentForm, AgentTools, AgentUpdateForm
 from inkcre_core.schemas.ai import ChatCapability, FunctionTool, SystemMessage, UserMessage
@@ -165,14 +165,11 @@ class AgentManager:
         cls._registration(key).prepare(key)
     except MissingAgentToolError:
       return False
-    requires_tools = bool(definition.tools) or definition.tool_choice is not None
     return await AIManager.can_execute(
       definition.model,
-      AIExecutionRequirement(
-        capability="chat",
-        input_modalities=frozenset({"text", input_modality}),
-        output_modalities=frozenset({"text"}),
-        features=frozenset({"tool_calling"}) if requires_tools else frozenset(),
+      requirements.chat(
+        input_modality,
+        has_tools=bool(definition.tools),
         tool_choice=definition.tool_choice,
       ),
     )
