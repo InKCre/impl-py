@@ -33,7 +33,7 @@ class Settings(BaseSettings):
   database_scale_0: bool = Field(
     default=False,
     description=(
-      "Set true when the database scales to zero; checks idle pooled connections and "
+      "Set true when the database scales to zero; enables pool_pre_ping and "
       "disables LISTEN/NOTIFY assumptions"
     ),
   )

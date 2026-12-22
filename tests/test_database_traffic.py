@@ -9,7 +9,6 @@ import pytest
 from psycopg import OperationalError
 from sqlalchemy import text
 
-from app import core as service
 from app.settings import settings
 from inkcre_core import Core
 from inkcre_core.libs.obsrv import database_traffic
@@ -22,57 +21,6 @@ from inkcre_core.libs.obsrv.telemetry import _Runtime
 
 
 requires_tcp_info = pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP_INFO")
-
-
-@pytest.mark.database
-def test_scale_to_zero_checks_idle_connections_without_pinging_short_leases(monkeypatch):
-  from tests.database import TestSession
-
-  now = 1.0
-  monkeypatch.setattr(service, "monotonic", lambda: now)
-  monkeypatch.setattr(settings, "database_scale_0", True)
-
-  async def scenario():
-    nonlocal now
-    core = service.create_core()
-    dialect = core.engine.dialect
-    ping = dialect.do_ping
-    probes = 0
-
-    def count_ping(connection):
-      nonlocal probes
-      probes += 1
-      return ping(connection)
-
-    monkeypatch.setattr(dialect, "do_ping", count_ping)
-    sessions = core.statement_sessions
-    assert sessions is not None
-
-    async def backend():
-      async with sessions() as session:
-        return (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-
-    try:
-      original = await backend()
-      now += 1
-      assert await backend() == original
-      assert probes == 0
-      now += 31
-      assert await backend() == original
-      assert probes == 1
-      with TestSession() as killer:
-        assert (
-          killer.connection()
-          .execute(text("SELECT pg_terminate_backend(:pid, 5000)"), {"pid": original})
-          .scalar_one()
-        )
-      now += 31
-      assert await backend() != original
-      assert probes == 2
-    finally:
-      await core.aclose()
-
-  asyncio.run(scenario())
 
 
 def test_already_closed_driver_socket_reports_no_sample(monkeypatch):
