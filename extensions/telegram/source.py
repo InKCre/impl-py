@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import datetime
 import time
@@ -240,7 +241,8 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
           reply_to_message_id=message.message_id,
         )
     except telegram.error.TelegramError as error:
-      LOGGER.warning("Telegram completion notification failed", exc_info=True)
+      with suppress(Exception):
+        LOGGER.warning("Telegram completion notification failed", exc_info=True)
       self._diagnostic(diagnostics, update_id, "acknowledgement", str(error))
 
   async def _ingest_update(
@@ -299,7 +301,8 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
           raise RuntimeError("persisted Telegram media message disappeared")
         await TelegramMessageResolver(block).materialize_content()
       except Exception as error:
-        LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
+        with suppress(Exception):
+          LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
         self._diagnostic(diagnostics, update_id, "materialization", str(error))
         await self._notify(bot, message, "partial", diagnostics, update_id)
         return "partial"

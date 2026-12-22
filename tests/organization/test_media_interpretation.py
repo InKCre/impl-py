@@ -646,6 +646,15 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
     assert deferred_records == []
 
 
+@pytest.fixture(params=[True, False], ids=["events", "no-events"])
+def agent_events(monkeypatch, request):
+  from unittest.mock import AsyncMock
+  from inkcre_core.business.agent import Thread
+
+  if not request.param:
+    monkeypatch.setattr(Thread, "_emit", AsyncMock())
+
+
 @pytest.mark.parametrize(
   ("replies", "reason"),
   [
@@ -667,6 +676,7 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
     ),
   ],
 )
+@pytest.mark.usefixtures("agent_events")
 def test_automatic_media_interpretation_terminal_outcomes(
   async_runner, monkeypatch, replies, reason
 ):
@@ -795,6 +805,7 @@ def test_automatic_media_interpretation_terminal_outcomes(
   ("requested", "executed", "failed"),
   [("1", "1", False), ("9", "1", False), ("1", "9", False), ("1", "1", True)],
 )
+@pytest.mark.usefixtures("agent_events")
 def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
   async_runner, monkeypatch, requested, executed, failed
 ):

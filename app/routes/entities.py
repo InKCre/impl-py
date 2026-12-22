@@ -4,13 +4,13 @@ from inkcre_core.business.info_base.services import get_entity_metadata, get_ent
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.rest import EntitiesGetForm
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .content import CONTENT_RESPONSES, content_response
 
 
 ROUTER = fastapi.APIRouter(tags=["info-base"])
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 
 @ROUTER.post("/entities/get", responses=CONTENT_RESPONSES)

@@ -166,3 +166,55 @@ def test_debug_disabled_and_broken_destination_do_not_raise(monkeypatch):
 
   monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", broken_destination)
   asyncio.run(trace("example", uuid.uuid4(), value="valid payload"))
+
+
+def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
+  import threading
+  from inkcre_core.business.agent import debug
+
+  monkeypatch.setattr(
+    current_core(), "options", replace(current_core().options, agent_debug=True)
+  )
+  monkeypatch.setattr(current_core(), "debug_writer", None)
+  entered = threading.Event()
+  release = threading.Event()
+  delivered = []
+
+  def blocked(event, thread_id, payload):
+    entered.set()
+    release.wait(timeout=5)
+    delivered.append(event)
+
+  async def chat(cls, *args):
+    assert await asyncio.to_thread(entered.wait, 2)
+    return AssistantMessage(content="done")
+
+  monkeypatch.setattr(debug, "_emit", blocked)
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+
+  async def run():
+    backend = InMemoryThreadPersistenceBackend()
+    ident, state = await backend.create(
+      ThreadState(
+        model=1,
+        tools=(),
+        tool_choice=None,
+        max_model_calls_per_turn=1,
+        messages=(SystemMessage(content="system"),),
+      )
+    )
+    thread = Thread(ident, state, backend, ())
+    try:
+      turn = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
+      assert await asyncio.wait_for(turn, 2) == TurnTermination.COMPLETED
+      assert not delivered
+    finally:
+      release.set()
+
+  asyncio.run(run())
+  assert delivered == [
+    "agent.turn.started",
+    "agent.model.started",
+    "agent.model.completed",
+    "agent.turn.finished",
+  ]

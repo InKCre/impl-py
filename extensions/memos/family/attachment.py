@@ -1,3 +1,4 @@
+from contextlib import suppress
 import datetime
 
 from sqlalchemy.exc import NoResultFound
@@ -322,7 +323,8 @@ class AttachmentApplicationService:
           if block is not None:
             await _delete_component(block, uow)
       except Exception:
-        logger.exception(
-          "Best-effort memo attachment cleanup failed",
-          extra={"memo_id": memo_id, "attachment_id": attachment_id},
-        )
+        with suppress(Exception):
+          logger.exception(
+            "Best-effort memo attachment cleanup failed",
+            extra={"memo_id": memo_id, "attachment_id": attachment_id},
+          )

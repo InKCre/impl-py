@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import chain
 import json
-import logging
 import typing
 from contextlib import asynccontextmanager, contextmanager
 
@@ -16,7 +15,7 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import TextContentPart, UserMessage
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel, ResolverType
@@ -145,7 +144,7 @@ def merge_seed_categories(
 async def select_seeds(
   behavior: ResolverType,
   limit: int,
-  logger: logging.Logger,
+  logger: DiagnosticLogger,
   signals: typing.Callable[[int], typing.Awaitable[tuple[BlockID, ...] | None]]
   | None = None,
 ) -> tuple[BlockID, ...]:
@@ -192,7 +191,7 @@ async def configured_agent_available(
 
 @contextmanager
 def continue_after_seed_failure(
-  logger: logging.Logger,
+  logger: DiagnosticLogger,
   behavior: ResolverType,
   seed_block_id: BlockID,
 ) -> typing.Generator[None, None, None]:
@@ -312,7 +311,7 @@ class Neighborhood:
         except Exception:
           if self.view == "seed":
             raise
-          get_logger().debug(
+          DiagnosticLogger().debug(
             "Could not project neighbor label", exc_info=True, extra={"block": key}
           )
       direction = "outgoing" if outgoing else "incoming"
@@ -467,7 +466,7 @@ class Exploration:
 
   @classmethod
   async def run_automatic(cls, max_seeds: int) -> None:
-    logger = get_logger().getChild(cls.__module__)
+    logger = DiagnosticLogger(f"inkcre.{cls.__module__}")
     for seed in await select_seeds(cls.__rsotype__, max_seeds, logger, cls._signals):
       with continue_after_seed_failure(logger, cls.__rsotype__, seed):
         message = await build_seed_message(cls.request, cls.judgment_contract, seed)

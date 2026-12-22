@@ -473,3 +473,108 @@ def test_capability_bounds_slow_body_and_concurrent_requests(async_runner, monke
     await core.aclose()
 
   async_runner.run(scenario())
+
+
+@pytest.mark.parametrize(
+  ("failure", "expected"),
+  [
+    (None, "finished"),
+    (TimeoutError(), "timed_out"),
+    (asyncio.CancelledError(), "aborted"),
+    (ValueError("handler failed"), "failed"),
+  ],
+)
+def test_observers_have_no_vote_in_job_completion(
+  async_runner, monkeypatch, failure, expected
+):
+  from inkcre_core.business.job import LOGGER, JobManager
+  from inkcre_core.libs.obsrv.propagation import PROPAGATOR, submission_context
+  from inkcre_core.schemas.job import JobModel, JobStatus
+
+  def broken(*args, **kwargs):
+    raise RuntimeError("observer failed")
+
+  def partial_headers(carrier):
+    carrier["traceparent"] = "incomplete"
+    broken()
+
+  tracer = MagicMock()
+  span = MagicMock(spec=Span)
+  span.set_attribute.side_effect = span.end.side_effect = broken
+  tracer.start_span.return_value = span
+  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
+  monkeypatch.setattr(PROPAGATOR, "extract", broken)
+  monkeypatch.setattr(PROPAGATOR, "inject", partial_headers)
+  monkeypatch.setattr(LOGGER.logger, "log", broken)
+  assert submission_context() == {
+    "submission_traceparent": None,
+    "submission_tracestate": None,
+  }
+  job = JobModel(id=42, type="test", timeout_seconds=10, submission_traceparent="parent")
+  handler = MagicMock(handle=AsyncMock(side_effect=failure))
+  close = AsyncMock()
+  monkeypatch.setattr(JobManager, "_claim", AsyncMock(return_value=job))
+  monkeypatch.setattr(JobManager, "_close", close)
+  assert async_runner.run(JobManager._execute(42, handler, MagicMock()))
+  handler.handle.assert_awaited_once()
+  close.assert_awaited_once_with(job, JobStatus(expected))
+  assert 42 not in current_core().active_jobs
+  if expected == "failed":
+    assert job.state["error"] == "handler failed"
+
+  close.side_effect = OSError("database failed")
+  with pytest.raises(OSError, match="database failed"):
+    async_runner.run(JobManager._execute(42, handler, MagicMock()))
+  assert 42 not in current_core().active_jobs
+
+
+@pytest.mark.parametrize("failure", [RuntimeError(), asyncio.CancelledError()])
+def test_dead_writer_still_closes_backend_and_owned_engine(
+  async_runner, monkeypatch, failure
+):
+  core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
+  backend = MagicMock(aclose=AsyncMock())
+  runtime = ObservationRuntime(backend, selected="postgresql", peer_id="peer")
+  core.observability = runtime
+  dispose = AsyncMock()
+  monkeypatch.setattr(type(core.engine), "dispose", dispose)
+  monkeypatch.setattr(runtime, "_write", AsyncMock(side_effect=failure))
+  monkeypatch.setattr(telemetry, "close_telemetry", AsyncMock(side_effect=OSError()))
+
+  async def scenario():
+    runtime.start()
+    await core.aclose()
+    await core.aclose()
+
+  async_runner.run(scenario())
+  assert runtime.error == "Recording worker stopped unexpectedly"
+  backend.aclose.assert_awaited_once()
+  dispose.assert_awaited_once()
+
+
+def test_caller_cancellation_during_observation_drain_propagates(async_runner, monkeypatch):
+  core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
+  entered = asyncio.Event()
+  backend = MagicMock(aclose=AsyncMock())
+  runtime = ObservationRuntime(backend, selected="postgresql", peer_id="peer")
+  core.observability = runtime
+  dispose = AsyncMock()
+  monkeypatch.setattr(type(core.engine), "dispose", dispose)
+
+  async def write(records):
+    entered.set()
+    await asyncio.Event().wait()
+
+  async def scenario():
+    backend.write.side_effect = write
+    runtime.start()
+    runtime.emit(ObservationRecord(body="pending"))
+    closing = asyncio.create_task(core.aclose())
+    await asyncio.wait_for(entered.wait(), 2)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await closing
+
+  async_runner.run(scenario())
+  backend.aclose.assert_awaited_once()
+  dispose.assert_awaited_once()

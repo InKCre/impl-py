@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import pydantic
 
-from inkcre_core.libs.obsrv.telemetry import Operation, record_safely
+from inkcre_core.libs.obsrv.telemetry import Operation
 from inkcre_core.persistence.ai.uow import ai_uow
 from inkcre_core.schemas.ai import (
   AIDialectID,
@@ -188,8 +188,7 @@ class AIManager:
         f"AI provider {provider.id} does not satisfy dialect {provider.dialect!r}"
       ) from error
     if observation is not None:
-      record_safely(
-        observation.span.set_attributes,
+      observation.set_attributes(
         model_attributes(model.native_model_id, provider.dialect, model.provider),
       )
     return _ExecutionTarget(model, provider, registration.adapter, config)

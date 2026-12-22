@@ -38,7 +38,7 @@ from inkcre_core.schemas.peer import PeerProtocolResponse, PeerRef
 from app.settings import settings
 from app.version import CORE_VERSION
 from app.runtime import request_process_restart
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .distribution import (
   AcquiredDistribution,
@@ -88,7 +88,7 @@ from .state import (
 )
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 EXTENSION_MANAGEMENT_CAPABILITY = "core.extension.management.v2"
 
 

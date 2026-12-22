@@ -8,18 +8,19 @@ from starlette.routing import BaseRoute
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.database_contract.jobs import AgentQueryJobParameters
-from inkcre_core.business.agent import AgentEvent, AgentManager
+from inkcre_core.business.agent import AgentManager, ToolExecution
 from inkcre_core.business.job import JobHandler, JobManager
 from app.middleware import require_peer_jwt
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.ai import (
+  AssistantMessage,
   JSONValue,
   TextContentPart,
   UserMessage,
 )
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.sink import SinkModel
-from inkcre_core.libs.obsrv.telemetry import emit_event
+from inkcre_core.libs.obsrv.telemetry import emit_event, record_safely
 
 from .base import SinkBase
 from .errors import SinkNotFoundError, SinkStateConflictError
@@ -130,52 +131,55 @@ class AgentQuerySink(
     thread = await AgentManager.create_thread(self.config.agent)
     result: dict[str, JSONValue] | None = None
 
-    def on_event(event: AgentEvent) -> None:
+    def accept_result(_: AssistantMessage, executions: tuple[ToolExecution, ...]) -> None:
       nonlocal result
-      if event.type == "turn_end":
-        for item in event.tool_executions:
-          if (
-            item.call.tool == SUBMIT_QUERY_RESULT_TOOL
-            and item.successful_input is not None
-            and not item.result.is_error
-          ):
-            result = typing.cast(dict[str, JSONValue], item.result.content)
+      for item in executions:
+        if (
+          item.call.tool == SUBMIT_QUERY_RESULT_TOOL
+          and item.successful_input is not None
+          and not item.result.is_error
+        ):
+          result = typing.cast(dict[str, JSONValue], item.result.content)
 
-    unsubscribe = thread.subscribe(on_event)
     try:
       termination = await thread.start_turn(
-        UserMessage(content=(TextContentPart(text=query),))
+        UserMessage(content=(TextContentPart(text=query),)), on_step_committed=accept_result
       )
     finally:
-      unsubscribe()
       if result is not None:
         job.state = {**job.state, "result": result}
-        references = typing.cast(list[dict[str, JSONValue]], result["references"])
-        reported = [
-          reference
-          for reference in references[:128]
-          if type(reference["id"]) is int and 0 < typing.cast(int, reference["id"]) < 2**63
-        ]
-        emit_event(
-          "inkcre.agent.query.result",
-          {
-            "inkcre.job.id": typing.cast(int, job.id),
-            "gen_ai.conversation.id": str(thread.id),
-            "inkcre.entity.block_ids": tuple(
-              typing.cast(int, ref["id"]) for ref in reported if ref["type"] == "block"
-            ),
-            "inkcre.entity.relation_ids": tuple(
-              typing.cast(int, ref["id"]) for ref in reported if ref["type"] == "relation"
-            ),
-            "inkcre.agent.reference_count": len(references),
-            "inkcre.agent.unreported_reference_count": len(references) - len(reported),
-          },
-        )
+        record_safely(_record_result, job.id, str(thread.id), result)
     job.state = {**job.state, "termination": termination.value}
     if result is None:
       raise AgentQueryResultMissingError(
         "Agent Query completed without submit_query_result"
       )
+
+
+def _record_result(
+  job_id: int | None, thread_id: str, result: dict[str, JSONValue]
+) -> None:
+  references = typing.cast(list[dict[str, JSONValue]], result["references"])
+  reported = [
+    reference
+    for reference in references[:128]
+    if type(reference["id"]) is int and 0 < typing.cast(int, reference["id"]) < 2**63
+  ]
+  emit_event(
+    "inkcre.agent.query.result",
+    {
+      "inkcre.job.id": job_id or 0,
+      "gen_ai.conversation.id": thread_id,
+      "inkcre.entity.block_ids": tuple(
+        typing.cast(int, ref["id"]) for ref in reported if ref["type"] == "block"
+      ),
+      "inkcre.entity.relation_ids": tuple(
+        typing.cast(int, ref["id"]) for ref in reported if ref["type"] == "relation"
+      ),
+      "inkcre.agent.reference_count": len(references),
+      "inkcre.agent.unreported_reference_count": len(references) - len(reported),
+    },
+  )
 
 
 class AgentQueryJobHandler(

@@ -1,7 +1,7 @@
 from collections.abc import Callable
-import logging
 from typing import TYPE_CHECKING
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.ai import AIManager
 from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -11,7 +11,7 @@ if TYPE_CHECKING:
   from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 _EMPTY_OCR_SENTINELS = frozenset(
   {
     "no text",

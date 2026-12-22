@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 import typing
 
 import pydantic
@@ -155,10 +156,11 @@ class Source(
           state.checkpoints[str(mailbox_id)] = changes.next_checkpoint
           counts["mailboxes"] += 1
         except Exception as error:
-          LOGGER.exception(
-            f"Mail mailbox {action} failed",
-            extra={"source": self._id, "mailbox": name},
-          )
+          with suppress(Exception):
+            LOGGER.exception(
+              f"Mail mailbox {action} failed",
+              extra={"source": self._id, "mailbox": name},
+            )
           diagnostics.append({"scope": "mailbox", "mailbox": name, "message": str(error)})
     if interval is not None:
       job.state["messages"] = counts["messages"]

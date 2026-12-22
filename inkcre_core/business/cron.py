@@ -16,14 +16,14 @@ from inkcre_core.persistence.cron.uow import CronUnitOfWork, cron_uow
 from inkcre_core.schemas.cron import CronForm, CronID, CronModel, CronUpdateForm
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.patch import MISSING
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.libs.obsrv.telemetry import operation, emit_event
 from inkcre_core.validation import input_path
 
 
 CRON_CONFIG_KEY = "core.cron"
 CRON_CONFIG_SCHEMA_ID = "core.cron.config.v1"
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 
 class CronNotFoundError(LookupError):

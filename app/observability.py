@@ -4,14 +4,8 @@ import pydantic
 
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.backends import LokiBackend, PostgreSQLBackend
-from inkcre_core.libs.obsrv.database_traffic import (
-  database_traffic_scope,
-  install_pool_traffic_metrics,
-)
+from inkcre_core.libs.obsrv.database_traffic import install_pool_traffic_metrics
 from inkcre_core.libs.obsrv.runtime import ObservationRuntime
-
-from opentelemetry.trace import SpanKind
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
@@ -27,12 +21,10 @@ from inkcre_core.schemas.observability import (
   ObservabilityBackendConfig,
 )
 from app.version import APPLICATION_VERSION
-from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.libs.obsrv.telemetry import is_enabled, operation, start_telemetry
-
-
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.libs.obsrv.telemetry import start_telemetry
 from inkcre_core.libs.obsrv.propagation import (
-  extract_context,
+  extract_context as extract_context,
   inject_context as inject_context,
   submission_context as submission_context,
   submission_links as submission_links,
@@ -93,7 +85,7 @@ async def initialize_telemetry() -> None:
   if not settings.obsrv.telemetry_enabled:
     return
   if not isinstance(config, ObservabilityConfig):
-    get_logger().warning("Telemetry configuration unavailable")
+    DiagnosticLogger().warning("Telemetry configuration unavailable")
     return
   attributes: dict[str, str] = {
     "inkcre.peer.id": str(settings.peer_id),
@@ -112,92 +104,4 @@ async def initialize_telemetry() -> None:
     )
     install_pool_traffic_metrics(core.engine.sync_engine)
   except Exception as error:
-    get_logger().warning("Telemetry initialization failed (%s)", type(error).__name__)
-
-
-class TelemetryMiddleware:
-  """Observe complete HTTP responses without recording paths, headers or bodies."""
-
-  def __init__(self, app: ASGIApp):
-    self.app = app
-
-  async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-    if scope["type"] != "http" or not is_enabled():
-      await self.app(scope, receive, send)
-      return
-    carrier = {
-      key.decode("ascii"): value.decode("latin-1")
-      for key, value in scope.get("headers", ())
-      if key in {b"traceparent", b"tracestate"}
-    }
-    method = scope.get("method", "")
-    database_method = (
-      method
-      if method
-      in {
-        "PROPFIND",
-        "REPORT",
-        "PROPPATCH",
-        "MKCALENDAR",
-        "MKCOL",
-        "MOVE",
-        "COPY",
-      }
-      else None
-    )
-    if method not in {
-      "GET",
-      "POST",
-      "PUT",
-      "PATCH",
-      "DELETE",
-      "HEAD",
-      "OPTIONS",
-      "CONNECT",
-      "TRACE",
-    }:
-      method = "_OTHER"
-    group = scope["path"].split("/", 2)[1]
-    if group not in {
-      "blocks",
-      "caldav",
-      "config",
-      "extensions",
-      "extension-management",
-      "graph",
-      "jobs",
-      "lexical-retrieval",
-      "mcp",
-      "memos",
-      "peers",
-      "readyz",
-      "relations",
-      "semantic-retrieval",
-      "sources",
-      "telemetry",
-      "telegram",
-      "twitter",
-    }:
-      group = "other"
-    with (
-      database_traffic_scope("http", f"{group}.{database_method or method}"),
-      operation(
-        "http.server",
-        attributes={"http.request.method": method},
-        context=extract_context(carrier),
-        kind=SpanKind.SERVER,
-      ) as observation,
-    ):
-      span = observation.span
-
-      async def observed_send(message: Message) -> None:
-        if message["type"] == "http.response.start":
-          span.set_attribute("http.response.status_code", message["status"])
-          route = scope.get("route")
-          if route is not None and isinstance(getattr(route, "path", None), str):
-            span.set_attribute("http.route", route.path)
-          if message["status"] >= 500:
-            observation.outcome = "error"
-        await send(message)
-
-      await self.app(scope, receive, observed_send)
+    DiagnosticLogger().warning("Telemetry initialization failed (%s)", type(error).__name__)

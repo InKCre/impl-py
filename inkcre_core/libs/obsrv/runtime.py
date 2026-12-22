@@ -216,23 +216,25 @@ class ObservationRuntime:
     self._closed = True
     with self._lock:
       self._accepting = False
-    if self._task is not None:
-      try:
+    try:
+      if self._task is not None:
         async with asyncio.timeout(5):
-          await self._task
-      except TimeoutError:
-        self.error = "Recording drain timed out; pending records were dropped"
-      finally:
-        self._task = None
-    while not self.queue.empty():
-      self.queue.get_nowait()
-      self.dropped += 1
-    if self.backend is not None:
-      try:
-        async with asyncio.timeout(2):
-          await self.backend.aclose()
-      except Exception:
-        self.error = "Selected backend shutdown did not complete"
+          (result,) = await asyncio.gather(self._task, return_exceptions=True)
+          if isinstance(result, BaseException):
+            self.error = "Recording worker stopped unexpectedly"
+    except TimeoutError:
+      self.error = "Recording drain timed out; pending records were dropped"
+    finally:
+      self._task = None
+      while not self.queue.empty():
+        self.queue.get_nowait()
+        self.dropped += 1
+      if self.backend is not None:
+        try:
+          async with asyncio.timeout(2):
+            await self.backend.aclose()
+        except Exception:
+          self.error = "Selected backend shutdown did not complete"
 
 
 def record_event(

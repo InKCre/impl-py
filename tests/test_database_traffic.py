@@ -93,3 +93,21 @@ def test_postgres_lease_bytes_are_attributed_on_a_reused_connection():
       await core.aclose()
 
   asyncio.run(scenario())
+
+
+def test_diagnostic_socket_failure_does_not_replace_the_query_error(monkeypatch):
+  from unittest.mock import MagicMock
+
+  counter = MagicMock()
+  monkeypatch.setattr(database_traffic, "sys", MagicMock(platform="linux"))
+  monkeypatch.setattr(
+    database_traffic, "_current_runtime", lambda: _Runtime(database_received=counter)
+  )
+  socket_owner = MagicMock()
+  socket_owner.fileno.side_effect = RuntimeError("driver measurement failed")
+  monkeypatch.setattr(database_traffic, "_TCP_INFO_OPTION", 11)
+  with pytest.raises(ValueError, match="query failed"):
+    with database_traffic.observe_direct_connection(socket_owner):
+      raise ValueError("query failed")
+  socket_owner.fileno.assert_called_once()
+  counter.add.assert_not_called()

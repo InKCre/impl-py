@@ -129,7 +129,9 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
   ) -> tuple[str, dict[int, _StreamCall]]:
     client = self._client_factory(self._config(config))
     async with openai_request(client, capability) as observation:
-      span = trace.get_current_span() if is_enabled() else INVALID_SPAN
+      span = (
+        record_safely(trace.get_current_span) if is_enabled() else None
+      ) or INVALID_SPAN
       record_safely(span.set_attribute, "gen_ai.request.stream", True)
       started = time.monotonic()
       first_chunk = True

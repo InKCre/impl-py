@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 import pydantic
 
 from inkcre_core.business.ai import AIManager, requirements
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart, JSONValue
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
 
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
   from .video import VideoSolvedContent
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 _MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
 _VIDEO_SUFFIXES = (
   ".avi",

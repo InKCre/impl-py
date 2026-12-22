@@ -1,15 +1,15 @@
 import datetime
 import json
-import logging
 import typing
 
 import aiohttp
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.agent import (
   READ_TOOL_OUTPUT_TOOL,
-  AgentEvent,
   AgentManager,
+  ToolExecution,
   TurnTermination,
 )
 from inkcre_core.business.deployment_config import (
@@ -70,7 +70,7 @@ from .contracts import (
 from .tools import SUBMIT_GRAPH_TOOL
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 MEDIA_INTERPRETATION_BEHAVIOR = "core.organization.behavior.media-interpretation.v1"
 MEDIA_INTERPRETATION_CAPABILITY = "core.organization.media_interpretation.v1"
@@ -407,23 +407,19 @@ async def _run_agent(
   submitted = nudged = False
   abstained_reason: str | None = None
 
-  def on_event(event: AgentEvent) -> None:
+  def on_step(assistant: AssistantMessage, executions: tuple[ToolExecution, ...]) -> None:
     nonlocal submitted, nudged, abstained_reason
     if submitted:
       return
-    if event.type == "turn_end":
+    if assistant.tool_calls:
       submitted = any(
         item.call.tool == SUBMIT_GRAPH_TOOL
         and isinstance(item.successful_input, SubmitGraphInput)
         and _submitted_interpretation(item.successful_input.graph, block_id, revised_block)
-        for item in event.tool_executions
+        for item in executions
       )
-    elif (
-      event.type == "message_end"
-      and isinstance(event.message, AssistantMessage)
-      and not event.message.tool_calls
-    ):
-      abstained_reason = _abstention_reason(event.message.content)
+    else:
+      abstained_reason = _abstention_reason(assistant.content)
       if abstained_reason is None and has_submit and not nudged:
         nudged = True
         thread.follow_up(
@@ -439,11 +435,7 @@ async def _run_agent(
           )
         )
 
-  unsubscribe = thread.subscribe(on_event)
-  try:
-    termination = await thread.start_turn(message)
-  finally:
-    unsubscribe()
+  termination = await thread.start_turn(message, on_step_committed=on_step)
   if submitted:
     return "completed"
   if abstained_reason is not None:

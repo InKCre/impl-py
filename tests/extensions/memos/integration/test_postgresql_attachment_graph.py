@@ -1077,7 +1077,14 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(
     _cleanup(tracked_block_ids, set())
 
 
-def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(async_runner):
+def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
+  async_runner, monkeypatch
+):
+  from unittest.mock import Mock
+  from extensions.memos.family import attachment
+
+  failed_log = Mock(side_effect=OSError("log sink closed"))
+  monkeypatch.setattr(attachment, "logger", Mock(exception=failed_log))
   Extension._init_resolvers()
   async_runner.run(StorageManager.setup_builtin_storages_async())
   tracked_block_ids: set[int] = set()
@@ -1102,6 +1109,7 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(async
     # Ambiguous content must prevent cleanup without rolling back the primary deletion.
     seed_relation(attachment_id, target_id, "content")
     async_runner.run(MemoApplicationService.delete(memo.block_id))
+    failed_log.assert_called_once()
 
     with TestSession() as db_session:
       assert read_block(memo.block_id, db_session) is None

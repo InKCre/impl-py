@@ -89,9 +89,9 @@ def install_pool_traffic_metrics(engine: "Engine") -> None:
   def invalidate(connection, entry: "ConnectionPoolEntry", _exception) -> None:
     checkin(connection, entry)
 
-  event.listen(engine, "checkout", checkout)
-  event.listen(engine, "checkin", checkin)
-  event.listen(engine, "invalidate", invalidate)
+  event.listen(engine, "checkout", partial(record_safely, checkout))
+  event.listen(engine, "checkin", partial(record_safely, checkin))
+  event.listen(engine, "invalidate", partial(record_safely, invalidate))
 
 
 @contextmanager
@@ -103,6 +103,6 @@ def observe_direct_connection(connection: _SocketOwner) -> Generator[None, None,
     yield
   finally:
     if sys.platform == "linux" and counter is not None:
-      total = _bytes_received(connection)
+      total = record_safely(_bytes_received, connection)
       if total is not None:
         _add(counter, total, _SCOPE.get())

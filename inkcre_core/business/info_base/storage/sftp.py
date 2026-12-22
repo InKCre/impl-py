@@ -1,7 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-import logging
 from pathlib import PurePosixPath
 from typing import Self
 from uuid import uuid4
@@ -10,13 +9,14 @@ import asyncssh
 import pydantic
 import sqlmodel
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
 from .http import DEFAULT_MAX_RESPONSE_BYTES, StorageContentTooLargeError
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 _NOT_FOUND = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)
 
 

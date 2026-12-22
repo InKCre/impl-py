@@ -11,7 +11,7 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.schemas.ai import UserMessage
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization import RuminationConfig, RuminationRequest
@@ -33,7 +33,7 @@ from .contracts import (
   OrganizationExecutionError,
 )
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 RUMINATION_CONFIG_KEY = "core.organization.rumination"
 RUMINATION_CONFIG_SCHEMA = "core.organization.rumination.config.v1"

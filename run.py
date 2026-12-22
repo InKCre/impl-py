@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import contextlib
-import datetime
+from functools import partial
 import os
 import signal
 import socket
@@ -12,14 +12,17 @@ import time
 
 import fastapi
 import uvicorn
+from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from inkcre_core.libs.obsrv.main import setup_obsrv
+from inkcre_core.libs.obsrv.main import DiagnosticLogger, setup_obsrv
+from inkcre_core.libs.obsrv.telemetry import observe_safely
 
 from app.settings import settings
 from app.access_log import access_log_config
 
-logger = setup_obsrv(settings.obsrv)
+setup_obsrv(settings.obsrv)
+logger = DiagnosticLogger()
 
 SKIP_EXTENSION_START: bool = os.getenv("SKIP_EXTENSION_START", "").lower() in (
   "1",
@@ -69,7 +72,7 @@ from app.business.sink import SinkManager
 # Register the media and organization Job handlers in the serving Peer.
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from app.middleware import LoggingMiddleware, require_peer_jwt
-from app.observability import TelemetryMiddleware, initialize_telemetry
+from app.observability import initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
 from app.health import check_database_readiness
 from app.runtime import (
@@ -82,10 +85,11 @@ from app.runtime import (
 )
 
 
-from app.scheduler import drain_scheduler, scheduler, start_scheduler, with_trace_id
+from app.scheduler import drain_scheduler, scheduler, start_scheduler, schedule_interval
 
 
-_REQUEST_CONDITION = asyncio.Condition()
+_REQUESTS_DRAINED = asyncio.Event()
+_REQUESTS_DRAINED.set()
 _PEER_EXECUTION_OPEN = True
 _ACTIVE_PEER_REQUESTS = 0
 _HEALTH_PATHS = {"/heartbeat", "/livez", "/readyz"}
@@ -94,9 +98,8 @@ _HEALTH_PATHS = {"/heartbeat", "/livez", "/readyz"}
 async def pause_peer_execution() -> None:
   """Drain Core work before a shared Python environment can be changed."""
   global _PEER_EXECUTION_OPEN
-  async with _REQUEST_CONDITION:
-    _PEER_EXECUTION_OPEN = False
-    await _REQUEST_CONDITION.wait_for(lambda: _ACTIVE_PEER_REQUESTS == 0)
+  _PEER_EXECUTION_OPEN = False
+  await _REQUESTS_DRAINED.wait()
   if scheduler.running:
     scheduler.pause()
   await JobManager.shutdown()
@@ -141,7 +144,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     ):
       PeerManager.register_inbound(inbound)
 
-  await initialize_telemetry()
+  await observe_safely(initialize_telemetry)
 
   with bootstrap_step("core_registration"):
     register_core_resolvers()
@@ -171,55 +174,27 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   start_scheduler()
 
   if settings.peer_lease_renew_interval_seconds > 0:
-    scheduler.add_job(
-      with_trace_id(
-        "PeerManager.refresh_self", PeerManager.maintain_self, enable_backend=False
-      ),
-      "interval",
-      seconds=settings.peer_lease_renew_interval_seconds,
-      args=[settings.peer_lease_ttl_seconds],
-      id="peer.refresh_self",
-      replace_existing=True,
+    schedule_interval(
+      "peer.refresh_self",
+      "PeerManager.refresh_self",
+      partial(PeerManager.maintain_self, settings.peer_lease_ttl_seconds),
+      settings.peer_lease_renew_interval_seconds,
     )
-
-  scheduler.add_job(
-    with_trace_id("JobManager.check", JobManager.check, enable_backend=False),
-    "interval",
-    seconds=30,
-    next_run_time=datetime.datetime.now(datetime.timezone.utc),
-    id="jobs.check",
-    replace_existing=True,
+  schedule_interval("jobs.check", "JobManager.check", JobManager.check, 30, immediate=True)
+  schedule_interval(
+    "jobs.check_abort_requests",
+    "JobManager.check_abort_requests",
+    JobManager.check_abort_requests,
+    2,
   )
-  scheduler.add_job(
-    with_trace_id(
-      "JobManager.check_abort_requests",
-      JobManager.check_abort_requests,
-      enable_backend=False,
-    ),
-    "interval",
-    seconds=2,
-    id="jobs.check_abort_requests",
-    replace_existing=True,
-  )
-  scheduler.add_job(
-    with_trace_id("CronManager.check", CronManager.check, enable_backend=False),
-    "interval",
-    seconds=30,
-    id="crons.check",
-    replace_existing=True,
-  )
+  schedule_interval("crons.check", "CronManager.check", CronManager.check, 30)
   if settings.lexical_maintenance_interval_seconds:
-    scheduler.add_job(
-      with_trace_id(
-        "lexical.maintain_automatic",
-        schedule_automatic_lexical_maintenance,
-        enable_backend=False,
-      ),
-      "interval",
-      seconds=settings.lexical_maintenance_interval_seconds,
-      next_run_time=datetime.datetime.now(datetime.timezone.utc),
-      id="lexical.maintain_automatic",
-      replace_existing=True,
+    schedule_interval(
+      "lexical.maintain_automatic",
+      "lexical.maintain_automatic",
+      schedule_automatic_lexical_maintenance,
+      settings.lexical_maintenance_interval_seconds,
+      immediate=True,
     )
 
 
@@ -312,40 +287,37 @@ async def lifespan(app: fastapi.FastAPI):
 api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)
 
 
-@api_app.middleware("http")
-async def peer_execution_gate(request: fastapi.Request, call_next):
-  """Reject new work while a Python environment application is in progress."""
-  global _ACTIVE_PEER_REQUESTS
-  path = request.url.path
-  if path in _HEALTH_PATHS:
-    return await call_next(request)
-  if not RUNTIME_STATUS.ready:
-    return JSONResponse(
-      status_code=503,
-      content={"detail": "Peer runtime is not ready"},
-    )
-  control_path = path.startswith("/extension-management/") or path.startswith(
-    "/extensions/"
-  )
-  if control_path:
-    return await call_next(request)
-  async with _REQUEST_CONDITION:
-    if not _PEER_EXECUTION_OPEN:
-      return JSONResponse(
-        status_code=503,
-        content={"detail": "Peer execution is paused for Python environment application"},
-      )
-    _ACTIVE_PEER_REQUESTS += 1
-  try:
-    return await call_next(request)
-  finally:
-    async with _REQUEST_CONDITION:
-      _ACTIVE_PEER_REQUESTS -= 1
-      _REQUEST_CONDITION.notify_all()
+class PeerExecutionGate:
+  """Drain through the last response body and its background work before reload."""
+
+  def __init__(self, app: ASGIApp) -> None:
+    self.app = app
+
+  async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    global _ACTIVE_PEER_REQUESTS
+    if scope["type"] != "http" or scope["path"] in _HEALTH_PATHS:
+      return await self.app(scope, receive, send)
+    if not RUNTIME_STATUS.ready:
+      detail = "Peer runtime is not ready"
+    elif scope["path"].startswith(("/extension-management/", "/extensions/")):
+      return await self.app(scope, receive, send)
+    elif not _PEER_EXECUTION_OPEN:
+      detail = "Peer execution is paused for Python environment application"
+    else:
+      # Admission and release are synchronous on the serving loop, even on cancellation.
+      _REQUESTS_DRAINED.clear()
+      _ACTIVE_PEER_REQUESTS += 1
+      try:
+        return await self.app(scope, receive, send)
+      finally:
+        _ACTIVE_PEER_REQUESTS -= 1
+        if not _ACTIVE_PEER_REQUESTS:
+          _REQUESTS_DRAINED.set()
+    await JSONResponse(status_code=503, content={"detail": detail})(scope, receive, send)
 
 
+api_app.add_middleware(PeerExecutionGate)
 api_app.add_middleware(LoggingMiddleware)
-api_app.add_middleware(TelemetryMiddleware)
 
 api_app.add_middleware(
   CORSMiddleware,

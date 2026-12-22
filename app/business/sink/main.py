@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import typing
 
 import fastapi
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.sink.repository import SinkRepository
 from inkcre_core.persistence.sink.uow import sink_uow
 from inkcre_core.schemas.peer import PeerRef
@@ -22,7 +22,7 @@ if typing.TYPE_CHECKING:
   from .base import SinkBase
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
 async def _require_sink(

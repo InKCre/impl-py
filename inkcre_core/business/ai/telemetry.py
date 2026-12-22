@@ -14,7 +14,6 @@ from inkcre_core.libs.obsrv.telemetry import (
   is_token_count,
   operation,
   record_ai_usage,
-  record_safely,
 )
 from inkcre_core.schemas.ai import AICapabilityType, AIModelID
 
@@ -44,8 +43,7 @@ def model_operation(
     attributes={"gen_ai.operation.name": operation_name, "inkcre.ai.model.id": model},
   ) as observation:
     # Only the live span can update these defaults. Local totals belong to ai.usage.
-    record_safely(
-      observation.span.set_attributes,
+    observation.set_attributes(
       {
         "inkcre.ai.usage.input.source": "unavailable",
         "inkcre.ai.usage.output.source": "unavailable",

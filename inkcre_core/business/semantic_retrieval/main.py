@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import datetime
-import logging
 import math
 import typing
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
@@ -44,7 +44,7 @@ from inkcre_core.schemas.semantic_retrieval import (
 )
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 SEMANTIC_RETRIEVAL_CONFIG_KEY = "semantic_retrieval"
 SEMANTIC_RETRIEVAL_CONFIG_SCHEMA = "core.semantic_retrieval.config.v1"

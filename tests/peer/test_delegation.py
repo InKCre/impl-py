@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import httpx
@@ -19,7 +19,17 @@ from inkcre_core.schemas.peer import (
 @pytest.mark.parametrize(
   "failure", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout]
 )
-def test_only_retry_when_execution_cannot_have_started(monkeypatch, async_runner, failure):
+@pytest.mark.parametrize("broken_trace", [False, True])
+def test_only_retry_when_execution_cannot_have_started(
+  monkeypatch, async_runner, failure, broken_trace
+):
+  if broken_trace:
+    from inkcre_core.libs.obsrv.telemetry import _Runtime
+
+    tracer = MagicMock()
+    tracer.start_span.return_value.set_attribute.side_effect = RuntimeError("trace failed")
+    monkeypatch.setattr(current_core(), "telemetry", _Runtime(tracer=tracer))
+
   def candidate(name: str) -> _Candidate:
     return _Candidate(
       PeerModel(id=uuid4(), name=name),

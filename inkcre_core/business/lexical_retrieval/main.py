@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import datetime
-import logging
 import typing
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -35,7 +35,7 @@ from inkcre_core.schemas.lexical_retrieval import (
 from inkcre_core.schemas.peer import PeerRef
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 LEXICAL_RETRIEVAL_CAPABILITY = "core.feature_retrieval.lexical.v1"
 _EXCERPT_LIMIT = 280

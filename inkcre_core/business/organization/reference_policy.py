@@ -1,11 +1,11 @@
 """Opt-in selection for newly archived members of a collection."""
 
-import logging
 from typing import Annotated
 from urllib.parse import urlsplit
 
 import pydantic
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
@@ -20,7 +20,7 @@ from inkcre_core.persistence.source.uow import SourceUnitOfWork
 
 CONFIG_KEY = "core.organization.reference-expansion"
 CONFIG_SCHEMA = CONFIG_KEY + ".v1"
-LOGGER = logging.getLogger(__name__)
+LOGGER = DiagnosticLogger(__name__)
 
 Hostname = Annotated[
   str,

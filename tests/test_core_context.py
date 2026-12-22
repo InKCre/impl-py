@@ -161,9 +161,40 @@ def test_job_execution_keeps_logging_when_woken_by_a_quiet_poll(async_runner, mo
   async def run():
     token = ENABLE_LOG_BACKEND.set(False)
     try:
-      assert await JobManager._run_traced(42)
+      assert await JobManager._run_scheduled(42)
       assert not ENABLE_LOG_BACKEND.get()
     finally:
       ENABLE_LOG_BACKEND.reset(token)
 
   async_runner.run(run())
+
+
+def test_scheduler_drains_callbacks_independently_of_logging(async_runner, monkeypatch):
+  from app import scheduler
+  from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+
+  monkeypatch.setattr(scheduler, "_accepting", True)
+  monkeypatch.setattr(scheduler, "_running", set())
+  entered = asyncio.Event()
+  cleaned = asyncio.Event()
+
+  async def work():
+    assert TRACE_ID.get() == "poll" and not ENABLE_LOG_BACKEND.get()
+    entered.set()
+    try:
+      await asyncio.Event().wait()
+    finally:
+      cleaned.set()
+
+  async def scenario():
+    callback = scheduler.scheduled_callback("poll", work, enable_backend=False)
+    task = asyncio.ensure_future(callback())
+    await asyncio.wait_for(entered.wait(), 2)
+    await scheduler.drain_scheduler()
+    assert task.cancelled() and cleaned.is_set()
+    assert not scheduler._running
+    entered.clear()
+    await callback()
+    assert not entered.is_set()
+
+  async_runner.run(scenario())

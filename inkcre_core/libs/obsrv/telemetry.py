@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -69,7 +69,7 @@ def _current_runtime() -> _Runtime | None:
 
 def _diagnostic(reason: str) -> None:
   try:
-    print(f"OpenTelemetry: {reason}", file=sys.stderr)
+    print(f"Observability: {reason}", file=sys.stderr)
   except Exception:
     pass
 
@@ -374,28 +374,37 @@ async def close_telemetry() -> None:
     )
 
 
-def record_safely[**P](
-  action: Callable[P, object], /, *args: P.args, **kwargs: P.kwargs
-) -> None:
+async def observe_safely(action: Callable[[], Awaitable[None]]) -> None:
+  """Optional observers can fail to start or stop. Caller cancellation still propagates."""
+  try:
+    await action()
+  except Exception:
+    _diagnostic("observer startup or shutdown failed")
+
+
+def record_safely[T, **P](
+  action: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T | None:
   """Keep a failed observation from replacing the result of the measured work."""
   try:
-    action(*args, **kwargs)
+    return action(*args, **kwargs)
   except Exception:
     _diagnostic("recording failed; optional telemetry may be lost")
+    return None
 
 
 @dataclass
 class Operation:
-  """One execution scope's result, independent of whether its Span is recorded.
+  """Business code owns the outcome. Optional SDK writes cannot change it."""
 
-  Business boundaries set outcome when they return a failure or handle cancellation.
-  Span methods remain available explicitly through span; Span status is not a metric.
-  Those standard SDK methods require the caller's admitted primitive metadata values;
-  the facade isolates its own SDK calls, not arbitrary caller code inside the scope.
-  """
-
-  span: Span
+  span: Span = INVALID_SPAN
   outcome: Literal["success", "error", "cancelled"] = "success"
+
+  def set_attribute(self, key: str, value: AttributeValue) -> None:
+    record_safely(self.span.set_attribute, key, value)
+
+  def set_attributes(self, attributes: Mapping[str, AttributeValue]) -> None:
+    record_safely(self.span.set_attributes, attributes)
 
 
 @contextmanager
@@ -442,13 +451,13 @@ def operation(
     observation.outcome = (
       "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
     )
-    record_safely(span.set_attribute, "error.type", type(error).__name__)
+    observation.set_attribute("error.type", type(error).__name__)
     raise
   finally:
     elapsed = time.perf_counter() - started
     if observation.outcome != "success":
       record_safely(span.set_status, StatusCode.ERROR)
-    record_safely(span.set_attribute, "inkcre.outcome", observation.outcome)
+    observation.set_attribute("inkcre.outcome", observation.outcome)
     record_safely(
       record_event,
       name,

@@ -10,16 +10,16 @@ from inkcre_core.database_contract.jobs import JobDefinition
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID, JobTypeProfile
 from inkcre_core.persistence.job.uow import JobUnitOfWork, job_uow
 from inkcre_core.context import current_core, execution_scope
-from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+from inkcre_core.libs.obsrv.log_record import logging_scope
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.schemas.job import JobID, JobModel, JobStatus, JobTypeID, JobTypeModel
-from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.libs.obsrv.telemetry import emit_event, operation
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.libs.obsrv.telemetry import emit_event, operation, record_safely
 from inkcre_core.libs.obsrv.propagation import submission_context, submission_links
 from opentelemetry.context import Context
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 ParametersTV = typing.TypeVar("ParametersTV", bound=pydantic.BaseModel)
 
 
@@ -219,7 +219,6 @@ class JobManager:
       raise ValueError("Job timeout_seconds must be positive")
 
     with operation("job.submit") as observation:
-      span = observation.span
       carrier = submission_context()
       job = JobModel(
         type=job_type,
@@ -229,8 +228,8 @@ class JobManager:
         submission_tracestate=carrier["submission_tracestate"],
       )
       job = await uow.jobs.create(job)
-      span.set_attribute("inkcre.job.id", job.id or 0)
-      span.set_attribute("inkcre.job.write_phase", "flushed")
+      observation.set_attribute("inkcre.job.id", job.id or 0)
+      observation.set_attribute("inkcre.job.write_phase", "flushed")
       return job
 
   @classmethod
@@ -357,7 +356,7 @@ class JobManager:
         return False
       claimed.state = {
         **claimed.state,
-        "error": str(error),
+        "error": record_safely(str, error) or type(error).__name__,
         "failure_code": "invalid_parameters",
       }
       await cls._close(claimed, JobStatus.FAILED)
@@ -378,7 +377,6 @@ class JobManager:
       return False
     task = asyncio.current_task()
     assert task is not None
-    current_core().active_jobs[job_id] = _Execution(task)
     with (
       database_traffic_scope("job", claimed.type),
       operation(
@@ -390,33 +388,36 @@ class JobManager:
         ),
       ) as observation,
     ):
-      span = observation.span
-      emit_event("job.started", {"inkcre.job.id": job_id})
+      active = current_core().active_jobs
+      active[job_id] = _Execution(task)
       try:
-        async with asyncio.timeout(claimed.timeout_seconds):
-          await handler.handle(claimed, parameters)
-      except asyncio.CancelledError:
-        LOGGER.info("Job execution aborted", extra={"job_id": job_id})
-        observation.outcome = "cancelled"
-        span.set_attribute("inkcre.job.status", "aborted")
-        await cls._close(claimed, JobStatus.ABORTED)
-      except TimeoutError:
-        LOGGER.warning("Job execution timed out", extra={"job_id": job_id})
-        observation.outcome = "error"
-        span.set_attribute("inkcre.job.status", "timed_out")
-        await cls._close(claimed, JobStatus.TIMED_OUT)
-      except Exception as error:
-        LOGGER.exception("Job execution failed", extra={"job_id": job_id})
-        observation.outcome = "error"
-        span.set_attribute("error.type", type(error).__name__)
-        span.set_attribute("inkcre.job.status", "failed")
-        claimed.state = {**claimed.state, "error": str(error)}
-        await cls._close(claimed, JobStatus.FAILED)
-      else:
-        span.set_attribute("inkcre.job.status", "finished")
-        await cls._close(claimed, JobStatus.FINISHED)
+        emit_event("job.started", {"inkcre.job.id": job_id})
+        try:
+          async with asyncio.timeout(claimed.timeout_seconds):
+            await handler.handle(claimed, parameters)
+        except asyncio.CancelledError:
+          status = JobStatus.ABORTED
+          observation.outcome = "cancelled"
+          LOGGER.info("Job execution aborted", extra={"job_id": job_id})
+        except TimeoutError:
+          status = JobStatus.TIMED_OUT
+          observation.outcome = "error"
+          LOGGER.warning("Job execution timed out", extra={"job_id": job_id})
+        except Exception as error:
+          status = JobStatus.FAILED
+          observation.outcome = "error"
+          observation.set_attribute("error.type", type(error).__name__)
+          claimed.state = {
+            **claimed.state,
+            "error": record_safely(str, error) or type(error).__name__,
+          }
+          LOGGER.exception("Job execution failed", extra={"job_id": job_id})
+        else:
+          status = JobStatus.FINISHED
+        await cls._close(claimed, status)
+        observation.set_attribute("inkcre.job.status", status.value)
       finally:
-        current_core().active_jobs.pop(job_id, None)
+        active.pop(job_id, None)
     return True
 
   @classmethod
@@ -439,7 +440,7 @@ class JobManager:
       core = current_core()
       if job.id in core.pending_jobs or job.id in core.active_jobs:
         continue
-      task = asyncio.create_task(cls._run_traced(job.id), name=f"job.{job.id}")
+      task = asyncio.create_task(cls._run_scheduled(job.id), name=f"job.{job.id}")
       core.pending_jobs[job.id] = task
       task.add_done_callback(
         lambda finished, job_id=job.id: core.pending_jobs.pop(job_id, None)
@@ -447,14 +448,10 @@ class JobManager:
     await cls.expire_overdue()
 
   @classmethod
-  async def _run_traced(cls, job_id: JobID) -> bool:
-    token = TRACE_ID.set(f"job.{job_id}")
-    backend_token = ENABLE_LOG_BACKEND.set(True)
-    try:
-      return await cls.run(job_id)
-    except Exception:
-      LOGGER.exception("Scheduled Job failed", extra={"job_id": job_id})
-      return False
-    finally:
-      TRACE_ID.reset(token)
-      ENABLE_LOG_BACKEND.reset(backend_token)
+  async def _run_scheduled(cls, job_id: JobID) -> bool:
+    with logging_scope(f"job.{job_id}", enable_backend=True):
+      try:
+        return await cls.run(job_id)
+      except Exception:
+        LOGGER.exception("Scheduled Job failed", extra={"job_id": job_id})
+        return False

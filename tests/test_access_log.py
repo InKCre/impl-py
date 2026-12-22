@@ -9,6 +9,7 @@ import sys
 
 from fastapi import FastAPI, Response
 import httpx
+import pytest
 import uvicorn
 
 from app.access_log import access_log_config
@@ -82,6 +83,71 @@ async def probe() -> None:
     finally:
       server.should_exit = True
       await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("export", [False, True])
+@pytest.mark.parametrize(
+  "failure", [None, RuntimeError("body failed"), asyncio.CancelledError()]
+)
+def test_stream_lifetime_and_trace_restoration(monkeypatch, async_runner, export, failure):
+  from unittest.mock import AsyncMock, MagicMock
+  from opentelemetry.trace import Span
+
+  from inkcre_core import current_core
+  from inkcre_core.libs.obsrv import telemetry
+  from inkcre_core.libs.obsrv.log_record import TRACE_ID
+
+  messages = []
+  tracer = MagicMock()
+  span = MagicMock(spec=Span)
+  span.set_attribute.side_effect = RuntimeError("observer unavailable")
+  tracer.start_span.return_value = span
+  runtime = telemetry._Runtime(tracer=tracer) if export else None
+  monkeypatch.setattr(current_core(), "telemetry", runtime)
+
+  async def stream(scope, receive, send):
+    assert TRACE_ID.get() == scope["state"]["trace_id"] != "parent"
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"part", "more_body": True})
+    assert messages == ["Request started", "headers", "part"]
+    if failure is not None:
+      raise failure
+    await send({"type": "http.response.body", "body": b"end"})
+
+  async def send(message):
+    if message["type"] == "http.response.start":
+      assert dict(message["headers"])[b"x-trace-id"].decode() == TRACE_ID.get()
+      messages.append("headers")
+    else:
+      messages.append(message["body"].decode())
+
+  def log(level, message, *args, **kwargs):
+    messages.append(message.split(":")[0])
+    if level == logging.ERROR:
+      raise OSError("logging failed")
+
+  middleware = LoggingMiddleware(stream)
+  monkeypatch.setattr(middleware.logger.logger, "log", log)
+
+  async def scenario():
+    token = TRACE_ID.set("parent")
+    try:
+      scope = {"type": "http", "method": "GET", "path": "/stream"}
+      call = middleware(scope, AsyncMock(), send)
+      if failure is None:
+        await call
+        assert messages[-2:] == ["end", "Request completed"]
+      else:
+        with pytest.raises(type(failure)) as raised:
+          await call
+        assert raised.value is failure
+        assert "Request completed" not in messages
+      assert TRACE_ID.get() == "parent"
+      assert span.end.call_count == int(export)
+    finally:
+      TRACE_ID.reset(token)
+
+  async_runner.run(scenario())
 
 
 if __name__ == "__main__":

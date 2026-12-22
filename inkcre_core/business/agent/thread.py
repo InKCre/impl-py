@@ -9,13 +9,12 @@ import inspect
 from itertools import count
 import json
 import time
-import traceback
 import typing
 
 import pydantic
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.schemas.ai import (
   AssistantMessage,
@@ -78,7 +77,10 @@ from .truncation import (
 )
 
 
-logger = get_logger().getChild("agent.thread")
+logger = DiagnosticLogger("inkcre.agent.thread")
+
+
+type StepCommitted = Callable[[AssistantMessage, tuple[ToolExecution, ...]], None]
 
 
 class TurnTermination(StrEnum):
@@ -153,6 +155,7 @@ class Thread:
     return self._runtime
 
   def subscribe(self, listener: AgentEventListener) -> Callable[[], None]:
+    """Deliver ordered events inline. For business results use on_step_committed."""
     self._listeners.append(listener)
 
     def unsubscribe() -> None:
@@ -339,9 +342,17 @@ class Thread:
       self._state_op_active = False
 
   def start_turn(
-    self, input: UserMessage, *, model_call_limit: int | None = None
+    self,
+    input: UserMessage,
+    *,
+    model_call_limit: int | None = None,
+    on_step_committed: StepCommitted | None = None,
   ) -> asyncio.Task[TurnTermination]:
-    """Schedule one complete model/Tool turn with an optional lower model-call limit."""
+    """Run a turn. Apply the caller's business decision after each persisted step.
+
+    The callback runs synchronously before event delivery and the next model call.
+    Its failure propagates to the caller, unlike a diagnostic listener failure.
+    """
     self._ensure_idle()
     limit = self.max_model_calls_per_turn
     if model_call_limit is not None:
@@ -349,7 +360,7 @@ class Thread:
         raise ValueError("Turn model-call limit must be positive")
       limit = min(limit, model_call_limit)
     self.current_turn = asyncio.create_task(
-      self._run_turn(input, limit),
+      self._run_turn(input, limit, on_step_committed),
       name=f"agent-thread-{self.id}",
     )
     return self.current_turn
@@ -525,7 +536,9 @@ class Thread:
     )
     return entry
 
-  async def _run_turn(self, input: UserMessage, model_call_limit: int) -> TurnTermination:
+  async def _run_turn(
+    self, input: UserMessage, model_call_limit: int, on_step_committed: StepCommitted | None
+  ) -> TurnTermination:
     self._turn_index += 1
     self._model_calls = 0
     with operation(
@@ -535,7 +548,6 @@ class Thread:
         "inkcre.agent.turn": self._turn_index,
       },
     ) as observation:
-      span = observation.span
       started = time.monotonic()
       await trace(
         "agent.turn.started",
@@ -547,7 +559,7 @@ class Thread:
       )
 
       async def finish(outcome: str, **details: object) -> None:
-        span.set_attribute("inkcre.agent.outcome", outcome)
+        observation.set_attribute("inkcre.agent.outcome", outcome)
         await self._emit(
           AgentEndEvent(
             thread_id=self.id,
@@ -567,24 +579,19 @@ class Thread:
         )
 
       try:
-        outcome = await self._execute_turn(input, model_call_limit)
+        outcome = await self._execute_turn(input, model_call_limit, on_step_committed)
       except asyncio.CancelledError:
         await finish("cancelled")
         raise
       except Exception as error:
-        await finish(
-          "failed",
-          error_type=type(error).__name__,
-          error=str(error),
-          traceback=traceback.format_exc(),
-        )
+        await finish("failed", error=error)
         raise
       await finish(outcome.value)
-      span.set_attribute("inkcre.agent.model_calls", self._model_calls)
+      observation.set_attribute("inkcre.agent.model_calls", self._model_calls)
       return outcome
 
   async def _execute_turn(
-    self, input: UserMessage, model_call_limit: int
+    self, input: UserMessage, model_call_limit: int, on_step_committed: StepCommitted | None
   ) -> TurnTermination:
     self._state = await self._persistence.discard_trailing_incomplete_tool_calls(self.id)
 
@@ -671,7 +678,7 @@ class Thread:
             step=self._model_calls,
           )
         )
-        await self._commit_step(assistant)
+        await self._commit_step(assistant, on_step_committed)
         if not assistant.tool_calls:
           if not self._steering_queue and not self._follow_up_queue:
             return TurnTermination.COMPLETED
@@ -695,7 +702,9 @@ class Thread:
         if self._model_calls >= model_call_limit:
           return TurnTermination.MAX_MODEL_CALLS
 
-  async def _commit_step(self, assistant: AssistantMessage) -> None:
+  async def _commit_step(
+    self, assistant: AssistantMessage, on_step_committed: StepCommitted | None
+  ) -> None:
     """Publish one completed step only after its messages and outputs are stored."""
     messages: tuple[Message, ...] = (assistant,)
     executions: tuple[ToolExecution, ...] = ()
@@ -704,6 +713,8 @@ class Thread:
       executions, outputs = await self._execute_tool_batch(assistant)
       messages += (ToolResultMessage(results=tuple(item.result for item in executions)),)
     self._state = await self._persistence.append(self.id, messages, tool_outputs=outputs)
+    if on_step_committed is not None:
+      on_step_committed(assistant, executions)
     await self._emit(
       TurnEndEvent(
         thread_id=self.id,
@@ -768,10 +779,9 @@ class Thread:
         ).hexdigest(),
       },
     ) as observation:
-      span = observation.span
       tool = self._resolve_tool(call.tool)
       if tool is not None:
-        span.set_attribute("gen_ai.tool.name", tool.definition.id)
+        observation.set_attribute("gen_ai.tool.name", tool.definition.id)
       await trace(
         "agent.tool.started",
         self.id,
@@ -784,7 +794,7 @@ class Thread:
       try:
         execution, output = await self._invoke_tool_call(call, tool, allocate_output_id)
       except asyncio.CancelledError:
-        span.set_attribute("inkcre.agent.outcome", "cancelled")
+        observation.set_attribute("inkcre.agent.outcome", "cancelled")
         await trace(
           "agent.tool.cancelled",
           self.id,
@@ -815,11 +825,11 @@ class Thread:
           elapsed_seconds=elapsed,
         )
       )
-      span.set_attribute(
+      observation.set_attribute(
         "inkcre.agent.outcome", "error" if result.is_error else "completed"
       )
       if result.is_error:
-        span.set_attribute("error.type", "ToolResultError")
+        observation.set_attribute("error.type", "ToolResultError")
         observation.outcome = "error"
       return execution, output
 
@@ -897,9 +907,7 @@ class Thread:
           call=self._model_calls,
           tool_call_id=effective_call.id,
           tool=effective_call.tool,
-          error_type=type(error).__name__,
-          error=str(error),
-          traceback=traceback.format_exc(),
+          error=error,
         )
         logger.exception(
           "Unexpected Agent Tool failure", extra={"tool": effective_call.tool}

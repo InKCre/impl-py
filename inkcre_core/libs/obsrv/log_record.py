@@ -1,5 +1,14 @@
-__all__ = ["LogModel", "adapt_log_record", "TRACE_ID", "SPAN_ID", "ENABLE_LOG_BACKEND"]
+__all__ = [
+  "LogModel",
+  "adapt_log_record",
+  "logging_scope",
+  "TRACE_ID",
+  "SPAN_ID",
+  "ENABLE_LOG_BACKEND",
+]
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import datetime
@@ -15,6 +24,17 @@ TRACE_ID: ContextVar[str | None] = ContextVar("TRACE_ID", default=None)
 SPAN_ID: ContextVar[str | None] = ContextVar("SPAN_ID", default=None)
 ENABLE_LOG_BACKEND: ContextVar[bool] = ContextVar("ENABLE_LOG_BACKEND", default=False)
 """Whether the log backend emit the logs or not"""
+
+
+@contextmanager
+def logging_scope(trace_id: str, *, enable_backend: bool) -> Generator[None]:
+  trace_token = TRACE_ID.set(trace_id)
+  backend_token = ENABLE_LOG_BACKEND.set(enable_backend)
+  try:
+    yield
+  finally:
+    ENABLE_LOG_BACKEND.reset(backend_token)
+    TRACE_ID.reset(trace_token)
 
 
 LOGGING_TO_OTEL: Mapping[int, int] = {

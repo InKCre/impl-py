@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import typing
 
 import fastapi
@@ -22,6 +21,7 @@ from mcp_types import (
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base import InfoBaseManager
 from inkcre_core.business.info_base.resolver import (
@@ -80,7 +80,7 @@ from .system_resources import (
   read_system_resources,
 )
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
 class _LexicalEvidence(typing.TypedDict):
