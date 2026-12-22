@@ -503,6 +503,7 @@ def test_observers_have_no_vote_in_job_completion(
   span.set_attribute.side_effect = span.end.side_effect = broken
   tracer.start_span.return_value = span
   monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
+  monkeypatch.setattr(current_core(), "accepting_jobs", True)
   monkeypatch.setattr(PROPAGATOR, "extract", broken)
   monkeypatch.setattr(PROPAGATOR, "inject", partial_headers)
   monkeypatch.setattr(LOGGER.logger, "log", broken)

@@ -14,7 +14,7 @@ from inkcre_core.libs.obsrv.log_record import logging_scope
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.schemas.job import JobID, JobModel, JobStatus, JobTypeID, JobTypeModel
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
-from inkcre_core.libs.obsrv.telemetry import emit_event, operation, record_safely
+from inkcre_core.libs.obsrv.telemetry import Operation, emit_event, operation
 from inkcre_core.libs.obsrv.propagation import submission_context, submission_links
 from opentelemetry.context import Context
 
@@ -30,14 +30,20 @@ class UnknownJobTypeError(ValueError):
 @dataclasses.dataclass
 class _Execution:
   task: asyncio.Task
-  cancellation_requested: bool = False
-  closing: bool = False
+  phase: typing.Literal["claiming", "running", "cancelling", "closing"] = "claiming"
 
   def cancel(self) -> None:
-    if not self.cancellation_requested and not self.closing:
-      self.cancellation_requested = True
-      if not self.task.cancelling():
-        self.task.cancel()
+    # Interrupt the handler only. Claim and terminal writes must finish atomically.
+    if self.phase == "running" and not self.task.cancelling():
+      self.phase = "cancelling"
+      self.task.cancel()
+
+
+def _failure_message(error: Exception) -> str:
+  try:
+    return str(error)
+  except Exception:
+    return type(error).__name__
 
 
 class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
@@ -299,18 +305,19 @@ class JobManager:
   @classmethod
   async def shutdown(cls) -> None:
     """Stop admission and drain handlers before their Extension resources close."""
-    current_core().accepting_jobs = False
-    scheduled = tuple(current_core().pending_jobs.values())
+    core = current_core()
+    core.accepting_jobs = False
+    scheduled = tuple(core.pending_jobs.values())
     for task in scheduled:
       if not task.cancelling():
         task.cancel()
-    executions = tuple(current_core().active_jobs.values())
+    executions = tuple(core.active_jobs.values())
     for execution in executions:
       execution.cancel()
     await asyncio.gather(
       *scheduled, *(item.task for item in executions), return_exceptions=True
     )
-    current_core().pending_jobs.clear()
+    core.pending_jobs.clear()
 
   @classmethod
   async def _claim(cls, job_id: JobID) -> JobModel | None:
@@ -323,9 +330,6 @@ class JobManager:
   async def _close(cls, job: JobModel, status: JobStatus) -> bool:
     if not status.terminal:
       raise ValueError("Job may close only to a terminal status")
-    execution = current_core().active_jobs.get(job.id) if job.id is not None else None
-    if execution is not None:
-      execution.closing = True
     async with asyncio.timeout(10):
       async with job_uow() as uow:
         closed = await uow.jobs.close(job, status)
@@ -351,16 +355,7 @@ class JobManager:
       owner = await handler.execution_owner(parameters)
     except pydantic.ValidationError as error:
       LOGGER.exception("Persisted Job parameters are invalid", extra={"job_id": job_id})
-      claimed = await cls._claim(job_id)
-      if claimed is None:
-        return False
-      claimed.state = {
-        **claimed.state,
-        "error": record_safely(str, error) or type(error).__name__,
-        "failure_code": "invalid_parameters",
-      }
-      await cls._close(claimed, JobStatus.FAILED)
-      return True
+      return await cls._execute(job_id, handler, error)
     if owner is None:
       return False
     with execution_scope(owner) as admitted:
@@ -370,55 +365,82 @@ class JobManager:
 
   @classmethod
   async def _execute(
-    cls, job_id: JobID, handler: type[JobHandler], parameters: pydantic.BaseModel
+    cls,
+    job_id: JobID,
+    handler: type[JobHandler],
+    parameters: pydantic.BaseModel | pydantic.ValidationError,
   ) -> bool:
-    claimed = await cls._claim(job_id)
-    if claimed is None:
+    core = current_core()
+    if job_id in core.active_jobs:
       return False
     task = asyncio.current_task()
     assert task is not None
-    with (
-      database_traffic_scope("job", claimed.type),
-      operation(
-        "job.execute",
-        attributes={"inkcre.job.id": job_id},
-        context=Context(),
-        links=submission_links(
-          claimed.submission_traceparent, claimed.submission_tracestate
-        ),
-      ) as observation,
-    ):
-      active = current_core().active_jobs
-      active[job_id] = _Execution(task)
-      try:
-        emit_event("job.started", {"inkcre.job.id": job_id})
-        try:
-          async with asyncio.timeout(claimed.timeout_seconds):
-            await handler.handle(claimed, parameters)
-        except asyncio.CancelledError:
-          status = JobStatus.ABORTED
-          observation.outcome = "cancelled"
-          LOGGER.info("Job execution aborted", extra={"job_id": job_id})
-        except TimeoutError:
-          status = JobStatus.TIMED_OUT
-          observation.outcome = "error"
-          LOGGER.warning("Job execution timed out", extra={"job_id": job_id})
-        except Exception as error:
-          status = JobStatus.FAILED
-          observation.outcome = "error"
-          observation.set_attribute("error.type", type(error).__name__)
-          claimed.state = {
-            **claimed.state,
-            "error": record_safely(str, error) or type(error).__name__,
-          }
-          LOGGER.exception("Job execution failed", extra={"job_id": job_id})
-        else:
-          status = JobStatus.FINISHED
+    if core.pending_jobs.get(job_id) is task:
+      del core.pending_jobs[job_id]
+    execution = _Execution(task)
+    core.active_jobs[job_id] = execution
+    try:
+      claimed = await cls._claim(job_id)
+      if claimed is None:
+        return False
+      with (
+        database_traffic_scope("job", claimed.type),
+        operation(
+          "job.execute",
+          attributes={"inkcre.job.id": job_id},
+          context=Context(),
+          links=submission_links(
+            claimed.submission_traceparent, claimed.submission_tracestate
+          ),
+        ) as observation,
+      ):
+        status = await cls._handle(execution, claimed, handler, parameters, observation)
+        execution.phase = "closing"
         await cls._close(claimed, status)
         observation.set_attribute("inkcre.job.status", status.value)
-      finally:
-        active.pop(job_id, None)
-    return True
+      return True
+    finally:
+      del core.active_jobs[job_id]
+
+  @staticmethod
+  async def _handle(
+    execution: _Execution,
+    job: JobModel,
+    handler: type[JobHandler],
+    parameters: pydantic.BaseModel | pydantic.ValidationError,
+    observation: Operation,
+  ) -> JobStatus:
+    if isinstance(parameters, pydantic.ValidationError):
+      job.state = {
+        **job.state,
+        "error": _failure_message(parameters),
+        "failure_code": "invalid_parameters",
+      }
+      observation.outcome = "error"
+      return JobStatus.FAILED
+    if not current_core().accepting_jobs:
+      observation.outcome = "cancelled"
+      return JobStatus.ABORTED
+    execution.phase = "running"
+    emit_event("job.started", {"inkcre.job.id": job.id or 0})
+    try:
+      async with asyncio.timeout(job.timeout_seconds):
+        await handler.handle(job, parameters)
+    except asyncio.CancelledError:
+      observation.outcome = "cancelled"
+      LOGGER.info("Job execution aborted", extra={"job_id": job.id})
+      return JobStatus.ABORTED
+    except TimeoutError:
+      observation.outcome = "error"
+      LOGGER.warning("Job execution timed out", extra={"job_id": job.id})
+      return JobStatus.TIMED_OUT
+    except Exception as error:
+      observation.outcome = "error"
+      observation.set_attribute("error.type", type(error).__name__)
+      job.state = {**job.state, "error": _failure_message(error)}
+      LOGGER.exception("Job execution failed", extra={"job_id": job.id})
+      return JobStatus.FAILED
+    return JobStatus.FINISHED
 
   @classmethod
   async def expire_overdue(cls) -> int:
@@ -429,22 +451,28 @@ class JobManager:
   @classmethod
   async def check(cls) -> None:
     """Schedule locally eligible pending Jobs and converge running timeouts."""
-    if not current_core().accepting_jobs:
+    core = current_core()
+    if not core.accepting_jobs:
       return
     async with job_uow() as uow:
       pending = await uow.jobs.pending()
+    # Shutdown may have drained the previous set while discovery was awaiting SQL.
+    if not core.accepting_jobs:
+      return
 
     for job in pending:
       if job.id is None or job.type not in cls._handlers:
         continue
-      core = current_core()
       if job.id in core.pending_jobs or job.id in core.active_jobs:
         continue
       task = asyncio.create_task(cls._run_scheduled(job.id), name=f"job.{job.id}")
       core.pending_jobs[job.id] = task
-      task.add_done_callback(
-        lambda finished, job_id=job.id: core.pending_jobs.pop(job_id, None)
-      )
+
+      def forget(finished: asyncio.Task[bool], job_id: int = job.id) -> None:
+        if core.pending_jobs.get(job_id) is finished:
+          del core.pending_jobs[job_id]
+
+      task.add_done_callback(forget)
     await cls.expire_overdue()
 
   @classmethod

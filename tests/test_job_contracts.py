@@ -185,3 +185,99 @@ def test_source_commands_use_their_own_catalog_schema_without_a_plugin(
         assert list(error.value.absolute_path) == ["config", "limit"]
 
   async_runner.run(scenario())
+
+
+@pytest.mark.parametrize(
+  ("pause_at", "expected"),
+  [
+    ("scan", None),
+    ("claim", JobStatus.ABORTED),
+    ("handle", JobStatus.ABORTED),
+    ("close", JobStatus.FINISHED),
+    ("invalid", JobStatus.FAILED),
+  ],
+)
+def test_shutdown_interrupts_only_the_job_handler(
+  async_runner, monkeypatch, application_core_scope, pause_at, expected
+):
+  import asyncio
+  from contextlib import asynccontextmanager
+  from unittest.mock import AsyncMock, MagicMock
+  from inkcre_core.business import job as jobs
+
+  core = application_core_scope
+  row = JobModel(id=42, type="test", timeout_seconds=10)
+  entered, release = asyncio.Event(), asyncio.Event()
+  persisted = []
+
+  async def pause():
+    entered.set()
+    await release.wait()
+
+  async def pending():
+    if pause_at == "scan":
+      await pause()
+    return (row,)
+
+  async def claim(job_id):
+    if pause_at == "claim":
+      await pause()
+    return row
+
+  async def handle(job, parameters):
+    if pause_at == "handle":
+      await pause()
+
+  async def close(job, status):
+    if pause_at in {"close", "invalid"}:
+      await pause()
+    persisted.append(status)
+    return True
+
+  @asynccontextmanager
+  async def uow():
+    yield MagicMock(
+      jobs=MagicMock(
+        pending=pending,
+        expire_overdue=AsyncMock(return_value=0),
+        claim=claim,
+        close=close,
+      )
+    )
+
+  handler = MagicMock(
+    execution_owner=AsyncMock(return_value=object), handle=AsyncMock(side_effect=handle)
+  )
+  if pause_at == "invalid":
+    handler.validate_parameters.side_effect = pydantic.ValidationError.from_exception_data(
+      "test", []
+    )
+  monkeypatch.setattr(jobs, "job_uow", uow)
+  monkeypatch.setattr(JobManager, "_handlers", {"test": handler})
+  monkeypatch.setattr(JobManager, "get", AsyncMock(return_value=row))
+  monkeypatch.setattr(core, "accepting_jobs", True)
+
+  async def scenario():
+    if pause_at == "scan":
+      scan = asyncio.create_task(JobManager.check())
+      await asyncio.wait_for(entered.wait(), 2)
+      await JobManager.shutdown()
+      release.set()
+      await scan
+      assert not core.pending_jobs and not core.active_jobs
+      return
+
+    await JobManager.check()
+    scheduled = core.pending_jobs[42]
+    await asyncio.wait_for(entered.wait(), 2)
+    assert 42 not in core.pending_jobs
+    drain = asyncio.create_task(JobManager.shutdown())
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(drain, 2)
+    assert await scheduled
+    assert not core.pending_jobs and not core.active_jobs
+    assert persisted == [expected]
+    assert handler.handle.await_count == int(pause_at in {"handle", "close"})
+
+  async_runner.run(scenario())
