@@ -648,11 +648,11 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
 
 @pytest.fixture(params=[True, False], ids=["events", "no-events"])
 def agent_events(monkeypatch, request):
-  from unittest.mock import AsyncMock
+  from unittest.mock import Mock
   from inkcre_core.business.agent import Thread
 
   if not request.param:
-    monkeypatch.setattr(Thread, "_emit", AsyncMock())
+    monkeypatch.setattr(Thread, "_emit", Mock())
 
 
 @pytest.mark.parametrize(

@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock, Mock
 
 import pydantic
 import pytest
 
 from inkcre_core.business.agent import (
+  AgentEvent,
   AgentExtension,
   AgentRuntimeConfig,
   BeforeToolCallDecision,
@@ -485,7 +487,6 @@ def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
 
 
 def test_each_subscription_owns_only_its_delivery(monkeypatch, async_runner):
-  from unittest.mock import Mock
   from inkcre_core.business.agent import thread as agent_thread
 
   async def chat(cls, *args):
@@ -570,14 +571,9 @@ def test_event_payloads_are_private_to_each_observer(monkeypatch, async_runner):
   async_runner.run(scenario())
 
 
-def test_listener_cancellation_cannot_cancel_tools_or_mask_a_failure(
+def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_failure(
   monkeypatch, async_runner
 ):
-  async def cancelled(event):
-    pending = asyncio.get_running_loop().create_future()
-    pending.cancel()
-    await pending
-
   class Cancelled(AgentExtension):
     def on_event(self, thread, event):
       raise asyncio.CancelledError
@@ -597,7 +593,8 @@ def test_listener_cancellation_cannot_cancel_tools_or_mask_a_failure(
       budget=1,
       runtime=AgentRuntimeConfig(extensions=(Cancelled(),)),
     )
-    thread.subscribe(cancelled)
+    events: asyncio.Queue[AgentEvent] = asyncio.Queue(maxsize=1)
+    thread.subscribe(events.put_nowait)
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
     assert await thread.start_turn(_user("run")) == TurnTermination.MAX_MODEL_CALLS
     results = thread.messages[-1]
@@ -606,37 +603,61 @@ def test_listener_cancellation_cannot_cancel_tools_or_mask_a_failure(
     monkeypatch.setattr(AIManager, "chat", classmethod(fail))
     with pytest.raises(ValueError, match="model failed"):
       await thread.start_turn(_user("run"))
+    assert events.get_nowait().type == "agent_start"
 
   async_runner.run(scenario())
 
 
-@pytest.mark.parametrize("during", ["model", "listener"])
-def test_thread_abort_cancels_active_turn(monkeypatch, async_runner, during):
-  entered = asyncio.Event()
-
-  async def wait():
-    entered.set()
-    await asyncio.Event().wait()
-
+def test_legacy_async_observers_are_never_run(monkeypatch, async_runner, caplog):
   async def chat(cls, *args):
-    if during == "model":
-      await wait()
     return AssistantMessage(content="done")
 
-  async def listener(event):
-    if during == "listener" and event.type == "message_start":
-      await wait()
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  extension = AgentExtension()
+  on_event, listener = AsyncMock(), AsyncMock()
+  monkeypatch.setattr(extension, "on_event", on_event)
+
+  async def scenario():
+    thread = await _make_thread((), runtime=AgentRuntimeConfig(extensions=(extension,)))
+    thread.subscribe(listener)
+    events: list[AgentEvent] = []
+    thread.subscribe(events.append)
+    assert await thread.start_turn(_user("run")) == TurnTermination.COMPLETED
+    assert events[-1].type == "agent_end"
+    for callback in (listener, on_event):
+      callback.assert_not_awaited()
+    assert "synchronous" in caplog.text
+
+  async_runner.run(scenario())
+
+
+def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch, async_runner):
+  entered = asyncio.Event()
+
+  async def chat(cls, *args):
+    entered.set()
+    await asyncio.Event().wait()
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
     thread = await _make_thread(())
-    thread.subscribe(listener)
+    blocked = asyncio.get_running_loop().create_future()
+    thread.subscribe(Mock(side_effect=lambda e: blocked if e.type == "agent_end" else None))
+    events: asyncio.Queue[AgentEvent] = asyncio.Queue()
+    thread.subscribe(events.put_nowait)
     task = thread.start_turn(_user("wait"))
     await asyncio.wait_for(entered.wait(), timeout=2)
-    assert thread.abort() is True
+    assert thread.abort()
     with pytest.raises(asyncio.CancelledError):
-      await task
+      await asyncio.wait_for(task, timeout=2)
+    assert not blocked.done()
+    assert [events.get_nowait().type for _ in range(events.qsize())] == [
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "agent_end",
+    ]
 
   async_runner.run(scenario())
 
@@ -716,16 +737,13 @@ def test_uncommitted_tool_batch_leaves_no_outputs(monkeypatch, async_runner, can
   started = asyncio.Event()
   spilled = asyncio.Event()
   cancelled = asyncio.Event()
-  pending_outputs = []
+  release = asyncio.Event()
   backend = InMemoryThreadPersistenceBackend()
 
   class _Broken(AgentExtension):
     async def before_tool_call(self, thread, call):
       if call.tool == "bad":
-        await started.wait()
-        await spilled.wait()
-        if cancel:
-          await asyncio.Event().wait()
+        await release.wait()
         raise RuntimeError("hook boom")
       return None
 
@@ -760,26 +778,24 @@ def test_uncommitted_tool_batch_leaves_no_outputs(monkeypatch, async_runner, can
       backend=backend,
     )
 
-    async def record_spill(event):
+    def record_spill(event: AgentEvent) -> None:
       if event.type == "tool_execution_end" and event.truncated:
-        pending_outputs.append(
-          (thread.tool_outputs, (await backend.read(thread.id)).tool_outputs)
-        )
         spilled.set()
 
     thread.subscribe(record_spill)
     task = thread.start_turn(_user("run"))
+    await asyncio.wait_for(spilled.wait(), timeout=3)
+    await asyncio.wait_for(started.wait(), timeout=3)
+    assert thread.tool_outputs == (await backend.read(thread.id)).tool_outputs == ()
     if cancel:
-      await asyncio.wait_for(spilled.wait(), timeout=3)
-      await asyncio.wait_for(started.wait(), timeout=3)
       assert thread.abort()
       with pytest.raises(asyncio.CancelledError):
         await task
     else:
+      release.set()
       with pytest.raises(RuntimeError, match="hook boom"):
         await asyncio.wait_for(task, timeout=3)
     assert cancelled.is_set()
-    assert pending_outputs == [((), ())]
     persisted = await backend.read(thread.id)
     assert persisted.tool_outputs == thread.tool_outputs == ()
     assert [message.type for message in persisted.messages] == ["system", "user"]

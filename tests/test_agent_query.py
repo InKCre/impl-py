@@ -117,7 +117,7 @@ def test_query_requires_a_successful_submission(monkeypatch, async_runner, query
 
 
 def test_query_keeps_committed_result_without_any_events(monkeypatch, async_runner, query):
-  from unittest.mock import AsyncMock, Mock
+  from unittest.mock import Mock
   from app.business.sink import agent_query
   from inkcre_core.business.agent import Thread
 
@@ -127,7 +127,7 @@ def test_query_keeps_committed_result_without_any_events(monkeypatch, async_runn
     return AssistantMessage(tool_calls=(_submit("result", "answer"),))
 
   install_agent(monkeypatch, chat, tools=(SUBMIT_QUERY_RESULT_TOOL,), budget=1)
-  monkeypatch.setattr(Thread, "_emit", AsyncMock())
+  monkeypatch.setattr(Thread, "_emit", Mock())
   record = Mock(side_effect=RuntimeError("metadata unavailable"))
   monkeypatch.setattr(agent_query, "emit_event", record)
   async_runner.run(sink.execute(job, "question"))
