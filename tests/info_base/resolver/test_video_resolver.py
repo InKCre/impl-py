@@ -89,6 +89,7 @@ def test_deployment_config_persists_credentials_without_exposing_validation_inpu
     yield Repository()
 
   monkeypatch.setattr(deployment_config, "configuration_transaction", transaction)
+  monkeypatch.setattr(deployment_config, "configuration_read", transaction)
 
   async def round_trip():
     view = await DeploymentConfigService.replace(

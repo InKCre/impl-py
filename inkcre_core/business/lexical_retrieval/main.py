@@ -14,7 +14,7 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
-from inkcre_core.persistence.lexical_retrieval.uow import lexical_uow
+from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
@@ -122,9 +122,15 @@ class LexicalRetrievalManager:
     cls, query: str, limit: int = 20, *, filters: BlockQueryFilters | None = None
   ) -> LexicalRetrievalResult:
     request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
-    normalized = request.query.strip()
-    async with lexical_uow() as repository:
-      rows = await repository.search(normalized, request.limit, request.filters)
+    return await cls._search(request.query, request.limit, request.filters)
+
+  @classmethod
+  async def _search(
+    cls, query: str, limit: int, filters: BlockQueryFilters | None
+  ) -> LexicalRetrievalResult:
+    normalized = query.strip()
+    async with lexical_read_uow() as repository:
+      rows = await repository.search(normalized, limit, filters)
 
     return LexicalRetrievalResult(
       matches=tuple(cls._match(normalized, row) for row in rows)
@@ -147,22 +153,31 @@ class LexicalRetrievalManager:
     )
 
   @classmethod
-  async def retrieve_targets(
+  async def retrieve_targets(  # noqa: PLR0913
     cls,
     query: str,
     limit: int = 20,
     *,
     filters: BlockQueryFilters | None = None,
     compact: bool = False,
+    matches_limit: int = 8,
+    rank_evidence: bool = False,
   ) -> LexicalTargets:
-    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
+    if not query.strip() or not 1 <= limit <= 50:
+      raise ValueError(
+        "Lexical target retrieval requires text and a limit between 1 and 50"
+      )
+    if not 1 <= matches_limit <= 50:
+      raise ValueError("matches_limit must be between 1 and 50")
     if filters and filters.has_conditions:
-      raw = await cls.retrieve_local(request.query, request.limit, filters=filters)
+      # Filtered search returns Blocks directly, each with at most one lexical record.
+      raw = await cls._search(query, limit, filters)
       return LexicalTargets(
         groups=tuple(
           LexicalTarget(
             block=m.block,
             label=m.label,
+            matches_total=1,
             matches=(
               LexicalMatchSummary.model_validate(m, from_attributes=True) if compact else m,
             ),
@@ -175,19 +190,30 @@ class LexicalRetrievalManager:
       for name, reader in ResolverManager.RESOLVER_CLS.items()
       if reader.lexical_parts
     }
-    normalized = request.query.strip()
-    async with lexical_uow() as repository:
-      rows = await repository.targets(normalized, request.limit, rules, compact=compact)
+    normalized = query.strip()
+    async with lexical_read_uow() as repository:
+      rows = await repository.targets(
+        normalized,
+        limit,
+        rules,
+        compact=compact,
+        matches_limit=matches_limit,
+        rank_evidence=rank_evidence,
+      )
     groups: dict[
-      int, tuple[BlockModel, str, list[LexicalRetrievalMatch | LexicalMatchSummary]]
+      int, tuple[BlockModel, str, int, list[LexicalRetrievalMatch | LexicalMatchSummary]]
     ] = {}
     for row in rows:
-      group = groups.setdefault(row.owner.id, (row.owner, row.owner_label or row.label, []))
-      group[2].append(cls._match(normalized, row, compact=compact))
+      group = groups.setdefault(
+        row.owner.id, (row.owner, row.owner_label or row.label, row.matches_total, [])
+      )
+      group[3].append(cls._match(normalized, row, compact=compact))
     return LexicalTargets(
       groups=tuple(
-        LexicalTarget(block=target, label=title, matches=tuple(matches))
-        for target, title, matches in groups.values()
+        LexicalTarget(
+          block=target, label=title, matches_total=total, matches=tuple(matches)
+        )
+        for target, title, total, matches in groups.values()
       )
     )
 

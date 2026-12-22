@@ -41,8 +41,12 @@ writeback_collections: ContextVar[dict[str, str]] = ContextVar(
 @dataclass
 class PutState:
   # References from the same transaction that Radicale used to check preconditions.
+  submitted: bytearray = field(repr=False)
   previous: str | None = None
   stored: str | None = None
+
+  def matches_submission(self, text: str) -> bool:
+    return text.encode() == self.submitted
 
 
 put_state: ContextVar[PutState | None] = ContextVar("caldav_put_state", default=None)
@@ -220,6 +224,11 @@ class DAVCollection(storage.BaseCollection):
       payload = task_payload(text)
       if payload is not None and payload == task_payload(old.content.text):
         # Radicale has checked If-Match under this transaction's write lock.
+        # A transformed PUT cannot return a validator. Even when the task
+        # is unchanged, the writer needs its href and ETag on the next sync.
+        state = put_state.get()
+        if state is not None and not state.matches_submission(old.content.text):
+          anyio.from_thread.run(self.graph.republish_task, old)
         previous = self._item(old)
         return previous, previous
     resource = Resource(
@@ -227,6 +236,7 @@ class DAVCollection(storage.BaseCollection):
       CONTACT if self.tag == "VADDRESSBOOK" else CALENDAR,
       block_id=old.block_id if old else None,
       nextcloud=old.nextcloud if old else None,
+      resync=old.resync if old else 0,
     )
     target = writeback_collections.get().get(self.path)
     if self.tag == "VCALENDAR" and target and (not old or old.content != resource.content):

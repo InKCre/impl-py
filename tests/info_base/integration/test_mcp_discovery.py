@@ -8,7 +8,6 @@ import re
 import uuid
 
 from mcp.client import Client
-from mcp.server import MCPServer
 import pydantic
 import pytest
 import sqlalchemy
@@ -87,9 +86,7 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
   monkeypatch.setattr(StorageManager, "_STORAGE_CLASSES", {})
   secret = uuid.uuid4().hex
   sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "test-only"}))
-  server = MCPServer("metadata-isolation")
-  sink._register_tools(server)
-  sink._register_resources(server)
+  server = sink._create_server()
 
   async def scenario():
     read_engine = create_async_engine(
@@ -330,7 +327,7 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
           searches = await call(
             "query",
             query="test",
-            modes=["lexical"],
+            features=["lexical"],
             include_info_base=False,
             source_scopes=[{"block": 1}, {"block": 2**31}, {"block": -1}],
           )

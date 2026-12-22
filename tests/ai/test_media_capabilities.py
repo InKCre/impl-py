@@ -97,17 +97,18 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
     async def get_model(self, model_id: int) -> AIModelModel | None:
       return models.get(model_id)
 
-    async def get_target(
-      self, model_id: int
-    ) -> tuple[AIModelModel, AIProviderModel | None] | None:
-      model = models.get(model_id)
-      return None if model is None else (model, providers.get(model.provider))
+    async def execution_records(
+      self, id_: int
+    ) -> tuple[AIModelModel | None, AIProviderModel | None]:
+      model = models.get(id_)
+      return model, providers.get(model.provider) if model else None
 
   @asynccontextmanager
   async def uow():
     yield Catalog()
 
   monkeypatch.setattr(ai, "ai_uow", uow)
+  monkeypatch.setattr(ai, "ai_read_uow", uow)
   return models, providers
 
 

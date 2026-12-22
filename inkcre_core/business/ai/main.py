@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import pydantic
 
 from inkcre_core.libs.obsrv.telemetry import Operation
-from inkcre_core.persistence.ai.uow import ai_uow
+from inkcre_core.persistence.ai.uow import ai_read_uow, ai_uow
 from inkcre_core.schemas.ai import (
   AIDialectID,
   AIModelCapability,
@@ -165,13 +165,18 @@ class AIManager:
 
   @classmethod
   async def _load_target_async(
-    cls, model_id: AIModelID, observation: Operation | None = None
+    cls,
+    model_id: AIModelID,
+    observation: Operation | None = None,
+    *,
+    records: tuple[AIModelModel | None, AIProviderModel | None] | None = None,
   ) -> _ExecutionTarget:
-    async with ai_uow() as models:
-      target = await models.get_target(model_id)
-    if target is None:
+    if records is None:
+      async with ai_read_uow() as models:
+        records = await models.execution_records(model_id)
+    model, provider = records
+    if model is None:
       raise AIModelNotFoundError(f"AI model {model_id} does not exist")
-    model, provider = target
     if not model.enabled:
       raise AIModelDisabledError(f"AI model {model_id} is disabled")
     if provider is None:
@@ -225,6 +230,8 @@ class AIManager:
     model: AIModelID,
     inputs: Sequence[str],
     dimensions: int,
+    *,
+    records: tuple[AIModelModel | None, AIProviderModel | None] | None = None,
   ) -> tuple[Vector, ...]:
     """Embed one ordered non-empty text batch through the selected model."""
     with model_operation(model, "embedding") as observation:
@@ -232,7 +239,7 @@ class AIManager:
         raise ValueError("embedding inputs must not be empty")
       if dimensions <= 0:
         raise ValueError("embedding dimensions must be positive")
-      target = await cls._load_target_async(model, observation)
+      target = await cls._load_target_async(model, observation, records=records)
       # Existing embedding adapters can execute without advertising text input.
       target.require_modalities(requirements.EMBEDDING, check_adapter=False)
       vectors = await target.adapter.embed(

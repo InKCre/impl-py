@@ -1,0 +1,3 @@
+hits = (lexical("迁移 回滚") | semantic("数据库迁移失败后怎么回滚")).where(Block.resolver == "pdf")
+related = hits.top(5).propagate(depth=2, via=Relation.content.in_(["cites", "derived_from"]))
+(hits | related).top(10)

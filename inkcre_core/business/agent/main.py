@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 import inspect
 import typing
 
@@ -45,11 +46,15 @@ class _ToolRegistration:
   )
 
   handler: AgentToolHandler
-  description: str
+  description: str | typing.Callable[[], str]
   input_model: type[pydantic.BaseModel]
   cache_by_input_model: bool
   input_model_factory: AgentToolInputModelFactory | None
   truncate_output: bool = True
+
+  @cached_property
+  def resolved_description(self) -> str:
+    return self.description() if callable(self.description) else self.description
 
   def prepare(self, tool_id: str) -> tuple[FunctionTool, type[pydantic.BaseModel]]:
     model = self.input_model
@@ -63,7 +68,9 @@ class _ToolRegistration:
     if previous is not None and previous[1] is model:
       return previous
     definition = FunctionTool(
-      id=tool_id, description=self.description, input_schema=model.model_json_schema()
+      id=tool_id,
+      description=self.resolved_description,
+      input_schema=model.model_json_schema(),
     )
     prepared = definition, model
     if self.input_model_factory is None or self.cache_by_input_model:
@@ -140,7 +147,9 @@ class AgentManager:
     cls, *, limit: int | None = None, cursor: str | None = None
   ) -> tuple[list[dict[str, str]], str | None]:
     ids, after = name_page(cls._TOOLS, limit, cursor, str)
-    return [{"id": key, "description": cls._TOOLS[key].description} for key in ids], after
+    return [
+      {"id": key, "description": cls._TOOLS[key].resolved_description} for key in ids
+    ], after
 
   @classmethod
   def _registration(cls, tool_id: str) -> _ToolRegistration:
@@ -179,7 +188,7 @@ class AgentManager:
     cls,
     tool_id: str,
     *,
-    description: str,
+    description: str | typing.Callable[[], str],
     cache_by_input_model: bool = False,
     input_model_factory: AgentToolInputModelFactory | None = None,
     truncate_output: bool = True,

@@ -51,6 +51,7 @@ from tests.extensions.caldav.test_dav_graph import (
   collection_token,
   create_calendar,
   dav as dav,
+  nextcloud as nextcloud,
   sync_report,
 )
 
@@ -358,6 +359,90 @@ def task(uid, parent=None):
   )
 
 
+def test_repeat_save_redelivers_task_version_before_rescheduling(dav, nextcloud):
+  path = create_calendar(dav)
+  href = path + "due.ics"
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  try:
+    today = task(uuid4().hex).replace(
+      "END:VTODO",
+      "DTSTART;VALUE=DATE:20261222\r\nDUE;VALUE=DATE:20261222\r\nEND:VTODO",
+    )
+    assert dav.put(path + "other.ics", content=task(uuid4().hex)).status_code == 201
+    assert dav.put(href, content=today).status_code == 201
+    before = dav.get(href)
+    tag = before.headers["etag"]
+    token = collection_token(dav, path)
+    created = nextcloud.jobs()[0]
+    # An exact replay already gives the writer a validator.
+    exact = dav.put(href, content=before.content, headers={"If-Match": tag})
+    assert exact.status_code == 204 and exact.headers["etag"] == tag
+    assert collection_token(dav, path) == token
+
+    for body in (
+      before.text.replace("20261021T000000Z", "20261021T010000Z"),
+      before.text.replace("\r\n", "\n"),
+    ):
+      saved = dav.put(href, content=body, headers={"If-Match": tag})
+      assert saved.status_code == 204 and "etag" not in saved.headers
+      changes = sync_report(dav, path, token)
+      assert changes.status_code == 207
+      document = ET.fromstring(changes.content)
+      assert [e.text for e in document.findall(".//{DAV:}href")] == [href]
+      refreshed = document.findtext(".//{DAV:}getetag")
+      assert refreshed == tag
+      tag = refreshed
+      token = document.findtext("{DAV:}sync-token")
+      assert token and token == collection_token(dav, path)
+      empty = sync_report(dav, path, token)
+      assert empty.status_code == 207
+      assert not ET.fromstring(empty.content).findall("{DAV:}response")
+
+    current = dav.get(href)
+    assert current.content == before.content and current.headers["etag"] == tag
+    assert nextcloud.jobs()[0].id == created.id
+    tomorrow = current.text.replace("20261222", "20261223")
+    rejected = dav.put(href, content=tomorrow, headers={"If-None-Match": "*"})
+    assert rejected.status_code == 412
+    assert collection_token(dav, path) == token
+    assert dav.put(href, content=tomorrow, headers={"If-Match": tag}).status_code == 204
+    assert dav.put(href, content=today, headers={"If-Match": tag}).status_code == 412
+    assert "DUE;VALUE=DATE:20261223" in dav.get(href).text
+    updated = nextcloud.jobs()[0]
+    assert updated.parameters["resource_id"] == created.parameters["resource_id"]
+    assert updated.parameters["predecessor_id"] == created.id
+  finally:
+    dav.delete(path)
+
+
+def test_resync_downgrade_restores_old_envelope_without_rewriting_task(dav, nextcloud):
+  path = create_calendar(dav)
+  href = path + "rollback.ics"
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  assert dav.portal is not None
+  try:
+    assert dav.put(href, content=task(uuid4().hex)).status_code == 201
+    before = dav.get(href)
+    original, _, _ = dav.portal.call(resource_graph, href)
+    tag = before.headers["etag"]
+    job_id = nextcloud.jobs()[0].id
+    saved = dav.put(
+      href, content=before.text.replace("\r\n", "\n"), headers={"If-Match": tag}
+    )
+    assert saved.status_code == 204 and "etag" not in saved.headers
+    marked, _, _ = dav.portal.call(resource_graph, href)
+    assert GraphContent.model_validate_json(marked.content).resync == 1
+    assert dav.portal.call(dav_graph.remove_resync_markers) >= 1
+    assert dav.portal.call(dav_graph.remove_resync_markers) == 0
+    restored, _, _ = dav.portal.call(resource_graph, href)
+    assert restored.content == original.content
+    current = dav.get(href)
+    assert current.content == before.content and current.headers["etag"] == tag
+    assert nextcloud.jobs()[0].id == job_id
+  finally:
+    dav.delete(path)
+
+
 def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
   dav, monkeypatch
 ):
@@ -378,6 +463,8 @@ def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
     resave = stored.text.replace("20261021T000000Z", "20261021T010000Z")
     saved = dav.put(href, content=resave, headers={**apple, "If-Match": tag})
     assert saved.status_code == 204 and "etag" not in saved.headers
+    refreshed = collection_token(dav, path)
+    assert refreshed != token
 
     note = resave.replace(
       "private-first\\nprivate-second", "- [ ] private-first\\n[ ] private-second"
@@ -409,7 +496,7 @@ def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
     assert "private" not in repr(events)
     current = dav.get(href)
     assert current.content == stored.content and current.headers["etag"] == tag
-    assert collection_token(dav, path) == token
+    assert collection_token(dav, path) == refreshed
     edited = dav.put(
       href, content=note, headers={**apple, "If-Match": current.headers["etag"]}
     )
@@ -457,7 +544,9 @@ def test_task_completion_survives_timestamp_only_resave(dav):
     after = dav.get(href)
     assert after.headers["etag"] == etag and after.content == before.content
     assert "etag" not in resave.headers
-    assert collection_token(dav, path) == token
+    changes = sync_report(dav, path, token)
+    assert changes.status_code == 207
+    assert ET.fromstring(changes.content).findtext(".//{DAV:}getetag") == etag
 
     completed = before.text.replace(
       "END:VTODO",

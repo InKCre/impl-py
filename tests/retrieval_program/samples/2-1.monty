@@ -1,0 +1,4 @@
+def recency(edge):
+    return 1.0 if edge.target.created_at >= edge.source.created_at else 0.3
+
+semantic("我们最终决定怎样升级 Postgres").top(5).propagate(depth=3, decay=0.6, conduct=recency).top(10)

@@ -40,6 +40,7 @@ dependencies = [
     "alibabacloud-oss-v2>=1.4.1,<2",
     "yarl<2,>=1.17",
     "asyncssh[bcrypt]<3,>=2.24",
+    "pydantic-monty==1.7.0",
 ]
 
 [project.optional-dependencies]
@@ -96,7 +97,9 @@ distribution = true
 "core:candidate" = "bash scripts/automation/runtime_artifact.sh build-local"
 dev = "bash scripts/automation/repository_check.sh dev {args}"
 doctor = "python scripts/doctor.py"
-lint = "ruff check --no-cache ."
+lint = { composite = ["lint:python", "check:retrieval-stub"] }
+"lint:python" = "ruff check --no-cache ."
+"check:retrieval-stub" = "python scripts/generate-retrieval-stub.py --check"
 format = "ruff format ."
 "format:check" = "ruff format --check ."
 typecheck = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no"
@@ -190,4 +193,4 @@ build-backend = "setuptools.build_meta"
 include = ["inkcre_core*"]
 
 [tool.setuptools.package-data]
-inkcre_core = ["py.typed"]
+inkcre_core = ["py.typed", "business/retrieval_program/*.monty", "business/retrieval_program/*.pyi"]

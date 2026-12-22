@@ -364,11 +364,13 @@ class DAVGraph:
     for block_id, block in roots.items():
       self.roots[block_id] = block
       nextcloud = None
+      resync = 0
       if block.resolver in LEGACY_RESOURCES:
         content = ResourceContent.model_validate_json(block.content)
       else:
         canonical = GraphContent.model_validate_json(block.content)
         nextcloud = canonical.nextcloud
+        resync = canonical.resync
         content = ResourceContent(
           href=canonical.href,
           text=compose(
@@ -381,6 +383,7 @@ class DAVGraph:
         block_id,
         block.updated_at,
         nextcloud,
+        resync,
       )
 
   def _attach_members(self, relations: Iterable[RelationModel]) -> None:
@@ -690,9 +693,23 @@ class DAVGraph:
     block.resolver, block.content = resolver, content
     return block_id
 
+  async def republish_task(self, resource: Resource) -> None:
+    """Advance only the publication, without rewriting properties or queuing a PUT."""
+    assert resource.block_id is not None
+    block = self.roots[resource.block_id]
+    if block.resolver == LEGACY_CALENDAR:
+      return
+    envelope = GraphContent.model_validate_json(block.content)
+    envelope.resync += 1
+    resource.resync = envelope.resync
+    block.content = envelope.model_dump_json(exclude_none=True)
+
   async def _save_resource_root(self, resource: Resource, remainder: str) -> int:
     content = GraphContent(
-      href=resource.content.href, remainder=remainder, nextcloud=resource.nextcloud
+      href=resource.content.href,
+      remainder=remainder,
+      nextcloud=resource.nextcloud,
+      resync=resource.resync,
     ).model_dump_json(exclude_none=True)
     return await self._save_block(resource.block_id, resource.resolver, content)
 
@@ -713,6 +730,19 @@ async def dav_transaction(
     yield graph
     if graph.changed:
       await graph.save()
+
+
+async def remove_resync_markers() -> int:
+  """Prepare for downgrade to a strict calendar reader predating resync."""
+  async with dav_transaction("w") as graph:
+    blocks = graph.uow.blocks
+    marked = await blocks.find_json_field_many((CALENDAR,), "resync", prefix="", lock=True)
+    for block in marked:
+      assert block.id is not None
+      envelope = GraphContent.model_validate_json(block.content)
+      envelope.resync = 0
+      await blocks.edit_block(block.id, content=envelope.model_dump_json(exclude_none=True))
+    return len(marked)
 
 
 async def migrate_legacy_graph() -> None:

@@ -74,7 +74,7 @@ def test_semantic_failure_survives_round_trip(
   error, status = failure
   monkeypatch.setattr(
     SemanticRetrievalManager,
-    "_load_profile",
+    "retrieve_local",
     AsyncMock(side_effect=error("profile failure")),
   )
 

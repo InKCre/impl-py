@@ -11,6 +11,9 @@ import sqlalchemy
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
+import sys
+from inkcre_core.business.graph_retrieval import SemanticPropagation, propagate
+from inkcre_core.schemas.graph_retrieval import PropagationOptions
 from inkcre_core.business.semantic_retrieval import (
   EmbeddingProfileNotFoundError,
   SEMANTIC_RETRIEVAL_CONFIG_KEY,
@@ -96,6 +99,7 @@ async def _cleanup(
 
 
 def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypatch):
+  monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
   register_core_resolvers()
   previous_config = async_runner.run(
     DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
@@ -168,7 +172,7 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       )
     )
 
-    async def embed(_cls, model, inputs, dimensions):
+    async def embed(_cls, model, inputs, dimensions, *, records=None):
       assert dimensions == 3
       return tuple(_vector(text) for text in inputs)
 
@@ -197,6 +201,27 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       ("block", beta_id),
     ]
     assert result.matches[0].score > result.matches[1].score > result.matches[2].score
+
+    async def propagation(profile=None, **options):
+      strategy = await SemanticPropagation.create(
+        f"find {ALPHA}", similarity=True, profile=profile, use_model=False
+      )
+      result = await propagate(
+        PropagationOptions.model_validate({"direction": "out", "depth": 1, **options}),
+        {alpha_id: 1.0},
+        strategy=strategy,
+      )
+      return result, strategy
+
+    attenuated, strategy = async_runner.run(propagation())
+    assert strategy.deterministic
+    assert strategy.similarity_missing == 0
+    (item,) = attenuated.items
+    assert item.entity == f"block:{beta_id}"
+    assert item.score == pytest.approx(0.4875, abs=1e-7)
+    missing_profile, strategy = async_runner.run(propagation(2**63 - 1))
+    assert strategy.similarity_missing == 1
+    assert missing_profile.items[0].score == 0.5
 
     blocks_only = async_runner.run(
       SemanticRetrievalManager.retrieve(
@@ -241,6 +266,18 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
     assert ("block", alpha_id) not in stale_identities
     assert ("relation", relation_id) not in stale_identities
     assert ("block", beta_id) in stale_identities
+
+    stale_similarity, strategy = async_runner.run(propagation())
+    assert strategy.similarity_missing == 1
+    assert stale_similarity.items[0].score == 0.5
+    repeated, strategy = async_runner.run(
+      propagation(direction="both", depth=2, include_seeds=True)
+    )
+    assert strategy.similarity_missing == 2
+    assert {item.entity: item.score for item in repeated.items} == {
+      f"block:{alpha_id}": 1.25,
+      f"block:{beta_id}": 0.5,
+    }
 
     refreshed = async_runner.run(
       SemanticRetrievalManager.maintain(

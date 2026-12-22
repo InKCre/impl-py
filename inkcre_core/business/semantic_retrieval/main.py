@@ -7,10 +7,7 @@ import typing
 
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.ai import AIManager, requirements
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -19,8 +16,13 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
-from inkcre_core.persistence.semantic_retrieval.uow import semantic_retrieval_uow
+from inkcre_core.persistence.semantic_retrieval.uow import (
+  semantic_read_uow,
+  semantic_retrieval_uow,
+)
 from inkcre_core.schemas.ai import (
+  AIModelModel,
+  AIProviderModel,
   BlockEmbeddingModel,
   EmbeddingProfileID,
   EmbeddingProfileModel,
@@ -29,6 +31,7 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.peer import PeerRef
+from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
   EmbeddingMaintenanceDiagnostic,
@@ -167,31 +170,41 @@ class SemanticRetrievalManager:
       return await repository.list_profiles(limit=limit, cursor=cursor)
 
   @classmethod
-  async def _configured_profile_id(cls) -> EmbeddingProfileID:
-    value = await DeploymentConfigService.get(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-    if value is None:
-      raise SemanticRetrievalNotConfiguredError(
-        "Semantic retrieval default Profile is not configured"
-      )
-    if not isinstance(value, SemanticRetrievalConfig):
-      raise TypeError("Semantic retrieval config registry returned the wrong model")
-    if value.default_profile is None:
-      raise SemanticRetrievalNotConfiguredError(
-        "Semantic retrieval default Profile is not configured"
-      )
-    return value.default_profile
+  async def get_default_profile(cls) -> EmbeddingProfileModel:
+    return await cls._load_profile(None)
 
   @classmethod
-  async def _load_profile(
-    cls,
-    profile: EmbeddingProfileID | None,
-  ) -> EmbeddingProfileModel:
-    profile_id = await cls._configured_profile_id() if profile is None else profile
-    async with semantic_retrieval_uow() as repository:
-      result = await repository.get_profile(profile_id)
-    if result is None:
-      raise EmbeddingProfileNotFoundError(f"Embedding Profile {profile_id} does not exist")
+  async def _load_profile(cls, profile: EmbeddingProfileID | None) -> EmbeddingProfileModel:
+    result, _, _ = await cls._load_profile_execution(profile)
     return result
+
+  @classmethod
+  async def _load_profile_execution(
+    cls, profile: EmbeddingProfileID | None
+  ) -> tuple[EmbeddingProfileModel, AIModelModel | None, AIProviderModel | None]:
+    if profile is None:
+      async with semantic_read_uow() as repository:
+        record, records = await repository.configured_profile(SEMANTIC_RETRIEVAL_CONFIG_KEY)
+      config = (
+        DeploymentConfigManager.restore_record(record) if record is not None else None
+      )
+      if config is not None and not isinstance(config, SemanticRetrievalConfig):
+        raise TypeError("Semantic retrieval config registry returned the wrong model")
+      if config is None or config.default_profile is None:
+        raise SemanticRetrievalNotConfiguredError(
+          "Semantic retrieval default Profile is not configured"
+        )
+      profile = config.default_profile
+    else:
+      records = (None, None, None)
+    if records[0] is None:
+      # Config validation also accepts legacy, non-canonical integer strings.
+      async with semantic_read_uow() as repository:
+        records = await repository.profile_execution_records(profile)
+    result, model, provider = records
+    if result is None:
+      raise EmbeddingProfileNotFoundError(f"Embedding Profile {profile} does not exist")
+    return result, model, provider
 
   @classmethod
   async def can_maintain(cls, profile: EmbeddingProfileID | None = None) -> bool:
@@ -241,35 +254,18 @@ class SemanticRetrievalManager:
     if not query.strip():
       raise ValueError("query must not be empty")
     retrieval_options = options or VectorRetrievalOptions()
-    selected = await cls._load_profile(profile)
+    selected, model, provider = await cls._load_profile_execution(profile)
     profile_id = cls._profile_id(selected)
-    query_vector = (
-      await AIManager.embed(
-        selected.ai_model,
-        (query,),
-        selected.dimensions,
-      )
-    )[0]
-    cls._require_non_zero_vector(query_vector)
+    query_vector = await cls._embed_query(selected, query, records=(model, provider))
 
-    matches: list[SemanticRetrievalMatch] = []
-    async with semantic_retrieval_uow() as repository:
-      if "block" in retrieval_options.entity_types:
-        rows = await repository.retrieve_blocks(selected, query_vector, retrieval_options)
-        matches.extend(
-          BlockSemanticRetrievalMatch(entity=block, score=cls._score(distance))
-          for block, distance in rows
-        )
-      if "relation" in retrieval_options.entity_types and not (
-        retrieval_options.filters is not None and retrieval_options.filters.has_conditions
-      ):
-        rows = await repository.retrieve_relations(
-          selected, query_vector, retrieval_options
-        )
-        matches.extend(
-          RelationSemanticRetrievalMatch(entity=relation, score=cls._score(distance))
-          for relation, distance in rows
-        )
+    async with semantic_read_uow() as repository:
+      rows = await repository.retrieve_matches(selected, query_vector, retrieval_options)
+    matches: list[SemanticRetrievalMatch] = [
+      BlockSemanticRetrievalMatch(entity=entity, score=cls._score(distance))
+      if isinstance(entity, BlockModel)
+      else RelationSemanticRetrievalMatch(entity=entity, score=cls._score(distance))
+      for entity, distance in rows
+    ]
 
     matches.sort(
       key=lambda match: (
@@ -282,6 +278,35 @@ class SemanticRetrievalManager:
       profile=profile_id,
       matches=tuple(matches[: retrieval_options.limit]),
     )
+
+  @classmethod
+  async def _embed_query(
+    cls,
+    profile: EmbeddingProfileModel,
+    query: str,
+    *,
+    records: tuple[AIModelModel | None, AIProviderModel | None],
+  ) -> Vector:
+    vector = (
+      await AIManager.embed(profile.ai_model, (query,), profile.dimensions, records=records)
+    )[0]
+    cls._require_non_zero_vector(vector)
+    return vector
+
+  @classmethod
+  async def relation_similarity_reader(
+    cls, query: str, profile: EmbeddingProfileID | None
+  ) -> typing.Callable[[tuple[int, ...]], typing.Awaitable[dict[int, float]]]:
+    """Embed once and compare only requested, current Relation projections."""
+    selected, model, provider = await cls._load_profile_execution(profile)
+    vector = await cls._embed_query(selected, query, records=(model, provider))
+
+    async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
+      async with semantic_retrieval_uow() as repository:
+        distances = await repository.relation_distances(selected, vector, ids)
+      return {identity: cls._score(distance) for identity, distance in distances.items()}
+
+    return similarities
 
   @classmethod
   async def maintain(

@@ -81,6 +81,8 @@ class GraphContent(BaseModel):
   href: str
   remainder: str
   nextcloud: NextcloudResource | None = None
+  # Part of the collection's publication digest, never the exported calendar.
+  resync: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
 
 
 class PropertyLink(BaseModel):
@@ -111,6 +113,7 @@ class Resource:
   block_id: int | None = None
   modified: datetime = field(default_factory=lambda: datetime.now(UTC))
   nextcloud: NextcloudResource | None = None
+  resync: int = 0
 
 
 @dataclass

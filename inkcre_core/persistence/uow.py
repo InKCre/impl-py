@@ -6,6 +6,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from inkcre_core.context import current_core
 
 
+def statement_unit_of_work[R](
+  factory: Callable[[AsyncSession], R],
+) -> Callable[[], AbstractAsyncContextManager[R]]:
+  """Run one read or atomic write without a separate PostgreSQL transaction."""
+  transactional = unit_of_work(factory)
+
+  @asynccontextmanager
+  async def open_unit() -> AsyncGenerator[R, None]:
+    sessions = current_core().statement_sessions
+    if sessions is None:
+      async with transactional() as repository:
+        yield repository
+      return
+    async with sessions() as session:
+      yield factory(session)
+
+  return open_unit
+
+
 def unit_of_work[R](
   factory: Callable[[AsyncSession], R],
 ) -> Callable[[], AbstractAsyncContextManager[R]]:
