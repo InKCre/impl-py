@@ -31,10 +31,11 @@ description: {SKILL_FRONTMATTER["description"]}
   传递相关性时，在检索程序中用 `propagate`，并保留种子、经过的关系和路径贡献。
 - **检索程序**：用 `run_retrieval_program` 提交 Python 脚本，按工具帮助中的
   `retrieval.pyi` 编写。HTTP 的 `GET /retrieval/programs/help` 也提供同一份存根。
-  脚本末尾写查询、命中列表或 JSON 值。下一轮把返回的 `session` 连同脚本一起传入。
+  脚本末尾写查询、命中列表或 JSON 值。后续轮次把同一个 `session` 连同新脚本一起传入。
 
 保留每次提交的脚本、命中理由和诊断，用 `open_entities` 或 `read_blocks` 核对要引用的原文。
 `kind=limit` 表示触发预算，`session_expired` 时应开启新会话。
+`session_conflict` 表示并发轮次已更新会话，可以用同一个 ID 重试。
 """
 
 

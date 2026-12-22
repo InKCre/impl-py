@@ -8,18 +8,36 @@ from pathlib import Path
 API_DIR = Path(__file__).resolve().parents[1] / "inkcre_core/business/retrieval_program"
 
 
+def docstring(node: ast.ClassDef | ast.FunctionDef, indent: str) -> list[str]:
+  documentation = ast.get_docstring(node)
+  if documentation is None:
+    return []
+  lines = documentation.splitlines()
+  if len(lines) == 1:
+    return [f'{indent}"""{lines[0]}"""']
+  return [f'{indent}"""{lines[0]}', *(indent + line for line in lines[1:]), f'{indent}"""']
+
+
 def declaration(node: ast.stmt, indent: str = "") -> list[str]:
   match node:
     case ast.ClassDef():
-      members = [line for member in node.body for line in declaration(member, "  ")]
+      members = docstring(node, "  ") + [
+        line for member in node.body for line in declaration(member, "  ")
+      ]
       return [f"class {node.name}:", *members] if members else [f"class {node.name}: ..."]
-    case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation):
+    case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation) if (
+      not name.startswith("_")
+    ):
       return [f"{indent}{name}: {ast.unparse(annotation)}"]
     case ast.FunctionDef() if node.returns is not None and (
       not node.name.startswith("_") or node.name in {"__and__", "__or__", "__eq__"}
     ):
+      documentation = docstring(node, indent + "  ")
       node.body = [ast.Expr(ast.Constant(Ellipsis))]
-      line = indent + ast.unparse(node).replace("\n    ...", " ...")
+      signature = indent + ast.unparse(node).splitlines()[0]
+      if documentation:
+        return [signature, *documentation, indent + "  ..."]
+      line = signature + " ..."
       if node.name == "__eq__":
         line += "  # pyrefly: ignore [bad-override]"
       return [line]

@@ -13,6 +13,7 @@ from .constants import (
   CONTRACT_FORMAT,
   CONTRACT_REVISION,
   CORE_RUNTIME_ROLE,
+  CORE_SCHEMA,
   DEVELOPMENT_PEER_ID,
   DEVELOPMENT_PEER_NAME,
   INTERNAL_SCHEMA,
@@ -374,6 +375,36 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
     if internal_tables.get((history_table, denied)):
       problems.append(f"internal_table_acl:{history_table}:{denied}")
 
+  session_table = "retrieval_program_sessions"
+  core_tables = _relation_acl_rows(cursor, "r", CORE_SCHEMA)
+  cursor.execute(
+    """
+    SELECT namespace.nspname, COALESCE(grantee.rolname, 'PUBLIC'), access.privilege_type
+    FROM pg_namespace AS namespace
+    CROSS JOIN LATERAL aclexplode(namespace.nspacl) AS access
+    LEFT JOIN pg_roles AS grantee ON grantee.oid = access.grantee
+    WHERE namespace.nspname = %s
+    """,
+    (CORE_SCHEMA,),
+  )
+  core_schema_acls = _acl_rows(cursor)
+  for role in (
+    CORE_RUNTIME_ROLE,
+    "PUBLIC",
+    AUTHENTICATED_ROLE,
+    ANONYMOUS_ROLE,
+    AUTHENTICATOR_ROLE,
+  ):
+    expected = (
+      {"SELECT", "INSERT", "UPDATE", "DELETE"} if role == CORE_RUNTIME_ROLE else set()
+    )
+    if core_tables.get((session_table, role), set()) != expected:
+      problems.append(f"core_table_acl:{session_table}:{role}")
+    if core_schema_acls.get((CORE_SCHEMA, role), set()) != (
+      {"USAGE"} if role == CORE_RUNTIME_ROLE else set()
+    ):
+      problems.append(f"core_schema_acl:{role}")
+
   cursor.execute(
     """
     SELECT
@@ -432,6 +463,13 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
 
 def _catalog_component(cursor) -> dict[str, Any]:
   problems: list[str] = []
+
+  cursor.execute(
+    "SELECT to_regclass(%s) IS NOT NULL",
+    (f"{CORE_SCHEMA}.retrieval_program_sessions",),
+  )
+  if cursor.fetchone() != (True,):
+    problems.append("retrieval_program_sessions")
 
   def check(table: str, identity: str | int, **expected: object) -> None:
     columns = sql.SQL(", ").join(sql.Identifier(key) for key in expected)

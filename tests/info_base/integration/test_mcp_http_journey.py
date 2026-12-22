@@ -670,7 +670,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             script = "21 * 2"
             executed = await call("run_retrieval_program", script=script)
             assert executed["value"] == 42
-            assert executed["session"]
+            continued = await call(
+              "run_retrieval_program", script="6 * 7", session=executed["session"]
+            )
+            assert continued["session"] == executed["session"]
+            assert continued["value"] == 42
             async with httpx.AsyncClient() as http:
               response = await http.post(
                 f"{base}/retrieval/programs", json={"script": script}

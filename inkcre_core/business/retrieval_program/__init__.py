@@ -1,8 +1,8 @@
 """Run one Python retrieval turn in a process-local Monty pool."""
 
+import ast
 import asyncio
 from collections.abc import Callable
-from datetime import timedelta
 from importlib.resources import files
 import inspect
 import logging
@@ -29,7 +29,7 @@ from pydantic_monty import (
   __version__ as MONTY_VERSION,
 )
 
-from inkcre_core.persistence.retrieval_program.repository import session_uow
+from inkcre_core.persistence.retrieval_program.repository import SessionState, session_uow
 from inkcre_core.persistence.uow import statement_scope
 from inkcre_core.schemas.retrieval import RetrievalItem
 from inkcre_core.schemas.retrieval_program import (
@@ -46,9 +46,10 @@ from .host import MAX_RESULTS, RetrievalHost
 logger = logging.getLogger(__name__)
 SCRIPT_NAME = "retrieval.py"
 PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8")
-STUB = script_api()
+FINALIZER = "inkcre_finish__"
+STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
 REQUEST_SECONDS = 15.0
-SESSION_TTL = timedelta(hours=1)
+SESSION_VERSION = f"{MONTY_VERSION}:2"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
 MAX_OUTPUT_BYTES = 256 * 1024
@@ -97,9 +98,9 @@ def _expired() -> ProgramError:
   )
 
 
-async def _load(identity: UUID) -> tuple[bytes, bytes]:
+async def _load(identity: UUID) -> SessionState:
   async with session_uow() as repo:
-    snapshot = await repo.load(identity, MONTY_VERSION)
+    snapshot = await repo.load(identity, SESSION_VERSION)
   if snapshot is None:
     raise _expired()
   return snapshot
@@ -115,11 +116,9 @@ async def _feed(
   bindings: dict[str, Callable],
   *,
   internal: bool = False,
-  inputs: dict[str, Any] | None = None,
 ) -> Any:
   snapshot = await session.feed_start(
     code,
-    inputs=inputs,
     external_lookup=bindings,
     print_callback=_discard_print,
     skip_type_check=internal,
@@ -173,15 +172,40 @@ def _result(value: Any, identity: UUID) -> RetrievalProgramResult:
   return output
 
 
-async def _run(
-  request: RetrievalProgramRequest, pool: RetrievalPool
-) -> RetrievalProgramResult:
-  if len(request.script.encode()) > 32768:
-    raise limit_error("script_size", "Script exceeds 32 KiB")
-  snapshot, projections = (
-    await _load(request.session) if request.session is not None else (None, b"{}")
+def _finalize_expression(script: str) -> tuple[str, tuple[int, int] | None]:
+  try:
+    body = ast.parse(script).body
+  except SyntaxError:
+    # Monty reports preflight errors using the submitted source.
+    return script, None
+  if not body or not isinstance(expression := body[-1], ast.Expr):
+    return script, None
+  assert expression.end_lineno is not None and expression.end_col_offset is not None
+  lines = script.encode().splitlines(keepends=True)
+  end = lines[expression.end_lineno - 1]
+  lines[expression.end_lineno - 1] = (
+    end[: expression.end_col_offset] + b")" + end[expression.end_col_offset :]
   )
-  host = RetrievalHost(projections)
+  start = lines[expression.lineno - 1]
+  lines[expression.lineno - 1] = (
+    start[: expression.col_offset]
+    + f"{FINALIZER}(".encode()
+    + start[expression.col_offset :]
+  )
+  return b"".join(lines).decode(), (expression.lineno, expression.col_offset + 1)
+
+
+def _original_column(line: int, column: int, wrapper: tuple[int, int] | None) -> int:
+  if wrapper is not None and line == wrapper[0] and column >= wrapper[1]:
+    return max(wrapper[1], column - len(FINALIZER) - 1)
+  return column
+
+
+async def _run(
+  request: RetrievalProgramRequest, pool: RetrievalPool, script: str
+) -> RetrievalProgramResult:
+  state = await _load(request.session) if request.session is not None else None
+  host = RetrievalHost(state.projection_data if state else b"{}")
   bindings = host.bindings()
   try:
     async with (await pool.get()).checkout(
@@ -191,9 +215,10 @@ async def _run(
       type_check_stubs=STUB,
       type_check_format="concise",
     ) as session:
-      if snapshot is None:
+      if state is None:
         await _feed(session, PRELUDE, bindings, internal=True)
       else:
+        snapshot = state.snapshot
         try:
           if snapshot.startswith(COMPRESSED_SNAPSHOT):
             decompressor = zlib.decompressobj()
@@ -207,42 +232,42 @@ async def _run(
           raise
         except (MontyError, zlib.error) as error:
           raise _expired() from error
-      result = await _feed(session, request.script, bindings, inputs={"_live_queries": []})
-      if _is_class(result, "Query"):
-        result = await _feed(
-          session,
-          "_output = fetch(_result)\n_result = None\n_output",
-          bindings,
-          inputs={"_result": result},
-          internal=True,
-        )
-      output = _result(result, uuid4())
-      await _feed(session, "_live_queries = None\n_output = None", bindings, internal=True)
+      # Evaluate temporary Query objects before the Monty feed releases them.
+      result = await _feed(session, script, bindings)
+      output = _result(result, request.session or uuid4())
       blob = await session.dump()
       if len(blob) > MAX_SNAPSHOT_BYTES:
         raise limit_error("snapshot_size", "Session snapshot exceeds 2 MiB")
   finally:
     await host.close()
   async with session_uow() as repo:
-    await repo.save(
+    saved = await repo.save(
       output.session,
       COMPRESSED_SNAPSHOT + zlib.compress(blob, 1),
-      host.dump_projections(),
-      MONTY_VERSION,
-      SESSION_TTL,
+      host.changed_projections(),
+      SESSION_VERSION,
+      state.turn if state else None,
     )
+    if not saved:
+      if not await repo.is_active(output.session, SESSION_VERSION):
+        raise _expired()
+      raise ProgramError(
+        ProgramDiagnostic(kind="session_conflict", message="会话已被另一轮更新，请重试")
+      )
   return output
 
 
-def _typing_diagnostic(error: MontyTypingError) -> ProgramDiagnostic:
+def _typing_diagnostic(
+  error: MontyTypingError, wrapper: tuple[int, int] | None
+) -> ProgramDiagnostic:
   text = error.display().strip()
   location = re.search(r"(?m)^.*?:(\d+):(\d+):", text)
-  return ProgramDiagnostic(
-    kind="preflight",
-    message=text[:4096],
-    line=int(location[1]) if location else None,
-    column=int(location[2]) if location else None,
-  )
+  if not location:
+    return ProgramDiagnostic(kind="preflight", message=text[:4096])
+  line = int(location[1])
+  column = _original_column(line, int(location[2]), wrapper)
+  text = text[: location.start(2)] + str(column) + text[location.end(2) :]
+  return ProgramDiagnostic(kind="preflight", message=text[:4096], line=line, column=column)
 
 
 async def run_retrieval_program(
@@ -250,15 +275,19 @@ async def run_retrieval_program(
   *,
   pool: RetrievalPool = POOL,
 ) -> RetrievalProgramResult:
+  wrapper = None
   try:
     async with asyncio.timeout(REQUEST_SECONDS), statement_scope():
-      return await _run(request, pool)
+      if len(request.script.encode()) > 32768:
+        raise limit_error("script_size", "Script exceeds 32 KiB")
+      script, wrapper = _finalize_expression(request.script)
+      return await _run(request, pool, script)
   except ProgramError:
     raise
   except TimeoutError as error:
     raise limit_error("request_time", "Program request timed out") from error
   except MontyTypingError as error:
-    raise ProgramError(_typing_diagnostic(error)) from error
+    raise ProgramError(_typing_diagnostic(error, wrapper)) from error
   except MontySyntaxError as error:
     frame = next(iter(error.traceback()), None)
     raise ProgramError(
@@ -266,7 +295,7 @@ async def run_retrieval_program(
         kind="preflight",
         message=error.display(format="msg")[:4096],
         line=frame.line if frame else None,
-        column=frame.column if frame else None,
+        column=_original_column(frame.line, frame.column, wrapper) if frame else None,
       )
     ) from error
   except MontyRuntimeError as error:
@@ -285,7 +314,7 @@ async def run_retrieval_program(
         kind="runtime",
         message=message,
         line=frame.line if frame else None,
-        column=frame.column if frame else None,
+        column=_original_column(frame.line, frame.column, wrapper) if frame else None,
       )
     ) from error
   except MontyCrashedError as error:

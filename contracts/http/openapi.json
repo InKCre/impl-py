@@ -3118,6 +3118,16 @@
               }
             }
           },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramDiagnostic"
+                }
+              }
+            }
+          },
           "410": {
             "description": "Gone",
             "content": {
@@ -6408,7 +6418,8 @@
               "preflight",
               "runtime",
               "limit",
-              "session_expired"
+              "session_expired",
+              "session_conflict"
             ],
             "title": "Kind"
           },
@@ -6709,7 +6720,8 @@
                 "type": "null"
               }
             ],
-            "title": "Session"
+            "title": "Session",
+            "description": "Continue the latest state of this session. Its ID remains unchanged."
           }
         },
         "additionalProperties": false,
@@ -6741,7 +6753,8 @@
           "session": {
             "type": "string",
             "format": "uuid",
-            "title": "Session"
+            "title": "Session",
+            "description": "Stable ID assigned on the first successful turn."
           },
           "diagnostics": {
             "items": {

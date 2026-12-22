@@ -13,11 +13,14 @@ class RetrievalProgramRequest(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
   script: str = Field(min_length=1, max_length=32768)
-  session: UUID | None = None
+  session: UUID | None = Field(
+    default=None,
+    description="Continue the latest state of this session. Its ID remains unchanged.",
+  )
 
 
 class ProgramDiagnostic(BaseModel):
-  kind: Literal["preflight", "runtime", "limit", "session_expired"]
+  kind: Literal["preflight", "runtime", "limit", "session_expired", "session_conflict"]
   message: str
   line: int | None = None
   column: int | None = None
@@ -27,7 +30,7 @@ class ProgramDiagnostic(BaseModel):
 class RetrievalProgramResult(BaseModel):
   items: list[RetrievalItem] | None = None
   value: JsonValue = None
-  session: UUID
+  session: UUID = Field(description="Stable ID assigned on the first successful turn.")
   diagnostics: list[ProgramDiagnostic] = Field(default_factory=list)
 
 
@@ -56,5 +59,7 @@ def script_help() -> str:
   return (
     "Run a read-only Python retrieval script. The following names are preloaded. "
     "Return a Query, a list of Hit, or a JSON value as the final expression. "
-    "Pass the returned session to continue with the saved variables.\n\n" + script_api()
+    "Reuse the same session ID to continue with the latest saved variables. "
+    "Concurrent turns can return session_conflict. Retry with the same ID.\n\n"
+    + script_api()
   )

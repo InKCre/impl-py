@@ -9,6 +9,7 @@ from .constants import (
   AUTHENTICATED_ROLE,
   AUTHENTICATOR_ROLE,
   CORE_RUNTIME_ROLE,
+  CORE_SCHEMA,
   INTERNAL_SCHEMA,
   PROTOCOL_SCHEMA,
 )
@@ -205,10 +206,20 @@ def _reconcile_object_privileges(cursor) -> None:
   restricted = sql.SQL(", ").join(denied)
   cursor.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(internal, restricted))
   cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(internal, authenticated))
+  core_schema = sql.Identifier(CORE_SCHEMA)
+  core_role = sql.Identifier(CORE_RUNTIME_ROLE)
+  for target in (*denied, authenticated, core_role):
+    cursor.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(core_schema, target))
+    cursor.execute(
+      sql.SQL("REVOKE ALL ON TABLE {}.retrieval_program_sessions FROM {}").format(
+        core_schema, target
+      )
+    )
+  cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(core_schema, core_role))
   cursor.execute(
     sql.SQL(
-      "GRANT SELECT, INSERT, DELETE ON TABLE {}.retrieval_program_sessions TO {}"
-    ).format(internal, sql.Identifier(CORE_RUNTIME_ROLE))
+      "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {}.retrieval_program_sessions TO {}"
+    ).format(core_schema, core_role)
   )
   cursor.execute(
     sql.SQL("GRANT SELECT ON TABLE {}.contract_state TO {}").format(internal, authenticated)

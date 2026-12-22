@@ -50,8 +50,10 @@ MAX_ROWS = 500
 MAX_RESULTS = 100
 MAX_TEXT = 32768
 MAX_EDGES = 2000
+MAX_PROJECTION_LEXICAL_BYTES = 2 * 1024 * 1024
 MAX_PROJECTION_VECTOR_BYTES = 12 * 1024 * 1024
 
+type FeatureArguments = tuple[FeatureName, str, int, int]
 type HitRow = tuple[str, str, str, str, float, list[dict[str, Any]]]
 type EdgeRow = tuple[str, HitRow, HitRow, float]
 type Condition = tuple[str, Any, Any]
@@ -130,12 +132,17 @@ class SemanticProjection(BaseModel):
   vectors: bytes
 
 
-PROJECTIONS = TypeAdapter(dict[str, SemanticProjection])
+class LexicalProjection(BaseModel):
+  documents: list[tuple[str, str]]
+
+
+PROJECTIONS = TypeAdapter(dict[str, LexicalProjection | SemanticProjection])
 
 
 class RetrievalHost:
   def __init__(self, projection_data: bytes = b"{}") -> None:
     self.projections = PROJECTIONS.validate_json(projection_data)
+    self.initial_projection_count = len(self.projections)
     self.blocks: dict[int, BlockModel] = {}
     self.titles: dict[int, str] = {}
     self.conduct: dict[int, ConductTurn] = {}
@@ -195,12 +202,14 @@ class RetrievalHost:
       )
     return packed
 
-  async def feature(self, kind: FeatureName, text: str, matches_limit: int) -> list[HitRow]:
+  async def feature(
+    self, kind: FeatureName, text: str, limit: int, matches_limit: int
+  ) -> list[HitRow]:
     result = await retrieve_features(
       FeatureQuery(
         query=_bounded_text(text, 4096),
         features=(kind,),
-        limit=50,
+        limit=_count(limit, 50),
         matches_limit=_count(matches_limit, 50),
       ),
       blocks=self.blocks,
@@ -210,11 +219,11 @@ class RetrievalHost:
     return await self._pack(result.items)
 
   async def feature_pair(
-    self, left: tuple[FeatureName, str, int], right: tuple[FeatureName, str, int]
+    self, left: FeatureArguments, right: FeatureArguments
   ) -> tuple[list[HitRow], list[HitRow]]:
     # The two feature leaves are independent. A second scope keeps their statements
     # from serializing on the request's connection while the model is in flight.
-    async def separate_scope(args: tuple[FeatureName, str, int]) -> list[HitRow]:
+    async def separate_scope(args: FeatureArguments) -> list[HitRow]:
       async with statement_scope():
         return await self.feature(*args)
 
@@ -273,8 +282,8 @@ class RetrievalHost:
   async def text(self, ref: str) -> str:
     kind, identity = split_ref(ref)
     if kind == "block":
-      await self._load({identity})
-      block = self.blocks.get(identity)
+      blocks, _ = await get_entity_records({identity}, ())
+      block = blocks.get(identity)
       if block is None:
         raise ValueError("Block no longer exists")
       value = await ResolverManager.get(block).get_text(materialize_missing=False)
@@ -423,7 +432,9 @@ class RetrievalHost:
     ]
     return await self._edge_rows(edges), None
 
-  async def rank(self, scores: list[tuple[str, float]], reason: str) -> list[HitRow]:
+  async def rank(
+    self, scores: list[tuple[str, float]], reason: str, *, limit: int | None = None
+  ) -> list[HitRow]:
     if len(scores) > MAX_ROWS:
       raise limit_error("result_count", f"Ranking exceeds {MAX_ROWS} rows")
     _bounded_text(reason, 1024)
@@ -433,7 +444,7 @@ class RetrievalHost:
       ranked(
         RetrievalItem(entity=ref, score=score, reasons=[ScriptReason(summary=reason)])
         for ref, score in scores
-      )
+      )[:limit]
     )
 
   async def judge(self, question: str, refs: list[str], choices: list[str]) -> list[str]:
@@ -489,19 +500,33 @@ class RetrievalHost:
     if len(documents) > MAX_ROWS:
       raise limit_error("result_count", f"Projection exceeds {MAX_ROWS} documents")
     texts = [_bounded_text(text) for _, text in documents]
-    if sum(len(text.encode()) for text in texts) > 1024 * 1024:
+    size = sum(len(text.encode()) for text in texts)
+    if size > 1024 * 1024:
       raise limit_error("projection_size", "Projection text exceeds 1 MiB")
-    if kind == "lexical":
-      return kind, None, documents
     if not documents:
-      return kind, None, []
+      return None
+    key = str(uuid4())
+    if kind == "lexical":
+      existing_size = sum(
+        len(doc.encode())
+        for projection in self.projections.values()
+        if isinstance(projection, LexicalProjection)
+        for _, doc in projection.documents
+      )
+      if existing_size + size > MAX_PROJECTION_LEXICAL_BYTES:
+        raise limit_error("projection_size", "Session lexical projections exceed 2 MiB")
+      self.projections[key] = LexicalProjection(documents=documents)
+      return key
     profile = await SemanticRetrievalManager.get_default_profile()
     layout = Struct(f"<{profile.dimensions}f")
-    existing_size = sum(len(projection.vectors) for projection in self.projections.values())
+    existing_size = sum(
+      len(projection.vectors)
+      for projection in self.projections.values()
+      if isinstance(projection, SemanticProjection)
+    )
     if existing_size + len(documents) * layout.size > MAX_PROJECTION_VECTOR_BYTES:
       raise limit_error("projection_size", "Session semantic vectors exceed 12 MiB")
     vectors = await AIManager.embed(profile.ai_model, texts, profile.dimensions)
-    key = str(uuid4())
     self.projections[key] = SemanticProjection(
       model=profile.ai_model,
       dimensions=profile.dimensions,
@@ -510,21 +535,28 @@ class RetrievalHost:
         layout.pack(*vector) for _, vector in zip(documents, vectors, strict=True)
       ),
     )
-    return kind, key, []
+    return key
 
-  def dump_projections(self) -> bytes:
-    return PROJECTIONS.dump_json(self.projections)
+  def changed_projections(self) -> bytes | None:
+    if len(self.projections) != self.initial_projection_count:
+      return PROJECTIONS.dump_json(self.projections)
+    return None
 
-  async def search_projection(self, index: tuple, text: str) -> list[HitRow]:
-    kind, key, documents = index
+  async def search_projection(self, key: str | None, text: str, limit: int) -> list[HitRow]:
     _bounded_text(text, 4096)
-    if kind == "lexical":
+    limit = _count(limit, MAX_ROWS)
+    if key is None:
+      return []
+    projection = self.projections[key]
+    if isinstance(projection, LexicalProjection):
+      kind = "lexical"
       terms = set(re.findall(r"\w+", text.casefold()))
       scores = [
-        (ref, sum(term in doc.casefold() for term in terms)) for ref, doc in documents
+        (ref, sum(term in doc.casefold() for term in terms))
+        for ref, doc in projection.documents
       ]
-    elif key is not None:
-      projection = self.projections[key]
+    else:
+      kind = "semantic"
       (query,) = await AIManager.embed(projection.model, (text,), projection.dimensions)
       query_norm = math.hypot(*query)
       if not query_norm:
@@ -536,8 +568,6 @@ class RetrievalHost:
         if norm:
           score = sum(left * right for left, right in zip(query, vector, strict=True))
           scores.append((ref, score / (query_norm * norm)))
-    else:
-      return []
     return await self.rank(
-      [(ref, score) for ref, score in scores if score > 0], f"{kind} 投影"
+      [(ref, score) for ref, score in scores if score > 0], f"{kind} 投影", limit=limit
     )

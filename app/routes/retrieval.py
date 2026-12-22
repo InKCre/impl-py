@@ -82,7 +82,7 @@ async def retrieval_program_help() -> str:
 @_PROGRAM_ROUTER.post(
   "/retrieval/programs",
   response_model=RetrievalProgramResult,
-  responses={status: {"model": ProgramDiagnostic} for status in (410, 422, 429, 504)},
+  responses={status: {"model": ProgramDiagnostic} for status in (409, 410, 422, 429, 504)},
 )
 async def retrieve_program(
   body: RetrievalProgramRequest,
@@ -93,9 +93,13 @@ async def retrieve_program(
     return await run_retrieval_program(body)
   except ProgramError as error:
     diagnostic = error.diagnostic
-    status = {"preflight": 422, "runtime": 422, "limit": 429, "session_expired": 410}[
-      diagnostic.kind
-    ]
+    status = {
+      "preflight": 422,
+      "runtime": 422,
+      "limit": 429,
+      "session_expired": 410,
+      "session_conflict": 409,
+    }[diagnostic.kind]
     if diagnostic.limit in {"request_time", "worker_timeout"}:
       status = 504
     return _program_error(diagnostic, status)

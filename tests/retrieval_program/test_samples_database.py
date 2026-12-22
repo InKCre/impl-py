@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +35,9 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval.main import (
   SEMANTIC_RETRIEVAL_CONFIG_KEY,
   SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+  SemanticRetrievalManager,
 )
+from inkcre_core.persistence.retrieval_program.repository import SessionRepository
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
@@ -170,6 +173,15 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
   async def decision_model():
     return models
 
+  limits = []
+  retrieve_local = SemanticRetrievalManager.retrieve_local
+
+  async def record_candidates(query, profile, options):
+    limits.append(options.limit)
+    return await retrieve_local(query, profile, options)
+
+  monkeypatch.setattr(SemanticRetrievalManager, "retrieve_local", record_candidates)
+
   monkeypatch.setattr(
     "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
   )
@@ -179,7 +191,7 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
   owner_engine = create_engine(os.environ["MIGRATION_DATABASE_URL"])
 
   async def run():
-    sessions = []
+    sessions = set()
     try:
       async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -193,7 +205,7 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
           assert response.status_code == 200, (number, response.text)
           result = response.json()
           assert result["diagnostics"] == []
-          sessions.append(UUID(result["session"]))
+          sessions.add(UUID(result["session"]))
           return result
 
         one = await turn(1)
@@ -216,7 +228,31 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
         await close_retrieval_pool()
         second = await turn(6, 2, session=first["session"])
         assert second["items"][0]["entity"] == f"block:{source}"
-        assert second["session"] != first["session"]
+        assert second["session"] == first["session"]
+        assert limits[-1] == 30
+
+        limits.clear()
+        probe = await client.post(
+          "/retrieval/programs",
+          json={
+            "script": (
+              'q = semantic("迁移", limit=3)\n'
+              "saved = fetch(q)\n"
+              "fetch(q)\n"
+              'semantic("迁移").top(3)'
+            )
+          },
+        )
+        assert probe.status_code == 200, probe.text
+        sessions.add(UUID(probe.json()["session"]))
+        assert limits == [3, 3, 20]
+        preserved = await client.post(
+          "/retrieval/programs",
+          json={"script": "saved", "session": probe.json()["session"]},
+        )
+        assert preserved.status_code == 200, preserved.text
+        assert preserved.json()["session"] == probe.json()["session"]
+        assert limits == [3, 3, 20]
 
         projection = await client.post(
           "/retrieval/programs",
@@ -229,9 +265,9 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
         )
         assert projection.status_code == 200, projection.text
         projection_session = projection.json()["session"]
-        sessions.append(UUID(projection_session))
+        sessions.add(UUID(projection_session))
         with Session(owner_engine) as db:
-          stored = db.get(RetrievalSession, sessions[-1])
+          stored = db.get(RetrievalSession, UUID(projection_session))
           assert stored is not None
           assert len(stored.projection_data) > 2
           assert len(stored.snapshot) < 2 * 1024 * 1024
@@ -242,7 +278,7 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
         )
         assert resumed.status_code == 200, resumed.text
         assert resumed.json()["items"][0]["entity"] == f"block:{source}"
-        sessions.append(UUID(resumed.json()["session"]))
+        assert resumed.json()["session"] == projection_session
 
         for field, value in [
           ("version", "incompatible"),
@@ -270,6 +306,69 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
         db.connection().execute(
           delete(RetrievalSession).where(col(RetrievalSession.id).in_(sessions))
         )
+
+  async_runner.run(run())
+
+
+def test_concurrent_turns_and_failed_turn_leave_one_latest_state(async_runner, monkeypatch):
+  from inkcre_core.business.retrieval_program import close_retrieval_pool
+
+  app = fastapi.FastAPI()
+  app.include_router(ROUTER)
+
+  async def run():
+    identity = None
+    try:
+      async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+      ) as client:
+        opened = await client.post(
+          "/retrieval/programs", json={"script": "marker = 0\nmarker"}
+        )
+        assert opened.status_code == 200, opened.text
+        identity = opened.json()["session"]
+        with TestSession() as db:
+          before = db.get(RetrievalSession, UUID(identity))
+          assert before is not None and before.turn == 1
+        barrier = asyncio.Barrier(2)
+        save = SessionRepository.save
+
+        async def synchronized_save(self, *args):
+          await barrier.wait()
+          return await save(self, *args)
+
+        async def turn(script):
+          return await client.post(
+            "/retrieval/programs", json={"script": script, "session": identity}
+          )
+
+        with monkeypatch.context() as patch:
+          patch.setattr(SessionRepository, "save", synchronized_save)
+          results = await asyncio.gather(
+            turn("marker = 1\nmarker"), turn("marker = 2\nmarker")
+          )
+        success, rejected = sorted(results, key=lambda result: result.status_code)
+        assert success.status_code == 200, success.text
+        assert success.json()["session"] == identity
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["kind"] == "session_conflict"
+        failed = await turn("marker = 99\n1 / 0")
+        assert failed.status_code == 422, failed.text
+        with TestSession() as db:
+          current = db.get(RetrievalSession, UUID(identity))
+          assert current is not None and current.turn == 2
+          assert current.expires_at > before.expires_at
+        continued = await turn("marker")
+        assert continued.status_code == 200, continued.text
+        assert continued.json()["session"] == identity
+        assert continued.json()["value"] == success.json()["value"]
+    finally:
+      await close_retrieval_pool()
+      if identity:
+        with TestSession() as db, db.begin():
+          db.connection().execute(
+            delete(RetrievalSession).where(col(RetrievalSession.id) == UUID(identity))
+          )
 
   async_runner.run(run())
 

@@ -1,10 +1,10 @@
 # This source runs inside Monty. Annotations on public members generate retrieval.pyi.
-_live_queries = None
+from dataclasses import dataclass
 
 
+@dataclass(frozen=True)
 class Condition:
-  def __init__(self, tree):
-    self._tree = tree
+  _tree: tuple
 
   def __and__(self, other: Condition) -> Condition:
     return Condition(("and", self._tree, other._tree))
@@ -33,7 +33,7 @@ class Field:
     return Condition(("lt", self._name, value))
 
   def in_(self, values: list[str]) -> Condition:
-    return Condition(("in", self._name, values))
+    return Condition(("in", self._name, tuple(values)))
 
 
 class Block:
@@ -63,11 +63,13 @@ class Hit:
     return isinstance(other, Hit) and self.entity == other.entity
 
   def text(self) -> str:
+    """Read the current text for this entity on each call."""
     return _host_text(self.entity)
 
   def edges(
     self, direction: Literal["out", "in", "both"] = "out", via: Condition | None = None
   ) -> list[Edge]:
+    """Read the current relations for this entity on each call."""
     return [Edge(row) for row in _host_edges(self.entity, direction, _tree(via))]
 
   def _row(self):
@@ -86,18 +88,18 @@ class Edge:
     self.target = Hit(target)
 
 
+@dataclass(frozen=True)
 class Query:
-  def __init__(self, op, args):
-    self._op = op
-    self._args = args
-    self._hits = None
-    if _live_queries is not None:
-      _live_queries.append(self)
+  """Immutable retrieval description. A final Query expression is executed once."""
+
+  _op: str
+  _args: tuple
 
   def where(self, cond: Condition) -> Query:
     return Query("where", (self, cond))
 
   def top(self, count: int) -> Query:
+    """Take the top count by score from the results. Candidate limits stay unchanged."""
     return Query("top", (self, count))
 
   def __or__(self, other: Query) -> Query:
@@ -110,9 +112,15 @@ class Query:
     via: Condition | None = None,
     conduct: Callable[[Edge], float] | None = None,
   ) -> Query:
+    """Propagate along outgoing edges. Defaults: 1 hop, decay 0.8, 100 results,
+    at most 200 node expansions and 2,000 edge reads shared per turn.
+    """
     return Query("propagate", (self, depth, decay, via, conduct))
 
   def expand(self, via: Condition | None = None) -> Query:
+    """Expand one hop along outgoing edges. Defaults: 100 results and up to
+    2,000 edge reads shared per turn.
+    """
     return Query("expand", (self, via))
 
 
@@ -120,26 +128,39 @@ class Index:
   def __init__(self, index):
     self._index = index
 
-  def search(self, text: str) -> Query:
-    return Query("projection", (self._index, text))
+  def search(self, text: str, limit: int = 20) -> Query:
+    """Retrieve from this projection. Candidate limit defaults to 20 (1–500)."""
+    return Query("projection", (self._index, text, limit))
 
 
-def lexical(text: str, matches_limit: int = 8) -> Query:
-  return Query("feature", ("lexical", text, matches_limit))
+def lexical(text: str, limit: int = 20, matches_limit: int = 8) -> Query:
+  """Retrieve lexical candidates (default 20, range 1–50) and matches per
+  candidate (default 8, range 1–50).
+  """
+  return Query("feature", ("lexical", text, limit, matches_limit))
 
 
-def semantic(text: str) -> Query:
-  return Query("feature", ("semantic", text, 8))
+def semantic(text: str, limit: int = 20) -> Query:
+  """Retrieve semantic candidates. Limit defaults to 20 (1–50)."""
+  return Query("feature", ("semantic", text, limit, 8))
 
 
 def scan(cond: Condition, limit: int = 100) -> Query:
+  """Scan Blocks by condition. Candidate limit defaults to 100 (1–500)."""
   return Query("scan", (_tree(cond), limit))
 
 
 def fetch(query: Query) -> list[Hit]:
-  if query._hits is None:
-    query._hits = [Hit(row) for row in _execute(query._op, query._args)]
-  return query._hits
+  """Execute query on every call and return a list of hits captured at that time.
+  A saved list in a session stays as returned. Call fetch again for fresh results.
+  """
+  return [Hit(row) for row in _execute(query._op, query._args)]
+
+
+def inkcre_finish__(result):
+  if isinstance(result, Query):
+    return fetch(result)
+  return result
 
 
 def judge(question: str, hits: list[Hit], choices: list[str]) -> list[str]:
@@ -173,14 +194,9 @@ def _execute(op, args):
     return _host_top([hit._row() for hit in fetch(query)], count)
   if op == "fuse":
     left, right = args
-    if (
-      left._op == "feature" and right._op == "feature"
-      and left._hits is None and right._hits is None
-      and left._args[0] != right._args[0]
-    ):
+    if left._op == "feature" and right._op == "feature" and left._args[0] != right._args[0]:
       left_rows, right_rows = _host_feature_pair(left._args, right._args)
-      left._hits = [Hit(row) for row in left_rows]
-      right._hits = [Hit(row) for row in right_rows]
+      return _host_fuse(left_rows, right_rows)
     return _host_fuse([hit._row() for hit in fetch(left)], [hit._row() for hit in fetch(right)])
   if op == "expand":
     query, via = args
