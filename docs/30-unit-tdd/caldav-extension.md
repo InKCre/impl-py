@@ -20,11 +20,18 @@
 - 单资源 PUT 成功且服务端保存的字节与请求正文一致时返回 ETag。正文经过规范化或沿用既有正文时，客户端可用 GET 取回保存后的正文与 ETag。观测事件仍记录保存后的版本，可用 `put.etag_returned` 核对当次 PUT 响应是否已提供 ETag。[RFC 4791 §5.3.4](https://www.rfc-editor.org/rfc/rfc4791#section-5.3.4)
 - 排查备注丢失时，查看 `caldav.exchange` 中 PUT 的 `conflict.condition`。可区分缺少版本条件（missing）、仅限新建（create）、指定版本（version）、If-Match 通配符（wildcard）及其他形式（other）。小型单任务还会记录 `differing_fields` 和拒绝时的版本。日志不含备注原文，无法据此重建丢失的文字。旧日志缺少 `if_match` 也无法单独证明请求未带条件。
 - 小型单任务的变化类别单独标记创建时间（`creation-time`）、日历制式（`calendar-scale`）和修订序号（`sequence`）。其余未分类属性统一记为 `other`。这些类别均不附带属性的值。
-- 已通过条件检查的 VTODO 若只改变修订时间、生成软件标识或显式声明默认公历，保留已有正文、ETag 和同步令牌。排序、提醒、日期和未知字段均可能承载用户意图，即使客户端自动改写也要保留。旧版本提交仍返回 412，不在后台合并被拒的请求或重放旧正文。
+- 已通过条件检查的 VTODO 若只改变修订时间、生成软件标识或显式声明默认公历，保留已有正文和资源 ETag，不产生 Nextcloud 回写。排序、提醒、日期和未知字段均可能承载用户意图，仍会保存。过期写入和重复创建仍返回 412。
+- 重复 PUT 的请求字节与保存结果相同时，响应直接返回 ETag，集合令牌不变。若字节不同，服务端不给出 PUT 验证器，改为推进集合令牌。持旧令牌的客户端可以在下一次 `sync-collection` 中重新取得该任务的地址和当前 ETag。使用新令牌再次同步时，未修改的任务不再列出。这给客户端提供了重新取回版本的机会，无法恢复已在本机被覆盖且从未上传的编辑。
 - 服务端在 PostgreSQL 内按集合保留最近 16 个已下发版本的成员指纹。连接同一数据库的实例在重启或切换后仍可按令牌报告新增、变更和删除。当前 v2 令牌仍可用，无法核验的旧令牌返回 `403 valid-sync-token`，客户端应重新获取清单。升级前只存于内存的旧历史仍可能触发一次重读。
 - 在 `caldav.exchange` 中看 `inkcre.caldav.sync`。空令牌成功记为 `initial`，携带令牌成功记为 `incremental`。仅当 403 明确包含 `valid-sync-token` 时记为 `invalid-token`。其下的 `rejection_reason` 区分前缀不识别、格式错误、版本被拒和未分类。版本被拒本身无法证明快照已淘汰。
 - 对格式合法的令牌，用 `inkcre.caldav.path_key` 和 `inkcre.caldav.sync.request_token_key` 在此前 PROPFIND 或 REPORT 的 `inkcre.caldav.sync.returned_tokens` 中查找同一对摘要。每次最多保留 32 对，超过时标记 `returned_tokens_limited`。事件不记录令牌原文。摘要命中说明该版本曾在该集合下发，无法区分同类客户端的不同设备。
 - `calendar-query` 按资源和依赖的版本复用正文。无关联属性的规范日历可直接使用已序列化的内容。简单组件过滤只需识别组件行，时间范围等复杂条件保留完整解析。对照同一集合 REPORT 的 `inkcre.caldav.cache_hits` 和 `inkcre.caldav.cache_misses`，按过滤前扫描的资源数计，未命中包括不能缓存的外部附件。比较耗时时同时核对成员、ETag 和过滤结果。
+
+## 任务重复保存与版本回退
+
+同步序号 `resync` 保存在日历资源块的 JSON 中，仅参与集合发布指纹。旧数据缺省为零，零值不写入。无需修改数据库表或预先重写资源。排查时可对照 `caldav.exchange` 的 PUT 记录，重点看 `if_match` 与 `version` 相等且 `put.etag_returned` 为假的任务，核对之后的增量读取、重新取回的版本和下一次写入条件。
+
+0.6.4 及更早版本的严格读取器不接受新增字段。升级时先停用共享该库的旧版读写实例。若需降级，暂停写入，在绑定目标库的新版 Core 运维进程执行 `await extensions.caldav.graph.remove_resync_markers()`，再次执行确认返回 0，再切换插件版本。该操作在 DAV 写锁内移除同步序号，可能触发一次增量重读，保留任务正文、资源 ETag 和 Nextcloud 绑定。
 
 ## 单次修正任务完成时间
 

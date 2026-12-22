@@ -213,5 +213,7 @@ def test_producer_and_explicit_default_scale_do_not_invalidate_the_mobile_copy(
   token = collection_token(dav, collection)
   assert dav.put(href, content=saved, headers={"If-Match": etag}).status_code == 204
   assert dav.get(href).content == current.content
-  assert collection_token(dav, collection) == token
+  changes = sync_report(dav, collection, token)
+  assert changes.status_code == 207
+  assert ET.fromstring(changes.content).findtext(".//{DAV:}getetag") == etag
   assert dav.patch(href, json=COMPLETION, headers={"If-Match": etag}).status_code == 204
