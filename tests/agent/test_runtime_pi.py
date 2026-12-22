@@ -333,6 +333,7 @@ def test_auto_and_manual_compaction_preserve_tool_pairs_and_history(
     )
     assert manual is not None
     assert manual.summary == f"SUMMARY-{compaction_calls}: kept facts"
+    assert manual.details["tools_used"] == ["echo"]
 
   async_runner.run(scenario())
 
@@ -880,6 +881,14 @@ def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch, asyn
     part = user.content[0]
     assert isinstance(part, TextContentPart)
     prefix = part.text
+    if prefix in ("reloaded", "forked"):
+      assert [tool.id for tool in tools] == ["emit", READ_TOOL_OUTPUT_TOOL]
+      assert tool_choice == "auto"
+      if prefix == "reloaded":
+        return AssistantMessage(content="ok")
+    else:
+      assert [tool.id for tool in tools] == ["emit"]
+      assert tool_choice == NamedToolChoice(tool="emit")
     calls = ("first", "second") if prefix == "abandoned" else ("first",)
     return AssistantMessage(
       tool_calls=tuple(
@@ -920,13 +929,10 @@ def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch, asyn
     assert stale.read_tool_output(output_id="out_1") == reloaded.read_tool_output(
       output_id="out_1"
     )
-    assert reloaded._can_use_output_reader()
-    assert reloaded._effective_tool_choice() == "auto"
+    await reloaded.start_turn(_user("reloaded"))
 
     await reloaded.branch(root)
     assert reloaded.tool_outputs == stored.tool_outputs
-    assert not reloaded._can_use_output_reader()
-    assert reloaded._effective_tool_choice() == forced
     with pytest.raises(ToolExecutionError) as unknown:
       reloaded.read_tool_output(output_id="out_1")
     assert unknown.value.content == {
@@ -945,7 +951,6 @@ def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch, asyn
     page = forked.read_tool_output(output_id="out_3", limit=100)
     assert isinstance(page, dict)
     assert page["content"] == full_text[:100]
-    assert forked._can_use_output_reader()
     await forked.start_turn(_user("forked"))
     assert [output.output_id for output in forked.tool_outputs] == ["out_3", "out_4"]
 

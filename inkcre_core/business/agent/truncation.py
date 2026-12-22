@@ -235,6 +235,14 @@ def truncate_tool_result(  # noqa: PLR0913
   ), record
 
 
+def truncated_output_id(result: ToolResult) -> str | None:
+  """Read the reference emitted by truncate_tool_result from a persisted tool result."""
+  match result.content:
+    case {"truncated": True, "output_id": str(output_id)}:
+      return output_id
+  return None
+
+
 def read_output_page(
   outputs: tuple[StoredToolOutput, ...],
   input: ReadToolOutputInput,

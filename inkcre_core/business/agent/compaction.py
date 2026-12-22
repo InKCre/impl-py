@@ -28,6 +28,7 @@ from .session import (
   SessionEntry,
   get_branch,
 )
+from .truncation import truncated_output_id
 
 
 class CompactionConfig(pydantic.BaseModel):
@@ -109,28 +110,19 @@ def extract_compaction_details(
   entries: Sequence[MessageEntry | BranchSummaryEntry],
   previous_details: dict[str, JSONValue] | None = None,
 ) -> dict[str, JSONValue]:
-  tools_used: list[str] = []
-  seen_tools: set[str] = set()
-  output_ids: list[str] = []
-  seen_outputs: set[str] = set()
-  previous_count = 0
+  previous = previous_details or {}
 
-  if previous_details:
-    prev_tools = previous_details.get("tools_used")
-    if isinstance(prev_tools, list):
-      for item in prev_tools:
-        if isinstance(item, str) and item not in seen_tools:
-          seen_tools.add(item)
-          tools_used.append(item)
-    prev_outputs = previous_details.get("output_ids")
-    if isinstance(prev_outputs, list):
-      for item in prev_outputs:
-        if isinstance(item, str) and item not in seen_outputs:
-          seen_outputs.add(item)
-          output_ids.append(item)
-    prev_total = previous_details.get("compacted_messages")
-    if isinstance(prev_total, int):
-      previous_count = prev_total
+  def previous_ids(key: str) -> dict[str, None]:
+    values = previous.get(key)
+    if not isinstance(values, list):
+      return {}
+    return dict.fromkeys(item for item in values if isinstance(item, str))
+
+  tools_used = previous_ids("tools_used")
+  output_ids = previous_ids("output_ids")
+  previous_count = previous.get("compacted_messages")
+  if not isinstance(previous_count, int):
+    previous_count = 0
 
   for entry in entries:
     if not isinstance(entry, MessageEntry):
@@ -138,20 +130,15 @@ def extract_compaction_details(
     msg = entry.message
     if isinstance(msg, AssistantMessage):
       for call in msg.tool_calls:
-        if call.tool not in seen_tools:
-          seen_tools.add(call.tool)
-          tools_used.append(call.tool)
+        tools_used[call.tool] = None
     elif isinstance(msg, ToolResultMessage):
       for result in msg.results:
-        if isinstance(result.content, dict) and result.content.get("truncated") is True:
-          oid = result.content.get("output_id")
-          if isinstance(oid, str) and oid not in seen_outputs:
-            seen_outputs.add(oid)
-            output_ids.append(oid)
+        if (output_id := truncated_output_id(result)) is not None:
+          output_ids[output_id] = None
 
   return {
-    "tools_used": typing.cast(JSONValue, tools_used),
-    "output_ids": typing.cast(JSONValue, output_ids),
+    "tools_used": [*tools_used],
+    "output_ids": [*output_ids],
     "compacted_messages": previous_count + len(entries),
   }
 

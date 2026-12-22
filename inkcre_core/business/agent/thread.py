@@ -75,6 +75,7 @@ from .truncation import (
   build_read_tool_output_bound_tool,
   read_output_page,
   truncate_tool_result,
+  truncated_output_id,
 )
 
 
@@ -207,19 +208,19 @@ class Thread:
     self._state = await self._persistence.append_entries(self.id, (entry,))
     return entry
 
-  def _active_branch_tool_call_ids(self) -> tuple[str, ...]:
-    return tuple(
-      call.id
-      for entry in self.get_branch()
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
-      for call in entry.message.tool_calls
-    )
-
   def _branch_tool_outputs(
-    self, entries: tuple[SessionEntry, ...], allowed_calls: set[str]
+    self, entries: tuple[SessionEntry, ...] | None = None
   ) -> tuple[StoredToolOutput, ...]:
     if not self.tool_outputs:
       return ()
+    if entries is None:
+      entries = self.get_branch()
+    allowed_calls = {
+      call.id
+      for entry in entries
+      if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
+      for call in entry.message.tool_calls
+    }
     # Providers can reuse a call ID. The result's output ID identifies the actual spill.
     output_ids = {
       output_id
@@ -227,21 +228,12 @@ class Thread:
       if isinstance(entry, MessageEntry) and isinstance(entry.message, ToolResultMessage)
       for result in entry.message.results
       if result.tool_call_id in allowed_calls
-      and isinstance(result.content, dict)
-      and result.content.get("truncated") is True
-      and isinstance(output_id := result.content.get("output_id"), str)
+      and (output_id := truncated_output_id(result)) is not None
     }
     return tuple(
       output
       for output in self.tool_outputs
       if output.output_id in output_ids and output.tool_call_id in allowed_calls
-    )
-
-  def _active_tool_outputs(self) -> tuple[StoredToolOutput, ...]:
-    if not self.tool_outputs:
-      return ()
-    return self._branch_tool_outputs(
-      self.get_branch(), set(self._active_branch_tool_call_ids())
     )
 
   def read_tool_output(
@@ -252,7 +244,7 @@ class Thread:
     )
 
   def _read_tool_output(self, input: ReadToolOutputInput) -> JSONValue:
-    return read_output_page(self._active_tool_outputs(), input, self._runtime.truncation)
+    return read_output_page(self._branch_tool_outputs(), input, self._runtime.truncation)
 
   def _ensure_idle(self) -> None:
     if self._state_op_active or (
@@ -309,12 +301,6 @@ class Thread:
   ) -> Thread:
     target_leaf = self._state.leaf_id if entry_id is None else entry_id
     branch_entries = get_branch(self._state.entries, target_leaf)
-    allowed_calls = {
-      call.id
-      for entry in branch_entries
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
-      for call in entry.message.tool_calls
-    }
     state = ThreadState(
       model=self._state.model,
       tools=self._state.tools,
@@ -322,7 +308,7 @@ class Thread:
       max_model_calls_per_turn=self._state.max_model_calls_per_turn,
       entries=branch_entries,
       leaf_id=branch_entries[-1].id if branch_entries else None,
-      tool_outputs=self._branch_tool_outputs(branch_entries, allowed_calls),
+      tool_outputs=self._branch_tool_outputs(branch_entries),
       context_window_tokens=self.context_window_tokens,
     )
     thread_id, persisted = await self._persistence.create(state)
@@ -405,33 +391,26 @@ class Thread:
 
     self._check_abort()
 
-  def _can_use_output_reader(self) -> bool:
-    if self._state.tool_choice == "none":
-      return False
-    if any(tool.id == READ_TOOL_OUTPUT_TOOL for tool in self._state.tools):
-      return False
+  def _can_use_output_reader(self, *, has_output: bool) -> bool:
     mode = self._runtime.truncation.expose_reader
-    if mode == "never":
-      return False
-    if mode == "always":
-      return True
-    return bool(self._active_tool_outputs())
+    return (
+      (mode == "always" or (mode == "on_truncation" and has_output))
+      and self.tool_choice != "none"
+      and not any(tool.id == READ_TOOL_OUTPUT_TOOL for tool in self.tools)
+    )
 
-  def _effective_tools(self) -> tuple[FunctionTool, ...]:
-    if not self._can_use_output_reader():
-      return self._state.tools
-    return self._state.tools + (self._output_reader_tool.definition,)
-
-  def _effective_tool_choice(self) -> ToolChoice | None:
-    choice = self._state.tool_choice
+  def _model_tools(self) -> tuple[tuple[FunctionTool, ...], ToolChoice | None]:
+    choice = self.tool_choice
+    has_output = bool(self._branch_tool_outputs())
+    if not self._can_use_output_reader(has_output=has_output):
+      return self.tools, choice
     if (
-      isinstance(choice, NamedToolChoice)
+      has_output
+      and isinstance(choice, NamedToolChoice)
       and choice.tool != READ_TOOL_OUTPUT_TOOL
-      and self._can_use_output_reader()
-      and bool(self._active_tool_outputs())
     ):
-      return "auto"
-    return choice
+      choice = "auto"
+    return (*self.tools, self._output_reader_tool.definition), choice
 
   def _drain_queue(
     self,
@@ -670,12 +649,8 @@ class Thread:
           MessageStartEvent, thread_id=self.id, role="assistant", step=self._model_calls
         )
         started = time.monotonic()
-        assistant = await AIManager.chat(
-          self._state.model,
-          llm_messages,
-          self._effective_tools(),
-          self._effective_tool_choice(),
-        )
+        tools, choice = self._model_tools()
+        assistant = await AIManager.chat(self._state.model, llm_messages, tools, choice)
         trace(
           "agent.model.completed",
           self.id,
@@ -841,7 +816,9 @@ class Thread:
     tool = self._tools.get(tool_id)
     if tool is not None:
       return tool
-    if tool_id == READ_TOOL_OUTPUT_TOOL and self._can_use_output_reader():
+    if tool_id == READ_TOOL_OUTPUT_TOOL and self._can_use_output_reader(
+      has_output=bool(self._branch_tool_outputs())
+    ):
       return self._output_reader_tool
     return None
 
@@ -928,17 +905,13 @@ class Thread:
       if updated is not None:
         result = updated
 
-    reader_available = (
-      self._runtime.truncation.expose_reader != "never"
-      and self._state.tool_choice != "none"
-      and not any(item.id == READ_TOOL_OUTPUT_TOOL for item in self._state.tools)
-    )
     result, output = truncate_tool_result(
       effective_call.tool,
       result,
       allocate_output_id,
       self._runtime.truncation,
       truncate_output=tool.truncate_output,
-      reader_available=reader_available,
+      # The notice describes the next model call, after this output is committed.
+      reader_available=self._can_use_output_reader(has_output=True),
     )
     return ToolExecution(effective_call, result, successful_input), output
