@@ -261,7 +261,7 @@ class AgentManager:
       messages=(SystemMessage(content=definition.system_prompt),),
     )
     thread_id, persisted = await cls._persistence.create(state)
-    await trace(
+    trace(
       "agent.thread.created",
       thread_id,
       agent_id=agent_id,

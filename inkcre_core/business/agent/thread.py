@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from enum import StrEnum
+from functools import partial
 import hashlib
 import inspect
 from itertools import count
@@ -15,7 +16,7 @@ import pydantic
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
-from inkcre_core.libs.obsrv.telemetry import operation
+from inkcre_core.libs.obsrv.telemetry import operation, record_safely
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   FunctionTool,
@@ -106,7 +107,7 @@ class Thread:
     self._tools = {tool.definition.id: tool for tool in tools}
     self._runtime = runtime or AgentRuntimeConfig()
     self._output_reader_tool = build_read_tool_output_bound_tool(self._read_tool_output)
-    self._listeners: list[AgentEventListener] = []
+    self._listeners: dict[object, AgentEventListener] = {}
     self._steering_queue: deque[UserMessage] = deque()
     self._follow_up_queue: deque[UserMessage] = deque()
     self.current_turn: asyncio.Task[TurnTermination] | None = None
@@ -155,12 +156,16 @@ class Thread:
     return self._runtime
 
   def subscribe(self, listener: AgentEventListener) -> Callable[[], None]:
-    """Deliver ordered events inline. For business results use on_step_committed."""
-    self._listeners.append(listener)
+    """Deliver each subscriber its own snapshot and await callbacks inline.
+
+    Use a consumer-owned queue's put_nowait for passive observation. Use
+    on_step_committed for business results that depend on persistence.
+    """
+    key = object()
+    self._listeners[key] = listener
 
     def unsubscribe() -> None:
-      if listener in self._listeners:
-        self._listeners.remove(listener)
+      self._listeners.pop(key, None)
 
     return unsubscribe
 
@@ -365,21 +370,26 @@ class Thread:
     )
     return self.current_turn
 
-  async def _emit(self, event: AgentEvent) -> None:
-    for listener in tuple(self._listeners):
+  async def _emit[**P](
+    self, build: Callable[P, AgentEvent], /, *args: P.args, **kwargs: P.kwargs
+  ) -> None:
+    if not self._listeners and not self._runtime.extensions:
+      return
+    event = record_safely(build, *args, **kwargs)
+    if event is None:
+      return
+    extensions = (partial(hook.on_event, self) for hook in self._runtime.extensions)
+    for listener in (*self._listeners.values(), *extensions):
       try:
-        pending = listener(event)
+        pending = listener(event.model_copy(deep=True))
         if inspect.isawaitable(pending):
           await pending
-      except Exception:
+      except (Exception, asyncio.CancelledError) as error:
+        if isinstance(error, asyncio.CancelledError):
+          task = asyncio.current_task()
+          if task is not None and task.cancelling():
+            raise
         logger.exception("Agent event listener failed", extra={"event": event.type})
-    for extension in self._runtime.extensions:
-      try:
-        pending = extension.on_event(self, event)
-        if inspect.isawaitable(pending):
-          await pending
-      except Exception:
-        logger.exception("Agent extension on_event failed", extra={"event": event.type})
 
   def _can_use_output_reader(self) -> bool:
     if self._state.tool_choice == "none":
@@ -444,23 +454,18 @@ class Thread:
       return None
 
     await self._emit(
-      CompactionStartEvent(
-        thread_id=self.id,
-        reason=reason,
-        tokens_before=tokens_before,
-      )
+      CompactionStartEvent, thread_id=self.id, reason=reason, tokens_before=tokens_before
     )
 
     async def abort_compaction() -> None:
       await self._emit(
-        CompactionEndEvent(
-          thread_id=self.id,
-          reason=reason,
-          compacted=False,
-          tokens_before=tokens_before,
-          tokens_after=tokens_before,
-          entry_id=None,
-        )
+        CompactionEndEvent,
+        thread_id=self.id,
+        reason=reason,
+        compacted=False,
+        tokens_before=tokens_before,
+        tokens_after=tokens_before,
+        entry_id=None,
       )
 
     summary_override: str | None = None
@@ -516,16 +521,15 @@ class Thread:
       build_llm_messages(self._state.entries, self._state.leaf_id)
     )
     await self._emit(
-      CompactionEndEvent(
-        thread_id=self.id,
-        reason=reason,
-        compacted=True,
-        tokens_before=tokens_before,
-        tokens_after=tokens_after,
-        entry_id=entry.id,
-      )
+      CompactionEndEvent,
+      thread_id=self.id,
+      reason=reason,
+      compacted=True,
+      tokens_before=tokens_before,
+      tokens_after=tokens_after,
+      entry_id=entry.id,
     )
-    await trace(
+    trace(
       "agent.compaction.completed",
       self.id,
       turn=self._turn_index,
@@ -549,7 +553,7 @@ class Thread:
       },
     ) as observation:
       started = time.monotonic()
-      await trace(
+      trace(
         "agent.turn.started",
         self.id,
         turn=self._turn_index,
@@ -561,14 +565,13 @@ class Thread:
       async def finish(outcome: str, **details: object) -> None:
         observation.set_attribute("inkcre.agent.outcome", outcome)
         await self._emit(
-          AgentEndEvent(
-            thread_id=self.id,
-            turn_index=self._turn_index,
-            termination=outcome,
-            model_calls=self._model_calls,
-          )
+          AgentEndEvent,
+          thread_id=self.id,
+          turn_index=self._turn_index,
+          termination=outcome,
+          model_calls=self._model_calls,
         )
-        await trace(
+        trace(
           "agent.turn.finished",
           self.id,
           turn=self._turn_index,
@@ -603,7 +606,7 @@ class Thread:
         effective_input = updated
 
     self._state = await self._persistence.append(self.id, (effective_input,))
-    await self._emit(AgentStartEvent(thread_id=self.id, turn_index=self._turn_index))
+    await self._emit(AgentStartEvent, thread_id=self.id, turn_index=self._turn_index)
 
     while True:
       llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
@@ -629,11 +632,10 @@ class Thread:
 
       self._model_calls += 1
       await self._emit(
-        TurnStartEvent(
-          thread_id=self.id,
-          turn_index=self._turn_index,
-          step=self._model_calls,
-        )
+        TurnStartEvent,
+        thread_id=self.id,
+        turn_index=self._turn_index,
+        step=self._model_calls,
       )
       with operation(
         "agent.step",
@@ -643,18 +645,14 @@ class Thread:
           "inkcre.agent.model_call": self._model_calls,
         },
       ):
-        await trace(
+        trace(
           "agent.model.started",
           self.id,
           turn=self._turn_index,
           call=self._model_calls,
         )
         await self._emit(
-          MessageStartEvent(
-            thread_id=self.id,
-            role="assistant",
-            step=self._model_calls,
-          )
+          MessageStartEvent, thread_id=self.id, role="assistant", step=self._model_calls
         )
         started = time.monotonic()
         assistant = await AIManager.chat(
@@ -663,7 +661,7 @@ class Thread:
           self._effective_tools(),
           self._effective_tool_choice(),
         )
-        await trace(
+        trace(
           "agent.model.completed",
           self.id,
           turn=self._turn_index,
@@ -672,11 +670,7 @@ class Thread:
           elapsed_seconds=time.monotonic() - started,
         )
         await self._emit(
-          MessageEndEvent(
-            thread_id=self.id,
-            message=assistant,
-            step=self._model_calls,
-          )
+          MessageEndEvent, thread_id=self.id, message=assistant, step=self._model_calls
         )
         await self._commit_step(assistant, on_step_committed)
         if not assistant.tool_calls:
@@ -689,7 +683,7 @@ class Thread:
           steering = self._drain_queue(self._steering_queue, self._runtime.steering_mode)
           self._state = await self._persistence.append(self.id, steering)
           await self._emit(
-            SteeringAppliedEvent(thread_id=self.id, message_count=len(steering))
+            SteeringAppliedEvent, thread_id=self.id, message_count=len(steering)
           )
         elif not assistant.tool_calls:
           follow_ups = self._drain_queue(
@@ -697,7 +691,7 @@ class Thread:
           )
           self._state = await self._persistence.append(self.id, follow_ups)
           await self._emit(
-            FollowUpAppliedEvent(thread_id=self.id, message_count=len(follow_ups))
+            FollowUpAppliedEvent, thread_id=self.id, message_count=len(follow_ups)
           )
         if self._model_calls >= model_call_limit:
           return TurnTermination.MAX_MODEL_CALLS
@@ -716,13 +710,12 @@ class Thread:
     if on_step_committed is not None:
       on_step_committed(assistant, executions)
     await self._emit(
-      TurnEndEvent(
-        thread_id=self.id,
-        turn_index=self._turn_index,
-        step=self._model_calls,
-        tool_call_count=len(executions),
-        tool_executions=executions,
-      )
+      TurnEndEvent,
+      thread_id=self.id,
+      turn_index=self._turn_index,
+      step=self._model_calls,
+      tool_call_count=len(executions),
+      tool_executions=executions,
     )
 
   def _tool_output_id_allocator(self) -> Callable[[], str]:
@@ -782,20 +775,20 @@ class Thread:
       tool = self._resolve_tool(call.tool)
       if tool is not None:
         observation.set_attribute("gen_ai.tool.name", tool.definition.id)
-      await trace(
+      trace(
         "agent.tool.started",
         self.id,
         turn=self._turn_index,
         call=self._model_calls,
         tool_call=call,
       )
-      await self._emit(ToolExecutionStartEvent(thread_id=self.id, tool_call=call))
+      await self._emit(ToolExecutionStartEvent, thread_id=self.id, tool_call=call)
       started = time.monotonic()
       try:
         execution, output = await self._invoke_tool_call(call, tool, allocate_output_id)
       except asyncio.CancelledError:
         observation.set_attribute("inkcre.agent.outcome", "cancelled")
-        await trace(
+        trace(
           "agent.tool.cancelled",
           self.id,
           turn=self._turn_index,
@@ -807,7 +800,7 @@ class Thread:
         raise
       elapsed = time.monotonic() - started
       result = execution.result
-      await trace(
+      trace(
         "agent.tool.completed",
         self.id,
         turn=self._turn_index,
@@ -817,13 +810,12 @@ class Thread:
         elapsed_seconds=elapsed,
       )
       await self._emit(
-        ToolExecutionEndEvent(
-          thread_id=self.id,
-          tool_call=execution.call,
-          result=result,
-          truncated=output is not None,
-          elapsed_seconds=elapsed,
-        )
+        ToolExecutionEndEvent,
+        thread_id=self.id,
+        tool_call=execution.call,
+        result=result,
+        truncated=output is not None,
+        elapsed_seconds=elapsed,
       )
       observation.set_attribute(
         "inkcre.agent.outcome", "error" if result.is_error else "completed"
@@ -900,7 +892,7 @@ class Thread:
           is_error=True,
         )
       except Exception as error:
-        await trace(
+        trace(
           "agent.tool.exception",
           self.id,
           turn=self._turn_index,

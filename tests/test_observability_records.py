@@ -529,6 +529,23 @@ def test_observers_have_no_vote_in_job_completion(
   assert 42 not in current_core().active_jobs
 
 
+def test_cancelled_observers_do_not_cancel_their_callers(async_runner, monkeypatch):
+  tracer = MagicMock()
+  tracer.start_span.side_effect = asyncio.CancelledError
+  events = MagicMock(side_effect=asyncio.CancelledError)
+  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
+  monkeypatch.setattr(telemetry, "record_event", events)
+
+  async def scenario():
+    with operation("ai.chat"):
+      await telemetry.observe_safely(AsyncMock(side_effect=asyncio.CancelledError))
+      raise ValueError("model failed")
+
+  with pytest.raises(ValueError, match="model failed"):
+    async_runner.run(scenario())
+  events.assert_called_once()
+
+
 @pytest.mark.parametrize("failure", [RuntimeError(), asyncio.CancelledError()])
 def test_dead_writer_still_closes_backend_and_owned_engine(
   async_runner, monkeypatch, failure

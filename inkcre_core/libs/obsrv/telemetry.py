@@ -70,7 +70,7 @@ def _current_runtime() -> _Runtime | None:
 def _diagnostic(reason: str) -> None:
   try:
     print(f"Observability: {reason}", file=sys.stderr)
-  except Exception:
+  except (Exception, asyncio.CancelledError):
     pass
 
 
@@ -378,17 +378,21 @@ async def observe_safely(action: Callable[[], Awaitable[None]]) -> None:
   """Optional observers can fail to start or stop. Caller cancellation still propagates."""
   try:
     await action()
-  except Exception:
+  except (Exception, asyncio.CancelledError) as error:
+    if isinstance(error, asyncio.CancelledError):
+      task = asyncio.current_task()
+      if task is not None and task.cancelling():
+        raise
     _diagnostic("observer startup or shutdown failed")
 
 
 def record_safely[T, **P](
   action: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
 ) -> T | None:
-  """Keep a failed observation from replacing the result of the measured work."""
+  """Synchronous recording has no await point for caller cancellation."""
   try:
     return action(*args, **kwargs)
-  except Exception:
+  except (Exception, asyncio.CancelledError):
     _diagnostic("recording failed; optional telemetry may be lost")
     return None
 
@@ -424,8 +428,9 @@ def operation(
   runtime = _current_runtime()
   span = INVALID_SPAN
   if runtime is not None and runtime.tracer is not None:
-    try:
-      span = runtime.tracer.start_span(
+    span = (
+      record_safely(
+        runtime.tracer.start_span,
         name,
         attributes=attributes,
         context=context,
@@ -434,8 +439,8 @@ def operation(
         record_exception=False,
         set_status_on_exception=False,
       )
-    except Exception:
-      _diagnostic("span creation failed; operation metrics remain available")
+      or INVALID_SPAN
+    )
   observation = Operation(span)
   started = time.perf_counter()
   activation = ExitStack()

@@ -89,10 +89,14 @@ class DebugWriter:
       await asyncio.wait((self._worker,), timeout=2)
 
 
-async def trace(event: str, thread_id: uuid.UUID, **payload: object) -> None:
+def _submit(event: str, thread_id: uuid.UUID, payload: dict[str, object]) -> None:
   core = current_core()
   if not core.options.agent_debug:
     return
   if core.debug_writer is None:
     core.debug_writer = DebugWriter()
-  record_safely(core.debug_writer.submit, partial(_emit, event, str(thread_id), payload))
+  core.debug_writer.submit(partial(_emit, event, str(thread_id), payload))
+
+
+def trace(event: str, thread_id: uuid.UUID, **payload: object) -> None:
+  record_safely(_submit, event, thread_id, payload)

@@ -67,6 +67,7 @@ class AgentExtension:
   def on_event(
     self, thread: Thread, event: AgentEvent
   ) -> object | typing.Awaitable[object]:
+    """Receive a private event snapshot inline. Use the control hooks to edit a call."""
     del thread, event
     return None
 

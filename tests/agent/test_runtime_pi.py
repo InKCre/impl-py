@@ -484,19 +484,156 @@ def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
   async_runner.run(scenario())
 
 
-def test_thread_abort_cancels_active_turn(monkeypatch, async_runner):
+def test_each_subscription_owns_only_its_delivery(monkeypatch, async_runner):
+  from unittest.mock import Mock
+  from inkcre_core.business.agent import thread as agent_thread
+
+  async def chat(cls, *args):
+    return AssistantMessage(content="saved")
+
+  build = Mock(side_effect=ValueError("invalid metadata"))
+  monkeypatch.setattr(agent_thread, "MessageEndEvent", build)
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+
+  async def scenario():
+    thread = await _make_thread(())
+    events = []
+    first = thread.subscribe(events.append)
+    second = thread.subscribe(events.append)
+    first()
+    first()
+    assert await thread.start_turn(_user("run")) == TurnTermination.COMPLETED
+    assert [event.type for event in events] == [
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "turn_end",
+      "agent_end",
+    ]
+    second()
+    assert await thread.start_turn(_user("again")) == TurnTermination.COMPLETED
+    build.assert_called_once()
+
+  async_runner.run(scenario())
+
+
+def test_event_payloads_are_private_to_each_observer(monkeypatch, async_runner):
+  seen = []
+  committed = []
+
+  async def chat(cls, *args):
+    return AssistantMessage(
+      tool_calls=(ToolCall(id="e", tool="echo", arguments={"value": "original"}),)
+    )
+
+  async def echo(input: _TextInput):
+    return {"values": [input.value]}
+
+  def mutate(event):
+    if event.type == "message_end":
+      event.message.tool_calls[0].arguments.clear()
+    elif event.type == "tool_execution_start":
+      event.tool_call.arguments["value"] = "changed"
+    elif event.type == "tool_execution_end":
+      event.result.content["values"].clear()
+    elif event.type == "turn_end":
+      event.tool_executions[0].successful_input.value = "changed"
+
+  class Observe(AgentExtension):
+    def on_event(self, thread, event):
+      if event.type == "turn_end":
+        seen.extend(event.tool_executions)
+        event.tool_executions[0].result.content["values"].append("observer")
+
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+
+  async def scenario():
+    thread = await _make_thread(
+      (_tool("echo", echo),), budget=1, runtime=AgentRuntimeConfig(extensions=(Observe(),))
+    )
+    thread.subscribe(mutate)
+    await thread.start_turn(
+      _user("run"), on_step_committed=lambda _, executions: committed.extend(executions)
+    )
+    message, results = thread.messages[-2:]
+    assert isinstance(message, AssistantMessage)
+    assert isinstance(results, ToolResultMessage)
+    assert message.tool_calls[0].arguments == {"value": "original"}
+    assert results.results[0].content == {"values": ["original"]}
+    assert (
+      seen[0].successful_input
+      == committed[0].successful_input
+      == _TextInput(value="original")
+    )
+    assert seen[0].result.content == {"values": ["original", "observer"]}
+
+  async_runner.run(scenario())
+
+
+def test_listener_cancellation_cannot_cancel_tools_or_mask_a_failure(
+  monkeypatch, async_runner
+):
+  async def cancelled(event):
+    pending = asyncio.get_running_loop().create_future()
+    pending.cancel()
+    await pending
+
+  class Cancelled(AgentExtension):
+    def on_event(self, thread, event):
+      raise asyncio.CancelledError
+
+  async def echo(input: _TextInput):
+    return "done"
+
+  async def chat(cls, *args):
+    return AssistantMessage(tool_calls=(ToolCall(id="e", tool="echo", arguments={}),))
+
+  async def fail(cls, *args):
+    raise ValueError("model failed")
+
+  async def scenario():
+    thread = await _make_thread(
+      (_tool("echo", echo),),
+      budget=1,
+      runtime=AgentRuntimeConfig(extensions=(Cancelled(),)),
+    )
+    thread.subscribe(cancelled)
+    monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+    assert await thread.start_turn(_user("run")) == TurnTermination.MAX_MODEL_CALLS
+    results = thread.messages[-1]
+    assert isinstance(results, ToolResultMessage)
+    assert results.results[0].content == "done"
+    monkeypatch.setattr(AIManager, "chat", classmethod(fail))
+    with pytest.raises(ValueError, match="model failed"):
+      await thread.start_turn(_user("run"))
+
+  async_runner.run(scenario())
+
+
+@pytest.mark.parametrize("during", ["model", "listener"])
+def test_thread_abort_cancels_active_turn(monkeypatch, async_runner, during):
   entered = asyncio.Event()
 
-  async def chat(cls, model, messages, tools, tool_choice):
+  async def wait():
     entered.set()
     await asyncio.Event().wait()
+
+  async def chat(cls, *args):
+    if during == "model":
+      await wait()
+    return AssistantMessage(content="done")
+
+  async def listener(event):
+    if during == "listener" and event.type == "message_start":
+      await wait()
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
     thread = await _make_thread(())
+    thread.subscribe(listener)
     task = thread.start_turn(_user("wait"))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=2)
     assert thread.abort() is True
     with pytest.raises(asyncio.CancelledError):
       await task

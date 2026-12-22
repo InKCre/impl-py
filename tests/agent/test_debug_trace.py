@@ -148,24 +148,29 @@ def test_trace_records_cancellation_without_turn_recovery(monkeypatch, caplog):
 
 
 def test_debug_disabled_and_broken_destination_do_not_raise(monkeypatch):
-  from inkcre_core.business.agent.debug import trace
   import uuid
-
-  monkeypatch.setattr(
-    current_core(), "options", replace(current_core().options, agent_debug=False)
-  )
-  asyncio.run(trace("example", uuid.uuid4(), unsupported=object()))
-  monkeypatch.setattr(
-    current_core(), "options", replace(current_core().options, agent_debug=True)
-  )
-  asyncio.run(trace("example", uuid.uuid4(), unsupported=object()))
+  from inkcre_core.business.agent.debug import trace
   from inkcre_core.libs.obsrv.main import get_logger
+
+  core = current_core()
+  monkeypatch.setattr(core, "debug_writer", None)
+  monkeypatch.setattr(core, "options", replace(core.options, agent_debug=False))
 
   def broken_destination(*args, **kwargs):
     raise OSError("destination unavailable")
 
-  monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", broken_destination)
-  asyncio.run(trace("example", uuid.uuid4(), value="valid payload"))
+  async def run():
+    trace("example", uuid.uuid4(), unsupported=object())
+    assert core.debug_writer is None
+    monkeypatch.setattr(core, "options", replace(core.options, agent_debug=True))
+    trace("example", uuid.uuid4(), unsupported=object())
+    monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", broken_destination)
+    trace("example", uuid.uuid4(), value="valid payload")
+    writer = current_core().debug_writer
+    assert writer is not None
+    await writer.flush()
+
+  asyncio.run(run())
 
 
 def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
