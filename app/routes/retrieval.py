@@ -8,7 +8,6 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 import pydantic
 
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.lexical_retrieval import (
@@ -31,23 +30,10 @@ from inkcre_core.schemas.retrieval_program import (
   script_api,
 )
 
-from .peer import peer_errors
+from .peer import peer_capability, peer_errors
 
 
 ROUTER = fastapi.APIRouter()
-LEXICAL = PeerHTTPInbound(
-  LexicalRetrievalManager.peer_call.capability, "POST", "/lexical-retrieval"
-)
-TARGETS = PeerHTTPInbound(
-  "core.feature_retrieval.lexical.targets.v1", "POST", "/lexical-retrieval/targets"
-)
-SEMANTIC = PeerHTTPInbound(
-  SemanticRetrievalManager.peer_call.capability, "POST", "/semantic-retrieval"
-)
-PROGRAMS_INBOUND = PeerHTTPInbound(
-  RETRIEVAL_PROGRAM_CAPABILITY, "POST", "/retrieval/programs"
-)
-PEER_INBOUNDS = (SEMANTIC, PROGRAMS_INBOUND, LEXICAL, TARGETS)
 
 
 class _ProgramRoute(APIRoute):
@@ -92,10 +78,11 @@ async def retrieval_program_help() -> str:
 
 
 @_PROGRAM_ROUTER.post(
-  PROGRAMS_INBOUND.path,
+  "/retrieval/programs",
   response_model=RetrievalProgramResult,
   responses={status: {"model": ProgramDiagnostic} for status in (409, 410, 422, 429, 504)},
 )
+@peer_capability(RETRIEVAL_PROGRAM_CAPABILITY)
 async def retrieve_program(
   body: RetrievalProgramRequest,
 ) -> RetrievalProgramResult | JSONResponse:
@@ -130,12 +117,14 @@ async def retrieve_lexical(
     )
 
 
-@ROUTER.post(LEXICAL.path, name="retrieve", tags=["lexical-retrieval"])
+@ROUTER.post("/lexical-retrieval", name="retrieve", tags=["lexical-retrieval"])
+@peer_capability(LexicalRetrievalManager.peer_call.capability)
 async def lexical_local(body: LexicalRetrievalRequest) -> LexicalRetrievalResult:
   return await retrieve_lexical(body)
 
 
-@ROUTER.post(TARGETS.path, tags=["lexical-retrieval"])
+@ROUTER.post("/lexical-retrieval/targets", tags=["lexical-retrieval"])
+@peer_capability("core.feature_retrieval.lexical.targets.v1")
 async def retrieve_targets(
   body: LexicalRetrievalRequest,
   compact: bool = False,
@@ -189,11 +178,12 @@ class PeerSemanticResultV1(pydantic.BaseModel):
 
 
 @ROUTER.post(
-  SEMANTIC.path,
+  "/semantic-retrieval",
   name="retrieve",
   tags=["semantic-retrieval"],
   response_model=PeerSemanticResultV1,
 )
+@peer_capability(SemanticRetrievalManager.peer_call.capability)
 async def semantic_local(body: SemanticRetrievalRequest) -> SemanticRetrievalResult:
   return await retrieve_semantic(body)
 

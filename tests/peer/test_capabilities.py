@@ -5,10 +5,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
 from app.routes import organization, retrieval
+from app.routes.peer import peer_capability, peer_inbounds
 from inkcre_core import current_core
 from inkcre_core.business.lexical_retrieval import (
   LexicalRetrievalManager,
@@ -33,6 +34,28 @@ from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, CorePeerConfig, PeerMod
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalResult
 
 
+def test_peer_capability_follows_only_its_mounted_route():
+  router = APIRouter(prefix="/tools")
+
+  @router.get("/ping", include_in_schema=False)
+  @peer_capability("test.ping")
+  async def ping() -> str:
+    return "pong"
+
+  @router.post("/local")
+  async def local() -> None:
+    pass
+
+  app = FastAPI()
+  assert not list(peer_inbounds(app))
+  app.include_router(router, prefix="/v2")
+  (inbound,) = peer_inbounds(app)
+  ad = inbound.advertise(CorePeerConfig(http_public_base_url="http://peer.test"))
+  assert ad is not None and ad.id == "test.ping"
+  assert ad.inbound.parameters == {"method": "GET", "url": "http://peer.test/v2/tools/ping"}
+  assert TestClient(app).request(inbound.method, inbound.path).json() == "pong"
+
+
 @pytest.fixture
 def client():
   app = FastAPI()
@@ -47,9 +70,7 @@ def remote(client, monkeypatch):
   """Exercise both HTTP adapters, substituting only discovery and the socket."""
   peer = PeerModel(id=uuid4(), name="remote")
   config = CorePeerConfig(http_public_base_url="http://peer.test")
-  inbounds = {
-    i.capability: i for i in (*retrieval.PEER_INBOUNDS, *organization.PEER_INBOUNDS)
-  }
+  inbounds = {i.capability: i for i in peer_inbounds(client.app)}
 
   async def candidates(capability, target):
     assert target == peer.id
@@ -81,7 +102,7 @@ def test_semantic_failure_survives_round_trip(
   target = {"route_to_peer": str(remote)}
   for path, params in [
     ("/retrieval/semantic", {}),
-    (retrieval.SEMANTIC.path, {"route_to_peer": str(uuid4())}),
+    ("/semantic-retrieval", {"route_to_peer": str(uuid4())}),
     ("/retrieval/semantic", target),
   ]:
     response = client.post(path, json={"query": "probe"}, params=params)
@@ -110,7 +131,7 @@ def test_only_peer_v1_serializes_legacy_relation_names(
   sdk = async_runner.run(SemanticRetrievalManager.retrieve("probe", route_to_peer=remote))
   assert isinstance(sdk.matches[0].entity.updated_at, datetime)
   body = {"query": "probe"}
-  direct = client.post(retrieval.SEMANTIC.path, json=body)
+  direct = client.post("/semantic-retrieval", json=body)
   assert direct.json()["matches"][0]["entity"] == entity
   local = client.post("/retrieval/semantic", json=body)
   delegated = client.post(

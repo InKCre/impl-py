@@ -35,7 +35,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core import CORE, CoreMiddleware
 from app.routes.block import ROUTER as block_router
 from app.routes.relation import ROUTER as relation_router
-from app.routes.extension import PEER_INBOUND as extension_peer_inbound
 from app.routes.extension import ROUTER as extension_router
 from app.routes.source import ROUTER as source_router
 from app.routes.job import ROUTER as job_router
@@ -45,21 +44,14 @@ from app.routes.ai import ROUTER as ai_router
 from app.routes.entities import ROUTER as entities_router
 from app.routes.resolver import ROUTER as resolver_router
 from app.routes.graph_navigation import ROUTER as graph_navigation_router
-from app.routes.retrieval import (
-  ROUTER as retrieval_router,
-  PEER_INBOUNDS as retrieval_peer_inbounds,
-)
-from app.routes.peer import ROUTER as peer_router
+from app.routes.retrieval import ROUTER as retrieval_router
+from app.routes.peer import ROUTER as peer_router, peer_inbounds
 from app.routes.deployment_config import ROUTER as deployment_config_router
 from app.routes.info_base import ROUTER as info_base_router
-from app.routes.organization import PEER_INBOUNDS as organization_peer_inbounds
 from app.routes.organization import ROUTER as organization_router
 from app.routes.sink import ROUTER as sink_router
 from app.routes.telemetry import ROUTER as telemetry_router
-from app.routes.observability import (
-  ROUTER as observability_router,
-  PEER_INBOUND as observability_peer_inbound,
-)
+from app.routes.observability import ROUTER as observability_router
 from inkcre_core.business.source import SourceManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
@@ -137,12 +129,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("peer_registration"):
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
-    for inbound in (
-      *retrieval_peer_inbounds,
-      *organization_peer_inbounds,
-      extension_peer_inbound,
-      observability_peer_inbound,
-    ):
+    for inbound in peer_inbounds(app):
       PeerManager.register_inbound(inbound)
 
   await observe_safely(initialize_telemetry)

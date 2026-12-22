@@ -11,7 +11,7 @@ from app.business.extension import (
 )
 from app.business.extension.errors import ExtensionHostError, ExtensionNotInstalledError
 from inkcre_core.utils.pagination import name_page
-from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
+from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.extension import (
   DisableExtensionCommand,
   EnableExtensionCommand,
@@ -23,16 +23,11 @@ from inkcre_core.schemas.extension import (
 )
 from inkcre_core.schemas.peer import PeerRef
 
-from .peer import peer_errors
+from .peer import peer_capability, peer_errors
 from .validation import request_input
 
 
 ROUTER = fastapi.APIRouter(tags=["extension"])
-PEER_INBOUND = PeerHTTPInbound(
-  capability=EXTENSION_HOST.peer_call.capability,
-  method="POST",
-  path="/extension-management/v2",
-)
 
 
 def _coordinate(namespace: str, name: str) -> str:
@@ -145,7 +140,8 @@ async def disable_extension(
   )
 
 
-@ROUTER.post(PEER_INBOUND.path, include_in_schema=False)
+@ROUTER.post("/extension-management/v2", include_in_schema=False)
+@peer_capability(EXTENSION_HOST.peer_call.capability)
 async def manage_extension_v2(body: ExtensionManagementCommand) -> ExtensionPeerStatus:
   return await _manage_extension(body, None)
 

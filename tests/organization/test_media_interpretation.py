@@ -14,7 +14,8 @@ import pydantic
 import pytest
 
 from tests.agent.runtime import install_agent
-from app.routes.organization import PEER_INBOUNDS, ROUTER
+from app.routes.organization import ROUTER
+from app.routes.peer import peer_inbounds
 from inkcre_core.business.agent import (
   AgentExtension,
   AgentManager,
@@ -351,8 +352,12 @@ def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
   async def interpret_local(block, *, recompute=False):
     local_calls.append((block, recompute))
 
+  app = FastAPI()
+  app.include_router(ROUTER)
   inbound = next(
-    item for item in PEER_INBOUNDS if item.capability == MEDIA_INTERPRETATION_CAPABILITY
+    item
+    for item in peer_inbounds(app)
+    if item.capability == MEDIA_INTERPRETATION_CAPABILITY
   )
   advertised = inbound.advertise(CorePeerConfig(http_public_base_url="http://peer.test"))
   assert advertised is not None and advertised.inbound.protocol == PEER_HTTP_PROTOCOL
@@ -361,8 +366,6 @@ def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
     "url": "http://peer.test/organization/media-interpretation",
   }
 
-  app = FastAPI()
-  app.include_router(ROUTER)
   client = TestClient(app)
   monkeypatch.setattr(
     MediaInterpretationBehaviorResolver, "interpret_local", interpret_local
