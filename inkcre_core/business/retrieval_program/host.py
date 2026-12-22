@@ -539,8 +539,12 @@ class RetrievalHost:
   def changed_projections(self, snapshot: bytes) -> bytes | None:
     if not self.projections:
       return None
-    # In the pinned Monty idle-dump format, live bytes are serialized verbatim.
-    # Reading the collected heap also covers Indexes held by closures or containers.
+    # pydantic-monty has no public API to enumerate live objects or host
+    # resources. This relies on the concrete idle-dump format of the pinned
+    # version, not its public API: after GC, reachable bytes appear verbatim
+    # and unreachable ones do not. Reading the collected heap also covers
+    # Indexes held by closures or containers. Pinned by
+    # tests/retrieval_program/test_monty_snapshot_contract.py.
     live_keys = {key.decode("ascii") for key in PROJECTION_KEYS.findall(snapshot)}
     live = {
       key: projection for key, projection in self.projections.items() if key in live_keys
