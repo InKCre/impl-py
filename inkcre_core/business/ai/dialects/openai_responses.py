@@ -37,10 +37,10 @@ from ..contracts import (
   AIOutputContractError,
 )
 from ..main import AIManager
-from ..telemetry import record_response_usage
 from .openai_compatible import (
   OpenAICompatibleConfig,
   OpenAICompatibleDialect,
+  openai_request,
   parse_tool_call,
 )
 
@@ -252,7 +252,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
       config,
       native_model_id,
       OpenAICompatibleDialect._ocr_messages(image, prompt),
-      operation_name="ocr",
+      capability="ocr",
     )
     if response.status != "completed":
       raise AIOutputContractError(f"OpenAI Responses did not complete: {response.status!r}")
@@ -266,7 +266,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     *,
     tools: Sequence[FunctionTool] = (),
     tool_choice: ToolChoice | None = None,
-    operation_name: typing.Literal["chat", "ocr"] = "chat",
+    capability: typing.Literal["chat", "ocr"] = "chat",
   ) -> Response:
     config = typing.cast(OpenAIResponsesConfig, config)
     items = self._input_items(messages)
@@ -289,9 +289,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     )
 
     client = self._client_factory(config)
-    usage = None
-    finish_reasons: tuple[str, ...] = ()
-    try:
+    async with openai_request(client, capability) as observation:
       response = await client.responses.create(
         model=native_model_id,
         input=items,
@@ -302,9 +300,6 @@ class OpenAIResponsesDialect(AIDialectAdapter):
         include=["reasoning.encrypted_content"],
         stream=False,
       )
-      usage = response.usage
-      finish_reasons = (self._finish_reason(response),)
+      observation.usage = response.usage
+      observation.finish_reasons = (self._finish_reason(response),)
       return response
-    finally:
-      record_response_usage(operation_name, usage, finish_reasons)
-      await client.close()

@@ -1,5 +1,6 @@
 """Selected-backend semantics without databases, network or application startup."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import uuid
@@ -10,9 +11,11 @@ import fastapi
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+from opentelemetry.trace import Span, get_current_span, use_span
 from sqlalchemy import delete
 
 from inkcre_core import Core, current_core
+from inkcre_core.libs.obsrv import telemetry
 from inkcre_core.libs.obsrv.backends import (
   LokiBackend,
   PostgreSQLBackend,
@@ -136,7 +139,6 @@ def test_external_failure_is_not_empty_or_a_database_fallback(async_runner):
 
 
 def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypatch):
-  from inkcre_core.libs.obsrv import telemetry
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
   caldav_metadata = {
@@ -300,7 +302,6 @@ def test_failed_metadata_and_malformed_logging_keep_business_semantics(
   async_runner, monkeypatch
 ):
   import logging
-  from inkcre_core.libs.obsrv import telemetry
   from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND
   from inkcre_core.libs.obsrv.runtime import ObservationLogHandler
 
@@ -370,6 +371,52 @@ def test_public_selector_is_authority_and_failed_external_config_never_defaults(
     await core.aclose()
 
   async_runner.run(scenario())
+
+
+@pytest.mark.parametrize("export", [False, True])
+def test_operation_keeps_cancellation_and_parent_span_when_recording_fails(
+  monkeypatch, export
+):
+  parent, child = MagicMock(spec=Span), MagicMock(spec=Span)
+  tracer, operations = MagicMock(), MagicMock()
+  tracer.start_span.return_value = child
+  runtime = telemetry._Runtime(tracer=tracer, operations=operations)
+  monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime if export else None)
+  events = MagicMock(side_effect=RuntimeError("unavailable"))
+  monkeypatch.setattr(telemetry, "record_event", events)
+  with use_span(parent):
+    with pytest.raises(asyncio.CancelledError):
+      with operation("ai.chat"):
+        assert get_current_span() is (child if export else parent)
+        raise asyncio.CancelledError
+    assert get_current_span() is parent
+  events.assert_called_once()
+  assert events.call_args.args[1]["outcome"] == "cancelled"
+  if export:
+    operations.add.assert_called_once_with(
+      1, {"operation": "ai.chat", "outcome": "cancelled"}
+    )
+    child.end.assert_called_once_with()
+
+
+@pytest.mark.parametrize("missing", [None, True, -1, 2**63, 1.5])
+def test_token_counts_agree_across_outputs(monkeypatch, missing):
+  tokens, unknown, span, events = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+  runtime = telemetry._Runtime(tokens=tokens, missing_usage=unknown)
+  monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime)
+  monkeypatch.setattr(telemetry, "record_event", events)
+  record_ai_usage("chat", 0, missing, span=span)
+  events.assert_called_once_with(
+    "ai.usage", {"inkcre.operation": "chat", "input_tokens": 0}
+  )
+  attrs = dict(call.args for call in span.set_attribute.call_args_list)
+  assert attrs == {
+    "inkcre.ai.usage.input.source": "provider",
+    "gen_ai.usage.input_tokens": 0,
+    "inkcre.ai.usage.output.source": "unavailable",
+  }
+  tokens.add.assert_called_once_with(0, {"operation": "chat", "token.type": "input"})
+  unknown.add.assert_called_once_with(1, {"operation": "chat", "token.type": "output"})
 
 
 def test_optional_otlp_connection_belongs_to_bound_core(async_runner):

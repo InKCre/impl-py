@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Protocol
 from psycopg import Error as DriverError
 from sqlalchemy import event
 
-from .telemetry import _current_runtime, _record
+from .telemetry import _current_runtime, record_safely
 
 if TYPE_CHECKING:
   from opentelemetry.metrics import Counter
@@ -58,7 +58,7 @@ def _bytes_received(connection: _SocketOwner | None) -> int | None:
 def _add(counter: "Counter", delta: int, scope: tuple[str, str]) -> None:
   if delta > 0:
     origin, operation = scope
-    _record(lambda: counter.add(delta, {"origin": origin, "operation": operation}))
+    record_safely(counter.add, delta, {"origin": origin, "operation": operation})
 
 
 def install_pool_traffic_metrics(engine: "Engine") -> None:

@@ -1,5 +1,6 @@
 """Offline canonical routing and wire-level ASR/OCR tests."""
 
+import asyncio
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -37,7 +38,8 @@ from inkcre_core.business.ai import (
   UnknownAIDialectError,
 )
 from inkcre_core.business.ai import main as ai, requirements
-from inkcre_core.business.ai.dialects import alibaba_model_studio, openai_compatible
+from inkcre_core.business.ai.dialects import openai_compatible
+from inkcre_core.libs.obsrv import telemetry
 from inkcre_core.schemas.agent import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -133,6 +135,9 @@ def test_manager_executes_only_the_selected_model(
 ):
   capability = declared.type
   model_id = 41 if capability == "transcription" else 42
+  events = Mock()
+  monkeypatch.setattr(telemetry, "record_event", events)
+  assert not telemetry.is_enabled()
 
   def handle(request: httpx.Request) -> httpx.Response:
     if capability == "transcription":
@@ -155,11 +160,17 @@ def test_manager_executes_only_the_selected_model(
     frozenset(declared.features),
   )
   assert async_runner.run(AIManager.can_execute(model_id, requirement))
+  events.assert_not_called()
   if capability == "transcription":
     assert async_runner.run(AIManager.transcribe(model_id, AUDIO)).text == "  spoken  "
+    totals = {}
   else:
     assert async_runner.run(AIManager.ocr(model_id, IMAGE)).text == "visible"
+    totals = {"input_tokens": 3, "output_tokens": 1}
   assert client.is_closed()
+  usage, operation = events.call_args_list
+  assert usage.args == ("ai.usage", {"inkcre.operation": capability, **totals})
+  assert "inkcre.ai.usage.input.source" not in operation.args[1]
 
 
 @pytest.mark.parametrize("declared", [ASR, OCR])
@@ -442,6 +453,51 @@ def _sse(*contents: str) -> str:
   return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_stream_reports_last_known_usage_once_and_closes(
+  async_runner, monkeypatch, interrupted
+):
+  async def stream():
+    yield b'data: {"choices": [], "usage": {"prompt_tokens": 3}}\n\n'
+    yield _sse("text").removesuffix("data: [DONE]\n\n").encode()
+    if interrupted:
+      raise asyncio.CancelledError
+    yield b"data: [DONE]\n\n"
+
+  client = _client(
+    lambda _: httpx.Response(
+      200, content=stream(), headers={"content-type": "text/event-stream"}
+    )
+  )
+  events = Mock()
+  monkeypatch.setattr(telemetry, "record_event", events)
+  request = AlibabaModelStudioDialect(lambda _: client).ocr(CONFIG, "qwen", IMAGE)
+  if interrupted:
+    with pytest.raises(asyncio.CancelledError):
+      async_runner.run(request)
+  else:
+    assert async_runner.run(request).text == "text"
+  assert client.is_closed()
+  events.assert_called_once_with(
+    "ai.usage", {"inkcre.operation": "ocr", "input_tokens": 8, "output_tokens": 2}
+  )
+
+
+def test_usage_failure_does_not_replace_embedding_result_or_prevent_close(
+  async_runner, monkeypatch
+):
+  payload = {"data": [{"index": 0, "embedding": [0.5]}], "usage": {"prompt_tokens": 4}}
+  client = _client(lambda _: httpx.Response(200, json=payload))
+  events = Mock(side_effect=RuntimeError("observation unavailable"))
+  monkeypatch.setattr(telemetry, "record_event", events)
+  dialect = OpenAICompatibleDialect(lambda _: client)
+  assert async_runner.run(dialect.embed(CONFIG, "vector", ("text",), 1)) == ((0.5,),)
+  events.assert_called_once_with(
+    "ai.usage", {"inkcre.operation": "embeddings", "input_tokens": 4}
+  )
+  assert client.is_closed()
+
+
 @pytest.mark.parametrize("model", ["qwen-plus", "qwen3.5-omni-flash"])
 def test_alibaba_chat_requests_text_modalities(async_runner, model):
   tool = FunctionTool(id="record_video_organization", description="Record", input_schema={})
@@ -542,7 +598,7 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
     )
 
   record = Mock()
-  monkeypatch.setattr(alibaba_model_studio, "record_response_usage", record)
+  monkeypatch.setattr(openai_compatible, "record_response_usage", record)
   client = _client(handle)
   dialect = AlibabaModelStudioDialect(lambda _: client)
   if is_asr:

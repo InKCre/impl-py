@@ -8,7 +8,7 @@ from openai import AsyncOpenAI
 from openai.types.responses.response_usage import ResponseUsage
 
 from inkcre_core.business.ai.contracts import AIInputUnavailableError, AIOutputContractError
-from inkcre_core.business.ai.dialects import openai_responses
+from inkcre_core.business.ai.dialects import openai_compatible
 from inkcre_core.business.ai.dialects.openai_compatible import OpenAICompatibleConfig
 from inkcre_core.business.ai.dialects.openai_responses import (
   OpenAIResponsesConfig,
@@ -133,7 +133,7 @@ def test_stateless_reasoning_and_tool_calls_survive_serialized_history(monkeypat
   )
   recorded_usage = []
   monkeypatch.setattr(
-    openai_responses, "record_response_usage", lambda *args: recorded_usage.append(args)
+    openai_compatible, "record_response_usage", lambda *args: recorded_usage.append(args)
   )
   initial = (
     SystemMessage(content="Use the lookup tool"),
@@ -263,7 +263,7 @@ def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
   )
   usage = []
   monkeypatch.setattr(
-    openai_responses, "record_response_usage", lambda *args: usage.append(args)
+    openai_compatible, "record_response_usage", lambda *args: usage.append(args)
   )
 
   result = asyncio.run(
@@ -318,8 +318,6 @@ def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypatch):
 
   dialect = OpenAIResponsesDialect(factory)
   usage = []
-  from inkcre_core.business.ai.dialects import openai_compatible
-
   monkeypatch.setattr(
     openai_compatible, "record_response_usage", lambda *args: usage.append(args)
   )
@@ -345,7 +343,7 @@ def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypatch):
   assert b"gpt-4o-transcribe" in request.content
   assert b'filename="audio.wav"' in request.content
   assert clients[0].is_closed()
-  assert usage == [("transcription", None)]
+  assert usage == [("transcription", None, ())]
   assert "audio" in dialect.supported_input_modalities["transcription"]
   assert "timestamps" in dialect.supported_features["transcription"]
 
@@ -413,7 +411,7 @@ def test_incomplete_response_records_usage_without_returning_partial_tool_calls(
   )
   records = []
   monkeypatch.setattr(
-    openai_responses, "record_response_usage", lambda *args: records.append(args)
+    openai_compatible, "record_response_usage", lambda *args: records.append(args)
   )
   with pytest.raises(AIOutputContractError, match="did not complete"):
     asyncio.run(dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,), None))
@@ -432,19 +430,22 @@ def test_response_usage_reports_cache_reasoning_and_totals(monkeypatch):
   from unittest.mock import Mock
 
   from inkcre_core.business.ai import telemetry
+  from inkcre_core.libs.obsrv import telemetry as obsrv
 
   span = Mock()
   count = Mock()
   monkeypatch.setattr(telemetry, "is_enabled", lambda: True)
   monkeypatch.setattr(telemetry.trace, "get_current_span", lambda: span)
-  monkeypatch.setattr(telemetry, "record_ai_usage", count)
+  monkeypatch.setattr(obsrv, "record_event", count)
   telemetry.record_response_usage("chat", ResponseUsage.model_validate(_USAGE))
   attrs = dict(call.args for call in span.set_attribute.call_args_list)
   assert attrs["gen_ai.usage.input_tokens"] == 12
   assert attrs["gen_ai.usage.output_tokens"] == 9
   assert attrs["gen_ai.usage.cache_read.input_tokens"] == 5
   assert attrs["gen_ai.usage.reasoning.output_tokens"] == 7
-  count.assert_called_once_with("chat", input_tokens=12, output_tokens=9)
+  count.assert_called_once_with(
+    "ai.usage", {"inkcre.operation": "chat", "input_tokens": 12, "output_tokens": 9}
+  )
   assert (
     telemetry.model_attributes(_MODEL, "core.openai-responses.v1", 1)[
       "gen_ai.provider.name"

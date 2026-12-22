@@ -8,7 +8,7 @@ import math
 import os
 import sys
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeGuard
 from urllib.parse import urlsplit
 import uuid
 
@@ -374,9 +374,12 @@ async def close_telemetry() -> None:
     )
 
 
-def _record(action: Callable[[], object]) -> None:
+def record_safely[**P](
+  action: Callable[P, object], /, *args: P.args, **kwargs: P.kwargs
+) -> None:
+  """Keep a failed observation from replacing the result of the measured work."""
   try:
-    action()
+    action(*args, **kwargs)
   except Exception:
     _diagnostic("recording failed; optional telemetry may be lost")
 
@@ -410,31 +413,8 @@ def operation(
   status descriptions are never recorded by this context manager.
   """
   runtime = _current_runtime()
-  if runtime is None:
-    observation = Operation(INVALID_SPAN)
-    started = time.perf_counter()
-    try:
-      yield observation
-    except BaseException as error:
-      observation.outcome = (
-        "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
-      )
-      raise
-    finally:
-      record_event(
-        name,
-        {
-          **(attributes or {}),
-          "inkcre.operation": name,
-          "outcome": observation.outcome,
-          "duration_ms": (time.perf_counter() - started) * 1000,
-        },
-        kind="span",
-      )
-    return
-
   span = INVALID_SPAN
-  if runtime.tracer is not None:
+  if runtime is not None and runtime.tracer is not None:
     try:
       span = runtime.tracer.start_span(
         name,
@@ -450,77 +430,81 @@ def operation(
   observation = Operation(span)
   started = time.perf_counter()
   activation = ExitStack()
-  _record(
-    lambda: activation.enter_context(
-      use_span(span, record_exception=False, set_status_on_exception=False)
+  if runtime is not None:
+    record_safely(
+      lambda: activation.enter_context(
+        use_span(span, record_exception=False, set_status_on_exception=False)
+      )
     )
-  )
   try:
     yield observation
   except BaseException as error:
     observation.outcome = (
       "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
     )
-    _record(partial(span.set_attribute, "error.type", type(error).__name__))
+    record_safely(span.set_attribute, "error.type", type(error).__name__)
     raise
   finally:
+    elapsed = time.perf_counter() - started
     if observation.outcome != "success":
-      _record(partial(span.set_status, StatusCode.ERROR))
-    _record(partial(span.set_attribute, "inkcre.outcome", observation.outcome))
-    record_event(
+      record_safely(span.set_status, StatusCode.ERROR)
+    record_safely(span.set_attribute, "inkcre.outcome", observation.outcome)
+    record_safely(
+      record_event,
       name,
       {
         **(attributes or {}),
         "inkcre.operation": name,
         "outcome": observation.outcome,
-        "duration_ms": (time.perf_counter() - started) * 1000,
+        "duration_ms": elapsed * 1000,
       },
       kind="span",
     )
     labels = {"operation": name, "outcome": observation.outcome}
-    if runtime.operations is not None:
-      _record(partial(runtime.operations.add, 1, labels))
-    if runtime.duration is not None:
-      _record(partial(runtime.duration.record, time.perf_counter() - started, labels))
-    _record(activation.close)
-    _record(span.end)
+    if runtime is not None and runtime.operations is not None:
+      record_safely(runtime.operations.add, 1, labels)
+    if runtime is not None and runtime.duration is not None:
+      record_safely(runtime.duration.record, elapsed, labels)
+    record_safely(activation.close)
+    record_safely(span.end)
 
 
 def emit_event(name: str, attributes: Mapping[str, AttributeValue]) -> None:
   """Emit a fixed event name and admitted metadata without a Python logging bridge."""
-  record_event(name, attributes)
+  record_safely(record_event, name, attributes)
   runtime = _current_runtime()
   if runtime is not None and runtime.logger is not None:
     from opentelemetry._logs import SeverityNumber
 
-    _record(
-      partial(
-        runtime.logger.emit,
-        body=name,
-        severity_number=SeverityNumber.INFO,
-        attributes=attributes,
-      )
+    record_safely(
+      runtime.logger.emit,
+      body=name,
+      severity_number=SeverityNumber.INFO,
+      attributes=attributes,
     )
 
 
+def is_token_count(value: object) -> TypeGuard[int]:
+  return type(value) is int and 0 <= value < 2**63
+
+
 def record_ai_usage(
-  operation: str, input_tokens: int | None, output_tokens: int | None
+  operation: str, input_tokens: object, output_tokens: object, *, span: Span = INVALID_SPAN
 ) -> None:
-  """Count known nonnegative provider usage and count missing fields separately."""
-  known = {
-    kind: value
-    for kind, value in (("input", input_tokens), ("output", output_tokens))
-    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**63 - 1
-  }
-  values: dict[str, str | int] = {"inkcre.operation": operation}
-  values.update({kind + "_tokens": value for kind, value in known.items()})
-  record_event("ai.usage", values)
+  """Use the same provider totals for local events, spans and counters."""
   runtime = _current_runtime()
-  if runtime is None or runtime.tokens is None or runtime.missing_usage is None:
-    return
-  for kind in ("input", "output"):
+  values: dict[str, str | int] = {"inkcre.operation": operation}
+  for kind, value in (("input", input_tokens), ("output", output_tokens)):
     labels = {"operation": operation, "token.type": kind}
-    if kind in known:
-      _record(partial(runtime.tokens.add, known[kind], labels))
+    source = f"inkcre.ai.usage.{kind}.source"
+    if is_token_count(value):
+      values[f"{kind}_tokens"] = value
+      record_safely(span.set_attribute, source, "provider")
+      record_safely(span.set_attribute, f"gen_ai.usage.{kind}_tokens", value)
+      if runtime is not None and runtime.tokens is not None:
+        record_safely(runtime.tokens.add, value, labels)
     else:
-      _record(partial(runtime.missing_usage.add, 1, labels))
+      record_safely(span.set_attribute, source, "unavailable")
+      if runtime is not None and runtime.missing_usage is not None:
+        record_safely(runtime.missing_usage.add, 1, labels)
+  record_safely(record_event, "ai.usage", values)
