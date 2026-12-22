@@ -2,6 +2,8 @@
 
 import asyncio
 import datetime
+import inspect
+from typing import cast
 
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
@@ -11,6 +13,7 @@ from tests.database import seed_block, seed_blocks
 
 import pytest
 import sqlalchemy
+from sqlalchemy import event
 
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.cron import CronManager
@@ -404,6 +407,110 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
   async_runner.run(BlockService.delete(plain))
   assert search("richonly")[0].block.id == email
   assert not search("revised")
+
+
+@pytest.mark.parametrize(
+  "custom_parts", [False, True], ids=["common", "registered-resolver"]
+)
+def test_lexical_target_evidence_is_bounded_in_sql(async_runner, monkeypatch, custom_parts):
+  import fastapi
+  import httpx
+
+  from app.engine import ASYNC_DB_ENGINE
+  from app.routes.lexical_retrieval import ROUTER
+  from inkcre_core.business.retrieval_program import RetrievalPool, run_retrieval_program
+  from inkcre_core.schemas.retrieval_program import RetrievalProgramRequest
+  from inkcre_core.business.agent import AgentManager, register_core_agent_tools
+  from inkcre_core.business.info_base.resolver import ResolverManager
+  from inkcre_core.business.info_base.resolver.text import TextResolver
+  from tests.database import seed_relation
+
+  _reset()
+  register_core_resolvers()
+  register_core_agent_tools()
+  owner_kind, relation = "core.text.v1", "core.representation.original"
+  if custom_parts:
+
+    class CustomReadingTarget(TextResolver, rso_type="tests.reading-target.v1"):
+      lexical_parts = {"core.text.v1": ({"role": "reading-copy"}, 2)}
+
+    owner_kind = "tests.reading-target.v1"
+    relation = '{"role":"reading-copy","detail":"extension"}'
+    monkeypatch.setitem(ResolverManager.RESOLVER_CLS, owner_kind, CustomReadingTarget)
+  with TestSession() as db, db.begin():
+    owner, *parts = seed_blocks(
+      [BlockForm(resolver=owner_kind, content="Reading target")]
+      + [BlockForm(resolver="core.text.v1", content="groupedneedle")] * 24,
+      db,
+    )
+    assert owner.id is not None
+    for part in parts:
+      assert part.id is not None
+      seed_relation(owner.id, part.id, relation, db)
+  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 25
+
+  def capture(_connection, cursor, statement, _parameters, _context, _many):
+    if statement.lower().startswith("with hit as"):
+      reads.append((statement.lower(), cursor.rowcount))
+
+  reads = []
+  engine = ASYNC_DB_ENGINE.sync_engine
+  (tool,) = AgentManager._bind_tools(("retrieve",))
+  request = tool.input_model.model_validate(
+    {"query": "groupedneedle", "features": ["lexical"]}
+  )
+
+  async def retrieve():
+    app = fastapi.FastAPI()
+    app.include_router(ROUTER)
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+      response = await client.post(
+        "/lexical-retrieval/targets", json={"query": "groupedneedle"}
+      )
+      assert response.status_code == 200, response.text
+      (group,) = response.json()["groups"]
+      assert group["matches_total"] == 24
+      assert [row["block"]["id"] for row in group["matches"]] == [
+        part.id for part in parts[:8]
+      ]
+
+    response = tool.handler(request)
+    assert inspect.isawaitable(response)
+    feature = cast(dict, await response)
+    (item,) = feature["items"]
+    assert item["entity"] == f"block:{owner.id}"
+    assert item["label"] == "text <Reading target>"
+    assert item["score"] == 1 / 61
+    assert [reason["evidence"]["entity"] for reason in item["reasons"]] == [
+      f"block:{part.id}" for part in parts[:8]
+    ]
+    assert {reason["summary"] for reason in item["reasons"]} == {"共 24 条，显示 8 条"}
+
+    pool = RetrievalPool()
+    try:
+      result = await run_retrieval_program(
+        RetrievalProgramRequest(script='lexical("groupedneedle", matches_limit=3)'),
+        pool=pool,
+      )
+    finally:
+      await pool.close()
+    assert result.items is not None
+    (item,) = result.items
+    assert item.entity == f"block:{owner.id}"
+    assert len(item.reasons) == 3
+    assert {reason.summary for reason in item.reasons if reason.kind == "feature"} == {
+      "共 24 条，显示 3 条"
+    }
+
+  event.listen(engine, "after_cursor_execute", capture)
+  try:
+    async_runner.run(retrieve())
+  finally:
+    event.remove(engine, "after_cursor_execute", capture)
+  assert [rows for _, rows in reads] == [8, 8, 3]
+  assert all("join lateral" in sql and "count(" in sql for sql, _ in reads)
 
 
 def test_compact_targets_only_replace_evidence_blocks_with_references(async_runner):

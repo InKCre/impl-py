@@ -1,4 +1,5 @@
-from inkcre_core.persistence.uow import unit_of_work
+from inkcre_core.persistence.uow import statement_unit_of_work, unit_of_work
 from .repository import DeploymentConfigRepository
 
 configuration_transaction = unit_of_work(DeploymentConfigRepository)
+configuration_read = statement_unit_of_work(DeploymentConfigRepository)

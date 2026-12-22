@@ -8,28 +8,15 @@ from inkcre_core.libs.obsrv.telemetry import emit_event
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
+from inkcre_core.business.feature_retrieval import retrieve_features
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
+
+from inkcre_core.business.retrieval import split_ref
 
 from .main import InfoBaseManager
 
 RETRIEVE_TOOL = "retrieve"
 GET_ENTITIES_TOOL = "get_entities"
-RetrievalMode: typing.TypeAlias = typing.Literal["lexical", "semantic", "hybrid"]
-
-
-class RetrieveInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  query: str
-  mode: RetrievalMode = "hybrid"
-  limit: int = pydantic.Field(default=20, ge=1, le=20)
-
-  @pydantic.field_validator("query")
-  @classmethod
-  def non_empty_query(cls, value: str) -> str:
-    if not value.strip():
-      raise ValueError("query must not be empty")
-    return value
 
 
 class EntityReference(pydantic.BaseModel):
@@ -54,65 +41,32 @@ class GetEntitiesInput(pydantic.BaseModel):
 
 @AgentManager.tool(
   RETRIEVE_TOOL,
-  description="Retrieve lexical, semantic, or separate hybrid results for one query.",
+  description=(
+    "Find entities by explicit lexical or semantic features, with fused scores and reasons."
+  ),
 )
-async def retrieve(input: RetrieveInput) -> JSONValue:
-  branches = await InfoBaseManager.retrieve(input.query, input.mode, input.limit)
-  payload: dict[str, JSONValue] = {}
-  for name, branch in branches.items():
-    if branch.error is not None:
-      payload[name] = {
-        "error": type(branch.error).__name__,
-        "message": str(branch.error),
-      }
-      continue
-    result = branch.result
-    assert result is not None
-    if isinstance(result, LexicalRetrievalResult):
-      block_ids = tuple(
-        match.block.id for match in result.matches if match.block.id is not None
+async def retrieve(input: FeatureQuery) -> JSONValue:
+  result = await retrieve_features(input)
+  for feature in input.features:
+    refs = [
+      split_ref(item.entity)
+      for item in result.items
+      if any(
+        reason.kind == "feature" and reason.feature == feature for reason in item.reasons
       )
-      relation_ids: tuple[int, ...] = ()
-      payload[name] = {
-        "matches": [
-          {
-            "entity": {"entity_type": "block", "entity_id": match.block.id},
-            **match.model_dump(mode="json", exclude={"block"}),
-          }
-          for match in result.matches
-        ]
-      }
-    else:
-      block_ids = tuple(
-        match.entity.id
-        for match in result.matches
-        if match.type == "block" and match.entity.id is not None
-      )
-      relation_ids = tuple(
-        match.entity.id
-        for match in result.matches
-        if match.type == "relation" and match.entity.id is not None
-      )
-      payload[name] = {
-        **result.model_dump(mode="json", exclude={"matches"}),
-        "matches": [
-          {
-            "entity": {"entity_type": match.type, "entity_id": match.entity.id},
-            "score": match.score,
-          }
-          for match in result.matches
-        ],
-      }
+    ]
     emit_event(
       "inkcre.retrieval.candidates",
       {
-        "inkcre.retrieval.method": name,
-        "inkcre.entity.block_ids": block_ids,
-        "inkcre.entity.relation_ids": relation_ids,
-        "inkcre.retrieval.candidate_count": len(result.matches),
+        "inkcre.retrieval.method": feature,
+        "inkcre.entity.block_ids": tuple(key for kind, key in refs if kind == "block"),
+        "inkcre.entity.relation_ids": tuple(
+          key for kind, key in refs if kind == "relation"
+        ),
+        "inkcre.retrieval.candidate_count": len(refs),
       },
     )
-  return payload
+  return project_json(result.model_dump(mode="json", exclude_none=True, by_alias=True))
 
 
 @AgentManager.tool(

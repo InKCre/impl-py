@@ -32,7 +32,7 @@ async def resolve_writable_storage_async(
   storage_id = source.storage
   if storage_id is None:
     record = await uow.configuration.get(SOURCE_CONFIG_KEY)
-    persisted = None if record is None else DeploymentConfigManager._restore_record(record)
+    persisted = None if record is None else DeploymentConfigManager.restore_record(record)
     storage_id = (
       POSTGRESQL_BINARY_STORAGE_ID
       if persisted is None

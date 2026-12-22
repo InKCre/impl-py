@@ -1,12 +1,14 @@
 from typing import Protocol, cast
 
 import sqlalchemy
+from pgvector.sqlalchemy import VECTOR
 import sqlalchemy.orm
 from sqlalchemy.dialects.postgresql import insert
 import sqlmodel
 from sqlmodel import col
 
 from inkcre_core.persistence.repository import Repository
+from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.persistence.info_base.filters import block_predicates
@@ -14,6 +16,8 @@ from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 
 from inkcre_core.schemas.ai import (
+  AIModelModel,
+  AIProviderModel,
   EmbeddingProfileID,
   EmbeddingProfileModel,
   BlockEmbeddingModel,
@@ -24,10 +28,49 @@ from inkcre_core.schemas.ai import (
 class _VectorColumn(Protocol):
   """pgvector adds this comparator to mapped embedding columns."""
 
-  def cosine_distance(self, vector: Vector) -> sqlalchemy.ColumnElement[float]: ...
+  def cosine_distance(
+    self, vector: Vector | sqlalchemy.BindParameter
+  ) -> sqlalchemy.ColumnElement[float]: ...
+
+
+type ProfileExecutionRecords = tuple[
+  EmbeddingProfileModel | None, AIModelModel | None, AIProviderModel | None
+]
 
 
 class SemanticRetrievalRepository(Repository):
+  async def configured_profile(
+    self, key: str
+  ) -> tuple[DeploymentConfigModel | None, ProfileExecutionRecords]:
+    config = DeploymentConfigModel
+    profile = EmbeddingProfileModel
+    statement = (
+      sqlmodel.select(config, profile, AIModelModel, AIProviderModel)
+      .outerjoin(
+        profile,
+        sqlalchemy.cast(col(profile.id), sqlalchemy.Text)
+        == col(config.value)["default_profile"].as_string(),
+      )
+      .outerjoin(AIModelModel, col(AIModelModel.id) == col(profile.ai_model))
+      .outerjoin(AIProviderModel, col(AIProviderModel.id) == col(AIModelModel.provider))
+      .where(col(config.key) == key)
+    )
+    row = (await self._session.execute(statement)).one_or_none()
+    return (row[0], (row[1], row[2], row[3])) if row else (None, (None, None, None))
+
+  async def profile_execution_records(
+    self, profile_id: EmbeddingProfileID
+  ) -> ProfileExecutionRecords:
+    profile = EmbeddingProfileModel
+    statement = (
+      sqlmodel.select(profile, AIModelModel, AIProviderModel)
+      .outerjoin(AIModelModel, col(AIModelModel.id) == col(profile.ai_model))
+      .outerjoin(AIProviderModel, col(AIProviderModel.id) == col(AIModelModel.provider))
+      .where(col(profile.id) == profile_id)
+    )
+    row = (await self._session.execute(statement)).one_or_none()
+    return (row[0], row[1], row[2]) if row else (None, None, None)
+
   async def get_profile(
     self, profile_id: EmbeddingProfileID
   ) -> EmbeddingProfileModel | None:
@@ -79,10 +122,10 @@ class SemanticRetrievalRepository(Repository):
     )
     return (await self._session.execute(statement)).all()
 
-  async def retrieve_blocks(
-    self,
+  @staticmethod
+  def _block_matches(
     profile: EmbeddingProfileModel,
-    query_vector: Vector,
+    query_vector: Vector | sqlalchemy.BindParameter,
     options: VectorRetrievalOptions,
   ):
     embedding = col(BlockEmbeddingModel.embedding)
@@ -105,13 +148,11 @@ class SemanticRetrievalRepository(Repository):
     )
     if options.min_score is not None:
       statement = statement.where(distance <= 1 - options.min_score)
-    return (await self._session.execute(statement)).all()
+    return statement, distance
 
-  async def retrieve_relations(
-    self,
-    profile: EmbeddingProfileModel,
-    query_vector: Vector,
-    options: VectorRetrievalOptions,
+  @staticmethod
+  def _fresh_relation_distances(
+    profile: EmbeddingProfileModel, query_vector: Vector | sqlalchemy.BindParameter
   ):
     from_block = sqlalchemy.orm.aliased(BlockModel)
     to_block = sqlalchemy.orm.aliased(BlockModel)
@@ -136,12 +177,79 @@ class SemanticRetrievalRepository(Repository):
         sqlalchemy.func.vector_dims(embedding) == profile.dimensions,
         sqlalchemy.func.vector_norm(embedding) > 0,
       )
-      .order_by(distance, col(RelationModel.id))
-      .limit(options.limit)
     )
+    return statement, distance
+
+  @classmethod
+  def _relation_matches(
+    cls,
+    profile: EmbeddingProfileModel,
+    query_vector: Vector | sqlalchemy.BindParameter,
+    options: VectorRetrievalOptions,
+  ):
+    statement, distance = cls._fresh_relation_distances(profile, query_vector)
+    statement = statement.order_by(distance, col(RelationModel.id)).limit(options.limit)
     if options.min_score is not None:
       statement = statement.where(distance <= 1 - options.min_score)
-    return (await self._session.execute(statement)).all()
+    return statement, distance
+
+  async def retrieve_matches(
+    self,
+    profile: EmbeddingProfileModel,
+    query_vector: Vector,
+    options: VectorRetrievalOptions,
+  ) -> list[tuple[BlockModel | RelationModel, float]]:
+    blocks = "block" in options.entity_types
+    relations = "relation" in options.entity_types and not (
+      options.filters is not None and options.filters.has_conditions
+    )
+    if blocks and not relations:
+      statement, _ = self._block_matches(profile, query_vector, options)
+      return [
+        (block, distance) for block, distance in await self._session.execute(statement)
+      ]
+    if relations and not blocks:
+      statement, _ = self._relation_matches(profile, query_vector, options)
+      return [
+        (relation, distance)
+        for relation, distance in await self._session.execute(statement)
+      ]
+    if not (blocks or relations):
+      return []
+
+    # Keep the per-type rankings bounded before joining the winning entity rows.
+    vector = sqlalchemy.bindparam("query_vector", query_vector, type_=VECTOR())
+    block_matches, block_distance = self._block_matches(profile, vector, options)
+    relation_matches, relation_distance = self._relation_matches(profile, vector, options)
+    hits = sqlalchemy.union_all(
+      block_matches.with_only_columns(
+        col(BlockModel.id).label("block_id"),
+        sqlalchemy.null().label("relation_id"),
+        block_distance,
+      ),
+      relation_matches.with_only_columns(
+        sqlalchemy.null().label("block_id"),
+        col(RelationModel.id).label("relation_id"),
+        relation_distance,
+      ),
+    ).subquery()
+    statement = (
+      sqlmodel.select(BlockModel, RelationModel, hits.c.distance)
+      .select_from(hits)
+      .outerjoin(BlockModel, col(BlockModel.id) == hits.c.block_id)
+      .outerjoin(RelationModel, col(RelationModel.id) == hits.c.relation_id)
+    )
+    return [
+      (block if block is not None else relation, distance)
+      for block, relation, distance in await self._session.execute(statement)
+    ]
+
+  async def relation_distances(
+    self, profile: EmbeddingProfileModel, query_vector: Vector, ids: tuple[int, ...]
+  ) -> dict[int, float]:
+    statement, _ = self._fresh_relation_distances(profile, query_vector)
+    result = await self._session.execute(statement.where(col(RelationModel.id).in_(ids)))
+    return {cast(int, relation.id): distance for relation, distance in result}
 
   async def upsert(self, blocks: list[dict], relations: list[dict]) -> None:
     for model, key, rows in (

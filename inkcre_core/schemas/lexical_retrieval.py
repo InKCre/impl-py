@@ -159,6 +159,7 @@ class LexicalTarget(pydantic.BaseModel):
 
   block: BlockModel
   label: str
+  matches_total: int
   matches: tuple[LexicalRetrievalMatch | LexicalMatchSummary, ...] = pydantic.Field(
     min_length=1
   )

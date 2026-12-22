@@ -22,6 +22,7 @@ from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationM
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 
 
 _PUBLICATION_HISTORY_LIMIT = 16
@@ -741,21 +742,66 @@ class RelationRepository(Repository):
     )
 
   async def get_for_endpoints(
-    self, block_ids: typing.Collection[BlockID], *, contents: typing.Collection[str]
+    self, block_ids: typing.Collection[BlockID], *, contents: typing.Collection[str] | None
   ) -> tuple[RelationModel, ...]:
-    if not block_ids:
+    if not block_ids or (contents is not None and not contents):
       return ()
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(RelationModel).where(
-          sqlmodel.col(RelationModel.content).in_(tuple(contents)),
-          sqlalchemy.or_(
-            sqlmodel.col(RelationModel.from_).in_(tuple(block_ids)),
-            sqlmodel.col(RelationModel.to_).in_(tuple(block_ids)),
-          ),
-        )
-      )
+    statement = sqlmodel.select(RelationModel).where(
+      sqlalchemy.or_(
+        sqlmodel.col(RelationModel.from_).in_(tuple(block_ids)),
+        sqlmodel.col(RelationModel.to_).in_(tuple(block_ids)),
+      ),
     )
+    if contents is not None:
+      statement = statement.where(sqlmodel.col(RelationModel.content).in_(tuple(contents)))
+    return tuple(await self._session.scalars(statement))
+
+  async def read_incident_edges(
+    self,
+    blocks: typing.Sequence[BlockID],
+    *,
+    direction: GraphDirection,
+    contents: tuple[str, ...] | None,
+    disabled_contents: tuple[str, ...],
+    limit: int,
+  ) -> list[tuple[BlockID, RelationID, BlockID, BlockID, str]]:
+    if not blocks:
+      return []
+    frontier = sqlalchemy.values(
+      sqlalchemy.column("block_id", sqlalchemy.Integer),
+      sqlalchemy.column("position", sqlalchemy.Integer),
+      name="frontier",
+    ).data([(block, position) for position, block in enumerate(blocks)])
+    block = frontier.c.block_id
+    identity = sqlmodel.col(RelationModel.id)
+    origin = sqlmodel.col(RelationModel.from_)
+    target = sqlmodel.col(RelationModel.to_)
+    content = sqlmodel.col(RelationModel.content)
+    endpoints = []
+    if direction != "in":
+      endpoints.append(origin == block)
+    if direction != "out":
+      endpoints.append(target == block)
+    statement = sqlalchemy.select(identity, origin, target, content).where(
+      sqlalchemy.or_(*endpoints), origin != target
+    )
+    if contents is not None:
+      statement = statement.where(content.in_(contents))
+    if disabled_contents:
+      statement = statement.where(content.not_in(disabled_contents))
+    incident = statement.order_by(identity).limit(limit).lateral("incident")
+    query = (
+      sqlalchemy.select(
+        block, incident.c.id, incident.c.from_, incident.c.to_, incident.c.content
+      )
+      .select_from(frontier.join(incident, sqlalchemy.true()))
+      .order_by(frontier.c.position, incident.c.id)
+      .limit(limit)
+    )
+    return [
+      (node, edge, source, dest, value)
+      for node, edge, source, dest, value in await self._session.execute(query)
+    ]
 
   async def delete_many(self, relation_ids: typing.Collection[RelationID]) -> None:
     if relation_ids:

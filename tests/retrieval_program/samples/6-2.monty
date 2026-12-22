@@ -1,0 +1,1 @@
+[c for c in cands if c.resolver == "pdf"][:5]

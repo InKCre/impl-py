@@ -66,7 +66,10 @@ class AgentQueryResultMissingError(RuntimeError):
 
 @AgentManager.tool(
   SUBMIT_QUERY_RESULT_TOOL,
-  description="Submit the answer to this information need and its supporting entities.",
+  description=(
+    "Submit the answer to this information need and its supporting entities. "
+    "Cite entities with returned reasons and report whether a retrieval budget was reached."
+  ),
   truncate_output=False,
 )
 async def submit_query_result(input: AgentQueryResult) -> JSONValue:

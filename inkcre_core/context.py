@@ -81,6 +81,14 @@ class Core:
       else database
     )
     self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+    self.statement_sessions = (
+      async_sessionmaker(
+        self.engine.execution_options(isolation_level="AUTOCOMMIT"),
+        expire_on_commit=False,
+      )
+      if self.engine.dialect.driver == "psycopg"
+      else None
+    )
     self.admit: Callable[[type], AbstractContextManager[bool]] | None = None
     self.sources: dict[int, SourceBase] = {}
     self.inbounds: dict[str, PeerInbound] = {}

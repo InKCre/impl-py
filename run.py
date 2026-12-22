@@ -13,6 +13,7 @@ import time
 import fastapi
 import uvicorn
 from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from inkcre_core.libs.obsrv.main import setup_obsrv
 
@@ -41,6 +42,7 @@ from app.routes.ai import ROUTER as ai_router
 from app.routes.entities import ROUTER as entities_router
 from app.routes.resolver import ROUTER as resolver_router
 from app.routes.graph_navigation import ROUTER as graph_navigation_router
+from app.routes.retrieval import PROGRAMS_INBOUND as retrieval_programs_inbound
 from app.routes.retrieval import ROUTER as retrieval_router
 from app.routes.peer import ROUTER as peer_router
 from app.routes.deployment_config import ROUTER as deployment_config_router
@@ -136,6 +138,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
     PeerManager.register_inbound(semantic_retrieval_peer_inbound)
+    PeerManager.register_inbound(retrieval_programs_inbound)
     PeerManager.register_inbound(lexical_retrieval_peer_inbound)
     PeerManager.register_inbound(lexical_targets_inbound)
     for inbound in organization_peer_inbounds:
@@ -279,6 +282,14 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
   RUNTIME_STATUS.set(RuntimePhase.READY, "ready")
   logger.info("Runtime bootstrap completed")
 
+  # Retrieval Programs can run semantic and lexical statements in parallel.
+  # Hold both checkouts briefly so the second uses a separate connection.
+  try:
+    async with asyncio.timeout(5), CORE.engine.connect(), CORE.engine.connect():
+      pass
+  except (SQLAlchemyError, TimeoutError):
+    logger.warning("Could not warm retrieval database connections", exc_info=True)
+
 
 @contextlib.asynccontextmanager
 async def lifespan(app: fastapi.FastAPI):
@@ -308,7 +319,12 @@ async def lifespan(app: fastapi.FastAPI):
       if runtime_was_ready:
         await PeerManager.clear_self_lease()
     finally:
-      await CORE.aclose()
+      try:
+        program = sys.modules.get("inkcre_core.business.retrieval_program")
+        if program is not None:
+          await program.close_retrieval_pool()
+      finally:
+        await CORE.aclose()
 
 
 api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)

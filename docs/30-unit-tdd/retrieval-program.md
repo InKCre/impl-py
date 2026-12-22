@@ -1,0 +1,108 @@
+# Python 检索程序
+
+`POST /retrieval/programs` 与 MCP、Agent 的 `run_retrieval_program` 接收
+`{script, session?}`。脚本在 Monty 中使用预加载的 `retrieval` API。以
+[生成的类型存根](../../inkcre_core/business/retrieval_program/retrieval.pyi) 为准，
+HTTP 的 `GET /retrieval/programs/help` 和工具帮助提供同一份文本。Peer 能力公告为
+`core.retrieval_program.v2`。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
+
+Monty 在任何脚本表达式求值前用存根完成类型检查。预检诊断用一基行列号。
+Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行并返回当时的 Hit 列表。
+列表可作为会话变量保存；需要新结果时再次调用 `fetch`。Hit 的 `text()` 和
+`edges()` 每次读取当前数据。
+脚本末表达式是 Query 时自动执行一次，是 Hit 列表（包括空列表）时返回 `items`，
+其余 JSON 值返回 `value`。Graph 和 Feature 的独立 API 延续
+`found`、`not_found`、`limit_reached` 和 `failed` 四种状态。脚本将耗尽的
+执行预算呈现为 `kind=limit`，按 `top(n)` 选前 n 条属于正常排序。
+
+## 候选与特征融合
+
+`lexical(text, limit=20, matches_limit=8)` 和 `semantic(text, limit=20)` 使用
+Feature API 的候选数量契约，范围 1–50。 `scan(cond, limit=100)` 支持 1–500，
+`Index.search(text, limit=20)` 支持 1–500。 `top(n)` 按分数截取已有结果的前
+n 项，底层仍按基础检索的候选数量执行。
+
+词法先把匹配表示件归到读取目标，再按目标的最佳证据排序。单一查询按目标保留
+前 8 条证据，可设为 1–50。SQL 统计全部匹配，并在 LATERAL 子查询内依证据等级、
+词项分数和 Block ID 取前若干条，再读取正文和标题。词法目标响应给出
+`matches_total`。词法理由给出 `matches_total`、`matches_shown` 和
+「共 N 条，显示 M 条」。同一个语义 Profile 下，Block 和 Relation 各按
+`(profile, block)` 和 `(profile, relation)` 唯一存放一个向量。
+
+RRF 默认 `k=60`，每一路第 i 名贡献 `1/(60+i)`。脚本的二元 `|`
+分别对左右两路排名。融合把相同实体合并，并去掉完全相同的理由。
+种子、特征和脚本理由全部保留。图理由合计最多 8 条，先按贡献降序、路径长度
+升序、关系 ID 序列排序传导理由，再接结构扩展理由。条目按分数降序、实体类型
+及数字 ID 排序。
+
+## 图传导与结构导航
+
+基础图 API 提供结构扩展、邻域、路径和传导。脚本的 `expand` 和
+`propagate` 从命中沿出边执行，最多返回 100 项。 `expand` 扩展一跳，
+`propagate` 默认深度 1、衰减系数 0.8。 `Hit.edges` 也支持入边和双向查询。
+
+1. 按命中顺序取种子，Relation 依次展开为起点和终点。去重后的第 i 个种子
+   初始激活为 `1/i`。脚本最多使用 50 个种子。
+2. 选择方向与关系条件匹配的边，排除自环和规则权重小于等于零的边。
+   平行边单独计数，`n_u` 是节点 u 的可用边数。
+3. 按层同步推进。每层按 Block ID 升序处理上一层增量大于 `min_activation`
+   的节点，每个节点的边按关系 ID 升序参与累加。每边传递
+   `delta(u) * decay * w * f / n_u`，`w` 是关系规则权重，缺省为 1。
+   总激活为各层增量之和。
+4. 默认最多处理 200 个节点、读取 2,000 条边、推进 3 层。
+   无可用边的已处理节点也计扩展次数。数据库按剩余边预算读取并多取一条探测
+   超额。遇到无法完整展开的节点，在该节点之前停止，保留已经完成的结果。
+   脚本的显式边读取、扩展和传导共用一轮的边读取预算。相等和 `in_` 条件
+   进入 SQL，其余关系条件在预算内读取后筛选，分母使用筛选后的边数。
+5. 结果只保留高于激活阈值的节点。基础 API 可选择带回种子，脚本默认排除。
+   每个有传导贡献的节点取单路径贡献最大的解释。路径贡献相差至多
+   `1e-15` 时先选较短路径，再按关系 ID 序列比较。
+6. 自定义 `conduct(edge)` 在 Monty 中对当前层的边计算 0–1 因子，宿主将
+   因子交给同一个按层传导实现。因子为 0 的边仍计入分母。
+
+### 语义策略与决策模型
+
+基础图检索可开启关系语义相似度。宿主对查询做一次嵌入，使用指定 Profile
+或部署默认 Profile 读取当前 Relation 投影。相似度因子为
+`(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）
+或不可用时使用因子 1，并递增 `similarity_missing`。
+
+部署配置键 `retrieval` 使用 `core.retrieval.v1`，其中 `decision_model`
+是模型 ID 的十进制字符串。对每个有可用边的扩展节点，可以向模型提交查询、
+当前节点 `{entity, label}`，以及按关系 ID 取前 16 条的候选
+`{relation, content, direction, neighbor: {entity, label}}`。模型以工具调用
+返回 `{weights: [{relation, weight}], stop}`。权重允许 0、0.5 或 1，
+未列出的边按 1 处理。模型权重乘到语义因子上，分母按全部可用边计算。
+`stop=true` 停止该节点在本层的传导。无模型、配置读取失败、候选准备失败、
+调用失败或非法输出时，该节点按规则传导。策略记录 `rules`、
+`rules_fallback` 或 `model`，采纳过模型判断时 `deterministic=false`。
+脚本的 `judge` 使用同一部署模型，对候选文本按输入顺序给出指定选项之一。
+模型调用由总时限约束。
+
+## 执行生命周期
+
+每个 Web 进程首次接到脚本时创建 Monty 池，默认最多 2 个 worker，由
+`INKCRE_RETRIEVAL_MAX_PROCESSES` 配置。进程关停时关闭池。容器用虚拟环境内
+的绝对路径定位 Monty。执行限额包括 8 MiB VM 堆、2 秒 feed、0.5 秒 turn、
+4 秒 worker 请求及 15 秒整体请求。整体时限覆盖等候 worker、查询、模型
+和持久化。每轮最大 100 个输出条目、256 KiB JSON 和 2 MiB 快照。超限错误
+包含 `limit` 字段标记触发的预算。
+
+程序宿主读取资料、关系与现有索引。每条只读语句按需从连接池借出 AUTOCOMMIT
+连接，执行完立即归还，不在整个脚本期间占用连接，等待模型时也不持有连接。
+融合独立的词法和语义查询时，两条分支并行读取，随后按表达式顺序融合。语义查询一次读取 Profile、模型和提供者，
+另用一次查询合并两类向量排名。
+
+词法和语义投影在脚本中以短句柄表示，生命周期跟随引用它的 Index。宿主保存词法文档、float32 语义向量与
+实体引用。每个会话最多保存 12 MiB 原始语义向量和 2 MiB 词法文档文本。投影与快照保存在
+`inkcre_internal.retrieval_program_sessions` 的同一行。每轮结束时只保留快照中仍可达的句柄对应的投影，
+其余释放；只有仍保留的投影集合发生变化的轮次才更新投影字段，快照压缩后每轮写入，2 MiB 限额按压缩前大小计算。
+可达性判断不经过 Monty 公共 API：pydantic-monty 没有枚举存活对象或宿主资源句柄的接口，宿主在垃圾回收后的
+快照里扫描句柄字节，依赖的是所锁定版本（`==1.7.0`）的具体快照格式。
+`tests/retrieval_program/test_monty_snapshot_contract.py` 固定这项假设，升级 Monty 前须重新核对。
+
+第一轮成功时生成会话 UUID，随后每轮继续同一 UUID 的最新快照。成功提交按读到的
+轮次号原子更新快照和一小时 TTL，失败轮次保留上一轮。两个请求读到同一轮次时，
+一个请求提交成功，另一个得到 `session_conflict`（HTTP 409），可用同一个 ID
+重试。更新只在执行完成时短暂锁行。会话不存在、已过期或快照格式／Monty 版本
+不兼容时返回 `session_expired`（HTTP 410）。每次成功写入时清理一批过期会话。

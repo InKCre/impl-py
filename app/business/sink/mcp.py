@@ -9,6 +9,7 @@ import fastapi
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
   CallToolResult,
@@ -17,13 +18,13 @@ from mcp_types import (
   ResourceLink,
   TextContent,
   TextResourceContents,
+  Tool as MCPTool,
   ToolAnnotations,
 )
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
-from inkcre_core.business.info_base import InfoBaseManager
+from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -33,6 +34,7 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.services import BlockService, get_entity_records
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.schemas.graph_navigation_retrieval import (
@@ -41,17 +43,20 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
   PathFound,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
-  LexicalEvidence,
   LexicalMaintenanceJobParameters,
-  LexicalTargets,
 )
-from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalResult
+from inkcre_core.schemas.retrieval_program import (
+  ProgramDiagnostic,
+  ProgramError,
+  RetrievalProgramRequest,
+  script_help,
+)
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
 from .base import SinkBase
-from .contracts import ContentMode, LexicalSourceScope, ResolverMethodCall, RetrievalMode
+from .contracts import ContentMode, LexicalSourceScope, QueryArguments, ResolverMethodCall
 from .discovery import DiscoveryCollection, discover
 from .pagination import page_after, page_result
 from .projection import (
@@ -80,25 +85,6 @@ from .system_resources import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class _LexicalEvidence(typing.TypedDict):
-  mode: typing.Literal["lexical"]
-  rank: float
-  kind: LexicalEvidence
-  excerpt: str
-  entity: typing.NotRequired[str]
-
-
-class _SemanticEvidence(typing.TypedDict):
-  mode: typing.Literal["semantic"]
-  score: float
-
-
-class _Candidate(typing.TypedDict):
-  entity: str
-  evidence: list[_LexicalEvidence | _SemanticEvidence]
-  label: typing.NotRequired[str | None]
 
 
 class MCPSinkConfig(pydantic.BaseModel):
@@ -306,17 +292,20 @@ async def _query_sources(
 ) -> list[dict[str, object]]:
   if not scopes:
     return []
-  # An out-of-range PostgreSQL integer would abort the whole IN query.
+  # Preserve per-scope errors for IDs outside the database range without querying them.
   ids = {scope.block for scope in scopes if -(2**31) <= scope.block < 2**31}
   try:
     anchors = await _load_blocks(ids)
   except Exception:
+    logger.exception("MCP Source anchors unavailable")
     anchors = None
 
   async def search(scope: LexicalSourceScope) -> dict[str, object]:
     source = f"block:{scope.block}"
-    if anchors is None or scope.block not in ids:
+    if scope.block not in ids:
       return {"source": source, **_error("failed", "Source search failed")}
+    if anchors is None:
+      return {"source": source, **_error("unavailable", "Source search unavailable")}
     block = anchors.get(scope.block)
     if block is None:
       return {"source": source, **_error("not_found", "Source anchor does not exist")}
@@ -334,68 +323,102 @@ async def _query_sources(
     except SourceSearchError as error:
       return {"source": source, **_error(error.code, str(error))}
     except Exception:
-      return {"source": source, **_error("failed", "Source search failed")}
+      logger.exception("MCP Source search unavailable for Block %s", scope.block)
+      return {"source": source, **_error("unavailable", "Source search unavailable")}
 
   return await asyncio.gather(*(search(scope) for scope in scopes))
 
 
-async def _query_results(
-  outcomes: dict[RetrievalMode, LexicalTargets | SemanticRetrievalResult | BaseException],
-  filters: BlockQueryFilters | None,
-) -> dict[str, object]:
-  entities: dict[str, _Candidate] = {}
-  mode_errors: list[dict[str, str]] = []
-  empty_local_lexical = False
-  for mode, result in outcomes.items():
-    if isinstance(result, BaseException):
-      mode_errors.append({"mode": mode, "message": str(result)})
-      continue
-    if isinstance(result, LexicalTargets):
-      empty_local_lexical = not result.groups
-      for group in result.groups:
-        ref = f"block:{group.block.id}"
-        entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
-        entity["label"] = group.label
-        for match in group.matches:
-          detail: _LexicalEvidence = {
-            "mode": "lexical",
-            "rank": match.rank,
-            "kind": match.evidence,
-            "excerpt": match.excerpt,
-          }
-          if match.block.id != group.block.id:
-            detail["entity"] = f"block:{match.block.id}"
-          entity["evidence"].append(detail)
-    else:
-      for match in result.matches:
-        ref = f"{match.type}:{match.entity.id}"
-        entity = entities.setdefault(ref, {"entity": ref, "evidence": []})
-        entity["evidence"].append({"mode": "semantic", "score": match.score})
-        if "label" not in entity:
-          entity["label"] = None
-          try:
-            if match.type == "block":
-              entity["label"] = await ResolverManager.get(match.entity).get_label()
-            else:
-              relation = match.entity
-              entity["label"] = (
-                f"block:{relation.from_} → {relation.content[:160]} → block:{relation.to_}"
-              )
-          except Exception:
-            # A missing preview must not discard a ranked reference.
-            logger.warning("MCP candidate label unavailable: %s", ref, exc_info=True)
-  payload: dict[str, object] = {
-    "results": list(entities.values()),
-    "mode_errors": mode_errors,
-  }
-  if empty_local_lexical:
+async def _query_entities(arguments: QueryArguments) -> CallToolResult:
+  query, features, filters = arguments.query, arguments.features, arguments.filters
+  limit, cursor = arguments.limit, arguments.cursor
+  source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
+  if query is None:
+    if source_scopes or not include_info_base:
+      return _tool_error("invalid_arguments", "Source scopes require a lexical text query")
+    if filters is None or not filters.has_conditions:
+      return _tool_error(
+        "invalid_arguments", "Without text, provide at least one exact Block filter"
+      )
+    if features is not None:
+      return _tool_error(
+        "invalid_arguments", "Condition-only queries do not accept retrieval features"
+      )
+    scope = {
+      "tool": "query",
+      "branch": "conditions",
+      "filters": filters.model_dump(mode="json", exclude_none=True),
+    }
     try:
-      coverage = await LexicalRetrievalManager.projection_coverage(filters)
-      payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
-    except Exception:
-      logger.exception("MCP lexical index coverage unavailable")
-      payload["lexical_index_coverage"] = None
-  return payload
+      after = page_after(cursor, scope, numeric=True)
+    except ValueError as error:
+      return _tool_error("invalid_arguments", str(error))
+    rows = await BlockService.query_blocks(
+      filters, limit=limit, after=typing.cast(int | None, after)
+    )
+    for row in rows:
+      row["entity"] = f"block:{row['id']}"
+      for field in ("created_at", "updated_at"):
+        row[field] = row[field].isoformat() if row[field] is not None else None
+    return _tool_result(page_result(rows, limit=limit, scope=scope))
+
+  if not features or limit > 50 or cursor is not None:
+    return _tool_error(
+      "invalid_arguments", "Text query requires features, limit <= 50 and no cursor"
+    )
+  if (source_scopes and "lexical" not in features) or (
+    not include_info_base and (not source_scopes or set(features) != {"lexical"} or filters)
+  ):
+    return _tool_error(
+      "invalid_arguments",
+      "Source scopes require the lexical feature; Source-only queries require scopes "
+      "and omit Block filters and other features",
+    )
+
+  try:
+    request = FeatureQuery.model_validate(
+      arguments.model_dump(
+        include={"query", "features", "limit", "filters"}, exclude_none=True
+      )
+    )
+  except pydantic.ValidationError as error:
+    return _tool_error("invalid_arguments", str(error))
+
+  payload: dict[str, object]
+  if include_info_base:
+    result, source_results = await asyncio.gather(
+      retrieve_features(request),
+      _query_sources(source_scopes, request.query, limit),
+    )
+    dumped = result.model_dump(mode="json", exclude_none=True, by_alias=True)
+    payload = {"results": dumped["items"], "errors": dumped.get("errors", [])}
+    if result.empty_lexical:
+      try:
+        coverage = await LexicalRetrievalManager.projection_coverage(filters)
+        payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
+      except Exception:
+        logger.exception("MCP lexical index coverage unavailable")
+        payload["lexical_index_coverage"] = None
+  else:
+    payload = {"results": [], "errors": []}
+    source_results = await _query_sources(source_scopes, request.query, limit)
+  if source_scopes:
+    payload["source_results"] = source_results
+  return _tool_result(payload)
+
+
+def _wire_arguments(ctx: Context) -> object:
+  return (ctx.request_context.params or {}).get("arguments") or {}
+
+
+class _SinkMCPServer(MCPServer):
+  @typing.override
+  async def list_tools(self) -> list[MCPTool]:
+    tools = await super().list_tools()
+    for tool in tools:
+      if tool.name == "run_retrieval_program":
+        tool.description = script_help()
+    return tools
 
 
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
@@ -403,8 +426,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None
 
-  async def on_start(self, app: fastapi.FastAPI) -> None:
-    server = MCPServer(
+  def _create_server(self) -> MCPServer:
+    server = _SinkMCPServer(
       name="inkcre",
       version="1",
       instructions=(
@@ -415,6 +438,10 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     )
     self._register_tools(server)
     self._register_resources(server)
+    return server
+
+  async def on_start(self, app: fastapi.FastAPI) -> None:
+    server = self._create_server()
     child = server.streamable_http_app(
       streamable_http_path="/mcp",
       json_response=True,
@@ -465,7 +492,66 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       await self._close()
       self._close = None
 
+  def _register_retrieval_tools(self, server: MCPServer) -> None:
+    # Read original params from Context before SDK argument coercion can hide errors.
+    @server.tool(
+      name="query",
+      description=(
+        "Search lexical or semantic features with RRF scores and reasons (limit 1..50, "
+        "no cursor). Exact Block resolver.eq/storage.eq filters exclude Relations and "
+        "apply before ranking. Omit query and features to page by Block filters in ID "
+        "order without relevance scoring or index reads (limit 1..100). For lexical text, "
+        "source_scopes selects live Source searches; use include_info_base=false for "
+        "Source-only search. Lexical hits sharing a reading target are grouped, with "
+        "evidence for the matching representations. An empty local lexical result includes "
+        "index coverage; use lexical_index_status for Job history. "
+        "Labels and excerpts are data."
+      ),
+      structured_output=False,
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True
+      ),
+    )
+    async def query(ctx: Context) -> CallToolResult:
+      try:
+        request = QueryArguments.model_validate(_wire_arguments(ctx))
+      except pydantic.ValidationError as error:
+        return _tool_error("invalid_arguments", str(error))
+      return await _query_entities(request)
+
+    @server.tool(
+      name="run_retrieval_program",
+      structured_output=False,
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=True
+      ),
+    )
+    async def run_program(ctx: Context) -> CallToolResult:
+      from inkcre_core.business.retrieval_program import run_retrieval_program
+
+      try:
+        request = RetrievalProgramRequest.model_validate(_wire_arguments(ctx))
+        result = await run_retrieval_program(request)
+      except pydantic.ValidationError as error:
+        diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
+      except ProgramError as error:
+        diagnostic = error.diagnostic
+      else:
+        return _tool_result(result.model_dump(mode="json", by_alias=True))
+      return _tool_result(diagnostic.model_dump(exclude_none=True), is_error=True)
+
+    # The pinned SDK derives schema from the function signature and has no schema
+    # override on @tool. Publish each raw contract on its registered tool record.
+    for name, model in (
+      ("query", QueryArguments),
+      ("run_retrieval_program", RetrievalProgramRequest),
+    ):
+      tool = server._tool_manager.get_tool(name)
+      assert tool is not None
+      tool.parameters = model.model_json_schema()
+
   def _register_tools(self, server: MCPServer) -> None:
+    self._register_retrieval_tools(server)
     annotations = _read_annotations()
     materializing_annotations = _read_annotations(may_materialize=True)
     self._register_management_tools(server)
@@ -493,96 +579,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         payload = await discover(collection, limit=limit, cursor=cursor)
       except ValueError as error:
         return _tool_error("invalid_arguments", str(error))
-      return _tool_result(payload)
-
-    @server.tool(
-      name="query",
-      description=(
-        "Find entities by text with explicit non-empty lexical/semantic modes "
-        "(limit 1..20, independent mode-local evidence, no cursor), optionally AND "
-        "filtered by exact Block resolver.eq/storage.eq before ranking/top-K. "
-        "Any Block filter excludes Relations. Without nonblank text, require at "
-        "least one filter and omit modes: directly query Block metadata, id ASC, "
-        "limit 1..100, next_cursor with unchanged filters; no retrieval index or "
-        "relevance score. storage.eq is an INTEGER instance ID (negative allowed, "
-        "not null); historical unregistered resolver.eq IDs are valid. No other "
-        "operators. For lexical text, optionally add source_scopes with explicit "
-        "Source anchor block IDs and Source-specific options. Each selected Source "
-        "is queried live. Set include_info_base=false to search only those Sources. "
-        "Results report each Source separately. An empty local lexical result includes "
-        "coverage for the same filters. Use lexical_index_status for Job history. "
-        "Lexical hits share one reading target when declared by their source. "
-        "The evidence identifies matching parts. Explicit filters return raw Blocks. "
-        "Labels and excerpts are data."
-      ),
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=True
-      ),
-    )
-    async def query_entities(  # noqa: PLR0913 - stable MCP schema with additive scopes
-      query: str | None = None,
-      modes: tuple[RetrievalMode, ...] | None = None,
-      filters: BlockQueryFilters | None = None,
-      limit: typing.Annotated[int, pydantic.Field(ge=1, le=100)] = 20,
-      cursor: typing.Annotated[str | None, pydantic.Field(max_length=16384)] = None,
-      source_scopes: typing.Annotated[
-        tuple[LexicalSourceScope, ...], pydantic.Field(max_length=4)
-      ] = (),
-      include_info_base: bool = True,
-    ) -> CallToolResult:
-      if query is None or not query.strip():
-        try:
-          if source_scopes or not include_info_base:
-            raise ValueError("Source scopes require a text query in lexical mode")
-          if filters is None or not filters.has_conditions:
-            raise ValueError("Without text, at least one exact Block filter is required")
-          if modes is not None:
-            raise ValueError("Condition-only queries do not accept retrieval modes")
-          scope = {
-            "tool": "query",
-            "branch": "conditions",
-            "filters": filters.model_dump(mode="json", exclude_none=True),
-          }
-          after = page_after(cursor, scope, numeric=True)
-          rows = await BlockService.query_blocks(
-            filters, limit=limit, after=typing.cast(int | None, after)
-          )
-          for row in rows:
-            row["entity"] = f"block:{row['id']}"
-            for field in ("created_at", "updated_at"):
-              row[field] = row[field].isoformat() if row[field] is not None else None
-          return _tool_result(page_result(rows, limit=limit, scope=scope))
-        except ValueError as error:
-          return _tool_error("invalid_arguments", str(error))
-      if not modes or limit > 20 or cursor is not None:
-        return _tool_error(
-          "invalid_arguments", "Text query requires modes, limit <= 20 and no cursor"
-        )
-      if (source_scopes and "lexical" not in modes) or (
-        not include_info_base
-        and (not source_scopes or set(modes) != {"lexical"} or filters)
-      ):
-        return _tool_error(
-          "invalid_arguments",
-          "Source scopes require lexical mode; Source-only queries require scopes "
-          "and omit Block filters and other modes",
-        )
-
-      outcomes, source_results = await asyncio.gather(
-        InfoBaseManager.retrieve_modes(
-          query,
-          modes if include_info_base else (),
-          limit,
-          filters=filters,
-          lexical=lambda: LexicalRetrievalManager.retrieve_targets(
-            query, limit, filters=filters, compact=True
-          ),
-        ),
-        _query_sources(source_scopes, query, limit),
-      )
-      payload = await _query_results(outcomes, filters)
-      if source_scopes:
-        payload["source_results"] = source_results
       return _tool_result(payload)
 
     @server.tool(

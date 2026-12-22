@@ -1,0 +1,3 @@
+notes = fetch(scan((Block.resolver == "memos") & Block.created_at.ge("2026-06-01"), limit=500))
+idx = project(notes, text=lambda b: b.title + "\n" + b.text()[:400], kind="lexical")
+idx.search("回滚 预案").top(10)

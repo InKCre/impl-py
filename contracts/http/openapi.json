@@ -3069,6 +3069,108 @@
         }
       }
     },
+    "/retrieval/programs/help": {
+      "get": {
+        "tags": [
+          "retrieval"
+        ],
+        "summary": "Retrieval Program Help",
+        "operationId": "retrieval_program_help_retrieval_programs_help_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/retrieval/programs": {
+      "post": {
+        "tags": [
+          "retrieval"
+        ],
+        "summary": "Retrieve Program",
+        "operationId": "retrieve_program_retrieval_programs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrievalProgramRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalProgramResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramDiagnostic"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramDiagnostic"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramDiagnostic"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramDiagnostic"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Gateway Timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramDiagnostic"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/retrieval/lexical": {
       "post": {
         "tags": [
@@ -4003,6 +4105,18 @@
               "type": "boolean",
               "default": false,
               "title": "Compact"
+            }
+          },
+          {
+            "name": "matches_limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 8,
+              "title": "Matches Limit"
             }
           }
         ],
@@ -5445,6 +5559,112 @@
         ],
         "title": "ExtensionPeerStatusRow"
       },
+      "FeatureName": {
+        "type": "string",
+        "enum": [
+          "lexical",
+          "semantic"
+        ]
+      },
+      "FeatureReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "feature",
+            "title": "Kind",
+            "default": "feature"
+          },
+          "feature": {
+            "$ref": "#/components/schemas/FeatureName"
+          },
+          "rank": {
+            "type": "integer",
+            "title": "Rank"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
+          },
+          "excerpt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Excerpt"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LexicalReasonEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matches_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matches Total"
+          },
+          "matches_shown": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matches Shown"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          }
+        },
+        "type": "object",
+        "required": [
+          "feature",
+          "rank"
+        ],
+        "title": "FeatureReason"
+      },
       "FunctionTool": {
         "properties": {
           "id": {
@@ -5947,6 +6167,25 @@
         "title": "LexicalMatchSummary",
         "description": "A matching block can be opened by ID without sending its body with the target."
       },
+      "LexicalReasonEvidence": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "entity": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Entity"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "entity"
+        ],
+        "title": "LexicalReasonEvidence"
+      },
       "LexicalRetrievalMatch": {
         "properties": {
           "block": {
@@ -6044,6 +6283,10 @@
             "type": "string",
             "title": "Label"
           },
+          "matches_total": {
+            "type": "integer",
+            "title": "Matches Total"
+          },
           "matches": {
             "items": {
               "anyOf": [
@@ -6064,6 +6307,7 @@
         "required": [
           "block",
           "label",
+          "matches_total",
           "matches"
         ],
         "title": "LexicalTarget",
@@ -6165,6 +6409,136 @@
           "output_modalities"
         ],
         "title": "OCRCapability"
+      },
+      "ProgramDiagnostic": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "preflight",
+              "runtime",
+              "limit",
+              "session_expired",
+              "session_conflict"
+            ],
+            "title": "Kind"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "column": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Column"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "message"
+        ],
+        "title": "ProgramDiagnostic"
+      },
+      "PropagationReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "propagation",
+            "title": "Kind",
+            "default": "propagation"
+          },
+          "seed": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Seed"
+          },
+          "blocks": {
+            "items": {
+              "type": "string",
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
+            },
+            "type": "array",
+            "title": "Blocks"
+          },
+          "relations": {
+            "items": {
+              "type": "string",
+              "pattern": "^(block|relation):[1-9][0-9]{0,9}$"
+            },
+            "type": "array",
+            "title": "Relations"
+          },
+          "contribution": {
+            "type": "number",
+            "title": "Contribution"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seed",
+          "blocks",
+          "relations",
+          "contribution"
+        ],
+        "title": "PropagationReason"
+      },
+      "Reason": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SeedReason"
+          },
+          {
+            "$ref": "#/components/schemas/FeatureReason"
+          },
+          {
+            "$ref": "#/components/schemas/PropagationReason"
+          },
+          {
+            "$ref": "#/components/schemas/StructureReason"
+          },
+          {
+            "$ref": "#/components/schemas/ScriptReason"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "kind",
+          "mapping": {
+            "feature": "#/components/schemas/FeatureReason",
+            "propagation": "#/components/schemas/PropagationReason",
+            "script": "#/components/schemas/ScriptReason",
+            "seed": "#/components/schemas/SeedReason",
+            "structure": "#/components/schemas/StructureReason"
+          }
+        }
       },
       "RelationCreateForm": {
         "properties": {
@@ -6290,6 +6664,112 @@
         ],
         "title": "ResolverEquality"
       },
+      "RetrievalItem": {
+        "properties": {
+          "entity": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Entity"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score"
+          },
+          "reasons": {
+            "items": {
+              "$ref": "#/components/schemas/Reason"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "entity",
+          "score",
+          "reasons"
+        ],
+        "title": "RetrievalItem"
+      },
+      "RetrievalProgramRequest": {
+        "properties": {
+          "script": {
+            "type": "string",
+            "maxLength": 32768,
+            "minLength": 1,
+            "title": "Script"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session",
+            "description": "Continue the latest state of this session. Its ID remains unchanged."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "script"
+        ],
+        "title": "RetrievalProgramRequest"
+      },
+      "RetrievalProgramResult": {
+        "properties": {
+          "items": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RetrievalItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Items"
+          },
+          "value": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "session": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Session",
+            "description": "Stable ID assigned on the first successful turn."
+          },
+          "diagnostics": {
+            "items": {
+              "$ref": "#/components/schemas/ProgramDiagnostic"
+            },
+            "type": "array",
+            "title": "Diagnostics"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session"
+        ],
+        "title": "RetrievalProgramResult"
+      },
       "RuminationRequest": {
         "properties": {
           "block": {
@@ -6304,6 +6784,44 @@
         ],
         "title": "RuminationRequest",
         "description": "Explicit request to reconsider one focal Block."
+      },
+      "ScriptReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "script",
+            "title": "Kind",
+            "default": "script"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          }
+        },
+        "type": "object",
+        "required": [
+          "summary"
+        ],
+        "title": "ScriptReason"
+      },
+      "SeedReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "seed",
+            "title": "Kind",
+            "default": "seed"
+          },
+          "rank": {
+            "type": "integer",
+            "title": "Rank"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rank"
+        ],
+        "title": "SeedReason"
       },
       "SelectExtensionInput": {
         "properties": {
@@ -6717,6 +7235,41 @@
           "eq"
         ],
         "title": "StorageEquality"
+      },
+      "StructureReason": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "structure",
+            "title": "Kind",
+            "default": "structure"
+          },
+          "from": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "From"
+          },
+          "relation": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Relation"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "in",
+              "out"
+            ],
+            "title": "Direction"
+          }
+        },
+        "type": "object",
+        "required": [
+          "from",
+          "relation",
+          "direction"
+        ],
+        "title": "StructureReason"
       },
       "SubmitGraphResult": {
         "properties": {

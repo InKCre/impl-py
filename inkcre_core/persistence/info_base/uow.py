@@ -11,6 +11,8 @@ from inkcre_core.persistence.job.repository import JobRepository
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.persistence.source.repository import SourceRepository
 
+from inkcre_core.persistence.uow import statement_unit_of_work
+
 from .repository import BlockRepository, RelationRepository
 from .storage import StorageRepository
 
@@ -44,6 +46,11 @@ class GraphUnitOfWork:
       StorageRepository(session),
       job_admission,
     )
+
+
+graph_read_uow = statement_unit_of_work(
+  lambda session: GraphUnitOfWork.from_session(session, None)
+)
 
 
 @asynccontextmanager
