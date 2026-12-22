@@ -1,0 +1,1 @@
+hits(selected).top(1).expand(via=Relation.content == "cites")

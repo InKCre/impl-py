@@ -13,6 +13,7 @@ import httpx
 from mcp.client import Client
 import pytest
 from sqlalchemy import create_engine, delete
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from sqlmodel import Session, col
 
 from app.business.sink.mcp import MCPSink
@@ -167,10 +168,13 @@ def models(monkeypatch, graph_fixture):
       )
 
 
-def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, monkeypatch):
+def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monkeypatch):
+  from app.engine import ASYNC_DB_ENGINE
   from inkcre_core.business.retrieval_program import close_retrieval_pool
 
   async def decision_model():
+    pool = ASYNC_DB_ENGINE.pool
+    assert isinstance(pool, AsyncAdaptedQueuePool) and pool.checkedout() == 0
     return models
 
   limits = []
@@ -230,6 +234,12 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
         assert second["items"][0]["entity"] == f"block:{source}"
         assert second["session"] == first["session"]
         assert limits[-1] == 30
+
+        selected = await turn(7)
+        assert [item["entity"] for item in selected["items"]] == [f"block:{dest}"]
+        await close_retrieval_pool()
+        continued = await turn(7, 2, session=selected["session"])
+        assert continued["items"] == selected["items"]
 
         limits.clear()
         probe = await client.post(
@@ -306,6 +316,90 @@ def test_six_scripts_and_restore_via_http(async_runner, graph_fixture, models, m
         db.connection().execute(
           delete(RetrievalSession).where(col(RetrievalSession.id).in_(sessions))
         )
+
+  async_runner.run(run())
+
+
+def test_projection_lifetime_across_turns(async_runner, graph_fixture, monkeypatch):
+  from inkcre_core.business.retrieval_program import close_retrieval_pool
+
+  source, _, _, _ = graph_fixture
+  monkeypatch.setattr(
+    "inkcre_core.business.retrieval_program.host.MAX_PROJECTION_LEXICAL_BYTES", 96
+  )
+  app = fastapi.FastAPI()
+  app.include_router(ROUTER)
+  owner_engine = create_engine(os.environ["MIGRATION_DATABASE_URL"])
+
+  async def run():
+    identity = None
+    try:
+      async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+      ) as client:
+
+        async def turn(script, status=200):
+          nonlocal identity
+          body = {"script": script}
+          if identity:
+            body["session"] = str(identity)
+          response = await client.post("/retrieval/programs", json=body)
+          assert response.status_code == status, response.text
+          result = response.json()
+          if status == 200:
+            saved = UUID(result["session"])
+            assert identity is None or saved == identity
+            identity = saved
+          return result
+
+        def projections():
+          with Session(owner_engine) as db:
+            stored = db.get(RetrievalSession, identity)
+            assert stored is not None
+            return set(json.loads(stored.projection_data))
+
+        create = 'idx = project(candidates, lambda hit: "迁移" * 8, "lexical")\n'
+        await turn(
+          'candidates = fetch(lexical("迁移", limit=1))\n'
+          + create
+          + 'def retain(index):\n  return lambda: index.search("迁移")\n'
+          + 'saved_search = retain(idx)\nquery = idx.search("迁移")\n1'
+        )
+        (original,) = projections()
+        await close_retrieval_pool()
+        await turn(create + "saved_search()")
+        retained = projections()
+        assert len(retained) == 2 and original in retained
+
+        # Replacements at the storage quota keep the old Index rooted by a
+        # closure and a Query, while releasing the previous value of idx.
+        for _ in range(4):
+          replaced = await turn(create + "query.top(1)")
+          assert replaced["items"][0]["entity"] == f"block:{source}"
+          current = projections()
+          assert len(current) == 2 and current & retained == {original}
+          retained = current
+
+        failure = await turn(
+          'extra = project(candidates, lambda hit: "迁移" * 8, "lexical")\n1', status=429
+        )
+        assert failure["kind"] == "limit" and failure["limit"] == "projection_size"
+        assert projections() == retained
+
+        # Dropping the last reference must also collect a cycle that owns it.
+        await turn(
+          "cycle = [query]\ncycle.append(cycle)\n"
+          "saved_search = None\nquery = None\ncycle = None\n1"
+        )
+        assert projections() == retained - {original}
+        await turn("idx = None\n1")
+        assert projections() == set()
+    finally:
+      await close_retrieval_pool()
+      if identity:
+        with owner_engine.begin() as db:
+          db.execute(delete(RetrievalSession).where(col(RetrievalSession.id) == identity))
+      owner_engine.dispose()
 
   async_runner.run(run())
 

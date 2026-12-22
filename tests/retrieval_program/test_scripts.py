@@ -4,6 +4,7 @@ from uuid import UUID
 import pytest
 
 from inkcre_core.business import retrieval_program as program
+from inkcre_core.business.retrieval_program.host import RetrievalHost
 from inkcre_core.schemas.retrieval_program import ProgramError, RetrievalProgramRequest
 
 
@@ -67,3 +68,60 @@ def test_total_deadline_cancels_host_work(async_runner, monkeypatch):
       )
     )
   assert error.value.diagnostic.limit == "request_time"
+
+
+def test_hits_captures_scores_and_reasons_without_rerunning_features(
+  async_runner, monkeypatch
+):
+  calls = []
+
+  async def feature(self, *args):
+    calls.append(args)
+    return [
+      ("block:1", "one", "pdf", "", 0.5, [{"kind": "script", "summary": "original"}]),
+      ("block:2", "two", "pdf", "", 0.9, []),
+    ]
+
+  class Repository:
+    async def save(self, *args):
+      return True
+
+  @asynccontextmanager
+  async def session_uow():
+    yield Repository()
+
+  monkeypatch.setattr(RetrievalHost, "feature", feature)
+  monkeypatch.setattr(program, "session_uow", session_uow)
+
+  async def run():
+    result = await program.run_retrieval_program(
+      RetrievalProgramRequest(
+        script=(
+          'items = fetch(lexical("test"))\n'
+          "snapshot = hits(items + [items[0]])\n"
+          'items[0].reasons[0]["summary"] = "changed"\n'
+          "fetched = fetch(snapshot)\n"
+          "fetched[0].reasons.clear()\n"
+          "rows = [(h.entity, h.score, h.reasons) for h in fetch(snapshot)]\n"
+          "[len(fetch(hits([]))), rows,\n"
+          " fetch(snapshot.top(1))[0].entity]"
+        )
+      )
+    )
+    assert result.value == [
+      0,
+      [
+        ["block:1", 0.5, [{"kind": "script", "summary": "original"}]],
+        ["block:2", 0.9, []],
+      ],
+      "block:2",
+    ]
+    assert len(calls) == 1
+
+    with pytest.raises(ProgramError) as error:
+      await program.run_retrieval_program(
+        RetrievalProgramRequest(script='hits(fetch(lexical("test")) * 251)')
+      )
+    assert error.value.diagnostic.limit == "result_count"
+
+  async_runner.run(run())

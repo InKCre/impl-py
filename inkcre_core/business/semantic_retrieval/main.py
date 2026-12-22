@@ -173,23 +173,24 @@ class SemanticRetrievalManager:
   async def _load_profile_execution(
     cls, profile: EmbeddingProfileID | None
   ) -> tuple[EmbeddingProfileModel, AIModelModel | None, AIProviderModel | None]:
-    async with semantic_read_uow() as repository:
-      if profile is None:
+    if profile is None:
+      async with semantic_read_uow() as repository:
         record, records = await repository.configured_profile(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-        config = (
-          DeploymentConfigManager.restore_record(record) if record is not None else None
+      config = (
+        DeploymentConfigManager.restore_record(record) if record is not None else None
+      )
+      if config is not None and not isinstance(config, SemanticRetrievalConfig):
+        raise TypeError("Semantic retrieval config registry returned the wrong model")
+      if config is None or config.default_profile is None:
+        raise SemanticRetrievalNotConfiguredError(
+          "Semantic retrieval default Profile is not configured"
         )
-        if config is not None and not isinstance(config, SemanticRetrievalConfig):
-          raise TypeError("Semantic retrieval config registry returned the wrong model")
-        if config is None or config.default_profile is None:
-          raise SemanticRetrievalNotConfiguredError(
-            "Semantic retrieval default Profile is not configured"
-          )
-        profile = config.default_profile
-        if records[0] is None:
-          # Config validation also accepts legacy, non-canonical integer strings.
-          records = await repository.profile_execution_records(profile)
-      else:
+      profile = config.default_profile
+    else:
+      records = (None, None, None)
+    if records[0] is None:
+      # Config validation also accepts legacy, non-canonical integer strings.
+      async with semantic_read_uow() as repository:
         records = await repository.profile_execution_records(profile)
     result, model, provider = records
     if result is None:

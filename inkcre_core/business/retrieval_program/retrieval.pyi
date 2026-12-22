@@ -79,6 +79,13 @@ def scan(cond: Condition, limit: int=100) -> Query:
   """Scan Blocks by condition. Candidate limit defaults to 100 (1–500)."""
   ...
 
+def hits(items: list[Hit]) -> Query:
+  """Capture existing Hits as a Query without retrieving them again.
+  Retains the input order, scores, and reasons, using the first Hit per entity.
+  An empty list stays empty. More than 500 input rows raises a result_count limit.
+  """
+  ...
+
 def fetch(query: Query) -> list[Hit]:
   """Execute query on every call and return a list of hits captured at that time.
   A saved list in a session stays as returned. Call fetch again for fresh results.

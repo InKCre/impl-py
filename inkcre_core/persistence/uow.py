@@ -1,62 +1,26 @@
 from collections.abc import AsyncGenerator, Callable
-from asyncio import Lock
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
-from contextvars import ContextVar
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from inkcre_core.context import current_core
-
-
-class StatementScope:
-  """Reuse a pooled connection for independent PostgreSQL statements."""
-
-  def __init__(self, stack: AsyncExitStack) -> None:
-    self.stack = stack
-    self.connection: AsyncConnection | None = None
-    self.lock = Lock()
-
-
-_STATEMENT_SCOPE: ContextVar[StatementScope | None] = ContextVar(
-  "statement_scope", default=None
-)
-
-
-@asynccontextmanager
-async def statement_scope() -> AsyncGenerator[None, None]:
-  async with AsyncExitStack() as stack:
-    token = _STATEMENT_SCOPE.set(StatementScope(stack))
-    try:
-      yield
-    finally:
-      _STATEMENT_SCOPE.reset(token)
 
 
 def statement_unit_of_work[R](
   factory: Callable[[AsyncSession], R],
 ) -> Callable[[], AbstractAsyncContextManager[R]]:
-  """Allow one-statement reads or atomic writes to reuse a request connection."""
+  """Run one read or atomic write without a separate PostgreSQL transaction."""
   transactional = unit_of_work(factory)
 
   @asynccontextmanager
   async def open_unit() -> AsyncGenerator[R, None]:
-    scope = _STATEMENT_SCOPE.get()
-    core = current_core()
-    engine = core.engine
-    if scope is None or engine.dialect.driver != "psycopg":
+    sessions = current_core().statement_sessions
+    if sessions is None:
       async with transactional() as repository:
         yield repository
       return
-    async with scope.lock:
-      if scope.connection is None:
-        raw = await scope.stack.enter_async_context(engine.connect())
-        scope.connection = await raw.execution_options(isolation_level="AUTOCOMMIT")
-      if scope.connection.engine is engine:
-        async with core.sessions(bind=scope.connection) as session:
-          yield factory(session)
-        return
-    async with transactional() as repository:
-      yield repository
+    async with sessions() as session:
+      yield factory(session)
 
   return open_unit
 

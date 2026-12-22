@@ -30,7 +30,6 @@ from pydantic_monty import (
 )
 
 from inkcre_core.persistence.retrieval_program.repository import SessionState, session_uow
-from inkcre_core.persistence.uow import statement_scope
 from inkcre_core.schemas.retrieval import RetrievalItem
 from inkcre_core.schemas.retrieval_program import (
   ProgramDiagnostic,
@@ -49,7 +48,7 @@ PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8
 FINALIZER = "inkcre_finish__"
 STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
 REQUEST_SECONDS = 15.0
-SESSION_VERSION = f"{MONTY_VERSION}:2"
+SESSION_VERSION = f"{MONTY_VERSION}:3"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
 MAX_OUTPUT_BYTES = 256 * 1024
@@ -57,6 +56,8 @@ LIMITS: ResourceLimits = {
   "max_memory": 8 * 1024 * 1024,
   "max_feed_duration_secs": 2.0,
   "max_turn_duration_secs": 0.5,
+  # Collect unreachable cycles before their projection handles enter the dump.
+  "gc_interval": 0,
 }
 JSON_VALUE = TypeAdapter(JsonValue)
 
@@ -244,16 +245,17 @@ async def _run(
     saved = await repo.save(
       output.session,
       COMPRESSED_SNAPSHOT + zlib.compress(blob, 1),
-      host.changed_projections(),
+      host.changed_projections(blob),
       SESSION_VERSION,
       state.turn if state else None,
     )
-    if not saved:
+  if not saved:
+    async with session_uow() as repo:
       if not await repo.is_active(output.session, SESSION_VERSION):
         raise _expired()
-      raise ProgramError(
-        ProgramDiagnostic(kind="session_conflict", message="会话已被另一轮更新，请重试")
-      )
+    raise ProgramError(
+      ProgramDiagnostic(kind="session_conflict", message="会话已被另一轮更新，请重试")
+    )
   return output
 
 
@@ -277,7 +279,7 @@ async def run_retrieval_program(
 ) -> RetrievalProgramResult:
   wrapper = None
   try:
-    async with asyncio.timeout(REQUEST_SECONDS), statement_scope():
+    async with asyncio.timeout(REQUEST_SECONDS):
       if len(request.script.encode()) > 32768:
         raise limit_error("script_size", "Script exceeds 32 KiB")
       script, wrapper = _finalize_expression(request.script)

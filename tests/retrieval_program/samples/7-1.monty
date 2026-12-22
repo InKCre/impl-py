@@ -1,0 +1,3 @@
+candidates = fetch(lexical("迁移"))
+selected = [hit for hit in candidates if "回滚" in hit.title]
+hits(selected).expand(via=Relation.content == "cites")

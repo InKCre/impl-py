@@ -107,9 +107,10 @@ class RelationService:
 async def get_entity_records(
   block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
 ) -> tuple[dict[BlockID, BlockModel], dict[RelationID, RelationModel]]:
-  """Read both entity kinds in one short scope before any content hydration."""
+  """Read both entity kinds before any content hydration."""
   async with graph_read_uow() as uow:
     blocks = await uow.blocks.get_many(block_ids)
+  async with graph_read_uow() as uow:
     relations = await uow.relations.get_many(relation_ids)
   return (
     {typing.cast(BlockID, block.id): block for block in blocks},

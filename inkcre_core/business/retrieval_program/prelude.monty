@@ -1,5 +1,6 @@
 # This source runs inside Monty. Annotations on public members generate retrieval.pyi.
 from dataclasses import dataclass
+from copy import deepcopy as _deepcopy
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,7 @@ class Index:
 
   def search(self, text: str, limit: int = 20) -> Query:
     """Retrieve from this projection. Candidate limit defaults to 20 (1–500)."""
-    return Query("projection", (self._index, text, limit))
+    return Query("projection", (self, text, limit))
 
 
 def lexical(text: str, limit: int = 20, matches_limit: int = 8) -> Query:
@@ -148,6 +149,14 @@ def semantic(text: str, limit: int = 20) -> Query:
 def scan(cond: Condition, limit: int = 100) -> Query:
   """Scan Blocks by condition. Candidate limit defaults to 100 (1–500)."""
   return Query("scan", (_tree(cond), limit))
+
+
+def hits(items: list[Hit]) -> Query:
+  """Capture existing Hits as a Query without retrieving them again.
+  Retains the input order, scores, and reasons, using the first Hit per entity.
+  An empty list stays empty. More than 500 input rows raises a result_count limit.
+  """
+  return Query("hits", (_host_snapshot_hits([hit._row() for hit in items]),))
 
 
 def fetch(query: Query) -> list[Hit]:
@@ -186,6 +195,8 @@ def _execute(op, args):
     return _host_feature(*args)
   if op == "scan":
     return _host_scan(*args)
+  if op == "hits":
+    return _deepcopy(args[0])
   if op == "where":
     query, cond = args
     return _host_where([hit._row() for hit in fetch(query)], cond._tree)
@@ -212,5 +223,6 @@ def _execute(op, args):
       batch, result = _host_conduct_next(handle, factors)
     return result
   if op == "projection":
-    return _host_search_projection(*args)
+    index, text, limit = args
+    return _host_search_projection(index._index, text, limit)
   raise ValueError("Unknown retrieval query")

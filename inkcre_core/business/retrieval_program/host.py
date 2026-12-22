@@ -23,9 +23,8 @@ from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.services import RelationService, get_entity_records
 from inkcre_core.business.retrieval import fuse, ranked, split_ref
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.persistence.retrieval_program.scan import COMPARISONS, scan_uow
-from inkcre_core.persistence.uow import statement_scope
 from inkcre_core.schemas.ai import (
   NamedToolChoice,
   SystemMessage,
@@ -52,6 +51,8 @@ MAX_TEXT = 32768
 MAX_EDGES = 2000
 MAX_PROJECTION_LEXICAL_BYTES = 2 * 1024 * 1024
 MAX_PROJECTION_VECTOR_BYTES = 12 * 1024 * 1024
+PROJECTION_HANDLE = b"\0InKCre projection\0"
+PROJECTION_KEYS = re.compile(PROJECTION_HANDLE + rb"([0-9a-f]{32})")
 
 type FeatureArguments = tuple[FeatureName, str, int, int]
 type HitRow = tuple[str, str, str, str, float, list[dict[str, Any]]]
@@ -139,10 +140,19 @@ class LexicalProjection(BaseModel):
 PROJECTIONS = TypeAdapter(dict[str, LexicalProjection | SemanticProjection])
 
 
+def _check_projection_budget(lexical_bytes: int, vector_bytes: int) -> None:
+  if lexical_bytes > MAX_PROJECTION_LEXICAL_BYTES:
+    raise limit_error("projection_size", "Session lexical projections exceed 2 MiB")
+  if vector_bytes > MAX_PROJECTION_VECTOR_BYTES:
+    raise limit_error("projection_size", "Session semantic vectors exceed 12 MiB")
+
+
 class RetrievalHost:
   def __init__(self, projection_data: bytes = b"{}") -> None:
     self.projections = PROJECTIONS.validate_json(projection_data)
-    self.initial_projection_count = len(self.projections)
+    self.initial_projection_keys = set(self.projections)
+    self.new_lexical_bytes = 0
+    self.new_vector_bytes = 0
     self.blocks: dict[int, BlockModel] = {}
     self.titles: dict[int, str] = {}
     self.conduct: dict[int, ConductTurn] = {}
@@ -154,6 +164,7 @@ class RetrievalHost:
       "_host_feature": self.feature,
       "_host_feature_pair": self.feature_pair,
       "_host_scan": self.scan,
+      "_host_snapshot_hits": self.snapshot_hits,
       "_host_where": self.where,
       "_host_top": self.top,
       "_host_fuse": self.fuse,
@@ -221,21 +232,9 @@ class RetrievalHost:
   async def feature_pair(
     self, left: FeatureArguments, right: FeatureArguments
   ) -> tuple[list[HitRow], list[HitRow]]:
-    # The two feature leaves are independent. A second scope keeps their statements
-    # from serializing on the request's connection while the model is in flight.
-    async def separate_scope(args: FeatureArguments) -> list[HitRow]:
-      async with statement_scope():
-        return await self.feature(*args)
-
-    if left[0] == "lexical":
-      first, second = await asyncio.gather(
-        self.feature(*right), separate_scope(left), return_exceptions=True
-      )
-      first, second = second, first
-    else:
-      first, second = await asyncio.gather(
-        self.feature(*left), separate_scope(right), return_exceptions=True
-      )
+    first, second = await asyncio.gather(
+      self.feature(*left), self.feature(*right), return_exceptions=True
+    )
     if isinstance(first, BaseException):
       raise first
     if isinstance(second, BaseException):
@@ -273,8 +272,16 @@ class RetrievalHost:
       row for row in rows if refs[row[0]][0] == "block" and refs[row[0]][1] in matches
     ]
 
+  def snapshot_hits(self, rows: list[HitRow]) -> list[HitRow]:
+    if rows:
+      _count(len(rows), MAX_ROWS)
+    unique: dict[str, HitRow] = {}
+    for row in rows:
+      unique.setdefault(row[0], row)
+    return list(unique.values())
+
   def top(self, rows: list[HitRow], count: int) -> list[HitRow]:
-    return rows[: _count(count, MAX_ROWS)]
+    return sorted(rows, key=lambda row: row[4], reverse=True)[: _count(count, MAX_ROWS)]
 
   async def fuse(self, left: list[HitRow], right: list[HitRow]) -> list[HitRow]:
     return await self._pack(fuse([_rows(left), _rows(right)], 60, [1, 1])[:MAX_ROWS])
@@ -320,7 +327,7 @@ class RetrievalHost:
     options = ExpansionOptions(direction=direction)
     if kind != "block":
       return []
-    async with graph_uow() as uow:
+    async with graph_read_uow() as uow:
       rows = await uow.relations.read_incident_edges(
         [identity],
         direction=options.direction,
@@ -494,7 +501,7 @@ class RetrievalHost:
       raise ValueError("Invalid verdicts from the decision model")
     return verdicts
 
-  async def project(self, documents: list[tuple[str, str]], kind: str):
+  async def project(self, documents: list[tuple[str, str]], kind: str) -> bytes | None:
     if kind not in ("lexical", "semantic"):
       raise ValueError("Unknown projection kind")
     if len(documents) > MAX_ROWS:
@@ -505,27 +512,18 @@ class RetrievalHost:
       raise limit_error("projection_size", "Projection text exceeds 1 MiB")
     if not documents:
       return None
-    key = str(uuid4())
+    key = uuid4().hex
+    # Bound new allocations per turn independently so an assignment can replace
+    # an old Index even when the persisted projections already fill the quota.
     if kind == "lexical":
-      existing_size = sum(
-        len(doc.encode())
-        for projection in self.projections.values()
-        if isinstance(projection, LexicalProjection)
-        for _, doc in projection.documents
-      )
-      if existing_size + size > MAX_PROJECTION_LEXICAL_BYTES:
-        raise limit_error("projection_size", "Session lexical projections exceed 2 MiB")
+      _check_projection_budget(self.new_lexical_bytes + size, self.new_vector_bytes)
       self.projections[key] = LexicalProjection(documents=documents)
-      return key
+      self.new_lexical_bytes += size
+      return PROJECTION_HANDLE + key.encode("ascii")
     profile = await SemanticRetrievalManager.get_default_profile()
     layout = Struct(f"<{profile.dimensions}f")
-    existing_size = sum(
-      len(projection.vectors)
-      for projection in self.projections.values()
-      if isinstance(projection, SemanticProjection)
-    )
-    if existing_size + len(documents) * layout.size > MAX_PROJECTION_VECTOR_BYTES:
-      raise limit_error("projection_size", "Session semantic vectors exceed 12 MiB")
+    size = len(documents) * layout.size
+    _check_projection_budget(self.new_lexical_bytes, self.new_vector_bytes + size)
     vectors = await AIManager.embed(profile.ai_model, texts, profile.dimensions)
     self.projections[key] = SemanticProjection(
       model=profile.ai_model,
@@ -535,19 +533,46 @@ class RetrievalHost:
         layout.pack(*vector) for _, vector in zip(documents, vectors, strict=True)
       ),
     )
-    return key
+    self.new_vector_bytes += size
+    return PROJECTION_HANDLE + key.encode("ascii")
 
-  def changed_projections(self) -> bytes | None:
-    if len(self.projections) != self.initial_projection_count:
-      return PROJECTIONS.dump_json(self.projections)
-    return None
+  def changed_projections(self, snapshot: bytes) -> bytes | None:
+    if not self.projections:
+      return None
+    # In the pinned Monty idle-dump format, live bytes are serialized verbatim.
+    # Reading the collected heap also covers Indexes held by closures or containers.
+    live_keys = {key.decode("ascii") for key in PROJECTION_KEYS.findall(snapshot)}
+    live = {
+      key: projection for key, projection in self.projections.items() if key in live_keys
+    }
+    if live.keys() == self.initial_projection_keys:
+      return None
+    _check_projection_budget(
+      sum(
+        len(doc.encode())
+        for projection in live.values()
+        if isinstance(projection, LexicalProjection)
+        for _, doc in projection.documents
+      ),
+      sum(
+        len(projection.vectors)
+        for projection in live.values()
+        if isinstance(projection, SemanticProjection)
+      ),
+    )
+    return PROJECTIONS.dump_json(live)
 
-  async def search_projection(self, key: str | None, text: str, limit: int) -> list[HitRow]:
+  async def search_projection(
+    self, handle: bytes | None, text: str, limit: int
+  ) -> list[HitRow]:
     _bounded_text(text, 4096)
     limit = _count(limit, MAX_ROWS)
-    if key is None:
+    if handle is None:
       return []
-    projection = self.projections[key]
+    match = PROJECTION_KEYS.fullmatch(handle)
+    projection = self.projections.get(match[1].decode("ascii")) if match else None
+    if projection is None:
+      raise ValueError("Unknown projection handle")
     if isinstance(projection, LexicalProjection):
       kind = "lexical"
       terms = set(re.findall(r"\w+", text.casefold()))
