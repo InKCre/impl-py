@@ -1,6 +1,6 @@
 from sqlalchemy import Index, MetaData, text
 
-from inkcre_core.database_contract import CORE_SCHEMA, PROTOCOL_SCHEMA
+from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas import Base
 from inkcre_core.libs.obsrv.log_record import LogModel
 
@@ -36,12 +36,12 @@ def include_protocol_object(
   reflected: bool,
   compare_to,
 ) -> bool:
-  """Restrict Alembic comparison to the application schemas."""
+  """Restrict Alembic comparison to the admitted protocol schema."""
   if not reflected:
     return True
   if type_ == "table":
-    return object_.schema in {PROTOCOL_SCHEMA, CORE_SCHEMA}
+    return object_.schema == PROTOCOL_SCHEMA
   table = getattr(object_, "table", None)
   if table is not None:
-    return table.schema in {PROTOCOL_SCHEMA, CORE_SCHEMA}
+    return table.schema == PROTOCOL_SCHEMA
   return True

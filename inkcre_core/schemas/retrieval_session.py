@@ -4,7 +4,7 @@ from uuid import UUID
 from sqlalchemy import Column, DateTime, Index, LargeBinary
 from sqlmodel import Field, SQLModel
 
-from inkcre_core.database_contract import CORE_SCHEMA
+from inkcre_core.database_contract import INTERNAL_SCHEMA
 
 
 class RetrievalSession(SQLModel, table=True):
@@ -12,7 +12,7 @@ class RetrievalSession(SQLModel, table=True):
 
   __table_args__ = (
     Index("ix_retrieval_program_sessions_expires_at", "expires_at"),
-    {"schema": CORE_SCHEMA},
+    {"schema": INTERNAL_SCHEMA},
   )
 
   id: UUID = Field(primary_key=True)

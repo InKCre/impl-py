@@ -6,7 +6,6 @@ CONTRACT_REVISION = "extension-installations-v1"
 
 PROTOCOL_SCHEMA = "inkcre"
 INTERNAL_SCHEMA = "inkcre_internal"
-CORE_SCHEMA = "inkcre_core"
 
 AUTHENTICATED_ROLE = "authenticated"
 AUTHENTICATOR_ROLE = "authenticator"
