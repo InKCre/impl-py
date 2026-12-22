@@ -272,7 +272,7 @@ def register_protocol(router: APIRouter) -> None:
       else {}
     )
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
-    state = PutState() if request.method == "PUT" else None
+    state = PutState(body) if request.method == "PUT" else None
     put_token = put_state.set(state)
     sync_token = sync_state.set(
       SyncState()
@@ -300,7 +300,7 @@ def register_protocol(router: APIRouter) -> None:
         state is not None
         and state.stored is not None
         and response.status_code in (201, 204)
-        and state.stored.encode() != body
+        and not state.matches_submission(state.stored)
       ):
         # A PUT validator can identify the submitted bytes only if stored unchanged.
         del response.headers["etag"]
