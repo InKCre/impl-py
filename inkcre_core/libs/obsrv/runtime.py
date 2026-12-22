@@ -1,8 +1,7 @@
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import timezone
 import logging
-import uuid
 from queue import Empty, Full, Queue
 from threading import Lock
 from typing import Any
@@ -10,7 +9,7 @@ from typing import Any
 from opentelemetry import trace
 
 from .backends import ObservationBackend, ObservabilityUnavailable
-from .log_record import TRACE_ID, SPAN_ID, ENABLE_LOG_BACKEND, adapt_log_record
+from .log_record import TRACE_ID, SPAN_ID, ENABLE_LOG_BACKEND, log_fields
 from .records import (
   BackendName,
   RecordKind,
@@ -278,21 +277,7 @@ class ObservationLogHandler(logging.Handler):
     if runtime is None or not ENABLE_LOG_BACKEND.get():
       return
     try:
-      adapted = adapt_log_record(record)
-      runtime.emit(
-        ObservationRecord(
-          id=str(uuid.uuid4()),
-          timestamp=datetime.fromtimestamp(record.created, timezone.utc),
-          kind="log",
-          event_name=None,
-          severity_number=adapted.severity_number,
-          severity_text=adapted.severity_text,
-          body=adapted.body,
-          trace_id=adapted.trace_id,
-          span_id=adapted.span_id,
-          attributes=adapted.attributes,
-        )
-      )
+      runtime.emit(ObservationRecord.model_validate(log_fields(record, tz=timezone.utc)))
     except Exception:
       runtime.dropped += 1
       runtime.error = "Application log could not be adapted"

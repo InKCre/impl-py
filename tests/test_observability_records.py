@@ -298,11 +298,9 @@ def test_route_refuses_stale_backend_and_hides_invalid_body(async_runner):
   async_runner.run(core.aclose())
 
 
-def test_failed_metadata_and_malformed_logging_keep_business_semantics(
-  async_runner, monkeypatch
-):
+def test_logging_preserves_extras_and_drops_malformed_records(async_runner, monkeypatch):
   import logging
-  from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND
+  from inkcre_core.libs.obsrv.log_record import adapt_log_record, logging_scope
   from inkcre_core.libs.obsrv.runtime import ObservationLogHandler
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
@@ -318,23 +316,31 @@ def test_failed_metadata_and_malformed_logging_keep_business_semantics(
       with pytest.raises(RuntimeError, match="business error"):
         with operation("test.operation"):
           raise RuntimeError("business error")
-      token = ENABLE_LOG_BACKEND.set(True)
-      try:
-        ObservationLogHandler().emit(
-          logging.LogRecord("inkcre", 20, "", 1, "%d", ("invalid",), None)
-        )
-        ObservationLogHandler().emit(
-          logging.LogRecord("inkcre", 20, "", 1, "x" * 8193, (), None)
-        )
+      with logging_scope("trace", enable_backend=True):
+        handler = ObservationLogHandler()
+        valid = logging.LogRecord("inkcre", 40, "", 1, "job %d", (12,), None)
+        valid.created = NOW.timestamp()
+        valid.job_id = 12
+        valid._private = "hidden"
+        logging.Formatter("%(asctime)s %(message)s").format(valid)
+        handler.emit(valid)
+        handler.emit(logging.LogRecord("inkcre", 20, "", 1, "%d", ("invalid",), None))
+        handler.emit(logging.LogRecord("inkcre", 20, "", 1, "x" * 8193, (), None))
         nested = logging.LogRecord("inkcre", 20, "", 1, "fixed", (), None)
-        nested.extra_payload = {"unexpected": "nested"}
-        ObservationLogHandler().emit(nested)
-      finally:
-        ENABLE_LOG_BACKEND.reset(token)
+        payload = {"unexpected": "nested"}
+        nested.extra_payload = payload
+        handler.emit(nested)
+        legacy = adapt_log_record(nested)
+        assert legacy.attributes == {"extra_payload": payload}
+        assert legacy.timestamp == datetime.fromtimestamp(nested.created)
     await core.aclose()
     records = backend.write.call_args.args[0]
-    assert len(records) == 2
+    assert len(records) == 3
     assert all(record.severity_number == 17 for record in records)
+    log = records[-1]
+    assert log.kind == "log" and log.body == "job 12"
+    assert log.trace_id == "trace" and log.timestamp == NOW
+    assert log.attributes == {"job_id": 12, "inkcre.peer.id": "peer"}
     assert runtime.dropped == 3
 
   async_runner.run(scenario())
