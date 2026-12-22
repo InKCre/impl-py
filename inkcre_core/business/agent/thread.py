@@ -111,6 +111,7 @@ class Thread:
     self._steering_queue: deque[UserMessage] = deque()
     self._follow_up_queue: deque[UserMessage] = deque()
     self.current_turn: asyncio.Task[TurnTermination] | None = None
+    self._accepting_abort = False
     self._state_op_active = False
     self._turn_index = 0
     self._model_calls = 0
@@ -176,9 +177,16 @@ class Thread:
     self._follow_up_queue.append(message)
 
   def abort(self) -> bool:
-    if self.current_turn is not None and not self.current_turn.done():
-      return self.current_turn.cancel()
-    return False
+    """Stop a running turn. Its outcome is final before agent_end is delivered."""
+    return (
+      self._accepting_abort and self.current_turn is not None and self.current_turn.cancel()
+    )
+
+  def _check_abort(self) -> None:
+    # A synchronous callback can request cancellation without yielding to asyncio.
+    task = asyncio.current_task()
+    if self._accepting_abort and task is not None and task.cancelling():
+      raise asyncio.CancelledError
 
   def get_branch(self) -> tuple[SessionEntry, ...]:
     return get_branch(self._state.entries, self._state.leaf_id)
@@ -364,6 +372,7 @@ class Thread:
       if model_call_limit < 1:
         raise ValueError("Turn model-call limit must be positive")
       limit = min(limit, model_call_limit)
+    self._accepting_abort = True
     self.current_turn = asyncio.create_task(
       self._run_turn(input, limit, on_step_committed),
       name=f"agent-thread-{self.id}",
@@ -393,6 +402,8 @@ class Thread:
         logger.warning("Agent listeners must be synchronous. Use queue.put_nowait.")
       except (Exception, asyncio.CancelledError):
         logger.exception("Agent event listener failed", extra={"event": event.type})
+
+    self._check_abort()
 
   def _can_use_output_reader(self) -> bool:
     if self._state.tool_choice == "none":
@@ -566,6 +577,7 @@ class Thread:
       )
 
       def finish(outcome: str, **details: object) -> None:
+        self._accepting_abort = False
         observation.set_attribute("inkcre.agent.outcome", outcome)
         self._emit(
           AgentEndEvent,
@@ -708,6 +720,7 @@ class Thread:
     self._state = await self._persistence.append(self.id, messages, tool_outputs=outputs)
     if on_step_committed is not None:
       on_step_committed(assistant, executions)
+      self._check_abort()
     self._emit(
       TurnEndEvent,
       thread_id=self.id,

@@ -662,6 +662,69 @@ def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch, asyn
   async_runner.run(scenario())
 
 
+@pytest.mark.parametrize(
+  ("at", "stored", "outcome"),
+  [
+    ("agent_start", ["system", "user"], "cancelled"),
+    ("message_end", ["system", "user"], "cancelled"),
+    ("turn_end", ["system", "user", "assistant"], "cancelled"),
+    ("agent_end", ["system", "user", "assistant"], "completed"),
+  ],
+)
+def test_abort_during_synchronous_delivery(monkeypatch, async_runner, at, stored, outcome):
+  attempts = []
+  endings = []
+
+  class Stop(AgentExtension):
+    def on_event(self, thread: Thread, event: AgentEvent) -> None:
+      if event.type == at:
+        attempts.append(thread.abort())
+      if event.type == "agent_end":
+        endings.append(event.termination)
+
+  chat = AsyncMock(return_value=AssistantMessage(content="done"))
+  monkeypatch.setattr(AIManager, "chat", chat)
+
+  async def scenario():
+    thread = await _make_thread((), runtime=AgentRuntimeConfig(extensions=(Stop(),)))
+    task = thread.start_turn(_user("run"))
+    if outcome == "cancelled":
+      with pytest.raises(asyncio.CancelledError):
+        await task
+    else:
+      assert await task == TurnTermination.COMPLETED
+    assert attempts == [outcome == "cancelled"]
+    assert endings == [outcome]
+    assert [message.type for message in thread.messages] == stored
+    assert chat.await_count == (0 if at == "agent_start" else 1)
+
+  async_runner.run(scenario())
+
+
+@pytest.mark.parametrize("subscribed", [False, True])
+def test_committed_step_can_stop_follow_up_without_an_observer(
+  monkeypatch, async_runner, subscribed
+):
+  chat = AsyncMock(return_value=AssistantMessage(content="done"))
+  monkeypatch.setattr(AIManager, "chat", chat)
+
+  async def scenario():
+    thread = await _make_thread(())
+    if subscribed:
+      thread.subscribe(lambda event: None)
+    thread.follow_up(_user("next"))
+
+    def stop(message, executions):
+      assert thread.abort()
+
+    with pytest.raises(asyncio.CancelledError):
+      await thread.start_turn(_user("run"), on_step_committed=stop)
+    chat.assert_awaited_once()
+    assert [message.type for message in thread.messages] == ["system", "user", "assistant"]
+
+  async_runner.run(scenario())
+
+
 def test_json_resolver_head_truncation():
   wrapped = {
     "results": [
