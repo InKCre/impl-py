@@ -22,7 +22,7 @@ accounting = "extensions.accounting:Extension"
 name = "inkcre/accounting"
 nickname = "Accounting"
 host-sdk = "core-py"
-host-sdk-version = ">=0.3.21 <0.4.0"
+host-sdk-version = ">=0.3.20 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.accounting"]

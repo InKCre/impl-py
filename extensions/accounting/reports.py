@@ -7,7 +7,7 @@ from .catalog import BookContext, load_book
 from .domain import exact, fail, period_bounds, signed
 from .graph import Data, Graph, require_node, row_id, view
 from .ledger import Balance, Entry, add_party_totals, balances, entries, headers
-from .monthly import SUMMARY, cash_legs, covered_periods, flows_current, is_transfer
+from .monthly import SUMMARY, DateRange, cash_legs, is_transfer, period_coverage
 
 
 def window(book: Data, key: str) -> tuple[str, str]:
@@ -86,16 +86,6 @@ def party_accounts(definition: Data, accounts: dict[int, Data]) -> set[int]:
   }
 
 
-def cash_periods(context: BookContext, span: tuple[str, str], cash_ids: set[int]):
-  periods = covered_periods(context.periods, *span)
-  if periods is None:
-    return None
-  periods = [period for period in periods if period["end"] >= span[0]]
-  if any(not flows_current(period[SUMMARY], cash_ids) for period in periods):
-    return None
-  return periods
-
-
 type FlowDetail = tuple[Data, Data, list[int], str | None, Fraction]
 
 
@@ -125,13 +115,16 @@ async def collect_details(
   codes = {code for row in definition["rows"] for code in row["cash_flows"]}
   details = {span: ReportDetails() for span in spans}
   history: list[Entry] = []
-  cash_fallback = set()
+  cash_fallback: dict[DateRange, list[DateRange]] = {}
   if definition["kind"] == "cash-flow" and cash_ids:
     for span, data in details.items():
-      periods = None if trace else cash_periods(context, span, cash_ids)
-      if periods is None:
-        cash_fallback.add(span)
-        continue
+      periods, raw = (
+        ([], [span])
+        if trace
+        else period_coverage(context.periods, *span, cash_ids=cash_ids)
+      )
+      if raw:
+        cash_fallback[span] = raw
       for period in periods:
         for identity, override, value, count in period[SUMMARY].get("flows", []):
           code = override or (
@@ -149,8 +142,10 @@ async def collect_details(
   docs = await headers(
     graph,
     context.settings["id"],
-    start=None if needs_opening else min(start for start, _ in cash_fallback),
     end=max(end for _, end in spans),
+    ranges=None
+    if needs_opening
+    else {item for raw in cash_fallback.values() for item in raw},
   )
   async for doc, lines, evidence in entries(
     graph, docs, evidence=trace, dimensions=needs_opening
@@ -163,7 +158,7 @@ async def collect_details(
         continue
       if party_ids:
         add_party_totals(data.parties, lines, party_ids)
-      if (start, end) in cash_fallback and day >= start:
+      if any(first <= day <= last for first, last in cash_fallback.get((start, end), ())):
         for code, line, value in cash_contributions(
           lines, accounts, transfer=is_transfer(doc)
         ):

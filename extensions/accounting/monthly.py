@@ -1,11 +1,9 @@
 """Rebuildable whole-month summaries derived from posted vouchers."""
 
-from calendar import monthrange
 from collections import defaultdict
-from datetime import date
 from fractions import Fraction
 
-from .domain import exact, signed
+from .domain import exact, period_bounds, period_for, signed
 from .graph import Data, Graph, view
 
 SUMMARY = "monthly_summary_v1"
@@ -134,18 +132,48 @@ def closed_through(periods: dict[str, Data]) -> str:
   return max((key for key, period in periods.items() if period["closed"]), default="")
 
 
-def covered_periods(
-  periods: dict[str, Data], start: str | None, end: str | None
-) -> list[Data] | None:
-  if start is not None and date.fromisoformat(start).day != 1:
-    return None
-  if end is not None:
-    final = date.fromisoformat(end)
-    if final.day != monthrange(final.year, final.month)[1]:
-      return None
-  selected = [
-    period for period in periods.values() if end is None or period["start"] <= end
-  ]
-  if any(SUMMARY not in period for period in selected):
-    return None
-  return selected
+type DateRange = tuple[str, str]
+
+
+def period_coverage(
+  periods: dict[str, Data],
+  start: str | None,
+  end: str | None,
+  *,
+  include_opening: bool = False,
+  cash_ids: set[int] | None = None,
+) -> tuple[list[Data], list[DateRange]]:
+  """Use whole, valid summaries and scan only the remaining inclusive ranges."""
+  lower = None if include_opening else start
+  raw = {}
+
+  def clipped(first: str, last: str) -> DateRange:
+    return (
+      max(first, lower) if lower is not None else first,
+      min(last, end) if end is not None else last,
+    )
+
+  for day, opening_boundary in ((start, True), (end, False)):
+    if day is None:
+      continue
+    key = period_for(day)
+    first, last = (item.isoformat() for item in period_bounds(key))
+    if day != (first if opening_boundary else last):
+      raw[key] = clipped(first, last)
+
+  # Posting and import create a period document for every active month.
+  cached = []
+  for key, period in periods.items():
+    first, last = period["start"], period["end"]
+    if (
+      key in raw
+      or (lower is not None and last < lower)
+      or (end is not None and first > end)
+    ):
+      continue
+    summary = period.get(SUMMARY)
+    if summary is None or (cash_ids is not None and not flows_current(summary, cash_ids)):
+      raw[key] = clipped(first, last)
+    else:
+      cached.append(period)
+  return cached, sorted(raw.values())

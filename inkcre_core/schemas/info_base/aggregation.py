@@ -41,6 +41,8 @@ class RelationAggregateQuery:
   """Count joined rows and optionally sum one exact numeric field.
 
   Joins are inner joins, with one row per matching combination of edges.
+  Every filter must match. When filter_groups are supplied, all filters in at
+  least one group must also match.
   Group keys follow group_by order. Matched rows must all carry a valid sum field
   when requested. Decimal and numerator/positive-denominator forms are accepted.
   """
@@ -50,6 +52,7 @@ class RelationAggregateQuery:
   filters: tuple[AggregateFilter, ...] = ()
   group_by: tuple[AggregateField, ...] = ()
   sum_field: AggregateField | None = None
+  filter_groups: tuple[tuple[AggregateFilter, ...], ...] = ()
 
   def __post_init__(self) -> None:
     aliases = {"root"}
@@ -61,7 +64,10 @@ class RelationAggregateQuery:
       if edge.direction not in ("out", "in"):
         raise ValueError("edge direction must be out or in")
       aliases.add(edge.name)
-    fields = (*self.group_by, *(item.field for item in self.filters))
+    if any(not group for group in self.filter_groups):
+      raise ValueError("aggregate filter groups must not be empty")
+    conditions = (*self.filters, *(item for group in self.filter_groups for item in group))
+    fields = (*self.group_by, *(item.field for item in conditions))
     if self.sum_field is not None:
       if self.sum_field.key is None:
         raise ValueError("sum_field must select an inline JSON field")
@@ -71,7 +77,7 @@ class RelationAggregateQuery:
     }
     if used_aliases - aliases:
       raise ValueError("unknown block alias")
-    for item in self.filters:
+    for item in conditions:
       expected = int if item.field.key is None else str
       if type(item.value) is not expected or item.operator not in ("eq", "lte", "gte"):
         raise ValueError("invalid comparison for aggregate field")

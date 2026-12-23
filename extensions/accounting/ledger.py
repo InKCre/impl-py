@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -9,10 +10,10 @@ from inkcre_core.schemas.info_base.aggregation import (
   RelationAggregateQuery,
 )
 
-from .catalog import list_accounts
+from .catalog import list_accounts, load_book
 from .domain import exact, fail, signed
 from .graph import Data, Graph, batches, edge, resolver, view
-from .monthly import SUMMARY, covered_periods, period_documents
+from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
 
 @dataclass
@@ -45,14 +46,11 @@ EDGES = (
 )
 
 
-def posted_filters(book: int, end: str | None) -> tuple[AggregateFilter, ...]:
-  fields = (
+def posted_filters(book: int) -> tuple[AggregateFilter, ...]:
+  return (
     AggregateFilter(AggregateField("book"), "eq", book),
     AggregateFilter(AggregateField("transaction", "state"), "eq", "posted"),
   )
-  if end is not None:
-    fields += (AggregateFilter(AggregateField("transaction", "date"), "lte", end),)
-  return fields
 
 
 async def account_activity(graph: Graph, book: int, account: int) -> bool:
@@ -61,7 +59,7 @@ async def account_activity(graph: Graph, book: int, account: int) -> bool:
       edges=EDGES,
       resolvers=(("root", resolver("posting")),),
       filters=(
-        *posted_filters(book, None),
+        *posted_filters(book),
         AggregateFilter(AggregateField("account"), "eq", account),
       ),
     )
@@ -97,15 +95,22 @@ async def balances(  # noqa: PLR0913
   amount: str = "base_value",
   periods: dict[str, Data] | None = None,
 ) -> defaultdict[int, Balance]:
-  monthly = covered_periods(
-    await period_documents(graph, book) if periods is None else periods, start, end
+  cached, raw = period_coverage(
+    await period_documents(graph, book) if periods is None else periods,
+    start,
+    end,
+    include_opening=True,
   )
-  if monthly is not None:
-    return monthly_balances(monthly, start, amount)
+  result = monthly_balances(cached, start, amount)
+  if not raw:
+    return result
+
+  day = AggregateField("transaction", "date")
   fields = (AggregateField("account"), AggregateField(key="side"))
   if start is not None:
+    fields += (day,)
+  if amount == "base_value":
     fields += (
-      AggregateField("transaction", "date"),
       AggregateField("transaction", "kind"),
       AggregateField("transaction", "original_kind"),
     )
@@ -113,41 +118,46 @@ async def balances(  # noqa: PLR0913
     RelationAggregateQuery(
       edges=EDGES,
       resolvers=(("root", resolver("posting")),),
-      filters=posted_filters(book, end),
+      filters=posted_filters(book),
+      filter_groups=tuple(
+        (AggregateFilter(day, "gte", first), AggregateFilter(day, "lte", last))
+        for first, last in raw
+      ),
       group_by=fields,
       sum_field=AggregateField(key=amount),
     )
   )
-  result: defaultdict[int, Balance] = defaultdict(Balance)
   for row in rows:
     account, side, *metadata = row.key
     total = row.total
     assert isinstance(account, int) and total is not None
     target = result[account]
-    amount_signed = total if side == "debit" else -total
-    day = metadata[0] if metadata else None
-    if isinstance(day, str) and start is not None and day < start:
-      target.opening += amount_signed
+    if start is not None:
+      posting_day, *metadata = metadata
+      assert isinstance(posting_day, str)
+      if posting_day < start:
+        target.opening += total if side == "debit" else -total
+        continue
+    if side == "debit":
+      target.debit += total
+      if amount == "base_value" and "profit_transfer" not in metadata:
+        target.income_debit += total
     else:
-      if side == "debit":
-        target.debit += total
-      else:
-        target.credit += total
-      if "profit_transfer" not in metadata[1:]:
-        if side == "debit":
-          target.income_debit += total
-        else:
-          target.income_credit += total
+      target.credit += total
+      if amount == "base_value" and "profit_transfer" not in metadata:
+        target.income_credit += total
   return result
 
 
 async def trial_balance(
   graph: Graph, book: int, start: str | None, end: str | None, *, quantity: bool = True
 ) -> Data:
-  accounts = await list_accounts(graph, book)
-  values = await balances(graph, book, start, end)
+  context = await load_book(graph, book)
+  values = await balances(graph, book, start, end, periods=context.periods)
   quantities = (
-    await balances(graph, book, start, end, amount="quantity") if quantity else None
+    await balances(graph, book, start, end, amount="quantity", periods=context.periods)
+    if quantity
+    else None
   )
   totals = Balance()
   for value in values.values():
@@ -160,21 +170,28 @@ async def trial_balance(
       **values[account["id"]].json(),
       **({"quantity": quantities[account["id"]].json()} if quantities is not None else {}),
     }
-    for account in accounts
+    for account in context.accounts.values()
   ]
   return {"rows": rows, "total": totals.json()}
 
 
-async def headers(
+async def headers(  # noqa: PLR0913
   graph: Graph,
   book: int,
   *,
   start: str | None = None,
   end: str | None = None,
   state: str | None = "posted",
+  ranges: Collection[DateRange] | None = None,
 ) -> list[Data]:
+  rows = await graph.uow.blocks.get_incoming_blocks(
+    book,
+    edge("book"),
+    resolvers=(resolver("transaction"),),
+    json_ranges=("date", ranges) if ranges is not None else None,
+  )
   result = []
-  for row in await graph.children(book, "transaction"):
+  for row in rows:
     doc = view(row)
     if (
       (state is None or doc["state"] == state)

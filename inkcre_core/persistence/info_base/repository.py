@@ -604,8 +604,12 @@ class BlockRepository(Repository):
     content: str,
     *,
     resolvers: typing.Collection[str],
+    json_ranges: tuple[str, typing.Collection[tuple[str, str]]] | None = None,
   ) -> tuple[BlockModel, ...]:
-    """Read source Blocks of a named edge to one target, limited by resolver."""
+    """Read source Blocks of a named edge to one target, limited by resolver.
+
+    If specified, the inline JSON text field must match at least one inclusive range.
+    """
     statement = (
       sqlmodel.select(BlockModel)
       .join(RelationModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
@@ -616,6 +620,16 @@ class BlockRepository(Repository):
       )
       .order_by(sqlmodel.col(BlockModel.id))
     )
+    if json_ranges is not None:
+      field, ranges = json_ranges
+      if not ranges:
+        return ()
+      value = _inline_json_text(resolvers, field).collate("C")
+      statement = statement.where(
+        sqlalchemy.or_(
+          *(sqlalchemy.and_(value >= first, value <= last) for first, last in ranges)
+        )
+      )
     return tuple(await self._session.scalars(statement))
 
   async def get_with_outgoing(

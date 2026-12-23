@@ -8,6 +8,7 @@ from sqlmodel import col
 
 from inkcre_core.schemas.info_base.aggregation import (
   AggregateField,
+  AggregateFilter,
   RelationAggregate,
   RelationAggregateQuery,
 )
@@ -53,15 +54,27 @@ def _matched_rows(query: RelationAggregateQuery):
 
   for name, resolver in query.resolvers:
     statement = statement.where(col(blocks[name].resolver) == resolver)
-  for condition in query.filters:
+
+  def predicate(condition: AggregateFilter):
     column = field(condition.field)
     match condition.operator:
       case "eq":
-        statement = statement.where(column == condition.value)
+        return column == condition.value
       case "gte":
-        statement = statement.where(column >= condition.value)
+        return column >= condition.value
       case "lte":
-        statement = statement.where(column <= condition.value)
+        return column <= condition.value
+
+  statement = statement.where(*(predicate(condition) for condition in query.filters))
+  if query.filter_groups:
+    statement = statement.where(
+      sa.or_(
+        *(
+          sa.and_(*(predicate(condition) for condition in group))
+          for group in query.filter_groups
+        )
+      )
+    )
 
   key = sa.type_coerce(
     sa.func.jsonb_build_array(*(field(selector) for selector in query.group_by)), JSONB
