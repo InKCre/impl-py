@@ -28,11 +28,16 @@
 ```text
 POST /accounting/imports/gnucash?name=示例&base_currency=CURRENCY:CNY
 POST /accounting/imports/gnucash/{id}/commit
+POST /accounting/imports/gnucash/{id}/retry
 GET  /accounting/imports/gnucash/{id}
 GET  /accounting/imports/gnucash/{id}/source
 ```
 
-`book_id` 可指定已有账簿。预览返回科目、期间、币种、未导入内容和问题。对需要换算的凭证，在提交 JSON 中传 `{"rates":{"交易GUID":"7.125"}}`。汇率始终表示一单位交易币种对应的本位币金额。新账簿缺少可判断的本位币时，重新上传并指定 `base_currency`。提交在一个事务内完成，重复的原始凭证跳过，发生变化的已记账 GUID 报告冲突。
+上传和提交均返回 `202 Accepted`。按 `Location` 和 `Retry-After` 查询同一导入回执，读取 `id`、`phase`、`job_id`、`status` 和 `issues`。预览任务为 `finished` 时可读科目、期间、币种、未导入内容和问题，也可发出提交请求。提交任务为 `finished` 时可读 `book_id` 和导入计数。
+
+`book_id` 可指定已有账簿。对需要换算的凭证，在提交 JSON 中传 `{"rates":{"交易GUID":"7.125"}}`。汇率始终表示一单位交易币种对应的本位币金额。新账簿缺少可判断的本位币时，重新上传并指定 `base_currency`。后台提交在一个事务中完成，跳过已经导入的相同凭证，报告已记账 GUID 内容冲突。
+
+上传重发时复用 `Idempotency-Key`。重复的提交请求复用当前任务。同一个回执可在任务失败、取消、超时或执行进程中断后调用 `/retry`，继续当前阶段。提交重试可在请求体中提供修正后的 `rates`。待执行任务由 Core 在启动后继续发现。校验失败的原因见 `issues`，后台运行异常可用 `job_id` 查询 Core Job 记录。
 
 原始文件默认以资料块保留，导入凭证可以回查原件。上传时传 `retain_source=false` 可在提交后删除该上传文件。发票、计划交易和预算只统计，账务凭证照常导入。作废凭证留痕并排除出账表，模板交易只统计，GnuCash 结账凭证计入资产负债表并排除出利润表。
 
@@ -47,6 +52,7 @@ GET  /accounting/imports/gnucash/{id}/source
 | `/books/{book}/transactions` | 草拟、读取和筛选凭证，`PUT`、`DELETE` 修改或删除草稿 |
 | `…/transactions/{tx}/validation`、`/post`、`/reverse` | 校验、记账和红字冲销。冲销请求包含日期与理由 |
 | `…/transactions/{tx}/postings/{posting}/reconciliation` | 追加对账状态和对账日期，保留理由与可选原始资料 |
+| `…/transactions/{tx}/postings/{posting}/cash-flow` | `POST` 追加或更正已记账分录的现金流分类。请求包含 `cash_flow`、`reason` 和可选 `actor`。传 `cash_flow: null` 清除指定分类 |
 | `…/transactions/{tx}/evidence` | 以 `block_id` 关联已有资料，`DELETE /evidence/{block}` 解除关联 |
 | `/books/{book}/settlements` | 指定收款分录、往来分录和金额进行核销，`POST /{id}/revoke` 按理由撤销 |
 | `/books/{book}/periods/{YYYY-MM}` | 读期间状态。`POST /profit-transfer` 生成结转草稿，审核后记账。`POST /close`、`/reopen` 结账或按理由反结账 |
@@ -56,10 +62,12 @@ GET  /accounting/imports/gnucash/{id}/source
 | `/books/{book}/reports/{definition}` | `?period=2026-12&format=json` 预览，期间也可为会计年度 `2026` |
 | `…/reports/{definition}/issue`、`…/issued-reports/{id}` | 检查通过后定稿，按原定义版本和数据取回。导出支持 `json`、`csv`、`xlsx` |
 
-草稿请求的 `lines` 至少包含 `account_id`、`side`（`debit` 或 `credit`）、`value`。同币种、同计量单位时其他金额由扩展填充。金额以字符串传递，例如 `"123.45"` 或 `"1/3"`。外币和证券须按校验提供计量数量、本位币转换条件及可选的指定差额行。辅助核算用 `dimensions` 中的角色与块 ID 表示。负金额保留原借贷方向。导出保留精确文本，XLSX 金额单元格类型是文本。
+草稿请求的 `lines` 至少包含 `account_id`、`side`（`debit` 或 `credit`）、`value`。同币种、同计量单位时其他金额由扩展填充。金额以字符串传递，例如 `"123.45"` 或 `"1/3"`。外币和证券须按校验提供计量数量、本位币转换条件及可选的指定差额行。辅助核算用 `dimensions` 中的角色与块 ID 表示。负金额保留原借贷方向。CSV 带 UTF-8 BOM。XLSX 将 Excel 精度范围内的金额保存为可求和的数值。超出 15 位有效数字、Excel 数值范围或无法用有限小数表达的金额以黄色标记的精确文本保存，位置列在「精度说明」工作表。
 
-用 `trace=true` 展开报表行的凭证、分录、带符号贡献及原始凭证块 ID。定稿保留主列和比较列的溯源。未归类现金流仍可预览，修正定义、科目默认分类或冲销重记后再定稿。结账会锁定截至该月的账务日期，须从最近的已结期间开始反结账。整月余额和常规现金流预览可使用月度派生汇总，明细追溯直接读取凭证。部分月份以及缺少汇总的历史期间从原始凭证推导。
+现金行可分别填写 `cash_flow`。报表以这些行的本位币带符号金额归类。例如分别记现金借方 100 和现金贷方 1，就可以分别列示收款和手续费。如凭证只记一条净收款 99 的现金行，报表按 99 归类。未指定的现金行继续根据对方分录或科目默认值推导，无法明确分配的余额计入未归类。科目一旦有已记账分录，`PATCH` 修改 `cash` 返回 `409`，包括冲销后余额为零的科目。
+
+用 `trace=true` 展开报表行的凭证、分录、带符号贡献及原始凭证块 ID。定稿保存主列和比较列的金额与溯源。已结账期间允许补充或更正现金流分类，历史保留原分类、新分类、理由、所填操作人和时间，可重新预览或另行定稿。结账仍锁定截至该月的账务日期，须从最近的已结期间开始反结账。整月余额和常规现金流预览可使用月度派生汇总。追溯、部分月份、缺少汇总及现金标记不匹配的期间按需从凭证计算。用 `rebuild-summary` 重建旧现金流汇总。
 
 ## 已知限制
 
-Peer 权限覆盖整个部署，账簿之间没有访问隔离。制单、审核和操作人字段由调用方填写，没有可信身份或岗位分离。扩展 API 通过冲销更正已记账凭证，通用资料接口可绕过这些语义。当前实现未做防篡改和电子档案接口，未宣称符合财会〔2024〕12 号。结转有外币计量数量的损益科目时，先手工编制并校验结转凭证。现金与非现金多方向交错的凭证需人工拆分以明确现金流分类。
+Peer 权限覆盖整个部署，账簿之间没有访问隔离。制单、审核和操作人字段由调用方填写，没有可信身份或岗位分离。扩展 API 通过冲销更正已记账金额，通用资料接口可绕过账务语义。当前实现未做防篡改和电子档案接口，未宣称符合财会〔2024〕12 号。结转有外币计量数量的损益科目时，先手工编制并校验结转凭证。

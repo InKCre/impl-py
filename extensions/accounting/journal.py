@@ -4,6 +4,7 @@ from fractions import Fraction
 from .catalog import get_book, list_accounts
 from .domain import (
   Action,
+  CashClassification,
   Reverse,
   Reconciliation,
   Transfer,
@@ -19,7 +20,7 @@ from .domain import (
 from .graph import row_id, Data, Graph, content, edge, view
 
 
-from .monthly import SUMMARY, Monthly, closed_through, period_documents
+from .monthly import SUMMARY, Monthly, closed_through, flows_current, period_documents
 
 
 def new_period(key: str) -> Data:
@@ -31,7 +32,7 @@ def new_period(key: str) -> Data:
     "closed": False,
     "sequences": {},
     "history": [],
-    SUMMARY: {},
+    SUMMARY: Monthly({}).dump(),
   }
 
 
@@ -383,6 +384,44 @@ async def reconcile(
     },
   )
   return {"posting_id": posting, "state": record.state, "date": when, "history": history}
+
+
+async def classify_cash(
+  graph: Graph, book: int, tx: int, posting: int, record: CashClassification
+) -> Data:
+  doc = await transaction(graph, book, tx)
+  if doc["state"] != "posted":
+    fail("transaction", "only posted vouchers can be reclassified", 409)
+  line = next((line for line in doc["lines"] if line["id"] == posting), None)
+  if line is None:
+    fail("posting", "not found in this voucher", 404, id=posting)
+  previous = line.get("cash_flow")
+  history = line.get("cash_flow_history", [])
+  if previous != record.cash_flow:
+    row = await graph.block(posting, "posting")
+    history = [
+      *history,
+      {
+        **record.model_dump(),
+        "previous": previous,
+        "at": datetime.now(UTC).isoformat(),
+      },
+    ]
+    await graph.write(
+      row, {**content(row), "cash_flow": record.cash_flow, "cash_flow_history": history}
+    )
+    period = (await period_documents(graph, book))[period_for(doc["date"])]
+    cash = {
+      account["id"] for account in await list_accounts(graph, book) if account["cash"]
+    }
+    if SUMMARY in period and flows_current(period[SUMMARY], cash):
+      summary = Monthly(period[SUMMARY])
+      summary.adjust_flows(doc, doc["lines"], cash, -1)
+      line["cash_flow"] = record.cash_flow
+      summary.adjust_flows(doc, doc["lines"], cash, 1)
+      period[SUMMARY] = summary.dump()
+      await save_period(graph, book, period)
+  return {"posting_id": posting, "cash_flow": record.cash_flow, "history": history}
 
 
 async def attach_evidence(

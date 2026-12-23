@@ -27,3 +27,12 @@ class Extension(
   @classmethod
   def _init_resolvers(cls):
     from . import resolver  # noqa: F401
+
+  @classmethod
+  async def on_start_async(cls, app):
+    from inkcre_core.business.job import JobManager
+
+    from . import import_jobs  # noqa: F401
+
+    await super().on_start_async(app)
+    await JobManager.sync_job_types()

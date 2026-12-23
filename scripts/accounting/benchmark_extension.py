@@ -89,8 +89,8 @@ async def measure(raw: bytes, expected: Fraction, postings: int) -> dict:
   url = make_url(os.environ["DATABASE_URL"])
   if url.host not in {"localhost", "127.0.0.1", "::1"} or not (
     url.database or ""
-  ).startswith("inkcre_stage2_bench"):
-    raise ValueError("use a dedicated loopback database named inkcre_stage2_bench*")
+  ).startswith(("inkcre_stage2_bench", "inkcre_stage3_bench")):
+    raise ValueError("use a dedicated loopback accounting benchmark database")
   engine = create_async_engine(url, pool_size=1, max_overflow=0, hide_parameters=True)
   core = Core(engine)
   try:
@@ -99,7 +99,11 @@ async def measure(raw: bytes, expected: Fraction, postings: int) -> dict:
     with core.bind():
       started = perf_counter()
       async with graph_uow() as uow:
-        preview = await gnucash.create_preview(Graph(uow), raw, gnucash.ImportOptions())
+        identity = await gnucash.stage_source(Graph(uow), raw, gnucash.ImportOptions())
+      staging_time = perf_counter() - started
+      started = perf_counter()
+      async with graph_uow() as uow:
+        preview = await gnucash.inspect_preview(Graph(uow), identity)
       preview_time = perf_counter() - started
       assert preview["can_commit"], preview["issues"][:4]
       started = perf_counter()
@@ -158,8 +162,9 @@ async def measure(raw: bytes, expected: Fraction, postings: int) -> dict:
       "compressed_bytes": len(raw),
       "database_growth_bytes": after["database_bytes"] - before["database_bytes"],
       "preview_seconds": round(preview_time, 3),
+      "upload_staging_seconds": round(staging_time, 3),
       "commit_seconds": round(commit_time, 3),
-      "import_seconds": round(preview_time + commit_time, 3),
+      "import_seconds": round(staging_time + preview_time + commit_time, 3),
       "import_peak_rss_bytes": rss_bytes,
       "query_seconds": {name: round(seconds, 3) for name, seconds in queries.items()},
     }

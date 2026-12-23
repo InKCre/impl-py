@@ -115,10 +115,12 @@ async def patch_account(graph: Graph, book: int, identity: int, body: AccountPat
         for item in error.errors()
       ),
     ) from error
-  if merged.category != before["category"] and await account_activity(
-    graph, book, identity
-  ):
-    fail("category", "account has posted activity", 409)
+  changed_role = next(
+    (field for field in ("category", "cash") if getattr(merged, field) != before[field]),
+    None,
+  )
+  if changed_role and await account_activity(graph, book, identity):
+    fail(changed_role, "account has posted activity", 409)
   await graph.write(block, after)
   return next(row for row in await list_accounts(graph, book) if row["id"] == identity)
 

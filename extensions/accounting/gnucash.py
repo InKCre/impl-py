@@ -240,14 +240,7 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
   return overview, base, existing, rates
 
 
-async def create_preview(graph: Graph, raw: bytes, options: ImportOptions) -> Data:
-  import asyncio
-
-  parsed = await asyncio.to_thread(parse, raw)
-  overview, _, _, _ = await assess(graph, parsed, options)
-  # Reject invalid files before creating a large persistent upload.
-  if any(item["field"] == "file" for item in overview["issues"]):
-    raise Problem(422, *overview["issues"])
+async def stage_source(graph: Graph, raw: bytes, options: ImportOptions) -> int:
   source = await graph.add(
     "source_file",
     {
@@ -258,10 +251,27 @@ async def create_preview(graph: Graph, raw: bytes, options: ImportOptions) -> Da
     },
   )
   receipt = await graph.add(
-    "import", {"options": options.model_dump(), "preview": overview, "result": None}
+    "import", {"options": options.model_dump(), "preview": None, "result": None}
   )
   await graph.links([(row_id(receipt), row_id(source), "source_file")])
-  return {"id": row_id(receipt), "source_file_id": row_id(source), **overview}
+  return row_id(receipt)
+
+
+async def inspect_preview(graph: Graph, identity: int) -> Data:
+  import asyncio
+
+  receipt = await graph.block(identity, "import")
+  state = content(receipt)
+  source = await source_block(graph, identity)
+  parsed = await asyncio.to_thread(parse, await source_bytes(graph, source))
+  overview, _, _, _ = await assess(
+    graph, parsed, ImportOptions.model_validate(state["options"])
+  )
+  if any(item["field"] == "file" for item in overview["issues"]):
+    raise Problem(422, *overview["issues"])
+  preview = {"source_file_id": row_id(source), **overview}
+  await graph.write(receipt, {**state, "preview": preview})
+  return {"id": identity, **preview}
 
 
 async def source_block(graph: Graph, job: int):

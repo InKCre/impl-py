@@ -343,15 +343,16 @@ def _has_active_outgoing_prefix(
 
 class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
-    """Insert producer fields and load database identities in one flush."""
-    blocks = tuple(
-      BlockModel.model_validate(form.model_dump(include=set(BlockForm.model_fields)))
-      for form in forms
+    """Bulk insert producer fields and return persistent Blocks in input order."""
+    fields = set(BlockForm.model_fields)
+    values = [form.model_dump(include=fields) for form in forms]
+    if not values:
+      return ()
+    await self._session.flush()
+    statement = sqlalchemy.insert(BlockModel).returning(
+      BlockModel, sort_by_parameter_order=True
     )
-    if blocks:
-      self._session.add_all(blocks)
-      await self._session.flush()
-    return blocks
+    return tuple(await self._session.scalars(statement, values))
 
   async def get_many(
     self, block_ids: typing.Collection[BlockID], *, lock: bool = False
@@ -737,12 +738,16 @@ class RelationRepository(Repository):
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
-    """Insert directed relations without committing the surrounding operation."""
-    relations = tuple(RelationModel.model_validate(form) for form in forms)
-    if relations:
-      self._session.add_all(relations)
-      await self._session.flush()
-    return relations
+    """Bulk insert directed Relations and return them in input order."""
+    fields = set(RelationCreateForm.model_fields)
+    values = [form.model_dump(include=fields) for form in forms]
+    if not values:
+      return ()
+    await self._session.flush()
+    statement = sqlalchemy.insert(RelationModel).returning(
+      RelationModel, sort_by_parameter_order=True
+    )
+    return tuple(await self._session.scalars(statement, values))
 
   async def get_many(
     self, relation_ids: typing.Collection[RelationID]

@@ -81,6 +81,7 @@ class AccountPatch(Input):
   name: Name | None = None
   category: Category | None = None
   inactive: bool | None = None
+  cash: bool | None = None
   cash_flow: Code | None = None
 
 
@@ -142,6 +143,10 @@ class Reconciliation(Action):
   state: Literal["n", "c", "y"]
   date: date
   evidence_id: ID | None = None
+
+
+class CashClassification(Action):
+  cash_flow: Code | None
 
 
 class Settlement(Input):

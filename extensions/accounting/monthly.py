@@ -25,17 +25,48 @@ def is_transfer(doc: Data) -> bool:
 
 def cash_legs(lines: list[Data], cash_ids: set[int], *, transfer: bool):
   cash = [(line, signed(line)) for line in lines if line["account_id"] in cash_ids]
-  net = sum((value for _, value in cash), Fraction())
+  unspecified = []
+  explicit_net = Fraction()
+  for line, value in cash:
+    if not value:
+      continue
+    if code := line.get("cash_flow"):
+      explicit_net += value
+      yield line, value, None, code
+    else:
+      unspecified.append((line, value))
+  net = sum((value for _, value in unspecified), Fraction())
   if not net:
     return
   counterparts = [
-    (line, -signed(line)) for line in lines if line["account_id"] not in cash_ids
+    (line, -value)
+    for line in lines
+    if line["account_id"] not in cash_ids and (value := signed(line))
   ]
+  mixed = any(value * net < 0 for _, value in unspecified + counterparts)
+  if explicit_net and not transfer and not mixed and len(counterparts) == 1:
+    line, value = counterparts[0]
+    if abs(net) <= abs(value):
+      yield line, net, line["account_id"], line.get("cash_flow")
+      return
   # In a mixed-direction voucher there is no unambiguous counterpart allocation.
-  ambiguous = transfer or any(value * net < 0 for _, value in cash + counterparts)
-  for line, value in cash if ambiguous else counterparts:
+  ambiguous = transfer or explicit_net or mixed
+  for line, value in unspecified if ambiguous else counterparts:
     if value:
-      yield line, value, not ambiguous
+      yield (
+        line,
+        value,
+        None if ambiguous else line["account_id"],
+        (None if ambiguous else line.get("cash_flow")),
+      )
+
+
+def flows_current(saved: Data, cash_ids: set[int]) -> bool:
+  snapshot = saved.get("cash_accounts")
+  return not saved or (
+    snapshot is not None
+    and set(snapshot) == ({int(identity) for identity in saved["accounts"]} & cash_ids)
+  )
 
 
 class Monthly:
@@ -51,9 +82,13 @@ class Monthly:
       (identity, code): (Fraction(value), count)
       for identity, code, value, count in saved.get("flows", [])
     }
+    self.cash_accounts = saved.get("cash_accounts") if saved else []
 
   def add(self, doc: Data, lines: list[Data], cash_ids: set[int]) -> None:
     transfer = is_transfer(doc)
+    current = self.cash_accounts is not None and (
+      set(self.cash_accounts) == self.accounts.keys() & cash_ids
+    )
     for line in lines:
       totals = self.accounts[line["account_id"]]
       side = line["side"]
@@ -62,13 +97,24 @@ class Monthly:
       totals["quantity_" + side] += Fraction(line["quantity"])
       if not transfer:
         totals["income_" + side] += base
-    for line, value, classified in cash_legs(lines, cash_ids, transfer=transfer):
-      key = (line["account_id"], line.get("cash_flow")) if classified else (None, None)
+    self.cash_accounts = sorted(self.accounts.keys() & cash_ids) if current else None
+    if current:
+      self.adjust_flows(doc, lines, cash_ids, 1)
+
+  def adjust_flows(
+    self, doc: Data, lines: list[Data], cash_ids: set[int], sign: int
+  ) -> None:
+    for _, value, account, code in cash_legs(lines, cash_ids, transfer=is_transfer(doc)):
+      key = (account, code)
       amount, count = self.flows.get(key, (Fraction(), 0))
-      self.flows[key] = (amount + value, count + 1)
+      if count + sign:
+        self.flows[key] = (amount + sign * value, count + sign)
+      else:
+        del self.flows[key]
 
   def dump(self) -> Data:
     return {
+      "cash_accounts": self.cash_accounts,
       "accounts": {
         str(identity): {field: exact(value) for field, value in totals.items()}
         for identity, totals in self.accounts.items()

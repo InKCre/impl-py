@@ -12,6 +12,7 @@ from pathlib import Path
 import random
 import re
 import sys
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,6 +27,7 @@ PREFIX = "/accounting"
 class Peer:
   def __init__(self, origin: str):
     assert urlsplit(origin).hostname in {"127.0.0.1", "localhost", "::1"}
+    self.admission_seconds: list[float] = []
     self.client = httpx.Client(
       base_url=origin,
       trust_env=False,
@@ -52,13 +54,36 @@ class Peer:
   def post(self, path, data=None, **kwargs):
     return self.call("POST", path, json=data, **kwargs).json()
 
-  def upload(self, raw, name="GnuCash", **params):
-    return self.call(
-      "POST", "/imports/gnucash", content=raw, params={"name": name, **params}
-    ).json()
+  def submit(self, path, **kwargs):
+    started = monotonic()
+    response = self.call("POST", path, status=202, **kwargs)
+    result = response.json()
+    elapsed = monotonic() - started
+    assert response.headers["Location"] == f"{PREFIX}/imports/gnucash/{result['id']}"
+    assert result["job_id"] and elapsed < 10
+    self.admission_seconds.append(elapsed)
+    return result
 
-  def commit(self, preview, **kwargs):
-    return self.post(f"/imports/gnucash/{preview['id']}/commit", **kwargs)
+  def wait_import(self, accepted, *, status="finished"):
+    deadline = monotonic() + 90
+    while monotonic() < deadline:
+      state = self.get(f"/imports/gnucash/{accepted['id']}")
+      if state["status"] not in {"pending", "running"}:
+        assert state["phase"] == accepted["phase"] and state["status"] == status, state
+        return state
+      sleep(0.1)
+    raise AssertionError(f"import {accepted['id']} did not finish")
+
+  def upload(self, raw, name="GnuCash", *, status="finished", **params):
+    return self.wait_import(
+      self.submit("/imports/gnucash", content=raw, params={"name": name, **params}),
+      status=status,
+    )
+
+  def commit(self, preview, *, status="finished", **kwargs):
+    return self.wait_import(
+      self.submit(f"/imports/gnucash/{preview['id']}/commit", **kwargs), status=status
+    )
 
 
 def at(month, day):
@@ -197,6 +222,26 @@ def imported_checks(peer, book, evidence):
       "GET", f"{base}/issued-reports/{issued['id']}", params={"format": "xlsx"}
     )
     assert downloaded.content.startswith(b"PK")
+  history = next(
+    entry
+    for entry in peer.get(base + "/transactions")["rows"]
+    if entry["state"] == "posted"
+    and entry.get("external_guid")
+    and any(
+      posting["account_id"] == bank
+      for posting in peer.get(f"{base}/transactions/{entry['id']}")["lines"]
+    )
+  )
+  bank_line = next(
+    posting
+    for posting in peer.get(f"{base}/transactions/{history['id']}")["lines"]
+    if posting["account_id"] == bank
+  )
+  amended = peer.post(
+    f"{base}/transactions/{history['id']}/postings/{bank_line['id']}/cash-flow",
+    {"cash_flow": "financing", "reason": "补录导入账簿分类"},
+  )
+  assert amended["history"][0]["previous"] is None
   print("同一导入账簿续记、冲销、三表溯源、定稿及 XLSX 往返通过")
 
 
@@ -398,11 +443,12 @@ def annual_checks(peer, evidence):
     issued_path = f"{base}/issued-reports/{issued['id']}"
     assert peer.get(issued_path)["rows"] == preview["rows"]
     csv = peer.call("GET", issued_path, params={"format": "csv"})
-    assert csv.text.startswith("book,period,definition,version")
+    assert csv.content.startswith(b"\xef\xbb\xbfbook,period,definition,version")
     xlsx = peer.call("GET", issued_path, params={"format": "xlsx"})
     workbook = load_workbook(BytesIO(xlsx.content), data_only=False, read_only=True)
     try:
       rows = list(workbook["报表"].values)[1:]
+      assert all(isinstance(r[6], (int, float)) for r in rows)
       assert {r[4]: Fraction(str(r[6])) for r in rows} == report_rows(preview)
       if preview.get("comparison"):
         assert {r[4]: Fraction(str(r[7])) for r in rows} == {
@@ -518,12 +564,19 @@ def attacks(peer, folder):
   preview = peer.upload(unique)
   assert any(it["message"] == "unknown account GUID" for it in preview["issues"])
   before = len(peer.get("/books"))
-  peer.commit(preview, status=409)
+  failed = peer.commit(preview, status="failed")
+  assert any(it["message"] == "unknown account GUID" for it in failed["issues"])
+  assert peer.commit(preview, status="failed")["job_id"] == failed["job_id"]
+  path = f"/imports/gnucash/{preview['id']}/retry"
+  retry = peer.submit(path, headers={"Idempotency-Key": "retry-invalid-import"})
+  assert retry["job_id"] != failed["job_id"]
+  assert peer.wait_import(retry, status="failed")["issues"] == failed["issues"]
+  assert peer.submit(path, headers={"Idempotency-Key": "retry-invalid-import"}) == retry
   assert len(peer.get("/books")) == before
   payload = (
     b'<!DOCTYPE gnc-v2 [<!ENTITY a "abc"><!ENTITY b "&a;&a;&a;">]><gnc-v2>&b;</gnc-v2>'
   )
-  peer.call("POST", "/imports/gnucash", status=422, content=payload)
+  assert peer.upload(payload, status="failed")["issues"][0]["field"] == "file"
   stream = BytesIO()
   with gzip.GzipFile(fileobj=stream, mode="wb") as payload:
     payload.write(b"<gnc-v2>")
@@ -532,14 +585,112 @@ def attacks(peer, folder):
       payload.write(chunk)
     payload.write(b"</gnc-v2>")
   oversized = stream.getvalue()
-  peer.call("POST", "/imports/gnucash", status=422, content=oversized)
+  assert peer.upload(oversized, status="failed")["issues"][0]["field"] == "file"
   changed = raw.replace(b"Closing Txn", b"Changed Txn", 1)
   conflict = peer.upload(changed)
   assert any(
     item["message"] == "posted source GUID has changed" for item in conflict["issues"]
   )
-  peer.commit(conflict, status=409)
+  assert peer.commit(conflict, status="failed")["issues"]
   print("DTD 与超大 gzip 拒绝，缺失引用与已记账 GUID 内容冲突均回滚")
+
+
+def cash_classification(peer):
+  book = add_book(peer, "收款扣费与代扣个税", "small-enterprise-cn")
+  base = f"/books/{book}"
+  accounts = {
+    row["code"]: row["id"] for row in peer.get(base + "/accounts", params={"tree": False})
+  }
+  bank, income, expense, payroll, tax = (
+    accounts[key] for key in ("1002", "5001", "5602", "2211", "2221")
+  )
+  unused = peer.post(
+    base + "/accounts", {"code": "9999", "name": "预备账户", "category": "asset"}
+  )["id"]
+  for flag in (True, False):
+    assert (
+      peer.call("PATCH", f"{base}/accounts/{unused}", json={"cash": flag}).json()["cash"]
+      == flag
+    )
+  receipt = write_voucher(
+    peer,
+    book,
+    at(1, 2),
+    [
+      line(bank, "debit", 100, cash_flow="sales"),
+      line(bank, "credit", 1, cash_flow="other-operating-out"),
+      line(income, "credit", 100, cash_flow="other-operating-in"),
+      line(expense, "debit", 1),
+    ],
+  )
+  wages = write_voucher(
+    peer,
+    book,
+    at(1, 3),
+    [
+      line(payroll, "debit", 100),
+      line(bank, "credit", 90, cash_flow="wages"),
+      line(tax, "credit", 10),
+    ],
+  )
+  write_voucher(
+    peer,
+    book,
+    at(1, 4),
+    [
+      line(tax, "debit", 10),
+      line(bank, "credit", 10, cash_flow="tax"),
+    ],
+  )
+  peer.call("PATCH", f"{base}/accounts/{bank}", json={"cash": False}, status=409)
+  definition = next(
+    d for d in peer.get(base + "/report-definitions") if d["kind"] == "cash-flow"
+  )
+  path = f"{base}/reports/{definition['id']}"
+  params = {"period": "2026-01"}
+  before = peer.get(path, params=params)
+  expected = {"1": 100, "2": 0, "4": 90, "5": 10, "6": 1, "20": -1, "22": -1}
+  assert {key: report_rows(before)[key] for key in expected} == expected
+  transfer = peer.post(
+    f"{base}/periods/2026-01/profit-transfer", {"account_id": accounts["3104"]}
+  )
+  peer.post(f"{base}/transactions/{transfer['id']}/post")
+  peer.post(f"{base}/periods/2026-01/close", {"reason": "月结"})
+  issued = peer.post(path + "/issue", params=params)
+  frozen_path = f"{base}/issued-reports/{issued['id']}"
+  frozen = peer.get(frozen_path)
+  posting = receipt["lines"][0]["id"]
+  classify = f"{base}/transactions/{receipt['id']}/postings/{posting}/cash-flow"
+  peer.call(
+    "POST",
+    classify.replace(f"postings/{posting}", f"postings/{wages['lines'][0]['id']}"),
+    json={"cash_flow": "other-operating-in", "reason": "错误凭证"},
+    status=404,
+  )
+  body = {"cash_flow": "other-operating-in", "reason": "补正历史分类", "actor": "会计"}
+  changed = peer.post(classify, body)
+  assert (
+    changed["history"][0]["previous"] == "sales"
+    and changed["history"][0]["actor"] == "会计"
+  )
+  assert peer.post(classify, body) == changed
+  updated = peer.get(path, params=params)
+  expected.update({"1": 0, "2": 100})
+  assert {key: report_rows(updated)[key] for key in expected} == expected
+  trace = peer.get(path, params={**params, "trace": True})
+  assert updated["rows"] == trace["rows"]
+  assert trace["trace"]["2"][0]["posting_id"] == posting
+  assert {key: trace["trace"]["4"][0][key] for key in ("posting_id", "amount")} == {
+    "posting_id": wages["lines"][1]["id"],
+    "amount": "90",
+  }
+  peer.post(f"{base}/periods/2026-01/rebuild-summary")
+  assert peer.get(path, params=params)["rows"] == updated["rows"]
+  assert peer.get(frozen_path) == frozen
+  cleared = peer.post(classify, {"cash_flow": None, "reason": "清除误分类"})
+  assert len(cleared["history"]) == 2 and cleared["cash_flow"] is None
+  assert peer.get(frozen_path) == frozen
+  print("收款扣手续费、发薪代扣税、闭期分类留痕、定稿冻结和现金标记保护通过")
 
 
 def main():
@@ -557,6 +708,9 @@ def main():
     properties(peer, general)
     attacks(peer, args.fixtures)
     fractional_and_template(peer)
+    cash_classification(peer)
+    count, longest = len(peer.admission_seconds), max(peer.admission_seconds)
+    print(f"{count} 次本机导入受理，最长 {longest:.3f} 秒")
   finally:
     peer.client.close()
 

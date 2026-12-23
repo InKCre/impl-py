@@ -6,7 +6,7 @@ from .catalog import get_book, list_accounts
 from .domain import exact, fail, period_bounds, signed
 from .graph import row_id, Data, Graph, view
 from .ledger import Balance, balances, entries, headers, party_totals
-from .monthly import SUMMARY, available, cash_legs, is_transfer
+from .monthly import SUMMARY, available, cash_legs, flows_current, is_transfer
 
 
 def window(book: Data, key: str) -> tuple[str, str]:
@@ -33,13 +33,12 @@ def selected(rule: Data, account: Data) -> bool:
 
 def cash_contributions(lines: list[Data], accounts: dict[int, Data], *, transfer: bool):
   cash_ids = {account for account, value in accounts.items() if value["cash"]}
-  for line, value, classified in cash_legs(lines, cash_ids, transfer=transfer):
-    code = (
-      (line.get("cash_flow") or accounts[line["account_id"]]["cash_flow"])
-      if classified
-      else None
+  for line, value, account, code in cash_legs(lines, cash_ids, transfer=transfer):
+    yield (
+      code or (accounts[account]["cash_flow"] if account is not None else None),
+      line,
+      value,
     )
-    yield code, line, value
 
 
 def rules_value(rule: Data, data: Balance, kind: str, parties: dict[int, Fraction]):
@@ -147,6 +146,10 @@ async def build_report(  # noqa: PLR0913
   codes = Counter(code for row in definition["rows"] for code in row["cash_flows"])
   if kind == "cash-flow" and cash_ids:
     periods = None if trace else await available(graph, book, start, end)
+    if periods is not None:
+      periods = [period for period in periods if period["end"] >= start]
+      if any(not flows_current(period[SUMMARY], cash_ids) for period in periods):
+        periods = None
     if periods is None:
       docs = await headers(graph, book, start=start, end=end)
       async for doc, lines, evidence in entries(
@@ -163,11 +166,9 @@ async def build_report(  # noqa: PLR0913
             flow_details.append((doc, line, evidence, code, value))
     else:
       for period in periods:
-        if period["end"] < start:
-          continue
         for identity, override, value, count in period[SUMMARY].get("flows", []):
-          code = (
-            (override or accounts[identity]["cash_flow"]) if identity is not None else None
+          code = override or (
+            accounts[identity]["cash_flow"] if identity is not None else None
           )
           if code not in codes:
             code = None
