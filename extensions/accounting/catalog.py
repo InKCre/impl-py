@@ -13,6 +13,7 @@ from .domain import (
   BookSettings,
   Commodity,
   Definition,
+  Party,
   Problem,
   fail,
   issue,
@@ -37,6 +38,18 @@ async def add_commodity(graph: Graph, book: int, request: Commodity) -> Data:
         fail("unit", "commodity already exists with a different unit", 409)
       return view(row)
   return view(await graph.add("commodity", body, book))
+
+
+async def list_parties(graph: Graph, book: int) -> list[Data]:
+  return [view(row) for row in await graph.children(book, "party")]
+
+
+async def add_party(graph: Graph, book: int, request: Party) -> Data:
+  """Return the party with this name, creating it when the book has none."""
+  for row in await list_parties(graph, book):
+    if row["name"] == request.name:
+      return row
+  return view(await graph.add("party", request.model_dump(), book))
 
 
 async def create_book(graph: Graph, body: Book) -> Data:

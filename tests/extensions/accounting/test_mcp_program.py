@@ -34,9 +34,8 @@ from app.core import CORE, CoreMiddleware
 from app.middleware import create_peer_jwt
 from app.settings import settings
 from extensions import accounting
-from extensions.accounting.graph import Graph, row_id
+from extensions.accounting.graph import Graph
 from inkcre_core.persistence.extension_program.uow import program_transaction
-from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.business.retrieval_program import close_retrieval_pool
 from inkcre_core.schemas.deployment_config import (
   EXTENSION_PROGRAM_RECEIPT_SCHEMA,
@@ -331,9 +330,14 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
     assert (await browser.get(link)).status_code == 404
 
   # Check the other write operations and discover the posting IDs to settle.
-  with CORE.bind():
-    async with graph_uow() as uow:
-      party = row_id(await Graph(uow).add("party", {"name": "MCP 往来单位"}, book))
+  new_party = {"book": book, "party": {"name": "MCP 往来单位"}}
+  party = (await action(f"accounting_create_party({new_party!r})"))["id"]
+  response = await browser.post(
+    f"{rest}/books/{book}/parties",
+    headers={"Authorization": f"Bearer {token}"},
+    json=new_party["party"],
+  )
+  assert response.status_code == 200 and response.json()["id"] == party
   assert party in {row["id"] for row in await query(f"accounting_parties({args!r})")}
   draft_row = await action(draft)
   tx = {"book": book, "tx": draft_row["id"]}

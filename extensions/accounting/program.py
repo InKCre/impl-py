@@ -17,9 +17,19 @@ from app.business.extension_program.contract import (
 )
 
 from . import catalog, journal, ledger, reports, settlements
-from .domain import Action, ID, Input, Post, Problem, Reverse, Settlement, Voucher
+from .domain import (
+  ID,
+  Action,
+  Input,
+  Party,
+  Post,
+  Problem,
+  Reverse,
+  Settlement,
+  Voucher,
+)
 from .export import export_report
-from .graph import Graph, view
+from .graph import Graph
 
 
 class BookKey(Input):
@@ -73,6 +83,10 @@ class ReportQuery(ReportKey):
 
 class ExportQuery(ReportKey):
   format: Literal["xlsx", "csv"]
+
+
+class NewParty(BookKey):
+  party: Party
 
 
 class NewDraft(BookKey):
@@ -304,7 +318,7 @@ async def accounts(call: AccountingCall, args: BookKey):
 
 @expose(BookKey, list[NamedRecord])
 async def parties(call: AccountingCall, args: BookKey):
-  return [view(row) for row in await call.graph.children(args.book, "party")]
+  return await catalog.list_parties(call.graph, args.book)
 
 
 @expose(VoucherQuery, Vouchers)
@@ -386,6 +400,13 @@ async def export(call: AccountingCall, args: ExportQuery):
       f"accounting-report.{args.format}",
     )
   }
+
+
+@expose(
+  NewParty, NamedRecord, "Returns the existing party with this name, if any.", writes=True
+)
+async def create_party(call: AccountingCall, args: NewParty):
+  return await catalog.add_party(call.graph, args.book, args.party)
 
 
 @expose(NewDraft, VoucherRecord, writes=True)

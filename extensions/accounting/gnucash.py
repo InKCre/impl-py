@@ -370,7 +370,7 @@ async def import_parties(graph: Graph, book: int, parsed: Parsed) -> dict[str, i
   parties = {
     data["guid"]: row_id(row)
     for row in await graph.children(book, "party")
-    if (data := content(row))
+    if "guid" in (data := content(row))
   }
   pending = [item for key, item in parsed.parties.items() if key not in parties]
   rows = await graph.add_many("party", pending)

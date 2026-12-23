@@ -61,6 +61,10 @@ class Commodity(Input):
   unit: Annotated[int, Field(gt=0, le=10**12)] = 100
 
 
+class Party(Input):
+  name: Name
+
+
 class Book(Input):
   name: Name
   entity: Name

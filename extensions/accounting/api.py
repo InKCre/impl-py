@@ -24,6 +24,7 @@ from .domain import (
   Definition,
   Evidence,
   Input,
+  Party,
   Post,
   Problem,
   Reconciliation,
@@ -183,6 +184,18 @@ async def commodities(book: ID):
 async def add_commodity(book: ID, body: Commodity, key: Key = None):
   return await change(
     lambda graph: catalog.add_commodity(graph, book, body), book, "commodities", key, body
+  )
+
+
+@api.get("/books/{book}/parties")
+async def parties(book: ID):
+  return await read(lambda graph: catalog.list_parties(graph, book), book=book)
+
+
+@api.post("/books/{book}/parties")
+async def add_party(book: ID, body: Party, key: Key = None):
+  return await change(
+    lambda graph: catalog.add_party(graph, book, body), book, "parties", key, body
   )
 
 
