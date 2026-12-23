@@ -4,13 +4,18 @@ import sqlmodel
 from sqlalchemy.dialects.postgresql import insert
 
 from inkcre_core.persistence.repository import Repository
-from inkcre_core.schemas.deployment_config import DeploymentConfigModel
+from inkcre_core.schemas.deployment_config import (
+  INTERNAL_CONFIG_PREFIX,
+  DeploymentConfigModel,
+)
 
 
 class DeploymentConfigRepository(Repository):
   async def get(
-    self, key: str, *, for_update: bool = False
+    self, key: str, *, for_update: bool = False, internal: bool = False
   ) -> DeploymentConfigModel | None:
+    if key.startswith(INTERNAL_CONFIG_PREFIX) != internal:
+      return None
     statement = sqlmodel.select(DeploymentConfigModel).where(
       DeploymentConfigModel.key == key
     )
@@ -19,11 +24,19 @@ class DeploymentConfigRepository(Repository):
   async def list(
     self, *, limit: int | None, cursor: str | None
   ) -> tuple[list[DeploymentConfigModel], str | None]:
-    return await self._page(DeploymentConfigModel, lambda row: row.key, limit, cursor)
+    return await self._page(
+      DeploymentConfigModel,
+      lambda row: row.key,
+      limit,
+      cursor,
+      where=(~sqlmodel.col(DeploymentConfigModel.key).startswith(INTERNAL_CONFIG_PREFIX),),
+    )
 
   async def replace(
-    self, key: str, schema_id: str, value: dict[str, Any]
+    self, key: str, schema_id: str, value: dict[str, Any], *, internal: bool = False
   ) -> tuple[DeploymentConfigModel, bool]:
+    if key.startswith(INTERNAL_CONFIG_PREFIX) != internal:
+      raise ValueError("Configuration key is reserved for internal use")
     statement = insert(DeploymentConfigModel).values(
       key=key, schema_id=schema_id, value=value
     )

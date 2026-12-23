@@ -21,7 +21,7 @@ from mcp_types import (
   Tool as MCPTool,
   ToolAnnotations,
 )
-from starlette.routing import Mount
+from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
@@ -42,8 +42,10 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphModel,
   PathFound,
 )
+from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.job import JobStatus
+from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
 )
@@ -54,6 +56,14 @@ from inkcre_core.schemas.retrieval_program import (
   script_help,
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
+
+from app.business.extension_program.downloads import Downloads
+from app.business.extension_program.runner import (
+  ExtensionProgramError,
+  describe_extensions,
+  run_extension_program,
+)
+from app.settings import settings
 
 from .base import SinkBase
 from .contracts import ContentMode, LexicalSourceScope, QueryArguments, ResolverMethodCall
@@ -87,10 +97,54 @@ from .system_resources import (
 logger = logging.getLogger(__name__)
 
 
+class ExtensionAccess(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  write: pydantic.StrictBool = False
+
+
 class MCPSinkConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   pat: str = pydantic.Field(min_length=1)
+  extensions: dict[
+    typing.Annotated[str, pydantic.StringConstraints(pattern=EXTENSION_NAME_PATTERN)],
+    ExtensionAccess,
+  ] = pydantic.Field(default_factory=dict)
+
+
+class ExtensionQuery(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+  script: str = pydantic.Field(
+    min_length=1,
+    max_length=32768,
+    description="Python source. Return JSON as the final expression.",
+  )
+
+
+class ExtensionAction(ExtensionQuery):
+  summary: str = pydantic.Field(
+    min_length=1,
+    max_length=200,
+    pattern=r"^[^\r\n]*\S[^\r\n]*$",
+    description="One sentence for the user confirming what will change.",
+  )
+  idempotency_key: str = pydantic.Field(
+    min_length=1,
+    max_length=200,
+    description="Unique action identifier. Retry with the same key and identical script.",
+  )
+
+
+_EXTENSION_TOOLS = {
+  "query_extensions": (
+    "Run read-only Python. Use help() to list extensions and help(name) for signatures."
+  ),
+  "run_extension_action": (
+    "Run Python atomically with write access. Discover functions using query_extensions."
+  ),
+}
 
 
 class _BearerPAT:
@@ -412,19 +466,37 @@ def _wire_arguments(ctx: Context) -> object:
 
 
 class _SinkMCPServer(MCPServer):
+  extension_grants: typing.Callable[[], dict[str, bool]]
+
   @typing.override
   async def list_tools(self) -> list[MCPTool]:
     tools = await super().list_tools()
+    grants = self.extension_grants()
+    result = []
+    listing = describe_extensions(grants) if grants else ""
     for tool in tools:
       if tool.name == "run_retrieval_program":
         tool.description = script_help()
-    return tools
+      if tool.name in _EXTENSION_TOOLS:
+        if not grants:
+          continue
+        description = f"{_EXTENSION_TOOLS[tool.name]} Active extension access: {listing}."
+        tool = tool.model_copy(update={"description": description})
+      result.append(tool)
+    return result
 
 
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
   """Expose InKCre evidence and graph navigation through MCP."""
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None
+
+  def __init__(self, model: SinkModel) -> None:
+    super().__init__(model)
+    self._downloads = Downloads(typing.cast(int, model.id), settings.jwt_secret)
+
+  def _extension_grants(self) -> dict[str, bool]:
+    return {name: access.write for name, access in self.config.extensions.items()}
 
   def _create_server(self) -> MCPServer:
     server = _SinkMCPServer(
@@ -436,7 +508,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       ),
       extensions=[InkCreSkillsExtension()],
     )
+    server.extension_grants = self._extension_grants
     self._register_tools(server)
+    self._register_extension_tools(server)
     self._register_resources(server)
     return server
 
@@ -476,11 +550,19 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       app=_BearerPAT(child, lambda: self.config.pat),
       name=f"sink-{sink_id}-mcp",
     )
-    app.router.routes.append(mount)
+    download = Route(
+      self._downloads.path,
+      self._downloads.get,
+      methods=["GET"],
+      name=f"sink-{sink_id}-download",
+    )
+    app.router.routes.extend((download, mount))
     app.openapi_schema = None
 
     async def close() -> None:
-      app.router.routes[:] = [route for route in app.router.routes if route is not mount]
+      app.router.routes[:] = [
+        route for route in app.router.routes if route is not download and route is not mount
+      ]
       app.openapi_schema = None
       session_stop.set()
       await session_task
@@ -491,6 +573,65 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     if self._close is not None:
       await self._close()
       self._close = None
+
+  def _register_extension_tools(self, server: MCPServer) -> None:
+    async def execute(ctx: Context, *, writable: bool) -> CallToolResult:
+      try:
+        request = (ExtensionAction if writable else ExtensionQuery).model_validate(
+          _wire_arguments(ctx)
+        )
+      except pydantic.ValidationError:
+        return _tool_error(
+          "invalid_arguments",
+          "Supply a script and, for actions, a summary and idempotency key",
+        )
+      try:
+        result = await run_extension_program(
+          request.script,
+          self._extension_grants,
+          typing.cast(int, self.model.id),
+          self._downloads,
+          settings.mcp_public_base_url,
+          idempotency_key=request.idempotency_key
+          if isinstance(request, ExtensionAction)
+          else None,
+        )
+      except ExtensionProgramError as error:
+        return _tool_result(error.diagnostic(), is_error=True)
+      except ProgramError as error:
+        return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
+      return _tool_result({"value": result})
+
+    @server.tool(
+      name="query_extensions",
+      description=_EXTENSION_TOOLS["query_extensions"],
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False
+      ),
+    )
+    async def query_extensions(ctx: Context) -> CallToolResult:
+      return await execute(ctx, writable=False)
+
+    @server.tool(
+      name="run_extension_action",
+      description=_EXTENSION_TOOLS["run_extension_action"],
+      annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=True,
+        open_world_hint=False,
+      ),
+    )
+    async def run_extension_action(ctx: Context) -> CallToolResult:
+      return await execute(ctx, writable=True)
+
+    for name, model in (
+      ("query_extensions", ExtensionQuery),
+      ("run_extension_action", ExtensionAction),
+    ):
+      tool = server._tool_manager.get_tool(name)
+      assert tool is not None
+      tool.parameters = model.model_json_schema()
 
   def _register_retrieval_tools(self, server: MCPServer) -> None:
     # Read original params from Context before SDK argument coercion can hide errors.

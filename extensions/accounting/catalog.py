@@ -57,6 +57,12 @@ def book_view(node: Node) -> Data:
   return {**view(node.block), "base_currency_id": node.targets("base_currency")[0]}
 
 
+async def list_books(graph: Graph) -> list[Data]:
+  rows = await graph.all("book")
+  nodes = await graph.nodes(row["id"] for row in rows)
+  return [book_view(require_node(nodes, row["id"], "book")) for row in rows]
+
+
 async def get_book(graph: Graph, book: int) -> Data:
   return book_view(require_node(await graph.nodes((book,)), book, "book"))
 

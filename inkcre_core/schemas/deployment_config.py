@@ -7,6 +7,9 @@ import sqlalchemy.dialects.postgresql
 import sqlmodel
 
 
+EXTENSION_PROGRAM_RECEIPT_SCHEMA = "core.extension-program.receipt.v1"
+INTERNAL_CONFIG_PREFIX = f"{EXTENSION_PROGRAM_RECEIPT_SCHEMA}:"
+
 DeploymentConfigKey: typing.TypeAlias = str
 DeploymentConfigSchemaID: typing.TypeAlias = str
 

@@ -10,6 +10,7 @@ from inkcre_core.persistence.deployment_config.uow import (
 )
 from inkcre_core.configuration import ConfigContract, PERSIST_CONFIG_SECRETS
 from inkcre_core.schemas.deployment_config import (
+  INTERNAL_CONFIG_PREFIX,
   DeploymentConfigKey,
   DeploymentConfigModel,
   DeploymentConfigSchemaID,
@@ -149,6 +150,8 @@ class DeploymentConfigService:
     schema_id: DeploymentConfigSchemaID,
     complete_value: dict[str, typing.Any],
   ) -> tuple[DeploymentConfigView, bool]:
+    if key.startswith(INTERNAL_CONFIG_PREFIX):
+      raise DeploymentConfigNotFoundError("Configuration key is reserved for internal use")
     config = DeploymentConfigManager._contract(schema_id).validate(complete_value)
     normalized = DeploymentConfigManager._storage_value(config)
     async with configuration_transaction() as configs:

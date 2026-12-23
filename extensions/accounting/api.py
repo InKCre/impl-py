@@ -32,12 +32,10 @@ from .domain import (
   Transfer,
   Voucher,
   fail,
-  period_bounds,
 )
 from .export import export_report
 from .gnucash_xml import MAX_UPLOAD
 from .graph import Data, Graph, content, resolver, view
-from .monthly import period_documents
 
 api = APIRouter()
 Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200, min_length=1)]
@@ -145,10 +143,7 @@ async def create_book(body: Book, key: Key = None):
 
 @api.get("/books")
 async def books():
-  async def list_(graph):
-    return [await catalog.get_book(graph, row["id"]) for row in await graph.all("book")]
-
-  return await read(list_)
+  return await read(catalog.list_books)
 
 
 @api.get("/books/{book}")
@@ -225,9 +220,10 @@ async def transactions(  # noqa: PLR0913
   limit: int = Query(100, ge=1, le=1000),
 ):
   async def list_(graph):
-    first, last = date_strings(start, end)
-    docs = await ledger.headers(graph, book, state=state, start=first, end=last)
-    return {"rows": docs[offset : offset + limit], "total": len(docs)}
+    first, last = ledger.date_strings(start, end)
+    return await ledger.search_vouchers(
+      graph, book, state=state, start=first, end=last, offset=offset, limit=limit
+    )
 
   return await read(list_, book=book)
 
@@ -370,12 +366,7 @@ async def revoke(book: ID, identity: ID, body: Action, key: Key = None):
 
 @api.get("/books/{book}/periods/{period}")
 async def period_status(book: ID, period: str):
-  async def lookup(graph):
-    period_bounds(period)
-    periods = await period_documents(graph, book)
-    return journal.period_view(periods.get(period) or journal.new_period(period))
-
-  return await read(lookup, book=book)
+  return await read(lambda graph: journal.period_status(graph, book, period), book=book)
 
 
 @api.post("/books/{book}/periods/{period}/close")
@@ -421,12 +412,6 @@ async def transfer(book: ID, period: str, body: Transfer, key: Key = None):
   )
 
 
-def date_strings(start, end):
-  if start is not None and end is not None and start > end:
-    fail("end", "end date must not precede the start date")
-  return tuple(item.isoformat() if item is not None else None for item in (start, end))
-
-
 @api.get("/books/{book}/ledgers/{kind}")
 async def ledgers(  # noqa: PLR0913
   book: ID,
@@ -439,7 +424,7 @@ async def ledgers(  # noqa: PLR0913
   quantity: bool = False,
 ):
   async def query(graph):
-    first, last = date_strings(start, end)
+    first, last = ledger.date_strings(start, end)
     if kind == "open-items":
       result = await ledger.receivables(graph, book, last)
       result["settlements"] = await settlements.active_settlements(graph, book)

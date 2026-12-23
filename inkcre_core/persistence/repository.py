@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, Sequence
 import datetime
 
-from sqlalchemy import Select
+from sqlalchemy import ColumnElement, Select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
@@ -37,10 +37,12 @@ class Repository:
     key: Callable[[type[Row] | Row], Key | None],
     limit: int | None,
     cursor: Key | None,
+    *,
+    where: tuple[ColumnElement[bool], ...] = (),
   ) -> tuple[list[Row], Key | None]:
     """Seek by one unique key. The extra row signals that another page exists."""
     column = sqlmodel.col(key(model))
-    statement = sqlmodel.select(model).order_by(column)
+    statement = sqlmodel.select(model).where(*where).order_by(column)
     if cursor is not None:
       statement = statement.where(column > cursor)
     if limit is not None:

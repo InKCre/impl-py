@@ -1,8 +1,10 @@
+from collections import defaultdict
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from fractions import Fraction
 
 from .domain import Action, Settlement, exact, fail, signed
-from .graph import Graph, Node, content, require_node, resolver, row_id, view
+from .graph import Data, Graph, Node, batches, content, require_node, resolver, row_id, view
 
 
 def settlement_views(nodes: dict[int, Node], book: int) -> list[dict]:
@@ -26,6 +28,65 @@ async def active_settlements(graph: Graph, book: int) -> list[dict]:
   return settlement_views(
     await graph.nodes((), members=[((book,), "book", ("settlement",))]), book
   )
+
+
+def applied_amounts(settlements: Iterable[Data]) -> dict[int, Fraction]:
+  amounts: dict[int, Fraction] = defaultdict(Fraction)
+  for item in settlements:
+    amount = Fraction(item["amount"])
+    amounts[item["source_id"]] += amount
+    amounts[item["target_id"]] += amount
+  return amounts
+
+
+async def pending_items(graph: Graph, book: int, *, offset: int, limit: int) -> Data:
+  from .catalog import list_accounts
+  from .ledger import entries, headers
+
+  accounts = {
+    account["id"] for account in await list_accounts(graph, book) if account["open_items"]
+  }
+  if not accounts:
+    return {"rows": [], "next_offset": None}
+  docs = await headers(graph, book)
+  reversal_ids = [doc["id"] for doc in docs if doc["kind"] == "reversal"]
+  reversed_ids = {
+    link.to_
+    for batch in batches(reversal_ids)
+    for link in await graph.outgoing(batch, "reverses")
+  }
+  effective = [
+    doc for doc in docs if doc["kind"] != "reversal" and doc["id"] not in reversed_ids
+  ]
+  applied = applied_amounts(await active_settlements(graph, book))
+  rows: list[Data] = []
+  matched = 0
+  async for doc, postings, _ in entries(graph, effective, dimensions=True):
+    for posting in postings:
+      if posting["account_id"] not in accounts or not (
+        party := posting["dimensions"].get("party")
+      ):
+        continue
+      balance = signed(posting)
+      remaining = abs(balance) - applied.get(posting["id"], Fraction())
+      if remaining <= 0:
+        continue
+      if matched >= offset:
+        if len(rows) == limit:
+          return {"rows": rows, "next_offset": offset + limit}
+        rows.append(
+          {
+            "id": posting["id"],
+            "transaction_id": doc["id"],
+            "date": doc["date"],
+            "account_id": posting["account_id"],
+            "party_id": party,
+            "side": "debit" if balance > 0 else "credit",
+            "remaining": exact(remaining),
+          }
+        )
+      matched += 1
+  return {"rows": rows, "next_offset": None}
 
 
 async def settlement_postings(
@@ -102,14 +163,9 @@ async def add_settlement(graph: Graph, book: int, body: Settlement) -> dict:
     )
   if signed(source) * signed(target) >= 0:
     fail("target_id", "settlement postings must have opposing balances")
-  current = settlement_views(nodes, book)
+  applied = applied_amounts(settlement_views(nodes, book))
   for line in (source, target):
-    used = sum(
-      Fraction(item["amount"])
-      for item in current
-      if line["id"] in (item["source_id"], item["target_id"])
-    )
-    remaining = abs(signed(line)) - used
+    remaining = abs(signed(line)) - applied.get(line["id"], Fraction())
     if amount > remaining:
       fail(
         "amount",

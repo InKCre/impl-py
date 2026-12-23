@@ -34,6 +34,7 @@ from inkcre_core.schemas.extension import (
   UnselectExtensionCommand,
 )
 from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from app.business.extension_program.contract import ExtensionProgram
 from app.settings import settings
 from app.version import CORE_VERSION
 from app.runtime import request_process_restart
@@ -129,6 +130,11 @@ class ExtensionBase[ConfigT: pydantic.BaseModel](RuntimeExtensionBase, ext_id="_
   """Core import facade retaining the established one-parameter type spelling."""
 
   config = _BoundConfig()
+
+  @classmethod
+  def python_program(cls) -> ExtensionProgram | None:
+    """Describe functions that a host may expose while this extension is active."""
+    return None
 
   @classmethod
   async def on_start_async(cls, app: fastapi.FastAPI) -> None:

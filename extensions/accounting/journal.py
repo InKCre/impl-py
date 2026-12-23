@@ -659,6 +659,12 @@ def period_view(period: Data) -> Data:
   return {key: value for key, value in period.items() if key != SUMMARY}
 
 
+async def period_status(graph: Graph, book: int, period: str) -> Data:
+  period_bounds(period)
+  periods = await period_documents(graph, book)
+  return period_view(periods.get(period) or new_period(period))
+
+
 async def rebuild_summary(graph: Graph, book: int, key: str) -> Data:
   from .ledger import entries, headers
 

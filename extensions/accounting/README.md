@@ -1,6 +1,6 @@
 # 会计扩展
 
-`inkcre/accounting` 是 Python Peer 的第一方 REST 扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.20 <0.4.0`）。`openpyxl` 是扩展依赖。
+`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.20 <0.4.0`）。`openpyxl` 是扩展依赖。
 
 ## 安装和启用
 
@@ -11,6 +11,12 @@
 3. 请求 `POST /extensions/inkcre/accounting/enable`。状态返回 `running: true` 后，请求 `GET /accounting/templates` 验证。
 
 当前分支提供 wheel 源码和仓库构建检查。开发构建可执行 `pdm run check:extension-wheels`，安装验收使用本地 Registry 夹具。
+
+## 通过 MCP 使用
+
+在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。草稿、记账、冲销及核销操作需要 Sink 写权限。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
+
+参考[部署说明](../../docs/40-deployment/mcp-sink.md)配置公网下载地址。结账、反结账、维护科目和报表定义、建账簿及导入通过 REST 操作。
 
 ## 账簿和模板
 

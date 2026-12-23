@@ -97,6 +97,8 @@ async def replace_config(
       )
     response.status_code = 201 if created else 200
     return result
+  except DeploymentConfigNotFoundError as error:
+    raise fastapi.HTTPException(404, str(error)) from error
   except UnknownDeploymentConfigSchemaError as error:
     raise fastapi.HTTPException(
       status_code=fastapi.status.HTTP_422_UNPROCESSABLE_CONTENT,

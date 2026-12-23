@@ -1,6 +1,7 @@
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import date
 from fractions import Fraction
 
 from inkcre_core.schemas.info_base.aggregation import (
@@ -202,6 +203,29 @@ async def headers(  # noqa: PLR0913
   return sorted(
     result, key=lambda doc: (doc["date"], doc["series"], doc["number"] or 0, doc["id"])
   )
+
+
+def date_strings(start: date | None, end: date | None) -> tuple[str | None, str | None]:
+  if start is not None and end is not None and end < start:
+    fail("end", "end date must not precede the start date")
+  return (
+    start.isoformat() if start is not None else None,
+    end.isoformat() if end is not None else None,
+  )
+
+
+async def search_vouchers(  # noqa: PLR0913
+  graph: Graph,
+  book: int,
+  *,
+  start: str | None,
+  end: str | None,
+  state: str | None,
+  offset: int,
+  limit: int,
+) -> Data:
+  docs = await headers(graph, book, state=state, start=start, end=end)
+  return {"rows": docs[offset : offset + limit], "total": len(docs)}
 
 
 type Entry = tuple[Data, list[Data], list[int]]
