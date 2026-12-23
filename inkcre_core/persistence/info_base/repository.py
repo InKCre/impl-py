@@ -618,6 +618,55 @@ class BlockRepository(Repository):
     )
     return tuple(await self._session.scalars(statement))
 
+  async def get_with_outgoing(
+    self,
+    block_ids: typing.Collection[BlockID],
+    *,
+    members: typing.Sequence[
+      tuple[typing.Collection[BlockID], str, typing.Collection[str]]
+    ] = (),
+    content_prefix: str,
+  ) -> tuple[tuple[BlockModel, RelationModel | None], ...]:
+    """Read selected Blocks and their matching outgoing edges in one snapshot.
+
+    Member selections add source Blocks by target IDs, edge content and source
+    resolvers. Blocks with no matching outgoing edge are returned with None.
+    """
+    identity = sqlmodel.col(BlockModel.id)
+    origin = sqlmodel.col(RelationModel.from_)
+    label_column = sqlmodel.col(RelationModel.content)
+    selections = [
+      sqlalchemy.select(identity)
+      .join(RelationModel, identity == origin)
+      .where(
+        sqlmodel.col(RelationModel.to_).in_(tuple(targets)),
+        label_column == label,
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+      )
+      for targets, label, resolvers in members
+      if targets
+    ]
+    if block_ids:
+      selections.append(sqlalchemy.select(identity).where(identity.in_(tuple(block_ids))))
+    if not selections:
+      return ()
+    selection = selections[0] if len(selections) == 1 else sqlalchemy.union(*selections)
+    statement = (
+      sqlmodel.select(BlockModel, RelationModel)
+      .outerjoin(
+        RelationModel,
+        sqlalchemy.and_(
+          origin == identity,
+          label_column.startswith(content_prefix, autoescape=True),
+        ),
+      )
+      .where(identity.in_(selection))
+      .order_by(identity, sqlmodel.col(RelationModel.id))
+    )
+    return tuple(
+      (block, relation) for block, relation in await self._session.execute(statement)
+    )
+
   async def select_ids(
     self,
     limit: int,

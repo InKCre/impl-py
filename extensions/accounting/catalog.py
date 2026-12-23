@@ -1,4 +1,6 @@
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from importlib.resources import files
 import json
 
@@ -15,7 +17,7 @@ from .domain import (
   fail,
   issue,
 )
-from .graph import row_id, Data, Graph, content, view
+from .graph import Data, Graph, Node, content, require_node, resolver, row_id, view
 
 
 def templates() -> dict[str, Data]:
@@ -39,18 +41,24 @@ async def add_commodity(graph: Graph, book: int, request: Commodity) -> Data:
 
 async def create_book(graph: Graph, body: Book) -> Data:
   values = body.model_dump(exclude={"template", "base_currency"})
-  book = await graph.add("book", values)
-  currency = await add_commodity(graph, row_id(book), body.base_currency)
-  await graph.links([(row_id(book), currency["id"], "base_currency")])
+  book, currency = await graph.add_blocks(
+    [("book", values), ("commodity", body.base_currency.model_dump())]
+  )
+  identity, base = row_id(book), row_id(currency)
+  await graph.links([(identity, base, "base_currency"), (base, identity, "book")])
   if body.template:
-    await install_template(graph, row_id(book), body.template, definitions_only=False)
-  return {**view(book), "base_currency_id": currency["id"]}
+    await install_template(
+      graph, identity, body.template, definitions_only=False, new_book_base=base
+    )
+  return {**view(book), "base_currency_id": base}
+
+
+def book_view(node: Node) -> Data:
+  return {**view(node.block), "base_currency_id": node.targets("base_currency")[0]}
 
 
 async def get_book(graph: Graph, book: int) -> Data:
-  block = await graph.block(book, "book")
-  edges = await graph.outgoing((book,), "base_currency")
-  return {**view(block), "base_currency_id": edges[0].to_}
+  return book_view(require_node(await graph.nodes((book,)), book, "book"))
 
 
 async def change_book(graph: Graph, book: int, body: BookSettings) -> Data:
@@ -59,15 +67,54 @@ async def change_book(graph: Graph, book: int, body: BookSettings) -> Data:
   return await get_book(graph, book)
 
 
+def account_rows(nodes: dict[int, Node], book: int) -> list[Data]:
+  rows = []
+  for node in nodes.values():
+    if node.block.resolver == resolver("account") and book in node.targets("book"):
+      parents = node.targets("parent")
+      rows.append(
+        {
+          **view(node.block),
+          "parent_id": parents[-1] if parents else None,
+          "commodity_id": node.targets("commodity")[-1],
+        }
+      )
+  return sorted(rows, key=lambda item: (item["code"], item["id"]))
+
+
+@dataclass
+class BookContext:
+  settings: Data
+  accounts: dict[int, Data]
+  periods: dict[str, Data]
+  nodes: dict[int, Node]
+
+
+async def load_book(
+  graph: Graph,
+  book: int,
+  *,
+  ids: Iterable[int] = (),
+  members: Sequence[tuple[Sequence[int], str, Sequence[str]]] = (),
+) -> BookContext:
+  nodes = await graph.nodes(
+    (book, *ids), members=[((book,), "book", ("account", "period", "commodity")), *members]
+  )
+  settings = book_view(require_node(nodes, book, "book"))
+  periods = {}
+  for node in nodes.values():
+    if node.block.resolver == resolver("period") and book in node.targets("book"):
+      doc = view(node.block)
+      periods[doc["key"]] = doc
+  return BookContext(
+    settings, {row["id"]: row for row in account_rows(nodes, book)}, periods, nodes
+  )
+
+
 async def list_accounts(graph: Graph, book: int) -> list[Data]:
-  rows = [view(row) for row in await graph.children(book, "account")]
-  ids = [row["id"] for row in rows]
-  parents = {link.from_: link.to_ for link in await graph.outgoing(ids, "parent")}
-  commodities = {link.from_: link.to_ for link in await graph.outgoing(ids, "commodity")}
-  return [
-    {**row, "parent_id": parents.get(row["id"]), "commodity_id": commodities[row["id"]]}
-    for row in sorted(rows, key=lambda item: (item["code"], item["id"]))
-  ]
+  return account_rows(
+    await graph.nodes((), members=[((book,), "book", ("account",))]), book
+  )
 
 
 async def account_tree(graph: Graph, book: int) -> list[Data]:
@@ -151,52 +198,70 @@ async def write_definition(
 
 
 async def install_template(
-  graph: Graph, book: int, key: str, *, definitions_only: bool = True
+  graph: Graph,
+  book: int,
+  key: str,
+  *,
+  definitions_only: bool = True,
+  new_book_base: int | None = None,
 ) -> Data:
   template = templates().get(key)
   if template is None:
     fail("template", "not found", 404)
-  current = {row["key"] for row in await definitions(graph, book)}
+  current = (
+    {row["key"] for row in await definitions(graph, book)}
+    if new_book_base is None
+    else set()
+  )
   origin = {
     "template": key,
     "version": template["version"],
     "sources": template.get("sources", []),
   }
-  new_accounts = []
+  models = []
+  pending = []
+  existing = {}
+  base = new_book_base
   if not definitions_only:
-    base = (await get_book(graph, book))["base_currency_id"]
-    existing = {row["code"]: row["id"] for row in await list_accounts(graph, book)}
+    if base is None:
+      base = (await get_book(graph, book))["base_currency_id"]
+      existing = {row["code"]: row["id"] for row in await list_accounts(graph, book)}
     pending = [item for item in template["accounts"] if item["code"] not in existing]
     models = [
       Account.model_validate({k: v for k, v in item.items() if k != "parent_code"})
       for item in pending
     ]
-    blocks = await graph.add_many(
-      "account",
-      [model.model_dump(exclude={"parent_id", "commodity_id"}) for model in models],
-    )
-    existing.update(
-      {model.code: row_id(block) for model, block in zip(models, blocks, strict=True)}
-    )
-    links = []
-    for item, model in zip(pending, models, strict=True):
-      identity = existing[model.code]
-      links.extend([(identity, book, "book"), (identity, base, "commodity")])
-      if parent := item.get("parent_code"):
-        links.append((identity, existing[parent], "parent"))
-      new_accounts.append(identity)
-    await graph.links(links)
-  created = []
+  definitions_to_add = []
   for definition in template["definitions"]:
     model = Definition.model_validate(definition)
     if model.key not in current:
-      created.append(
-        view(
-          await graph.add(
-            "report_definition",
-            {**model.model_dump(mode="json"), "version": 1, "origin": origin},
-            book,
-          )
-        )
+      definitions_to_add.append(
+        {**model.model_dump(mode="json"), "version": 1, "origin": origin}
       )
-  return {"accounts": new_accounts, "definitions": created}
+  blocks = await graph.add_blocks(
+    [
+      *[
+        ("account", model.model_dump(exclude={"parent_id", "commodity_id"}))
+        for model in models
+      ],
+      *[("report_definition", values) for values in definitions_to_add],
+    ]
+  )
+  account_blocks, definition_blocks = blocks[: len(models)], blocks[len(models) :]
+  existing.update(
+    {model.code: row_id(block) for model, block in zip(models, account_blocks, strict=True)}
+  )
+  links = [(row_id(block), book, "book") for block in definition_blocks]
+  new_accounts = []
+  for item, model in zip(pending, models, strict=True):
+    identity = existing[model.code]
+    assert base is not None
+    links.extend([(identity, book, "book"), (identity, base, "commodity")])
+    if parent := item.get("parent_code"):
+      links.append((identity, existing[parent], "parent"))
+    new_accounts.append(identity)
+  await graph.links(links)
+  return {
+    "accounts": new_accounts,
+    "definitions": [view(block) for block in definition_blocks],
+  }

@@ -71,7 +71,9 @@ async def mutate(  # noqa: PLR0913
       if lock is not None:
         await graph.lock(lock)
       if identity is not None:
-        await graph.lock("request:" + identity)
+        # A book-scoped receipt is already serialized by its book lock.
+        if book is None:
+          await graph.lock("request:" + identity)
         rows = await uow.blocks.find_json_field_many(
           (resolver("request"),), "identity", (identity,)
         )
@@ -492,7 +494,7 @@ async def report(
   book: ID, definition: ID, period: str, format: Format = "json", trace: bool = False
 ):
   result = await read(
-    lambda graph: reports.preview(graph, book, definition, period, trace=trace), book=book
+    lambda graph: reports.preview(graph, book, definition, period, trace=trace)
   )
   return export_report(result, format) if isinstance(result, dict) else result
 

@@ -1,6 +1,7 @@
 """Accounting types and graph access inside the caller's unit of work."""
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 import json
 from typing import Any
 
@@ -60,6 +61,40 @@ def batches[T](values: Sequence[T]):
     yield values[start : start + BATCH]
 
 
+@dataclass
+class Node:
+  block: BlockModel
+  links: list[RelationModel] = field(default_factory=list)
+
+  def targets(self, label: str) -> list[int]:
+    return [link.to_ for link in self.links if link.content == edge(label)]
+
+  def posting(self, *, dimensions: bool) -> Data:
+    prefix = edge("dimension:")
+    return {
+      **view(self.block),
+      "account_id": self.targets("account")[0],
+      "dimensions": {
+        link.content.removeprefix(prefix): link.to_
+        for link in self.links
+        if link.content.startswith(prefix)
+      }
+      if dimensions
+      else {},
+    }
+
+
+def require_node(
+  nodes: dict[int, Node], identity: int, kind: str, book: int | None = None
+) -> Node:
+  node = nodes.get(identity)
+  if node is None or node.block.resolver != resolver(kind):
+    fail(kind, "not found", 404, id=identity)
+  if book is not None and book not in node.targets("book"):
+    fail(kind, "not found in this book", 404, id=identity)
+  return node
+
+
 class Graph:
   def __init__(self, uow: GraphUnitOfWork):
     self.uow = uow
@@ -82,6 +117,26 @@ class Graph:
       book, edge("book"), resolvers=(resolver(kind),)
     )
 
+  async def nodes(
+    self,
+    ids: Iterable[int],
+    *,
+    members: Sequence[tuple[Sequence[int], str, Sequence[str]]] = (),
+  ) -> dict[int, Node]:
+    found: dict[int, Node] = {}
+    for block, link in await self.uow.blocks.get_with_outgoing(
+      tuple(sorted(set(ids))),
+      members=[
+        (targets, edge(label), tuple(map(resolver, kinds)))
+        for targets, label, kinds in members
+      ],
+      content_prefix=PREFIX,
+    ):
+      node = found.setdefault(row_id(block), Node(block))
+      if link is not None:
+        node.links.append(link)
+    return found
+
   async def write(self, block: BlockModel, data: Data) -> Data:
     block.content = encoded(data)
     await self.uow.blocks.save(block)
@@ -96,11 +151,14 @@ class Graph:
     return block
 
   async def add_many(self, kind: str, items: Sequence[Data]) -> list[BlockModel]:
+    return await self.add_blocks([(kind, item) for item in items])
+
+  async def add_blocks(self, items: Sequence[tuple[str, Data]]) -> list[BlockModel]:
     result = []
     for batch in batches(items):
       result.extend(
         await self.uow.blocks.create_many(
-          BlockForm(resolver=resolver(kind), content=encoded(item)) for item in batch
+          BlockForm(resolver=resolver(kind), content=encoded(item)) for kind, item in batch
         )
       )
     return result
@@ -134,52 +192,63 @@ class Graph:
     return result
 
   async def postings(
-    self, transactions: Sequence[int], *, dimensions: bool = True
+    self,
+    transactions: Sequence[int],
+    *,
+    dimensions: bool = True,
+    nodes: dict[int, Node] | None = None,
   ) -> dict[int, list[Data]]:
+    if nodes is None:
+      nodes = {}
+      for batch in batches(transactions):
+        nodes.update(await self.nodes(batch))
+    owners = {
+      posting: tx
+      for tx in transactions
+      if tx in nodes
+      for posting in nodes[tx].targets("posting")
+    }
     result: dict[int, list[Data]] = {tx: [] for tx in transactions}
-    posting_owners = {}
-    posting_data = {}
-    for batch in batches(transactions):
-      rows = await self.uow.relations.get_outgoing_blocks(batch, edge("posting"))
-      for link, block in rows:
-        posting_owners[row_id(block)] = link.from_
-        posting_data[row_id(block)] = {**view(block), "dimensions": {}}
-    for link in await self.outgoing(posting_data, "account"):
-      posting_data[link.from_]["account_id"] = link.to_
-    if dimensions:
-      for link in await self.outgoing(posting_data, "dimension", prefixed=True):
-        role = link.content.removeprefix(edge("dimension:"))
-        posting_data[link.from_]["dimensions"][role] = link.to_
-    for identity, line in posting_data.items():
-      result[posting_owners[identity]].append(line)
+    for batch in batches(list(owners)):
+      for identity, node in (await self.nodes(batch)).items():
+        result[owners[identity]].append(node.posting(dimensions=dimensions))
     for lines in result.values():
       lines.sort(key=lambda line: line["position"])
     return result
 
   async def append_postings(self, documents: Sequence[tuple[int, list[Data]]]) -> None:
-    rows = []
-    refs = []
-    for tx, lines in documents:
-      for position, line in enumerate(lines, 1):
-        rows.append(
-          {
-            **{
-              key: value
-              for key, value in line.items()
-              if key not in {"id", "account_id", "dimensions", "position"}
-            },
-            "position": position,
-          }
-        )
-        refs.append((tx, line))
-    blocks = await self.add_many("posting", rows)
-    links = []
-    for block, (tx, line) in zip(blocks, refs, strict=True):
-      links.extend(
-        [(tx, row_id(block), "posting"), (row_id(block), line["account_id"], "account")]
-      )
-      links.extend(
-        (row_id(block), target, "dimension:" + role)
-        for role, target in line["dimensions"].items()
-      )
-    await self.links(links)
+    refs = [(tx, line) for tx, lines in documents for line in lines]
+    blocks = await self.add_many(
+      "posting", [row for _, lines in documents for row in posting_rows(lines)]
+    )
+    await self.links(
+      [
+        link
+        for block, (tx, line) in zip(blocks, refs, strict=True)
+        for link in posting_links(tx, row_id(block), line)
+      ]
+    )
+
+
+def posting_rows(lines: list[Data]) -> list[Data]:
+  return [
+    {
+      **{
+        key: value
+        for key, value in line.items()
+        if key not in {"id", "account_id", "dimensions", "position"}
+      },
+      "position": position,
+    }
+    for position, line in enumerate(lines, 1)
+  ]
+
+
+def posting_links(tx: int, identity: int, line: Data) -> list[tuple[int, int, str]]:
+  return [
+    (tx, identity, "posting"),
+    (identity, line["account_id"], "account"),
+    *[
+      (identity, target, "dimension:" + role) for role, target in line["dimensions"].items()
+    ],
+  ]

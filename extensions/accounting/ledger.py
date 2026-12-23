@@ -12,7 +12,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 from .catalog import list_accounts
 from .domain import exact, fail, signed
 from .graph import Data, Graph, batches, edge, resolver, view
-from .monthly import SUMMARY, available
+from .monthly import SUMMARY, covered_periods, period_documents
 
 
 @dataclass
@@ -88,12 +88,20 @@ def monthly_balances(periods: list[Data], start: str | None, amount: str):
   return result
 
 
-async def balances(
-  graph: Graph, book: int, start: str | None, end: str | None, *, amount: str = "base_value"
+async def balances(  # noqa: PLR0913
+  graph: Graph,
+  book: int,
+  start: str | None,
+  end: str | None,
+  *,
+  amount: str = "base_value",
+  periods: dict[str, Data] | None = None,
 ) -> defaultdict[int, Balance]:
-  periods = await available(graph, book, start, end)
-  if periods is not None:
-    return monthly_balances(periods, start, amount)
+  monthly = covered_periods(
+    await period_documents(graph, book) if periods is None else periods, start, end
+  )
+  if monthly is not None:
+    return monthly_balances(monthly, start, amount)
   fields = (AggregateField("account"), AggregateField(key="side"))
   if start is not None:
     fields += (
@@ -179,18 +187,20 @@ async def headers(
   )
 
 
+type Entry = tuple[Data, list[Data], list[int]]
+
+
 async def entries(
   graph: Graph, docs: list[Data], *, evidence: bool = False, dimensions: bool = True
 ):
   for batch in batches(docs):
     ids = [doc["id"] for doc in batch]
-    postings = await graph.postings(ids, dimensions=dimensions)
-    files = defaultdict(list)
-    if evidence:
-      for link in await graph.outgoing(ids, "evidence"):
-        files[link.from_].append(link.to_)
+    nodes = await graph.nodes(ids)
+    postings = await graph.postings(ids, dimensions=dimensions, nodes=nodes)
     for doc in batch:
-      yield doc, postings[doc["id"]], sorted(files[doc["id"]])
+      identity = doc["id"]
+      files = sorted(nodes[identity].targets("evidence")) if evidence else []
+      yield doc, postings[identity], files
 
 
 async def detail(  # noqa: PLR0913
@@ -243,15 +253,19 @@ async def detail(  # noqa: PLR0913
   return {"rows": items, "next_offset": None}
 
 
+def add_party_totals(result, lines: list[Data], account_ids: set[int]) -> None:
+  for line in lines:
+    if line["account_id"] in account_ids:
+      result[line["account_id"]][line["dimensions"].get("party")] += signed(line)
+
+
 async def party_totals(graph: Graph, book: int, account_ids: set[int], end: str | None):
   result = defaultdict(lambda: defaultdict(Fraction))
   if not account_ids:
     return result
   docs = await headers(graph, book, end=end)
   async for _, lines, _ in entries(graph, docs):
-    for line in lines:
-      if line["account_id"] in account_ids:
-        result[line["account_id"]][line["dimensions"].get("party")] += signed(line)
+    add_party_totals(result, lines, account_ids)
   return result
 
 

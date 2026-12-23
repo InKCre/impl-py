@@ -134,18 +134,18 @@ def closed_through(periods: dict[str, Data]) -> str:
   return max((key for key, period in periods.items() if period["closed"]), default="")
 
 
-async def available(graph: Graph, book: int, start: str | None, end: str | None):
+def covered_periods(
+  periods: dict[str, Data], start: str | None, end: str | None
+) -> list[Data] | None:
   if start is not None and date.fromisoformat(start).day != 1:
     return None
   if end is not None:
     final = date.fromisoformat(end)
     if final.day != monthrange(final.year, final.month)[1]:
       return None
-  periods = [
-    period
-    for period in (await period_documents(graph, book)).values()
-    if end is None or period["start"] <= end
+  selected = [
+    period for period in periods.values() if end is None or period["start"] <= end
   ]
-  if any(SUMMARY not in period for period in periods):
+  if any(SUMMARY not in period for period in selected):
     return None
-  return periods
+  return selected

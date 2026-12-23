@@ -1,12 +1,13 @@
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 
-from .catalog import get_book, list_accounts
+from .catalog import BookContext, load_book
 from .domain import exact, fail, period_bounds, signed
-from .graph import row_id, Data, Graph, view
-from .ledger import Balance, balances, entries, headers, party_totals
-from .monthly import SUMMARY, available, cash_legs, flows_current, is_transfer
+from .graph import Data, Graph, require_node, row_id, view
+from .ledger import Balance, Entry, add_party_totals, balances, entries, headers
+from .monthly import SUMMARY, cash_legs, covered_periods, flows_current, is_transfer
 
 
 def window(book: Data, key: str) -> tuple[str, str]:
@@ -41,7 +42,7 @@ def cash_contributions(lines: list[Data], accounts: dict[int, Data], *, transfer
     )
 
 
-def rules_value(rule: Data, data: Balance, kind: str, parties: dict[int, Fraction]):
+def rules_value(rule: Data, data: Balance, kind: str, parties: dict[int | None, Fraction]):
   metric = rule["metric"]
   if metric in {"party_debit", "party_credit"}:
     sign = 1 if metric == "party_debit" else -1
@@ -71,20 +72,127 @@ def relevant_accounts(kind: str, accounts: dict[int, Data], summaries: dict[int,
   return set()
 
 
+def party_accounts(definition: Data, accounts: dict[int, Data]) -> set[int]:
+  rules = [
+    rule
+    for spec in definition["rows"]
+    for rule in spec["rules"]
+    if rule["metric"].startswith("party_")
+  ]
+  return {
+    identity
+    for identity, account in accounts.items()
+    if any(selected(rule, account) for rule in rules)
+  }
+
+
+def cash_periods(context: BookContext, span: tuple[str, str], cash_ids: set[int]):
+  periods = covered_periods(context.periods, *span)
+  if periods is None:
+    return None
+  periods = [period for period in periods if period["end"] >= span[0]]
+  if any(not flows_current(period[SUMMARY], cash_ids) for period in periods):
+    return None
+  return periods
+
+
+type FlowDetail = tuple[Data, Data, list[int], str | None, Fraction]
+
+
+@dataclass
+class ReportDetails:
+  parties: defaultdict[int, defaultdict[int | None, Fraction]] = field(
+    default_factory=lambda: defaultdict(lambda: defaultdict(Fraction))
+  )
+  flows: defaultdict[str | None, Fraction] = field(
+    default_factory=lambda: defaultdict(Fraction)
+  )
+  flow_trace: list[FlowDetail] = field(default_factory=list)
+  unclassified_count: int = 0
+
+
+async def collect_details(
+  graph: Graph,
+  context: BookContext,
+  definition: Data,
+  spans: list[tuple[str, str]],
+  *,
+  trace: bool,
+) -> tuple[dict[tuple[str, str], ReportDetails], list[Entry]]:
+  accounts = context.accounts
+  party_ids = party_accounts(definition, accounts)
+  cash_ids = {identity for identity, account in accounts.items() if account["cash"]}
+  codes = {code for row in definition["rows"] for code in row["cash_flows"]}
+  details = {span: ReportDetails() for span in spans}
+  history: list[Entry] = []
+  cash_fallback = set()
+  if definition["kind"] == "cash-flow" and cash_ids:
+    for span, data in details.items():
+      periods = None if trace else cash_periods(context, span, cash_ids)
+      if periods is None:
+        cash_fallback.add(span)
+        continue
+      for period in periods:
+        for identity, override, value, count in period[SUMMARY].get("flows", []):
+          code = override or (
+            accounts[identity]["cash_flow"] if identity is not None else None
+          )
+          if code not in codes:
+            code = None
+          data.flows[code] += Fraction(value)
+          if code is None:
+            data.unclassified_count += count
+
+  needs_opening = trace or bool(party_ids)
+  if not needs_opening and not cash_fallback:
+    return details, history
+  docs = await headers(
+    graph,
+    context.settings["id"],
+    start=None if needs_opening else min(start for start, _ in cash_fallback),
+    end=max(end for _, end in spans),
+  )
+  async for doc, lines, evidence in entries(
+    graph, docs, evidence=trace, dimensions=needs_opening
+  ):
+    if trace:
+      history.append((doc, lines, evidence))
+    day = doc["date"]
+    for (start, end), data in details.items():
+      if day > end:
+        continue
+      if party_ids:
+        add_party_totals(data.parties, lines, party_ids)
+      if (start, end) in cash_fallback and day >= start:
+        for code, line, value in cash_contributions(
+          lines, accounts, transfer=is_transfer(doc)
+        ):
+          if code not in codes:
+            code = None
+          data.flows[code] += value
+          data.unclassified_count += code is None
+          if trace:
+            data.flow_trace.append((doc, line, evidence, code, value))
+  return details, history
+
+
 async def build_report(  # noqa: PLR0913
   graph: Graph,
-  book: int,
+  context: BookContext,
   definition: Data,
   key: str,
-  settings: Data,
   span: tuple[str, str],
+  history: list[Entry],
+  details: ReportDetails,
   *,
   trace: bool = False,
 ) -> Data:
   start, end = span
   kind = definition["kind"]
-  accounts = {item["id"]: item for item in await list_accounts(graph, book)}
-  summary = await balances(graph, book, start, end)
+  settings = context.settings
+  book = settings["id"]
+  accounts = context.accounts
+  summary = await balances(graph, book, start, end, periods=context.periods)
   for identity in accounts:
     summary[identity]
   assets = sum(
@@ -130,51 +238,10 @@ async def build_report(  # noqa: PLR0913
   cash_ids = {k for k, a in accounts.items() if a["cash"]}
   cash_open = sum((summary[k].opening for k in cash_ids), Fraction())
   cash_close = sum((summary[k].closing for k in cash_ids), Fraction())
-  party_ids = {
-    i
-    for i, account in accounts.items()
-    if any(
-      selected(rule, account) and rule["metric"].startswith("party_")
-      for spec in definition["rows"]
-      for rule in spec["rules"]
-    )
-  }
-  parties = await party_totals(graph, book, party_ids, end)
-  flow_by_code = defaultdict(Fraction)
-  unclassified_count = 0
-  flow_details: list[tuple[Data, Data, list[int], str | None, Fraction]] = []
+  parties = details.parties
+  flow_by_code = details.flows
+  unclassified_count = details.unclassified_count
   codes = Counter(code for row in definition["rows"] for code in row["cash_flows"])
-  if kind == "cash-flow" and cash_ids:
-    periods = None if trace else await available(graph, book, start, end)
-    if periods is not None:
-      periods = [period for period in periods if period["end"] >= start]
-      if any(not flows_current(period[SUMMARY], cash_ids) for period in periods):
-        periods = None
-    if periods is None:
-      docs = await headers(graph, book, start=start, end=end)
-      async for doc, lines, evidence in entries(
-        graph, docs, evidence=trace, dimensions=False
-      ):
-        for code, line, value in cash_contributions(
-          lines, accounts, transfer=is_transfer(doc)
-        ):
-          if code not in codes:
-            code = None
-          flow_by_code[code] += value
-          unclassified_count += code is None
-          if trace:
-            flow_details.append((doc, line, evidence, code, value))
-    else:
-      for period in periods:
-        for identity, override, value, count in period[SUMMARY].get("flows", []):
-          code = override or (
-            accounts[identity]["cash_flow"] if identity is not None else None
-          )
-          if code not in codes:
-            code = None
-          flow_by_code[code] += Fraction(value)
-          if code is None:
-            unclassified_count += count
 
   known: dict[str, Fraction] = {}
   rows = []
@@ -324,14 +391,8 @@ async def build_report(  # noqa: PLR0913
     },
   }
   if trace:
-    report["trace"] = await trace_rows(
-      graph,
-      book,
-      definition,
-      report,
-      accounts,
-      parties,
-      flow_details,
+    report["trace"] = trace_rows(
+      definition, report, accounts, parties, details.flow_trace, history
     )
   return report
 
@@ -373,14 +434,13 @@ def contribution(  # noqa: PLR0913
   return rule["sign"] * value
 
 
-async def trace_rows(  # noqa: PLR0913
-  graph: Graph,
-  book: int,
+def trace_rows(  # noqa: PLR0913
   definition: Data,
   report: Data,
   accounts: dict[int, Data],
   parties: dict,
   flows: list,
+  history: list[Entry],
 ) -> dict:
   kind = definition["kind"]
   start, end = report["start"], report["end"]
@@ -411,8 +471,9 @@ async def trace_rows(  # noqa: PLR0913
           "amount": value,
         }
 
-  docs = await headers(graph, book, end=end)
-  async for doc, lines, evidence in entries(graph, docs, evidence=True):
+  for doc, lines, evidence in history:
+    if doc["date"] > end:
+      continue
     for line in lines:
       identity = line["account_id"]
       if kind == "trial-balance":
@@ -472,18 +533,29 @@ def comparison_window(mode: str, start: str, end: str, fiscal_month: int, *, ann
 async def preview(
   graph: Graph, book: int, identity: int, period: str, *, trace: bool = False
 ):
-  definition = view(await graph.block(identity, "report_definition", book))
-  settings = await get_book(graph, book)
-  span = window(settings, period)
-  report = await build_report(graph, book, definition, period, settings, span, trace=trace)
+  context = await load_book(graph, book, ids=(identity,))
+  definition = view(require_node(context.nodes, identity, "report_definition", book).block)
+  span = window(context.settings, period)
   mode = definition.get("comparison")
+  annual = len(period) == 4
+  compared = (
+    comparison_window(mode, *span, context.settings["fiscal_start_month"], annual=annual)
+    if mode
+    else None
+  )
+  spans = [span]
+  if compared and compared[1:] != span:
+    spans.append(compared[1:])
+
+  details, history = await collect_details(graph, context, definition, spans, trace=trace)
+  report = await build_report(
+    graph, context, definition, period, span, history, details[span], trace=trace
+  )
   if not mode:
     return report
-  annual = len(period) == 4
   report["value_label"] = (
     "期末余额" if mode == "fiscal-opening" else "本年累计金额" if annual else "本月金额"
   )
-  compared = comparison_window(mode, *span, settings["fiscal_start_month"], annual=annual)
   if compared is None:
     return report
   label, first, last = compared
@@ -491,7 +563,14 @@ async def preview(
     report
     if (first, last) == span
     else await build_report(
-      graph, book, definition, period, settings, (first, last), trace=trace
+      graph,
+      context,
+      definition,
+      period,
+      (first, last),
+      history,
+      details[first, last],
+      trace=trace,
     )
   )
   totals = {row["key"]: row["value"] for row in other["rows"]}
@@ -516,7 +595,8 @@ async def issue_report(graph: Graph, book: int, identity: int, period: str) -> D
       **report,
       "issued_at": datetime.now(UTC).isoformat(),
     },
-    book,
   )
-  await graph.links([(row_id(record), identity, "report_definition")])
+  await graph.links(
+    [(row_id(record), book, "book"), (row_id(record), identity, "report_definition")]
+  )
   return {"id": row_id(record), **report}
