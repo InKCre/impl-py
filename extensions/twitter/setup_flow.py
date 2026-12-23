@@ -17,7 +17,8 @@ import fastapi
 from fastapi.responses import HTMLResponse
 import httpx
 import pydantic
-from app.business.peer import PeerHTTPInbound, PeerManager
+from app.business.peer import PeerManager
+from app.business.peer.routes import peer_capability
 from app.middleware import require_peer_jwt
 
 
@@ -25,26 +26,6 @@ if typing.TYPE_CHECKING:
   from . import TwitterExtensionConfig
 
 
-TWITTER_SETUP_STATUS_CAPABILITY = "inkcre.twitter.setup.status.v1"
-TWITTER_OAUTH_APP_CONFIGURE_CAPABILITY = "inkcre.twitter.oauth-app.configure.v1"
-TWITTER_OAUTH_BEGIN_CAPABILITY = "inkcre.twitter.oauth.begin.v1"
-TWITTER_OAUTH_TRANSACTION_READ_CAPABILITY = "inkcre.twitter.oauth.transaction.read.v1"
-TWITTER_OAUTH_DISCONNECT_CAPABILITY = "inkcre.twitter.oauth.disconnect.v1"
-TWITTER_SETUP_INBOUNDS = (
-  PeerHTTPInbound(TWITTER_SETUP_STATUS_CAPABILITY, "GET", "/twitter/setup"),
-  PeerHTTPInbound(
-    TWITTER_OAUTH_APP_CONFIGURE_CAPABILITY, "PUT", "/twitter/setup/oauth-app"
-  ),
-  PeerHTTPInbound(
-    TWITTER_OAUTH_BEGIN_CAPABILITY, "POST", "/twitter/setup/oauth-transactions"
-  ),
-  PeerHTTPInbound(
-    TWITTER_OAUTH_TRANSACTION_READ_CAPABILITY,
-    "POST",
-    "/twitter/setup/oauth-transaction",
-  ),
-  PeerHTTPInbound(TWITTER_OAUTH_DISCONNECT_CAPABILITY, "DELETE", "/twitter/setup/account"),
-)
 AUTHORIZE_URL = "https://x.com/i/oauth2/authorize"
 TOKEN_URL = "https://api.x.com/2/oauth2/token"  # noqa: S105
 CURRENT_USER_URL = "https://api.x.com/2/users/me"
@@ -629,36 +610,41 @@ def _http_error(error: TwitterSetupError) -> typing.NoReturn:
 def register_setup_routes(router: fastapi.APIRouter) -> None:
   protected = fastapi.APIRouter(dependencies=[fastapi.Depends(require_peer_jwt)])
 
-  @protected.get("/setup", response_model=TwitterSetupStatus)
-  async def setup_status():
+  @protected.get("/setup")
+  @peer_capability("inkcre.twitter.setup.status.v1")
+  async def setup_status() -> TwitterSetupStatus:
     try:
       return await get_setup_status()
     except TwitterSetupError as failure:
       _http_error(failure)
 
-  @protected.put("/setup/oauth-app", response_model=TwitterSetupStatus)
-  async def configure_oauth_app(body: SaveOAuthAppRequest):
+  @protected.put("/setup/oauth-app")
+  @peer_capability("inkcre.twitter.oauth-app.configure.v1")
+  async def configure_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
     try:
       return await save_oauth_app(body)
     except TwitterSetupError as failure:
       _http_error(failure)
 
-  @protected.post("/setup/oauth-transactions", response_model=OAuthTransactionView)
-  async def create_oauth_transaction():
+  @protected.post("/setup/oauth-transactions")
+  @peer_capability("inkcre.twitter.oauth.begin.v1")
+  async def create_oauth_transaction() -> OAuthTransactionView:
     try:
       return await begin_oauth()
     except TwitterSetupError as failure:
       _http_error(failure)
 
-  @protected.post("/setup/oauth-transaction", response_model=OAuthTransactionView)
-  async def read_oauth_transaction(body: OAuthTransactionRequest):
+  @protected.post("/setup/oauth-transaction")
+  @peer_capability("inkcre.twitter.oauth.transaction.read.v1")
+  async def read_oauth_transaction(body: OAuthTransactionRequest) -> OAuthTransactionView:
     try:
       return await get_oauth_transaction(body.transaction_id)
     except TwitterSetupError as failure:
       _http_error(failure)
 
-  @protected.delete("/setup/account", response_model=TwitterSetupStatus)
-  async def delete_account():
+  @protected.delete("/setup/account")
+  @peer_capability("inkcre.twitter.oauth.disconnect.v1")
+  async def delete_account() -> TwitterSetupStatus:
     try:
       return await disconnect_account()
     except TwitterSetupError as failure:

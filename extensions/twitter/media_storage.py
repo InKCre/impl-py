@@ -9,7 +9,7 @@ import fastapi
 import pydantic
 from sqlalchemy.exc import NoResultFound
 
-from app.business.peer import PeerHTTPInbound
+from app.business.peer.routes import peer_capability
 from app.middleware import require_peer_jwt
 from inkcre_core.business.info_base.resolver.inspection import detect_media_type
 from inkcre_core.business.info_base.storage import (
@@ -29,9 +29,6 @@ from .model import TwitterMedia
 from .reconcile import MEDIA_RESOLVER, _block_id
 
 
-MEDIA_MATERIALIZE_INBOUND = PeerHTTPInbound(
-  "extensions.twitter.media.materialize.v1", "POST", "/twitter/media/materialize"
-)
 _CONTENT_RELATION = "content"
 _IMAGE_RESOLVER = "core.image.v1"
 _VIDEO_RESOLVER = "core.video.v1"
@@ -196,6 +193,7 @@ async def save_captured_media(
 
 def register_media_route(router: fastapi.APIRouter) -> None:
   @router.post("/media/materialize")
+  @peer_capability("extensions.twitter.media.materialize.v1")
   async def materialize_media(
     body: MaterializeMediaRequest,
     claims: Annotated[dict, fastapi.Depends(require_peer_jwt)],

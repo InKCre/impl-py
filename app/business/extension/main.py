@@ -34,7 +34,8 @@ from inkcre_core.schemas.extension import (
   SelectExtensionCommand,
   UnselectExtensionCommand,
 )
-from inkcre_core.schemas.peer import PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import CapabilityID, PeerProtocolResponse, PeerRef
+from app.business.peer.routes import peer_inbounds
 from app.settings import settings
 from app.version import CORE_VERSION
 from app.runtime import request_process_restart
@@ -73,6 +74,7 @@ from .release import (
   validate_coordinate,
 )
 from .runtime import (
+  ExtensionPublication,
   PublicHTTPRoute,
   ExtensionRuntimeClaim,
   ExtensionRuntimeClaimConflictError,
@@ -137,6 +139,25 @@ class ExtensionBase[ConfigT: pydantic.BaseModel](RuntimeExtensionBase, ext_id="_
   """Core import facade retaining the established one-parameter type spelling."""
 
   config = _BoundConfig()
+  route_inbounds = staticmethod(peer_inbounds)
+
+  # Remove this bridge once Core pins a Runtime wheel with route_inbounds.
+  if not hasattr(RuntimeExtensionBase, "published_peer_capabilities"):
+
+    @classmethod
+    @contextlib.contextmanager
+    def _publication_scope(cls, app: fastapi.FastAPI) -> Generator[ExtensionPublication]:
+      with super()._publication_scope(app) as publication:
+        for inbound in cls.route_inbounds(publication.routes):
+          if PeerManager.register_inbound(inbound):
+            publication.peer_inbounds += (inbound.capability,)
+        yield publication
+
+    @classmethod
+    def published_peer_capabilities(cls) -> tuple[CapabilityID, ...]:
+      if not cls.runtime_active():
+        return ()
+      return cls.__dict__["__runtime_publication__"].peer_inbounds
 
   @classmethod
   async def on_start_async(cls, app: fastapi.FastAPI) -> None:
@@ -876,7 +897,7 @@ class ExtensionHost:
     publication_error = None
     try:
       current = await self._require_enabled(pin)
-      publish = online and bool(running.extension_class.peer_inbounds())
+      publish = online and bool(running.extension_class.published_peer_capabilities())
       if publish:
         try:
           await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
@@ -948,7 +969,7 @@ class ExtensionHost:
       async with self._runtime_lock:
         if self.running.get(name) is not running or self._environment_application_pending:
           raise ExtensionStateConflictError(f"{name} changed during shutdown")
-        published = bool(running.extension_class.peer_inbounds())
+        published = bool(running.extension_class.published_peer_capabilities())
         await self._stop(running)
         try:
           return await self.store.set_participation_enabled(peer_id, name, False)

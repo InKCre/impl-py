@@ -7,7 +7,7 @@ import telegram
 from app.business.extension.main import ExtensionBase, PublicHTTPRoute
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import ResolverManager
-from app.business.peer import PeerHTTPInbound
+from app.business.peer.routes import peer_capability
 from app.business.source import SourceManager
 from app.middleware import require_peer_jwt
 from app.schemas.info_base.block import BlockModel
@@ -18,14 +18,6 @@ from .resolver import (
   TelegramMessageResolver,
 )
 from .schema import TelegramAttachmentMaterializeRequest, TelegramSourceConfig
-
-
-TELEGRAM_ATTACHMENT_MATERIALIZE_CAPABILITY = "extensions.telegram.attachment.materialize.v1"
-TELEGRAM_ATTACHMENT_MATERIALIZE_INBOUND = PeerHTTPInbound(
-  capability=TELEGRAM_ATTACHMENT_MATERIALIZE_CAPABILITY,
-  method="POST",
-  path="/telegram/attachments/materialize",
-)
 
 
 class TelegramExtensionConfig(pydantic.BaseModel):
@@ -46,10 +38,6 @@ class Extension(
   @classmethod
   def _init_sources(cls) -> None:
     from .source import Source  # noqa: F401
-
-  @classmethod
-  def peer_inbounds(cls):
-    return (TELEGRAM_ATTACHMENT_MATERIALIZE_INBOUND,)
 
   @classmethod
   def api_dependencies(cls):
@@ -99,6 +87,7 @@ class Extension(
     @router.post(
       "/attachments/materialize", dependencies=[fastapi.Depends(require_peer_jwt)]
     )
+    @peer_capability("extensions.telegram.attachment.materialize.v1")
     async def materialize_attachment(
       body: TelegramAttachmentMaterializeRequest,
     ) -> BlockModel:

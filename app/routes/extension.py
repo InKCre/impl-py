@@ -10,6 +10,7 @@ from app.business.extension import (
   InstalledExtension,
 )
 from app.business.extension.errors import ExtensionHostError, ExtensionNotInstalledError
+from app.business.peer.routes import peer_capability
 from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.extension import (
@@ -23,7 +24,7 @@ from inkcre_core.schemas.extension import (
 )
 from inkcre_core.schemas.peer import PeerRef
 
-from .peer import peer_capability, peer_errors
+from .peer import peer_errors
 from .validation import request_input
 
 

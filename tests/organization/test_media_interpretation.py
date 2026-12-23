@@ -15,7 +15,7 @@ import pytest
 
 from tests.agent.runtime import install_agent
 from app.routes.organization import ROUTER
-from app.routes.peer import peer_inbounds
+from app.business.peer.routes import peer_inbounds
 from inkcre_core.business.agent import (
   AgentExtension,
   AgentManager,
@@ -356,7 +356,7 @@ def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
   app.include_router(ROUTER)
   inbound = next(
     item
-    for item in peer_inbounds(app)
+    for item in peer_inbounds(app.routes)
     if item.capability == MEDIA_INTERPRETATION_CAPABILITY
   )
   advertised = inbound.advertise(CorePeerConfig(http_public_base_url="http://peer.test"))

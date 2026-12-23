@@ -25,12 +25,6 @@ class Extension(
     register_backend(router)
 
   @classmethod
-  def peer_inbounds(cls):
-    from .connection import MEMOS_CONNECTION_INBOUND
-
-    return (MEMOS_CONNECTION_INBOUND,)
-
-  @classmethod
   def _init_resolvers(cls):
     from .family.attachment_resolver import AttachmentResolver  # noqa: F401
     from .family.resolver import MemoResolver  # noqa: F401

@@ -13,9 +13,11 @@ from app.business.extension.distribution import PipDistributionConsumer
 from app.business.extension.errors import ExtensionStateConflictError
 from app.business.extension.main import ExtensionBase, ExtensionHost
 from app.business.extension.state import ExtensionStateService
+from app.business.peer.routes import peer_capability
 from app.core import CoreMiddleware
 from app.settings import settings
 from inkcre_core import Core, current_core
+from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
 from tests.database import TestSession
@@ -124,6 +126,13 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
 
   async def scenario():
     published, finish_startup = asyncio.Event(), asyncio.Event()
+    announcements = []
+    inbound = PeerHTTPInbound("race.probe", "GET", probe)
+
+    async def refresh(_ttl):
+      announcements.append(core.inbounds.get(inbound.capability))
+
+    monkeypatch.setattr(PeerManager, "refresh_self", refresh)
 
     class Candidate(ExtensionBase, ext_id=extension_id):
       @classmethod
@@ -133,6 +142,7 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       @classmethod
       def _register_apis(cls, router: fastapi.APIRouter) -> None:
         @router.get("/probe")
+        @peer_capability("race.probe")
         async def get_probe() -> dict[str, bool]:
           return {"ready": True}
 
@@ -195,12 +205,23 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
               ):
                 await startup
           assert (await client.get(probe)).status_code == 404
+          assert inbound.capability not in core.inbounds
+          assert announcements == []
           selection = await store.get_participation(peer, name)
           assert (
             selection is not None and not selection.enabled and selection.version == version
           )
           await host.enable(name, peer_id=peer, app=app)
           assert (await client.get(probe)).json() == {"ready": True}
+          await host.disable(name, peer_id=peer)
+          assert announcements == [inbound, None]
+
+          # An identical inbound already owned by the Core is not ours to withdraw.
+          assert PeerManager.register_inbound(inbound)
+          await host.enable(name, peer_id=peer, app=app)
+          await host.disable(name, peer_id=peer)
+          assert core.inbounds[inbound.capability] is inbound
+          assert announcements == [inbound, None]
       finally:
         await host.disable(name, peer_id=peer)
         await store.remove_participation(peer, name)

@@ -7,6 +7,7 @@ from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse, PlainTextResponse
 import pydantic
 
+from app.business.peer.routes import peer_capability
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.schemas.ai import EmbeddingProfileModel
@@ -30,7 +31,7 @@ from inkcre_core.schemas.retrieval_program import (
   script_api,
 )
 
-from .peer import peer_capability, peer_errors
+from .peer import peer_errors
 
 
 ROUTER = fastapi.APIRouter()

@@ -3,6 +3,7 @@ import asyncio
 import fastapi
 from pydantic import ValidationError
 
+from app.business.peer.routes import peer_capability
 from inkcre_core.libs.obsrv.backends import ObservabilityUnavailable
 from inkcre_core.libs.obsrv.records import (
   ObservationPage,
@@ -10,8 +11,6 @@ from inkcre_core.libs.obsrv.records import (
   ObservationStatus,
 )
 from inkcre_core.libs.obsrv.runtime import current_observability
-
-from .peer import peer_capability
 
 
 ROUTER = fastapi.APIRouter(tags=["observability"])

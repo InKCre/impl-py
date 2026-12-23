@@ -104,13 +104,6 @@ class Extension(
     return []
 
   @classmethod
-  def peer_inbounds(cls) -> tuple[typing.Any, ...]:
-    from .media_storage import MEDIA_MATERIALIZE_INBOUND
-    from .setup_flow import TWITTER_SETUP_INBOUNDS
-
-    return (*TWITTER_SETUP_INBOUNDS, MEDIA_MATERIALIZE_INBOUND)
-
-  @classmethod
   def public_http_routes(cls) -> tuple[PublicHTTPRoute, ...]:
     return (
       PublicHTTPRoute(method="GET", path="/auth/callback"),

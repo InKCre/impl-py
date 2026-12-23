@@ -4,18 +4,10 @@ import pydantic
 from app.business.extension.main import ExtensionBase
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import ResolverManager
-from app.business.peer import PeerHTTPInbound
+from app.business.peer.routes import peer_capability
 from app.schemas.info_base.block import BlockModel
 
 from .schema import MailboxExclusionPolicy, MimePartMaterializeRequest
-
-
-MAIL_MIME_PART_MATERIALIZE_CAPABILITY = "extensions.mail.mime_part.materialize.v1"
-MAIL_MIME_PART_INBOUND = PeerHTTPInbound(
-  capability=MAIL_MIME_PART_MATERIALIZE_CAPABILITY,
-  method="POST",
-  path="/mail/mime-parts/materialize",
-)
 
 
 class MailExtensionConfig(pydantic.BaseModel):
@@ -53,14 +45,11 @@ class Extension(
     await JobManager.sync_job_types()
 
   @classmethod
-  def peer_inbounds(cls):
-    return (MAIL_MIME_PART_INBOUND,)
-
-  @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:
     from .resolver import MailMimePartResolver
 
     @router.post("/mime-parts/materialize")
+    @peer_capability("extensions.mail.mime_part.materialize.v1")
     async def materialize_mime_part(
       body: MimePartMaterializeRequest,
     ) -> BlockModel:

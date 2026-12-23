@@ -2,13 +2,14 @@ __all__ = ["ROUTER"]
 
 import fastapi
 
+from app.business.peer.routes import peer_capability
 from inkcre_core.business.organization import (
   RuminationBehaviorResolver,
   MediaInterpretationBehaviorResolver,
 )
 from inkcre_core.schemas.organization import RuminationRequest, MediaInterpretationRequest
 
-from .peer import peer_capability, peer_errors
+from .peer import peer_errors
 
 
 ROUTER = fastapi.APIRouter(tags=["organization"])

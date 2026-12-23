@@ -9,7 +9,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
 from app.routes import organization, retrieval
-from app.routes.peer import peer_capability, peer_inbounds
+from app.business.peer.routes import peer_capability, peer_inbounds
 from inkcre_core import current_core
 from inkcre_core.business.lexical_retrieval import (
   LexicalRetrievalManager,
@@ -47,9 +47,9 @@ def test_peer_capability_follows_only_its_mounted_route():
     pass
 
   app = FastAPI()
-  assert not list(peer_inbounds(app))
+  assert not list(peer_inbounds(app.routes))
   app.include_router(router, prefix="/v2")
-  (inbound,) = peer_inbounds(app)
+  (inbound,) = peer_inbounds(app.routes)
   ad = inbound.advertise(CorePeerConfig(http_public_base_url="http://peer.test"))
   assert ad is not None and ad.id == "test.ping"
   assert ad.inbound.parameters == {"method": "GET", "url": "http://peer.test/v2/tools/ping"}
@@ -70,7 +70,7 @@ def remote(client, monkeypatch):
   """Exercise both HTTP adapters, substituting only discovery and the socket."""
   peer = PeerModel(id=uuid4(), name="remote")
   config = CorePeerConfig(http_public_base_url="http://peer.test")
-  inbounds = {i.capability: i for i in peer_inbounds(client.app)}
+  inbounds = {i.capability: i for i in peer_inbounds(client.app.routes)}
 
   async def candidates(capability, target):
     assert target == peer.id

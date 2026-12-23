@@ -45,7 +45,7 @@ from app.routes.entities import ROUTER as entities_router
 from app.routes.resolver import ROUTER as resolver_router
 from app.routes.graph_navigation import ROUTER as graph_navigation_router
 from app.routes.retrieval import ROUTER as retrieval_router
-from app.routes.peer import ROUTER as peer_router, peer_inbounds
+from app.routes.peer import ROUTER as peer_router
 from app.routes.deployment_config import ROUTER as deployment_config_router
 from app.routes.info_base import ROUTER as info_base_router
 from app.routes.organization import ROUTER as organization_router
@@ -59,6 +59,7 @@ from inkcre_core.business.lexical_retrieval.job import (
   schedule_automatic_lexical_maintenance,
 )
 from app.business.extension import EXTENSION_HOST
+from app.business.peer.routes import peer_inbounds
 from inkcre_core.business.peer import PeerManager
 from app.business.sink import SinkManager
 
@@ -129,7 +130,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("peer_registration"):
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
-    for inbound in peer_inbounds(app):
+    for inbound in peer_inbounds(app.routes):
       PeerManager.register_inbound(inbound)
 
   await observe_safely(initialize_telemetry)
