@@ -135,6 +135,12 @@ class ResolverManager:
     return resolver_cls(block)
 
   @classmethod
+  def vector_excluded_resolvers(cls) -> tuple[ResolverType, ...]:
+    return tuple(
+      identity for identity, owner in cls.RESOLVER_CLS.items() if not owner.vector_index
+    )
+
+  @classmethod
   def get_draft_capabilities(cls) -> tuple[ResolverDraftCapability, ...]:
     """Snapshot currently registered Resolvers that can draft rooted graphs."""
     capabilities = (
@@ -289,6 +295,10 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   # Child resolver -> (declared relation fields, display preference).
   # This only describes which item to open. It never discards the child's index.
   lexical_parts: typing.ClassVar[dict[str, tuple[dict[str, str], int]]] = {}
+
+  # Controls vector indexing for this block type and its incident relations.
+  # Lexical projections and explicit Resolver reads are independent.
+  vector_index: typing.ClassVar[bool] = True
 
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None

@@ -14,13 +14,18 @@ import sqlmodel
 from inkcre_core.database_contract import INTERNAL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
+from inkcre_core.schemas.info_base.aggregation import (
+  RelationAggregate,
+  RelationAggregateQuery,
+)
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.persistence.discovery import metadata_page
-from inkcre_core.persistence.info_base.filters import block_predicates
+from inkcre_core.persistence.info_base.aggregation import aggregate_relations
+from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 
@@ -101,14 +106,8 @@ def _publication_changes(current, previous):
   )
 
 
-def _safe_jsonb(value) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  return sqlalchemy.case(
-    (sqlalchemy.func.pg_input_is_valid(value, "jsonb"), sqlalchemy.cast(value, JSONB))
-  )
-
-
 def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  return _safe_jsonb(sqlmodel.col(BlockModel.content))
+  return safe_jsonb(sqlmodel.col(BlockModel.content))
 
 
 def _is_file_content(content):
@@ -161,7 +160,7 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     else_=content,
   )
   pointer_json = sqlalchemy.case(
-    (_is_file_content(json_content), _safe_jsonb(json_content["pointer"].astext)),
+    (_is_file_content(json_content), safe_jsonb(json_content["pointer"].astext)),
     else_=json_content,
   )
   pointer = sqlalchemy.case(
@@ -820,6 +819,9 @@ class RelationRepository(Repository):
       )
     )
 
+  async def aggregate(self, query: RelationAggregateQuery) -> tuple[RelationAggregate, ...]:
+    return await aggregate_relations(self._session, query)
+
   async def find_json_field_many(
     self, content_prefix: str, field: str, values: typing.Collection[str]
   ) -> tuple[RelationModel, ...]:
@@ -831,7 +833,7 @@ class RelationRepository(Repository):
       sqlmodel.select(RelationModel)
       .where(
         content.startswith(content_prefix, autoescape=True),
-        _safe_jsonb(content)[field].astext.in_(tuple(values)),
+        safe_jsonb(content)[field].astext.in_(tuple(values)),
       )
       .order_by(sqlmodel.col(RelationModel.id))
     )
