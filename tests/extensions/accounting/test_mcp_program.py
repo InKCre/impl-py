@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import timedelta
+from hashlib import sha256
 from importlib.metadata import EntryPoint
 from io import BytesIO
 import json
@@ -17,7 +19,9 @@ import httpx2
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from openpyxl import load_workbook  # pyrefly: ignore[untyped-import]
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.exc import DBAPIError
+from sqlmodel import col
 import pytest
 import uvicorn
 
@@ -34,7 +38,13 @@ from extensions.accounting.graph import Graph, row_id
 from inkcre_core.persistence.extension_program.uow import program_transaction
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.business.retrieval_program import close_retrieval_pool
+from inkcre_core.schemas.deployment_config import (
+  EXTENSION_PROGRAM_RECEIPT_SCHEMA,
+  INTERNAL_CONFIG_PREFIX,
+  DeploymentConfigModel,
+)
 from inkcre_core.schemas.sink import SinkModel
+from tests.database import TestSession
 
 
 @pytest.mark.database
@@ -177,7 +187,8 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
   assert "accounting" in await query("help()")
   guide = await query('help("accounting")')
   assert "def accounting_accounts(" in guide
-  assert "def accounting_post(" not in guide
+  assert "def accounting_post(" not in guide and "```python" not in guide
+  assert len(guide) < 6000
   chart = {
     item["code"]: item["id"] for item in await query(f"accounting_accounts({args!r})")
   }
@@ -207,7 +218,17 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
   assert (await action(script, error=True))["kind"] == "permission_denied"
   assert (await query(draft, error=True))["line"] == 1
   grant(write=True)
-  assert "def accounting_post(" in await query('help("accounting")')
+  guide = await query('help("accounting")')
+  assert "def accounting_post(" in guide and len(guide) < 8000
+  assert "The last expression is the script result." in guide
+  source = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
+  book_line, body = source.split("\n", 1)
+  assert book_line == "book = 1"
+  example = await action(f"book = {book}\n{body}")
+  assert example["state"] == "draft"
+  assert [line["base_value"] for line in example["lines"]] == ["1.00", "1.00"]
+  removed = {"book": book, "tx": example["id"]}
+  assert (await action(f"accounting_delete_draft({removed!r})"))["deleted"] is True
   assert (await query(draft, error=True))["line"] == 1
 
   # A business error must abort even when the script tries to catch it.
@@ -228,10 +249,12 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
       "lines": [{**line, "value": 1.25} for line in voucher["voucher"]["lines"]],
     },
   }
+  rejected = await action(f"accounting_create_draft({bad_amount!r})", error=True)
+  assert rejected["kind"] == "function_error" and rejected["line"] == 1
   assert (
-    "valid string"
-    in (await action(f"accounting_create_draft({bad_amount!r})", error=True))["message"]
+    'voucher.lines.0.value: Amounts must be strings such as "12.34"' in rejected["message"]
   )
+  assert (await query(f"accounting_vouchers({args!r})"))["total"] == 0
 
   key = uuid4().hex
   posted, replay = await asyncio.gather(action(script, key), action(script, key))
@@ -244,6 +267,17 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
     "kind"
   ] == "idempotency_conflict"
   assert (await query(f"accounting_vouchers({args!r})"))["total"] == 1
+
+  receipt_key = (
+    f"{INTERNAL_CONFIG_PREFIX}{sink.model.id}:{sha256(key.encode()).hexdigest()}"
+  )
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      update(DeploymentConfigModel)
+      .where(col(DeploymentConfigModel.key) == receipt_key)
+      .values(created_at=func.now() - timedelta(days=31))
+    )
+  assert await action("42", key) == await action("42", key) == 42
 
   balance = await query(f"accounting_balances({args!r})")
   assert (
@@ -366,3 +400,67 @@ def test_program_query_transaction_is_read_only(async_runner):
   with pytest.raises(DBAPIError) as caught:
     async_runner.run(attempt_write())
   assert getattr(caught.value.orig, "sqlstate", None) == "25006"
+
+
+@pytest.mark.database
+def test_expired_action_receipts_are_pruned(async_runner):
+  limit = 100
+  scope = uuid4().hex
+  expired = {f"{scope}:old:{index}" for index in range(limit + 2)}
+  retained, reused = (f"{scope}:{name}" for name in ("kept", "reused"))
+  plain = f"receipt-neighbour-{scope}"
+  other_schema = f"{INTERNAL_CONFIG_PREFIX}{scope}:other-schema"
+  key = col(DeploymentConfigModel.key)
+  protected = {plain, other_schema, INTERNAL_CONFIG_PREFIX + retained}
+  statements = []
+
+  def record(_conn, _cursor, statement, _parameters, _context, _executemany):
+    statements.append(statement)
+
+  async def scenario():
+    async with program_transaction(writable=True) as transaction:
+      receipts = transaction.receipts
+      assert await receipts.get_receipt(reused) is None
+      assert await receipts.get_receipt(retained) == {"stored": True}
+      statements.clear()
+      await receipts.save_receipt(reused, {"renewed": True})
+      assert len(statements) == 1
+      assert await receipts.get_receipt(reused) == {"renewed": True}
+    with TestSession() as db:
+      keys = set(db.scalars(select(key).where(key.contains(scope))))
+      assert protected | {INTERNAL_CONFIG_PREFIX + reused} <= keys
+      assert len(keys & {INTERNAL_CONFIG_PREFIX + name for name in expired}) == 2
+    async with program_transaction(writable=True) as transaction:
+      await transaction.receipts.save_receipt(f"{scope}:next", {"stored": True})
+    with TestSession() as db:
+      assert set(db.scalars(select(key).where(key.contains(scope)))) == protected | {
+        INTERNAL_CONFIG_PREFIX + reused,
+        f"{INTERNAL_CONFIG_PREFIX}{scope}:next",
+      }
+
+  fixtures = [
+    (INTERNAL_CONFIG_PREFIX + name, EXTENSION_PROGRAM_RECEIPT_SCHEMA, 31)
+    for name in expired | {reused}
+  ] + [
+    (INTERNAL_CONFIG_PREFIX + retained, EXTENSION_PROGRAM_RECEIPT_SCHEMA, 29),
+    (plain, EXTENSION_PROGRAM_RECEIPT_SCHEMA, 400),
+    (other_schema, "test.v1", 400),
+  ]
+  with TestSession() as db, db.begin():
+    db.add_all(
+      DeploymentConfigModel(
+        key=stored_key,
+        schema_id=schema,
+        value={"stored": True},
+        created_at=func.now() - timedelta(days=age),
+      )
+      for stored_key, schema, age in fixtures
+    )
+  engine = CORE.engine.sync_engine
+  event.listen(engine, "before_cursor_execute", record)
+  try:
+    async_runner.run(scenario())
+  finally:
+    event.remove(engine, "before_cursor_execute", record)
+    with TestSession() as db, db.begin():
+      db.connection().execute(delete(DeploymentConfigModel).where(key.contains(scope)))

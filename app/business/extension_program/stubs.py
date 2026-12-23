@@ -1,5 +1,6 @@
-"""Render the same model schemas that validate host calls as Python stubs."""
+"""Render the model schemas that validate host calls as compact Python stubs."""
 
+from keyword import iskeyword
 import re
 from typing import Any
 
@@ -27,7 +28,9 @@ def _type(schema: dict[str, Any]) -> str:
   if kind == "array":
     return f"list[{_type(schema.get('items', {}))}]"
   if kind == "object":
-    return "dict[str, Any]"
+    patterns = schema.get("patternProperties", {})
+    values = next(iter(patterns.values()), schema.get("additionalProperties"))
+    return f"dict[str, {_type(values) if isinstance(values, dict) else 'Any'}]"
   return _PRIMITIVES.get(kind, "Any") if isinstance(kind, str) else "Any"
 
 
@@ -35,18 +38,21 @@ def _definition(name: str, schema: dict[str, Any]) -> str:
   if "properties" not in schema:
     return f"{name} = {_type(schema)}"
   required = set(schema.get("required", []))
-  fields = []
+  fields = {}
   for key, value in schema["properties"].items():
     hint = _type(value)
-    if key not in required:
-      hint = f"NotRequired[{hint}]"
-    fields.append(f"  {key!r}: {hint},")
-  return "\n".join([f"{name} = TypedDict({name!r}, {{", *fields, "})"])
+    fields[key] = hint if key in required else f"NotRequired[{hint}]"
+  if any(not key.isidentifier() or iskeyword(key) for key in fields):
+    items = ", ".join(f"{key!r}: {hint}" for key, hint in fields.items())
+    return f"{name} = TypedDict({name!r}, {{{items}}})"
+  body = "\n".join(f"  {key}: {hint}" for key, hint in fields.items()) or "  pass"
+  return f"class {name}(TypedDict):\n{body}"
 
 
 def extension_stub(name: str, program: ExtensionProgram, *, writable: bool) -> str:
   definitions: dict[str, dict] = {}
-  signatures = []
+  reads = []
+  writes = []
   for function in program.functions:
     if function.writes and not writable:
       continue
@@ -61,15 +67,16 @@ def extension_stub(name: str, program: ExtensionProgram, *, writable: bool) -> s
       definitions[output_name] = output_schema
     else:
       output_name = _type(output_schema)
-    access = "write" if function.writes else "read"
-    signatures.append(
-      f"# {access}: {function.description}\n"
-      f"def {name}_{function.name}(args: {input_name}) -> {output_name}: ..."
-    )
-  return "\n\n".join(
+    signature = f"def {name}_{function.name}(args: {input_name}) -> {output_name}: ..."
+    if function.description:
+      signature += f"  # {function.description}"
+    (writes if function.writes else reads).append(signature)
+  return "\n".join(
     [
       "from typing import Any, Literal, NotRequired, TypedDict",
       *(_definition(key, value) for key, value in definitions.items()),
-      *signatures,
+      "",
+      *reads,
+      *(["", "# run_extension_action only", *writes] if writes else []),
     ]
   )

@@ -4,7 +4,15 @@ from fractions import Fraction
 import re
 from typing import Annotated, Literal, Never, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+  BaseModel,
+  BeforeValidator,
+  ConfigDict,
+  Field,
+  StringConstraints,
+  model_validator,
+)
+from pydantic_core import PydanticCustomError
 
 ID = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 Name = Annotated[
@@ -17,6 +25,16 @@ Code = Annotated[
   ),
 ]
 Notes = Annotated[str, StringConstraints(max_length=4000, pattern=r"^[^\x00]*$")]
+
+
+def _exact_amount(value: object) -> object:
+  if isinstance(value, int | float):
+    raise PydanticCustomError(
+      "string_type", 'Amounts must be strings such as "12.34", not numbers'
+    )
+  return value
+
+
 Amount = Annotated[
   str,
   StringConstraints(
@@ -24,6 +42,7 @@ Amount = Annotated[
     max_length=97,
     pattern=r"^[+-]?[0-9]{1,48}(\.[0-9]{1,48}|/[1-9][0-9]{0,47})?$",
   ),
+  BeforeValidator(_exact_amount),
 ]
 Category = Literal["asset", "liability", "equity", "income", "expense", "cost"]
 Side = Literal["debit", "credit"]

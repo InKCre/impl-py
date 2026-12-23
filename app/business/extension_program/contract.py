@@ -54,3 +54,4 @@ class ExtensionProgram:
   description: str
   guide: str
   functions: tuple[Function, ...]
+  write_guide: str = ""

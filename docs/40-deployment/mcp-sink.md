@@ -17,7 +17,7 @@
 }
 ```
 
-ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查看已开放的扩展，再运行 `help("accounting")` 查看指南及函数签名。需要修改数据时使用 `run_extension_action`，提交脚本、供用户核对的一句话 `summary` 和 `idempotency_key`。操作结果不明确时，用同一个键和完全相同的脚本重试。脚本单次执行，最后一个表达式返回 JSON 值。
+ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查看已开放的扩展，再运行 `help("accounting")` 查看指南及函数签名。需要修改数据时使用 `run_extension_action`，提交脚本、供用户核对的一句话 `summary` 和 `idempotency_key`。操作结果不明确时，用同一个键和完全相同的脚本重试。幂等回执保留 30 天，过期后同一个键按新操作执行，后续写操作会顺带清理过期回执。脚本单次执行，最后一个表达式返回 JSON 值。
 
 ### 公网下载
 

@@ -263,7 +263,7 @@ _functions: list[Function] = []
 
 
 def expose[T: Input](
-  input_model: type[T], output_model: Any, description: str, *, writes: bool = False
+  input_model: type[T], output_model: Any, description: str = "", *, writes: bool = False
 ) -> Callable[[Callable[[AccountingCall, T], Awaitable[Any]]], Callable]:
   def declare(handler: Callable[[AccountingCall, T], Awaitable[Any]]) -> Callable:
     async def invoke(context: ProgramContext, args: T) -> Any:
@@ -292,22 +292,22 @@ def expose[T: Input](
   return declare
 
 
-@expose(Input, list[BookRecord], "List books and base currencies. Pass {}.")
+@expose(Input, list[BookRecord], "Pass {}.")
 async def books(call: AccountingCall, args: Input):
   return await catalog.list_books(call.graph)
 
 
-@expose(BookKey, list[AccountRecord], "List account IDs, codes and posting flags.")
+@expose(BookKey, list[AccountRecord], "Use postable accounts in voucher lines.")
 async def accounts(call: AccountingCall, args: BookKey):
   return await catalog.list_accounts(call.graph, args.book)
 
 
-@expose(BookKey, list[NamedRecord], "List counterparties and their IDs.")
+@expose(BookKey, list[NamedRecord])
 async def parties(call: AccountingCall, args: BookKey):
   return [view(row) for row in await call.graph.children(args.book, "party")]
 
 
-@expose(VoucherQuery, Vouchers, "Search vouchers by date and state.")
+@expose(VoucherQuery, Vouchers)
 async def vouchers(call: AccountingCall, args: VoucherQuery):
   start, end = args.window()
   return await ledger.search_vouchers(
@@ -321,14 +321,12 @@ async def vouchers(call: AccountingCall, args: VoucherQuery):
   )
 
 
-@expose(VoucherKey, VoucherRecord, "Get a voucher and its debit and credit lines.")
+@expose(VoucherKey, VoucherRecord)
 async def voucher(call: AccountingCall, args: VoucherKey):
   return await journal.transaction(call.graph, args.book, args.tx)
 
 
-@expose(
-  BalanceQuery, TrialBalance, "Get account opening, debit, credit and closing amounts."
-)
+@expose(BalanceQuery, TrialBalance)
 async def balances(call: AccountingCall, args: BalanceQuery):
   start, end = args.window()
   return await ledger.trial_balance(
@@ -336,7 +334,7 @@ async def balances(call: AccountingCall, args: BalanceQuery):
   )
 
 
-@expose(LedgerQuery, DetailPage, "Get paged ledger lines and running balances.")
+@expose(LedgerQuery, DetailPage)
 async def detail_ledger(call: AccountingCall, args: LedgerQuery):
   start, end = args.window()
   return await ledger.detail(
@@ -351,31 +349,31 @@ async def detail_ledger(call: AccountingCall, args: LedgerQuery):
   )
 
 
-@expose(BookKey, list[ReportDefinition], "List definitions, including the balance sheet.")
+@expose(BookKey, list[ReportDefinition])
 async def report_definitions(call: AccountingCall, args: BookKey):
   return await catalog.definitions(call.graph, args.book)
 
 
-@expose(ReportQuery, Report, "Calculate a report for YYYY-MM or YYYY.")
+@expose(ReportQuery, Report, "Period: YYYY-MM or YYYY.")
 async def report(call: AccountingCall, args: ReportQuery):
   return await reports.preview(
     call.graph, args.book, args.definition, args.period, trace=args.trace
   )
 
 
-@expose(PeriodKey, PeriodStatus, "Inspect the status of a YYYY-MM period.")
+@expose(PeriodKey, PeriodStatus, "Period: YYYY-MM.")
 async def period_status(call: AccountingCall, args: PeriodKey):
   return await journal.period_status(call.graph, args.book, args.period)
 
 
-@expose(PendingQuery, PendingPage, "List postings with a remaining unsettled amount.")
+@expose(PendingQuery, PendingPage, "Postings with unsettled amounts.")
 async def open_items(call: AccountingCall, args: PendingQuery):
   return await settlements.pending_items(
     call.graph, args.book, offset=args.offset, limit=args.limit
   )
 
 
-@expose(ExportQuery, Download, "Create an XLSX or CSV report link valid for 15 minutes.")
+@expose(ExportQuery, Download, "Download link valid for 15 minutes.")
 async def export(call: AccountingCall, args: ExportQuery):
   call.context.require_download_origin()
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
@@ -390,17 +388,17 @@ async def export(call: AccountingCall, args: ExportQuery):
   }
 
 
-@expose(NewDraft, VoucherRecord, "Create a voucher draft.", writes=True)
+@expose(NewDraft, VoucherRecord, writes=True)
 async def create_draft(call: AccountingCall, args: NewDraft):
   return await journal.draft(call.graph, args.book, args.voucher)
 
 
-@expose(EditDraft, VoucherRecord, "Replace an existing voucher draft.", writes=True)
+@expose(EditDraft, VoucherRecord, "Replaces the entire draft.", writes=True)
 async def edit_draft(call: AccountingCall, args: EditDraft):
   return await journal.draft(call.graph, args.book, args.voucher, args.tx)
 
 
-@expose(VoucherKey, DeletedDraft, "Delete a draft voucher.", writes=True)
+@expose(VoucherKey, DeletedDraft, writes=True)
 async def delete_draft(call: AccountingCall, args: VoucherKey):
   return await journal.delete_draft(call.graph, args.book, args.tx)
 
@@ -408,7 +406,7 @@ async def delete_draft(call: AccountingCall, args: VoucherKey):
 @expose(
   PostVoucher,
   VoucherRecord,
-  "Post a draft after user review of debit and credit lines.",
+  "Show debit and credit lines to the user before posting.",
   writes=True,
 )
 async def post(call: AccountingCall, args: PostVoucher):
@@ -418,7 +416,7 @@ async def post(call: AccountingCall, args: PostVoucher):
 @expose(
   ReverseVoucher,
   VoucherRecord,
-  "Post a reversal against an incorrect posted voucher.",
+  "Use to correct a posted voucher.",
   writes=True,
 )
 async def reverse(call: AccountingCall, args: ReverseVoucher):
@@ -428,24 +426,35 @@ async def reverse(call: AccountingCall, args: ReverseVoucher):
 @expose(
   Settle,
   SettlementRecord,
-  "Settle opposing open items for the same account and party.",
+  "Match opposing open items for the same account and party.",
   writes=True,
 )
 async def settle(call: AccountingCall, args: Settle):
   return await settlements.add_settlement(call.graph, args.book, args.body)
 
 
-@expose(RevokeSettlement, SettlementRecord, "Revoke an existing settlement.", writes=True)
+@expose(RevokeSettlement, SettlementRecord, writes=True)
 async def revoke_settlement(call: AccountingCall, args: RevokeSettlement):
   return await settlements.revoke(call.graph, args.book, args.settlement, args.body)
 
 
 PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
-  "Look up accounts before creating drafts. Use strings for all amounts, for example "
-  '"12.34" or "1/3". Show the user the debit and credit lines before posting; use '
-  "a reversal to correct posted entries. Write functions require run_extension_action "
-  "and a Sink write grant. Book creation, account and report-definition changes, "
-  "period close and reopen, and imports are available through REST.",
+  'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
+  "and YYYY-MM-DD for dates. Use REST to create books, change accounts or report "
+  "definitions, close or reopen periods, and import.",
   tuple(_functions),
+  write_guide="""\
+Use run_extension_action to look up accounts and create a draft. Set the book ID, date
+and account codes for your entry. The example uses Small Enterprise CN accounts.
+Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
+
+```python
+book = 1
+ids = {a["code"]: a["id"] for a in accounting_accounts({"book": book})}
+accounting_create_draft({"book": book, "voucher": {"date": "2026-12-10", "lines": [
+  {"account_id": ids["1002"], "side": "debit", "value": "1.00"},
+  {"account_id": ids["5001"], "side": "credit", "value": "1.00"},
+]}})
+```""",
 )

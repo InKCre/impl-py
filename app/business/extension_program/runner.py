@@ -28,10 +28,7 @@ from inkcre_core.business.python_program import (
   feed,
 )
 from inkcre_core.persistence.extension_program.uow import program_transaction
-from inkcre_core.schemas.deployment_config import (
-  EXTENSION_PROGRAM_RECEIPT_SCHEMA,
-  INTERNAL_CONFIG_PREFIX,
-)
+from inkcre_core.schemas.deployment_config import INTERNAL_CONFIG_PREFIX
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
 from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
@@ -125,11 +122,13 @@ class Bindings:
         f"Extension {extension!r} is disabled or unavailable to this Sink"
       )
     self.used.setdefault(grant.identity, False)
-    return (
-      grant.program.guide
-      + "\n\n"
-      + extension_stub(extension.replace("-", "_"), grant.program, writable=grant.write)
+    sections = [grant.program.guide]
+    if grant.write and grant.program.write_guide:
+      sections.append(grant.program.write_guide)
+    sections.append(
+      extension_stub(extension.replace("-", "_"), grant.program, writable=grant.write)
     )
+    return "\n\n".join(sections)
 
   def bind(self, name: str, function: Function) -> Callable:
     async def call(args: object) -> Any:
@@ -198,16 +197,17 @@ async def run_extension_program(  # noqa: PLR0913
               "permission_denied", "No active extensions are granted this access"
             )
           async with program_transaction(writable=writable) as transaction:
-            receipt_key = ""
+            receipt_id = ""
             script_hash = ""
             if idempotency_key is not None:
-              identity = sha256(idempotency_key.encode()).hexdigest()
-              receipt_key = f"{INTERNAL_CONFIG_PREFIX}{sink_id}:{identity}"
+              receipt_id = f"{sink_id}:{sha256(idempotency_key.encode()).hexdigest()}"
               script_hash = sha256(source).hexdigest()
-              await transaction.graph.blocks.acquire_transaction_lock(receipt_key)
-              previous = await transaction.receipts.get(receipt_key, internal=True)
+              await transaction.graph.blocks.acquire_transaction_lock(
+                INTERNAL_CONFIG_PREFIX + receipt_id
+              )
+              previous = await transaction.receipts.get_receipt(receipt_id)
               if previous is not None:
-                receipt = Receipt.model_validate(previous.value)
+                receipt = Receipt.model_validate(previous)
                 if receipt.script_hash != script_hash:
                   raise ExtensionProgramError(
                     "idempotency_conflict", "Key already used with a different script"
@@ -234,14 +234,9 @@ async def run_extension_program(  # noqa: PLR0913
             if len(payload.encode()) > MAX_OUTPUT_BYTES:
               raise limit_error("output_size", "Program output exceeds 256 KiB")
             value = json.loads(payload)
-            if receipt_key:
+            if receipt_id:
               receipt = Receipt(script_hash=script_hash, used=bindings.used, value=value)
-              await transaction.receipts.replace(
-                receipt_key,
-                EXTENSION_PROGRAM_RECEIPT_SCHEMA,
-                receipt.model_dump(),
-                internal=True,
-              )
+              await transaction.receipts.save_receipt(receipt_id, receipt.model_dump())
           completed = True
           return value
   except TimeoutError as error:
