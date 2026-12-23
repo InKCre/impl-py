@@ -1,0 +1,278 @@
+from collections import defaultdict
+from dataclasses import dataclass
+from fractions import Fraction
+
+from inkcre_core.schemas.info_base.aggregation import (
+  AggregateEdge,
+  AggregateField,
+  AggregateFilter,
+  RelationAggregateQuery,
+)
+
+from .catalog import list_accounts
+from .domain import exact, fail, signed
+from .graph import Data, Graph, batches, edge, resolver, view
+from .monthly import SUMMARY, available
+
+
+@dataclass
+class Balance:
+  opening: Fraction = Fraction()
+  debit: Fraction = Fraction()
+  credit: Fraction = Fraction()
+  income_debit: Fraction = Fraction()
+  income_credit: Fraction = Fraction()
+
+  @property
+  def income_movement(self) -> Fraction:
+    return self.income_debit - self.income_credit
+
+  @property
+  def closing(self) -> Fraction:
+    return self.opening + self.debit - self.credit
+
+  def json(self) -> Data:
+    return {
+      field: exact(getattr(self, field))
+      for field in ("opening", "debit", "credit", "closing")
+    }
+
+
+EDGES = (
+  AggregateEdge("account", edge("account"), "out"),
+  AggregateEdge("transaction", edge("posting"), "in"),
+  AggregateEdge("book", edge("book"), "out", source="transaction"),
+)
+
+
+def posted_filters(book: int, end: str | None) -> tuple[AggregateFilter, ...]:
+  fields = (
+    AggregateFilter(AggregateField("book"), "eq", book),
+    AggregateFilter(AggregateField("transaction", "state"), "eq", "posted"),
+  )
+  if end is not None:
+    fields += (AggregateFilter(AggregateField("transaction", "date"), "lte", end),)
+  return fields
+
+
+async def account_activity(graph: Graph, book: int, account: int) -> bool:
+  rows = await graph.uow.relations.aggregate(
+    RelationAggregateQuery(
+      edges=EDGES,
+      resolvers=(("root", resolver("posting")),),
+      filters=(
+        *posted_filters(book, None),
+        AggregateFilter(AggregateField("account"), "eq", account),
+      ),
+    )
+  )
+  return any(row.count for row in rows)
+
+
+def monthly_balances(periods: list[Data], start: str | None, amount: str):
+  result: defaultdict[int, Balance] = defaultdict(Balance)
+  prefix = "quantity_" if amount == "quantity" else ""
+  for period in periods:
+    for identity, totals in period[SUMMARY].get("accounts", {}).items():
+      target = result[int(identity)]
+      debit = Fraction(totals[prefix + "debit"])
+      credit = Fraction(totals[prefix + "credit"])
+      if start is not None and period["start"] < start:
+        target.opening += debit - credit
+      else:
+        target.debit += debit
+        target.credit += credit
+        if amount == "base_value":
+          target.income_debit += Fraction(totals["income_debit"])
+          target.income_credit += Fraction(totals["income_credit"])
+  return result
+
+
+async def balances(
+  graph: Graph, book: int, start: str | None, end: str | None, *, amount: str = "base_value"
+) -> defaultdict[int, Balance]:
+  periods = await available(graph, book, start, end)
+  if periods is not None:
+    return monthly_balances(periods, start, amount)
+  fields = (AggregateField("account"), AggregateField(key="side"))
+  if start is not None:
+    fields += (
+      AggregateField("transaction", "date"),
+      AggregateField("transaction", "kind"),
+      AggregateField("transaction", "original_kind"),
+    )
+  rows = await graph.uow.relations.aggregate(
+    RelationAggregateQuery(
+      edges=EDGES,
+      resolvers=(("root", resolver("posting")),),
+      filters=posted_filters(book, end),
+      group_by=fields,
+      sum_field=AggregateField(key=amount),
+    )
+  )
+  result: defaultdict[int, Balance] = defaultdict(Balance)
+  for row in rows:
+    account, side, *metadata = row.key
+    total = row.total
+    assert isinstance(account, int) and total is not None
+    target = result[account]
+    amount_signed = total if side == "debit" else -total
+    day = metadata[0] if metadata else None
+    if isinstance(day, str) and start is not None and day < start:
+      target.opening += amount_signed
+    else:
+      if side == "debit":
+        target.debit += total
+      else:
+        target.credit += total
+      if "profit_transfer" not in metadata[1:]:
+        if side == "debit":
+          target.income_debit += total
+        else:
+          target.income_credit += total
+  return result
+
+
+async def trial_balance(
+  graph: Graph, book: int, start: str | None, end: str | None, *, quantity: bool = True
+) -> Data:
+  accounts = await list_accounts(graph, book)
+  values = await balances(graph, book, start, end)
+  quantities = (
+    await balances(graph, book, start, end, amount="quantity") if quantity else None
+  )
+  totals = Balance()
+  for value in values.values():
+    totals.opening += value.opening
+    totals.debit += value.debit
+    totals.credit += value.credit
+  rows = [
+    {
+      **account,
+      **values[account["id"]].json(),
+      **({"quantity": quantities[account["id"]].json()} if quantities is not None else {}),
+    }
+    for account in accounts
+  ]
+  return {"rows": rows, "total": totals.json()}
+
+
+async def headers(
+  graph: Graph,
+  book: int,
+  *,
+  start: str | None = None,
+  end: str | None = None,
+  state: str | None = "posted",
+) -> list[Data]:
+  result = []
+  for row in await graph.children(book, "transaction"):
+    doc = view(row)
+    if (
+      (state is None or doc["state"] == state)
+      and (start is None or doc["date"] >= start)
+      and (end is None or doc["date"] <= end)
+    ):
+      result.append(doc)
+  return sorted(
+    result, key=lambda doc: (doc["date"], doc["series"], doc["number"] or 0, doc["id"])
+  )
+
+
+async def entries(
+  graph: Graph, docs: list[Data], *, evidence: bool = False, dimensions: bool = True
+):
+  for batch in batches(docs):
+    ids = [doc["id"] for doc in batch]
+    postings = await graph.postings(ids, dimensions=dimensions)
+    files = defaultdict(list)
+    if evidence:
+      for link in await graph.outgoing(ids, "evidence"):
+        files[link.from_].append(link.to_)
+    for doc in batch:
+      yield doc, postings[doc["id"]], sorted(files[doc["id"]])
+
+
+async def detail(  # noqa: PLR0913
+  graph: Graph,
+  book: int,
+  start: str | None,
+  end: str | None,
+  *,
+  account: int | None,
+  cash_only: bool,
+  offset: int,
+  limit: int,
+) -> Data:
+  docs = await headers(graph, book, start=start, end=end)
+  accounts = await list_accounts(graph, book)
+  if account is not None and account not in {item["id"] for item in accounts}:
+    fail("account_id", "not found in this book", 404)
+  selected = (
+    {account}
+    if account is not None
+    else {item["id"] for item in accounts if item["cash"]}
+    if cash_only
+    else {item["id"] for item in accounts}
+  )
+  items = []
+  matched = 0
+  opening = await balances(graph, book, start, end) if start is not None else {}
+  running = defaultdict(
+    Fraction,
+    {identity: opening[identity].opening for identity in selected if identity in opening},
+  )
+  async for doc, postings, files in entries(graph, docs, evidence=True):
+    for line in postings:
+      identity = line["account_id"]
+      if identity not in selected:
+        continue
+      running[identity] += signed(line)
+      if matched >= offset:
+        if len(items) == limit:
+          return {"rows": items, "next_offset": offset + limit}
+        items.append(
+          {
+            "transaction": doc,
+            "posting": line,
+            "evidence": files,
+            "running_balance": exact(running[identity]),
+          }
+        )
+      matched += 1
+  return {"rows": items, "next_offset": None}
+
+
+async def party_totals(graph: Graph, book: int, account_ids: set[int], end: str | None):
+  result = defaultdict(lambda: defaultdict(Fraction))
+  if not account_ids:
+    return result
+  docs = await headers(graph, book, end=end)
+  async for _, lines, _ in entries(graph, docs):
+    for line in lines:
+      if line["account_id"] in account_ids:
+        result[line["account_id"]][line["dimensions"].get("party")] += signed(line)
+  return result
+
+
+async def receivables(graph: Graph, book: int, end: str | None) -> Data:
+  accounts = {row["id"] for row in await list_accounts(graph, book) if row["open_items"]}
+  totals = await party_totals(graph, book, accounts, end)
+  return {
+    "rows": [
+      {"account_id": account, "party_id": party, "balance": exact(value)}
+      for account, parties in totals.items()
+      for party, value in parties.items()
+    ]
+  }
+
+
+async def general(
+  graph: Graph, book: int, start: str | None, end: str | None, account: int | None
+) -> Data:
+  rows = (await trial_balance(graph, book, start, end, quantity=False))["rows"]
+  if account is not None:
+    rows = [row for row in rows if row["id"] == account]
+    if not rows:
+      fail("account_id", "not found in this book", 404)
+  return {"rows": rows}

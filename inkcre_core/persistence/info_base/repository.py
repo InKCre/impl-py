@@ -597,6 +597,26 @@ class BlockRepository(Repository):
     )
     return (await self._session.scalars(statement)).first()
 
+  async def get_incoming_blocks(
+    self,
+    to_id: BlockID,
+    content: str,
+    *,
+    resolvers: typing.Collection[str],
+  ) -> tuple[BlockModel, ...]:
+    """Read source Blocks of a named edge to one target, limited by resolver."""
+    statement = (
+      sqlmodel.select(BlockModel)
+      .join(RelationModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
+      .where(
+        RelationModel.to_ == to_id,
+        RelationModel.content == content,
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+      )
+      .order_by(sqlmodel.col(BlockModel.id))
+    )
+    return tuple(await self._session.scalars(statement))
+
   async def select_ids(
     self,
     limit: int,

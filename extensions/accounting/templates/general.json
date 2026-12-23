@@ -1,0 +1,302 @@
+{
+  "name": "通用",
+  "version": 1,
+  "sources": [],
+  "notes": [],
+  "accounts": [
+    {
+      "code": "100",
+      "name": "现金及银行",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "110",
+      "name": "应收款",
+      "category": "asset",
+      "open_items": true,
+      "cash_flow": "operating-receipts"
+    },
+    {
+      "code": "200",
+      "name": "应付款",
+      "category": "liability",
+      "open_items": true,
+      "cash_flow": "operating-payments"
+    },
+    {
+      "code": "300",
+      "name": "资本",
+      "category": "equity",
+      "cash_flow": "financing"
+    },
+    {
+      "code": "310",
+      "name": "留存收益",
+      "category": "equity"
+    },
+    {
+      "code": "400",
+      "name": "收入",
+      "category": "income",
+      "cash_flow": "operating-receipts"
+    },
+    {
+      "code": "500",
+      "name": "费用",
+      "category": "expense",
+      "cash_flow": "operating-payments"
+    }
+  ],
+  "definitions": [
+    {
+      "key": "balance-sheet",
+      "name": "资产负债表",
+      "kind": "balance-sheet",
+      "rows": [
+        {
+          "key": "assets-other",
+          "label": "其他资产",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "asset",
+                "cost"
+              ],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": false
+            }
+          ]
+        },
+        {
+          "key": "receivables",
+          "label": "往来借方余额",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "asset",
+                "liability"
+              ],
+              "sign": 1,
+              "metric": "party_debit",
+              "open_items": true
+            }
+          ]
+        },
+        {
+          "key": "assets",
+          "label": "资产合计",
+          "terms": {
+            "assets-other": 1,
+            "receivables": 1
+          }
+        },
+        {
+          "key": "liabilities-other",
+          "label": "其他负债",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "liability"
+              ],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": false
+            }
+          ]
+        },
+        {
+          "key": "payables",
+          "label": "往来贷方余额",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "asset",
+                "liability"
+              ],
+              "sign": -1,
+              "metric": "party_credit",
+              "open_items": true
+            }
+          ]
+        },
+        {
+          "key": "liabilities",
+          "label": "负债合计",
+          "terms": {
+            "liabilities-other": 1,
+            "payables": 1
+          }
+        },
+        {
+          "key": "equity-posted",
+          "label": "已入账权益",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "equity"
+              ],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "earnings",
+          "label": "尚未结转损益",
+          "builtin": "earnings"
+        },
+        {
+          "key": "equity",
+          "label": "权益合计",
+          "terms": {
+            "equity-posted": 1,
+            "earnings": 1
+          }
+        },
+        {
+          "key": "liability-equity",
+          "label": "负债和权益合计",
+          "terms": {
+            "liabilities": 1,
+            "equity": 1
+          }
+        }
+      ],
+      "totals": {
+        "assets": "assets",
+        "liabilities": "liabilities",
+        "equity": "equity",
+        "liabilities_and_equity": "liability-equity"
+      }
+    },
+    {
+      "key": "income-statement",
+      "name": "利润表",
+      "kind": "income-statement",
+      "rows": [
+        {
+          "key": "income",
+          "label": "收入",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "income"
+              ],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "expenses",
+          "label": "费用",
+          "rules": [
+            {
+              "accounts": [],
+              "prefixes": [],
+              "categories": [
+                "expense"
+              ],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "profit",
+          "label": "净利润",
+          "terms": {
+            "income": 1,
+            "expenses": -1
+          }
+        }
+      ],
+      "totals": {
+        "profit": "profit"
+      }
+    },
+    {
+      "key": "cash-flow",
+      "name": "现金流量表",
+      "kind": "cash-flow",
+      "rows": [
+        {
+          "key": "operating",
+          "label": "经营活动净现金流",
+          "cash_flows": [
+            "operating",
+            "operating-receipts",
+            "operating-payments"
+          ]
+        },
+        {
+          "key": "investing",
+          "label": "投资活动净现金流",
+          "cash_flows": [
+            "investing"
+          ]
+        },
+        {
+          "key": "financing",
+          "label": "筹资活动净现金流",
+          "cash_flows": [
+            "financing"
+          ]
+        },
+        {
+          "key": "unclassified",
+          "label": "未归类现金流",
+          "builtin": "unclassified"
+        },
+        {
+          "key": "net",
+          "label": "现金净增加额",
+          "terms": {
+            "operating": 1,
+            "investing": 1,
+            "financing": 1,
+            "unclassified": 1
+          }
+        },
+        {
+          "key": "opening",
+          "label": "期初现金余额",
+          "builtin": "opening_cash"
+        },
+        {
+          "key": "closing",
+          "label": "期末现金余额",
+          "builtin": "closing_cash"
+        }
+      ],
+      "totals": {
+        "cash_open": "opening",
+        "cash_net": "net",
+        "cash_close": "closing"
+      }
+    },
+    {
+      "key": "trial-balance",
+      "name": "科目余额表",
+      "kind": "trial-balance",
+      "rows": []
+    }
+  ]
+}

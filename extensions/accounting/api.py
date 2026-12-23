@@ -1,0 +1,579 @@
+"""Peer-authenticated HTTP resources for accounting."""
+
+from collections.abc import Awaitable, Callable
+from datetime import date
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Header, Query, Request, Response
+from pydantic import Field
+from fastapi.responses import JSONResponse
+
+from inkcre_core.persistence.info_base.uow import graph_uow
+
+from . import catalog, gnucash, journal, ledger, reports, settlements
+from .domain import (
+  Account,
+  AccountPatch,
+  Action,
+  Amount,
+  Book,
+  BookSettings,
+  Commodity,
+  Code,
+  Definition,
+  Evidence,
+  Input,
+  Post,
+  Problem,
+  Reconciliation,
+  Reverse,
+  Settlement,
+  Transfer,
+  Voucher,
+  fail,
+  period_bounds,
+)
+from .export import export_report
+from .gnucash_xml import MAX_UPLOAD
+from .graph import Data, Graph, content, resolver, view
+from .monthly import period_documents
+
+api = APIRouter()
+Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200, min_length=1)]
+ID = Annotated[int, Field(gt=0, le=2147483647)]
+Format = Literal["json", "csv", "xlsx"]
+type Operation = Callable[[Graph], Awaitable[Data]]
+
+
+def failure(error: Problem):
+  return JSONResponse(status_code=error.status, content={"issues": error.issues})
+
+
+async def mutate(  # noqa: PLR0913
+  operation: Operation,
+  *,
+  scope: str,
+  key: str | None,
+  args=None,
+  book: int | None = None,
+  lock: str | None = None,
+):
+  identity = gnucash.fingerprint({"scope": scope, "key": key}) if key is not None else None
+  digest = gnucash.fingerprint({"args": args}) if identity is not None else None
+  try:
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      if book is not None:
+        await graph.lock(f"book:{book}")
+        await graph.block(book, "book")
+      if lock is not None:
+        await graph.lock(lock)
+      if identity is not None:
+        await graph.lock("request:" + identity)
+        rows = await uow.blocks.find_json_field_many(
+          (resolver("request"),), "identity", (identity,)
+        )
+        if rows:
+          receipt = content(rows[0])
+          if receipt["digest"] != digest:
+            fail("Idempotency-Key", "key was already used with different input", 409)
+          return receipt["response"]
+      response = await operation(graph)
+      if identity is not None:
+        await graph.add(
+          "request", {"identity": identity, "digest": digest, "response": response}, book
+        )
+      return response
+  except Problem as error:
+    return failure(error)
+
+
+async def read[T](operation: Callable[[Graph], Awaitable[T]], *, book: int | None = None):
+  try:
+    async with graph_uow(repeatable_read=True) as uow:
+      graph = Graph(uow)
+      if book is not None:
+        await graph.block(book, "book")
+      return await operation(graph)
+  except Problem as error:
+    return failure(error)
+
+
+def change(
+  operation: Operation, book: int, scope: str, key: str | None, body: Input | None = None
+):
+  return mutate(
+    operation,
+    book=book,
+    scope=f"books/{book}/{scope}",
+    key=key,
+    args=body.model_dump(mode="json", exclude_unset=True) if body is not None else None,
+  )
+
+
+@api.get("/templates")
+async def list_templates():
+  return [
+    {
+      "key": key,
+      **{field: data.get(field) for field in ("name", "version", "sources")},
+      "accounts": len(data["accounts"]),
+      "definitions": [item["key"] for item in data["definitions"]],
+    }
+    for key, data in sorted(catalog.templates().items())
+  ]
+
+
+@api.post("/books")
+async def create_book(body: Book, key: Key = None):
+  return await mutate(
+    lambda graph: catalog.create_book(graph, body),
+    scope="books",
+    key=key,
+    args=body.model_dump(mode="json"),
+  )
+
+
+@api.get("/books")
+async def books():
+  async def list_(graph):
+    return [await catalog.get_book(graph, row["id"]) for row in await graph.all("book")]
+
+  return await read(list_)
+
+
+@api.get("/books/{book}")
+async def book_details(book: ID):
+  return await read(lambda graph: catalog.get_book(graph, book), book=book)
+
+
+@api.patch("/books/{book}")
+async def update_book(book: ID, body: BookSettings, key: Key = None):
+  return await change(
+    lambda graph: catalog.change_book(graph, book, body), book, "settings", key, body
+  )
+
+
+@api.post("/books/{book}/templates/{template}")
+async def install(book: ID, template: str, definitions_only: bool = True, key: Key = None):
+  return await mutate(
+    lambda graph: catalog.install_template(
+      graph, book, template, definitions_only=definitions_only
+    ),
+    book=book,
+    scope=f"books/{book}/templates/{template}",
+    key=key,
+    args=definitions_only,
+  )
+
+
+@api.get("/books/{book}/commodities")
+async def commodities(book: ID):
+  async def list_(graph):
+    return [view(row) for row in await graph.children(book, "commodity")]
+
+  return await read(list_, book=book)
+
+
+@api.post("/books/{book}/commodities")
+async def add_commodity(book: ID, body: Commodity, key: Key = None):
+  return await change(
+    lambda graph: catalog.add_commodity(graph, book, body), book, "commodities", key, body
+  )
+
+
+@api.get("/books/{book}/accounts")
+async def account_list(book: ID, tree: bool = True):
+  operation = catalog.account_tree if tree else catalog.list_accounts
+  return await read(lambda graph: operation(graph, book), book=book)
+
+
+@api.post("/books/{book}/accounts")
+async def new_account(book: ID, body: Account, key: Key = None):
+  return await change(
+    lambda graph: catalog.add_account(graph, book, body), book, "accounts", key, body
+  )
+
+
+@api.patch("/books/{book}/accounts/{account}")
+async def update_account(book: ID, account: ID, body: AccountPatch, key: Key = None):
+  return await change(
+    lambda graph: catalog.patch_account(graph, book, account, body),
+    book,
+    f"accounts/{account}",
+    key,
+    body,
+  )
+
+
+@api.get("/books/{book}/transactions")
+async def transactions(  # noqa: PLR0913
+  book: ID,
+  start: date | None = None,
+  end: date | None = None,
+  state: Literal["posted", "draft", "void"] | None = None,
+  offset: int = Query(0, ge=0),
+  limit: int = Query(100, ge=1, le=1000),
+):
+  async def list_(graph):
+    first, last = date_strings(start, end)
+    docs = await ledger.headers(graph, book, state=state, start=first, end=last)
+    return {"rows": docs[offset : offset + limit], "total": len(docs)}
+
+  return await read(list_, book=book)
+
+
+@api.post("/books/{book}/transactions")
+async def new_transaction(book: ID, body: Voucher, key: Key = None):
+  return await change(
+    lambda graph: journal.draft(graph, book, body), book, "transactions", key, body
+  )
+
+
+@api.get("/books/{book}/transactions/{tx}")
+async def transaction(book: ID, tx: ID):
+  return await read(lambda graph: journal.transaction(graph, book, tx), book=book)
+
+
+@api.put("/books/{book}/transactions/{tx}")
+async def edit_transaction(book: ID, tx: ID, body: Voucher, key: Key = None):
+  return await change(
+    lambda graph: journal.draft(graph, book, body, tx),
+    book,
+    f"transactions/{tx}/edit",
+    key,
+    body,
+  )
+
+
+@api.delete("/books/{book}/transactions/{tx}")
+async def delete_transaction(book: ID, tx: ID, key: Key = None):
+  return await change(
+    lambda graph: journal.delete_draft(graph, book, tx),
+    book,
+    f"transactions/{tx}/delete",
+    key,
+  )
+
+
+@api.get("/books/{book}/transactions/{tx}/validation")
+async def validation(book: ID, tx: ID):
+  async def validate(graph):
+    doc, _, problems = await journal.validate_draft(graph, book, tx)
+    return {"valid": not problems, "issues": problems, "adjustment": doc.get("adjustment")}
+
+  return await read(validate, book=book)
+
+
+@api.post("/books/{book}/transactions/{tx}/post")
+async def post(book: ID, tx: ID, body: Post = Post(), key: Key = None):
+  return await change(
+    lambda graph: journal.post(graph, book, tx, body.actor),
+    book,
+    f"transactions/{tx}/post",
+    key,
+    body,
+  )
+
+
+@api.post("/books/{book}/transactions/{tx}/reverse")
+async def reverse(book: ID, tx: ID, body: Reverse, key: Key = None):
+  return await change(
+    lambda graph: journal.reverse(graph, book, tx, body),
+    book,
+    f"transactions/{tx}/reverse",
+    key,
+    body,
+  )
+
+
+@api.post("/books/{book}/transactions/{tx}/postings/{posting}/reconciliation")
+async def reconcile(book: ID, tx: ID, posting: ID, body: Reconciliation, key: Key = None):
+  return await change(
+    lambda graph: journal.reconcile(graph, book, tx, posting, body),
+    book,
+    f"transactions/{tx}/postings/{posting}/reconciliation",
+    key,
+    body,
+  )
+
+
+@api.post("/books/{book}/transactions/{tx}/evidence")
+async def attach(book: ID, tx: ID, body: Evidence, key: Key = None):
+  return await change(
+    lambda graph: journal.attach_evidence(graph, book, tx, body.block_id, add=True),
+    book,
+    f"transactions/{tx}/evidence",
+    key,
+    body,
+  )
+
+
+@api.delete("/books/{book}/transactions/{tx}/evidence/{block}")
+async def detach(book: ID, tx: ID, block: ID, key: Key = None):
+  return await change(
+    lambda graph: journal.attach_evidence(graph, book, tx, block, add=False),
+    book,
+    f"transactions/{tx}/evidence/{block}/delete",
+    key,
+  )
+
+
+@api.get("/books/{book}/settlements")
+async def settlement_list(book: ID):
+  return await read(lambda graph: settlements.active_settlements(graph, book), book=book)
+
+
+@api.post("/books/{book}/settlements")
+async def settle(book: ID, body: Settlement, key: Key = None):
+  return await change(
+    lambda graph: settlements.add_settlement(graph, book, body),
+    book,
+    "settlements",
+    key,
+    body,
+  )
+
+
+@api.post("/books/{book}/settlements/{identity}/revoke")
+async def revoke(book: ID, identity: ID, body: Action, key: Key = None):
+  return await change(
+    lambda graph: settlements.revoke(graph, book, identity, body),
+    book,
+    f"settlements/{identity}/revoke",
+    key,
+    body,
+  )
+
+
+@api.get("/books/{book}/periods/{period}")
+async def period_status(book: ID, period: str):
+  async def lookup(graph):
+    period_bounds(period)
+    periods = await period_documents(graph, book)
+    return journal.period_view(periods.get(period) or journal.new_period(period))
+
+  return await read(lookup, book=book)
+
+
+@api.post("/books/{book}/periods/{period}/close")
+async def close(book: ID, period: str, body: Action, key: Key = None):
+  return await change(
+    lambda graph: journal.change_period(graph, book, period, body, close=True),
+    book,
+    f"periods/{period}/close",
+    key,
+    body,
+  )
+
+
+@api.post("/books/{book}/periods/{period}/reopen")
+async def reopen(book: ID, period: str, body: Action, key: Key = None):
+  return await change(
+    lambda graph: journal.change_period(graph, book, period, body, close=False),
+    book,
+    f"periods/{period}/reopen",
+    key,
+    body,
+  )
+
+
+@api.post("/books/{book}/periods/{period}/rebuild-summary")
+async def rebuild_period_summary(book: ID, period: str, key: Key = None):
+  return await change(
+    lambda graph: journal.rebuild_summary(graph, book, period),
+    book,
+    f"periods/{period}/rebuild-summary",
+    key,
+  )
+
+
+@api.post("/books/{book}/periods/{period}/profit-transfer")
+async def transfer(book: ID, period: str, body: Transfer, key: Key = None):
+  return await change(
+    lambda graph: journal.profit_transfer(graph, book, period, body),
+    book,
+    f"periods/{period}/profit-transfer",
+    key,
+    body,
+  )
+
+
+def date_strings(start, end):
+  if start is not None and end is not None and start > end:
+    fail("end", "end date must not precede the start date")
+  return tuple(item.isoformat() if item is not None else None for item in (start, end))
+
+
+@api.get("/books/{book}/ledgers/{kind}")
+async def ledgers(  # noqa: PLR0913
+  book: ID,
+  kind: Literal["trial-balance", "general", "detail", "journal", "open-items"],
+  start: date | None = None,
+  end: date | None = None,
+  account: ID | None = None,
+  offset: int = Query(0, ge=0),
+  limit: int = Query(100, ge=1, le=1000),
+  quantity: bool = False,
+):
+  async def query(graph):
+    first, last = date_strings(start, end)
+    if kind == "open-items":
+      result = await ledger.receivables(graph, book, last)
+      result["settlements"] = await settlements.active_settlements(graph, book)
+      return result
+    if kind == "trial-balance":
+      return await ledger.trial_balance(graph, book, first, last, quantity=quantity)
+    if kind == "general":
+      return await ledger.general(graph, book, first, last, account)
+    return await ledger.detail(
+      graph,
+      book,
+      first,
+      last,
+      account=account,
+      cash_only=kind == "journal",
+      offset=offset,
+      limit=limit,
+    )
+
+  return await read(query, book=book)
+
+
+@api.get("/books/{book}/report-definitions")
+async def definitions(book: ID):
+  return await read(lambda graph: catalog.definitions(graph, book), book=book)
+
+
+@api.post("/books/{book}/report-definitions")
+async def new_definition(book: ID, body: Definition, key: Key = None):
+  return await change(
+    lambda graph: catalog.write_definition(graph, book, body),
+    book,
+    "report-definitions",
+    key,
+    body,
+  )
+
+
+@api.put("/books/{book}/report-definitions/{identity}")
+async def edit_definition(book: ID, identity: ID, body: Definition, key: Key = None):
+  return await change(
+    lambda graph: catalog.write_definition(graph, book, body, identity),
+    book,
+    f"report-definitions/{identity}",
+    key,
+    body,
+  )
+
+
+@api.get("/books/{book}/reports/{definition}")
+async def report(
+  book: ID, definition: ID, period: str, format: Format = "json", trace: bool = False
+):
+  result = await read(
+    lambda graph: reports.preview(graph, book, definition, period, trace=trace), book=book
+  )
+  return export_report(result, format) if isinstance(result, dict) else result
+
+
+@api.post("/books/{book}/reports/{definition}/issue")
+async def issue(book: ID, definition: ID, period: str, key: Key = None):
+  return await change(
+    lambda graph: reports.issue_report(graph, book, definition, period),
+    book,
+    f"reports/{definition}/{period}/issue",
+    key,
+  )
+
+
+@api.get("/books/{book}/issued-reports/{identity}")
+async def issued(book: ID, identity: ID, format: Format = "json"):
+  async def fetch(graph):
+    return view(await graph.block(identity, "report", book))
+
+  result = await read(fetch, book=book)
+  return export_report(result, format) if isinstance(result, dict) else result
+
+
+@api.post("/imports/gnucash")
+async def preview_import(  # noqa: PLR0913
+  request: Request,
+  book_id: ID | None = None,
+  name: str = "GnuCash",
+  base_currency: str | None = None,
+  retain_source: bool = True,
+  key: Key = None,
+):
+  from hashlib import sha256
+
+  from pydantic import ValidationError
+
+  try:
+    options = gnucash.ImportOptions(
+      book_id=book_id, name=name, base_currency=base_currency, retain_source=retain_source
+    )
+  except ValidationError as error:
+    return JSONResponse(
+      status_code=422,
+      content={"issues": error.errors(include_context=False, include_url=False)},
+    )
+  data = bytearray()
+  async for chunk in request.stream():
+    if len(data) + len(chunk) > MAX_UPLOAD:
+      return JSONResponse(
+        status_code=413,
+        content={"issues": [{"field": "file", "message": "upload exceeds size limit"}]},
+      )
+    data.extend(chunk)
+  raw = bytes(data)
+  return await mutate(
+    lambda graph: gnucash.create_preview(graph, raw, options),
+    scope="imports/gnucash",
+    key=key,
+    args={**options.model_dump(), "sha256": sha256(raw).hexdigest()},
+  )
+
+
+class ImportCommit(Input):
+  rates: Annotated[dict[Code, Amount], Field(max_length=10000)] = Field(
+    default_factory=dict
+  )
+
+
+@api.get("/imports/gnucash/{identity}")
+async def import_result(identity: ID):
+  async def fetch(graph):
+    return view(await graph.block(identity, "import"))
+
+  return await read(fetch)
+
+
+@api.post("/imports/gnucash/{identity}/commit")
+async def commit_import(identity: ID, body: ImportCommit = ImportCommit(), key: Key = None):
+  return await mutate(
+    lambda graph: gnucash.commit(graph, identity, body.rates),
+    scope=f"imports/gnucash/{identity}/commit",
+    lock=f"import:{identity}",
+    key=key,
+    args=body.model_dump(),
+  )
+
+
+@api.get("/imports/gnucash/{identity}/source")
+async def download_source(identity: ID):
+  async def fetch(graph):
+    source = await gnucash.source_block(graph, identity)
+    data = await gnucash.source_bytes(graph, source)
+    compressed = content(source)["gzip"]
+    return Response(
+      data,
+      media_type="application/gzip" if compressed else "application/xml",
+      headers={
+        "Content-Disposition": 'attachment; filename="gnucash.xml'
+        + (".gz" if compressed else "")
+        + '"'
+      },
+    )
+
+  return await read(fetch)
