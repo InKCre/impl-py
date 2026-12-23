@@ -1,0 +1,1789 @@
+{
+  "name": "小企业会计准则",
+  "version": 1,
+  "sources": [
+    "https://kjs.mof.gov.cn/zhengcefabu/201111/t20111107_605525.htm",
+    "https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852319878.pdf",
+    "https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf"
+  ],
+  "notes": [
+    "科目表见附录第 1–3 页，主表行见第 68–69、75–76、78–79 页。",
+    "补充明细须由账簿配置。到期重分类、特定行业和附表项目未自动映射。"
+  ],
+  "accounts": [
+    {
+      "code": "1001",
+      "name": "库存现金",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1002",
+      "name": "银行存款",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1012",
+      "name": "其他货币资金",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1101",
+      "name": "短期投资",
+      "category": "asset"
+    },
+    {
+      "code": "1121",
+      "name": "应收票据",
+      "category": "asset"
+    },
+    {
+      "code": "1122",
+      "name": "应收账款",
+      "category": "asset",
+      "open_items": true,
+      "cash_flow": "sales"
+    },
+    {
+      "code": "1123",
+      "name": "预付账款",
+      "category": "asset",
+      "open_items": true,
+      "cash_flow": "purchase"
+    },
+    {
+      "code": "1131",
+      "name": "应收股利",
+      "category": "asset"
+    },
+    {
+      "code": "1132",
+      "name": "应收利息",
+      "category": "asset"
+    },
+    {
+      "code": "1221",
+      "name": "其他应收款",
+      "category": "asset"
+    },
+    {
+      "code": "1401",
+      "name": "材料采购",
+      "category": "asset"
+    },
+    {
+      "code": "1402",
+      "name": "在途物资",
+      "category": "asset"
+    },
+    {
+      "code": "1403",
+      "name": "原材料",
+      "category": "asset"
+    },
+    {
+      "code": "1404",
+      "name": "材料成本差异",
+      "category": "asset"
+    },
+    {
+      "code": "1405",
+      "name": "库存商品",
+      "category": "asset"
+    },
+    {
+      "code": "1407",
+      "name": "商品进销差价",
+      "category": "asset"
+    },
+    {
+      "code": "1408",
+      "name": "委托加工物资",
+      "category": "asset"
+    },
+    {
+      "code": "1411",
+      "name": "周转材料",
+      "category": "asset"
+    },
+    {
+      "code": "1421",
+      "name": "消耗性生物资产",
+      "category": "asset"
+    },
+    {
+      "code": "1501",
+      "name": "长期债券投资",
+      "category": "asset"
+    },
+    {
+      "code": "1511",
+      "name": "长期股权投资",
+      "category": "asset"
+    },
+    {
+      "code": "1601",
+      "name": "固定资产",
+      "category": "asset"
+    },
+    {
+      "code": "1602",
+      "name": "累计折旧",
+      "category": "asset"
+    },
+    {
+      "code": "1604",
+      "name": "在建工程",
+      "category": "asset"
+    },
+    {
+      "code": "1605",
+      "name": "工程物资",
+      "category": "asset"
+    },
+    {
+      "code": "1606",
+      "name": "固定资产清理",
+      "category": "asset"
+    },
+    {
+      "code": "1621",
+      "name": "生产性生物资产",
+      "category": "asset"
+    },
+    {
+      "code": "1622",
+      "name": "生产性生物资产累计折旧",
+      "category": "asset"
+    },
+    {
+      "code": "1701",
+      "name": "无形资产",
+      "category": "asset"
+    },
+    {
+      "code": "1702",
+      "name": "累计摊销",
+      "category": "asset"
+    },
+    {
+      "code": "1801",
+      "name": "长期待摊费用",
+      "category": "asset"
+    },
+    {
+      "code": "1901",
+      "name": "待处理财产损溢",
+      "category": "asset"
+    },
+    {
+      "code": "2001",
+      "name": "短期借款",
+      "category": "liability"
+    },
+    {
+      "code": "2201",
+      "name": "应付票据",
+      "category": "liability"
+    },
+    {
+      "code": "2202",
+      "name": "应付账款",
+      "category": "liability",
+      "open_items": true,
+      "cash_flow": "purchase"
+    },
+    {
+      "code": "2203",
+      "name": "预收账款",
+      "category": "liability",
+      "open_items": true,
+      "cash_flow": "sales"
+    },
+    {
+      "code": "2211",
+      "name": "应付职工薪酬",
+      "category": "liability",
+      "cash_flow": "wages"
+    },
+    {
+      "code": "2221",
+      "name": "应交税费",
+      "category": "liability",
+      "cash_flow": "tax"
+    },
+    {
+      "code": "2231",
+      "name": "应付利息",
+      "category": "liability",
+      "cash_flow": "interest-paid"
+    },
+    {
+      "code": "2232",
+      "name": "应付利润",
+      "category": "liability",
+      "cash_flow": "distribution"
+    },
+    {
+      "code": "2241",
+      "name": "其他应付款",
+      "category": "liability"
+    },
+    {
+      "code": "2401",
+      "name": "递延收益",
+      "category": "liability"
+    },
+    {
+      "code": "2501",
+      "name": "长期借款",
+      "category": "liability"
+    },
+    {
+      "code": "2701",
+      "name": "长期应付款",
+      "category": "liability"
+    },
+    {
+      "code": "3001",
+      "name": "实收资本",
+      "category": "equity",
+      "cash_flow": "capital"
+    },
+    {
+      "code": "3002",
+      "name": "资本公积",
+      "category": "equity"
+    },
+    {
+      "code": "3101",
+      "name": "盈余公积",
+      "category": "equity"
+    },
+    {
+      "code": "3103",
+      "name": "本年利润",
+      "category": "equity"
+    },
+    {
+      "code": "3104",
+      "name": "利润分配",
+      "category": "equity"
+    },
+    {
+      "code": "4001",
+      "name": "生产成本",
+      "category": "cost"
+    },
+    {
+      "code": "4101",
+      "name": "制造费用",
+      "category": "cost"
+    },
+    {
+      "code": "4301",
+      "name": "研发支出",
+      "category": "cost"
+    },
+    {
+      "code": "4401",
+      "name": "工程施工",
+      "category": "cost"
+    },
+    {
+      "code": "4403",
+      "name": "机械作业",
+      "category": "cost"
+    },
+    {
+      "code": "5001",
+      "name": "主营业务收入",
+      "category": "income",
+      "cash_flow": "sales"
+    },
+    {
+      "code": "5051",
+      "name": "其他业务收入",
+      "category": "income",
+      "cash_flow": "sales"
+    },
+    {
+      "code": "5111",
+      "name": "投资收益",
+      "category": "income"
+    },
+    {
+      "code": "5301",
+      "name": "营业外收入",
+      "category": "income"
+    },
+    {
+      "code": "5401",
+      "name": "主营业务成本",
+      "category": "expense"
+    },
+    {
+      "code": "5402",
+      "name": "其他业务成本",
+      "category": "expense"
+    },
+    {
+      "code": "5403",
+      "name": "营业税金及附加",
+      "category": "expense"
+    },
+    {
+      "code": "5601",
+      "name": "销售费用",
+      "category": "expense"
+    },
+    {
+      "code": "5602",
+      "name": "管理费用",
+      "category": "expense"
+    },
+    {
+      "code": "5603",
+      "name": "财务费用",
+      "category": "expense"
+    },
+    {
+      "code": "5711",
+      "name": "营业外支出",
+      "category": "expense"
+    },
+    {
+      "code": "5801",
+      "name": "所得税费用",
+      "category": "expense"
+    }
+  ],
+  "definitions": [
+    {
+      "key": "balance-sheet",
+      "name": "资产负债表",
+      "kind": "balance-sheet",
+      "rows": [
+        {
+          "key": "1",
+          "label": "货币资金",
+          "rules": [
+            {
+              "accounts": [
+                "1001",
+                "1002",
+                "1012"
+              ],
+              "prefixes": [
+                "1001.",
+                "1002.",
+                "1012."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "2",
+          "label": "短期投资",
+          "rules": [
+            {
+              "accounts": [
+                "1101"
+              ],
+              "prefixes": [
+                "1101."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "3",
+          "label": "应收票据",
+          "rules": [
+            {
+              "accounts": [
+                "1121"
+              ],
+              "prefixes": [
+                "1121."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "4",
+          "label": "应收账款",
+          "rules": [
+            {
+              "accounts": [
+                "1122",
+                "2203"
+              ],
+              "prefixes": [
+                "1122.",
+                "2203."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "party_debit",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "5",
+          "label": "预付账款",
+          "rules": [
+            {
+              "accounts": [
+                "1123",
+                "2202"
+              ],
+              "prefixes": [
+                "1123.",
+                "2202."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "party_debit",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "6",
+          "label": "应收股利",
+          "rules": [
+            {
+              "accounts": [
+                "1131"
+              ],
+              "prefixes": [
+                "1131."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "7",
+          "label": "应收利息",
+          "rules": [
+            {
+              "accounts": [
+                "1132"
+              ],
+              "prefixes": [
+                "1132."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "8",
+          "label": "其他应收款",
+          "rules": [
+            {
+              "accounts": [
+                "1221"
+              ],
+              "prefixes": [
+                "1221."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "9",
+          "label": "存货",
+          "rules": [
+            {
+              "accounts": [
+                "1401",
+                "1402",
+                "1403",
+                "1404",
+                "1405",
+                "1407",
+                "1408",
+                "1411",
+                "1421",
+                "4001"
+              ],
+              "prefixes": [
+                "1401.",
+                "1402.",
+                "1403.",
+                "1404.",
+                "1405.",
+                "1407.",
+                "1408.",
+                "1411.",
+                "1421.",
+                "4001."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "10",
+          "label": "其中：原材料",
+          "rules": [
+            {
+              "accounts": [
+                "1403"
+              ],
+              "prefixes": [
+                "1403."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ],
+          "supplemental": true
+        },
+        {
+          "key": "11",
+          "label": "在产品",
+          "rules": [
+            {
+              "accounts": [
+                "4001"
+              ],
+              "prefixes": [
+                "4001."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ],
+          "supplemental": true
+        },
+        {
+          "key": "12",
+          "label": "库存商品",
+          "rules": [
+            {
+              "accounts": [
+                "1405"
+              ],
+              "prefixes": [
+                "1405."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ],
+          "supplemental": true
+        },
+        {
+          "key": "13",
+          "label": "周转材料",
+          "rules": [
+            {
+              "accounts": [
+                "1411"
+              ],
+              "prefixes": [
+                "1411."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ],
+          "supplemental": true
+        },
+        {
+          "key": "14",
+          "label": "其他流动资产"
+        },
+        {
+          "key": "15",
+          "label": "流动资产合计",
+          "terms": {
+            "1": 1,
+            "2": 1,
+            "3": 1,
+            "4": 1,
+            "5": 1,
+            "6": 1,
+            "7": 1,
+            "8": 1,
+            "9": 1,
+            "14": 1
+          }
+        },
+        {
+          "key": "16",
+          "label": "长期债券投资",
+          "rules": [
+            {
+              "accounts": [
+                "1501"
+              ],
+              "prefixes": [
+                "1501."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "17",
+          "label": "长期股权投资",
+          "rules": [
+            {
+              "accounts": [
+                "1511"
+              ],
+              "prefixes": [
+                "1511."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "18",
+          "label": "固定资产原价",
+          "rules": [
+            {
+              "accounts": [
+                "1601"
+              ],
+              "prefixes": [
+                "1601."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "19",
+          "label": "减：累计折旧",
+          "rules": [
+            {
+              "accounts": [
+                "1602"
+              ],
+              "prefixes": [
+                "1602."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "20",
+          "label": "固定资产账面价值",
+          "terms": {
+            "18": 1,
+            "19": -1
+          }
+        },
+        {
+          "key": "21",
+          "label": "在建工程",
+          "rules": [
+            {
+              "accounts": [
+                "1604"
+              ],
+              "prefixes": [
+                "1604."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "22",
+          "label": "工程物资",
+          "rules": [
+            {
+              "accounts": [
+                "1605"
+              ],
+              "prefixes": [
+                "1605."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "23",
+          "label": "固定资产清理",
+          "rules": [
+            {
+              "accounts": [
+                "1606"
+              ],
+              "prefixes": [
+                "1606."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "24",
+          "label": "生产性生物资产",
+          "rules": [
+            {
+              "accounts": [
+                "1621",
+                "1622"
+              ],
+              "prefixes": [
+                "1621.",
+                "1622."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "25",
+          "label": "无形资产",
+          "rules": [
+            {
+              "accounts": [
+                "1701",
+                "1702"
+              ],
+              "prefixes": [
+                "1701.",
+                "1702."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "26",
+          "label": "开发支出",
+          "rules": [
+            {
+              "accounts": [
+                "4301"
+              ],
+              "prefixes": [
+                "4301."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "27",
+          "label": "长期待摊费用",
+          "rules": [
+            {
+              "accounts": [
+                "1801"
+              ],
+              "prefixes": [
+                "1801."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "28",
+          "label": "其他非流动资产"
+        },
+        {
+          "key": "29",
+          "label": "非流动资产合计",
+          "terms": {
+            "16": 1,
+            "17": 1,
+            "20": 1,
+            "21": 1,
+            "22": 1,
+            "23": 1,
+            "24": 1,
+            "25": 1,
+            "26": 1,
+            "27": 1,
+            "28": 1
+          }
+        },
+        {
+          "key": "30",
+          "label": "资产总计",
+          "terms": {
+            "15": 1,
+            "29": 1
+          }
+        },
+        {
+          "key": "31",
+          "label": "短期借款",
+          "rules": [
+            {
+              "accounts": [
+                "2001"
+              ],
+              "prefixes": [
+                "2001."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "32",
+          "label": "应付票据",
+          "rules": [
+            {
+              "accounts": [
+                "2201"
+              ],
+              "prefixes": [
+                "2201."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "33",
+          "label": "应付账款",
+          "rules": [
+            {
+              "accounts": [
+                "2202",
+                "1123"
+              ],
+              "prefixes": [
+                "2202.",
+                "1123."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "party_credit",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "34",
+          "label": "预收账款",
+          "rules": [
+            {
+              "accounts": [
+                "2203",
+                "1122"
+              ],
+              "prefixes": [
+                "2203.",
+                "1122."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "party_credit",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "35",
+          "label": "应付职工薪酬",
+          "rules": [
+            {
+              "accounts": [
+                "2211"
+              ],
+              "prefixes": [
+                "2211."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "36",
+          "label": "应交税费",
+          "rules": [
+            {
+              "accounts": [
+                "2221"
+              ],
+              "prefixes": [
+                "2221."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "37",
+          "label": "应付利息",
+          "rules": [
+            {
+              "accounts": [
+                "2231"
+              ],
+              "prefixes": [
+                "2231."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "38",
+          "label": "应付利润",
+          "rules": [
+            {
+              "accounts": [
+                "2232"
+              ],
+              "prefixes": [
+                "2232."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "39",
+          "label": "其他应付款",
+          "rules": [
+            {
+              "accounts": [
+                "2241"
+              ],
+              "prefixes": [
+                "2241."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "40",
+          "label": "其他流动负债"
+        },
+        {
+          "key": "41",
+          "label": "流动负债合计",
+          "terms": {
+            "31": 1,
+            "32": 1,
+            "33": 1,
+            "34": 1,
+            "35": 1,
+            "36": 1,
+            "37": 1,
+            "38": 1,
+            "39": 1,
+            "40": 1
+          }
+        },
+        {
+          "key": "42",
+          "label": "长期借款",
+          "rules": [
+            {
+              "accounts": [
+                "2501"
+              ],
+              "prefixes": [
+                "2501."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "43",
+          "label": "长期应付款",
+          "rules": [
+            {
+              "accounts": [
+                "2701"
+              ],
+              "prefixes": [
+                "2701."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "44",
+          "label": "递延收益",
+          "rules": [
+            {
+              "accounts": [
+                "2401"
+              ],
+              "prefixes": [
+                "2401."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "45",
+          "label": "其他非流动负债"
+        },
+        {
+          "key": "46",
+          "label": "非流动负债合计",
+          "terms": {
+            "42": 1,
+            "43": 1,
+            "44": 1,
+            "45": 1
+          }
+        },
+        {
+          "key": "47",
+          "label": "负债合计",
+          "terms": {
+            "41": 1,
+            "46": 1
+          }
+        },
+        {
+          "key": "48",
+          "label": "实收资本（或股本）",
+          "rules": [
+            {
+              "accounts": [
+                "3001"
+              ],
+              "prefixes": [
+                "3001."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "49",
+          "label": "资本公积",
+          "rules": [
+            {
+              "accounts": [
+                "3002"
+              ],
+              "prefixes": [
+                "3002."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "50",
+          "label": "盈余公积",
+          "rules": [
+            {
+              "accounts": [
+                "3101"
+              ],
+              "prefixes": [
+                "3101."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "retained-posted",
+          "label": "已入账留存收益",
+          "rules": [
+            {
+              "accounts": [
+                "3103",
+                "3104"
+              ],
+              "prefixes": [
+                "3103.",
+                "3104."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "earnings",
+          "label": "尚未结转损益",
+          "builtin": "earnings",
+          "supplemental": true
+        },
+        {
+          "key": "51",
+          "label": "未分配利润",
+          "terms": {
+            "retained-posted": 1,
+            "earnings": 1
+          }
+        },
+        {
+          "key": "52",
+          "label": "所有者权益（或股东权益）合计",
+          "terms": {
+            "48": 1,
+            "49": 1,
+            "50": 1,
+            "51": 1
+          }
+        },
+        {
+          "key": "53",
+          "label": "负债和所有者权益（或股东权益）总计",
+          "terms": {
+            "47": 1,
+            "52": 1
+          }
+        }
+      ],
+      "comparison": "fiscal-opening",
+      "totals": {
+        "assets": "30",
+        "liabilities": "47",
+        "equity": "52",
+        "liabilities_and_equity": "53"
+      }
+    },
+    {
+      "key": "income-statement",
+      "name": "利润表",
+      "kind": "income-statement",
+      "rows": [
+        {
+          "key": "1",
+          "label": "营业收入",
+          "rules": [
+            {
+              "accounts": [
+                "5001",
+                "5051"
+              ],
+              "prefixes": [
+                "5001.",
+                "5051."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "2",
+          "label": "营业成本",
+          "rules": [
+            {
+              "accounts": [
+                "5401",
+                "5402"
+              ],
+              "prefixes": [
+                "5401.",
+                "5402."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "3",
+          "label": "营业税金及附加",
+          "rules": [
+            {
+              "accounts": [
+                "5403"
+              ],
+              "prefixes": [
+                "5403."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "4",
+          "label": "消费税",
+          "supplemental": true
+        },
+        {
+          "key": "5",
+          "label": "营业税",
+          "supplemental": true
+        },
+        {
+          "key": "6",
+          "label": "城市维护建设税",
+          "supplemental": true
+        },
+        {
+          "key": "7",
+          "label": "资源税",
+          "supplemental": true
+        },
+        {
+          "key": "8",
+          "label": "土地增值税",
+          "supplemental": true
+        },
+        {
+          "key": "9",
+          "label": "城镇土地使用税、房产税、车船税、印花税",
+          "supplemental": true
+        },
+        {
+          "key": "10",
+          "label": "教育费附加、矿产资源补偿费、排污费",
+          "supplemental": true
+        },
+        {
+          "key": "11",
+          "label": "销售费用",
+          "rules": [
+            {
+              "accounts": [
+                "5601"
+              ],
+              "prefixes": [
+                "5601."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "12",
+          "label": "商品维修费",
+          "supplemental": true
+        },
+        {
+          "key": "13",
+          "label": "广告费和业务宣传费",
+          "supplemental": true
+        },
+        {
+          "key": "14",
+          "label": "管理费用",
+          "rules": [
+            {
+              "accounts": [
+                "5602"
+              ],
+              "prefixes": [
+                "5602."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "15",
+          "label": "开办费",
+          "supplemental": true
+        },
+        {
+          "key": "16",
+          "label": "业务招待费",
+          "supplemental": true
+        },
+        {
+          "key": "17",
+          "label": "研究费用",
+          "supplemental": true
+        },
+        {
+          "key": "18",
+          "label": "财务费用",
+          "rules": [
+            {
+              "accounts": [
+                "5603"
+              ],
+              "prefixes": [
+                "5603."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "19",
+          "label": "利息费用",
+          "supplemental": true
+        },
+        {
+          "key": "20",
+          "label": "投资收益",
+          "rules": [
+            {
+              "accounts": [
+                "5111"
+              ],
+              "prefixes": [
+                "5111."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "21",
+          "label": "营业利润",
+          "terms": {
+            "1": 1,
+            "2": -1,
+            "3": -1,
+            "11": -1,
+            "14": -1,
+            "18": -1,
+            "20": 1
+          }
+        },
+        {
+          "key": "22",
+          "label": "营业外收入",
+          "rules": [
+            {
+              "accounts": [
+                "5301"
+              ],
+              "prefixes": [
+                "5301."
+              ],
+              "categories": [],
+              "sign": -1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "23",
+          "label": "政府补助",
+          "supplemental": true
+        },
+        {
+          "key": "24",
+          "label": "营业外支出",
+          "rules": [
+            {
+              "accounts": [
+                "5711"
+              ],
+              "prefixes": [
+                "5711."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "25",
+          "label": "坏账损失",
+          "supplemental": true
+        },
+        {
+          "key": "26",
+          "label": "无法收回的长期债券投资损失",
+          "supplemental": true
+        },
+        {
+          "key": "27",
+          "label": "无法收回的长期股权投资损失",
+          "supplemental": true
+        },
+        {
+          "key": "28",
+          "label": "自然灾害等不可抗力因素造成的损失",
+          "supplemental": true
+        },
+        {
+          "key": "29",
+          "label": "税收滞纳金",
+          "supplemental": true
+        },
+        {
+          "key": "30",
+          "label": "利润总额",
+          "terms": {
+            "21": 1,
+            "22": 1,
+            "24": -1
+          }
+        },
+        {
+          "key": "31",
+          "label": "所得税费用",
+          "rules": [
+            {
+              "accounts": [
+                "5801"
+              ],
+              "prefixes": [
+                "5801."
+              ],
+              "categories": [],
+              "sign": 1,
+              "metric": "closing",
+              "open_items": null
+            }
+          ]
+        },
+        {
+          "key": "32",
+          "label": "净利润",
+          "terms": {
+            "30": 1,
+            "31": -1
+          }
+        }
+      ],
+      "comparison": "fiscal-flow",
+      "totals": {
+        "profit": "32"
+      }
+    },
+    {
+      "key": "cash-flow",
+      "name": "现金流量表",
+      "kind": "cash-flow",
+      "rows": [
+        {
+          "key": "1",
+          "label": "销售产成品、商品、提供劳务收到的现金",
+          "cash_flows": [
+            "sales"
+          ]
+        },
+        {
+          "key": "2",
+          "label": "收到其他与经营活动有关的现金",
+          "cash_flows": [
+            "other-operating-in"
+          ]
+        },
+        {
+          "key": "3",
+          "label": "购买原材料、商品、接受劳务支付的现金",
+          "cash_flows": [
+            "purchase"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "4",
+          "label": "支付的职工薪酬",
+          "cash_flows": [
+            "wages"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "5",
+          "label": "支付的税费",
+          "cash_flows": [
+            "tax"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "6",
+          "label": "支付其他与经营活动有关的现金",
+          "cash_flows": [
+            "other-operating-out"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "7",
+          "label": "经营活动产生的现金流量净额",
+          "terms": {
+            "1": 1,
+            "2": 1,
+            "3": -1,
+            "4": -1,
+            "5": -1,
+            "6": -1
+          }
+        },
+        {
+          "key": "8",
+          "label": "收回短期投资、长期债券投资和长期股权投资收到的现金",
+          "cash_flows": [
+            "investment-recovery"
+          ]
+        },
+        {
+          "key": "9",
+          "label": "取得投资收益收到的现金",
+          "cash_flows": [
+            "investment-income"
+          ]
+        },
+        {
+          "key": "10",
+          "label": "处置固定资产、无形资产和其他非流动资产收回的现金净额",
+          "cash_flows": [
+            "disposal"
+          ]
+        },
+        {
+          "key": "11",
+          "label": "短期投资、长期债券投资和长期股权投资支付的现金",
+          "cash_flows": [
+            "investments"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "12",
+          "label": "购建固定资产、无形资产和其他非流动资产支付的现金",
+          "cash_flows": [
+            "acquisition"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "13",
+          "label": "投资活动产生的现金流量净额",
+          "terms": {
+            "8": 1,
+            "9": 1,
+            "10": 1,
+            "11": -1,
+            "12": -1
+          }
+        },
+        {
+          "key": "14",
+          "label": "取得借款收到的现金",
+          "cash_flows": [
+            "loan-proceeds"
+          ]
+        },
+        {
+          "key": "15",
+          "label": "吸收投资者投资收到的现金",
+          "cash_flows": [
+            "capital"
+          ]
+        },
+        {
+          "key": "16",
+          "label": "偿还借款本金支付的现金",
+          "cash_flows": [
+            "loan-repayment"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "17",
+          "label": "偿还借款利息支付的现金",
+          "cash_flows": [
+            "interest-paid"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "18",
+          "label": "分配利润支付的现金",
+          "cash_flows": [
+            "distribution"
+          ],
+          "cash_sign": -1
+        },
+        {
+          "key": "19",
+          "label": "筹资活动产生的现金流量净额",
+          "terms": {
+            "14": 1,
+            "15": 1,
+            "16": -1,
+            "17": -1,
+            "18": -1
+          }
+        },
+        {
+          "key": "unclassified",
+          "label": "未归类现金流",
+          "builtin": "unclassified"
+        },
+        {
+          "key": "20",
+          "label": "现金净增加额",
+          "terms": {
+            "7": 1,
+            "13": 1,
+            "19": 1,
+            "unclassified": 1
+          }
+        },
+        {
+          "key": "21",
+          "label": "期初现金余额",
+          "builtin": "opening_cash"
+        },
+        {
+          "key": "22",
+          "label": "期末现金余额",
+          "builtin": "closing_cash"
+        }
+      ],
+      "comparison": "fiscal-flow",
+      "totals": {
+        "cash_open": "21",
+        "cash_net": "20",
+        "cash_close": "22"
+      }
+    },
+    {
+      "key": "trial-balance",
+      "name": "科目余额表",
+      "kind": "trial-balance",
+      "rows": []
+    }
+  ]
+}
