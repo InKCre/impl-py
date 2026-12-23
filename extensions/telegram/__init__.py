@@ -1,10 +1,11 @@
 import secrets
 
 import fastapi
+from fastapi import params
 import pydantic
 import telegram
 
-from app.business.extension.main import ExtensionBase, PublicHTTPRoute
+from app.business.extension.main import ExtensionBase
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import ResolverManager
 from app.business.peer.routes import peer_capability
@@ -40,12 +41,9 @@ class Extension(
     from .source import Source  # noqa: F401
 
   @classmethod
-  def api_dependencies(cls):
+  def api_dependencies(cls) -> list[params.Depends]:
+    """The webhook verifies its own secret. Materialization requires Peer JWT."""
     return []
-
-  @classmethod
-  def public_http_routes(cls) -> tuple[PublicHTTPRoute, ...]:
-    return (PublicHTTPRoute(method="POST", path="/webhook"),)
 
   @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:

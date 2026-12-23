@@ -1,12 +1,10 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 import time
-from typing import Callable
 import uuid
 
-from fastapi import HTTPException, Request, Response
+from fastapi import HTTPException, Request
 import jwt
-from starlette.middleware.base import BaseHTTPMiddleware
 from opentelemetry.trace import SpanKind
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -182,32 +180,3 @@ class LoggingMiddleware:
       )
     finally:
       TRACE_ID.reset(token)
-
-
-class JWTMiddleware(BaseHTTPMiddleware):
-  """Middleware for JWT authentication."""
-
-  def __init__(self, app: ASGIApp):
-    super().__init__(app)
-    self.jwt_secret = settings.jwt_secret
-
-  async def dispatch(self, request: Request, call_next: Callable) -> Response:
-    """Validate JWT token from Authorization header.
-
-    Args:
-        request: The incoming request
-        call_next: Next middleware/handler in chain
-
-    Returns:
-        Response from the handler
-    """
-    if (
-      request.url.path in {"/heartbeat", "/livez", "/readyz"}
-      or request.url.path == "/docs"
-      or request.url.path.startswith("/openapi.json")
-    ):
-      return await call_next(request)
-
-    require_peer_jwt(request)
-
-    return await call_next(request)

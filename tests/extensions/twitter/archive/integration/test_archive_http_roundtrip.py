@@ -150,6 +150,9 @@ def test_real_http_submit_query_preserves_native_wire_payload(monkeypatch):
   shared_author_survived_cleanup = False
   try:
     with published.client as client:
+      callback = client.get("/twitter/auth/callback")
+      assert callback.status_code == 400 and "Missing OAuth state" in callback.text
+      assert client.post("/twitter/x-monkey/session", json={}).status_code == 401
       headers = {"Origin": "https://x.com", "X-Tweet-DB-Client": "x-monkey"}
       query_url = "/twitter/x-monkey/api/v1/archive/query"
       missing_cookie = client.post(

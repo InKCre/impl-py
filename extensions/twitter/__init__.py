@@ -1,11 +1,11 @@
 import typing
 from typing import Optional as Opt
 
-from fastapi import APIRouter
+from fastapi import APIRouter, params
 from pydantic import Field
 import sqlmodel
 
-from app.business.extension.main import ExtensionBase, PublicHTTPRoute
+from app.business.extension.main import ExtensionBase
 from app.business.info_base.resolver import ResolverManager
 from app.business.source import SourceManager
 from inkcre_core.schemas.info_base.storage import StorageID
@@ -99,21 +99,9 @@ class Extension(
     router.include_router(archive_http_router, prefix="/x-monkey")
 
   @classmethod
-  def api_dependencies(cls) -> list[typing.Any]:
-    """Setup and media commands attach Peer auth at their own routes."""
+  def api_dependencies(cls) -> list[params.Depends]:
+    """Setup, media and session exchange require Peer JWT on their own routes."""
     return []
-
-  @classmethod
-  def public_http_routes(cls) -> tuple[PublicHTTPRoute, ...]:
-    return (
-      PublicHTTPRoute(method="GET", path="/auth/callback"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/session"),
-      PublicHTTPRoute(method="GET", path="/x-monkey/account"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/disconnect"),
-      PublicHTTPRoute(method="GET", path="/x-monkey/api/v1/session"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/api/v1/archive/query"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/api/v1/archive/submit"),
-    )
 
   @classmethod
   async def update_config_async(
