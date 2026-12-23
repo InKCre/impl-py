@@ -35,6 +35,7 @@ from app.middleware import create_peer_jwt
 from app.settings import settings
 from extensions import accounting
 from extensions.accounting.graph import Graph
+from inkcre_core.persistence.extension_program import uow
 from inkcre_core.persistence.extension_program.uow import program_transaction
 from inkcre_core.business.retrieval_program import close_retrieval_pool
 from inkcre_core.schemas.deployment_config import (
@@ -266,6 +267,17 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
     "kind"
   ] == "idempotency_conflict"
   assert (await query(f"accounting_vouchers({args!r})"))["total"] == 1
+
+  # A held book lock ends as a retryable error, and the retry then succeeds.
+  held = f"accounting_create_draft({voucher!r})['id']"
+  held_key = uuid4().hex
+  async with program_transaction(writable=True) as transaction:
+    await Graph(transaction.graph).lock(f"book:{book}")
+    with monkeypatch.context() as patch:
+      patch.setattr(uow, "LOCK_TIMEOUT_MS", 100)
+      assert (await action(held, held_key, error=True))["kind"] == "busy"
+  removed = {"book": book, "tx": await action(held, held_key)}
+  await action(f"accounting_delete_draft({removed!r})")
 
   receipt_key = (
     f"{INTERNAL_CONFIG_PREFIX}{sink.model.id}:{sha256(key.encode()).hexdigest()}"

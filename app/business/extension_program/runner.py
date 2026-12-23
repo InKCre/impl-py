@@ -18,6 +18,8 @@ from pydantic_monty import (
   MontySyntaxError,
 )
 
+from sqlalchemy.exc import DBAPIError
+
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.python_program import (
   LIMITS,
@@ -37,6 +39,7 @@ from .stubs import extension_stub
 
 logger = logging.getLogger(__name__)
 SCRIPT_NAME = "extension.py"
+LOCK_FAILURES = {"55P03", "40P01"}  # lock timeout, deadlock
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,15 @@ class Bindings:
     return functions
 
 
+def _raise_if_locked(error: Exception, line: int | None = None) -> None:
+  if (
+    isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) in LOCK_FAILURES
+  ):
+    raise ExtensionProgramError(
+      "busy", "Another action is in progress; retry using the same idempotency key", line
+    ) from error
+
+
 def _call_error(
   source: bytes, error: Exception, snapshot: AsyncFunctionSnapshot
 ) -> NoReturn:
@@ -155,6 +167,7 @@ def _call_error(
   if isinstance(error, (FunctionError, UnavailableFunction, TypeError)):
     raise ExtensionProgramError("function_error", str(error), line) from error
   logger.error("Extension function failed (%s)", type(error).__name__)
+  _raise_if_locked(error, line)
   raise ExtensionProgramError(
     "function_error", "Extension function failed", line
   ) from error
@@ -262,6 +275,7 @@ async def run_extension_program(  # noqa: PLR0913
     raise ExtensionProgramError("runtime", "Program must return a JSON value") from error
   except Exception as error:
     logger.error("Extension program failed (%s)", type(error).__name__)
+    _raise_if_locked(error)
     raise ExtensionProgramError(
       "runtime", "Extension program failed; retry using the same idempotency key"
     ) from error
