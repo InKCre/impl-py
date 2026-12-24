@@ -14,7 +14,7 @@
 
 ## 通过 MCP 使用
 
-在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
+在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
 
 授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。结账、反结账、维护科目和报表定义、建账簿及导入通过 REST 操作。
 

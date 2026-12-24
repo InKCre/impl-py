@@ -336,14 +336,18 @@ PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
   'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
   "and YYYY-MM-DD for dates. Use REST to create books, change accounts or report "
-  "definitions, close or reopen periods, and import.",
+  "definitions, close or reopen periods, and import.\n\n"
+  "Every ID is a Block ID. Search vouchers by memo or reference with `query`, and open "
+  "one with `read_blocks` for its entries, evidence and reversals. New vouchers reach the "
+  "search index later.",
   tuple(_functions),
   write_guide="""\
 Use run_extension_action to look up accounts and create a draft. Set the book ID, date
 and account codes for your entry. The example uses Small Enterprise CN accounts.
 Set `reference` when the source has a number. A book rejects a reference in use
-until its voucher is reversed or its draft deleted. When an earlier result is unclear,
-look for the voucher before creating it again.
+until its voucher is reversed or its draft deleted, and returns the existing voucher ID.
+When an earlier result is unclear, check `accounting_vouchers` before creating it again.
+Set `evidence` to the Block IDs of the source email, bill or file.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 
 ```python

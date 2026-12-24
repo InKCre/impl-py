@@ -25,4 +25,4 @@ def test_template_discovery_only_requires_data(tmp_path, monkeypatch):
 
 
 def test_accounting_projection_is_excluded_from_vector_index():
-  assert projection.AccountingProjection.vector_index is False
+  assert projection.RecordResolver.vector_index is False

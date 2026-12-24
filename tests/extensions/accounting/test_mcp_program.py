@@ -1,12 +1,20 @@
 """Accounting through the MCP client, TCP transport and disposable PostgreSQL."""
 
 from io import BytesIO
+from uuid import uuid4
 
 from openpyxl import load_workbook  # pyrefly: ignore[untyped-import]
 import pytest
 
 from app.middleware import create_peer_jwt
 from app.settings import settings
+from extensions.accounting.catalog import create_book, list_accounts
+from extensions.accounting.domain import Book
+from extensions.accounting.graph import Graph
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from tests.extension_program.harness import serve_extension
 
 
@@ -73,7 +81,7 @@ async def exercise(mcp):
   assert (await query(draft, error=True))["line"] == 1
   mcp.grant(write=True)
   guide = await query('help("accounting")')
-  assert "def accounting_post(" in guide and len(guide) < 8000
+  assert "def accounting_post(" in guide and len(guide) < 8300
   assert "The last expression is the script result." in guide
   source = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
   book_line, body = source.split("\n", 1)
@@ -214,3 +222,111 @@ async def exercise(mcp):
     "reason"
   ] == "撤销测试"
   assert len((await query(open_query))["rows"]) == 2
+
+
+@pytest.mark.database
+def test_native_tools_trace_a_voucher_to_its_source(async_runner, monkeypatch):
+  async def journey():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      await trace(mcp)
+
+  async_runner.run(journey())
+
+
+async def trace(mcp):
+  async def native(tool, **arguments):
+    result = await mcp.client.call_tool(tool, arguments)
+    assert not result.is_error, result
+    return result.structured_content
+
+  async def read(block):
+    return (await native("read_blocks", blocks=[block]))["results"][0]["content"]
+
+  def related(record, relation, direction="out"):
+    return [
+      (item["id"], item["label"])
+      for item in record["links"]
+      if (item["relation"], item["direction"]) == (relation, direction)
+    ]
+
+  mcp.grant(write=True)
+  async with graph_uow() as uow:
+    graph = Graph(uow)
+    created = await create_book(
+      graph,
+      Book.model_validate(
+        {
+          "name": "原生检索",
+          "entity": "原生检索",
+          "base_currency": {"code": "CNY"},
+          "template": "small-enterprise-cn",
+        }
+      ),
+    )
+    book = created["id"]
+    chart = {item["code"]: item["id"] for item in await list_accounts(graph, book)}
+    source = await uow.blocks.create(
+      BlockForm(resolver="core.text.v1", content="微信支付账单原件")
+    )
+  number = uuid4().int
+  party = await mcp.action(
+    f"accounting_create_party({{'book': {book}, 'party': {{'name': '星河贸易'}}}})"
+  )
+  entry = {
+    "book": book,
+    "voucher": {
+      "date": "2026-12-10",
+      "memo": "收回货款",
+      "reference": f"wechat:{number}",
+      "evidence": [source.id],
+      "lines": [
+        {"account_id": chart["1002"], "side": "debit", "value": "12.34"},
+        {
+          "account_id": chart["1122"],
+          "side": "credit",
+          "value": "12.34",
+          "dimensions": {"party": party["id"]},
+        },
+      ],
+    },
+  }
+  posted = await mcp.action(
+    f"v = accounting_create_draft({entry!r})\n"
+    f"accounting_post({{'book': {book}, 'tx': v['id']}})"
+  )
+  assert posted["evidence"] == [source.id]
+  await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1000))
+
+  # From the source's number alone to the voucher, its entries and the original.
+  hits = await native("query", query=str(number), features=["lexical"])
+  assert [hit["entity"] for hit in hits["results"]] == [f"block:{posted['id']}"]
+  voucher = await read(posted["id"])
+  assert [(line["account"], line["value"]) for line in voucher["lines"]] == [
+    ("1002 银行存款", "12.34"),
+    ("1122 应收账款", "12.34"),
+  ]
+  assert voucher["lines"][1]["dimension_names"] == {"party": "星河贸易"}
+  assert related(voucher, "evidence") == [(source.id, None)]
+  assert await read(source.id) == "微信支付账单原件"
+
+  reversal = await mcp.action(
+    f"accounting_reverse({{'book': {book}, 'tx': {posted['id']}, "
+    "'body': {'date': '2026-12-11', 'reason': '验收冲销'}})"
+  )
+  voucher = await read(posted["id"])
+  assert [identity for identity, _ in related(voucher, "reverses", "in")] == [
+    reversal["id"]
+  ]
+  posting = await read(posted["lines"][1]["id"])
+  assert related(posting, "account") == [(chart["1122"], "1122 应收账款")]
+  assert related(posting, "dimension:party") == [(party["id"], "星河贸易")]
+  assert [identity for identity, _ in related(posting, "posting", "in")] == [posted["id"]]
+  # An account can have any number of postings, so reading it lists none.
+  account = await read(chart["1122"])
+  assert {item["direction"] for item in account["links"]} == {"out"}
+
+  text = await native(
+    "invoke_resolver_methods",
+    calls=[{"block": posted["id"], "method": "get_text", "arguments": {}}],
+  )
+  assert "贷 1122 应收账款 12.34 星河贸易" in text["results"][0]["result"]

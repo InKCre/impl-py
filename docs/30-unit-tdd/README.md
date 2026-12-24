@@ -1,6 +1,7 @@
 # Python 内部设计
 
 - [业务与事务边界](business-pipeline-and-authority.md)
+- [块与 Resolver 的划分](resolver-boundaries.md)
 - [检索程序](retrieval-program.md)
 - [整理资料的效果范围](organization.md)
 - [外部访问和交付边界](security-model.md)与 [MCP 能力投影](mcp-sink.md)

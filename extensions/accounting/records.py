@@ -66,6 +66,7 @@ class Posting(Record):
 class VoucherRecord(VoucherHeader):
   currency_id: int
   reverses_id: int | None
+  evidence: list[int]
   lines: list[Posting]
 
 
