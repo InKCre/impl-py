@@ -13,3 +13,20 @@
 自动维护若只剩上一轮已报告 HTTP 403、404 或 410 且未改动的块，下一轮最多延后至上次完成后六小时。出现其他待处理块或编辑时仍按常规调度，届时可能一起重试。手动维护不受此延迟影响。
 
 [对话客户端用户指南](https://inkcre.dev/guide/sinks/chatgpt)
+
+## 开放扩展程序
+
+先在同一个 Peer 安装并启用目标扩展，再更新该 MCP Sink 的配置。下例授予一个扩展读写访问。只读访问可省略 `write` 或设为 `false`。省略 `extensions` 时，Sink 继续提供原有工具。
+
+```json
+{
+  "pat": "<MCP Sink 的专用 PAT>",
+  "extensions": {
+    "<发布者>/<扩展>": {"write": true}
+  }
+}
+```
+
+ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查看已开放的扩展，再运行 `help("<扩展>")` 查看指南及函数签名。需要修改数据时使用 `run_extension_action`，提交脚本和供用户核对的一句话 `summary`。脚本要么全部生效，要么全部不生效。没有收到结果时，先查询是否已生效，再决定是否重新提交。脚本单次执行，最后一个表达式返回 JSON 值。
+
+脚本可以导出文件并取得[临时下载](downloads.md)链接，MCP 只传递链接。

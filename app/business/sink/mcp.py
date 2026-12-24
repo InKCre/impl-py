@@ -44,6 +44,7 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphModel,
   PathFound,
 )
+from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
@@ -56,6 +57,12 @@ from inkcre_core.schemas.retrieval_program import (
   script_help,
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
+
+from app.business.extension_program.runner import (
+  ExtensionProgramError,
+  describe_extensions,
+  run_extension_program,
+)
 
 from .base import SinkBase
 from .contracts import ContentMode, LexicalSourceScope, QueryArguments, ResolverMethodCall
@@ -89,10 +96,51 @@ from .system_resources import (
 logger = logging.getLogger(__name__)
 
 
+class ExtensionAccess(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+  write: pydantic.StrictBool = False
+
+
 class MCPSinkConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   pat: str = pydantic.Field(min_length=1)
+  extensions: dict[
+    typing.Annotated[str, pydantic.StringConstraints(pattern=EXTENSION_NAME_PATTERN)],
+    ExtensionAccess,
+  ] = pydantic.Field(default_factory=dict)
+
+
+class ExtensionQuery(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+  script: str = pydantic.Field(
+    min_length=1,
+    max_length=32768,
+    description="Python source. Return JSON as the final expression.",
+  )
+
+
+class ExtensionAction(ExtensionQuery):
+  summary: str = pydantic.Field(
+    min_length=1,
+    max_length=200,
+    pattern=r"^[^\r\n]*\S[^\r\n]*$",
+    description="One sentence for the user confirming what will change.",
+  )
+
+
+_EXTENSION_TOOLS = {
+  "query_extensions": (
+    "Run read-only Python. Use help() to list extensions and help(name) for signatures."
+  ),
+  "run_extension_action": (
+    "Run Python atomically with write access. Discover functions using query_extensions. "
+    "An error saves nothing, except outcome_unknown. Then, or after a lost response, "
+    "check with query_extensions before running the script again."
+  ),
+}
 
 
 class _BearerPAT:
@@ -456,13 +504,24 @@ def _result_counts(payload: dict) -> dict[str, int]:
 
 
 class _SinkMCPServer(MCPServer):
+  extension_grants: typing.Callable[[], dict[str, bool]]
+
   @typing.override
   async def list_tools(self) -> list[MCPTool]:
     tools = await super().list_tools()
+    grants = self.extension_grants()
+    result = []
+    listing = describe_extensions(grants) if grants else ""
     for tool in tools:
       if tool.name == "run_retrieval_program":
         tool.description = script_help()
-    return tools
+      if tool.name in _EXTENSION_TOOLS:
+        if not grants:
+          continue
+        description = f"{_EXTENSION_TOOLS[tool.name]} Active extension access: {listing}."
+        tool = tool.model_copy(update={"description": description})
+      result.append(tool)
+    return result
 
   sink_id: int
 
@@ -501,6 +560,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None
 
+  def _extension_grants(self) -> dict[str, bool]:
+    return {name: access.write for name, access in self.config.extensions.items()}
+
   def _create_server(self) -> MCPServer:
     server = _SinkMCPServer(
       name="inkcre",
@@ -511,7 +573,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       ),
       extensions=[InkCreSkillsExtension()],
     )
+    server.extension_grants = self._extension_grants
     self._register_tools(server)
+    self._register_extension_tools(server)
     self._register_resources(server)
     server.sink_id = typing.cast(int, self.model.id)
     return server
@@ -567,6 +631,60 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     if self._close is not None:
       await self._close()
       self._close = None
+
+  def _register_extension_tools(self, server: MCPServer) -> None:
+    async def execute(ctx: Context, *, writable: bool) -> CallToolResult:
+      try:
+        request = (ExtensionAction if writable else ExtensionQuery).model_validate(
+          _wire_arguments(ctx)
+        )
+      except pydantic.ValidationError:
+        return _tool_error(
+          "invalid_arguments",
+          "Supply a script and, for actions, a summary",
+        )
+      try:
+        result = await run_extension_program(
+          request.script,
+          self._extension_grants,
+          writable=writable,
+        )
+      except ExtensionProgramError as error:
+        return _tool_result(error.diagnostic(), is_error=True)
+      except ProgramError as error:
+        return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
+      return _tool_result({"value": result})
+
+    @server.tool(
+      name="query_extensions",
+      description=_EXTENSION_TOOLS["query_extensions"],
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False
+      ),
+    )
+    async def query_extensions(ctx: Context) -> CallToolResult:
+      return await execute(ctx, writable=False)
+
+    @server.tool(
+      name="run_extension_action",
+      description=_EXTENSION_TOOLS["run_extension_action"],
+      annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+      ),
+    )
+    async def run_extension_action(ctx: Context) -> CallToolResult:
+      return await execute(ctx, writable=True)
+
+    for name, model in (
+      ("query_extensions", ExtensionQuery),
+      ("run_extension_action", ExtensionAction),
+    ):
+      tool = server._tool_manager.get_tool(name)
+      assert tool is not None
+      tool.parameters = model.model_json_schema()
 
   def _register_retrieval_tools(self, server: MCPServer) -> None:
     # Read original params from Context before SDK argument coercion can hide errors.

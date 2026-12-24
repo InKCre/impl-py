@@ -55,6 +55,7 @@ from app.routes.organization import ROUTER as organization_router
 from app.routes.semantic_retrieval import PEER_INBOUND as semantic_retrieval_peer_inbound
 from app.routes.semantic_retrieval import ROUTER as semantic_retrieval_router
 from app.routes.sink import ROUTER as sink_router
+from app.routes.download import ROUTER as download_router
 from app.routes.telemetry import ROUTER as telemetry_router
 from app.routes.observability import (
   ROUTER as observability_router,
@@ -445,6 +446,7 @@ core_router.include_router(sink_router)
 core_router.include_router(telemetry_router)
 core_router.include_router(observability_router)
 api_app.include_router(core_router)
+api_app.include_router(download_router)
 
 
 async def serve(host: str, port: int, listener: socket.socket | None = None) -> None:
