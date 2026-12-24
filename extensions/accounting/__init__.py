@@ -11,12 +11,6 @@ class Extension(
   ExtensionBase[AccountingConfig], ext_id="accounting", config_cls=AccountingConfig
 ):
   @classmethod
-  def python_program(cls):
-    from .program import PROGRAM
-
-    return PROGRAM
-
-  @classmethod
   def api_dependencies(cls):
     from fastapi import Depends
 

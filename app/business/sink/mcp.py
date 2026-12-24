@@ -22,7 +22,7 @@ from mcp_types import (
   Tool as MCPTool,
   ToolAnnotations,
 )
-from starlette.routing import Mount, Route
+from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
@@ -47,7 +47,6 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
 from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.job import JobStatus
-from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
 )
@@ -59,13 +58,11 @@ from inkcre_core.schemas.retrieval_program import (
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
-from app.business.extension_program.downloads import Downloads
 from app.business.extension_program.runner import (
   ExtensionProgramError,
   describe_extensions,
   run_extension_program,
 )
-from app.settings import settings
 
 from .base import SinkBase
 from .contracts import ContentMode, LexicalSourceScope, QueryArguments, ResolverMethodCall
@@ -566,10 +563,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None
 
-  def __init__(self, model: SinkModel) -> None:
-    super().__init__(model)
-    self._downloads = Downloads(typing.cast(int, model.id), settings.jwt_secret)
-
   def _extension_grants(self) -> dict[str, bool]:
     return {name: access.write for name, access in self.config.extensions.items()}
 
@@ -626,19 +619,11 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       app=_BearerPAT(child, lambda: self.config.pat),
       name=f"sink-{sink_id}-mcp",
     )
-    download = Route(
-      self._downloads.path,
-      self._downloads.get,
-      methods=["GET"],
-      name=f"sink-{sink_id}-download",
-    )
-    app.router.routes.extend((download, mount))
+    app.router.routes.append(mount)
     app.openapi_schema = None
 
     async def close() -> None:
-      app.router.routes[:] = [
-        route for route in app.router.routes if route is not download and route is not mount
-      ]
+      app.router.routes[:] = [route for route in app.router.routes if route is not mount]
       app.openapi_schema = None
       session_stop.set()
       await session_task
@@ -666,7 +651,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           request.script,
           self._extension_grants,
           typing.cast(int, self.model.id),
-          self._downloads,
           idempotency_key=request.idempotency_key
           if isinstance(request, ExtensionAction)
           else None,

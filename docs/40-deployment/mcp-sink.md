@@ -16,21 +16,17 @@
 
 ## 开放扩展程序
 
-先在同一个 Peer 安装并启用目标扩展，再更新该 MCP Sink 的配置。下例为会计扩展授予读写访问。只读访问可省略 `write` 或设为 `false`。省略 `extensions` 时，Sink 继续提供原有工具。
+先在同一个 Peer 安装并启用目标扩展，再更新该 MCP Sink 的配置。下例授予一个扩展读写访问。只读访问可省略 `write` 或设为 `false`。省略 `extensions` 时，Sink 继续提供原有工具。
 
 ```json
 {
   "pat": "<MCP Sink 的专用 PAT>",
   "extensions": {
-    "inkcre/accounting": {"write": true}
+    "<发布者>/<扩展>": {"write": true}
   }
 }
 ```
 
-ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查看已开放的扩展，再运行 `help("accounting")` 查看指南及函数签名。需要修改数据时使用 `run_extension_action`，提交脚本、供用户核对的一句话 `summary` 和 `idempotency_key`。操作结果不明确时，用同一个键和完全相同的脚本重试。幂等回执保留 30 天，过期后同一个键按新操作执行，后续写操作会顺带清理过期回执。脚本单次执行，最后一个表达式返回 JSON 值。
+ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查看已开放的扩展，再运行 `help("<扩展>")` 查看指南及函数签名。需要修改数据时使用 `run_extension_action`，提交脚本、供用户核对的一句话 `summary` 和 `idempotency_key`。操作结果不明确时，用同一个键和完全相同的脚本重试。幂等回执保留 30 天，过期后同一个键按新操作执行，后续写操作会顺带清理过期回执。脚本单次执行，最后一个表达式返回 JSON 值。
 
-### 公网下载
-
-下载链接使用当前 Peer 配置中的 `http_public_base_url`（Public HTTP URL），与其他需要对外地址的功能共用。隧道或反向代理需要让浏览器访问同一 Peer 的 `/sinks/{id}/extension-download`，并保留原始查询串。代理访问日志应省略查询串。
-
-导出链接默认 15 分钟内有效，无需登录。文件保存在生成它的 Sink 实例中，部署多副本时将下载路由到同一实例。重启 Peer 或停用 Sink 后，重新运行导出以取得新链接。
+只读脚本可以导出文件并取得[临时下载](downloads.md)链接，MCP 只传递链接。

@@ -1,7 +1,6 @@
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date
 from fractions import Fraction
 
 from inkcre_core.schemas.info_base.aggregation import (
@@ -12,7 +11,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 )
 
 from .catalog import list_accounts, load_book
-from .domain import exact, fail, is_transfer, period_for, signed
+from .domain import exact, fail, signed
 from .graph import Data, Graph, batches, edge, resolver, view
 from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
@@ -24,17 +23,6 @@ class Balance:
   credit: Fraction = Fraction()
   income_debit: Fraction = Fraction()
   income_credit: Fraction = Fraction()
-
-  def add(self, side: str, value: Fraction, *, opening: bool, transfer: bool) -> None:
-    """Classify activity as opening or current, and as earned or merely transferred."""
-    if opening:
-      self.opening += value if side == "debit" else -value
-    elif side == "debit":
-      self.debit += value
-      self.income_debit += Fraction() if transfer else value
-    else:
-      self.credit += value
-      self.income_credit += Fraction() if transfer else value
 
   @property
   def income_movement(self) -> Fraction:
@@ -63,29 +51,6 @@ def posted_filters(book: int) -> tuple[AggregateFilter, ...]:
     AggregateFilter(AggregateField("book"), "eq", book),
     AggregateFilter(AggregateField("transaction", "state"), "eq", "posted"),
   )
-
-
-async def chained_reversals(graph: Graph, book: int, end: str) -> list[Data]:
-  """Locate vouchers up to a date, recorded before reversing a reversal was refused."""
-  rows = await graph.uow.relations.aggregate(
-    RelationAggregateQuery(
-      edges=(
-        AggregateEdge("reversed", edge("reverses"), "out"),
-        AggregateEdge("book", edge("book"), "out"),
-      ),
-      resolvers=(("root", resolver("transaction")),),
-      filters=(
-        AggregateFilter(AggregateField("book"), "eq", book),
-        AggregateFilter(AggregateField(key="original_kind"), "eq", "reversal"),
-        AggregateFilter(AggregateField(key="date"), "lte", end),
-      ),
-      group_by=(AggregateField(), AggregateField(key="date")),
-    )
-  )
-  return [
-    {"transaction_id": identity, "period": period_for(str(day))}
-    for identity, day in sorted(row.key for row in rows)
-  ]
 
 
 async def account_activity(graph: Graph, book: int, account: int) -> bool:
@@ -166,19 +131,21 @@ async def balances(  # noqa: PLR0913
     account, side, *metadata = row.key
     total = row.total
     assert isinstance(account, int) and total is not None
-    opening = False
+    target = result[account]
     if start is not None:
       posting_day, *metadata = metadata
       assert isinstance(posting_day, str)
-      opening = posting_day < start
-    result[account].add(
-      str(side),
-      total,
-      opening=opening,
-      # Earnings exist only in the base currency.
-      transfer=amount != "base_value"
-      or is_transfer(dict(zip(("kind", "original_kind"), metadata, strict=True))),
-    )
+      if posting_day < start:
+        target.opening += total if side == "debit" else -total
+        continue
+    if side == "debit":
+      target.debit += total
+      if amount == "base_value" and "profit_transfer" not in metadata:
+        target.income_debit += total
+    else:
+      target.credit += total
+      if amount == "base_value" and "profit_transfer" not in metadata:
+        target.income_credit += total
   return result
 
 
@@ -235,29 +202,6 @@ async def headers(  # noqa: PLR0913
   return sorted(
     result, key=lambda doc: (doc["date"], doc["series"], doc["number"] or 0, doc["id"])
   )
-
-
-def date_strings(start: date | None, end: date | None) -> tuple[str | None, str | None]:
-  if start is not None and end is not None and end < start:
-    fail("end", "end date must not precede the start date")
-  return (
-    start.isoformat() if start is not None else None,
-    end.isoformat() if end is not None else None,
-  )
-
-
-async def search_vouchers(  # noqa: PLR0913
-  graph: Graph,
-  book: int,
-  *,
-  start: str | None,
-  end: str | None,
-  state: str | None,
-  offset: int,
-  limit: int,
-) -> Data:
-  docs = await headers(graph, book, state=state, start=start, end=end)
-  return {"rows": docs[offset : offset + limit], "total": len(docs)}
 
 
 type Entry = tuple[Data, list[Data], list[int]]

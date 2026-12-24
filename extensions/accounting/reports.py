@@ -1,30 +1,13 @@
 from collections import Counter, defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 
 from .catalog import BookContext, load_book
-from .domain import (
-  Problem,
-  definition_issues,
-  exact,
-  fail,
-  is_transfer,
-  period_bounds,
-  signed,
-)
+from .domain import exact, fail, period_bounds, signed
 from .graph import Data, Graph, require_node, row_id, view
-from .ledger import (
-  Balance,
-  Entry,
-  add_party_totals,
-  balances,
-  chained_reversals,
-  entries,
-  headers,
-)
-from .monthly import SUMMARY, DateRange, cash_legs, period_coverage
+from .ledger import Balance, Entry, add_party_totals, balances, entries, headers
+from .monthly import SUMMARY, DateRange, cash_legs, is_transfer, period_coverage
 
 
 def window(book: Data, key: str) -> tuple[str, str]:
@@ -59,27 +42,17 @@ def cash_contributions(lines: list[Data], accounts: dict[int, Data], *, transfer
     )
 
 
-def party_counts(metric: str, balance: Fraction) -> bool:
-  return balance * (1 if metric == "party_debit" else -1) > 0
-
-
-def metric_value(
-  metric: str,
-  kind: str,
-  data: Balance,
-  parties: Iterable[tuple[Fraction, Fraction]],
-) -> Fraction:
-  """Measure an account, or one posting's share of it when tracing.
-
-  Each party entry pairs the party's whole balance, which decides whether it counts,
-  with the amount to include.
-  """
+def rules_value(rule: Data, data: Balance, kind: str, parties: dict[int | None, Fraction]):
+  metric = rule["metric"]
   if metric in {"party_debit", "party_credit"}:
-    return sum(
-      (amount for balance, amount in parties if party_counts(metric, balance)), Fraction()
-    )
+    sign = 1 if metric == "party_debit" else -1
+    return sum((value for value in parties.values() if value * sign > 0), Fraction())
   if kind == "income-statement":
-    metric = {"closing": "income_movement"}.get(metric, f"income_{metric}")
+    if metric == "debit":
+      return data.income_debit
+    if metric == "credit":
+      return data.income_credit
+    return data.income_movement
   return getattr(data, metric)
 
 
@@ -292,11 +265,8 @@ async def build_report(  # noqa: PLR0913
       for identity, account in accounts.items():
         if selected(rule, account):
           metric = rule["metric"]
-          value += rule["sign"] * metric_value(
-            metric,
-            kind,
-            summary[identity],
-            ((balance, balance) for balance in parties[identity].values()),
+          value += rule["sign"] * rules_value(
+            rule, summary[identity], kind, parties[identity]
           )
           used.add(identity)
           if not spec["supplemental"]:
@@ -434,6 +404,31 @@ def check(key: str, difference: Fraction | int, **details) -> Data:
   }
 
 
+def contribution(  # noqa: PLR0913
+  rule: Data,
+  kind: str,
+  doc: Data,
+  line: Data,
+  start: str,
+  parties: dict,
+):
+  metric = rule["metric"]
+  value = signed(line)
+  if kind == "income-statement" and (doc["date"] < start or is_transfer(doc)):
+    return Fraction()
+  if metric == "opening" and doc["date"] >= start:
+    return Fraction()
+  if metric in {"debit", "credit"}:
+    if line["side"] != metric or doc["date"] < start:
+      return Fraction()
+    return rule["sign"] * Fraction(line["base_value"])
+  if metric in {"party_debit", "party_credit"}:
+    balance = parties[line["account_id"]][line["dimensions"].get("party")]
+    if balance * (1 if metric == "party_debit" else -1) <= 0:
+      return Fraction()
+  return rule["sign"] * value
+
+
 def trace_rows(  # noqa: PLR0913
   definition: Data,
   report: Data,
@@ -478,18 +473,10 @@ def trace_rows(  # noqa: PLR0913
       identity = line["account_id"]
       if kind == "trial-balance":
         record(f"account-{identity}", doc, line, evidence, signed(line))
-      if rules := prepared[identity]:
-        share = Balance()
-        share.add(
-          line["side"],
-          Fraction(line["base_value"]),
-          opening=doc["date"] < start,
-          transfer=is_transfer(doc),
+      for key, rule in prepared[identity]:
+        record(
+          key, doc, line, evidence, contribution(rule, kind, doc, line, start, parties)
         )
-        party = (parties[identity][line["dimensions"].get("party")], signed(line))
-        for key, rule in rules:
-          value = metric_value(rule["metric"], kind, share, (party,))
-          record(key, doc, line, evidence, rule["sign"] * value)
       for spec in definition["rows"]:
         builtin = spec["builtin"]
         if builtin == "earnings" and identity in earnings:
@@ -543,8 +530,6 @@ async def preview(
 ):
   context = await load_book(graph, book, ids=(identity,))
   definition = view(require_node(context.nodes, identity, "report_definition", book).block)
-  if problems := definition_issues(definition["kind"], definition["rows"]):
-    raise Problem(422, *problems)
   span = window(context.settings, period)
   mode = definition.get("comparison")
   annual = len(period) == 4
@@ -561,10 +546,6 @@ async def preview(
   report = await build_report(
     graph, context, definition, period, span, history, details[span], trace=trace
   )
-  if chained := await chained_reversals(graph, book, span[1]):
-    repair = "rebuild the monthly summary of each period listed"
-    report["checks"].append(check("chained_reversals", 0, problems=chained, message=repair))
-    report["can_issue"] = False
   if not mode:
     return report
   report["value_label"] = (

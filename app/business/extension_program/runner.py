@@ -20,8 +20,8 @@ from pydantic_monty import (
 
 from sqlalchemy.exc import DBAPIError
 
+from app.business.downloads import DOWNLOADS, DownloadError
 from app.business.extension import EXTENSION_HOST
-from app.http import get_public_http_base_url
 from inkcre_core.business.python_program import (
   LIMITS,
   MAX_OUTPUT_BYTES,
@@ -35,7 +35,6 @@ from inkcre_core.schemas.deployment_config import INTERNAL_CONFIG_PREFIX
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
 from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
-from .downloads import Downloads
 from .stubs import extension_stub
 
 logger = logging.getLogger(__name__)
@@ -178,7 +177,6 @@ async def run_extension_program(
   script: str,
   configured: Callable[[], Mapping[str, bool]],
   sink_id: int,
-  downloads: Downloads,
   *,
   idempotency_key: str | None = None,
 ) -> JsonValue:
@@ -192,11 +190,11 @@ async def run_extension_program(
     if writable:
       # A replayed receipt would outlive the file it links to.
       raise FunctionError("Export files with query_extensions, after the action succeeds")
-    base_url = await get_public_http_base_url()
-    if base_url is None:
-      raise FunctionError("Set Public HTTP URL in this Peer's config to export files")
-    key, url = downloads.publish(base_url, body, media_type, filename)
-    published.append(key)
+    try:
+      token, url = await DOWNLOADS.publish(body, media_type, filename)
+    except DownloadError as error:
+      raise FunctionError(str(error)) from error
+    published.append(token)
     return url
 
   completed = False
@@ -285,5 +283,5 @@ async def run_extension_program(
     ) from error
   finally:
     if not completed:
-      for key in published:
-        downloads.discard(key)
+      for token in published:
+        DOWNLOADS.discard(token)

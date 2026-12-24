@@ -3,7 +3,7 @@
 from collections import defaultdict
 from fractions import Fraction
 
-from .domain import exact, is_transfer, period_bounds, period_for, signed
+from .domain import exact, period_bounds, period_for, signed
 from .graph import Data, Graph, view
 
 SUMMARY = "monthly_summary_v1"
@@ -15,6 +15,10 @@ AMOUNTS = (
   "income_debit",
   "income_credit",
 )
+
+
+def is_transfer(doc: Data) -> bool:
+  return "profit_transfer" in (doc.get("kind"), doc.get("original_kind"))
 
 
 def cash_legs(lines: list[Data], cash_ids: set[int], *, transfer: bool):
@@ -124,9 +128,8 @@ async def period_documents(graph: Graph, book: int) -> dict[str, Data]:
   return {row["key"]: row for row in map(view, await graph.children(book, "period"))}
 
 
-def accepts_postings(periods: dict[str, Data], key: str) -> bool:
-  """Closing a month also stops postings to every earlier month."""
-  return all(key > month for month, period in periods.items() if period["closed"])
+def closed_through(periods: dict[str, Data]) -> str:
+  return max((key for key, period in periods.items() if period["closed"]), default="")
 
 
 type DateRange = tuple[str, str]

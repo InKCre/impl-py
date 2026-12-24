@@ -3,7 +3,7 @@
 from collections import Counter
 from fractions import Fraction
 import hashlib
-from typing import Annotated, cast
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import Field
@@ -22,11 +22,12 @@ from .domain import (
   fail,
   issue,
   period_for,
+  signed,
 )
 from .gnucash_xml import Parsed, parse
 from .graph import row_id, Data, Graph, batches, content, encoded, resolver
-from .journal import amount_issues, assign_number, new_period, save_period
-from .monthly import SUMMARY, Monthly, accepts_postings, period_documents
+from .journal import assign_number, new_period, save_period
+from .monthly import SUMMARY, Monthly, closed_through, period_documents
 
 
 class ImportOptions(Input):
@@ -135,24 +136,8 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
       parents.add(cursor)
       cursor = parsed.accounts[cursor]["parent"]
     seen.update(parents)
-  booked = {}
-  if accounts:
-    units = {
-      row_id(row): (data["namespace"], data["code"])
-      for row in await graph.children(cast(int, book), "commodity")
-      if (data := content(row))
-    }
-    booked = {guid: units[row["commodity_id"]] for guid, row in accounts.items()}
-  # An account that states no commodity keeps the book's, or takes the base currency.
-  account_units = {
-    guid: item["unit"] or booked.get(guid, base) for guid, item in parsed.accounts.items()
-  }
-  problems.extend(
-    issue("commodity", "account commodity differs from the book", guid=guid)
-    for guid, unit in account_units.items()
-    if unit != booked.get(guid, unit)
-  )
   rates = {}
+  closed = closed_through(periods)
   for guid, doc in parsed.transactions.items():
     month = period_for(doc["date"])
     by_period[month] += 1
@@ -172,14 +157,10 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
         problems.append(issue("transactions", "posted source GUID has changed", guid=guid))
       continue
     counts["new"] += 1
-    if doc["state"] == "posted" and not accepts_postings(periods, month):
+    if doc["state"] == "posted" and month <= closed:
       problems.append(issue("date", "accounting period is closed", guid=guid, period=month))
-    if doc["state"] == "posted":
-      commodities = [account_units.get(line["account_guid"]) for line in doc["lines"]]
-      problems.extend(
-        {**problem, "guid": guid}
-        for problem in amount_issues(doc["lines"], commodities, doc["unit"])
-      )
+    if doc["state"] == "posted" and len(doc["lines"]) < 2:
+      problems.append(issue("lines", "at least two postings are required", guid=guid))
     for index, line in enumerate(doc["lines"], 1):
       split = line["external_guid"]
       if split in posting_ids:
@@ -219,6 +200,10 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
               line=index,
             )
           )
+    if doc["state"] == "posted" and sum(signed(line, "value") for line in doc["lines"]):
+      problems.append(
+        issue("value", "transaction currency debits and credits must balance", guid=guid)
+      )
     if base is not None and doc["unit"] != base and doc["state"] == "posted":
       rate = Fraction(options.rates[guid]) if guid in options.rates else None
       if rate is None or rate <= 0:
@@ -385,7 +370,7 @@ async def import_parties(graph: Graph, book: int, parsed: Parsed) -> dict[str, i
   parties = {
     data["guid"]: row_id(row)
     for row in await graph.children(book, "party")
-    if "guid" in (data := content(row))
+    if (data := content(row))
   }
   pending = [item for key, item in parsed.parties.items() if key not in parties]
   rows = await graph.add_many("party", pending)
@@ -537,7 +522,7 @@ async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
     fail("book_id", "this source is already linked to a different book", 409)
   book = options.book_id or known_book
   if book is not None:
-    await graph.lock_book(book)
+    await graph.lock(f"book:{book}")
   overview, base, existing, applied_rates = await assess(graph, parsed, options)
   if not overview["can_commit"]:
     raise Problem(409, *overview["issues"])

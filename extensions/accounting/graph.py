@@ -102,9 +102,6 @@ class Graph:
   async def lock(self, key: str) -> None:
     await self.uow.blocks.acquire_transaction_lock(PREFIX + key)
 
-  async def lock_book(self, book: int) -> None:
-    await self.lock(f"book:{book}")
-
   async def block(self, block_id: int, kind: str, book: int | None = None) -> BlockModel:
     block = await self.uow.blocks.get(block_id)
     if block is None or block.resolver != resolver(kind):
