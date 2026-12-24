@@ -4,13 +4,12 @@ import asyncio
 from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from hashlib import sha256
 import json
 import logging
 import re
 from typing import Any, NoReturn
 
-from pydantic import BaseModel, JsonValue
+from pydantic import JsonValue
 from pydantic_monty import (
   AsyncFunctionSnapshot,
   MontyCrashedError,
@@ -31,7 +30,6 @@ from inkcre_core.business.python_program import (
   feed,
 )
 from inkcre_core.persistence.extension_program.uow import program_transaction
-from inkcre_core.schemas.deployment_config import INTERNAL_CONFIG_PREFIX
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
 from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
@@ -40,6 +38,7 @@ from .stubs import extension_stub
 logger = logging.getLogger(__name__)
 SCRIPT_NAME = "extension.py"
 LOCK_FAILURES = {"55P03", "40P01"}  # lock timeout, deadlock
+CHECK_OUTCOME = "; the action may have been saved, so check before running it again"
 
 
 @dataclass(frozen=True)
@@ -82,12 +81,6 @@ def describe_extensions(configured: Mapping[str, bool]) -> str:
   return ", ".join(entries) or "none"
 
 
-class Receipt(BaseModel):
-  script_hash: str
-  used: dict[str, bool]
-  value: JsonValue
-
-
 class ExtensionProgramError(ValueError):
   def __init__(self, kind: str, message: str, line: int | None = None) -> None:
     super().__init__(message[:4096])
@@ -106,12 +99,9 @@ class Bindings:
     self.grants = grants
     self.context = context
     self.writable = writable
-    self.used: dict[str, bool] = {}
 
   def help(self, extension: str | None = None) -> str:
     if extension is None:
-      for grant in self.grants.values():
-        self.used.setdefault(grant.identity, False)
       return (
         "\n".join(
           f"{name}: {grant.program.description}"
@@ -124,7 +114,6 @@ class Bindings:
       raise FunctionError(
         f"Extension {extension!r} is disabled or unavailable to this Sink"
       )
-    self.used.setdefault(grant.identity, False)
     sections = [grant.program.guide]
     if grant.write and grant.program.write_guide:
       sections.append(grant.program.write_guide)
@@ -133,9 +122,8 @@ class Bindings:
     )
     return "\n\n".join(sections)
 
-  def bind(self, name: str, function: Function) -> Callable:
+  def bind(self, function: Function) -> Callable:
     async def call(args: object) -> Any:
-      self.used[name] = self.used.get(name, False) or function.writes
       return await function.call(self.context, args)
 
     return call
@@ -145,9 +133,7 @@ class Bindings:
     for name, grant in self.grants.items():
       for function in grant.program.functions:
         if not function.writes or (self.writable and grant.write):
-          functions[f"{name.replace('-', '_')}_{function.name}"] = self.bind(
-            grant.identity, function
-          )
+          functions[f"{name.replace('-', '_')}_{function.name}"] = self.bind(function)
     return functions
 
 
@@ -156,7 +142,7 @@ def _raise_if_locked(error: Exception, line: int | None = None) -> None:
     isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) in LOCK_FAILURES
   ):
     raise ExtensionProgramError(
-      "busy", "Another action is in progress; retry using the same idempotency key", line
+      "busy", "Another action is in progress and nothing was saved; run it again", line
     ) from error
 
 
@@ -176,20 +162,15 @@ def _call_error(
 async def run_extension_program(
   script: str,
   configured: Callable[[], Mapping[str, bool]],
-  sink_id: int,
   *,
-  idempotency_key: str | None = None,
+  writable: bool,
 ) -> JsonValue:
   source = script.encode()
   if len(source) > 32768:
     raise limit_error("script_size", "Script exceeds 32 KiB")
-  writable = idempotency_key is not None
   published: list[str] = []
 
   async def publish(body: bytes, media_type: str, filename: str) -> str:
-    if writable:
-      # A replayed receipt would outlive the file it links to.
-      raise FunctionError("Export files with query_extensions, after the action succeeds")
     try:
       token, url = await DOWNLOADS.publish(body, media_type, filename)
     except DownloadError as error:
@@ -211,34 +192,8 @@ async def run_extension_program(
             raise ExtensionProgramError(
               "permission_denied", "No active extensions are granted this access"
             )
-          async with program_transaction(writable=writable) as transaction:
-            receipt_id = ""
-            script_hash = ""
-            if idempotency_key is not None:
-              receipt_id = f"{sink_id}:{sha256(idempotency_key.encode()).hexdigest()}"
-              script_hash = sha256(source).hexdigest()
-              await transaction.graph.blocks.acquire_transaction_lock(
-                INTERNAL_CONFIG_PREFIX + receipt_id
-              )
-              previous = await transaction.receipts.get_receipt(receipt_id)
-              if previous is not None:
-                receipt = Receipt.model_validate(previous)
-                if receipt.script_hash != script_hash:
-                  raise ExtensionProgramError(
-                    "idempotency_conflict", "Key already used with a different script"
-                  )
-                allowed = {grant.identity: grant.write for grant in grants.values()}
-                if any(
-                  name not in allowed or (write and not allowed[name])
-                  for name, write in receipt.used.items()
-                ):
-                  raise ExtensionProgramError(
-                    "permission_denied", "Extensions used by this action are unavailable"
-                  )
-                return receipt.value
-            bindings = Bindings(
-              grants, ProgramContext(transaction.graph, publish), writable=writable
-            )
+          async with program_transaction(writable=writable) as graph:
+            bindings = Bindings(grants, ProgramContext(graph, publish), writable=writable)
             result = await feed(
               session,
               script,
@@ -249,13 +204,12 @@ async def run_extension_program(
             if len(payload.encode()) > MAX_OUTPUT_BYTES:
               raise limit_error("output_size", "Program output exceeds 256 KiB")
             value = json.loads(payload)
-            if receipt_id:
-              receipt = Receipt(script_hash=script_hash, used=bindings.used, value=value)
-              await transaction.receipts.save_receipt(receipt_id, receipt.model_dump())
           completed = True
           return value
   except TimeoutError as error:
-    raise limit_error("request_time", "Program request timed out") from error
+    raise limit_error(
+      "request_time", "Program request timed out" + (CHECK_OUTCOME if writable else "")
+    ) from error
   except MontyCrashedError as error:
     if error.timed_out:
       raise limit_error("worker_timeout", "Monty worker did not respond in time") from error
@@ -279,7 +233,7 @@ async def run_extension_program(
     logger.error("Extension program failed (%s)", type(error).__name__)
     _raise_if_locked(error)
     raise ExtensionProgramError(
-      "runtime", "Extension program failed; retry using the same idempotency key"
+      "runtime", "Extension program failed" + (CHECK_OUTCOME if writable else "")
     ) from error
   finally:
     if not completed:

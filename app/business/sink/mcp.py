@@ -129,11 +129,6 @@ class ExtensionAction(ExtensionQuery):
     pattern=r"^[^\r\n]*\S[^\r\n]*$",
     description="One sentence for the user confirming what will change.",
   )
-  idempotency_key: str = pydantic.Field(
-    min_length=1,
-    max_length=200,
-    description="Unique action identifier. Retry with the same key and identical script.",
-  )
 
 
 _EXTENSION_TOOLS = {
@@ -141,7 +136,9 @@ _EXTENSION_TOOLS = {
     "Run read-only Python. Use help() to list extensions and help(name) for signatures."
   ),
   "run_extension_action": (
-    "Run Python atomically with write access. Discover functions using query_extensions."
+    "Run Python atomically with write access. Discover functions using query_extensions. "
+    "An error saves nothing unless it says otherwise. After a lost response, check with "
+    "query_extensions before running the script again."
   ),
 }
 
@@ -644,16 +641,13 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       except pydantic.ValidationError:
         return _tool_error(
           "invalid_arguments",
-          "Supply a script and, for actions, a summary and idempotency key",
+          "Supply a script and, for actions, a summary",
         )
       try:
         result = await run_extension_program(
           request.script,
           self._extension_grants,
-          typing.cast(int, self.model.id),
-          idempotency_key=request.idempotency_key
-          if isinstance(request, ExtensionAction)
-          else None,
+          writable=writable,
         )
       except ExtensionProgramError as error:
         return _tool_result(error.diagnostic(), is_error=True)
@@ -677,7 +671,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       annotations=ToolAnnotations(
         read_only_hint=False,
         destructive_hint=True,
-        idempotent_hint=True,
+        idempotent_hint=False,
         open_world_hint=False,
       ),
     )
