@@ -26,7 +26,10 @@ description: {SKILL_FRONTMATTER["description"]}
 
 - **特征检索**：用 `query` 的 `features` 选择 `lexical`、`semantic` 或两者。
   保存命中实体、融合分数和各特征理由。搜索指定 Source 时可用其外部读取方法，或在词法查询中
-  提供 `source_scopes`。保留 Source locator，查看空词法结果的索引覆盖信息。
+  提供 `source_scopes`。保留 Source locator。空结果时查看当前筛选范围内的总数、缺失数和
+  过期数。个别块缺索引不代表检索不可用。先用精确的 Resolver 筛选和较短的关键词重试。
+  如需浏览名称，省略 query 和 features，按 filters 设置 labels_only=true 和 limit=100，
+  沿 next_cursor 翻页。仅对缺少标签或需要完整内容的候选单独读取。
 - **图检索**：用 `expand_entities` 查邻域，用 `find_path` 查路径。需要从种子沿关系
   传递相关性时，在检索程序中用 `propagate`，并保留种子、经过的关系和路径贡献。
 - **检索程序**：用 `run_retrieval_program` 提交 Python 脚本，按工具帮助中的

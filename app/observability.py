@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import pydantic
 
@@ -173,17 +174,23 @@ class TelemetryMiddleware:
       "readyz",
       "relations",
       "semantic-retrieval",
+      "sinks",
       "sources",
       "telemetry",
       "telegram",
       "twitter",
     }:
       group = "other"
+    attributes: dict[str, str | int] = {"http.request.method": method}
+    # Mounted sinks have dynamic prefixes. Export a fixed template only, never
+    # the raw path (which may include IDs or download tokens).
+    if re.fullmatch(r"/sinks/[0-9]+/mcp/?", scope["path"]):
+      attributes["http.route"] = "/sinks/{sink_id}/mcp"
     with (
       database_traffic_scope("http", f"{group}.{database_method or method}"),
       operation(
         "http.server",
-        attributes={"http.request.method": method},
+        attributes=attributes,
         context=extract_context(carrier),
         kind=SpanKind.SERVER,
       ) as observation,
@@ -192,9 +199,14 @@ class TelemetryMiddleware:
 
       async def observed_send(message: Message) -> None:
         if message["type"] == "http.response.start":
+          attributes["http.response.status_code"] = message["status"]
           span.set_attribute("http.response.status_code", message["status"])
           route = scope.get("route")
-          if route is not None and isinstance(getattr(route, "path", None), str):
+          if (
+            "http.route" not in attributes
+            and route is not None
+            and isinstance(getattr(route, "path", None), str)
+          ):
             span.set_attribute("http.route", route.path)
           if message["status"] >= 500:
             observation.outcome = "error"
