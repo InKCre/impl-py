@@ -54,7 +54,7 @@ accounting_bill_preview(args)
 
 ## GnuCash 导入
 
-以原始请求体上传 XML v2 或 gzip。压缩请求最多 64 MiB，解压后最多 128 MiB。XML 深度上限为 48。
+以原始请求体上传 XML v2 或 gzip。新原件以 Core 文件块保存，可从凭证的 `evidence` 直接打开。旧回执继续支持原件下载端点。压缩请求最多 64 MiB，解压后最多 128 MiB。XML 深度上限为 48。
 
 ```text
 POST /accounting/imports/gnucash?name=示例&base_currency=CURRENCY:CNY
