@@ -276,7 +276,7 @@ def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
       first_unavailable, resolver="core.text.v1", content="recoverable lexical text"
     )
     assert await LexicalRetrievalManager.projection_coverage() == (
-      LexicalProjectionCoverage(missing=True, stale=True)
+      LexicalProjectionCoverage(total=102, missing_count=101, stale_count=1)
     )
     restarted = await lexical_job.schedule_automatic_lexical_maintenance()
     assert restarted is not None and restarted.id is not None
@@ -287,6 +287,65 @@ def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
     assert (await LexicalRetrievalManager.retrieve_local("edited ordinary")).matches
     assert (await LexicalRetrievalManager.retrieve_local("recoverable lexical")).matches
     assert not (await LexicalRetrievalManager.projection_coverage()).stale
+
+  async_runner.run(exercise())
+
+
+def test_automatic_retry_only_defers_unchanged_http_denials(
+  async_runner, job_execution, monkeypatch
+):
+  from aiohttp import ClientResponseError, RequestInfo
+  from inkcre_core.schemas.info_base.query import BlockQueryFilters
+
+  _reset()
+  register_core_resolvers()
+  blocked = _text("initial projection")
+  status = 403
+  project = LexicalRetrievalManager._project
+
+  async def project_with_denial(block, *, materialize_missing):
+    if block.id == blocked:
+      raise ClientResponseError(cast(RequestInfo, None), (), status=status)
+    return await project(block, materialize_missing=materialize_missing)
+
+  monkeypatch.setattr(
+    LexicalRetrievalManager, "_project", staticmethod(project_with_denial)
+  )
+  monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
+
+  async def sweep():
+    scheduled = await lexical_job.schedule_automatic_lexical_maintenance()
+    assert scheduled is not None and scheduled.id is not None
+    return (await _finish_automatic_batch(scheduled.id)).state
+
+  async def exercise():
+    nonlocal status
+    await JobManager.sync_job_types()
+    assert (await sweep())["diagnostics"] == [
+      {"block": blocked, "outcome": "failed", "reason": "http_403"}
+    ]
+    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
+    fresh = await BlockService.create(
+      BlockForm(resolver="core.text.v1", content="fresh item")
+    )
+    assert (await sweep())["indexed"] == 1
+    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
+    await BlockService.edit_block(blocked, content="edited origin")
+    assert (await sweep())["failed"] == 1
+    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
+    with monkeypatch.context() as patch:
+      patch.setattr(lexical_job, "_EXTERNAL_RETRY_DELAY", datetime.timedelta())
+      status = 503
+      assert (await sweep())["diagnostics"][0]["reason"] == "http_503"
+    assert (await sweep())["failed"] == 1
+
+    assert fresh.id is not None
+    await BlockService.edit_block(fresh.id, content="new name")
+    filters = BlockQueryFilters.model_validate({"resolver": {"eq": "core.text.v1"}})
+    assert await LexicalRetrievalManager.label_page(filters, limit=10, after=None) == [
+      {"id": blocked, "label": None},
+      {"id": fresh.id, "label": None},
+    ]
 
   async_runner.run(exercise())
 

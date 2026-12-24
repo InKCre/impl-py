@@ -41,6 +41,7 @@ class QueryArguments(pydantic.BaseModel):
   )
   source_scopes: tuple[LexicalSourceScope, ...] = pydantic.Field(default=(), max_length=4)
   include_info_base: pydantic.StrictBool = True
+  labels_only: pydantic.StrictBool = False
 
   @pydantic.field_validator("query", "features", "filters", "cursor", mode="before")
   @classmethod
