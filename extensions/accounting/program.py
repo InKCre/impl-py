@@ -282,7 +282,12 @@ async def create_draft(call: AccountingCall, args: NewDraft):
   return await journal.draft(call.graph, args.book, args.voucher)
 
 
-@expose(EditDraft, VoucherRecord, "Replaces the entire draft.", writes=True)
+@expose(
+  EditDraft,
+  VoucherRecord,
+  "Replaces the draft. Keeps an omitted reference.",
+  writes=True,
+)
 async def edit_draft(call: AccountingCall, args: EditDraft):
   return await journal.draft(call.graph, args.book, args.voucher, args.tx)
 
@@ -336,8 +341,9 @@ PROGRAM = ExtensionProgram(
   write_guide="""\
 Use run_extension_action to look up accounts and create a draft. Set the book ID, date
 and account codes for your entry. The example uses Small Enterprise CN accounts.
-Set `reference` when the source has a number. A book accepts each reference once. When
-an earlier result is unclear, look for the voucher before creating it again.
+Set `reference` when the source has a number. A book rejects a reference in use
+until its voucher is reversed or its draft deleted. When an earlier result is unclear,
+look for the voucher before creating it again.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 
 ```python

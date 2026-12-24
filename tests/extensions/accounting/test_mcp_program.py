@@ -164,7 +164,12 @@ async def exercise(mcp):
   tx = {"book": book, "tx": draft_row["id"]}
   edited_voucher = {**voucher["voucher"], "memo": "修改草稿"}
   edited = {**tx, "voucher": edited_voucher}
-  assert (await action(f"accounting_edit_draft({edited!r})"))["memo"] == "修改草稿"
+  del edited_voucher["reference"]
+  kept = await action(f"accounting_edit_draft({edited!r})")
+  assert (kept["memo"], kept["reference"]) == ("修改草稿", "bank:1")
+  edited_voucher["reference"] = "bank:\x00"
+  refused = await action(f"accounting_edit_draft({edited!r})", error=True)
+  assert "voucher.reference" in refused["message"]
   assert (await action(f"accounting_delete_draft({tx!r})"))["deleted"] is True
 
   async def post_pair(debit, credit):

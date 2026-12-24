@@ -338,7 +338,11 @@ async def draft(  # noqa: PLR0913
   if tx is None:
     return await insert_voucher(graph, book, doc)
   node = draft_node(context.nodes, book, tx)
-  doc["kind"] = content(node.block)["kind"]
+  stored = content(node.block)
+  doc["kind"] = stored["kind"]
+  if "reference" not in body.model_fields_set:
+    # A client unaware of the field must not release the reference.
+    doc["reference"] = stored.get("reference")
   if doc["kind"] == "profit_transfer":
     fail("transaction", "regenerate the profit transfer draft to change its entries", 409)
   await remove_draft_parts(graph, tx)

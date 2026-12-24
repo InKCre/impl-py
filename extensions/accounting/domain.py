@@ -17,7 +17,10 @@ from pydantic_core import PydanticCustomError
 
 ID = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 Name = Annotated[
-  str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+  str,
+  StringConstraints(
+    strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]*$"
+  ),
 ]
 Code = Annotated[
   str,
