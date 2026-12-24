@@ -3,7 +3,7 @@
 from collections import Counter
 from fractions import Fraction
 import hashlib
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import UUID
 
 from pydantic import Field
@@ -135,6 +135,18 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
       parents.add(cursor)
       cursor = parsed.accounts[cursor]["parent"]
     seen.update(parents)
+  if accounts:
+    units = {
+      row_id(row): (data["namespace"], data["code"])
+      for row in await graph.children(cast(int, book), "commodity")
+      if (data := content(row))
+    }
+    problems.extend(
+      issue("commodity", "account commodity differs from the book", guid=guid)
+      for guid, current in accounts.items()
+      if (unit := parsed.accounts.get(guid, {}).get("unit"))
+      and unit != units[current["commodity_id"]]
+    )
   rates = {}
   for guid, doc in parsed.transactions.items():
     month = period_for(doc["date"])
@@ -158,12 +170,12 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
     if doc["state"] == "posted" and not accepts_postings(periods, month):
       problems.append(issue("date", "accounting period is closed", guid=guid, period=month))
     if doc["state"] == "posted":
-      units = [
+      commodities = [
         parsed.accounts.get(line["account_guid"], {}).get("unit") for line in doc["lines"]
       ]
       problems.extend(
         {**problem, "guid": guid}
-        for problem in amount_issues(doc["lines"], units, doc["unit"])
+        for problem in amount_issues(doc["lines"], commodities, doc["unit"])
       )
     for index, line in enumerate(doc["lines"], 1):
       split = line["external_guid"]

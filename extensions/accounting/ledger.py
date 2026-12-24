@@ -12,7 +12,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 )
 
 from .catalog import list_accounts, load_book
-from .domain import exact, fail, is_transfer, signed
+from .domain import exact, fail, is_transfer, period_for, signed
 from .graph import Data, Graph, batches, edge, resolver, view
 from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
@@ -63,6 +63,28 @@ def posted_filters(book: int) -> tuple[AggregateFilter, ...]:
     AggregateFilter(AggregateField("book"), "eq", book),
     AggregateFilter(AggregateField("transaction", "state"), "eq", "posted"),
   )
+
+
+async def chained_reversals(graph: Graph, book: int) -> list[Data]:
+  """Locate vouchers recorded before reversing a reversal was refused."""
+  rows = await graph.uow.relations.aggregate(
+    RelationAggregateQuery(
+      edges=(
+        AggregateEdge("reversed", edge("reverses"), "out"),
+        AggregateEdge("book", edge("book"), "out"),
+      ),
+      resolvers=(("root", resolver("transaction")),),
+      filters=(
+        AggregateFilter(AggregateField("book"), "eq", book),
+        AggregateFilter(AggregateField(key="original_kind"), "eq", "reversal"),
+      ),
+      group_by=(AggregateField(), AggregateField(key="date")),
+    )
+  )
+  return [
+    {"transaction_id": identity, "period": period_for(str(day))}
+    for identity, day in sorted(row.key for row in rows)
+  ]
 
 
 async def account_activity(graph: Graph, book: int, account: int) -> bool:

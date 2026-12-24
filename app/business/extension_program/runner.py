@@ -189,6 +189,9 @@ async def run_extension_program(
   published: list[str] = []
 
   async def publish(body: bytes, media_type: str, filename: str) -> str:
+    if writable:
+      # A replayed receipt would outlive the file it links to.
+      raise FunctionError("Export files with query_extensions, after the action succeeds")
     base_url = await get_public_http_base_url()
     if base_url is None:
       raise FunctionError("Set Public HTTP URL in this Peer's config to export files")

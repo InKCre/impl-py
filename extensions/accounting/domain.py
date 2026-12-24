@@ -249,9 +249,7 @@ class Definition(Input):
           "line keys must be unique and formula terms must refer to earlier lines"
         )
       known.add(row.key)
-    for problem in metric_issues(
-      self.kind, ((row.key, rule.metric) for row in self.rows for rule in row.rules)
-    ):
+    for problem in definition_issues(self.kind, [row.model_dump() for row in self.rows]):
       raise ValueError(f"{problem['row']}: {problem['message']}")
     if set(self.totals.values()) - known:
       raise ValueError("totals must identify existing report rows")
@@ -277,13 +275,24 @@ def fail(field: str, message: str, status: int = 422, **details) -> Never:
   raise Problem(status, issue(field, message, **details))
 
 
-def metric_issues(kind: str, metrics: Iterable[tuple[str, str]]) -> list[dict]:
+def definition_issues(kind: str, rows: Iterable[dict]) -> list[dict]:
+  """Find rows this statement cannot calculate, in new and stored definitions alike."""
+  if kind == "trial-balance":
+    return [
+      issue("rows", "a trial balance lists every account and takes no rows", row=row["key"])
+      for row in rows
+    ]
   if kind != "income-statement":
     return []
   return [
-    issue("metric", f"{metric} is not available in an income statement", row=row)
-    for row, metric in metrics
-    if metric not in INCOME_METRICS
+    issue(
+      "metric",
+      f"{rule['metric']} is not available in an income statement",
+      row=row["key"],
+    )
+    for row in rows
+    for rule in row["rules"]
+    if rule["metric"] not in INCOME_METRICS
   ]
 
 
@@ -293,7 +302,7 @@ def is_transfer(doc: dict) -> bool:
 
 
 def reverses_reversal(doc: dict) -> bool:
-  """Whether this is an old chained reversal, whose business meaning was not recorded."""
+  """Whether this is an old chained reversal, which rebuild_summary can repair."""
   return doc.get("original_kind") == "reversal"
 
 

@@ -263,7 +263,7 @@ async def open_items(call: AccountingCall, args: PendingQuery):
   )
 
 
-@expose(ExportQuery, Download, "Download link valid for 15 minutes.")
+@expose(ExportQuery, Download, "For query_extensions only. Link valid for 15 minutes.")
 async def export(call: AccountingCall, args: ExportQuery):
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
   file = await asyncio.to_thread(export_report, report, args.format)

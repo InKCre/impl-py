@@ -312,6 +312,8 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
   monkeypatch.setattr(PeerManager, "get_current_config_async", peer_config)
   assert "Public HTTP URL" in (await query(xlsx, error=True))["message"]
   peer_config.return_value = CorePeerConfig(http_public_base_url=public)
+  refused = await action(xlsx, "export", error=True)
+  assert "query_extensions" in refused["message"]
   link = (await query(xlsx))["url"]
   assert link.startswith(public + "/")
   file = await browser.get(link)

@@ -695,11 +695,25 @@ async def period_status(graph: Graph, book: int, period: str) -> Data:
   return period_view(periods, period)
 
 
-async def original_kind(graph: Graph, tx: int) -> str:
-  """Follow a chain of reversals to the voucher that states the business purpose."""
-  while links := await graph.outgoing((tx,), "reverses"):
-    tx = links[0].to_
-  return content(await graph.block(tx, "transaction"))["kind"]
+async def repair_reversal(graph: Graph, doc: Data) -> None:
+  """Give an old chained reversal the meaning its amounts have.
+
+  An even chain restores the source voucher, so it becomes a voucher in its own right.
+  An odd chain cancels it, so it only needs to state the source's purpose.
+  """
+  links = []
+  tx = doc["id"]
+  while found := await graph.outgoing((tx,), "reverses"):
+    links.append(found[0])
+    tx = found[0].to_
+  source = content(await graph.block(tx, "transaction"))
+  if len(links) % 2:
+    doc["original_kind"] = source.get("original_kind", source["kind"])
+  else:
+    del doc["original_kind"]
+    doc.update(kind=source["kind"], reinstates=links[0].to_)
+    await graph.uow.relations.delete_many({row_id(links[0])})
+  await graph.write(await graph.block(doc["id"], "transaction"), voucher_header(doc))
 
 
 async def rebuild_summary(graph: Graph, book: int, key: str) -> Data:
@@ -711,8 +725,7 @@ async def rebuild_summary(graph: Graph, book: int, key: str) -> Data:
   summary = Monthly({})
   docs = await headers(graph, book, start=period["start"], end=period["end"])
   for doc in filter(reverses_reversal, docs):
-    doc["original_kind"] = await original_kind(graph, doc["id"])
-    await graph.write(await graph.block(doc["id"], "transaction"), voucher_header(doc))
+    await repair_reversal(graph, doc)
   async for doc, lines, _ in entries(graph, docs, dimensions=False):
     summary.add(doc, lines, cash)
   period[SUMMARY] = summary.dump()

@@ -7,16 +7,23 @@ from fractions import Fraction
 from .catalog import BookContext, load_book
 from .domain import (
   Problem,
+  definition_issues,
   exact,
   fail,
   is_transfer,
-  metric_issues,
   period_bounds,
-  reverses_reversal,
   signed,
 )
 from .graph import Data, Graph, require_node, row_id, view
-from .ledger import Balance, Entry, add_party_totals, balances, entries, headers
+from .ledger import (
+  Balance,
+  Entry,
+  add_party_totals,
+  balances,
+  chained_reversals,
+  entries,
+  headers,
+)
 from .monthly import SUMMARY, DateRange, cash_legs, period_coverage
 
 
@@ -337,19 +344,6 @@ async def build_report(  # noqa: PLR0913
     check("account_mapping", 0, problems=mapping_issues),
     check("base_trial_balance", sum(value.closing for value in summary.values())),
   ]
-  if chained := [
-    doc["id"]
-    for doc, *_ in history
-    if start <= doc["date"] <= end and reverses_reversal(doc)
-  ]:
-    checks.append(
-      check(
-        "chained_reversals",
-        0,
-        problems=chained,
-        message="rebuild the monthly summaries of these vouchers",
-      )
-    )
   if kind == "cash-flow":
     checks.append(
       check("cash_reconciliation", sum(flow_by_code.values()) - (cash_close - cash_open))
@@ -549,10 +543,7 @@ async def preview(
 ):
   context = await load_book(graph, book, ids=(identity,))
   definition = view(require_node(context.nodes, identity, "report_definition", book).block)
-  if problems := metric_issues(
-    definition["kind"],
-    ((row["key"], rule["metric"]) for row in definition["rows"] for rule in row["rules"]),
-  ):
+  if problems := definition_issues(definition["kind"], definition["rows"]):
     raise Problem(422, *problems)
   span = window(context.settings, period)
   mode = definition.get("comparison")
@@ -570,6 +561,10 @@ async def preview(
   report = await build_report(
     graph, context, definition, period, span, history, details[span], trace=trace
   )
+  if chained := await chained_reversals(graph, book):
+    repair = "rebuild the monthly summary of each period listed"
+    report["checks"].append(check("chained_reversals", 0, problems=chained, message=repair))
+    report["can_issue"] = False
   if not mode:
     return report
   report["value_label"] = (

@@ -3,7 +3,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from fractions import Fraction
 
-from .domain import Action, Settlement, exact, fail, is_effective, signed
+from .domain import Action, Settlement, exact, fail, is_effective, reverses_reversal, signed
 from .graph import Data, Graph, Node, batches, content, require_node, resolver, row_id, view
 
 
@@ -49,6 +49,13 @@ async def pending_items(graph: Graph, book: int, *, offset: int, limit: int) -> 
   if not accounts:
     return {"rows": [], "next_offset": None}
   docs = await headers(graph, book)
+  if chained := [doc["id"] for doc in docs if reverses_reversal(doc)]:
+    fail(
+      "transactions",
+      "rebuild the monthly summaries of these chained reversals first",
+      409,
+      ids=chained,
+    )
   reversal_ids = [doc["id"] for doc in docs if doc["kind"] == "reversal"]
   reversed_ids = {
     link.to_

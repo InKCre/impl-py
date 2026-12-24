@@ -9,9 +9,9 @@ import httpx
 from pydantic import ValidationError
 import pytest
 
-from extensions.accounting import catalog, gnucash
+from extensions.accounting import catalog, gnucash, settlements
 from extensions.accounting.api import api
-from extensions.accounting.domain import Book, Commodity, Definition
+from extensions.accounting.domain import Book, Commodity, Definition, Problem
 from extensions.accounting.gnucash_xml import Parsed
 from extensions.accounting.graph import Graph, content
 from extensions.accounting.program import PROGRAM
@@ -108,35 +108,62 @@ def test_a_reversal_is_corrected_by_a_new_voucher(async_runner):
   async_runner.run(scenario(run))
 
 
+async def reverse_reversal(rest, reversal):
+  """Record a chain the way it was recorded before the rule."""
+  async with graph_uow() as uow:
+    graph = Graph(uow)
+    block = await graph.block(reversal, "transaction")
+    original = content(block)
+    await graph.write(block, {**original, "kind": "normal"})
+  chained = (await rest.reverse(reversal))["id"]
+  async with graph_uow() as uow:
+    graph = Graph(uow)
+    await graph.write(await graph.block(reversal, "transaction"), original)
+    block = await graph.block(chained, "transaction")
+    await graph.write(block, {**content(block), "original_kind": "reversal"})
+  return chained
+
+
 @pytest.mark.database
-def test_rebuilding_repairs_a_chain_recorded_before_the_rule(async_runner):
+def test_rebuilding_repairs_chains_recorded_before_the_rule(async_runner):
   async def run(rest):
-    await rest.post("2026-12-01", "cash", "income", "120")
+    async with graph_uow() as uow:
+      party = (await catalog.add_party(Graph(uow), rest.book, PARTY))["id"]
+    sale = await rest.post("2026-12-01", "receivable", "income", "120", party=party)
     transfer = await rest(
       "POST", "/periods/2026-12/profit-transfer", {"account_id": rest.accounts["retained"]}
     )
     await rest("POST", f"/transactions/{transfer['id']}/post", {})
-    reversal = await rest.reverse(transfer["id"])
-    # Before the rule, reversing the reversal recorded its kind instead of its purpose.
-    async with graph_uow() as uow:
-      graph = Graph(uow)
-      block = await graph.block(reversal["id"], "transaction")
-      original = content(block)
-      await graph.write(block, {**original, "kind": "normal"})
-    chained = await rest.reverse(reversal["id"])
-    async with graph_uow() as uow:
-      graph = Graph(uow)
-      await graph.write(await graph.block(reversal["id"], "transaction"), original)
-      block = await graph.block(chained["id"], "transaction")
-      await graph.write(block, {**content(block), "original_kind": "reversal"})
-    definition, report = await period_profit(rest)
-    failed = [item for item in report["checks"] if item["key"] == "chained_reversals"]
-    assert failed[0]["problems"] == [chained["id"]]
+    chains = []
+    for source, times in ((transfer["id"], 3), (sale["id"], 2)):
+      tx = (await rest.reverse(source))["id"]
+      for _ in range(times - 1):
+        tx = await reverse_reversal(rest, tx)
+        chains.append(tx)
+
+    definition, _ = await period_profit(rest)
+    report = await rest("GET", f"/reports/{definition}", period="2026")
+    assert not report["can_issue"]
+    [failed] = [item for item in report["checks"] if item["key"] == "chained_reversals"]
+    assert failed["problems"] == [
+      {"transaction_id": tx, "period": "2026-12"} for tx in chains
+    ]
     await rest("POST", f"/reports/{definition}/issue", status=409, period="2026")
+    async with graph_uow() as uow:
+      with pytest.raises(Problem, match="rebuild the monthly summaries"):
+        await settlements.pending_items(Graph(uow), rest.book, offset=0, limit=10)
+
     await rest("POST", "/periods/2026-12/rebuild-summary")
-    definition, report = await period_profit(rest)
+    _, report = await period_profit(rest)
     assert report["reconciliation"]["profit"] == "120"
     await rest("POST", f"/reports/{definition}/issue", period="2026")
+    async with graph_uow() as uow:
+      pending = await settlements.pending_items(Graph(uow), rest.book, offset=0, limit=10)
+    assert [(row["transaction_id"], row["remaining"]) for row in pending["rows"]] == [
+      (chains[-1], "120")
+    ]
+    # The restored sale is an ordinary voucher again.
+    await rest.reverse(chains[-1])
 
   async_runner.run(scenario(run))
 
@@ -364,6 +391,13 @@ def test_imports_use_the_same_amount_rules_and_stay_reversible(async_runner):
       await gnucash.import_transactions(
         graph, rest.book, parsed, existing, rates, units, accounts, {}, None
       )
+      parsed.accounts["a"]["unit"] = ("CURRENCY", "USD")
+      changed, *_ = await gnucash.assess(
+        graph, parsed, options.model_copy(update={"book_id": rest.book})
+      )
+      assert [(item["field"], item["guid"]) for item in changed["issues"]] == [
+        ("commodity", "a")
+      ]
     # GnuCash does not require a party on receivables, and history cannot gain one.
     [voucher] = (await rest("GET", "/transactions"))["rows"]
     await rest.reverse(voucher["id"])
@@ -371,7 +405,7 @@ def test_imports_use_the_same_amount_rules_and_stay_reversible(async_runner):
   async_runner.run(scenario(run))
 
 
-def test_income_statements_reject_balances():
+def test_definitions_reject_rows_a_statement_cannot_calculate():
   row = {
     "key": "r",
     "label": "r",
@@ -384,3 +418,8 @@ def test_income_statements_reject_balances():
   Definition.model_validate(
     {"key": "d", "name": "d", "kind": "balance-sheet", "rows": [row]}
   )
+  row["rules"][0]["metric"] = "closing"
+  with pytest.raises(ValidationError, match="takes no rows"):
+    Definition.model_validate(
+      {"key": "d", "name": "d", "kind": "trial-balance", "rows": [row]}
+    )
