@@ -1,31 +1,21 @@
 """Extension programs through the MCP client, TCP transport and disposable PostgreSQL."""
 
-import asyncio
-from datetime import timedelta
-from hashlib import sha256
 import json
 import sys
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
-from sqlmodel import col
 
 from app.business import downloads
 from app.business.extension import EXTENSION_HOST
 from app.core import CORE
 from inkcre_core.persistence.extension_program import uow
 from inkcre_core.persistence.extension_program.uow import program_transaction
-from inkcre_core.schemas.deployment_config import (
-  EXTENSION_PROGRAM_RECEIPT_SCHEMA,
-  INTERNAL_CONFIG_PREFIX,
-  DeploymentConfigModel,
-)
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.peer import CorePeerConfig
-from tests.database import TestSession
 
 from .harness import ACTION, QUERY, serve_extension
 from . import notes
@@ -62,11 +52,7 @@ def test_grants_decide_which_tools_and_functions_are_available(async_runner, mon
       assert tools[QUERY].annotations.read_only_hint is True
       assert tools[ACTION].annotations.destructive_hint is True
       assert tools[ACTION].annotations.read_only_hint is False
-      assert set(tools[ACTION].input_schema["required"]) == {
-        "script",
-        "summary",
-        "idempotency_key",
-      }
+      assert set(tools[ACTION].input_schema["required"]) == {"script", "summary"}
       assert "notes" in await mcp.query("help()")
       guide = await mcp.query('help("notes")')
       assert "def notes_texts(" in guide
@@ -79,18 +65,17 @@ def test_grants_decide_which_tools_and_functions_are_available(async_runner, mon
       # The read tool stays read-only even with a write grant.
       assert (await mcp.query(add("a"), error=True))["line"] == 1
 
-      key = uuid4().hex
-      await mcp.action(add("a"), key)
+      await mcp.action(add("a"))
       await EXTENSION_HOST.disable(NAME, peer_id=CORE.options.peer_id)
       assert "No active extensions" in await mcp.query("help()")
       assert (await mcp.query("help('notes')", error=True))["kind"] == "function_error"
-      assert (await mcp.action(add("a"), key, error=True))["kind"] == "permission_denied"
+      assert (await mcp.action(add("a"), error=True))["kind"] == "permission_denied"
 
   async_runner.run(journey())
 
 
 @pytest.mark.database
-def test_actions_are_atomic_and_replay_by_key(async_runner, monkeypatch):
+def test_actions_are_atomic(async_runner, monkeypatch):
   async def journey():
     async with serve_extension(monkeypatch, NAME) as mcp:
       mcp.grant(write=True)
@@ -108,35 +93,29 @@ def test_actions_are_atomic_and_replay_by_key(async_runner, monkeypatch):
       assert failed["kind"] == "function_error" and "text: " in failed["message"]
       assert await saved() == []
 
-      key = uuid4().hex
-      first, replay = await asyncio.gather(
-        mcp.action(add(mark), key), mcp.action(add(mark), key)
-      )
-      assert first == replay and await saved() == [mark]
-      conflict = await mcp.action(add(mark) + "\nNone", key, error=True)
-      assert conflict["kind"] == "idempotency_conflict"
+      await mcp.action(add(mark))
+      assert await saved() == [mark]
 
       # A held lock ends as a retryable error, and the retry then succeeds.
-      held = uuid4().hex
-      async with program_transaction(writable=True) as transaction:
-        await transaction.graph.blocks.acquire_transaction_lock(LOCK)
+      async with program_transaction(writable=True) as graph:
+        await graph.blocks.acquire_transaction_lock(LOCK)
         with monkeypatch.context() as patch:
           patch.setattr(uow, "LOCK_TIMEOUT_MS", 100)
-          assert (await mcp.action(add(mark), held, error=True))["kind"] == "busy"
-      await mcp.action(add(mark), held)
+          assert (await mcp.action(add(mark), error=True))["kind"] == "busy"
+      assert await saved() == [mark]
+      await mcp.action(add(mark))
       assert await saved() == [mark, mark]
 
-      # An expired receipt frees its key.
-      receipt = (
-        f"{INTERNAL_CONFIG_PREFIX}{mcp.sink.model.id}:{sha256(key.encode()).hexdigest()}"
-      )
-      with TestSession() as db, db.begin():
-        db.connection().execute(
-          update(DeploymentConfigModel)
-          .where(col(DeploymentConfigModel.key) == receipt)
-          .values(created_at=func.now() - timedelta(days=31))
-        )
-      assert await mcp.action("42", key) == await mcp.action("42", key) == 42
+      # A failed commit may still have saved, so the caller is told to check.
+      engine = CORE.engine.sync_engine
+      lost = Mock(side_effect=OSError)
+      event.listen(engine, "commit", lost)
+      try:
+        failed = await mcp.action(add(mark), error=True)
+      finally:
+        event.remove(engine, "commit", lost)
+      assert lost.called
+      assert "check before running it again" in failed["message"]
 
   async_runner.run(journey())
 
@@ -147,8 +126,6 @@ def test_exports_are_served_by_the_peer(async_runner, monkeypatch, capfd):
     async with serve_extension(monkeypatch, NAME) as mcp:
       mcp.grant(write=True)
       script = "notes_export({'text': '内容'})"
-      refused = await mcp.action(script, error=True)
-      assert QUERY in refused["message"]
       configured = mcp.peer_config.return_value
       mcp.peer_config.return_value = CorePeerConfig()
       assert "Public HTTP URL" in (await mcp.query(script, error=True))["message"]
@@ -187,73 +164,9 @@ def test_exports_are_served_by_the_peer(async_runner, monkeypatch, capfd):
 @pytest.mark.database
 def test_query_transactions_are_read_only(async_runner):
   async def attempt_write():
-    async with program_transaction(writable=False) as transaction:
-      await transaction.graph.blocks.create(BlockForm(resolver=RESOLVER, content="x"))
+    async with program_transaction(writable=False) as graph:
+      await graph.blocks.create(BlockForm(resolver=RESOLVER, content="x"))
 
   with pytest.raises(DBAPIError) as caught:
     async_runner.run(attempt_write())
   assert getattr(caught.value.orig, "sqlstate", None) == "25006"
-
-
-@pytest.mark.database
-def test_expired_action_receipts_are_pruned(async_runner):
-  limit = 100
-  scope = uuid4().hex
-  expired = {f"{scope}:old:{index}" for index in range(limit + 2)}
-  retained, reused = (f"{scope}:{name}" for name in ("kept", "reused"))
-  plain = f"receipt-neighbour-{scope}"
-  other_schema = f"{INTERNAL_CONFIG_PREFIX}{scope}:other-schema"
-  key = col(DeploymentConfigModel.key)
-  protected = {plain, other_schema, INTERNAL_CONFIG_PREFIX + retained}
-  statements = []
-
-  def record(_conn, _cursor, statement, _parameters, _context, _executemany):
-    statements.append(statement)
-
-  async def scenario():
-    async with program_transaction(writable=True) as transaction:
-      receipts = transaction.receipts
-      assert await receipts.get_receipt(reused) is None
-      assert await receipts.get_receipt(retained) == {"stored": True}
-      statements.clear()
-      await receipts.save_receipt(reused, {"renewed": True})
-      assert len(statements) == 1
-      assert await receipts.get_receipt(reused) == {"renewed": True}
-    with TestSession() as db:
-      keys = set(db.scalars(select(key).where(key.contains(scope))))
-      assert protected | {INTERNAL_CONFIG_PREFIX + reused} <= keys
-      assert len(keys & {INTERNAL_CONFIG_PREFIX + name for name in expired}) == 2
-    async with program_transaction(writable=True) as transaction:
-      await transaction.receipts.save_receipt(f"{scope}:next", {"stored": True})
-    with TestSession() as db:
-      assert set(db.scalars(select(key).where(key.contains(scope)))) == protected | {
-        INTERNAL_CONFIG_PREFIX + reused,
-        f"{INTERNAL_CONFIG_PREFIX}{scope}:next",
-      }
-
-  fixtures = [
-    (INTERNAL_CONFIG_PREFIX + name, EXTENSION_PROGRAM_RECEIPT_SCHEMA, 31)
-    for name in expired | {reused}
-  ] + [
-    (INTERNAL_CONFIG_PREFIX + retained, EXTENSION_PROGRAM_RECEIPT_SCHEMA, 29),
-    (plain, EXTENSION_PROGRAM_RECEIPT_SCHEMA, 400),
-    (other_schema, "test.v1", 400),
-  ]
-  with TestSession() as db, db.begin():
-    db.add_all(
-      DeploymentConfigModel(
-        key=stored_key,
-        schema_id=schema,
-        value={"stored": True},
-        created_at=func.now() - timedelta(days=age),
-      )
-      for stored_key, schema, age in fixtures
-    )
-  engine = CORE.engine.sync_engine
-  event.listen(engine, "before_cursor_execute", record)
-  try:
-    async_runner.run(scenario())
-  finally:
-    event.remove(engine, "before_cursor_execute", record)
-    with TestSession() as db, db.begin():
-      db.connection().execute(delete(DeploymentConfigModel).where(key.contains(scope)))

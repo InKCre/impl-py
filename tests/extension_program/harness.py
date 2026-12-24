@@ -61,15 +61,8 @@ class ProgramClient:
   async def query(self, script: str, *, error: bool = False) -> Any:
     return await self._call(QUERY, {"script": script}, error)
 
-  async def action(
-    self, script: str, key: str | None = None, *, error: bool = False
-  ) -> Any:
-    arguments = {
-      "script": script,
-      "idempotency_key": key or uuid4().hex,
-      "summary": "验收。",
-    }
-    return await self._call(ACTION, arguments, error)
+  async def action(self, script: str, *, error: bool = False) -> Any:
+    return await self._call(ACTION, {"script": script, "summary": "验收。"}, error)
 
 
 @asynccontextmanager
