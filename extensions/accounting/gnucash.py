@@ -135,18 +135,23 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
       parents.add(cursor)
       cursor = parsed.accounts[cursor]["parent"]
     seen.update(parents)
+  booked = {}
   if accounts:
     units = {
       row_id(row): (data["namespace"], data["code"])
       for row in await graph.children(cast(int, book), "commodity")
       if (data := content(row))
     }
-    problems.extend(
-      issue("commodity", "account commodity differs from the book", guid=guid)
-      for guid, current in accounts.items()
-      if (unit := parsed.accounts.get(guid, {}).get("unit"))
-      and unit != units[current["commodity_id"]]
-    )
+    booked = {guid: units[row["commodity_id"]] for guid, row in accounts.items()}
+  # An account that states no commodity keeps the book's, or takes the base currency.
+  account_units = {
+    guid: item["unit"] or booked.get(guid, base) for guid, item in parsed.accounts.items()
+  }
+  problems.extend(
+    issue("commodity", "account commodity differs from the book", guid=guid)
+    for guid, unit in account_units.items()
+    if unit != booked.get(guid, unit)
+  )
   rates = {}
   for guid, doc in parsed.transactions.items():
     month = period_for(doc["date"])
@@ -170,9 +175,7 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
     if doc["state"] == "posted" and not accepts_postings(periods, month):
       problems.append(issue("date", "accounting period is closed", guid=guid, period=month))
     if doc["state"] == "posted":
-      commodities = [
-        parsed.accounts.get(line["account_guid"], {}).get("unit") for line in doc["lines"]
-      ]
+      commodities = [account_units.get(line["account_guid"]) for line in doc["lines"]]
       problems.extend(
         {**problem, "guid": guid}
         for problem in amount_issues(doc["lines"], commodities, doc["unit"])

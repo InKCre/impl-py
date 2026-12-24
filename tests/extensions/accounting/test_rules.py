@@ -149,6 +149,9 @@ def test_rebuilding_repairs_chains_recorded_before_the_rule(async_runner):
       {"transaction_id": tx, "period": "2026-12"} for tx in chains
     ]
     await rest("POST", f"/reports/{definition}/issue", status=409, period="2026")
+    await rest("GET", f"/reports/{definition}", status=409, period="2026", format="csv")
+    # Earlier statements do not depend on the chain.
+    await rest("POST", f"/reports/{definition}/issue", period="2026-11")
     async with graph_uow() as uow:
       with pytest.raises(Problem, match="rebuild the monthly summaries"):
         await settlements.pending_items(Graph(uow), rest.book, offset=0, limit=10)
@@ -398,6 +401,13 @@ def test_imports_use_the_same_amount_rules_and_stay_reversible(async_runner):
       assert [(item["field"], item["guid"]) for item in changed["issues"]] == [
         ("commodity", "a")
       ]
+      unstated = imported("9999")
+      unstated.accounts["a"]["unit"] = unstated.accounts["i"]["unit"] = None
+      for book in (None, rest.book):
+        overview, *_ = await gnucash.assess(
+          graph, unstated, options.model_copy(update={"book_id": book})
+        )
+        assert not overview["can_commit"]
     # GnuCash does not require a party on receivables, and history cannot gain one.
     [voucher] = (await rest("GET", "/transactions"))["rows"]
     await rest.reverse(voucher["id"])

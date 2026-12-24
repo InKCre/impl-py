@@ -561,7 +561,7 @@ async def preview(
   report = await build_report(
     graph, context, definition, period, span, history, details[span], trace=trace
   )
-  if chained := await chained_reversals(graph, book):
+  if chained := await chained_reversals(graph, book, span[1]):
     repair = "rebuild the monthly summary of each period listed"
     report["checks"].append(check("chained_reversals", 0, problems=chained, message=repair))
     report["can_issue"] = False

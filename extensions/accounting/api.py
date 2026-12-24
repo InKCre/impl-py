@@ -491,7 +491,10 @@ async def edit_definition(book: ID, identity: ID, body: Definition, key: Key = N
 def rendered(result: Data | JSONResponse, format_: Format):
   if format_ == "json" or not isinstance(result, dict):
     return result
-  file = export_report(result, format_)
+  try:
+    file = export_report(result, format_)
+  except Problem as error:
+    return failure(error)
   return Response(
     file.body,
     media_type=file.media_type,

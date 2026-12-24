@@ -65,8 +65,8 @@ def posted_filters(book: int) -> tuple[AggregateFilter, ...]:
   )
 
 
-async def chained_reversals(graph: Graph, book: int) -> list[Data]:
-  """Locate vouchers recorded before reversing a reversal was refused."""
+async def chained_reversals(graph: Graph, book: int, end: str) -> list[Data]:
+  """Locate vouchers up to a date, recorded before reversing a reversal was refused."""
   rows = await graph.uow.relations.aggregate(
     RelationAggregateQuery(
       edges=(
@@ -77,6 +77,7 @@ async def chained_reversals(graph: Graph, book: int) -> list[Data]:
       filters=(
         AggregateFilter(AggregateField("book"), "eq", book),
         AggregateFilter(AggregateField(key="original_kind"), "eq", "reversal"),
+        AggregateFilter(AggregateField(key="date"), "lte", end),
       ),
       group_by=(AggregateField(), AggregateField(key="date")),
     )

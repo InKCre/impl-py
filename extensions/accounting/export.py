@@ -5,6 +5,7 @@ from io import BytesIO, StringIO
 import re
 from typing import Literal
 
+from .domain import fail
 from .graph import Data
 
 FORMULA = re.compile(r"^\s*[=+\-@]")
@@ -30,6 +31,10 @@ class ExportFile:
 
 
 def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
+  for item in report["checks"]:
+    if item["key"] == "chained_reversals":
+      # The amounts are known to be wrong, and a CSV file cannot say so.
+      fail("transactions", item["message"], 409, problems=item["problems"])
   name = f"accounting-report.{format_}"
   definition = report["definition"]
   columns = ["book", "period", "definition", "version", "line", "label", "value"]
