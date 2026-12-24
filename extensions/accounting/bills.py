@@ -681,36 +681,39 @@ def _plan_row(  # noqa: PLR0913
   differences = {}
   shares = _allocations(group, owners, existing)
   unclaimed = {item.id for item in group.primary}
-  missing_share = False
   overlap = False
+  parts = {}
   for owner, share in sorted(shares.items()):
     overlap |= not share <= unclaimed
     unclaimed -= share
-    part = _slice(group, share)
-    part_move, part_missing = movement(part, mappings, explicit_transfer, funding_accounts)
-    differences[owner] = _difference(
-      part,
-      postings[owner],
-      context,
-      args,
-      part_move,
-      existing.documents[owner].get(EXPECTED),
-    )
-    missing_share |= bool(part_missing)
+    part = parts[owner] = _slice(group, share)
     additions[owner] = sorted({item.id for item in part.items} - existing.evidence[owner])
-  differences = {owner: delta for owner, delta in differences.items() if delta}
-  proposed_group = _slice(group, unclaimed)
-  suspect = sorted(
-    {
-      peer
-      for identity in ids
-      if len(ids) == 1 or identity in args.independent
-      for peer in duplicates.get(identity, ())
-    }
+  complete = not (overlap or unclaimed or any(additions.values())) and all(
+    existing.states[owner] == "posted" for owner in owners
   )
+  missing_share = False
+  if not complete:
+    for owner, part in parts.items():
+      part_move, part_missing = movement(
+        part, mappings, explicit_transfer, funding_accounts
+      )
+      if difference := _difference(
+        part,
+        postings[owner],
+        context,
+        args,
+        part_move,
+        existing.documents[owner].get(EXPECTED),
+      ):
+        differences[owner] = difference
+      missing_share |= bool(part_missing)
+  proposed_group = _slice(group, unclaimed)
+  suspect = sorted({peer for identity in ids for peer in duplicates.get(identity, ())})
   source_problem = bool(reason)
   if ignored(first.row) or (first.id in omitted and not owners):
     status = "ignored"
+  elif complete:
+    status, reason = "posted", ""
   elif suspect:
     status, reason = (
       "pending",
@@ -754,9 +757,10 @@ def _plan_row(  # noqa: PLR0913
     and not (missing_share or overlap or suspect or unclaimed or source_problem)
   ):
     additions = {}
-  if status == "pending" and first.row.source == "meituan":
+  if status == "pending" and not suspect and first.row.source == "meituan":
     reason += (
-      "。可补导资金流水，用 independent 和 funding_accounts 单独入账，或用 ignore 忽略"
+      "。可补导资金流水，用 independent 和 funding_accounts 请求单独入账并复核疑似重复，"
+      "或用 ignore 忽略"
     )
   return {
     "date": group.primary[0].row.day,
@@ -960,29 +964,46 @@ async def plan(
     if identity not in by_id or by_id[identity].row.source != "ccb":
       fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
   signatures = _duplicate_keys(by_id, mappings, funding_accounts)
+  amounts = {
+    identity: (by_id[identity].row.day, flow(by_id[identity].row))
+    for identity in signatures
+  }
+  merchants = {identity for identity in amounts if by_id[identity].row.source == "meituan"}
+
+  def can_be_duplicate(identity: int, peer: int) -> bool:
+    return identity != peer and (
+      bool(signatures.get(identity, set()) & signatures.get(peer, set()))
+      or (
+        (identity in merchants) != (peer in merchants)
+        and amounts.get(identity) == amounts.get(peer)
+      )
+    )
+
   for identity, peers in body.separate_from.items():
-    if not peers or any(
-      not signatures.get(identity, set()) & signatures.get(peer, set()) or peer == identity
-      for peer in peers
-    ):
-      fail("separate_from", "指定行必须是同日同额、同资金账户的疑似重复行")
+    if not peers or any(not can_be_duplicate(identity, peer) for peer in peers):
+      fail(
+        "separate_from", "指定行必须是同日同额的美团与资金流水，或同资金账户的疑似重复行"
+      )
     separate.update(frozenset((identity, peer)) for peer in peers)
   if any(frozenset(pair) in separate for pair in matches.items()):
     fail("separate_from", "同一对行不能同时指定为同一交易和不同交易")
   selected = evidence_rows if evidence_rows is not None else set(body.rows)
   start = body.start.isoformat() if body.start else ""
   end = body.end.isoformat() if body.end else "9999-12-31"
+  reconciled = reconcile(
+    list(by_id.values()),
+    mappings,
+    coverage,
+    matches=matches,
+    independent=independent,
+    omitted=omitted,
+    separate=separate,
+  )
+  standalone = {group.primary[0].id for group in reconciled if len(group.items) == 1}
+  group_ids = {item.id: group.primary[0].id for group in reconciled for item in group.items}
   groups = [
     group
-    for group in reconcile(
-      list(by_id.values()),
-      mappings,
-      coverage,
-      matches=matches,
-      independent=independent,
-      omitted=omitted,
-      separate=separate,
-    )
+    for group in reconciled
     if start <= group.primary[0].row.day <= end
     and (not selected or any(item.id in selected for item in group.items))
   ]
@@ -997,17 +1018,31 @@ async def plan(
     for key in keys:
       by_key[key].append(identity)
   duplicates: defaultdict[int, set[int]] = defaultdict(set)
+  standalone_requests = standalone | set(body.independent)
   for identity in independent - omitted:
     for key in signatures.get(identity, ()):
       for peer in by_key[key]:
-        if (
-          peer != identity
-          and peer not in omitted
-          and frozenset((peer, identity)) not in separate
-        ):
+        if peer == identity or peer in omitted or frozenset((peer, identity)) in separate:
+          continue
+        if identity in standalone_requests:
           duplicates[identity].add(peer)
-          if existing.owners.get(identity):
-            duplicates[peer].add(identity)
+        if peer in standalone_requests and existing.owners.get(identity):
+          duplicates[peer].add(identity)
+
+  # A merchant detail cannot establish which funding account was charged.
+  by_amount = defaultdict(list)
+  for peer in amounts.keys() - merchants - omitted:
+    by_amount[amounts[peer]].append(peer)
+  for identity in merchants & (standalone | independent) - omitted:
+    for peer in by_amount[amounts[identity]]:
+      if (
+        group_ids.get(peer) == group_ids.get(identity)
+        or frozenset((peer, identity)) in separate
+      ):
+        continue
+      duplicates[identity].add(peer)
+      if existing.owners.get(identity):
+        duplicates[peer].add(identity)
   postings = {
     owner: _net(existing.documents[owner][ACTUAL])
     for owner in checking
@@ -1352,7 +1387,13 @@ async def require_unclaimed(
     duplicate_owners = {owner for peer in row["duplicates"] for owner in peer["vouchers"]}
     if (
       row["ownership_conflict"]
-      or (owners and duplicate_owners - owners)
+      or ((owners or proposing) and duplicate_owners - owners)
+      or (
+        row["status"] == "pending"
+        and row["duplicates"]
+        and len(row["items"]) == 1
+        and row["items"][0]["source"] == "meituan"
+      )
       or (
         proposing
         and any(

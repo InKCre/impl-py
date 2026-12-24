@@ -1172,6 +1172,16 @@ def test_shared_debit_releases_only_reversed_order(async_runner, monkeypatch):
         await mcp.action(f"accounting_post({{'book': {book}, 'tx': {item['id']}}})")
       (bank_id,) = await _seed_bill_rows(book, [bank])
       await _review_generate(mcp, args, await _review_preview(mcp, args))
+      different_category = next(
+        account["id"]
+        for account in await mcp.query(f"accounting_accounts({{'book': {book}}})")
+        if account["code"] == "5002"
+      )
+      (complete,) = (
+        await _review_preview(mcp, {**args, "default_expense": different_category})
+      )["rows"]
+      assert complete["status"] == "posted" and not complete["differences"]
+      assert set(complete["vouchers"]) == {item["id"] for item in result["drafts"]}
       old = result["drafts"][0]
       survivor = result["drafts"][1]
       request = {
@@ -1272,5 +1282,130 @@ def test_summary_token_covers_unseen_rows_and_continues(async_runner, monkeypatc
         assert applied["generated"] == applied["posted"] == size
         token = applied["next_token"]
         assert bool(token) == remaining
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("first", ["funds", "merchant_draft", "merchant_posted"])
+def test_merchant_review_finds_same_amount_on_other_accounts(
+  async_runner, monkeypatch, first
+):
+  platform = replace(
+    parse_statement(_fixture(WECHAT)).rows[7],
+    name="虚构平台流水",
+    party="虚构对方",
+    kind="商户消费",
+  )
+  bank = parse_statement(_fixture(BANK_A)).rows[8]
+  merchant = replace(
+    next(
+      row for row in parse_statement(_fixture(MEITUAN)).rows if row.method == "微信支付"
+    ),
+    at=platform.at,
+    amount=platform.amount,
+    direction=platform.direction,
+  )
+
+  async def exercise():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(mcp, {platform.method: "1002", bank.method: "1002"})
+      book = args["book"]
+      chart = {
+        row["code"]: row["id"]
+        for row in await mcp.query(f"accounting_accounts({{'book': {book}}})")
+      }
+      (merchant_id,) = await _seed_bill_rows(book, [merchant])
+      standalone = {
+        **args,
+        "rows": [merchant_id],
+        "independent": [merchant_id],
+        "funding_accounts": {merchant_id: chart["1004"]},
+      }
+      merchant_tx = None
+      if first != "funds":
+        (entry,) = (
+          await _review_generate(mcp, standalone, await _review_preview(mcp, standalone))
+        )["drafts"]
+        merchant_tx = entry["id"]
+        if first == "merchant_posted":
+          await mcp.action(f"accounting_post({{'book': {book}, 'tx': {merchant_tx}}})")
+
+      (bank_id,) = await _seed_bill_rows(book, [bank])
+      funds = {**args, "rows": [bank_id]}
+      page = await _review_preview(mcp, funds)
+      if merchant_tx is not None:
+        (suspect,) = page["rows"]
+        assert suspect["status"] == "pending"
+        assert suspect["duplicates"] == [{"row": merchant_id, "vouchers": [merchant_tx]}]
+        assert not (await _review_generate(mcp, funds, page))["drafts"]
+        if first == "merchant_draft":
+          rejected = await mcp.action(
+            f"accounting_post({{'book': {book}, 'tx': {merchant_tx}}})", error=True
+          )
+          assert "归属冲突" in rejected["message"]
+        await _seed_bill_rows(book, [platform])
+        (suspect,) = (await _review_preview(mcp, funds))["rows"]
+        assert len(suspect["items"]) == 2
+        assert suspect["status"] == "pending"
+        assert suspect["duplicates"] == [{"row": merchant_id, "vouchers": [merchant_tx]}]
+        return
+
+      (suspect,) = (await _review_preview(mcp, standalone))["rows"]
+      assert suspect["status"] == "pending"
+      assert suspect["duplicates"] == [{"row": bank_id, "vouchers": []}]
+      (entry,) = (await _review_generate(mcp, funds, page))["drafts"]
+      tx = entry["id"]
+      await mcp.action(f"accounting_post({{'book': {book}, 'tx': {tx}}})")
+      (platform_id,) = await _seed_bill_rows(book, [platform])
+      (suspect,) = (await _review_preview(mcp, standalone))["rows"]
+      assert {peer["row"]: peer["vouchers"] for peer in suspect["duplicates"]} == {
+        bank_id: [tx],
+        platform_id: [],
+      }
+      standalone["separate_from"] = {merchant_id: [bank_id]}
+      (partial,) = (await _review_preview(mcp, standalone))["rows"]
+      assert partial["status"] == "pending"
+      assert partial["duplicates"] == [{"row": platform_id, "vouchers": []}]
+      standalone["separate_from"][merchant_id].append(platform_id)
+      confirmed = await _review_preview(mcp, standalone)
+      assert confirmed["rows"][0]["status"] == "ready"
+      assert len((await _review_generate(mcp, standalone, confirmed))["drafts"]) == 1
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("decision", ["overrides", "transfer_accounts"])
+def test_posted_transfer_does_not_need_previous_decision(
+  async_runner, monkeypatch, decision
+):
+  bank = next(
+    row for row in parse_statement(_fixture(BANK_A)).rows if row.kind == "转账支取"
+  )
+
+  async def exercise():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(mcp, {bank.method: "1002"})
+      book = args["book"]
+      chart = {
+        row["code"]: row["id"]
+        for row in await mcp.query(f"accounting_accounts({{'book': {book}}})")
+      }
+      (bank_id,) = await _seed_bill_rows(book, [bank])
+      assert (await _review_preview(mcp, args))["rows"][0]["status"] == "pending"
+      category = chart["5002" if decision == "overrides" else "1004"]
+      reviewed = {**args, decision: {bank_id: category}}
+      (entry,) = (
+        await _review_generate(mcp, reviewed, await _review_preview(mcp, reviewed))
+      )["drafts"]
+      tx = entry["id"]
+      await mcp.action(f"accounting_post({{'book': {book}, 'tx': {tx}}})")
+      for fresh in [args, {"book": book, "detail": True, "status": "all"}]:
+        (row,) = (await _review_preview(mcp, fresh))["rows"]
+        assert row["status"] == "posted" and row["voucher"] == tx
+        assert not row["differences"] and not row["reason"]
 
   async_runner.run(exercise())
