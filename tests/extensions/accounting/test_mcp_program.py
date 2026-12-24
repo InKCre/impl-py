@@ -217,6 +217,14 @@ async def exercise(mcp):
   }
   settled = await action(f"accounting_settle({settle!r})")
   assert (await query(open_query))["rows"] == []
+  # Both sides of a settlement lead back to it.
+  sides = await mcp.client.call_tool(
+    "read_blocks", {"blocks": [item["id"] for item in items]}
+  )
+  for side in sides.structured_content["results"]:
+    assert (settled["id"], "核销 12.34") in {
+      (link["id"], link["label"]) for link in side["content"]["links"]
+    }
   revoke = {"book": book, "settlement": settled["id"], "body": {"reason": "撤销测试"}}
   assert (await action(f"accounting_revoke_settlement({revoke!r})"))["revoked"][
     "reason"
@@ -335,7 +343,7 @@ async def trace(mcp):
     return result["results"][0]["result"]
 
   words = await text(posted["id"])
-  assert "贷 1122 应收账款 12.34 CNY 星河贸易" in words
+  assert "贷 1122 应收账款 12.34 CNY 本位币 12.34 星河贸易" in words
   assert f"已被冲销 2026-12-11" in words and f"block:{reversal['id']}" in words
   assert f"block:{posted['id']}" in await text(reversal["id"])
 

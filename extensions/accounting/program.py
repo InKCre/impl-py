@@ -346,8 +346,8 @@ Use run_extension_action to look up accounts and create a draft. Set the book ID
 and account codes for your entry. The example uses Small Enterprise CN accounts.
 Set `reference` when the source has a number. A book rejects a reference in use
 until its voucher is reversed or its draft deleted, and returns the existing voucher ID.
-When an earlier result is unclear, page through `accounting_vouchers` for that date and
-state before creating it again. Without a reference, nothing else stops a duplicate.
+When an earlier result is unclear, page through `accounting_vouchers` for that date, with
+no state filter, before creating it again. Only a reference stops duplicates.
 Set `evidence` to the Block IDs of the source email, bill or file.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 

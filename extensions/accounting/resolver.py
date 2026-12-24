@@ -28,6 +28,8 @@ def label(data: Data) -> str:
   """Name a record from its own content."""
   if "date" in data and "state" in data:
     parts = (data["date"], voucher_number(data), data.get("memo"))
+  elif "revoked" in data:
+    parts = ("核销", data["amount"], "已撤销" if data["revoked"] else None)
   else:
     parts = (data.get("code"), data.get("name") or data.get("memo") or data.get("key"))
   return " ".join(str(part) for part in parts if part)
@@ -121,7 +123,11 @@ async def named_blocks(graph: Graph, ids: set[int]) -> dict[int, BlockModel]:
 
 
 class PostingResolver(RecordResolver, rso_type=resolver("posting")):
-  incoming = (("posting", "transaction"),)
+  incoming = (
+    ("posting", "transaction"),
+    ("settlement_source", "settlement"),
+    ("settlement_target", "settlement"),
+  )
 
 
 class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
@@ -181,9 +187,11 @@ class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
         rows.append((title, link["label"], f"block:{link['id']}"))
     for line in voucher["lines"]:
       row = [SIDES[line["side"]], line["account"], line["value"], currency]
-      for title, key in (("科目数量", "quantity"), ("本位币", "base_value")):
-        if line.get(key) not in {None, line["value"]}:
-          row += [title, line[key]]
+      if line.get("quantity") not in {None, line["value"]}:
+        row += ["科目数量", line["quantity"]]
+      # At a rate of 1 only the title tells the two currencies apart.
+      if line.get("base_value") is not None:
+        row += ["本位币", line["base_value"]]
       rows.append((*row, *line["dimension_names"].values(), line.get("memo")))
     return "\n".join(" ".join(str(part) for part in row if part) for row in rows)
 
