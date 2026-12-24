@@ -23,8 +23,9 @@
 1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 打开附件。若是加密 ZIP，按 [Core 解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)先取得独立文件块。
 2. 通过 `accounting_books({})` 选人民币账簿。需要新账簿时，可操作 `accounting_create_personal_book({"name": "个人账簿"})`。对每份原件执行 `accounting_bill_import({"book": book, "file": file_id})`。接受微信 XLSX、支付宝 CSV、美团 CSV 和建行全部交易明细 XLS，格式按内容识别。校验失败会给出行号或声明值和计算值，整份文件没有写入。
 3. 先导完同一期间的来源。用 `accounting_accounts({"book": book})` 取得科目 ID，将返回的 `unmapped` 字符串作为键传给 `accounting_bill_map({"book": book, "methods": {...}})`。每张银行卡和每个钱包分别映射到对应资产或负债科目。映射在同一账簿内复用，传 `None` 可移除。
-4. 用下例参数调用 `accounting_bill_preview`。规则按顺序取第一条，`overrides` 用账单行 ID 优先覆盖分类。可按日期、账单行 ID 或状态过滤，使用 `offset` 和 `limit` 翻页。检查 `reason`、`inferred`、证据行和分录。未匹配明细可通过 `status: "pending"` 查看。
-5. 用户确认预览后，将同一组参数与响应的 `token` 传给 `accounting_bill_generate`。每页只生成该页已就绪的草稿，并补充已核对的原始资料关系。继续生成时用 `status: "ready"` 从第一页重新预览。只补原始资料时用 `status: "link"`。用 `accounting_post({"book": book, "tx": voucher_id})` 记账。
+4. 先用 `accounting_bill_preview({"book": book})` 查看汇总。汇总按状态、待处理原因和对方列出笔数和原始账单金额。用 `group_by="name"` 改按商品，用 `offset` 查看下一组 12 个对方或商品。以此写批量分类规则，第一条匹配规则生效。逐笔分类用 `overrides` 覆盖。
+5. 确认规则后，用 `detail=True` 查看明细。可按日期、账单行 ID 或状态过滤。检查待处理原因、推断依据、证据和分录。用同一组参数与响应的 `token` 调用 `accounting_bill_generate`。建议用 `status="ready", limit=60` 每次从第一页生成草稿。只补资料用 `status="link"`，保存忽略决定用 `status="ignored"`。用户确认后按日期或凭证 ID 调用 `accounting_bill_post`，每批建议 300 张，最多 500 张。批内校验失败时整批回滚。
+
 6. 用 `read_blocks` 打开凭证及其 `evidence` 账单行。账单行的 `bill_file` 指向文件块。对解压文件用 `expand_entities` 沿 `core.zip.member` 回到 ZIP，再沿入边查看邮件附件。
 
 ```python
@@ -33,6 +34,8 @@ args = {
   "start": "2031-06-01",
   "end": "2031-06-30",
   "status": "ready",
+  "detail": True,
+  "limit": 60,
   "rules": [{"title_contains": "地铁", "account": 13}],
   "overrides": {42: 14},
   "fee_account": 15,
@@ -40,7 +43,15 @@ args = {
 accounting_bill_preview(args)
 ```
 
-通过 `default_expense` 和 `default_income` 可显式指定剩余交易的默认分类。银行卡流水和支付平台行按日期与金额核对，已核对的美团行补充订单明细。明确的互转按资金账户记账。退款保留独立分录，可按原支出的分类冲减。缺少同卡银行导出时，平台行可先记账。随后导入对应流水，按相同资金分录核对后补资料。混合支付金额无法拆分、候选数量不同或已有凭证的资金分录不一致时，预览保留待处理原因。
+通过 `default_expense` 和 `default_income` 显式填写默认分类。普通消费以同日、同卡、同额核对。银行附言缺失时，数量守恒的配对标记为推断。零钱通到卡的基金赎回可以在 7 天内补证。已知本人账户先按转账记，另一侧到齐后只补证据。已经拆成多张凭证的合并扣款，在资金分录守恒时共同引用银行流水。
+
+待处理行可按预览给出的办法解决：
+
+- `matches` 将银行行 ID 指向平台行或另一侧银行行。确认银行行是独立交易时传 `independent`。
+- `funding_accounts` 按账单行 ID 指定本次实际付款或收款科目。转账对方未确定时用 `transfer_accounts` 指定另一个资金科目，确认属于对外收支时用 `overrides` 指定分类。
+- 美团缺少对应流水时，可补账单，或用 `independent` 加 `funding_accounts` 单独入账；确认无需记账后用 `ignore`。用 `resolutions` 按来源、交易类型、日期、对方或商品批量确认 `decision="independent"` 或 `decision="ignore"`，单独入账还可带 `funding_account`。用 `restore` 加行 ID 撤回独立或忽略，按 `status="all"` 明细预览并确认。
+- 混合支付请核对各实际扣款额，用 `accounting_create_draft` 按实扣拆分，并把交易和银行行 ID 填入 `evidence`。已有凭证分类错误时，用 `accounting_delete_draft` 删除草稿，或用 `accounting_reverse` 冲销已记账凭证，再重新预览。
+
 
 ## 账簿和模板
 

@@ -8,11 +8,13 @@ from decimal import Decimal
 import hashlib
 from io import StringIO
 import re
+from struct import error as StructError, unpack_from
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook  # pyrefly: ignore[untyped-import]
 from openpyxl.utils.exceptions import InvalidFileException  # pyrefly: ignore[untyped-import]
 import xlrd  # pyrefly: ignore[untyped-import]
+from xlrd import biffh  # pyrefly: ignore[untyped-import]
 from xlrd.biffh import XLRDError  # pyrefly: ignore[untyped-import]
 
 from inkcre_core.business.info_base.files import FileError, workbook_zip
@@ -111,6 +113,7 @@ class Statement:
   bank_account: str = ""
   start: str = ""
   end: str = ""
+  exported_at: str = ""
 
 
 def _text(value: object) -> str:
@@ -281,9 +284,9 @@ def _alipay(row: list[str]) -> BillRow:
   if method.startswith("账户余额"):
     method = "支付宝余额"
   transfer = ""
-  if direction == "不计收支" and status == "交易成功":
-    if kind == "账户存取" and name.startswith("充值"):
-      method, transfer = "", "支付宝余额"
+  if kind == "账户存取" and status in {"交易成功", "支付成功"}:
+    if name.startswith("充值") and direction == "不计收支":
+      method, transfer = ("" if method == "支付宝余额" else method), "支付宝余额"
     elif "小荷包" in name and ("转入" in name or "转出" in name):
       transfer = "支付宝小荷包"
   return BillRow(
@@ -375,7 +378,19 @@ def _platform(source: str, preface: str, rows: list[tuple[int, list[str]]]) -> S
       sum((row.value for row in group), ZERO),
       optional=source == "meituan" and key == neutral,
     )
-  return Statement(source, parsed)
+
+  def timestamp(label: str) -> str:
+    match = re.search(label + r"[:：]\s*\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", preface)
+    return _time(match[1]) if match else ""
+
+  days = [row.day for row in parsed]
+  return Statement(
+    source,
+    parsed,
+    start=timestamp("起始时间")[:10] or min(days, default=""),
+    end=timestamp("终止时间")[:10] or max(days, default=""),
+    exported_at=timestamp("导出时间"),
+  )
 
 
 def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
@@ -484,6 +499,44 @@ def _read_wechat(package) -> Statement:
     workbook.close()
 
 
+def _read_ccb(raw: bytes) -> Statement:
+  book = xlrd.open_workbook(
+    file_contents=raw, logfile=StringIO(), on_demand=True, ragged_rows=True
+  )
+  try:
+    if book.nsheets != 1:
+      raise BillError("建行账单应只有一个工作表")
+    # xlrd 2.x reads worksheet records through this per-book method.
+    # Reject wide and distant cells before xlrd grows its sparse row lists.
+    get_record = book.get_record_parts
+    cells = 0
+
+    def bounded_record():
+      nonlocal cells
+      opcode, size, data = get_record()
+      if biffh.is_cell_opcode(opcode):
+        row, first = unpack_from("<HH", data)
+        last = unpack_from("<H", data, size - 2)[0] if opcode == biffh.XL_MULRK else first
+        cells += max(1, last - first + 1)
+        if row >= MAX_ROWS + 128 or not first <= last < 9 or cells > (MAX_ROWS + 128) * 9:
+          raise BillError("建行账单超过支持的工作表行列范围")
+      return opcode, size, data
+
+    book.get_record_parts = bounded_record
+    sheet = book.sheet_by_index(0)
+    if sheet.nrows > MAX_ROWS + 128 or sheet.ncols > 9:
+      raise BillError("建行账单超过支持的工作表行列范围")
+
+    def padded_rows():
+      for index in range(sheet.nrows):
+        values = sheet.row_values(index)
+        yield [*values, *([None] * (9 - len(values)))]
+
+    return _ccb(*_table(padded_rows(), CCB))
+  finally:
+    book.release_resources()
+
+
 def parse_statement(raw: bytes) -> Statement:
   try:
     if raw.startswith(b"PK\x03\x04"):
@@ -491,14 +544,7 @@ def parse_statement(raw: bytes) -> Statement:
         return _read_wechat(package)
 
     if raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
-      book = xlrd.open_workbook(file_contents=raw, logfile=StringIO(), on_demand=True)
-      try:
-        if book.nsheets != 1:
-          raise BillError("建行账单应只有一个工作表")
-        sheet = book.sheet_by_index(0)
-        return _ccb(*_table((sheet.row_values(i) for i in range(sheet.nrows)), CCB))
-      finally:
-        book.release_resources()
+      return _read_ccb(raw)
     return _csv(raw)
   except (BillError, FileError) as error:
     raise BillError(str(error)) from None
@@ -511,5 +557,6 @@ def parse_statement(raw: bytes) -> Statement:
     KeyError,
     IndexError,
     OverflowError,
+    StructError,
   ):
     raise BillError("账单文件损坏或格式不受支持") from None

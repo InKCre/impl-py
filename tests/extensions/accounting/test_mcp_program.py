@@ -49,7 +49,7 @@ async def exercise(mcp):
   guide = await query('help("accounting")')
   assert "def accounting_accounts(" in guide
   assert "def accounting_post(" not in guide and "```python" not in guide
-  assert len(guide) < 6000
+  assert "accounting_bill_preview" in guide and len(guide) < 7300
   chart = {
     item["code"]: item["id"] for item in await query(f"accounting_accounts({args!r})")
   }
@@ -81,7 +81,8 @@ async def exercise(mcp):
   assert (await query(draft, error=True))["line"] == 1
   mcp.grant(write=True)
   guide = await query('help("accounting")')
-  assert "def accounting_post(" in guide and len(guide) < 12000
+  assert "def accounting_bill_post(" in guide and len(guide) < 14500
+  assert "def accounting_post(" in guide
   assert "The last expression is the script result." in guide
   source = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
   book_line, body = source.split("\n", 1)
@@ -304,7 +305,9 @@ async def trace(mcp):
     f"accounting_post({{'book': {book}, 'tx': v['id']}})"
   )
   assert posted["evidence"] == [source.id]
-  await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1000))
+  await LexicalRetrievalManager.maintain(
+    LexicalMaintenanceOptions(after_block=posted["id"] - 1, max_records=10)
+  )
 
   # From the source's number alone to the voucher, its entries and the original.
   hits = await native("query", query=str(number), features=["lexical"])

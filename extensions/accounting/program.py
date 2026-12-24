@@ -382,6 +382,16 @@ async def bill_generate(call: AccountingCall, args: bills.Generate):
   return await bills.generate(call.graph, args)
 
 
+@expose(
+  bills.PostBills,
+  Data,
+  "Post up to 500 reviewed bill drafts by date or voucher IDs",
+  writes=True,
+)
+async def bill_post(call: AccountingCall, args: bills.PostBills):
+  return await bills.post_bills(call.graph, args)
+
+
 PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
   'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
@@ -393,6 +403,8 @@ PROGRAM = ExtensionProgram(
   "For personal bills use accounting_bill_preview with book and optional start/end "
   "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, posted, "
   "ignored, link or all. Page with offset and limit. Proposal lines are debit/credit. "
+  "Default preview is a compact status, reason and counterparty summary. Set "
+  'group_by="name" for products, and detail=True for a page and its review token. '
   "Inspect reason, inferred and unmapped before applying a page.",
   tuple(_functions),
   write_guide="""\
@@ -413,10 +425,17 @@ Collect all sources for the period before drafting. Use accounting_accounts and 
 accounting_bill_map with methods mapping exact unmapped strings to account IDs.
 Preview with rules (first match wins; source/kind/party_contains/title_contains),
 overrides (row ID to account ID, highest priority), default_expense/default_income,
-and fee_account.
+and fee_account. For a pending item, use matches (bank ID to matching bill row),
+independent (standalone IDs), ignore (excluded IDs), or funding_accounts (row ID to
+funding account ID). Use resolutions with source/kind/party_contains/title_contains,
+decision independent or ignore, and optional funding_account to apply decisions in bulk.
+Use transfer_accounts for the other funding account on an unresolved transfer.
 Ask the user to review proposals and inferred matches. Pass the same arguments plus
 token to accounting_bill_generate to create drafts or add evidence to an existing voucher.
-Post reviewed draft IDs with accounting_post. Trace voucher evidence with read_blocks and
+Use status="ready", detail=True and limit=60 to generate the first ready page each time.
+For ignored decisions use status="ignored"; for added evidence use status="link".
+Post reviewed drafts with accounting_bill_post using start/end or vouchers, in batches
+of 300. Review pending reasons before posting. Trace voucher evidence with read_blocks and
 expand_entities: bill row → bill_file → core.zip.member → ZIP → incoming mail content.
 
 
