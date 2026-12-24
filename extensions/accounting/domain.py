@@ -1,14 +1,26 @@
 from calendar import monthrange
+from collections.abc import Iterable
 from datetime import date
 from fractions import Fraction
 import re
 from typing import Annotated, Literal, Never, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+  BaseModel,
+  BeforeValidator,
+  ConfigDict,
+  Field,
+  StringConstraints,
+  model_validator,
+)
+from pydantic_core import PydanticCustomError
 
 ID = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 Name = Annotated[
-  str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+  str,
+  StringConstraints(
+    strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]*$"
+  ),
 ]
 Code = Annotated[
   str,
@@ -17,6 +29,16 @@ Code = Annotated[
   ),
 ]
 Notes = Annotated[str, StringConstraints(max_length=4000, pattern=r"^[^\x00]*$")]
+
+
+def _exact_amount(value: object) -> object:
+  if isinstance(value, int | float):
+    raise PydanticCustomError(
+      "string_type", 'Amounts must be strings such as "12.34", not numbers'
+    )
+  return value
+
+
 Amount = Annotated[
   str,
   StringConstraints(
@@ -24,11 +46,14 @@ Amount = Annotated[
     max_length=97,
     pattern=r"^[+-]?[0-9]{1,48}(\.[0-9]{1,48}|/[1-9][0-9]{0,47})?$",
   ),
+  BeforeValidator(_exact_amount),
 ]
 Category = Literal["asset", "liability", "equity", "income", "expense", "cost"]
 Side = Literal["debit", "credit"]
 Metric = Literal["opening", "closing", "debit", "credit", "party_debit", "party_credit"]
 ReportKind = Literal["balance-sheet", "income-statement", "cash-flow", "trial-balance"]
+# An income statement reports the period's activity, so balances have no meaning there.
+INCOME_METRICS = frozenset({"closing", "debit", "credit"})
 PERIOD = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
 
 
@@ -40,6 +65,10 @@ class Commodity(Input):
   namespace: Code = "CURRENCY"
   code: Code
   unit: Annotated[int, Field(gt=0, le=10**12)] = 100
+
+
+class Party(Input):
+  name: Name
 
 
 class Book(Input):
@@ -106,6 +135,13 @@ class Voucher(Input):
   date: date
   memo: Notes = ""
   series: Code = "记"
+  reference: Annotated[
+    Name | None,
+    Field(
+      description="Unique source number in this book, prefixed by its issuer, "
+      'such as "wechat:4200001234".'
+    ),
+  ] = None
   currency_id: ID | None = None
   exchange_rate: Amount | None = None
   adjustment: Adjustment | None = None
@@ -223,6 +259,8 @@ class Definition(Input):
           "line keys must be unique and formula terms must refer to earlier lines"
         )
       known.add(row.key)
+    for problem in definition_issues(self.kind, [row.model_dump() for row in self.rows]):
+      raise ValueError(f"{problem['row']}: {problem['message']}")
     if set(self.totals.values()) - known:
       raise ValueError("totals must identify existing report rows")
     if self.kind != "trial-balance" and not self.rows:
@@ -245,6 +283,42 @@ def issue(field: str, message: str, *, line: int | None = None, **details) -> di
 
 def fail(field: str, message: str, status: int = 422, **details) -> Never:
   raise Problem(status, issue(field, message, **details))
+
+
+def definition_issues(kind: str, rows: Iterable[dict]) -> list[dict]:
+  """Find rows this statement cannot calculate, in new and stored definitions alike."""
+  if kind == "trial-balance":
+    return [
+      issue("rows", "a trial balance lists every account and takes no rows", row=row["key"])
+      for row in rows
+    ]
+  if kind != "income-statement":
+    return []
+  return [
+    issue(
+      "metric",
+      f"{rule['metric']} is not available in an income statement",
+      row=row["key"],
+    )
+    for row in rows
+    for rule in row["rules"]
+    if rule["metric"] not in INCOME_METRICS
+  ]
+
+
+def is_transfer(doc: dict) -> bool:
+  """Whether a voucher transfers profit or reverses such a transfer."""
+  return "profit_transfer" in (doc.get("kind"), doc.get("original_kind"))
+
+
+def reverses_reversal(doc: dict) -> bool:
+  """Whether this is an old chained reversal, which rebuild_summary can repair."""
+  return doc.get("original_kind") == "reversal"
+
+
+def is_effective(doc: dict, *, reversed_: bool) -> bool:
+  """Whether postings stand on their own, rather than cancelling or being cancelled."""
+  return doc["state"] == "posted" and doc["kind"] != "reversal" and not reversed_
 
 
 def exact(value: Fraction) -> str:
