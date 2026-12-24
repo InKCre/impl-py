@@ -964,11 +964,16 @@ async def plan(
     if identity not in by_id or by_id[identity].row.source != "ccb":
       fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
   signatures = _duplicate_keys(by_id, mappings, funding_accounts)
-  amounts = {
-    identity: (by_id[identity].row.day, flow(by_id[identity].row))
-    for identity in signatures
-  }
-  merchants = {identity for identity in amounts if by_id[identity].row.source == "meituan"}
+  amounts = {}
+  merchants = set()
+  for identity in signatures:
+    row = by_id[identity].row
+    if row.source == "meituan":
+      # A credit purchase already identifies the funding liability.
+      if row.method == "美团月付":
+        continue
+      merchants.add(identity)
+    amounts[identity] = (row.day, flow(row))
 
   def can_be_duplicate(identity: int, peer: int) -> bool:
     return identity != peer and (
@@ -1029,7 +1034,7 @@ async def plan(
         if peer in standalone_requests and existing.owners.get(identity):
           duplicates[peer].add(identity)
 
-  # A merchant detail cannot establish which funding account was charged.
+  # Review merchant details whose funding account is unproven across accounts.
   by_amount = defaultdict(list)
   for peer in amounts.keys() - merchants - omitted:
     by_amount[amounts[peer]].append(peer)

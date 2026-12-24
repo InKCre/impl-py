@@ -1377,6 +1377,88 @@ def test_merchant_review_finds_same_amount_on_other_accounts(
 
 
 @pytest.mark.database
+@pytest.mark.parametrize("bank_arrival", ["together", "after_draft", "after_post"])
+def test_meituan_credit_purchase_and_repayment_are_distinct(
+  async_runner, monkeypatch, bank_arrival
+):
+  bank = replace(
+    parse_statement(_fixture(BANK_B)).rows[0],
+    amount="14.35",
+    direction="支出",
+    kind="还款",
+    note="美团月付还款",
+    bank_peer="",
+  )
+  purchase = replace(
+    parse_statement(_fixture(MEITUAN)).rows[0],
+    at=bank.at,
+    amount=bank.amount,
+    direction=bank.direction,
+    number="虚构月付消费",
+    method="美团月付",
+    kind="支付",
+    status="交易成功",
+    transfer="",
+  )
+  repayment = replace(
+    purchase,
+    number="虚构月付还款",
+    method=f"建设银行储蓄卡({bank.bank_account[-4:]})",
+    kind="还款",
+    transfer="美团月付",
+  )
+
+  async def exercise():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(mcp, {bank.method: "1003", purchase.method: "2002"})
+      book = args["book"]
+      purchase_id, repayment_id = await _seed_bill_rows(book, [purchase, repayment])
+      vouchers = []
+      if bank_arrival != "together":
+        page = await _review_preview(mcp, args)
+        by_id = {row["items"][0]["id"]: row for row in page["rows"]}
+        assert by_id[purchase_id]["status"] == "ready"
+        assert by_id[repayment_id]["status"] == "pending"
+        (draft,) = (await _review_generate(mcp, args, page))["drafts"]
+        if bank_arrival == "after_post":
+          tx = draft["id"]
+          await mcp.action(f"accounting_post({{'book': {book}, 'tx': {tx}}})")
+        else:
+          vouchers.append(draft["id"])
+      (bank_id,) = await _seed_bill_rows(book, [bank])
+      page = await _review_preview(mcp, args)
+      by_id = {row["items"][0]["id"]: row for row in page["rows"]}
+      assert (
+        by_id[purchase_id]["status"]
+        == {
+          "together": "ready",
+          "after_draft": "draft",
+          "after_post": "posted",
+        }[bank_arrival]
+      )
+      assert by_id[bank_id]["status"] == "ready"
+      assert {item["id"] for item in by_id[bank_id]["items"]} == {bank_id, repayment_id}
+      assert all(not row["duplicates"] for row in page["rows"])
+      result = await _review_generate(mcp, args, page)
+      assert len(result["drafts"]) == (2 if bank_arrival == "together" else 1)
+      vouchers.extend(draft["id"] for draft in result["drafts"])
+      batch = {"book": book, "vouchers": vouchers}
+      assert (await mcp.action(f"accounting_bill_post({batch!r})"))["posted"] == len(
+        vouchers
+      )
+      balances = await mcp.query(f"accounting_balances({{'book': {book}}})")
+      closing = {row["code"]: Decimal(row["closing"]) for row in balances["rows"]}
+      assert (closing["1003"], closing["2002"], closing["5001"]) == (
+        -Decimal(bank.amount),
+        Decimal("0"),
+        Decimal(bank.amount),
+      )
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
 @pytest.mark.parametrize("decision", ["overrides", "transfer_accounts"])
 def test_posted_transfer_does_not_need_previous_decision(
   async_runner, monkeypatch, decision
