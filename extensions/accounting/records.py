@@ -52,6 +52,7 @@ class VoucherHeader(Record):
   state: Literal["draft", "posted", "void"]
   series: str
   number: int | None
+  reference: str | None = None
 
 
 class Posting(Record):

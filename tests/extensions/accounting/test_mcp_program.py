@@ -61,6 +61,7 @@ async def exercise(mcp):
     "voucher": {
       "date": "2026-12-10",
       "memo": "MCP 验收",
+      "reference": "bank:1",
       "lines": [
         {"account_id": chart["1002"], "side": "debit", "value": "9007199254740993.01"},
         {"account_id": chart["5001"], "side": "credit", "value": "9007199254740993.01"},
@@ -108,6 +109,13 @@ async def exercise(mcp):
     and posted["lines"][0]["base_value"] == "9007199254740993.01"
   )
 
+  # Running the same entry again finds the voucher instead of posting it twice.
+  repeated = await action(script, error=True)
+  assert '"reference"' in repeated["message"]
+  assert f'"transaction_id": {posted["id"]}' in repeated["message"]
+  listed = await query(f"accounting_vouchers({args!r})")
+  assert [row["reference"] for row in listed["rows"]] == ["bank:1"]
+
   balance = await query(f"accounting_balances({args!r})")
   assert (
     next(row for row in balance["rows"] if row["code"] == "1002")["closing"]
@@ -151,6 +159,7 @@ async def exercise(mcp):
   )
   assert response.status_code == 200 and response.json()["id"] == party
   assert party in {row["id"] for row in await query(f"accounting_parties({args!r})")}
+  # The reversal released the reference, so the corrected entry can use it.
   draft_row = await action(draft)
   tx = {"book": book, "tx": draft_row["id"]}
   edited_voucher = {**voucher["voucher"], "memo": "修改草稿"}

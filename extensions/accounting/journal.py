@@ -291,6 +291,31 @@ async def insert_voucher(
   }
 
 
+async def require_unused_reference(
+  graph: Graph, book: int, reference: str, tx: int | None
+) -> None:
+  """Reject a source already entered. Void and reversed vouchers release theirs."""
+  rows = await graph.uow.blocks.find_json_field_many(
+    (resolver("transaction"),), "reference", (reference,)
+  )
+  ids = {row_id(row) for row in rows} - {tx}
+  if not ids:
+    return
+  nodes = await graph.nodes(ids, members=[(tuple(ids), "reverses", ("transaction",))])
+  reversed_ids = {target for node in nodes.values() for target in node.targets("reverses")}
+  for identity in sorted(ids - reversed_ids):
+    node = nodes[identity]
+    state = content(node.block)["state"]
+    if book in node.targets("book") and state != "void":
+      fail(
+        "reference",
+        "a voucher with this reference already exists",
+        409,
+        transaction_id=identity,
+        state=state,
+      )
+
+
 async def draft(  # noqa: PLR0913
   graph: Graph,
   book: int,
@@ -308,6 +333,8 @@ async def draft(  # noqa: PLR0913
     }
     context = await load_book(graph, book, ids=ids)
   doc = prepare_voucher(context, body, kind, referenced - context.nodes.keys(), extra)
+  if body.reference is not None:
+    await require_unused_reference(graph, book, body.reference, tx)
   if tx is None:
     return await insert_voucher(graph, book, doc)
   node = draft_node(context.nodes, book, tx)

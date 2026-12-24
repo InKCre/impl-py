@@ -132,6 +132,13 @@ class Voucher(Input):
   date: date
   memo: Notes = ""
   series: Code = "记"
+  reference: Annotated[
+    Name | None,
+    Field(
+      description="Unique source number in this book, prefixed by its issuer, "
+      'such as "wechat:4200001234".'
+    ),
+  ] = None
   currency_id: ID | None = None
   exchange_rate: Amount | None = None
   adjustment: Adjustment | None = None

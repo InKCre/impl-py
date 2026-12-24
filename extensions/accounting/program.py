@@ -263,7 +263,7 @@ async def open_items(call: AccountingCall, args: PendingQuery):
   )
 
 
-@expose(ExportQuery, Download, "For query_extensions only. Link valid for 15 minutes.")
+@expose(ExportQuery, Download, "Link valid for 15 minutes.")
 async def export(call: AccountingCall, args: ExportQuery):
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
   file = await asyncio.to_thread(export_report, report, args.format)
@@ -336,6 +336,8 @@ PROGRAM = ExtensionProgram(
   write_guide="""\
 Use run_extension_action to look up accounts and create a draft. Set the book ID, date
 and account codes for your entry. The example uses Small Enterprise CN accounts.
+Set `reference` when the source has a number. A book accepts each reference once. When
+an earlier result is unclear, look for the voucher before creating it again.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 
 ```python
