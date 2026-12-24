@@ -15,10 +15,13 @@ from app.business.extension_program.contract import (
   ProgramContext,
 )
 
-from . import catalog, journal, ledger, reports, settlements
+from . import bills, catalog, journal, ledger, reports, settlements
 from .domain import (
   ID,
   Action,
+  Book,
+  Commodity,
+  Name,
   Input,
   Party,
   Post,
@@ -28,7 +31,7 @@ from .domain import (
   Voucher,
 )
 from .export import export_report
-from .graph import Graph
+from .graph import Data, Graph
 from .records import (
   AccountRecord,
   BookRecord,
@@ -157,7 +160,7 @@ def expose[T: Input](
       if call is None:
         call = context.state["accounting"] = AccountingCall(context)
       try:
-        if isinstance(args, BookKey):
+        if isinstance(args, (BookKey, bills.BillBook)):
           await call.prepare_book(args.book, writes=writes)
         return await handler(call, args)
       except Problem as error:
@@ -332,14 +335,76 @@ async def revoke_settlement(call: AccountingCall, args: RevokeSettlement):
   return await settlements.revoke(call.graph, args.book, args.settlement, args.body)
 
 
+class NewPersonalBook(Input):
+  name: Name
+
+
+@expose(NewPersonalBook, BookRecord, "Open a personal CNY book", writes=True)
+async def create_personal_book(call: AccountingCall, args: NewPersonalBook):
+  await call.graph.lock("personal-book:" + args.name)
+  existing = [
+    book for book in await catalog.list_books(call.graph) if book["name"] == args.name
+  ]
+  if existing:
+    if len(existing) != 1:
+      raise FunctionError("More than one book has this name. Choose a book ID.")
+    return existing[0]
+  return await catalog.create_book(
+    call.graph,
+    Book(
+      name=args.name,
+      entity=args.name,
+      base_currency=Commodity(code="CNY"),
+      template="personal-cn",
+    ),
+  )
+
+
+@expose(bills.ImportBill, Data, "Validate and import one Core bill file", writes=True)
+async def bill_import(call: AccountingCall, args: bills.ImportBill):
+  return await bills.import_bill(call.graph, args)
+
+
+@expose(
+  bills.PaymentMethods, Data, "Save payment method to funding account mappings", writes=True
+)
+async def bill_map(call: AccountingCall, args: bills.PaymentMethods):
+  return await bills.save_methods(call.graph, args)
+
+
+@expose(bills.Preview, Data, "Preview reconciled bill rows and draft proposals")
+async def bill_preview(call: AccountingCall, args: bills.Preview):
+  return await bills.preview(call.graph, args)
+
+
+@expose(bills.Generate, Data, "Apply a reviewed bill preview", writes=True)
+async def bill_generate(call: AccountingCall, args: bills.Generate):
+  return await bills.generate(call.graph, args)
+
+
+@expose(
+  bills.PostBills,
+  Data,
+  "Post up to 500 reviewed bill drafts by date or voucher IDs",
+  writes=True,
+)
+async def bill_post(call: AccountingCall, args: bills.PostBills):
+  return await bills.post_bills(call.graph, args)
+
+
 PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
   'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
-  "and YYYY-MM-DD for dates. Use REST to create books, change accounts or report "
-  "definitions, close or reopen periods, and import.\n\n"
+  "and YYYY-MM-DD for dates. Use REST for general book setup, account or report "
+  "definition changes, period closing and GnuCash import.\n\n"
   "Every ID is a Block ID. Search vouchers by memo or reference with `query` and "
   '`features=["lexical"]`. Open one with `read_blocks` for its entries, evidence and '
-  "reversals. New vouchers reach the search index later.",
+  "reversals. New vouchers reach the search index later.\n\n"
+  "For personal bills use accounting_bill_preview with book and optional start/end "
+  "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, posted, "
+  "ignored, link, inferred, suspected or all. The default summary includes a review token "
+  "for the full filtered range. Group by party, name, kind or source. "
+  "Set detail=True and use offset and limit to inspect exceptions and proposals.",
   tuple(_functions),
   write_guide="""\
 Use run_extension_action to look up accounts and create a draft. Set the book ID, date
@@ -347,9 +412,37 @@ and account codes for your entry. The example uses Small Enterprise CN accounts.
 Set `reference` when the source has a number. A book rejects a reference in use
 until its voucher is reversed or its draft deleted, and returns the existing voucher ID.
 When an earlier result is unclear, page through `accounting_vouchers` for that date, with
-no state filter, before creating it again. Only a reference stops duplicates.
+no state filter, before creating it again. Use bill reconciliation for statement evidence.
 Set `evidence` to the Block IDs of the source email, bill or file.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
+
+For personal bills, find the attachment with query/read_blocks or use its Core file ID.
+For ZIP, use help("core") and pass the password in the action's password field.
+Choose a CNY book with accounting_books or create one with accounting_create_personal_book.
+Call accounting_bill_import once per file using {"book": book, "file": file_id}.
+Use accounting_accounts and accounting_bill_map to map exact payment methods to accounts.
+Preview the range with rules (first match wins; source/kind/party_contains/title_contains),
+overrides (row ID to category account, highest priority), default_expense, default_income
+and fee_account. Use detail=True and status pending, inferred or suspected to inspect
+exceptions. Check differences against existing vouchers. Correct their drafts, or reverse
+and regenerate posted vouchers when their entries are wrong.
+For the same transaction use matches (bank row ID to corresponding bill row ID).
+Use independent to request a standalone entry and funding_accounts (row ID to funding
+account) when the original method was unavailable. If preview lists duplicates, confirm
+the reviewed pairs with separate_from (row ID to a list of distinct row IDs).
+Use resolutions with source/kind/party_contains/title_contains and decision independent
+or ignore for bulk decisions. Use transfer_accounts for the other funding account on an
+unresolved transfer. For mixed payments use matches with the actual bank debit and map
+the Alipay balance account.
+After user review, pass the same summary arguments and token to accounting_bill_generate.
+Each call processes up to 300 groups. Use next_token with the same arguments to continue.
+Generate drafts by default. With explicit approval to post the reviewed drafts, pass
+post=True to generate and post together. Alternatively, post saved drafts with
+accounting_bill_post by start/end or voucher IDs, up to 500 at a time. Use status="all"
+to include evidence links and ignored decisions alongside ready entries.
+Trace with read_blocks and expand_entities: bill row → bill_file → core.zip.member → ZIP
+→ incoming mail content.
+
 
 ```python
 book = 1

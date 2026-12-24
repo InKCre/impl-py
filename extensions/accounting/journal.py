@@ -23,6 +23,7 @@ from .graph import (
   Graph,
   Node,
   content,
+  encoded,
   edge,
   posting_links,
   posting_rows,
@@ -68,16 +69,20 @@ async def save_period(graph: Graph, book: int, period: Data) -> Data:
   return view(await graph.add("period", values, book))
 
 
-async def read_voucher(graph: Graph, node: Node) -> Data:
-  tx = row_id(node.block)
+def voucher_with_lines(node: Node, lines: list[Data]) -> Data:
   reverses = node.targets("reverses")
   return {
     **view(node.block),
     "currency_id": node.targets("currency")[0],
     "reverses_id": reverses[0] if reverses else None,
     "evidence": sorted(node.targets("evidence")),
-    "lines": (await graph.postings((tx,), nodes={tx: node}))[tx],
+    "lines": lines,
   }
+
+
+async def read_voucher(graph: Graph, node: Node) -> Data:
+  tx = row_id(node.block)
+  return voucher_with_lines(node, (await graph.postings((tx,), nodes={tx: node}))[tx])
 
 
 async def transaction(graph: Graph, book: int, tx: int) -> Data:
@@ -335,10 +340,19 @@ async def draft(  # noqa: PLR0913
   doc = prepare_voucher(context, body, kind, referenced - context.nodes.keys(), extra)
   if body.reference is not None:
     await require_unused_reference(graph, book, body.reference, tx)
+  bill_evidence = _possible_bill_evidence(context, body.evidence)
+  if bill_evidence:
+    from .bills import require_unclaimed
+
+    await require_unclaimed(graph, book, {tx or 0: bill_evidence}, proposing=True)
   if tx is None:
     return await insert_voucher(graph, book, doc)
   node = draft_node(context.nodes, book, tx)
   stored = content(node.block)
+  from .bills import EXPECTED, remember_entries
+
+  if EXPECTED in stored:
+    remember_entries(doc, stored[EXPECTED])
   doc["kind"] = stored["kind"]
   if "reference" not in body.model_fields_set:
     # A client unaware of the field must not release the reference.
@@ -424,22 +438,65 @@ def record_posting(
     period[SUMMARY] = summary.dump()
 
 
+def _possible_bill_evidence(context: BookContext, evidence: list[int]) -> set[int]:
+  return {
+    identity
+    for identity in evidence
+    if identity not in context.nodes
+    or context.nodes[identity].block.resolver == resolver("bill_row")
+  }
+
+
+async def post_many(
+  graph: Graph,
+  book: int,
+  ids: list[int],
+  actor: str | None,
+  *,
+  bill_reviewed: bool = False,
+) -> list[Data]:
+  if not ids:
+    return []
+  context = await load_book(graph, book, ids=ids)
+  nodes = {identity: draft_node(context.nodes, book, identity) for identity in ids}
+  postings = await graph.postings(ids, nodes=nodes)
+  docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
+  if not bill_reviewed:
+    evidence = {
+      doc["id"]: _possible_bill_evidence(context, doc["evidence"]) for doc in docs
+    }
+    if any(evidence.values()):
+      from .bills import require_unclaimed
+
+      await require_unclaimed(graph, book, evidence)
+  periods = {}
+  updated = []
+  for doc in docs:
+    period, issues = await check_voucher(graph, context, doc)
+    if issues:
+      raise Problem(422, *issues)
+    key = period["key"]
+    period = periods.setdefault(key, period)
+    record_posting(context, doc, period, actor)
+    block = nodes[doc["id"]].block
+    block.content = encoded(voucher_header(doc))
+    updated.append(block)
+  new_periods = []
+  for period in periods.values():
+    if "id" in period:
+      block = context.nodes[period["id"]].block
+      block.content = encoded({key: value for key, value in period.items() if key != "id"})
+      updated.append(block)
+    else:
+      new_periods.append(period)
+  await graph.uow.blocks.save_many(updated)
+  created = await graph.add_many("period", new_periods)
+  await graph.links([(row_id(block), book, "book") for block in created])
+  return docs
+
+
 async def post(graph: Graph, book: int, tx: int, actor: str | None) -> Data:
-  context = await load_book(graph, book, ids=(tx,))
-  node = draft_node(context.nodes, book, tx)
-  doc = await read_voucher(graph, node)
-  period, issues = await check_voucher(graph, context, doc)
-  if issues:
-    raise Problem(422, *issues)
-  record_posting(context, doc, period, actor)
-  await graph.write(node.block, voucher_header(doc))
-  if "id" in period:
-    await graph.write(
-      context.nodes[period["id"]].block,
-      {key: value for key, value in period.items() if key != "id"},
-    )
-  else:
-    await graph.add("period", period, book)
+  (doc,) = await post_many(graph, book, [tx], actor)
   return doc
 
 

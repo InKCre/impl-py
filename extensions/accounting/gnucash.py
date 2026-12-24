@@ -8,6 +8,15 @@ from uuid import UUID
 
 from pydantic import Field
 
+from inkcre_core.business.info_base.files import (
+  FILE_RESOLVER,
+  FileError,
+  read_file,
+  store_file,
+)
+from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
+from inkcre_core.schemas.info_base.block import BlockModel
+
 from .catalog import create_book, get_book, install_template, list_accounts
 from .domain import (
   Amount,
@@ -23,7 +32,7 @@ from .domain import (
   issue,
   period_for,
 )
-from .gnucash_xml import Parsed, parse
+from .gnucash_xml import MAX_UPLOAD, Parsed, parse
 from .graph import row_id, Data, Graph, batches, content, encoded, resolver
 from .journal import amount_issues, assign_number, new_period, save_period
 from .monthly import SUMMARY, Monthly, accepts_postings, period_documents
@@ -256,14 +265,12 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
 
 
 async def stage_source(graph: Graph, raw: bytes, options: ImportOptions) -> int:
-  source = await graph.add(
-    "source_file",
-    {
-      "name": "GnuCash XML v2",
-      "blob_id": str(await graph.uow.storage.create_blob(raw)),
-      "size": len(raw),
-      "gzip": raw.startswith(b"\x1f\x8b"),
-    },
+  compressed = raw.startswith(b"\x1f\x8b")
+  source = await store_file(
+    graph.uow,
+    raw,
+    "gnucash.xml.gz" if compressed else "gnucash.xml",
+    "application/gzip" if compressed else "application/xml",
   )
   receipt = await graph.add(
     "import", {"options": options.model_dump(), "preview": None, "result": None}
@@ -294,11 +301,25 @@ async def source_block(graph: Graph, job: int):
   files = await graph.outgoing((job,), "source_file")
   if not files:
     fail("source_file", "source file was discarded", 404)
-  return await graph.block(files[0].to_, "source_file")
+  source = await graph.uow.blocks.get(files[0].to_)
+  if source is None or source.resolver not in {FILE_RESOLVER, resolver("source_file")}:
+    fail("source_file", "source file is missing", 404)
+  return source
 
 
-async def source_bytes(graph: Graph, source) -> bytes:
-  raw = await graph.uow.storage.read_blob(UUID(content(source)["blob_id"]))
+def _source_blob(source: BlockModel) -> UUID:
+  if source.resolver == FILE_RESOLVER:
+    return PostgreSQLBlobPointer.model_validate_json(source.storage_pointer).blob_id
+  return UUID(content(source)["blob_id"])
+
+
+async def source_bytes(graph: Graph, source: BlockModel) -> bytes:
+  if source.resolver == FILE_RESOLVER:
+    try:
+      return await read_file(graph.uow, source, max_bytes=MAX_UPLOAD)
+    except FileError as error:
+      fail("source_file", str(error), 404)
+  raw = await graph.uow.storage.read_blob(_source_blob(source), max_bytes=MAX_UPLOAD)
   if raw is None:
     fail("source_file", "source file is missing", 404)
   return raw
@@ -580,7 +601,7 @@ async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
   if options.retain_source:
     await graph.links([(row_id(source), book, "book")])
   else:
-    await graph.uow.storage.delete_blob(UUID(content(source)["blob_id"]))
+    await graph.uow.storage.delete_blob(_source_blob(source))
     await graph.uow.blocks.delete(row_id(source))
   result = {
     "id": job,

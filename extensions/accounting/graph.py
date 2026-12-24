@@ -25,6 +25,8 @@ TYPES = (
   "settlement",
   "import",
   "source_file",
+  "bill_row",
+  "bill_import",
   "request",
 )
 BATCH = 2000

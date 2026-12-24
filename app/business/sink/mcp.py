@@ -123,6 +123,12 @@ class ExtensionQuery(pydantic.BaseModel):
 
 
 class ExtensionAction(ExtensionQuery):
+  password: typing.Annotated[pydantic.SecretStr, pydantic.Field(max_length=1024)] | None = (
+    pydantic.Field(
+      default=None, description="ZIP password. Keep it out of script and summary."
+    )
+  )
+
   summary: str = pydantic.Field(
     min_length=1,
     max_length=200,
@@ -648,6 +654,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           request.script,
           self._extension_grants,
           writable=writable,
+          password=request.password if isinstance(request, ExtensionAction) else None,
         )
       except ExtensionProgramError as error:
         return _tool_result(error.diagnostic(), is_error=True)

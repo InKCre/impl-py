@@ -645,7 +645,7 @@ async def download_source(identity: ID):
   async def fetch(graph):
     source = await gnucash.source_block(graph, identity)
     data = await gnucash.source_bytes(graph, source)
-    compressed = content(source)["gzip"]
+    compressed = data.startswith(b"\x1f\x8b")
     return Response(
       data,
       media_type="application/gzip" if compressed else "application/xml",

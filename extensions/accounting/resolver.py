@@ -37,7 +37,10 @@ def label(data: Data) -> str:
 
 def block_label(block: BlockModel) -> str | None:
   """Name accounting records. Other Blocks are named by their own Resolvers."""
-  return label(content(block)) or None if block.resolver.startswith(PREFIX) else None
+  if block.resolver.startswith(PREFIX):
+    return label(content(block)) or None
+  metadata = block.file_metadata
+  return metadata.filename if metadata else None
 
 
 def reference(relation: str, direction: str, block: BlockModel) -> Data:
