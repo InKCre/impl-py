@@ -5,8 +5,10 @@ from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.context import current_core
 from inkcre_core.persistence.job.uow import job_uow
+from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
+  DEFERRED_HTTP_REASONS,
   LexicalMaintenanceJobParameters,
   LexicalMaintenanceOptions,
 )
@@ -18,6 +20,7 @@ LEXICAL_MAINTAIN_JOB_TYPE = contracts.LEXICAL_MAINTAIN.id
 LEXICAL_REBUILD_JOB_TYPE = contracts.LEXICAL_REBUILD.id
 LEXICAL_AUTO_MAINTAIN_JOB_TYPE = contracts.LEXICAL_AUTO_MAINTAIN.id
 _SWEEP_RETRY_DELAY = datetime.timedelta(minutes=5)
+_EXTERNAL_RETRY_DELAY = datetime.timedelta(hours=6)
 
 
 async def _can_index(parameters: LexicalMaintenanceJobParameters) -> bool:
@@ -59,11 +62,35 @@ class LexicalAutoMaintainJobHandler(
     job.state = report.model_dump(mode="json")
 
 
+def _only_unchanged_http_failures(
+  previous: JobModel, pending: dict[int, datetime.datetime]
+) -> bool:
+  if (
+    previous.status != JobStatus.FINISHED
+    or len(pending) > LexicalMaintenanceOptions().diagnostic_limit
+  ):
+    return False
+  blocked = {
+    item["block"]
+    for item in previous.state.get("diagnostics", ())
+    if item.get("outcome") == "failed" and item.get("reason") in DEFERRED_HTTP_REASONS
+  }
+  return all(
+    identity in blocked and updated < previous.created_at
+    for identity, updated in pending.items()
+  )
+
+
 async def schedule_automatic_lexical_maintenance() -> JobModel | None:
   """Queue one shared bounded batch and resume the previous sweep across restarts."""
   if not current_core().accepting_jobs or not ResolverManager.RESOLVER_CLS:
     return None
-  if not await LexicalRetrievalManager.has_missing_or_stale_projection():
+  # One extra identity prevents a truncated diagnostic list from hiding other work.
+  async with lexical_read_uow() as repository:
+    pending = await repository.pending_versions(
+      LexicalMaintenanceOptions().diagnostic_limit + 1
+    )
+  if not pending:
     return None
 
   async with job_uow() as uow:
@@ -86,7 +113,12 @@ async def schedule_automatic_lexical_maintenance() -> JobModel | None:
       if previous.closed_at is not None and (
         after_block == 0 or previous.status != JobStatus.FINISHED
       ):
-        if await uow.jobs.database_now() < previous.closed_at + _SWEEP_RETRY_DELAY:
+        elapsed = await uow.jobs.database_now() - previous.closed_at
+        if elapsed < _SWEEP_RETRY_DELAY:
+          return None
+        if elapsed < _EXTERNAL_RETRY_DELAY and _only_unchanged_http_failures(
+          previous, pending
+        ):
           return None
     parameters = LexicalMaintenanceJobParameters(
       options=LexicalMaintenanceOptions(after_block=after_block)

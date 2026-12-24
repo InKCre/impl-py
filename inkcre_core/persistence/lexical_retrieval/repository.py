@@ -7,6 +7,7 @@ from sqlalchemy.orm import aliased
 import sqlmodel
 from sqlmodel import col
 
+from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -233,20 +234,51 @@ class LexicalRepository(Repository):
     record = col(BlockLexicalRecordModel.block)
     version = col(BlockLexicalRecordModel.projected_block_updated_at)
     updated = col(BlockModel.updated_at)
-    candidates = (
-      sqlmodel.select(block)
+    counts = (
+      sqlalchemy.select(
+        sqlalchemy.func.count(),
+        sqlalchemy.func.count().filter(record.is_(None)),
+        sqlalchemy.func.count().filter(
+          record.is_not(None), version.is_distinct_from(updated)
+        ),
+      )
+      .select_from(BlockModel)
       .outerjoin(BlockLexicalRecordModel, record == block)
       .where(*block_predicates(filters))
     )
-    row = (
-      await self._session.execute(
-        sqlalchemy.select(
-          candidates.where(record.is_(None)).exists(),
-          candidates.where(record.is_not(None), version.is_distinct_from(updated)).exists(),
-        )
+    total, missing, stale = (await self._session.execute(counts)).one()
+    return LexicalProjectionCoverage(total=total, missing_count=missing, stale_count=stale)
+
+  async def label_page(
+    self, filters: BlockQueryFilters, *, limit: int, after: int | None
+  ) -> list[dict]:
+    """Keep every matching id, even when its projection is absent or outdated."""
+    block = col(BlockModel.id)
+    record = BlockLexicalRecordModel
+    statement = (
+      sqlalchemy.select(block, sqlalchemy.func.left(col(record.label), 256).label("label"))
+      .select_from(BlockModel)
+      .outerjoin(
+        record,
+        sqlalchemy.and_(
+          col(record.block) == block,
+          col(record.projected_block_updated_at) == col(BlockModel.updated_at),
+        ),
       )
-    ).one()
-    return LexicalProjectionCoverage(missing=row[0], stale=row[1])
+      .where(*block_predicates(filters))
+    )
+    return await metadata_page(self._session, statement, block, limit=limit, after=after)
+
+  async def pending_versions(self, limit: int) -> dict[int, datetime.datetime]:
+    """Bounded scheduling probe. No content or external reads."""
+    statement = (
+      self._candidates(None)
+      .with_only_columns(col(BlockModel.id), col(BlockModel.updated_at))
+      .limit(limit)
+    )
+    return {
+      identity: version for identity, version in await self._session.execute(statement)
+    }
 
   async def has_missing_or_stale_projection(self, after_block: int = 0) -> bool:
     candidates = self._candidates(None)
