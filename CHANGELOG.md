@@ -4,6 +4,27 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.29.0 - 2026-12-24
+
+### Added
+
+- InfoBase SDK 支持沿有向关系过滤、分组和精确聚合。解释器可关闭块及关联关系的向量索引，同时保留全文检索。 (#info-base-aggregation)
+- 新增只读检索程序及相应 HTTP、MCP 和 Agent 入口，支持从特征命中取种子、沿关系结构扩展或传导、融合和过滤。调用方可限制扩展读边数，每个结果保留至多 8 条理由。部署可为传导选择决策模型，配置不可用时按规则传导。 (#retrieval-program)
+- InfoBase 图仓储支持在一次查询中读取指定资料、按关系选中的成员和它们的出边。
+- InfoBase 图仓储支持按指定目标、关系内容和源解释器读取入边对应的块。
+- 关系精确聚合支持多组过滤条件，入边查询支持按内联 JSON 文本范围选择资料。
+
+### Changed
+
+- MCP `query` 和 Agent `retrieve` 改用 `features` 选择词法与语义特征，返回融合分数及命中理由。MCP 继续提供 Source 结果与词法索引覆盖信息。 (#retrieval-program)
+- 批量写入资料块与关系时直接返回按输入顺序排列的已持久化行，减少大型导入的 ORM 对象构造和写入开销。
+
+### Fixed
+
+- MCP 词法检索空结果显示当前范围内的索引覆盖数量，按条件浏览可直接分页取标签。新增工具耗时和批量统计。自动维护仅剩未改动的 HTTP 403、404 或 410 失败块时降低重试频率。 (#mcp-retrieval)
+- 检索程序在模型候选准备失败时按规则继续，仅统计已发出的模型调用。词法和语义检索统一报告缺失索引表或列，图遍历按前沿批量读取关系和相似度。 (#retrieval-program-fallback)
+
+
 ## 0.28.0 - 2026-12-21
 
 ### Added
