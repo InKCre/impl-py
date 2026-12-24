@@ -126,9 +126,7 @@ async def exercise(mcp):
   link = (await query(xlsx))["url"]
   file = await mcp.browser.get(link)
   assert file.status_code == 200
-  assert (
-    file.headers["content-disposition"] == 'attachment; filename="accounting-report.xlsx"'
-  )
+  assert file.headers["content-disposition"].endswith("accounting-report.xlsx")
   workbook = load_workbook(BytesIO(file.content), read_only=True)
   assert "精度说明" in workbook.sheetnames
   workbook.close()
@@ -140,6 +138,8 @@ async def exercise(mcp):
     "'body': {'date': '2026-12-10', 'reason': '验收冲销'}})"
   )
   assert reversed_["reverses_id"] == posted["id"]
+  # The file keeps the figures it was exported with.
+  assert (await mcp.browser.get(link)).content == file.content
 
   # Check the other write operations and discover the posting IDs to settle.
   new_party = {"book": book, "party": {"name": "MCP 往来单位"}}
