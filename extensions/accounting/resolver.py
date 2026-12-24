@@ -16,6 +16,8 @@ from .graph import PREFIX, TYPES, Data, Graph, Node, content, resolver, row_id
 from .journal import read_voucher
 
 SIDES = {"debit": "借", "credit": "贷"}
+STATES = {"draft": "草稿", "posted": "已记账", "void": "作废"}
+KINDS = {"profit_transfer": "结转损益"}
 
 
 def voucher_number(data: Data) -> str:
@@ -31,14 +33,18 @@ def label(data: Data) -> str:
   return " ".join(str(part) for part in parts if part)
 
 
+def block_label(block: BlockModel) -> str | None:
+  """Name accounting records. Other Blocks are named by their own Resolvers."""
+  return label(content(block)) or None if block.resolver.startswith(PREFIX) else None
+
+
 def reference(relation: str, direction: str, block: BlockModel) -> Data:
-  """Point to a neighbor. Its own Resolver interprets anything beyond the label."""
   return {
     "relation": relation,
     "direction": direction,
     "id": row_id(block),
     "resolver": block.resolver,
-    "label": label(content(block)) if block.resolver.startswith(PREFIX) else None,
+    "label": block_label(block),
   }
 
 
@@ -115,11 +121,7 @@ async def named_blocks(graph: Graph, ids: set[int]) -> dict[int, BlockModel]:
 
 
 class PostingResolver(RecordResolver, rso_type=resolver("posting")):
-  incoming = (
-    ("posting", "transaction"),
-    ("settlement_source", "settlement"),
-    ("settlement_target", "settlement"),
-  )
+  incoming = (("posting", "transaction"),)
 
 
 class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
@@ -134,7 +136,7 @@ class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
       {line["account_id"] for line in lines}
       | {target for line in lines for target in line["dimensions"].values()},
     )
-    names = {identity: label(content(block)) for identity, block in blocks.items()}
+    names = {identity: block_label(block) for identity, block in blocks.items()}
     return {
       **voucher,
       "lines": [
@@ -161,18 +163,29 @@ class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
     if context == "lexical":
       return await super().get_text(context=context, refresh=refresh)
     voucher = await self.get_solved_content(refresh=refresh)
-    header = (label(voucher), voucher["state"], voucher.get("reference"))
-    rows = [" ".join(str(part) for part in header if part)]
-    for line in voucher["lines"]:
-      parts = (
-        SIDES[line["side"]],
-        line["account"],
-        line["value"],
-        *line["dimension_names"].values(),
-        line.get("memo"),
+    links = {(link["relation"], link["direction"]): link for link in voucher["links"]}
+    currency = links["currency", "out"]["label"]
+    rows: list[tuple[object, ...]] = [
+      (
+        label(voucher),
+        STATES[voucher["state"]],
+        KINDS.get(voucher["kind"]),
+        voucher.get("reference"),
       )
-      rows.append(" ".join(str(part) for part in parts if part))
-    return "\n".join(rows)
+    ]
+    for title, key in (("原编号", "original_number"), ("作废原因", "void_reason")):
+      if voucher.get(key):
+        rows.append((title, voucher[key]))
+    for title, direction in (("冲销", "out"), ("已被冲销", "in")):
+      if link := links.get(("reverses", direction)):
+        rows.append((title, link["label"], f"block:{link['id']}"))
+    for line in voucher["lines"]:
+      row = [SIDES[line["side"]], line["account"], line["value"], currency]
+      for title, key in (("科目数量", "quantity"), ("本位币", "base_value")):
+        if line.get(key) not in {None, line["value"]}:
+          row += [title, line[key]]
+      rows.append((*row, *line["dimension_names"].values(), line.get("memo")))
+    return "\n".join(" ".join(str(part) for part in row if part) for row in rows)
 
 
 for _kind in TYPES:

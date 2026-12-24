@@ -8,8 +8,8 @@ import pytest
 
 from app.middleware import create_peer_jwt
 from app.settings import settings
-from extensions.accounting.catalog import create_book, list_accounts
-from extensions.accounting.domain import Book
+from extensions.accounting.catalog import add_commodity, create_book, list_accounts
+from extensions.accounting.domain import Book, Commodity
 from extensions.accounting.graph import Graph
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
@@ -265,6 +265,7 @@ async def trace(mcp):
     )
     book = created["id"]
     chart = {item["code"]: item["id"] for item in await list_accounts(graph, book)}
+    dollar = await add_commodity(graph, book, Commodity(code="USD"))
     source = await uow.blocks.create(
       BlockForm(resolver="core.text.v1", content="微信支付账单原件")
     )
@@ -285,7 +286,7 @@ async def trace(mcp):
           "account_id": chart["1122"],
           "side": "credit",
           "value": "12.34",
-          "dimensions": {"party": party["id"]},
+          "dimensions": {"party": party["id"], "project": source.id},
         },
       ],
     },
@@ -305,7 +306,10 @@ async def trace(mcp):
     ("1002 银行存款", "12.34"),
     ("1122 应收账款", "12.34"),
   ]
-  assert voucher["lines"][1]["dimension_names"] == {"party": "星河贸易"}
+  assert voucher["lines"][1]["dimension_names"] == {
+    "party": "星河贸易",
+    "project": None,
+  }
   assert related(voucher, "evidence") == [(source.id, None)]
   assert await read(source.id) == "微信支付账单原件"
 
@@ -325,8 +329,40 @@ async def trace(mcp):
   account = await read(chart["1122"])
   assert {item["direction"] for item in account["links"]} == {"out"}
 
-  text = await native(
-    "invoke_resolver_methods",
-    calls=[{"block": posted["id"], "method": "get_text", "arguments": {}}],
+  async def text(block):
+    call = {"block": block, "method": "get_text", "arguments": {}}
+    result = await native("invoke_resolver_methods", calls=[call])
+    return result["results"][0]["result"]
+
+  words = await text(posted["id"])
+  assert "贷 1122 应收账款 12.34 CNY 星河贸易" in words
+  assert f"已被冲销 2026-12-11" in words and f"block:{reversal['id']}" in words
+  assert f"block:{posted['id']}" in await text(reversal["id"])
+
+  # A foreign amount must not read as the base currency.
+  foreign = {
+    "date": "2026-12-12",
+    "currency_id": dollar["id"],
+    "exchange_rate": "7.2",
+    "lines": [
+      {
+        "account_id": chart["1002"],
+        "side": "debit",
+        "value": "10",
+        "quantity": "72",
+        "base_value": "72",
+      },
+      {
+        "account_id": chart["5001"],
+        "side": "credit",
+        "value": "10",
+        "quantity": "72",
+        "base_value": "72",
+      },
+    ],
+  }
+  converted = await mcp.action(
+    f"v = accounting_create_draft({{'book': {book}, 'voucher': {foreign!r}}})\n"
+    f"accounting_post({{'book': {book}, 'tx': v['id']}})"
   )
-  assert "贷 1122 应收账款 12.34 星河贸易" in text["results"][0]["result"]
+  assert "借 1002 银行存款 10 USD 科目数量 72 本位币 72" in await text(converted["id"])
