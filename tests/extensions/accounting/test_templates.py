@@ -9,8 +9,10 @@ def test_every_packaged_template_uses_generic_definitions():
   packaged = catalog.templates()
   assert {key: len(value["accounts"]) for key, value in packaged.items()} == {
     "general": 7,
+    "personal-cn": 25,
     "small-enterprise-cn": 66,
   }
+  assert packaged["personal-cn"]["definitions"] == []
   for template in packaged.values():
     for definition in template["definitions"]:
       Definition.model_validate(definition)

@@ -1,0 +1,142 @@
+{
+  "name": "中国个人账簿",
+  "version": 1,
+  "sources": [],
+  "notes": [],
+  "accounts": [
+    {
+      "code": "1001",
+      "name": "现金",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1002",
+      "name": "银行卡一",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1003",
+      "name": "银行卡二",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1004",
+      "name": "微信零钱",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1005",
+      "name": "微信零钱通",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1006",
+      "name": "支付宝余额",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1007",
+      "name": "支付宝小荷包",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "1008",
+      "name": "银行卡三",
+      "category": "asset",
+      "cash": true
+    },
+    {
+      "code": "2001",
+      "name": "信用卡",
+      "category": "liability"
+    },
+    {
+      "code": "2002",
+      "name": "美团月付",
+      "category": "liability"
+    },
+    {
+      "code": "3001",
+      "name": "期初净资产",
+      "category": "equity"
+    },
+    {
+      "code": "4001",
+      "name": "工资奖金",
+      "category": "income"
+    },
+    {
+      "code": "4002",
+      "name": "利息及投资收益",
+      "category": "income"
+    },
+    {
+      "code": "4003",
+      "name": "礼金及其他收入",
+      "category": "income"
+    },
+    {
+      "code": "5001",
+      "name": "餐饮",
+      "category": "expense"
+    },
+    {
+      "code": "5002",
+      "name": "交通出行",
+      "category": "expense"
+    },
+    {
+      "code": "5003",
+      "name": "住房与水电",
+      "category": "expense"
+    },
+    {
+      "code": "5004",
+      "name": "日用购物",
+      "category": "expense"
+    },
+    {
+      "code": "5005",
+      "name": "医疗健康",
+      "category": "expense"
+    },
+    {
+      "code": "5006",
+      "name": "教育",
+      "category": "expense"
+    },
+    {
+      "code": "5007",
+      "name": "娱乐与旅游",
+      "category": "expense"
+    },
+    {
+      "code": "5008",
+      "name": "通讯及订阅",
+      "category": "expense"
+    },
+    {
+      "code": "5009",
+      "name": "手续费",
+      "category": "expense"
+    },
+    {
+      "code": "5010",
+      "name": "人情往来",
+      "category": "expense"
+    },
+    {
+      "code": "5099",
+      "name": "其他支出",
+      "category": "expense"
+    }
+  ],
+  "definitions": []
+}

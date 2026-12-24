@@ -1,6 +1,6 @@
 # 会计扩展
 
-`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.21 <0.4.0`）。`openpyxl` 是扩展依赖。
+`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.21 <0.4.0`）。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
 
 ## 安装和启用
 
@@ -16,13 +16,38 @@
 
 在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
 
-授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。结账、反结账、维护科目和报表定义、建账簿及导入通过 REST 操作。
+授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。结账、反结账、维护科目和报表定义，以及 GnuCash 导入通过 REST 操作。
+
+## 个人账单导入
+
+1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 打开附件。若是加密 ZIP，按 [Core 解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)先取得独立文件块。
+2. 通过 `accounting_books({})` 选人民币账簿。需要新账簿时，可操作 `accounting_create_personal_book({"name": "个人账簿"})`。对每份原件执行 `accounting_bill_import({"book": book, "file": file_id})`。接受微信 XLSX、支付宝 CSV、美团 CSV 和建行全部交易明细 XLS，格式按内容识别。校验失败会给出行号或声明值和计算值，整份文件没有写入。
+3. 先导完同一期间的来源。用 `accounting_accounts({"book": book})` 取得科目 ID，将返回的 `unmapped` 字符串作为键传给 `accounting_bill_map({"book": book, "methods": {...}})`。每张银行卡和每个钱包分别映射到对应资产或负债科目。映射在同一账簿内复用，传 `None` 可移除。
+4. 用下例参数调用 `accounting_bill_preview`。规则按顺序取第一条，`overrides` 用账单行 ID 优先覆盖分类。可按日期、账单行 ID 或状态过滤，使用 `offset` 和 `limit` 翻页。检查 `reason`、`inferred`、证据行和分录。未匹配明细可通过 `status: "pending"` 查看。
+5. 用户确认预览后，将同一组参数与响应的 `token` 传给 `accounting_bill_generate`。每页只生成该页已就绪的草稿，并补充已核对的原始资料关系。继续生成时用 `status: "ready"` 从第一页重新预览。只补原始资料时用 `status: "link"`。用 `accounting_post({"book": book, "tx": voucher_id})` 记账。
+6. 用 `read_blocks` 打开凭证及其 `evidence` 账单行。账单行的 `bill_file` 指向文件块。对解压文件用 `expand_entities` 沿 `core.zip.member` 回到 ZIP，再沿入边查看邮件附件。
+
+```python
+args = {
+  "book": 1,
+  "start": "2031-06-01",
+  "end": "2031-06-30",
+  "status": "ready",
+  "rules": [{"title_contains": "地铁", "account": 13}],
+  "overrides": {42: 14},
+  "fee_account": 15,
+}
+accounting_bill_preview(args)
+```
+
+通过 `default_expense` 和 `default_income` 可显式指定剩余交易的默认分类。银行卡流水和支付平台行按日期与金额核对，已核对的美团行补充订单明细。明确的互转按资金账户记账。退款保留独立分录，可按原支出的分类冲减。缺少同卡银行导出时，平台行可先记账。随后导入对应流水，按相同资金分录核对后补资料。混合支付金额无法拆分、候选数量不同或已有凭证的资金分录不一致时，预览保留待处理原因。
 
 ## 账簿和模板
 
 创建账簿时提供 `name`、`entity` 和 `base_currency`，可选 `fiscal_start_month` 及 `template`。省略 `template` 即从空账簿开始。模板里的科目和定义会复制到本账簿，可独立修改。已有账簿通过 `POST /accounting/books/{book}/templates/{template}` 补装缺失的报表定义，可使用 `PUT /accounting/books/{book}/report-definitions/{id}` 更新既有定义及科目映射。
 
 - `general` 按科目类别取数，适合 GnuCash 导入账簿和个人账簿。为收支或对方科目设置 `cash_flow` 后可以完成现金流量分类。
+- `personal-cn` 提供现金、银行卡、零钱、支付宝余额、信用卡、月付和常用收支科目。
 - `small-enterprise-cn` 包含 66 个科目及三张主表定义。资产负债表列示期末和年初余额，利润表、现金流量表月报列示本月与本年累计金额，年报列示本年与上年金额。官方附录也给出部分行业增列及分析填列方法。到期重分类和行业增列项目须按实际账簿配置，附注和其他附表由业务另行编制。报表导出采用扩展的行列布局。科目表见附录第 1–3 页，主表和填列说明见第 68–84 页。[财会〔2011〕17 号通知](https://kjs.mof.gov.cn/zhengcefabu/201111/t20111107_605525.htm) · [准则正文](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852319878.pdf) · [科目和报表附录](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf)
 
 在 `templates/` 增加 JSON 文件即可增加模板。公式仅能对本表前序行做加减。报表定义可按科目类别、编码、前缀、范围匹配，并可拆分往来借方和贷方余额。

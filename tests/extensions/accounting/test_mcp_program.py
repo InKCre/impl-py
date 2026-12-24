@@ -81,7 +81,7 @@ async def exercise(mcp):
   assert (await query(draft, error=True))["line"] == 1
   mcp.grant(write=True)
   guide = await query('help("accounting")')
-  assert "def accounting_post(" in guide and len(guide) < 8300
+  assert "def accounting_post(" in guide and len(guide) < 12000
   assert "The last expression is the script result." in guide
   source = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
   book_line, body = source.split("\n", 1)
