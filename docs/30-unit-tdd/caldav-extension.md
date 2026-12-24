@@ -18,6 +18,8 @@
 
 - 对已存在的单个资源执行 PUT 时，若既没有 If-Match 也没有 If-None-Match，返回 428。客户端应先 GET 并核对远端改动，再用当前强 ETag 提交仍需保留的编辑。使用旧版本或以 If-None-Match: * 重建已有资源，仍返回 412。两种拒绝都不会覆盖已有数据。
 - 单资源 PUT 成功且服务端保存的字节与请求正文一致时返回 ETag。正文经过规范化或沿用既有正文时，客户端可用 GET 取回保存后的正文与 ETag。观测事件仍记录保存后的版本，可用 `put.etag_returned` 核对当次 PUT 响应是否已提供 ETag。[RFC 4791 §5.3.4](https://www.rfc-editor.org/rfc/rfc4791#section-5.3.4)
+- 新建或修改单个 VTODO 时，若无拆分存储的属性，且 UTF-8 请求与校验后正文仅有内容行顺序或折行差异，保留提交的 CRLF 正文。PUT 直接返回强 ETag，便于客户端在回读前再次编辑。无需迁移已有任务。需要修正正文、分离属性或沿用旧版本时，仍以实际保存的字节决定能否返回验证器。
+- [DAVx⁵ 4.5.22-ose](https://github.com/bitfireAT/davx5-ose/blob/v4.5.22-ose/core/src/main/kotlin/at/bitfire/davdroid/sync/SyncManager.kt#L322-L462) 先上传本地修改。已有文件名却缺少 ETag 时，它可能无条件更新，遇到 428 就中断该列表。排查时关联同一资源上次成功 PUT 的 `put.etag_returned`、之后的回读和 `conflict.condition=missing`。已缺版本又有本机编辑时，先保留本机差异再核对远端。改回 412 会让此版本客户端放弃本机编辑。
 - 排查备注丢失时，查看 `caldav.exchange` 中 PUT 的 `conflict.condition`。可区分缺少版本条件（missing）、仅限新建（create）、指定版本（version）、If-Match 通配符（wildcard）及其他形式（other）。小型单任务还会记录 `differing_fields` 和拒绝时的版本。日志不含备注原文，无法据此重建丢失的文字。旧日志缺少 `if_match` 也无法单独证明请求未带条件。
 - 小型单任务的变化类别单独标记创建时间（`creation-time`）、日历制式（`calendar-scale`）和修订序号（`sequence`）。其余未分类属性统一记为 `other`。这些类别均不附带属性的值。
 - 已通过条件检查的 VTODO 若只改变修订时间、生成软件标识或显式声明默认公历，保留已有正文和资源 ETag，不产生 Nextcloud 回写。排序、提醒、日期和未知字段均可能承载用户意图，仍会保存。过期写入和重复创建仍返回 412。

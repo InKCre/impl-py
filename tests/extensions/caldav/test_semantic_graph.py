@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Event
 from uuid import uuid4
 import xml.etree.ElementTree as ET
@@ -349,6 +350,105 @@ def task(uid, parent=None):
   )
 
 
+def test_task_put_versions_allow_immediate_edit_and_protect_peer_completion(dav, nextcloud):
+  path = create_calendar(dav)
+  href = path + "mobile.ics"
+  other = path + "other.ics"
+  mobile = {"User-Agent": "DAVx5/test"}
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  body = task(uuid4().hex).replace(
+    "END:VTODO",
+    "SEQUENCE:0\r\nDESCRIPTION:手机\r\n 备注\r\nDUE;VALUE=DATE:20261224\r\n"
+    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:提醒\r\n"
+    "END:VALARM\r\nEND:VTODO",
+  )
+  try:
+    created = dav.put(href, content=body, headers={**mobile, "If-None-Match": "*"})
+    assert created.status_code == 201
+    assert created.headers.get("etag") == f'"{sha256(body.encode()).hexdigest()}"'
+    # No intervening GET or REPORT. DAVx⁵ has only the PUT response to work with.
+    edited = body.replace("SEQUENCE:0", "SEQUENCE:1").replace("20261224", "20261225")
+    saved = dav.put(
+      href, content=edited, headers={**mobile, "If-Match": created.headers["etag"]}
+    )
+    assert saved.status_code == 204
+    digest = sha256(edited.encode()).hexdigest()
+    assert saved.headers.get("etag") == f'"{digest}"'
+    assert nextcloud.jobs()[0].parameters["content_sha256"] == digest
+    stored = dav.get(href)
+    assert (
+      stored.content == edited.encode() and stored.headers["etag"] == saved.headers["etag"]
+    )
+
+    completed = edited.replace("SEQUENCE:1", "SEQUENCE:2\r\nSTATUS:COMPLETED")
+    peer = dav.put(href, content=completed, headers={"If-Match": saved.headers["etag"]})
+    assert peer.status_code == 204
+    assert dav.put(other, content=task(uuid4().hex)).status_code == 201
+    stale = dav.put(
+      href, content=body, headers={**mobile, "If-Match": saved.headers["etag"]}
+    )
+    assert stale.status_code == 412
+    assert dav.put(href, content=body, headers=mobile).status_code == 428
+    assert dav.get(href).content == completed.encode()
+    # DAVx⁵ lists member versions before fetching the changed bodies.
+    listing = dav.request(
+      "PROPFIND",
+      path,
+      headers={**mobile, "Depth": "1"},
+      content='<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>',
+    )
+    assert listing.status_code == 207
+    versions = {
+      r.findtext("{DAV:}href"): r.findtext(".//{DAV:}getetag")
+      for r in ET.fromstring(listing.content).findall("{DAV:}response")
+    }
+    assert versions[href] == peer.headers["etag"]
+    assert versions[other] == dav.get(other).headers["etag"]
+    report = dav.request(
+      "REPORT",
+      path,
+      headers={**mobile, "Depth": "1"},
+      content=(
+        '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+        "<D:prop><D:getetag/><C:calendar-data/></D:prop>"
+        f"<D:href>{href}</D:href><D:href>{other}</D:href></C:calendar-multiget>"
+      ),
+    )
+    assert report.status_code == 207
+    responses = {
+      r.findtext("{DAV:}href"): r
+      for r in ET.fromstring(report.content).findall("{DAV:}response")
+    }
+    assert set(responses) == {href, other}
+    for name, entry in responses.items():
+      assert entry.findtext(".//{DAV:}getetag") == versions[name]
+    assert responses[href].findtext(
+      ".//{urn:ietf:params:xml:ns:caldav}calendar-data"
+    ) == completed.replace("\r\n", "\n")
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("variant", ["lf", "linked", "sanitized"])
+def test_transformed_task_put_omits_validator(dav, variant):
+  path = create_calendar(dav)
+  href = path + "changed.ics"
+  body = task(uuid4().hex)
+  if variant == "lf":
+    body = body.replace("\r\n", "\n")
+  elif variant == "linked":
+    body = body.replace("SUMMARY:", "URL:https://example.org/\r\nSUMMARY:")
+  else:
+    body = body.replace("SUMMARY:", "SUMMARY:\x01")
+  try:
+    created = dav.put(href, content=body)
+    assert created.status_code == 201
+    assert "etag" not in created.headers and "last-modified" not in created.headers
+    assert dav.get(href).content != body.encode()
+  finally:
+    dav.delete(path)
+
+
 def test_repeat_save_redelivers_task_version_before_rescheduling(dav, nextcloud):
   path = create_calendar(dav)
   href = path + "due.ics"
@@ -524,7 +624,7 @@ def test_task_completion_survives_timestamp_only_resave(dav):
     assert created.status_code == 201
     before = dav.get(href)
     etag = before.headers["etag"]
-    assert "etag" not in created.headers
+    assert created.headers.get("etag") == etag
     token = collection_token(dav, path)
 
     resaved = before.text.replace("20261021T000000Z", "20261021T010000Z")

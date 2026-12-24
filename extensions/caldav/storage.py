@@ -219,14 +219,19 @@ class DAVCollection(storage.BaseCollection):
     if not single_put:
       anyio.from_thread.run(self.graph.get_items, (self.value,), None)
     old = self.value.items.get(href)
-    text = normalize(item.serialize())
-    if old and single_put and item.component_name == "VTODO":
+    task_put = single_put and item.component_name == "VTODO"
+    state = put_state.get() if task_put else None
+    # Legacy descriptions can still be stored as separate graph properties.
+    linked = old and old.block_id is not None and self.graph.properties.get(old.block_id)
+    text = normalize(
+      item.serialize(), submitted_task=state.submitted if state and not linked else None
+    )
+    if old and task_put:
       payload = task_payload(text)
       if payload is not None and payload == task_payload(old.content.text):
         # Radicale has checked If-Match under this transaction's write lock.
         # A transformed PUT cannot return a validator. Even when the task
         # is unchanged, the writer needs its href and ETag on the next sync.
-        state = put_state.get()
         if state is not None and not state.matches_submission(old.content.text):
           anyio.from_thread.run(self.graph.republish_task, old)
         previous = self._item(old)
