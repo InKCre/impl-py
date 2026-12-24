@@ -47,4 +47,5 @@ class FileResolver(
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh
-    return "file"
+    metadata = self._block.file_metadata
+    return (metadata.filename if metadata else None) or "file"

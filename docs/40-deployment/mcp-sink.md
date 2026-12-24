@@ -30,3 +30,19 @@
 ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查看已开放的扩展，再运行 `help("<扩展>")` 查看指南及函数签名。需要修改数据时使用 `run_extension_action`，提交脚本和供用户核对的一句话 `summary`。脚本要么全部生效，要么全部不生效。没有收到结果时，先查询是否已生效，再决定是否重新提交。脚本单次执行，最后一个表达式返回 JSON 值。
 
 脚本可以导出文件并取得[临时下载](downloads.md)链接，MCP 只传递链接。
+
+## 解压 Core 文件块
+
+在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 是 ZIP 文件块 ID。
+
+```json
+{
+  "script": "core_extract_zip({\"file\": 123})",
+  "summary": "解压这份账单附件",
+  "password": "<用户提供的解压密码>"
+}
+```
+
+明文 ZIP 可省略 `password`。密码字段仅供这次解压使用，脚本和摘要中应省略密码。InKCre 不把此字段写入块、任务、应用日志或追踪记录。客户端仍能看到它提交的参数。输出包含文件块 ID 和文件名。重复执行会返回已有的文件块，可沿 `core.zip.member` 回到原 ZIP。
+
+支持存储或 Deflate 压缩的普通 ZIP、ZipCrypto 和 WinZip AES。每份 ZIP 最多 128 个成员，输入和单个文件上限均为 16 MiB，展开后合计上限为 32 MiB。文件名只用来显示。

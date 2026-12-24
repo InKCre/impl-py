@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 
@@ -18,6 +18,7 @@ class ProgramContext:
   graph: GraphUnitOfWork
   publish_download: Callable[[bytes, str, str], Awaitable[str]]
   state: dict[str, Any] = field(default_factory=dict)
+  password: SecretStr | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

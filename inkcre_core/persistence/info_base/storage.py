@@ -60,8 +60,14 @@ class StorageRepository(Repository):
     await self._session.flush()
     return storage
 
-  async def read_blob(self, blob_id: UUID, *, lock: bool = False) -> bytes | None:
+  async def read_blob(
+    self, blob_id: UUID, *, lock: bool = False, max_bytes: int | None = None
+  ) -> bytes | None:
     statement = sqlmodel.select(StorageBlobModel.data).where(StorageBlobModel.id == blob_id)
+    if max_bytes is not None:
+      statement = statement.where(
+        sqlalchemy.func.octet_length(StorageBlobModel.data) <= max_bytes
+      )
     return await self._one_or_none(statement, lock=lock)
 
   async def create_blob(self, content: bytes) -> UUID:
@@ -69,6 +75,12 @@ class StorageRepository(Repository):
     self._session.add(blob)
     await self._session.flush()
     return blob.id
+
+  async def create_blobs(self, contents: Sequence[bytes]) -> tuple[UUID, ...]:
+    blobs = [StorageBlobModel(data=content) for content in contents]
+    self._session.add_all(blobs)
+    await self._session.flush()
+    return tuple(blob.id for blob in blobs)
 
   async def update_blob(self, blob_id: UUID, content: bytes) -> bool:
     result = await self._session.scalars(

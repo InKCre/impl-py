@@ -48,6 +48,7 @@ app = [
     "inkcre-extension-runtime-core-py @ https://github.com/InKCre/ext-reg/releases/download/runtime-core-py-v0.2.0/inkcre_extension_runtime_core_py-0.2.0-py3-none-any.whl",
     "authlib>=1.7.2,<2.0.0",
     "fastapi (>=0.139.2,<0.140.0)",
+    "pyzipper>=0.4,<0.5",
     "packaging (>=25.0,<26.0)",
     "pip (>=25.2,<26.0)",
     "semantic-version (>=2.10.0,<3.0.0)",
@@ -66,6 +67,7 @@ app = [
     "Radicale==3.8.3",
     "vobject<0.10,>=0.9.9",
     "openpyxl>=3.1.5,<4",
+    "xlrd>=2.0.2,<3",
 ]
 
 [dependency-groups]

@@ -3,13 +3,13 @@
 import asyncio
 from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import re
 from typing import Any, NoReturn
 
-from pydantic import JsonValue
+from pydantic import JsonValue, SecretStr
 from pydantic_monty import (
   AsyncFunctionSnapshot,
   MontyCrashedError,
@@ -33,6 +33,7 @@ from inkcre_core.persistence.extension_program.uow import program_transaction
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
 from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
+from .core import CORE_IDENTITY, CORE_PROGRAM
 from .stubs import extension_stub
 
 logger = logging.getLogger(__name__)
@@ -54,9 +55,13 @@ def _grants(
 ) -> Generator[dict[str, Grant], None, None]:
   with ExitStack() as stack:
     grants = {}
+    if CORE_IDENTITY in configured:
+      grants["core"] = Grant(CORE_IDENTITY, CORE_PROGRAM, configured[CORE_IDENTITY])
     for name, running in tuple(EXTENSION_HOST.running.items()):
       short = name.rsplit("/", 1)[-1]
       if name not in configured or running.phase != "active":
+        continue
+      if short == "core" and CORE_IDENTITY in configured:
         continue
       extension = running.extension_class
       program = extension.python_program()
@@ -122,18 +127,25 @@ class Bindings:
     )
     return "\n\n".join(sections)
 
-  def bind(self, function: Function) -> Callable:
+  def bind(self, function: Function, context: ProgramContext) -> Callable:
     async def call(args: object) -> Any:
-      return await function.call(self.context, args)
+      return await function.call(context, args)
 
     return call
 
-  def functions(self) -> dict[str, Callable]:
+  def functions(self, password: SecretStr | None) -> dict[str, Callable]:
     functions: dict[str, Callable] = {"help": self.help}
     for name, grant in self.grants.items():
+      context = (
+        replace(self.context, password=password)
+        if grant.identity == CORE_IDENTITY
+        else self.context
+      )
       for function in grant.program.functions:
         if not function.writes or (self.writable and grant.write):
-          functions[f"{name.replace('-', '_')}_{function.name}"] = self.bind(function)
+          functions[f"{name.replace('-', '_')}_{function.name}"] = self.bind(
+            function, context
+          )
     return functions
 
 
@@ -171,6 +183,7 @@ async def run_extension_program(
   configured: Callable[[], Mapping[str, bool]],
   *,
   writable: bool,
+  password: SecretStr | None = None,
 ) -> JsonValue:
   source = script.encode()
   if len(source) > 32768:
@@ -201,11 +214,15 @@ async def run_extension_program(
                 "permission_denied", "No active extensions are granted this access"
               )
             async with program_transaction(writable=writable) as graph:
-              bindings = Bindings(grants, ProgramContext(graph, publish), writable=writable)
+              bindings = Bindings(
+                grants,
+                ProgramContext(graph, publish),
+                writable=writable,
+              )
               result = await feed(
                 session,
                 script,
-                bindings.functions(),
+                bindings.functions(password if writable else None),
                 on_call_error=lambda error, snapshot: _call_error(source, error, snapshot),
               )
               payload = json.dumps(result, allow_nan=False, ensure_ascii=False)
