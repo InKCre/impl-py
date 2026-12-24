@@ -1,10 +1,11 @@
 import csv
+from dataclasses import dataclass
 from decimal import Decimal
 from io import BytesIO, StringIO
 import re
+from typing import Literal
 
-from fastapi import Response
-
+from .domain import fail
 from .graph import Data
 
 FORMULA = re.compile(r"^\s*[=+\-@]")
@@ -22,9 +23,19 @@ def excel_numeric(value: str) -> bool:
   return len(digits) <= 15 and (not magnitude or EXCEL_MIN <= magnitude <= EXCEL_MAX)
 
 
-def export_report(report: Data, format_: str) -> Data | Response:
-  if format_ == "json":
-    return report
+@dataclass(frozen=True)
+class ExportFile:
+  body: bytes
+  media_type: str
+  name: str
+
+
+def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
+  for item in report["checks"]:
+    if item["key"] == "chained_reversals":
+      # The amounts are known to be wrong, and a CSV file cannot say so.
+      fail("transactions", item["message"], 409, problems=item["problems"])
+  name = f"accounting-report.{format_}"
   definition = report["definition"]
   columns = ["book", "period", "definition", "version", "line", "label", "value"]
   include_balances = definition["kind"] == "trial-balance"
@@ -56,7 +67,6 @@ def export_report(report: Data, format_: str) -> Data | Response:
     ]
     for row in report["rows"]
   ]
-  headers = {"Content-Disposition": f"attachment; filename=accounting-report.{format_}"}
   if format_ == "csv":
     stream = StringIO(newline="")
     writer = csv.writer(stream)
@@ -70,9 +80,7 @@ def export_report(report: Data, format_: str) -> Data | Response:
           for index, value in enumerate(row)
         ]
       )
-    return Response(
-      stream.getvalue().encode("utf-8-sig"), media_type="text/csv", headers=headers
-    )
+    return ExportFile(stream.getvalue().encode("utf-8-sig"), "text/csv", name)
 
   from openpyxl import Workbook  # pyrefly: ignore [missing-import, untyped-import]
   from openpyxl.styles import PatternFill  # pyrefly: ignore [missing-import, untyped-import]
@@ -117,8 +125,8 @@ def export_report(report: Data, format_: str) -> Data | Response:
       notes.append([title, row, col, value])
   stream = BytesIO()
   workbook.save(stream)
-  return Response(
+  return ExportFile(
     stream.getvalue(),
-    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    headers=headers,
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    name,
   )

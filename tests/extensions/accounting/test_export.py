@@ -3,7 +3,6 @@ from io import BytesIO
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from fastapi import Response
 from openpyxl import load_workbook  # pyrefly: ignore [missing-import, untyped-import]
 
 from extensions.accounting.export import export_report
@@ -32,9 +31,8 @@ def sample():
 
 
 def test_xlsx_preserves_exact_fallback_and_uses_numeric_excel_cells():
-  response = export_report(sample(), "xlsx")
-  assert isinstance(response, Response)
-  workbook = load_workbook(BytesIO(bytes(response.body)))
+  file = export_report(sample(), "xlsx")
+  workbook = load_workbook(BytesIO(file.body))
   try:
     cells = list(workbook["报表"].rows)[1]
     assert cells[4].value == "0001" and cells[4].data_type == "s"
@@ -57,9 +55,8 @@ def test_xlsx_preserves_exact_fallback_and_uses_numeric_excel_cells():
 
 
 def test_csv_includes_excel_utf8_bom_and_neutralizes_formulas():
-  response = export_report(sample(), "csv")
-  assert isinstance(response, Response)
-  raw = bytes(response.body)
+  file = export_report(sample(), "csv")
+  raw = file.body
   assert raw.startswith(b"\xef\xbb\xbf")
   assert "中文账簿,2026-01,trial,1,0001,'=中文公式" in raw.decode("utf-8-sig")
 
@@ -68,9 +65,8 @@ def test_xlsx_numeric_xml_uses_the_exact_decimal_spelling():
   report = sample()
   amount = format(Decimal("7.49544228952945E-288"), "f")
   report["rows"][0]["value"] = amount
-  response = export_report(report, "xlsx")
-  assert isinstance(response, Response)
-  with ZipFile(BytesIO(bytes(response.body))) as archive:
+  file = export_report(report, "xlsx")
+  with ZipFile(BytesIO(file.body)) as archive:
     sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
   cell = sheet.find(".//{*}c[@r='G2']")
   assert cell is not None and cell.get("t") == "n"

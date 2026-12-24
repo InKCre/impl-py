@@ -1,6 +1,6 @@
 # 会计扩展
 
-`inkcre/accounting` 是 Python Peer 的第一方 REST 扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.20 <0.4.0`）。`openpyxl` 是扩展依赖。
+`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.21 <0.4.0`）。`openpyxl` 是扩展依赖。
 
 ## 安装和启用
 
@@ -11,6 +11,12 @@
 3. 请求 `POST /extensions/inkcre/accounting/enable`。状态返回 `running: true` 后，请求 `GET /accounting/templates` 验证。
 
 当前分支提供 wheel 源码和仓库构建检查。开发构建可执行 `pdm run check:extension-wheels`，安装验收使用本地 Registry 夹具。
+
+## 通过 MCP 使用
+
+在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
+
+授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。结账、反结账、维护科目和报表定义、建账簿及导入通过 REST 操作。
 
 ## 账簿和模板
 
@@ -49,13 +55,14 @@ GET  /accounting/imports/gnucash/{id}/source
 | --- | --- |
 | `/books`、`/books/{book}` | 创建、列出、读取及修改设置 |
 | `/books/{book}/accounts`、`/commodities` | 浏览和维护科目与币种。科目默认树形，`tree=false` 返回平铺列表 |
+| `/books/{book}/parties` | 列出和新建往来单位。同名时返回已有的往来单位 |
 | `/books/{book}/transactions` | 草拟、读取和筛选凭证，`PUT`、`DELETE` 修改或删除草稿 |
-| `…/transactions/{tx}/validation`、`/post`、`/reverse` | 校验、记账和红字冲销。冲销请求包含日期与理由 |
+| `…/transactions/{tx}/validation`、`/post`、`/reverse` | 校验、记账和红字冲销。冲销请求包含日期与理由。冲销凭证不能再次冲销，更正时重新制单 |
 | `…/transactions/{tx}/postings/{posting}/reconciliation` | 追加对账状态和对账日期，保留理由与可选原始资料 |
 | `…/transactions/{tx}/postings/{posting}/cash-flow` | `POST` 追加或更正已记账分录的现金流分类。请求包含 `cash_flow`、`reason` 和可选 `actor`。传 `cash_flow: null` 清除指定分类 |
 | `…/transactions/{tx}/evidence` | 以 `block_id` 关联已有资料，`DELETE /evidence/{block}` 解除关联 |
 | `/books/{book}/settlements` | 指定收款分录、往来分录和金额进行核销，`POST /{id}/revoke` 按理由撤销 |
-| `/books/{book}/periods/{YYYY-MM}` | 读期间状态。`POST /profit-transfer` 生成结转草稿，审核后记账。`POST /close`、`/reopen` 结账或按理由反结账 |
+| `/books/{book}/periods/{YYYY-MM}` | 读期间状态。`closed` 表示该月自身已结账，`accepts_postings` 表示该月能否记账，后续月份结账后也为否。`POST /profit-transfer` 生成结转草稿，审核后记账。`POST /close`、`/reopen` 结账或按理由反结账 |
 | `…/periods/{YYYY-MM}/rebuild-summary` | 从该月已记账凭证重建月度汇总 |
 | `/books/{book}/ledgers/{kind}` | `trial-balance`、`general`、`detail`、`journal`、`open-items`。按需指定 `start`、`end`、`account` 和分页 |
 | `/books/{book}/report-definitions` | 读取、新建及改版 |

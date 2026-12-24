@@ -24,6 +24,7 @@ from .domain import (
   Definition,
   Evidence,
   Input,
+  Party,
   Post,
   Problem,
   Reconciliation,
@@ -32,12 +33,11 @@ from .domain import (
   Transfer,
   Voucher,
   fail,
-  period_bounds,
 )
 from .export import export_report
 from .gnucash_xml import MAX_UPLOAD
 from .graph import Data, Graph, content, resolver, view
-from .monthly import period_documents
+from .records import PeriodStatus, VoucherRecord
 
 api = APIRouter()
 Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200, min_length=1)]
@@ -66,7 +66,7 @@ async def mutate(  # noqa: PLR0913
     async with graph_uow(admit_jobs=admit_jobs) as uow:
       graph = Graph(uow)
       if book is not None:
-        await graph.lock(f"book:{book}")
+        await graph.lock_book(book)
         await graph.block(book, "book")
       if lock is not None:
         await graph.lock(lock)
@@ -145,10 +145,7 @@ async def create_book(body: Book, key: Key = None):
 
 @api.get("/books")
 async def books():
-  async def list_(graph):
-    return [await catalog.get_book(graph, row["id"]) for row in await graph.all("book")]
-
-  return await read(list_)
+  return await read(catalog.list_books)
 
 
 @api.get("/books/{book}")
@@ -191,6 +188,18 @@ async def add_commodity(book: ID, body: Commodity, key: Key = None):
   )
 
 
+@api.get("/books/{book}/parties")
+async def parties(book: ID):
+  return await read(lambda graph: catalog.list_parties(graph, book), book=book)
+
+
+@api.post("/books/{book}/parties")
+async def add_party(book: ID, body: Party, key: Key = None):
+  return await change(
+    lambda graph: catalog.add_party(graph, book, body), book, "parties", key, body
+  )
+
+
 @api.get("/books/{book}/accounts")
 async def account_list(book: ID, tree: bool = True):
   operation = catalog.account_tree if tree else catalog.list_accounts
@@ -225,26 +234,27 @@ async def transactions(  # noqa: PLR0913
   limit: int = Query(100, ge=1, le=1000),
 ):
   async def list_(graph):
-    first, last = date_strings(start, end)
-    docs = await ledger.headers(graph, book, state=state, start=first, end=last)
-    return {"rows": docs[offset : offset + limit], "total": len(docs)}
+    first, last = ledger.date_strings(start, end)
+    return await ledger.search_vouchers(
+      graph, book, state=state, start=first, end=last, offset=offset, limit=limit
+    )
 
   return await read(list_, book=book)
 
 
-@api.post("/books/{book}/transactions")
+@api.post("/books/{book}/transactions", response_model=VoucherRecord)
 async def new_transaction(book: ID, body: Voucher, key: Key = None):
   return await change(
     lambda graph: journal.draft(graph, book, body), book, "transactions", key, body
   )
 
 
-@api.get("/books/{book}/transactions/{tx}")
+@api.get("/books/{book}/transactions/{tx}", response_model=VoucherRecord)
 async def transaction(book: ID, tx: ID):
   return await read(lambda graph: journal.transaction(graph, book, tx), book=book)
 
 
-@api.put("/books/{book}/transactions/{tx}")
+@api.put("/books/{book}/transactions/{tx}", response_model=VoucherRecord)
 async def edit_transaction(book: ID, tx: ID, body: Voucher, key: Key = None):
   return await change(
     lambda graph: journal.draft(graph, book, body, tx),
@@ -274,7 +284,7 @@ async def validation(book: ID, tx: ID):
   return await read(validate, book=book)
 
 
-@api.post("/books/{book}/transactions/{tx}/post")
+@api.post("/books/{book}/transactions/{tx}/post", response_model=VoucherRecord)
 async def post(book: ID, tx: ID, body: Post = Post(), key: Key = None):
   return await change(
     lambda graph: journal.post(graph, book, tx, body.actor),
@@ -285,7 +295,7 @@ async def post(book: ID, tx: ID, body: Post = Post(), key: Key = None):
   )
 
 
-@api.post("/books/{book}/transactions/{tx}/reverse")
+@api.post("/books/{book}/transactions/{tx}/reverse", response_model=VoucherRecord)
 async def reverse(book: ID, tx: ID, body: Reverse, key: Key = None):
   return await change(
     lambda graph: journal.reverse(graph, book, tx, body),
@@ -368,14 +378,9 @@ async def revoke(book: ID, identity: ID, body: Action, key: Key = None):
   )
 
 
-@api.get("/books/{book}/periods/{period}")
+@api.get("/books/{book}/periods/{period}", response_model=PeriodStatus)
 async def period_status(book: ID, period: str):
-  async def lookup(graph):
-    period_bounds(period)
-    periods = await period_documents(graph, book)
-    return journal.period_view(periods.get(period) or journal.new_period(period))
-
-  return await read(lookup, book=book)
+  return await read(lambda graph: journal.period_status(graph, book, period), book=book)
 
 
 @api.post("/books/{book}/periods/{period}/close")
@@ -421,12 +426,6 @@ async def transfer(book: ID, period: str, body: Transfer, key: Key = None):
   )
 
 
-def date_strings(start, end):
-  if start is not None and end is not None and start > end:
-    fail("end", "end date must not precede the start date")
-  return tuple(item.isoformat() if item is not None else None for item in (start, end))
-
-
 @api.get("/books/{book}/ledgers/{kind}")
 async def ledgers(  # noqa: PLR0913
   book: ID,
@@ -439,7 +438,7 @@ async def ledgers(  # noqa: PLR0913
   quantity: bool = False,
 ):
   async def query(graph):
-    first, last = date_strings(start, end)
+    first, last = ledger.date_strings(start, end)
     if kind == "open-items":
       result = await ledger.receivables(graph, book, last)
       result["settlements"] = await settlements.active_settlements(graph, book)
@@ -489,6 +488,20 @@ async def edit_definition(book: ID, identity: ID, body: Definition, key: Key = N
   )
 
 
+def rendered(result: Data | JSONResponse, format_: Format):
+  if format_ == "json" or not isinstance(result, dict):
+    return result
+  try:
+    file = export_report(result, format_)
+  except Problem as error:
+    return failure(error)
+  return Response(
+    file.body,
+    media_type=file.media_type,
+    headers={"Content-Disposition": f"attachment; filename={file.name}"},
+  )
+
+
 @api.get("/books/{book}/reports/{definition}")
 async def report(
   book: ID, definition: ID, period: str, format: Format = "json", trace: bool = False
@@ -496,7 +509,7 @@ async def report(
   result = await read(
     lambda graph: reports.preview(graph, book, definition, period, trace=trace)
   )
-  return export_report(result, format) if isinstance(result, dict) else result
+  return rendered(result, format)
 
 
 @api.post("/books/{book}/reports/{definition}/issue")
@@ -515,7 +528,7 @@ async def issued(book: ID, identity: ID, format: Format = "json"):
     return view(await graph.block(identity, "report", book))
 
   result = await read(fetch, book=book)
-  return export_report(result, format) if isinstance(result, dict) else result
+  return rendered(result, format)
 
 
 async def accepted_import(result: Data | JSONResponse):

@@ -26,7 +26,7 @@ def test_accounting_round_trips(async_runner):
     "income-statement": 8,
     "cash-flow": 8,
     "cash-flow-trace": 8,
-    "issue": 13,
+    "issue": 14,
   }
   assert two.keys() == limits.keys()
   for name, limit in limits.items():
