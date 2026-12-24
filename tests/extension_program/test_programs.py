@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.business import downloads
 from app.business.extension import EXTENSION_HOST
+from app.business.extension_program import runner
 from app.core import CORE
 from inkcre_core.persistence.extension_program import uow
 from inkcre_core.persistence.extension_program.uow import program_transaction
@@ -91,6 +92,9 @@ def test_actions_are_atomic(async_runner, monkeypatch):
       assert (await mcp.action(f"{add(mark)}\n1 / 0", error=True))["line"] == 2
       failed = await mcp.action(f"{add(mark)}\nnotes_add({{'text': 1}})", error=True)
       assert failed["kind"] == "function_error" and "text: " in failed["message"]
+      nested = "v = []\nfor _ in range(80):\n    v = [v]\nv"
+      failed = await mcp.action(f"{add(mark)}\n{nested}", error=True)
+      assert "nested too deeply" in failed["message"]
       assert await saved() == []
 
       await mcp.action(add(mark))
@@ -102,6 +106,10 @@ def test_actions_are_atomic(async_runner, monkeypatch):
         with monkeypatch.context() as patch:
           patch.setattr(uow, "LOCK_TIMEOUT_MS", 100)
           assert (await mcp.action(add(mark), error=True))["kind"] == "busy"
+        with monkeypatch.context() as patch:
+          patch.setattr(runner, "REQUEST_SECONDS", 0.5)
+          failed = await mcp.action(add(mark), error=True)
+        assert failed["message"] == "Program request timed out"
       assert await saved() == [mark]
       await mcp.action(add(mark))
       assert await saved() == [mark, mark]
@@ -115,7 +123,7 @@ def test_actions_are_atomic(async_runner, monkeypatch):
       finally:
         event.remove(engine, "commit", lost)
       assert lost.called
-      assert "check before running it again" in failed["message"]
+      assert failed["kind"] == "outcome_unknown"
 
   async_runner.run(journey())
 

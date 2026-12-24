@@ -38,7 +38,7 @@ from .stubs import extension_stub
 logger = logging.getLogger(__name__)
 SCRIPT_NAME = "extension.py"
 LOCK_FAILURES = {"55P03", "40P01"}  # lock timeout, deadlock
-CHECK_OUTCOME = "; the action may have been saved, so check before running it again"
+MAX_OUTPUT_DEPTH = 64  # MCP serialization fails on deeper values, after the commit.
 
 
 @dataclass(frozen=True)
@@ -159,6 +159,13 @@ def _call_error(
   ) from error
 
 
+def _deeper_than(value: JsonValue, limit: int) -> bool:
+  if not isinstance(value, (dict, list)):
+    return False
+  children = value.values() if isinstance(value, dict) else value
+  return limit == 0 or any(_deeper_than(child, limit - 1) for child in children)
+
+
 async def run_extension_program(
   script: str,
   configured: Callable[[], Mapping[str, bool]],
@@ -178,38 +185,48 @@ async def run_extension_program(
     published.append(token)
     return url
 
-  completed = False
+  completed = saving = False
   try:
-    async with asyncio.timeout(REQUEST_SECONDS):
-      async with (await POOL.get()).checkout(
-        script_name=SCRIPT_NAME, limits=LIMITS
-      ) as session:
-        requested = configured()
-        with _grants(requested, admit=True) as grants:
-          if not requested or (
-            writable and not any(grant.write for grant in grants.values())
-          ):
-            raise ExtensionProgramError(
-              "permission_denied", "No active extensions are granted this access"
-            )
-          async with program_transaction(writable=writable) as graph:
-            bindings = Bindings(grants, ProgramContext(graph, publish), writable=writable)
-            result = await feed(
-              session,
-              script,
-              bindings.functions(),
-              on_call_error=lambda error, snapshot: _call_error(source, error, snapshot),
-            )
-            payload = json.dumps(result, allow_nan=False, ensure_ascii=False)
-            if len(payload.encode()) > MAX_OUTPUT_BYTES:
-              raise limit_error("output_size", "Program output exceeds 256 KiB")
-            value = json.loads(payload)
-          completed = True
-          return value
+    try:
+      async with asyncio.timeout(REQUEST_SECONDS):
+        async with (await POOL.get()).checkout(
+          script_name=SCRIPT_NAME, limits=LIMITS
+        ) as session:
+          requested = configured()
+          with _grants(requested, admit=True) as grants:
+            if not requested or (
+              writable and not any(grant.write for grant in grants.values())
+            ):
+              raise ExtensionProgramError(
+                "permission_denied", "No active extensions are granted this access"
+              )
+            async with program_transaction(writable=writable) as graph:
+              bindings = Bindings(grants, ProgramContext(graph, publish), writable=writable)
+              result = await feed(
+                session,
+                script,
+                bindings.functions(),
+                on_call_error=lambda error, snapshot: _call_error(source, error, snapshot),
+              )
+              payload = json.dumps(result, allow_nan=False, ensure_ascii=False)
+              if len(payload.encode()) > MAX_OUTPUT_BYTES:
+                raise limit_error("output_size", "Program output exceeds 256 KiB")
+              value = json.loads(payload)
+              if _deeper_than(value, MAX_OUTPUT_DEPTH):
+                raise limit_error("output_depth", "Program output is nested too deeply")
+              saving = writable
+            completed = True
+            return value
+    except Exception as error:
+      if not saving:
+        raise
+      logger.error("Extension action outcome is unknown (%s)", type(error).__name__)
+      raise ExtensionProgramError(
+        "outcome_unknown",
+        "The action may have been saved; check before running it again",
+      ) from error
   except TimeoutError as error:
-    raise limit_error(
-      "request_time", "Program request timed out" + (CHECK_OUTCOME if writable else "")
-    ) from error
+    raise limit_error("request_time", "Program request timed out") from error
   except MontyCrashedError as error:
     if error.timed_out:
       raise limit_error("worker_timeout", "Monty worker did not respond in time") from error
@@ -232,9 +249,7 @@ async def run_extension_program(
   except Exception as error:
     logger.error("Extension program failed (%s)", type(error).__name__)
     _raise_if_locked(error)
-    raise ExtensionProgramError(
-      "runtime", "Extension program failed" + (CHECK_OUTCOME if writable else "")
-    ) from error
+    raise ExtensionProgramError("runtime", "Extension program failed") from error
   finally:
     if not completed:
       for token in published:

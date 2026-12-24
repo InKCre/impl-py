@@ -137,8 +137,8 @@ _EXTENSION_TOOLS = {
   ),
   "run_extension_action": (
     "Run Python atomically with write access. Discover functions using query_extensions. "
-    "An error saves nothing unless it says otherwise. After a lost response, check with "
-    "query_extensions before running the script again."
+    "An error saves nothing, except outcome_unknown. Then, or after a lost response, "
+    "check with query_extensions before running the script again."
   ),
 }
 
