@@ -33,7 +33,7 @@ class Downloads:
     self._size = 0
 
   def _prune(self) -> None:
-    now = time.time()
+    now = time.monotonic()
     while self._files:
       token, file = next(iter(self._files.items()))
       if file.expires > now:
@@ -49,7 +49,7 @@ class Downloads:
     if len(self._files) >= _MAX_FILES or self._size + len(body) > _MAX_BYTES:
       raise DownloadError("Export capacity exceeded; try a smaller report or retry later")
     token = token_urlsafe(24)
-    expires = time.time() + DOWNLOAD_TTL_SECONDS
+    expires = time.monotonic() + DOWNLOAD_TTL_SECONDS
     self._files[token] = Download(body, media_type, filename, expires)
     self._size += len(body)
     # Access logs keep the path and omit the query, so the token stays out of them.

@@ -161,16 +161,18 @@ def test_exports_are_served_by_the_peer(async_runner, monkeypatch, capfd):
       mcp.sink.update_config({"pat": mcp.sink.config.pat})
       file = await mcp.browser.get(link)
       assert file.status_code == 200 and file.text == "内容"
-      assert file.headers["content-disposition"] == 'attachment; filename="note.txt"'
+      assert file.headers["content-disposition"] == (
+        "attachment; filename*=utf-8''%E7%AC%94%E8%AE%B0.txt"
+      )
       assert (await mcp.browser.head(link)).status_code == 200
       for changed in (path, link + "a"):
         assert (await mcp.browser.get(changed)).status_code == 404
       access_log = capfd.readouterr().out
       assert "/downloads HTTP/" in access_log and token not in access_log
 
-      expires = downloads.time.time() + downloads.DOWNLOAD_TTL_SECONDS
+      expires = downloads.time.monotonic() + downloads.DOWNLOAD_TTL_SECONDS
       with monkeypatch.context() as patch:
-        patch.setattr(downloads, "time", Mock(time=lambda: expires + 1))
+        patch.setattr(downloads, "time", Mock(monotonic=lambda: expires + 1))
         assert (await mcp.browser.get(link)).status_code == 404
 
       # A script that fails after exporting leaves no file behind.

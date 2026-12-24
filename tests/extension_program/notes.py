@@ -39,7 +39,7 @@ async def reject(context: ProgramContext, note: Note) -> None:
 
 
 async def export(context: ProgramContext, note: Note) -> str:
-  return await context.publish_download(note.text.encode(), "text/plain", "note.txt")
+  return await context.publish_download(note.text.encode(), "text/plain", "笔记.txt")
 
 
 PROGRAM = ExtensionProgram(
