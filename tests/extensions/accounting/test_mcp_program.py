@@ -196,6 +196,7 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
   }
   assert book in {item["id"] for item in await query("accounting_books({})")}
   assert await query(f"accounting_period_status({{**{args!r}, 'period': '2026-12'}})") == {
+    "accepts_postings": True,
     "key": "2026-12",
     "closed": False,
     "start": "2026-12-01",

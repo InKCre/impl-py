@@ -22,12 +22,11 @@ from .domain import (
   fail,
   issue,
   period_for,
-  signed,
 )
 from .gnucash_xml import Parsed, parse
 from .graph import row_id, Data, Graph, batches, content, encoded, resolver
-from .journal import assign_number, new_period, save_period
-from .monthly import SUMMARY, Monthly, closed_through, period_documents
+from .journal import amount_issues, assign_number, new_period, save_period
+from .monthly import SUMMARY, Monthly, accepts_postings, period_documents
 
 
 class ImportOptions(Input):
@@ -137,7 +136,6 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
       cursor = parsed.accounts[cursor]["parent"]
     seen.update(parents)
   rates = {}
-  closed = closed_through(periods)
   for guid, doc in parsed.transactions.items():
     month = period_for(doc["date"])
     by_period[month] += 1
@@ -157,10 +155,16 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
         problems.append(issue("transactions", "posted source GUID has changed", guid=guid))
       continue
     counts["new"] += 1
-    if doc["state"] == "posted" and month <= closed:
+    if doc["state"] == "posted" and not accepts_postings(periods, month):
       problems.append(issue("date", "accounting period is closed", guid=guid, period=month))
-    if doc["state"] == "posted" and len(doc["lines"]) < 2:
-      problems.append(issue("lines", "at least two postings are required", guid=guid))
+    if doc["state"] == "posted":
+      units = [
+        parsed.accounts.get(line["account_guid"], {}).get("unit") for line in doc["lines"]
+      ]
+      problems.extend(
+        {**problem, "guid": guid}
+        for problem in amount_issues(doc["lines"], units, doc["unit"])
+      )
     for index, line in enumerate(doc["lines"], 1):
       split = line["external_guid"]
       if split in posting_ids:
@@ -200,10 +204,6 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
               line=index,
             )
           )
-    if doc["state"] == "posted" and sum(signed(line, "value") for line in doc["lines"]):
-      problems.append(
-        issue("value", "transaction currency debits and credits must balance", guid=guid)
-      )
     if base is not None and doc["unit"] != base and doc["state"] == "posted":
       rate = Fraction(options.rates[guid]) if guid in options.rates else None
       if rate is None or rate <= 0:
@@ -522,7 +522,7 @@ async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
     fail("book_id", "this source is already linked to a different book", 409)
   book = options.book_id or known_book
   if book is not None:
-    await graph.lock(f"book:{book}")
+    await graph.lock_book(book)
   overview, base, existing, applied_rates = await assess(graph, parsed, options)
   if not overview["can_commit"]:
     raise Problem(409, *overview["issues"])

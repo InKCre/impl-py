@@ -15,6 +15,7 @@ from .domain import (
   issue,
   period_bounds,
   period_for,
+  reverses_reversal,
   signed,
 )
 from .graph import (
@@ -32,7 +33,13 @@ from .graph import (
 )
 
 
-from .monthly import SUMMARY, Monthly, closed_through, flows_current, period_documents
+from .monthly import (
+  SUMMARY,
+  Monthly,
+  accepts_postings,
+  flows_current,
+  period_documents,
+)
 
 
 def new_period(key: str) -> Data:
@@ -79,47 +86,14 @@ async def transaction(graph: Graph, book: int, tx: int) -> Data:
   )
 
 
-def check_entry(  # noqa: PLR0913
-  header: Data,
-  lines: list[Data],
-  accounts: dict[int, Data],
-  base_currency: int,
-  currency: int,
-  period: Data,
-) -> list[Data]:
+def amount_issues(lines: list[Data], commodities: list, currency: object) -> list[Data]:
+  """Check amounts stated by the source, before conversion to the base currency."""
   problems = []
   if len(lines) < 2:
     problems.append(issue("lines", "at least two postings are required"))
-  if period["closed"]:
-    problems.append(issue("date", "accounting period is closed", period=period["key"]))
-  foreign = currency != base_currency
-  rate = (
-    Fraction(header["exchange_rate"]) if header.get("exchange_rate") is not None else None
-  )
-  if foreign and (rate is None or rate <= 0):
-    problems.append(issue("exchange_rate", "foreign currency requires a positive rate"))
-  if not foreign and rate not in (None, Fraction(1)):
-    problems.append(issue("exchange_rate", "the base currency rate must be one"))
-  value_total = base_total = Fraction()
-  for position, line in enumerate(lines, 1):
-    account = accounts.get(line["account_id"])
-    if account is None or not account["postable"] or account["inactive"]:
-      problems.append(
-        issue(
-          "account_id", "account must be active and postable in this book", line=position
-        )
-      )
-    elif account["open_items"] and not line["dimensions"].get("party"):
-      problems.append(
-        issue("dimensions.party", "this account requires a party", line=position)
-      )
-    if line.get("quantity") is None:
-      problems.append(
-        issue("quantity", "quantity in the account commodity is required", line=position)
-      )
+  for position, (line, commodity) in enumerate(zip(lines, commodities, strict=True), 1):
     if (
-      account is not None
-      and account["commodity_id"] == currency
+      commodity == currency
       and line.get("quantity") is not None
       and Fraction(line["quantity"]) != Fraction(line["value"])
     ):
@@ -128,7 +102,63 @@ def check_entry(  # noqa: PLR0913
           "quantity", "quantity must equal value when the commodities match", line=position
         )
       )
-    value_total += signed(line, "value")
+  if total := sum((signed(line, "value") for line in lines), Fraction()):
+    problems.append(
+      issue(
+        "value",
+        "transaction currency debits and credits must balance",
+        difference=exact(total),
+      )
+    )
+  return problems
+
+
+def check_entry(  # noqa: PLR0913
+  header: Data,
+  lines: list[Data],
+  accounts: dict[int, Data],
+  base_currency: int,
+  currency: int,
+  period: str,
+  *,
+  period_open: bool,
+) -> list[Data]:
+  problems = amount_issues(
+    lines,
+    [accounts.get(line["account_id"], {}).get("commodity_id") for line in lines],
+    currency,
+  )
+  if not period_open:
+    problems.append(issue("date", "accounting period is closed", period=period))
+  foreign = currency != base_currency
+  rate = (
+    Fraction(header["exchange_rate"]) if header.get("exchange_rate") is not None else None
+  )
+  if foreign and (rate is None or rate <= 0):
+    problems.append(issue("exchange_rate", "foreign currency requires a positive rate"))
+  if not foreign and rate not in (None, Fraction(1)):
+    problems.append(issue("exchange_rate", "the base currency rate must be one"))
+  base_total = Fraction()
+  for position, line in enumerate(lines, 1):
+    account = accounts.get(line["account_id"])
+    if account is None or not account["postable"] or account["inactive"]:
+      problems.append(
+        issue(
+          "account_id", "account must be active and postable in this book", line=position
+        )
+      )
+    elif (
+      account["open_items"]
+      and header["kind"] != "reversal"  # Imported history may have no party to repeat.
+      and not line["dimensions"].get("party")
+    ):
+      problems.append(
+        issue("dimensions.party", "this account requires a party", line=position)
+      )
+    if line.get("quantity") is None:
+      problems.append(
+        issue("quantity", "quantity in the account commodity is required", line=position)
+      )
     if line.get("base_value") is None:
       problems.append(
         issue("base_value", "base currency amount is required", line=position)
@@ -152,14 +182,6 @@ def check_entry(  # noqa: PLR0913
             difference=exact(Fraction(line["base_value"]) - expected),
           )
         )
-  if value_total:
-    problems.append(
-      issue(
-        "value",
-        "transaction currency debits and credits must balance",
-        difference=exact(value_total),
-      )
-    )
   if base_total:
     problems.append(
       issue(
@@ -340,7 +362,8 @@ async def check_voucher(
     context.accounts,
     context.settings["base_currency_id"],
     doc["currency_id"],
-    {**period, "closed": key <= closed_through(context.periods)},
+    key,
+    period_open=accepts_postings(context.periods, key),
   )
   if doc["kind"] == "profit_transfer" and not issues:
     expected = await transfer_lines(
@@ -402,6 +425,8 @@ async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
   original = await read_voucher(graph, node)
   if original["state"] != "posted":
     fail("transaction", "only posted vouchers can be reversed", 409)
+  if original["kind"] == "reversal":
+    fail("transaction", "a reversal cannot be reversed; enter a new voucher instead", 409)
   for identity, candidate in context.nodes.items():
     if candidate.block.resolver == resolver("transaction") and tx in candidate.targets(
       "reverses"
@@ -566,7 +591,7 @@ async def profit_transfer(graph: Graph, book: int, key: str, body: Transfer) -> 
   account = content(require_node(context.nodes, body.account_id, "account", book).block)
   if account["category"] != "equity" or not account["postable"] or account["inactive"]:
     fail("account_id", "profit transfer requires an active postable equity account")
-  if key <= closed_through(context.periods):
+  if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
   amounts = await transfer_lines(graph, context, key, body.account_id)
   if not amounts:
@@ -652,17 +677,29 @@ async def change_period(
       "at": datetime.now(UTC).isoformat(),
     }
   )
-  return period_view(await save_period(graph, book, period))
+  periods[key] = await save_period(graph, book, period)
+  return period_view(periods, key)
 
 
-def period_view(period: Data) -> Data:
-  return {key: value for key, value in period.items() if key != SUMMARY}
+def period_view(periods: dict[str, Data], key: str) -> Data:
+  period = periods.get(key) or new_period(key)
+  return {
+    **{field: value for field, value in period.items() if field != SUMMARY},
+    "accepts_postings": accepts_postings(periods, key),
+  }
 
 
 async def period_status(graph: Graph, book: int, period: str) -> Data:
   period_bounds(period)
   periods = await period_documents(graph, book)
-  return period_view(periods.get(period) or new_period(period))
+  return period_view(periods, period)
+
+
+async def original_kind(graph: Graph, tx: int) -> str:
+  """Follow a chain of reversals to the voucher that states the business purpose."""
+  while links := await graph.outgoing((tx,), "reverses"):
+    tx = links[0].to_
+  return content(await graph.block(tx, "transaction"))["kind"]
 
 
 async def rebuild_summary(graph: Graph, book: int, key: str) -> Data:
@@ -673,6 +710,9 @@ async def rebuild_summary(graph: Graph, book: int, key: str) -> Data:
   cash = {account["id"] for account in await list_accounts(graph, book) if account["cash"]}
   summary = Monthly({})
   docs = await headers(graph, book, start=period["start"], end=period["end"])
+  for doc in filter(reverses_reversal, docs):
+    doc["original_kind"] = await original_kind(graph, doc["id"])
+    await graph.write(await graph.block(doc["id"], "transaction"), voucher_header(doc))
   async for doc, lines, _ in entries(graph, docs, dimensions=False):
     summary.add(doc, lines, cash)
   period[SUMMARY] = summary.dump()

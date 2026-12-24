@@ -1,0 +1,386 @@
+"""Rules that must agree wherever vouchers are posted, imported, summarized or traced."""
+
+from fractions import Fraction
+from typing import Any, cast
+from uuid import uuid4
+
+from fastapi import FastAPI
+import httpx
+from pydantic import ValidationError
+import pytest
+
+from extensions.accounting import catalog, gnucash
+from extensions.accounting.api import api
+from extensions.accounting.domain import Book, Commodity, Definition
+from extensions.accounting.gnucash_xml import Parsed
+from extensions.accounting.graph import Graph, content
+from extensions.accounting.program import PROGRAM
+from app.business.extension_program.contract import ProgramContext
+from inkcre_core.persistence.info_base.uow import graph_uow
+
+
+class Rest:
+  def __init__(self, client, book, accounts):
+    self.client, self.root, self.book = client, f"/books/{book}", book
+    self.accounts = accounts
+
+  async def __call__(self, method, path, body=None, *, status=200, **params):
+    response = await self.client.request(
+      method, self.root + path, json=body, params=params or None
+    )
+    assert response.status_code == status, response.text
+    return response.json()
+
+  def entry(self, day, debit, credit, value, **fields):
+    lines = [
+      {"account_id": self.accounts[name], "side": side, "value": value}
+      for name, side in ((debit, "debit"), (credit, "credit"))
+    ]
+    return {"date": day, "lines": lines, **fields}
+
+  async def post(self, *entry, party=None):
+    body = self.entry(*entry)
+    if party:
+      body["lines"][0]["dimensions"] = {"party": party}
+    draft = await self("POST", "/transactions", body)
+    return await self("POST", f"/transactions/{draft['id']}/post", {})
+
+  async def reverse(self, tx, *, status=200):
+    body = {"date": "2026-12-31", "reason": "更正"}
+    return await self("POST", f"/transactions/{tx}/reverse", body, status=status)
+
+  async def define(self, kind, rows):
+    body = {"key": uuid4().hex, "name": "自定义", "kind": kind, "rows": rows}
+    return (await self("POST", "/report-definitions", body))["id"]
+
+
+def scenario(run):
+  async def execute():
+    application = FastAPI()
+    application.include_router(api)
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      form = Book(name="规则", entity="规则", base_currency=Commodity(code="CNY"))
+      book = (await catalog.create_book(graph, form))["id"]
+      accounts = {}
+      for code, category, extra in (
+        ("cash", "asset", {"cash": True}),
+        ("receivable", "asset", {"open_items": True}),
+        ("income", "income", {}),
+        ("expense", "expense", {}),
+        ("retained", "equity", {}),
+      ):
+        body = {"code": code, "name": code, "category": category, **extra}
+        accounts[code] = (
+          await catalog.add_account(graph, book, catalog.Account.model_validate(body))
+        )["id"]
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=application), base_url="http://accounting.test"
+    ) as client:
+      await run(Rest(client, book, accounts))
+
+  return execute()
+
+
+async def period_profit(rest):
+  definition = await rest.define(
+    "income-statement",
+    [{"key": "p", "label": "利润", "rules": [{"categories": ["income", "expense"]}]}],
+  )
+  return definition, await rest("GET", f"/reports/{definition}", period="2026", trace=True)
+
+
+@pytest.mark.database
+def test_a_reversal_is_corrected_by_a_new_voucher(async_runner):
+  async def run(rest):
+    await rest.post("2026-12-01", "cash", "income", "120")
+    transfer = await rest(
+      "POST", "/periods/2026-12/profit-transfer", {"account_id": rest.accounts["retained"]}
+    )
+    await rest("POST", f"/transactions/{transfer['id']}/post", {})
+    reversal = await rest.reverse(transfer["id"])
+    problem = await rest.reverse(reversal["id"], status=409)
+    assert "new voucher" in problem["issues"][0]["message"]
+    _, report = await period_profit(rest)
+    assert report["reconciliation"]["profit"] == "120"
+    assert report["can_issue"]
+
+  async_runner.run(scenario(run))
+
+
+@pytest.mark.database
+def test_rebuilding_repairs_a_chain_recorded_before_the_rule(async_runner):
+  async def run(rest):
+    await rest.post("2026-12-01", "cash", "income", "120")
+    transfer = await rest(
+      "POST", "/periods/2026-12/profit-transfer", {"account_id": rest.accounts["retained"]}
+    )
+    await rest("POST", f"/transactions/{transfer['id']}/post", {})
+    reversal = await rest.reverse(transfer["id"])
+    # Before the rule, reversing the reversal recorded its kind instead of its purpose.
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      block = await graph.block(reversal["id"], "transaction")
+      original = content(block)
+      await graph.write(block, {**original, "kind": "normal"})
+    chained = await rest.reverse(reversal["id"])
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      await graph.write(await graph.block(reversal["id"], "transaction"), original)
+      block = await graph.block(chained["id"], "transaction")
+      await graph.write(block, {**content(block), "original_kind": "reversal"})
+    definition, report = await period_profit(rest)
+    failed = [item for item in report["checks"] if item["key"] == "chained_reversals"]
+    assert failed[0]["problems"] == [chained["id"]]
+    await rest("POST", f"/reports/{definition}/issue", status=409, period="2026")
+    await rest("POST", "/periods/2026-12/rebuild-summary")
+    definition, report = await period_profit(rest)
+    assert report["reconciliation"]["profit"] == "120"
+    await rest("POST", f"/reports/{definition}/issue", period="2026")
+
+  async_runner.run(scenario(run))
+
+
+@pytest.mark.database
+def test_period_status_agrees_with_posting(async_runner):
+  async def run(rest):
+    action = {"reason": "月结"}
+    draft = await rest(
+      "POST", "/transactions", rest.entry("2026-11-05", "cash", "income", "1")
+    )
+    await rest("DELETE", f"/transactions/{draft['id']}")
+    closed = await rest("POST", "/periods/2026-12/close", action)
+    assert closed["closed"] and not closed["accepts_postings"]
+    november = await rest("GET", "/periods/2026-11")
+    assert not november["closed"] and not november["accepts_postings"]
+    draft = await rest(
+      "POST", "/transactions", rest.entry("2026-11-05", "cash", "income", "1")
+    )
+    await rest("POST", f"/transactions/{draft['id']}/post", {}, status=422)
+    assert (await rest("GET", "/periods/2027-01"))["accepts_postings"]
+    reopened = await rest("POST", "/periods/2026-12/reopen", action)
+    assert reopened["accepts_postings"]
+    assert (await rest("GET", "/periods/2026-11"))["accepts_postings"]
+    await rest("POST", f"/transactions/{draft['id']}/post", {})
+
+  async_runner.run(scenario(run))
+
+
+@pytest.mark.database
+def test_traces_add_up_to_every_report_row(async_runner):
+  async def run(rest):
+    async with graph_uow() as uow:
+      party = {"party": (await catalog.add_party(Graph(uow), rest.book, PARTY))["id"]}
+    await rest.post("2026-11-05", "cash", "income", "70")
+    await rest.post("2026-12-05", "cash", "income", "120")
+    await rest.post("2026-12-06", "expense", "cash", "30")
+    await rest.post("2026-12-07", "receivable", "income", "15", **party)
+    transfer = await rest(
+      "POST", "/periods/2026-11/profit-transfer", {"account_id": rest.accounts["retained"]}
+    )
+    await rest("POST", f"/transactions/{transfer['id']}/post", {})
+    metrics = {
+      "balance-sheet": (
+        "opening",
+        "closing",
+        "debit",
+        "credit",
+        "party_debit",
+        "party_credit",
+      ),
+      "income-statement": ("closing", "debit", "credit"),
+    }
+    for kind, names in metrics.items():
+      rows: list[dict[str, Any]] = [
+        {
+          "key": f"{category}-{metric}",
+          "label": metric,
+          "rules": [{"categories": [category], "metric": metric, "sign": -1}],
+        }
+        for category in ("asset", "income", "expense", "equity")
+        for metric in names
+      ]
+      rows.append({"key": "sum", "label": "合计", "terms": {row["key"]: 1 for row in rows}})
+      definition = await rest.define(kind, rows)
+      report = await rest("GET", f"/reports/{definition}", period="2026-12", trace=True)
+      for row in report["rows"]:
+        traced = sum(Fraction(item["amount"]) for item in report["trace"][row["key"]])
+        assert traced == Fraction(row["value"]), (kind, row["key"])
+      values = {row["key"]: row["value"] for row in report["rows"]}
+      assert values["income-closing"] == "135"
+      assert values["asset-debit"] == "-135"
+    # A definition saved before the rule is reported, not silently misread.
+    body = {"key": uuid4().hex, "name": "旧", "kind": "income-statement"}
+    rule = {"categories": ["income"], "metric": "opening"}
+    rows = [{"key": "old", "label": "旧", "rules": [rule]}]
+    await rest("POST", "/report-definitions", {**body, "rows": rows}, status=422)
+    definition = await rest.define(
+      "income-statement", [{**rows[0], "rules": [{"categories": ["income"]}]}]
+    )
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      block = await graph.block(definition, "report_definition")
+      saved = content(block)
+      saved["rows"][0]["rules"][0]["metric"] = "opening"
+      await graph.write(block, saved)
+    problem = await rest("GET", f"/reports/{definition}", status=422, period="2026-12")
+    assert problem["issues"][0]["row"] == "old"
+
+  async_runner.run(scenario(run))
+
+
+PARTY = catalog.Party(name="客户")
+
+
+@pytest.mark.database
+def test_rest_and_program_share_incomplete_foreign_drafts(async_runner):
+  async def run(rest):
+    async with graph_uow() as uow:
+      dollar = await catalog.add_commodity(Graph(uow), rest.book, Commodity(code="USD"))
+
+    async def program(name, **args):
+      function = next(item for item in PROGRAM.functions if item.name == name)
+      async with graph_uow() as uow:
+        context = ProgramContext(uow, cast(Any, None))
+        return await function.call(context, {"book": rest.book, **args})
+
+    entry = rest.entry("2026-12-05", "cash", "income", "10", currency_id=dollar["id"])
+    ours = await rest("POST", "/transactions", entry)
+    theirs = await program("create_draft", voucher=entry)
+    for tx in (ours["id"], theirs["id"]):
+      seen = await rest("GET", f"/transactions/{tx}")
+      assert seen == await program("voucher", tx=tx)
+      assert {line["quantity"] for line in seen["lines"]} == {None}
+      await rest("POST", f"/transactions/{tx}/post", {}, status=422)
+      for line in entry["lines"]:
+        line.update(quantity="72", base_value="72")
+      complete = {**entry, "exchange_rate": "7.2"}
+      if tx == ours["id"]:
+        await program("edit_draft", tx=tx, voucher=complete)
+        posted = await rest("POST", f"/transactions/{tx}/post", {})
+      else:
+        await rest("PUT", f"/transactions/{tx}", complete)
+        posted = await program("post", tx=tx)
+      assert posted["state"] == "posted" and posted["lines"][0]["base_value"] == "72"
+
+  async_runner.run(scenario(run))
+
+
+def imported(quantity, state="posted"):
+  unit = ("CURRENCY", "CNY")
+  account = {
+    "postable": True,
+    "cash": False,
+    "inactive": False,
+    "cash_flow": None,
+    "source_code": "",
+    "parent": "",
+    "unit": unit,
+    "scu": 100,
+    "lots": [],
+  }
+  line = {
+    "memo": "",
+    "cash_flow": None,
+    "reconcile_state": "n",
+    "lot": "",
+    "reconcile_date": None,
+    "slots": {},
+  }
+  return Parsed(
+    guid=uuid4().hex,
+    commodities={unit: 100},
+    accounts={
+      "a": {
+        **account,
+        "guid": "a",
+        "name": "应收",
+        "kind": "RECEIVABLE",
+        "category": "asset",
+        "open_items": True,
+      },
+      "i": {
+        **account,
+        "guid": "i",
+        "name": "收入",
+        "kind": "INCOME",
+        "category": "income",
+        "open_items": False,
+      },
+    },
+    transactions={
+      "t": {
+        "guid": "t",
+        "memo": "",
+        "date": "2026-12-05",
+        "original_number": "",
+        "unit": unit,
+        "kind": "normal",
+        "state": state,
+        "void_reason": None,
+        "slots": {},
+        "lines": [
+          {
+            **line,
+            "external_guid": "1",
+            "account_guid": "a",
+            "side": "debit",
+            "value": "10000",
+            "quantity": quantity,
+          },
+          {
+            **line,
+            "external_guid": "2",
+            "account_guid": "i",
+            "side": "credit",
+            "value": "10000",
+            "quantity": "10000",
+          },
+        ],
+      }
+    },
+  )
+
+
+@pytest.mark.database
+def test_imports_use_the_same_amount_rules_and_stay_reversible(async_runner):
+  async def run(rest):
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      options = gnucash.ImportOptions(base_currency="CNY")
+      overview, *_ = await gnucash.assess(graph, imported("9999"), options)
+      assert not overview["can_commit"]
+      problem = next(item for item in overview["issues"] if item["field"] == "quantity")
+      assert (problem["guid"], problem["line"]) == ("t", 1)
+      voided, *_ = await gnucash.assess(graph, imported("9999", "void"), options)
+      assert voided["can_commit"]
+
+      parsed = imported("10000")
+      overview, _, existing, rates = await gnucash.assess(graph, parsed, options)
+      assert overview["can_commit"], overview["issues"]
+      units = await gnucash.import_commodities(graph, rest.book, parsed)
+      base = (await catalog.get_book(graph, rest.book))["base_currency_id"]
+      accounts = await gnucash.import_accounts(graph, rest.book, parsed, units, base)
+      await gnucash.import_transactions(
+        graph, rest.book, parsed, existing, rates, units, accounts, {}, None
+      )
+    # GnuCash does not require a party on receivables, and history cannot gain one.
+    [voucher] = (await rest("GET", "/transactions"))["rows"]
+    await rest.reverse(voucher["id"])
+
+  async_runner.run(scenario(run))
+
+
+def test_income_statements_reject_balances():
+  row = {
+    "key": "r",
+    "label": "r",
+    "rules": [{"categories": ["income"], "metric": "party_debit"}],
+  }
+  with pytest.raises(ValidationError, match="r: party_debit is not available"):
+    Definition.model_validate(
+      {"key": "d", "name": "d", "kind": "income-statement", "rows": [row]}
+    )
+  Definition.model_validate(
+    {"key": "d", "name": "d", "kind": "balance-sheet", "rows": [row]}
+  )

@@ -1,4 +1,5 @@
 from calendar import monthrange
+from collections.abc import Iterable
 from datetime import date
 from fractions import Fraction
 import re
@@ -48,6 +49,8 @@ Category = Literal["asset", "liability", "equity", "income", "expense", "cost"]
 Side = Literal["debit", "credit"]
 Metric = Literal["opening", "closing", "debit", "credit", "party_debit", "party_credit"]
 ReportKind = Literal["balance-sheet", "income-statement", "cash-flow", "trial-balance"]
+# An income statement reports the period's activity, so balances have no meaning there.
+INCOME_METRICS = frozenset({"closing", "debit", "credit"})
 PERIOD = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
 
 
@@ -246,6 +249,10 @@ class Definition(Input):
           "line keys must be unique and formula terms must refer to earlier lines"
         )
       known.add(row.key)
+    for problem in metric_issues(
+      self.kind, ((row.key, rule.metric) for row in self.rows for rule in row.rules)
+    ):
+      raise ValueError(f"{problem['row']}: {problem['message']}")
     if set(self.totals.values()) - known:
       raise ValueError("totals must identify existing report rows")
     if self.kind != "trial-balance" and not self.rows:
@@ -268,6 +275,31 @@ def issue(field: str, message: str, *, line: int | None = None, **details) -> di
 
 def fail(field: str, message: str, status: int = 422, **details) -> Never:
   raise Problem(status, issue(field, message, **details))
+
+
+def metric_issues(kind: str, metrics: Iterable[tuple[str, str]]) -> list[dict]:
+  if kind != "income-statement":
+    return []
+  return [
+    issue("metric", f"{metric} is not available in an income statement", row=row)
+    for row, metric in metrics
+    if metric not in INCOME_METRICS
+  ]
+
+
+def is_transfer(doc: dict) -> bool:
+  """Whether a voucher transfers profit or reverses such a transfer."""
+  return "profit_transfer" in (doc.get("kind"), doc.get("original_kind"))
+
+
+def reverses_reversal(doc: dict) -> bool:
+  """Whether this is an old chained reversal, whose business meaning was not recorded."""
+  return doc.get("original_kind") == "reversal"
+
+
+def is_effective(doc: dict, *, reversed_: bool) -> bool:
+  """Whether postings stand on their own, rather than cancelling or being cancelled."""
+  return doc["state"] == "posted" and doc["kind"] != "reversal" and not reversed_
 
 
 def exact(value: Fraction) -> str:

@@ -3,7 +3,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from fractions import Fraction
 
-from .domain import Action, Settlement, exact, fail, signed
+from .domain import Action, Settlement, exact, fail, is_effective, signed
 from .graph import Data, Graph, Node, batches, content, require_node, resolver, row_id, view
 
 
@@ -56,7 +56,7 @@ async def pending_items(graph: Graph, book: int, *, offset: int, limit: int) -> 
     for link in await graph.outgoing(batch, "reverses")
   }
   effective = [
-    doc for doc in docs if doc["kind"] != "reversal" and doc["id"] not in reversed_ids
+    doc for doc in docs if is_effective(doc, reversed_=doc["id"] in reversed_ids)
   ]
   applied = applied_amounts(await active_settlements(graph, book))
   rows: list[Data] = []
@@ -120,7 +120,7 @@ async def settlement_postings(
       fail("posting_id", "posting has no unique voucher", 409, id=identity)
     tx = row_id(matches[0].block)
     doc = content(require_node(context, tx, "transaction", book).block)
-    if doc["state"] != "posted" or doc["kind"] == "reversal" or tx in reversed_ids:
+    if not is_effective(doc, reversed_=tx in reversed_ids):
       fail(
         "posting_id", "posting must belong to an effective posted voucher", 409, id=identity
       )

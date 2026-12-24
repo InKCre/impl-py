@@ -6,8 +6,7 @@ from datetime import date
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
-from starlette.responses import Response
+from pydantic import Field, TypeAdapter
 
 from app.business.extension_program.contract import (
   ExtensionProgram,
@@ -30,6 +29,22 @@ from .domain import (
 )
 from .export import export_report
 from .graph import Graph
+from .records import (
+  AccountRecord,
+  BookRecord,
+  DeletedDraft,
+  DetailPage,
+  Download,
+  NamedRecord,
+  PendingPage,
+  PeriodStatus,
+  Report,
+  ReportDefinition,
+  SettlementRecord,
+  TrialBalance,
+  VoucherRecord,
+  Vouchers,
+)
 
 
 class BookKey(Input):
@@ -114,149 +129,6 @@ class RevokeSettlement(BookKey):
   body: Action
 
 
-class Record(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
-  id: int
-
-
-class NamedRecord(Record):
-  name: str
-
-
-class BookRecord(NamedRecord):
-  entity: str
-  base_currency_id: int
-
-
-class AccountRecord(NamedRecord):
-  code: str
-  category: str
-  postable: bool
-  inactive: bool
-  parent_id: int | None
-
-
-class BalanceValues(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
-  opening: str
-  debit: str
-  credit: str
-  closing: str
-
-
-class BalanceRecord(AccountRecord, BalanceValues):
-  pass
-
-
-class TrialBalance(BaseModel):
-  rows: list[BalanceRecord]
-  total: BalanceValues
-
-
-class VoucherHeader(Record):
-  date: str
-  memo: str
-  state: Literal["draft", "posted", "void"]
-  series: str
-  number: int | None
-
-
-class Posting(Record):
-  account_id: int
-  side: Literal["debit", "credit"]
-  value: str
-  quantity: str
-  base_value: str
-
-
-class VoucherRecord(VoucherHeader):
-  currency_id: int
-  reverses_id: int | None
-  lines: list[Posting]
-
-
-class Vouchers(BaseModel):
-  rows: list[VoucherHeader]
-  total: int
-
-
-class ReportDefinition(NamedRecord):
-  key: str
-  kind: str
-  version: int
-
-
-class ReportLine(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
-  key: str
-  label: str
-  value: str
-
-
-class ReportCheck(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
-  key: str
-  ok: bool
-  difference: str
-
-
-class Report(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
-  definition: ReportDefinition
-  period: str
-  rows: list[ReportLine]
-  checks: list[ReportCheck]
-  can_issue: bool
-
-
-class PeriodStatus(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
-  key: str
-  closed: bool
-
-
-class DetailRow(BaseModel):
-  transaction: VoucherHeader
-  posting: Posting
-  evidence: list[int]
-  running_balance: str
-
-
-class DetailPage(BaseModel):
-  rows: list[DetailRow]
-  next_offset: int | None
-
-
-class PendingItem(Record):
-  transaction_id: int
-  account_id: int
-  party_id: int
-  remaining: str
-
-
-class PendingPage(BaseModel):
-  rows: list[PendingItem]
-  next_offset: int | None
-
-
-class SettlementRecord(Record):
-  amount: str
-
-
-class DeletedDraft(Record):
-  deleted: bool
-
-
-class Download(BaseModel):
-  url: str
-
-
 class AccountingCall:
   def __init__(self, context: ProgramContext) -> None:
     self.context = context
@@ -266,7 +138,7 @@ class AccountingCall:
 
   async def prepare_book(self, book: int, *, writes: bool) -> None:
     if writes and book not in self.locked:
-      await self.graph.lock(f"book:{book}")
+      await self.graph.lock_book(book)
       self.locked.add(book)
     if book not in self.books:
       await self.graph.block(book, "book")
@@ -375,7 +247,11 @@ async def report(call: AccountingCall, args: ReportQuery):
   )
 
 
-@expose(PeriodKey, PeriodStatus, "Period: YYYY-MM.")
+@expose(
+  PeriodKey,
+  PeriodStatus,
+  "Period: YYYY-MM. Closing a month also stops postings to earlier months.",
+)
 async def period_status(call: AccountingCall, args: PeriodKey):
   return await journal.period_status(call.graph, args.book, args.period)
 
@@ -390,15 +266,8 @@ async def open_items(call: AccountingCall, args: PendingQuery):
 @expose(ExportQuery, Download, "Download link valid for 15 minutes.")
 async def export(call: AccountingCall, args: ExportQuery):
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
-  response = await asyncio.to_thread(export_report, report, args.format)
-  assert isinstance(response, Response) and isinstance(response.body, bytes)
-  return {
-    "url": await call.context.publish_download(
-      response.body,
-      response.media_type or "application/octet-stream",
-      f"accounting-report.{args.format}",
-    )
-  }
+  file = await asyncio.to_thread(export_report, report, args.format)
+  return {"url": await call.context.publish_download(file.body, file.media_type, file.name)}
 
 
 @expose(

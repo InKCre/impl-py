@@ -12,7 +12,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 )
 
 from .catalog import list_accounts, load_book
-from .domain import exact, fail, signed
+from .domain import exact, fail, is_transfer, signed
 from .graph import Data, Graph, batches, edge, resolver, view
 from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
@@ -24,6 +24,17 @@ class Balance:
   credit: Fraction = Fraction()
   income_debit: Fraction = Fraction()
   income_credit: Fraction = Fraction()
+
+  def add(self, side: str, value: Fraction, *, opening: bool, transfer: bool) -> None:
+    """Classify activity as opening or current, and as earned or merely transferred."""
+    if opening:
+      self.opening += value if side == "debit" else -value
+    elif side == "debit":
+      self.debit += value
+      self.income_debit += Fraction() if transfer else value
+    else:
+      self.credit += value
+      self.income_credit += Fraction() if transfer else value
 
   @property
   def income_movement(self) -> Fraction:
@@ -132,21 +143,19 @@ async def balances(  # noqa: PLR0913
     account, side, *metadata = row.key
     total = row.total
     assert isinstance(account, int) and total is not None
-    target = result[account]
+    opening = False
     if start is not None:
       posting_day, *metadata = metadata
       assert isinstance(posting_day, str)
-      if posting_day < start:
-        target.opening += total if side == "debit" else -total
-        continue
-    if side == "debit":
-      target.debit += total
-      if amount == "base_value" and "profit_transfer" not in metadata:
-        target.income_debit += total
-    else:
-      target.credit += total
-      if amount == "base_value" and "profit_transfer" not in metadata:
-        target.income_credit += total
+      opening = posting_day < start
+    result[account].add(
+      str(side),
+      total,
+      opening=opening,
+      # Earnings exist only in the base currency.
+      transfer=amount != "base_value"
+      or is_transfer(dict(zip(("kind", "original_kind"), metadata, strict=True))),
+    )
   return result
 
 
