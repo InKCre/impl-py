@@ -501,7 +501,11 @@ class DAVGraph:
     existing = (
       self.properties.get(resource.block_id, ()) if resource.block_id is not None else ()
     )
-    return extract(resource.content.text, linked_descriptions=(p.field for p in existing))
+    return extract(
+      resource.content.text,
+      linked_descriptions=(p.field for p in existing),
+      preserve_inline=True,
+    )
 
   async def _save_collections(self) -> None:
     memberships = set()
