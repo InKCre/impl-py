@@ -43,6 +43,6 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 }
 ```
 
-明文 ZIP 可省略 `password`。密码字段仅供这次解压使用，脚本和摘要中应省略密码。InKCre 不把此字段写入块、任务、应用日志或追踪记录。客户端仍能看到它提交的参数。输出包含文件块 ID 和文件名。重复执行会返回已有的文件块，可沿 `core.zip.member` 回到原 ZIP。
+明文 ZIP 可省略 `password`。密码字段仅供这次解压使用，脚本和摘要中应省略密码。InKCre 不把此字段写入块、任务、应用日志或追踪记录。客户端仍能看到它提交的参数。响应的 `files` 包含文件块 ID 和文件名。使用前检查 `complete`。解压件被删除时，响应标出不完整和已知的缺件数。重新提供密码可补齐缺件，保留现有文件块。沿 `core.zip.member` 可回到原 ZIP。
 
 支持存储或 Deflate 压缩的普通 ZIP、ZipCrypto 和 WinZip AES。每份 ZIP 最多 128 个成员，输入和单个文件上限均为 16 MiB，展开后合计上限为 32 MiB。文件名只用来显示。

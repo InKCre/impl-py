@@ -1,6 +1,7 @@
 """Core file actions exposed by a Sink's explicit inkcre/core grant."""
 
 import asyncio
+from collections import defaultdict
 from typing import Annotated, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -19,6 +20,8 @@ from inkcre_core.schemas.info_base.relation import RelationCreateForm
 from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
 
 CORE_IDENTITY = "inkcre/core"
+ZIP_MANIFEST = "core.zip.manifest:"
+ZIP_POSITION = "core.zip.position:"
 
 
 class UnzipInput(BaseModel):
@@ -37,7 +40,14 @@ def _result(block: BlockModel) -> FileResult:
   return {"id": block.id, "filename": (metadata.filename if metadata else None) or "file"}
 
 
-async def extract_zip(context: ProgramContext, args: UnzipInput) -> list[FileResult]:
+class ZipResult(TypedDict):
+  files: list[FileResult]
+  complete: bool
+  missing: int | None
+  reason: str
+
+
+async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   graph = context.graph
   await graph.blocks.acquire_transaction_lock(f"{ZIP_MEMBER}:{args.file}")
   archive = await graph.blocks.get(args.file)
@@ -46,22 +56,97 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> list[FileRes
   existing = await graph.blocks.get_incoming_blocks(
     args.file, ZIP_MEMBER, resolvers=(FILE_RESOLVER,)
   )
-  if existing:
-    return [_result(row) for row in existing]
+  found = {_result(block)["id"]: block for block in existing}
+  manifests = await graph.relations.get_outgoing_many(
+    (args.file,), content_prefix=ZIP_MANIFEST
+  )
+  expected = int(manifests[0].content.removeprefix(ZIP_MANIFEST)) if manifests else None
+  positions_index = {
+    int(link.content.removeprefix(ZIP_POSITION)): link.to_
+    for link in await graph.relations.get_outgoing_many(
+      (args.file,), content_prefix=ZIP_POSITION
+    )
+  }
+  positions = {
+    index: found[identity]
+    for index, identity in positions_index.items()
+    if identity in found
+  }
+  if expected is not None and len(positions) == expected:
+    return ZipResult(
+      files=[_result(positions[i]) for i in range(expected)],
+      complete=True,
+      missing=0,
+      reason="",
+    )
   try:
     raw = await read_file(graph, archive)
     secret = context.password
     password = secret.get_secret_value().encode("utf-8") if secret is not None else None
     members = await asyncio.to_thread(unzip, raw, password)
   except FileError as error:
+    if existing or expected is not None:
+      return ZipResult(
+        files=[_result(block) for block in existing],
+        complete=False,
+        missing=None if expected is None else expected - len(positions),
+        reason=str(error),
+      )
     raise FunctionError(str(error)) from None
 
-  blocks = await store_members(graph, members)
-  result = [_result(block) for block in blocks]
-  await graph.relations.create_many(
-    RelationCreateForm(from_=row["id"], to_=args.file, content=ZIP_MEMBER) for row in result
+  links = []
+  if expected is None:
+    links.append(
+      RelationCreateForm(
+        from_=args.file, to_=args.file, content=f"{ZIP_MANIFEST}{len(members)}"
+      )
+    )
+    legacy = defaultdict(list)
+    for block in existing:
+      try:
+        legacy[_result(block)["filename"], await read_file(graph, block)].append(block)
+      except FileError:
+        continue
+    for index, member in enumerate(members):
+      saved = legacy[member.name, member.data]
+      if saved:
+        block = saved.pop()
+        positions[index] = block
+        links.append(
+          RelationCreateForm(
+            from_=args.file, to_=_result(block)["id"], content=f"{ZIP_POSITION}{index}"
+          )
+        )
+
+  lost_edges = {
+    identity: index for index, identity in positions_index.items() if index not in positions
+  }
+  for block in await graph.blocks.get_many(tuple(lost_edges)):
+    if block.resolver == FILE_RESOLVER:
+      identity = _result(block)["id"]
+      positions[lost_edges[identity]] = block
+      links.append(RelationCreateForm(from_=identity, to_=args.file, content=ZIP_MEMBER))
+
+  missing = [
+    (index, member) for index, member in enumerate(members) if index not in positions
+  ]
+  blocks = await store_members(graph, [member for _, member in missing])
+  for (index, _), block in zip(missing, blocks, strict=True):
+    positions[index] = block
+    identity = _result(block)["id"]
+    links.extend(
+      (
+        RelationCreateForm(from_=identity, to_=args.file, content=ZIP_MEMBER),
+        RelationCreateForm(from_=args.file, to_=identity, content=f"{ZIP_POSITION}{index}"),
+      )
+    )
+  await graph.relations.create_many(links)
+  return ZipResult(
+    files=[_result(positions[i]) for i in range(len(members))],
+    complete=True,
+    missing=0,
+    reason="",
   )
-  return result
 
 
 CORE_PROGRAM = ExtensionProgram(
@@ -72,7 +157,7 @@ CORE_PROGRAM = ExtensionProgram(
       "extract_zip",
       "Extract a ZIP to Core file Blocks",
       UnzipInput,
-      TypeAdapter(list[FileResult]),
+      TypeAdapter(ZipResult),
       extract_zip,
       writes=True,
     ),
@@ -80,6 +165,7 @@ CORE_PROGRAM = ExtensionProgram(
   write_guide=(
     'In run_extension_action use script core_extract_zip({"file": 123}). '
     "Set the tool-level password field for encrypted ZIPs. Keep it out of the "
-    "script and summary. A repeated call returns the existing files."
+    "script and summary. Check complete before using files. "
+    "If incomplete, retry with the password."
   ),
 )
