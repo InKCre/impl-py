@@ -21,6 +21,7 @@ from pydantic_monty import (
 from sqlalchemy.exc import DBAPIError
 
 from app.business.extension import EXTENSION_HOST
+from app.http import get_public_http_base_url
 from inkcre_core.business.python_program import (
   LIMITS,
   MAX_OUTPUT_BYTES,
@@ -173,12 +174,11 @@ def _call_error(
   ) from error
 
 
-async def run_extension_program(  # noqa: PLR0913
+async def run_extension_program(
   script: str,
   configured: Callable[[], Mapping[str, bool]],
   sink_id: int,
   downloads: Downloads,
-  origin: str | None,
   *,
   idempotency_key: str | None = None,
 ) -> JsonValue:
@@ -188,10 +188,11 @@ async def run_extension_program(  # noqa: PLR0913
   writable = idempotency_key is not None
   published: list[str] = []
 
-  def publish(body: bytes, media_type: str, filename: str) -> str:
-    if origin is None:
-      raise FunctionError("Set MCP_PUBLIC_BASE_URL to the public address of this Peer")
-    key, url = downloads.publish(origin, body, media_type, filename)
+  async def publish(body: bytes, media_type: str, filename: str) -> str:
+    base_url = await get_public_http_base_url()
+    if base_url is None:
+      raise FunctionError("Set Public HTTP URL in this Peer's config to export files")
+    key, url = downloads.publish(base_url, body, media_type, filename)
     published.append(key)
     return url
 
@@ -235,7 +236,7 @@ async def run_extension_program(  # noqa: PLR0913
                   )
                 return receipt.value
             bindings = Bindings(
-              grants, ProgramContext(transaction.graph, origin, publish), writable=writable
+              grants, ProgramContext(transaction.graph, publish), writable=writable
             )
             result = await feed(
               session,

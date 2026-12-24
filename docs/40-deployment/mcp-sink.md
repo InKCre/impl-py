@@ -21,6 +21,6 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 ### 公网下载
 
-将 Core 进程的 `MCP_PUBLIC_BASE_URL` 设为公网 HTTPS 基地址，例如 `https://inkcre.example.com`。隧道或反向代理需要让浏览器访问同一 Peer 的 `/sinks/{id}/extension-download`，并保留原始查询串。代理访问日志应省略查询串。Core 的公网地址来自该部署配置。
+下载链接使用当前 Peer 配置中的 `http_public_base_url`（Public HTTP URL），与其他需要对外地址的功能共用。隧道或反向代理需要让浏览器访问同一 Peer 的 `/sinks/{id}/extension-download`，并保留原始查询串。代理访问日志应省略查询串。
 
 导出链接默认 15 分钟内有效，无需登录。文件保存在生成它的 Sink 实例中，部署多副本时将下载路由到同一实例。重启 Peer 或停用 Sink 后，重新运行导出以取得新链接。

@@ -3,7 +3,6 @@ import uuid
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.business.extension_program.downloads import validate_public_base
 from inkcre_core.database_contract.constants import JWT_MINIMUM_SECRET_BYTES
 from inkcre_core.libs.obsrv.setting import ObsrvSetting
 
@@ -26,13 +25,6 @@ class Settings(BaseSettings):
 
   host: str = Field(default="0.0.0.0", description="Server host address")
   port: int = Field(default=8000, description="Server port")
-
-  mcp_public_base_url: str | None = None
-
-  @field_validator("mcp_public_base_url")
-  @classmethod
-  def validate_mcp_public_base(cls, value: str | None) -> str | None:
-    return validate_public_base(value)
 
   database_url: str = Field(
     ...,

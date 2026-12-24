@@ -43,6 +43,8 @@ from inkcre_core.schemas.deployment_config import (
   INTERNAL_CONFIG_PREFIX,
   DeploymentConfigModel,
 )
+from inkcre_core.business.peer import PeerManager
+from inkcre_core.schemas.peer import CorePeerConfig
 from inkcre_core.schemas.sink import SinkModel
 from tests.database import TestSession
 
@@ -305,9 +307,10 @@ async def exercise(client, browser, sink, rest, public, monkeypatch, capfd):  # 
     "kind"
   ] == "balance-sheet"
   xlsx = f"accounting_export({{**{report!r}, 'format': 'xlsx'}})"
-  monkeypatch.setattr(settings, "mcp_public_base_url", None)
-  assert "MCP_PUBLIC_BASE_URL" in (await query(xlsx, error=True))["message"]
-  monkeypatch.setattr(settings, "mcp_public_base_url", public)
+  peer_config = AsyncMock(return_value=CorePeerConfig())
+  monkeypatch.setattr(PeerManager, "get_current_config_async", peer_config)
+  assert "Public HTTP URL" in (await query(xlsx, error=True))["message"]
+  peer_config.return_value = CorePeerConfig(http_public_base_url=public)
   link = (await query(xlsx))["url"]
   assert link.startswith(public + "/")
   file = await browser.get(link)

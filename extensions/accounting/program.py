@@ -389,12 +389,11 @@ async def open_items(call: AccountingCall, args: PendingQuery):
 
 @expose(ExportQuery, Download, "Download link valid for 15 minutes.")
 async def export(call: AccountingCall, args: ExportQuery):
-  call.context.require_download_origin()
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
   response = await asyncio.to_thread(export_report, report, args.format)
   assert isinstance(response, Response) and isinstance(response.body, bytes)
   return {
-    "url": call.context.publish_download(
+    "url": await call.context.publish_download(
       response.body,
       response.media_type or "application/octet-stream",
       f"accounting-report.{args.format}",

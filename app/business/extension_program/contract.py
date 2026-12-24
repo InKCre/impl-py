@@ -16,13 +16,8 @@ class FunctionError(ValueError):
 @dataclass
 class ProgramContext:
   graph: GraphUnitOfWork
-  download_origin: str | None
-  publish_download: Callable[[bytes, str, str], str]
+  publish_download: Callable[[bytes, str, str], Awaitable[str]]
   state: dict[str, Any] = field(default_factory=dict)
-
-  def require_download_origin(self) -> None:
-    if self.download_origin is None:
-      raise FunctionError("Set MCP_PUBLIC_BASE_URL to the public address of this Peer")
 
 
 @dataclass(frozen=True)

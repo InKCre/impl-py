@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import hmac
 from secrets import token_urlsafe
 import time
-from urllib.parse import urlsplit
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -15,22 +14,6 @@ from .contract import FunctionError
 DOWNLOAD_TTL_SECONDS = 15 * 60
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_FILES = 128
-
-
-def validate_public_base(value: str | None) -> str | None:
-  if not value:
-    return None
-  url = urlsplit(value)
-  if (
-    url.scheme not in ("https", "http")
-    or not url.hostname
-    or url.username is not None
-    or "?" in value
-    or "#" in value
-    or any(char.isspace() for char in value)
-  ):
-    raise ValueError("MCP_PUBLIC_BASE_URL must be an absolute HTTP(S) base URL")
-  return value.rstrip("/")
 
 
 @dataclass(frozen=True)

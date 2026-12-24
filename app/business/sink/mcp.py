@@ -591,7 +591,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           self._extension_grants,
           typing.cast(int, self.model.id),
           self._downloads,
-          settings.mcp_public_base_url,
           idempotency_key=request.idempotency_key
           if isinstance(request, ExtensionAction)
           else None,
