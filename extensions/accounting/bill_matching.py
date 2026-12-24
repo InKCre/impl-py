@@ -8,7 +8,7 @@ from decimal import Decimal
 from .bill_formats import BillRow, CARD, ZERO
 
 BANK_ACCOUNT_TRANSFERS = {"转账支取", "转账存入", "跨行转出"}
-BANK_TRANSFERS = BANK_ACCOUNT_TRANSFERS | {"基金赎回", "支付机构提现", "还款"}
+BANK_TRANSFERS = BANK_ACCOUNT_TRANSFERS | {"基金赎回", "支付机构提现", "还款", "充值"}
 
 
 @dataclass(frozen=True)
@@ -169,7 +169,12 @@ def _bank_match(
   )
 
 
-def manual_match(row: BillRow, bank: BillRow, methods: dict[str, int]) -> bool:
+def manual_match(
+  row: BillRow,
+  bank: BillRow,
+  methods: dict[str, int],
+  funding: int | None = None,
+) -> bool:
   if row.source == "ccb" and bank.source == "ccb":
     return (
       not ignored(row)
@@ -180,22 +185,24 @@ def manual_match(row: BillRow, bank: BillRow, methods: dict[str, int]) -> bool:
       and (not row.bank_peer.strip("*") or _peer_matches(row.bank_peer, bank.bank_account))
       and (not bank.bank_peer.strip("*") or _peer_matches(bank.bank_peer, row.bank_account))
     )
+  source = {"微信支付": "wechat", "支付宝支付": "alipay"}.get(row.method, row.source)
   if (
-    row.source not in {"wechat", "alipay"}
+    row.source not in {"wechat", "alipay", "meituan"}
     or bank.source != "ccb"
     or ignored(row)
     or ignored(bank)
-    or row.mixed
     or (row.day != bank.day and not _redemption(row, bank))
-    or flow(row) != flow(bank)
+    or (not (flow(row) <= flow(bank) < ZERO) if row.mixed else flow(row) != flow(bank))
     or (
-      _channel(bank) not in {"", row.source}
+      _channel(bank) not in {"", source}
       and not (_channel(bank) == "other" and _redemption(row, bank))
     )
   ):
     return False
   if not row.method and row.transfer:
     return True
+  if row.source == "meituan" and source != row.source:
+    return funding is not None and funding == methods.get(bank.method)
   card = CARD.fullmatch(row.method)
   return bool(
     card
@@ -213,21 +220,30 @@ def _allocate(
   candidates: dict[int, list[Item]], items: list[Item], used: set[int]
 ) -> list[tuple[Item, Item, bool]]:
   """Assign identical candidate sets only when the counts agree."""
-  groups: defaultdict[tuple[int, ...], list[Item]] = defaultdict(list)
+  groups: defaultdict[int, list[Item]] = defaultdict(list)
   right = {}
+  signatures = {}
+  populations = {}
   for item in items:
-    choices = sorted(
-      (x for x in candidates.get(item.id, []) if x.id not in used), key=lambda x: x.order
-    )
-    if choices:
-      groups[tuple(x.id for x in choices)].append(item)
-      right.update((x.id, x) for x in choices)
+    choices = candidates.get(item.id)
+    if not choices:
+      continue
+    key = id(choices)
+    if key not in signatures:
+      available = sorted((x for x in choices if x.id not in used), key=lambda x: x.order)
+      signature = tuple(x.id for x in available)
+      signatures[key] = populations.setdefault(signature, len(populations))
+      right.update((x.id, x) for x in available)
+    groups[signatures[key]].append(item)
+  populated = {
+    signature: groups[index] for signature, index in populations.items() if signature
+  }
   owners: defaultdict[int, int] = defaultdict(int)
-  for choices in groups:
+  for choices in populated:
     for identity in choices:
       owners[identity] += 1
   pairs = []
-  for choices, left in groups.items():
+  for choices, left in populated.items():
     if len(choices) == len(left) and all(owners[identity] == 1 for identity in choices):
       pairs.extend(
         (item, right[identity], len(left) > 1)
@@ -244,7 +260,7 @@ def _seconds(first: BillRow, second: BillRow) -> float:
 
 
 def _combined(
-  providers: list[Item], index: dict, methods: dict[str, int], used: set[int]
+  providers: list[Item], index: dict, methods: dict[str, int], used: set[int], together
 ) -> tuple[list[Group], set[int]]:
   windows: defaultdict[tuple[str, str], list[Item]] = defaultdict(list)
   for item in providers:
@@ -261,20 +277,30 @@ def _combined(
           break
         parts = [*parts, other]
         total = sum((flow(part.row) for part in parts), ZERO)
-        for bank in index.get((item.row.day, total), []):
-          if bank.id not in used and _bank_match(item.row, bank.row, methods):
-            options.append((parts, bank))
-            for candidate in [*parts, bank]:
-              uses[candidate.id] += 1
+        banks = [
+          bank
+          for bank in index.get((item.row.day, total), [])
+          if bank.id not in used
+          and _bank_match(item.row, bank.row, methods)
+          and all(together(part, bank) for part in parts)
+        ]
+        if banks:
+          options.append((parts, banks))
+          for candidate in [*parts, *banks]:
+            uses[candidate.id] += 1
   return [
-    Group(parts, [bank], inferred={"合并扣款"} | _bank_inference(bank))
-    for parts, bank in options
-    if all(uses[item.id] == 1 for item in [*parts, bank])
+    Group(parts, banks, inferred={"合并扣款"} | _bank_inference(banks[0]))
+    for parts, banks in options
+    if len(banks) == 1 and all(uses[item.id] == 1 for item in [*parts, *banks])
   ], set(uses)
 
 
 def _merchants(
-  groups: list[Group], merchants: list[Item], methods: dict[str, int]
+  groups: list[Group],
+  merchants: list[Item],
+  methods: dict[str, int],
+  together,
+  independent: set[int],
 ) -> list[Group]:
   by_source: defaultdict[tuple[str, Decimal], list[Item]] = defaultdict(list)
   owners = {}
@@ -282,6 +308,10 @@ def _merchants(
     for item in group.primary:
       owners[item.id] = group
       by_source[item.row.source, flow(item.row)].append(item)
+    if len(group.primary) == 1 and group.primary[0].row.source != "ccb":
+      for bank in group.bank:
+        owners[bank.id] = group
+        by_source["ccb", flow(bank.row)].append(bank)
   candidates = {}
   for detail in merchants:
     row = detail.row
@@ -289,7 +319,8 @@ def _merchants(
     candidates[detail.id] = [
       item
       for item in by_source[source, flow(row)]
-      if (
+      if together(detail, item)
+      and (
         item.row.day == row.day
         and _bank_match(row, item.row, methods, merchant_direct=True)
         if source == "ccb"
@@ -300,7 +331,9 @@ def _merchants(
   attached = set()
   for detail, primary, inferred in _allocate(candidates, merchants, set()):
     group = owners[primary.id]
-    group.details.append((primary, detail))
+    group.details.append(
+      (primary if primary in group.primary else group.primary[0], detail)
+    )
     if group.unclear_transfer and primary.row.kind == "还款" and detail.row.transfer:
       group.pending = ""
       group.unclear_transfer = False
@@ -310,7 +343,7 @@ def _merchants(
       group.inferred.add("美团同额多候选")
     attached.add(detail.id)
   return [
-    Group([item], pending="美团明细缺少唯一的资金流水")
+    Group([item], pending="" if item.id in independent else "美团明细缺少唯一的资金流水")
     for item in merchants
     if item.id not in attached
   ]
@@ -363,6 +396,7 @@ def bank_counterparts(
   saved_card = f"建设银行储蓄卡({tail})"
   if (
     not peers
+    and "*" in row.bank_peer
     and len(row.bank_peer) >= 5
     and tail.isdigit()
     and row.bank_peer.replace("*", "").isdigit()
@@ -377,11 +411,9 @@ def _bank_standalone(
   bank: Item,
   peers: set[str],
   conflicts: set[int],
-  platform_coverage: tuple[tuple[str, str, str], ...],
-  independent: set[int],
 ) -> Group:
   row = bank.row
-  if bank.id in conflicts and (peers or row.kind in BANK_TRANSFERS):
+  if bank.id in conflicts and (peers or row.kind in BANK_ACCOUNT_TRANSFERS):
     return Group([bank], pending="自有账户互转的另一侧不唯一，请用 matches 指定对方流水")
   if len(peers) == 1:
     return Group([bank], counterpart=next(iter(peers)))
@@ -392,25 +424,11 @@ def _bank_standalone(
       pending="转账对方未唯一确定，请用 transfer_accounts 指定资金科目，"
       "或用 overrides 指定对外收支科目",
     )
-  if bank.id in independent:
-    return Group([bank])
   if bank.id in conflicts:
     return Group(
       [bank],
-      pending="银行流水有未确定的候选，请用 matches 指定对应行，"
-      "或用 independent 确认为独立交易",
+      pending="银行流水有未确定的候选，请用 matches 指定对应行，或逐对确认 separate_from",
     )
-  channel = _channel(row)
-  if channel in {"wechat", "alipay", "meituan"} or (
-    not channel and row.kind in {"消费", "充值", "消费退货", "支付机构提现", "还款"}
-  ):
-    if not any(
-      (not channel or channel == source) and start <= row.day <= end
-      for source, start, end in platform_coverage
-    ):
-      return Group(
-        [bank], pending="尚未导入当日平台明细，请先导入，或用 independent 确认为独立交易"
-      )
   return Group([bank])
 
 
@@ -419,10 +437,9 @@ def reconcile(  # noqa: PLR0913
   methods: dict[str, int],
   coverage: list[tuple[str, str, str]],
   *,
-  frozen: tuple[list[Item], ...] = (),
   matches: dict[int, int] | None = None,
   independent: set[int] | None = None,
-  platform_coverage: tuple[tuple[str, str, str], ...] = (),
+  separate: set[frozenset[int]] | None = None,
   omitted: set[int] | None = None,
 ) -> list[Group]:
   items = sorted(items, key=lambda item: item.order)
@@ -430,23 +447,14 @@ def reconcile(  # noqa: PLR0913
   groups = []
   fixed = set()
   omitted = omitted or set()
-  for owned in frozen:
-    owned = sorted(owned, key=lambda item: item.order)
-    platforms = [item for item in owned if item.row.source in {"wechat", "alipay"}]
-    bank_rows = [item for item in owned if item.row.source == "ccb"]
-    primary = platforms or bank_rows[:1] or owned[:1]
-    details = [
-      (primary[0], item) for item in owned if item not in primary and item not in bank_rows
-    ]
-    reasons = (
-      set().union(*(_bank_inference(bank) for bank in bank_rows)) if platforms else set()
-    )
-    if len(platforms) > 1 and bank_rows:
-      reasons.add("合并扣款")
-    groups.append(
-      Group(primary, bank_rows if platforms else bank_rows[1:], details, reasons)
-    )
-    fixed.update(item.id for item in owned)
+  distinct: defaultdict[int, set[int]] = defaultdict(set)
+  for first, second in separate or ():
+    distinct[first].add(second)
+    distinct[second].add(first)
+
+  def together(left: Item, right: Item) -> bool:
+    return right.id not in distinct.get(left.id, ())
+
   by_id = {item.id: item for item in items}
   for bank_id, provider_id in (matches or {}).items():
     bank, provider = by_id[bank_id], by_id[provider_id]
@@ -482,7 +490,6 @@ def reconcile(  # noqa: PLR0913
       item
       for item in banks
       if item.id not in used
-      and item.id not in independent
       and not counterparts[item.id]
       and item.row.kind not in BANK_ACCOUNT_TRANSFERS
     ]
@@ -506,21 +513,28 @@ def reconcile(  # noqa: PLR0913
       ),
     ]
 
-  candidates = {
-    item.id: [
-      bank
-      for bank in same_funds(item)
-      if item.id not in independent
-      and not item.row.mixed
-      and _bank_match(item.row, bank.row, methods)
-    ]
-    for item in providers
-  }
+  candidates = {}
+  explicit = {}
+  choice_cache = {}
+  for item in providers:
+    row = item.row
+    key = (row.day, flow(row), row.source, row.kind, row.method, row.transfer)
+    if key not in choice_cache:
+      choices = [bank for bank in same_funds(item) if _bank_match(row, bank.row, methods)]
+      choice_cache[key] = (
+        choices,
+        [bank for bank in choices if _channel(bank.row) == row.source],
+      )
+    choices, preferred = choice_cache[key]
+    if row.mixed:
+      choices, preferred = [], []
+    elif item.id in distinct:
+      choices = [bank for bank in choices if together(item, bank)]
+      preferred = [bank for bank in preferred if together(item, bank)]
+    if not row.method and len({bank.row.bank_account for bank in choices}) > 1:
+      choices, preferred = [], []
+    candidates[item.id], explicit[item.id] = choices, preferred
   # Explicit channels take precedence over masked bank memos.
-  explicit = {
-    item.id: [bank for bank in candidates[item.id] if _channel(bank.row) == item.row.source]
-    for item in providers
-  }
   pairs = _allocate(explicit, providers, used)
   linked = {item.id for item, _, _ in pairs}
   pairs += _allocate(
@@ -530,6 +544,8 @@ def reconcile(  # noqa: PLR0913
     reasons = _bank_inference(bank)
     if inferred:
       reasons.add("同日同额多候选")
+    if not item.row.method and item.row.transfer:
+      reasons.add("钱包充值付款账户由银行流水推断")
     if item.row.day != bank.row.day:
       reasons.add("零钱通赎回跨日到账")
     groups.append(Group([item], [bank], inferred=reasons))
@@ -539,13 +555,13 @@ def reconcile(  # noqa: PLR0913
       item
       for item in providers
       if item.id not in linked
-      and item.id not in independent
       and not item.row.mixed
       and not any(b.id not in used for b in candidates[item.id])
     ],
     bank_index,
     methods,
     used,
+    together,
   )
   for group in combined:
     used.add(group.bank[0].id)
@@ -566,27 +582,37 @@ def reconcile(  # noqa: PLR0913
         for bank in bank_index[first.day, total]
         if bank.id not in used and _could_be_banked(first, bank.row, methods)
       )
-  # Include frozen owners: a later extra bank row still needs a decision if it
-  # could represent money already recorded by a platform voucher.
+  uncertain = {}
   for item in items:
     row = item.row
     if (
       row.source not in {"wechat", "alipay"}
       or ignored(row)
       or item.id in linked
-      or item.id in omitted
+      or item.id in fixed
     ):
       continue
-    possible = [
-      bank
-      for bank in (banks_by_day[row.day] if row.mixed else same_funds(item))
-      if bank.id not in used
-      and _could_be_banked(row, bank.row, methods)
-      and (not row.mixed or ZERO < -flow(bank.row) <= -flow(row))
-    ]
-    conflicts.update(bank.id for bank in possible)
-    if item.id in fixed:
-      continue
+    key = (
+      row.day,
+      flow(row),
+      row.source,
+      row.kind,
+      row.method,
+      row.transfer,
+      row.mixed,
+      item.id if item.id in distinct else None,
+    )
+    if key not in uncertain:
+      possible = {
+        bank.id
+        for bank in (banks_by_day[row.day] if row.mixed else same_funds(item))
+        if bank.id not in used
+        and together(item, bank)
+        and _could_be_banked(row, bank.row, methods)
+        and (not row.mixed or ZERO < -flow(bank.row) <= -flow(row))
+      }
+      conflicts.update(possible)
+      uncertain[key] = bool(possible)
     card = CARD.fullmatch(row.method)
     covered = (
       card
@@ -598,16 +624,13 @@ def reconcile(  # noqa: PLR0913
     )
     pending = ""
     if row.mixed:
-      pending = (
-        "混合支付缺少各账户实扣金额，请用 accounting_create_draft "
-        "按实扣拆分并将平台和银行行 ID 填入 evidence"
-      )
+      pending = "混合支付缺少各账户实扣金额，请用 matches 指定实际银行扣款行"
     elif row.transfer and not row.method:
       pending = (
         "钱包转账缺少明确用途的银行流水，请用 matches 指定，"
         "或确认独立交易后用 funding_accounts 指定实际资金来源"
       )
-    elif item.id not in independent and (covered or possible or item.id in conflicts):
+    elif uncertain[key] or item.id in conflicts or (covered and item.id not in independent):
       pending = "平台行没有可确定的银行流水，请用 matches 指定对应行"
     elif row.direction in {"/", "不计收支"} and not (
       row.transfer or row.status in {"退款成功", "赔付成功"}
@@ -623,36 +646,29 @@ def reconcile(  # noqa: PLR0913
         for other in transfer_index[bank.row.day, -flow(bank.row)]
       ):
         conflicts.add(bank.id)
-      groups.append(
-        _bank_standalone(
-          bank, counterparts[bank.id], conflicts, platform_coverage, independent
-        )
-      )
+      groups.append(_bank_standalone(bank, counterparts[bank.id], conflicts))
   groups.extend(
     Group([item])
     for item in items
     if item.id not in fixed
     and item.row.source == "meituan"
-    and (item.row.method == "美团月付" or item.id in independent)
+    and item.row.method == "美团月付"
     and not ignored(item.row)
   )
   groups.extend(
     _merchants(
-      [
-        group
-        for group in groups
-        if all(item.id not in independent for item in group.primary)
-      ],
+      groups,
       [
         item
         for item in items
         if item.id not in fixed
         and item.row.source == "meituan"
         and item.row.method != "美团月付"
-        and item.id not in independent
         and not ignored(item.row)
       ],
       methods,
+      together,
+      independent,
     )
   )
   groups.extend(

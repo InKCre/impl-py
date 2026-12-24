@@ -11,7 +11,7 @@ import pytest
 from pyzipper import AESZipFile, WZ_AES
 
 from extensions.accounting.bill_formats import BillError, parse_statement
-from extensions.accounting.bill_matching import Item, reconcile
+from extensions.accounting.bill_matching import Item, flow, reconcile
 from inkcre_core.business.info_base.files import store_file
 from inkcre_core.persistence.info_base.uow import graph_uow
 from tests.extension_program.harness import ACTION, serve_extension
@@ -86,18 +86,18 @@ def test_bank_balance_chain_and_alipay_partial_refund():
   assert refund.value == Decimal("10")
 
 
-def test_same_day_same_amount_requires_balanced_multiplicity():
+@pytest.mark.parametrize("count", [2, 1750])
+def test_same_day_same_amount_requires_balanced_multiplicity(count):
   platform = parse_statement(_fixture(WECHAT)).rows[7]
   bank = parse_statement(_fixture(BANK_A)).rows[8]
   assert platform.value == bank.value and platform.day == bank.day
   rows = [
-    Item(1, platform),
-    Item(2, replace(platform, number="fictional-second-order")),
-    Item(3, bank),
-    Item(4, replace(bank, number="fictional-second-bank", balance="250.00")),
+    Item(index + start, replace(row, number=f"虚构-{index}"))
+    for start, row in ((1, platform), (1 + count, bank))
+    for index in range(count)
   ]
   groups = reconcile(rows, {}, [])
-  assert len(groups) == 2
+  assert len(groups) == count
   assert all(g.inferred == {"同日同额多候选"} and len(g.bank) == 1 for g in groups)
   assert not any(g.bank for g in reconcile(rows[:-1], {}, []))
 
@@ -514,7 +514,7 @@ def test_bill_scale_measurement(async_runner, monkeypatch):
           f"BILL_MEASURE {name} SQL={calls} local={elapsed:.3f}s "
           f"projected={elapsed + calls * 0.2:.3f}s"
         )
-        assert calls < 50
+        assert elapsed + calls * 0.2 < 15
         return result
 
       engine = ASYNC_DB_ENGINE.sync_engine
@@ -527,57 +527,35 @@ def test_bill_scale_measurement(async_runner, monkeypatch):
             f"accounting_bill_import({{'book': {book}, 'file': {file.id}}})",
           )
           assert receipt["added"] == size
-        args = {
-          "book": book,
-          "status": "ready",
-          "detail": True,
-          "limit": 60,
-          "default_expense": chart["5001"],
-        }
+        args = {"book": book, "status": "ready", "default_expense": chart["5001"]}
         page = await measure(
           "preview-3500", mcp.query, f"accounting_bill_preview({args!r})"
         )
         assert page["total"] == 3500
-        args["token"] = page["token"]
-        generated = await measure(
-          "generate-60", mcp.action, f"accounting_bill_generate({args!r})"
-        )
-        assert len(generated["drafts"]) == 60
-        tx = generated["drafts"][0]["id"]
-        posted = await measure(
-          "post-1", mcp.action, f"accounting_post({{'book': {book}, 'tx': {tx}}})"
-        )
-        assert posted["state"] == "posted"
-        for _ in range(4):
-          args.pop("token", None)
-          page = await mcp.query(f"accounting_bill_preview({args!r})")
-          args["token"] = page["token"]
-          more = await mcp.action(f"accounting_bill_generate({args!r})")
-          assert len(more["drafts"]) == 60
-        remainder = await mcp.query(f"accounting_bill_preview({{'book': {book}}})")
         from json import dumps
 
-        size = len(dumps(remainder, ensure_ascii=False).encode())
-        print(f"BILL_MEASURE summary bytes={size}")
-        assert size < 12000
-        # Replace the individually posted draft to time a full 300-draft batch.
-        args.pop("token", None)
-        args["limit"] = 1
-        page = await mcp.query(f"accounting_bill_preview({args!r})")
-        args["token"] = page["token"]
-        await mcp.action(f"accounting_bill_generate({args!r})")
-        params = {"book": book, "start": "2031-06-01", "end": "2031-06-30"}
-        batch = await measure("post-300", mcp.action, f"accounting_bill_post({params!r})")
-        assert batch["posted"] == 300 and batch["remaining"] == 0
-        page_args = {"book": book, "limit": 2, "state": "posted"}
-        result = await mcp.query(f"accounting_vouchers({page_args!r})")
-        assert result["total"] == 301
+        payload = len(dumps(page, ensure_ascii=False).encode())
+        token, generated, batches = page["token"], 0, 0
+        while token:
+          batch = await measure(
+            f"generate-post-{batches + 1}",
+            mcp.action,
+            f"accounting_bill_generate({{**{args!r}, 'token': {token!r}, 'post': True}})",
+          )
+          batches += 1
+          assert batch["generated"] == batch["posted"] == min(300, 3500 - generated)
+          generated += batch["generated"]
+          payload += len(dumps(batch, ensure_ascii=False).encode())
+          token = batch["next_token"]
+        assert (generated, batches) == (3500, 12)
+        print(f"BILL_MEASURE review and generation payload={payload} bytes")
+        assert payload < 300_000
         from extensions.accounting.graph import Graph, content
 
         async with graph_uow() as uow:
           vouchers = await Graph(uow).children(book, "transaction")
           assert sorted(content(block)["number"] for block in vouchers) == list(
-            range(1, 302)
+            range(1, 3501)
           )
       finally:
         event.remove(engine, "before_cursor_execute", count)
@@ -637,6 +615,19 @@ def test_masked_bank_matching_and_unknown_wallet_funding():
   )
   for rows in [[Item(1, wallet), Item(2, recharge)], [Item(2, recharge), Item(1, wallet)]]:
     assert len(reconcile(rows, {}, [])) == 1
+  full_peer = replace(self_transfer, bank_peer="6299999999999992222")
+  peers = reconcile([Item(1, full_peer)], {"建设银行储蓄卡(2222)": 2}, transfer_coverage)
+  assert peers[0].pending and not peers[0].counterpart
+  other_recharge = replace(recharge, method="建行账户(9999)", bank_account="9999")
+  second_wallet = replace(wallet, number="同额第二笔充值")
+  assert all(
+    group.pending
+    for group in reconcile(
+      [Item(1, wallet), Item(2, recharge), Item(3, other_recharge), Item(4, second_wallet)],
+      {},
+      [],
+    )
+  )
   ordinary = replace(recharge, kind="消费")
   assert any(
     group.primary[0].id == 1 and group.pending and not group.bank
@@ -709,7 +700,7 @@ def test_review_ambiguous_bank_keeps_existing_ownership(
     bank_id = 0
     if bank_first:
       (bank_id,) = await _seed_bill_rows(book, [bank])
-      assert (await _review_preview(mcp, args))["rows"][0]["status"] == "pending"
+      assert (await _review_preview(mcp, args))["rows"][0]["status"] == "ready"
     initial = await _seed_bill_rows(book, [platform, second])
     if bank_first:
       # No way to confirm which platform item should own the single bank row.
@@ -747,6 +738,15 @@ def test_review_ambiguous_bank_keeps_existing_ownership(
     # A later, extra bank candidate cannot claim the existing platform evidence.
     (extra,) = await _seed_bill_rows(book, [replace(bank, number="虚构另一银行流水")])
     separate = {**args, "rows": [extra], "independent": [extra]}
+    page = await _review_preview(mcp, separate)
+    (suspect,) = page["rows"]
+    assert suspect["status"] == "pending"
+    assert {entry["row"]: entry["vouchers"] for entry in suspect["duplicates"]} == {
+      bank_id: [tx],
+      initial[0]: [tx],
+      initial[1]: [],
+    }
+    separate["separate_from"] = {extra: [bank_id, *initial]}
     page = await _review_preview(mcp, separate)
     assert page["rows"][0]["status"] == "ready"
     assert len((await _review_generate(mcp, separate, page))["drafts"]) == 1
@@ -827,10 +827,16 @@ def test_review_transfer_single_side_and_legacy_classification(
     assert problem["status"] == "pending" and problem["voucher"] == old_tx
     assert ("冲销" if posted else "删除草稿") in problem["reason"]
     if not posted:
+      revision = dict(first["rows"][0]["proposal"])
+      revision["lines"] = [{**line, "value": "99.00"} for line in revision["lines"]]
+      edited = {"book": legacy_book, "tx": old_tx, "voucher": revision}
+      await mcp.action(f"accounting_edit_draft({edited!r})")
       result = await mcp.action(
-        f"accounting_post({{'book': {legacy_book}, 'tx': {old_tx}}})", error=True
+        f"accounting_post({{'book': {legacy_book}, 'tx': {old_tx}}})"
       )
-      assert "重新预览" in result["message"]
+      assert result["state"] == "posted"
+      report = await _review_preview(mcp, {**legacy, "rows": [late_id]})
+      assert report["rows"][0]["differences"][str(old_tx)]["actual_funds"]
 
   async def exercise():
     async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
@@ -846,9 +852,20 @@ def test_bill_order_preserves_funds_and_classification(async_runner, monkeypatch
   ali = parse_statement(_fixture(ALIPAY)).rows
   bank_a = parse_statement(_fixture(BANK_A)).rows
   bank_b = parse_statement(_fixture(BANK_B)).rows
-  mapped = next(row for row in wx if row.method == "建设银行储蓄卡(2222)")
+  mapped = replace(
+    next(row for row in wx if row.method == "建设银行储蓄卡(2222)"), party="美团"
+  )
   masked = next(
     row for row in bank_b if row.day == mapped.day and row.value == mapped.value
+  )
+  detail = replace(
+    next(
+      row for row in parse_statement(_fixture(MEITUAN)).rows if row.method == "微信支付"
+    ),
+    at=mapped.at,
+    amount=mapped.amount,
+    direction=mapped.direction,
+    name="虚构美团订单",
   )
   source_transfer = next(row for row in bank_a if row.kind == "转账支取")
   target_transfer = next(row for row in bank_b if row.kind == "转账存入")
@@ -897,7 +914,7 @@ def test_bill_order_preserves_funds_and_classification(async_runner, monkeypatch
     amount="27.00",
     bank_peer="",
   )
-  platforms = [mapped, *orders, wallet, pocket, redemption]
+  platforms = [mapped, *orders, wallet, pocket, redemption, detail]
   banks_a = [source_transfer, combined_bank, recharge, pocket_bank, payout]
   banks_b = [target_transfer, masked]
   methods = {
@@ -921,27 +938,71 @@ def test_bill_order_preserves_funds_and_classification(async_runner, monkeypatch
     async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
       mcp.grant(write=True)
       outcomes = []
-      for mode in ["all", "platform", "drafts", "bank", "reverse"]:
+      modes = [
+        "all",
+        "reverse",
+        "bank_a",
+        "bank_b",
+        "platform",
+        "platform_a",
+        "platform_b",
+        "drafts",
+        "banks",
+        "merchant",
+      ]
+      for mode in modes:
         args = await _review_book(mcp, methods)
         book = args["book"]
-        if mode in {"platform", "drafts"}:
+        if mode.startswith("platform") or mode == "drafts":
           await _seed_bill_rows(book, platforms)
-          if mode == "platform":
-            await apply(mcp, args)
+          if mode == "platform_a":
+            await _seed_bill_rows(book, banks_a)
+          if mode == "platform_b":
+            await _seed_bill_rows(book, banks_b)
+          if mode == "drafts":
+            await _review_generate(mcp, args, await _review_preview(mcp, args))
           else:
-            page = await _review_preview(mcp, args)
-            await _review_generate(mcp, args, page)
-          a = await _seed_bill_rows(book, banks_a)
-          await _seed_bill_rows(book, banks_b)
-          preview = await _review_preview(mcp, args)
-          (shared,) = [row for row in preview["rows"] if row["shared_attach"]]
-          assert set(tuple(ids) for ids in shared["shared_attach"].values()) == {(a[1],)}
-          assert len(shared["shared_attach"]) == 2
-        elif mode == "bank":
-          await _seed_bill_rows(book, banks_a)
+            await apply(mcp, args)
+          if mode != "platform_b":
+            await _seed_bill_rows(book, banks_b)
+          if mode != "platform_a":
+            a = await _seed_bill_rows(book, banks_a)
+            preview = await _review_preview(mcp, args)
+            (shared,) = [row for row in preview["rows"] if row["shared_attach"]]
+            assert list(shared["shared_attach"].values()) == [[a[1]], [a[1]]]
+        elif mode in {"bank_a", "bank_b", "banks"}:
+          if mode != "bank_a":
+            await _seed_bill_rows(book, banks_b)
+          if mode != "bank_b":
+            await _seed_bill_rows(book, banks_a)
           await apply(mcp, args)
-          await _seed_bill_rows(book, banks_b)
+          if mode == "bank_a":
+            await _seed_bill_rows(book, banks_b)
+          if mode == "bank_b":
+            await _seed_bill_rows(book, banks_a)
           await _seed_bill_rows(book, platforms)
+        elif mode == "merchant":
+          (merchant_id,) = await _seed_bill_rows(book, [detail])
+          account = next(
+            row["id"]
+            for row in await mcp.query(f"accounting_accounts({{'book': {book}}})")
+            if row["code"] == "1003"
+          )
+          await apply(
+            mcp,
+            {
+              **args,
+              "independent": [merchant_id],
+              "funding_accounts": {merchant_id: account},
+            },
+          )
+          late = await _seed_bill_rows(book, banks_a + banks_b)
+          pending = await _review_preview(mcp, {**args, "rows": [late[-1]]})
+          (candidate,) = pending["rows"]
+          assert candidate["status"] == "pending"
+          assert candidate["duplicates"][0]["row"] == merchant_id
+          assert candidate["duplicates"][0]["vouchers"]
+          await _seed_bill_rows(book, platforms[:-1])
         else:
           all_rows = platforms + banks_a + banks_b
           await _seed_bill_rows(book, all_rows if mode == "all" else all_rows[::-1])
@@ -953,7 +1014,9 @@ def test_bill_order_preserves_funds_and_classification(async_runner, monkeypatch
         balances = await mcp.query(f"accounting_balances({{'book': {book}}})")
         outcomes.append({row["code"]: row["closing"] for row in balances["rows"]})
 
-      assert outcomes[1:] == [outcomes[0]] * 4
+      assert outcomes[1:] == [outcomes[0]] * (len(modes) - 1)
+      for code, rows in [("1002", banks_a), ("1003", banks_b)]:
+        assert Decimal(outcomes[0][code]) == sum(flow(row) for row in rows)
       assert Decimal(outcomes[0]["1005"]) == Decimal("-27")
       assert Decimal(outcomes[0]["1007"]) == Decimal("4")
       assert Decimal(outcomes[0]["4003"]) == Decimal("0")
@@ -988,7 +1051,7 @@ def test_compact_bill_summary_and_bulk_decisions(async_runner, monkeypatch):
       }
       summary = await mcp.query(f"accounting_bill_preview({{'book': {book}}})")
       assert summary["summary"]["statuses"]["groups"][0]["count"] == 3
-      assert not {"rows", "token"} & summary.keys()
+      assert "rows" not in summary and len(summary["token"]) == 64
       chosen = {
         **args,
         "funding_accounts": {empty_id: chart["1006"]},
@@ -1081,5 +1144,133 @@ def test_latest_bill_status_keeps_export_provenance(async_runner, monkeypatch):
           for group in page["rows"]
           for item in group["items"]
         )
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
+def test_shared_debit_releases_only_reversed_order(async_runner, monkeypatch):
+  bank = next(
+    row
+    for row in parse_statement(_fixture(BANK_A)).rows
+    if row.note.startswith("支付宝") and row.value == Decimal("12.50")
+  )
+  orders = [
+    row
+    for row in parse_statement(_fixture(ALIPAY)).rows
+    if row.day == bank.day and row.direction == "支出"
+  ]
+
+  async def exercise():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(mcp, {orders[0].method: "1002", bank.method: "1002"})
+      book = args["book"]
+      identities = await _seed_bill_rows(book, orders)
+      result = await _review_generate(mcp, args, await _review_preview(mcp, args))
+      for item in result["drafts"]:
+        await mcp.action(f"accounting_post({{'book': {book}, 'tx': {item['id']}}})")
+      (bank_id,) = await _seed_bill_rows(book, [bank])
+      await _review_generate(mcp, args, await _review_preview(mcp, args))
+      old = result["drafts"][0]
+      survivor = result["drafts"][1]
+      request = {
+        "book": book,
+        "tx": old["id"],
+        "body": {"date": bank.day, "reason": "重建一笔订单"},
+      }
+      await mcp.action(f"accounting_reverse({request!r})")
+      (row,) = (page := await _review_preview(mcp, args))["rows"]
+      assert row["status"] == "ready"
+      assert row["vouchers"] == [survivor["id"]]
+      (new,) = (await _review_generate(mcp, args, page))["drafts"]
+      assert set(new["evidence"]) == {old["evidence"][0], bank_id}
+      await mcp.action(f"accounting_post({{'book': {book}, 'tx': {new['id']}}})")
+      assert (await _review_preview(mcp, args))["rows"][0]["status"] == "posted"
+      assert len(identities) == 2
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("posted", [False, True])
+def test_mixed_payment_does_not_reuse_a_booked_bank_line(async_runner, monkeypatch, posted):
+  order = next(
+    row
+    for row in parse_statement(_fixture(ALIPAY)).rows
+    if row.direction == "支出" and row.method == "建设银行储蓄卡(1111)"
+  )
+  bank = next(
+    row
+    for row in parse_statement(_fixture(BANK_A)).rows
+    if row.note.startswith("支付宝") and row.direction == "支出"
+  )
+  bank = replace(bank, at=order.at, amount="3.00", kind="消费")
+  order = replace(order, amount="8.00", mixed=True)
+
+  async def exercise():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(
+        mcp,
+        {
+          order.method: "1002",
+          bank.method: "1002",
+          "支付宝余额": "1006",
+        },
+      )
+      book = args["book"]
+      (bank_id,) = await _seed_bill_rows(book, [bank])
+      initial = await _review_preview(mcp, args)
+      (old,) = (await _review_generate(mcp, args, initial))["drafts"]
+      if posted:
+        await mcp.action(f"accounting_post({{'book': {book}, 'tx': {old['id']}}})")
+      (order_id,) = await _seed_bill_rows(book, [order])
+      choice = {**args, "matches": {bank_id: order_id}}
+      (later,) = (await _review_preview(mcp, choice))["rows"]
+      assert later["status"] == "pending" and later["differences"]
+      voucher = initial["rows"][0]["proposal"]
+      voucher = {
+        "date": voucher["date"],
+        "lines": voucher["lines"],
+        "evidence": [bank_id, order_id],
+        "memo": "不应重复拆分",
+      }
+      result = await mcp.action(
+        f"accounting_create_draft({{'book': {book}, 'voucher': {voucher!r}}})", error=True
+      )
+      assert "账单行已由有效凭证引用" in result["message"]
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
+def test_summary_token_covers_unseen_rows_and_continues(async_runner, monkeypatch):
+  order = next(
+    row for row in parse_statement(_fixture(WECHAT)).rows if row.method == "零钱"
+  )
+
+  async def exercise():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = {
+        **await _review_book(mcp, {"零钱": "1004"}),
+        "detail": False,
+        "status": "ready",
+      }
+      await _seed_bill_rows(args["book"], [replace(order, number=str(n)) for n in range(3)])
+      review = await _review_preview(mcp, args)
+      await _seed_bill_rows(args["book"], [replace(order, number="未复核的第四行")])
+      stale = {**args, "token": review["token"], "batch_size": 1}
+      error = await mcp.action(f"accounting_bill_generate({stale!r})", error=True)
+      assert "预览内容已变" in error["message"]
+      fresh = await _review_preview(mcp, args)
+      token = fresh["token"]
+      for size, remaining in [(2, True), (2, False)]:
+        batch = {**args, "token": token, "batch_size": 2, "post": True}
+        applied = await mcp.action(f"accounting_bill_generate({batch!r})")
+        assert applied["generated"] == applied["posted"] == size
+        token = applied["next_token"]
+        assert bool(token) == remaining
 
   async_runner.run(exercise())

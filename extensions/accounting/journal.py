@@ -340,10 +340,19 @@ async def draft(  # noqa: PLR0913
   doc = prepare_voucher(context, body, kind, referenced - context.nodes.keys(), extra)
   if body.reference is not None:
     await require_unused_reference(graph, book, body.reference, tx)
+  bill_evidence = _possible_bill_evidence(context, body.evidence)
+  if bill_evidence:
+    from .bills import require_unclaimed
+
+    await require_unclaimed(graph, book, {tx or 0: bill_evidence}, proposing=True)
   if tx is None:
     return await insert_voucher(graph, book, doc)
   node = draft_node(context.nodes, book, tx)
   stored = content(node.block)
+  from .bills import EXPECTED, remember_entries
+
+  if EXPECTED in stored:
+    remember_entries(doc, stored[EXPECTED])
   doc["kind"] = stored["kind"]
   if "reference" not in body.model_fields_set:
     # A client unaware of the field must not release the reference.
@@ -429,8 +438,22 @@ def record_posting(
     period[SUMMARY] = summary.dump()
 
 
+def _possible_bill_evidence(context: BookContext, evidence: list[int]) -> set[int]:
+  return {
+    identity
+    for identity in evidence
+    if identity not in context.nodes
+    or context.nodes[identity].block.resolver == resolver("bill_row")
+  }
+
+
 async def post_many(
-  graph: Graph, book: int, ids: list[int], actor: str | None
+  graph: Graph,
+  book: int,
+  ids: list[int],
+  actor: str | None,
+  *,
+  bill_reviewed: bool = False,
 ) -> list[Data]:
   if not ids:
     return []
@@ -438,10 +461,14 @@ async def post_many(
   nodes = {identity: draft_node(context.nodes, book, identity) for identity in ids}
   postings = await graph.postings(ids, nodes=nodes)
   docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
-  if any((doc.get("reference") or "").startswith("bill:") for doc in docs):
-    from .bills import check_drafts_for_post
+  if not bill_reviewed:
+    evidence = {
+      doc["id"]: _possible_bill_evidence(context, doc["evidence"]) for doc in docs
+    }
+    if any(evidence.values()):
+      from .bills import require_unclaimed
 
-    await check_drafts_for_post(graph, book, docs)
+      await require_unclaimed(graph, book, evidence)
   periods = {}
   updated = []
   for doc in docs:

@@ -402,10 +402,9 @@ PROGRAM = ExtensionProgram(
   "reversals. New vouchers reach the search index later.\n\n"
   "For personal bills use accounting_bill_preview with book and optional start/end "
   "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, posted, "
-  "ignored, link or all. Page with offset and limit. Proposal lines are debit/credit. "
-  "Default preview is a compact status, reason and counterparty summary. Set "
-  'group_by="name" for products, and detail=True for a page and its review token. '
-  "Inspect reason, inferred and unmapped before applying a page.",
+  "ignored, link, inferred, suspected or all. The default summary includes a review token "
+  "for the full filtered range. Group by party, name, kind or source. "
+  "Set detail=True and use offset and limit to inspect exceptions and proposals.",
   tuple(_functions),
   write_guide="""\
 Use run_extension_action to look up accounts and create a draft. Set the book ID, date
@@ -413,7 +412,7 @@ and account codes for your entry. The example uses Small Enterprise CN accounts.
 Set `reference` when the source has a number. A book rejects a reference in use
 until its voucher is reversed or its draft deleted, and returns the existing voucher ID.
 When an earlier result is unclear, page through `accounting_vouchers` for that date, with
-no state filter, before creating it again. Only a reference stops duplicates.
+no state filter, before creating it again. Use bill reconciliation for statement evidence.
 Set `evidence` to the Block IDs of the source email, bill or file.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 
@@ -421,22 +420,28 @@ For personal bills, find the attachment with query/read_blocks or use its Core f
 For ZIP, use help("core") and pass the password in the action's password field.
 Choose a CNY book with accounting_books or create one with accounting_create_personal_book.
 Call accounting_bill_import once per file using {"book": book, "file": file_id}.
-Collect all sources for the period before drafting. Use accounting_accounts and call
-accounting_bill_map with methods mapping exact unmapped strings to account IDs.
-Preview with rules (first match wins; source/kind/party_contains/title_contains),
-overrides (row ID to account ID, highest priority), default_expense/default_income,
-and fee_account. For a pending item, use matches (bank ID to matching bill row),
-independent (standalone IDs), ignore (excluded IDs), or funding_accounts (row ID to
-funding account ID). Use resolutions with source/kind/party_contains/title_contains,
-decision independent or ignore, and optional funding_account to apply decisions in bulk.
-Use transfer_accounts for the other funding account on an unresolved transfer.
-Ask the user to review proposals and inferred matches. Pass the same arguments plus
-token to accounting_bill_generate to create drafts or add evidence to an existing voucher.
-Use status="ready", detail=True and limit=60 to generate the first ready page each time.
-For ignored decisions use status="ignored"; for added evidence use status="link".
-Post reviewed drafts with accounting_bill_post using start/end or vouchers, in batches
-of 300. Review pending reasons before posting. Trace voucher evidence with read_blocks and
-expand_entities: bill row → bill_file → core.zip.member → ZIP → incoming mail content.
+Use accounting_accounts and accounting_bill_map to map exact payment methods to accounts.
+Preview the range with rules (first match wins; source/kind/party_contains/title_contains),
+overrides (row ID to category account, highest priority), default_expense, default_income
+and fee_account. Use detail=True and status pending, inferred or suspected to inspect
+exceptions. Check differences against existing vouchers. Correct their drafts, or reverse
+and regenerate posted vouchers when their entries are wrong.
+For the same transaction use matches (bank row ID to corresponding bill row ID).
+Use independent to request a standalone entry and funding_accounts (row ID to funding
+account) when the original method was unavailable. If preview lists duplicates, confirm
+the reviewed pairs with separate_from (row ID to a list of distinct row IDs).
+Use resolutions with source/kind/party_contains/title_contains and decision independent
+or ignore for bulk decisions. Use transfer_accounts for the other funding account on an
+unresolved transfer. For mixed payments use matches with the actual bank debit and map
+the Alipay balance account.
+After user review, pass the same summary arguments and token to accounting_bill_generate.
+Each call processes up to 300 groups. Use next_token with the same arguments to continue.
+Generate drafts by default. With explicit approval to post the reviewed drafts, pass
+post=True to generate and post together. Alternatively, post saved drafts with
+accounting_bill_post by start/end or voucher IDs, up to 500 at a time. Use status="all"
+to include evidence links and ignored decisions alongside ready entries.
+Trace with read_blocks and expand_entities: bill row → bill_file → core.zip.member → ZIP
+→ incoming mail content.
 
 
 ```python
