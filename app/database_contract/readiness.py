@@ -1,15 +1,18 @@
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import datetime
+from functools import partial
 from math import ceil
 from typing import Any
 
-from psycopg import Connection, sql
+from psycopg import Connection, connect, sql
 from psycopg.errors import ConnectionTimeout, QueryCanceled
 from psycopg.pq import TransactionStatus
 
-from .connection import database_connection
+from inkcre_core.libs.obsrv.database_traffic import observe_direct_connection
+
+from .connection import database_connection, psycopg_database_url
 from .constants import (
   ANONYMOUS_ROLE,
   APPLICATION_TABLES,
@@ -627,3 +630,53 @@ def check_database_contract(
     }
 
   return ContractReadiness(profile=profile, components=components)
+
+
+class ReadinessProbe:
+  """Reuse one connection across serialized HTTP probes."""
+
+  def __init__(self, database_url: str | None = None) -> None:
+    self._database_url = database_url
+    self._connection: Connection | None = None
+
+  @contextmanager
+  def _connect(
+    self, database_url: str | None, *, connect_timeout: int, autocommit: bool
+  ) -> Generator[Connection, None, None]:
+    connection = self._connection
+    reused = connection is not None and not connection.closed
+    if connection is None or connection.closed:
+      connection = connect(
+        psycopg_database_url(database_url),
+        connect_timeout=connect_timeout,
+        autocommit=autocommit,
+        prepare_threshold=None,
+      )
+      self._connection = connection
+    try:
+      with observe_direct_connection(connection, reuse=reused):
+        yield connection
+    except BaseException:
+      if not connection.broken:
+        self.close()
+      raise
+
+  def check(self, timeout_seconds: float) -> ContractReadiness:
+    previous = self._connection
+    check = partial(
+      check_database_contract,
+      database_url=self._database_url,
+      timeout_seconds=timeout_seconds,
+      open_connection=self._connect,
+    )
+    result = check()
+    # An idle connection may have been dropped by PostgreSQL or its proxy.
+    if previous is not None and previous is self._connection and previous.broken:
+      self.close()
+      return check()
+    return result
+
+  def close(self) -> None:
+    if self._connection is not None:
+      self._connection.close()
+      self._connection = None
