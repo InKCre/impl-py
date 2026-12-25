@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 import logging
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from .runtime import record_event
+from .log_record import TRACE_ID
 
 from opentelemetry.context import Context
 from opentelemetry.trace import INVALID_SPAN, Link, Span, SpanKind, StatusCode, use_span
@@ -381,6 +383,23 @@ def _record(action: Callable[[], object]) -> None:
     _diagnostic("recording failed; optional telemetry may be lost")
 
 
+# A remote trace can cover multiple concurrent requests. Only bind locally
+# generated IDs, never an inbound request header or a JSON-RPC identifier.
+HTTP_REQUEST_ID: ContextVar[str | None] = ContextVar("http_request_id", default=None)
+
+
+@contextmanager
+def http_request_scope() -> Generator[None, None, None]:
+  request_id = f"fastapi.request.${uuid.uuid4()}"
+  token = HTTP_REQUEST_ID.set(request_id)
+  fallback = TRACE_ID.set(request_id)
+  try:
+    yield
+  finally:
+    TRACE_ID.reset(fallback)
+    HTTP_REQUEST_ID.reset(token)
+
+
 @dataclass
 class Operation:
   """One execution scope's result, independent of whether its Span is recorded.
@@ -392,7 +411,7 @@ class Operation:
   """
 
   span: Span
-  outcome: Literal["success", "error", "cancelled"] = "success"
+  outcome: Literal["success", "partial", "error", "cancelled"] = "success"
 
 
 @contextmanager
@@ -409,6 +428,8 @@ def operation(
   Exceptions and cancellation propagate unchanged. Their messages, stack traces and
   status descriptions are never recorded by this context manager.
   """
+  request_id = HTTP_REQUEST_ID.get()
+  correlation = {"inkcre.request.id": request_id} if request_id else {}
   runtime = _current_runtime()
   if runtime is None:
     observation = Operation(INVALID_SPAN)
@@ -425,6 +446,7 @@ def operation(
         name,
         {
           **(attributes or {}),
+          **correlation,
           "inkcre.operation": name,
           "outcome": observation.outcome,
           "duration_ms": (time.perf_counter() - started) * 1000,
@@ -464,13 +486,17 @@ def operation(
     _record(partial(span.set_attribute, "error.type", type(error).__name__))
     raise
   finally:
-    if observation.outcome != "success":
+    # Some attributes (e.g. HTTP status and item errors) only exist at exit.
+    final_attributes = {**(attributes or {}), **correlation}
+    if span is not INVALID_SPAN:
+      _record(partial(span.set_attributes, final_attributes))
+    if observation.outcome in ("error", "cancelled"):
       _record(partial(span.set_status, StatusCode.ERROR))
     _record(partial(span.set_attribute, "inkcre.outcome", observation.outcome))
     record_event(
       name,
       {
-        **(attributes or {}),
+        **final_attributes,
         "inkcre.operation": name,
         "outcome": observation.outcome,
         "duration_ms": (time.perf_counter() - started) * 1000,

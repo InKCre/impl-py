@@ -26,7 +26,9 @@ MAX_ZIP_BYTES = 32 * 1024 * 1024
 
 
 class FileError(ValueError):
-  pass
+  def __init__(self, message: str, *, reason: str = "file_rejected"):
+    super().__init__(message)
+    self.reason = reason
 
 
 async def store_file(
@@ -69,7 +71,7 @@ async def upload_file(
 async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
   block = await graph.blocks.get(block_id)
   if block is None:
-    raise FileError(f"File or attachment block {block_id} not found")
+    raise FileError(f"File or attachment block {block_id} not found", reason="missing_file")
   if _is_core_file(block):
     return block
   candidates = {
@@ -81,11 +83,15 @@ async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
     return next(iter(candidates.values()))
   if candidates:
     ids = ", ".join(str(target) for target in sorted(candidates))
-    raise FileError(f"Block {block_id} links to multiple files ({ids}); pass one file ID")
+    raise FileError(
+      f"Block {block_id} links to multiple files ({ids}); pass one file ID",
+      reason="ambiguous_file",
+    )
   raise FileError(
     f"Block {block_id} has no linked file. For an attachment, call "
     f'read_blocks with {{"blocks": [{block_id}], "content": "solved"}} '
-    "to fetch it, then retry with the returned file block ID."
+    "to fetch it, then retry with the returned file block ID.",
+    reason="missing_file",
   )
 
 
@@ -116,10 +122,10 @@ async def read_file(
   graph: GraphUnitOfWork, block: BlockModel, *, max_bytes: int = MAX_FILE_BYTES
 ) -> bytes:
   if not _is_core_file(block):
-    raise FileError("Expected a storage-backed Core file block")
+    raise FileError("Expected a storage-backed Core file block", reason="missing_file")
   metadata = block.file_metadata
   if metadata and metadata.size is not None and metadata.size > max_bytes:
-    raise FileError(f"File exceeds {max_bytes} bytes")
+    raise FileError(f"File exceeds {max_bytes} bytes", reason="file_size")
   if block.storage == POSTGRESQL_BINARY_STORAGE_ID:
     pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
     raw = await graph.storage.read_blob(pointer.blob_id, max_bytes=max_bytes)
@@ -151,25 +157,25 @@ def _check_directory(raw: bytes) -> None:
   # A classic end record may follow at most 65535 comment bytes.
   end = raw.rfind(b"PK\x05\x06", max(0, len(raw) - 65557))
   if end < 0 or len(raw) - end < 22:
-    raise FileError("Invalid or damaged ZIP")
+    raise FileError("Invalid or damaged ZIP", reason="invalid_archive")
   disk, first_disk, on_disk, count, directory_bytes = unpack_from("<HHHHI", raw, end + 4)
   if end >= 20 and raw[end - 20 : end - 16] == b"PK\x06\x07":
     raise FileError("ZIP64 central directories are unsupported")
   if disk or first_disk or on_disk != count:
     raise FileError("Multi-volume ZIP is unsupported")
   if count > MAX_ZIP_MEMBERS:
-    raise FileError("ZIP exceeds 128 members")
+    raise FileError("ZIP exceeds 128 members", reason="file_size")
   if directory_bytes > 512 * 1024:
-    raise FileError("ZIP directory exceeds 512 KiB")
+    raise FileError("ZIP directory exceeds 512 KiB", reason="file_size")
 
 
 def _check_zip_limits(entries) -> None:
   if len(entries) > MAX_ZIP_MEMBERS:
-    raise FileError("ZIP exceeds 128 members")
+    raise FileError("ZIP exceeds 128 members", reason="file_size")
   if any(entry.file_size > MAX_FILE_BYTES for entry in entries):
-    raise FileError("A ZIP member exceeds 16 MiB")
+    raise FileError("A ZIP member exceeds 16 MiB", reason="file_size")
   if sum(entry.file_size for entry in entries) > MAX_ZIP_BYTES:
-    raise FileError("ZIP expands beyond 32 MiB")
+    raise FileError("ZIP expands beyond 32 MiB", reason="file_size")
 
 
 def workbook_zip(raw: bytes) -> BytesIO:
@@ -235,7 +241,8 @@ def unzip(raw: bytes, password: bytes | None) -> list[ZipMember]:
         if encrypted and not password:
           raise FileError(
             "ZIP password is required. Ask the user for it in the conversation "
-            "and retry with the tool-level password field."
+            "and retry with the tool-level password field.",
+            reason="password_required",
           )
         try:
           with archive.open(entry, pwd=password) as stream:
@@ -245,7 +252,8 @@ def unzip(raw: bytes, password: bytes | None) -> list[ZipMember]:
           if encrypted:
             raise FileError(
               "Incorrect ZIP password. Ask the user to confirm it and "
-              "retry with the tool-level password field."
+              "retry with the tool-level password field.",
+              reason="incorrect_password",
             ) from None
           raise
         if len(data) > limit or len(data) != entry.file_size:
@@ -256,4 +264,4 @@ def unzip(raw: bytes, password: bytes | None) -> list[ZipMember]:
         raise FileError("ZIP has no files")
       return result
   except (AESBadZipFile, BadZipFile, EOFError, RuntimeError, NotImplementedError, OSError):
-    raise FileError("Invalid or damaged ZIP") from None
+    raise FileError("Invalid or damaged ZIP", reason="invalid_archive") from None

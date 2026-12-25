@@ -148,12 +148,18 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   events = []
   http_events = {}
+  resources = []
+  discoveries = []
   trace_ids = []
 
   def record(name, attributes, **options):
     if name == "mcp.tool":
       events.append(dict(attributes))
       trace_ids.append(TRACE_ID.get())
+    elif name == "mcp.discovery":
+      discoveries.append(dict(attributes))
+    elif name == "mcp.resource":
+      resources.append(dict(attributes))
     elif name == "http.server":
       http_events[TRACE_ID.get()] = dict(attributes)
 
@@ -483,7 +489,14 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert annotations is not None and annotations.read_only_hint is True
               assert annotations.open_world_hint is True
               assert annotations.destructive_hint is False
+            assert discoveries[-1]["inkcre.mcp.result_count"] == len(tools)
+            rejected = await client.call_tool("read_blocks", {"blocks": "sensitive-string"})
+            assert rejected.is_error
+            assert events[-1]["reason"] == "invalid_blocks"
+            assert "sensitive-string" not in str(events[-1])
             skill = await client.read_resource(SKILL_URI)
+            assert resources[-1]["outcome"] == "success"
+            assert SKILL_URI not in str(resources)
             (resource,) = skill.contents
             content = resource.model_dump()["text"]
             assert all(
@@ -610,6 +623,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               include_info_base=False,
             )
             assert remote["results"] == []
+            assert events[-1]["outcome"] == "success"
+            assert events[-1]["inkcre.mcp.source_hit_count"] == 1
             assert "lexical_index_coverage" not in remote
             assert remote["source_results"] == [native["result"]]
             failed_sources = await call(
@@ -622,6 +637,10 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               ],
               include_info_base=False,
             )
+            assert events[-1]["outcome"] == "error"
+            assert events[-1]["inkcre.mcp.stage"] == "source"
+            assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
+            assert events[-1]["inkcre.mcp.error_count"] == 2
             assert [row["error"]["code"] for row in failed_sources["source_results"]] == [
               "unavailable",
               "unavailable",
@@ -633,6 +652,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               source_scopes=[scope, {"block": -1}],
             )
             assert combined["results"]
+            assert events[-1]["outcome"] == "partial"
+            assert events[-1]["inkcre.mcp.source_count"] == 2
+            assert events[-1]["inkcre.mcp.error_code"] == "not_found"
             assert combined["source_results"][0] == native["result"]
             assert combined["source_results"][1]["error"]["code"] == "not_found"
             local = await call("query", query=NEEDLE, features=["lexical"])
@@ -654,6 +676,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert event["inkcre.tool.id"] == "query"
             assert trace_ids[-1] is not None
             query_trace = trace_ids[-1]
+            assert event["inkcre.request.id"] == query_trace
             query_duration = event["duration_ms"]
             assert event["inkcre.sink.id"] == sink_id
             assert event["inkcre.retrieval.method"] == "lexical"
@@ -860,6 +883,13 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert response.is_error and response.structured_content is not None
               assert response.structured_content["error"]["code"] == "invalid_arguments"
               assert events[-1]["outcome"] == "error"
+              assert events[-1]["inkcre.mcp.stage"] == "validation"
+              assert events[-1]["inkcre.mcp.error_code"] == "invalid_arguments"
+              assert NEEDLE not in str(events[-1])
+              if arguments == {"query": NEEDLE}:
+                assert events[-1]["reason"] == "missing_features"
+              if "modes" in arguments:
+                assert events[-1]["reason"] == "invalid_modes"
 
             async def broken_metadata(*_args, **_kwargs):
               raise ValueError("database failure details")
@@ -871,6 +901,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               response = await client.call_tool("query", {"filters": and_filter})
             assert response.is_error
             assert response.structured_content is None
+            assert events[-1]["inkcre.mcp.error_code"] == "unexpected"
+            assert "database failure details" not in str(events[-1])
             assert response.content[0].model_dump()["text"] == "Error executing tool query"
             for collection in ("sources", "blocks"):
               assert (
@@ -935,6 +967,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               "submit_lexical_maintenance", {"operation": "rebuild"}
             )
             assert unavailable.is_error
+            assert events[-1]["reason"] == "missing_job_type"
             assert unavailable.structured_content["error"]["code"] == "unavailable"
             await JobManager.sync_job_types()
 
@@ -1050,6 +1083,13 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         server.should_exit = True
         await asyncio.wait_for(server_task, timeout=10)
         request = http_events[query_trace]
+        assert request["inkcre.request.id"] == query_trace
+        assert len({event["inkcre.request.id"] for event in events}) == len(events)
+        assert all(event.keys() <= _METADATA for event in events)
+        assert all(
+          event["inkcre.request.id"] in http_events
+          for event in events + resources + discoveries
+        )
         assert request["http.route"] == "/sinks/{sink_id}/mcp"
         assert request["http.response.status_code"] == 200
         assert request["duration_ms"] >= query_duration

@@ -126,10 +126,12 @@ def test_aes_zip_and_limits():
 
   from inkcre_core.business.info_base.files import MAX_ZIP_MEMBERS, FileError, unzip
 
-  with pytest.raises(FileError, match="required"):
+  with pytest.raises(FileError, match="required") as missing:
     unzip(_aes_zip(), None)
-  with pytest.raises(FileError, match="Incorrect ZIP password"):
+  assert missing.value.reason == "password_required"
+  with pytest.raises(FileError, match="Incorrect ZIP password") as incorrect:
     unzip(_aes_zip(), b"fictional-wrong-password")
+  assert incorrect.value.reason == "incorrect_password"
   assert [item.name for item in unzip(_aes_zip(), b"fictional-zip-password")] == [
     "微信明细.xlsx",
     "建行明细.xls",

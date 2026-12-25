@@ -53,7 +53,7 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   try:
     archive = await resolve_file(graph, args.file)
   except FileError as error:
-    raise FunctionError(str(error)) from None
+    raise FunctionError(str(error), reason=error.reason) from None
   archive_id = _result(archive)["id"]
   await graph.blocks.acquire_transaction_lock(f"{ZIP_MEMBER}:{archive_id}")
   existing = await graph.blocks.get_incoming_blocks(
@@ -95,7 +95,7 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
         missing=None if expected is None else expected - len(positions),
         reason=str(error),
       )
-    raise FunctionError(str(error)) from None
+    raise FunctionError(str(error), reason=error.reason) from None
 
   links = []
   if expected is None:

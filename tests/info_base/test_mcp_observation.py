@@ -1,0 +1,149 @@
+import asyncio
+
+import fastapi
+import httpx
+from mcp_types import CallToolResult
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+import pytest
+
+from app.business.sink.mcp_observation import ToolSummary, extension_reason, observe
+from app.middleware import LoggingMiddleware
+from app.observability import TelemetryMiddleware
+from inkcre_core.libs.obsrv import telemetry
+from inkcre_core.libs.obsrv.log_record import TRACE_ID
+from inkcre_core.libs.obsrv.runtime import _METADATA
+
+SENTINEL = "private-script-or-password"
+
+
+@pytest.fixture
+def events(monkeypatch):
+  recorded = []
+
+  def record(name, attributes, **kwargs):
+    assert attributes.keys() <= _METADATA
+    assert SENTINEL not in str(attributes)
+    recorded.append(attributes)
+
+  monkeypatch.setattr(telemetry, "record_event", record)
+  return recorded
+
+
+def _call(name, arguments, payload, *, failed=False, reason=None):
+  attrs = {"inkcre.tool.id": name}
+  with observe("mcp.tool", attrs) as operation:
+    summary = ToolSummary(name, arguments, attrs)
+    extension_reason(reason)
+    summary.record(
+      CallToolResult(content=[], structured_content=payload, is_error=failed), operation
+    )
+
+
+def test_batch_outcome_and_bounded_codes(events):
+  label = {"method": "get_label", "result": {"error": SENTINEL}}
+  _call("invoke_resolver_methods", {"calls": [label] * 38}, {"results": [label] * 38})
+  assert events[-1]["inkcre.mcp.batch_size"] == events[-1]["inkcre.mcp.label_count"] == 38
+  assert events[-1]["outcome"] == "success"
+  bad = {
+    "method": "search",
+    "error": {"code": "authentication_failed", "message": SENTINEL},
+  }
+  other = {"method": SENTINEL, "error": {"code": SENTINEL}}
+  hit = {"method": "search", "result": {"hits": [SENTINEL], "coverage": "partial"}}
+  _call("invoke_resolver_methods", {}, {"results": [bad, hit, other, bad]})
+  event = events[-1]
+  assert event["outcome"] == "partial"
+  assert event["inkcre.mcp.error_count"] == 3
+  assert event["inkcre.mcp.failures"] == "source.authentication_failed=2,resolver.other=1"
+  assert event["inkcre.mcp.source_count"] == 3
+  assert event["inkcre.mcp.source_hit_count"] == event["inkcre.mcp.partial_count"] == 1
+  _call("expand_entities", {"entities": [SENTINEL]}, {"results": [other]})
+  assert events[-1]["outcome"] == "error"
+  assert events[-1]["inkcre.mcp.batch_size"] == 1
+  _call("resolver_methods", {"resolvers": [SENTINEL]}, {"results": [], "errors": [other]})
+  assert events[-1]["outcome"] == "error"
+
+
+def test_zero_hits_vs_degraded_and_failed_query(events):
+  args = {"query": SENTINEL, "features": ["lexical", "semantic"]}
+  payload = {"results": [], "errors": []}
+  _call("query", args, payload)
+  assert events[-1]["outcome"] == "success"
+  payload["errors"].append({"feature": "semantic", "code": "unavailable"})
+  _call("query", args, {**payload, "lexical_index_coverage": None})
+  assert events[-1]["outcome"] == "partial"
+  assert (
+    events[-1]["inkcre.mcp.failures"] == "semantic.unavailable=1,coverage.unavailable=1"
+  )
+  payload["errors"].append({"feature": "lexical", "code": "failed"})
+  _call("query", args, payload)
+  assert events[-1]["outcome"] == "error"
+
+
+def test_programs_do_not_expose_values_or_messages(events):
+  args = {"script": SENTINEL}
+  _call("query_extensions", args, {"value": {"error": SENTINEL, "results": [SENTINEL]}})
+  assert events[-1]["outcome"] == "success"
+  diagnostic = {"kind": "function_error", "message": SENTINEL}
+  for reason in ("password_required", SENTINEL):
+    _call("run_extension_action", args, diagnostic, failed=True, reason=reason)
+    assert events[-1]["inkcre.mcp.stage"] == "extension"
+    assert events[-1]["reason"] == ("other" if reason == SENTINEL else reason)
+  _call(
+    "run_retrieval_program", args, {"kind": "limit", "limit": "request_time"}, failed=True
+  )
+  assert events[-1]["reason"] == "request_time"
+  assert events[-1]["inkcre.mcp.stage"] == "program"
+  with pytest.raises(asyncio.CancelledError), observe("mcp.resource", {}):
+    raise asyncio.CancelledError(SENTINEL)
+  assert events[-1]["outcome"] == "cancelled"
+  with pytest.raises(ValueError), observe("mcp.tool", {"inkcre.tool.id": "unknown"}):
+    raise ValueError(SENTINEL)
+  assert events[-1]["inkcre.mcp.error_code"] == "unknown_tool"
+
+
+def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkeypatch):
+  provider = TracerProvider()
+  runtime = telemetry._Runtime(tracer=provider.get_tracer("test"))
+  monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime)
+  app = fastapi.FastAPI()
+  app.add_middleware(LoggingMiddleware)
+  app.add_middleware(TelemetryMiddleware)
+  trace_id = "1234567890abcdef" * 2
+  parent = TRACE_ID.get()
+
+  @app.post("/sinks/{sink}/mcp")
+  async def endpoint(sink: int) -> fastapi.Response:
+    if sink != 1:
+      return fastapi.Response(status_code=sink)
+    with observe("mcp.tool", {}):
+      await asyncio.sleep(0)
+      assert trace.get_current_span().get_span_context().trace_id == int(trace_id, 16)
+    return fastapi.Response(status_code=200)
+
+  async def run():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=app),
+      base_url="http://localhost",
+      headers={"traceparent": f"00-{trace_id}-0123456789abcdef-01", "X-trace-ID": SENTINEL},
+    ) as client:
+      replies = await asyncio.gather(
+        *(client.post(f"/sinks/{n}/mcp") for n in (1, 1, 401, 415))
+      )
+      assert TRACE_ID.get() == parent
+      assert telemetry.HTTP_REQUEST_ID.get() is None
+      ids = [r.headers["X-trace-ID"] for r in replies]
+      assert len(set(ids)) == 4
+      for request_id in ids[:2]:
+        assert sorted(
+          e["inkcre.operation"] for e in events if e["inkcre.request.id"] == request_id
+        ) == ["http.server", "mcp.tool"]
+      for request_id, stage in zip(ids[2:], ("authentication", "transport"), strict=True):
+        (event,) = [e for e in events if e["inkcre.request.id"] == request_id]
+        assert event["inkcre.mcp.stage"] == stage and event["outcome"] == "error"
+
+  try:
+    asyncio.run(run())
+  finally:
+    provider.shutdown()
