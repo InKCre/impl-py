@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ def _web() -> int:
   return 0
 
 
-def _provision_extensions() -> int:
+def _provision_extensions(failure_report: Path) -> int:
   from app.business.extension.main import EXTENSION_HOST
   from app.core import CORE
   from app.runtime import ENVIRONMENT_UNCHANGED
@@ -43,7 +44,11 @@ def _provision_extensions() -> int:
       finally:
         await CORE.aclose()
 
-  return 0 if asyncio.run(provision()) else ENVIRONMENT_UNCHANGED
+  changed = asyncio.run(provision())
+  failure_report.write_text(
+    json.dumps(EXTENSION_HOST.startup_install_failures), encoding="utf-8"
+  )
+  return 0 if changed else ENVIRONMENT_UNCHANGED
 
 
 def _database(args: list[str]) -> int:
@@ -76,8 +81,8 @@ def _resolve_command(args: list[str]) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
   args = argv if argv is not None else sys.argv[1:]
-  if args == ["_provision_extensions"]:
-    return _provision_extensions()
+  if len(args) == 2 and args[0] == "_provision_extensions":
+    return _provision_extensions(Path(args[1]))
   command = _resolve_command(args)
   if command is None:
     available = ", ".join([*sorted(COMMANDS), "db <command>"])

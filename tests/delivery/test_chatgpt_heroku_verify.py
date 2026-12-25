@@ -100,3 +100,41 @@ def test_verify_waits_and_reports_pending(monkeypatch, restores):
       heroku.main()
     assert not sink_probes
   assert polls == [3, 6]
+
+
+@pytest.mark.parametrize("report_extensions", [False, True])
+def test_verify_stops_on_failed_runtime_without_waiting(monkeypatch, report_extensions):
+  monkeypatch.setattr(sys, "argv", ["verify", "verify", "--app", "preview"])
+  monkeypatch.setattr(heroku, "validate_config", lambda config: None)
+  responses = {
+    "/config-vars": {"JWT_SECRET": "test"},
+    "": {"web_url": "https://preview.invalid"},
+    "/dynos": [
+      {"type": "web", "state": "up", "command": "python /opt/inkcre-chatgpt/launcher.py"}
+    ],
+  }
+  status: dict[str, object] = {
+    "runtime": {"phase": "failed", "step": "extension_environment"}
+  }
+  if report_extensions:
+    status["extensions"] = [
+      {"name": "inkcre/broken", "version": "1.2.0", "enabled": True, "error": "private"},
+      {"name": "inkcre/pending", "version": "2.0.0", "enabled": True},
+    ]
+
+  def respond(request, timeout):
+    body = io.BytesIO(json.dumps(status).encode())
+    raise HTTPError(request.full_url, 503, "Not ready", Message(), body)
+
+  monkeypatch.setattr(heroku, "api", lambda app, path: responses[path])
+  monkeypatch.setattr(heroku.urllib.request, "urlopen", respond)
+  monkeypatch.setattr(
+    heroku.time, "sleep", lambda seconds: pytest.fail("retried a failed runtime")
+  )
+  with pytest.raises(SystemExit) as error:
+    heroku.main()
+
+  failed = "inkcre/broken@1.2.0" if report_extensions else "none reported"
+  assert str(error.value) == (
+    f"Core runtime phase failed (step extension_environment). Failed Extensions: {failed}"
+  )

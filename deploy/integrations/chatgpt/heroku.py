@@ -102,8 +102,20 @@ def extension_status(base, secret):
     ready = False
     with error:
       status = json.load(error)
-    if "extensions" not in status:
-      return ready, None
+  runtime = status.get("runtime") or {}
+  if runtime.get("phase") == "failed":
+    failed = [
+      f"{row['name']}@{row['version']}"
+      for row in status.get("extensions", [])
+      if row["enabled"] and (row.get("error") or row.get("operation") == "failed")
+    ]
+    step = runtime.get("step") or "unknown"
+    raise SystemExit(
+      f"Core runtime phase failed (step {step}). "
+      "Failed Extensions: " + (", ".join(failed) if failed else "none reported")
+    ) from None
+  if not ready and "extensions" not in status:
+    return ready, None
   return ready, [
     f"{row['name']}@{row['version']}"
     for row in status["extensions"]

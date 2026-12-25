@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import typing
 import uuid
 
@@ -487,17 +488,23 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
   assert consumer.applications == sorted(consumer.downloads)
 
 
-def test_default_startup_applies_all_staged_wheels_with_existing_packages_pinned(
-  async_runner, monkeypatch
+@pytest.mark.parametrize("rejected", [None, "inkcre/mail", "inkcre/rss"])
+def test_default_startup_applies_or_isolates_staged_wheels(
+  async_runner, monkeypatch, rejected
 ) -> None:
   selections = (
     participation("inkcre/mail", "0.3.3", enabled=True),
     participation("inkcre/rss", "0.2.2", enabled=True),
+    participation("inkcre/caldav", "0.3.0", enabled=True),
   )
   resolver = ReleaseReader(
     {(pin.name, pin.version): release(pin.name, pin.version) for pin in selections}
   )
   consumer = DistributionConsumer()
+  existing = selections[-1]
+  consumer.installed[existing.name, existing.version] = acquired_distribution(
+    resolver.releases[existing.name, existing.version]
+  )
   host = ExtensionHost(
     store=typing.cast(ExtensionStore, SelectionStore(*selections)),
     release_client=typing.cast(typing.Any, resolver),
@@ -518,21 +525,68 @@ def test_default_startup_applies_all_staged_wheels_with_existing_packages_pinned
     staticmethod(lambda: {"requests": "2.34.0", "inkcre-ext-mail": "0.3.2"}),
   )
   calls = []
+  reason = "pip exited with status 1 (dependency conflict)"
 
-  def install(wheels, constraints):
+  def install(wheels, constraints, protected):
     calls.append(tuple(path.name for path in wheels))
-    assert constraints.read_text() == "requests==2.34.0\n"
-    for pin in selections:
+    assert "requests===2.34.0\n" in constraints.read_text()
+    assert "requests" in protected
+    pins = [
+      pin
+      for pin in selections
+      if f"{pin.name.split('/')[-1]}-{pin.version}.whl" in calls[-1]
+    ]
+    if rejected in {pin.name for pin in pins}:
+      raise extension_main.StartupWheelPlanError(reason)
+    for pin in pins:
       consumer.installed[pin.name, pin.version] = acquired_distribution(
         resolver.releases[pin.name, pin.version]
       )
 
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
   assert async_runner.run(host.provision_enabled_distributions()) is True
-  assert calls == [("mail-0.3.3.whl", "rss-0.2.2.whl")]
+  assert calls == [
+    ("mail-0.3.3.whl", "rss-0.2.2.whl"),
+    *([("mail-0.3.3.whl",), ("rss-0.2.2.whl",)] if rejected else []),
+  ]
   assert consumer.applications == []
-  assert async_runner.run(host.provision_enabled_distributions()) is False
-  assert len(calls) == 1
+
+  started = []
+
+  async def start(_app, _extension, selection, _installed):
+    started.append(selection.name)
+    return SimpleNamespace(phase="starting")
+
+  monkeypatch.setattr(host, "_start", start)
+  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  assert started == [pin.name for pin in selections if pin.name != rejected]
+  if rejected:
+    assert host._operations[rejected] == extension_main.Failure("install", reason)
+  else:
+    assert async_runner.run(host.provision_enabled_distributions()) is False
+  assert not host.startup_install_failures
+
+
+@pytest.mark.parametrize("schema_value, writes", [(True, False), (1, True)])
+def test_restored_schema_compares_json_types_and_ignores_key_order(
+  async_runner, schema_value, writes
+):
+  pin = participation("inkcre/mail", "0.3.3", enabled=True).model_copy(
+    update={"config_schema": {"enum": [True], "title": "Options"}}
+  )
+  new_schema = {"title": "Options", "enum": [schema_value]}
+  save = AsyncMock(return_value=pin.model_copy(update={"config_schema": new_schema}))
+  store = typing.cast(
+    ExtensionStore, SimpleNamespace(update_participation_config_schema=save)
+  )
+  model = extension_main._ActiveExtensionModel(pin.name, {}, store, pin)
+  async_runner.run(model.update_config_schema_async(new_schema))
+  if writes:
+    save.assert_awaited_once_with(pin, new_schema)
+    assert model.selection.config_schema is not None
+    assert type(model.selection.config_schema["enum"][0]) is int
+  else:
+    save.assert_not_awaited()
 
 
 def test_container_web_hands_listening_socket_to_runner_with_preparation_enabled(
@@ -589,16 +643,22 @@ def test_environment_application_rejects_core_runtime_or_base_downgrade(
 
 @pytest.mark.parametrize("code", [0, 20, 1, -15])
 def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatch, code):
-  from unittest.mock import AsyncMock, Mock
+  from unittest.mock import Mock
   import run
   from app.runtime import ENVIRONMENT_UNCHANGED, RuntimePhase, RuntimeStatus
 
   bootstrap = AsyncMock()
   restart = Mock()
   process = SimpleNamespace(wait=AsyncMock(return_value=code))
-  monkeypatch.setattr(
-    run.asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
-  )
+  failures = {"inkcre/mail": ["0.3.3", "pip exited with status 1 (dependency conflict)"]}
+
+  async def spawn(*args, **kwargs):
+    Path(args[-1]).write_text(json.dumps(failures), encoding="utf-8")
+    return process
+
+  host = SimpleNamespace(startup_install_failures={})
+  monkeypatch.setattr(run, "EXTENSION_HOST", host)
+  monkeypatch.setattr(run.asyncio, "create_subprocess_exec", spawn)
   monkeypatch.setattr(run, "check_database_readiness", lambda: SimpleNamespace(ready=True))
   monkeypatch.setattr(run, "bootstrap_runtime", bootstrap)
 
@@ -614,6 +674,11 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
   app = extension_main.fastapi.FastAPI()
   app.state.prepare_extensions = True
   async_runner.run(run.bootstrap_when_database_is_ready(app))
+  assert host.startup_install_failures == (
+    {name: tuple(failure) for name, failure in failures.items()}
+    if code in (0, ENVIRONMENT_UNCHANGED)
+    else {}
+  )
   assert restart.call_count == int(code == 0)
   assert bootstrap.await_count == int(code == ENVIRONMENT_UNCHANGED)
   assert engine.connect.call_count == 2 * int(code == ENVIRONMENT_UNCHANGED)
