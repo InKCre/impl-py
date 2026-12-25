@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.31.1 - 2026-12-25
+
+### Fixed
+
+- MCP 请求可逐次关联 HTTP、工具与资源读取。记录脱敏的失败阶段、错误码和批量部分失败，区分无命中与来源不可用。 (#mcp-diagnostics)
+
+
 ## 0.31.0 - 2026-12-25
 
 ### Added
