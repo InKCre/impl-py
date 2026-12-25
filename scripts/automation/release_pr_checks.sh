@@ -28,6 +28,25 @@ require_same_pr() {
   fi
 }
 
+unlinked_runs_allowed() {
+  local prs
+  # Query across target branches. Two results are enough to rule out uniqueness.
+  prs="$(gh pr list --head "$branch" --state open --limit 2 \
+    --json number,baseRefName,headRefOid,isCrossRepository)" || return
+  jq -c --argjson pr "$pr" 'length == 1 and (.[0]
+    | .number == $pr.number and .baseRefName == "main"
+      and .headRefOid == $pr.headRefOid and .isCrossRepository == false)' <<< "$prs"
+}
+
+confirm_selection() {
+  require_same_pr || exit
+  if [[ "$needs_unique_pr" == true ]]; then
+    local allowed
+    allowed="$(unlinked_runs_allowed)" || exit
+    [[ "$allowed" == true ]]
+  fi
+}
+
 discover_run_ids() {
   # Commit check suites can expose runs before the REST runs list indexes them.
   # shellcheck disable=SC2016
@@ -48,9 +67,10 @@ discover_run_ids() {
 }
 
 approved=" "
-selected=""
-deadline=$((SECONDS + 600))
-while (( SECONDS < deadline )); do
+selected='[]'
+total_deadline=$((SECONDS + 1800))
+idle_deadline=$((SECONDS + 600))
+while (( SECONDS < idle_deadline && SECONDS < total_deadline )); do
   require_same_pr
   ids="$(discover_run_ids)"
   runs="$(
@@ -58,47 +78,62 @@ while (( SECONDS < deadline )); do
       gh api "repos/$GH_REPO/actions/runs/$id" || exit
     done
   )"
-  # GitHub can omit PR links for bot-created runs. Only use that fallback for
-  # this repository's reserved branch and runs created during this PR's lifetime.
-  current="$(jq -sc --argjson pr "$pr" --arg branch "$branch" --arg repo "$GH_REPO" '
+  allow_unlinked="$(unlinked_runs_allowed)"
+  current="$(jq -sc --argjson pr "$pr" --arg branch "$branch" --arg repo "$GH_REPO" \
+    --argjson allow_unlinked "$allow_unlinked" '
     ["ci.yml", "branching-database.yml", "preview-build.yml"] as $workflows
     | map(select(.head_sha == $pr.headRefOid and .head_branch == $branch
         and .event == "pull_request" and .head_repository.full_name == $repo
         and (.pull_requests | type == "array")
         and (if (.pull_requests | length) > 0 then any(.pull_requests[]; .number == $pr.number)
-             else .created_at >= $pr.createdAt end))) as $runs
+             else $allow_unlinked and .created_at >= $pr.createdAt end))) as $runs
     | [$workflows[] as $file | {file: $file} + ($runs
        | map(select(.path == (".github/workflows/" + $file))) | max_by(.id)
        | {id, status, conclusion,
+          unlinked: (.pull_requests == []),
           waiting: (.status == "action_required" or .conclusion == "action_required"),
           started: (.status == "queued" or .status == "in_progress" or .status == "completed")})]
   ' <<< "$runs")"
   if [[ "$current" != "$selected" ]]; then
     selected="$current"
-    deadline=$((SECONDS + 600))
+    idle_deadline=$((SECONDS + 600))
   fi
   if jq -e 'all(.[]; .id != null)' <<< "$selected" >/dev/null; then
+    needs_unique_pr="$(jq -c 'any(.[]; .unlinked)' <<< "$selected")"
     if jq -e 'all(.[]; .started and (.waiting | not))' <<< "$selected" >/dev/null; then
-      require_same_pr
-      echo "All three pull_request workflows left approval for $head."
-      exit 0
+      if confirm_selection; then
+        (( SECONDS < total_deadline )) || break
+        echo "All three pull_request workflows left approval for $head."
+        exit 0
+      fi
     fi
-    for id in $(jq -r '.[] | select(.waiting) | .id | numbers' <<< "$selected"); do
+    waiting_ids="$(jq -r '.[] | select(.waiting) | .id | numbers' <<< "$selected")" || {
+      jq_status=$?
+      echo "Failed to read waiting pull_request run IDs for $head (jq exit $jq_status)." >&2
+      exit "$jq_status"
+    }
+    for id in $waiting_ids; do
       if [[ "$approved" == *" $id "* ]]; then
         continue
       fi
-      require_same_pr
+      confirm_selection || break
+      (( SECONDS < total_deadline )) || break
       if ! gh api --method POST "repos/$GH_REPO/actions/runs/$id/approve"; then
         echo "GitHub rejected approval for pull_request run $id on $head." >&2
         exit 1
       fi
       approved+="${id} "
-      deadline=$((SECONDS + 600))
+      idle_deadline=$((SECONDS + 600))
     done
   fi
+  (( SECONDS < total_deadline )) || break
   sleep 4
 done
-echo "Timed out waiting for all three pull_request workflows to leave approval for $head." >&2
+limit="10-minute inactivity limit"
+if (( SECONDS >= total_deadline )); then
+  limit="30-minute total limit"
+fi
+echo "Timed out waiting for all three pull_request workflows to leave approval for $head ($limit)." >&2
 jq -r '.[] | "\(.file): " + (if .id == null then "not found"
   else "run \(.id), status=\(.status), conclusion=\(.conclusion // "none")" end)' <<< "$selected" >&2
 exit 1
