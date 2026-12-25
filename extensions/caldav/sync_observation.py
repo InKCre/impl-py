@@ -104,9 +104,9 @@ def _put_condition(request: Request) -> str:
 
 
 def _record_snapshot(
-  public_key: str, current: str, request: str, path_key: str, details: dict
+  public_key: str | None, current: str, request: str, path_key: str, details: dict
 ) -> str:
-  # Only the selected observation backend should receive the ciphertext, never OTLP.
+  # Only the selected observation backend should receive the snapshot, never OTLP.
   try:
     payload = json.dumps(
       {"current": current, "request": request}, ensure_ascii=False
@@ -114,9 +114,14 @@ def _record_snapshot(
     # ObservationRecord allows 32 parts of 1024 characters. Leave room for JWE headers.
     if len(payload) > 23 * 1024:
       return "too-large"
-    token = jwe.encrypt_compact(
-      {"alg": "ECDH-ES", "enc": "A256GCM"}, payload, ECKey.import_key(public_key)
-    )
+    if public_key is None:
+      field = "plaintext"
+      token = payload.decode()
+    else:
+      field = "jwe"
+      token = jwe.encrypt_compact(
+        {"alg": "ECDH-ES", "enc": "A256GCM"}, payload, ECKey.import_key(public_key)
+      )
     record_event(
       "caldav.conflict",
       {
@@ -128,12 +133,12 @@ def _record_snapshot(
         "inkcre.caldav.conflict.request_version": details[
           "inkcre.caldav.conflict.request_version"
         ],
-        "inkcre.caldav.conflict.jwe": [
+        f"inkcre.caldav.conflict.{field}": [
           token[i : i + 1024] for i in range(0, len(token), 1024)
         ],
       },
     )
-    return "encrypted"
+    return "encrypted" if public_key is not None else "plaintext"
   except Exception:
     # Never include exception text, plaintext or key material in the fallback event.
     return "failed"
@@ -195,9 +200,15 @@ def _put_details(body: bytearray, status: int, path_key: str):
     details["inkcre.caldav.conflict.current_completed_at"] = original_completed_at
   if completed_at is not None:
     details["inkcre.caldav.conflict.request_completed_at"] = completed_at
-  if state.conflict_public_key is not None and incoming is not None:
+  # Older hosts have no deployment switch. They must never receive plaintext.
+  protected = getattr(current_observability(), "caldav_conflict_privacy", True)
+  if incoming is not None and (not protected or state.conflict_public_key is not None):
     details["inkcre.caldav.conflict.snapshot"] = _record_snapshot(
-      state.conflict_public_key, state.previous, incoming, path_key, details
+      state.conflict_public_key if protected else None,
+      state.previous,
+      incoming,
+      path_key,
+      details,
     )
   return details
 

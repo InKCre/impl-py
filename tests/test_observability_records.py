@@ -432,3 +432,34 @@ def test_capability_bounds_slow_body_and_concurrent_requests(async_runner, monke
     await core.aclose()
 
   async_runner.run(scenario())
+
+
+@pytest.mark.parametrize("privacy", [True, False])
+def test_caldav_conflict_content_exception_is_scoped_to_the_selected_event(
+  async_runner, privacy
+):
+  from inkcre_core.libs.obsrv.setting import ObsrvSetting
+
+  async def scenario():
+    backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
+    runtime = ObservationRuntime(backend, selected="loki", peer_id="peer")
+    assert runtime.caldav_conflict_privacy and ObsrvSetting().caldav_conflict_privacy
+    runtime.caldav_conflict_privacy = privacy
+    runtime.start()
+    field = "inkcre.caldav.conflict.plaintext"
+    for event in ("caldav.conflict", "caldav.exchange"):
+      assert runtime.emit(
+        ObservationRecord(
+          kind="event",
+          event_name=event,
+          body="private",
+          attributes={field: ["pair"], "other": "private"},
+        )
+      )
+    await runtime.aclose()
+    conflict, exchange = backend.write.call_args.args[0]
+    assert (field in conflict.attributes) is not privacy
+    assert field not in exchange.attributes
+    assert "private" not in repr([conflict, exchange])
+
+  async_runner.run(scenario())

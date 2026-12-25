@@ -138,6 +138,7 @@ class ObservationRuntime:
     self.peer_id = peer_id
     self.error = error
     self.allow_external_content = allow_external_content
+    self.caldav_conflict_privacy = True
     self.queue: Queue[ObservationRecord] = Queue(maxsize=1024)
     self._lock = Lock()
     self.dropped = 0
@@ -175,7 +176,14 @@ class ObservationRuntime:
       return False
     attributes.setdefault("inkcre.peer.id", self.peer_id)
     if self.selected == "loki" and not self.allow_external_content:
-      attributes = {key: value for key, value in attributes.items() if key in _METADATA}
+      allowed = _METADATA
+      if (
+        not self.caldav_conflict_privacy
+        and record.kind == "event"
+        and record.event_name == "caldav.conflict"
+      ):
+        allowed = allowed | {"inkcre.caldav.conflict.plaintext"}
+      attributes = {key: value for key, value in attributes.items() if key in allowed}
       record = record.model_copy(
         update={
           "body": record.event_name

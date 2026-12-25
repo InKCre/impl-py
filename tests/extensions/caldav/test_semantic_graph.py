@@ -1370,7 +1370,7 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(
 
 
 @pytest.mark.parametrize("condition,status", [({}, 428), ({"If-None-Match": "*"}, 412)])
-def test_conflict_snapshot_is_opt_in_and_preserves_the_two_originals(
+def test_conflict_snapshot_protects_content_by_default_and_preserves_the_two_originals(
   dav, monkeypatch, condition, status
 ):
   from joserfc import jwe
@@ -1400,6 +1400,19 @@ def test_conflict_snapshot_is_opt_in_and_preserves_the_two_originals(
     assert dav.put(href, content=edit, headers=condition).status_code == status
     assert events[-1]["inkcre.caldav.conflict.description_change"] == "added"
     assert not snapshots
+    from types import SimpleNamespace
+
+    runtime = SimpleNamespace(caldav_conflict_privacy=False)
+    monkeypatch.setattr(sync_observation, "current_observability", lambda: runtime)
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "plaintext"
+    record = ObservationRecord(
+      body="caldav.conflict", attributes=snapshots.pop()
+    ).model_dump()
+    assert "inkcre.caldav.conflict.jwe" not in record["attributes"]
+    assert read_pair(record, None) == {"current": current.content, "request": edit.encode()}
+    assert "private" not in repr(events)
+    runtime.caldav_conflict_privacy = True
     with TestSession() as session:
       installed = session.get_one(ExtensionModel, "inkcre/caldav")
       installed.config = {**installed.config, "conflict_public_key": key.as_pem().decode()}
