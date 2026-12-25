@@ -12,6 +12,10 @@ from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 class FunctionError(ValueError):
   """Business rejection safe to return to the program author."""
 
+  def __init__(self, message: str, *, reason: str = "rejected"):
+    super().__init__(message)
+    self.reason = reason
+
 
 @dataclass
 class ProgramContext:
@@ -40,7 +44,7 @@ class Function[Input: BaseModel]:
           include_input=False, include_context=False, include_url=False
         )
       ]
-      raise FunctionError("; ".join(issues)) from error
+      raise FunctionError("; ".join(issues), reason="invalid_input") from error
     result = self.output.validate_python(await self.handler(context, value), strict=True)
     return self.output.dump_python(result, mode="json", warnings="error")
 

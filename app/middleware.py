@@ -10,6 +10,7 @@ from starlette.types import ASGIApp
 from inkcre_core.auth import decode_peer_jwt, create_peer_jwt as sign_peer_jwt
 from app.settings import settings
 from inkcre_core.libs.obsrv.log_record import TRACE_ID
+from inkcre_core.libs.obsrv.telemetry import HTTP_REQUEST_ID
 from inkcre_core.libs.obsrv.main import get_logger
 
 
@@ -68,10 +69,10 @@ class LoggingMiddleware(BaseHTTPMiddleware):
     Returns:
         Response from the handler
     """
-    trace_id = f"fastapi.request.${str(uuid.uuid4())}"
+    trace_id = HTTP_REQUEST_ID.get() or f"fastapi.request.${uuid.uuid4()}"
 
     request.state.trace_id = trace_id
-    TRACE_ID.set(trace_id)
+    token = TRACE_ID.set(trace_id)
 
     start_time = time.time()
     self.logger.debug(
@@ -112,6 +113,8 @@ class LoggingMiddleware(BaseHTTPMiddleware):
       )
 
       raise
+    finally:
+      TRACE_ID.reset(token)
 
 
 class JWTMiddleware(BaseHTTPMiddleware):

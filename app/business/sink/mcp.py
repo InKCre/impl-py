@@ -9,6 +9,7 @@ import fastapi
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 from mcp.server import MCPServer
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
@@ -38,7 +39,6 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
-from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphDirection,
   GraphModel,
@@ -65,6 +65,14 @@ from app.business.extension_program.runner import (
 )
 
 from .base import SinkBase
+from .mcp_observation import (
+  Attributes,
+  ToolSummary,
+  observe,
+  rejection_reason,
+  validation_reason,
+  extension_reason,
+)
 from .contracts import ContentMode, LexicalSourceScope, QueryArguments, ResolverMethodCall
 from .discovery import DiscoveryCollection, discover
 from .pagination import page_after, page_result
@@ -197,7 +205,9 @@ def _tool_result(
   return CallToolResult(content=blocks, structured_content=payload, is_error=is_error)
 
 
-def _tool_error(code: str, message: str) -> CallToolResult:
+def _tool_error(code: str, message: str, *, reason: str | None = None) -> CallToolResult:
+  if reason:
+    rejection_reason(reason)
   return _tool_result(_error(code, message), is_error=True)
 
 
@@ -411,14 +421,22 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
   if query is None:
     if source_scopes or not include_info_base:
-      return _tool_error("invalid_arguments", "Source scopes require a lexical text query")
+      return _tool_error(
+        "invalid_arguments",
+        "Source scopes require a lexical text query",
+        reason="missing_query",
+      )
     if filters is None or not filters.has_conditions:
       return _tool_error(
-        "invalid_arguments", "Without text, provide at least one exact Block filter"
+        "invalid_arguments",
+        "Without text, provide at least one exact Block filter",
+        reason="missing_filter",
       )
     if features is not None:
       return _tool_error(
-        "invalid_arguments", "Condition-only queries do not accept retrieval features"
+        "invalid_arguments",
+        "Condition-only queries do not accept retrieval features",
+        reason="unexpected_features",
       )
     scope = {
       "tool": "query",
@@ -428,7 +446,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
     try:
       after = page_after(cursor, scope, numeric=True)
     except ValueError as error:
-      return _tool_error("invalid_arguments", str(error))
+      return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
     if arguments.labels_only:
       rows = await LexicalRetrievalManager.label_page(
         filters, limit=limit, after=typing.cast(int | None, after)
@@ -444,10 +462,20 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
     return _tool_result(page_result(rows, limit=limit, scope=scope))
 
   if arguments.labels_only:
-    return _tool_error("invalid_arguments", "labels_only requires filters without text")
+    return _tool_error(
+      "invalid_arguments",
+      "labels_only requires filters without text",
+      reason="labels_with_text",
+    )
   if not features or limit > 50 or cursor is not None:
     return _tool_error(
-      "invalid_arguments", "Text query requires features, limit <= 50 and no cursor"
+      "invalid_arguments",
+      "Text query requires features, limit <= 50 and no cursor",
+      reason="missing_features"
+      if not features
+      else "invalid_limit"
+      if limit > 50
+      else "unexpected_cursor",
     )
   if (source_scopes and "lexical" not in features) or (
     not include_info_base and (not source_scopes or set(features) != {"lexical"} or filters)
@@ -456,6 +484,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
       "invalid_arguments",
       "Source scopes require the lexical feature; Source-only queries require scopes "
       "and omit Block filters and other features",
+      reason="incompatible_scope",
     )
 
   try:
@@ -465,6 +494,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
       )
     )
   except pydantic.ValidationError as error:
+    validation_reason(error)
     return _tool_error("invalid_arguments", str(error))
 
   payload: dict[str, object]
@@ -494,47 +524,18 @@ def _wire_arguments(ctx: Context) -> object:
   return (ctx.request_context.params or {}).get("arguments") or {}
 
 
-def _query_method(arguments: dict) -> str:
-  if "query" not in arguments:
-    return "labels" if arguments.get("labels_only") else "metadata"
-  if arguments.get("features") == ["lexical"]:
-    return "lexical"
-  if arguments.get("features") == ["semantic"]:
-    return "semantic"
-  return "text"
-
-
-_BATCH_FIELDS = {
-  "invoke_resolver_methods": "calls",
-  "open_entities": "entities",
-  "read_blocks": "blocks",
-  "resolver_methods": "blocks",
-}
-
-
-def _result_counts(payload: dict) -> dict[str, int]:
-  counts = {}
-  rows = payload.get("results")
-  if isinstance(rows, list):
-    errors = payload.get("errors")
-    counts["inkcre.mcp.result_count"] = len(rows)
-    counts["inkcre.mcp.error_count"] = sum(
-      isinstance(row, dict) and "error" in row for row in rows
-    ) + (len(errors) if isinstance(errors, list) else 0)
-  coverage = payload.get("lexical_index_coverage", payload.get("coverage"))
-  if isinstance(coverage, dict):
-    for key in ("total", "missing_count", "stale_count"):
-      if type(coverage.get(key)) is int:
-        counts[f"inkcre.mcp.{key}"] = coverage[key]
-  return counts
-
-
 class _SinkMCPServer(MCPServer):
   extension_grants: typing.Callable[[], dict[str, bool]]
 
   @typing.override
   async def list_tools(self) -> list[MCPTool]:
-    tools = await super().list_tools()
+    attrs: Attributes = {"inkcre.sink.id": self.sink_id}
+    with observe("mcp.discovery", attrs):
+      tools = self._describe_tools(await super().list_tools())
+      attrs["inkcre.mcp.result_count"] = len(tools)
+      return tools
+
+  def _describe_tools(self, tools: list[MCPTool]) -> list[MCPTool]:
     grants = self.extension_grants()
     result = []
     listing = describe_extensions(grants) if grants else ""
@@ -555,30 +556,26 @@ class _SinkMCPServer(MCPServer):
   async def call_tool(
     self, name: str, arguments: dict[str, typing.Any], context: Context | None = None
   ) -> CallToolResult | InputRequiredResult:
-    # Unknown names, query text, scripts and cursors are untrusted client data.
     tool = self._tool_manager.get_tool(name)
-    attrs: dict[str, str | int] = {
+    tool_id = tool.name if tool else "unknown"
+    attrs: Attributes = {
       "inkcre.sink.id": self.sink_id,
-      "inkcre.tool.id": tool.name if tool else "unknown",
+      "inkcre.tool.id": tool_id,
     }
-    if name == "query":
-      attrs["inkcre.retrieval.method"] = _query_method(arguments)
-    if name in _BATCH_FIELDS:
-      batch = arguments.get(_BATCH_FIELDS[name])
-      if isinstance(batch, list):
-        attrs["inkcre.mcp.batch_size"] = len(batch)
-        if name == "invoke_resolver_methods":
-          attrs["inkcre.mcp.label_count"] = sum(
-            isinstance(call, dict) and call.get("method") == "get_label" for call in batch
-          )
-    with operation("mcp.tool", attributes=attrs) as observation:
+    with observe("mcp.tool", attrs) as observation:
+      summary = ToolSummary(tool_id, arguments, attrs)
       result = await super().call_tool(name, arguments, context)
       if isinstance(result, CallToolResult):
-        if result.is_error:
-          observation.outcome = "error"
-        if name in _BATCH_FIELDS or name in ("query", "lexical_index_status"):
-          attrs.update(_result_counts(result.structured_content or {}))
+        summary.record(result, observation)
       return result
+
+  @typing.override
+  async def read_resource(
+    self, uri: pydantic.AnyUrl | str, context: Context | None = None
+  ) -> typing.Iterable[ReadResourceContents] | InputRequiredResult:
+    # Resource selectors and even URI paths can carry encoded arguments.
+    with observe("mcp.resource", {"inkcre.sink.id": self.sink_id}):
+      return await super().read_resource(uri, context)
 
 
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
@@ -664,7 +661,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         request = (ExtensionAction if writable else ExtensionQuery).model_validate(
           _wire_arguments(ctx)
         )
-      except pydantic.ValidationError:
+      except pydantic.ValidationError as error:
+        validation_reason(error)
         return _tool_error(
           "invalid_arguments",
           "Supply a script and, for actions, a summary",
@@ -677,6 +675,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           password=request.password if isinstance(request, ExtensionAction) else None,
         )
       except ExtensionProgramError as error:
+        extension_reason(error.reason)
         return _tool_result(error.diagnostic(), is_error=True)
       except ProgramError as error:
         return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
@@ -741,6 +740,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       try:
         request = QueryArguments.model_validate(_wire_arguments(ctx))
       except pydantic.ValidationError as error:
+        validation_reason(error)
         return _tool_error("invalid_arguments", str(error))
       return await _query_entities(request)
 
@@ -758,6 +758,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         request = RetrievalProgramRequest.model_validate(_wire_arguments(ctx))
         result = await run_retrieval_program(request)
       except pydantic.ValidationError as error:
+        validation_reason(error)
         diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
       except ProgramError as error:
         diagnostic = error.diagnostic
@@ -803,7 +804,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       try:
         payload = await discover(collection, limit=limit, cursor=cursor)
       except ValueError as error:
-        return _tool_error("invalid_arguments", str(error))
+        return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
       return _tool_result(payload)
 
     @server.tool(
@@ -1014,7 +1015,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         )
       except ValueError:
         return _tool_error(
-          "invalid_arguments", "Invalid resource identity, cursor or filter"
+          "invalid_arguments",
+          "Invalid resource identity, cursor or filter",
+          reason="invalid_selector",
         )
       return _tool_result(payload)
 
@@ -1059,23 +1062,34 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           or previous.status != JobStatus.FINISHED
         ):
           return _tool_error(
-            "invalid_continuation", "Use a finished Job of the same operation"
+            "invalid_continuation",
+            "Use a finished Job of the same operation",
+            reason="incompatible_job",
           )
         cursor = previous.state.get("next_after_block")
         cutoff = previous.state.get("rebuild_cutoff")
         if type(cursor) is not int or (operation == "rebuild" and cutoff is None):
-          return _tool_error("invalid_continuation", "This Job has no resumable batch")
+          return _tool_error(
+            "invalid_continuation",
+            "This Job has no resumable batch",
+            reason="no_continuation",
+          )
         options = {"after_block": cursor, "rebuild_cutoff": cutoff}
       try:
         parameters = LexicalMaintenanceJobParameters.model_validate({"options": options})
         job = await JobManager.create(job_type, parameters.model_dump(mode="json"))
       except UnknownJobTypeError:
-        return _tool_error("unavailable", "The lexical Job type is not installed")
+        return _tool_error(
+          "unavailable", "The lexical Job type is not installed", reason="missing_job_type"
+        )
       except jsonschema.ValidationError:
         return _tool_error(
-          "unavailable", "The installed lexical Job schema rejected the request"
+          "unavailable",
+          "The installed lexical Job schema rejected the request",
+          reason="job_schema",
         )
-      except pydantic.ValidationError:
+      except pydantic.ValidationError as error:
+        validation_reason(error)
         return _tool_error("invalid_continuation", "The recorded continuation is invalid")
       await JobManager.notify_worker()
       return _tool_result({"job": job_view(job)})

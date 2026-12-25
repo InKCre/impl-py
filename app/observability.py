@@ -9,7 +9,7 @@ from inkcre_core.libs.obsrv.database_traffic import (
   database_traffic_scope,
   install_pool_traffic_metrics,
 )
-from inkcre_core.libs.obsrv.runtime import ObservationRuntime
+from inkcre_core.libs.obsrv.runtime import ObservationRuntime, current_observability
 
 from opentelemetry.trace import SpanKind
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -29,7 +29,12 @@ from inkcre_core.schemas.observability import (
 )
 from app.version import APPLICATION_VERSION
 from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.libs.obsrv.telemetry import is_enabled, operation, start_telemetry
+from inkcre_core.libs.obsrv.telemetry import (
+  http_request_scope,
+  is_enabled,
+  operation,
+  start_telemetry,
+)
 
 
 from inkcre_core.libs.obsrv.propagation import (
@@ -123,7 +128,7 @@ class TelemetryMiddleware:
     self.app = app
 
   async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-    if scope["type"] != "http" or not is_enabled():
+    if scope["type"] != "http" or (not is_enabled() and current_observability() is None):
       await self.app(scope, receive, send)
       return
     carrier = {
@@ -187,6 +192,7 @@ class TelemetryMiddleware:
     if re.fullmatch(r"/sinks/[0-9]+/mcp/?", scope["path"]):
       attributes["http.route"] = "/sinks/{sink_id}/mcp"
     with (
+      http_request_scope(),
       database_traffic_scope("http", f"{group}.{database_method or method}"),
       operation(
         "http.server",
@@ -200,7 +206,6 @@ class TelemetryMiddleware:
       async def observed_send(message: Message) -> None:
         if message["type"] == "http.response.start":
           attributes["http.response.status_code"] = message["status"]
-          span.set_attribute("http.response.status_code", message["status"])
           route = scope.get("route")
           if (
             "http.route" not in attributes
@@ -208,7 +213,15 @@ class TelemetryMiddleware:
             and isinstance(getattr(route, "path", None), str)
           ):
             span.set_attribute("http.route", route.path)
-          if message["status"] >= 500:
+          if (
+            attributes.get("http.route") == "/sinks/{sink_id}/mcp"
+            and message["status"] >= 400
+          ):
+            attributes["inkcre.mcp.stage"] = (
+              "authentication" if message["status"] in (401, 403) else "transport"
+            )
+            observation.outcome = "error"
+          elif message["status"] >= 500:
             observation.outcome = "error"
         await send(message)
 

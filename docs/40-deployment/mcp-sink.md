@@ -8,7 +8,14 @@
 
 只需浏览名称时，给 `query` 提供精确的 `filters`、`labels_only=true` 和 `limit=100`，省略检索词和 `features`。按 `next_cursor` 翻页。每行保留 ID，标签最多 256 个字符。索引缺失或已过期的行返回空值。需要完整标签时可批量调用 `get_label`。
 
-在观测后端按时间窗和 `mcp.tool` 查工具名、Sink ID、检索方式、耗时、批量大小和结果计数。标签计数表示请求中的 `get_label` 次数。启用 HTTP 追踪时，可按同一 trace 找到 `http.server` 的路径模板 `/sinks/{sink_id}/mcp`、状态码和总耗时。一次工具调用只覆盖服务器执行时间。请求之间的间隔需要与客户端记录对照。工具事件不记录检索词、脚本、标签或游标。
+### 从一次请求定位问题
+
+1. 按时间窗和 Sink ID 找到 `mcp.tool`，也可查工具发现 `mcp.discovery` 和资源读取 `mcp.resource`。用 `inkcre.request.id` 关联 `http.server`，它与响应头 `X-trace-ID` 相同。多个并发请求可以共用同一条分布式 trace。若调用还未进入工具，先按路径模板 `/sinks/{sink_id}/mcp` 检查 HTTP 状态、认证和传输错误。
+2. HTTP 200 只表示请求得到了响应。看工具的 `outcome` 区分成功、部分失败（`partial`）、失败（`error`）和取消。查 `inkcre.mcp.stage`、`inkcre.mcp.error_code` 和可选的 `reason`。例如 `validation`、`invalid_arguments` 和 `missing_features` 表示文本检索未指定检索方式，尚未访问索引。
+3. 核对 `inkcre.mcp.result_count` 和 `inkcre.mcp.error_count`。前者是结果行数，可能包含失败行。后者还计入独立的检索分支和来源错误。多种错误同时出现时，主错误按次数选取，`inkcre.mcp.failures` 列出最多 12 组分类和次数。检索完成且零命中仍算成功。来源数、命中数和覆盖不完整的来源数分别记在 `source_count`、`source_hit_count` 和 `partial_count`（同一前缀）。来源声明覆盖不完整本身不算报错。
+4. 排查慢调用时对照单次工具和 HTTP 的 `duration_ms`，以及 `inkcre.mcp.batch_size` 和 `inkcre.mcp.label_count`。后者表示同批请求中的 `get_label` 次数。请求间隔还需要客户端记录才能解释。
+
+诊断事件只保留已知分类和计数等元数据。未识别的来源错误码归入 `other`。不采集检索词、脚本、密码、标签内容、游标、资源 URI 或原始错误消息。请求标识不作为指标标签。
 
 自动维护若只剩上一轮已报告 HTTP 403、404 或 410 且未改动的块，下一轮最多延后至上次完成后六小时。出现其他待处理块或编辑时仍按常规调度，届时可能一起重试。手动维护不受此延迟影响。
 

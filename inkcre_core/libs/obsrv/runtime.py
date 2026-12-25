@@ -53,9 +53,16 @@ _METADATA = frozenset(
     "inkcre.agent.id",
     "inkcre.tool.id",
     "inkcre.sink.id",
+    "inkcre.request.id",
     "inkcre.mcp.batch_size",
     "inkcre.mcp.result_count",
     "inkcre.mcp.error_count",
+    "inkcre.mcp.stage",
+    "inkcre.mcp.error_code",
+    "inkcre.mcp.failures",
+    "inkcre.mcp.source_count",
+    "inkcre.mcp.source_hit_count",
+    "inkcre.mcp.partial_count",
     "inkcre.mcp.label_count",
     "inkcre.mcp.total",
     "inkcre.mcp.missing_count",
@@ -256,8 +263,9 @@ def record_event(
     "failed",
     "timed_out",
   }
-  severity = 17 if failure else 9
-  severity_text = "ERROR" if failure else "INFO"
+  severity, severity_text = (17, "ERROR") if failure else (9, "INFO")
+  if attributes.get("outcome") == "partial":
+    severity, severity_text = 13, "WARN"
   try:
     runtime.emit(
       ObservationRecord(

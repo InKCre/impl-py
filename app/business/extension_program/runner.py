@@ -87,9 +87,12 @@ def describe_extensions(configured: Mapping[str, bool]) -> str:
 
 
 class ExtensionProgramError(ValueError):
-  def __init__(self, kind: str, message: str, line: int | None = None) -> None:
+  def __init__(
+    self, kind: str, message: str, line: int | None = None, *, reason: str | None = None
+  ) -> None:
     super().__init__(message[:4096])
     self.kind = kind
+    self.reason = reason
     self.line = line
 
   def diagnostic(self) -> dict[str, object]:
@@ -166,11 +169,14 @@ def _call_error(
 ) -> NoReturn:
   line = source.count(b"\n", 0, snapshot.position.start) + 1
   if isinstance(error, (FunctionError, UnavailableFunction)):
-    raise ExtensionProgramError("function_error", str(error), line) from error
+    reason = error.reason if isinstance(error, FunctionError) else "unavailable_function"
+    raise ExtensionProgramError(
+      "function_error", str(error), line, reason=reason
+    ) from error
   logger.error("Extension function failed (%s)", type(error).__name__)
   _raise_if_locked(error, line)
   raise ExtensionProgramError(
-    "function_error", "Extension function failed", line
+    "function_error", "Extension function failed", line, reason="unexpected"
   ) from error
 
 
