@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from app.business.extension.state import (
   ExtensionParticipation,
   ExtensionStore,
   InstalledExtension,
+  require_enabled_selection,
 )
 
 
@@ -69,6 +71,10 @@ class SelectionStore:
 
   async def get(self, name: str):
     return InstalledExtension(name=name)
+
+  async def get_activation(self, selection: ExtensionParticipation):
+    current = await self.get_participation(selection.peer_id, selection.name)
+    return await self.get(selection.name), require_enabled_selection(selection, current)
 
   async def resolve_legacy_python_participation(
     self, peer_id: uuid.UUID, name: str, version: str
@@ -261,11 +267,9 @@ def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
     registry_origin_resolver=unexpected_registry,
   )
   assert async_runner.run(host.provision_enabled_distributions()) is False
-  association, result = async_runner.run(
-    host._acquire(InstalledExtension(name=selected.name), selected)
-  )
-  assert association.project == "inkcre-ext-mail"
-  assert result is acquired
+  result = async_runner.run(host._acquire(selected))
+  assert result.association.project == "inkcre-ext-mail"
+  assert result.acquired is acquired
   expected = (selected.source_repository, selected.name, selected.version)
   assert github_lookups == (
     [] if installed_by_selected_repository else [expected, expected]
@@ -322,7 +326,7 @@ def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
   )
   started: list[ExtensionParticipation] = []
 
-  async def start(_app, _extension, selection):
+  async def start(_app, _extension, selection, _installed):
     started.append(selection)
     return SimpleNamespace(phase="starting")
 
@@ -373,7 +377,7 @@ def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
   )
   started: list[str] = []
 
-  async def start(_app, _extension, selection):
+  async def start(_app, _extension, selection, _installed):
     started.append(selection.name)
     return SimpleNamespace(phase="starting")
 
@@ -385,6 +389,50 @@ def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
   assert consumer.applications == [(healthy.name, healthy.version)]
   assert started == [healthy.name]
   assert store.selections == [unavailable, healthy]
+
+
+def test_cold_start_prepares_concurrently_and_rechecks_intent_before_ordered_hooks(
+  async_runner, monkeypatch
+) -> None:
+  first = participation("inkcre/accounting", "0.2.1", enabled=True)
+  changed = participation("inkcre/caldav", "0.7.0", enabled=True)
+  last = participation("inkcre/mail", "0.8.2", enabled=True)
+  store = SelectionStore(first, changed, last)
+  ready = asyncio.Event()
+  resolver = ReleaseReader({})
+  calls = []
+
+  async def registry_origin():
+    calls.append("registry")
+    return "https://registry.example"
+
+  host = ExtensionHost(
+    store=typing.cast(ExtensionStore, store),
+    release_client=typing.cast(typing.Any, resolver),
+    registry_origin_resolver=registry_origin,
+  )
+
+  async def acquire(pin, *, registry):
+    assert registry[0] is resolver
+    if pin == first:
+      # The last pin must be able to prepare while the first is still waiting.
+      await asyncio.wait_for(ready.wait(), 2)
+    if pin == last:
+      store.selections[1] = changed.model_copy(update={"enabled": False})
+      ready.set()
+    return pin.name
+
+  async def start(_app, _extension, pin, installed):
+    assert installed == pin.name
+    calls.append(pin.name)
+    return SimpleNamespace(phase="starting")
+
+  monkeypatch.setattr(host, "_acquire", acquire)
+  monkeypatch.setattr(host, "_start", start)
+  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+
+  assert calls == ["registry", first.name, last.name]
+  assert isinstance(host._operations[changed.name], extension_main.Failure)
 
 
 def test_startup_rejects_enabled_module_federation_without_mutation(async_runner) -> None:
