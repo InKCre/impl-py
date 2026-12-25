@@ -180,6 +180,47 @@ def test_zip_bills_to_posted_vouchers(async_runner, monkeypatch, caplog):
   async_runner.run(exercise())
 
 
+@pytest.mark.database
+def test_large_attachment_read_keeps_file_metadata(async_runner, monkeypatch):
+  async def exercise():
+    monkeypatch.setattr(
+      ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy()
+    )
+    ResolverManager.register_resolver(MailMimePartResolver)
+    body = "虚构账单内容\n" * 4000
+    async with graph_uow() as graph:
+      file = await store_file(graph, body.encode(), "明细.txt", "text/plain")
+      assert file.id is not None
+      await graph.blocks.edit_block(file.id, resolver="core.text.v1")
+      attachment = await graph.blocks.create(
+        BlockForm(
+          resolver="extensions.mail.mime_part.v1",
+          content=CanonicalMimePart(
+            filename="明细.txt", media_type="text/plain"
+          ).model_dump_json(),
+        )
+      )
+      assert attachment.id is not None
+      await graph.relations.create(attachment.id, file.id, "content")
+
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      read = await mcp.client.call_tool("read_blocks", {"blocks": [attachment.id]})
+      assert not read.is_error and read.structured_content is not None
+      assert [item.type for item in read.content] == ["text"]
+      (row,) = read.structured_content["results"]
+      content = row["content"]
+      assert content["root"]["filename"] == "明细.txt"
+      child = content["content"]
+      assert child["block"]["id"] == file.id
+      assert child["block"]["file_metadata"]["filename"] == "明细.txt"
+      assert child["block"]["file_metadata"]["media_type"] == "text/plain"
+      assert body not in read.content[0].model_dump()["text"]
+      resource = await mcp.client.read_resource(child["solved_content"]["resource"])
+      assert resource.contents[0].model_dump()["text"] == body
+
+  async_runner.run(exercise())
+
+
 async def _upload_alipay():
   from run import core_router
 

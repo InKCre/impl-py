@@ -272,6 +272,13 @@ def _content_delivery(
   size = len(text.encode())
   if isinstance(read, BlockRead):
     if size > INLINE_BUDGET:
+      if read.mode == "solved" and not isinstance(value, str):
+        files: dict[int, pydantic.JsonValue] = {}
+        compact, _ = project_value(value, prefix=prefix, limit_text=True, files=files)
+        if len(json.dumps(compact, ensure_ascii=False).encode()) <= INLINE_BUDGET:
+          return compact, [], uri
+        if files:
+          return {"resource": uri, "size": size, "files": list(files.values())}, [], uri
       return {"resource": uri, "size": size}, [], uri
     return projected, [], uri
 

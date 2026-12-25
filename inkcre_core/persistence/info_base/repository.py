@@ -408,12 +408,16 @@ class BlockRepository(Repository):
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(await self._session.scalars(statement))
 
-  async def get_by_file_origin(self, origin: str) -> tuple[BlockModel, ...]:
+  async def get_by_file_origin(
+    self, origin: str, *, lock: bool = False
+  ) -> tuple[BlockModel, ...]:
     content = _block_json()
     statement = sqlmodel.select(BlockModel).where(
       _is_file_content(content),
       sqlalchemy.func.jsonb_extract_path_text(content, "file_metadata", "origin") == origin,
     )
+    if lock:
+      statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(
       block
       for block in await self._session.scalars(statement)

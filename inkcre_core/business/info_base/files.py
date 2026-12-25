@@ -1,15 +1,17 @@
 """Transactional Core file storage and bounded ZIP reading."""
 
+import json
+import ntpath
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
-import json
-import ntpath
-import stat
 from struct import unpack_from
-from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 from uuid import UUID
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+
+from pydantic import ValidationError
 
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.source.config import POSTGRESQL_BINARY_STORAGE_ID
@@ -42,8 +44,20 @@ async def upload_file(
   origin = f"core.upload:{sha256(metadata.encode()).hexdigest()}"
   async with graph_uow() as graph:
     await graph.blocks.acquire_transaction_lock(origin)
-    for block in await graph.blocks.get_by_file_origin(origin):
-      if block.resolver == FILE_RESOLVER and block.storage == POSTGRESQL_BINARY_STORAGE_ID:
+    for block in await graph.blocks.get_by_file_origin(origin, lock=True):
+      if block.resolver != FILE_RESOLVER or block.storage != POSTGRESQL_BINARY_STORAGE_ID:
+        continue
+      current = block.file_metadata
+      if (
+        current is None or current.filename != filename or current.media_type != media_type
+      ):
+        continue
+      try:
+        pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
+      except ValidationError:
+        continue
+      raw = await graph.storage.read_blob(pointer.blob_id, max_bytes=len(data), lock=True)
+      if raw == data:
         return block, True
     blob = await graph.storage.create_blob(data)
     block = await graph.blocks.create(

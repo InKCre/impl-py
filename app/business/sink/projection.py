@@ -129,13 +129,15 @@ def project_value(
   value: object,
   *,
   prefix: str,
-  path: Selector = (),
-  media_type: str | None = None,
+  limit_text: bool = False,
+  files: dict[int, pydantic.JsonValue] | None = None,
 ) -> tuple[pydantic.JsonValue, list[Resource]]:
   """Convert one value to JSON facts and collect live Resources in traversal order."""
   resources: list[Resource] = []
+  text_bytes = 0
 
   def project(item: object, path: Selector, mime: str | None) -> pydantic.JsonValue:
+    nonlocal text_bytes
     if isinstance(item, bytes):
       uri = f"{prefix}/blob/{encode_selector(path)}"
       link: Resource = {"uri": uri, "size": len(item)}
@@ -144,12 +146,29 @@ def project_value(
         link["mime_type"] = descriptor["mime_type"] = mime
       resources.append(link)
       return descriptor
+    if limit_text and isinstance(item, str):
+      size = len(item.encode())
+      if text_bytes + size > INLINE_BUDGET:
+        uri = f"{prefix}/text/{encode_selector(path)}"
+        descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
+        if len(json.dumps(descriptor)) < size:
+          return descriptor
+      text_bytes += size
     if item is None or isinstance(item, str | int | float | bool):
       return item
     if isinstance(item, datetime.datetime | datetime.date | datetime.time):
       return item.isoformat()
     if isinstance(item, enum.Enum):
       return project(item.value, path, mime)
+    file_metadata = None
+    if isinstance(item, BlockModel) and files is not None and item.storage is not None:
+      metadata = item.file_metadata
+      file_metadata = metadata.model_dump(mode="json") if metadata else None
+      if item.id is not None:
+        preview = block_preview(item)
+        if file_metadata is not None:
+          preview["file_metadata"] = file_metadata
+        files[item.id] = preview
     if isinstance(item, pydantic.BaseModel):
       item = {key: getattr(item, key) for key in type(item).model_fields}
     elif dataclasses.is_dataclass(item) and not isinstance(item, type):
@@ -162,9 +181,11 @@ def project_value(
         if not isinstance(key, str):
           raise TypeError("Projected mappings must have string keys")
         result[key] = project(child, (*path, key), mime)
+      if file_metadata is not None:
+        result["file_metadata"] = file_metadata
       return result
     if isinstance(item, list | tuple):
       return [project(child, (*path, i), mime) for i, child in enumerate(item)]
     raise TypeError(f"Unsupported projected content type: {type(item).__name__}")
 
-  return project(value, path, media_type), resources
+  return project(value, (), None), resources
