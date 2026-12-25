@@ -581,6 +581,11 @@ def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
       )
       event = events[-1]
       assert event["inkcre.caldav.conflict.condition"] == kind
+      assert (
+        event["inkcre.caldav.conflict.request_version"] == sha256(note.encode()).hexdigest()
+      )
+      assert event["inkcre.caldav.conflict.description_change"] == "edited"
+      assert "inkcre.caldav.conflict.snapshot" not in event
       assert event["inkcre.caldav.conflict.current_version"] == tag.strip('"')
       assert "description" in event["inkcre.caldav.conflict.differing_fields"]
     assert "private" not in repr(events)
@@ -660,6 +665,7 @@ def test_task_completion_survives_timestamp_only_resave(dav):
   ("old_line", "new_line", "category"),
   [
     ("SUMMARY:Graph task", "SUMMARY:private-renamed-task", "title"),
+    ("DUE:20261021T010000Z", "DUE:20261022T010000Z", "schedule"),
     (
       "ACKNOWLEDGED:20261021T000000Z",
       "ACKNOWLEDGED:20261021T010000Z",
@@ -722,6 +728,10 @@ def test_independent_task_edit_rejects_stale_completion(
       "etag"
     ].strip('"')
     assert rejected["inkcre.caldav.conflict.current_completed"] is False
+    if category == "schedule":
+      assert rejected["inkcre.caldav.conflict.schedule_fields"] == ["due"]
+    else:
+      assert "inkcre.caldav.conflict.schedule_fields" not in rejected
     assert rejected["inkcre.caldav.conflict.request_completed"] is True
     assert (
       rejected["inkcre.caldav.conflict.request_completed_at"] == "2026-10-21T02:00:00+00:00"
@@ -1357,3 +1367,77 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(
   assert result.status_code == 200 and "X-UNKNOWN;X-PARAM=kept:retained" in result.text
   assert vobject.readOne(result.text).photo.value == PHOTO
   dav.delete(path)
+
+
+@pytest.mark.parametrize("condition,status", [({}, 428), ({"If-None-Match": "*"}, 412)])
+def test_conflict_snapshot_is_opt_in_and_preserves_the_two_originals(
+  dav, monkeypatch, condition, status
+):
+  from joserfc import jwe
+  from joserfc.jwk import ECKey
+  from extensions.caldav import sync_observation
+  from inkcre_core.libs.obsrv.records import ObservationRecord
+  from scripts.read_caldav_conflict import read_pair
+
+  events = []
+  snapshots = []
+  monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+  monkeypatch.setattr(
+    sync_observation, "record_event", lambda _, attrs: snapshots.append(attrs)
+  )
+  key = ECKey.generate_key("P-256")
+  path = create_calendar(dav)
+  href = path + "conflict.ics"
+  original = task(uuid4().hex).replace("Graph task", "private-original")
+  try:
+    assert dav.put(href, content=original).status_code == 201
+    current = dav.get(href)
+    note = "private-note" + "中文" * 400
+    edit = current.text.replace(
+      "END:VTODO", f"DUE:20261023T123400Z\r\nDESCRIPTION:{note}\r\nEND:VTODO"
+    )
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.description_change"] == "added"
+    assert not snapshots
+    with TestSession() as session:
+      installed = session.get_one(ExtensionModel, "inkcre/caldav")
+      installed.config = {**installed.config, "conflict_public_key": key.as_pem().decode()}
+      session.commit()
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "encrypted"
+    (snapshot,) = snapshots
+    record = ObservationRecord(body="caldav.conflict", attributes=snapshot).model_dump()
+    assert read_pair(record, key) == {"current": current.content, "request": edit.encode()}
+    record["attributes"]["inkcre.caldav.conflict.request_version"] = "0" * 64
+    with pytest.raises(ValueError, match="versions"):
+      read_pair(record, key)
+    assert snapshot["inkcre.caldav.path_key"] == events[-1]["inkcre.caldav.path_key"]
+    assert (
+      snapshot["inkcre.caldav.conflict.request_version"]
+      == sha256(edit.encode()).hexdigest()
+    )
+    assert snapshot["inkcre.caldav.conflict.current_version"] == current.headers[
+      "etag"
+    ].strip('"')
+    assert "private" not in repr([snapshots, events])
+    assert dav.get(href).content == current.content
+
+    huge = edit.replace(note, "private" * 4000)
+    assert dav.put(href, content=huge, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "too-large"
+
+    def fail(*args, **kwargs):
+      raise RuntimeError("private-error")
+
+    monkeypatch.setattr(jwe, "encrypt_compact", fail)
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "failed"
+    assert (
+      dav.put(href, content=edit, headers={"If-Match": current.headers["etag"]}).status_code
+      == 204
+    )
+    assert len(snapshots) == 1
+    assert "private" not in repr(events)
+  finally:
+    dav.delete(path)

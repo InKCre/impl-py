@@ -44,6 +44,7 @@ class PutState:
   submitted: bytearray = field(repr=False)
   previous: str | None = None
   stored: str | None = None
+  conflict_public_key: str | None = None
 
   def matches_submission(self, text: str) -> bool:
     return text.encode() == self.submitted
