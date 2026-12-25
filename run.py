@@ -310,12 +310,7 @@ async def lifespan(app: fastapi.FastAPI):
       logger.info("Application shutdown")
       runtime_was_ready = RUNTIME_STATUS.ready
       RUNTIME_STATUS.set(RuntimePhase.STOPPING, "application_shutdown")
-      probe = app.state.database_probe
-      checker = app.state.database_readiness_probe
-      if probe is None or probe.done():
-        checker.close()
-      else:
-        probe.add_done_callback(lambda _: checker.close())
+      app.state.database_readiness_probe.close()
       bootstrap_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await bootstrap_task
@@ -414,6 +409,16 @@ def liveness() -> dict[str, str]:
 api_app.get("/heartbeat", include_in_schema=False)(liveness)
 
 
+async def _probe_database_readiness(app: fastapi.FastAPI, timeout: float):
+  checker = app.state.database_readiness_probe
+  try:
+    return await asyncio.wait_for(asyncio.to_thread(checker.check, timeout), timeout)
+  except TimeoutError:
+    checker.close()
+    app.state.database_readiness_probe = ReadinessProbe()
+    return None
+
+
 @api_app.get("/readyz")
 async def readiness(request: fastapi.Request) -> JSONResponse:
   """Report database and runtime compatibility without mutating either."""
@@ -423,15 +428,11 @@ async def readiness(request: fastapi.Request) -> JSONResponse:
     timeout = settings.readyz_timeout_seconds
     probe = getattr(request.app.state, "database_probe", None)
     if probe is None or probe.done():
-      probe = asyncio.create_task(
-        asyncio.to_thread(request.app.state.database_readiness_probe.check, timeout)
-      )
+      probe = asyncio.create_task(_probe_database_readiness(request.app, timeout))
       request.app.state.database_probe = probe
-    try:
-      # Keep at most one blocking probe in flight even if its callers time out.
-      database = await asyncio.wait_for(asyncio.shield(probe), timeout)
-    except TimeoutError:
-      database = None
+    # A disconnected HTTP client does not cancel the shared probe or its deadline.
+    database = await asyncio.shield(probe)
+    if database is None:
       database_status = {"status": "error", "reason": "probe_timeout"}
   runtime = RUNTIME_STATUS.as_dict()
   ready = database is not None and database.ready and RUNTIME_STATUS.ready

@@ -1,9 +1,12 @@
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 import datetime
 from functools import partial
 from math import ceil
+import os
+import socket
+from threading import Lock
 from typing import Any
 
 from psycopg import Connection, connect, sql
@@ -638,45 +641,89 @@ class ReadinessProbe:
   def __init__(self, database_url: str | None = None) -> None:
     self._database_url = database_url
     self._connection: Connection | None = None
+    self._transport: socket.socket | None = None
+    self._lock = Lock()
+    self._running = False
+    self._closed = False
 
   @contextmanager
   def _connect(
     self, database_url: str | None, *, connect_timeout: int, autocommit: bool
   ) -> Generator[Connection, None, None]:
-    connection = self._connection
-    reused = connection is not None and not connection.closed
-    if connection is None or connection.closed:
+    with self._lock:
+      if self._closed:
+        raise ConnectionTimeout("readiness probe closed")
+      if self._connection is not None and self._connection.closed:
+        self._discard_connection()
+      connection = self._connection
+    reused = connection is not None
+    if connection is None:
       connection = connect(
         psycopg_database_url(database_url),
         connect_timeout=connect_timeout,
         autocommit=autocommit,
         prepare_threshold=None,
+        keepalives=1,
+        keepalives_idle=5,
+        keepalives_interval=3,
+        keepalives_count=2,
       )
-      self._connection = connection
+      try:
+        with self._lock:
+          if self._closed:
+            raise ConnectionTimeout("readiness probe closed")
+          self._transport = socket.socket(fileno=os.dup(connection.fileno()))
+          self._connection = connection
+      except BaseException:
+        connection.close()
+        raise
     try:
       with observe_direct_connection(connection, reuse=reused):
         yield connection
-    except BaseException:
-      if not connection.broken:
-        self.close()
+    except Exception as error:
+      with self._lock:
+        if self._closed:
+          raise ConnectionTimeout("readiness probe closed") from error
+        if not connection.broken:
+          self._discard_connection()
       raise
 
   def check(self, timeout_seconds: float) -> ContractReadiness:
-    previous = self._connection
+    with self._lock:
+      self._running = True
+      previous = self._connection
     check = partial(
       check_database_contract,
       database_url=self._database_url,
       timeout_seconds=timeout_seconds,
       open_connection=self._connect,
     )
-    result = check()
-    # An idle connection may have been dropped by PostgreSQL or its proxy.
-    if previous is not None and previous is self._connection and previous.broken:
-      self.close()
-      return check()
-    return result
+    try:
+      result = check()
+      # An idle connection may have been dropped by PostgreSQL or its proxy.
+      if previous is not None and previous is self._connection and previous.broken:
+        return check()
+      return result
+    finally:
+      with self._lock:
+        self._running = False
+        if self._closed:
+          self._discard_connection()
 
-  def close(self) -> None:
+  def _discard_connection(self) -> None:
+    if self._transport is not None:
+      self._transport.close()
+      self._transport = None
     if self._connection is not None:
       self._connection.close()
       self._connection = None
+
+  def close(self) -> None:
+    with self._lock:
+      self._closed = True
+      if self._transport is not None:
+        # Wake libpq without calling it concurrently or touching a recycled fd.
+        with suppress(OSError):
+          self._transport.shutdown(socket.SHUT_RDWR)
+      if not self._running:
+        self._discard_connection()

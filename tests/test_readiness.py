@@ -1,13 +1,16 @@
 import asyncio
 from contextlib import nullcontext
+from functools import partial
 import os
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+from sqlalchemy.engine import make_url
 
 from app.database_contract.connection import database_connection
-from app.health import ReadinessProbe
+from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import RuntimePhase, RuntimeStatus
 
 
@@ -15,13 +18,15 @@ from app.runtime import RuntimePhase, RuntimeStatus
 def readyz_app(monkeypatch):
   import run
 
-  checker = ReadinessProbe(os.environ["INKCRE_TEST_DATABASE_URL"])
+  factory = partial(ReadinessProbe, os.environ["INKCRE_TEST_DATABASE_URL"])
+  checker = factory()
+  monkeypatch.setattr(run, "ReadinessProbe", factory)
   monkeypatch.setattr(run.api_app.state, "database_readiness_probe", checker, raising=False)
   monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus(RuntimePhase.READY, "ready"))
   monkeypatch.setattr(run.api_app.state, "database_readiness", None, raising=False)
   monkeypatch.setattr(run.api_app.state, "database_probe", None, raising=False)
   yield run.api_app
-  checker.close()
+  run.api_app.state.database_readiness_probe.close()
 
 
 @pytest.mark.database
@@ -110,7 +115,12 @@ def test_readyz_returns_503_while_catalog_is_locked(readyz_app, monkeypatch, asy
         assert response.json()["database"]["reason"] == "probe_timeout"
         assert response.json()["runtime"]["phase"] == "ready"
         result = await asyncio.wait_for(
-          asyncio.shield(readyz_app.state.database_probe), timeout=2
+          asyncio.to_thread(
+            check_database_readiness,
+            os.environ["INKCRE_TEST_DATABASE_URL"],
+            timeout_seconds=0.25,
+          ),
+          timeout=2,
         )
         assert result.components["database"]["reason"] == "probe_timeout"
 
@@ -136,3 +146,102 @@ def test_readyz_reuses_connection_and_recovers_after_disconnect(readyz_app):
     assert terminated == (True,)
   assert client.get("/readyz").status_code == 200
   assert checker._connection is not connection
+
+
+@pytest.mark.database
+def test_readyz_abandons_unresponsive_transport_on_timeout_and_shutdown(
+  readyz_app, monkeypatch, async_runner
+):
+  import run
+
+  monkeypatch.setattr(run, "bootstrap_when_database_is_ready", AsyncMock())
+  monkeypatch.setattr(run.JobManager, "shutdown", AsyncMock())
+  monkeypatch.setattr(run, "drain_scheduler", AsyncMock())
+  monkeypatch.setattr(run.SinkManager, "shutdown", AsyncMock())
+  monkeypatch.setattr(run.EXTENSION_HOST, "close_running", AsyncMock())
+  monkeypatch.setattr(run.PeerManager, "clear_self_lease", AsyncMock())
+  monkeypatch.setattr(run.CORE, "aclose", AsyncMock())
+
+  async def scenario():
+    target = make_url(os.environ["INKCRE_TEST_DATABASE_URL"])
+    connections = set()
+    response_dropped = asyncio.Event()
+    disconnected = asyncio.Event()
+    blocked = False
+
+    async def forward(reader, writer, *, from_database: bool = False):
+      while data := await reader.read(65536):
+        if blocked and from_database:
+          response_dropped.set()
+        else:
+          writer.write(data)
+          await writer.drain()
+
+    async def relay(reader, writer):
+      task = asyncio.current_task()
+      assert task is not None
+      connections.add(task)
+      upstream, destination = await asyncio.open_connection(target.host, target.port)
+      streams = [
+        asyncio.create_task(forward(reader, destination)),
+        asyncio.create_task(forward(upstream, writer, from_database=True)),
+      ]
+      try:
+        await asyncio.wait(streams, return_when=asyncio.FIRST_COMPLETED)
+      finally:
+        for stream in streams:
+          stream.cancel()
+        await asyncio.gather(*streams, return_exceptions=True)
+        destination.close()
+        writer.close()
+        connections.discard(task)
+        disconnected.set()
+
+    server = await asyncio.start_server(relay, "127.0.0.1", 0)
+    proxy_url = target.set(
+      host="127.0.0.1", port=server.sockets[0].getsockname()[1]
+    ).render_as_string(hide_password=False)
+    monkeypatch.setattr(run, "ReadinessProbe", partial(ReadinessProbe, proxy_url))
+    try:
+      async with (
+        server,
+        httpx.AsyncClient(
+          transport=httpx.ASGITransport(app=readyz_app), base_url="http://test"
+        ) as client,
+      ):
+        async with run.lifespan(readyz_app):
+          run.RUNTIME_STATUS.set(RuntimePhase.READY, "ready")
+          assert (await client.get("/readyz")).status_code == 200
+          previous = readyz_app.state.database_readiness_probe
+
+          monkeypatch.setattr(run.settings, "readyz_timeout_seconds", 0.25)
+          blocked = True
+          request = asyncio.create_task(client.get("/readyz"))
+          await asyncio.wait_for(response_dropped.wait(), timeout=2)
+          response = await asyncio.wait_for(request, timeout=2)
+          assert response.status_code == 503
+          assert response.json()["database"]["reason"] == "probe_timeout"
+          await asyncio.wait_for(disconnected.wait(), timeout=2)
+
+          blocked = False
+          monkeypatch.setattr(run.settings, "readyz_timeout_seconds", 5)
+          assert (await client.get("/readyz")).status_code == 200
+          assert readyz_app.state.database_readiness_probe is not previous
+
+          blocked = True
+          response_dropped.clear()
+          request = asyncio.create_task(client.get("/readyz"))
+          await asyncio.wait_for(response_dropped.wait(), timeout=2)
+          shutdown_probe = readyz_app.state.database_probe
+          shutdown_started = asyncio.get_running_loop().time()
+
+        assert asyncio.get_running_loop().time() - shutdown_started < 2
+        result = await asyncio.wait_for(asyncio.shield(shutdown_probe), timeout=2)
+        assert not result.ready
+        assert (await asyncio.wait_for(request, timeout=2)).status_code == 503
+    finally:
+      for task in list(connections):
+        task.cancel()
+      await asyncio.gather(*connections, return_exceptions=True)
+
+  async_runner.run(asyncio.wait_for(scenario(), timeout=10))
