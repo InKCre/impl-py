@@ -4,6 +4,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.3.0 - 2026-12-25
+
+### Added
+
+- 个人账单导入、支付方式映射、复核预览、批量生成和记账补齐 REST 入口，与扩展程序共用同一业务实现和复核 token。 (#rest-bills)
+
+
 ## 0.2.1 - 2026-12-25
 
 ### Fixed
