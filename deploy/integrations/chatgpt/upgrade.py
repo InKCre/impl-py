@@ -26,7 +26,48 @@ REVISION_LABEL = "org.opencontainers.image.revision"
 BASE_LABEL = "io.inkcre.chatgpt.core-image"
 LAUNCHER = ["python", "/opt/inkcre-chatgpt/launcher.py"]
 OWNER_URL = "MIGRATION_DATABASE_URL"
-PUSH_ATTEMPTS = 3
+TRANSFER_RETRY_DELAYS = (2, 4)
+TRANSFER_ERRORS = (
+  (
+    r"\b(?:unauthorized|authentication required|authorization failed|denied|forbidden)\b"
+    r"|\b(?:status(?: code)?[:=]?\s+)(?:401|403)\b",
+    "registry authentication or authorization failed",
+    False,
+  ),
+  (
+    r"dockerfile parse error|failed to (?:read|parse) dockerfile"
+    r"|did not complete successfully",
+    "Docker build instructions failed",
+    False,
+  ),
+  (
+    r"\bx509:|certificate verify failed",
+    "registry TLS certificate validation failed",
+    False,
+  ),
+  (
+    r"connection reset by peer|connection refused|network is unreachable|broken pipe|"
+    r"(?:^|:\s+)(?:unexpected )?eof$",
+    "network connection interrupted or unavailable",
+    True,
+  ),
+  (
+    r"i/o timeout|tls handshake timeout|context deadline exceeded|"
+    r"client\.timeout exceeded|temporary failure in name resolution",
+    "network request timed out or DNS was temporarily unavailable",
+    True,
+  ),
+  (
+    r"failed to do request: (?:get|head|post|put|patch)\b",
+    "registry HTTP request failed",
+    True,
+  ),
+  (
+    r"\b(?:502 bad gateway|503 service unavailable|504 gateway timeout)\b",
+    "registry or gateway temporarily unavailable",
+    True,
+  ),
+)
 CONTRACT = {
   "database": "ok",
   "migration": "ok",
@@ -107,6 +148,24 @@ def write_receipt(path, receipt):
   temporary.replace(path)
 
 
+def transfer_error(result):
+  # Use the final diagnostic, since progress output can contain unrelated failures.
+  # Only fixed descriptions reach the terminal. Registry output can contain signed URLs.
+  lines = (result.stderr.strip() or result.stdout.strip()).splitlines()
+  diagnostic = next(
+    (
+      line
+      for line in reversed(lines)
+      if line.strip() and not line.startswith("View build details:")
+    ),
+    "",
+  )
+  for pattern, summary, retry in TRANSFER_ERRORS:
+    if re.search(pattern, diagnostic, re.IGNORECASE):
+      return summary, retry
+  return "Docker command failed; see the private failure log", False
+
+
 class Upgrade:
   def __init__(self, args):
     self.args = args
@@ -148,7 +207,10 @@ class Upgrade:
   def complete(self):
     self.completed = self.stage
 
-  def run(self, *command, cwd=ROOT, database_url=None, allow_failure=False, timeout=90):
+  def run(
+    self, *command, cwd=ROOT, database_url=None, allow_failure=False, timeout=90, step=None
+  ):
+    name = step or Path(command[0]).name
     env = self.env
     if database_url is not None:
       env = {
@@ -171,23 +233,46 @@ class Upgrade:
         stdin=subprocess.DEVNULL,
         check=False,
       )
-    except (OSError, subprocess.TimeoutExpired):
-      raise UpgradeError(f"{Path(command[0]).name} could not finish.") from None
+    except subprocess.TimeoutExpired as exc:
+      if step:
+        diagnostics = b"\n".join(part for part in (exc.stdout, exc.stderr) if part)
+        self.record_failure(name, "timed out", diagnostics.decode(errors="replace"))
+        raise UpgradeError(f"{name} timed out after {timeout} seconds.") from None
+      raise UpgradeError(f"{name} could not finish.") from None
+    except OSError as exc:
+      if step:
+        self.record_failure(name, "could not start", str(exc))
+        raise UpgradeError(f"{name} could not start.") from None
+      raise UpgradeError(f"{name} could not finish.") from None
     if result.returncode != 0:
-      self.record_failure(Path(command[0]).name, result)
+      diagnostics = result.stderr if step is None else result.stdout + "\n" + result.stderr
+      self.record_failure(name, f"exited {result.returncode}", diagnostics)
       if not allow_failure:
-        raise UpgradeError(f"{Path(command[0]).name} exited {result.returncode}.")
+        raise UpgradeError(f"{name} exited {result.returncode}.")
     return result
 
-  def record_failure(self, name, result):
+  def record_failure(self, name, status, diagnostics):
     # CLI diagnostics can include credentials, so keep them in an owner-only file.
     path = self.args.state_dir / f"{self.args.app}.log"
     with os.fdopen(
       os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w"
     ) as log:
-      log.write(f"[{now().isoformat()}] {self.stage}: {name} exited {result.returncode}\n")
-      log.write(result.stderr[-8000:].rstrip() + "\n")
+      log.write(f"[{now().isoformat()}] {self.stage}: {name} {status}\n")
+      log.write(diagnostics[-8000:].rstrip() + "\n")
     self.failure_log = path
+
+  def run_transfer(self, step, *command, timeout):
+    delays = iter(TRANSFER_RETRY_DELAYS)
+    while True:
+      result = self.run(*command, timeout=timeout, step=step, allow_failure=True)
+      if result.returncode == 0:
+        return result
+      summary, retry = transfer_error(result)
+      delay = next(delays, None)
+      if not retry or delay is None:
+        raise UpgradeError(f"{step} exited {result.returncode}: {summary}.")
+      print(f"{step} failed: {summary}. Retrying in {delay}s.", flush=True)
+      time.sleep(delay)
 
   def output(self, *command, **kwargs):
     return self.run(*command, **kwargs).stdout.strip()
@@ -198,11 +283,26 @@ class Upgrade:
   def heroku(self, *command, **kwargs):
     return self.output("heroku", *command, "--app", self.args.app, **kwargs)
 
-  def digest(self, image):
-    digest = self.output(
-      "docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", image
+  def digest(self, image, *, pulling=False):
+    command = (
+      "docker",
+      "buildx",
+      "imagetools",
+      "inspect",
+      "--format",
+      "{{.Manifest.Digest}}",
+      image,
     )
-    require(re.fullmatch(DIGEST, digest), "Registry did not return a manifest digest.")
+    result = (
+      self.run_transfer("pull manifest", *command, timeout=90)
+      if pulling
+      else self.run(*command)
+    )
+    digest = result.stdout.strip()
+    message = "Registry did not return a manifest digest."
+    require(
+      re.fullmatch(DIGEST, digest), f"pull manifest: {message}" if pulling else message
+    )
     return digest
 
   def revision(self):
@@ -260,7 +360,8 @@ class Upgrade:
   def transfer(self, checkout, revision, base):
     local_id = None
     if not self.args.skip_push:
-      self.run(
+      self.run_transfer(
+        "build",
         "bash",
         str(INTEGRATION / "build.sh"),
         base,
@@ -271,17 +372,13 @@ class Upgrade:
       local_id = self.image(self.registry, revision, base)
       self.registry_status = "push attempted"
       # Uploaded layers are kept, so another push resumes after a network failure.
-      for attempts_left in reversed(range(PUSH_ATTEMPTS)):
-        push = self.run(
-          "docker", "push", self.registry, timeout=1800, allow_failure=attempts_left > 0
-        )
-        if push.returncode == 0:
-          break
-        print(f"Push failed, retrying ({attempts_left} left)", flush=True)
-    digest = self.digest(self.registry)
+      self.run_transfer("push", "docker", "push", self.registry, timeout=1800)
+    digest = self.digest(self.registry, pulling=True)
     # Resolve the remote descriptor before pulling to avoid inspecting the local tag.
     pinned = f"{self.registry}@{digest}"
-    self.run("docker", "pull", "--platform", "linux/amd64", pinned, timeout=900)
+    self.run_transfer(
+      "pull", "docker", "pull", "--platform", "linux/amd64", pinned, timeout=900
+    )
     remote_id = self.image(pinned, revision, base)
     if local_id is not None:
       require(
