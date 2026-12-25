@@ -86,6 +86,7 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("action", choices=("preflight", "verify"))
   parser.add_argument("--app", required=True)
+  parser.add_argument("--release", type=int, help="Expected web dyno release version")
   args = parser.parse_args()
   config = api(args.app, "/config-vars")
   validate_config(config)
@@ -100,6 +101,9 @@ def main():
       if len(dynos) != 1:
         raise SystemExit("This integration expects one web dyno")
       dyno = dynos[0]
+      if args.release is not None and dyno["release"]["version"] != args.release:
+        time.sleep(3)
+        continue
       if "inkcre-chatgpt/launcher.py" not in dyno["command"]:
         raise SystemExit("The web dyno is not running the ChatGPT composition")
       if (
