@@ -22,6 +22,7 @@ from inkcre_core.schemas.extension import (
   EnableExtensionCommand,
   ExtensionManagementCommand,
   ExtensionPeerStatus,
+  ExtensionStatusCommand,
   SelectExtensionCommand,
   SelectExtensionInput,
   UnselectExtensionCommand,
@@ -73,6 +74,7 @@ async def _manage_extension(
     raise fastapi.HTTPException(
       status_code=error.status_code or fastapi.status.HTTP_502_BAD_GATEWAY,
       detail=error.detail,
+      headers={"Retry-After": error.retry_after} if error.retry_after is not None else None,
     ) from error
   except ExtensionHostError as error:
     _raise_http_error(error)
@@ -114,6 +116,16 @@ async def select_extension(
       version=body.version,
       **source,
     ),
+    route_to_peer,
+  )
+
+
+@ROUTER.get("/extensions/{namespace}/{name}/status")
+async def extension_status(
+  namespace: str, name: str, route_to_peer: PeerRef | None = None
+) -> ExtensionPeerStatus:
+  return await _manage_extension(
+    ExtensionStatusCommand(action="status", extension=_coordinate(namespace, name)),
     route_to_peer,
   )
 

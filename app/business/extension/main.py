@@ -111,10 +111,17 @@ _REVIEWED_READERS = {
 class ExtensionDelegationError(RuntimeError):
   """The selected Peer returned an error or an invalid management response."""
 
-  def __init__(self, detail: JSONValue, *, status_code: int | None = None) -> None:
+  def __init__(
+    self,
+    detail: JSONValue,
+    *,
+    status_code: int | None = None,
+    retry_after: str | None = None,
+  ) -> None:
     super().__init__(detail)
     self.detail = detail
     self.status_code = status_code
+    self.retry_after = retry_after
 
 
 class _BoundConfig:
@@ -383,11 +390,18 @@ class ExtensionHost:
     try:
       response = PeerProtocolResponse.model_validate(result)
       if (
-        response.status in {404, 409, 422}
+        response.status in {404, 409, 422, 503}
         and isinstance(response.body, dict)
         and "detail" in response.body
       ):
-        raise ExtensionDelegationError(response.body["detail"], status_code=response.status)
+        retry_after = (
+          response.headers.get("retry-after", ()) if response.status == 503 else ()
+        )
+        raise ExtensionDelegationError(
+          response.body["detail"],
+          status_code=response.status,
+          retry_after=next(iter(retry_after), None),
+        )
       if response.status != 200 or "body" not in response.model_fields_set:
         raise ExtensionDelegationError(
           f"Extension management Peer returned HTTP {response.status}"
