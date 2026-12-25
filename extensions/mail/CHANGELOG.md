@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.2 - 2026-12-25
+
+### Fixed
+
+- 修复 IMAP 邮箱的中英文实时搜索。正文搜索条件被忽略时，改查主题和发件人并标明覆盖范围。搜索失败时区分超时、登录失败、协议错误和邮箱不可用。 (#live-search)
+
+
 ## 0.8.1 - 2026-12-21
 
 ### Fixed
