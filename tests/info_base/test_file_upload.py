@@ -44,6 +44,35 @@ def test_empty_file_has_no_detected_media_type():
   assert detect_media_type(b"") is None
 
 
+def test_upload_identifies_office_files_by_name(async_runner, monkeypatch):
+  from types import SimpleNamespace
+
+  from app.routes import file
+  from run import core_router
+
+  async def upload(data, filename, media_type):
+    return SimpleNamespace(id=1), False
+
+  monkeypatch.setattr(file, "upload_file", upload)
+  api_app = FastAPI()
+  api_app.include_router(core_router)
+
+  async def exercise():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=api_app),
+      base_url="http://test",
+      headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"},
+    ) as client:
+      response = await client.post(
+        "/files", params={"filename": "statement.XLSX"}, content=b"PK\x03\x04"
+      )
+      assert response.json()["media_type"] == (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      )
+
+  async_runner.run(exercise())
+
+
 @pytest.mark.database
 @pytest.mark.parametrize("change", ["pointer", "filename", "media_type"])
 def test_upload_rechecks_edited_candidates(async_runner, change):

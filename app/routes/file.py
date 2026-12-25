@@ -1,5 +1,6 @@
 import mimetypes
 import re
+from pathlib import PurePath
 from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -9,6 +10,15 @@ from inkcre_core.business.info_base.files import MAX_FILE_BYTES, upload_file
 from inkcre_core.business.info_base.resolver.inspection import detect_media_type
 
 ROUTER = APIRouter(prefix="/files", tags=["file"])
+# Python 3.12 omits these from its type map, and content detection cannot tell them apart.
+OFFICE_TYPES = {
+  suffix: f"application/vnd.openxmlformats-officedocument.{kind}"
+  for suffix, kind in {
+    ".docx": "wordprocessingml.document",
+    ".pptx": "presentationml.presentation",
+    ".xlsx": "spreadsheetml.sheet",
+  }.items()
+}
 MEDIA_TYPE = re.compile(r"[\w!#$&^_.+*-]+/[\w!#$&^_.+*-]+", re.ASCII)
 
 
@@ -67,7 +77,8 @@ async def file_upload(
   data = bytes(body)
   if media_type is None:
     media_type = (
-      mimetypes.guess_type(filename)[0]
+      OFFICE_TYPES.get(PurePath(filename).suffix.lower())
+      or mimetypes.guess_type(filename)[0]
       or detect_media_type(data)
       or "application/octet-stream"
     )
