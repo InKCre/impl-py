@@ -4,10 +4,16 @@ import time
 from collections.abc import Mapping
 
 
+DEFAULT_TOTAL_WAIT_SECONDS = 30 * 60
+
+
 class StartupProgress:
-  def __init__(self, idle_seconds: float) -> None:
+  def __init__(
+    self, idle_seconds: float, total_seconds: float = DEFAULT_TOTAL_WAIT_SECONDS
+  ) -> None:
     self.idle_seconds = idle_seconds
     self.last_progress = time.monotonic()
+    self.deadline = self.last_progress + total_seconds
     self.steps: set[tuple[str, str | None]] = set()
     self.completed: dict[str, int] = {}
 
@@ -26,6 +32,10 @@ class StartupProgress:
         advanced = True
     if advanced:
       self.last_progress = time.monotonic()
+
+  @property
+  def total_expired(self) -> bool:
+    return time.monotonic() >= self.deadline
 
   @property
   def stalled(self) -> bool:

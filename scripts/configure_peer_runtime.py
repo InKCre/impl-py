@@ -19,7 +19,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.database_contract.connection import database_connection
 from inkcre_core.schemas.peer import CorePeerConfig, PEER_HTTP_PROTOCOL
-from scripts.startup_progress import StartupProgress
+from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS, StartupProgress
 
 
 CAPABILITY_PATHS = {
@@ -89,6 +89,12 @@ def observe_runtime(base_url: str, progress: StartupProgress) -> None:
       f"Core runtime phase failed (step {runtime.get('step') or 'unknown'})"
     )
   progress.observe(runtime)
+  require_wait_budget(progress)
+
+
+def require_wait_budget(progress: StartupProgress) -> None:
+  if progress.total_expired:
+    raise RuntimeError("Peer capability publication exceeded the total startup timeout")
 
 
 def configure_peer_runtime(
@@ -97,15 +103,17 @@ def configure_peer_runtime(
   http_public_base_url: str,
   *,
   wait_seconds: float,
+  total_wait_seconds: float = DEFAULT_TOTAL_WAIT_SECONDS,
 ) -> None:
   expected = expected_capability_snapshot(http_public_base_url)
   normalized_url = typing.cast(
     str,
     CorePeerConfig(http_public_base_url=http_public_base_url).http_public_base_url,
   )
-  progress = StartupProgress(wait_seconds)
+  progress = StartupProgress(wait_seconds, total_wait_seconds)
   with database_connection(database_url) as connection:
     while True:
+      require_wait_budget(progress)
       with connection.cursor() as cursor:
         cursor.execute(
           "SELECT config FROM inkcre.peers WHERE id = %s FOR UPDATE",
@@ -140,6 +148,7 @@ def configure_peer_runtime(
           (peer_id,),
         )
         row = cursor.fetchone()
+      require_wait_budget(progress)
       if row is None:
         raise RuntimeError(f"Peer {peer_id} disappeared during convergence")
       if snapshot_is_ready(row[0], bool(row[1]), expected):
@@ -157,6 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
   parser.add_argument(
     "--wait-seconds", type=float, default=90, help="Maximum time without startup progress"
   )
+  parser.add_argument(
+    "--total-wait-seconds",
+    type=int,
+    default=DEFAULT_TOTAL_WAIT_SECONDS,
+    help="Maximum total startup wait",
+  )
   return parser
 
 
@@ -165,13 +180,14 @@ def main() -> int:
   database_url = os.getenv("DATABASE_URL", "")
   if not database_url:
     raise SystemExit("DATABASE_URL is required")
-  if args.wait_seconds < 0:
-    raise SystemExit("--wait-seconds cannot be negative")
+  if args.wait_seconds < 0 or args.total_wait_seconds <= 0:
+    raise SystemExit("The idle wait must be non-negative and the total wait positive")
   configure_peer_runtime(
     database_url,
     args.peer_id,
     args.http_public_base_url,
     wait_seconds=args.wait_seconds,
+    total_wait_seconds=args.total_wait_seconds,
   )
   return 0
 

@@ -48,6 +48,7 @@ from .distribution import (
   DistributionConsumer,
   DistributionModules,
   PipDistributionConsumer,
+  StartupWheelInstallError,
   StartupWheelPlanError,
   apply_startup_wheels,
 )
@@ -803,8 +804,9 @@ class ExtensionHost:
         return False
 
       started = time.monotonic()
+      write_failed = False
       if self.distribution_consumer is None:
-        applied = await asyncio.to_thread(
+        applied, write_failed = await asyncio.to_thread(
           self._apply_startup_batch, staged, wheel_dir, on_progress
         )
       else:
@@ -836,45 +838,75 @@ class ExtensionHost:
         len(applied),
         time.monotonic() - started,
       )
-    return bool(applied)
+    return bool(applied) or write_failed
 
   def _apply_startup_batch(
     self,
     staged: tuple[tuple[ExtensionParticipation, Staged], ...],
     directory: Path,
     on_progress: typing.Callable[[], None],
-  ) -> set[str]:
-    projects = tuple(canonicalize_name(item.association.project) for _, item in staged)
-    before = self._environment_package_versions()
-    protected = {name: version for name, version in before.items() if name not in projects}
+  ) -> tuple[set[str], bool]:
+    applied: set[str] = set()
+    write_failed = False
+    failed_batch_plans = 0
+    # Bound the extra resolutions when many wheels are broken.
+    batch_plan_budget = max(1, len(staged) // 2)
     constraints = directory / "startup-constraints.txt"
-    constraints.write_text(
-      "".join(f"{name}==={version}\n" for name, version in sorted(protected.items())),
-      encoding="utf-8",
-    )
-    try:
-      apply_startup_wheels(
-        tuple(item.wheel for _, item in staged), constraints, set(protected)
+
+    def attempt(batch: tuple[tuple[ExtensionParticipation, Staged], ...]) -> None:
+      nonlocal failed_batch_plans, write_failed
+      projects = tuple(canonicalize_name(item.association.project) for _, item in batch)
+      before = self._environment_package_versions()
+      protected = {
+        name: version for name, version in before.items() if name not in projects
+      }
+      constraints.write_text(
+        "".join(f"{name}==={version}\n" for name, version in sorted(protected.items())),
+        encoding="utf-8",
       )
-    except StartupWheelPlanError as error:
-      if len(staged) == 1:
-        selection, _ = staged[0]
-        self.startup_install_failures[selection.name] = (selection.version, str(error))
-        LOGGER.warning(
-          "Could not install enabled Extension %s@%s: %s",
-          selection.name,
-          selection.version,
-          error,
+      try:
+        apply_startup_wheels(
+          tuple(item.wheel for _, item in batch), constraints, set(protected)
         )
+      except (StartupWheelPlanError, StartupWheelInstallError) as error:
+        install_failed = isinstance(error, StartupWheelInstallError)
+        if install_failed:
+          write_failed = True
+          importlib.invalidate_caches()
+          self._assert_environment_packages_preserved(before, *projects)
+        if len(batch) == 1:
+          selection, _ = batch[0]
+          self.startup_install_failures[selection.name] = (selection.version, str(error))
+          LOGGER.warning(
+            "Could not install enabled Extension %s@%s: %s",
+            selection.name,
+            selection.version,
+            error,
+          )
+          on_progress()
+        elif install_failed:
+          for item in batch:
+            attempt((item,))
+        else:
+          failed_batch_plans += 1
+          split = len(batch) // 2
+          resolve(batch[:split])
+          resolve(batch[split:])
+      else:
+        importlib.invalidate_caches()
+        self._assert_environment_packages_preserved(before, *projects)
+        applied.update(selection.name for selection, _ in batch)
         on_progress()
-        return set()
-      split = len(staged) // 2
-      applied = self._apply_startup_batch(staged[:split], directory, on_progress)
-      return applied | self._apply_startup_batch(staged[split:], directory, on_progress)
-    importlib.invalidate_caches()
-    self._assert_environment_packages_preserved(before, *projects)
-    on_progress()
-    return {selection.name for selection, _ in staged}
+
+    def resolve(batch: tuple[tuple[ExtensionParticipation, Staged], ...]) -> None:
+      if failed_batch_plans >= batch_plan_budget:
+        for item in batch:
+          attempt((item,))
+      else:
+        attempt(batch)
+
+    resolve(staged)
+    return applied, write_failed
 
   async def _require_startup_selections(
     self, peer_id: PeerRef, selections: tuple[ExtensionParticipation, ...]

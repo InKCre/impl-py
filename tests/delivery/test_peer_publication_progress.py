@@ -15,7 +15,7 @@ BASE = "https://preview.invalid"
 
 @pytest.mark.parametrize(
   ("mode", "expect_time"),
-  [("advances", 160), ("stalls", 90), ("fails", 7)],
+  [("advances", 160), ("stalls", 90), ("fails", 7), ("total", 120)],
 )
 def test_peer_publication_uses_startup_progress(monkeypatch, mode, expect_time):
   partial = configure_peer_runtime.expected_capability_snapshot(BASE)[:-1]
@@ -41,7 +41,7 @@ def test_peer_publication_uses_startup_progress(monkeypatch, mode, expect_time):
 
   def http(url, *, timeout):
     assert url == BASE + "/readyz"
-    provisioning = now // 70 if mode == "advances" and now < 120 else 0
+    provisioning = now // 70 if mode in {"advances", "total"} and now < 120 else 0
     completed = 1 if mode == "advances" and now >= 140 else 0
     failed = mode == "fails" and now >= 7
     runtime = {
@@ -64,11 +64,18 @@ def test_peer_publication_uses_startup_progress(monkeypatch, mode, expect_time):
 
   def configure():
     configure_peer_runtime.configure_peer_runtime(
-      "unused-database-url", peer_id, BASE, wait_seconds=90
+      "unused-database-url",
+      peer_id,
+      BASE,
+      wait_seconds=90,
+      total_wait_seconds=120 if mode == "total" else 300,
     )
 
   if mode == "advances":
     configure()
+  elif mode == "total":
+    with pytest.raises(RuntimeError, match="exceeded the total startup timeout"):
+      configure()
   elif mode == "stalls":
     with pytest.raises(RuntimeError, match="exact live capability publication stalled"):
       configure()

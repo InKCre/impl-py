@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-from scripts.startup_progress import StartupProgress
+from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS, StartupProgress
 
 from .launcher import validate_config
 
@@ -164,7 +164,15 @@ def main():
   parser.add_argument("action", choices=("preflight", "verify"))
   parser.add_argument("--app", required=True)
   parser.add_argument("--release", type=int, help="Expected web dyno release version")
+  parser.add_argument(
+    "--total-wait-seconds",
+    type=int,
+    default=DEFAULT_TOTAL_WAIT_SECONDS,
+    help="Maximum total startup wait",
+  )
   args = parser.parse_args()
+  if args.total_wait_seconds <= 0:
+    parser.error("--total-wait-seconds must be positive")
   config = api(args.app, "/config-vars")
   validate_config(config)
   secret = config.get("JWT_SECRET")
@@ -174,10 +182,10 @@ def main():
     print("ChatGPT runtime configuration present; no credentials printed or changed")
     return
   base = api(args.app, "")["web_url"]
-  progress = StartupProgress(VERIFY_IDLE_SECONDS)
+  progress = StartupProgress(VERIFY_IDLE_SECONDS, args.total_wait_seconds)
   pending = None
   runtime_ready = False
-  while not progress.stalled:
+  while not progress.total_expired and not progress.stalled:
     try:
       dynos = [d for d in api(args.app, "/dynos") if d["type"] == "web"]
       if len(dynos) > 1:
@@ -201,6 +209,7 @@ def main():
           and current == []
           and sink_ready(base, config)
           and tunnel_ready(args.app, dyno)
+          and not progress.total_expired
         ):
           print(
             f"ChatGPT integration and enabled Extensions ready: {args.app}, "
@@ -216,6 +225,9 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
       pass
     time.sleep(3)
+  if progress.total_expired:
+    detail = " Still pending: " + ", ".join(pending) if pending else ""
+    raise SystemExit("Deployment verification exceeded the total startup timeout." + detail)
   if pending:
     raise SystemExit("Extension recovery stalled; still pending: " + ", ".join(pending))
   if pending is None:

@@ -488,9 +488,12 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
   assert consumer.applications == sorted(consumer.downloads)
 
 
-@pytest.mark.parametrize("rejected", [None, "inkcre/mail", "inkcre/rss"])
+@pytest.mark.parametrize(
+  ("rejected", "partial_write"),
+  [(None, False), ("inkcre/mail", False), ("inkcre/rss", False), ("inkcre/rss", True)],
+)
 def test_default_startup_applies_or_isolates_staged_wheels(
-  async_runner, monkeypatch, rejected
+  async_runner, monkeypatch, rejected, partial_write
 ) -> None:
   selections = (
     participation("inkcre/mail", "0.3.3", enabled=True),
@@ -525,7 +528,8 @@ def test_default_startup_applies_or_isolates_staged_wheels(
     staticmethod(lambda: {"requests": "2.34.0", "inkcre-ext-mail": "0.3.2"}),
   )
   calls = []
-  reason = "pip exited with status 1 (dependency conflict)"
+  reason = "pip exited with status 1"
+  successful_writes = []
 
   def install(wheels, constraints, protected):
     calls.append(tuple(path.name for path in wheels))
@@ -536,12 +540,17 @@ def test_default_startup_applies_or_isolates_staged_wheels(
       for pin in selections
       if f"{pin.name.split('/')[-1]}-{pin.version}.whl" in calls[-1]
     ]
-    if rejected in {pin.name for pin in pins}:
+    fails = rejected in {pin.name for pin in pins}
+    if fails and not partial_write:
       raise extension_main.StartupWheelPlanError(reason)
     for pin in pins:
-      consumer.installed[pin.name, pin.version] = acquired_distribution(
-        resolver.releases[pin.name, pin.version]
-      )
+      if pin.name == rejected:
+        raise extension_main.StartupWheelInstallError(reason)
+      if (pin.name, pin.version) not in consumer.installed:
+        successful_writes.append(pin.name)
+        consumer.installed[pin.name, pin.version] = acquired_distribution(
+          resolver.releases[pin.name, pin.version]
+        )
 
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
   milestones = []
@@ -557,6 +566,7 @@ def test_default_startup_applies_or_isolates_staged_wheels(
     *([("mail-0.3.3.whl",), ("rss-0.2.2.whl",)] if rejected else []),
   ]
   assert consumer.applications == []
+  assert successful_writes == [pin.name for pin in selections[:-1] if pin.name != rejected]
 
   started = []
 
@@ -757,3 +767,33 @@ def test_disabled_reader_requires_saved_data_exact_selection_and_local_ownership
     assert not host.running and host._loaded[pin.name] == pin.artifact
 
   async_runner.run(scenario())
+
+
+def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path):
+  selections = tuple(
+    participation(f"inkcre/broken-{index}", "1.0.0", enabled=True) for index in range(8)
+  )
+  host = ExtensionHost(store=typing.cast(ExtensionStore, SelectionStore(*selections)))
+  consumer = typing.cast(extension_main.DistributionConsumer, DistributionConsumer())
+  staged = []
+  for index, pin in enumerate(selections):
+    descriptor = release(pin.name, pin.version)
+    association = extension_main.require_python_association(descriptor)
+    staged.append(
+      (
+        pin,
+        extension_main.Staged(descriptor, association, consumer, tmp_path / f"{index}.whl"),
+      )
+    )
+  calls = []
+
+  def install(wheels, constraints, protected):
+    calls.append(len(wheels))
+    raise extension_main.StartupWheelPlanError("dependency conflict")
+
+  monkeypatch.setattr(host, "_environment_package_versions", lambda: {})
+  monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
+  assert host._apply_startup_batch(tuple(staged), tmp_path, lambda: None) == (set(), False)
+  assert calls.count(1) == len(staged)
+  assert len(calls) <= len(staged) + len(staged) // 2
+  assert set(host.startup_install_failures) == {p.name for p in selections}

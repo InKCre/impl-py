@@ -2,8 +2,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
 import typing
 from urllib.parse import unquote, urlsplit
 
@@ -39,6 +41,24 @@ class DistributionConsumer(typing.Protocol):
 
 class StartupWheelPlanError(ExtensionAcquisitionError):
   """The installer rejected a batch before modifying the environment."""
+
+
+class StartupWheelInstallError(ExtensionAcquisitionError):
+  """pip failed during installation and may have left successful writes."""
+
+
+def _wheel_metadata_paths() -> set[Path]:
+  roots = {Path(sysconfig.get_path(scheme)) for scheme in ("purelib", "platlib")}
+  return {metadata for root in roots for metadata in root.glob("*.dist-info")}
+
+
+def _discard_incomplete_wheel_metadata(before: set[Path], projects: set[str]) -> None:
+  # A wheel that failed before pip wrote RECORD must not satisfy later resolution.
+  # Limit cleanup to new metadata from the approved plan. Complete installs stay.
+  for metadata in _wheel_metadata_paths() - before:
+    project = canonicalize_name(metadata.stem.rpartition("-")[0])
+    if project in projects and not (metadata / "RECORD").is_file():
+      shutil.rmtree(metadata)
 
 
 def _pip_startup_install(*args: str) -> subprocess.CompletedProcess[bytes]:
@@ -81,6 +101,7 @@ def _safe_pip_failure(result: subprocess.CompletedProcess[bytes]) -> str:
     ((b"resolutionimpossible", b"conflicting dependencies"), "dependency conflict"),
     ((b"no matching distribution", b"could not find a version"), "no compatible wheel"),
     ((b"invalid wheel", b"not a supported wheel"), "invalid or unsupported wheel"),
+    ((b"record_text.splitlines",), "missing wheel RECORD"),
     ((b"hashes", b"hash mismatch"), "artifact hash mismatch"),
     ((b"401 client error", b"403 client error"), "repository access denied"),
     ((b"timed out", b"connection error"), "repository connection failed"),
@@ -113,6 +134,7 @@ def apply_startup_wheels(
     if payload["version"] != "1" or not isinstance(entries, list):
       raise ValueError
     requirements = []
+    projects: set[str] = set()
     for entry in entries:
       project = canonicalize_name(entry["metadata"]["name"], validate=True)
       if project in protected:
@@ -130,11 +152,13 @@ def apply_startup_wheels(
       if parsed.scheme not in {"file", "http", "https"} or wheel_project != project:
         raise ValueError
       digest = download.get("archive_info", {}).get("hashes", {}).get("sha256")
-      if digest and not parsed.fragment:
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
-          raise ValueError
-        url = parsed._replace(fragment=f"sha256={digest}").geturl()
-      requirements.append(f"{project} @ {url}\n")
+      if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise StartupWheelPlanError(
+          f"pip plan is missing a valid wheel SHA-256 for {project}"
+        )
+      url = parsed._replace(fragment="").geturl()
+      requirements.append(f"{project} @ {url} --hash=sha256:{digest}\n")
+      projects.add(project)
   except (KeyError, TypeError, ValueError, OSError):
     raise StartupWheelPlanError(
       "pip did not produce a usable wheel installation plan"
@@ -145,11 +169,18 @@ def apply_startup_wheels(
     requirements_path.write_text("".join(requirements), encoding="utf-8")
     # Replaying only the approved URLs without dependency resolution prevents a
     # second resolver run from substituting a protected distribution.
+    before = _wheel_metadata_paths()
     result = _pip_startup_install(
-      "--no-compile", "--no-index", "--no-deps", "--requirement", str(requirements_path)
+      "--no-compile",
+      "--no-index",
+      "--no-deps",
+      "--require-hashes",
+      "--requirement",
+      str(requirements_path),
     )
     if result.returncode:
-      raise ExtensionAcquisitionError(_safe_pip_failure(result))
+      _discard_incomplete_wheel_metadata(before, projects)
+      raise StartupWheelInstallError(_safe_pip_failure(result))
 
 
 __all__ = [

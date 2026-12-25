@@ -144,9 +144,23 @@ def test_verify_stops_on_failed_runtime_without_waiting(monkeypatch, report_exte
   )
 
 
-def test_verify_allows_running_extensions_to_advance_past_initial_deadline(monkeypatch):
+@pytest.mark.parametrize("maximum", [15, 30])
+def test_verify_allows_running_extensions_to_advance_past_initial_deadline(
+  monkeypatch, maximum
+):
   monkeypatch.setattr(
-    sys, "argv", ["verify", "verify", "--app", "preview", "--release", "7"]
+    sys,
+    "argv",
+    [
+      "verify",
+      "verify",
+      "--app",
+      "preview",
+      "--release",
+      "7",
+      "--total-wait-seconds",
+      str(maximum),
+    ],
   )
   monkeypatch.setattr(heroku, "validate_config", lambda config: None)
   responses = {
@@ -185,5 +199,10 @@ def test_verify_allows_running_extensions_to_advance_past_initial_deadline(monke
   monkeypatch.setattr(heroku, "extension_status", status)
   monkeypatch.setattr(heroku, "sink_ready", lambda base, config: True)
   monkeypatch.setattr(heroku, "tunnel_ready", lambda app, dyno: True)
-  heroku.main()
-  assert now == 21
+  if maximum < 21:
+    with pytest.raises(SystemExit, match="exceeded the total startup timeout"):
+      heroku.main()
+    assert now == maximum
+  else:
+    heroku.main()
+    assert now == 21
