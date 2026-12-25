@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.31.2 - 2026-12-25
+
+### Changed
+
+- CalDAV 冲突快照默认受保护，允许部署单独放开原文对照，普通日志仍按原策略处理。
+
+
 ## 0.31.1 - 2026-12-25
 
 ### Fixed
