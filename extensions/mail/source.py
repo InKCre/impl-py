@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import typing
 
 import pydantic
@@ -18,6 +19,7 @@ from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
 from .adapter import create_mail_adapter
+from .live_search import MAIL_SEARCH_TIMEOUT
 from .reconcile import MailGraphReconciler
 from .schema import (
   IMAPCheckpoint,
@@ -73,19 +75,25 @@ class Source(
   async def search(
     self, source: SourceModel, arguments: SourceSearchInput
   ) -> SourceSearchPage:
-    options = typing.cast(MailSearchInput, arguments)
-    setup = MailSourceConfig.model_validate(source.config)
-    state = MailSourceState.model_validate(source.state or {})
-    exclusions = setup.excluded_mailboxes
-    if exclusions is None:
-      exclusions = await _mail_extension_default_exclusions()
-    adapter = create_mail_adapter(setup.protocol, setup.parameters, timeout_seconds=4)
-    if state.binding is not None and state.binding != adapter.binding:
-      raise SourceSearchError("unavailable", "Mail Source access binding changed")
-    async with adapter:
-      return await adapter.search_mailbox(
-        options.mailbox, options.query, options.limit, exclusions
-      )
+    try:
+      async with asyncio.timeout(MAIL_SEARCH_TIMEOUT):
+        options = typing.cast(MailSearchInput, arguments)
+        setup = MailSourceConfig.model_validate(source.config)
+        state = MailSourceState.model_validate(source.state or {})
+        exclusions = setup.excluded_mailboxes
+        if exclusions is None:
+          exclusions = await _mail_extension_default_exclusions()
+        adapter = create_mail_adapter(setup.protocol, setup.parameters)
+        if state.binding is not None and state.binding != adapter.binding:
+          raise SourceSearchError("unavailable", "Mail Source access binding changed")
+        return await adapter.search_mailbox(
+          options.mailbox, options.query, options.limit, exclusions
+        )
+    except TimeoutError as error:
+      LOGGER.warning("Mail search failed: %s (timeout)", type(error).__qualname__)
+      raise SourceSearchError(
+        "timeout", "Mail search timed out. Retry or check Source and IMAP latency."
+      ) from None
 
   async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
     source, setup = await self._load_effective_source()
