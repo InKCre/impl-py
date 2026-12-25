@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inkcre-ext-accounting"
-version = "0.2.1"
+version = "0.3.0"
 description = "Graph-backed bookkeeping and financial reporting"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
