@@ -3,15 +3,18 @@ from datetime import UTC, datetime
 from gzip import GzipFile
 from hashlib import sha256
 from io import BytesIO
+import json
 import re
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
 from zlib import error as ZlibError
 
 from fastapi import Request, Response
+from joserfc import jwe
+from joserfc.jwk import ECKey
 import vobject  # pyrefly: ignore[untyped-import]
 
-from inkcre_core.libs.obsrv.runtime import current_observability
+from inkcre_core.libs.obsrv.runtime import current_observability, record_event
 from inkcre_core.libs.obsrv.telemetry import emit_event
 
 from .storage import put_state, resource_key, sync_state
@@ -50,11 +53,15 @@ _TASK_FIELD_CATEGORIES = {
 def _task_details(text: str):
   if len(text) > _MAX_TASK_DETAIL:
     return None
-  document = vobject.readOne(text)
+  (document,) = vobject.readComponents(text)
   tasks = document.contents.get("vtodo", [])
-  if document.name != "VCALENDAR" or len(tasks) != 1:
+  if (
+    document.name != "VCALENDAR"
+    or len(tasks) != 1
+    or any(child.name not in {"VTODO", "VTIMEZONE"} for child in document.components())
+  ):
     return None
-  task = tasks[0]
+  task = document.vtodo
   fields = defaultdict(list)
   for index, component in enumerate((document, task, *task.contents.get("valarm", []))):
     for name, properties in sorted(component.contents.items()):
@@ -65,7 +72,7 @@ def _task_details(text: str):
       else:
         category = _TASK_FIELD_CATEGORIES.get(name, "other")
       fields[category].extend(
-        (index, prop.serialize(validate=False)) for prop in properties
+        (index, name, prop.serialize(validate=False)) for prop in properties
       )
   status = task.getChildValue("status", "").upper()
   completed = task.getChildValue("completed")
@@ -96,7 +103,43 @@ def _put_condition(request: Request) -> str:
   return "other"
 
 
-def _put_details(body: bytearray, status: int):
+def _record_snapshot(
+  public_key: str, current: str, request: str, path_key: str, details: dict
+) -> str:
+  # Only the selected observation backend should receive the ciphertext, never OTLP.
+  try:
+    payload = json.dumps(
+      {"current": current, "request": request}, ensure_ascii=False
+    ).encode()
+    # ObservationRecord allows 32 parts of 1024 characters. Leave room for JWE headers.
+    if len(payload) > 23 * 1024:
+      return "too-large"
+    token = jwe.encrypt_compact(
+      {"alg": "ECDH-ES", "enc": "A256GCM"}, payload, ECKey.import_key(public_key)
+    )
+    record_event(
+      "caldav.conflict",
+      {
+        "inkcre.operation": "caldav.conflict",
+        "inkcre.caldav.path_key": path_key,
+        "inkcre.caldav.conflict.current_version": details[
+          "inkcre.caldav.conflict.current_version"
+        ],
+        "inkcre.caldav.conflict.request_version": details[
+          "inkcre.caldav.conflict.request_version"
+        ],
+        "inkcre.caldav.conflict.jwe": [
+          token[i : i + 1024] for i in range(0, len(token), 1024)
+        ],
+      },
+    )
+    return "encrypted"
+  except Exception:
+    # Never include exception text, plaintext or key material in the fallback event.
+    return "failed"
+
+
+def _put_details(body: bytearray, status: int, path_key: str):
   state = put_state.get()
   if state is None or state.previous is None or len(body) > _MAX_TASK_DETAIL:
     return {}
@@ -116,7 +159,7 @@ def _put_details(body: bytearray, status: int):
     return {}
   if before is None or after is None:
     return {}
-  original_fields, original_completed, _ = before
+  original_fields, original_completed, original_completed_at = before
   updated_fields, updated_completed, completed_at = after
   changed = sorted(
     name
@@ -126,13 +169,36 @@ def _put_details(body: bytearray, status: int):
   if not conflict:
     return {"inkcre.caldav.put.changed_fields": changed}
   details = {
+    "inkcre.caldav.conflict.request_version": sha256(body).hexdigest(),
     "inkcre.caldav.conflict.current_version": sha256(state.previous.encode()).hexdigest(),
     "inkcre.caldav.conflict.current_completed": original_completed,
     "inkcre.caldav.conflict.request_completed": updated_completed,
     "inkcre.caldav.conflict.differing_fields": changed,
   }
+  if "schedule" in changed:
+    details["inkcre.caldav.conflict.schedule_fields"] = [
+      field
+      for field, category in _TASK_FIELD_CATEGORIES.items()
+      if category == "schedule"
+      and [p for p in original_fields.get(category, ()) if p[1] == field]
+      != [p for p in updated_fields.get(category, ()) if p[1] == field]
+    ]
+  if "description" in changed:
+    if "description" not in original_fields:
+      change = "added"
+    elif "description" not in updated_fields:
+      change = "removed"
+    else:
+      change = "edited"
+    details["inkcre.caldav.conflict.description_change"] = change
+  if original_completed_at is not None:
+    details["inkcre.caldav.conflict.current_completed_at"] = original_completed_at
   if completed_at is not None:
     details["inkcre.caldav.conflict.request_completed_at"] = completed_at
+  if state.conflict_public_key is not None and incoming is not None:
+    details["inkcre.caldav.conflict.snapshot"] = _record_snapshot(
+      state.conflict_public_key, state.previous, incoming, path_key, details
+    )
   return details
 
 
@@ -221,12 +287,13 @@ def observe_exchange(
     method != "REPORT" and not resource_request and not sync_discovery
   ) or current_observability() is None:
     return
+  path_key = resource_key(dav_path)
   attrs: dict[str, int | bool | str | list[str]] = {
     "inkcre.operation": "caldav.exchange",
     "http.request.method": method,
     "http.response.status_code": response.status_code,
     "inkcre.caldav.client": _client_family(request.headers.get("user-agent", "")),
-    "inkcre.caldav.path_key": resource_key(dav_path),
+    "inkcre.caldav.path_key": path_key,
   }
   if method == "REPORT":
     report = _report_request(body)
@@ -282,7 +349,7 @@ def observe_exchange(
           attrs["inkcre.caldav.put.etag_returned"] = "etag" in response.headers
           if version is None:
             attrs["inkcre.caldav.version"] = sha256(state.stored.encode()).hexdigest()
-      attrs.update(_put_details(body, response.status_code))
+      attrs.update(_put_details(body, response.status_code, path_key))
   if sync is not None and sync.returned_tokens and response.status_code == 207:
     attrs["inkcre.caldav.sync.returned_tokens"] = [
       f"{path_key}:{token_key}" for path_key, token_key in sync.returned_tokens.items()

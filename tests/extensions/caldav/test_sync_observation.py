@@ -146,3 +146,23 @@ def test_discovery_observes_only_successful_responses_and_bounds_metadata(monkey
     assert SYNC_PREFIX not in repr(event)
   finally:
     sync_state.reset(context)
+
+
+def test_conflict_key_accepts_only_the_expected_public_key():
+  import pytest
+  from joserfc.jwk import ECKey
+  from pydantic import ValidationError
+  from extensions.caldav.config import CalDAVConfig
+
+  key = ECKey.generate_key("P-256")
+  pem = key.as_pem().decode()
+  assert CalDAVConfig().conflict_public_key is None
+  assert CalDAVConfig(conflict_public_key=pem).conflict_public_key == pem
+  for invalid in (
+    key.as_pem(private=True).decode(),
+    ECKey.generate_key("P-384").as_pem().decode(),
+    pem + "private",
+    "not a key",
+  ):
+    with pytest.raises(ValidationError):
+      CalDAVConfig(conflict_public_key=invalid)

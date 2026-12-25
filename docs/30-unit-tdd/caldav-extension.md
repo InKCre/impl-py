@@ -20,7 +20,8 @@
 - 单资源 PUT 成功且服务端保存的字节与请求正文一致时返回 ETag。正文经过规范化或沿用既有正文时，客户端可用 GET 取回保存后的正文与 ETag。观测事件仍记录保存后的版本，可用 `put.etag_returned` 核对当次 PUT 响应是否已提供 ETag。[RFC 4791 §5.3.4](https://www.rfc-editor.org/rfc/rfc4791#section-5.3.4)
 - 新建或修改单个 VTODO 时，若无拆分存储的属性，且 UTF-8 请求与校验后正文仅有内容行顺序或折行差异，保留提交的 CRLF 正文。PUT 直接返回强 ETag，便于客户端在回读前再次编辑。无需迁移已有任务。需要修正正文、分离属性或沿用旧版本时，仍以实际保存的字节决定能否返回验证器。
 - [DAVx⁵ 4.5.22-ose](https://github.com/bitfireAT/davx5-ose/blob/v4.5.22-ose/core/src/main/kotlin/at/bitfire/davdroid/sync/SyncManager.kt#L322-L462) 先上传本地修改。已有文件名却缺少 ETag 时，它可能无条件更新，遇到 428 就中断该列表。排查时关联同一资源上次成功 PUT 的 `put.etag_returned`、之后的回读和 `conflict.condition=missing`。已缺版本又有本机编辑时，先保留本机差异再核对远端。改回 412 会让此版本客户端放弃本机编辑。
-- 排查备注丢失时，查看 `caldav.exchange` 中 PUT 的 `conflict.condition`。可区分缺少版本条件（missing）、仅限新建（create）、指定版本（version）、If-Match 通配符（wildcard）及其他形式（other）。小型单任务还会记录 `differing_fields` 和拒绝时的版本。日志不含备注原文，无法据此重建丢失的文字。旧日志缺少 `if_match` 也无法单独证明请求未带条件。
+- 查看 `caldav.exchange` 中 PUT 的 `conflict.condition`，区分缺少条件（missing）、仅限新建（create）、指定版本（version）、通配符（wildcard）及其他形式（other）。对可解析的小型单任务，用 `if_match`、`conflict.request_version` 和 `conflict.current_version` 分别核对客户端基准、请求正文摘要和拒绝时的服务端版本。相同请求可据此关联重试。旧日志缺少 `if_match` 不能单独证明请求未带条件。
+- `conflict.differing_fields` 是双方差异，不一定是手机用户刚做的编辑。`schedule_fields` 区分 due、dtstart 和 vtimezone，`description_change` 标记请求相对服务端新增、移除或改写备注属性。双方完成时间只在可解析为 UTC 时记录。普通事件不含具体标题、备注、原始时间表或自定义属性名。
 - 小型单任务的变化类别单独标记创建时间（`creation-time`）、日历制式（`calendar-scale`）和修订序号（`sequence`）。其余未分类属性统一记为 `other`。这些类别均不附带属性的值。
 - 已通过条件检查的 VTODO 若只改变修订时间、生成软件标识或显式声明默认公历，保留已有正文和资源 ETag，不产生 Nextcloud 回写。排序、提醒、日期和未知字段均可能承载用户意图，仍会保存。过期写入和重复创建仍返回 412。
 - 重复 PUT 的请求字节与保存结果相同时，响应直接返回 ETag，集合令牌不变。若字节不同，服务端不给出 PUT 验证器，改为推进集合令牌。持旧令牌的客户端可以在下一次 `sync-collection` 中重新取得该任务的地址和当前 ETag。使用新令牌再次同步时，未修改的任务不再列出。这给客户端提供了重新取回版本的机会，无法恢复已在本机被覆盖且从未上传的编辑。
@@ -28,6 +29,26 @@
 - 在 `caldav.exchange` 中看 `inkcre.caldav.sync`。空令牌成功记为 `initial`，携带令牌成功记为 `incremental`。仅当 403 明确包含 `valid-sync-token` 时记为 `invalid-token`。其下的 `rejection_reason` 区分前缀不识别、格式错误、版本被拒和未分类。版本被拒本身无法证明快照已淘汰。
 - 对格式合法的令牌，用 `inkcre.caldav.path_key` 和 `inkcre.caldav.sync.request_token_key` 在此前 PROPFIND 或 REPORT 的 `inkcre.caldav.sync.returned_tokens` 中查找同一对摘要。每次最多保留 32 对，超过时标记 `returned_tokens_limited`。事件不记录令牌原文。摘要命中说明该版本曾在该集合下发，无法区分同类客户端的不同设备。
 - `calendar-query` 按资源和依赖的版本复用正文。无关联属性的规范日历可直接使用已序列化的内容。简单组件过滤只需识别组件行，时间范围等复杂条件保留完整解析。对照同一集合 REPORT 的 `inkcre.caldav.cache_hits` 和 `inkcre.caldav.cache_misses`，按过滤前扫描的资源数计，未命中包括不能缓存的外部附件。比较耗时时同时核对成员、ETag 和过滤结果。
+
+### 只读复盘被拒的任务
+
+默认不保留可解密的对照。需要复盘时，先确认当前观测后端的访问权限和保留期。在诊断机的私有目录生成独立 P-256 密钥，仅将 PEM 公钥配置为 CalDAV 的 `conflict_public_key`。私钥不得发送到服务端。移除公钥可停止后续采集，旧记录仍按后端保留期过期。降级到不接受此配置项的版本前先移除它。
+
+```sh
+umask 077
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out private.pem
+openssl pkey -in private.pem -pubout -out public.pem
+```
+
+只处理现有单条 VTODO 的 412、428。双方都必须通过单任务解析。请求上限 32 KiB，服务端正文上限 32 Ki 字符。两份正文序列化为 UTF-8 JSON 后合计不超过 23 KiB 时，以 JWE（ECDH-ES、A256GCM）加密，独立写入所选观测后端的 `caldav.conflict` 事件，不转发给 OTLP。普通事件的 `conflict.snapshot` 可为 encrypted、too-large 或 failed。encrypted 表示加密成功，日志队列或后端故障仍可能丢失事件。未启用或未进入单任务解析时没有快照标记。采集失败不改变拒绝状态。
+
+按 `path_key` 和两份版本摘要从同一次请求查出 `caldav.conflict`，将单个事件的 JSON 或一行 Loki 内容保存为 event.json。在仓库根目录使用诊断机上的密钥解密到一个新目录。工具会核对两份摘要，不访问网络，也不会提交写入。
+
+```sh
+pdm run python scripts/read_caldav_conflict.py /private/path/private.pem /private/path/event.json /private/path/comparison
+```
+
+对照 `current.ics`（当时的服务端）与 `request.ics`（被拒的提交）。结果可能包含私密内容，请勿直接导入或粘贴到公开日志。没有客户端基准正文时无法确定所有差异由哪端引入。旧事件不能补录。
 
 ## 任务重复保存与版本回退
 
