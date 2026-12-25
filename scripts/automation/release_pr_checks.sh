@@ -49,6 +49,8 @@ confirm_selection() {
 
 discover_run_ids() {
   # Commit check suites can expose runs before the REST runs list indexes them.
+  # Only Actions suites have a workflowRun. Do not select app: another organization's
+  # IP allow list on an installed app fails the whole query.
   # shellcheck disable=SC2016
   gh api graphql --paginate -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" -f head="$head" -f query='
     query($owner: String!, $repo: String!, $head: GitObjectID!, $endCursor: String) {
@@ -56,14 +58,14 @@ discover_run_ids() {
         object(oid: $head) {
           ... on Commit {
             checkSuites(first: 100, after: $endCursor) {
-              nodes { app { slug } workflowRun { databaseId } }
+              nodes { workflowRun { databaseId } }
               pageInfo { hasNextPage endCursor }
             }
           }
         }
       }
     }
-  ' --jq '.data.repository.object.checkSuites.nodes[]? | select(.app.slug == "github-actions") | .workflowRun.databaseId | numbers'
+  ' --jq '.data.repository.object.checkSuites.nodes[]?.workflowRun.databaseId | numbers'
 }
 
 approved=" "

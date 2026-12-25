@@ -52,6 +52,8 @@ case "$*" in
         else . end' ;;
   'api graphql --paginate '*)
     test "$4 $5 $6 $7 $8 $9" = "-f owner=example -f repo=core -f head=$HEAD" || exit 89
+    # An installed app's organization can block this field with an IP allow list.
+    case "${11}" in *'app {'*) echo 'gh: IP allow list enabled' >&2; exit 1 ;; esac
     if test -f "$POLLS"; then
       polls="$(cat "$POLLS")"
     else
@@ -62,9 +64,8 @@ case "$*" in
     test "$1" = --jq || exit 89
     jq -c --argjson polls "$polls" --arg stagger "$STAGGER" '
       map(select($stagger != "yes" or .id > 3 or (.id - 1) * 4 <= $polls))
-      | map({app: {slug: "github-actions"}, workflowRun: {databaseId: .id}})
-      | . + [{app: {slug: "github-actions"}, workflowRun: null},
-             {app: {slug: "other-app"}, workflowRun: {databaseId: 999}}]
+      | map({workflowRun: {databaseId: .id}})
+      | . + [{workflowRun: null}]
       | {data: {repository: {object: {checkSuites: {nodes: .}}}}}
     ' <<EOF | jq -r "$2"
 $RUNS
