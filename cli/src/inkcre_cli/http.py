@@ -1,10 +1,11 @@
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC
 from email import policy
 from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 from typing import Any, cast
 
 import httpx
@@ -60,14 +61,18 @@ def retry_after(value: str | None) -> float | None:
         return None
 
 
-class CoreRESTClient:
-    def __init__(self, connection: Connection):
-        self.connection = connection
-        self.base_url = str(connection.base_url).rstrip("/")
-        self.client = httpx.Client(timeout=30)
+class _CoreREST[ClientT: (httpx.Client, httpx.AsyncClient)]:
+    def __init__(self, select_connection: Callable[[], Connection], client: ClientT):
+        self.select_connection = select_connection
+        self.client = client
 
-    def close(self) -> None:
-        self.client.close()
+    @cached_property
+    def connection(self) -> Connection:
+        return self.select_connection()
+
+    @property
+    def base_url(self) -> str:
+        return str(self.connection.base_url).rstrip("/")
 
     def build_request(
         self,
@@ -126,5 +131,20 @@ class CoreRESTClient:
                 f"无法解码 Core 响应: {error}", status=response.status_code
             ) from error
 
+
+class CoreRESTClient(_CoreREST[httpx.Client]):
+    def __init__(self, connection: Connection):
+        super().__init__(lambda: connection, httpx.Client(timeout=30))
+
+    def close(self) -> None:
+        self.client.close()
+
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         return self.read_response(self.client.send(self.build_request(method, path, **kwargs)))
+
+
+class AsyncCoreRESTClient(_CoreREST[httpx.AsyncClient]):
+    async def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        return self.read_response(
+            await self.client.send(self.build_request(method, path, **kwargs))
+        )

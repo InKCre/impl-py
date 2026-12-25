@@ -2,8 +2,9 @@ import click
 
 from .. import upgrade as lifecycle
 from ..command import Group, Invocation, common, input_options, load_input, paging, segment
-from ..control import control
+from ..control import control, extension_http
 from ..errors import CommandError
+from ..http import AsyncCoreRESTClient
 from ..schema import partial
 
 
@@ -23,17 +24,21 @@ def extension():
 @paging
 @common
 @click.pass_obj
-def list_extensions(inv: Invocation, limit: int | None, cursor: str | None):
-    inv.show(control(inv, "GET", "/extensions", params={"limit": limit, "cursor": cursor}))
+@extension_http
+async def list_extensions(
+    inv: Invocation, client: AsyncCoreRESTClient, limit: int | None, cursor: str | None
+):
+    inv.show(await control(client, "GET", "/extensions", params={"limit": limit, "cursor": cursor}))
 
 
 @extension.command()
 @click.argument("coordinate")
 @common
 @click.pass_obj
-def get(inv: Invocation, coordinate):
+@extension_http
+async def get(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
     """读取共享 Extension 身份与配置；不代表任一 Peer 已启用。"""
-    inv.show(control(inv, "GET", route(coordinate)))
+    inv.show(await control(client, "GET", route(coordinate)))
 
 
 @extension.command()
@@ -41,11 +46,14 @@ def get(inv: Invocation, coordinate):
 @click.option("--peer", help="目标 Peer，使用此选项时需指定扩展")
 @common
 @click.pass_obj
-def status(inv: Invocation, coordinate, peer):
+@extension_http
+async def status(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """读取目标 Peer 的选择、运行版本、配置 schema 与重启状态。"""
     if peer is not None and coordinate is None:
         raise click.UsageError("--peer 需要指定 Extension coordinate")
-    inv.show(lifecycle.status(inv, route(coordinate) if coordinate else "", coordinate, peer))
+    inv.show(
+        await lifecycle.status(client, route(coordinate) if coordinate else "", coordinate, peer)
+    )
 
 
 @extension.command()
@@ -57,7 +65,17 @@ def status(inv: Invocation, coordinate, peer):
 @click.option("--peer", help="选择的目标 Peer；省略时为接入 Peer")
 @common
 @click.pass_obj
-def select(inv: Invocation, coordinate, distribution, version, source_repository, registry, peer):
+@extension_http
+async def select(
+    inv: Invocation,
+    client: AsyncCoreRESTClient,
+    coordinate,
+    distribution,
+    version,
+    source_repository,
+    registry,
+    peer,
+):
     """为目标 Peer 选择准确 Distribution/版本；不隐式启用。"""
     if registry and source_repository is not None:
         raise click.UsageError("--registry 与 --source-repository 只能使用其中一项")
@@ -65,8 +83,8 @@ def select(inv: Invocation, coordinate, distribution, version, source_repository
     if registry or source_repository is not None:
         body["source_repository"] = source_repository
     inv.show(
-        control(
-            inv,
+        await control(
+            client,
             "POST",
             route(coordinate) + "/selection",
             params={"route_to_peer": peer},
@@ -80,10 +98,13 @@ def select(inv: Invocation, coordinate, distribution, version, source_repository
 @click.option("--peer", help="取消选择的目标 Peer；省略时为接入 Peer")
 @common
 @click.pass_obj
-def unselect(inv: Invocation, coordinate, peer):
+@extension_http
+async def unselect(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """取消已禁用 Peer 的选择；保留共享 Extension 配置和信息。"""
     inv.show(
-        control(inv, "DELETE", route(coordinate) + "/selection", params={"route_to_peer": peer})
+        await control(
+            client, "DELETE", route(coordinate) + "/selection", params={"route_to_peer": peer}
+        )
     )
 
 
@@ -92,9 +113,10 @@ def unselect(inv: Invocation, coordinate, peer):
 @click.option("--peer", help="启用意图的目标 Peer；省略时为接入 Peer")
 @common
 @click.pass_obj
-def enable(inv: Invocation, coordinate, peer):
+@extension_http
+async def enable(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """在指定或当前 Peer 启用 Extension。"""
-    inv.show(lifecycle.enable(inv, route(coordinate), coordinate, peer))
+    inv.show(await lifecycle.enable(client, route(coordinate), coordinate, peer))
 
 
 @extension.command()
@@ -102,9 +124,14 @@ def enable(inv: Invocation, coordinate, peer):
 @click.option("--peer", help="禁用意图的目标 Peer；省略时为接入 Peer")
 @common
 @click.pass_obj
-def disable(inv: Invocation, coordinate, peer):
+@extension_http
+async def disable(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """在指定或当前 Peer 禁用 Extension。"""
-    inv.show(control(inv, "POST", route(coordinate) + "/disable", params={"route_to_peer": peer}))
+    inv.show(
+        await control(
+            client, "POST", route(coordinate) + "/disable", params={"route_to_peer": peer}
+        )
+    )
 
 
 @extension.command()
@@ -122,8 +149,16 @@ def disable(inv: Invocation, coordinate, peer):
 )
 @common
 @click.pass_obj
-def upgrade(
-    inv: Invocation, coordinate, version, source_repository, registry, peer, timeout_seconds
+@extension_http
+async def upgrade(
+    inv: Invocation,
+    client: AsyncCoreRESTClient,
+    coordinate,
+    version,
+    source_repository,
+    registry,
+    peer,
+    timeout_seconds,
 ):
     """把已选择的 Extension 升级到指定版本，并等过 Peer 运行时重载。
 
@@ -133,8 +168,9 @@ def upgrade(
     if registry and source_repository is not None:
         raise click.UsageError("--registry 与 --source-repository 只能使用其中一项")
     inv.show(
-        lifecycle.Upgrade(
+        await lifecycle.Upgrade(
             inv,
+            client,
             route(coordinate),
             coordinate,
             version,
@@ -155,13 +191,14 @@ def config():
 @click.argument("coordinate")
 @common
 @click.pass_obj
-def get_config(inv: Invocation, coordinate):
+@extension_http
+async def get_config(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
     """从安装记录读取 config；不调用业务 schema 验证。"""
-    inv.show(control(inv, "GET", route(coordinate))["config"])
+    inv.show((await control(client, "GET", route(coordinate)))["config"])
 
 
-def config_schema(inv: Invocation, coordinate: str) -> dict:
-    result = lifecycle.status(inv, route(coordinate), coordinate)
+async def config_schema(client: AsyncCoreRESTClient, coordinate: str) -> dict:
+    result = await lifecycle.status(client, route(coordinate), coordinate)
     selected = lifecycle.status_row(result, coordinate)
     contract = selected["config_schema"] if selected else None
     if contract is None:
@@ -174,12 +211,17 @@ def config_schema(inv: Invocation, coordinate: str) -> dict:
 @input_options
 @common
 @click.pass_obj
-def replace_config(inv: Invocation, coordinate, schema, input_file, input_json):
+@extension_http
+async def replace_config(
+    inv: Invocation, client: AsyncCoreRESTClient, coordinate, schema, input_file, input_json
+):
     """完整替换 Extension config。"""
     if schema:
-        return inv.show(config_schema(inv, coordinate))
+        return inv.show(await config_schema(client, coordinate))
     inv.show(
-        control(inv, "PUT", route(coordinate) + "/config", body=load_input(input_file, input_json))
+        await control(
+            client, "PUT", route(coordinate) + "/config", body=load_input(input_file, input_json)
+        )
     )
 
 
@@ -188,12 +230,15 @@ def replace_config(inv: Invocation, coordinate, schema, input_file, input_json):
 @input_options
 @common
 @click.pass_obj
-def update_config(inv: Invocation, coordinate, schema, input_file, input_json):
+@extension_http
+async def update_config(
+    inv: Invocation, client: AsyncCoreRESTClient, coordinate, schema, input_file, input_json
+):
     """更新提交的 config 字段。"""
     if schema:
-        return inv.show(partial(config_schema(inv, coordinate)))
+        return inv.show(partial(await config_schema(client, coordinate)))
     inv.show(
-        control(
-            inv, "PATCH", route(coordinate) + "/config", body=load_input(input_file, input_json)
+        await control(
+            client, "PATCH", route(coordinate) + "/config", body=load_input(input_file, input_json)
         )
     )

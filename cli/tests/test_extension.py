@@ -1,28 +1,27 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 from click.testing import CliRunner
 
 from inkcre_cli.command import Invocation
 from inkcre_cli.connection import Connection
-from inkcre_cli.http import CoreRESTClient
 from inkcre_cli.main import cli
 
 
 class ExtensionSelectionTests(unittest.TestCase):
     def invoke(self, arguments, handler):
         invocation = Invocation()
-        client = CoreRESTClient(
-            Connection(base_url="http://core.test", jwt_secret="test-only-secret-at-least-32-bytes")
+        connection = Connection(
+            base_url="http://core.test", jwt_secret="test-only-secret-at-least-32-bytes"
         )
-        client.client.close()
-        client.client = httpx.Client(transport=httpx.MockTransport(handler))
-        invocation._client = client
-        try:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with (
+            patch.object(invocation, "selected_connection", return_value=connection),
+            patch("inkcre_cli.control.httpx.AsyncClient", return_value=client),
+        ):
             return CliRunner().invoke(cli, ["--json", "extension", *arguments], obj=invocation)
-        finally:
-            invocation.close()
 
     def test_select_uses_v2_body_and_optional_target_peer(self):
         for distribution, peer in (("python", None), ("module_federation", "web-peer")):
