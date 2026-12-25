@@ -26,7 +26,10 @@ REVISION_LABEL = "org.opencontainers.image.revision"
 BASE_LABEL = "io.inkcre.chatgpt.core-image"
 LAUNCHER = ["python", "/opt/inkcre-chatgpt/launcher.py"]
 OWNER_URL = "MIGRATION_DATABASE_URL"
-TRANSFER_RETRY_DELAYS = (2, 4)
+DEFAULT_TRANSFER_RETRY_SECONDS = 8 * 60
+INITIAL_TRANSFER_RETRY_DELAY = 10
+MAX_TRANSFER_RETRY_DELAY = 60
+HTTP_STATUS_PREFIX = r"(?:^|:\s+|\b(?:status(?: code)?[:=]?|http(?:/\d(?:\.\d)?)?)\s+)"
 TRANSFER_ERRORS = (
   (
     r"\b(?:unauthorized|authentication required|authorization failed|denied|forbidden)\b"
@@ -46,7 +49,12 @@ TRANSFER_ERRORS = (
     False,
   ),
   (
-    r"connection reset by peer|connection refused|network is unreachable|broken pipe|"
+    HTTP_STATUS_PREFIX + r"4[0-9]{2}\b",
+    "registry rejected the HTTP request",
+    False,
+  ),
+  (
+    r"connection reset|connection refused|network is unreachable|broken pipe|"
     r"(?:^|:\s+)(?:unexpected )?eof$",
     "network connection interrupted or unavailable",
     True,
@@ -58,13 +66,13 @@ TRANSFER_ERRORS = (
     True,
   ),
   (
-    r"failed to do request: (?:get|head|post|put|patch)\b",
-    "registry HTTP request failed",
+    HTTP_STATUS_PREFIX + r"5[0-9]{2}\b",
+    "registry or gateway temporarily unavailable",
     True,
   ),
   (
-    r"\b(?:502 bad gateway|503 service unavailable|504 gateway timeout)\b",
-    "registry or gateway temporarily unavailable",
+    r"\bfailed to do request\b",
+    "registry HTTP request failed",
     True,
   ),
 )
@@ -262,17 +270,31 @@ class Upgrade:
     self.failure_log = path
 
   def run_transfer(self, step, *command, timeout):
-    delays = iter(TRANSFER_RETRY_DELAYS)
+    # Keep the command timeout independent: an in-flight retry may finish after the cutoff.
+    deadline = time.monotonic() + self.args.transfer_retry_seconds
+    delay = INITIAL_TRANSFER_RETRY_DELAY
+    attempt = 1
     while True:
       result = self.run(*command, timeout=timeout, step=step, allow_failure=True)
       if result.returncode == 0:
         return result
       summary, retry = transfer_error(result)
-      delay = next(delays, None)
-      if not retry or delay is None:
+      if not retry:
         raise UpgradeError(f"{step} exited {result.returncode}: {summary}.")
-      print(f"{step} failed: {summary}. Retrying in {delay}s.", flush=True)
+      if time.monotonic() + delay >= deadline:
+        break
+      print(
+        f"{step} attempt {attempt} failed: {summary}. Retrying in {delay}s.",
+        flush=True,
+      )
       time.sleep(delay)
+      if time.monotonic() >= deadline:
+        break
+      attempt += 1
+      delay = min(delay * 2, MAX_TRANSFER_RETRY_DELAY)
+    raise UpgradeError(
+      f"{step} exited {result.returncode}: {summary}. Retry budget exhausted."
+    )
 
   def output(self, *command, **kwargs):
     return self.run(*command, **kwargs).stdout.strip()
@@ -751,6 +773,12 @@ def main(argv=None):
     help="Reuse a verified composition in the Heroku registry",
   )
   parser.add_argument(
+    "--transfer-retry-seconds",
+    type=int,
+    default=DEFAULT_TRANSFER_RETRY_SECONDS,
+    help="Retry seconds per transfer step (default %(default)s, 0 disables retries)",
+  )
+  parser.add_argument(
     "--reconcile-builtins",
     action="store_true",
     help="Allow repairing isolated built-in catalog drift",
@@ -774,6 +802,8 @@ def main(argv=None):
   args = parser.parse_args(argv)
   if args.total_wait_seconds <= 0:
     parser.error("--total-wait-seconds must be positive")
+  if args.transfer_retry_seconds < 0:
+    parser.error("--transfer-retry-seconds must be non-negative")
   if not (
     re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version)
     and re.fullmatch(r"[a-z][a-z0-9-]*", args.app)

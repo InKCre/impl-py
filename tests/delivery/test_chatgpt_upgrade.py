@@ -152,9 +152,9 @@ with (state / "events").open("a") as log:
   print(event, file=log)
 print(value)
 if event == os.environ.get("FAKE_TRANSFER_STEP"):
-  marker = state / f"{event}-failed"
-  if not os.environ.get("FAKE_TRANSFER_ONCE") or not marker.exists():
-    marker.touch()
+  limit = os.environ.get("FAKE_TRANSFER_FAILURES")
+  attempts = (state / "events").read_text().splitlines().count(event)
+  if limit is None or attempts <= int(limit):
     sys.exit(os.environ["FAKE_TRANSFER_ERROR"])
 if event == case:
   sys.exit("CLI failure with owner-secret and runtime-secret")
@@ -213,11 +213,11 @@ def events(tmp):
 
 
 @pytest.fixture
-def transfer_sleeps(monkeypatch):
+def transfer_clock(monkeypatch):
   delays = []
-  clock = SimpleNamespace(sleep=delays.append, monotonic=upgrade.time.monotonic)
+  clock = SimpleNamespace(delays=delays, sleep=delays.append, monotonic=lambda: sum(delays))
   monkeypatch.setattr(upgrade, "time", clock)
-  return delays
+  return clock
 
 
 def test_upgrade_orders_transfer_contract_and_recent_backup(fake_services, capsys):
@@ -340,23 +340,63 @@ def test_fails_closed_without_leaking_cli_data(  # noqa: PLR0913
       "Head https://registry.heroku.com/v2/manifest: TLS handshake timeout",
     ),
     ("pull", "failed to copy: unexpected EOF"),
+    ("pull", "download failed: read tcp: i/o timeout"),
+    ("push", "received unexpected HTTP status: 500 Internal Server Error"),
+    ("pull", "unexpected status code: 502"),
   ],
 )
 def test_transfer_resumes_after_a_network_failure(  # noqa: PLR0913
-  fake_services, monkeypatch, capsys, transfer_sleeps, step, diagnostic
+  fake_services, monkeypatch, capsys, transfer_clock, step, diagnostic
 ):
   tmp = fake_services
   monkeypatch.setenv("FAKE_TRANSFER_STEP", step)
   monkeypatch.setenv("FAKE_TRANSFER_ERROR", diagnostic)
-  monkeypatch.setenv("FAKE_TRANSFER_ONCE", "1")
+  monkeypatch.setenv("FAKE_TRANSFER_FAILURES", "1")
   assert run_upgrade(tmp) == 0
   commands = events(tmp)
   transfer = commands[commands.index("build") : commands.index("install")]
   for command in ("build", "push", "registry-digest", "pull"):
     assert transfer.count(command) == (2 if command == step else 1)
-  assert transfer_sleeps == [2]
+  assert transfer_clock.delays == [10]
   out, err = capsys.readouterr()
   assert "registry-secret" not in out + err
+
+
+def test_build_retries_after_six_minutes_of_tls_timeouts(
+  fake_services, monkeypatch, capsys, transfer_clock
+):
+  monkeypatch.setenv("FAKE_TRANSFER_STEP", "build")
+  monkeypatch.setenv("FAKE_TRANSFER_FAILURES", "8")
+  monkeypatch.setenv(
+    "FAKE_TRANSFER_ERROR",
+    'Head "https://registry-1.docker.io/v2/": net/http: TLS handshake timeout',
+  )
+  assert run_upgrade(fake_services) == 0
+  assert transfer_clock.delays == [10, 20, 40, 60, 60, 60, 60, 60]
+  assert sum(transfer_clock.delays) == 370
+  assert events(fake_services).count("build") == 9
+  progress = [line for line in capsys.readouterr().out.splitlines() if "Retrying" in line]
+  assert len(progress) == 8
+  for attempt, (line, delay) in enumerate(
+    zip(progress, transfer_clock.delays, strict=True), 1
+  ):
+    assert line.startswith(f"build attempt {attempt} failed:")
+    assert line.endswith(f"Retrying in {delay}s.")
+
+
+@pytest.mark.parametrize(("budget", "delays"), [(0, []), (35, [10])])
+def test_transfer_budget_includes_command_time(
+  fake_services, monkeypatch, transfer_clock, budget, delays
+):
+  tmp = fake_services
+  monkeypatch.setenv("FAKE_TRANSFER_STEP", "build")
+  monkeypatch.setenv("FAKE_TRANSFER_ERROR", "read tcp: i/o timeout")
+  transfer_clock.monotonic = lambda: (
+    sum(transfer_clock.delays) + 8 * events(tmp).count("build")
+  )
+  assert run_upgrade(tmp, "--transfer-retry-seconds", str(budget)) == 1
+  assert events(tmp).count("build") == len(delays) + 1
+  assert transfer_clock.delays == delays
 
 
 @pytest.mark.parametrize(
@@ -382,30 +422,37 @@ def test_transfer_resumes_after_a_network_failure(  # noqa: PLR0913
       [],
     ),
     (
+      "pull",
+      'failed to do request: Get "https://registry/": unexpected status: 404',
+      "registry rejected the HTTP request",
+      [],
+    ),
+    (
       "build",
-      "read tcp: connection reset by peer",
+      "read tcp: connection reset",
       "network connection interrupted or unavailable",
-      [2, 4],
+      [10, 20],
     ),
   ],
 )
 def test_transfer_reports_safe_failure_and_logs_all_attempts(  # noqa: PLR0913
-  fake_services, monkeypatch, capsys, transfer_sleeps, step, diagnostic, summary, delays
+  fake_services, monkeypatch, capsys, transfer_clock, step, diagnostic, summary, delays
 ):
   tmp = fake_services
   raw_error = f"details: https://user:registry-secret@example.com/blob?sig=registry-secret\n{diagnostic}"
   monkeypatch.setenv("FAKE_TRANSFER_STEP", step)
   monkeypatch.setenv("FAKE_TRANSFER_ERROR", raw_error)
-  assert run_upgrade(tmp) == 1
+  assert run_upgrade(tmp, "--transfer-retry-seconds", "35") == 1
   attempts = len(delays) + 1
   assert events(tmp).count(step) == attempts
   assert events(tmp)[-1] == step
-  assert transfer_sleeps == delays
+  assert transfer_clock.delays == delays
   out, err = capsys.readouterr()
   assert (
     f"Stopped at candidate source and ChatGPT image transfer: {step} exited 1: {summary}."
     in err
   )
+  assert ("Retry budget exhausted" in err) == bool(delays)
   assert "registry-secret" not in out + err
   log = tmp / "receipts" / "example-app.log"
   assert str(log) in err
