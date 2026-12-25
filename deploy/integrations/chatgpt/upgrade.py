@@ -25,6 +25,7 @@ REVISION_LABEL = "org.opencontainers.image.revision"
 BASE_LABEL = "io.inkcre.chatgpt.core-image"
 LAUNCHER = ["python", "/opt/inkcre-chatgpt/launcher.py"]
 OWNER_URL = "MIGRATION_DATABASE_URL"
+PUSH_ATTEMPTS = 3
 CONTRACT = {
   "database": "ok",
   "migration": "ok",
@@ -137,6 +138,7 @@ class Upgrade:
     self.catalog_status = "unchanged"
     self.recovery = None
     self.previous = None
+    self.failure_log = None
 
   def start(self, stage):
     self.stage = stage
@@ -152,8 +154,11 @@ class Upgrade:
         **env,
         OWNER_URL: database_url,
         "PGCONNECT_TIMEOUT": "10",
-        "PGOPTIONS": "-c statement_timeout=30000",
       }
+      host = urlsplit(database_url).hostname or ""
+      # Neon's pooler rejects startup options; the process timeout still applies.
+      if not host.partition(".")[0].endswith("-pooler"):
+        env["PGOPTIONS"] = "-c statement_timeout=30000"
     try:
       result = subprocess.run(  # noqa: S603
         command,
@@ -167,12 +172,21 @@ class Upgrade:
       )
     except (OSError, subprocess.TimeoutExpired):
       raise UpgradeError(f"{Path(command[0]).name} could not finish.") from None
-    # CLI diagnostics and database reports can include credentials.
-    if not allow_failure:
-      require(
-        result.returncode == 0, f"{Path(command[0]).name} exited {result.returncode}."
-      )
+    if result.returncode != 0:
+      self.record_failure(Path(command[0]).name, result)
+      if not allow_failure:
+        raise UpgradeError(f"{Path(command[0]).name} exited {result.returncode}.")
     return result
+
+  def record_failure(self, name, result):
+    # CLI diagnostics can include credentials, so keep them in an owner-only file.
+    path = self.args.state_dir / f"{self.args.app}.log"
+    with os.fdopen(
+      os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w"
+    ) as log:
+      log.write(f"[{now().isoformat()}] {self.stage}: {name} exited {result.returncode}\n")
+      log.write(result.stderr[-8000:].rstrip() + "\n")
+    self.failure_log = path
 
   def output(self, *command, **kwargs):
     return self.run(*command, **kwargs).stdout.strip()
@@ -255,7 +269,14 @@ class Upgrade:
       )
       local_id = self.image(self.registry, revision, base)
       self.registry_status = "push attempted"
-      self.run("docker", "push", self.registry, timeout=1800)
+      # Uploaded layers are kept, so another push resumes after a network failure.
+      for attempts_left in reversed(range(PUSH_ATTEMPTS)):
+        push = self.run(
+          "docker", "push", self.registry, timeout=1800, allow_failure=attempts_left > 0
+        )
+        if push.returncode == 0:
+          break
+        print(f"Push failed, retrying ({attempts_left} left)", flush=True)
     digest = self.digest(self.registry)
     # Resolve the remote descriptor before pulling to avoid inspecting the local tag.
     pinned = f"{self.registry}@{digest}"
@@ -685,6 +706,10 @@ def main(argv=None):
       upgrade.deploy(args.state_dir / f"{args.app}.json")
   except UpgradeError as exc:
     print(f"Stopped at {upgrade.stage}: {exc}", file=sys.stderr)
+    if upgrade.failure_log is not None:
+      print(
+        f"Command errors (may contain credentials): {upgrade.failure_log}", file=sys.stderr
+      )
     return 1
   except (KeyError, OSError, ValueError, TypeError, AttributeError, KeyboardInterrupt):
     print(f"Stopped at {upgrade.stage}: no valid result or interrupted.", file=sys.stderr)
