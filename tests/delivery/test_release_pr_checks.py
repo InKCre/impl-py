@@ -20,6 +20,8 @@ def run_data(run_id, workflow, **fields):
     "head_sha": HEAD,
     "head_branch": "release/next",
     "head_repository": {"full_name": REPO},
+    "created_at": "2026-12-25T00:10:00Z",
+    "pull_requests": [],
     "status": "completed",
     "conclusion": "action_required",
     **fields,
@@ -32,10 +34,20 @@ def fake_github(tmp_path):
   cli.write_text("""#!/bin/sh
 case "$*" in
   'pr list --base main --head release/next --state open '*)
-    printf '%s\n' "$PR_HEAD" ;;
+    jq -n --arg head "$PR_HEAD"       '{number: 42, createdAt: "2026-12-25T00:09:00Z",
+        headRefOid: $head, isCrossRepository: false}' ;;
   'api --method GET repos/example/core/actions/runs '*)
     test "$5 $6 $7 $8" = '-f event=pull_request -f branch=release/next' || exit 89
-    printf '%s\n' "$RUNS" ;;
+    ids=""
+    if test -f "$APPROVED" && test "$STICKY" != yes; then
+      ids="$(awk -F/ '{print $(NF-1)}' "$APPROVED")"
+    fi
+    jq --arg ids "$ids" 'map(if (.id | tostring) as $id |
+      ($ids | split("\n") | index($id)) != null
+      then .status = "queued" | .conclusion = null else . end)' <<EOF
+$RUNS
+EOF
+    ;;
   'api --method POST repos/example/core/actions/runs/'*'/approve')
     printf '%s\n' "$4" >> "$APPROVED"
     test "${4#*/runs/}" != "${FAIL_ID:-never}/approve" ;;
@@ -54,11 +66,15 @@ def selected_runs():
     run_data(5, "ci.yml", event="workflow_dispatch"),
     run_data(6, "ci.yml", head_repository={"full_name": "fork/core"}),
     run_data(7, "extra.yml"),
-    run_data(8, "ci.yml", status="in_progress", conclusion=None),
+    run_data(
+      8, "ci.yml", status="in_progress", conclusion=None, pull_requests=[{"number": 42}]
+    ),
+    run_data(9, "ci.yml", created_at="2026-12-25T00:08:59Z"),
+    run_data(10, "ci.yml", pull_requests=[{"number": 41}]),
   ]
 
 
-def approval(fake_dir, runs, *, head=HEAD, fail_id=""):
+def approval(fake_dir, runs, *, head=HEAD, fail_id="", sticky=""):
   log = fake_dir / "approved"
   result = subprocess.run(  # noqa: S603
     ["bash", str(SCRIPT), HEAD],
@@ -69,6 +85,7 @@ def approval(fake_dir, runs, *, head=HEAD, fail_id=""):
       "RUNS": json.dumps(runs),
       "APPROVED": str(log),
       "FAIL_ID": fail_id,
+      "STICKY": sticky,
     },
     capture_output=True,
     text=True,
@@ -107,3 +124,10 @@ def test_reports_approval_api_rejection_without_starting_more_runs(fake_github):
   result, ids = approval(fake_github, selected_runs(), fail_id="2")
   assert result.returncode != 0
   assert ids == ["2"]
+
+
+def test_approval_request_is_not_success_until_runs_leave_waiting(fake_github):
+  result, ids = approval(fake_github, selected_runs(), sticky="yes")
+  assert result.returncode != 0
+  assert "leave approval" in result.stderr
+  assert ids == ["2", "3"]

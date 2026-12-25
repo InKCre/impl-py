@@ -29,9 +29,13 @@ PDM 依赖。构建及推送可能耗时数分钟。若已用本命令或 `build
 30 分钟。发布前两次核对窗口及 pending/running Job。升级期间请让此命令独占该应用的
 镜像推送及发布，并避免另行启动 Job。
 
+切换前用 Heroku 的运行连接在本机执行只读登录核验，确认 `current_user` 为 Core 运行角色。
+Heroku 有待处理 release 时会等待。新的升级和回滚以仍生效的成功 release 为基准。
+
 运行会逐步报告已完成阶段、registry、目录和 Heroku 发布状态。发布结果写至
 `${XDG_STATE_HOME:-~/.local/state}/inkcre/chatgpt-upgrade/<heroku-app>.json`，目录可通过
-`--state-dir` 指定。同一次升级在 Heroku 已确认切换后重跑时，只重做验证。若 Heroku
+`--state-dir` 指定。同一次升级在 Heroku 已确认切换后重跑时，只重做验证，stable 后续更新
+也可补验。已确认失败的 release 可重跑升级。若 Heroku
 发布结果未知，先用 `heroku releases --app <heroku-app>` 和 dyno 状态核对。确认旧版本仍在线且
 没有待处理发布后，再将该次状态文件移走，保留恢复分支并重跑。若新版本已切换，可对
 实际版本单独运行 `python3.12 -m deploy.integrations.chatgpt.heroku verify --app <heroku-app> --release <版本号>`。

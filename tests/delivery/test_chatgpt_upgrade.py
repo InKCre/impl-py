@@ -22,6 +22,14 @@ core_digest = "sha256:" + "b" * 64
 registry_digest = "sha256:" + "c" * 64
 core = "ghcr.io/inkcre/impl-py@" + core_digest
 owner = os.environ.get("MIGRATION_DATABASE_URL")
+release_file = state / "released"
+releases = json.loads(release_file.read_text()) if release_file.exists() else [
+  {"version": 7, "status": "succeeded", "current": True},
+]
+
+def activate_latest():
+  for row in releases:
+    row["current"] = row is releases[0]
 
 if tool == "docker":
   assert owner is None
@@ -57,7 +65,8 @@ elif tool == "verify":
   event, value = args[2], ""
   assert owner is None
   if event == "verify":
-    assert args[-2:] == ["--release", "8"]
+    active = next(row["version"] for row in releases if row["current"])
+    assert args[-2:] == ["--release", str(active)]
 elif tool == "heroku":
   event, value = args[0], ""
   assert owner is None
@@ -65,11 +74,20 @@ elif tool == "heroku":
     value = "postgres://core:runtime-secret@ep-test-pooler.region.neon.tech/db"
     if case == "wrong-db":
       value += "-other"
-  elif event == "releases:info":
-    version = 8 if (state / "released").exists() else 7
-    value = json.dumps({"version": version, "status": "succeeded"})
+  elif event == "releases":
+    value = json.dumps(releases)
+    if releases[0]["status"] == "pending":
+      releases[0]["status"] = "succeeded"
+      activate_latest()
+      release_file.write_text(json.dumps(releases))
   elif event == "container:release" and case != "container:release":
-    (state / "released").touch()
+    status = "failed" if case == "release-failed" else "succeeded"
+    releases.insert(0, {
+      "version": releases[0]["version"] + 1, "status": status, "current": False,
+    })
+    if status == "succeeded":
+      activate_latest()
+    release_file.write_text(json.dumps(releases))
 elif tool == "neonctl":
   assert owner is None
   if "--method" in args:
@@ -99,6 +117,11 @@ elif tool == "pdm":
   if args[0] == "install":
     event, value = "install", ""
     assert owner is None
+  elif args[2] == "-c" and "current_user" in args[3]:
+    assert "SET TRANSACTION READ ONLY" in args[3]
+    assert "CORE_RUNTIME_ROLE" in args[3]
+    assert "runtime-secret" in owner and "owner-secret" not in owner
+    event, value = "runtime-login", "wrong role" if case == "runtime-role" else "ok"
   else:
     assert "owner-secret" in owner
     if args[2] == "-c":
@@ -195,25 +218,27 @@ def test_upgrade_orders_transfer_contract_and_recent_backup(fake_services, capsy
     "pull",
     "image",
     "preflight",
+    "install",
     "config:get",
     "project-endpoints",
-    "install",
+    "runtime-login",
     "ready",
-    "releases:info",
+    "releases",
     "registry-digest",
     "config:get",
     "project-endpoints",
+    "runtime-login",
     "jobs",
     "backup",
     "backup-read",
     "backup-endpoints",
-    "releases:info",
+    "releases",
     "registry-digest",
     "jobs",
     "container:release",
-    "releases:info",
+    "releases",
     "verify",
-    "releases:info",
+    "releases",
   ]
   backup = json.loads((tmp / "branch").read_text())
   assert backup["expires_at"] == "2027-01-01T09:00:00+00:00"
@@ -253,7 +278,9 @@ def test_waits_for_neon_before_releasing(fake_services, monkeypatch):
     ("backup", "backup", ()),
     ("backup-operation", "backup", ()),
     ("compute", "backup-endpoints", ()),
-    ("container:release", "container:release", ()),
+    ("container:release", "releases", ()),
+    ("runtime-login", "runtime-login", ()),
+    ("runtime-role", "runtime-login", ()),
   ],
 )
 def test_fails_closed_without_leaking_cli_data(  # noqa: PLR0913
@@ -310,8 +337,53 @@ def test_retry_after_failed_verify_does_not_release_again(
   monkeypatch.setenv("FAKE_CASE", "verify")
   assert run_upgrade(tmp) == 1
   assert "Heroku: released v8" in capsys.readouterr().out
-  monkeypatch.delenv("FAKE_CASE")
+  releases = tmp / "released"
+  releases.write_text(
+    json.dumps(
+      [
+        {"version": 9, "status": "failed", "current": False},
+        *json.loads(releases.read_text()),
+      ]
+    )
+  )
+  monkeypatch.setenv("FAKE_CASE", "tag")
+  start = len(events(tmp))
   assert run_upgrade(tmp) == 0
   log = events(tmp)
+  assert log[start:] == ["releases", "verify", "releases"]
   assert log.count("container:release") == log.count("backup") == 1
   assert log.count("verify") == 2
+
+
+def test_failed_release_does_not_block_rerun_or_become_rollback(
+  fake_services, monkeypatch, capsys
+):
+  tmp = fake_services
+  monkeypatch.setenv("FAKE_CASE", "release-failed")
+  assert run_upgrade(tmp) == 1
+  assert "release v8 failed" in capsys.readouterr().out
+  monkeypatch.delenv("FAKE_CASE")
+  assert run_upgrade(tmp) == 0
+  out = capsys.readouterr().out
+  assert "released v9" in out
+  assert "releases:rollback v7" in out
+
+
+def test_waits_for_pending_release_before_capturing_rollback(
+  fake_services, monkeypatch, capsys
+):
+  tmp = fake_services
+  (tmp / "released").write_text(
+    json.dumps(
+      [
+        {"version": 8, "status": "pending", "current": False},
+        {"version": 7, "status": "succeeded", "current": True},
+      ]
+    )
+  )
+  monkeypatch.setattr(upgrade.time, "sleep", lambda _: None)
+  assert run_upgrade(tmp) == 0
+  log = events(tmp)
+  first = log.index("releases")
+  assert log[first : first + 2] == ["releases", "releases"]
+  assert "releases:rollback v8" in capsys.readouterr().out
