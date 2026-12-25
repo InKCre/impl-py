@@ -4,10 +4,13 @@ import argparse
 import asyncio
 import contextlib
 import datetime
+import json
 import os
+from pathlib import Path
 import signal
 import socket
 import sys
+import tempfile
 import time
 
 import fastapi
@@ -161,7 +164,9 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
   if not SKIP_EXTENSION_START:
     with bootstrap_step("extensions"):
-      await EXTENSION_HOST.start_enabled(app)
+      await EXTENSION_HOST.start_enabled(
+        app, on_extension_completed=RUNTIME_STATUS.complete_extension
+      )
   with bootstrap_step("source_types"):
     await SourceManager.sync_source_types_async()
 
@@ -233,25 +238,33 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
 async def prepare_extension_environment() -> bool:
   """Apply exact pins in a process isolated from the serving interpreter."""
-  process = await asyncio.create_subprocess_exec(
-    sys.executable,
-    "-m",
-    "scripts.container",
-    "_provision_extensions",
-    start_new_session=True,
-  )
-  try:
-    code = await process.wait()
-  except asyncio.CancelledError:
-    with contextlib.suppress(ProcessLookupError):
-      os.killpg(process.pid, signal.SIGTERM)
-    await process.wait()
-    raise
-  if code == ENVIRONMENT_UNCHANGED:
-    return False
-  if code != 0:
-    raise RuntimeError(f"Extension environment preparation exited with status {code}")
-  return True
+  with tempfile.TemporaryDirectory(prefix="inkcre-extension-failures-") as directory:
+    report = Path(directory) / "failures.json"
+    process = await asyncio.create_subprocess_exec(
+      sys.executable,
+      "-m",
+      "scripts.container",
+      "_provision_extensions",
+      str(report),
+      start_new_session=True,
+    )
+    RUNTIME_STATUS.provisioning_progress_path = report.with_suffix(".progress")
+    try:
+      code = await process.wait()
+    except asyncio.CancelledError:
+      with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+      await process.wait()
+      raise
+    finally:
+      RUNTIME_STATUS.provisioning_progress_path = None
+    if code not in (0, ENVIRONMENT_UNCHANGED):
+      raise RuntimeError(f"Extension environment preparation exited with status {code}")
+    failures = json.loads(report.read_text(encoding="utf-8"))
+    EXTENSION_HOST.startup_install_failures = {
+      name: (version, reason) for name, (version, reason) in failures.items()
+    }
+  return code == 0
 
 
 async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
@@ -266,6 +279,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
     RUNTIME_STATUS.set(RuntimePhase.WAITING_FOR_DATABASE, database.reason)
     await asyncio.sleep(retry_seconds)
 
+  RUNTIME_STATUS.extensions_completed = 0
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   try:
     if getattr(app.state, "prepare_extensions", False):
@@ -344,6 +358,16 @@ async def peer_execution_gate(request: fastapi.Request, call_next):
   if path in _HEALTH_PATHS:
     return await call_next(request)
   if not RUNTIME_STATUS.ready:
+    database = getattr(request.app.state, "database_readiness", None)
+    if (
+      path == extension_peer_inbound.path
+      and request.method == extension_peer_inbound.method
+      and database is not None
+      and database.ready
+      and RUNTIME_STATUS.phase in {RuntimePhase.STARTING, RuntimePhase.FAILED}
+    ):
+      request.state.extension_startup = RUNTIME_STATUS.as_dict()
+      return await call_next(request)
     return JSONResponse(
       status_code=503,
       content={"detail": "Peer runtime is not ready"},
@@ -492,7 +516,14 @@ async def serve(host: str, port: int, listener: socket.socket | None = None) -> 
       await server.serve(sockets=[server_socket])
 
 
+_STARTUP_INSTALL_FAILURES = "_INKCRE_STARTUP_INSTALL_FAILURES"
+
+
 def main() -> None:
+  failures = json.loads(os.environ.pop(_STARTUP_INSTALL_FAILURES, "{}"))
+  EXTENSION_HOST.startup_install_failures = {
+    name: (version, reason) for name, (version, reason) in failures.items()
+  }
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--host", default=settings.host)
   parser.add_argument("--port", type=int, default=settings.port)
@@ -511,6 +542,10 @@ def main() -> None:
       argv = [argument for argument in sys.argv if argument != "--prepare-extensions"]
       if listener is not None:
         listener.set_inheritable(True)
+      if EXTENSION_HOST.startup_install_failures:
+        os.environ[_STARTUP_INSTALL_FAILURES] = json.dumps(
+          EXTENSION_HOST.startup_install_failures
+        )
       os.execv(sys.executable, [sys.executable, *argv])
 
 

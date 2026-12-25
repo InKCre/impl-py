@@ -16,6 +16,7 @@ import tomllib
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import uuid4
 
+from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS
 
 ROOT = Path(__file__).resolve().parents[3]
 INTEGRATION = Path(__file__).resolve().parent
@@ -453,14 +454,19 @@ class Upgrade:
       "verify",
       "--app",
       self.args.app,
+      "--total-wait-seconds",
+      str(self.args.total_wait_seconds),
       "--release",
       str(version),
-      timeout=240,
+      timeout=self.args.total_wait_seconds + 90,
     )
     require(
       self.release_state()[2] == version, "Heroku release changed during verification."
     )
-    print(f"ChatGPT verified on {self.args.app}, release v{version}.", flush=True)
+    print(
+      f"ChatGPT and enabled Extensions verified on {self.args.app}, release v{version}.",
+      flush=True,
+    )
 
   def deploy(self, receipt_path):
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
@@ -658,11 +664,19 @@ def main(argv=None):
     default=30,
     help="Minutes on each side of 00:00 and 12:00 UTC",
   )
+  parser.add_argument(
+    "--total-wait-seconds",
+    type=int,
+    default=DEFAULT_TOTAL_WAIT_SECONDS,
+    help="Maximum total wait for startup verification",
+  )
   default_state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
   parser.add_argument(
     "--state-dir", type=Path, default=default_state / "inkcre/chatgpt-upgrade"
   )
   args = parser.parse_args(argv)
+  if args.total_wait_seconds <= 0:
+    parser.error("--total-wait-seconds must be positive")
   if not (
     re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version)
     and re.fullmatch(r"[a-z][a-z0-9-]*", args.app)

@@ -179,6 +179,10 @@ def fake_services(tmp_path, monkeypatch):
   def fake_verify(self, executable, *args, **kwargs):
     if executable == sys.executable:
       executable = str(bin_dir / "verify")
+      if args[2] == "verify":
+        total = self.args.total_wait_seconds
+        assert args[args.index("--total-wait-seconds") + 1] == str(total)
+        assert kwargs["timeout"] == total + 90
     return run(self, executable, *args, **kwargs)
 
   monkeypatch.setattr(upgrade.Upgrade, "run", fake_verify)
@@ -207,7 +211,7 @@ def events(tmp):
 
 def test_upgrade_orders_transfer_contract_and_recent_backup(fake_services, capsys):
   tmp = fake_services
-  assert run_upgrade(tmp) == 0
+  assert run_upgrade(tmp, "--total-wait-seconds", "240") == 0
   assert events(tmp) == [
     "core-digest",
     "revision",
