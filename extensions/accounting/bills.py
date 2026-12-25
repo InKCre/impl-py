@@ -56,12 +56,20 @@ class BillBook(Input):
   book: ID
 
 
-class ImportBill(BillBook):
+class ImportBillBody(Input):
   file: ID
 
 
-class PaymentMethods(BillBook):
+class ImportBill(BillBook, ImportBillBody):
+  pass
+
+
+class PaymentMethodsBody(Input):
   methods: Annotated[dict[Name, ID | None], Field(max_length=200)]
+
+
+class PaymentMethods(BillBook, PaymentMethodsBody):
+  pass
 
 
 class Condition(Input):
@@ -107,7 +115,7 @@ class ResolutionRule(Condition):
   funding_account: ID | None = None
 
 
-class Preview(BillBook):
+class PreviewBody(Input):
   start: date | None = None
   end: date | None = None
   status: PageStatus = "unposted"
@@ -139,17 +147,29 @@ class Preview(BillBook):
   fee_account: ID | None = None
 
 
-class Generate(Preview):
+class Preview(BillBook, PreviewBody):
+  pass
+
+
+class GenerateBody(PreviewBody):
   token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
   batch_size: Annotated[int, Field(ge=1, le=300)] = 300
   post: bool = False
 
 
-class PostBills(BillBook):
+class Generate(Preview, GenerateBody):
+  pass
+
+
+class PostBillsBody(Input):
   start: date | None = None
   end: date | None = None
   vouchers: Annotated[list[ID], Field(max_length=500)] = Field(default_factory=list)
   limit: Annotated[int, Field(ge=1, le=500)] = 300
+
+
+class PostBills(BillBook, PostBillsBody):
+  pass
 
 
 async def import_bill(graph: Graph, body: ImportBill) -> Data:
