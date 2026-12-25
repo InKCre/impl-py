@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from collections.abc import Generator
 import importlib.metadata
@@ -93,6 +94,22 @@ from .state import (
 LOGGER = get_logger().getChild(__name__)
 EXTENSION_MANAGEMENT_CAPABILITY = "core.extension.management.v2"
 _STARTUP_DOWNLOAD_CONCURRENCY = 4
+_startup_timings: ContextVar[dict[str, float] | None] = ContextVar(
+  "extension_startup_timings", default=None
+)
+
+
+@contextlib.contextmanager
+def _startup_step(step: str) -> Generator[None, None, None]:
+  timings = _startup_timings.get()
+  if timings is None:
+    yield
+    return
+  started = time.perf_counter()
+  try:
+    yield
+  finally:
+    timings[step] = timings.get(step, 0) + time.perf_counter() - started
 
 
 # Only audited decoder hooks can run without activating their distribution.
@@ -175,7 +192,8 @@ class _ActiveExtensionModel:
   async def update_config_schema_async(
     self, schema: dict[str, typing.Any]
   ) -> _ActiveExtensionModel:
-    await self.store.update_participation_config_schema(self.selection, schema)
+    with _startup_step("schema"):
+      await self.store.update_participation_config_schema(self.selection, schema)
     return self
 
   async def read_state_async(self) -> dict[str, typing.Any]:
@@ -658,7 +676,8 @@ class ExtensionHost:
     registry: tuple[ReleaseResolver, DistributionConsumer] | None = None,
   ) -> Installed | Staged:
     name, version, source_repository = pin.name, pin.version, pin.source_repository
-    installed = await self._discover(pin)
+    with _startup_step("discover"):
+      installed = await self._discover(pin)
     if installed is None and wheel_dir is None:
       raise ExtensionEnvironmentApplicationRequiredError(
         f"{name}@{version} is selected but absent from this Peer’s Python environment"
@@ -685,10 +704,12 @@ class ExtensionHost:
           installed=installed,
         )
     else:
-      release_client, consumer = registry or await self._operation_consumers()
-      release = await asyncio.to_thread(
-        self._resolve, name, version, allow_yanked=restore, release_client=release_client
-      )
+      with _startup_step("registry_config"):
+        release_client, consumer = registry or await self._operation_consumers()
+      with _startup_step("registry_release"):
+        release = await asyncio.to_thread(
+          self._resolve, name, version, allow_yanked=restore, release_client=release_client
+        )
     association = require_python_association(release)
     if installed is None and source_repository is None:
       assert wheel_dir is not None
@@ -895,7 +916,8 @@ class ExtensionHost:
     except ExtensionRuntimeClaimConflictError as error:
       raise ExtensionStateConflictError(str(error)) from error
     try:
-      extension = self._load(selection, modules)
+      with _startup_step("import"):
+        extension = self._load(selection, modules)
       extension.bind(
         _ActiveExtensionModel(state.name, dict(state.config), self.store, selection)
       )
@@ -912,7 +934,8 @@ class ExtensionHost:
       selection.source_repository,
     )
     try:
-      await extension.on_start_async(app)
+      with _startup_step("hook"):
+        await extension.on_start_async(app)
       modules.assert_origins()
     except BaseException as error:
       await self._stop(running, cause=error)
@@ -954,13 +977,17 @@ class ExtensionHost:
   ) -> ExtensionParticipation:
     name = pin.name
     current_core().admit = self._admit
-    pin = await self._require_enabled(pin)
+    with _startup_step("selection"):
+      pin = await self._require_enabled(pin)
     existing = self.running.get(name)
-    running = await self._start(app, await self.get(name), pin)
+    with _startup_step("shared_config"):
+      state = await self.get(name)
+    running = await self._start(app, state, pin)
     publish = False
     publication_error = None
     try:
-      current = await self._require_enabled(pin)
+      with _startup_step("selection"):
+        current = await self._require_enabled(pin)
       publish = online and bool(running.extension_class.peer_inbounds())
       if publish:
         try:
@@ -1094,6 +1121,8 @@ class ExtensionHost:
     current_core().admit = self._admit
     async with self._runtime_lock:
       for pin in await self.store.list_participations(peer_id):
+        timings: dict[str, float] = {}
+        token = _startup_timings.set(timings)
         try:
           if not pin.enabled:
             await self._restore_reader(pin)
@@ -1115,6 +1144,14 @@ class ExtensionHost:
         except Exception as error:
           self._operations[pin.name] = Failure("activate", str(error))
           LOGGER.exception("Cold restore failed for %s", pin.name)
+        finally:
+          _startup_timings.reset(token)
+          if pin.enabled:
+            LOGGER.info(
+              "Cold restore timings for %s: %s",
+              pin.name,
+              " ".join(f"{key}={seconds:.3f}" for key, seconds in timings.items()),
+            )
 
   async def close_running(self) -> None:
     async with self._runtime_lock:
