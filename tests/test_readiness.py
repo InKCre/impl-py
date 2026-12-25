@@ -1,15 +1,13 @@
 import asyncio
 from contextlib import nullcontext
-from functools import partial
 import os
 
 from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from app.database_contract import readiness as database_contract
 from app.database_contract.connection import database_connection
-from app.health import check_database_readiness
+from app.health import ReadinessProbe
 from app.runtime import RuntimePhase, RuntimeStatus
 
 
@@ -17,15 +15,13 @@ from app.runtime import RuntimePhase, RuntimeStatus
 def readyz_app(monkeypatch):
   import run
 
-  monkeypatch.setattr(
-    run,
-    "check_database_readiness",
-    partial(check_database_readiness, os.environ["INKCRE_TEST_DATABASE_URL"]),
-  )
+  checker = ReadinessProbe(os.environ["INKCRE_TEST_DATABASE_URL"])
+  monkeypatch.setattr(run.api_app.state, "database_readiness_probe", checker, raising=False)
   monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus(RuntimePhase.READY, "ready"))
   monkeypatch.setattr(run.api_app.state, "database_readiness", None, raising=False)
   monkeypatch.setattr(run.api_app.state, "database_probe", None, raising=False)
-  return run.api_app
+  yield run.api_app
+  checker.close()
 
 
 @pytest.mark.database
@@ -82,7 +78,9 @@ def test_readyz_detects_missing_builtin_storage(readyz_app, monkeypatch):
     assert deletion.rowcount == 1
     # Use the same transaction so the deletion and any FK effects can be rolled back.
     patch.setattr(
-      database_contract, "database_connection", lambda *args, **kw: nullcontext(connection)
+      readyz_app.state.database_readiness_probe,
+      "_connect",
+      lambda *args, **kw: nullcontext(connection),
     )
     response = client.get("/readyz")
     assert response.status_code == 503
@@ -119,3 +117,22 @@ def test_readyz_returns_503_while_catalog_is_locked(readyz_app, monkeypatch, asy
       assert (await client.get("/readyz")).status_code == 200
 
   async_runner.run(scenario())
+
+
+@pytest.mark.database
+def test_readyz_reuses_connection_and_recovers_after_disconnect(readyz_app):
+  client = TestClient(readyz_app)
+  checker = readyz_app.state.database_readiness_probe
+  assert client.get("/readyz").status_code == 200
+  connection = checker._connection
+  assert connection is not None
+  assert client.get("/readyz").status_code == 200
+  assert checker._connection is connection
+
+  with database_connection(os.environ["MIGRATION_DATABASE_URL"]) as owner:
+    terminated = owner.execute(
+      "SELECT pg_terminate_backend(%s, 1000)", (connection.info.backend_pid,)
+    ).fetchone()
+    assert terminated == (True,)
+  assert client.get("/readyz").status_code == 200
+  assert checker._connection is not connection

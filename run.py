@@ -77,7 +77,7 @@ from inkcre_core.business.organization import jobs as organization_jobs  # noqa:
 from app.middleware import LoggingMiddleware, require_peer_jwt
 from app.observability import TelemetryMiddleware, initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
-from app.health import check_database_readiness
+from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import (
   ENVIRONMENT_UNCHANGED,
   RUNTIME_STATUS,
@@ -299,6 +299,8 @@ async def lifespan(app: fastapi.FastAPI):
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   app.state.database_readiness = None
+  app.state.database_readiness_probe = ReadinessProbe()
+  app.state.database_probe = None
   bootstrap_task = asyncio.create_task(bootstrap_when_database_is_ready(app))
 
   try:
@@ -308,6 +310,12 @@ async def lifespan(app: fastapi.FastAPI):
       logger.info("Application shutdown")
       runtime_was_ready = RUNTIME_STATUS.ready
       RUNTIME_STATUS.set(RuntimePhase.STOPPING, "application_shutdown")
+      probe = app.state.database_probe
+      checker = app.state.database_readiness_probe
+      if probe is None or probe.done():
+        checker.close()
+      else:
+        probe.add_done_callback(lambda _: checker.close())
       bootstrap_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await bootstrap_task
@@ -416,7 +424,7 @@ async def readiness(request: fastapi.Request) -> JSONResponse:
     probe = getattr(request.app.state, "database_probe", None)
     if probe is None or probe.done():
       probe = asyncio.create_task(
-        asyncio.to_thread(check_database_readiness, timeout_seconds=timeout)
+        asyncio.to_thread(request.app.state.database_readiness_probe.check, timeout)
       )
       request.app.state.database_probe = probe
     try:
