@@ -19,8 +19,10 @@ python3.12 -m deploy.integrations.chatgpt.upgrade 0.30.0 \
 
 用实际的 stable 版本替换示例版本。计划模式也可写作 `--dry-run`，仅打印顺序。
 正式运行取出镜像 OCI revision 对应的 Git 提交，使用该提交的 Docker 构建目录和冻结的
-PDM 依赖。构建及推送可能耗时数分钟，推送因网络中断失败时会自动续传两次。若已用本命令或 `build.sh` 推送由同一 Core 摘要
-构建的组合镜像，可用 `--skip-push`。用 `build.sh` 单独构建时，Core 输入需写作
+PDM 依赖。构建、推送、读取镜像清单和拉取镜像遇到瞬时网络故障时，各子步骤从首次尝试起
+默认有 480 秒可启动重试。等待从 10 秒起逐次翻倍，最多 60 秒，每次等待前打印进度。
+用 `--transfer-retry-seconds` 调整预算，设为 `0` 可关闭重试。已启动的尝试仍按 Docker 命令的超时限制执行。
+若已用本命令或 `build.sh` 推送由同一 Core 摘要构建的组合镜像，可用 `--skip-push`。用 `build.sh` 单独构建时，Core 输入需写作
 `ghcr.io/inkcre/impl-py@sha256:…`。命令会从 registry 读回并检查组合镜像和启动命令。
 
 默认要求完整数据库契约通过。仅当内置目录单项失败时，显式传入
