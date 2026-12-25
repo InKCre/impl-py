@@ -16,6 +16,8 @@ import tomllib
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import uuid4
 
+from .heroku import VERIFY_SECONDS
+
 
 ROOT = Path(__file__).resolve().parents[3]
 INTEGRATION = Path(__file__).resolve().parent
@@ -455,12 +457,15 @@ class Upgrade:
       self.args.app,
       "--release",
       str(version),
-      timeout=240,
+      timeout=VERIFY_SECONDS + 90,
     )
     require(
       self.release_state()[2] == version, "Heroku release changed during verification."
     )
-    print(f"ChatGPT verified on {self.args.app}, release v{version}.", flush=True)
+    print(
+      f"ChatGPT and enabled Extensions verified on {self.args.app}, release v{version}.",
+      flush=True,
+    )
 
   def deploy(self, receipt_path):
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}

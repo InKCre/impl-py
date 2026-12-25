@@ -1,7 +1,9 @@
 """Read-only preflight and post-release checks for this Heroku integration."""
 
 import argparse
+import base64
 import datetime
+import hmac
 import json
 import os
 import subprocess
@@ -10,6 +12,9 @@ import urllib.error
 import urllib.request
 
 from .launcher import validate_config
+
+
+VERIFY_SECONDS = 600
 
 
 def api(app, path, *, body=None):
@@ -57,6 +62,50 @@ def sink_ready(base, config):
   return "tools" in value.get("result", {}).get("capabilities", {})
 
 
+def peer_token(secret):
+  # The verifier also runs with a standalone Python. Match inkcre_core.auth's Peer JWT.
+  def segment(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+  now = int(time.time())
+  claims = {
+    "iss": "inkcre-peer",
+    "aud": "inkcre-api",
+    "role": "authenticated",
+    "iat": now,
+    "exp": now + 60,
+  }
+  payload = (
+    segment(b'{"alg":"HS256","typ":"JWT"}') + b"." + segment(json.dumps(claims).encode())
+  )
+  return (
+    payload + b"." + segment(hmac.digest(secret.encode(), payload, "sha256"))
+  ).decode()
+
+
+def pending_extensions(base, secret):
+  request = urllib.request.Request(
+    base.rstrip("/") + "/extension-management/v2",
+    data=b'{"action":"status"}',
+    headers={
+      "Authorization": "Bearer " + peer_token(secret),
+      "Content-Type": "application/json",
+    },
+  )
+  with urllib.request.urlopen(request, timeout=15) as response:
+    status = json.load(response)
+  return [
+    f"{row['name']}@{row['version']}"
+    for row in status["extensions"]
+    if row["enabled"]
+    and (
+      not row["running"]
+      or row["loaded_version"] != row["version"]
+      or row["restart_required"]
+    )
+  ]
+
+
 def tunnel_ready(app, dyno):
   session = api(app, "/log-sessions", body={"lines": 1500, "source": "app", "dyno": "web"})
   with urllib.request.urlopen(session["logplex_url"], timeout=20) as response:
@@ -90,11 +139,15 @@ def main():
   args = parser.parse_args()
   config = api(args.app, "/config-vars")
   validate_config(config)
+  secret = config.get("JWT_SECRET")
+  if not secret:
+    raise SystemExit("JWT_SECRET is required to verify enabled Extensions")
   if args.action == "preflight":
     print("ChatGPT runtime configuration present; no credentials printed or changed")
     return
   base = api(args.app, "")["web_url"]
-  deadline = time.monotonic() + 180
+  deadline = time.monotonic() + VERIFY_SECONDS
+  pending = None
   while time.monotonic() < deadline:
     try:
       dynos = [d for d in api(args.app, "/dynos") if d["type"] == "web"]
@@ -106,20 +159,28 @@ def main():
         continue
       if "inkcre-chatgpt/launcher.py" not in dyno["command"]:
         raise SystemExit("The web dyno is not running the ChatGPT composition")
-      if (
-        dyno["state"] == "up" and sink_ready(base, config) and tunnel_ready(args.app, dyno)
-      ):
-        print(
-          f"ChatGPT integration ready: {args.app}, release v{dyno['release']['version']}, "
-          f"Sink {config['INKCRE_MCP_SINK_ID']}, {dyno['size']}"
-        )
-        return
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+      if dyno["state"] == "up":
+        pending = pending_extensions(base, secret)
+        if not pending and sink_ready(base, config) and tunnel_ready(args.app, dyno):
+          print(
+            f"ChatGPT integration and enabled Extensions ready: {args.app}, "
+            f"release v{dyno['release']['version']}, "
+            f"Sink {config['INKCRE_MCP_SINK_ID']}, {dyno['size']}"
+          )
+          return
+    except urllib.error.HTTPError as error:
+      if error.code in {401, 403}:
+        raise SystemExit(
+          f"Deployment verification authorization failed (HTTP {error.code})"
+        ) from None
+    except (OSError, ValueError, KeyError, TypeError):
       pass
     time.sleep(3)
-  raise SystemExit(
-    "Core deployment may be healthy, but ChatGPT integration was not verified"
-  )
+  if pending:
+    raise SystemExit("Enabled Extensions still pending: " + ", ".join(pending))
+  if pending is None:
+    raise SystemExit("Could not read enabled Extension status on the expected web release")
+  raise SystemExit("Enabled Extensions verified, but ChatGPT integration was not verified")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,8 @@ Heroku 有待处理 release 时会等待。新的升级和回滚以仍生效的�
 发布结果未知，先用 `heroku releases --app <heroku-app>` 和 dyno 状态核对。确认旧版本仍在线且
 没有待处理发布后，再将该次状态文件移走，保留恢复分支并重跑。若新版本已切换，可对
 实际版本单独运行 `python3.12 -m deploy.integrations.chatgpt.heroku verify --app <heroku-app> --release <版本号>`。
+核验会等待目标 web release 上已启用的扩展以选定版本运行，再检查 Sink 和 Tunnel。
+扩展未恢复且等待超时时，会列出仍待恢复的扩展及其版本。核验从同一应用读取 `JWT_SECRET`，仅用于签发短时状态查询令牌。
 
 输出中的 Heroku 回滚命令会恢复先前 release 的镜像和配置，运行前应检查之后的配置改动。
 若同步过内置目录，回退旧 Core 前还需用旧提交核对其数据库契约。Neon 恢复分支无计算
