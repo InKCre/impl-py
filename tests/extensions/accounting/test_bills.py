@@ -1,19 +1,29 @@
 """Personal bill format and reconciliation acceptance using fictional exports."""
 
+import asyncio
+import base64
+import os
+import re
 from dataclasses import replace
 from decimal import Decimal
 from io import BytesIO
-import os
-import re
 from pathlib import Path
 
+import httpx
 import pytest
-from pyzipper import AESZipFile, WZ_AES
+from fastapi import FastAPI
+from pyzipper import WZ_AES, AESZipFile
 
+from app.middleware import create_peer_jwt
+from app.settings import settings
 from extensions.accounting.bill_formats import BillError, parse_statement
 from extensions.accounting.bill_matching import Item, flow, reconcile
+from extensions.mail.resolver import MailMimePartResolver
+from extensions.mail.schema import CanonicalMimePart
 from inkcre_core.business.info_base.files import store_file
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.schemas.info_base.block import BlockForm
 from tests.extension_program.harness import ACTION, serve_extension
 
 SAMPLES = Path(__file__).parent / "fixtures" / "bills"
@@ -114,7 +124,7 @@ def _aes_zip() -> bytes:
 def test_aes_zip_and_limits():
   from zipfile import ZipFile
 
-  from inkcre_core.business.info_base.files import FileError, MAX_ZIP_MEMBERS, unzip
+  from inkcre_core.business.info_base.files import MAX_ZIP_MEMBERS, FileError, unzip
 
   with pytest.raises(FileError, match="required"):
     unzip(_aes_zip(), None)
@@ -160,10 +170,45 @@ def _meituan_overlap() -> bytes:
 @pytest.mark.database
 def test_zip_bills_to_posted_vouchers(async_runner, monkeypatch, caplog):
   async def exercise():
+    monkeypatch.setattr(
+      ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy()
+    )
+    ResolverManager.register_resolver(MailMimePartResolver)
     async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
       await _journey(mcp, caplog)
 
   async_runner.run(exercise())
+
+
+async def _upload_alipay():
+  from run import core_router
+
+  api_app = FastAPI()
+  api_app.include_router(core_router)
+
+  raw = _fixture(ALIPAY)
+  name = "虚构支付宝账单.csv"
+  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=api_app), base_url="http://test"
+  ) as rest:
+    params = {"filename": name}
+    denied = await rest.post("/files", params=params, content=raw)
+    assert denied.status_code == 401
+    first, retry = await asyncio.gather(
+      *(rest.post("/files", params=params, content=raw, headers=headers) for _ in range(2))
+    )
+    assert first.status_code == retry.status_code == 200, (first.text, retry.text)
+    assert first.json()["id"] == retry.json()["id"]
+    assert {first.json()["reused"], retry.json()["reused"]} == {True, False}
+    assert first.json()["filename"] == name
+    assert first.json()["media_type"] == "text/csv"
+    assert first.json()["size"] == len(raw)
+    renamed = await rest.post(
+      "/files", params={"filename": "另一名称.csv"}, content=raw, headers=headers
+    )
+    assert renamed.status_code == 200 and renamed.json()["id"] != first.json()["id"]
+  return first.json()["id"]
 
 
 async def _journey(mcp, caplog):
@@ -180,16 +225,54 @@ async def _journey(mcp, caplog):
   assert "core_extract_zip" in declarations and "password field" in declarations
   assert "accounting_bill_preview" in await query('help("accounting")')
 
+  assert await query("accounting_books()") == await query("accounting_books({})")
+  invalid = await query("accounting_accounts()", error=True)
+  assert "book: Field required" in invalid["message"]
+  assert "Bindings" not in invalid["message"]
+  alipay = await _upload_alipay()
   async with graph_uow() as graph:
-    archive = await store_file(graph, _aes_zip(), "示例加密文件.zip")
-    alipay = await store_file(graph, _fixture(ALIPAY), "随意命名.data")
+    attachment_form = BlockForm(
+      resolver="extensions.mail.mime_part.v1",
+      content=CanonicalMimePart(
+        filename="示例加密文件.zip", media_type="application/zip"
+      ).model_dump_json(),
+    )
+    attachment = await graph.blocks.create(attachment_form)
+    ambiguous = await graph.blocks.create(attachment_form)
+    bill_attachment = await graph.blocks.create(attachment_form)
+    archive_bytes = _aes_zip()
+    archive = await store_file(graph, archive_bytes, "示例加密文件.zip")
     meituan = await store_file(graph, _fixture(MEITUAN), "随意命名.data")
     bank_b = await store_file(graph, _fixture(BANK_B), "随意命名.data")
     overlap = await store_file(graph, _meituan_overlap(), "相邻美团账单.csv")
     broken = await store_file(
       graph, _fixture(ALIPAY).replace(b"7.50", b"7.51", 1), "false.xlsx"
     )
-  script = f'core_extract_zip({{"file": {archive.id}}})'
+  assert attachment.id and ambiguous.id and archive.id and broken.id and bill_attachment.id
+  script = f'core_extract_zip({{"file": {attachment.id}}})'
+  unfetched = await action(script, error=True)
+  assert (
+    f'read_blocks with {{"blocks": [{attachment.id}], "content": "solved"}}'
+    in unfetched["message"]
+  )
+  async with graph_uow() as graph:
+    await graph.relations.create(attachment.id, archive.id, "content")
+    await graph.relations.create(bill_attachment.id, alipay, "content")
+    await graph.relations.create(ambiguous.id, archive.id, "content")
+    await graph.relations.create(ambiguous.id, broken.id, "content")
+  multiple = await action(f'core_extract_zip({{"file": {ambiguous.id}}})', error=True)
+  assert "multiple files" in multiple["message"]
+  assert all(str(i) in multiple["message"] for i in (archive.id, broken.id))
+  read = await mcp.client.call_tool("read_blocks", {"blocks": [attachment.id, archive.id]})
+  assert not read.is_error and read.structured_content is not None
+  assert [item.type for item in read.content] == ["text"]
+  attachment_read, file_read = read.structured_content["results"]
+  assert attachment_read["content"]["content"]["block"]["id"] == archive.id
+  assert file_read["file_metadata"]["filename"] == "示例加密文件.zip"
+  uri = attachment_read["content"]["content"]["solved_content"]["content"]["resource"]
+  resource = await mcp.client.read_resource(uri)
+  assert base64.b64decode(resource.contents[0].model_dump()["blob"]) == archive_bytes
+
   assert "unavailable" in (await query(script, error=True))["message"]
   missing = await action(script, error=True)
   assert "required" in missing["message"]
@@ -207,7 +290,7 @@ async def _journey(mcp, caplog):
   assert extraction["complete"]
   members = extraction["files"]
   assert [row["filename"] for row in members] == ["微信明细.xlsx", "建行明细.xls"]
-  assert await action(script) == extraction
+  assert await action(f'core_extract_zip({{"file": {archive.id}}})') == extraction
   async with graph_uow() as graph:
     assert await graph.blocks.delete(members[1]["id"])
   incomplete = await action(script)
@@ -260,9 +343,13 @@ async def _journey(mcp, caplog):
     await action(f"accounting_bill_map({{**{args!r}, 'methods': {mapping!r}}})")
     return book, chart, reports
 
-  files = [members[0]["id"], members[1]["id"], alipay.id, meituan.id, bank_b.id]
+  files = [members[0]["id"], members[1]["id"], bill_attachment.id, meituan.id, bank_b.id]
   book, chart, reports = await prepare_book("虚构账簿", files)
   assert [report["added"] for report in reports] == [11, 15, 10, 8, 5]
+  assert reports[2]["file"] == alipay
+  retry = await action(f'accounting_bill_import({{"book": {book}, "file": {alipay}}})')
+  assert retry["duplicates"] == 10 and retry["added"] == 0
+
   rejected = await action(
     f"accounting_bill_import({{'book': {book}, 'file': {broken.id}}})", error=True
   )
@@ -441,8 +528,10 @@ async def _late_bank(mcp):
 def test_bill_scale_measurement(async_runner, monkeypatch):
   """One functional run at the stated size. Count statements at the DB boundary."""
   from time import perf_counter
-  from sqlalchemy import event
+
   from openpyxl import Workbook  # pyrefly: ignore[untyped-import]
+  from sqlalchemy import event
+
   from app.engine import ASYNC_DB_ENGINE
   from extensions.accounting.bill_formats import WECHAT as HEADER
 
@@ -642,6 +731,7 @@ def test_masked_bank_matching_and_unknown_wallet_funding():
 
 async def _seed_bill_rows(book, rows):
   from dataclasses import asdict
+
   from extensions.accounting.graph import Graph, row_id
 
   async with graph_uow() as uow:

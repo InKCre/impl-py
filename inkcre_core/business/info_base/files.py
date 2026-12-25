@@ -2,7 +2,9 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
+import json
 import ntpath
 import stat
 from struct import unpack_from
@@ -11,7 +13,7 @@ from uuid import UUID
 
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.source.config import POSTGRESQL_BINARY_STORAGE_ID
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 
 FILE_RESOLVER = "core.file.v1"
@@ -33,11 +35,62 @@ async def store_file(
   )
 
 
+async def upload_file(
+  data: bytes, filename: str, media_type: str
+) -> tuple[BlockModel, bool]:
+  metadata = json.dumps([filename, media_type, sha256(data).hexdigest()])
+  origin = f"core.upload:{sha256(metadata.encode()).hexdigest()}"
+  async with graph_uow() as graph:
+    await graph.blocks.acquire_transaction_lock(origin)
+    for block in await graph.blocks.get_by_file_origin(origin):
+      if block.resolver == FILE_RESOLVER and block.storage == POSTGRESQL_BINARY_STORAGE_ID:
+        return block, True
+    blob = await graph.storage.create_blob(data)
+    block = await graph.blocks.create(
+      _file_form(blob, len(data), filename, media_type, origin=origin)
+    )
+    return block, False
+
+
+async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
+  block = await graph.blocks.get(block_id)
+  if block is None:
+    raise FileError(f"File or attachment block {block_id} not found")
+  if _is_core_file(block):
+    return block
+  candidates = {
+    link.to_: target
+    for link, target in await graph.relations.get_outgoing_blocks((block_id,), "content")
+    if _is_core_file(target)
+  }
+  if len(candidates) == 1:
+    return next(iter(candidates.values()))
+  if candidates:
+    ids = ", ".join(str(target) for target in sorted(candidates))
+    raise FileError(f"Block {block_id} links to multiple files ({ids}); pass one file ID")
+  raise FileError(
+    f"Block {block_id} has no linked file. For an attachment, call "
+    f'read_blocks with {{"blocks": [{block_id}], "content": "solved"}} '
+    "to fetch it, then retry with the returned file block ID."
+  )
+
+
+def _is_core_file(block: BlockModel) -> bool:
+  return block.storage is not None and block.resolver.startswith("core.")
+
+
 def _file_form(
-  blob: UUID, size: int, filename: str, media_type: str | None = None
+  blob: UUID,
+  size: int,
+  filename: str,
+  media_type: str | None = None,
+  *,
+  origin: str | None = None,
 ) -> BlockForm:
   pointer = PostgreSQLBlobPointer(blob_id=blob)
-  metadata = FileMetadata(filename=filename, size=size, media_type=media_type)
+  metadata = FileMetadata(
+    filename=filename, size=size, media_type=media_type, origin=origin
+  )
   return BlockForm(
     storage=POSTGRESQL_BINARY_STORAGE_ID,
     resolver=FILE_RESOLVER,
@@ -48,7 +101,7 @@ def _file_form(
 async def read_file(
   graph: GraphUnitOfWork, block: BlockModel, *, max_bytes: int = MAX_FILE_BYTES
 ) -> bytes:
-  if block.storage is None or not block.resolver.startswith("core."):
+  if not _is_core_file(block):
     raise FileError("Expected a storage-backed Core file block")
   metadata = block.file_metadata
   if metadata and metadata.size is not None and metadata.size > max_bytes:
@@ -166,14 +219,20 @@ def unzip(raw: bytes, password: bytes | None) -> list[ZipMember]:
           raise FileError("ZIP compression method is unsupported")
         encrypted = bool(entry.flag_bits & 1)
         if encrypted and not password:
-          raise FileError("ZIP password is required")
+          raise FileError(
+            "ZIP password is required. Ask the user for it in the conversation "
+            "and retry with the tool-level password field."
+          )
         try:
           with archive.open(entry, pwd=password) as stream:
             limit = min(MAX_FILE_BYTES, MAX_ZIP_BYTES - total)
             data = stream.read(limit + 1)
         except RuntimeError:
           if encrypted:
-            raise FileError("Incorrect ZIP password") from None
+            raise FileError(
+              "Incorrect ZIP password. Ask the user to confirm it and "
+              "retry with the tool-level password field."
+            ) from None
           raise
         if len(data) > limit or len(data) != entry.file_size:
           raise FileError("ZIP member has an invalid expanded size")

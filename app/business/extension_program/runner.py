@@ -128,7 +128,10 @@ class Bindings:
     return "\n\n".join(sections)
 
   def bind(self, function: Function, context: ProgramContext) -> Callable:
-    async def call(args: object) -> Any:
+    async def call(*positional: object, **named: object) -> Any:
+      if len(positional) > 1 or (positional and named) or named.keys() - {"args"}:
+        raise FunctionError("Pass at most one arguments object")
+      args = positional[0] if positional else named.get("args", {})
       return await function.call(context, args)
 
     return call
@@ -162,7 +165,7 @@ def _call_error(
   source: bytes, error: Exception, snapshot: AsyncFunctionSnapshot
 ) -> NoReturn:
   line = source.count(b"\n", 0, snapshot.position.start) + 1
-  if isinstance(error, (FunctionError, UnavailableFunction, TypeError)):
+  if isinstance(error, (FunctionError, UnavailableFunction)):
     raise ExtensionProgramError("function_error", str(error), line) from error
   logger.error("Extension function failed (%s)", type(error).__name__)
   _raise_if_locked(error, line)

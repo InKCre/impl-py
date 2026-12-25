@@ -6,7 +6,7 @@ import httpx
 from pydantic import ValidationError
 
 from .command import Group, Invocation, common
-from .commands import agent, config, connection, extension, info, jobs, peer, sink, source
+from .commands import agent, config, connection, extension, file, info, jobs, peer, sink, source
 from .errors import CommandError
 from .output import compact
 
@@ -21,6 +21,7 @@ def cli():
 
 
 for command in (
+    file.upload,
     info.recall,
     info.get,
     info.update,
