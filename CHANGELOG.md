@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.31.0 - 2026-12-25
+
+### Added
+
+- 新增经过 Peer JWT 鉴权的 `POST /files`，将最多 16 MiB 的请求体保存为 Core 文件块，并复用同名、同媒体类型、同内容的上传记录。
+
+### Fixed
+
+- MCP 读取文件和附件时返回元数据与可显式读取的资源 URI。解压支持通过 `content` 关系引用附件，扩展函数可省略无必填字段的参数，解压密码错误附带重试指引。
+
+
 ## 0.30.0 - 2026-12-24
 
 ### Added
