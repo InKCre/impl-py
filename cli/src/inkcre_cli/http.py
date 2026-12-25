@@ -1,8 +1,10 @@
 import json
 import time
 from collections.abc import Iterable
+from datetime import UTC
 from email import policy
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
 from typing import Any, cast
 
 import httpx
@@ -41,6 +43,21 @@ def decode(response: httpx.Response) -> Any:
     if content_type.split(";", 1)[0].strip().lower() == "application/octet-stream":
         return response.content
     return response.json()
+
+
+def retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0.0, date.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 class CoreRESTClient:
@@ -97,7 +114,11 @@ class CoreRESTClient:
                 detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
             except ValueError:
                 detail = response.text
-            raise CommandError(detail, status=response.status_code)
+            raise CommandError(
+                detail,
+                status=response.status_code,
+                retry_after=retry_after(response.headers.get("retry-after")),
+            )
         try:
             return decode(response)
         except (ValueError, KeyError, IndexError, TypeError) as error:

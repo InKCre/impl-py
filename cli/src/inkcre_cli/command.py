@@ -106,11 +106,12 @@ class Invocation:
         *,
         params: dict | None = None,
         body: Any = None,
+        timeout: float | None = None,
         strip: tuple[str, ...] = (),
         selectors: dict[str, str] | None = None,
     ) -> Any:
         try:
-            return self.client.request(method, path, params=params, body=body)
+            return self.client.request(method, path, params=params, body=body, timeout=timeout)
         except CommandError as error:
             if error.status == 422 and isinstance(error.detail, list):
                 detail = []

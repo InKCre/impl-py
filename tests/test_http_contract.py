@@ -3,11 +3,13 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 import pytest
 
 from inkcre_core.auth import create_peer_jwt
+from inkcre_core.business.peer import PeerManager
 
 from run import api_app, settings
 
@@ -64,6 +66,69 @@ with (
     timeout=30,
   )
   assert not list(tmp_path.iterdir())
+
+
+def test_unavailable_runtime_tells_clients_when_to_retry(monkeypatch) -> None:
+  client = TestClient(api_app)
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=False))
+  starting = client.get("/extensions")
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  monkeypatch.setattr("run._PEER_EXECUTION_OPEN", False)
+  paused = client.get("/peers/self")
+
+  for response in (starting, paused):
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "3"
+  assert starting.json() == {"detail": "Peer runtime is not ready"}
+
+
+def test_extension_status_routes_to_the_requested_peer_and_preserves_retry_after(
+  monkeypatch,
+):
+  target = UUID(int=2)
+  requests = []
+
+  async def delegate(capability, payload, *, route_to_peer):
+    requests.append((capability, payload, route_to_peer))
+    if len(requests) == 1:
+      return {
+        "status": 503,
+        "headers": {"retry-after": ["3"]},
+        "body": {"detail": "Peer runtime is not ready"},
+      }
+    return {
+      "status": 200,
+      "body": {
+        "peer_id": str(target),
+        "supported_distributions": ["python"],
+        "extensions": [],
+      },
+    }
+
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  monkeypatch.setattr(PeerManager, "delegate", delegate)
+  client = TestClient(api_app)
+  url = f"/extensions/inkcre/accounting/status?route_to_peer={target}"
+  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+
+  reloading = client.get(url, headers=headers)
+  assert reloading.status_code == 503
+  assert reloading.headers["Retry-After"] == "3"
+  assert reloading.json() == {"detail": "Peer runtime is not ready"}
+  ready = client.get(url, headers=headers)
+  assert ready.status_code == 200
+  assert ready.json()["peer_id"] == str(target)
+  assert (
+    requests
+    == [
+      (
+        "core.extension.management.v2",
+        {"body": {"action": "status", "extension": "inkcre/accounting"}},
+        target,
+      )
+    ]
+    * 2
+  )
 
 
 def test_peer_routes_require_authentication_before_validation_or_dispatch(

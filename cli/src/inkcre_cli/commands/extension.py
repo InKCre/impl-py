@@ -1,6 +1,8 @@
 import click
 
-from ..command import Group, Invocation, common, input_options, load_input, segment
+from .. import upgrade as lifecycle
+from ..command import Group, Invocation, common, input_options, load_input, paging, segment
+from ..control import control
 from ..errors import CommandError
 from ..schema import partial
 
@@ -17,9 +19,12 @@ def extension():
     """管理 Peer 的 Extension 选择、配置和启停；发布由 Extension 交付流程负责。"""
 
 
-list_extensions = extension.list_command(
-    "/extensions", "列出共享 Extension 身份与配置；Peer 运行状态见 status。"
-)
+@extension.command("list", help="列出共享 Extension 身份与配置；Peer 运行状态见 status。")
+@paging
+@common
+@click.pass_obj
+def list_extensions(inv: Invocation, limit: int | None, cursor: str | None):
+    inv.show(control(inv, "GET", "/extensions", params={"limit": limit, "cursor": cursor}))
 
 
 @extension.command()
@@ -28,20 +33,19 @@ list_extensions = extension.list_command(
 @click.pass_obj
 def get(inv: Invocation, coordinate):
     """读取共享 Extension 身份与配置；不代表任一 Peer 已启用。"""
-    inv.show(inv.send("GET", route(coordinate)))
+    inv.show(control(inv, "GET", route(coordinate)))
 
 
 @extension.command()
 @click.argument("coordinate", required=False)
+@click.option("--peer", help="目标 Peer，使用此选项时需指定扩展")
 @common
 @click.pass_obj
-def status(inv: Invocation, coordinate):
-    """读取接入 Peer 的选择、运行版本、配置 schema 与重启状态。"""
-    inv.show(
-        inv.send(
-            "POST", "/extension-management/v2", body={"action": "status", "extension": coordinate}
-        )
-    )
+def status(inv: Invocation, coordinate, peer):
+    """读取目标 Peer 的选择、运行版本、配置 schema 与重启状态。"""
+    if peer is not None and coordinate is None:
+        raise click.UsageError("--peer 需要指定 Extension coordinate")
+    inv.show(lifecycle.status(inv, route(coordinate) if coordinate else "", coordinate, peer))
 
 
 @extension.command()
@@ -61,7 +65,8 @@ def select(inv: Invocation, coordinate, distribution, version, source_repository
     if registry or source_repository is not None:
         body["source_repository"] = source_repository
     inv.show(
-        inv.send(
+        control(
+            inv,
             "POST",
             route(coordinate) + "/selection",
             params={"route_to_peer": peer},
@@ -77,7 +82,9 @@ def select(inv: Invocation, coordinate, distribution, version, source_repository
 @click.pass_obj
 def unselect(inv: Invocation, coordinate, peer):
     """取消已禁用 Peer 的选择；保留共享 Extension 配置和信息。"""
-    inv.show(inv.send("DELETE", route(coordinate) + "/selection", params={"route_to_peer": peer}))
+    inv.show(
+        control(inv, "DELETE", route(coordinate) + "/selection", params={"route_to_peer": peer})
+    )
 
 
 @extension.command()
@@ -87,7 +94,7 @@ def unselect(inv: Invocation, coordinate, peer):
 @click.pass_obj
 def enable(inv: Invocation, coordinate, peer):
     """在指定或当前 Peer 启用 Extension。"""
-    inv.show(inv.send("POST", route(coordinate) + "/enable", params={"route_to_peer": peer}))
+    inv.show(lifecycle.enable(inv, route(coordinate), coordinate, peer))
 
 
 @extension.command()
@@ -97,7 +104,46 @@ def enable(inv: Invocation, coordinate, peer):
 @click.pass_obj
 def disable(inv: Invocation, coordinate, peer):
     """在指定或当前 Peer 禁用 Extension。"""
-    inv.show(inv.send("POST", route(coordinate) + "/disable", params={"route_to_peer": peer}))
+    inv.show(control(inv, "POST", route(coordinate) + "/disable", params={"route_to_peer": peer}))
+
+
+@extension.command()
+@click.argument("coordinate")
+@click.option("--version", required=True, help="目标的准确已发布版本")
+@click.option("--source-repository", help="GitHub 发布者仓库地址；省略时沿用当前来源")
+@click.option("--registry", is_flag=True, help="改用配置的 Registry 作为来源")
+@click.option("--peer", help="目标 Peer；省略时为接入 Peer")
+@click.option(
+    "--timeout-seconds",
+    type=click.IntRange(min=1),
+    default=300,
+    show_default=True,
+    help="整个升级的等待上限",
+)
+@common
+@click.pass_obj
+def upgrade(
+    inv: Invocation, coordinate, version, source_repository, registry, peer, timeout_seconds
+):
+    """把已选择的 Extension 升级到指定版本，并等过 Peer 运行时重载。
+
+    原来启用时依次停用、选择、启用，并等到目标版本运行；原来未启用时只选择。
+    版本与来源已一致时不做修改。期间该 Extension 会暂时不可用。
+    """
+    if registry and source_repository is not None:
+        raise click.UsageError("--registry 与 --source-repository 只能使用其中一项")
+    inv.show(
+        lifecycle.Upgrade(
+            inv,
+            route(coordinate),
+            coordinate,
+            version,
+            source_repository=source_repository,
+            registry=registry,
+            peer=peer,
+            budget=timeout_seconds,
+        ).run()
+    )
 
 
 @extension.group()
@@ -111,14 +157,12 @@ def config():
 @click.pass_obj
 def get_config(inv: Invocation, coordinate):
     """从安装记录读取 config；不调用业务 schema 验证。"""
-    inv.show(inv.send("GET", route(coordinate))["config"])
+    inv.show(control(inv, "GET", route(coordinate))["config"])
 
 
 def config_schema(inv: Invocation, coordinate: str) -> dict:
-    result = inv.send(
-        "POST", "/extension-management/v2", body={"action": "status", "extension": coordinate}
-    )
-    selected = next((row for row in result["extensions"] if row["name"] == coordinate), None)
+    result = lifecycle.status(inv, route(coordinate), coordinate)
+    selected = lifecycle.status_row(result, coordinate)
     contract = selected["config_schema"] if selected else None
     if contract is None:
         raise CommandError("接入 Peer 尚未发布该 Extension 的配置 schema；请在选择并启用后重新发现")
@@ -135,7 +179,7 @@ def replace_config(inv: Invocation, coordinate, schema, input_file, input_json):
     if schema:
         return inv.show(config_schema(inv, coordinate))
     inv.show(
-        inv.send("PUT", route(coordinate) + "/config", body=load_input(input_file, input_json))
+        control(inv, "PUT", route(coordinate) + "/config", body=load_input(input_file, input_json))
     )
 
 
@@ -149,5 +193,7 @@ def update_config(inv: Invocation, coordinate, schema, input_file, input_json):
     if schema:
         return inv.show(partial(config_schema(inv, coordinate)))
     inv.show(
-        inv.send("PATCH", route(coordinate) + "/config", body=load_input(input_file, input_json))
+        control(
+            inv, "PATCH", route(coordinate) + "/config", body=load_input(input_file, input_json)
+        )
     )

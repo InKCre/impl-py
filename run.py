@@ -95,6 +95,7 @@ _REQUEST_CONDITION = asyncio.Condition()
 _PEER_EXECUTION_OPEN = True
 _ACTIVE_PEER_REQUESTS = 0
 _HEALTH_PATHS = {"/heartbeat", "/livez", "/readyz"}
+_RETRY_HEADERS = {"Retry-After": "3"}
 
 
 async def pause_peer_execution() -> None:
@@ -343,6 +344,7 @@ async def peer_execution_gate(request: fastapi.Request, call_next):
     return JSONResponse(
       status_code=503,
       content={"detail": "Peer runtime is not ready"},
+      headers=_RETRY_HEADERS,
     )
   control_path = path.startswith("/extension-management/") or path.startswith(
     "/extensions/"
@@ -354,6 +356,7 @@ async def peer_execution_gate(request: fastapi.Request, call_next):
       return JSONResponse(
         status_code=503,
         content={"detail": "Peer execution is paused for Python environment application"},
+        headers=_RETRY_HEADERS,
       )
     _ACTIVE_PEER_REQUESTS += 1
   try:
