@@ -77,7 +77,7 @@ from inkcre_core.business.organization import jobs as organization_jobs  # noqa:
 from app.middleware import LoggingMiddleware, require_peer_jwt
 from app.observability import TelemetryMiddleware, initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
-from app.health import check_database_readiness
+from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import (
   ENVIRONMENT_UNCHANGED,
   RUNTIME_STATUS,
@@ -299,6 +299,8 @@ async def lifespan(app: fastapi.FastAPI):
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   app.state.database_readiness = None
+  app.state.database_readiness_probe = ReadinessProbe()
+  app.state.database_probe = None
   bootstrap_task = asyncio.create_task(bootstrap_when_database_is_ready(app))
 
   try:
@@ -308,6 +310,7 @@ async def lifespan(app: fastapi.FastAPI):
       logger.info("Application shutdown")
       runtime_was_ready = RUNTIME_STATUS.ready
       RUNTIME_STATUS.set(RuntimePhase.STOPPING, "application_shutdown")
+      app.state.database_readiness_probe.close()
       bootstrap_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await bootstrap_task
@@ -406,19 +409,38 @@ def liveness() -> dict[str, str]:
 api_app.get("/heartbeat", include_in_schema=False)(liveness)
 
 
+async def _probe_database_readiness(app: fastapi.FastAPI, timeout: float):
+  checker = app.state.database_readiness_probe
+  try:
+    return await asyncio.wait_for(asyncio.to_thread(checker.check, timeout), timeout)
+  except TimeoutError:
+    checker.close()
+    app.state.database_readiness_probe = ReadinessProbe()
+    return None
+
+
 @api_app.get("/readyz")
 async def readiness(request: fastapi.Request) -> JSONResponse:
   """Report database and runtime compatibility without mutating either."""
   database = request.app.state.database_readiness
+  database_status = {"status": "pending"}
   if RUNTIME_STATUS.ready:
-    database = await asyncio.to_thread(check_database_readiness)
+    timeout = settings.readyz_timeout_seconds
+    probe = getattr(request.app.state, "database_probe", None)
+    if probe is None or probe.done():
+      probe = asyncio.create_task(_probe_database_readiness(request.app, timeout))
+      request.app.state.database_probe = probe
+    # A disconnected HTTP client does not cancel the shared probe or its deadline.
+    database = await asyncio.shield(probe)
+    if database is None:
+      database_status = {"status": "error", "reason": "probe_timeout"}
   runtime = RUNTIME_STATUS.as_dict()
   ready = database is not None and database.ready and RUNTIME_STATUS.ready
   return JSONResponse(
     status_code=200 if ready else 503,
     content={
       "status": "ready" if ready else "not_ready",
-      "database": database.as_dict() if database is not None else {"status": "pending"},
+      "database": database.as_dict() if database is not None else database_status,
       "runtime": runtime,
     },
   )

@@ -37,6 +37,12 @@ class Settings(BaseSettings):
       "disables LISTEN/NOTIFY assumptions"
     ),
   )
+  readyz_timeout_seconds: float = Field(
+    default=5.0,
+    gt=0,
+    allow_inf_nan=False,
+    description="Total wait for the /readyz database probe",
+  )
 
   jwt_secret: str = Field(
     ...,
