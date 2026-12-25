@@ -11,17 +11,19 @@ import time
 import urllib.error
 import urllib.request
 
+from scripts.startup_progress import StartupProgress
+
 from .launcher import validate_config
 
 
-VERIFY_SECONDS = 600
+VERIFY_IDLE_SECONDS = 600
 
 
 def api(app, path, *, body=None):
   key = os.environ.get("HEROKU_API_KEY")
   if not key:
     key = subprocess.run(
-      ["heroku", "auth:token"], capture_output=True, text=True, check=True
+      ["heroku", "auth:token"], capture_output=True, text=True, check=True, timeout=15
     ).stdout.strip()
   request = urllib.request.Request(
     f"https://api.heroku.com/apps/{app}{path}",
@@ -115,17 +117,21 @@ def extension_status(base, secret):
       "Failed Extensions: " + (", ".join(failed) if failed else "none reported")
     ) from None
   if not ready and "extensions" not in status:
-    return ready, None
-  return ready, [
-    f"{row['name']}@{row['version']}"
-    for row in status["extensions"]
-    if row["enabled"]
-    and (
-      not row["running"]
-      or row["loaded_version"] != row["version"]
-      or row["restart_required"]
-    )
-  ]
+    return ready, None, runtime
+  return (
+    ready,
+    [
+      f"{row['name']}@{row['version']}"
+      for row in status["extensions"]
+      if row["enabled"]
+      and (
+        not row["running"]
+        or row["loaded_version"] != row["version"]
+        or row["restart_required"]
+      )
+    ],
+    runtime or ({"phase": "ready"} if ready else {}),
+  )
 
 
 def tunnel_ready(app, dyno):
@@ -168,10 +174,10 @@ def main():
     print("ChatGPT runtime configuration present; no credentials printed or changed")
     return
   base = api(args.app, "")["web_url"]
-  deadline = time.monotonic() + VERIFY_SECONDS
+  progress = StartupProgress(VERIFY_IDLE_SECONDS)
   pending = None
   runtime_ready = False
-  while time.monotonic() < deadline:
+  while not progress.stalled:
     try:
       dynos = [d for d in api(args.app, "/dynos") if d["type"] == "web"]
       if len(dynos) > 1:
@@ -186,7 +192,8 @@ def main():
       if "inkcre-chatgpt/launcher.py" not in dyno["command"]:
         raise SystemExit("The web dyno is not running the ChatGPT composition")
       if dyno["state"] == "up":
-        runtime_ready, current = extension_status(base, secret)
+        runtime_ready, current, runtime = extension_status(base, secret)
+        progress.observe(runtime)
         if current is not None:
           pending = current
         if (
@@ -206,11 +213,11 @@ def main():
         raise SystemExit(
           f"Deployment verification authorization failed (HTTP {error.code})"
         ) from None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
       pass
     time.sleep(3)
   if pending:
-    raise SystemExit("Enabled Extensions still pending: " + ", ".join(pending))
+    raise SystemExit("Extension recovery stalled; still pending: " + ", ".join(pending))
   if pending is None:
     raise SystemExit("Could not read enabled Extension status on the expected web release")
   if not runtime_ready:

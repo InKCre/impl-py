@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
 import time
 import typing
 import uuid
+import urllib.error
+import urllib.request
 
 from psycopg.types.json import Jsonb
 
@@ -16,6 +19,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.database_contract.connection import database_connection
 from inkcre_core.schemas.peer import CorePeerConfig, PEER_HTTP_PROTOCOL
+from scripts.startup_progress import StartupProgress
 
 
 CAPABILITY_PATHS = {
@@ -61,6 +65,32 @@ def snapshot_is_ready(
   return all(published.get(capability["id"]) == capability for capability in expected)
 
 
+def read_runtime(base_url: str) -> dict[str, object]:
+  """Read startup milestones from the public, read-only readiness endpoint."""
+  try:
+    try:
+      response = urllib.request.urlopen(base_url + "/readyz", timeout=3)
+    except urllib.error.HTTPError as error:
+      response = error
+    with response:
+      if response.code not in (200, 503):
+        return {}
+      payload = json.load(response)
+    runtime = payload.get("runtime") if isinstance(payload, dict) else None
+    return runtime if isinstance(runtime, dict) else {}
+  except (OSError, ValueError):
+    return {}
+
+
+def observe_runtime(base_url: str, progress: StartupProgress) -> None:
+  runtime = read_runtime(base_url)
+  if runtime.get("phase") == "failed":
+    raise RuntimeError(
+      f"Core runtime phase failed (step {runtime.get('step') or 'unknown'})"
+    )
+  progress.observe(runtime)
+
+
 def configure_peer_runtime(
   database_url: str,
   peer_id: uuid.UUID,
@@ -73,7 +103,7 @@ def configure_peer_runtime(
     str,
     CorePeerConfig(http_public_base_url=http_public_base_url).http_public_base_url,
   )
-  deadline = time.monotonic() + wait_seconds
+  progress = StartupProgress(wait_seconds)
   with database_connection(database_url) as connection:
     while True:
       with connection.cursor() as cursor:
@@ -93,12 +123,15 @@ def configure_peer_runtime(
           )
           break
       connection.rollback()
-      if time.monotonic() >= deadline:
-        raise RuntimeError(f"Peer {peer_id} did not register before convergence")
+      observe_runtime(normalized_url, progress)
+      if progress.stalled:
+        raise RuntimeError(f"Peer {peer_id} registration stalled")
       time.sleep(1)
     connection.commit()
+    progress.observe({"phase": "peer_configured"})
 
     while True:
+      observe_runtime(normalized_url, progress)
       with connection.cursor() as cursor:
         cursor.execute(
           "SELECT capabilities, "
@@ -111,10 +144,9 @@ def configure_peer_runtime(
         raise RuntimeError(f"Peer {peer_id} disappeared during convergence")
       if snapshot_is_ready(row[0], bool(row[1]), expected):
         return
-      if time.monotonic() >= deadline:
-        raise RuntimeError(
-          f"Peer {peer_id} did not publish its exact live capability snapshot"
-        )
+      connection.rollback()
+      if progress.stalled:
+        raise RuntimeError(f"Peer {peer_id} exact live capability publication stalled")
       time.sleep(1)
 
 
@@ -122,7 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser()
   parser.add_argument("--peer-id", type=uuid.UUID, required=True)
   parser.add_argument("--http-public-base-url", required=True)
-  parser.add_argument("--wait-seconds", type=float, default=90)
+  parser.add_argument(
+    "--wait-seconds", type=float, default=90, help="Maximum time without startup progress"
+  )
   return parser
 
 

@@ -37,10 +37,22 @@ def _provision_extensions(failure_report: Path) -> int:
   logging.basicConfig()
   get_logger().setLevel(logging.INFO)
 
+  progress = 0
+  progress_path = failure_report.with_suffix(".progress")
+  checkpoint = progress_path.with_suffix(".tmp")
+
+  def record_progress() -> None:
+    nonlocal progress
+    progress += 1
+    checkpoint.write_text(str(progress), encoding="utf-8")
+    checkpoint.replace(progress_path)
+
   async def provision() -> bool:
     with CORE.bind():
       try:
-        return await EXTENSION_HOST.provision_enabled_distributions()
+        return await EXTENSION_HOST.provision_enabled_distributions(
+          on_progress=record_progress
+        )
       finally:
         await CORE.aclose()
 

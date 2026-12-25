@@ -117,6 +117,13 @@ def test_startup_exposes_read_only_extension_status_after_database_is_ready(monk
   assert restoring.status_code == 503
   assert restoring.headers["Retry-After"] == "3"
   assert restoring.json()["runtime"]["step"] == "extension_environment"
+  assert restoring.json()["runtime"]["extensions_completed"] == 0
+  runtime.step = "extensions"
+  runtime.complete_extension()
+  api_app.state.database_readiness = SimpleNamespace(ready=True, as_dict=lambda: {})
+  health = client.get("/readyz")
+  assert health.status_code == 503
+  assert health.json()["runtime"]["extensions_completed"] == 1
   assert restoring.json()["extensions"] == []
   status.assert_awaited_once_with(peer_id, None, startup=True)
 

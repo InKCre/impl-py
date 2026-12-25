@@ -731,7 +731,9 @@ class ExtensionHost:
     self._validate_installed_association(installed, association)
     return Installed(release, association, installed)
 
-  async def provision_enabled_distributions(self) -> bool:
+  async def provision_enabled_distributions(
+    self, *, on_progress: typing.Callable[[], None] = lambda: None
+  ) -> bool:
     """Apply missing exact enabled Python pins before this process starts serving."""
     self.startup_install_failures.clear()
     peer_id = PeerManager.get_current_peer_ref()
@@ -774,6 +776,8 @@ class ExtensionHost:
               error,
             )
             return None
+          finally:
+            on_progress()
 
       started = time.monotonic()
       prepared = await asyncio.gather(
@@ -800,12 +804,15 @@ class ExtensionHost:
 
       started = time.monotonic()
       if self.distribution_consumer is None:
-        applied = await asyncio.to_thread(self._apply_startup_batch, staged, wheel_dir)
+        applied = await asyncio.to_thread(
+          self._apply_startup_batch, staged, wheel_dir, on_progress
+        )
       else:
         for selection, result in staged:
           await self._require_enabled(selection)
           await asyncio.to_thread(self._apply, result)
           await self._require_enabled(selection)
+          on_progress()
         applied = {selection.name for selection, _ in staged}
       await self._require_startup_selections(peer_id, selections)
 
@@ -832,7 +839,10 @@ class ExtensionHost:
     return bool(applied)
 
   def _apply_startup_batch(
-    self, staged: tuple[tuple[ExtensionParticipation, Staged], ...], directory: Path
+    self,
+    staged: tuple[tuple[ExtensionParticipation, Staged], ...],
+    directory: Path,
+    on_progress: typing.Callable[[], None],
   ) -> set[str]:
     projects = tuple(canonicalize_name(item.association.project) for _, item in staged)
     before = self._environment_package_versions()
@@ -856,13 +866,14 @@ class ExtensionHost:
           selection.version,
           error,
         )
+        on_progress()
         return set()
       split = len(staged) // 2
-      return self._apply_startup_batch(
-        staged[:split], directory
-      ) | self._apply_startup_batch(staged[split:], directory)
+      applied = self._apply_startup_batch(staged[:split], directory, on_progress)
+      return applied | self._apply_startup_batch(staged[split:], directory, on_progress)
     importlib.invalidate_caches()
     self._assert_environment_packages_preserved(before, *projects)
+    on_progress()
     return {selection.name for selection, _ in staged}
 
   async def _require_startup_selections(
@@ -1155,7 +1166,12 @@ class ExtensionHost:
     self._load(pin, modules).load_decoders()
     modules.assert_origins()
 
-  async def start_enabled(self, app: fastapi.FastAPI) -> None:
+  async def start_enabled(
+    self,
+    app: fastapi.FastAPI,
+    *,
+    on_extension_completed: typing.Callable[[], None] | None = None,
+  ) -> None:
     """Restore exact local selections without installing into the serving process."""
     self.fastapi_app = app
     peer_id = PeerManager.get_current_peer_ref()
@@ -1244,6 +1260,8 @@ class ExtensionHost:
           finally:
             _startup_timings.reset(token)
             if pin.enabled:
+              if on_extension_completed is not None:
+                on_extension_completed()
               LOGGER.info(
                 "Cold restore timings for %s: %s",
                 pin.name,

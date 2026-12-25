@@ -164,7 +164,9 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
   if not SKIP_EXTENSION_START:
     with bootstrap_step("extensions"):
-      await EXTENSION_HOST.start_enabled(app)
+      await EXTENSION_HOST.start_enabled(
+        app, on_extension_completed=RUNTIME_STATUS.complete_extension
+      )
   with bootstrap_step("source_types"):
     await SourceManager.sync_source_types_async()
 
@@ -246,6 +248,7 @@ async def prepare_extension_environment() -> bool:
       str(report),
       start_new_session=True,
     )
+    RUNTIME_STATUS.provisioning_progress_path = report.with_suffix(".progress")
     try:
       code = await process.wait()
     except asyncio.CancelledError:
@@ -253,6 +256,8 @@ async def prepare_extension_environment() -> bool:
         os.killpg(process.pid, signal.SIGTERM)
       await process.wait()
       raise
+    finally:
+      RUNTIME_STATUS.provisioning_progress_path = None
     if code not in (0, ENVIRONMENT_UNCHANGED):
       raise RuntimeError(f"Extension environment preparation exited with status {code}")
     failures = json.loads(report.read_text(encoding="utf-8"))
@@ -274,6 +279,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
     RUNTIME_STATUS.set(RuntimePhase.WAITING_FOR_DATABASE, database.reason)
     await asyncio.sleep(retry_seconds)
 
+  RUNTIME_STATUS.extensions_completed = 0
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   try:
     if getattr(app.state, "prepare_extensions", False):

@@ -544,7 +544,14 @@ def test_default_startup_applies_or_isolates_staged_wheels(
       )
 
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
-  assert async_runner.run(host.provision_enabled_distributions()) is True
+  milestones = []
+  assert (
+    async_runner.run(
+      host.provision_enabled_distributions(on_progress=lambda: milestones.append(True))
+    )
+    is True
+  )
+  assert len(milestones) == len(selections) + (2 if rejected else 1)
   assert calls == [
     ("mail-0.3.3.whl", "rss-0.2.2.whl"),
     *([("mail-0.3.3.whl",), ("rss-0.2.2.whl",)] if rejected else []),
@@ -558,7 +565,14 @@ def test_default_startup_applies_or_isolates_staged_wheels(
     return SimpleNamespace(phase="starting")
 
   monkeypatch.setattr(host, "_start", start)
-  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  completed = []
+  async_runner.run(
+    host.start_enabled(
+      extension_main.fastapi.FastAPI(),
+      on_extension_completed=lambda: completed.append(len(started)),
+    )
+  )
+  assert len(completed) == len(selections)
   assert started == [pin.name for pin in selections if pin.name != rejected]
   if rejected:
     assert host._operations[rejected] == extension_main.Failure("install", reason)
@@ -649,11 +663,18 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
 
   bootstrap = AsyncMock()
   restart = Mock()
-  process = SimpleNamespace(wait=AsyncMock(return_value=code))
+
+  async def wait():
+    assert run.RUNTIME_STATUS.as_dict()["provisioning_completed"] == 2
+    return code
+
+  process = SimpleNamespace(wait=wait)
   failures = {"inkcre/mail": ["0.3.3", "pip exited with status 1 (dependency conflict)"]}
 
   async def spawn(*args, **kwargs):
-    Path(args[-1]).write_text(json.dumps(failures), encoding="utf-8")
+    report = Path(args[-1])
+    report.write_text(json.dumps(failures), encoding="utf-8")
+    report.with_suffix(".progress").write_text("2", encoding="utf-8")
     return process
 
   host = SimpleNamespace(startup_install_failures={})
@@ -674,6 +695,7 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
   app = extension_main.fastapi.FastAPI()
   app.state.prepare_extensions = True
   async_runner.run(run.bootstrap_when_database_is_ready(app))
+  assert run.RUNTIME_STATUS.as_dict()["provisioning_completed"] == 0
   assert host.startup_install_failures == (
     {name: tuple(failure) for name, failure in failures.items()}
     if code in (0, ENVIRONMENT_UNCHANGED)

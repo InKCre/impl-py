@@ -16,9 +16,6 @@ import tomllib
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import uuid4
 
-from .heroku import VERIFY_SECONDS
-
-
 ROOT = Path(__file__).resolve().parents[3]
 INTEGRATION = Path(__file__).resolve().parent
 CORE = "ghcr.io/inkcre/impl-py"
@@ -457,7 +454,7 @@ class Upgrade:
       self.args.app,
       "--release",
       str(version),
-      timeout=VERIFY_SECONDS + 90,
+      timeout=None,  # The verifier owns its startup inactivity timeout.
     )
     require(
       self.release_state()[2] == version, "Heroku release changed during verification."
