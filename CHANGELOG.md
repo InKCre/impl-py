@@ -4,6 +4,17 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.32.0 - 2026-12-25
+
+### Added
+
+- 新增 `GET /extensions/{namespace}/{name}/status`，可经接入 Core 读取目标 Peer 上单个扩展的选择与运行状态。
+
+### Fixed
+
+- Peer 运行时未就绪或暂停执行时返回的 503 现在带 `Retry-After`，客户端可据此稍后重试。
+
+
 ## 0.31.2 - 2026-12-25
 
 ### Changed
