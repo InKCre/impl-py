@@ -95,6 +95,7 @@ async def initialize_telemetry() -> None:
     error=error_message,
     allow_external_content=settings.obsrv.external_content_enabled,
   )
+  core.observability.caldav_conflict_privacy = settings.obsrv.caldav_conflict_privacy
   core.observability.start()
   if not settings.obsrv.telemetry_enabled:
     return

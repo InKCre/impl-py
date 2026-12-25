@@ -70,7 +70,7 @@ class CalDAVConfig(BaseModel):
   conflict_public_key: str | None = Field(
     default=None,
     max_length=256,
-    description="单任务冲突对照用 P-256 公钥 PEM。私钥留在诊断端，留空关闭。",
+    description="单任务冲突对照用 P-256 公钥 PEM。默认保护模式下留空仅输出脱敏差异。",
   )
 
   @field_validator("conflict_public_key")

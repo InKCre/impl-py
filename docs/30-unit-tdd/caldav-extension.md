@@ -32,7 +32,7 @@
 
 ### 只读复盘被拒的任务
 
-默认不保留可解密的对照。需要复盘时，先确认当前观测后端的访问权限和保留期。在诊断机的私有目录生成独立 P-256 密钥，仅将 PEM 公钥配置为 CalDAV 的 `conflict_public_key`。私钥不得发送到服务端。移除公钥可停止后续采集，旧记录仍按后端保留期过期。降级到不接受此配置项的版本前先移除它。
+部署开关 `OBSRV__CALDAV_CONFLICT_PRIVACY` 默认开启。开启时只允许加密快照，未配公钥就只记录脱敏差异。需要复盘时，先确认当前观测后端的访问权限和保留期。在诊断机的私有目录生成独立 P-256 密钥，仅将 PEM 公钥配置为 CalDAV 的 `conflict_public_key`。私钥不得发送到服务端。保护开启时移除公钥可停止后续快照采集，旧记录仍按后端保留期过期。降级到不接受此配置项的版本前先移除它。
 
 ```sh
 umask 077
@@ -40,9 +40,11 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out private.pem
 openssl pkey -in private.pem -pubout -out public.pem
 ```
 
-只处理现有单条 VTODO 的 412、428。双方都必须通过单任务解析。请求上限 32 KiB，服务端正文上限 32 Ki 字符。两份正文序列化为 UTF-8 JSON 后合计不超过 23 KiB 时，以 JWE（ECDH-ES、A256GCM）加密，独立写入所选观测后端的 `caldav.conflict` 事件，不转发给 OTLP。普通事件的 `conflict.snapshot` 可为 encrypted、too-large 或 failed。encrypted 表示加密成功，日志队列或后端故障仍可能丢失事件。未启用或未进入单任务解析时没有快照标记。采集失败不改变拒绝状态。
+若明确允许观测后端保存双方原文，在目标 Peer 设置 `OBSRV__CALDAV_CONFLICT_PRIVACY=false` 并重启。此时忽略公钥，只有独立的 `caldav.conflict` 事件可通过 `inkcre.caldav.conflict.plaintext` 记录两份正文。所选后端为 Loki 时，有权读取对应日志的人可以看到任务标题、备注及其他日历内容。普通日志保持原策略，无需开启全局外部内容。恢复默认值仅影响后续记录。
 
-按 `path_key` 和两份版本摘要从同一次请求查出 `caldav.conflict`，将单个事件的 JSON 或一行 Loki 内容保存为 event.json。在仓库根目录使用诊断机上的密钥解密到一个新目录。工具会核对两份摘要，不访问网络，也不会提交写入。
+只处理现有单条 VTODO 的 412、428。双方都必须通过单任务解析。请求上限 32 KiB，服务端正文上限 32 Ki 字符。两份正文序列化为 UTF-8 JSON 后合计不超过 23 KiB 时，按上述设置使用 JWE（ECDH-ES、A256GCM）或明文，独立写入所选观测后端的 `caldav.conflict` 事件，不转发给 OTLP。普通事件的 `conflict.snapshot` 可为 encrypted、plaintext、too-large 或 failed。前两个值表示快照已生成，日志队列或后端故障仍可能丢失事件。未启用或未进入单任务解析时没有快照标记。采集失败不改变拒绝状态。
+
+按 `path_key` 和两份版本摘要从同一次请求查出 `caldav.conflict`，将单个事件的 JSON 或一行 Loki 内容保存为 event.json。在仓库根目录使用诊断机上的密钥解密到一个新目录。对明文事件省略第一个参数 `/private/path/private.pem`。工具会核对两份摘要，不访问网络，也不会提交写入。
 
 ```sh
 pdm run python scripts/read_caldav_conflict.py /private/path/private.pem /private/path/event.json /private/path/comparison

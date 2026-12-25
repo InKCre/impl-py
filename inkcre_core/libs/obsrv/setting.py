@@ -38,6 +38,10 @@ class ObsrvSetting(BaseSettings):
   loki_headers: SecretStr = Field(
     default=SecretStr("{}"), description="Private Loki request headers as a JSON object"
   )
+  caldav_conflict_privacy: bool = Field(
+    default=True,
+    description="关闭后会将 CalDAV 冲突双方的任务原文发送到所选观测后端。",
+  )
   external_content_enabled: bool = Field(
     default=False,
     description="Explicitly allow original application log content in the external backend",
