@@ -410,15 +410,28 @@ api_app.get("/heartbeat", include_in_schema=False)(liveness)
 async def readiness(request: fastapi.Request) -> JSONResponse:
   """Report database and runtime compatibility without mutating either."""
   database = request.app.state.database_readiness
+  database_status = {"status": "pending"}
   if RUNTIME_STATUS.ready:
-    database = await asyncio.to_thread(check_database_readiness)
+    timeout = settings.readyz_timeout_seconds
+    probe = getattr(request.app.state, "database_probe", None)
+    if probe is None or probe.done():
+      probe = asyncio.create_task(
+        asyncio.to_thread(check_database_readiness, timeout_seconds=timeout)
+      )
+      request.app.state.database_probe = probe
+    try:
+      # Keep at most one blocking probe in flight even if its callers time out.
+      database = await asyncio.wait_for(asyncio.shield(probe), timeout)
+    except TimeoutError:
+      database = None
+      database_status = {"status": "error", "reason": "probe_timeout"}
   runtime = RUNTIME_STATUS.as_dict()
   ready = database is not None and database.ready and RUNTIME_STATUS.ready
   return JSONResponse(
     status_code=200 if ready else 503,
     content={
       "status": "ready" if ready else "not_ready",
-      "database": database.as_dict() if database is not None else {"status": "pending"},
+      "database": database.as_dict() if database is not None else database_status,
       "runtime": runtime,
     },
   )

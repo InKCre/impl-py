@@ -1,8 +1,11 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
 import datetime
+from math import ceil
 from typing import Any
 
 from psycopg import Connection, sql
+from psycopg.errors import ConnectionTimeout, QueryCanceled
 
 from .connection import database_connection
 from .constants import (
@@ -523,6 +526,8 @@ def _seed_component(cursor, profile: str) -> dict[str, Any]:
 def check_database_contract(
   profile: str = "runtime",
   database_url: str | None = None,
+  *,
+  timeout_seconds: float | None = None,
 ) -> ContractReadiness:
   """Validate the complete database contract without mutating it."""
   if profile not in {"runtime", "development"}:
@@ -543,9 +548,17 @@ def check_database_contract(
   }
 
   try:
-    with database_connection(database_url) as connection:
+    connect_timeout = ceil(timeout_seconds) if timeout_seconds is not None else None
+    with database_connection(database_url, connect_timeout=connect_timeout) as connection:
       with connection.cursor() as cursor:
-        cursor.execute("SELECT version_num FROM alembic_version ORDER BY version_num")
+        with connection.pipeline() if timeout_seconds is not None else nullcontext():
+          if timeout_seconds is not None:
+            # Bound server-side waits after the HTTP caller has stopped waiting.
+            connection.execute(
+              "SELECT set_config('statement_timeout', %s, true)",
+              (str(ceil(timeout_seconds * 1000)),),
+            )
+          cursor.execute("SELECT version_num FROM alembic_version ORDER BY version_num")
         current_heads = tuple(row[0] for row in cursor.fetchall())
         components["migration"] = {
           "status": "ok" if current_heads == expected_heads else "error",
@@ -575,10 +588,15 @@ def check_database_contract(
         components["privileges"] = _privilege_component(connection, owner_role)
         components["catalog"] = _catalog_component(connection)
         components["seed"] = _seed_component(cursor, profile)
-  except Exception:
+  except Exception as error:
     components["database"] = {
       "status": "error",
-      "reason": "unreachable_or_contract_unavailable",
+      "reason": (
+        "probe_timeout"
+        if timeout_seconds is not None
+        and isinstance(error, (ConnectionTimeout, QueryCanceled))
+        else "unreachable_or_contract_unavailable"
+      ),
     }
 
   return ContractReadiness(profile=profile, components=components)

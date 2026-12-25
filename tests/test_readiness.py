@@ -1,19 +1,22 @@
+import asyncio
+from contextlib import nullcontext
 from functools import partial
 import os
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
+from app.database_contract import readiness as database_contract
 from app.database_contract.connection import database_connection
 from app.health import check_database_readiness
 from app.runtime import RuntimePhase, RuntimeStatus
 
 
-@pytest.mark.database
-def test_readyz_detects_committed_database_contract_drift(monkeypatch):
+@pytest.fixture
+def readyz_app(monkeypatch):
   import run
 
-  owner_url = os.environ["MIGRATION_DATABASE_URL"]
   monkeypatch.setattr(
     run,
     "check_database_readiness",
@@ -21,8 +24,14 @@ def test_readyz_detects_committed_database_contract_drift(monkeypatch):
   )
   monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus(RuntimePhase.READY, "ready"))
   monkeypatch.setattr(run.api_app.state, "database_readiness", None, raising=False)
+  monkeypatch.setattr(run.api_app.state, "database_probe", None, raising=False)
+  return run.api_app
 
-  client = TestClient(run.api_app)
+
+@pytest.mark.database
+def test_readyz_detects_committed_database_contract_drift(readyz_app):
+  owner_url = os.environ["MIGRATION_DATABASE_URL"]
+  client = TestClient(readyz_app)
   assert client.get("/readyz").status_code == 200
 
   with database_connection(owner_url) as owner:
@@ -57,3 +66,56 @@ def test_readyz_detects_committed_database_contract_drift(monkeypatch):
       owner.commit()
 
   assert client.get("/readyz").status_code == 200
+
+
+@pytest.mark.database
+def test_readyz_detects_missing_builtin_storage(readyz_app, monkeypatch):
+  client = TestClient(readyz_app)
+  assert client.get("/readyz").status_code == 200
+
+  with (
+    database_connection(os.environ["INKCRE_TEST_DATABASE_URL"]) as connection,
+    connection.transaction(force_rollback=True),
+    monkeypatch.context() as patch,
+  ):
+    deletion = connection.execute("DELETE FROM inkcre.storages WHERE id = -4")
+    assert deletion.rowcount == 1
+    # Use the same transaction so the deletion and any FK effects can be rolled back.
+    patch.setattr(
+      database_contract, "database_connection", lambda *args, **kw: nullcontext(connection)
+    )
+    response = client.get("/readyz")
+    assert response.status_code == 503
+    assert response.json()["database"]["catalog"]["problems"] == ["storage:-4"]
+
+  assert client.get("/readyz").status_code == 200
+
+
+@pytest.mark.database
+def test_readyz_returns_503_while_catalog_is_locked(readyz_app, monkeypatch, async_runner):
+  from app.settings import settings
+
+  async def scenario():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=readyz_app), base_url="http://test"
+    ) as client:
+      assert (await client.get("/readyz")).status_code == 200
+
+      with (
+        database_connection(os.environ["MIGRATION_DATABASE_URL"]) as owner,
+        monkeypatch.context() as patch,
+      ):
+        owner.execute("LOCK TABLE inkcre.storages IN ACCESS EXCLUSIVE MODE")
+        patch.setattr(settings, "readyz_timeout_seconds", 0.25)
+        response = await asyncio.wait_for(client.get("/readyz"), timeout=2)
+        assert response.status_code == 503
+        assert response.json()["database"]["reason"] == "probe_timeout"
+        assert response.json()["runtime"]["phase"] == "ready"
+        result = await asyncio.wait_for(
+          asyncio.shield(readyz_app.state.database_probe), timeout=2
+        )
+        assert result.components["database"]["reason"] == "probe_timeout"
+
+      assert (await client.get("/readyz")).status_code == 200
+
+  async_runner.run(scenario())

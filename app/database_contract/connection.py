@@ -29,10 +29,14 @@ def psycopg_database_url(database_url: str | None = None) -> str:
 @contextmanager
 def database_connection(
   database_url: str | None = None,
+  *,
+  connect_timeout: int | None = None,
 ) -> Generator[psycopg.Connection, None, None]:
   """Open a short-lived transaction-capable psycopg connection."""
   with (
-    psycopg.connect(psycopg_database_url(database_url)) as connection,
+    psycopg.connect(
+      psycopg_database_url(database_url), connect_timeout=connect_timeout
+    ) as connection,
     observe_direct_connection(connection),
   ):
     yield connection
