@@ -20,6 +20,8 @@
 
 ## 个人账单导入
 
+同一组账单操作通过 MCP 函数和 REST 暴露，两条入口共用同一实现。HTTP 客户端使用 [REST API](#rest-api) 中的账单路由完成同一流程；路由把 `book` 放在路径中，请求体不再重复 `book`，其余参数和响应与下列 `accounting_bill_*` 函数一致。
+
 1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 打开附件。若是加密 ZIP，按 [Core 解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)先取得独立文件块。
 2. 通过 `accounting_books()` 选人民币账簿。需要新账簿时，可操作 `accounting_create_personal_book({"name": "个人账簿"})`。也可用 `inkcre-cli upload` 上传本机账单。使用上传返回的文件块 ID 或已取回的附件块 ID，对每份原件执行 `accounting_bill_import({"book": book, "file": file_id})`。接受微信 XLSX、支付宝 CSV、美团 CSV 和建行全部交易明细 XLS，格式按内容识别。校验失败会给出行号或声明值和计算值，整份文件没有写入。
 3. 先导完同一期间的来源。用 `accounting_accounts({"book": book})` 取得科目 ID，将返回的 `unmapped` 字符串作为键传给 `accounting_bill_map({"book": book, "methods": {...}})`。每张银行卡和每个钱包分别映射到对应资产或负债科目。映射在同一账簿内复用，传 `None` 可移除。
@@ -89,6 +91,11 @@ GET  /accounting/imports/gnucash/{id}/source
 | `/books`、`/books/{book}` | 创建、列出、读取及修改设置 |
 | `/books/{book}/accounts`、`/commodities` | 浏览和维护科目与币种。科目默认树形，`tree=false` 返回平铺列表 |
 | `/books/{book}/parties` | 列出和新建往来单位。同名时返回已有的往来单位 |
+| `/books/{book}/bills/import` | `POST` 导入一个 Core 文件块或指向文件的附件块，返回新增、重复、状态变化和未映射支付方式 |
+| `/books/{book}/bills/payment-methods` | `PATCH` 保存支付方式到资金科目的映射，`methods` 的值为 `null` 时移除该映射 |
+| `/books/{book}/bills/preview` | `POST` 预览个人账单。默认返回汇总和复核 token；`detail=true` 返回明细分页。支持日期、行、状态、`rules`、`overrides`、`matches`、`separate_from`、`independent`、`ignore`、`restore`、`resolutions`、`transfer_accounts` 和 `funding_accounts` 等复核参数 |
+| `/books/{book}/bills/generate` | `POST` 凭预览 token 生成草稿，或经明确批准后以 `post=true` 同步记账。每批最多 300 组，用 `next_token` 继续。请求建议带 `Idempotency-Key`，断线后用同一键重试可取回原结果 |
+| `/books/{book}/bills/post` | `POST` 按日期范围或凭证 ID 记账已保存的账单草稿，每批最多 500 张 |
 | `/books/{book}/transactions` | 草拟、读取和筛选凭证，`PUT`、`DELETE` 修改或删除草稿 |
 | `…/transactions/{tx}/validation`、`/post`、`/reverse` | 校验、记账和红字冲销。冲销请求包含日期与理由。冲销凭证不能再次冲销，更正时重新制单 |
 | `…/transactions/{tx}/postings/{posting}/reconciliation` | 追加对账状态和对账日期，保留理由与可选原始资料 |

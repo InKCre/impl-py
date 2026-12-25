@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from inkcre_core.business.job import JobManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 
-from . import catalog, gnucash, import_jobs, journal, ledger, reports, settlements
+from . import bills, catalog, gnucash, import_jobs, journal, ledger, reports, settlements
 from .domain import (
   Account,
   AccountPatch,
@@ -37,7 +37,15 @@ from .domain import (
 from .export import export_report
 from .gnucash_xml import MAX_UPLOAD
 from .graph import Data, Graph, content, resolver, view
-from .records import PeriodStatus, VoucherRecord
+from .records import (
+  BillGenerateResult,
+  BillImportReceipt,
+  BillMethodMappings,
+  BillPostResult,
+  BillPreviewResult,
+  PeriodStatus,
+  VoucherRecord,
+)
 
 api = APIRouter()
 Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200, min_length=1)]
@@ -118,6 +126,10 @@ def change(
     key=key,
     args=body.model_dump(mode="json", exclude_unset=True) if body is not None else None,
   )
+
+
+def scoped_bill[T: bills.BillBook](model: type[T], book: int, body: Input) -> T:
+  return model.model_validate({"book": book, **body.model_dump(mode="json")})
 
 
 @api.get("/templates")
@@ -221,6 +233,52 @@ async def update_account(book: ID, account: ID, body: AccountPatch, key: Key = N
     f"accounts/{account}",
     key,
     body,
+  )
+
+
+@api.post("/books/{book}/bills/import", response_model=BillImportReceipt)
+async def import_bill_file(book: ID, body: bills.ImportBillBody, key: Key = None):
+  request = scoped_bill(bills.ImportBill, book, body)
+  return await change(
+    lambda graph: bills.import_bill(graph, request), book, "bills/import", key, request
+  )
+
+
+@api.patch("/books/{book}/bills/payment-methods", response_model=BillMethodMappings)
+async def save_bill_methods(book: ID, body: bills.PaymentMethodsBody, key: Key = None):
+  request = scoped_bill(bills.PaymentMethods, book, body)
+  return await change(
+    lambda graph: bills.save_methods(graph, request),
+    book,
+    "bills/payment-methods",
+    key,
+    request,
+  )
+
+
+@api.post("/books/{book}/bills/preview", response_model=BillPreviewResult)
+async def preview_bills(book: ID, body: bills.PreviewBody):
+  request = scoped_bill(bills.Preview, book, body)
+  return await read(lambda graph: bills.preview(graph, request), book=book)
+
+
+@api.post(
+  "/books/{book}/bills/generate",
+  response_model=BillGenerateResult,
+  response_model_exclude_unset=True,
+)
+async def generate_bills(book: ID, body: bills.GenerateBody, key: Key = None):
+  request = scoped_bill(bills.Generate, book, body)
+  return await change(
+    lambda graph: bills.generate(graph, request), book, "bills/generate", key, request
+  )
+
+
+@api.post("/books/{book}/bills/post", response_model=BillPostResult)
+async def post_bill_drafts(book: ID, body: bills.PostBillsBody, key: Key = None):
+  request = scoped_bill(bills.PostBills, book, body)
+  return await change(
+    lambda graph: bills.post_bills(graph, request), book, "bills/post", key, request
   )
 
 
