@@ -1,3 +1,41 @@
 # ChatGPT 连接交付
 
 先按[对外 MCP](../../../docs/40-deployment/mcp-sink.md)核对授权及部署范围。外部转发端只有当前 Sink 需要的网络访问。接入以实际客户端完成一次授权读取为准。
+
+## 升级现有 Heroku / Neon 部署
+
+在本机从 impl-py 工作树运行。需要 Python 3.12、PDM、能构建 `linux/amd64` 的 Docker
+及 Buildx、已登录的 Heroku CLI 和 Heroku Container Registry，以及支持 `neonctl api`
+的 Neon CLI。现有 Heroku 应用应已配置 ChatGPT 集成。通过本机的凭据管理方式向进程提供
+`MIGRATION_DATABASE_URL`（Neon 属主连接）。数据库命令和属主连接均留在本机。
+
+```bash
+python3.12 -m deploy.integrations.chatgpt.upgrade 0.30.0 \
+  --app <heroku-app> --neon-project <neon-project-id> --plan
+
+python3.12 -m deploy.integrations.chatgpt.upgrade 0.30.0 \
+  --app <heroku-app> --neon-project <neon-project-id>
+```
+
+用实际的 stable 版本替换示例版本。计划模式也可写作 `--dry-run`，仅打印顺序。
+正式运行取出镜像 OCI revision 对应的 Git 提交，使用该提交的 Docker 构建目录和冻结的
+PDM 依赖。构建及推送可能耗时数分钟。若已用本命令或 `build.sh` 推送由同一 Core 摘要
+构建的组合镜像，可用 `--skip-push`。用 `build.sh` 单独构建时，Core 输入需写作
+`ghcr.io/inkcre/impl-py@sha256:…`。命令会从 registry 读回并检查组合镜像和启动命令。
+
+默认要求完整数据库契约通过。仅当内置目录单项失败时，显式传入
+`--reconcile-builtins` 才会同步目录并重跑预检。恢复分支在同步之后创建，保留的是切换前
+当时的数据。使用 `--block-minutes` 调整 00:00 和 12:00 UTC 前后各自的避让分钟数，默认
+30 分钟。发布前两次核对窗口及 pending/running Job。升级期间请让此命令独占该应用的
+镜像推送及发布，并避免另行启动 Job。
+
+运行会逐步报告已完成阶段、registry、目录和 Heroku 发布状态。发布结果写至
+`${XDG_STATE_HOME:-~/.local/state}/inkcre/chatgpt-upgrade/<heroku-app>.json`，目录可通过
+`--state-dir` 指定。同一次升级在 Heroku 已确认切换后重跑时，只重做验证。若 Heroku
+发布结果未知，先用 `heroku releases --app <heroku-app>` 和 dyno 状态核对。确认旧版本仍在线且
+没有待处理发布后，再将该次状态文件移走，保留恢复分支并重跑。若新版本已切换，可对
+实际版本单独运行 `python3.12 -m deploy.integrations.chatgpt.heroku verify --app <heroku-app> --release <版本号>`。
+
+输出中的 Heroku 回滚命令会恢复先前 release 的镜像和配置，运行前应检查之后的配置改动。
+若同步过内置目录，回退旧 Core 前还需用旧提交核对其数据库契约。Neon 恢复分支无计算
+端点且七天到期，恢复数据需另行决定，恢复点之后的写入会丢失。
