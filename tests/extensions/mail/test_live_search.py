@@ -37,6 +37,7 @@ class SearchServer(socketserver.ThreadingTCPServer):
     self.delays = delays
     self.commands = []
     self.literals = []
+    self.messages = MESSAGES
 
 
 class SearchHandler(socketserver.StreamRequestHandler):
@@ -65,7 +66,9 @@ class SearchHandler(socketserver.StreamRequestHandler):
         if server.mode == "removed":
           reply = b"NO [NONEXISTENT] mailbox removed"
         else:
-          self.wfile.write(b"* 5 EXISTS\r\n* OK [UIDVALIDITY 42] valid\r\n")
+          self.wfile.write(
+            b"* %d EXISTS\r\n* OK [UIDVALIDITY 42] valid\r\n" % len(server.messages)
+          )
           reply = b"OK [READ-ONLY] examined"
       elif command.startswith(b"UID SEARCH "):
         reply = self.search(command.removeprefix(b"UID SEARCH "))
@@ -81,8 +84,13 @@ class SearchHandler(socketserver.StreamRequestHandler):
     if match is None or server.mode == "unsupported":
       return b"BAD search criteria: " + criteria
     utf8, field, argument = match.groups()
+    if (server.mode, field) in {("subject-only", b"FROM"), ("sender-only", b"SUBJECT")}:
+      return b"BAD unsupported field"
     if literal := re.fullmatch(rb"\{([0-9]+)\}", argument):
-      if server.mode == "broken":
+      if server.mode == "literal-abort":
+        self.wfile.write(b"* BYE literal rejected\r\n")
+        return b"OK done"
+      if server.mode in {"broken", "literal-early"}:
         return b"OK UID SEARCH completed"
       self.wfile.write(b"+ send literal\r\n")
       word = self.rfile.read(int(literal[1])).decode()
@@ -90,7 +98,11 @@ class SearchHandler(socketserver.StreamRequestHandler):
       server.literals.append(word)
     else:
       quoted = QUOTED.fullmatch(argument)
-      if utf8 and (quoted is None or server.mode == "strict"):
+      if utf8 and (
+        quoted is None
+        or server.mode == "strict"
+        or (server.mode in {"literal-abort", "literal-early"} and field == b"TEXT")
+      ):
         return b"BAD invalid quoted string"
       if quoted is None:
         assert re.fullmatch(rb"[a-zA-Z0-9.-]+", argument)
@@ -98,13 +110,24 @@ class SearchHandler(socketserver.StreamRequestHandler):
       else:
         word = re.sub(rb'\\(["\\])', rb"\1", quoted[1]).decode()
 
-    if field == b"TEXT" and server.mode == "broken":
-      matches = list(MESSAGES)
+    if server.mode == "broad-headers" or (
+      field == b"TEXT"
+      and (
+        server.mode in {"broken", "subject-only", "sender-only"}
+        or (
+          server.mode == "shape"
+          and not word.isascii()
+          and len(word) == 5
+          and word[2] == " "
+        )
+      )
+    ):
+      matches = list(server.messages)
     else:
       positions = {b"SUBJECT": (0,), b"FROM": (1,), b"TEXT": (0, 1, 2)}[field]
       matches = [
         number
-        for number, values in MESSAGES.items()
+        for number, values in server.messages.items()
         if any(word.casefold() in values[index].casefold() for index in positions)
       ]
     self.wfile.write(
@@ -113,9 +136,10 @@ class SearchHandler(socketserver.StreamRequestHandler):
     return b"OK search"
 
   def fetch(self, command):
+    server = cast(SearchServer, self.server)
     assert b"BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)]<0.4096>" in command
     for uid in map(int, command.split()[2].split(b",")):
-      subject, sender, _body = MESSAGES[uid]
+      subject, sender, _body = server.messages[uid]
       headers = f"Subject: {Header(subject).encode()}\r\nFrom: {sender}\r\n\r\n".encode()
       self.wfile.write(
         b'* %d FETCH (UID %d INTERNALDATE " 1-Dec-2026 10:00:00 +0000" '
@@ -186,6 +210,55 @@ def test_ignored_text_and_premature_literal_completion(async_runner):
       assert page.scope == "INBOX (subject and sender only)"
     assert any(b'SUBJECT "' + "账单".encode() + b'"' in line for line in server.commands)
     assert not any(re.search(rb"\{\d+\}$", line) for line in server.commands)
+
+
+def test_text_probe_matches_query_shape(async_runner):
+  with imap_server("shape") as server:
+    server.messages = {**MESSAGES, 6: ("每月 账单", "Bank <notice@example.test>", "")}
+    page = search(async_runner, server, "每月 账单")
+    assert [hit.locator["uid"] for hit in page.hits] == [6]
+    assert page.scope == "INBOX (subject and sender only)"
+
+
+@pytest.mark.parametrize("mode", ["literal-abort", "literal-early"])
+def test_text_literal_abort_reconnects_for_headers(async_runner, mode):
+  with imap_server(mode) as server:
+    page = search(async_runner, server, "账单")
+    assert [hit.locator["uid"] for hit in page.hits] == [1]
+    assert page.scope == "INBOX (subject and sender only)"
+    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 2
+    assert sum(b" TEXT " in line for line in server.commands) == 2
+    assert server.commands.index(
+      b'EXAMINE "INBOX"', server.commands.index(b'EXAMINE "INBOX"') + 1
+    ) < next(i for i, line in enumerate(server.commands) if b" SUBJECT " in line)
+
+
+@pytest.mark.parametrize(
+  ("mode", "query", "uid", "scope"),
+  [("subject-only", "账单", 1, "subject"), ("sender-only", "bill", 2, "sender")],
+)
+def test_header_fields_degrade_independently(async_runner, mode, query, uid, scope):
+  with imap_server(mode) as server:
+    page = search(async_runner, server, query)
+    assert [hit.locator["uid"] for hit in page.hits] == [uid]
+    assert page.coverage == "partial"
+    assert page.scope == f"INBOX ({scope} only)"
+
+
+@pytest.mark.parametrize(
+  ("count", "expected_fetches", "expected_uids"), [(30, 2, [1]), (62, 3, [])]
+)
+def test_header_candidates_are_verified_in_bounded_batches(
+  async_runner, count, expected_fetches, expected_uids
+):
+  with imap_server("broad-headers") as server:
+    server.messages = {1: MESSAGES[1], **{uid: MESSAGES[4] for uid in range(2, count + 1)}}
+    page = search(async_runner, server, "账单", limit=1)
+    assert [hit.locator["uid"] for hit in page.hits] == expected_uids
+    assert page.coverage == "partial"
+    assert (
+      sum(line.startswith(b"UID FETCH ") for line in server.commands) == expected_fetches
+    )
 
 
 @pytest.mark.parametrize("mode", ["normal", "strict"])

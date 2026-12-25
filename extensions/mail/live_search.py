@@ -8,6 +8,8 @@ import imaplib
 import logging
 import re
 import socket
+from secrets import choice
+from string import ascii_letters, digits
 
 from imapclient import IMAPClient
 from imapclient.exceptions import LoginError, ProtocolError
@@ -23,6 +25,27 @@ _PRIVATE_IMAP_OPERATION = ContextVar("private_imap_operation", default=False)
 logging.getLogger("imapclient.imapclient").addFilter(
   lambda _: not _PRIVATE_IMAP_OPERATION.get()
 )
+
+
+class LiteralSearchAbort(imaplib.IMAP4.abort):
+  """The UTF-8 literal retry lost its connection or continuation."""
+
+
+def search_probe(query: str) -> str:
+  # Preserve whitespace and the encoded length of each non-space character.
+  alphabets = (ascii_letters + digits, "øñěž", "探测校验", "𠀀𠀁𠀂𠀃")
+  return "".join(
+    char
+    if char.isspace()
+    else choice(
+      [
+        candidate
+        for candidate in alphabets[len(char.encode()) - 1]
+        if candidate.casefold() != char.casefold()
+      ]
+    )
+    for char in query
+  )
 
 
 def _quoted(value: str) -> bytes:
@@ -55,6 +78,7 @@ class LiveSearchSession:
       timeout=IMAP_OPERATION_TIMEOUT,  # pyrefly: ignore[bad-argument-type]
     )
     self.client = client
+    self._utf8_literal = False
     # IMAPClient enables wire debugging, which includes LOGIN, SEARCH and FETCH data.
     client._imap.debug = 0
     return client
@@ -86,9 +110,10 @@ class LiveSearchSession:
     self._close_client()
 
   def _close_client(self) -> None:
-    if self.client is not None:
+    client, self.client = self.client, None
+    if client is not None:
       with suppress(OSError):
-        self.client.shutdown()
+        client.shutdown()
 
   def search(self, client: IMAPClient, field: str, query: str) -> set[int]:
     quoted = _quoted(query)
@@ -107,14 +132,23 @@ class LiveSearchSession:
         if not charset:
           raise
 
-    wire.literal = query.encode()  # pyrefly: ignore[bad-assignment]
-    result = _search_uids(wire, *criteria)
+    result = _search_uids(wire, *criteria, literal=query.encode())
     self._utf8_literal = True
     return result
 
 
-def _search_uids(wire: imaplib.IMAP4, *criteria: str | bytes) -> set[int]:
-  status, data = wire.uid("SEARCH", *criteria)  # pyrefly: ignore[bad-argument-type]
+def _search_uids(
+  wire: imaplib.IMAP4, *criteria: str | bytes, literal: bytes | None = None
+) -> set[int]:
+  wire.literal = literal  # pyrefly: ignore[bad-assignment]
+  try:
+    status, data = wire.uid("SEARCH", *criteria)  # pyrefly: ignore[bad-argument-type]
+  except imaplib.IMAP4.abort as error:
+    if literal is not None:
+      raise LiteralSearchAbort("IMAP literal search aborted") from error
+    raise
+  if literal is not None and status == "OK" and (not data or data[0] is None):
+    raise LiteralSearchAbort("IMAP literal search completed without a SEARCH result")
   if status != "OK" or not data or data[0] is None:
     raise ProtocolError("IMAP server did not return a SEARCH result")
   try:

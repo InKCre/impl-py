@@ -14,7 +14,6 @@ import quopri
 import re
 import typing
 from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
 from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
@@ -23,7 +22,7 @@ from imapclient.imapclient import SocketTimeout
 from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
 from libs.obsrv.main import get_logger
 
-from .live_search import LiveSearchSession
+from .live_search import LiteralSearchAbort, LiveSearchSession, search_probe
 from .schema import (
   BodyFact,
   CanonicalEmail,
@@ -535,14 +534,9 @@ class IMAPAdapter:
     finally:
       session.close()
 
-  async def _search_mailbox(
-    self,
-    session: LiveSearchSession,
-    mailbox: str,
-    query: str,
-    limit: int,
-    exclusions: MailboxExclusionPolicy,
-  ) -> SourceSearchPage:
+  async def _open_search_mailbox(
+    self, session: LiveSearchSession, mailbox: str, exclusions: MailboxExclusionPolicy
+  ) -> tuple[IMAPClient, str, int]:
     client = await session.run(session.connect)
     if self.parameters.security == "starttls":
       await session.run(client.starttls)
@@ -562,36 +556,67 @@ class IMAPAdapter:
       raise SourceSearchError(
         "not_found", "Mailbox no longer exists. Check its name."
       ) from None
-    uid_validity = _number(selected[b"UIDVALIDITY"])
+    return client, name, _number(selected[b"UIDVALIDITY"])
+
+  async def _search_mailbox(
+    self,
+    session: LiveSearchSession,
+    mailbox: str,
+    query: str,
+    limit: int,
+    exclusions: MailboxExclusionPolicy,
+  ) -> SourceSearchPage:
+    client, name, uid_validity = await self._open_search_mailbox(
+      session, mailbox, exclusions
+    )
 
     try:
       candidates = await session.run(lambda: session.search(client, "TEXT", query))
-      if candidates:
-        # Use the same charset and criteria shape as the actual search.
-        probe = ("" if query.isascii() else "探") + uuid4().hex
-        if await session.run(lambda: session.search(client, "TEXT", probe)):
-          candidates = None
+      if candidates and await session.run(
+        lambda: session.search(client, "TEXT", search_probe(query))
+      ):
+        candidates = None
+    except LiteralSearchAbort as error:
+      LOGGER.info("IMAP TEXT literal failed: %s", type(error).__qualname__)
+      session.close()
+      client, name, uid_validity = await self._open_search_mailbox(
+        session, mailbox, exclusions
+      )
+      candidates = None
     except IMAPClientAbortError:
       raise
     except IMAPClientError as error:
       LOGGER.info("IMAP TEXT search unavailable: %s", type(error).__qualname__)
       candidates = None
 
-    headers_only = candidates is None
+    fields: list[tuple[str, str]] = []
     if candidates is None:
-      candidates = await session.run(lambda: session.search(client, "SUBJECT", query))
-      candidates |= await session.run(lambda: session.search(client, "FROM", query))
-    uids = nlargest(limit + 1, candidates)
+      candidates = set()
+      last_error = None
+      for field, label in (("SUBJECT", "subject"), ("FROM", "sender")):
+        try:
+          candidates.update(await session.run(lambda: session.search(client, field, query)))
+        except IMAPClientAbortError:
+          raise
+        except IMAPClientError as error:
+          LOGGER.info("IMAP header search unavailable: %s", type(error).__qualname__)
+          last_error = error
+        else:
+          fields.append((field, label))
+      if not fields and last_error is not None:
+        raise last_error
+
+    batch_size = 20
+    budget = 3 * batch_size if fields else limit
     hits = []
-    if uids:
-      client.normalise_times = False
-      headers = "HEADER.FIELDS (SUBJECT FROM)"
+    client.normalise_times = False
+    headers = "HEADER.FIELDS (SUBJECT FROM)"
+    needle = query.casefold()
+    for batch in batched(nlargest(budget, candidates), batch_size):
       rows = await session.run(
-        lambda: client.fetch(
-          uids[:limit], [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"]
-        )
+        lambda: client.fetch(batch, [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"])
       )
-      for uid in uids[:limit]:
+      for uid in batch:
         row = rows.get(uid)
         if row is None:
           continue
@@ -599,8 +624,8 @@ class IMAPAdapter:
         message = email.message_from_bytes(raw or b"", policy=email.policy.default)
         subject = str(message.get("Subject") or "")
         sender = str(message.get("From") or "")
-        if headers_only and not any(
-          query.casefold() in value.casefold() for value in (subject, sender)
+        if fields and not any(
+          needle in str(message.get(field) or "").casefold() for field, _ in fields
         ):
           continue
         internal_date = row.get(b"INTERNALDATE")
@@ -616,10 +641,15 @@ class IMAPAdapter:
             timestamp=_normalized_internal_date(internal_date) if internal_date else None,
           )
         )
-    suffix = " (subject and sender only)" if headers_only else ""
+        if len(hits) == limit:
+          break
+      if len(hits) == limit:
+        break
+    labels = " and ".join(label for _, label in fields)
+    suffix = f" ({labels} only)" if fields else ""
     return SourceSearchPage(
       hits=tuple(hits),
-      coverage="partial" if headers_only or len(hits) < len(uids) else "complete",
+      coverage="partial" if fields or len(hits) < len(candidates) else "complete",
       scope=name[: 512 - len(suffix)] + suffix,
     )
 
