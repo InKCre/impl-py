@@ -1,5 +1,6 @@
 import json
 import time
+from collections.abc import Iterable
 from email import policy
 from email.parser import BytesParser
 from typing import Any, cast
@@ -58,6 +59,7 @@ class CoreRESTClient:
         *,
         params: dict[str, Any] | None = None,
         body: Any = None,
+        content: Iterable[bytes] | None = None,
         authenticated: bool = True,
         timeout: float | None = None,
     ) -> httpx.Request:
@@ -83,6 +85,8 @@ class CoreRESTClient:
             kwargs["params"] = {key: value for key, value in params.items() if value is not None}
         if body is not None:
             kwargs["json"] = body
+        if content is not None:
+            kwargs["content"] = content
         return self.client.build_request(method, self.base_url + path, **kwargs)
 
     @staticmethod

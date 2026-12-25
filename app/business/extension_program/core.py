@@ -11,6 +11,7 @@ from inkcre_core.business.info_base.files import (
   ZIP_MEMBER,
   FileError,
   read_file,
+  resolve_file,
   store_members,
   unzip,
 )
@@ -49,22 +50,24 @@ class ZipResult(TypedDict):
 
 async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   graph = context.graph
-  await graph.blocks.acquire_transaction_lock(f"{ZIP_MEMBER}:{args.file}")
-  archive = await graph.blocks.get(args.file)
-  if archive is None:
-    raise FunctionError("ZIP file block not found")
+  try:
+    archive = await resolve_file(graph, args.file)
+  except FileError as error:
+    raise FunctionError(str(error)) from None
+  archive_id = _result(archive)["id"]
+  await graph.blocks.acquire_transaction_lock(f"{ZIP_MEMBER}:{archive_id}")
   existing = await graph.blocks.get_incoming_blocks(
-    args.file, ZIP_MEMBER, resolvers=(FILE_RESOLVER,)
+    archive_id, ZIP_MEMBER, resolvers=(FILE_RESOLVER,)
   )
   found = {_result(block)["id"]: block for block in existing}
   manifests = await graph.relations.get_outgoing_many(
-    (args.file,), content_prefix=ZIP_MANIFEST
+    (archive_id,), content_prefix=ZIP_MANIFEST
   )
   expected = int(manifests[0].content.removeprefix(ZIP_MANIFEST)) if manifests else None
   positions_index = {
     int(link.content.removeprefix(ZIP_POSITION)): link.to_
     for link in await graph.relations.get_outgoing_many(
-      (args.file,), content_prefix=ZIP_POSITION
+      (archive_id,), content_prefix=ZIP_POSITION
     )
   }
   positions = {
@@ -98,7 +101,7 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   if expected is None:
     links.append(
       RelationCreateForm(
-        from_=args.file, to_=args.file, content=f"{ZIP_MANIFEST}{len(members)}"
+        from_=archive_id, to_=archive_id, content=f"{ZIP_MANIFEST}{len(members)}"
       )
     )
     legacy = defaultdict(list)
@@ -114,7 +117,7 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
         positions[index] = block
         links.append(
           RelationCreateForm(
-            from_=args.file, to_=_result(block)["id"], content=f"{ZIP_POSITION}{index}"
+            from_=archive_id, to_=_result(block)["id"], content=f"{ZIP_POSITION}{index}"
           )
         )
 
@@ -125,7 +128,7 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
     if block.resolver == FILE_RESOLVER:
       identity = _result(block)["id"]
       positions[lost_edges[identity]] = block
-      links.append(RelationCreateForm(from_=identity, to_=args.file, content=ZIP_MEMBER))
+      links.append(RelationCreateForm(from_=identity, to_=archive_id, content=ZIP_MEMBER))
 
   missing = [
     (index, member) for index, member in enumerate(members) if index not in positions
@@ -136,8 +139,10 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
     identity = _result(block)["id"]
     links.extend(
       (
-        RelationCreateForm(from_=identity, to_=args.file, content=ZIP_MEMBER),
-        RelationCreateForm(from_=args.file, to_=identity, content=f"{ZIP_POSITION}{index}"),
+        RelationCreateForm(from_=identity, to_=archive_id, content=ZIP_MEMBER),
+        RelationCreateForm(
+          from_=archive_id, to_=identity, content=f"{ZIP_POSITION}{index}"
+        ),
       )
     )
   await graph.relations.create_many(links)
@@ -155,7 +160,7 @@ CORE_PROGRAM = ExtensionProgram(
   (
     Function(
       "extract_zip",
-      "Extract a ZIP to Core file Blocks",
+      "Extract a ZIP from a file or attachment Block to Core file Blocks",
       UnzipInput,
       TypeAdapter(ZipResult),
       extract_zip,
@@ -164,7 +169,8 @@ CORE_PROGRAM = ExtensionProgram(
   ),
   write_guide=(
     'In run_extension_action use script core_extract_zip({"file": 123}). '
-    "Set the tool-level password field for encrypted ZIPs. Keep it out of the "
+    "If an encrypted ZIP needs a password, ask the user to provide it in the conversation. "
+    "Pass it in the tool-level password field. Keep it out of the "
     "script and summary. Check complete before using files. "
     "If incomplete, retry with the password."
   ),

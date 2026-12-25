@@ -12,7 +12,7 @@ from typing import Annotated, Literal, cast
 
 from pydantic import Field, model_validator
 
-from inkcre_core.business.info_base.files import FileError, read_file
+from inkcre_core.business.info_base.files import FileError, read_file, resolve_file
 from inkcre_core.schemas.info_base.block import BlockModel
 
 from . import catalog, journal
@@ -153,6 +153,11 @@ class PostBills(BillBook):
 
 
 async def import_bill(graph: Graph, body: ImportBill) -> Data:
+  try:
+    block = await resolve_file(graph.uow, body.file)
+  except FileError as error:
+    fail("file", str(error), file=body.file)
+  file_id = row_id(block)
   methods = await graph.uow.relations.get_outgoing_many(
     (body.book,), content_prefix=edge(METHOD)
   )
@@ -161,7 +166,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
   def report(receipt: Data, added: int, duplicates: int, status_changes: int) -> Data:
     return {
       **receipt,
-      "file": body.file,
+      "file": file_id,
       "added": added,
       "duplicates": duplicates,
       "changed_status": status_changes,
@@ -169,7 +174,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     }
 
   linked = await graph.uow.blocks.get_incoming_blocks(
-    body.file, edge("bill_file"), resolvers=(resolver("bill_import"),)
+    file_id, edge("bill_file"), resolvers=(resolver("bill_import"),)
   )
   existing = await graph.nodes(row_id(row) for row in linked)
   for node in existing.values():
@@ -177,13 +182,10 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
       receipt = content(node.block)
       return report(receipt, 0, receipt["count"], 0)
 
-  block = await graph.uow.blocks.get(body.file)
-  if block is None:
-    fail("file", "找不到 Core 文件块", 404)
   try:
     statement = await asyncio.to_thread(parse_statement, await read_file(graph.uow, block))
   except (FileError, BillError) as error:
-    fail("file", str(error), file=body.file)
+    fail("file", str(error), file=file_id)
   current = {
     data["key"]: block
     for block in await graph.children(body.book, "bill_row")
@@ -215,7 +217,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
         fail(
           "file",
           "相同交易编号的资金字段与已导入的行冲突",
-          file=body.file,
+          file=file_id,
           number=row.number,
         )
       status_changes += old.get("latest_status", old["status"]) != row.status
@@ -225,11 +227,11 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
             **old,
             "latest_status": row.status,
             "exported_at": statement.exported_at,
-            "status_file": body.file,
+            "status_file": file_id,
           }
         )
         refreshed.append(previous)
-      provenance.append((row_id(previous), body.file, "bill_file"))
+      provenance.append((row_id(previous), file_id, "bill_file"))
 
   receipt = {
     "source": statement.source,
@@ -257,7 +259,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
             **asdict(row),
             "key": row.key,
             "exported_at": statement.exported_at,
-            "status_file": body.file,
+            "status_file": file_id,
           },
         )
         for row in rows
@@ -265,11 +267,11 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     ]
   )
   receipt_id = row_id(blocks[0])
-  links = [(receipt_id, body.book, "book"), (receipt_id, body.file, "bill_file")]
+  links = [(receipt_id, body.book, "book"), (receipt_id, file_id, "bill_file")]
   for created in blocks[1:]:
     links += [
       (row_id(created), body.book, "book"),
-      (row_id(created), body.file, "bill_file"),
+      (row_id(created), file_id, "bill_file"),
     ]
   await graph.links([*links, *provenance])
   for batch in batches(refreshed):

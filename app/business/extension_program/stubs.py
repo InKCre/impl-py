@@ -67,7 +67,10 @@ def extension_stub(name: str, program: ExtensionProgram, *, writable: bool) -> s
       definitions[output_name] = output_schema
     else:
       output_name = _type(output_schema)
-    signature = f"def {name}_{function.name}(args: {input_name}) -> {output_name}: ..."
+    default = "" if input_schema.get("required") else " = ..."
+    signature = (
+      f"def {name}_{function.name}(args: {input_name}{default}) -> {output_name}: ..."
+    )
     if function.description:
       signature += f"  # {function.description}"
     (writes if function.writes else reads).append(signature)

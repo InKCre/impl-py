@@ -30,6 +30,7 @@ SKIP_EXTENSION_START: bool = os.getenv("SKIP_EXTENSION_START", "").lower() in (
 
 from fastapi.middleware.cors import CORSMiddleware
 from app.core import CORE, CoreMiddleware
+from app.routes.file import ROUTER as file_router
 from app.routes.block import ROUTER as block_router
 from app.routes.relation import ROUTER as relation_router
 from app.routes.extension import PEER_INBOUND as extension_peer_inbound
@@ -425,6 +426,7 @@ core_router = fastapi.APIRouter(
 )
 
 core_router.include_router(block_router)
+core_router.include_router(file_router)
 core_router.include_router(relation_router)
 core_router.include_router(extension_router)
 core_router.include_router(source_router)

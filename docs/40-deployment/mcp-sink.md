@@ -33,7 +33,9 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 ## 解压 Core 文件块
 
-在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 是 ZIP 文件块 ID。
+用 `read_blocks` 的 `solved` 模式读取邮件附件。它会在需要时从邮件源取回附件，并返回关联的文件块 ID。结果中的文字和 JSON 在 64 KiB 的单项预算内直接返回。超预算的正文以普通资源 URI 表示，关联文件的 ID 与可用元数据仍在结果中。二进制内容（含图片）也以 URI 表示，客户端可按需调用 `resources/read`。显式调用 Resolver 方法时保留原有资源链接。
+
+在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 可以是 ZIP 文件块 ID，也可以是已取回的邮件附件块 ID。若提示没有关联文件，先用 `read_blocks` 读取该附件的 `solved` 内容，再用返回的文件块 ID 重试。若发现多个文件，选定其中一个文件块 ID 后再试。
 
 ```json
 {
@@ -43,6 +45,6 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 }
 ```
 
-明文 ZIP 可省略 `password`。密码字段仅供这次解压使用，脚本和摘要中应省略密码。InKCre 不把此字段写入块、任务、应用日志或追踪记录。客户端仍能看到它提交的参数。响应的 `files` 包含文件块 ID 和文件名。使用前检查 `complete`。解压件被删除时，响应标出不完整和已知的缺件数。重新提供密码可补齐缺件，保留现有文件块。沿 `core.zip.member` 可回到原 ZIP。
+明文 ZIP 可省略 `password`。若工具提示需要密码，请在对话中请用户提供，然后填入 `password` 字段。若密码错误，请用户核对后再提交。密码字段仅供这次解压使用，脚本和摘要中应省略密码。InKCre 不把此字段写入块、任务、应用日志或追踪记录。客户端仍能看到它提交的参数。响应的 `files` 包含文件块 ID 和文件名。使用前检查 `complete`。解压件被删除时，响应标出不完整和已知的缺件数。重新提供密码可补齐缺件，保留现有文件块。沿 `core.zip.member` 可回到原 ZIP。
 
 支持存储或 Deflate 压缩的普通 ZIP、ZipCrypto 和 WinZip AES。每份 ZIP 最多 128 个成员，输入和单个文件上限均为 16 MiB，展开后合计上限为 32 MiB。文件名只用来显示。

@@ -125,7 +125,11 @@ class ExtensionQuery(pydantic.BaseModel):
 class ExtensionAction(ExtensionQuery):
   password: typing.Annotated[pydantic.SecretStr, pydantic.Field(max_length=1024)] | None = (
     pydantic.Field(
-      default=None, description="ZIP password. Keep it out of script and summary."
+      default=None,
+      description=(
+        "ZIP password provided by the user in the conversation. "
+        "Keep it out of script and summary."
+      ),
     )
   )
 
@@ -257,13 +261,27 @@ def _content_delivery(
   title = f"Block {read.block} {label}"
   if isinstance(value, bytes):
     uri = f"{prefix}/blob/root"
-    link = ResourceLink(name=title, uri=uri, size=len(value))
-    return {"resource": uri, "size": len(value)}, [link], uri
+    descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": len(value)}
+    if isinstance(read, BlockRead):
+      return descriptor, [], uri
+    return descriptor, [ResourceLink(name=title, uri=uri, size=len(value))], uri
 
   projected, resources = project_value(value, prefix=prefix)
   uri = f"{prefix}/text/root"
   text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
   size = len(text.encode())
+  if isinstance(read, BlockRead):
+    if size > INLINE_BUDGET:
+      if read.mode == "solved" and not isinstance(value, str):
+        files: dict[int, pydantic.JsonValue] = {}
+        compact, _ = project_value(value, prefix=prefix, limit_text=True, files=files)
+        if len(json.dumps(compact, ensure_ascii=False).encode()) <= INLINE_BUDGET:
+          return compact, [], uri
+        if files:
+          return {"resource": uri, "size": size, "files": list(files.values())}, [], uri
+      return {"resource": uri, "size": size}, [], uri
+    return projected, [], uri
+
   root: ContentBlock
   if size <= INLINE_BUDGET:
     mime = "text/plain" if isinstance(value, str) else "application/json"
@@ -321,6 +339,8 @@ async def _read_batch(reads: tuple[Read, ...]) -> CallToolResult:
       projected, content, uri = _content_delivery(value, read)
       if isinstance(read, BlockRead):
         ref.update(resolver=block.resolver, storage=block.storage, content=projected)
+        if (metadata := block.file_metadata) is not None:
+          ref["file_metadata"] = metadata.model_dump(mode="json")
       else:
         ref["result"] = projected
       return {**ref, "resource": uri}, content
@@ -822,7 +842,8 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="read_blocks",
       description=(
         "Read Blocks at one content layer: raw persisted content, hydrated actual "
-        "content, or Resolver-solved use-facing content."
+        "content, or Resolver-solved use-facing content. File bytes are referenced by "
+        "URI for explicit resources/read; solved reads can fetch missing attachments."
       ),
       annotations=materializing_annotations,
     )

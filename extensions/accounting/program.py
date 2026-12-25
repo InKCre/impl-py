@@ -360,7 +360,9 @@ async def create_personal_book(call: AccountingCall, args: NewPersonalBook):
   )
 
 
-@expose(bills.ImportBill, Data, "Validate and import one Core bill file", writes=True)
+@expose(
+  bills.ImportBill, Data, "Validate and import one bill file or attachment", writes=True
+)
 async def bill_import(call: AccountingCall, args: bills.ImportBill):
   return await bills.import_bill(call.graph, args)
 
@@ -417,9 +419,10 @@ Set `evidence` to the Block IDs of the source email, bill or file.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 
 For personal bills, find the attachment with query/read_blocks or use its Core file ID.
-For ZIP, use help("core") and pass the password in the action's password field.
+For ZIP, use help("core"). If a password is needed, ask the user to provide it in the
+conversation and pass it in the action's password field.
 Choose a CNY book with accounting_books or create one with accounting_create_personal_book.
-Call accounting_bill_import once per file using {"book": book, "file": file_id}.
+Call accounting_bill_import once per file using {"book": book, "file": block_id}.
 Use accounting_accounts and accounting_bill_map to map exact payment methods to accounts.
 Preview the range with rules (first match wins; source/kind/party_contains/title_contains),
 overrides (row ID to category account, highest priority), default_expense, default_income
