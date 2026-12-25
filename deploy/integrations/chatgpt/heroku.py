@@ -83,7 +83,7 @@ def peer_token(secret):
   ).decode()
 
 
-def pending_extensions(base, secret):
+def extension_status(base, secret):
   request = urllib.request.Request(
     base.rstrip("/") + "/extension-management/v2",
     data=b'{"action":"status"}',
@@ -92,9 +92,19 @@ def pending_extensions(base, secret):
       "Content-Type": "application/json",
     },
   )
-  with urllib.request.urlopen(request, timeout=15) as response:
-    status = json.load(response)
-  return [
+  ready = True
+  try:
+    with urllib.request.urlopen(request, timeout=15) as response:
+      status = json.load(response)
+  except urllib.error.HTTPError as error:
+    if error.code != 503:
+      raise
+    ready = False
+    with error:
+      status = json.load(error)
+    if "extensions" not in status:
+      return ready, None
+  return ready, [
     f"{row['name']}@{row['version']}"
     for row in status["extensions"]
     if row["enabled"]
@@ -148,11 +158,15 @@ def main():
   base = api(args.app, "")["web_url"]
   deadline = time.monotonic() + VERIFY_SECONDS
   pending = None
+  runtime_ready = False
   while time.monotonic() < deadline:
     try:
       dynos = [d for d in api(args.app, "/dynos") if d["type"] == "web"]
-      if len(dynos) != 1:
+      if len(dynos) > 1:
         raise SystemExit("This integration expects one web dyno")
+      if not dynos:
+        time.sleep(3)
+        continue
       dyno = dynos[0]
       if args.release is not None and dyno["release"]["version"] != args.release:
         time.sleep(3)
@@ -160,8 +174,15 @@ def main():
       if "inkcre-chatgpt/launcher.py" not in dyno["command"]:
         raise SystemExit("The web dyno is not running the ChatGPT composition")
       if dyno["state"] == "up":
-        pending = pending_extensions(base, secret)
-        if not pending and sink_ready(base, config) and tunnel_ready(args.app, dyno):
+        runtime_ready, current = extension_status(base, secret)
+        if current is not None:
+          pending = current
+        if (
+          runtime_ready
+          and current == []
+          and sink_ready(base, config)
+          and tunnel_ready(args.app, dyno)
+        ):
           print(
             f"ChatGPT integration and enabled Extensions ready: {args.app}, "
             f"release v{dyno['release']['version']}, "
@@ -180,6 +201,8 @@ def main():
     raise SystemExit("Enabled Extensions still pending: " + ", ".join(pending))
   if pending is None:
     raise SystemExit("Could not read enabled Extension status on the expected web release")
+  if not runtime_ready:
+    raise SystemExit("Core runtime did not become ready on the expected web release")
   raise SystemExit("Enabled Extensions verified, but ChatGPT integration was not verified")
 
 

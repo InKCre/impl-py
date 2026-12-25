@@ -9,6 +9,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import EllipsisType
 import typing
 
@@ -45,6 +46,7 @@ from .distribution import (
   DistributionConsumer,
   DistributionModules,
   PipDistributionConsumer,
+  apply_startup_wheels,
 )
 from .config import resolve_extension_registry_origin
 from .errors import (
@@ -90,6 +92,7 @@ from .state import (
 
 LOGGER = get_logger().getChild(__name__)
 EXTENSION_MANAGEMENT_CAPABILITY = "core.extension.management.v2"
+_STARTUP_DOWNLOAD_CONCURRENCY = 4
 
 
 # Only audited decoder hooks can run without activating their distribution.
@@ -314,6 +317,8 @@ class ExtensionHost:
     self,
     peer_id: PeerRef,
     extension: str | None = None,
+    *,
+    startup: bool = False,
   ) -> ExtensionPeerStatus:
     if extension is None:
       shared = await self.store.list()
@@ -344,7 +349,7 @@ class ExtensionHost:
       else:
         distribution, version, repository = selected.identity
         schema, enabled = selected.config_schema, selected.enabled
-        if distribution == "python" and not restart_required:
+        if distribution == "python" and not restart_required and not startup:
           try:
             different = loaded not in (None, selected.artifact)
             restart_required = different or await self._discover(selected) is None
@@ -553,14 +558,14 @@ class ExtensionHost:
   def _assert_environment_packages_preserved(
     cls,
     before: dict[str, str],
-    allowed_project: str,
+    *allowed_projects: str,
   ) -> None:
     after = cls._environment_package_versions()
-    allowed = canonicalize_name(allowed_project)
+    allowed = {canonicalize_name(project) for project in allowed_projects}
     changed = sorted(
       name
       for name, version in before.items()
-      if name != allowed and after.get(name) != version
+      if name not in allowed and after.get(name) != version
     )
     if changed:
       raise ExtensionCompatibilityError(
@@ -718,43 +723,97 @@ class ExtensionHost:
 
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
       wheel_dir = Path(directory)
-      plan: list[tuple[ExtensionParticipation, Installed | Staged]] = []
-      for index, selection in enumerate(selections):
-        await self._require_enabled(selection)
+      slots = asyncio.Semaphore(_STARTUP_DOWNLOAD_CONCURRENCY)
+
+      async def prepare(
+        index: int, selection: ExtensionParticipation
+      ) -> Installed | Staged | None:
         selection_wheel_dir = wheel_dir / str(index)
         selection_wheel_dir.mkdir()
-        try:
-          prepared = await self._prepare_python(
-            selection,
-            selection_wheel_dir,
-            restore=True,
-            registry=registry,
-          )
-        except (ExtensionAcquisitionError, ExtensionRegistryError) as error:
-          LOGGER.warning(
-            "Could not prepare enabled Extension %s@%s: %s",
-            selection.name,
-            selection.version,
-            error,
-          )
-          continue
-        plan.append((selection, prepared))
+        async with slots:
+          try:
+            return await self._prepare_python(
+              selection, selection_wheel_dir, restore=True, registry=registry
+            )
+          except (ExtensionAcquisitionError, ExtensionRegistryError) as error:
+            LOGGER.warning(
+              "Could not prepare enabled Extension %s@%s: %s",
+              selection.name,
+              selection.version,
+              error,
+            )
+            return None
 
-      applied = False
-      for selection, prepared in plan:
-        if isinstance(prepared, Installed):
+      started = time.monotonic()
+      prepared = await asyncio.gather(
+        *(prepare(index, selection) for index, selection in enumerate(selections)),
+        return_exceptions=True,
+      )
+      for result in prepared:
+        if isinstance(result, BaseException):
+          raise result
+      staged = tuple(result for result in prepared if isinstance(result, Staged))
+      LOGGER.info(
+        "Prepared %d missing Extension distributions out of %d enabled in %.2fs",
+        len(staged),
+        len(selections),
+        time.monotonic() - started,
+      )
+      await self._require_startup_selections(peer_id, selections)
+      if not staged:
+        return False
+
+      started = time.monotonic()
+      if self.distribution_consumer is None:
+        await asyncio.to_thread(self._apply_startup_batch, staged, wheel_dir)
+      else:
+        for selection, result in zip(selections, prepared, strict=True):
+          if isinstance(result, Staged):
+            await self._require_enabled(selection)
+            await asyncio.to_thread(self._apply, result)
+            await self._require_enabled(selection)
+      await self._require_startup_selections(peer_id, selections)
+
+      for selection, result in zip(selections, prepared, strict=True):
+        if not isinstance(result, (Installed, Staged)):
           continue
-        await self._require_enabled(selection)
-        await asyncio.to_thread(self._apply, prepared)
-        applied = True
-        await self._require_enabled(selection)
+        acquired = await self._discover(selection)
+        if acquired is None:
+          raise ExtensionAcquisitionError(
+            f"{selection.name}@{selection.version} is missing after startup installation"
+          )
+        self._validate_installed_association(acquired, result.association)
         LOGGER.info(
-          "Restored enabled Extension distribution %s@%s before process startup",
+          "Verified restored Extension distribution %s@%s",
           selection.name,
           selection.version,
         )
+      LOGGER.info(
+        "Applied %d Extension distributions in %.2fs",
+        len(staged),
+        time.monotonic() - started,
+      )
+    return True
 
-    # A later pip invocation can invalidate an earlier selection.
+  def _apply_startup_batch(self, staged: tuple[Staged, ...], directory: Path) -> None:
+    projects = tuple(canonicalize_name(item.association.project) for item in staged)
+    before = self._environment_package_versions()
+    constraints = directory / "startup-constraints.txt"
+    constraints.write_text(
+      "".join(
+        f"{name}=={version}\n"
+        for name, version in sorted(before.items())
+        if name not in projects
+      ),
+      encoding="utf-8",
+    )
+    apply_startup_wheels(tuple(item.wheel for item in staged), constraints)
+    importlib.invalidate_caches()
+    self._assert_environment_packages_preserved(before, *projects)
+
+  async def _require_startup_selections(
+    self, peer_id: PeerRef, selections: tuple[ExtensionParticipation, ...]
+  ) -> None:
     current = await self.store.list_participations(peer_id)
     if {p.name: p.identity for p in current if p.enabled} != {
       p.name: p.identity for p in selections
@@ -762,10 +821,6 @@ class ExtensionHost:
       raise ExtensionStateConflictError(
         "Peer selections changed during startup restoration"
       )
-    if applied:
-      for selection, _ in plan:
-        await self._prepare_python(selection, None, restore=True, registry=registry)
-    return applied
 
   async def _require_enabled(
     self, selection: ExtensionParticipation

@@ -1,6 +1,7 @@
 import typing
 
 import fastapi
+from fastapi.responses import JSONResponse
 import pydantic
 
 from app.business.extension import (
@@ -192,8 +193,21 @@ async def disable_extension(
   )
 
 
-@ROUTER.post("/extension-management/v2", include_in_schema=False)
-async def manage_extension_v2(body: ExtensionManagementCommand) -> ExtensionPeerStatus:
+@ROUTER.post(
+  "/extension-management/v2", include_in_schema=False, response_model=ExtensionPeerStatus
+)
+async def manage_extension_v2(
+  request: fastapi.Request, body: ExtensionManagementCommand
+) -> ExtensionPeerStatus | JSONResponse:
+  startup = getattr(request.state, "extension_startup", None)
+  if startup is not None:
+    content: dict[str, typing.Any] = {"detail": "Peer runtime is not ready"}
+    if isinstance(body, ExtensionStatusCommand):
+      status = await EXTENSION_HOST.status(
+        PeerManager.get_current_peer_ref(), body.extension, startup=True
+      )
+      content.update(status.model_dump(mode="json"), runtime=startup)
+    return JSONResponse(status_code=503, headers={"Retry-After": "3"}, content=content)
   try:
     return await EXTENSION_HOST.manage_local(body)
   except ExtensionHostError as error:

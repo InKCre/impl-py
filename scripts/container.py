@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from pathlib import Path
 import socket
@@ -30,6 +31,10 @@ def _provision_extensions() -> int:
   from app.business.extension.main import EXTENSION_HOST
   from app.core import CORE
   from app.runtime import ENVIRONMENT_UNCHANGED
+  from inkcre_core.libs.obsrv.main import get_logger
+
+  logging.basicConfig()
+  get_logger().setLevel(logging.INFO)
 
   async def provision() -> bool:
     with CORE.bind():

@@ -341,6 +341,16 @@ async def peer_execution_gate(request: fastapi.Request, call_next):
   if path in _HEALTH_PATHS:
     return await call_next(request)
   if not RUNTIME_STATUS.ready:
+    database = getattr(request.app.state, "database_readiness", None)
+    if (
+      path == extension_peer_inbound.path
+      and request.method == extension_peer_inbound.method
+      and database is not None
+      and database.ready
+      and RUNTIME_STATUS.phase in {RuntimePhase.STARTING, RuntimePhase.FAILED}
+    ):
+      request.state.extension_startup = RUNTIME_STATUS.as_dict()
+      return await call_next(request)
     return JSONResponse(
       status_code=503,
       content={"detail": "Peer runtime is not ready"},

@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import threading
 from types import SimpleNamespace
 import typing
 import uuid
@@ -415,6 +416,8 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
     }
   )
   consumer = DistributionConsumer()
+  downloads = threading.Barrier(2, timeout=5)
+  consumer.on_download = lambda _release: downloads.wait()
   host = ExtensionHost(
     store=typing.cast(ExtensionStore, SelectionStore(mail, rss)),
     release_client=typing.cast(typing.Any, resolver),
@@ -428,12 +431,60 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
 
   async_runner.run(host.provision_enabled_distributions())
 
-  assert consumer.downloads == [
+  assert sorted(consumer.downloads) == [
     ("inkcre/mail", "0.3.3"),
     ("inkcre/rss", "0.2.2"),
   ]
   assert len(set(consumer.download_dirs)) == 2
-  assert consumer.applications == consumer.downloads
+  assert consumer.applications == sorted(consumer.downloads)
+
+
+def test_default_startup_applies_all_staged_wheels_with_existing_packages_pinned(
+  async_runner, monkeypatch
+) -> None:
+  selections = (
+    participation("inkcre/mail", "0.3.3", enabled=True),
+    participation("inkcre/rss", "0.2.2", enabled=True),
+  )
+  resolver = ReleaseReader(
+    {(pin.name, pin.version): release(pin.name, pin.version) for pin in selections}
+  )
+  consumer = DistributionConsumer()
+  host = ExtensionHost(
+    store=typing.cast(ExtensionStore, SelectionStore(*selections)),
+    release_client=typing.cast(typing.Any, resolver),
+  )
+
+  async def registry():
+    return resolver, consumer
+
+  monkeypatch.setattr(host, "_operation_consumers", registry)
+  monkeypatch.setattr(
+    extension_main.AcquiredDistribution,
+    "discover",
+    lambda name, version, _host: consumer.installed.get((name, version)),
+  )
+  monkeypatch.setattr(
+    ExtensionHost,
+    "_environment_package_versions",
+    staticmethod(lambda: {"requests": "2.34.0", "inkcre-ext-mail": "0.3.2"}),
+  )
+  calls = []
+
+  def install(wheels, constraints):
+    calls.append(tuple(path.name for path in wheels))
+    assert constraints.read_text() == "requests==2.34.0\n"
+    for pin in selections:
+      consumer.installed[pin.name, pin.version] = acquired_distribution(
+        resolver.releases[pin.name, pin.version]
+      )
+
+  monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
+  assert async_runner.run(host.provision_enabled_distributions()) is True
+  assert calls == [("mail-0.3.3.whl", "rss-0.2.2.whl")]
+  assert consumer.applications == []
+  assert async_runner.run(host.provision_enabled_distributions()) is False
+  assert len(calls) == 1
 
 
 def test_container_web_hands_listening_socket_to_runner_with_preparation_enabled(
