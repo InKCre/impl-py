@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import datetime
 from typing import Any
 
-from psycopg import sql
+from psycopg import Connection, sql
 
 from .connection import database_connection
 from .constants import (
@@ -78,30 +78,42 @@ class ContractReadiness:
     }
 
 
-def _role_component(cursor) -> dict[str, Any]:
+def _role_component(connection: Connection) -> dict[str, Any]:
   expected = {
     AUTHENTICATED_ROLE: (False, False),
     ANONYMOUS_ROLE: (False, False),
     AUTHENTICATOR_ROLE: (True, False),
     CORE_RUNTIME_ROLE: (True, True),
   }
-  cursor.execute(
-    """
-    SELECT
-      rolname,
-      rolcanlogin,
-      rolinherit,
-      rolsuper,
-      rolcreatedb,
-      rolcreaterole,
-      rolreplication,
-      rolbypassrls
-    FROM pg_roles
-    WHERE rolname = ANY(%s)
-    """,
-    (list(expected),),
-  )
-  actual = {row[0]: row[1:] for row in cursor.fetchall()}
+  with connection.pipeline():
+    roles = connection.execute(
+      """
+      SELECT
+        rolname,
+        rolcanlogin,
+        rolinherit,
+        rolsuper,
+        rolcreatedb,
+        rolcreaterole,
+        rolreplication,
+        rolbypassrls
+      FROM pg_roles
+      WHERE rolname = ANY(%s)
+      """,
+      (list(expected),),
+    )
+    parents_by_role = connection.execute(
+      """
+      SELECT member.rolname, array_agg(parent.rolname ORDER BY parent.rolname)
+      FROM pg_auth_members AS membership
+      JOIN pg_roles AS parent ON parent.oid = membership.roleid
+      JOIN pg_roles AS member ON member.oid = membership.member
+      WHERE member.rolname = ANY(%s)
+      GROUP BY member.rolname
+      """,
+      (list(expected),),
+    )
+  actual = {row[0]: row[1:] for row in roles.fetchall()}
   problems: list[str] = []
   for role_name, (login, inherit) in expected.items():
     attributes = actual.get(role_name)
@@ -111,18 +123,7 @@ def _role_component(cursor) -> dict[str, Any]:
     if attributes != (login, inherit, False, False, False, False, False):
       problems.append(f"attributes:{role_name}")
 
-  cursor.execute(
-    """
-    SELECT member.rolname, array_agg(parent.rolname ORDER BY parent.rolname)
-    FROM pg_auth_members AS membership
-    JOIN pg_roles AS parent ON parent.oid = membership.roleid
-    JOIN pg_roles AS member ON member.oid = membership.member
-    WHERE member.rolname = ANY(%s)
-    GROUP BY member.rolname
-    """,
-    (list(expected),),
-  )
-  memberships = {role: tuple(parents) for role, parents in cursor.fetchall()}
+  memberships = {role: tuple(parents) for role, parents in parents_by_role.fetchall()}
   required_memberships = {
     AUTHENTICATED_ROLE: (),
     ANONYMOUS_ROLE: (),
@@ -146,10 +147,10 @@ def _acl_rows(cursor) -> dict[tuple[str, str], set[str]]:
   return rows
 
 
-def _relation_acl_rows(
-  cursor, relation_kind: str, schema: str = PROTOCOL_SCHEMA
-) -> dict[tuple[str, str], set[str]]:
-  cursor.execute(
+def _query_relation_acl(
+  connection: Connection, relation_kind: str, schema: str = PROTOCOL_SCHEMA
+):
+  return connection.execute(
     """
     SELECT
       class.relname,
@@ -175,11 +176,10 @@ def _relation_acl_rows(
     """,
     (schema, relation_kind),
   )
-  return _acl_rows(cursor)
 
 
-def _function_acl_rows(cursor, schema_name: str) -> dict[tuple[str, str], set[str]]:
-  cursor.execute(
+def _query_function_acl(connection: Connection, schema_name: str):
+  return connection.execute(
     """
     SELECT
       procedure.proname,
@@ -198,11 +198,10 @@ def _function_acl_rows(cursor, schema_name: str) -> dict[tuple[str, str], set[st
     """,
     (schema_name,),
   )
-  return _acl_rows(cursor)
 
 
-def _extension_update_column_acl(cursor, role: str) -> set[str]:
-  cursor.execute(
+def _query_extension_update_columns(connection: Connection, role: str):
+  return connection.execute(
     """
     SELECT column_name
     FROM information_schema.column_privileges
@@ -213,11 +212,10 @@ def _extension_update_column_acl(cursor, role: str) -> set[str]:
     """,
     (PROTOCOL_SCHEMA, role),
   )
-  return {row[0] for row in cursor.fetchall()}
 
 
-def _default_acl_rows(cursor, owner_role: str) -> dict[tuple[str, str], set[str]]:
-  cursor.execute(
+def _query_default_acl(connection: Connection, owner_role: str):
+  return connection.execute(
     """
     SELECT
       defaults.defaclobjtype::text,
@@ -236,23 +234,100 @@ def _default_acl_rows(cursor, owner_role: str) -> dict[tuple[str, str], set[str]
     """,
     (owner_role, PROTOCOL_SCHEMA),
   )
-  return _acl_rows(cursor)
 
 
-def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
+def _privilege_component(connection: Connection, owner_role: str) -> dict[str, Any]:
+  # Queue independent catalog reads before waiting for their results.
+  with connection.pipeline():
+    table_rows = connection.execute(
+      """
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = %s
+        AND table_type = 'BASE TABLE'
+      ORDER BY table_name
+      """,
+      (PROTOCOL_SCHEMA,),
+    )
+    sequence_rows = connection.execute(
+      """
+      SELECT class.relname
+      FROM pg_class AS class
+      JOIN pg_namespace AS namespace ON namespace.oid = class.relnamespace
+      WHERE namespace.nspname = %s
+        AND class.relkind = 'S'
+      ORDER BY class.relname
+      """,
+      (PROTOCOL_SCHEMA,),
+    )
+    function_rows = connection.execute(
+      """
+      SELECT
+        procedure.proname,
+        procedure.proargnames,
+        ARRAY(
+          SELECT format_type(argument.type_oid, NULL)
+          FROM unnest(procedure.proargtypes::oid[]) WITH ORDINALITY
+            AS argument(type_oid, position)
+          ORDER BY argument.position
+        ),
+        format_type(procedure.prorettype, NULL),
+        procedure.proretset,
+        procedure.provolatile
+      FROM pg_proc AS procedure
+      JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace
+      WHERE namespace.nspname = %s
+      ORDER BY procedure.proname
+      """,
+      (PROTOCOL_SCHEMA,),
+    )
+    extension_authority = connection.execute(
+      """
+      SELECT
+        procedure.prosecdef,
+        procedure.proconfig = ARRAY['search_path=pg_catalog']::text[]
+      FROM pg_proc AS procedure
+      WHERE procedure.oid =
+        to_regprocedure('inkcre_internal.enforce_extension_state_authority()')
+      """
+    )
+    schema_privileges = connection.execute(
+      """
+      SELECT
+        has_schema_privilege(%s, %s, 'USAGE'),
+        has_schema_privilege(%s, %s, 'USAGE'),
+        has_schema_privilege(%s, %s, 'USAGE'),
+        has_schema_privilege(%s, %s, 'USAGE'),
+        has_table_privilege(%s, %s, 'SELECT'),
+        has_table_privilege(%s, 'public.alembic_version', 'SELECT')
+      """,
+      (
+        AUTHENTICATED_ROLE,
+        PROTOCOL_SCHEMA,
+        ANONYMOUS_ROLE,
+        PROTOCOL_SCHEMA,
+        AUTHENTICATOR_ROLE,
+        PROTOCOL_SCHEMA,
+        AUTHENTICATED_ROLE,
+        INTERNAL_SCHEMA,
+        AUTHENTICATED_ROLE,
+        f"{INTERNAL_SCHEMA}.contract_state",
+        AUTHENTICATED_ROLE,
+      ),
+    )
+
+    table_acl_rows = _query_relation_acl(connection, "r")
+    authenticated_columns = _query_extension_update_columns(connection, AUTHENTICATED_ROLE)
+    runtime_columns = _query_extension_update_columns(connection, CORE_RUNTIME_ROLE)
+    sequence_acl_rows = _query_relation_acl(connection, "S")
+    protocol_function_acl_rows = _query_function_acl(connection, PROTOCOL_SCHEMA)
+    internal_function_acl_rows = _query_function_acl(connection, INTERNAL_SCHEMA)
+    internal_table_acl_rows = _query_relation_acl(connection, "r", INTERNAL_SCHEMA)
+    default_acl_rows = _query_default_acl(connection, owner_role)
+
   problems: list[str] = []
 
-  cursor.execute(
-    """
-    SELECT table_name
-    FROM information_schema.tables
-    WHERE table_schema = %s
-      AND table_type = 'BASE TABLE'
-    ORDER BY table_name
-    """,
-    (PROTOCOL_SCHEMA,),
-  )
-  tables = tuple(row[0] for row in cursor.fetchall())
+  tables = tuple(row[0] for row in table_rows.fetchall())
   if tables != tuple(sorted(APPLICATION_TABLES)):
     problems.append("protocol_tables")
 
@@ -265,59 +340,24 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
       if grants.get((name, denied)):
         problems.append(f"{kind}_acl:{name}:{denied}")
 
-  table_acls = _relation_acl_rows(cursor, "r")
+  table_acls = _acl_rows(table_acl_rows)
   for table_name in APPLICATION_TABLES:
     expected_privileges = (
       EXTENSIONS_TABLE_PRIVILEGES if table_name == "extensions" else TABLE_PRIVILEGES
     )
     check_acl("table", table_acls, table_name, expected_privileges)
-  if _extension_update_column_acl(cursor, AUTHENTICATED_ROLE) != EXTENSIONS_UPDATE_COLUMNS:
+  if {row[0] for row in authenticated_columns.fetchall()} != EXTENSIONS_UPDATE_COLUMNS:
     problems.append("column_acl:extensions:update")
-  if (
-    _extension_update_column_acl(cursor, CORE_RUNTIME_ROLE)
-    != CORE_EXTENSIONS_UPDATE_COLUMNS
-  ):
+  if {row[0] for row in runtime_columns.fetchall()} != CORE_EXTENSIONS_UPDATE_COLUMNS:
     problems.append("column_acl:extensions:core_runtime_update")
 
-  sequence_acls = _relation_acl_rows(cursor, "S")
-  cursor.execute(
-    """
-    SELECT class.relname
-    FROM pg_class AS class
-    JOIN pg_namespace AS namespace ON namespace.oid = class.relnamespace
-    WHERE namespace.nspname = %s
-      AND class.relkind = 'S'
-    ORDER BY class.relname
-    """,
-    (PROTOCOL_SCHEMA,),
-  )
-  sequence_names = [row[0] for row in cursor.fetchall()]
+  sequence_acls = _acl_rows(sequence_acl_rows)
+  sequence_names = [row[0] for row in sequence_rows.fetchall()]
   for sequence_name in sequence_names:
     check_acl("sequence", sequence_acls, sequence_name, SEQUENCE_PRIVILEGES)
 
-  protocol_functions = _function_acl_rows(cursor, PROTOCOL_SCHEMA)
-  cursor.execute(
-    """
-    SELECT
-      procedure.proname,
-      procedure.proargnames,
-      ARRAY(
-        SELECT format_type(argument.type_oid, NULL)
-        FROM unnest(procedure.proargtypes::oid[]) WITH ORDINALITY
-          AS argument(type_oid, position)
-        ORDER BY argument.position
-      ),
-      format_type(procedure.prorettype, NULL),
-      procedure.proretset,
-      procedure.provolatile
-    FROM pg_proc AS procedure
-    JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace
-    WHERE namespace.nspname = %s
-    ORDER BY procedure.proname
-    """,
-    (PROTOCOL_SCHEMA,),
-  )
-  protocol_function_rows = cursor.fetchall()
+  protocol_functions = _acl_rows(protocol_function_acl_rows)
+  protocol_function_rows = function_rows.fetchall()
   protocol_function_names = [row[0] for row in protocol_function_rows]
   expected_function_signatures = protocol_database_function_signatures()
   actual_function_signatures = {
@@ -344,24 +384,14 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   for function_name in protocol_function_names:
     check_acl("function", protocol_functions, function_name, {"EXECUTE"})
 
-  cursor.execute(
-    """
-    SELECT
-      procedure.prosecdef,
-      procedure.proconfig = ARRAY['search_path=pg_catalog']::text[]
-    FROM pg_proc AS procedure
-    WHERE procedure.oid =
-      to_regprocedure('inkcre_internal.enforce_extension_state_authority()')
-    """
-  )
-  if cursor.fetchone() != (False, True):
+  if extension_authority.fetchone() != (False, True):
     problems.append("extension_state_authority_signature")
 
-  internal_functions = _function_acl_rows(cursor, INTERNAL_SCHEMA)
+  internal_functions = _acl_rows(internal_function_acl_rows)
   for function_name in ("check_jwt", "update_updated_at_column", "memo_v1_key"):
     check_acl("internal_function", internal_functions, function_name, {"EXECUTE"})
 
-  internal_tables = _relation_acl_rows(cursor, "r", INTERNAL_SCHEMA)
+  internal_tables = _acl_rows(internal_table_acl_rows)
   history_table = "publication_snapshots"
   if internal_tables.get((history_table, CORE_RUNTIME_ROLE)) != {
     "SELECT",
@@ -374,30 +404,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
     if internal_tables.get((history_table, denied)):
       problems.append(f"internal_table_acl:{history_table}:{denied}")
 
-  cursor.execute(
-    """
-    SELECT
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_table_privilege(%s, %s, 'SELECT'),
-      has_table_privilege(%s, 'public.alembic_version', 'SELECT')
-    """,
-    (
-      AUTHENTICATED_ROLE,
-      PROTOCOL_SCHEMA,
-      ANONYMOUS_ROLE,
-      PROTOCOL_SCHEMA,
-      AUTHENTICATOR_ROLE,
-      PROTOCOL_SCHEMA,
-      AUTHENTICATED_ROLE,
-      INTERNAL_SCHEMA,
-      AUTHENTICATED_ROLE,
-      f"{INTERNAL_SCHEMA}.contract_state",
-      AUTHENTICATED_ROLE,
-    ),
-  )
+  (schema_privilege_row,) = schema_privileges.fetchall()
   (
     authenticated_usage,
     anonymous_usage,
@@ -405,7 +412,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
     internal_usage,
     internal_table_read,
     lineage_table_read,
-  ) = cursor.fetchone()
+  ) = schema_privilege_row
   if (
     not authenticated_usage
     or anonymous_usage
@@ -416,7 +423,7 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   ):
     problems.append("schema_acl")
 
-  defaults = _default_acl_rows(cursor, owner_role)
+  defaults = _acl_rows(default_acl_rows)
   for object_type, required in (
     ("r", TABLE_PRIVILEGES),
     ("S", SEQUENCE_PRIVILEGES),
@@ -430,45 +437,50 @@ def _privilege_component(cursor, owner_role: str) -> dict[str, Any]:
   }
 
 
-def _catalog_component(cursor) -> dict[str, Any]:
+def _catalog_component(connection: Connection) -> dict[str, Any]:
+  expected_rows = {
+    "storage_types": (
+      ("description", "config_schema", "writable"),
+      {
+        kind.id: (kind.description, kind.config_schema, kind.writable)
+        for kind in BUILTIN_STORAGE_TYPES
+      },
+    ),
+    "job_types": (
+      ("description", "parameters_schema", "default_timeout_seconds"),
+      {
+        job.id: (job.description, job.parameters_schema, job.default_timeout_seconds)
+        for job in BUILTIN_JOB_TYPES
+      },
+    ),
+    "storages": (
+      ("type", "nickname", "config"),
+      {
+        storage.id: (storage.type, storage.nickname, storage.config)
+        for storage in BUILTIN_STORAGES
+      },
+    ),
+  }
+  with connection.pipeline():
+    results = {
+      table: connection.execute(
+        sql.SQL("SELECT id, {} FROM {}.{} WHERE id = ANY(%s)").format(
+          sql.SQL(", ").join(map(sql.Identifier, columns)),
+          sql.Identifier(PROTOCOL_SCHEMA),
+          sql.Identifier(table),
+        ),
+        (list(rows),),
+      )
+      for table, (columns, rows) in expected_rows.items()
+    }
+
   problems: list[str] = []
-
-  def check(table: str, identity: str | int, **expected: object) -> None:
-    columns = sql.SQL(", ").join(sql.Identifier(key) for key in expected)
-    cursor.execute(
-      sql.SQL("SELECT {} FROM {}.{} WHERE id = %s").format(
-        columns, sql.Identifier(PROTOCOL_SCHEMA), sql.Identifier(table)
-      ),
-      (identity,),
-    )
-    if cursor.fetchone() != tuple(expected.values()):
-      label = "storage" if table == "storages" else table
-      problems.append(f"{label}:{identity}")
-
-  for kind in BUILTIN_STORAGE_TYPES:
-    check(
-      "storage_types",
-      kind.id,
-      description=kind.description,
-      config_schema=kind.config_schema,
-      writable=kind.writable,
-    )
-  for job in BUILTIN_JOB_TYPES:
-    check(
-      "job_types",
-      job.id,
-      description=job.description,
-      parameters_schema=job.parameters_schema,
-      default_timeout_seconds=job.default_timeout_seconds,
-    )
-  for storage in BUILTIN_STORAGES:
-    check(
-      "storages",
-      storage.id,
-      type=storage.type,
-      nickname=storage.nickname,
-      config=storage.config,
-    )
+  for table, (_, rows) in expected_rows.items():
+    actual = {row[0]: row[1:] for row in results[table].fetchall()}
+    label = "storage" if table == "storages" else table
+    for identity, expected in rows.items():
+      if actual.get(identity) != expected:
+        problems.append(f"{label}:{identity}")
 
   return {
     "status": "ok" if not problems else "error",
@@ -559,9 +571,9 @@ def check_database_contract(
           "status": "ok" if database_ok else "error",
           "environment": environment,
         }
-        components["roles"] = _role_component(cursor)
-        components["privileges"] = _privilege_component(cursor, owner_role)
-        components["catalog"] = _catalog_component(cursor)
+        components["roles"] = _role_component(connection)
+        components["privileges"] = _privilege_component(connection, owner_role)
+        components["catalog"] = _catalog_component(connection)
         components["seed"] = _seed_component(cursor, profile)
   except Exception:
     components["database"] = {
