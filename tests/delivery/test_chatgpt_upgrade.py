@@ -121,9 +121,11 @@ elif tool == "pdm":
     assert "SET TRANSACTION READ ONLY" in args[3]
     assert "CORE_RUNTIME_ROLE" in args[3]
     assert "runtime-secret" in owner and "owner-secret" not in owner
+    assert "PGOPTIONS" not in os.environ, "Neon's pooler rejects startup options"
     event, value = "runtime-login", "wrong role" if case == "runtime-role" else "ok"
   else:
     assert "owner-secret" in owner
+    assert "statement_timeout" in os.environ["PGOPTIONS"]
     if args[2] == "-c":
       event, value = "jobs", "active" if case == "busy" else "idle"
     elif args[-1] == "reconcile-builtins":
@@ -148,6 +150,9 @@ else:
 with (state / "events").open("a") as log:
   print(event, file=log)
 print(value)
+if case == "push-once" and event == "push" and not (state / "push-failed").exists():
+  (state / "push-failed").touch()
+  sys.exit("network failure")
 if event == case:
   sys.exit("CLI failure with owner-secret and runtime-secret")
 if event == "ready" and json.loads(value)["status"] == "error":
@@ -303,6 +308,24 @@ def test_fails_closed_without_leaking_cli_data(  # noqa: PLR0913
   else:
     assert "Heroku: unchanged" in out
     assert "container:release" not in events(tmp)
+
+
+def test_push_resumes_after_a_network_failure(fake_services, monkeypatch):
+  tmp = fake_services
+  monkeypatch.setenv("FAKE_CASE", "push-once")
+  assert run_upgrade(tmp) == 0
+  assert events(tmp).count("push") == 2
+  assert events(tmp).count("build") == 1
+
+
+def test_command_errors_are_kept_in_an_owner_only_file(fake_services, monkeypatch, capsys):
+  tmp = fake_services
+  monkeypatch.setenv("FAKE_CASE", "runtime-login")
+  assert run_upgrade(tmp) == 1
+  log = tmp / "receipts" / "example-app.log"
+  assert str(log) in capsys.readouterr().err
+  assert "CLI failure" in log.read_text()
+  assert log.stat().st_mode & 0o777 == 0o600
 
 
 def test_catalog_repair_is_explicit_and_rechecked(fake_services, monkeypatch, capsys):

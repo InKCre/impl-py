@@ -19,7 +19,7 @@ python3.12 -m deploy.integrations.chatgpt.upgrade 0.30.0 \
 
 用实际的 stable 版本替换示例版本。计划模式也可写作 `--dry-run`，仅打印顺序。
 正式运行取出镜像 OCI revision 对应的 Git 提交，使用该提交的 Docker 构建目录和冻结的
-PDM 依赖。构建及推送可能耗时数分钟。若已用本命令或 `build.sh` 推送由同一 Core 摘要
+PDM 依赖。构建及推送可能耗时数分钟，推送因网络中断失败时会自动续传两次。若已用本命令或 `build.sh` 推送由同一 Core 摘要
 构建的组合镜像，可用 `--skip-push`。用 `build.sh` 单独构建时，Core 输入需写作
 `ghcr.io/inkcre/impl-py@sha256:…`。命令会从 registry 读回并检查组合镜像和启动命令。
 
@@ -34,7 +34,8 @@ Heroku 有待处理 release 时会等待。新的升级和回滚以仍生效的�
 
 运行会逐步报告已完成阶段、registry、目录和 Heroku 发布状态。发布结果写至
 `${XDG_STATE_HOME:-~/.local/state}/inkcre/chatgpt-upgrade/<heroku-app>.json`，目录可通过
-`--state-dir` 指定。同一次升级在 Heroku 已确认切换后重跑时，只重做验证，stable 后续更新
+`--state-dir` 指定。外部命令失败时，其错误输出追加到同目录仅本人可读的
+`<heroku-app>.log`，可能含凭据，勿外传。同一次升级在 Heroku 已确认切换后重跑时，只重做验证，stable 后续更新
 也可补验。已确认失败的 release 可重跑升级。若 Heroku
 发布结果未知，先用 `heroku releases --app <heroku-app>` 和 dyno 状态核对。确认旧版本仍在线且
 没有待处理发布后，再将该次状态文件移走，保留恢复分支并重跑。若新版本已切换，可对
