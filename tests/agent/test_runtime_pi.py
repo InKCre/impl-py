@@ -84,56 +84,25 @@ def _user(text: str) -> UserMessage:
 async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
   lines = [f"line-{i:04d} " + "x" * 90 for i in range(250)]
   payload = {"results": [{"result": "\n".join(lines) + "\nTAIL-MARKER"}]}
-  pages: list[str] = []
-  offset = 0
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal offset
-    last = messages[-1]
-    available = {tool.id for tool in tools}
-    if isinstance(last, UserMessage):
-      assert READ_TOOL_OUTPUT_TOOL not in available
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(id="long", tool="document", arguments={}),
-          ToolCall(id="short", tool="status", arguments={}),
-          ToolCall(id="raw", tool="raw", arguments={}),
-        )
-      )
-
-    assert READ_TOOL_OUTPUT_TOOL in available
-    assert isinstance(last, ToolResultMessage)
-    first, *other = last.results
-    page = first.content
-    assert isinstance(page, dict) and isinstance(page["content"], str)
-    if not pages:
-      short, raw = other
-      assert short.content == {"ok": True}
-      assert raw.content == "Z" * 10_000
-      assert page["truncated"] and page["has_more"] and "mode" not in page
-      assert page["returned_chars"] == len(page["content"])
-      assert "line-0000" in page["content"] and "line-0030" in page["content"]
-      assert "TAIL-MARKER" not in page["content"]
-    assert page["offset"] == offset
-    pages.append(page["content"])
-    offset += len(page["content"])
-    assert page["next_offset"] == offset
-    assert isinstance(page["total_chars"], int)
-    assert page["has_more"] == (offset < page["total_chars"])
-    if not page["has_more"]:
-      return AssistantMessage(content="all read")
-    read = ToolCall(
-      id=f"read-{offset}",
-      tool=READ_TOOL_OUTPUT_TOOL,
-      arguments={"output_id": page["output_id"], "offset": offset},
-    )
-    return AssistantMessage(tool_calls=(read,))
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  logs = [f"log-{i:03d}\n" for i in range(250)]
+  calls = tuple(
+    ToolCall(id=tool, tool=tool, arguments={})
+    for tool in ("document", "status", "logs", "raw")
+  )
+  missing = ToolCall(
+    id="bad", tool=READ_TOOL_OUTPUT_TOOL, arguments={"output_id": "missing"}
+  )
+  chat = script_model(
+    monkeypatch,
+    AssistantMessage(tool_calls=calls),
+    AssistantMessage(tool_calls=(missing,)),
+    AssistantMessage(content="done"),
+  )
   thread = await make_thread(
     (
       _tool("document", lambda _: payload),
       _tool("status", lambda _: {"ok": True}),
+      _tool("logs", lambda _: "".join(logs)),
       _tool("raw", lambda _: "Z" * 10_000, truncate_output=False),
     ),
     runtime=AgentRuntimeConfig(
@@ -141,31 +110,32 @@ async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
     ),
   )
   assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
-  assert json.loads("".join(pages)) == payload
 
+  initial, exposed, finished = chat.await_args_list
+  assert READ_TOOL_OUTPUT_TOOL not in {tool.id for tool in initial.args[2]}
+  assert READ_TOOL_OUTPUT_TOOL in {tool.id for tool in exposed.args[2]}
+  document, short, head, raw = exposed.args[1][-1].results
+  assert short.content == {"ok": True} and raw.content == "Z" * 10_000
+  assert head.content["content"] == "".join(logs[:60])
+  (error,) = finished.args[1][-1].results
+  assert error.is_error and error.content["error"] == "unknown_output_id"
 
-async def test_line_limit_and_reader_error_are_visible_to_the_model(monkeypatch):
-  logs = "\n".join(f"log-{i:03d}" for i in range(250))
-  read = ToolCall(id="bad", tool=READ_TOOL_OUTPUT_TOOL, arguments={"output_id": "missing"})
-  script_model(
-    monkeypatch,
-    AssistantMessage(tool_calls=(ToolCall(id="head", tool="logs", arguments={}),)),
-    AssistantMessage(tool_calls=(read,)),
-    AssistantMessage(content="done"),
-  )
-  thread = await make_thread(
-    (_tool("logs", lambda _: logs),),
-    runtime=AgentRuntimeConfig(truncation=ToolOutputTruncationConfig(max_lines=50)),
-  )
-  assert await thread.start_turn(_user("check")) == TurnTermination.COMPLETED
-  head, _, failure, _ = thread.messages[-4:]
-  assert isinstance(head, ToolResultMessage) and isinstance(failure, ToolResultMessage)
-  assert isinstance(head.results[0].content, dict)
-  page = head.results[0].content["content"]
-  assert page == "".join(f"log-{i:03d}\n" for i in range(50))
-  (error,) = failure.results
-  assert error.is_error and isinstance(error.content, dict)
-  assert error.content["error"] == "unknown_output_id"
+  page = document.content
+  assert page["truncated"] and page["has_more"] and "mode" not in page
+  assert "line-0000" in page["content"] and "line-0030" in page["content"]
+  assert "TAIL-MARKER" not in page["content"]
+  rendered = ""
+  while True:
+    assert isinstance(page, dict) and isinstance(page["content"], str)
+    assert page["offset"] == len(rendered)
+    assert page["returned_chars"] == len(page["content"]) > 0
+    rendered += page["content"]
+    assert page["next_offset"] == len(rendered)
+    assert page["has_more"] == (len(rendered) < page["total_chars"])
+    if not page["has_more"]:
+      break
+    page = thread.read_tool_output(output_id=page["output_id"], offset=page["next_offset"])
+  assert json.loads(rendered) == payload
 
 
 @pytest.mark.parametrize("marker", ["note", "branch"])
@@ -785,18 +755,3 @@ async def test_empty_summary_aborts_compaction_without_persisting(monkeypatch, p
   assert chat.await_count == prior_folds + 1
   assert await backend.read(thread.id) == snapshot
   assert thread.entries == snapshot.entries
-
-
-async def test_invalid_tool_input_is_not_echoed_to_the_model(monkeypatch):
-  bad = ToolCall(id="bad", tool="strict", arguments={"value": ["X" * 3_000]})
-  script_model(
-    monkeypatch, AssistantMessage(tool_calls=(bad,)), AssistantMessage(content="done")
-  )
-  handler = Mock()
-  thread = await make_thread((_tool("strict", handler),))
-  assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
-  handler.assert_not_called()
-  feedback = thread.messages[-2]
-  assert isinstance(feedback, ToolResultMessage) and feedback.results[0].is_error
-  rendered = json.dumps(feedback.results[0].content)
-  assert "X" * 100 not in rendered

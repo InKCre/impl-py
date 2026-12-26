@@ -19,6 +19,7 @@ from inkcre_core.schemas.ai import (
   AssistantMessage,
   FunctionTool,
   ToolCall,
+  ToolResultMessage,
   UserMessage,
   TextContentPart,
 )
@@ -58,7 +59,7 @@ async def test_trace_retains_tool_errors_and_actual_budget_outcome(
       dialect="test", items=({"encrypted_content": "private-continuation"},)
     ),
     tool_calls=(
-      ToolCall(id="bad-input", tool="sample", arguments={"value": "invalid"}),
+      ToolCall(id="bad-input", tool="sample", arguments={"value": ["X" * 3_000]}),
       ToolCall(id="failure", tool="sample", arguments={"value": 7}),
     ),
   )
@@ -86,6 +87,10 @@ async def test_trace_retains_tool_errors_and_actual_budget_outcome(
       TRACE_ID.reset(token)
   ident = str(thread.id)
   assert invoked == [7]
+  (feedback,) = [m for m in thread.messages if isinstance(m, ToolResultMessage)]
+  invalid, failure = feedback.results
+  assert invalid.is_error and failure.is_error
+  assert "X" * 100 not in json.dumps(invalid.content)
   assert "private-continuation" not in caplog.text
   assert outcome == (
     TurnTermination.MAX_MODEL_CALLS if budget == 1 else TurnTermination.COMPLETED
