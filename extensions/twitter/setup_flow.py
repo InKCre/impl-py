@@ -126,6 +126,9 @@ class TwitterSetupError(RuntimeError): ...
 class TwitterSetupConflict(TwitterSetupError): ...
 
 
+class OAuthTransactionNotFound(TwitterSetupError): ...
+
+
 class TwitterProviderError(TwitterSetupError): ...
 
 
@@ -133,14 +136,6 @@ def _extension() -> type[Extension]:
   from . import Extension
 
   return Extension
-
-
-async def _state() -> TwitterExtensionState:
-  return await _extension().get_state_async()
-
-
-def _config() -> TwitterExtensionConfig:
-  return _extension().get_config()
 
 
 def _fingerprint(config: TwitterExtensionConfig) -> str:
@@ -205,8 +200,8 @@ def _terminal(
 
 
 async def get_setup_status() -> TwitterSetupStatus:
-  state = await _state()
-  return await _setup_status(_config(), state)
+  state = await _extension().get_state_async()
+  return await _setup_status(_extension().get_config(), state)
 
 
 async def _setup_status(
@@ -253,7 +248,7 @@ async def save_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
 
 
 async def begin_oauth() -> OAuthTransactionView:
-  config = _config()
+  config = _extension().get_config()
   if config.backend != "official" or not config.client_id or not config.client_secret:
     raise TwitterSetupConflict("Configure the Twitter OAuth App first")
   transaction_id = str(uuid.uuid4())
@@ -310,9 +305,10 @@ async def begin_oauth() -> OAuthTransactionView:
 
 
 async def get_oauth_transaction(transaction_id: str) -> OAuthTransactionView:
-  transaction = (await _state()).oauth_transactions.get(transaction_id)
+  state = await _extension().get_state_async()
+  transaction = state.oauth_transactions.get(transaction_id)
   if transaction is None:
-    raise TwitterSetupError("OAuth transaction not found")
+    raise OAuthTransactionNotFound("OAuth transaction not found")
   if transaction.timed_out:
     transaction = _terminal(transaction, "expired", error="OAuth transaction expired")
   return _transaction_view(transaction_id, transaction)
@@ -416,7 +412,7 @@ async def _authorize(
     )
   if not code:
     return TwitterSetupConflict("Missing authorization code")
-  config = _config()
+  config = _extension().get_config()
   if _fingerprint(config) != transaction.app_fingerprint:
     return TwitterSetupConflict("OAuth App changed during authorization")
   try:
@@ -454,7 +450,7 @@ async def _finish_callback(
       completed = _terminal(current, "expired", error="OAuth transaction expired")
     elif isinstance(result, TwitterSetupError):
       completed = _terminal(current, "failed", error=str(result))
-    elif _fingerprint(_config()) != transaction.app_fingerprint:
+    elif _fingerprint(_extension().get_config()) != transaction.app_fingerprint:
       completed = _terminal(
         current, "failed", error="OAuth App changed during authorization"
       )
@@ -509,17 +505,15 @@ async def disconnect_account() -> TwitterSetupStatus:
     return state
 
   state = await _extension().mutate_state_async(disconnect)
-  return await _setup_status(_config(), state)
+  return await _setup_status(_extension().get_config(), state)
 
 
-def _http_error(error: TwitterSetupError) -> typing.NoReturn:
-  if str(error) == "OAuth transaction not found":
-    status = fastapi.status.HTTP_404_NOT_FOUND
-  elif isinstance(error, TwitterProviderError):
-    status = fastapi.status.HTTP_502_BAD_GATEWAY
-  else:
-    status = fastapi.status.HTTP_409_CONFLICT
-  raise fastapi.HTTPException(status_code=status, detail=str(error)) from error
+async def _setup_response[T](action: typing.Awaitable[T]) -> T:
+  try:
+    return await action
+  except TwitterSetupError as error:
+    status = 404 if isinstance(error, OAuthTransactionNotFound) else 409
+    raise fastapi.HTTPException(status_code=status, detail=str(error)) from error
 
 
 def register_setup_routes(router: fastapi.APIRouter) -> None:
@@ -528,42 +522,27 @@ def register_setup_routes(router: fastapi.APIRouter) -> None:
   @protected.get("/setup")
   @peer_capability("inkcre.twitter.setup.status.v1")
   async def setup_status() -> TwitterSetupStatus:
-    try:
-      return await get_setup_status()
-    except TwitterSetupError as failure:
-      _http_error(failure)
+    return await _setup_response(get_setup_status())
 
   @protected.put("/setup/oauth-app")
   @peer_capability("inkcre.twitter.oauth-app.configure.v1")
   async def configure_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
-    try:
-      return await save_oauth_app(body)
-    except TwitterSetupError as failure:
-      _http_error(failure)
+    return await _setup_response(save_oauth_app(body))
 
   @protected.post("/setup/oauth-transactions")
   @peer_capability("inkcre.twitter.oauth.begin.v1")
   async def create_oauth_transaction() -> OAuthTransactionView:
-    try:
-      return await begin_oauth()
-    except TwitterSetupError as failure:
-      _http_error(failure)
+    return await _setup_response(begin_oauth())
 
   @protected.post("/setup/oauth-transaction")
   @peer_capability("inkcre.twitter.oauth.transaction.read.v1")
   async def read_oauth_transaction(body: OAuthTransactionRequest) -> OAuthTransactionView:
-    try:
-      return await get_oauth_transaction(body.transaction_id)
-    except TwitterSetupError as failure:
-      _http_error(failure)
+    return await _setup_response(get_oauth_transaction(body.transaction_id))
 
   @protected.delete("/setup/account")
   @peer_capability("inkcre.twitter.oauth.disconnect.v1")
   async def delete_account() -> TwitterSetupStatus:
-    try:
-      return await disconnect_account()
-    except TwitterSetupError as failure:
-      _http_error(failure)
+    return await _setup_response(disconnect_account())
 
   router.include_router(protected)
   router.add_api_route(

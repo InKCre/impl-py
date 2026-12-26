@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -28,32 +29,41 @@ def app_config(monkeypatch):
     Extension.unbind()
 
 
-async def authorize() -> None:
-  transaction = await setup.begin_oauth()
-  state = await Extension.get_state_async()
-  provider_state = state.oauth_transactions[transaction.id].provider_state
-  response = await setup.oauth_callback(code="test", state=provider_state)
-  assert response.status_code == 200
+async def callback(transaction: setup.OAuthTransactionView, *, error: str | None = None):
+  assert transaction.authorize_url
+  (state,) = parse_qs(urlsplit(transaction.authorize_url).query)["state"]
+  response = await setup.oauth_callback(code="test", state=state, error=error)
+  return response.status_code
 
 
-async def test_manual_edit_preserves_authorization_but_blocks_mismatched_use(app_config):
-  await authorize()
+async def test_manual_edit_preserves_authorization_but_blocks_mismatched_use(
+  app_config, monkeypatch
+):
+  assert await callback(await setup.begin_oauth()) == 200
   client = await OfficialAPI.from_extension()
-  await setup.begin_oauth()
+  pending = await setup.begin_oauth()
   before = await Extension.get_state_async()
 
-  await Extension.update_config_async({**app_config, "client_secret": "changed"})
+  async def exchange(*_args):
+    exchanging = await Extension.get_state_async()
+    await Extension.update_config_async({**app_config, "client_secret": "changed"})
+    assert await Extension.get_state_async() == exchanging
+    return {}, "456", "other"
+
+  monkeypatch.setattr(setup, "_exchange_code", exchange)
+  assert await callback(pending) == 400
+  after = await Extension.get_state_async()
+  assert after.account == before.account
+  assert after.oauth_transactions[pending.id].status == "failed"
   status = await setup.get_setup_status()
   assert not status.connected and status.handle is None and not status.scopes
   with pytest.raises(setup.TwitterSetupConflict, match="not connected"):
     await OfficialAPI.from_extension()
   with pytest.raises(setup.TwitterSetupConflict, match="before provider access"):
     await client.get_bookmarks()
-  assert await Extension.get_state_async() == before
-
   await Extension.update_config_async(app_config)
   assert (await setup.get_setup_status()).handle == "reader"
-  assert await Extension.get_state_async() == before
+  assert await Extension.get_state_async() == after
 
 
 @pytest.mark.parametrize("poll", [False, True])
@@ -61,7 +71,6 @@ async def test_expiry_during_exchange_is_independent_of_polling(
   app_config, monkeypatch, poll
 ):
   pending = await setup.begin_oauth()
-  before = await Extension.get_state_async()
 
   async def exchange(*_args):
     monkeypatch.setattr(setup, "_now", lambda: pending.expires_at)
@@ -72,9 +81,7 @@ async def test_expiry_during_exchange_is_independent_of_polling(
     return {}, "456", "late"
 
   monkeypatch.setattr(setup, "_exchange_code", exchange)
-  provider_state = before.oauth_transactions[pending.id].provider_state
-  response = await setup.oauth_callback(code="test", state=provider_state)
-  assert response.status_code == 400
+  assert await callback(pending) == 400
   after = await Extension.get_state_async()
   assert after.account is None
   assert after.oauth_transactions[pending.id].pkce_verifier is None
@@ -83,8 +90,10 @@ async def test_expiry_during_exchange_is_independent_of_polling(
 
 async def test_unpolled_expired_setup_does_not_require_reset(app_config, monkeypatch):
   pending = await setup.begin_oauth()
-  monkeypatch.setattr(setup, "_now", lambda: pending.expires_at)
   replacement = setup.SaveOAuthAppRequest(client_id="new", client_secret="changed")
+  with pytest.raises(setup.TwitterSetupConflict):
+    await setup.save_oauth_app(replacement)
+  monkeypatch.setattr(setup, "_now", lambda: pending.expires_at)
   assert not (await setup.save_oauth_app(replacement)).connected
 
 
@@ -92,14 +101,12 @@ async def test_unpolled_expired_setup_does_not_require_reset(app_config, monkeyp
 async def test_failed_callback_closes_the_transaction_without_replacing_the_account(
   app_config, monkeypatch, error, status
 ):
-  await authorize()
+  assert await callback(await setup.begin_oauth()) == 200
   pending = await setup.begin_oauth()
   before = await Extension.get_state_async()
   exchange = AsyncMock(side_effect=setup.TwitterProviderError("provider unavailable"))
   monkeypatch.setattr(setup, "_exchange_code", exchange)
-  provider_state = before.oauth_transactions[pending.id].provider_state
-  response = await setup.oauth_callback(code="test", state=provider_state, error=error)
-  assert response.status_code == status
+  assert await callback(pending, error=error) == status
   if error:
     exchange.assert_not_awaited()
   after = await Extension.get_state_async()
@@ -109,7 +116,7 @@ async def test_failed_callback_closes_the_transaction_without_replacing_the_acco
 
 
 async def test_wizard_requires_confirmation_and_cancels_live_setup(app_config):
-  await authorize()
+  assert await callback(await setup.begin_oauth()) == 200
   pending = await setup.begin_oauth()
   before = await Extension.get_state_async()
   assert (await setup.save_oauth_app(setup.SaveOAuthAppRequest(**app_config))).connected
@@ -127,25 +134,6 @@ async def test_wizard_requires_confirmation_and_cancels_live_setup(app_config):
   expired = state.oauth_transactions[pending.id]
   assert expired.status == "expired"
   assert expired.pkce_verifier is None and expired.provider_state is None
-  await authorize()
+  assert await callback(await setup.begin_oauth()) == 200
   assert not (await setup.disconnect_account()).connected
   assert (await Extension.get_state_async()).account is None
-
-
-async def test_manual_edit_during_exchange_cannot_install_stale_account(
-  app_config, monkeypatch
-):
-  async def exchange(*_args):
-    await Extension.update_config_async({**app_config, "client_secret": "changed"})
-    return {}, "456", "other"
-
-  await authorize()
-  monkeypatch.setattr(setup, "_exchange_code", exchange)
-  pending = await setup.begin_oauth()
-  before = await Extension.get_state_async()
-  provider_state = before.oauth_transactions[pending.id].provider_state
-  response = await setup.oauth_callback(code="test", state=provider_state)
-  assert response.status_code == 400
-  after = await Extension.get_state_async()
-  assert after.account == before.account
-  assert after.oauth_transactions[pending.id].status == "failed"
