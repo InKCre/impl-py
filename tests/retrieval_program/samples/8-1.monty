@@ -1,0 +1,3 @@
+notes = scan(Block.resolver == "memos")
+sources = notes.expand(Relation.content == "derived_from", direction="in")
+sources

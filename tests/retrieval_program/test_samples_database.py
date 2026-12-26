@@ -52,6 +52,7 @@ from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.retrieval_program import ProgramError
 from inkcre_core.schemas.retrieval_session import RetrievalSession
 from inkcre_core.schemas.sink import SinkModel
 from tests.database import TestSession, seed_blocks, seed_relation
@@ -87,6 +88,57 @@ def graph_fixture(async_runner, monkeypatch):
       db.connection().execute(
         delete(BlockModel).where(col(BlockModel.id).in_([source, dest, note]))
       )
+
+
+def test_paths_count_parallel_walks_before_paging_and_enforce_budget(
+  async_runner, graph_fixture
+):
+  from inkcre_core.business.retrieval_program.host import RetrievalHost
+
+  source, dest, note, cites = graph_fixture
+  with TestSession() as db, db.begin():
+    seed_relation(source, dest, "cites", db)
+    seed_relation(dest, note, "derived_from", db)
+    seed_relation(dest, source, "derived_from", db)
+
+  async def query(budget, offset):
+    host = RetrievalHost()
+    host.remaining_edges = budget
+    total, rows = await host.paths(
+      f"block:{source}", [("out", "cites"), ("both", "derived_from")], 1, offset
+    )
+    assert host.remaining_edges == 0
+    assert total == 2
+    return rows[0]
+
+  count, steps = async_runner.run(query(5, 0))
+  assert count == "4"
+  assert steps[0] == (f"relation:{cites}", "out", "cites", f"block:{dest}")
+  assert steps[1][1:] == ("out", "derived_from", f"block:{note}")
+  count, steps = async_runner.run(query(5, 1))
+  assert count == "2"
+  assert steps[1][1:] == ("out", "derived_from", f"block:{source}")
+  with pytest.raises(ProgramError) as error:
+    async_runner.run(query(4, 0))
+  assert error.value.diagnostic.limit == "graph_edges"
+
+
+def test_paths_distinguish_absent_edges_from_deleted_start(async_runner, graph_fixture):
+  from inkcre_core.business.retrieval_program.host import RetrievalHost
+  from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
+
+  source, *_ = graph_fixture
+
+  async def no_match():
+    host = RetrievalHost()
+    steps: list[tuple[GraphDirection, str]] = [("out", "absent")]
+    assert await host.paths(f"block:{source}", steps, 1, 0) == (0, [])
+    with TestSession() as db, db.begin():
+      db.connection().execute(delete(BlockModel).where(col(BlockModel.id) == source))
+    with pytest.raises(ValueError, match="Start block"):
+      await host.paths(f"block:{source}", steps, 1, 0)
+
+  async_runner.run(no_match())
 
 
 @pytest.fixture
@@ -189,7 +241,7 @@ def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monke
   monkeypatch.setattr(
     "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
   )
-  source, dest, memo, _ = graph_fixture
+  source, dest, memo, cites = graph_fixture
   app = fastapi.FastAPI()
   app.include_router(ROUTER)
   owner_engine = create_engine(os.environ["MIGRATION_DATABASE_URL"])
@@ -240,6 +292,43 @@ def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monke
         await close_retrieval_pool()
         continued = await turn(7, 2, session=selected["session"])
         assert continued["items"] == selected["items"]
+
+        incoming = await turn(8)
+        assert [item["entity"] for item in incoming["items"]] == [f"block:{dest}"]
+        assert incoming["items"][0]["reasons"][0]["direction"] == "in"
+        await close_retrieval_pool()
+        neighbors = await turn(8, 2, session=incoming["session"])
+        assert [item["entity"] for item in neighbors["items"]] == [
+          f"block:{source}",
+          f"block:{memo}",
+        ]
+        assert [
+          (reason["from"], reason["direction"])
+          for item in neighbors["items"]
+          for reason in item["reasons"]
+        ] == [(f"block:{dest}", "in"), (f"block:{dest}", "out")]
+        assert neighbors["items"][0]["reasons"][0]["relation"] == f"relation:{cites}"
+
+        page = await turn(9)
+        assert page["items"] is None
+        assert page["value"]["total_endpoints"] == 1
+        assert page["value"]["has_more"] is False
+        proof = page["value"]["paths"][0]
+        assert proof["start"] == f"block:{memo}"
+        assert proof["walk_count"] == "1"
+        assert proof["steps"][0]["relation"].startswith("relation:")
+        assert proof["steps"][0]["block"] == f"block:{dest}"
+        assert proof["steps"][0]["content"] == "derived_from"
+        assert proof["steps"][0]["direction"] == "in"
+        assert proof["steps"][1] == {
+          "relation": f"relation:{cites}",
+          "block": f"block:{source}",
+          "content": "cites",
+          "direction": "in",
+        }
+        await close_retrieval_pool()
+        resumed = await turn(9, 2, session=page["session"])
+        assert resumed["value"] == proof
 
         limits.clear()
         probe = await client.post(

@@ -35,6 +35,35 @@ class Hit:
   def edges(self, direction: Literal['out', 'in', 'both']='out', via: Condition | None=None) -> list[Edge]:
     """Read the current relations for this entity on each call."""
     ...
+  def paths(self, steps: list[tuple[Literal['out', 'in', 'both'], str]], limit: int=3, offset: int=0) -> PathPage:
+    """Follow 1–8 (direction, exact content) steps from this Block in a fresh snapshot.
+    Repeated visits are allowed. Excludes self-loops. One proof per endpoint,
+    ordered by relation ID sequence. Limit 1–100 after matching. All graph
+    operations share 2,000 edge reads per turn. Budget exhaustion fails the call.
+    A final page or single path returns JSON value. Saved paths do not refresh.
+    """
+    ...
+
+class PathStep:
+  """Direction is relative to the walk. Block is the next node."""
+  relation: str
+  direction: Literal['out', 'in']
+  content: str
+  block: str
+
+class MatchedPath:
+  """One proof and the exact number of matching walks to that endpoint as decimal text."""
+  start: str
+  walk_count: str
+  def steps(self) -> list[PathStep]:
+    """Read the ordered steps captured with this path, without accessing the graph again."""
+    ...
+
+class PathPage:
+  total_endpoints: int
+  offset: int
+  has_more: bool
+  paths: list[MatchedPath]
 
 class Edge:
   content: str
@@ -54,9 +83,10 @@ class Query:
     at most 200 node expansions and 2,000 edge reads shared per turn.
     """
     ...
-  def expand(self, via: Condition | None=None) -> Query:
-    """Expand one hop along outgoing edges. Defaults: 100 results and up to
-    2,000 edge reads shared per turn.
+  def expand(self, via: Condition | None=None, direction: Literal['out', 'in', 'both']='out') -> Query:
+    """Expand one hop from up to 50 distinct seed blocks, outgoing by default.
+    Each step ranks up to 100 results and explains its own hop only.
+    All graph operations share 2,000 edge reads per turn.
     """
     ...
 
