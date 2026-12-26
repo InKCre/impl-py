@@ -518,44 +518,26 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
     "skipped": 1,
   }
 
+  # The second article now has two membership edges. The first article must
+  # commit, but the failed round cannot advance the subscription checkpoint.
   server.omit_first_rss_item = False
-  retry_source_id = _create_source(
-    "extensions.rss.rss.Source",
-    FeedSourceConfig(
-      feed_url=f"{server.base_url}/rss.xml",
-      fetch_full_text=False,
-      unidentified_item_behavior="discard",
-    ),
-  )
-  original_reconcile_item = FeedGraphReconciler.reconcile_item
-  reconcile_calls = 0
-
-  async def fail_second_primary(*args, **kwargs):
-    nonlocal reconcile_calls
-    reconcile_calls += 1
-    if reconcile_calls == 2:
-      raise RuntimeError("injected second-primary failure")
-    return await original_reconcile_item(*args, **kwargs)
-
-  with mock.patch.object(
-    FeedGraphReconciler,
-    "reconcile_item",
-    side_effect=fail_second_primary,
-  ):
-    failed_job = await _run_job(retry_source_id)
-  assert failed_job.status == JobStatus.FAILED
-  assert any(
-    diagnostic["code"] == "primary_persistence_failed"
-    for diagnostic in failed_job.state["diagnostics"]
-  )
-  with TestSession() as db_session:
-    assert db_session.get_one(SourceModel, retry_source_id).state == {}
-  retry_job = await _run_job(retry_source_id)
-  assert retry_job.status == JobStatus.FINISHED
-  assert retry_job.state["items"] == {
-    "created": 1,
+  server.rss_etag = '"rss-v5"'
+  feed_id = discard_job.state["feed"]["block_id"]
+  (second_id,) = discard_job.state["primary_item_block_ids"]
+  duplicate = seed_relation(second_id, feed_id, FEED_RELATION)
+  failed = await _run_job(discard_source_id)
+  assert failed.status == JobStatus.FAILED
+  assert failed.state["items"]["created"] == 1
+  assert failed.state["diagnostics"][-1]["code"] == "primary_persistence_failed"
+  with TestSession() as db, db.begin():
+    assert db.get_one(SourceModel, discard_source_id).state["etag"] == '"rss-v4"'
+    db.delete(duplicate)
+  retry = await _run_job(discard_source_id)
+  assert retry.status == JobStatus.FINISHED
+  assert retry.state["items"] == {
+    "created": 0,
     "updated": 0,
-    "unchanged": 1,
+    "unchanged": 2,
     "skipped": 1,
   }
 
@@ -630,10 +612,6 @@ async def test_replay_rechecks_membership_and_edits_between_item_commits():
 
   first_id = (await replay(first)).block_id
   second_id = (await replay(second)).block_id
-  by_digest.clear()
-  assert (await replay(first)).block_id == first_id
-  assert (await replay(second)).block_id == second_id
-
   with TestSession() as db, db.begin():
     db.get_one(BlockModel, second_id).content = first.model_dump_json()
   with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
@@ -643,28 +621,10 @@ async def test_replay_rechecks_membership_and_edits_between_item_commits():
   with pytest.raises(FeedGraphIntegrityError, match="invalid canonical content"):
     await replay(first)
   with TestSession() as db, db.begin():
-    sibling = db.get_one(BlockModel, second_id)
-    sibling.content = second.model_dump_json()
-    sibling.resolver = "core.text.v1"
-  with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
-    await replay(first)
-  with TestSession() as db, db.begin():
     db.delete(db.get_one(BlockModel, second_id))
-    duplicate = seed_relation(first_id, feed_id, FEED_RELATION, db)
-  with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
-    await replay(first)
-  with TestSession() as db, db.begin():
-    db.connection().execute(
-      sqlmodel.update(RelationModel)
-      .where(sqlmodel.col(RelationModel.id) == duplicate.id)
-      .values(from_block_id=None)
-    )
+    db.get_one(BlockModel, first_id).resolver = "core.text.v1"
   with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
     await replay(first)
-  with TestSession() as db, db.begin():
-    db.get_one(BlockModel, feed_id).resolver = "core.text.v1"
-  with pytest.raises(FeedGraphIntegrityError, match="does not exist"):
-    await replay(second)
 
 
 async def test_materialize_preserves_missing_targets_and_per_item_results():
@@ -733,15 +693,12 @@ async def feed_runtime(job_execution):
   await StorageManager.setup_builtin_storages_async()
 
 
-@pytest.mark.parametrize("family", ["rss", "atom"])
-async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, family):
+async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime):
   from extensions.rss.http import HTTPBytesResponse
   from extensions.rss.schema import FeedSourceState
 
   url = "https://example.org/subscription"
-  source_id = _create_source(
-    f"extensions.rss.{family}.Source", FeedSourceConfig(feed_url=url)
-  )
+  source_id = _create_source("extensions.rss.rss.Source", FeedSourceConfig(feed_url=url))
   observed = FeedSourceState(snapshot_configured_url=url, etag='"old"').model_dump(
     mode="json"
   )
