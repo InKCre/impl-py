@@ -1,7 +1,6 @@
 """Isolated PostgreSQL data for media workflows."""
 
 import pytest
-import sqlalchemy
 import sqlmodel
 
 from inkcre_core.business.info_base.resolver import register_core_resolvers
@@ -24,13 +23,7 @@ CONFIG_KEYS = (
 )
 
 
-def _reset_media(db: sqlmodel.Session):
-  db.connection().execute(
-    sqlalchemy.text(
-      "TRUNCATE TABLE inkcre.block_lexical_records, inkcre.jobs, inkcre.crons, "
-      "inkcre.relations, inkcre.blocks, inkcre.storage_blobs CASCADE"
-    )
-  )
+def _clear_config(db: sqlmodel.Session):
   db.connection().execute(
     sqlmodel.delete(DeploymentConfigModel).where(
       sqlmodel.col(DeploymentConfigModel.key).in_(CONFIG_KEYS)
@@ -39,7 +32,7 @@ def _reset_media(db: sqlmodel.Session):
 
 
 @pytest.fixture
-async def media_graph():
+async def media_graph(empty_graph):
   register_core_resolvers()
   register_core_organization_behaviors()
   await StorageManager.setup_builtin_storages_async()
@@ -47,10 +40,10 @@ async def media_graph():
     backup = [
       row.model_dump() for key in CONFIG_KEYS if (row := db.get(DeploymentConfigModel, key))
     ]
-    _reset_media(db)
+    _clear_config(db)
   try:
     yield
   finally:
     with TestSession() as db, db.begin():
-      _reset_media(db)
+      _clear_config(db)
       db.add_all(DeploymentConfigModel.model_validate(value) for value in backup)

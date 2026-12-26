@@ -20,4 +20,6 @@ pdm run dev:database status
 
 为回归使用一个可独占丢弃的数据库。使用工作树实例时，从状态报告指定的同一运行目录读取实际 PostgreSQL 端口和凭据文件。将运行角色连接设为 `INKCRE_TEST_DATABASE_URL`，将有建库权限的迁移角色连接设为 `MIGRATION_DATABASE_URL`，运行 `pdm run test:database`。命令先显示两个连接的目标，再报告用例及跳过原因。工作树共享的长期开发库应继续用于联调。
 
+需要跨事务核对写入的用例可同时标记 `pytest.mark.database` 和 `pytest.mark.usefixtures("empty_graph")`。[empty_graph](../../tests/conftest.py) 在每个用例前后清空块、存储内容和任务，连带清空关系、来源、定时任务及相关索引。此类用例独占数据库，同一库内串行运行。用 `create_storage` 建立的临时存储目标随用例回收。验证删除、回滚或共享引用时，在测试正文中执行操作并读回结果，避免依赖清理顺序。
+
 语义检索和 Organization 的真实服务场景分别用 `pdm run test:acceptance` 和 `pdm run test:organization-acceptance`。验收记录包含实际执行用例、运行身份和跳过原因。

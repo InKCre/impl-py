@@ -34,18 +34,12 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
 
-def _reset() -> None:
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text(
-        "TRUNCATE TABLE inkcre.block_lexical_records, inkcre.relations, "
-        "inkcre.blocks, inkcre.jobs, inkcre.crons CASCADE"
-      )
-    )
-    db.commit()
+@pytest.fixture(autouse=True)
+def resolvers():
+  register_core_resolvers()
 
 
 def _text(content: str) -> int:
@@ -55,8 +49,6 @@ def _text(content: str) -> int:
 
 
 async def test_original_filename_and_body_find_the_same_block():
-  _reset()
-  register_core_resolvers()
 
   await StorageManager.setup_builtin_storages_async()
   storage = await StorageManager.get_storage_async(-4)
@@ -73,21 +65,14 @@ async def test_original_filename_and_body_find_the_same_block():
       )
     )
   assert original.id is not None
-  try:
-    report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
-    assert report.indexed == 1
-    for term in ("观测报表", "stellar wind"):
-      result = await LexicalRetrievalManager.retrieve_local(term)
-      assert [hit.block.id for hit in result.matches] == [original.id]
-  finally:
-    async with graph_uow() as uow:
-      await uow.blocks.delete(original.id)
-      await storage.delete_content(pointer, uow.storage)
+  report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+  assert report.indexed == 1
+  for term in ("观测报表", "stellar wind"):
+    result = await LexicalRetrievalManager.retrieve_local(term)
+    assert [hit.block.id for hit in result.matches] == [original.id]
 
 
 async def test_literal_chinese_ranking_freshness_and_cascade():
-  _reset()
-  register_core_resolvers()
   phrase = _text("alpha beta is one continuous technical identifier")
   terms_only = _text("alpha appears here while unrelated details separate beta")
   chinese = _text("这段材料记录了星间链路故障注入的完整过程")
@@ -131,7 +116,6 @@ async def test_literal_chinese_ranking_freshness_and_cascade():
 
 
 async def test_unknown_resolver_is_bounded_unavailable_diagnostic():
-  _reset()
   block = seed_block(BlockForm(resolver="unknown.lexical.v1", content="opaque"))
   assert block.id is not None
 
@@ -148,8 +132,6 @@ async def test_unknown_resolver_is_bounded_unavailable_diagnostic():
 async def test_direct_and_cron_created_jobs_share_exact_handler_path(
   job_execution,
 ):
-  _reset()
-  register_core_resolvers()
   _text("scheduled lexical maintenance clue")
   await JobManager.sync_job_types()
 
@@ -205,8 +187,6 @@ async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   job_execution,
   monkeypatch,
 ):
-  _reset()
-  register_core_resolvers()
   monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
   with TestSession() as db, db.begin():
     unavailable = seed_blocks(
@@ -271,8 +251,6 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
   from aiohttp import ClientResponseError, RequestInfo
   from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
-  _reset()
-  register_core_resolvers()
   blocked = _text("initial projection")
   status = 403
   project = LexicalRetrievalManager._project
@@ -321,8 +299,6 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
 
 
 async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatch):
-  _reset()
-  register_core_resolvers()
   block_id = _text("old contents during projection")
   project = LexicalRetrievalManager._project
 
@@ -341,8 +317,6 @@ async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatc
 
 
 async def test_bounded_rebuild_reuses_cutoff_and_finishes_at_exact_limit():
-  _reset()
-  register_core_resolvers()
   first, second = _text("first existing"), _text("second existing")
   assert (await LexicalRetrievalManager.maintain()).indexed == 2
   options = LexicalMaintenanceOptions(max_records=1)
@@ -372,8 +346,6 @@ async def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_gr
   from inkcre_core.schemas.info_base.relation import RelationModel
   from tests.database import seed_relation
 
-  _reset()
-  register_core_resolvers()
   ResolverManager.register_resolver(EmailResolver)
 
   def block(kind, content):
@@ -444,8 +416,6 @@ async def test_lexical_target_evidence_is_bounded_in_sql(monkeypatch, custom_par
   from inkcre_core.business.info_base.resolver.text import TextResolver
   from tests.database import seed_relation
 
-  _reset()
-  register_core_resolvers()
   register_core_agent_tools()
   owner_kind, relation = "core.text.v1", "core.representation.original"
   if custom_parts:
@@ -536,8 +506,6 @@ async def test_compact_targets_only_replace_evidence_blocks_with_references():
   from app.routes.retrieval import ROUTER
   from tests.database import seed_relation
 
-  _reset()
-  register_core_resolvers()
   target = _text("needle in the reading target")
   original = seed_block(
     BlockForm(resolver="core.html.v1", content="<p>needle</p>" + " detail" * 2_000)

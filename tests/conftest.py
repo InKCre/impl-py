@@ -75,3 +75,49 @@ async def job_execution(anyio_backend):
     yield
   finally:
     await JobManager.shutdown()
+
+
+@pytest.fixture
+def create_storage():
+  """Track only the temporary storage targets this test creates."""
+  from tests.database import TestSession
+  from inkcre_core.schemas.info_base.storage import StorageModel
+
+  created: list[StorageModel] = []
+
+  def create(kind: str, **config) -> int:
+    record = StorageModel(type=kind, config=config)
+    with TestSession() as db, db.begin():
+      db.add(record)
+    created.append(record)
+    assert record.id is not None
+    return record.id
+
+  yield create
+  if created:
+    with TestSession() as db, db.begin():
+      for record in reversed(created):
+        db.delete(record)
+
+
+@pytest.fixture
+def empty_graph(request: pytest.FixtureRequest, application_core_scope, create_storage):
+  """Isolate committed graph effects in the explicitly disposable test database."""
+  from sqlalchemy import text
+  from tests.database import TestSession
+
+  # application_core_scope checks both database URLs for marked tests.
+  if request.node.get_closest_marker("database") is None:
+    pytest.fail("empty_graph requires the database marker")
+
+  def clear():
+    application_core_scope.sources.clear()
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        text("TRUNCATE inkcre.blocks, inkcre.storage_blobs, inkcre.jobs CASCADE")
+      )
+
+  clear()
+  yield
+  # Blocks and Sources must be removed before create_storage drops their targets.
+  clear()
