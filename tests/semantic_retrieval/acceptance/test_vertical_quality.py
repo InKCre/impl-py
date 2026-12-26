@@ -1,16 +1,12 @@
 """Black-box corpus ingestion and explicit real-provider semantic quality gates."""
 
 from __future__ import annotations
-from inkcre_core import current_core
-
-from inkcre_core.business.deployment_config import DeploymentConfigService
-from inkcre_core.business.info_base.commands import submit_stars
-from tests.database import read_block, read_relations
-
 
 import asyncio
 import base64
 import copy
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
 import os
@@ -18,14 +14,14 @@ import os
 from aiohttp import web
 from fastapi.testclient import TestClient
 import pytest
-import sqlalchemy
 import sqlmodel
 
 from inkcre_core.business.ai import AIManager
+from inkcre_core.business.deployment_config import DeploymentConfigService
+from inkcre_core.business.info_base.commands import submit_stars
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.info_base.resolver.html import HTMLResolver
 from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.organization import (
   DRAFT_GRAPH_TOOL,
   GET_DRAFT_GRAPH_SCHEMA_TOOL,
@@ -38,7 +34,7 @@ from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
-from tests.database import TestSession
+from tests.database import TestSession, isolated_config, read_block, read_relations
 from inkcre_core.schemas import AgentDefinitionModel
 from tests.extensions.runtime_support import publish_extension
 from inkcre_core.schemas.ai import (
@@ -49,15 +45,13 @@ from inkcre_core.schemas.ai import (
   ChatCapability,
   EmbeddingCapability,
   EmbeddingProfileModel,
+  RelationEmbeddingModel,
   TextContentPart,
   ToolCall,
   ToolResultMessage,
   UserMessage,
 )
-from inkcre_core.schemas.deployment_config import (
-  DeploymentConfigModel,
-  DeploymentConfigView,
-)
+from inkcre_core.schemas.info_base.storage import StorageBlobModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.semantic_retrieval import (
@@ -87,7 +81,7 @@ from .corpus import (
 )
 
 
-pytestmark = pytest.mark.usefixtures("job_execution")
+pytestmark = pytest.mark.usefixtures("corpus_rows", "job_execution")
 
 PAT = "memos_pat_" + "A" * 32
 TINY_PNG = base64.b64decode(
@@ -105,8 +99,6 @@ class CorpusRun:
   manifest: CorpusManifest
   aliases: dict[str, int] = field(default_factory=dict)
   roots: set[int] = field(default_factory=set)
-  source_ids: set[int] = field(default_factory=set)
-  server: "CorpusHTTPDouble | None" = None
 
 
 class CorpusHTTPDouble:
@@ -281,7 +273,6 @@ def _create_source(source_type: str, config: FeedSourceConfig) -> int:
     )
     db.add(source)
     db.commit()
-    db.refresh(source)
     return _required_id(source.id)
 
 
@@ -308,27 +299,44 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
       if CanonicalFeed.model_validate_json(block.content).source_instance_id == source_id
     )
     feed_id = _required_id(feed.id)
-    item_ids = [
-      relation.from_block_id
-      for relation in db.exec(
-        sqlmodel.select(RelationModel).where(
-          RelationModel.to_block_id == feed_id,
-          RelationModel.content == FEED_RELATION,
-        )
-      ).all()
-    ]
+    items = db.exec(
+      sqlmodel.select(BlockModel)
+      .join(RelationModel, sqlmodel.col(RelationModel.from_block_id) == BlockModel.id)
+      .where(RelationModel.to_block_id == feed_id, RelationModel.content == FEED_RELATION)
+    )
     item = next(
-      db.get_one(BlockModel, item_id)
-      for item_id in item_ids
-      if CanonicalFeedItem.model_validate_json(
-        db.get_one(BlockModel, item_id).content
-      ).title
-      == item_title
+      block
+      for block in items
+      if CanonicalFeedItem.model_validate_json(block.content).title == item_title
     )
     return feed_id, _required_id(item.id)
 
 
-async def _ingest_corpus(manifest: CorpusManifest) -> CorpusRun:
+@pytest.fixture
+def corpus_rows(request: pytest.FixtureRequest, application_core_scope):
+  # One writer owns this disposable database. Previously committed rows may
+  # have identical URLs or be linked to the new graph. Never follow those links.
+  models = (JobModel, SourceModel, BlockModel, StorageBlobModel)
+  with TestSession() as db:
+    initial = {model: set(db.exec(sqlmodel.select(model.id))) for model in models}
+  if request.node.get_closest_marker("acceptance") and initial[BlockModel]:
+    pytest.fail("Real-provider embedding scans all blocks. Use an empty disposable graph.")
+  yield
+  with TestSession() as db, db.begin():
+    for model, existing in initial.items():
+      created = set(db.exec(sqlmodel.select(model.id))) - existing
+      db.connection().execute(
+        sqlmodel.delete(model).where(sqlmodel.col(model.id).in_(created))
+      )
+      if model is SourceModel:
+        for source_id in created:
+          application_core_scope.sources.pop(source_id, None)
+
+
+@asynccontextmanager
+async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
+  manifest = load_manifest()
+  verify_document_digests(manifest)
   register_core_resolvers()
   await StorageManager.setup_builtin_storages_async()
   MemosExtension._init_resolvers()
@@ -338,9 +346,9 @@ async def _ingest_corpus(manifest: CorpusManifest) -> CorpusRun:
   await JobManager.sync_job_types()
 
   server = CorpusHTTPDouble(manifest)
-  run = CorpusRun(manifest=manifest, server=server)
-  await server.start()
+  run = CorpusRun(manifest=manifest)
   try:
+    await server.start()
     memo_id, comment_id = await asyncio.to_thread(_ingest_memo, manifest)
     run.aliases["memo.design-capture"] = memo_id
     run.roots.update((memo_id, comment_id))
@@ -363,7 +371,6 @@ async def _ingest_corpus(manifest: CorpusManifest) -> CorpusRun:
           user_agent="InKCre semantic-retrieval acceptance/1",
         ),
       )
-      run.source_ids.add(source_id)
       await _collect_source(source_id)
       feed_id, item_id = _feed_entities(
         source_id,
@@ -377,106 +384,9 @@ async def _ingest_corpus(manifest: CorpusManifest) -> CorpusRun:
     sqlite_id = _required_id(root.id)
     run.roots.add(sqlite_id)
     run.aliases["sqlite.architecture-source"] = sqlite_id
-    return run
-  except BaseException:
-    await _close_corpus(run)
-    raise
-
-
-def _connected_blocks(roots: set[int]) -> set[int]:
-  connected = set(roots)
-  frontier = set(roots)
-  with TestSession() as db:
-    while frontier:
-      current = frontier.pop()
-      for relation in read_relations(current, db_session=db):
-        other = (
-          relation.to_block_id
-          if relation.from_block_id == current
-          else relation.from_block_id
-        )
-        if other not in connected:
-          connected.add(other)
-          frontier.add(other)
-  return connected
-
-
-def _discover_partial_roots(run: CorpusRun) -> None:
-  """Recover acceptance-owned roots after a producer failed mid-command."""
-  memo = run.manifest.producer_inputs["memo.design-capture"]
-  with TestSession() as db:
-    for block in db.exec(sqlmodel.select(BlockModel)).all():
-      block_id = block.id
-      if block_id is None:
-        continue
-      if block.resolver in {
-        "extensions.memos.memo.v1",
-        "extensions.memos.attachment.v2",
-      } and any(
-        marker in block.content
-        for marker in (
-          memo["body"],
-          memo["comment"],
-          "architecture-context.png",
-        )
-      ):
-        run.roots.add(block_id)
-      elif block.resolver == FEED_RESOLVER_ID:
-        try:
-          source_id = CanonicalFeed.model_validate_json(block.content).source_instance_id
-        except ValueError:
-          continue
-        if source_id in run.source_ids:
-          run.roots.add(block_id)
-      elif block.resolver == "core.html.v1" and block.content.endswith(
-        "/sqlite-architecture.html"
-      ):
-        run.roots.add(block_id)
-
-
-def _cleanup_corpus(run: CorpusRun) -> None:
-  _discover_partial_roots(run)
-  block_ids = _connected_blocks(run.roots) if run.roots else set()
-  blob_ids: set[object] = set()
-  with TestSession() as db:
-    for block_id in block_ids:
-      block = db.get(BlockModel, block_id)
-      if block is not None and block.storage == -4:
-        blob_ids.add(
-          PostgreSQLBlobPointer.model_validate_json(block.storage_pointer).blob_id
-        )
-    if block_ids:
-      db.connection().execute(
-        sqlalchemy.text(
-          "DELETE FROM inkcre.relations WHERE from_ = ANY(:ids) OR to_ = ANY(:ids)"
-        ),
-        {"ids": list(block_ids)},
-      )
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"),
-        {"ids": list(block_ids)},
-      )
-    if blob_ids:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.storage_blobs WHERE id = ANY(:ids)"),
-        {"ids": list(blob_ids)},
-      )
-    if run.source_ids:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.sources WHERE id = ANY(:ids)"),
-        {"ids": list(run.source_ids)},
-      )
-    db.commit()
-  for source_id in run.source_ids:
-    current_core().sources.pop(source_id, None)
-
-
-async def _close_corpus(run: CorpusRun) -> None:
-  try:
-    _cleanup_corpus(run)
+    yield run
   finally:
-    if run.server is not None:
-      await run.server.close()
+    await server.close()
 
 
 def _assert_ingested_graph(run: CorpusRun) -> None:
@@ -506,11 +416,7 @@ def _assert_ingested_graph(run: CorpusRun) -> None:
 
 @pytest.mark.database
 async def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall():
-  manifest = load_manifest()
-  verify_document_digests(manifest)
-
-  run = await _ingest_corpus(manifest)
-  try:
+  async with _ingest_corpus() as run:
     _assert_ingested_graph(run)
     target = await asyncio.to_thread(
       _ingest_text_memo,
@@ -537,8 +443,6 @@ async def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall():
     chinese = await LexicalRetrievalManager.retrieve_local("链路故障注入")
     assert chinese.matches[0].block.id == target
     assert distractor not in {match.block.id for match in chinese.matches}
-  finally:
-    await _close_corpus(run)
 
 
 def _provider_environment_available() -> bool:
@@ -547,132 +451,89 @@ def _provider_environment_available() -> bool:
   )
 
 
-async def _restore_config(key: str, backup: DeploymentConfigView | None) -> None:
-  with TestSession() as db:
-    record = db.get(DeploymentConfigModel, key)
-    if record is not None:
-      db.delete(record)
-      db.commit()
-  if backup is not None:
-    await DeploymentConfigService.replace(key, backup.schema_id, backup.value)
-
-
-def _cleanup_ai(
-  *,
-  provider_id: int | None,
-  model_ids: tuple[int, ...],
-  profile_id: int | None,
-  agent_id: int | None,
-) -> None:
-  with TestSession() as db:
-    if agent_id is not None:
-      agent = db.get(AgentDefinitionModel, agent_id)
-      if agent is not None:
-        db.delete(agent)
-    if profile_id is not None:
-      for table in ("block_embeddings", "relation_embeddings"):
-        db.connection().execute(
-          sqlalchemy.text(f"DELETE FROM inkcre.{table} WHERE profile = :profile"),
-          {"profile": profile_id},
-        )
-      profile = db.get(EmbeddingProfileModel, profile_id)
-      if profile is not None:
-        db.delete(profile)
-    for model_id in model_ids:
-      model = db.get(AIModelModel, model_id)
-      if model is not None:
-        db.delete(model)
-    if provider_id is not None:
-      provider = db.get(AIProviderModel, provider_id)
-      if provider is not None:
-        db.delete(provider)
-    db.commit()
-
-
-def _create_ai_facts(
+async def _exercise_quality(
   *,
   api_key: str,
   base_url: str | None,
   embedding_model_name: str,
   chat_model_name: str,
   dimensions: int,
-) -> tuple[int, int, int, int, int]:
-  config: dict[str, str] = {"api_key": api_key}
-  if base_url:
-    config["base_url"] = base_url
-  with TestSession() as db:
-    provider = AIProviderModel(
-      name="Semantic retrieval acceptance provider",
-      dialect="core.openai-compatible.v1",
-      config=config,
-    )
-    db.add(provider)
-    db.flush()
-    provider_id = _required_id(provider.id)
-    embedding_model = AIModelModel(
-      provider=provider_id,
-      native_model_id=embedding_model_name,
-      capabilities=(
-        EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
-      ),
-    )
-    chat_model = AIModelModel(
-      provider=provider_id,
-      native_model_id=chat_model_name,
-      capabilities=(
-        ChatCapability(
-          input_modalities=["text"],
-          output_modalities=["text"],
-          features=["tool_calling"],
-        ),
-      ),
-    )
-    db.add_all((embedding_model, chat_model))
-    db.flush()
-    embedding_model_id = _required_id(embedding_model.id)
-    chat_model_id = _required_id(chat_model.id)
-    profile = EmbeddingProfileModel(
-      name="Semantic retrieval acceptance profile",
-      ai_model=embedding_model_id,
-      dimensions=dimensions,
-    )
-    db.add(profile)
-    db.flush()
-    profile_id = _required_id(profile.id)
-    agent = AgentDefinitionModel(
-      name="SQLite architecture rumination acceptance Agent",
-      system_prompt=(
-        "Ruminate the focal SQLite Architecture document into one focused semantic block. "
-        "First request the core.text.v1 draft schema. Then draft exactly one concise block "
-        "beginning with 'SQLite pager:' that explains the pager's page cache, locking, "
-        "rollback, commit, and transaction responsibilities. Add an 'interpretation' "
-        "relation from the positive focal block ID in the user context to the drafted "
-        "negative block ID, submit that graph exactly once, and finish after success."
-      ),
-      tools=(GET_DRAFT_GRAPH_SCHEMA_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL),
-      tool_choice="auto",
-      model=chat_model_id,
-      max_model_calls_per_turn=5,
-    )
-    db.add(agent)
-    db.commit()
-    db.refresh(agent)
-    return (
-      provider_id,
-      embedding_model_id,
-      chat_model_id,
-      profile_id,
-      _required_id(agent.id),
-    )
-
-
-async def _exercise_quality(
-  manifest: CorpusManifest,
-  run: CorpusRun,
-  *,
-  profile_id: int,
-  agent_id: int,
 ) -> None:
+  async with _ingest_corpus() as run:
+    config: dict[str, str] = {"api_key": api_key}
+    if base_url:
+      config["base_url"] = base_url
+    with TestSession() as db, db.begin():
+      provider = AIProviderModel(
+        name="Semantic retrieval acceptance provider",
+        dialect="core.openai-compatible.v1",
+        config=config,
+      )
+      db.add(provider)
+      db.flush()
+      provider_id = _required_id(provider.id)
+      embedding_model = AIModelModel(
+        provider=provider_id,
+        native_model_id=embedding_model_name,
+        capabilities=(
+          EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
+        ),
+      )
+      chat_model = AIModelModel(
+        provider=provider_id,
+        native_model_id=chat_model_name,
+        capabilities=(
+          ChatCapability(
+            input_modalities=["text"],
+            output_modalities=["text"],
+            features=["tool_calling"],
+          ),
+        ),
+      )
+      db.add_all((embedding_model, chat_model))
+      db.flush()
+      profile = EmbeddingProfileModel(
+        name="Semantic retrieval acceptance profile",
+        ai_model=_required_id(embedding_model.id),
+        dimensions=dimensions,
+      )
+      agent = AgentDefinitionModel(
+        name="SQLite architecture rumination acceptance Agent",
+        system_prompt=(
+          "Ruminate the focal SQLite Architecture document into one focused semantic "
+          "block. First request the core.text.v1 draft schema. Then draft exactly one "
+          "concise block beginning with 'SQLite pager:' that explains the pager's "
+          "page cache, locking, rollback, commit, and transaction responsibilities. "
+          "Add an 'interpretation' relation from the positive focal block ID in the "
+          "user context to the drafted negative block ID, submit that graph exactly "
+          "once, and finish after success."
+        ),
+        tools=(GET_DRAFT_GRAPH_SCHEMA_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL),
+        tool_choice="auto",
+        model=_required_id(chat_model.id),
+        max_model_calls_per_turn=5,
+      )
+      db.add_all((profile, agent))
+      db.flush()
+      profile_id = _required_id(profile.id)
+      agent_id = _required_id(agent.id)
+
+    try:
+      with isolated_config(RUMINATION_CONFIG_KEY):
+        await _assert_quality(run, profile_id, agent_id)
+    finally:
+      with TestSession() as db, db.begin():
+        for model in (BlockEmbeddingModel, RelationEmbeddingModel):
+          db.connection().execute(
+            sqlmodel.delete(model).where(sqlmodel.col(model.profile) == profile_id)
+          )
+        for row in (agent, profile, chat_model, embedding_model, provider):
+          db.delete(row)
+          db.flush()
+
+
+async def _assert_quality(run: CorpusRun, profile_id: int, agent_id: int) -> None:
+  manifest = run.manifest
   await DeploymentConfigService.replace(
     RUMINATION_CONFIG_KEY, RUMINATION_CONFIG_SCHEMA, {"agent": agent_id}
   )
@@ -768,13 +629,6 @@ def _deterministic_vector(text: str) -> tuple[float, float, float, float, float]
 
 @pytest.mark.database
 async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
-  manifest = load_manifest()
-  provider_id: int | None = None
-  model_ids: tuple[int, ...] = ()
-  profile_id: int | None = None
-  agent_id: int | None = None
-  rumination_backup = await DeploymentConfigService.read(RUMINATION_CONFIG_KEY)
-
   async def embed(_cls, _model, inputs, dimensions, *, records=None):
     assert dimensions == 5
     return tuple(_deterministic_vector(text) for text in inputs)
@@ -852,40 +706,14 @@ async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
-  try:
-    run = await _ingest_corpus(manifest)
-    try:
-      (
-        provider_id,
-        embedding_model_id,
-        chat_model_id,
-        profile_id,
-        agent_id,
-      ) = _create_ai_facts(
-        api_key="deterministic-test-key",
-        base_url="https://provider.invalid/v1",
-        embedding_model_name="deterministic-embedding",
-        chat_model_name="deterministic-chat",
-        dimensions=5,
-      )
-      model_ids = (embedding_model_id, chat_model_id)
-      await _exercise_quality(
-        manifest,
-        run,
-        profile_id=profile_id,
-        agent_id=agent_id,
-      )
-      assert model_calls == 4
-    finally:
-      await _close_corpus(run)
-  finally:
-    await _restore_config(RUMINATION_CONFIG_KEY, rumination_backup)
-    _cleanup_ai(
-      provider_id=provider_id,
-      model_ids=model_ids,
-      profile_id=profile_id,
-      agent_id=agent_id,
-    )
+  await _exercise_quality(
+    api_key="deterministic-test-key",
+    base_url="https://provider.invalid/v1",
+    embedding_model_name="deterministic-embedding",
+    chat_model_name="deterministic-chat",
+    dimensions=5,
+  )
+  assert model_calls == 4
 
 
 @pytest.mark.acceptance
@@ -897,43 +725,10 @@ async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
   ),
 )
 async def test_real_provider_quality_and_rumination_gain():
-  manifest = load_manifest()
-  provider_id: int | None = None
-  model_ids: tuple[int, ...] = ()
-  profile_id: int | None = None
-  agent_id: int | None = None
-  rumination_backup = await DeploymentConfigService.read(RUMINATION_CONFIG_KEY)
-
-  try:
-    run = await _ingest_corpus(manifest)
-    try:
-      (
-        provider_id,
-        embedding_model_id,
-        chat_model_id,
-        profile_id,
-        agent_id,
-      ) = _create_ai_facts(
-        api_key=os.environ["INKCRE_ACCEPTANCE_AI_API_KEY"],
-        base_url=os.getenv("INKCRE_ACCEPTANCE_AI_BASE_URL"),
-        embedding_model_name=os.environ["INKCRE_ACCEPTANCE_EMBEDDING_MODEL"],
-        chat_model_name=os.environ["INKCRE_ACCEPTANCE_CHAT_MODEL"],
-        dimensions=int(os.getenv("INKCRE_ACCEPTANCE_EMBEDDING_DIMENSIONS", "256")),
-      )
-      model_ids = (embedding_model_id, chat_model_id)
-      await _exercise_quality(
-        manifest,
-        run,
-        profile_id=profile_id,
-        agent_id=agent_id,
-      )
-    finally:
-      await _close_corpus(run)
-  finally:
-    await _restore_config(RUMINATION_CONFIG_KEY, rumination_backup)
-    _cleanup_ai(
-      provider_id=provider_id,
-      model_ids=model_ids,
-      profile_id=profile_id,
-      agent_id=agent_id,
-    )
+  await _exercise_quality(
+    api_key=os.environ["INKCRE_ACCEPTANCE_AI_API_KEY"],
+    base_url=os.getenv("INKCRE_ACCEPTANCE_AI_BASE_URL"),
+    embedding_model_name=os.environ["INKCRE_ACCEPTANCE_EMBEDDING_MODEL"],
+    chat_model_name=os.environ["INKCRE_ACCEPTANCE_CHAT_MODEL"],
+    dimensions=int(os.getenv("INKCRE_ACCEPTANCE_EMBEDDING_DIMENSIONS", "256")),
+  )

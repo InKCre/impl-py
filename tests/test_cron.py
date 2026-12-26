@@ -20,15 +20,14 @@ from inkcre_core.business.lexical_retrieval import (
 from inkcre_core.business.source.main import SourceNotFoundError
 from inkcre_core.database_contract.jobs import SOURCE_COLLECT
 from inkcre_core.schemas.cron import CronForm, CronModel, CronUpdateForm
-from tests.database import TestSession
+from tests.database import TestSession, isolated_config
 
 
-@pytest.mark.database
+pytestmark = pytest.mark.database
+
+
 async def test_cron_distinguishes_missing_config_from_an_incompatible_model():
-
-  previous = await DeploymentConfigService.read(CRON_CONFIG_KEY)
-  try:
-    await DeploymentConfigService.delete(CRON_CONFIG_KEY)
+  with isolated_config(CRON_CONFIG_KEY):
     assert (await CronManager._timezone()).key == "UTC"
     await DeploymentConfigService.replace(
       CRON_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 5}
@@ -44,16 +43,8 @@ async def test_cron_distinguishes_missing_config_from_an_incompatible_model():
       CRON_CONFIG_KEY, CRON_CONFIG_SCHEMA_ID, {"timezone": "Asia/Hong_Kong"}
     )
     assert (await CronManager._timezone()).key == "Asia/Hong_Kong"
-  finally:
-    if previous is None:
-      await DeploymentConfigService.delete(CRON_CONFIG_KEY)
-    else:
-      await DeploymentConfigService.replace(
-        CRON_CONFIG_KEY, previous.schema_id, previous.value
-      )
 
 
-@pytest.mark.database
 async def test_disable_cron_after_source_deletion():
   # Deleting a Source retains its Cron and the original command.
   parameters = {"source": -1, "config": {}}
@@ -92,9 +83,7 @@ async def test_disable_cron_after_source_deletion():
     await CronManager.patch(cron_id, stop)
 
 
-@pytest.mark.database
 async def test_patch_validates_effective_job_before_writing():
-
   cron = await CronManager.create(
     CronForm(
       schedule="* * * * *",
