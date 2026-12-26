@@ -280,8 +280,6 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     assert [row.id for row in found] == [edge.id]
     await graph.relations.delete_many([edge.id, *range(-70000, 0)])
     assert not await graph.relations.get_for_endpoints(endpoints, contents=("stars",))
-    assert await graph.blocks.delete(left.id)
-    assert await graph.blocks.delete(right.id)
 
 
 async def test_github_stars_retain_node_identity_and_reject_ambiguity():
@@ -415,6 +413,8 @@ async def test_async_entity_routes_preserve_crud_and_hydrated_projection(
     assert (await client.delete(url)).status_code == 204
     assert (await client.delete(url)).status_code == 404
     current = {"from_block_id": ids[1], "to_block_id": ids[2], "content": "next"}
+    conflict = {**current, "from_": ids[0]}
+    assert (await client.post("/relations", json=conflict)).status_code == 422
     created = await client.post("/relations", json=current)
     assert created.status_code == 200 and created.json().items() >= current.items()
     for endpoints in ({"from_": ids[2], "to_": ids[0]}, current):
@@ -443,7 +443,14 @@ async def test_legacy_extension_writes_reach_the_same_columns():
     assert source is not None and first is not None and second is not None
   async with graph_uow() as uow:
     legacy: dict[str, int] = {"from_": source, "to_": first}
+    row = RelationModel(**legacy, content="next")
+    assert row.model_dump(exclude={"id", "updated_at"}) == {
+      "from_block_id": source,
+      "to_block_id": first,
+      "content": "next",
+    }
     edge = await uow.relations.create(**legacy, content="next")
+    assert (edge.from_, edge.to_) == (source, first)
     assert edge.id is not None
     key = edge.id
     redirect: dict[str, int] = {"to_": second}

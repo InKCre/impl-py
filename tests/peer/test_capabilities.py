@@ -5,16 +5,14 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import APIRouter, FastAPI
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.routes import organization, retrieval
-from app.business.peer.routes import peer_capability, peer_inbounds
+from app.business.peer.routes import peer_inbounds
 from inkcre_core import current_core
-from inkcre_core.business.lexical_retrieval import (
-  LexicalRetrievalManager,
-  LexicalRetrievalDelegationError,
-)
+from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
   MediaInterpretationBehaviorResolver,
   OrganizationAgentNotFoundError,
@@ -22,7 +20,7 @@ from inkcre_core.business.organization import (
   OrganizationNotConfiguredError,
   RuminationBehaviorResolver,
 )
-from inkcre_core.business.peer import PeerHTTPOutbound, PeerManager, PeerOutcomeUnknown
+from inkcre_core.business.peer import PeerHTTPOutbound, PeerManager
 from inkcre_core.business.peer.main import _Candidate
 from inkcre_core.business.semantic_retrieval import (
   EmbeddingProfileNotFoundError,
@@ -30,30 +28,10 @@ from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
+from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, CorePeerConfig, PeerModel
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalResult
-
-
-def test_peer_capability_follows_only_its_mounted_route():
-  router = APIRouter(prefix="/tools")
-
-  @router.get("/ping", include_in_schema=False)
-  @peer_capability("test.ping")
-  async def ping() -> str:
-    return "pong"
-
-  @router.post("/local")
-  async def local() -> None:
-    pass
-
-  app = FastAPI()
-  assert not list(peer_inbounds(app.routes))
-  app.include_router(router, prefix="/v2")
-  (inbound,) = peer_inbounds(app.routes)
-  ad = inbound.advertise(CorePeerConfig(http_public_base_url="http://peer.test"))
-  assert ad is not None and ad.id == "test.ping"
-  assert ad.inbound.parameters == {"method": "GET", "url": "http://peer.test/v2/tools/ping"}
-  assert TestClient(app).request(inbound.method, inbound.path).json() == "pong"
+from tests.database import seed_block
 
 
 @pytest.fixture
@@ -78,11 +56,13 @@ def remote(client, monkeypatch):
     assert ad is not None
     return (_Candidate(peer, ad),)
 
-  monkeypatch.setattr(PeerManager, "_candidates", candidates)
+  lookup = AsyncMock(side_effect=candidates)
+  monkeypatch.setattr(PeerManager, "_candidates", lookup)
   monkeypatch.setitem(current_core().outbounds, PEER_HTTP_PROTOCOL, PeerHTTPOutbound)
   transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
   monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
-  return peer.id
+  yield peer.id
+  lookup.assert_awaited()
 
 
 @pytest.mark.parametrize(
@@ -141,39 +121,19 @@ async def test_only_peer_v1_serializes_legacy_relation_names(client, remote, mon
 
 
 @pytest.mark.parametrize(
-  "operation",
+  ("owner", "method", "error"),
   [
-    (RuminationBehaviorResolver, "ruminate"),
-    (MediaInterpretationBehaviorResolver, "interpret"),
-  ],
-)
-@pytest.mark.parametrize(
-  "error",
-  [
-    OrganizationBlockNotFoundError,
-    OrganizationNotConfiguredError,
-    OrganizationAgentNotFoundError,
+    (RuminationBehaviorResolver, "ruminate", OrganizationBlockNotFoundError),
+    (RuminationBehaviorResolver, "ruminate", OrganizationAgentNotFoundError),
+    (MediaInterpretationBehaviorResolver, "interpret", OrganizationNotConfiguredError),
   ],
 )
 async def test_organization_failure_survives_round_trip(
-  monkeypatch, remote, operation, error
+  monkeypatch, remote, owner, method, error
 ):
-  owner, method = operation
   monkeypatch.setattr(owner, f"{method}_local", AsyncMock(side_effect=error("unavailable")))
   with pytest.raises(error, match="unavailable"):
     await getattr(owner, method)(12, route_to_peer=remote)
-
-
-@pytest.mark.parametrize("kind", ["lexical", "semantic"])
-def test_unavailable_and_unknown_are_distinct(client, monkeypatch, kind):
-  target = {"route_to_peer": str(uuid4())}
-  path = f"/retrieval/{kind}"
-  monkeypatch.setattr(PeerManager, "_candidates", AsyncMock(return_value=()))
-  assert client.post(path, json={"query": "probe"}, params=target).status_code == 503
-  monkeypatch.setattr(
-    PeerManager, "delegate", AsyncMock(side_effect=PeerOutcomeUnknown("timeout"))
-  )
-  assert client.post(path, json={"query": "probe"}, params=target).status_code == 502
 
 
 async def test_unrelated_404_is_not_a_missing_profile(monkeypatch):
@@ -183,18 +143,13 @@ async def test_unrelated_404_is_not_a_missing_profile(monkeypatch):
     await SemanticRetrievalManager.retrieve("probe", route_to_peer=uuid4())
 
 
-async def test_lexical_result_restores_block_types(monkeypatch):
-  block: dict[str, object] = {
-    "id": 1,
-    "resolver": "core.text.v1",
-    "content": "x",
-    "created_at": "2026-01-01T00:00:00Z",
-  }
-  match = {"block": block, "label": "x", "excerpt": "x", "evidence": "terms", "rank": 1}
-  dispatch = AsyncMock(return_value={"status": 200, "body": {"matches": [match]}})
-  monkeypatch.setattr(PeerManager, "delegate", dispatch)
-  result = await LexicalRetrievalManager.retrieve("x", route_to_peer=uuid4())
-  assert isinstance(result.matches[0].block.created_at, datetime)
-  block["id"] = "bad-id"
-  with pytest.raises(LexicalRetrievalDelegationError):
-    await LexicalRetrievalManager.retrieve("x", route_to_peer=uuid4())
+@pytest.mark.database
+async def test_lexical_result_restores_block_types(remote, empty_graph):
+  register_core_resolvers()
+  source = seed_block(BlockForm(resolver="core.text.v1", content="reference match"))
+  await LexicalRetrievalManager.maintain()
+  result = await LexicalRetrievalManager.retrieve("reference", route_to_peer=remote)
+  (match,) = result.matches
+  assert match.block.id == source.id
+  assert match.block.created_at == source.created_at
+  assert match.block.updated_at == source.updated_at

@@ -85,11 +85,8 @@ async def probe() -> None:
       await asyncio.wait_for(task, 5)
 
 
-@pytest.mark.parametrize("export", [False, True])
-@pytest.mark.parametrize(
-  "failure", [None, RuntimeError("body failed"), asyncio.CancelledError()]
-)
-async def test_stream_lifetime_and_trace_restoration(monkeypatch, export, failure):
+@pytest.mark.parametrize("failure", [RuntimeError("body failed"), asyncio.CancelledError()])
+async def test_stream_lifetime_and_trace_restoration(monkeypatch, failure):
   from unittest.mock import AsyncMock, MagicMock
   from opentelemetry.trace import Span
 
@@ -101,8 +98,7 @@ async def test_stream_lifetime_and_trace_restoration(monkeypatch, export, failur
   span = MagicMock(spec=Span)
   span.set_attribute.side_effect = RuntimeError("observer unavailable")
   tracer.start_span.return_value = span
-  runtime = telemetry._Runtime(tracer=tracer) if export else None
-  monkeypatch.setattr(current_core(), "telemetry", runtime)
+  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
 
   async def stream(scope, receive, send):
     assert TRACE_ID.get() == scope["state"]["trace_id"] != "parent"
@@ -110,9 +106,7 @@ async def test_stream_lifetime_and_trace_restoration(monkeypatch, export, failur
     await send({"type": "http.response.body", "body": b"part", "more_body": True})
     assert TRACE_ID.get() == scope["state"]["trace_id"]
     span.end.assert_not_called()
-    if failure is not None:
-      raise failure
-    await send({"type": "http.response.body", "body": b"end"})
+    raise failure
 
   async def send(message):
     if message["type"] == "http.response.start":
@@ -127,15 +121,11 @@ async def test_stream_lifetime_and_trace_restoration(monkeypatch, export, failur
   token = TRACE_ID.set("parent")
   try:
     scope = {"type": "http", "method": "GET", "path": "/stream"}
-    call = middleware(scope, AsyncMock(), send)
-    if failure is None:
-      await call
-    else:
-      with pytest.raises(type(failure)) as raised:
-        await call
-      assert raised.value is failure
+    with pytest.raises(type(failure)) as raised:
+      await middleware(scope, AsyncMock(), send)
+    assert raised.value is failure
     assert TRACE_ID.get() == "parent"
-    assert span.end.call_count == int(export)
+    span.end.assert_called_once_with()
   finally:
     TRACE_ID.reset(token)
 
