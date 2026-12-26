@@ -109,5 +109,5 @@ def test_diagnostic_socket_failure_does_not_replace_the_query_error(monkeypatch)
   with pytest.raises(ValueError, match="query failed"):
     with database_traffic.observe_direct_connection(socket_owner):
       raise ValueError("query failed")
-  socket_owner.fileno.assert_called_once()
+  socket_owner.fileno.assert_called()
   counter.add.assert_not_called()

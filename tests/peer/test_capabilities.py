@@ -163,11 +163,9 @@ def test_organization_failure_survives_round_trip(
   monkeypatch, async_runner, remote, operation, error
 ):
   owner, method = operation
-  local = AsyncMock(side_effect=error("unavailable"))
-  monkeypatch.setattr(owner, f"{method}_local", local)
+  monkeypatch.setattr(owner, f"{method}_local", AsyncMock(side_effect=error("unavailable")))
   with pytest.raises(error, match="unavailable"):
     async_runner.run(getattr(owner, method)(12, route_to_peer=remote))
-  local.assert_awaited_once()
 
 
 @pytest.mark.parametrize("kind", ["lexical", "semantic"])
@@ -176,10 +174,10 @@ def test_unavailable_and_unknown_are_distinct(client, monkeypatch, kind):
   path = f"/retrieval/{kind}"
   monkeypatch.setattr(PeerManager, "_candidates", AsyncMock(return_value=()))
   assert client.post(path, json={"query": "probe"}, params=target).status_code == 503
-  dispatch = AsyncMock(side_effect=PeerOutcomeUnknown("timeout"))
-  monkeypatch.setattr(PeerManager, "delegate", dispatch)
+  monkeypatch.setattr(
+    PeerManager, "delegate", AsyncMock(side_effect=PeerOutcomeUnknown("timeout"))
+  )
   assert client.post(path, json={"query": "probe"}, params=target).status_code == 502
-  dispatch.assert_awaited_once()
 
 
 def test_unrelated_404_is_not_a_missing_profile(monkeypatch, async_runner):

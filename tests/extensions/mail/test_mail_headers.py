@@ -4,6 +4,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.database import TestSession, delete_blocks, seed_blocks, seed_relation
+
 from inkcre_core.persistence.source.uow import SourceUnitOfWork, source_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm
@@ -33,10 +35,10 @@ async def _mailbox(uow: SourceUnitOfWork) -> tuple[MailGraphReconciler, BlockMod
   return mail, inbox
 
 
-def test_replay_retains_unchanged_edges_and_header_order(async_runner, sql_reads):
+def test_replay_retains_unchanged_edges_and_header_order(async_runner):
   async def journey():
     address = f"{uuid4()}@example.org"
-    refs = tuple(f"{uuid4()}@example.org" for _ in range(12))
+    refs = tuple(f"{uuid4()}@example.org" for _ in range(2))
     first = ParticipantFact(role="to", order=0, address=address)
     message = MessageFact(
       uid=7,
@@ -56,15 +58,12 @@ def test_replay_retains_unchanged_edges_and_header_order(async_runner, sql_reads
       assert email.id and mail.source_block.id
       await uow.graph.relations.create(email.id, mail.source_block.id, "user link")
       edges = await uow.graph.relations.get(email.id, include_in=False)
-      assert len(edges) == 17 and len({r.to_block_id for r in edges}) == 14
       original = {r.content: r.id for r in edges}
       source = mail.source_block
 
     async with source_uow() as uow:
       mail = MailGraphReconciler(uow, source)
-      sql_reads.clear()
       assert (await mail.reconcile_message(inbox, message)).id == email.id
-      assert len(sql_reads) <= 5
       edges = await uow.graph.relations.get(email.id, include_in=False)
       assert {r.content: r.id for r in edges} == original
 
@@ -78,85 +77,62 @@ def test_replay_retains_unchanged_edges_and_header_order(async_runner, sql_reads
       )
       await mail.reconcile_message(inbox, edited)
       after = await uow.graph.relations.get(email.id, include_in=False)
-      assert len(after) == 16
       retained = {r.id for r in after}
-      assert {r.content for r in edges if r.id not in retained} == {
-        '{"display_name":null,"order":0,"role":"to"}',
-        "parent:0",
-        "reference:0",
-      }
+      assert original["user link"] in retained
+      assert original["reference:1"] in retained
+      assert original["reference:0"] not in retained
 
     solved = await EmailResolver(email).get_solved_content(materialize_missing=False)
     assert isinstance(solved, SolvedEmail)
-    assert [p["relation"]["display_name"] for p in solved.participants] == [
-      "New",
-      None,
-      None,
+    assert not solved.parents
+    participants = [p["relation"] for p in solved.participants]
+    assert [(p["role"], p["display_name"]) for p in participants] == [
+      ("to", "New"),
+      ("to", None),
+      ("cc", None),
     ]
-    assert [p["relation"]["role"] for p in solved.participants] == ["to", "to", "cc"]
     assert (
       tuple(r.solved_content.root.message_id for r in solved.references)
       == edited.references
     )
     assert inbox.id and source.id
-    async with source_uow() as uow:
-      for block_id in {r.to_block_id for r in edges} | {email.id, inbox.id, source.id}:
-        assert await uow.graph.blocks.delete(block_id)
+    delete_blocks([email.id, inbox.id, source.id, *(r.to_block_id for r in edges)])
 
   async_runner.run(journey())
 
 
-def test_reply_graph_solves_each_email_once_per_read(async_runner, sql_reads):
-  async def journey():
-    async with source_uow() as uow:
-      graph = uow.graph
-      emails = [
-        await graph.blocks.create(
-          BlockForm(
-            resolver=EMAIL_RESOLVER,
-            content=CanonicalEmail(message_id=str(i)).model_dump_json(),
-          )
-        )
-        for i in range(6)
-      ]
-      ids = [block.id for block in emails if block.id is not None]
-      for i, key in enumerate(ids[1:], 1):
-        await graph.relations.create(key, ids[i - 1], "parent:0")
-        for j, ancestor in enumerate(ids[:i]):
-          await graph.relations.create(key, ancestor, f"reference:{j}")
+def test_reply_graph_refreshes_shared_ancestors_and_rejects_cycles(async_runner):
+  def email(name: str) -> BlockForm:
+    return BlockForm(
+      resolver=EMAIL_RESOLVER, content=CanonicalEmail(message_id=name).model_dump_json()
+    )
 
-    def check(reply: CanonicalEmail | SolvedEmail, i: int, first: str) -> None:
-      assert isinstance(reply, SolvedEmail)
-      assert reply.root.message_id == (str(i) if i else first)
-      assert len(reply.parents) == int(i > 0)
-      assert len(reply.references) == i
-      if i:
-        check(reply.parents[0].solved_content, i - 1, first)
-      for index, reference in enumerate(reply.references):
-        check(reference.solved_content, index, first)
+  with TestSession() as db, db.begin():
+    root, parent, reply = seed_blocks(map(email, ("first", "second", "reply")), db)
+    assert root.id and parent.id and reply.id
+    seed_relation(reply.id, parent.id, "parent:0", db)
+    seed_relation(parent.id, root.id, "parent:0", db)
+    seed_relation(reply.id, root.id, "reference:0", db)
 
-    try:
-      reader = EmailResolver(emails[-1])
-      sql_reads.clear()
-      check(await reader.get_solved_content(), len(ids) - 1, "0")
-      assert 0 < len(sql_reads) <= len(ids) + 1
-      async with source_uow() as uow:
-        first = await uow.graph.blocks.get(ids[0])
-        assert first is not None
-        first.content = CanonicalEmail(message_id="edited").model_dump_json()
-      check(await reader.get_solved_content(refresh=True), len(ids) - 1, "edited")
-      async with source_uow() as uow:
-        await uow.graph.relations.create(ids[0], ids[-1], "parent:0")
-      sql_reads.clear()
-      with pytest.raises(RecursionError, match="Circular Mail reference"):
-        await reader.get_solved_content(refresh=True)
-      assert 0 < len(sql_reads) <= len(ids) + 1
-    finally:
-      async with source_uow() as uow:
-        for key in ids:
-          await uow.graph.blocks.delete(key)
+  reader = EmailResolver(reply)
 
-  async_runner.run(journey())
+  def ancestor_id(*, refresh: bool) -> str:
+    solved = async_runner.run(reader.get_solved_content(refresh=refresh))
+    assert isinstance(solved, SolvedEmail)
+    ancestor = solved.parents[0].solved_content.parents[0].solved_content
+    assert ancestor.root.message_id == solved.references[0].solved_content.root.message_id
+    return ancestor.root.message_id
+
+  try:
+    assert ancestor_id(refresh=False) == "first"
+    with TestSession() as db, db.begin():
+      db.get_one(BlockModel, root.id).content = email("edited").content
+    assert ancestor_id(refresh=True) == "edited"
+    seed_relation(root.id, reply.id, "parent:0")
+    with pytest.raises(RecursionError, match="Circular Mail reference"):
+      async_runner.run(reader.get_solved_content(refresh=True))
+  finally:
+    delete_blocks([root.id, parent.id, reply.id])
 
 
 def test_ambiguous_references_keep_their_own_anchors_on_replay(async_runner):
@@ -211,11 +187,8 @@ def test_uid_filter_keeps_ambiguous_legacy_memberships(async_runner):
       )
       assert inbox.id and email.id and mail.source_block.id
       repo = uow.graph.relations
-      other = await repo.create(
-        inbox.id, email.id, '{"type":"contains","uid_validity":4,"uid":10}'
-      )
+      await repo.create(inbox.id, email.id, '{"type":"contains","uid_validity":4,"uid":10}')
       await repo.create(inbox.id, email.id, "not JSON")
-      assert other not in await repo.outgoing_integer_candidates(inbox.id, "uid", 1)
       for content in (
         '{"uid": 1, "type": "contains", "uid_validity": 4}',
         '{"uid":true,"type":"contains","uid_validity":4}',

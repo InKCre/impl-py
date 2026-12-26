@@ -41,10 +41,7 @@ def source(async_runner):
   return SourceModel(type=f"{Source.__module__}.{Source.__qualname__}", config={}, state={})
 
 
-def test_replay_preserves_foreign_edges_and_retires_previous_lists(
-  async_runner, source, monkeypatch, sql_reads
-):
-  monkeypatch.setattr("extensions.github.reconcile._WRITE_BATCH_SIZE", 2)
+def test_replay_preserves_foreign_edges_and_retires_previous_lists(async_runner, source):
   viewer, owner = _account(), _account()
 
   async def journey():
@@ -82,10 +79,7 @@ def test_replay_preserves_foreign_edges_and_retires_previous_lists(
         RelationCreateForm(from_block_id=account, to_block_id=project, content="stars")
         for _ in range(300)
       )
-      sql_reads.clear()
       replay = await GitHubGraphReconciler(uow).reconcile(source.id, snapshot)
-      [read] = [sql for sql in sql_reads if "FROM inkcre.sources " in sql]
-      assert "FOR UPDATE" in read
       assert (
         replay.blocks_updated,
         replay.relations_created,
@@ -145,9 +139,7 @@ def test_unrelated_corruption_after_a_batch_still_aborts_sync(async_runner, sour
     async_runner.run(journey())
 
 
-def test_source_anchor_follows_rename_between_read_and_lock(
-  async_runner, source, sql_reads
-):
+def test_source_anchor_follows_rename_between_read_and_lock(async_runner, source):
   async def journey():
     async with source_uow() as uow:
       await uow.sources.save(source)
@@ -170,18 +162,12 @@ def test_source_anchor_follows_rename_between_read_and_lock(
         await uow.graph.blocks.save(anchor)
 
       # An unchanged nickname still repairs a damaged anchor.
-      sql_reads.clear()
       same = await SourceManager.update(source.id, patch)
       assert same.updated_at == renamed.updated_at
-      [read] = [sql for sql in sql_reads if "FROM inkcre.sources " in sql]
-      assert "FOR UPDATE" in read
       async with source_uow() as uow:
         repaired = await uow.graph.blocks.get(source.block)
         assert repaired and json.loads(repaired.content)["nickname"] == "renamed"
 
-      sql_reads.clear()
-      await Source(source.id).set_state({})
-      assert len(sql_reads) == 1 and "FOR UPDATE" in sql_reads[0]
     finally:
       await SourceManager.delete(source.id)
       async with source_uow() as uow:

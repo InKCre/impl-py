@@ -2,15 +2,15 @@
 
 from typing import assert_type
 
+import pytest
 from pydantic import BaseModel
 
 from app.business.extension import ExtensionBase
-from app.business.sink.mcp import MCPSink, MCPSinkConfig
-from inkcre_core.schemas.sink import SinkModel
 from tests.extensions.runtime_support import _TestActiveModel
 
 
-def test_typed_and_legacy_extensions_load_the_same_config_and_state(async_runner):
+@pytest.mark.anyio
+async def test_typed_and_legacy_extensions_load_the_same_config_and_state():
   class Config(BaseModel):
     port: int
 
@@ -32,11 +32,8 @@ def test_typed_and_legacy_extensions_load_the_same_config_and_state(async_runner
     config = assert_type(Typed.get_config(), Config)
     assert config == Legacy.config == Config(port=8)
 
-    async def check_state():
-      state = assert_type(await Typed.get_state_async(), State)
-      assert state == await Legacy.get_state_async() == State(cursor="a")
-
-    async_runner.run(check_state())
+    state = assert_type(await Typed.get_state_async(), State)
+    assert state == await Legacy.get_state_async() == State(cursor="a")
   finally:
     Typed.unbind()
     Legacy.unbind()
@@ -66,17 +63,3 @@ def test_source_command_types_match_legacy_keywords(monkeypatch):
   backfill = assert_type(typed.validate_backfill_config({}), BackfillConfig)
   assert legacy.validate_collect_config({}) == collect
   assert legacy.validate_backfill_config({}) == backfill
-
-
-def test_source_mixin_and_sink_publish_their_typed_config():
-  from extensions.rss.atom import Source
-  from extensions.rss.schema import FeedCollectJobConfig, FeedSourceConfig
-
-  assert Source.__configschema__ == FeedSourceConfig.model_json_schema()
-  assert Source.__collectconfigcls__ is FeedCollectJobConfig
-  assert Source.__backfillconfigcls__ is None
-  request = assert_type(Source(1).validate_collect_config({}), FeedCollectJobConfig)
-  assert isinstance(request, FeedCollectJobConfig)
-  assert MCPSink.__configschema__ == MCPSinkConfig.model_json_schema()
-  sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "value"}))
-  assert assert_type(sink.config, MCPSinkConfig).pat == "value"

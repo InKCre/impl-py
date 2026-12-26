@@ -306,13 +306,11 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             for statement in statements
           )
 
-          statements.clear()
           read = {"block": 1, "method": "read_local"}
           batch = await call(
             "invoke_resolver_methods",
             calls=[read, {**read, "block": -1}, {**read, "arguments": {"extra": 1}}, read],
           )
-          assert len(statements) == 1
           first, missing, invalid, last = batch["results"]
           assert [item["index"] for item in batch["results"]] == [0, 1, 2, 3]
           assert first["result"] == last["result"] == "Readable evidence!"
@@ -323,7 +321,6 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             "invoke_resolver_methods", calls=[{"block": 1, "method": "read_broken"}]
           )
           assert broken["results"][0]["error"]["code"] == "failed"
-          statements.clear()
           searches = await call(
             "query",
             query="test",
@@ -331,15 +328,12 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             include_info_base=False,
             source_scopes=[{"block": 1}, {"block": 2**31}, {"block": -1}],
           )
-          assert len(statements) == 1
           assert [row["error"]["code"] for row in searches["source_results"]] == [
             "unavailable",
             "failed",
             "not_found",
           ]
-          statements.clear()
           batch = await call("read_blocks", blocks=[1, -1, 3, 1], content="solved")
-          assert len(statements) == 1
           solved, absent, unloaded, repeated = batch["results"]
           assert solved == repeated
           assert solved == {

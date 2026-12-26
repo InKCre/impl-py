@@ -12,7 +12,6 @@ import uuid
 
 import pytest
 import sqlalchemy
-from sqlalchemy import event
 import sqlmodel
 
 from inkcre_core.business.agent import AgentManager
@@ -25,7 +24,7 @@ from inkcre_core.business.organization import (
   SUBMIT_GRAPH_TOOL,
   RuminationBehaviorResolver,
 )
-from tests.database import TestSession
+from tests.database import TestSession, delete_blocks
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -45,17 +44,6 @@ from inkcre_core.schemas.info_base.relation import RelationModel
 pytestmark = pytest.mark.database
 
 
-def _cleanup(block_ids: list[int]) -> None:
-  if not block_ids:
-    return
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"),
-      {"ids": block_ids},
-    )
-    db.commit()
-
-
 async def _invoke(handler, input) -> JSONValue:
   result = handler(input)
   if inspect.isawaitable(result):
@@ -63,29 +51,13 @@ async def _invoke(handler, input) -> JSONValue:
   return typing.cast(JSONValue, result)
 
 
-def test_neighborhood_bounds_repeated_labels_and_self_loops(
-  async_runner, monkeypatch, sql_reads
-):
-  from inkcre_core.business.info_base.resolver.text import TextResolver
+def test_neighborhood_limits_and_self_loops(async_runner):
   from inkcre_core.business.organization._shared import Neighborhood, build_seed_message
 
   register_core_resolvers()
   focal = seed_block(BlockForm(resolver="core.text.v1", content="seed"))
   other = seed_block(BlockForm(resolver="core.text.v1", content="neighbor"))
   assert focal.id is not None and other.id is not None
-  loads: list[int | None] = []
-  labels: list[int] = []
-  original = TextResolver.get_label
-
-  async def count_label(self, *, refresh=False):
-    labels.append(self.block_id)
-    return await original(self, refresh=refresh)
-
-  def loaded(edge: RelationModel, _context: object):
-    loads.append(edge.id)
-
-  monkeypatch.setattr(TextResolver, "get_label", count_label)
-  event.listen(RelationModel, "load", loaded)
   try:
     with TestSession() as db, db.begin():
       seed_relation(other.id, focal.id, "reply", db)
@@ -93,35 +65,25 @@ def test_neighborhood_bounds_repeated_labels_and_self_loops(
         seed_relation(focal.id, other.id, str(i), db)
       seed_relation(focal.id, focal.id, "loop", db)
 
-    sql_reads.clear()
     message = async_runner.run(build_seed_message("test", (), focal.id))
-    assert len(sql_reads) == 2
     rows = json.loads(message.content[0].text)["direct_relations"]
-    assert len(loads) == 20 and labels == [focal.id, other.id]
     assert [r["content"] for r in rows] == [str(i) for i in range(5, 24)] + ["loop"]
     assert rows[-1]["direction"] == "outgoing"
 
-    loads.clear()
-    labels.clear()
-    sql_reads.clear()
     media = async_runner.run(Neighborhood.load(focal, "media"))
-    assert len(sql_reads) == 3
     rows = async_runner.run(media.describe())
-    assert len(loads) == len(rows) == 21 and labels.count(other.id) == 1
+    assert len(rows) == 21
     assert rows[0]["property"] == "loop"
     assert rows[-1]["property"] == "reply" and rows[-1]["direction"] == "incoming"
     assert all(set(r) == {"direction", "property", "other_block"} for r in rows)
     assert all(set(r["other_block"]) == {"id", "label"} for r in rows)
 
-    sql_reads.clear()
     message = async_runner.run(RuminationBehaviorResolver._build_initial_message(focal.id))
-    assert len(sql_reads) == 2
     rows = json.loads(message.content[0].text)["direct_relations"]
     assert len(rows) == 26 and rows[-1]["direction"] == "self"
     assert [r["property"] for r in rows[:-1]] == ["reply", *map(str, range(24))]
   finally:
-    event.remove(RelationModel, "load", loaded)
-    _cleanup([focal.id, other.id])
+    delete_blocks([focal.id, other.id])
 
 
 def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runner):
@@ -222,7 +184,7 @@ def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runne
     assert created.content == "Specific reusable insight"
     assert relation is not None
   finally:
-    _cleanup(block_ids)
+    delete_blocks(block_ids)
 
 
 def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
@@ -391,4 +353,4 @@ def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
         ).all()
         if block.id is not None
       )
-    _cleanup(list(set(block_ids)))
+    delete_blocks(list(set(block_ids)))

@@ -28,14 +28,14 @@ def test_legacy_references_do_not_open_media_or_replace_full_content(
     RelationModel(from_block_id=1, to_block_id=2, content="entities:url"),
     RelationModel(from_block_id=1, to_block_id=3, content="attachment:photo"),
   )
-  reads = []
+  media = BlockModel(id=3, resolver="unloaded", content="photo")
 
   async def fetch(ids):
-    reads.append(set(ids))
-    return (link,)
+    return tuple(block for block in (link, media) if block.id in ids)
 
   monkeypatch.setattr(BlockService, "get_many", fetch)
   reader = TweetResolver(post, edges)
   assert [item.url for item in async_runner.run(reader.read_references())] == [link.content]
-  assert async_runner.run(reader.get_solved_content()).links == [link.content]
-  assert reads == [{2}, {2, 3}]
+  media.resolver = TextResolver.__rsotype__
+  full = async_runner.run(reader.get_solved_content())
+  assert full.links == [link.content] and full.attachments == ["photo"]

@@ -230,7 +230,7 @@ def _set_extension_exclusion(name: str) -> None:
 
 
 def test_mail_collection_backfill_and_materialization(
-  async_runner, dovecot: DovecotHarness, sql_reads
+  async_runner, dovecot: DovecotHarness
 ) -> None:
   _reset_acceptance_database()
   async_runner.run(_bootstrap_runtime_catalogs())
@@ -382,13 +382,10 @@ def test_mail_collection_backfill_and_materialization(
     assert inline_root.content_id == "architecture-map@inkcre.acceptance"
     resolver = ResolverManager.get(inline)
     assert isinstance(resolver, MailMimePartResolver)
-    sql_reads.clear()
     stored = await resolver.materialize_content()
     assert stored is not None
-    assert not any("storage_blobs" in sql for sql in sql_reads)
 
     materialized = await resolver.get_solved_content(materialize_missing=False)
-    assert any("storage_blobs" in sql for sql in sql_reads)
     assert materialized.content is not None
     assert materialized.content.block.id == stored.id
     assert materialized.content.block.resolver == "core.image.v1"

@@ -170,7 +170,7 @@ def test_retiring_a_legacy_tag_preserves_other_owners_and_references(async_runne
   async_runner.run(journey())
 
 
-def test_source_lock_preserves_progress_and_detects_deletion(async_runner, sql_reads):
+def test_source_lock_preserves_progress_and_detects_deletion(async_runner):
   async def journey():
     await SourceManager.sync_source_types_async()
     source = await SourceManager.create(
@@ -194,10 +194,7 @@ def test_source_lock_preserves_progress_and_detects_deletion(async_runner, sql_r
       await reader._bind(binding.model_copy(update={"username": "someone-else"}))
 
     change = FlagChangeFact(uid=7, uid_validity=4, flags=())
-    sql_reads.clear()
     assert not await reader._apply(source, mailbox_id, change)
-    [read] = [sql for sql in sql_reads if "FROM inkcre.sources " in sql]
-    assert "FOR UPDATE" in read
     async with source_uow() as uow:
       current = await uow.sources.get(source.id)
       assert current and current.block

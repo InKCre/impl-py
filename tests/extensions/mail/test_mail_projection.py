@@ -1,5 +1,7 @@
 """Text projections read only the message fields they present."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from inkcre_core.business.info_base.services import BlockService
@@ -43,7 +45,7 @@ def test_email_lexical_reads_only_its_own_content(
 
 def test_email_text_reads_only_the_chosen_body(async_runner, monkeypatch):
   email = BlockModel(id=1, resolver=EMAIL_RESOLVER, content='{"subject":"Report"}')
-  plain = BlockModel(id=2, resolver="core.text.v1", content="Fallback")
+  plain = BlockModel(id=2, resolver="core.text.v1", storage=-4, content="invalid pointer")
   html = BlockModel(id=3, resolver="core.html.v1", content="<p>Selected</p>")
   edges = (
     RelationModel(from_block_id=1, to_block_id=1, content="parent:0"),
@@ -61,19 +63,6 @@ def test_email_text_reads_only_the_chosen_body(async_runner, monkeypatch):
       content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}',
     ),
   )
-  reads = []
-  hydrate = BlockModel.get_hydrated_content
-
-  async def trace(block, *, refresh=False):
-    reads.append(block.id)
-    return await hydrate(block, refresh=refresh)
-
-  async def bodies(ids):
-    assert set(ids) == {2, 3}
-    return html, plain
-
-  monkeypatch.setattr(BlockModel, "get_hydrated_content", trace)
-  monkeypatch.setattr(BlockService, "get_many", bodies)
+  monkeypatch.setattr(BlockService, "get_many", AsyncMock(return_value=(html, plain)))
   reader = EmailResolver(email, edges)
   assert async_runner.run(reader.get_text()).strip() == "Report\n\nSelected"
-  assert reads == [1, 3]

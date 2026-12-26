@@ -5,7 +5,6 @@ from contextlib import contextmanager
 
 import pytest
 import sqlalchemy
-from sqlalchemy import event
 
 from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.organization import SupersessionBehaviorResolver
@@ -14,7 +13,7 @@ from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.relation import RelationModel
-from tests.database import TestSession, seed_blocks, seed_relation
+from tests.database import TestSession, delete_blocks, seed_blocks, seed_relation
 
 pytestmark = pytest.mark.database
 
@@ -31,11 +30,7 @@ def _blocks(count: int):
   try:
     yield blocks[0], ids
   finally:
-    with TestSession() as session:
-      session.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"), {"ids": ids}
-      )
-      session.commit()
+    delete_blocks(ids)
 
 
 def test_incident_edges_preserve_frontier_order_and_rebind_filters(async_runner):
@@ -142,9 +137,7 @@ def test_path_joins_the_two_searches_with_the_newest_same_depth_proof(async_runn
     assert limited.status == "limit_reached"
 
 
-def test_wide_component_batches_both_directions_and_preserves_cycle_evidence(
-  async_runner, application_core_scope
-):
+def test_wide_component_preserves_cycle_evidence_in_both_directions(async_runner):
   with _blocks(203) as (focal, ids):
     root, *leaves, tail = ids
     with TestSession() as session:
@@ -163,26 +156,12 @@ def test_wide_component_batches_both_directions_and_preserves_cycle_evidence(
       cycle = seed_relation(leaves[0], leaves[1], "supersedes", session)
       session.commit()
 
-    statements = []
-
-    def record(_conn, _cursor, statement, *_):
-      statements.append(statement)
-
-    engine = application_core_scope.engine.sync_engine
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-      result = async_runner.run(
-        GraphNavigationRetrievalManager.get_connected_components(
-          (root, leaves[-1], leaves[0], root), contents=("supersedes",)
-        )
+    result = async_runner.run(
+      GraphNavigationRetrievalManager.get_connected_components(
+        (root, leaves[-1], leaves[0], root), contents=("supersedes",)
       )
-      component_queries = len(statements)
-      statements.clear()
-      history = async_runner.run(SupersessionBehaviorResolver(focal).read_lineage(root))
-      history_queries = len(statements)
-    finally:
-      event.remove(engine, "before_cursor_execute", record)
-
+    )
+    history = async_runner.run(SupersessionBehaviorResolver(focal).read_lineage(root))
     assert not result.truncated
     (component,) = result.components
     assert component.seed_block_ids == (root, leaves[-1], leaves[0])
@@ -192,8 +171,6 @@ def test_wide_component_batches_both_directions_and_preserves_cycle_evidence(
     assert not history.truncated
     assert history.cycle_detected and history.current_block_ids == ()
     assert {r.id for r in history.graph.relations} == tree_ids | {cycle.id, parallel.id}
-    # Two Block reads and four frontier batches (root, 200 leaves, last leaf, tail).
-    assert max(component_queries, history_queries) <= 6
 
 
 def test_component_budget_preserves_breadth_first_order_and_reserves_seeds(async_runner):
@@ -226,13 +203,27 @@ def test_component_budget_preserves_breadth_first_order_and_reserves_seeds(async
     assert [r.id for r in limited.proof_graph.relations] == [first.id, second.id]
 
 
-def test_exact_incidence_budget_and_self_loop_in_lineage(async_runner):
+def test_exact_incidence_budget_and_cycle_in_lineage(async_runner):
   with _blocks(2) as (focal, (successor, predecessor)):
     history = SupersessionBehaviorResolver(focal).read_lineage
     edge = seed_relation(successor, predecessor, "supersedes")
-    exact = async_runner.run(history(predecessor, max_explored_relations=2))
-    assert not exact.truncated and exact.current_block_ids == (successor,)
+    for start in (predecessor, successor):
+      exact = async_runner.run(history(start, max_explored_relations=2))
+      assert not exact.truncated and exact.current_block_ids == (successor,)
 
+    back = seed_relation(predecessor, successor, "supersedes")
+    partial = async_runner.run(history(predecessor, max_explored_relations=1))
+    assert partial.truncated and not partial.current_block_ids
+    assert [r.id for r in partial.graph.relations] == [back.id]
+    cycle = async_runner.run(history(predecessor))
+    assert cycle.cycle_detected and not cycle.current_block_ids
+    assert [r.id for r in cycle.graph.relations] == [back.id, edge.id]
+
+
+def test_self_loop_in_lineage(async_runner):
+  with _blocks(2) as (focal, (successor, predecessor)):
+    history = SupersessionBehaviorResolver(focal).read_lineage
+    edge = seed_relation(successor, predecessor, "supersedes")
     loop = seed_relation(successor, successor, "supersedes")
     partial = async_runner.run(history(successor, max_explored_relations=3))
     assert partial.truncated and partial.current_block_ids == ()

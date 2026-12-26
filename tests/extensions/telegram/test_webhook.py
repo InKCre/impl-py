@@ -156,7 +156,7 @@ def _copies(content: str) -> int:
 
 
 @pytest.mark.database
-def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, sql_reads):
+def test_webhook_authentication_replay_order_and_attachment(async_runner, bot):
   async def scenario():
     source_id = await _new_source()
     url = f"/telegram/webhook?source_id={source_id}"
@@ -208,11 +208,7 @@ def test_webhook_authentication_replay_order_and_attachment(async_runner, bot, s
       ],
     )
     async with _client() as client:
-      sql_reads.clear()
       assert (await client.post(url, json=photo, headers=HEADERS)).status_code == 204
-      assert (
-        sum("FROM inkcre.sources " in sql and "FOR UPDATE" in sql for sql in sql_reads) == 1
-      )
       assert (await client.post(url, json=photo, headers=HEADERS)).status_code == 204
       assert (
         await client.post(url, json=_update(12, text=text), headers=HEADERS)

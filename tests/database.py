@@ -49,6 +49,13 @@ def seed_block(form: BlockForm, session: sqlmodel.Session | None = None) -> Bloc
     return seed_blocks((form,), db)[0]
 
 
+def delete_blocks(block_ids: list[int]) -> None:
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      sqlmodel.delete(BlockModel).where(sqlmodel.col(BlockModel.id).in_(block_ids))
+    )
+
+
 def read_block(block_id: int, session: sqlmodel.Session | None = None) -> BlockModel | None:
   with _fixture_transaction(session) as db:
     return db.get(BlockModel, block_id)

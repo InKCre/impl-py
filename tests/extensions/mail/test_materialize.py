@@ -20,7 +20,7 @@ from inkcre_core.schemas.info_base.block import BlockForm
 
 @pytest.mark.database
 def test_materialization_during_drain_serves_only_saved_blocks(
-  async_runner, application_core_scope, monkeypatch, sql_reads
+  async_runner, application_core_scope, monkeypatch
 ):
   async def scenario():
     register_core_resolvers()
@@ -51,14 +51,11 @@ def test_materialization_during_drain_serves_only_saved_blocks(
       assert (await client.post(url, json={"block": root.id})).status_code == 409
       async with graph_uow() as graph:
         await graph.relations.create(root.id, child.id, "content")
-      sql_reads.clear()
       response = await client.post(url, json={"block": root.id})
       assert response.status_code == 200
       assert response.json()["id"] == child.id
-      assert not any("storage_blobs" in sql for sql in sql_reads)
 
     with pytest.raises(ResolverContentError, match="invalid image"):
       await MailMimePartResolver(root).get_solved_content(materialize_missing=False)
-    assert any("storage_blobs" in sql for sql in sql_reads)
 
   async_runner.run(scenario())

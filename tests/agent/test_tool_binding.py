@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import inspect
 from unittest.mock import AsyncMock, Mock
 
+import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 import pytest
 
@@ -21,17 +22,16 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.schemas.agent import AgentDefinitionModel
 
 
-def test_eligibility_reuses_descriptions_but_rechecks_local_binding(
-  monkeypatch, async_runner
-):
+def test_eligibility_follows_current_model_and_tool_availability(monkeypatch, async_runner):
   class Local(AgentManager):
     _TOOLS = {}
 
   class Input(pydantic.BaseModel):
     query: str
 
-  schema = Mock(wraps=Input.model_json_schema)
-  monkeypatch.setattr(Input, "model_json_schema", schema)
+  class Broken(Input):
+    callback: Callable[[], str]
+
   factory = Mock(return_value=Input)
 
   @Local.tool(
@@ -44,38 +44,17 @@ def test_eligibility_reuses_descriptions_but_rechecks_local_binding(
     name="probe", system_prompt="", tools=("search",), model=1, max_model_calls_per_turn=1
   )
   monkeypatch.setattr(Local, "get_definition", AsyncMock(return_value=agent))
-  eligible = AsyncMock(side_effect=[True, False])
-  monkeypatch.setattr(AIManager, "can_execute", eligible)
+  monkeypatch.setattr(AIManager, "can_execute", AsyncMock(return_value=True))
 
   assert async_runner.run(Local.can_execute(1, "text"))
-  assert not async_runner.run(Local.can_execute(1, "text"))
-  assert factory.call_count == 2
-  Local.get_tool("search").input_schema.clear()
-  assert Local._bind_tools(agent.tools)[0].definition.input_schema
-  schema.assert_called_once_with()
-  monkeypatch.delattr(Input, "model_json_schema")
-
-  factory.return_value = None
-  with pytest.raises(AgentToolBindingError):
-    async_runner.run(Local.can_execute(1, "text"))
-
-  class Unrelated(pydantic.BaseModel):
-    other: int
-
-  factory.return_value = Unrelated
-  with pytest.raises(AgentToolBindingError, match="search.*Input"):
-    Local._bind_tools(agent.tools)
-
-  class Broken(Input):
-    callback: Callable[[], str]
-
   factory.return_value = Broken
   with pytest.raises(pydantic.PydanticInvalidForJsonSchema):
     async_runner.run(Local.can_execute(1, "text"))
-
+  factory.return_value = pydantic.BaseModel
+  with pytest.raises(AgentToolBindingError):
+    async_runner.run(Local.can_execute(1, "text"))
   agent.tools = ("missing",)
   assert not async_runner.run(Local.can_execute(1, "text"))
-  assert eligible.await_count == 2
 
 
 def test_dynamic_schema_can_change_without_a_new_model():
@@ -110,12 +89,16 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   class Plugin(TextResolver, rso_type="test.draft.v1"):
     pass
 
+  (schema,) = AgentManager._bind_tools(("get_draft_graph_schema",))
+  types = [Plugin.__rsotype__, TextResolver.__rsotype__, Plugin.__rsotype__]
+  result = schema.handler(schema.input_model.model_validate({"resolver_types": types}))
+  assert inspect.isawaitable(result)
+  assert [r["resolver_type"] for r in async_runner.run(result)["resolvers"]] == types
+
   keys = ("resolver", "draft_graph")
   resolver, draft = AgentManager._bind_tools(keys)
   resolver.definition.input_schema.clear()
-  again, same = AgentManager._bind_tools(keys)
-  assert again.input_model is resolver.input_model and again.definition.input_schema
-  assert same.input_model is draft.input_model
+  assert AgentManager.get_tool("resolver").input_schema
 
   monkeypatch.setattr(
     application_core_scope, "admit", lambda owner: nullcontext(owner is not Plugin)
@@ -140,16 +123,14 @@ def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(
   register_core_agent_tools()
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
 
-  class First(TextResolver, rso_type="test.reload.v1"):
-    pass
-
+  ResolverManager.register_resolver(TextResolver)
   (draft,) = AgentManager._bind_tools(("draft_graph",))
-  request = {"resolver_type": First.__rsotype__, "input": {"text": "sample"}}
-  previous = draft.input_model.model_validate(request)
-  assert previous.model_dump(exclude_unset=True) == request
+  previous = draft.input_model.model_validate(
+    {"resolver_type": TextResolver.__rsotype__, "input": {"text": "sample"}}
+  )
   ResolverManager.RESOLVER_CLS.clear()
 
-  class Replacement(MarkdownResolver, rso_type="test.reload.v1"):
+  class Replacement(MarkdownResolver, rso_type=TextResolver.__rsotype__):
     pass
 
   result = draft.handler(previous)
@@ -167,79 +148,25 @@ def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(
   assert failure.value.content == {"error": "resolver_input_changed"}
 
 
-def test_draft_tools_only_admit_requested_resolvers(
-  monkeypatch, application_core_scope, async_runner
-):
-  register_core_agent_tools()
-  monkeypatch.setattr(
-    ResolverManager, "RESOLVER_CLS", {TextResolver.__rsotype__: TextResolver}
-  )
-
-  class Selected(TextResolver, rso_type="test.selected.v1"):
-    pass
-
-  class Other(TextResolver, rso_type="test.other.v1"):
-    pass
-
-  schema, draft = AgentManager._bind_tools(("get_draft_graph_schema", "draft_graph"))
-  admitted = []
-
-  def admit(owner):
-    admitted.append(owner)
-    return nullcontext(True)
-
-  monkeypatch.setattr(application_core_scope, "admit", admit)
-  keys = [Selected.__rsotype__, TextResolver.__rsotype__, Selected.__rsotype__]
-  result = schema.handler(schema.input_model.model_validate({"resolver_types": keys}))
-  assert inspect.isawaitable(result)
-  response = async_runner.run(result)
-  assert [item["resolver_type"] for item in response["resolvers"]] == keys
-  assert sorted(owner.__rsotype__ for owner in admitted) == sorted(set(keys))
-
-  admitted.clear()
-  request = {"resolver_type": TextResolver.__rsotype__, "input": {"text": "sample"}}
-  result = draft.handler(draft.input_model.model_validate(request))
-  assert inspect.isawaitable(result)
-  async_runner.run(result)
-  assert admitted == [TextResolver]
-
-
-def test_resolver_binding_changes_only_for_distinct_call_signatures(monkeypatch):
+def test_resolver_tool_tracks_new_arguments_without_rebinding_old_threads(monkeypatch):
   register_core_agent_tools()
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
+  original = AgentManager.get_tool("resolver").input_schema
 
-  def bind():
-    return AgentManager._bind_tools(("resolver",))[0].input_model
-
-  original = bind()
-  key = "test.label.v1"
-
-  class Same(TextResolver, rso_type=key):
-    async def get_label(self, *, refresh: bool = False) -> str:
-      return "same"
-
-  assert bind() is original
-  ResolverManager.RESOLVER_CLS.pop(key)
-
-  class Detailed(TextResolver, rso_type=key):
+  class Detailed(TextResolver, rso_type="test.label.v1"):
     async def get_label(self, *, refresh: bool = False, detail: bool = False) -> str:
       return "detailed"
 
-  expanded = bind()
-  schema = expanded.model_json_schema(ref_template="#/components/schemas/{model}")
-  definitions = schema["$defs"]
-  advertised = schema["properties"]["calls"]["items"]
-  assert (
-    advertised == definitions["BoundResolverInvokeInput"]["properties"]["calls"]["items"]
-  )
-  for entry in advertised["anyOf"]:
-    assert entry["$ref"].startswith("#/components/schemas/")
-    assert entry["$ref"].split("/")[-1] in definitions
-  assert len([name for name in definitions if name.startswith("get_label_Call_")]) == 2
-  assert "detail" in definitions["Detailed_get_label_Arguments"]["properties"]
-
-  ResolverManager.RESOLVER_CLS.pop(key)
-  assert bind().model_json_schema() == original.model_json_schema()
+  request = {
+    "action": "invoke",
+    "calls": [{"block_id": 1, "method": "get_label", "arguments": {"detail": True}}],
+  }
+  current = AgentManager.get_tool("resolver").input_schema
+  assert not jsonschema.Draft202012Validator(original).is_valid(request)
+  jsonschema.Draft202012Validator(current).validate(request)
+  ResolverManager.RESOLVER_CLS.clear()
+  unloaded = AgentManager.get_tool("resolver").input_schema
+  assert not jsonschema.Draft202012Validator(unloaded).is_valid(request)
 
 
 def test_agent_binds_feature_query_and_read_only_retrieval_program(

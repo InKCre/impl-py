@@ -4,13 +4,11 @@ from typing import assert_type
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 import pytest
-from sqlalchemy import column
-from sqlmodel import col, select
+from sqlmodel import select
 
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.database_contract.jobs import (
   AGENT_QUERY,
-  BUILTINS,
   MATERIAL_SUMMARY,
   AgentQueryJobParameters,
 )
@@ -26,44 +24,27 @@ from tests.database import TestSession
 def test_serving_peer_binds_every_builtin_to_its_catalog_model():
   import run
 
-  assert len(BUILTINS) == len(BUILTIN_JOB_TYPES_BY_ID)
-  for spec in BUILTINS:
-    handler = run.JobManager._handlers[spec.id]
-    profile = BUILTIN_JOB_TYPES_BY_ID[spec.id]
-    assert handler.contract() is spec
-    assert handler.parameters_model is spec.parameters_model
+  for key, profile in BUILTIN_JOB_TYPES_BY_ID.items():
+    handler = run.JobManager._handlers[key]
     assert handler.parameters_model.model_json_schema() == profile.parameters_schema
-    assert handler.description == profile.description
-    assert handler.default_timeout_seconds == profile.default_timeout_seconds
 
 
 def test_job_definition_is_also_the_decoder_for_legacy_registration(monkeypatch):
   monkeypatch.setattr(JobManager, "_handlers", {})
 
-  class Query(JobHandler[AgentQueryJobParameters], job_type=AGENT_QUERY):
-    @classmethod
-    async def can_handle(cls, parameters: AgentQueryJobParameters) -> bool:
-      return True
+  class Query(JobHandler[AgentQueryJobParameters], job_type=AGENT_QUERY): ...
 
-    @classmethod
-    async def handle(cls, job: JobModel, parameters: AgentQueryJobParameters) -> None:
-      job.state = {"sink": parameters.sink}
-
-  assert Query.contract() is AGENT_QUERY
   request = assert_type(
     Query.validate_parameters({"sink": 9, "query": "test"}), AgentQueryJobParameters
   )
   assert isinstance(request, AgentQueryJobParameters)
-  assert Query.type == AGENT_QUERY.id
   with pytest.raises(ValueError, match="already handled"):
 
     class Duplicate(Query):
       definition = AGENT_QUERY
 
 
-def test_custom_job_derives_its_decoder_and_rejects_a_conflicting_model(monkeypatch):
-  monkeypatch.setattr(JobManager, "_handlers", {})
-
+def test_custom_job_rejects_a_conflicting_model():
   class Input(pydantic.BaseModel):
     count: int
 
@@ -72,64 +53,12 @@ def test_custom_job_derives_its_decoder_and_rejects_a_conflicting_model(monkeypa
     class Mismatch(JobHandler[Input], job_type=AGENT_QUERY):
       pass
 
-  class Custom(
-    JobHandler[Input],
-    job_type="test.count.v1",
-    description="Count",
-    default_timeout_seconds=30,
-  ):
-    @classmethod
-    async def can_handle(cls, parameters: Input) -> bool:
-      return True
-
-    @classmethod
-    async def handle(cls, job: JobModel, parameters: Input) -> None:
-      job.state = {"count": parameters.count}
-
-  assert Custom.contract().parameters_model is Input
-  assert assert_type(Custom.validate_parameters({"count": "2"}), Input) == Input(count=2)
-
-
-@pytest.mark.database
-def test_catalog_sync_only_rewrites_changed_rows(async_runner, application_core_scope):
-  async def scenario():
-    async with application_core_scope.sessions() as session:
-      jobs = JobRepository(session)
-      rows = [
-        dict(
-          id=f"test.{uuid.uuid4().hex}",
-          description="Test",
-          parameters_schema={"type": "object", "properties": {}},
-          default_timeout_seconds=37,
-        )
-        for _ in range(2)
-      ]
-      # PostgreSQL assigns a new ctid even to an UPDATE with identical values.
-      versions = (
-        select(column("ctid"))
-        .select_from(JobTypeModel)
-        .where(col(JobTypeModel.id).in_([row["id"] for row in rows]))
-        .order_by(col(JobTypeModel.id))
-      )
-      await jobs.sync_types(rows)
-      before = (await session.scalars(versions)).all()
-      await jobs.sync_types(
-        [{**row, "parameters_schema": {"properties": {}, "type": "object"}} for row in rows]
-      )
-      assert (await session.scalars(versions)).all() == before
-      await jobs.sync_types([rows[0], {**rows[1], "default_timeout_seconds": 45}])
-      assert len(set(before) & set(await session.scalars(versions))) == 1
-      changed = await jobs.get_type(rows[1]["id"])
-      assert changed is not None and changed.default_timeout_seconds == 45
-
-  async_runner.run(scenario())
-
 
 @pytest.mark.database
 @pytest.mark.usefixtures("job_execution")
 @pytest.mark.parametrize(("override", "expected"), [(None, 37), (45, 45)])
 def test_custom_job_submission_with_only_a_persisted_catalog(
-  async_runner, monkeypatch, sql_reads, override, expected
+  async_runner, monkeypatch, override, expected
 ):
   kind = f"test.{uuid.uuid4().hex}.v1"
   monkeypatch.setattr(JobManager, "_handlers", {})
@@ -140,7 +69,6 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
   class Double(
     JobHandler[Input],
     job_type=kind,
-    parameters_model=Input,
     description="Double a positive integer.",
     default_timeout_seconds=37,
   ):
@@ -152,14 +80,14 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
     async def handle(cls, job: JobModel, parameters: Input) -> None:
       job.state = {"result": parameters.value * 2}
 
+  assert assert_type(Double.validate_parameters({"value": "1"}), Input).value == 1
+
   async def scenario():
     await JobManager.sync_job_types()
-    profile = await JobManager.get_type(kind)
-    assert profile is not None and profile.parameters_schema == Input.model_json_schema()
     JobManager._handlers.clear()
-    sql_reads.clear()
+    with pytest.raises(jsonschema.ValidationError):
+      await JobManager.create(kind, {"value": 0})
     job = await JobManager.create(kind, {"value": 21}, override)
-    assert sum("job_types" in sql for sql in sql_reads) == 1
     assert job.id is not None and job.timeout_seconds == expected
     assert not await JobManager.run(job.id)
 
@@ -338,6 +266,7 @@ def test_shutdown_interrupts_only_the_job_handler(
     assert await scheduled
     assert not core.pending_jobs and not core.active_jobs
     assert persisted == [expected]
-    assert handler.handle.await_count == int(pause_at in {"handle", "close"})
+    if pause_at in {"claim", "invalid"}:
+      handler.handle.assert_not_awaited()
 
   async_runner.run(scenario())

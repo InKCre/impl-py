@@ -23,9 +23,9 @@ def test_twitter_to_github_without_star_membership(async_runner, monkeypatch):
   first = f"https://github.com/{owner.lower()}/Known#readme"
   second = f"https://github.com/{owner}/New"
 
-  def repository(name):
+  def repository(name, *, node_id=None):
     return GitHubRepository(
-      node_id=f"{owner}-{name}",
+      node_id=node_id or f"{owner}-{name}",
       name_with_owner=f"{owner}/{name}",
       url=f"https://github.com/{owner}/{name}",
       is_private=False,
@@ -80,6 +80,7 @@ def test_twitter_to_github_without_star_membership(async_runner, monkeypatch):
       (reused,) = await expand_references(post.id, collect=True, urls=[first])
       assert reused["original"] == known.id
       fetch.assert_not_awaited()
+      assert await stars.Source.find_reference(second) is None
       (result,) = await expand_references(
         post.id, collect=True, urls=[second], source_id=source.id
       )
@@ -99,6 +100,23 @@ def test_twitter_to_github_without_star_membership(async_runner, monkeypatch):
           (post.id, fetched),
         }
         assert all(json.loads(e.content)["type"] == "material reference" for e in edges)
+
+      # A rename preserves the node ID. A conflicting name alone cannot pick a winner.
+      renamed = f"https://github.com/{owner}/Renamed"
+      fetch.return_value = fact.model_copy(
+        update={"repository": repository("Renamed", node_id=fact.repository.node_id)}
+      )
+      assert await stars.Source(source.id).fetch_reference(renamed) == fetched
+      assert await stars.Source.find_reference(second) is None
+      assert await stars.Source.find_reference(renamed) == fetched
+      async with graph_uow() as uow:
+        other = await uow.blocks.create(
+          GitHubRepositoryResolver.create_block(repository("Renamed"))
+        )
+        assert other.id
+        stored.append(other.id)
+      with pytest.raises(ValueError, match="Multiple"):
+        await stars.Source.find_reference(renamed)
     finally:
       await SourceManager.delete(source.id)
       async with graph_uow() as uow:

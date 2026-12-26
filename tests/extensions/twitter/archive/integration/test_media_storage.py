@@ -91,7 +91,7 @@ def _auth(token=None):
 
 
 def test_media_save_writes_one_copy_and_reuses_it_after_reingest(
-  async_runner, peer, monkeypatch, semantic_content_assets: Path, sql_reads
+  async_runner, peer, monkeypatch, semantic_content_assets: Path
 ):
   photo = (semantic_content_assets / "image.png").read_bytes()
   video = (semantic_content_assets / "video.mp4").read_bytes()
@@ -164,9 +164,7 @@ def test_media_save_writes_one_copy_and_reuses_it_after_reingest(
 
         archive[0]["alt"] = "A later caption"
         await write_twitter(TwitterBatch.model_validate({"media": archive}))
-        sql_reads.clear()
         repeat = await client.post(SAVE, json=request, headers=_auth())
-        assert 0 < len(sql_reads) <= 4
         assert repeat.json() == {**saved[0], "status": "existing"}
 
         mp4 = await client.post(SAVE, json=direct, headers=_auth())

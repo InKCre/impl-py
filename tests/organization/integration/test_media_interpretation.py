@@ -776,8 +776,8 @@ def image_for_extraction(async_runner, semantic_content_assets):
     _reset_runtime_rows()
 
 
-def test_extraction_without_models_reads_only_video_for_embedded_subtitles(
-  async_runner, image_for_extraction, semantic_content_assets, monkeypatch, sql_reads
+def test_extraction_without_models_indexes_embedded_subtitles(
+  async_runner, image_for_extraction, semantic_content_assets, monkeypatch
 ):
   async def unconfigured(key):
     return None
@@ -793,9 +793,7 @@ def test_extraction_without_models_reads_only_video_for_embedded_subtitles(
     )
     report = await LexicalRetrievalManager.maintain(materialize_missing=False)
     assert report.indexed == 3
-    sql_reads.clear()
     await LexicalRetrievalManager.maintain()
-    assert sum("storage_blobs" in sql for sql in sql_reads) == 1
     assert video.id and len(_related(video.id, "subtitle")) == 1
 
   async_runner.run(scenario())

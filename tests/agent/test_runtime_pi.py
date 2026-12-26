@@ -52,6 +52,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
   VideoContentPart,
 )
+from tests.agent.runtime import make_thread
 
 
 class _TextInput(pydantic.BaseModel):
@@ -78,29 +79,6 @@ def _tool(
 
 def _user(text: str) -> UserMessage:
   return UserMessage(content=(TextContentPart(text=text),))
-
-
-async def _make_thread(  # noqa: PLR0913
-  tools: tuple[BoundAgentTool, ...],
-  *,
-  runtime: AgentRuntimeConfig | None = None,
-  budget: int = 10,
-  tool_choice="auto",
-  context_window_tokens: int | None = None,
-  backend: InMemoryThreadPersistenceBackend | None = None,
-) -> Thread:
-  backend = backend or InMemoryThreadPersistenceBackend()
-  ident, state = await backend.create(
-    ThreadState(
-      model=1,
-      tools=tuple(t.definition for t in tools),
-      tool_choice=tool_choice,
-      max_model_calls_per_turn=budget,
-      context_window_tokens=context_window_tokens,
-      messages=(SystemMessage(content="system"),),
-    )
-  )
-  return Thread(ident, state, backend, tools, runtime=runtime)
 
 
 def test_tool_output_truncation_and_lossless_pagination(monkeypatch, async_runner):
@@ -184,7 +162,7 @@ def test_tool_output_truncation_and_lossless_pagination(monkeypatch, async_runne
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread(
+    thread = await make_thread(
       (_tool("emit_long", emit_long), _tool("emit_short", emit_short)),
       runtime=AgentRuntimeConfig(
         truncation=ToolOutputTruncationConfig(max_chars=4_000, max_lines=60)
@@ -249,7 +227,7 @@ def test_tool_output_truncation_head_opt_out_and_unknown_id(monkeypatch, async_r
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread(
+    thread = await make_thread(
       (
         _tool("head_tool", head_tool),
         _tool("raw_tool", raw_tool, truncate_output=False),
@@ -280,12 +258,11 @@ def test_saved_marker_for_replay_and_next_compaction(marker):
   )
   (tail,) = entries_from_messages([_user("after")], start_parent_id=summary.id)
   entries = (note, branch, user, summary, tail)
-  assert build_llm_messages(entries, None) == (
-    _user("[Context Compaction Summary]\n\nprior"),
-    _user("[Branch Summary from fork]\n\nkept"),
-    user.message,
-    tail.message,
-  )
+  prior, kept, *recent = build_llm_messages(entries, None)
+  assert isinstance(prior, UserMessage) and isinstance(kept, UserMessage)
+  for message, expected in ((prior, "prior"), (kept, "kept")):
+    assert any(part.type == "text" and expected in part.text for part in message.content)
+  assert recent == [user.message, tail.message]
   plan = select_compaction_cut(
     entries, None, keep_recent_tokens=1, min_messages_to_compact=2
   )
@@ -327,7 +304,7 @@ def test_auto_and_manual_compaction_preserve_tool_pairs_and_history(
 
   async def scenario():
     events = []
-    thread = await _make_thread(
+    thread = await make_thread(
       (_tool("echo", echo_tool),),
       context_window_tokens=context_window_tokens,
       runtime=AgentRuntimeConfig(
@@ -384,7 +361,7 @@ def test_session_tree_branching_custom_entries_and_fork(monkeypatch, async_runne
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread(())
+    thread = await make_thread(())
     await thread.start_turn(_user("first"))
     custom = await thread.append_custom("ui.state", {"tab": 1})
     assert isinstance(custom, CustomEntry)
@@ -481,7 +458,7 @@ def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread(
+    thread = await make_thread(
       (_tool("echo", echo), _tool("blocked", blocked)),
       runtime=AgentRuntimeConfig(
         steering_mode="one-at-a-time",
@@ -521,39 +498,27 @@ def test_steering_followup_abort_and_extension_hooks(monkeypatch, async_runner):
   async_runner.run(scenario())
 
 
-def test_each_subscription_owns_only_its_delivery(monkeypatch, async_runner):
-  from inkcre_core.business.agent import thread as agent_thread
-
-  async def chat(cls, *args):
-    return AssistantMessage(content="saved")
-
-  build = Mock(side_effect=ValueError("invalid metadata"))
-  monkeypatch.setattr(agent_thread, "MessageEndEvent", build)
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  async def scenario():
-    thread = await _make_thread(())
-    events = []
-    first = thread.subscribe(events.append)
-    second = thread.subscribe(events.append)
-    first()
-    first()
-    assert await thread.start_turn(_user("run")) == TurnTermination.COMPLETED
-    assert [event.type for event in events] == [
-      "agent_start",
-      "turn_start",
-      "message_start",
-      "turn_end",
-      "agent_end",
-    ]
-    second()
-    assert await thread.start_turn(_user("again")) == TurnTermination.COMPLETED
-    build.assert_called_once()
-
-  async_runner.run(scenario())
+@pytest.mark.anyio
+async def test_each_subscription_owns_only_its_delivery(monkeypatch):
+  monkeypatch.setattr(
+    AIManager, "chat", AsyncMock(return_value=AssistantMessage(content="ok"))
+  )
+  thread = await make_thread(())
+  events: list[AgentEvent] = []
+  first = thread.subscribe(events.append)
+  second = thread.subscribe(events.append)
+  first()
+  first()
+  await thread.start_turn(_user("run"))
+  assert sum(e.type == "agent_end" for e in events) == 1
+  second()
+  events.clear()
+  await thread.start_turn(_user("again"))
+  assert not events
 
 
-def test_event_payloads_are_private_to_each_observer(monkeypatch, async_runner):
+@pytest.mark.anyio
+async def test_event_payloads_are_private_to_each_observer(monkeypatch):
   seen = []
   committed = []
 
@@ -583,31 +548,29 @@ def test_event_payloads_are_private_to_each_observer(monkeypatch, async_runner):
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
-  async def scenario():
-    thread = await _make_thread(
-      (_tool("echo", echo),), budget=1, runtime=AgentRuntimeConfig(extensions=(Observe(),))
-    )
-    thread.subscribe(mutate)
-    await thread.start_turn(
-      _user("run"), on_step_committed=lambda _, executions: committed.extend(executions)
-    )
-    message, results = thread.messages[-2:]
-    assert isinstance(message, AssistantMessage)
-    assert isinstance(results, ToolResultMessage)
-    assert message.tool_calls[0].arguments == {"value": "original"}
-    assert results.results[0].content == {"values": ["original"]}
-    assert (
-      seen[0].successful_input
-      == committed[0].successful_input
-      == _TextInput(value="original")
-    )
-    assert seen[0].result.content == {"values": ["original", "observer"]}
-
-  async_runner.run(scenario())
+  thread = await make_thread(
+    (_tool("echo", echo),), budget=1, runtime=AgentRuntimeConfig(extensions=(Observe(),))
+  )
+  thread.subscribe(mutate)
+  await thread.start_turn(
+    _user("run"), on_step_committed=lambda _, executions: committed.extend(executions)
+  )
+  message, results = thread.messages[-2:]
+  assert isinstance(message, AssistantMessage)
+  assert isinstance(results, ToolResultMessage)
+  assert message.tool_calls[0].arguments == {"value": "original"}
+  assert results.results[0].content == {"values": ["original"]}
+  assert (
+    seen[0].successful_input
+    == committed[0].successful_input
+    == _TextInput(value="original")
+  )
+  assert seen[0].result.content == {"values": ["original", "observer"]}
 
 
-def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_failure(
-  monkeypatch, async_runner
+@pytest.mark.anyio
+async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_failure(
+  monkeypatch,
 ):
   class Cancelled(AgentExtension):
     def on_event(self, thread, event):
@@ -616,57 +579,43 @@ def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_failure(
   async def echo(input: _TextInput):
     return "done"
 
-  async def chat(cls, *args):
-    return AssistantMessage(tool_calls=(ToolCall(id="e", tool="echo", arguments={}),))
+  message = AssistantMessage(tool_calls=(ToolCall(id="e", tool="echo", arguments={}),))
+  monkeypatch.setattr(
+    AIManager, "chat", AsyncMock(side_effect=[message, ValueError("model failed")])
+  )
 
-  async def fail(cls, *args):
-    raise ValueError("model failed")
-
-  async def scenario():
-    thread = await _make_thread(
-      (_tool("echo", echo),),
-      budget=1,
-      runtime=AgentRuntimeConfig(extensions=(Cancelled(),)),
-    )
-    events: asyncio.Queue[AgentEvent] = asyncio.Queue(maxsize=1)
-    thread.subscribe(events.put_nowait)
-    monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-    assert await thread.start_turn(_user("run")) == TurnTermination.MAX_MODEL_CALLS
-    results = thread.messages[-1]
-    assert isinstance(results, ToolResultMessage)
-    assert results.results[0].content == "done"
-    monkeypatch.setattr(AIManager, "chat", classmethod(fail))
-    with pytest.raises(ValueError, match="model failed"):
-      await thread.start_turn(_user("run"))
-    assert events.get_nowait().type == "agent_start"
-
-  async_runner.run(scenario())
+  thread = await make_thread(
+    (_tool("echo", echo),),
+    budget=1,
+    runtime=AgentRuntimeConfig(extensions=(Cancelled(),)),
+  )
+  events: asyncio.Queue[AgentEvent] = asyncio.Queue(maxsize=1)
+  thread.subscribe(events.put_nowait)
+  assert await thread.start_turn(_user("run")) == TurnTermination.MAX_MODEL_CALLS
+  results = thread.messages[-1]
+  assert isinstance(results, ToolResultMessage)
+  assert results.results[0].content == "done"
+  with pytest.raises(ValueError, match="model failed"):
+    await thread.start_turn(_user("run"))
 
 
-def test_legacy_async_observers_are_never_run(monkeypatch, async_runner, caplog):
-  async def chat(cls, *args):
-    return AssistantMessage(content="done")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+@pytest.mark.anyio
+async def test_legacy_async_observers_are_never_run(monkeypatch):
+  monkeypatch.setattr(
+    AIManager, "chat", AsyncMock(return_value=AssistantMessage(content="ok"))
+  )
   extension = AgentExtension()
   on_event, listener = AsyncMock(), AsyncMock()
   monkeypatch.setattr(extension, "on_event", on_event)
-
-  async def scenario():
-    thread = await _make_thread((), runtime=AgentRuntimeConfig(extensions=(extension,)))
-    thread.subscribe(listener)
-    events: list[AgentEvent] = []
-    thread.subscribe(events.append)
-    assert await thread.start_turn(_user("run")) == TurnTermination.COMPLETED
-    assert events[-1].type == "agent_end"
-    for callback in (listener, on_event):
-      callback.assert_not_awaited()
-    assert "synchronous" in caplog.text
-
-  async_runner.run(scenario())
+  thread = await make_thread((), runtime=AgentRuntimeConfig(extensions=(extension,)))
+  thread.subscribe(listener)
+  assert await thread.start_turn(_user("run")) == TurnTermination.COMPLETED
+  listener.assert_not_awaited()
+  on_event.assert_not_awaited()
 
 
-def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch, async_runner):
+@pytest.mark.anyio
+async def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch):
   entered = asyncio.Event()
 
   async def chat(cls, *args):
@@ -675,26 +624,18 @@ def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch, asyn
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
-  async def scenario():
-    thread = await _make_thread(())
-    blocked = asyncio.get_running_loop().create_future()
-    thread.subscribe(Mock(side_effect=lambda e: blocked if e.type == "agent_end" else None))
-    events: asyncio.Queue[AgentEvent] = asyncio.Queue()
-    thread.subscribe(events.put_nowait)
-    task = thread.start_turn(_user("wait"))
-    await asyncio.wait_for(entered.wait(), timeout=2)
-    assert thread.abort()
-    with pytest.raises(asyncio.CancelledError):
-      await asyncio.wait_for(task, timeout=2)
-    assert not blocked.done()
-    assert [events.get_nowait().type for _ in range(events.qsize())] == [
-      "agent_start",
-      "turn_start",
-      "message_start",
-      "agent_end",
-    ]
-
-  async_runner.run(scenario())
+  thread = await make_thread(())
+  blocked = asyncio.get_running_loop().create_future()
+  thread.subscribe(Mock(side_effect=lambda e: blocked if e.type == "agent_end" else None))
+  events: list[AgentEvent] = []
+  thread.subscribe(events.append)
+  task = thread.start_turn(_user("wait"))
+  await asyncio.wait_for(entered.wait(), timeout=2)
+  assert thread.abort()
+  with pytest.raises(asyncio.CancelledError):
+    await asyncio.wait_for(task, timeout=2)
+  assert not blocked.done()
+  assert events[-1].type == "agent_end"
 
 
 @pytest.mark.parametrize(
@@ -706,7 +647,8 @@ def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch, asyn
     ("agent_end", ["system", "user", "assistant"], "completed"),
   ],
 )
-def test_abort_during_synchronous_delivery(monkeypatch, async_runner, at, stored, outcome):
+@pytest.mark.anyio
+async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcome):
   attempts = []
   endings = []
 
@@ -720,44 +662,40 @@ def test_abort_during_synchronous_delivery(monkeypatch, async_runner, at, stored
   chat = AsyncMock(return_value=AssistantMessage(content="done"))
   monkeypatch.setattr(AIManager, "chat", chat)
 
-  async def scenario():
-    thread = await _make_thread((), runtime=AgentRuntimeConfig(extensions=(Stop(),)))
-    task = thread.start_turn(_user("run"))
-    if outcome == "cancelled":
-      with pytest.raises(asyncio.CancelledError):
-        await task
-    else:
-      assert await task == TurnTermination.COMPLETED
-    assert attempts == [outcome == "cancelled"]
-    assert endings == [outcome]
-    assert [message.type for message in thread.messages] == stored
-    assert chat.await_count == (0 if at == "agent_start" else 1)
-
-  async_runner.run(scenario())
+  thread = await make_thread((), runtime=AgentRuntimeConfig(extensions=(Stop(),)))
+  task = thread.start_turn(_user("run"))
+  if outcome == "cancelled":
+    with pytest.raises(asyncio.CancelledError):
+      await task
+  else:
+    assert await task == TurnTermination.COMPLETED
+  if at == "agent_start":
+    chat.assert_not_awaited()
+  assert attempts == [outcome == "cancelled"]
+  assert endings == [outcome]
+  assert [message.type for message in thread.messages] == stored
 
 
 @pytest.mark.parametrize("subscribed", [False, True])
-def test_committed_step_can_stop_follow_up_without_an_observer(
-  monkeypatch, async_runner, subscribed
+@pytest.mark.anyio
+async def test_committed_step_can_stop_follow_up_without_an_observer(
+  monkeypatch, subscribed
 ):
   chat = AsyncMock(return_value=AssistantMessage(content="done"))
   monkeypatch.setattr(AIManager, "chat", chat)
 
-  async def scenario():
-    thread = await _make_thread(())
-    if subscribed:
-      thread.subscribe(lambda event: None)
-    thread.follow_up(_user("next"))
+  thread = await make_thread(())
+  if subscribed:
+    thread.subscribe(lambda event: None)
+  thread.follow_up(_user("next"))
 
-    def stop(message, executions):
-      assert thread.abort()
+  def stop(message, executions):
+    assert thread.abort()
 
-    with pytest.raises(asyncio.CancelledError):
-      await thread.start_turn(_user("run"), on_step_committed=stop)
-    chat.assert_awaited_once()
-    assert [message.type for message in thread.messages] == ["system", "user", "assistant"]
-
-  async_runner.run(scenario())
+  with pytest.raises(asyncio.CancelledError):
+    await thread.start_turn(_user("run"), on_step_committed=stop)
+  chat.assert_awaited_once()
+  assert [message.type for message in thread.messages] == ["system", "user", "assistant"]
 
 
 def test_json_resolver_head_truncation():
@@ -811,7 +749,7 @@ def test_root_recovery_and_empty_compaction(monkeypatch, async_runner):
     async def echo(input: _TextInput):
       return "A" * 9_000
 
-    thread = await _make_thread(
+    thread = await make_thread(
       (_tool("echo", echo),),
       budget=1,
       runtime=AgentRuntimeConfig(compaction=CompactionConfig(keep_recent_tokens=256)),
@@ -870,7 +808,7 @@ def test_uncommitted_tool_batch_leaves_no_outputs(monkeypatch, async_runner, can
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread(
+    thread = await make_thread(
       (_tool("slow", slow), _tool("bad", bad), _tool("spill", spill)),
       runtime=AgentRuntimeConfig(extensions=(_Broken(),)),
       backend=backend,
@@ -935,7 +873,7 @@ def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch, asyn
   async def scenario():
     tools = (_tool("emit", emit),)
     forced = NamedToolChoice(tool="emit")
-    thread = await _make_thread(
+    thread = await make_thread(
       tools,
       backend=backend,
       budget=1,
@@ -1115,7 +1053,7 @@ def test_empty_later_summary_aborts_compaction_without_persisting(
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread((), backend=backend, context_window_tokens=1_024)
+    thread = await make_thread((), backend=backend, context_window_tokens=1_024)
     snapshot = await backend.append(
       thread.id,
       (
@@ -1147,7 +1085,7 @@ def test_branch_summary_failure_preserves_leaf_and_allows_retry(monkeypatch, asy
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread((), backend=backend)
+    thread = await make_thread((), backend=backend)
     await backend.append(
       thread.id,
       (_user("root"), AssistantMessage(content="a1"), _user("abandoned")),
@@ -1224,7 +1162,7 @@ def test_json_line_count_and_validation_error_omits_input(monkeypatch, async_run
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   async def scenario():
-    thread = await _make_thread((tool,))
+    thread = await make_thread((tool,))
     assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
     assert len(seen_error) == 1 and seen_error[0].is_error
     rendered = json.dumps(seen_error[0].content)

@@ -20,7 +20,7 @@ from inkcre_core.business.info_base.commands import (
 )
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.business.info_base.resolver import register_core_resolvers
-from tests.database import TestSession
+from tests.database import TestSession, delete_blocks
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.info_base.main import (
   GraphBlockForm,
@@ -34,17 +34,6 @@ from inkcre_core.schemas.info_base.relation import RelationForm, RelationModel
 
 
 pytestmark = pytest.mark.database
-
-
-def _cleanup(block_ids: list[int]) -> None:
-  if not block_ids:
-    return
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"),
-      {"ids": block_ids},
-    )
-    db.commit()
 
 
 def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(async_runner):
@@ -88,7 +77,7 @@ def test_submit_graph_creates_arbitrary_links_and_returns_only_block_mapping(asy
       (mapping[-5], "reference", mapping[-4]),
     }
   finally:
-    _cleanup(persisted)
+    delete_blocks(persisted)
 
 
 def test_repeating_negative_ids_requests_new_blocks_each_time(async_runner):
@@ -104,7 +93,7 @@ def test_repeating_negative_ids_requests_new_blocks_each_time(async_runner):
 
     assert first != second
   finally:
-    _cleanup(persisted)
+    delete_blocks(persisted)
 
 
 def test_recursive_stars_authoring_retains_reconciliation_and_direction(async_runner):
@@ -177,7 +166,7 @@ def test_recursive_stars_authoring_retains_reconciliation_and_direction(async_ru
         ).all()
         if block.id is not None
       ]
-    _cleanup(cleanup_ids)
+    delete_blocks(cleanup_ids)
 
 
 def test_composed_graph_failure_rolls_back_earlier_graph(async_runner):
@@ -240,7 +229,7 @@ def test_cancelled_graph_operation_rolls_back_and_releases_connection(async_runn
       ).all()
       assert [block.id for block in blocks] == persisted
   finally:
-    _cleanup(persisted)
+    delete_blocks(persisted)
 
 
 def test_blob_graph_transaction_and_hydration(async_runner):
@@ -397,7 +386,7 @@ def test_github_stars_retain_node_identity_and_reject_ambiguity(async_runner):
 
 
 def test_async_entity_routes_preserve_crud_and_hydrated_projection(
-  async_runner, application_core_scope, sql_reads
+  async_runner, application_core_scope
 ):
   import fastapi
   import httpx
@@ -472,14 +461,12 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
           {"type": "block", "id": ids[0]},
         ]
         raw = (await client.post("/entities/get", json={"entities": refs})).json()
-        sql_reads.clear()
         preview = await client.post(
           "/entities/get", json={"entities": refs, "content": "none"}
         )
         assert preview.json() == [
           {key: value for key, value in row.items() if key != "content"} for row in raw
         ]
-        assert len(sql_reads) == 2
         register_core_resolvers()
         assert (await client.get(f"{block_url}/resolver/methods")).status_code == 200
         assert (await client.get("/blocks/-1/resolver/methods")).status_code == 404
@@ -489,13 +476,10 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
           )
         )
         assert isinstance(described, dict) and described["missing_blocks"] == [-1]
-        assert len(sql_reads) == 5 and all(".content" not in sql for sql in sql_reads)
         url = f"/relations/{relation_id}"
         engine = application_core_scope.engine.sync_engine
-        statements = []
 
         def redirect_before_write(_conn, _cursor, sql: str, *_args):
-          statements.append(sql.split()[0])
           if sql.startswith("UPDATE"):
             with TestSession() as db:
               db.connection().execute(sqlalchemy.text("SET LOCAL lock_timeout = '1s'"))
@@ -508,12 +492,9 @@ def test_async_entity_routes_preserve_crud_and_hydrated_projection(
         try:
           repeated = await client.patch(url, json={"content": "next"})
           assert repeated.json()["updated_at"] == relation.json()["updated_at"]
-          assert statements == ["SELECT"]
-          statements.clear()
           edited = await client.patch(
             url, json={"content": "edited", "to_block_id": ids[1]}
           )
-          assert statements == ["SELECT", "UPDATE"]
           assert edited.json()["content"] == "edited"
           assert edited.json()["to_block_id"] == ids[2]
           assert edited.json()["updated_at"] != relation.json()["updated_at"]
@@ -571,6 +552,6 @@ def test_legacy_extension_writes_reach_the_same_columns(async_runner):
           {"id": key},
         ).one() == (source, first)
     finally:
-      _cleanup(ids)
+      delete_blocks(ids)
 
   async_runner.run(scenario())

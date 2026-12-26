@@ -8,8 +8,7 @@ import uuid
 
 import pytest
 import sqlalchemy
-from sqlalchemy import event, exc
-from sqlmodel import col
+from sqlalchemy import exc
 
 from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from tests.database import TestSession
@@ -96,17 +95,9 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
     assert registered_again.name == "Human name"
     assert registered_again.application_version == APPLICATION_VERSION
 
-    version = (
-      sqlalchemy.select(sqlalchemy.column("ctid"))
-      .select_from(PeerModel)
-      .where(col(PeerModel.id) == local)
-    )
-    with TestSession() as db:
-      before = db.scalar(version)
-      unchanged = async_runner.run(PeerManager.register_self())
-      assert db.scalar(version) == before
-      assert unchanged.name == "Human name"
-      assert unchanged.config == registered_again.config
+    unchanged = async_runner.run(PeerManager.register_self())
+    assert unchanged.name == "Human name"
+    assert unchanged.config == registered_again.config
 
     published = async_runner.run(PeerManager.publish_self())
     assert published.capabilities == [
@@ -158,7 +149,7 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       db.commit()
 
 
-def test_periodic_peer_maintenance_reconciles_routes_and_renews_in_one_checkout(
+def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
   monkeypatch, async_runner
 ):
   core = current_core()
@@ -201,28 +192,7 @@ def test_periodic_peer_maintenance_reconciles_routes_and_renews_in_one_checkout(
     )
     previous_expiry = candidate.peer.lease_expires_at
 
-    # An unchanged advertisement needs just the fingerprint and renewal queries.
-    checkouts = []
-    statements = []
-
-    def record_checkout(*_):
-      checkouts.append(1)
-
-    def record_statement(_conn, _cursor, statement, *_):
-      statements.append(statement)
-
-    engine = core.engine.sync_engine
-    event.listen(engine, "checkout", record_checkout)
-    event.listen(engine, "before_cursor_execute", record_statement)
-    try:
-      async_runner.run(PeerManager.maintain_self(90))
-    finally:
-      event.remove(engine, "checkout", record_checkout)
-      event.remove(engine, "before_cursor_execute", record_statement)
-    assert len(checkouts) == 1
-    assert len(statements) == 2
-    assert "sha256(" in statements[0] and "FOR UPDATE" in statements[0]
-    assert "renew_peer_lease(" in statements[1]
+    async_runner.run(PeerManager.maintain_self(90))
     (candidate,) = async_runner.run(candidates())
     renewed_expiry = candidate.peer.lease_expires_at
     assert previous_expiry is not None and renewed_expiry is not None

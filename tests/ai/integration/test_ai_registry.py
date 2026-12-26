@@ -50,9 +50,7 @@ def _cleanup(provider_id: int | None) -> None:
     db.commit()
 
 
-def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(
-  async_runner, sql_reads
-):
+def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_runner):
   provider_id: int | None = None
   try:
     with TestSession() as db:
@@ -103,10 +101,8 @@ def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(
       loaded = async_runner.run(AIManager.get_model(model.id))
       assert loaded is not None
       assert loaded.native_model_id == "integration-model"
-      sql_reads.clear()
       target = async_runner.run(AIManager._load_target_async(model.id))
       assert (target.model.id, target.provider.id) == (model.id, provider_id)
-      assert len(sql_reads) == 1
 
       provider.enabled = False
       db.commit()

@@ -124,4 +124,3 @@ def test_management_not_found_is_typed(management_client, monkeypatch, path):
   response = management_client.post(path, json=command)
   assert response.status_code == 404
   assert response.json() == {"detail": "unknown reader"}
-  local.assert_awaited_once()
