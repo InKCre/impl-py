@@ -170,7 +170,7 @@ def _meituan_overlap() -> bytes:
 
 
 @pytest.mark.database
-async def test_zip_bills_to_posted_vouchers(monkeypatch, caplog):
+async def test_zip_bills_to_posted_vouchers(monkeypatch, caplog, empty_graph):
 
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy())
   ResolverManager.register_resolver(MailMimePartResolver)

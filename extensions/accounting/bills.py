@@ -28,7 +28,7 @@ from .bill_matching import (
   reconcile,
 )
 from .domain import ID, Input, Name, Voucher, fail, period_for
-from .graph import Data, Graph, batches, content, edge, encoded, resolver, row_id
+from .graph import Data, Graph, Node, batches, content, edge, encoded, resolver, row_id
 from .monthly import accepts_postings
 
 METHOD = "bill_method:"
@@ -485,8 +485,7 @@ def _reference(group: Group) -> str:
 class Existing:
   evidence: dict[int, set[int]]
   owners: dict[int, set[int]]
-  states: dict[int, str]
-  references: dict[str, int]
+  references: set[str]
   blocks: dict[int, BlockModel]
   documents: dict[int, Data]
 
@@ -513,11 +512,39 @@ async def _existing(graph: Graph, book: int) -> Existing:
   return Existing(
     evidence,
     owners,
-    {identity: doc["state"] for identity, doc in live.items()},
-    {doc["reference"]: identity for identity, doc in live.items() if doc.get("reference")},
+    {doc["reference"] for doc in live.values() if doc.get("reference")},
     blocks,
     live,
   )
+
+
+class _SavedDecisions:
+  """A pair can be restored from either row. Funding survives a restore."""
+
+  def __init__(self, book: Node):
+    self.ignored = set(book.targets("bill_ignore"))
+    self.independent = set(book.targets("bill_independent"))
+    self.links = {
+      (link.content, link.to_block_id): row_id(link)
+      for link in book.links
+      if link.content in (edge("bill_ignore"), edge("bill_independent"))
+      or link.content.startswith((edge(MATCH), edge(DISTINCT)))
+    }
+    self.funding = {
+      link.content.removeprefix(edge(FUNDING)): link
+      for link in book.links
+      if link.content.startswith(edge(FUNDING))
+    }
+
+    def pairs(prefix: str) -> list[tuple[int, int, int]]:
+      return [
+        (int(label.removeprefix(edge(prefix))), target, relation)
+        for (label, target), relation in self.links.items()
+        if label.startswith(edge(prefix))
+      ]
+
+    self.matches = pairs(MATCH)
+    self.separate = pairs(DISTINCT)
 
 
 @dataclass
@@ -531,6 +558,7 @@ class Plan:
   existing: Existing
   remaining: int
   reviewed_ids: set[int]
+  saved: _SavedDecisions
 
 
 def _counts_as(row: Data, filtering: str) -> bool:
@@ -670,12 +698,13 @@ def _plan_row(  # noqa: PLR0913
   ids = {item.id for item in items}
   owners = set().union(*(existing.owners.get(item.id, set()) for item in items))
   first = group.primary[0]
-  bank_transfer = first.row.source == "ccb" and not group.bank and len(group.primary) == 1
-  explicit_transfer = (
-    args.transfer_accounts.get(first.id)
-    if bank_transfer and group.unclear_transfer
-    else None
+  unclear_transfer = (
+    first.row.source == "ccb"
+    and not group.bank
+    and len(group.primary) == 1
+    and group.unclear_transfer
   )
+  explicit_transfer = args.transfer_accounts.get(first.id) if unclear_transfer else None
   move, missing = movement(group, mappings, explicit_transfer, funding_accounts)
   reason = _pending_reason(group, missing)
   if (
@@ -694,9 +723,13 @@ def _plan_row(  # noqa: PLR0913
       funding_accounts.get(item.id, bank_account) != bank_account for item in group.primary
     ):
       reason = "逐笔资金科目与对应银行流水的科目不一致，请核对映射"
-  if bank_transfer and not group.counterpart and not missing:
-    if group.unclear_transfer and (explicit_transfer or first.id in args.overrides):
-      reason = ""
+  if (
+    unclear_transfer
+    and not group.counterpart
+    and not missing
+    and (explicit_transfer or first.id in args.overrides)
+  ):
+    reason = ""
   tx = next(iter(owners)) if len(owners) == 1 else None
   proposal = None
   additions = {}
@@ -711,7 +744,7 @@ def _plan_row(  # noqa: PLR0913
     part = parts[owner] = _slice(group, share)
     additions[owner] = sorted({item.id for item in part.items} - existing.evidence[owner])
   complete = not (overlap or unclaimed or any(additions.values())) and all(
-    existing.states[owner] == "posted" for owner in owners
+    existing.documents[owner]["state"] == "posted" for owner in owners
   )
   missing_share = False
   if not complete:
@@ -729,7 +762,7 @@ def _plan_row(  # noqa: PLR0913
       ):
         differences[owner] = difference
       missing_share |= bool(part_missing)
-  proposed_group = _slice(group, unclaimed)
+  proposed_group = _slice(group, unclaimed) if owners else group
   suspect = sorted({peer for identity in ids for peer in duplicates.get(identity, ())})
   source_problem = bool(reason)
   if ignored(first.row) or (first.id in omitted and not owners):
@@ -746,31 +779,28 @@ def _plan_row(  # noqa: PLR0913
     )
   elif overlap or (unclaimed and _reference(proposed_group) in existing.references):
     status, reason = "pending", "已有凭证重复认领资金，请删除重复草稿或冲销重复凭证"
-  elif owners and (differences or missing_share or reason):
+  elif differences or missing_share:
     status = "pending"
-    if differences or missing_share:
-      reason = (
-        "与已有凭证的资金或分类不一致。请核对差异，修改或删除草稿，"
-        "或冲销已记账凭证后重新生成"
-      )
+    reason = (
+      "与已有凭证的资金或分类不一致。请核对差异，修改或删除草稿，或冲销已记账凭证后重新生成"
+    )
+  elif reason:
+    status = "pending"
   elif unclaimed:
-    if reason:
-      status = "pending"
+    remaining, other_missing = (
+      movement(proposed_group, mappings, explicit_transfer, funding_accounts)
+      if owners
+      else (move, missing)
+    )
+    if other_missing:
+      status, reason = "pending", _pending_reason(proposed_group, other_missing)
     else:
-      remaining, other_missing = movement(
-        proposed_group, mappings, explicit_transfer, funding_accounts
-      )
-      if other_missing:
-        status, reason = "pending", _pending_reason(proposed_group, other_missing)
-      else:
-        proposal, reason = _entry(proposed_group, args, context, remaining)
-        status = "ready" if proposal else "pending"
+      proposal, reason = _entry(proposed_group, args, context, remaining)
+      status = "ready" if proposal else "pending"
   elif any(additions.values()):
     status, reason = "link", "已有凭证资金一致，只补原始资料"
   else:
-    status = (
-      "posted" if all(existing.states[owner] == "posted" for owner in owners) else "draft"
-    )
+    status = "draft"
   category_only = bool(differences) and all(
     "expected_funds" not in delta for delta in differences.values()
   )
@@ -891,58 +921,38 @@ async def plan(
     if row["bank_account"]
   ]
   existing = await _existing(graph, body.book)
-  book_links = context.nodes[body.book].links
-  matches = {
-    int(link.content.removeprefix(edge(MATCH))): link.to_block_id
-    for link in book_links
-    if link.content.startswith(edge(MATCH))
-  }
-  separate = {
-    frozenset((int(link.content.removeprefix(edge(DISTINCT))), link.to_block_id))
-    for link in book_links
-    if link.content.startswith(edge(DISTINCT))
-  }
+  saved = _SavedDecisions(context.nodes[body.book])
   restore = set(body.restore)
+  saved_matches = {bank: other for bank, other, _ in saved.matches}
   matches = {
     bank: other
-    for bank, other in matches.items()
-    if not restore.intersection((bank, other))
-  }
-  separate = {pair for pair in separate if not pair & restore}
-  matches.update(body.matches)
-  independent = {
-    link.to_block_id
-    for link in context.nodes[body.book].links
-    if link.content == edge("bill_independent")
-  }
-  omitted = {
-    link.to_block_id
-    for link in context.nodes[body.book].links
-    if link.content == edge("bill_ignore")
-  }
-  independent.difference_update(body.restore)
-  omitted.difference_update(body.restore)
-  independent.update(body.independent)
-  omitted.update(body.ignore)
-  saved_funding = {
-    int(link.content.removeprefix(edge(FUNDING))): link.to_block_id
-    for link in context.nodes[body.book].links
-    if link.content.startswith(edge(FUNDING))
-    and _eligible(context, link.to_block_id, {"asset", "liability"})
-  }
-  funding_accounts = saved_funding | body.funding_accounts
+    for bank, other in saved_matches.items()
+    if bank not in restore and other not in restore
+  } | body.matches
+  separate = {frozenset((a, b)) for a, b, _ in saved.separate if restore.isdisjoint((a, b))}
+  independent = (saved.independent - restore) | set(body.independent)
+  omitted = (saved.ignored - restore) | set(body.ignore)
+  funding_accounts = {
+    int(identity): link.to_block_id
+    for identity, link in saved.funding.items()
+    if _eligible(context, link.to_block_id, {"asset", "liability"})
+  } | body.funding_accounts
+
+  def groups_for_review() -> list[Group]:
+    return reconcile(
+      list(by_id.values()),
+      mappings,
+      coverage,
+      independent=independent,
+      omitted=omitted,
+      matches=matches,
+      separate=separate,
+    )
+
   if body.resolutions:
     eligible = [
       item
-      for group in reconcile(
-        list(by_id.values()),
-        mappings,
-        coverage,
-        independent=independent,
-        omitted=omitted,
-        matches=matches,
-        separate=separate,
-      )
+      for group in groups_for_review()
       if group.pending
       for item in group.primary
       if item.id not in independent
@@ -1017,15 +1027,7 @@ async def plan(
   selected = evidence_rows if evidence_rows is not None else set(body.rows)
   start = body.start.isoformat() if body.start else ""
   end = body.end.isoformat() if body.end else "9999-12-31"
-  reconciled = reconcile(
-    list(by_id.values()),
-    mappings,
-    coverage,
-    matches=matches,
-    independent=independent,
-    omitted=omitted,
-    separate=separate,
-  )
+  reconciled = groups_for_review()
   standalone = {group.primary[0].id for group in reconciled if len(group.items) == 1}
   group_ids = {item.id: group.primary[0].id for group in reconciled for item in group.items}
   groups = [
@@ -1100,22 +1102,16 @@ async def plan(
     for group in groups
   ]
   filtered = [row for row in rows if _counts_as(row, body.status)]
-  saved_ignored = {
-    link.to_block_id for link in book_links if link.content == edge("bill_ignore")
-  }
-  saved_decisions = saved_ignored | {
-    link.to_block_id for link in book_links if link.content == edge("bill_independent")
-  }
-  for link in book_links:
-    if link.content.startswith((edge(MATCH), edge(DISTINCT))):
-      saved_decisions.update((int(link.content.rsplit(":", 1)[1]), link.to_block_id))
+  restored = restore & (saved.ignored | saved.independent)
+  for source, target, _ in (*saved.matches, *saved.separate):
+    restored.update(restore.intersection((source, target)))
   actionable = [
     row
     for row in filtered
     if row["status"] == "ready"
     or row["attachments"]
-    or (row["confirmed_ignore"] and row["items"][0]["id"] not in saved_ignored)
-    or any(item["id"] in restore & saved_decisions for item in row["items"])
+    or (row["confirmed_ignore"] and row["items"][0]["id"] not in saved.ignored)
+    or any(item["id"] in restored for item in row["items"])
   ]
   if evidence_rows is not None:
     page, remaining = rows, 0
@@ -1144,6 +1140,7 @@ async def plan(
     existing,
     remaining,
     {item["id"] for row in (page if body.detail else rows) for item in row["items"]},
+    saved,
   ), context
 
 
@@ -1235,69 +1232,40 @@ async def generate(graph: Graph, body: Generate) -> Data:
     fail("token", "预览内容已变，请重新预览", 409)
   recorded = []
   links = []
-  book_links = context.nodes[body.book].links
-  decisions = {
-    (link.content, link.to_block_id): row_id(link)
-    for link in book_links
-    if link.content in {edge("bill_independent"), edge("bill_ignore")}
-  }
+  saved = result.saved
   included = result.reviewed_ids
   restored = set(body.restore) & included
-  replaced = [identity for (_, target), identity in decisions.items() if target in restored]
-  pair_links = {
-    (link.content, link.to_block_id): row_id(link)
-    for link in book_links
-    if link.content.startswith((edge(MATCH), edge(DISTINCT)))
+  replaced = {
+    relation for (_, target), relation in saved.links.items() if target in restored
   }
-  for (label, target), rel in pair_links.items():
-    identity = int(label.rsplit(":", 1)[1])
-    if (
-      identity in restored
-      or target in restored
-      or (
-        label.startswith(edge(MATCH))
-        and identity in included
-        and identity in body.matches
-        and target != body.matches[identity]
-      )
-    ):
-      replaced.append(rel)
-  for prefix, pairs in (
-    (MATCH, body.matches.items()),
-    (
-      DISTINCT,
-      (
-        (identity, peer) for identity, peers in body.separate_from.items() for peer in peers
-      ),
-    ),
-  ):
-    for identity, target in pairs:
-      if not {identity, target} & included:
-        continue
-      label = prefix + str(identity)
-      if (
-        pair_links.get((edge(label), target)) is None
-        or pair_links[edge(label), target] in replaced
-      ):
-        links.append((body.book, target, label))
-  funding_links = {
-    link.content: link for link in book_links if link.content.startswith(edge(FUNDING))
-  }
-  linked = set()
+  replaced.update(
+    relation
+    for source, target, relation in saved.matches
+    if source in restored
+    or (source in included and body.matches.get(source, target) != target)
+  )
+  replaced.update(relation for source, _, relation in saved.separate if source in restored)
+
+  def confirm(label: str, target: int) -> None:
+    previous = saved.links.get((edge(label), target))
+    if previous is None or previous in replaced:
+      links.append((body.book, target, label))
+
+  for source, target in body.matches.items():
+    if source in included or target in included:
+      confirm(f"{MATCH}{source}", target)
+  for source, peers in body.separate_from.items():
+    for target in peers:
+      if source in included or target in included:
+        confirm(f"{DISTINCT}{source}", target)
   headers = {}
   for row in result.rows:
     identity = row["items"][0]["id"]
-    for marker, valid in [
-      (
-        "bill_independent",
-        row["confirmed_independent"] and row["status"] in {"ready", "draft", "posted"},
-      ),
-      ("bill_ignore", row["confirmed_ignore"] and row["status"] == "ignored"),
-    ]:
-      if valid and (identity in restored or (edge(marker), identity) not in decisions):
-        links.append((body.book, identity, marker))
+    if row["confirmed_independent"] and row["status"] in {"ready", "draft", "posted"}:
+      confirm("bill_independent", identity)
+    if row["confirmed_ignore"] and row["status"] == "ignored":
+      confirm("bill_ignore", identity)
     for owner, evidence in row["attachments"].items():
-      linked.add(owner)
       links.extend((owner, item, "evidence") for item in evidence)
       header = headers.setdefault(owner, result.existing.documents[owner])
       names = [
@@ -1315,12 +1283,11 @@ async def generate(graph: Graph, body: Generate) -> Data:
     if row["status"] == "ready":
       for identity in row["proposal"]["evidence"]:
         target = result.funding_accounts.get(identity)
-        label = f"{FUNDING}{identity}"
-        previous = funding_links.get(edge(label))
+        previous = saved.funding.get(str(identity))
         if target and (previous is None or target != previous.to_block_id):
           if previous is not None:
-            replaced.append(row_id(previous))
-          links.append((body.book, target, label))
+            replaced.add(row_id(previous))
+          links.append((body.book, target, f"{FUNDING}{identity}"))
       voucher = Voucher.model_validate(row["proposal"])
       doc = journal.prepare_voucher(context, voucher, "normal", set(), None)
       period = period_for(doc["date"])
@@ -1348,7 +1315,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
     entries.append((identity, doc["lines"]))
     new.append({"id": identity, "evidence": doc["evidence"]})
   if replaced:
-    await graph.uow.relations.delete_many(set(replaced))
+    await graph.uow.relations.delete_many(replaced)
   await graph.links(list(dict.fromkeys(links)))
   await graph.append_postings(entries)
   updated = []
@@ -1365,13 +1332,13 @@ async def generate(graph: Graph, body: Generate) -> Data:
       graph, body.book, [item["id"] for item in new], None, bill_reviewed=True
     )
   if body.detail:
-    return {"drafts": new, "linked": sorted(linked)} | (
+    return {"drafts": new, "linked": sorted(headers)} | (
       {"posted": len(new)} if body.post else {}
     )
   next_token = (await plan(graph, body))[0].token if result.remaining else None
   return {
     "generated": len(new),
-    "linked": len(linked),
+    "linked": len(headers),
     "posted": len(new) if body.post else 0,
     "next_token": next_token,
   }
