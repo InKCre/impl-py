@@ -14,9 +14,10 @@ from .output import compact
 @click.group(cls=Group, context_settings={"help_option_names": ["-h", "--help"]})
 @common
 def cli():
-    """InKCre 的 REST 命令行界面。用 --help 离线发现操作，用 --schema 查询当前输入合同。
+    """通过 REST 管理 InKCre 部署，配置扩展和来源、运行任务、检查信息库。
 
-    CLI 不是 Core/Peer，不访问数据库或执行 Job。connection 管本机接入，config 管远端配置。
+    connection 管本机接入，config 管远端配置。CLI 通过 Peer 访问资料和提交任务。
+    用 --help 离线发现操作，用 --schema 查询当前输入合同。
     """
 
 

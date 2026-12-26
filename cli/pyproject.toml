@@ -1,7 +1,7 @@
 [project]
 name = "inkcre-cli"
 version = "0.5.0"
-description = "An agent-friendly REST interface to InKCre"
+description = "Manage InKCre deployments over REST"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "GPL-3.0-only"
