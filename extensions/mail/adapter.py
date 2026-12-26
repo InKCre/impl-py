@@ -57,6 +57,10 @@ class MailAdapterError(RuntimeError):
   """Remote Mail access failed without leaking protocol mechanics upstream."""
 
 
+class MailDraftTargetError(MailAdapterError):
+  """A caller must choose a selectable destination mailbox."""
+
+
 def _text(value: object) -> str | None:
   if value is None:
     return None
@@ -908,6 +912,59 @@ class IMAPAdapter:
         )
       )
     return tuple(result)
+
+  async def fetch_reply_headers(
+    self, mailbox_name: str, uid_validity: int, uid: int
+  ) -> bytes:
+    return await self._run(self._fetch_reply_headers, mailbox_name, uid_validity, uid)
+
+  def _fetch_reply_headers(self, mailbox_name: str, uid_validity: int, uid: int) -> bytes:
+    client = self._connected()
+    selected = client.select_folder(mailbox_name, readonly=True)
+    if (
+      selected.get(b"UIDVALIDITY") is None
+      or _number(selected[b"UIDVALIDITY"]) != uid_validity
+    ):
+      raise MailAdapterError("Original email mailbox UIDVALIDITY changed")
+    response = client.fetch([uid], ["BODY.PEEK[HEADER]"]).get(uid, {})
+    payload = _response_value(response, b"BODY[HEADER]")
+    if not isinstance(payload, bytes):
+      raise MailAdapterError("Original email is unavailable")
+    return payload
+
+  async def append_draft(
+    self, mailbox: str | None, message_id: str, message: bytes
+  ) -> tuple[str, bool]:
+    return await self._run(self._append_draft, mailbox, message_id, message)
+
+  def _append_draft(
+    self, mailbox: str | None, message_id: str, message: bytes
+  ) -> tuple[str, bool]:
+    client = self._connected()
+    candidates = []
+    for flags, _delimiter, name in client.list_folders():
+      uses = {(_text(flag) or "").casefold() for flag in flags}
+      if "\\noselect" in uses:
+        continue
+      if (mailbox is None and "\\drafts" in uses) or (mailbox == name):
+        candidates.append(name)
+    if len(candidates) != 1:
+      raise MailDraftTargetError("Choose one existing Drafts mailbox by its exact name")
+    destination = candidates[0]
+    client.select_folder(destination, readonly=True)
+    # A response can be lost after APPEND succeeds. Retry the same prepared
+    # Message-ID only, checking for the exact header in the destination first.
+    uids = client.search(["HEADER", "Message-ID", message_id])
+    headers = client.fetch(uids, ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"])
+    for uid in uids:
+      raw = _response_value(headers.get(uid, {}), b"BODY[HEADER.FIELDS")
+      if not isinstance(raw, bytes):
+        raise MailAdapterError("Unable to verify an existing draft candidate")
+      parsed = email.message_from_bytes(raw, policy=email.policy.default)
+      if str(parsed.get("Message-ID", "")).strip() == message_id:
+        return destination, True
+    client.append(destination, message, flags=(b"\\Draft",))
+    return destination, False
 
   async def mark_seen(self, mailbox_name: str, uid: int) -> None:
     await self._run(self._mark_seen, mailbox_name, uid)

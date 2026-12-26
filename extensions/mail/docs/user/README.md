@@ -42,6 +42,76 @@ pdm run python -m extensions.mail.export_archive /path/to/restored-Maildir \
 
 仅支持有离线归档成员关系与已保存原件的 Email 块。已有归档若缺少原件，可以用原始导出文件重跑本地导入补存。任何所选块缺少原件、有不一致的哈希或属于普通在线采集时，整次导出都会失败并报告块 ID。目标路径必须不存在，已有文件夹不受影响。
 
+## 起草新邮件或回复
+
+启用 Mail 扩展后，可以通过 Core 的 Peer HTTP API 生成和保存邮件草稿，再用配置同一账户的标准 IMAP 邮件客户端继续编辑或发送。此操作使用已经配置的一个 Mail Source。草稿不进入 Job 或 Cron。
+
+先确认 Core 地址、该服务的有效 Peer JWT 和 Mail Source ID。示例中使用自己的 `INKCRE_BASE_URL` 和 `INKCRE_PEER_JWT` 环境变量，JWT 仅发送到对应的 Core。将下面的 7 和邮件地址替换为实际来源编号和发件身份。每个地址字段填写独立的 ASCII 邮箱地址，纯文本正文和主题支持中文。可以先省略收件人，将空白新邮件保存在草稿箱。
+
+在本机受保护的目录创建 `draft-input.json`。
+
+```json
+{
+  "source": 7,
+  "sender": "me@example.test",
+  "to": ["friend@example.test"],
+  "subject": "下次见面的安排",
+  "body": "你好，明天方便吗？"
+}
+```
+
+回复已归档邮件时，将 `draft-input.json` 替换为下面的内容。215 是已有 Email Block 的编号。Mail 从选定 Source 的原始投递读取邮件头，优先选择唯一的 Reply-To，其次是 From，并设置回复主题及可用的线程标识。原邮件不存在、邮箱 UIDVALIDITY 已变化或回复地址不唯一时，需要先核对来源。回复仅选择一个地址，发送前可以在邮件客户端调整。
+
+```json
+{
+  "source": 7,
+  "sender": "me@example.test",
+  "reply_to": 215,
+  "body": "谢谢，我收到了。"
+}
+```
+
+先生成 RFC 5322 草稿并审阅全部字段。这一步对新邮件不打开 IMAP 连接，对回复只读取原邮件头。
+
+```sh
+umask 077
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer $INKCRE_PEER_JWT" \
+  -H 'Content-Type: application/json' \
+  --data-binary @draft-input.json \
+  "$INKCRE_BASE_URL/mail/drafts/prepare" -o draft-preview.json
+jq '.draft' draft-preview.json
+```
+
+确认发件人、所有收件人、主题及正文后，显式保存该次审阅的草稿。`draft` 和 `sha256` 必须取自同一次预览。需要修改时重新生成预览。
+
+```sh
+jq '{draft,sha256}' draft-preview.json > draft-save.json
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer $INKCRE_PEER_JWT" \
+  -H 'Content-Type: application/json' \
+  --data-binary @draft-save.json \
+  "$INKCRE_BASE_URL/mail/drafts/save"
+```
+
+保存将草稿追加到 IMAP 中唯一声明 `\Drafts` 的邮箱，设置 `\Draft` 标记。若服务未声明草稿箱用途，或者有两个草稿箱，可在 `draft-save.json` 顶层添加 `"mailbox": "草稿"`，填写邮件客户端配置中的完整、存在且可选中的草稿箱名称。Mail 返回实际 `mailbox` 和 `message_id`。在该账户的客户端同步草稿箱，随后按正常方式编辑和发送。
+
+若保存的响应没有到达，先检查同一草稿箱。对同一个预览再次明确保存，Mail 会按固定 Message-ID 检查已有草稿，返回 `already_present`。请避免并发保存同一草稿或在它已被客户端移走后重试。上述 JSON 文件含有私人信件内容，用完后可在本机删除。
+
+### 可选的本机 SMTP 提交
+
+已有邮件客户端时，可直接在客户端发送已保存的草稿。若需要单独提交之前已审阅的单封 `.eml`，在 impl-py 源代码目录还可以直接运行标准库脚本 `extensions/mail/submit.py`。此脚本不读取 Core 的 Source 密码，也不参与 HTTP API、Job 或 MCP。以下命令从原预览导出完整消息，使用实际 SMTP 主机名和用户名。
+
+```sh
+jq -jr '.message' draft-preview.json > reviewed.eml
+python3 extensions/mail/submit.py reviewed.eml \
+  --host smtp.example.test --username me@example.test
+```
+
+默认使用 TLS 465 端口，服务器要求 STARTTLS 时使用 `--security starttls`（默认 587）。可以显式指定 `--port`。脚本要求交互式终端，显示 SMTP 身份、所有信封收件人、主题、Message-ID 和文件摘要。检查后输入 `SEND`，再输入 SMTP 密码。密码不进入参数或提交记录。脚本要求唯一 From、唯一 Message-ID 和至少一个 ASCII 邮箱地址，Bcc 作为信封收件人使用，并在传输前移除 Bcc 邮件头。所有信封收件人均被服务器接受后才提交正文。
+
+发送尝试前会在 `~/.local/state/inkcre/mail-submissions/` 以 Message-ID 的摘要占位。如果提交响应不确定，脚本不再重试同一个 Message-ID。此时需通过邮件客户端或服务商确认实际结果。SMTP 提交本身也不会自动将 `.eml` 复制到 IMAP 已发送文件夹或删除原草稿，是否出现已发送副本取决于服务商。保留本机记录，只选一种发送途径。
+
 ## 管理已收录的邮件列表
 
 在刊物归档中查看列表标识。邮件服务可能只声明了公司名或域名。给列表设置常用名，就可以在词法索引更新后用新名字检索，原始名称和标识仍然保留。
