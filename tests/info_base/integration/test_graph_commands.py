@@ -271,8 +271,11 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     assert left.id and right.id
     edge = await graph.relations.create(left.id, right.id, "stars")
     assert edge.id
-    # Expanding either query as individual parameters exceeds PostgreSQL's limit.
-    endpoints = [left.id, right.id, *range(-40000, 0)]
+    # All reads cover the same graph, even above the driver's parameter limit.
+    endpoints = [left.id, right.id, *range(-70000, 0)]
+    assert (await graph.blocks.metadata(endpoints)).keys() == {left.id, right.id}
+    assert await graph.relations.get_outgoing_many(endpoints, to_ids=endpoints) == (edge,)
+    assert await graph.relations.get_endpoint_page(endpoints, endpoint="both") == (edge,)
     found: list[RelationModel] = []
     await graph.relations.scan_for_endpoints(
       endpoints, contents=("stars",), visit=found.append

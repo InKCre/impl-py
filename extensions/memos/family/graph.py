@@ -3,7 +3,6 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from heapq import nlargest
-from itertools import batched
 
 import sqlalchemy as sa
 import sqlmodel
@@ -81,11 +80,9 @@ def is_attachment(block: BlockModel) -> bool:
 async def attachment_blocks(
   uow: GraphUnitOfWork, ids: set[int], *, lock: bool = False
 ) -> dict[int, BlockModel]:
-  # Lock in identity order across batches, independently of display order.
   return {
     block.id: block
-    for page in batched(sorted(ids), 1000)
-    for block in await uow.blocks.get_many(page, lock=lock)
+    for block in await uow.blocks.get_many(ids, lock=lock)
     if block.id is not None
   }
 
@@ -95,18 +92,12 @@ async def attachment_owners(
 ) -> defaultdict[int, list[RelationModel]]:
   """Include owners outside the selected page to detect conflicting claims."""
   owners: defaultdict[int, list[RelationModel]] = defaultdict(list)
-  for page in batched(ids, 1000):
-    cursor = None
-    while True:
-      rows = await uow.relations.get_endpoint_page(
-        page, endpoint="to", cursor=cursor, limit=1000
-      )
-      for edge in rows:
-        if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
-          owners[edge.to_block_id].append(edge)
-      if len(rows) < 1000:
-        break
-      cursor = rows[-1].id
+
+  def collect(edge: RelationModel) -> None:
+    if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
+      owners[edge.to_block_id].append(edge)
+
+  await uow.relations.scan_for_endpoints(ids, endpoint="to", visit=collect)
   return owners
 
 
@@ -156,10 +147,11 @@ class MemoRead:
       for key, block in self.blocks.items()
       if block.file_metadata is None and block.resolver == ATTACHMENT_RESOLVER
     )
-    for page in batched(legacy_ids, 1000):
-      for edge, target in await uow.relations.get_outgoing_blocks(page, CONTENT_RELATION):
-        self.relations[edge.from_block_id].append(edge)
-        self.blocks[edge.to_block_id] = target
+    for edge, target in await uow.relations.get_outgoing_blocks(
+      legacy_ids, CONTENT_RELATION
+    ):
+      self.relations[edge.from_block_id].append(edge)
+      self.blocks[edge.to_block_id] = target
 
 
 class MemoNotFoundError(LookupError):
@@ -219,22 +211,14 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
       for edge in links
       if edge.content == PARENT_RELATION and edge.to_block_id in level
     } - tree.keys()
-    # Either endpoint can return a row. Keep distinct rows, even for the same parent.
-    edges = {
-      edge.id: edge
-      for page in batched(children, 1000)
-      for edge in await uow.relations.get_for_endpoints(page, contents=(PARENT_RELATION,))
-    }
-    links = tuple(edges.values())
+    links = await uow.relations.get_for_endpoints(children, contents=(PARENT_RELATION,))
     parents: defaultdict[int, list[int]] = defaultdict(list)
     for edge in links:
       parents[edge.from_block_id].append(edge.to_block_id)
     level = {
       block.id
-      for page in batched(children, 1000)
-      for block in await uow.blocks.get_many(page)
-      if block.id is not None
-      and block.resolver == MEMO_RESOLVER
+      for block in (await uow.blocks.metadata(children)).values()
+      if block.resolver == MEMO_RESOLVER
       and len(parents[block.id]) == 1
       and parents[block.id][0] in level
     }
@@ -247,9 +231,8 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
     if edge.from_block_id == root_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
   } | {
     edge.to_block_id
-    for page in batched(comments, 1000)
     for edge in await uow.relations.get_outgoing_many(
-      page, content_prefix=ATTACHMENT_RELATION_PREFIX
+      comments, content_prefix=ATTACHMENT_RELATION_PREFIX
     )
   }
   blocks = await attachment_blocks(uow, candidates)
