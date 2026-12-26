@@ -76,6 +76,10 @@ class Extension(
 
   @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:
+    from .drafts import register_draft_apis
+
+    register_draft_apis(router)
+
     @router.post("/mime-parts/materialize")
     async def materialize_mime_part(
       body: MimePartMaterializeRequest,
