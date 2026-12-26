@@ -38,6 +38,7 @@ from .schema import (
   MailboxExclusionPolicy,
   MailboxChanges,
   MailboxFact,
+  MessageContentFact,
   MessageFact,
   MimePartFact,
   ParticipantFact,
@@ -213,6 +214,31 @@ def _participants(message: email.message.Message) -> tuple[ParticipantFact, ...]
         )
       )
   return tuple(result)
+
+
+def parse_message_headers(
+  message: email.message.Message, *, email_id: str | None = None
+) -> MessageContentFact:
+  message_ids = _message_ids(message.get("Message-ID") or "")
+  authored_at = None
+  raw_date = message.get("Date") or ""
+  if raw_date:
+    try:
+      authored_at = email.utils.parsedate_to_datetime(raw_date)
+    except (TypeError, ValueError, OverflowError):
+      pass
+  return MessageContentFact(
+    root=CanonicalEmail(
+      message_id=message_ids[0] if message_ids else None,
+      email_id=email_id,
+      subject=_decode_header(message.get("Subject") or ""),
+      authored_at=authored_at,
+    ),
+    participants=_participants(message),
+    mailing_list=_mailing_list(message),
+    in_reply_to=_message_ids(message.get("In-Reply-To") or ""),
+    references=_message_ids(message.get("References") or ""),
+  )
 
 
 def decode_transfer(payload: bytes, encoding: str | None) -> bytes:
@@ -862,32 +888,21 @@ class IMAPAdapter:
       modseq = fetched.get(b"MODSEQ")
       if isinstance(modseq, (tuple, list)) and modseq:
         modseq = modseq[0]
-      message_ids = _message_ids(str(message.get("Message-ID") or ""))
-      email_id = _normalized_token(fetched.get(b"EMAILID"))
-      authored_at = None
-      raw_date = str(message.get("Date") or "")
-      if raw_date:
-        try:
-          authored_at = email.utils.parsedate_to_datetime(raw_date)
-        except (TypeError, ValueError, OverflowError):
-          authored_at = None
+      headers = parse_message_headers(
+        message, email_id=_normalized_token(fetched.get(b"EMAILID"))
+      )
       result.append(
         MessageFact(
           uid=uid,
           uid_validity=uid_validity,
           internal_date=internal_date,
-          root=CanonicalEmail(
-            message_id=message_ids[0] if message_ids else None,
-            email_id=email_id,
-            subject=_decode_header(str(message.get("Subject") or "")),
-            authored_at=authored_at,
-          ),
-          participants=_participants(message),
-          mailing_list=_mailing_list(message),
+          root=headers.root,
+          participants=headers.participants,
+          mailing_list=headers.mailing_list,
           bodies=tuple(bodies),
           mime_parts=tuple(mime_parts),
-          in_reply_to=_message_ids(str(message.get("In-Reply-To") or "")),
-          references=_message_ids(str(message.get("References") or "")),
+          in_reply_to=headers.in_reply_to,
+          references=headers.references,
           flags=flags,
           modseq=int(modseq) if modseq else None,
         )

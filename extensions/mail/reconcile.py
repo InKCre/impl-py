@@ -13,14 +13,18 @@ from app.schemas.source import SourceModel
 from app.persistence.source.uow import SourceUnitOfWork
 
 from .schema import (
+  ArchiveContainsRelation,
+  ArchiveMessageFact,
   CanonicalEmail,
   CanonicalEmailAddress,
   CanonicalMailFlag,
   CanonicalMailingList,
+  CanonicalMailbox,
   ComponentRelation,
   ContainsRelation,
   EmbeddedReferenceRelation,
   MailboxFact,
+  MessageContentFact,
   MessageFact,
   ParticipantRelation,
 )
@@ -102,6 +106,9 @@ class MailGraphReconciler:
     return cls(uow, await SourceManager.ensure_block_async(source, uow))
 
   async def ensure_mailbox(self, fact: MailboxFact) -> BlockModel:
+    return await self.ensure_mailbox_anchor(fact.mailbox)
+
+  async def ensure_mailbox_anchor(self, canonical_mailbox: CanonicalMailbox) -> BlockModel:
     source_block_id = _persisted_id(self.source_block)
     managed_relations = await self.uow.graph.relations.get(
       source_block_id, include_in=False, content="manages"
@@ -112,7 +119,7 @@ class MailGraphReconciler:
       if (block := await self.uow.graph.blocks.get(relation.to_)) is not None
       and block.resolver == MAILBOX_RESOLVER
     ]
-    mailbox_id = fact.mailbox.mailbox_id
+    mailbox_id = canonical_mailbox.mailbox_id
     if mailbox_id is not None:
       matches = [
         block
@@ -124,16 +131,16 @@ class MailGraphReconciler:
         block
         for block in candidates
         if (_json(block.content) or {}).get("mailbox_id") is None
-        and (_json(block.content) or {}).get("name") == fact.mailbox.name
+        and (_json(block.content) or {}).get("name") == canonical_mailbox.name
       ]
     mailbox = (
       matches[0]
       if len(matches) == 1
       else await self.uow.graph.blocks.create(
-        BlockForm(resolver=MAILBOX_RESOLVER, content=fact.mailbox.model_dump_json()),
+        BlockForm(resolver=MAILBOX_RESOLVER, content=canonical_mailbox.model_dump_json()),
       )
     )
-    canonical = fact.mailbox.model_dump_json()
+    canonical = canonical_mailbox.model_dump_json()
     if mailbox.content != canonical:
       mailbox.content = canonical
       await self.uow.graph.blocks.save(mailbox)
@@ -155,6 +162,7 @@ class MailGraphReconciler:
       if (
         value
         and value.get("type") == "contains"
+        and "uid_validity" in value
         and value.get("uid_validity") != uid_validity
       ):
         if "flags" not in value:
@@ -190,6 +198,102 @@ class MailGraphReconciler:
       )
       await self.uow.graph.relations.create(mailbox_id, email_id, compact_json(contains))
 
+    publication, _ = await self._reconcile_content(email_block, fact)
+    if organize and new_email and publication is not None:
+      from inkcre_core.business.organization.reference_policy import admit_archived_member
+
+      await admit_archived_member(email_id, publication, uow=self.uow)
+    return email_block
+
+  async def reconcile_archive_message(
+    self, mailbox: BlockModel, fact: ArchiveMessageFact
+  ) -> tuple[BlockModel, dict[str, BlockModel] | None]:
+    """Return existing archive membership or create the complete graph projection."""
+    mailbox_id = _persisted_id(mailbox)
+    managed = await self.uow.graph.relations.get(
+      _persisted_id(self.source_block), include_in=False, content="manages"
+    )
+    mailbox_ids = {edge.to_ for edge in managed}
+    occurrences = await self.uow.graph.relations.find_json_field_many(
+      '{"archive_sha256":', "archive_sha256", (fact.archive_sha256,)
+    )
+    occurrences = [
+      edge
+      for edge in occurrences
+      if edge.from_ in mailbox_ids and (_json(edge.content) or {}).get("type") == "contains"
+    ]
+    if occurrences:
+      candidates = {edge.to_ for edge in occurrences}
+      if len(candidates) != 1:
+        raise ValueError("Archive digest refers to multiple Emails in this Source")
+      email_block = await self.uow.graph.blocks.get(candidates.pop())
+      if email_block is None or email_block.resolver != EMAIL_RESOLVER:
+        raise ValueError("Archive occurrence does not point to an Email")
+      memberships = [edge for edge in occurrences if edge.from_ == mailbox_id]
+      if len(memberships) > 1:
+        raise ValueError("Archive digest has multiple memberships in this Mailbox")
+      if memberships:
+        relation = memberships[0]
+        membership = ArchiveContainsRelation.model_validate_json(relation.content)
+        membership.flags = _flag_snapshot(fact.flags, membership.flags)
+        content = compact_json(membership)
+        if content != relation.content:
+          relation.content = content
+          await self.uow.graph.relations.save(relation)
+      else:
+        await self.uow.graph.relations.create(
+          mailbox_id,
+          _persisted_id(email_block),
+          compact_json(
+            ArchiveContainsRelation(
+              archive_sha256=fact.archive_sha256, flags=_flag_snapshot(fact.flags)
+            )
+          ),
+        )
+      return email_block, None
+
+    # Only a reference-only placeholder is safe to complete from a Message-ID.
+    # A fully observed message with the same header can contain different bytes.
+    candidates = await self._global_candidates("message_id", fact.root.message_id)
+    stubs = []
+    for candidate in candidates:
+      canonical = CanonicalEmail.model_validate_json(candidate.content)
+      if (
+        canonical.subject is not None
+        or canonical.authored_at is not None
+        or canonical.email_id is not None
+      ):
+        continue
+      incoming = await self.uow.graph.relations.get(
+        _persisted_id(candidate), include_out=False
+      )
+      if not any(
+        (_json(edge.content) or {}).get("type") == "contains" for edge in incoming
+      ):
+        stubs.append(candidate)
+    email_block = (
+      stubs[0]
+      if len(candidates) == len(stubs) == 1
+      else await self.uow.graph.blocks.create(
+        BlockForm(resolver=EMAIL_RESOLVER, content=fact.root.model_dump_json())
+      )
+    )
+    await self._complete_email(email_block, fact.root)
+    await self.uow.graph.relations.create(
+      mailbox_id,
+      _persisted_id(email_block),
+      compact_json(
+        ArchiveContainsRelation(
+          archive_sha256=fact.archive_sha256, flags=_flag_snapshot(fact.flags)
+        )
+      ),
+    )
+    _, parts = await self._reconcile_content(email_block, fact)
+    return email_block, parts
+
+  async def _reconcile_content(
+    self, email_block: BlockModel, fact: MessageContentFact
+  ) -> tuple[int | None, dict[str, BlockModel]]:
     publication = await self._reconcile_mailing_list(email_block, fact)
     part_blocks, html_bodies = await self._reconcile_components(
       email_block, fact, as_newsletter=publication is not None
@@ -197,14 +301,10 @@ class MailGraphReconciler:
     await self._reconcile_participants(email_block, fact)
     await self._reconcile_references(email_block, fact)
     await self._reconcile_embedded_references(html_bodies, part_blocks)
-    if organize and new_email and publication is not None:
-      from inkcre_core.business.organization.reference_policy import admit_archived_member
-
-      await admit_archived_member(email_id, publication, uow=self.uow)
-    return email_block
+    return publication, part_blocks
 
   async def _reconcile_mailing_list(
-    self, email_block: BlockModel, fact: MessageFact
+    self, email_block: BlockModel, fact: MessageContentFact
   ) -> int | None:
     if fact.mailing_list is None:
       return None
@@ -330,10 +430,16 @@ class MailGraphReconciler:
     return compatible[0] if len(compatible) == 1 else None
 
   async def _message_id_reuse_safe(self, candidate: BlockModel, fact: MessageFact) -> bool:
-    if not fact.mime_parts:
-      return True
     candidate_id = _persisted_id(candidate)
     incoming = await self.uow.graph.relations.get(candidate_id, include_out=False)
+    if any(
+      "archive_sha256" in value
+      for relation in incoming
+      if (value := _json(relation.content)) is not None
+    ):
+      return False
+    if not fact.mime_parts:
+      return True
     if any(
       value.get("type") == "contains"
       for relation in incoming
@@ -443,7 +549,7 @@ class MailGraphReconciler:
   async def _reconcile_components(
     self,
     email_block: BlockModel,
-    fact: MessageFact,
+    fact: MessageContentFact,
     *,
     as_newsletter: bool,
   ) -> tuple[dict[str, BlockModel], list[tuple[BlockModel, str]]]:
@@ -531,7 +637,7 @@ class MailGraphReconciler:
     return part_blocks, html_bodies
 
   async def _reconcile_participants(
-    self, email_block: BlockModel, fact: MessageFact
+    self, email_block: BlockModel, fact: MessageContentFact
   ) -> None:
     email_id = _persisted_id(email_block)
     existing = await self.uow.graph.relations.get(email_id, include_in=False)
@@ -574,7 +680,9 @@ class MailGraphReconciler:
         ),
       )
 
-  async def _reconcile_references(self, email_block: BlockModel, fact: MessageFact) -> None:
+  async def _reconcile_references(
+    self, email_block: BlockModel, fact: MessageContentFact
+  ) -> None:
     email_id = _persisted_id(email_block)
     existing = await self.uow.graph.relations.get(email_id, include_in=False)
     for relation in existing:

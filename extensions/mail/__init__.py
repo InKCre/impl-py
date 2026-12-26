@@ -42,6 +42,7 @@ class Extension(
   @classmethod
   def _init_sources(cls) -> None:
     from .source import Source  # noqa: F401
+    from .archive_source import ArchiveSource  # noqa: F401
 
   @classmethod
   async def on_start_async(cls, app):

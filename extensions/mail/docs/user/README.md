@@ -8,6 +8,27 @@
 
 升级后，已有来源配置中明确保存的选择继续生效。旧来源若未保存 `ordinary_mark_as_seen`，将采用新默认值 `false`。希望继续在普通采集后标记邮件为已读时，可显式设为 `true`。
 
+## 导入本地邮件归档
+
+在安装了 Mail 扩展的 Python InKCre 主机上，使用本地操作员工具导入已导出的邮件。先确认当前 InKCre 运行环境配置指向要写入的信息库，准备好这一版本的 Python 依赖。在源码工作树中使用 PDM 运行，已安装的运行环境可直接使用其 Python。
+
+```sh
+pdm run python -m extensions.mail.import_archive /path/to/message.eml
+pdm run python -m extensions.mail.import_archive /path/to/Maildir \
+  --archive "个人历史邮件" --mailbox INBOX --apply
+pdm run python -m extensions.mail.import_archive /path/to/export.mbox \
+  --format mbox --archive "个人历史邮件" --mailbox Archive --apply
+```
+
+- 默认只预览本地文件的解析结果。程序使用当前 InKCre 应用配置，预览不连接或写入数据库。有成功和失败的混合结果也会逐封报告。
+- 加上 `--apply` 后会自动创建或复用指定名称的离线 Mail Archive Source 和邮箱，默认名称分别为 `Local mail` 和 `Imported`。路径仅在本机命令中使用。离线 Source 无需 IMAP 帐户或 Pimalaya，也没有 IMAP 采集进度。
+- 导入支持单封 RFC822 EML、单个 Maildir 的 `new` 和 `cur` 目录以及使用 From 分隔行和 mboxrd 转义的 mbox 文件。Maildir 的临时目录和子文件夹不含在当前导入范围内；目录和邮件文件中的符号链接会作为错误报告。Maildir 邮箱标记来自文件名，mbox 标记来自 Status 和 X-Status。
+- 同一离线 Source 中按每封邮件的 SHA-256 识别相同字节，重复执行同样的导入会复用原来的邮件块，并更新邮箱成员的标记。同一消息 ID 下不同字节的邮件会分别保留，文件转码、头部变化可能产生不同哈希。
+- 邮件正文、刊物、联系人和回信引用沿用 Mail 的资料图。附件和内联 MIME 内容在导入时写入 Source 的现有可写 Storage（默认使用部署的 Source Storage），以后读取无需保留导出目录。
+- 输出为 JSON Lines，每条邮件包含文件位置、哈希、正文和附件数量、诊断，以及适用时的邮件块 ID。`parsed` 表示预览解析成功，`imported` 表示新归档邮件，`existing` 表示已有归档邮件复用，`error` 表示该邮件失败。末行是汇总；任一项失败则进程退出码为 1。失败诊断包含文件位置、失败阶段和错误类型，不输出数据库异常参数或私信内容。修复失败项后可重新执行，已成功的邮件会保留。
+
+本工具供能访问部署配置和本地邮件文件的可信操作员使用，文件路径不能通过 Peer 或 Source 的远程命令传入。导入不会向邮箱服务发送命令，也不会根据本地文件缺失删除已归档邮件。
+
 ## 管理已收录的邮件列表
 
 在刊物归档中查看列表标识。邮件服务可能只声明了公司名或域名。给列表设置常用名，就可以在词法索引更新后用新名字检索，原始名称和标识仍然保留。
