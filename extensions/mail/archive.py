@@ -54,6 +54,7 @@ class ArchiveInput:
 @dataclass(frozen=True)
 class ParsedArchiveMessage:
   fact: ArchiveMessageFact
+  raw: bytes
   attachments: dict[str, bytes]
   warnings: tuple[str, ...]
 
@@ -284,4 +285,4 @@ def parse_archive_message(item: ArchiveInput) -> ParsedArchiveMessage:
     bodies=tuple(bodies),
     mime_parts=tuple(mime_parts),
   )
-  return ParsedArchiveMessage(fact, attachments, tuple(dict.fromkeys(warnings)))
+  return ParsedArchiveMessage(fact, item.raw, attachments, tuple(dict.fromkeys(warnings)))

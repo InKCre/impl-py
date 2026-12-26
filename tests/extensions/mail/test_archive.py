@@ -10,19 +10,36 @@ from typing import cast
 import pytest
 from PIL import Image
 
-from app.business.info_base.storage import StorageManager
+from app.business.info_base.storage import StorageManager, WritableStorage
+from app.business.source import SourceManager
 from app.persistence.source.uow import source_uow
+from app.schemas.info_base.block import BlockForm
+from inkcre_core.business.info_base.files import read_file, resolve_file
 from extensions.mail.archive import ArchiveInput, parse_archive_message, read_archive
 from extensions.mail import import_archive as archive_import
+from extensions.mail import archive_original
+from extensions.mail.archive_original import ORIGINAL_ORIGIN_PREFIX, read_archive_original
+from extensions.mail.export_archive import export_archive
 from extensions.mail.import_archive import (
   ARCHIVE_SOURCE_TYPE,
   apply_archive_message,
   import_archive,
   register_archive_source,
 )
-from extensions.mail.reconcile import EMAIL_RESOLVER, MAILBOX_RESOLVER, MIME_PART_RESOLVER
+from extensions.mail.reconcile import (
+  EMAIL_RESOLVER,
+  MAILBOX_RESOLVER,
+  MIME_PART_RESOLVER,
+  MailGraphReconciler,
+)
 from extensions.mail.resolver import EmailResolver, MailMimePartResolver
-from extensions.mail.schema import SolvedEmail
+from extensions.mail.schema import (
+  CanonicalEmail,
+  CanonicalMailbox,
+  MailboxFact,
+  MessageFact,
+  SolvedEmail,
+)
 
 
 def _image() -> bytes:
@@ -55,7 +72,9 @@ def _message(identifier: str) -> bytes:
 
 
 def test_parse_archive_message():
-  parsed = parse_archive_message(ArchiveInput("message.eml", _message("one")))
+  raw = _message("one")
+  parsed = parse_archive_message(ArchiveInput("message.eml", raw))
+  assert parsed.raw == raw
   assert parsed.fact.root.subject == "邮件归档"
   assert parsed.fact.root.message_id == "one@example.org"
   assert parsed.fact.root.authored_at is not None
@@ -203,13 +222,14 @@ def test_archive_graph_and_repeat_import(async_runner):
 
   async def round_trip():
     await register_archive_source()
-    email_id, created = await apply_archive_message(
-      parsed, archive=identifier, mailbox="Inbox"
-    )
-    assert created
-    assert await apply_archive_message(parsed, archive=identifier, mailbox="Inbox") == (
-      email_id,
-      False,
+    result = await apply_archive_message(parsed, archive=identifier, mailbox="Inbox")
+    assert result.created
+    email_id = result.email_id
+    replay = await apply_archive_message(parsed, archive=identifier, mailbox="Inbox")
+    assert (
+      not replay.created
+      and replay.email_id == email_id
+      and replay.original_id == result.original_id
     )
     async with source_uow() as uow:
       sources, _ = await uow.sources.list_sources(limit=None, cursor=None)
@@ -248,16 +268,24 @@ def test_archive_graph_and_repeat_import(async_runner):
         storage = await StorageManager.get_storage_async(child.storage)
         content.append(await storage.get_raw_content(child.content))
       assert set(content) == {_image(), b"attachment\x00\xff"}
+      assert await EmailResolver(root).get_text(context="lexical") == "邮件归档"
+      reading_text = await EmailResolver(root).get_text()
+      assert "Plain body" in reading_text or "HTML body" in reading_text
+      assert "Mime-Version:" not in reading_text and "Content-Type:" not in reading_text
+      file = await resolve_file(uow.graph, email_id)
+      assert file.id == result.original_id and file.resolver == "core.file.v1"
+      assert file.file_metadata is not None
+      assert file.file_metadata.media_type == "message/rfc822"
+      assert await read_file(uow.graph, file) == raw
       components = await uow.graph.relations.get(email_id, include_in=False)
-      assert len(components) == 8
+      assert len(components) == 9
 
     # Moving the exact bytes to another archive mailbox reuses the Email and its
     # attachments, while the membership flags belong to each mailbox.
     moved = parse_archive_message(ArchiveInput("current:2,F", raw, flags=("\\Flagged",)))
-    assert await apply_archive_message(moved, archive=identifier, mailbox="Saved") == (
-      email_id,
-      False,
-    )
+    moved_result = await apply_archive_message(moved, archive=identifier, mailbox="Saved")
+    assert not moved_result.created and moved_result.email_id == email_id
+    assert moved_result.original_id == result.original_id
     async with source_uow() as uow:
       memberships = await uow.graph.relations.get(email_id, include_out=False)
       flags = {
@@ -271,10 +299,15 @@ def test_archive_graph_and_repeat_import(async_runner):
     other = parse_archive_message(
       ArchiveInput("other.eml", raw.replace(b"Plain body", b"Other body"))
     )
-    other_id, created = await apply_archive_message(
-      other, archive=identifier, mailbox="Inbox"
+    other_result = await apply_archive_message(other, archive=identifier, mailbox="Inbox")
+    assert other_result.created and other_result.email_id != email_id
+    assert other_result.original_id != result.original_id
+
+    separate_archive = await apply_archive_message(
+      parsed, archive=uuid4().hex, mailbox="Inbox"
     )
-    assert created and other_id != email_id
+    assert separate_archive.created and separate_archive.email_id != email_id
+    assert separate_archive.original_id == result.original_id
 
   async_runner.run(round_trip())
 
@@ -336,5 +369,132 @@ def test_archive_apply_keeps_successes_and_rolls_back_failed_message(
     )
     records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert records[-1]["counts"] == {"imported": 1, "existing": 1}
+
+  async_runner.run(journey())
+
+
+@pytest.mark.database
+def test_export_maildir_exact_bytes_and_refuses_ineligible_selection(
+  async_runner, tmp_path, capsys
+):
+  identifier = uuid4().hex
+  raw = _message(identifier)
+  parsed = parse_archive_message(
+    ArchiveInput("message.eml", raw, flags=("\\Seen", "\\Flagged"))
+  )
+  output = tmp_path / "export"
+  incomplete = tmp_path / "incomplete"
+  nonarchive = tmp_path / "nonarchive"
+
+  async def journey():
+    await register_archive_source()
+    imported = await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
+    assert (await read_archive_original(imported.email_id)).raw == raw
+    async with source_uow() as uow:
+      # This is a real IMAP graph occurrence, without archive provenance.
+      anchor = await uow.graph.blocks.create(
+        BlockForm(resolver="core.text.v1", content="IMAP fixture")
+      )
+      reconciler = MailGraphReconciler(uow, anchor)
+      box = await reconciler.ensure_mailbox(
+        MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
+      )
+      live = await reconciler.reconcile_message(
+        box, MessageFact(uid=1, uid_validity=1, root=CanonicalEmail(subject="Live"))
+      )
+      assert live.id is not None
+      live_id = live.id
+
+    assert await export_archive(nonarchive, [imported.email_id, live_id]) == 1
+    assert not nonarchive.exists()
+    error = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert error["block"] == live_id and "no offline archive" in error["error"]
+
+    assert await export_archive(output, [imported.email_id, imported.email_id]) == 0
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert records[-1]["exported"] == 1
+    exported = list(read_archive(output, "maildir"))
+    assert len(exported) == 1 and exported[0].raw == raw
+    assert exported[0].flags == ("\\Flagged", "\\Seen")
+    assert set(child.name for child in output.iterdir()) == {"cur", "new", "tmp"}
+    assert (output / exported[0].location).stat().st_mode & 0o777 == 0o600
+
+    # An existing Maildir must not be replaced or merged.
+    assert await export_archive(output, [imported.email_id]) == 1
+    assert list(read_archive(output, "maildir"))[0].raw == raw
+    capsys.readouterr()
+
+    # Alter stored bytes and prove the exporter fails even if metadata exists.
+    async with source_uow() as uow:
+      original = await uow.graph.blocks.get(imported.original_id)
+      assert original is not None and original.storage is not None
+      storage = StorageManager.from_record(await uow.graph.storage.get(original.storage))
+      assert isinstance(storage, WritableStorage)
+      await storage.update_content(original.storage_pointer, b"tampered", uow.graph.storage)
+    assert await export_archive(incomplete, [imported.email_id]) == 1
+    error = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert "do not match the archive digest" in error["error"]
+    assert not incomplete.exists()
+
+  async_runner.run(journey())
+
+
+@pytest.mark.database
+def test_export_refuses_legacy_archive_without_original_and_replay_recovers(
+  async_runner, tmp_path, capsys
+):
+  identifier = uuid4().hex
+  raw = f"Subject: Legacy\nMessage-ID: <{identifier}@example.org>\n\nLegacy body\n".encode()
+  parsed = parse_archive_message(ArchiveInput("legacy.eml", raw))
+  output = tmp_path / "legacy"
+
+  async def journey():
+    await register_archive_source()
+    source = await SourceManager.create(
+      ARCHIVE_SOURCE_TYPE, config={"name": identifier}, nickname=identifier
+    )
+    # Simulate a successful import from the earlier archive implementation.
+    async with source_uow() as uow:
+      reconciler = await MailGraphReconciler.for_source(uow, source)
+      box = await reconciler.ensure_mailbox_anchor(CanonicalMailbox(name="Archive"))
+      email, _ = await reconciler.reconcile_archive_message(box, parsed.fact)
+      assert email.id is not None
+      email_id = email.id
+    assert await export_archive(output, [email_id]) == 1
+    error = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert "no saved original EML" in error["error"]
+    assert not output.exists()
+
+    recovered = await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
+    assert not recovered.created and recovered.email_id == email_id
+    assert await export_archive(output, [email_id]) == 0
+    assert next(read_archive(output, "maildir")).raw == raw
+
+  async_runner.run(journey())
+
+
+@pytest.mark.database
+def test_original_write_failure_rolls_back_archive_message(async_runner, monkeypatch):
+  identifier = uuid4().hex
+  parsed = parse_archive_message(ArchiveInput("message.eml", _message(identifier)))
+
+  async def fail_original_write(source, uow):
+    raise OSError("fixture Original Storage unavailable")
+
+  monkeypatch.setattr(
+    archive_original, "resolve_writable_storage_async", fail_original_write
+  )
+
+  async def journey():
+    await register_archive_source()
+    with pytest.raises(OSError, match="Original Storage"):
+      await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
+    async with source_uow() as uow:
+      assert not await uow.graph.blocks.find_json_field(
+        EMAIL_RESOLVER, "message_id", f"{identifier}@example.org"
+      )
+      assert not await uow.graph.blocks.get_by_file_origin(
+        ORIGINAL_ORIGIN_PREFIX + parsed.fact.archive_sha256
+      )
 
   async_runner.run(journey())
