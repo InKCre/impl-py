@@ -19,6 +19,7 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigService,
 )
 from app.settings import settings
+from app.mcp_transport import MCPTransportObservation
 from inkcre_core.schemas.observability import (
   CONFIG_KEY,
   CONFIG_SCHEMA,
@@ -190,7 +191,10 @@ class TelemetryMiddleware:
     attributes: dict[str, str | int] = {"http.request.method": method}
     # Mounted sinks have dynamic prefixes. Export a fixed template only, never
     # the raw path (which may include IDs or download tokens).
+    transport = None
     if re.fullmatch(r"/sinks/[0-9]+/mcp/?", scope["path"]):
+      transport = MCPTransportObservation(scope, attributes, receive)
+      receive = transport.receive
       attributes["http.route"] = "/sinks/{sink_id}/mcp"
     with (
       http_request_scope(),
@@ -214,16 +218,10 @@ class TelemetryMiddleware:
             and isinstance(getattr(route, "path", None), str)
           ):
             span.set_attribute("http.route", route.path)
-          if (
-            attributes.get("http.route") == "/sinks/{sink_id}/mcp"
-            and message["status"] >= 400
-          ):
-            attributes["inkcre.mcp.stage"] = (
-              "authentication" if message["status"] in (401, 403) else "transport"
-            )
+          if message["status"] >= 500:
             observation.outcome = "error"
-          elif message["status"] >= 500:
-            observation.outcome = "error"
+        if transport is not None:
+          transport.observe(message, observation)
         await send(message)
 
       await self.app(scope, receive, observed_send)

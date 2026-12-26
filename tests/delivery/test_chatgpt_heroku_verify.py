@@ -206,3 +206,34 @@ def test_verify_allows_running_extensions_to_advance_past_initial_deadline(
   else:
     heroku.main()
     assert now == 21
+
+
+def test_tunnel_and_deployment_check_mark_different_clients(monkeypatch):
+  from deploy.integrations.chatgpt import launcher
+
+  for key in ("INKCRE_TUNNEL_ID", "INKCRE_TUNNEL_API_KEY", "INKCRE_MCP_PAT"):
+    monkeypatch.setenv(key, secrets.token_hex(16))
+  monkeypatch.setenv("INKCRE_MCP_SINK_ID", "1")
+  monkeypatch.setenv("PORT", "8000")
+
+  def supervise(core, tunnel, env, *args):
+    for option, client in (
+      ("extra-headers", "tunnel"),
+      ("discovery-extra-headers", "tunnel_discovery"),
+    ):
+      assert f"--mcp.{option}=X-InKCre-MCP-Client: {client}" in tunnel
+      assert f"--mcp.{option}=Authorization: env:INKCRE_MCP_AUTHORIZATION" in tunnel
+    assert env["INKCRE_MCP_AUTHORIZATION"] not in str(tunnel)
+    return 0
+
+  def respond(request, timeout):
+    assert request.get_header("X-inkcre-mcp-client") == "deployment_check"
+    return io.BytesIO(b'{"result":{"capabilities":{"tools":{}}}}')
+
+  monkeypatch.setattr(launcher, "supervise", supervise)
+  assert launcher.main() == 0
+  monkeypatch.setattr(heroku.urllib.request, "urlopen", respond)
+  assert heroku.sink_ready(
+    "https://preview.invalid",
+    {"INKCRE_MCP_SINK_ID": "1", "INKCRE_MCP_PAT": secrets.token_hex(16)},
+  )

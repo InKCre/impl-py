@@ -27,6 +27,7 @@ def events(monkeypatch):
     recorded.append(attributes)
 
   monkeypatch.setattr(telemetry, "record_event", record)
+  monkeypatch.setattr(telemetry, "_current_runtime", lambda: telemetry._Runtime())
   return recorded
 
 
@@ -147,3 +148,126 @@ def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkey
     asyncio.run(run())
   finally:
     provider.shutdown()
+
+
+def test_sdk_transport_rejections_are_distinct_and_private(events, async_runner):
+  from mcp.server import MCPServer
+  from mcp.server.transport_security import TransportSecuritySettings
+
+  async def run():
+    server = MCPServer(name="diagnostics")
+    child = server.streamable_http_app(
+      streamable_http_path="/mcp",
+      json_response=True,
+      stateless_http=True,
+      transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    app = fastapi.FastAPI()
+    app.mount("/sinks/1", child)
+    app.add_middleware(LoggingMiddleware)
+    app.add_middleware(TelemetryMiddleware)
+    url = "/sinks/1/mcp"
+    headers = {
+      "X-InKCre-MCP-Client": "tunnel_discovery",
+      "Content-Type": "application/json",
+    }
+    async with (
+      server.session_manager.run(),
+      httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost", headers=headers
+      ) as client,
+    ):
+
+      def check(response, status, code):
+        assert response.status_code == status
+        event = events[-1]
+        assert event["inkcre.request.id"] == response.headers["X-trace-ID"]
+        assert event["inkcre.mcp.error_code"] == code
+        assert event["outcome"] == "error"
+
+      check(
+        await client.get(url, headers={"Accept": "application/json"}), 406, "accept_sse"
+      )
+      assert events[-1]["inkcre.mcp.client"] == "tunnel_discovery"
+      check(
+        await client.post(url, headers={"Accept": "text/event-stream"}, json={}),
+        406,
+        "accept_json",
+      )
+      check(
+        await client.post(url, headers={"Content-Type": "text/plain"}, content=SENTINEL),
+        400,
+        "invalid_content_type",
+      )
+      check(await client.post(url, content=b"{"), 400, "parse_error")
+      check(await client.post(url, json={"id": SENTINEL}), 400, "invalid_params")
+      check(await client.put(url), 405, "method_not_allowed")
+      req = {"method": "ping", "jsonrpc": "2.0", "id": SENTINEL}
+      response = await client.post(url, headers={"X-InKCre-MCP-Client": SENTINEL}, json=req)
+      assert response.status_code == 200 and response.json()["id"] == SENTINEL
+      assert events[-1]["inkcre.mcp.method"] == "ping"
+      assert events[-1]["inkcre.mcp.client"] == "unmarked"
+      assert events[-1]["outcome"] == "success"
+      check(
+        await client.post(url, json={**req, "method": SENTINEL}), 200, "method_not_found"
+      )
+      assert events[-1]["inkcre.mcp.method"] == "other"
+
+  async_runner.run(run())
+
+
+def test_transport_forwards_fragmented_frames_and_ignores_oversize(events, async_runner):
+  from app.observability import TelemetryMiddleware
+
+  async def run():
+    chunks = []
+
+    async def app(scope, receive, send):
+      await send(
+        {
+          "type": "http.response.start",
+          "status": 400,
+          "headers": [(b"content-type", b"application/json")],
+        }
+      )
+      while True:
+        message = await receive()
+        await send({**message, "type": "http.response.body"})
+        if not message.get("more_body"):
+          return
+
+    async def receive():
+      data = chunks.pop(0)
+      return {"type": "http.request", "body": data, "more_body": bool(chunks)}
+
+    forwarded = []
+
+    async def send(message):
+      if "body" in message:
+        forwarded.append(message["body"])
+
+    for size in (30, 10000):
+      frames = [
+        b'{"jsonrpc":"2.0","method":"ping",',
+        b'"error":{"code":-32700,"message":"',
+        b"x" * size,
+        b'"}}',
+      ]
+      chunks.extend(frames)
+      forwarded.clear()
+      await TelemetryMiddleware(app)(
+        {
+          "type": "http",
+          "path": "/sinks/1/mcp",
+          "method": "POST",
+          "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+        send,
+      )
+      assert forwarded == frames
+      assert events[-1]["inkcre.mcp.error_code"] == (
+        "parse_error" if size == 30 else "bad_request"
+      )
+
+  async_runner.run(run())
