@@ -33,7 +33,16 @@
 
 ## Job 合同和执行资格
 
-[内置 Job 定义](../../inkcre_core/database_contract/jobs.py)拥有类型 ID、描述、参数模型和默认超时。[数据库目录](../../inkcre_core/database_contract/profile.py)从参数模型生成 JSON Schema，初始化和就绪检查不加载业务执行器。增加内置 Job 时将定义列入 `BUILTINS`，再在拥有执行能力的模块绑定对应 Handler。第三方扩展继续使用原有的具名注册参数。
+[内置 Job 定义](../../inkcre_core/database_contract/jobs.py)拥有类型 ID、描述、参数模型和默认超时。[数据库目录](../../inkcre_core/database_contract/profile.py)从参数模型生成 JSON Schema，初始化和就绪检查不加载业务执行器。增加内置 Job 时将定义列入 `BUILTINS`，再在拥有执行能力的模块绑定对应 Handler。
+
+```python
+class AgentQueryJobHandler(JobHandler[AgentQueryJobParameters]):
+  definition = contracts.AGENT_QUERY
+```
+
+`JobHandler[P]` 约束执行器的方法签名，`definition` 接受 `JobDefinition[P]`。这样 Pyrefly 能检查两者是否匹配。运行时由这份定义决定解码模型和目录内容。执行器的泛型参数不参与注册。多个 Job 可以处理同一种参数，仍须分别绑定 ID，例如语义索引的维护和重建。
+
+旧扩展仍可传 `job_type=...` 和原有的具名参数，旧的四个类属性也可继续读取。Pyrefly 没有检查经 `__init_subclass__` 传入的合同与泛型是否一致，新代码在类体中绑定 `definition`。
 
 只有共享目录的 Peer 也能依据已发布的 Schema 提交任务。存在本地执行器时，提交阶段还可以核对来源、Sink 等业务条件。领取前由执行器判断本机是否有能力，并遵守扩展的启停状态。已领取的任务只恢复持久化参数，不重复提交时的外部检查。
 

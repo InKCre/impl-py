@@ -27,9 +27,8 @@ async def _can_index(parameters: LexicalMaintenanceJobParameters) -> bool:
   return bool(ResolverManager.RESOLVER_CLS)
 
 
-class LexicalMaintainJobHandler(
-  JobHandler[LexicalMaintenanceJobParameters], job_type=contracts.LEXICAL_MAINTAIN
-):
+class LexicalMaintainJobHandler(JobHandler[LexicalMaintenanceJobParameters]):
+  definition = contracts.LEXICAL_MAINTAIN
   can_handle = staticmethod(_can_index)
 
   @classmethod
@@ -38,9 +37,8 @@ class LexicalMaintainJobHandler(
     job.state = report.model_dump(mode="json")
 
 
-class LexicalRebuildJobHandler(
-  JobHandler[LexicalMaintenanceJobParameters], job_type=contracts.LEXICAL_REBUILD
-):
+class LexicalRebuildJobHandler(JobHandler[LexicalMaintenanceJobParameters]):
+  definition = contracts.LEXICAL_REBUILD
   can_handle = staticmethod(_can_index)
 
   @classmethod
@@ -49,9 +47,8 @@ class LexicalRebuildJobHandler(
     job.state = report.model_dump(mode="json")
 
 
-class LexicalAutoMaintainJobHandler(
-  JobHandler[LexicalMaintenanceJobParameters], job_type=contracts.LEXICAL_AUTO_MAINTAIN
-):
+class LexicalAutoMaintainJobHandler(JobHandler[LexicalMaintenanceJobParameters]):
+  definition = contracts.LEXICAL_AUTO_MAINTAIN
   can_handle = staticmethod(_can_index)
 
   @classmethod

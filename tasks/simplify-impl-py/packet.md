@@ -45,6 +45,12 @@
 
 相对 `0d5da716`，运行代码净减 81 行、8 个分支，测试净增 78 行。改动前后导出的 19 份目录项及完整 Schema 一致。Pyrefly 对 Cron、视频和整理行为的读取结果均能给出具体类型。`pdm run check` 离线 960 项通过、5 项跳过，独立 PostgreSQL 17 上 331 项通过、2 项跳过。
 
+## Job 的参数合同 · 2026-12-26
+
+旧的 `job_type=...` 通过 `__init_subclass__` 接收合同。故意将 Agent Query 绑定给另一种参数模型，Pyrefly 仍接受，`validate_parameters` 返回类型与标注不符。20 个内置执行器当前都绑定正确。把 [Job 合同](../../docs/30-unit-tdd/business-pipeline-and-authority.md#job-合同和执行资格)放到类体后，在临时副本里将 20 个合同分别换成参数不兼容的合同，Pyrefly 给出 20 处赋值错误。保留泛型标注来约束方法签名。没有引入动态生成的类，也没有从泛型反查注册信息。旧扩展注册方式仍可用，其关键字形式没有新增静态保证。
+
+目录和执行器共用同一个 `JobDefinition`。逐项对照全部 20 个内置类的模块、名称、ID、描述、超时、模型和完整 Schema，均与改前一致。SDK 的四个旧属性仍在注册时赋值，解码从合同取模型。Agent Query 提交时用模型上的 Sink ID 核对实例，最后再序列化。[回归](../../tests/test_job_contracts.py)覆盖合同身份、旧式注册、重复注册和只有共享目录的提交。运行代码净减 10 行，分支增加 2 个，测试净增 31 行。离线 961 项通过，一次性 PostgreSQL 17 上 331 项通过。
+
 ## 首轮整合记录
 
 **2026-12-15，统一由 `feat/simplify-impl-py` 提交审查。** 从 `d6aa9ee` 开始，依次为全仓简化 `5977353`、扩展设计 `719c9c5`、宿主实现 `302322e`、Job `13343cb`、数据访问 `c7a63cd`、MCP Sink `46aacad`、Resolver `640a87d`、Agent 和读取 `e3fc078`、数据库 `789fe9c`、CLI `57c4bfc`、Mail `3571026` 和 Memos `dacb474`。在 `fd83cca` 合入主线 `a6390ca` 的维护规则与合同测试，保留 Job 合同说明。随后在 `c61b1d2` 的共同基线上完成 Memos 批读 `efcaa5f`，再加入数据库分页 `6acf288` 和局部表达式索引 `3744af2`。已在 `4b5687b` 合入 [#304](https://github.com/InKCre/impl-py/pull/304) 的 `edc5d59`，随后简化词法投影 `ceb66b3` 和 Memos `535b97b`。

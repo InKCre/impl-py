@@ -49,64 +49,60 @@ def _failure_message(error: Exception) -> str:
 class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
   """One exact executable Job contract registered by its owning module."""
 
+  definition: JobDefinition[ParametersTV]
   type: typing.ClassVar[JobTypeID]
   description: typing.ClassVar[str]
   parameters_model: typing.ClassVar[type[pydantic.BaseModel]]
   default_timeout_seconds: typing.ClassVar[int]
 
-  @typing.overload
-  def __init_subclass__(cls, *, job_type: JobDefinition[ParametersTV]) -> None: ...
-
-  @typing.overload
   def __init_subclass__(
     cls,
     *,
-    job_type: JobTypeID,
-    description: str,
-    parameters_model: type[ParametersTV],
-    default_timeout_seconds: int,
-    **kwargs: object,
-  ) -> None: ...
-
-  def __init_subclass__(
-    cls,
-    *,
-    job_type: JobTypeID | JobDefinition[ParametersTV],
+    job_type: JobTypeID | JobDefinition[ParametersTV] | None = None,
     description: str | None = None,
     parameters_model: type[ParametersTV] | None = None,
     default_timeout_seconds: int | None = None,
     **kwargs: object,
   ) -> None:
-    if isinstance(job_type, JobDefinition):
-      if (
-        description is not None
-        or parameters_model is not None
-        or default_timeout_seconds is not None
-      ):
+    # A subclass must opt into its own contract, never inherit a registration.
+    declared = vars(cls).get("definition")
+    if job_type is not None and declared is not None:
+      raise TypeError("Specify a Job definition or job_type, not both")
+    if isinstance(job_type, str):
+      if description is None or parameters_model is None or default_timeout_seconds is None:
+        raise TypeError("A custom Job requires a description, parameter model and timeout")
+      spec = JobDefinition(job_type, description, parameters_model, default_timeout_seconds)
+    else:
+      spec = job_type or declared
+      if not isinstance(spec, JobDefinition):
+        raise TypeError("A Job handler requires a definition")
+      if (description, parameters_model, default_timeout_seconds) != (None, None, None):
         raise TypeError("A Job definition already specifies all catalog fields")
-      description = job_type.description
-      parameters_model = job_type.parameters_model
-      default_timeout_seconds = job_type.default_timeout_seconds
-      job_type = job_type.id
-    elif description is None or parameters_model is None or default_timeout_seconds is None:
-      raise TypeError("A custom Job requires a description, parameter model and timeout")
-    if default_timeout_seconds <= 0:
+    if spec.default_timeout_seconds <= 0:
       raise ValueError("default_timeout_seconds must be positive")
-    cls.type = job_type
-    cls.description = description
-    cls.parameters_model = parameters_model
-    cls.default_timeout_seconds = default_timeout_seconds
+    if job_type is not None:
+      setattr(cls, "definition", spec)
+    # Compatibility attributes for SDK consumers. Dispatch reads only the contract.
+    cls.type = spec.id
+    cls.description = spec.description
+    cls.parameters_model = spec.parameters_model
+    cls.default_timeout_seconds = spec.default_timeout_seconds
     JobManager.register_handler(cls)
     super().__init_subclass__(**kwargs)
 
   @classmethod
-  def validate_parameters(cls, parameters: dict[str, typing.Any]) -> ParametersTV:
-    return typing.cast(ParametersTV, cls.parameters_model.model_validate(parameters))
+  def contract(cls) -> JobDefinition[ParametersTV]:
+    # ClassVar cannot contain the handler's type parameter.
+    return vars(cls)["definition"]
+
+  @classmethod
+  def validate_parameters(cls, parameters: dict[str, object]) -> ParametersTV:
+    return cls.contract().parameters_model.model_validate(parameters)
 
   @classmethod
   async def normalize_parameters(
-    cls, parameters: dict[str, typing.Any], uow: JobUnitOfWork
-  ) -> dict[str, typing.Any]:
+    cls, parameters: dict[str, object], uow: JobUnitOfWork
+  ) -> dict[str, object]:
     """Validate a new Job/Cron input; owners may resolve nested catalog contracts.
 
     Execution restores the persisted model through validate_parameters instead;
@@ -147,24 +143,23 @@ class JobManager:
 
   @classmethod
   def register_handler(cls, handler: type[JobHandler]) -> None:
-    existing = cls._handlers.setdefault(handler.type, handler)
+    job_type = handler.contract().id
+    existing = cls._handlers.setdefault(job_type, handler)
     if existing is not handler:
       raise ValueError(
-        f"Job type {handler.type!r} is already handled by "
+        f"Job type {job_type!r} is already handled by "
         f"{existing.__module__}.{existing.__qualname__}"
       )
 
   @classmethod
   async def sync_job_types(cls) -> None:
-    rows = []
-    for handler in cls._handlers.values():
-      profile = BUILTIN_JOB_TYPES_BY_ID.get(handler.type) or JobTypeProfile(
-        handler.type,
-        handler.description,
-        handler.parameters_model.model_json_schema(),
-        handler.default_timeout_seconds,
+    rows = [
+      dataclasses.asdict(
+        BUILTIN_JOB_TYPES_BY_ID.get(job_type)
+        or JobTypeProfile.from_definition(handler.contract())
       )
-      rows.append(dataclasses.asdict(profile))
+      for job_type, handler in cls._handlers.items()
+    ]
     async with job_uow() as uow:
       await uow.jobs.sync_types(rows)
 

@@ -43,9 +43,8 @@ async def _available(parameters: SourceCollectParameters) -> bool:
   return owner is not None and can_execute(owner)
 
 
-class SourceCollectJobHandler(
-  JobHandler[SourceCollectParameters], job_type=contracts.SOURCE_COLLECT
-):
+class SourceCollectJobHandler(JobHandler[SourceCollectParameters]):
+  definition = contracts.SOURCE_COLLECT
   normalize_parameters = classmethod(_normalize)
   execution_owner = staticmethod(_owner)
   can_handle = staticmethod(_available)
@@ -57,9 +56,8 @@ class SourceCollectJobHandler(
     await source.collect(job, config)
 
 
-class SourceBackfillJobHandler(
-  JobHandler[SourceBackfillParameters], job_type=contracts.SOURCE_BACKFILL
-):
+class SourceBackfillJobHandler(JobHandler[SourceBackfillParameters]):
+  definition = contracts.SOURCE_BACKFILL
   normalize_parameters = classmethod(_normalize)
   execution_owner = staticmethod(_owner)
   can_handle = staticmethod(_available)

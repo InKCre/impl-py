@@ -181,22 +181,22 @@ def _record_result(
   )
 
 
-class AgentQueryJobHandler(
-  JobHandler[AgentQueryJobParameters], job_type=contracts.AGENT_QUERY
-):
+class AgentQueryJobHandler(JobHandler[AgentQueryJobParameters]):
+  definition = contracts.AGENT_QUERY
+
   @classmethod
   async def normalize_parameters(
     cls,
-    parameters: dict[str, typing.Any],
+    parameters: dict[str, object],
     uow: JobUnitOfWork,
-  ) -> dict[str, typing.Any]:
-    normalized = await super().normalize_parameters(parameters, uow)
-    sink = await SinkManager.get(normalized["sink"])
+  ) -> dict[str, object]:
+    request = cls.validate_parameters(parameters)
+    sink = await SinkManager.get(request.sink)
     if sink.type != AGENT_QUERY_SINK_TYPE:
       raise SinkStateConflictError(
         f"Sink {sink.id} is not an {AGENT_QUERY_SINK_TYPE} instance"
       )
-    return normalized
+    return request.model_dump(mode="json")
 
   @classmethod
   async def can_handle(cls, parameters: AgentQueryJobParameters) -> bool:

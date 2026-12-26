@@ -1,4 +1,5 @@
 import uuid
+from typing import assert_type
 
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
@@ -7,7 +8,12 @@ from sqlalchemy import column
 from sqlmodel import col, select
 
 from inkcre_core.business.job import JobHandler, JobManager
-from inkcre_core.database_contract.jobs import BUILTINS, MATERIAL_SUMMARY
+from inkcre_core.database_contract.jobs import (
+  AGENT_QUERY,
+  BUILTINS,
+  MATERIAL_SUMMARY,
+  AgentQueryJobParameters,
+)
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID
 from inkcre_core.persistence.job.repository import JobRepository
 from inkcre_core.persistence.job.uow import JobUnitOfWork
@@ -24,10 +30,35 @@ def test_serving_peer_binds_every_builtin_to_its_catalog_model():
   for spec in BUILTINS:
     handler = run.JobManager._handlers[spec.id]
     profile = BUILTIN_JOB_TYPES_BY_ID[spec.id]
+    assert handler.contract() is spec
     assert handler.parameters_model is spec.parameters_model
     assert handler.parameters_model.model_json_schema() == profile.parameters_schema
     assert handler.description == profile.description
     assert handler.default_timeout_seconds == profile.default_timeout_seconds
+
+
+def test_job_definition_is_also_the_decoder_for_legacy_registration(monkeypatch):
+  monkeypatch.setattr(JobManager, "_handlers", {})
+
+  class Query(JobHandler[AgentQueryJobParameters], job_type=AGENT_QUERY):
+    @classmethod
+    async def can_handle(cls, parameters: AgentQueryJobParameters) -> bool:
+      return True
+
+    @classmethod
+    async def handle(cls, job: JobModel, parameters: AgentQueryJobParameters) -> None:
+      job.state = {"sink": parameters.sink}
+
+  assert Query.contract() is AGENT_QUERY
+  request = assert_type(
+    Query.validate_parameters({"sink": 9, "query": "test"}), AgentQueryJobParameters
+  )
+  assert isinstance(request, AgentQueryJobParameters)
+  assert Query.type == AGENT_QUERY.id
+  with pytest.raises(ValueError, match="already handled"):
+
+    class Duplicate(Query):
+      definition = AGENT_QUERY
 
 
 @pytest.mark.database
