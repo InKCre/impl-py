@@ -329,13 +329,17 @@ def _publication_member_projection(  # noqa: PLR0913
   )
 
 
-def _id_operand(
-  ids: typing.Collection[int],
-) -> sqlalchemy.ColumnElement[int] | sqlalchemy.ColumnElement[bool]:
-  """Bind one ID or one array, preserving indexed order for a single endpoint."""
-  if len(ids) == 1:
-    return sqlalchemy.literal(next(iter(ids)), type_=sqlalchemy.Integer())
+def _any_id(ids: typing.Collection[int]) -> sqlalchemy.ColumnElement[bool]:
   return sqlalchemy.any_(sqlalchemy.literal(list(ids), type_=ARRAY(sqlalchemy.Integer())))
+
+
+def _in_ids(
+  column: sqlalchemy.SQLColumnExpression[int | None], ids: typing.Collection[int]
+) -> sqlalchemy.ColumnElement[bool]:
+  """Keep small IN lists visible to the planner. Bind large sets as one array."""
+  if len(ids) <= 32:
+    return column.in_(ids)
+  return column == _any_id(ids)
 
 
 def _matches_content(
@@ -426,7 +430,7 @@ class BlockRepository(Repository):
     if not block_ids:
       return ()
     statement = sqlmodel.select(BlockModel).where(
-      sqlmodel.col(BlockModel.id) == _id_operand(block_ids)
+      _in_ids(sqlmodel.col(BlockModel.id), block_ids)
     )
     if lock:
       statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
@@ -437,7 +441,7 @@ class BlockRepository(Repository):
   ) -> dict[BlockID, BlockMetadata]:
     if not block_ids:
       return {}
-    statement = _BLOCK_METADATA.where(sqlmodel.col(BlockModel.id) == _id_operand(block_ids))
+    statement = _BLOCK_METADATA.where(_in_ids(sqlmodel.col(BlockModel.id), block_ids))
     return {row.id: BlockMetadata(*row) for row in await self._session.execute(statement)}
 
   async def existing_ids(self, block_ids: typing.Collection[BlockID]) -> set[BlockID]:
@@ -445,7 +449,7 @@ class BlockRepository(Repository):
     if not block_ids:
       return set()
     key = sqlmodel.col(BlockModel.id)
-    statement = sqlmodel.select(key).where(key == _id_operand(block_ids))
+    statement = sqlmodel.select(key).where(_in_ids(key, block_ids))
     return {value for value in await self._session.scalars(statement) if value is not None}
 
   async def without_outgoing_ids(
@@ -454,7 +458,7 @@ class BlockRepository(Repository):
     """Find requested sources without the given kind of edge."""
     key = sqlmodel.col(BlockModel.id)
     statement = sqlalchemy.select(key).where(
-      key == _id_operand(block_ids), ~_has_outgoing(content)
+      _in_ids(key, block_ids), ~_has_outgoing(content)
     )
     return {value for value in await self._session.scalars(statement) if value is not None}
 
@@ -473,7 +477,7 @@ class BlockRepository(Repository):
     key = sqlmodel.col(BlockModel.id)
     statement = sqlmodel.select(
       BlockModel.id, BlockModel.resolver, BlockModel.content, links
-    ).where(key == _id_operand(block_ids))
+    ).where(_in_ids(key, block_ids))
     return {
       source: (resolver, raw, tuple(targets or ()))
       for source, resolver, raw, targets in await self._session.execute(statement)
@@ -650,7 +654,7 @@ class BlockRepository(Repository):
     """Keep non-matching blocks distinguishable from missing ones."""
     key = sqlmodel.col(BlockModel.id)
     statement = sqlalchemy.select(key, _matches_content(resolver, content)).where(
-      key == _id_operand(block_ids)
+      _in_ids(key, block_ids)
     )
     return {
       block_id: exact
@@ -673,7 +677,7 @@ class BlockRepository(Repository):
       find_by_json_field(BlockModel.content, field, value),
     )
     if block_ids is not None:
-      statement = statement.where(sqlmodel.col(BlockModel.id) == _id_operand(block_ids))
+      statement = statement.where(_in_ids(sqlmodel.col(BlockModel.id), block_ids))
     return tuple(await self._session.scalars(statement))
 
   async def find_json_field_many(  # noqa: PLR0913
@@ -801,9 +805,7 @@ class BlockRepository(Repository):
       if targets
     ]
     if block_ids:
-      selections.append(
-        sqlalchemy.select(identity).where(identity == _id_operand(block_ids))
-      )
+      selections.append(sqlalchemy.select(identity).where(_in_ids(identity, block_ids)))
     if not selections:
       return ()
     selection = selections[0] if len(selections) == 1 else sqlalchemy.union(*selections)
@@ -968,7 +970,7 @@ class RelationRepository(Repository):
     if not relation_ids:
       return ()
     statement = sqlmodel.select(RelationModel).where(
-      sqlmodel.col(RelationModel.id) == _id_operand(relation_ids)
+      _in_ids(sqlmodel.col(RelationModel.id), relation_ids)
     )
     return tuple(await self._session.scalars(statement))
 
@@ -982,7 +984,7 @@ class RelationRepository(Repository):
       sqlmodel.col(RelationModel.from_block_id),
       sqlmodel.col(RelationModel.to_block_id),
       sqlmodel.col(RelationModel.updated_at),
-    ).where(sqlmodel.col(RelationModel.id) == _id_operand(relation_ids))
+    ).where(_in_ids(sqlmodel.col(RelationModel.id), relation_ids))
     return {
       row.id: RelationMetadata(*row) for row in await self._session.execute(statement)
     }
@@ -993,7 +995,8 @@ class RelationRepository(Repository):
     contents: typing.Collection[str] | None,
     endpoint: RelationEndpoint = "both",
   ) -> sqlalchemy.Select[tuple[RelationModel]]:
-    ids = _id_operand(block_ids)
+    # One array is shared by both directions of an unordered scan.
+    ids = _any_id(block_ids)
     outgoing = sqlmodel.col(RelationModel.from_block_id) == ids
     incoming = sqlmodel.col(RelationModel.to_block_id) == ids
     if endpoint == "both":
@@ -1058,7 +1061,7 @@ class RelationRepository(Repository):
     if relation_ids:
       await self._session.execute(
         sqlalchemy.delete(RelationModel).where(
-          sqlmodel.col(RelationModel.id) == _id_operand(relation_ids)
+          _in_ids(sqlmodel.col(RelationModel.id), relation_ids)
         )
       )
 
@@ -1130,9 +1133,7 @@ class RelationRepository(Repository):
       block_ids, None if content is None else (content,), endpoint="from"
     )
     if to_ids is not None:
-      statement = statement.where(
-        sqlmodel.col(RelationModel.to_block_id) == _id_operand(to_ids)
-      )
+      statement = statement.where(_in_ids(sqlmodel.col(RelationModel.to_block_id), to_ids))
     if content_prefix is not None:
       statement = statement.where(
         sqlmodel.col(RelationModel.content).startswith(content_prefix, autoescape=True)
@@ -1204,7 +1205,7 @@ class RelationRepository(Repository):
     if not ids:
       return set()
     statement = sqlalchemy.select(sqlmodel.col(BlockModel.id)).where(
-      sqlmodel.col(BlockModel.id) == _id_operand(ids),
+      _in_ids(sqlmodel.col(BlockModel.id), ids),
       _matches_content(resolver, content),
       _has_outgoing(relation, target=target),
     )
@@ -1236,7 +1237,7 @@ class RelationRepository(Repository):
         sqlmodel.col(RelationModel.to_block_id) == sqlmodel.col(BlockModel.id),
       )
       .where(
-        sqlmodel.col(RelationModel.from_block_id) == _id_operand(from_ids),
+        _in_ids(sqlmodel.col(RelationModel.from_block_id), from_ids),
         content_match,
       )
     )
@@ -1264,9 +1265,7 @@ class RelationRepository(Repository):
         sqlmodel.col(RelationModel.to_block_id) == sqlmodel.col(BlockModel.id),
       )
       .select_from(BlockModel)
-      .where(
-        source == _id_operand(from_ids), sqlmodel.col(RelationModel.content) == content
-      )
+      .where(_in_ids(source, from_ids), sqlmodel.col(RelationModel.content) == content)
       .group_by(source)
     )
     return {
@@ -1628,9 +1627,8 @@ class RelationRepository(Repository):
       page = page.where(sqlmodel.col(RelationModel.content).in_(tuple(contents)))
     if cursor is not None:
       page = page.where(key < cursor)
-    ids = _id_operand(block_ids)
-    outgoing = page.where(sqlmodel.col(RelationModel.from_block_id) == ids)
-    incoming = page.where(sqlmodel.col(RelationModel.to_block_id) == ids)
+    outgoing = page.where(_in_ids(sqlmodel.col(RelationModel.from_block_id), block_ids))
+    incoming = page.where(_in_ids(sqlmodel.col(RelationModel.to_block_id), block_ids))
     if endpoint == "both":
       # Bound each index scan before merging. UNION counts a self-loop only once.
       merged = outgoing.union(incoming).order_by(key.desc()).limit(limit)

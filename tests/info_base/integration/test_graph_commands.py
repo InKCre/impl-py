@@ -274,6 +274,7 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     # All reads cover the same graph, even above the driver's parameter limit.
     endpoints = [left.id, right.id, *range(-70000, 0)]
     assert (await graph.blocks.metadata(endpoints)).keys() == {left.id, right.id}
+    assert await graph.blocks.get_many(endpoints, lock=True) == (left, right)
     assert await graph.relations.get_outgoing_many(endpoints, to_ids=endpoints) == (edge,)
     assert await graph.relations.get_endpoint_page(endpoints, endpoint="both") == (edge,)
     found: list[RelationModel] = []
