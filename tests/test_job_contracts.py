@@ -148,6 +148,22 @@ async def test_shutdown_waits_for_the_job_only(double, monkeypatch, scheduled):
 
 
 @pytest.mark.database
+async def test_cancelled_waiter_does_not_strand_a_completed_job(double, monkeypatch):
+  async def finish(job, parameters):
+    job.state = {"result": parameters.value}
+    asyncio.get_running_loop().call_soon(caller.cancel)
+
+  monkeypatch.setattr(double, "handle", finish)
+  job = await JobManager.create(double.type, {"value": 3})
+  assert job.id
+  caller = asyncio.create_task(JobManager.run(job.id))
+  with pytest.raises(asyncio.CancelledError):
+    await caller
+  saved = await JobManager.get(job.id)
+  assert saved and saved.status == JobStatus.FINISHED and saved.state == {"result": 3}
+
+
+@pytest.mark.database
 @pytest.mark.parametrize(
   "failure,status",
   [(TimeoutError(), JobStatus.TIMED_OUT), (ValueError(), JobStatus.FAILED)],

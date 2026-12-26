@@ -299,10 +299,11 @@ class JobManager:
     executions = tuple(core.active_jobs.values())
     for execution in executions:
       execution.cancel()
-    await asyncio.gather(*(item.task for item in executions), return_exceptions=True)
+    if executions:
+      await asyncio.wait([item.task for item in executions])
 
   @classmethod
-  def _start(cls, job: JobModel) -> asyncio.Task[bool] | None:
+  def _start(cls, job: JobModel) -> "_Execution | None":
     core = current_core()
     job_id = job.id
     if not core.accepting_jobs or job_id is None or job_id in core.active_jobs:
@@ -313,28 +314,18 @@ class JobManager:
     execution = _Execution(job_id, handler, job.parameters)
     core.active_jobs[job_id] = execution
     execution.task.add_done_callback(lambda _: core.active_jobs.pop(job_id))
-    return execution.task
+    return execution
 
   @classmethod
   async def run(cls, job_id: JobID) -> bool:
     """Await just this Job. Shutdown must never cancel or drain the caller's task."""
-    core = current_core()
-    if not core.accepting_jobs:
+    if not current_core().accepting_jobs:
       return False
     job = await cls.get(job_id)
     if job is None or job.status != JobStatus.PENDING:
       return False
-    task = cls._start(job)
-    if task is None:
-      return False
-    try:
-      return await task
-    except asyncio.CancelledError:
-      # Shutdown can withdraw an eligibility check before a Job is claimed.
-      caller = asyncio.current_task()
-      if core.accepting_jobs or (caller and caller.cancelling()):
-        raise
-      return False
+    execution = cls._start(job)
+    return execution is not None and await execution.wait()
 
   @classmethod
   async def expire_overdue(cls) -> int:
@@ -353,8 +344,8 @@ class JobManager:
       return
     for job in pending:
       with logging_scope(f"job.{job.id}", enable_backend=True):
-        if task := cls._start(job):
-          task.add_done_callback(_report_failure)
+        if execution := cls._start(job):
+          execution.task.add_done_callback(_report_failure)
     await cls.expire_overdue()
 
 
@@ -363,7 +354,7 @@ def _report_failure(task: asyncio.Task[bool]) -> None:
     try:
       task.result()
     except Exception:
-      LOGGER.exception("Scheduled Job failed")
+      LOGGER.exception("Job execution task failed")
 
 
 class _Execution:
@@ -372,14 +363,28 @@ class _Execution:
   def __init__(
     self, job_id: JobID, handler: type[JobHandler], parameters: dict[str, object]
   ):
-    self.interruptible = True
+    self.phase: typing.Literal["interruptible", "committing", "stopping"] = "interruptible"
     self.task = asyncio.create_task(
       self._run(job_id, handler, parameters), name=f"job.{job_id}"
     )
 
   def cancel(self) -> None:
-    if self.interruptible and not self.task.cancelling():
+    if self.phase == "interruptible" and not self.task.cancelling():
       self.task.cancel()
+    self.phase = "stopping"
+
+  async def wait(self) -> bool:
+    # A cancelled waiter must not interrupt the claim or the terminal write.
+    try:
+      await asyncio.wait((self.task,))
+    except asyncio.CancelledError:
+      self.cancel()
+      self.task.add_done_callback(_report_failure)
+      await asyncio.wait((self.task,))
+      raise
+    if self.task.cancelled() and self.phase == "stopping":
+      return False
+    return self.task.result()
 
   async def _run[P: pydantic.BaseModel](
     self, job_id: JobID, handler: type[JobHandler[P]], raw: dict[str, object]
@@ -401,9 +406,9 @@ class _Execution:
     handler: type[JobHandler[P]],
     parameters: P | pydantic.ValidationError,
   ) -> bool:
-    self.interruptible = False
-    if not current_core().accepting_jobs:
+    if self.phase == "stopping":
       return False
+    self.phase = "committing"
     async with job_uow() as uow:
       job = await uow.jobs.claim(job_id)
     if job is None:
@@ -443,10 +448,10 @@ class _Execution:
       }
       observation.outcome = "error"
       return JobStatus.FAILED
-    if not current_core().accepting_jobs:
+    if self.phase == "stopping":
       observation.outcome = "cancelled"
       return JobStatus.ABORTED
-    self.interruptible = True
+    self.phase = "interruptible"
     emit_event("job.started", {"inkcre.job.id": job.id or 0})
     try:
       async with asyncio.timeout(job.timeout_seconds):
@@ -466,5 +471,5 @@ class _Execution:
       LOGGER.exception("Job execution failed", extra={"job_id": job.id})
       return JobStatus.FAILED
     finally:
-      self.interruptible = False
+      self.phase = "committing"
     return JobStatus.FINISHED
