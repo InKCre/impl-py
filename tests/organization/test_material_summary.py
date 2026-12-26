@@ -3,7 +3,6 @@
 import asyncio
 from hashlib import sha256
 import json
-from unittest.mock import AsyncMock
 
 import pytest
 import sqlmodel
@@ -13,12 +12,15 @@ from app.engine import ASYNC_DB_ENGINE
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import TextResolver, register_core_resolvers
 from inkcre_core.business.info_base.services import BlockService
+from inkcre_core.business.info_base.storage import StorageManager
+from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.organization import summary, synthesis
 from inkcre_core.business.organization._shared import behavior_resolvers
 from inkcre_core.business.organization.contracts import (
   OrganizationBlockNotFoundError,
   OrganizationExecutionError,
 )
+from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   SystemMessage,
@@ -96,18 +98,11 @@ async def test_summary_reuses_each_version_and_keeps_its_basis(material, monkeyp
   assert chat.await_count == 2
 
 
-@pytest.mark.parametrize("text", [None, "", " \n", OSError("unreadable storage")])
-async def test_unreadable_source_never_reaches_model(material, monkeypatch, text):
+async def test_unusable_source_is_rejected_before_generation(material, monkeypatch):
   chat = script_model(monkeypatch)
-  monkeypatch.setattr(TextResolver, "get_text", AsyncMock(side_effect=[text]))
+  await BlockService.edit_block(material, content="  \n")
   with pytest.raises(summary.MaterialSourceUnavailableError):
     await summary.summarize_material(material, model=7)
-  chat.assert_not_awaited()
-  _only_source(material)
-
-
-async def test_size_and_missing_source_are_checked_before_generation(material, monkeypatch):
-  chat = script_model(monkeypatch)
   await BlockService.edit_block(
     material, content="原" * (summary.MATERIAL_SUMMARY_MAX_SOURCE_BYTES // 3 + 1)
   )
@@ -167,21 +162,18 @@ async def test_competing_summaries_publish_once(material, monkeypatch):
     assert set(db.exec(sqlmodel.select(BlockModel.id))) == {material, edge.to_block_id}
 
 
-@pytest.mark.parametrize("change", ["source", "interpretation", "after_read"])
-async def test_changes_during_generation_prevent_stale_publication(
-  material, monkeypatch, change
-):
-  async def read(*, materialize_missing):
-    assert not materialize_missing
-    if not chat.await_count:
-      return SOURCE
-    if change == "interpretation":
-      return "新解释"
-    await BlockService.edit_block(material, content="更新后的原文")
-    return SOURCE if change == "after_read" else "更新后的原文"
-
+async def test_edit_after_final_read_prevents_publication(material, monkeypatch):
   chat = script_model(monkeypatch, REPLY)
-  monkeypatch.setattr(TextResolver, "get_text", AsyncMock(side_effect=read))
+  read = TextResolver.get_text
+
+  async def edit_after_read(self, *, materialize_missing):
+    assert not materialize_missing
+    text = await read(self, materialize_missing=False)
+    if chat.await_count:
+      await BlockService.edit_block(material, content="更新后的原文")
+    return text
+
+  monkeypatch.setattr(TextResolver, "get_text", edit_after_read)
   with pytest.raises(OrganizationExecutionError, match="changed during summarization"):
     await summary.summarize_material(material, model=7)
   chat.assert_awaited_once()
@@ -189,16 +181,33 @@ async def test_changes_during_generation_prevent_stale_publication(
 
 
 async def test_linked_text_can_change_without_editing_source(material, monkeypatch):
-  read = AsyncMock(return_value="原解释")
-  monkeypatch.setattr(TextResolver, "get_text", read)
-  chat = script_model(monkeypatch, REPLY, REPLY)
+  await StorageManager.setup_builtin_storages_async()
+  async with graph_uow() as uow:
+    blob = await uow.storage.create_blob(SOURCE.encode())
+    pointer = PostgreSQLBlobPointer(blob_id=blob).model_dump_json()
+    await uow.blocks.edit_block(material, content=pointer, storage=-4)
+
+  async def replace_body(*args, **kwargs):
+    async with graph_uow() as uow:
+      assert await uow.storage.update_blob(blob, b"latest")
+    return REPLY
+
+  chat = script_model(monkeypatch, REPLY)
   previous = await summary.summarize_material(material, model=7)
-  read.return_value = "新解释"
+  async with graph_uow() as uow:
+    assert await uow.storage.update_blob(blob, b"revision")
   assert await summary.current_summary(material) is None
+  chat.side_effect = replace_body
+  with pytest.raises(OrganizationExecutionError, match="changed during summarization"):
+    await summary.summarize_material(material, model=7)
+  assert [r.to_block_id for r in read_relations(material)] == [previous]
+  chat.side_effect = [REPLY]
   current = await summary.summarize_material(material, model=7)
   assert current != previous and await summary.current_summary(material) == current
-  read.return_value = None
+
+  async with graph_uow() as uow:
+    assert await uow.storage.delete_blob(blob)
   assert await summary.current_summary(material) is None
   with pytest.raises(summary.MaterialSourceUnavailableError):
     await summary.summarize_material(material, model=7)
-  assert chat.await_count == 2
+  assert chat.await_count == 3
