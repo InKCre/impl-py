@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 import datetime
-import typing
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import croniter  # pyrefly: ignore[untyped-import]
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.job import JobManager
 from inkcre_core.persistence.cron.uow import CronUnitOfWork, cron_uow
 from inkcre_core.schemas.cron import CronForm, CronID, CronModel, CronUpdateForm
@@ -49,9 +45,7 @@ class CronDeploymentConfig(pydantic.BaseModel):
     return value
 
 
-DeploymentConfigManager.register_schema(
-  CRON_CONFIG_SCHEMA_ID, CronDeploymentConfig, keys=(CRON_CONFIG_KEY,)
-)
+_CONFIG = DeploymentConfig(CRON_CONFIG_KEY, CRON_CONFIG_SCHEMA_ID, CronDeploymentConfig)
 
 
 class InvalidCronTemplateError(ValueError):
@@ -92,10 +86,8 @@ class CronManager:
 
   @classmethod
   async def _timezone(cls) -> ZoneInfo:
-    config = await DeploymentConfigService.get(CRON_CONFIG_KEY)
-    if config is None:
-      return ZoneInfo("UTC")
-    return ZoneInfo(typing.cast(CronDeploymentConfig, config).timezone)
+    config = await _CONFIG.get() or CronDeploymentConfig()
+    return ZoneInfo(config.timezone)
 
   @classmethod
   def _matches(cls, schedule: str, now: datetime.datetime) -> bool:

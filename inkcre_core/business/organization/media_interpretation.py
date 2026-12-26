@@ -12,10 +12,7 @@ from inkcre_core.business.agent import (
   ToolExecution,
   TurnTermination,
 )
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.resolver import (
   Resolver,
   ResolverContentError,
@@ -155,20 +152,11 @@ _RESOLVER_MODALITIES: dict[str, _Modality] = {
 }
 
 
-DeploymentConfigManager.register_schema(
+_CONFIG = DeploymentConfig(
+  MEDIA_INTERPRETATION_CONFIG_KEY,
   MEDIA_INTERPRETATION_CONFIG_SCHEMA,
   MediaInterpretationConfig,
-  keys=(MEDIA_INTERPRETATION_CONFIG_KEY,),
 )
-
-
-async def _config() -> MediaInterpretationConfig | None:
-  value = await DeploymentConfigService.get(MEDIA_INTERPRETATION_CONFIG_KEY)
-  if value is None:
-    return None
-  if not isinstance(value, MediaInterpretationConfig):
-    raise TypeError("Media interpretation config registry returned the wrong model")
-  return value
 
 
 def _agent(
@@ -492,7 +480,7 @@ class MediaInterpretationBehaviorResolver(
 
   @classmethod
   async def can_handle_automatic(cls) -> bool:
-    config = await _config()
+    config = await _CONFIG.get()
     if config is not None:
       for modality in _RESOLVER_MODALITIES.values():
         if await _can_execute(_agent(config, modality), modality):
@@ -501,7 +489,7 @@ class MediaInterpretationBehaviorResolver(
 
   @classmethod
   async def can_handle_block(cls, block_id: BlockID) -> bool:
-    config = await _config()
+    config = await _CONFIG.get()
     if config is None:
       return False
     async with graph_uow() as uow:
@@ -533,7 +521,7 @@ class MediaInterpretationBehaviorResolver(
     if previous is not None and not recompute:
       return
 
-    config = await _config()
+    config = await _CONFIG.get()
     if config is None:
       raise OrganizationNotConfiguredError("Media interpretation is not configured")
     agent = _agent(config, modality)
@@ -556,7 +544,7 @@ class MediaInterpretationBehaviorResolver(
 async def _interpret_missing_media(
   after_block: BlockID | None, *, retry_deferred: bool = False
 ) -> MediaInterpretationReport:
-  config = await _config()
+  config = await _CONFIG.get()
   if config is None:
     return MediaInterpretationReport()
   selected = interpreted = unavailable = failed = no_output = 0

@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import typing
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
-  RelationWriteResult,
-)
+from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
 from ._shared import (
   Exploration,
+  exploration_config,
   fetchsert_relation,
   recent_relation_endpoint_ids,
   relation_write,
@@ -23,12 +20,6 @@ EVIDENCE_STANCE_BEHAVIOR = "core.organization.behavior.evidence-stance.v1"
 EVIDENCE_STANCE_CONFIG_KEY = "core.organization.evidence_stance"
 EVIDENCE_STANCE_CONFIG_SCHEMA = "core.organization.evidence_stance.config.v1"
 
-DeploymentConfigManager.register_schema(
-  EVIDENCE_STANCE_CONFIG_SCHEMA,
-  BehaviorAgentConfig,
-  keys=(EVIDENCE_STANCE_CONFIG_KEY,),
-)
-
 
 class EvidenceStanceBehaviorResolver(
   Exploration,
@@ -36,7 +27,9 @@ class EvidenceStanceBehaviorResolver(
   rso_type=EVIDENCE_STANCE_BEHAVIOR,
 ):
   _signals = staticmethod(recent_relation_endpoint_ids)
-  config_key = EVIDENCE_STANCE_CONFIG_KEY
+  agent_config = exploration_config(
+    EVIDENCE_STANCE_CONFIG_KEY, EVIDENCE_STANCE_CONFIG_SCHEMA
+  )
   label = "organization behavior: evidence stance"
   request = "Determine only attributable evidence support or challenge relations."
   organization_description = (

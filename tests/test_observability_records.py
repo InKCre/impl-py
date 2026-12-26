@@ -356,6 +356,7 @@ def test_public_selector_is_authority_and_failed_external_config_never_defaults(
   async_runner, monkeypatch
 ):
   from app import observability
+  from inkcre_core.business.deployment_config import DeploymentConfigService
   from inkcre_core.schemas.observability import ObservabilityBackendConfig
 
   monkeypatch.setattr(observability.settings.obsrv, "telemetry_enabled", False)
@@ -365,7 +366,7 @@ def test_public_selector_is_authority_and_failed_external_config_never_defaults(
     core = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
     with core.bind():
       get = AsyncMock(return_value=None)
-      monkeypatch.setattr(observability.DeploymentConfigService, "get", get)
+      monkeypatch.setattr(DeploymentConfigService, "get", get)
       await observability.initialize_telemetry()
       assert core.observability is not None
       assert core.observability.selected == "postgresql"

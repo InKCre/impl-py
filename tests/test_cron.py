@@ -1,9 +1,16 @@
 import pytest
 
 from inkcre_core.business.cron import (
+  CRON_CONFIG_KEY,
+  CRON_CONFIG_SCHEMA_ID,
   CronManager,
   CronNotFoundError,
   InvalidCronScheduleError,
+)
+from inkcre_core.business.deployment_config import DeploymentConfigService
+from inkcre_core.business.info_base.resolver.image import (
+  IMAGE_RESOLVER_CONFIG_SCHEMA,
+  ImageResolverConfig,
 )
 from inkcre_core.business.job import UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import (
@@ -14,6 +21,38 @@ from inkcre_core.business.source.main import SourceNotFoundError
 from inkcre_core.database_contract.jobs import SOURCE_COLLECT
 from inkcre_core.schemas.cron import CronForm, CronModel, CronUpdateForm
 from tests.database import TestSession
+
+
+@pytest.mark.database
+def test_cron_distinguishes_missing_config_from_an_incompatible_model(async_runner):
+  async def scenario():
+    previous = await DeploymentConfigService.read(CRON_CONFIG_KEY)
+    try:
+      await DeploymentConfigService.delete(CRON_CONFIG_KEY)
+      assert (await CronManager._timezone()).key == "UTC"
+      await DeploymentConfigService.replace(
+        CRON_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 5}
+      )
+      assert await DeploymentConfigService.get(CRON_CONFIG_KEY) == ImageResolverConfig(
+        text_model=5
+      )
+      with pytest.raises(
+        TypeError, match=r"core\.cron.*CronDeploymentConfig.*ImageResolverConfig"
+      ):
+        await CronManager.check()
+      await DeploymentConfigService.replace(
+        CRON_CONFIG_KEY, CRON_CONFIG_SCHEMA_ID, {"timezone": "Asia/Hong_Kong"}
+      )
+      assert (await CronManager._timezone()).key == "Asia/Hong_Kong"
+    finally:
+      if previous is None:
+        await DeploymentConfigService.delete(CRON_CONFIG_KEY)
+      else:
+        await DeploymentConfigService.replace(
+          CRON_CONFIG_KEY, previous.schema_id, previous.value
+        )
+
+  async_runner.run(scenario())
 
 
 @pytest.mark.database

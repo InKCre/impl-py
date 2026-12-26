@@ -1,25 +1,15 @@
 from __future__ import annotations
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
-  RelationWriteResult,
-)
+from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
-from ._shared import Exploration, fetchsert_relation, relation_write
+from ._shared import Exploration, exploration_config, fetchsert_relation, relation_write
 
 DUPLICATES_ASSERTION_RELATION = "duplicates assertion"
 DUPLICATE_ASSERTION_BEHAVIOR = "core.organization.behavior.duplicate-assertion.v1"
 DUPLICATE_ASSERTION_CONFIG_KEY = "core.organization.duplicate_assertion"
 DUPLICATE_ASSERTION_CONFIG_SCHEMA = "core.organization.duplicate_assertion.config.v1"
-
-DeploymentConfigManager.register_schema(
-  DUPLICATE_ASSERTION_CONFIG_SCHEMA,
-  BehaviorAgentConfig,
-  keys=(DUPLICATE_ASSERTION_CONFIG_KEY,),
-)
 
 
 class DuplicateAssertionBehaviorResolver(
@@ -27,7 +17,9 @@ class DuplicateAssertionBehaviorResolver(
   Resolver[str, str],
   rso_type=DUPLICATE_ASSERTION_BEHAVIOR,
 ):
-  config_key = DUPLICATE_ASSERTION_CONFIG_KEY
+  agent_config = exploration_config(
+    DUPLICATE_ASSERTION_CONFIG_KEY, DUPLICATE_ASSERTION_CONFIG_SCHEMA
+  )
   label = "organization behavior: duplicate assertion"
   request = (
     "Record only whole-Block duplicate assertions from the same provenance occurrence."

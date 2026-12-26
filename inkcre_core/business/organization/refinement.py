@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
-  RelationWriteResult,
-)
+from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
-from ._shared import Exploration, record_predecessor
+from ._shared import Exploration, exploration_config, record_predecessor
 from .supersession import recent_edit_endpoints
 
 REFINES_RELATION = "refines"
@@ -16,17 +12,13 @@ REFINEMENT_BEHAVIOR = "core.organization.behavior.refinement.v1"
 REFINEMENT_CONFIG_KEY = "core.organization.refinement"
 REFINEMENT_CONFIG_SCHEMA = "core.organization.refinement.config.v1"
 
-DeploymentConfigManager.register_schema(
-  REFINEMENT_CONFIG_SCHEMA, BehaviorAgentConfig, keys=(REFINEMENT_CONFIG_KEY,)
-)
-
 
 class RefinementBehaviorResolver(
   Exploration,
   Resolver[str, str],
   rso_type=REFINEMENT_BEHAVIOR,
 ):
-  config_key = REFINEMENT_CONFIG_KEY
+  agent_config = exploration_config(REFINEMENT_CONFIG_KEY, REFINEMENT_CONFIG_SCHEMA)
   label = "organization behavior: refinement"
   request = "Determine only useful non-dominating refinement relations."
   organization_description = (

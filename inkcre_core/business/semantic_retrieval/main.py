@@ -7,7 +7,7 @@ import typing
 
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.ai import AIManager, requirements
-from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -137,10 +137,8 @@ class _ReportBuilder:
     )
 
 
-DeploymentConfigManager.register_schema(
-  SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-  SemanticRetrievalConfig,
-  keys=(SEMANTIC_RETRIEVAL_CONFIG_KEY,),
+_CONFIG = DeploymentConfig(
+  SEMANTIC_RETRIEVAL_CONFIG_KEY, SEMANTIC_RETRIEVAL_CONFIG_SCHEMA, SemanticRetrievalConfig
 )
 
 
@@ -184,12 +182,8 @@ class SemanticRetrievalManager:
   ) -> tuple[EmbeddingProfileModel, AIModelModel | None, AIProviderModel | None]:
     if profile is None:
       async with semantic_read_uow() as repository:
-        record, records = await repository.configured_profile(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-      config = (
-        DeploymentConfigManager.restore_record(record) if record is not None else None
-      )
-      if config is not None and not isinstance(config, SemanticRetrievalConfig):
-        raise TypeError("Semantic retrieval config registry returned the wrong model")
+        record, records = await repository.configured_profile(_CONFIG.key)
+      config = _CONFIG.restore(record)
       if config is None or config.default_profile is None:
         raise SemanticRetrievalNotConfiguredError(
           "Semantic retrieval default Profile is not configured"

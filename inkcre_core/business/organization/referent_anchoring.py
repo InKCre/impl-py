@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
   ExistingReferentAnchorProposal,
   ExistingReferentAnchorResult,
 )
 
 from ._shared import (
   Exploration,
+  exploration_config,
   fetchsert_relation,
   relation_result,
   require_distinct,
@@ -25,19 +24,15 @@ REFERENT_ANCHORING_BEHAVIOR = "core.organization.behavior.existing-referent-anch
 REFERENT_ANCHORING_CONFIG_KEY = "core.organization.existing_referent_anchoring"
 REFERENT_ANCHORING_CONFIG_SCHEMA = "core.organization.existing_referent_anchoring.config.v1"
 
-DeploymentConfigManager.register_schema(
-  REFERENT_ANCHORING_CONFIG_SCHEMA,
-  BehaviorAgentConfig,
-  keys=(REFERENT_ANCHORING_CONFIG_KEY,),
-)
-
 
 class ExistingReferentAnchoringBehaviorResolver(
   Exploration,
   Resolver[str, str],
   rso_type=REFERENT_ANCHORING_BEHAVIOR,
 ):
-  config_key = REFERENT_ANCHORING_CONFIG_KEY
+  agent_config = exploration_config(
+    REFERENT_ANCHORING_CONFIG_KEY, REFERENT_ANCHORING_CONFIG_SCHEMA
+  )
   label = "organization behavior: existing referent anchoring"
   request = "Anchor only resolved source mentions to existing identity-bearing Blocks."
   organization_description = (

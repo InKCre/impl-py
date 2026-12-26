@@ -6,10 +6,7 @@ from typing import Literal, cast
 import av
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
@@ -57,8 +54,11 @@ class VideoResolverConfig(pydantic.BaseModel):
   subtitle_lookup: OpenSubtitlesLookupConfig | None = None
 
 
-DeploymentConfigManager.register_schema(
-  VIDEO_RESOLVER_CONFIG_SCHEMA, VideoResolverConfig, keys=(VIDEO_RESOLVER_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  VIDEO_RESOLVER_CONFIG_KEY,
+  VIDEO_RESOLVER_CONFIG_SCHEMA,
+  VideoResolverConfig,
+  ignore_mismatch=True,
 )
 
 
@@ -415,8 +415,7 @@ class VideoResolver(
     title = (
       await self._title_hint() if needs_media_subtitle or include_media_facts else None
     )
-    value = await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY)
-    config = value if isinstance(value, VideoResolverConfig) else VideoResolverConfig()
+    config = await _CONFIG.get() or VideoResolverConfig()
 
     def transcript_model() -> int | None:
       if needs("transcript") and (

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import typing
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.resolver import (
   Resolver,
   ResolverManager,
@@ -40,8 +40,8 @@ RUMINATION_CONFIG_SCHEMA = "core.organization.rumination.config.v1"
 RUMINATION_CAPABILITY = "core.organization.rumination.v1"
 RUMINATION_BEHAVIOR = "core.organization.behavior.rumination.v1"
 
-DeploymentConfigManager.register_schema(
-  RUMINATION_CONFIG_SCHEMA, RuminationConfig, keys=(RUMINATION_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  RUMINATION_CONFIG_KEY, RUMINATION_CONFIG_SCHEMA, RuminationConfig
 )
 
 
@@ -83,7 +83,7 @@ class RuminationBehaviorResolver(
 
   @classmethod
   async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(RUMINATION_CONFIG_KEY, RuminationConfig)
+    return await configured_agent_available(_CONFIG)
 
   @classmethod
   async def run_automatic(cls, max_seeds: int) -> None:
@@ -120,11 +120,7 @@ class RuminationBehaviorResolver(
     initial_message = await cls._build_initial_message(block_id)
     if initial_message is None:
       return
-    await run_configured_agent(
-      RUMINATION_CONFIG_KEY,
-      RuminationConfig,
-      initial_message,
-    )
+    await run_configured_agent(_CONFIG, initial_message)
 
   @classmethod
   async def _build_initial_message(cls, block_id: BlockID) -> UserMessage | None:

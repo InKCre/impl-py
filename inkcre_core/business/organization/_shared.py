@@ -7,7 +7,7 @@ import typing
 from contextlib import asynccontextmanager, contextmanager
 
 from inkcre_core.business.agent import AgentManager, AgentNotFoundError, TurnTermination
-from inkcre_core.business.deployment_config import DeploymentConfigService
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.commands import reconcile_block
 from inkcre_core.business.info_base.resolver import (
   Resolver,
@@ -178,23 +178,18 @@ async def select_seeds(
   return seeds
 
 
-type AgentConfig = BehaviorAgentConfig | RuminationConfig
+def exploration_config(key: str, schema_id: str) -> DeploymentConfig[BehaviorAgentConfig]:
+  return DeploymentConfig(key, schema_id, BehaviorAgentConfig)
 
 
-async def _agent_id(config_key: str, config_type: type[AgentConfig]) -> int | None:
-  config = await DeploymentConfigService.get(config_key)
-  if config is None:
-    return None
-  if not isinstance(config, config_type):
-    raise TypeError(f"Organization config {config_key!r} returned the wrong model")
-  return config.agent
+type AgentConfig = (
+  DeploymentConfig[BehaviorAgentConfig] | DeploymentConfig[RuminationConfig]
+)
 
 
-async def configured_agent_available(
-  config_key: str, config_type: type[AgentConfig]
-) -> bool:
-  agent = await _agent_id(config_key, config_type)
-  return agent is not None and await AgentManager.can_execute(agent, "text")
+async def configured_agent_available(setting: AgentConfig) -> bool:
+  config = await setting.get()
+  return config is not None and await AgentManager.can_execute(config.agent, "text")
 
 
 @contextmanager
@@ -222,21 +217,17 @@ def continue_after_seed_failure(
     )
 
 
-async def run_configured_agent(
-  config_key: str,
-  config_type: type[AgentConfig],
-  message: UserMessage,
-) -> None:
-  agent_id = await _agent_id(config_key, config_type)
-  if agent_id is None:
+async def run_configured_agent(setting: AgentConfig, message: UserMessage) -> None:
+  config = await setting.get()
+  if config is None:
     raise OrganizationNotConfiguredError(
-      f"Organization behavior {config_key!r} is not configured"
+      f"Organization behavior {setting.key!r} is not configured"
     )
   try:
-    thread = await AgentManager.create_thread(agent_id)
+    thread = await AgentManager.create_thread(config.agent)
   except AgentNotFoundError as error:
     raise OrganizationAgentNotFoundError(
-      f"Configured Organization Agent {agent_id} does not exist"
+      f"Configured Organization Agent {config.agent} does not exist"
     ) from error
   outcome = await thread.start_turn(message)
   if outcome == TurnTermination.MAX_MODEL_CALLS:
@@ -442,7 +433,7 @@ class Exploration:
   """Shared execution for the six built-in bounded-context judgments."""
 
   __rsotype__: ResolverType
-  config_key: str
+  agent_config: DeploymentConfig[BehaviorAgentConfig]
   label: str
   request: str
   organization_description: str
@@ -470,7 +461,7 @@ class Exploration:
 
   @classmethod
   async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(cls.config_key, BehaviorAgentConfig)
+    return await configured_agent_available(cls.agent_config)
 
   @classmethod
   async def run_automatic(cls, max_seeds: int) -> None:
@@ -481,7 +472,7 @@ class Exploration:
         if message is None:
           outcome, reason = "unresolved", "text_unavailable"
         else:
-          await run_configured_agent(cls.config_key, BehaviorAgentConfig, message)
+          await run_configured_agent(cls.agent_config, message)
           outcome, reason = "considered", "agent_completed"
         logger.info(
           "organization.seed.considered",

@@ -536,7 +536,8 @@ def test_media_job_scan_advances_past_failed_first_batch(
   assert video.id is not None and interpretation.id is not None
   async_runner.run(MediaInterpretationBehaviorResolver.record_candidate(video.id))
 
-  async def config():
+  async def config(key):
+    assert key == MEDIA_INTERPRETATION_CONFIG_KEY
     return MediaInterpretationConfig(image_agent=5, audio_agent=6, video_agent=7)
 
   async def can_execute(agent, modality):
@@ -562,7 +563,7 @@ def test_media_job_scan_advances_past_failed_first_batch(
       request, (), status=403 if block.id == images[1].id else 404
     )
 
-  monkeypatch.setattr(media_interpretation, "_config", config)
+  monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
   # Capture this module's records independently of process-wide logging configuration.
@@ -642,7 +643,8 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
     and interp_retried.id is not None
   )
 
-  async def config():
+  async def config(key):
+    assert key == MEDIA_INTERPRETATION_CONFIG_KEY
     return MediaInterpretationConfig(image_agent=5, audio_agent=6, video_agent=7)
 
   async def can_execute(agent, modality):
@@ -683,7 +685,7 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
       )
     return "completed"
 
-  monkeypatch.setattr(media_interpretation, "_config", config)
+  monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
 

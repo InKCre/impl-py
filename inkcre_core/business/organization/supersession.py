@@ -3,7 +3,6 @@ from __future__ import annotations
 import typing
 from graphlib import CycleError, TopologicalSorter
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.graph_navigation_retrieval.main import ComponentSearch
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
@@ -11,24 +10,22 @@ from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
   RelationWriteResult,
   SupersessionLineage,
 )
 
-from ._shared import Exploration, recent_relation_endpoint_ids, record_predecessor
+from ._shared import (
+  Exploration,
+  exploration_config,
+  recent_relation_endpoint_ids,
+  record_predecessor,
+)
 
 SUPERSEDES_RELATION = "supersedes"
 EDITED_RELATION = "edited"
 SUPERSESSION_BEHAVIOR = "core.organization.behavior.supersession.v1"
 SUPERSESSION_CONFIG_KEY = "core.organization.supersession"
 SUPERSESSION_CONFIG_SCHEMA = "core.organization.supersession.config.v1"
-
-DeploymentConfigManager.register_schema(
-  SUPERSESSION_CONFIG_SCHEMA,
-  BehaviorAgentConfig,
-  keys=(SUPERSESSION_CONFIG_KEY,),
-)
 
 
 async def recent_edit_endpoints(limit: int) -> tuple[BlockID, ...]:
@@ -40,7 +37,7 @@ class SupersessionBehaviorResolver(
   Resolver[str, str],
   rso_type=SUPERSESSION_BEHAVIOR,
 ):
-  config_key = SUPERSESSION_CONFIG_KEY
+  agent_config = exploration_config(SUPERSESSION_CONFIG_KEY, SUPERSESSION_CONFIG_SCHEMA)
   label = "organization behavior: supersession"
   request = "Determine only well-supported scoped supersession relations."
   organization_description = (

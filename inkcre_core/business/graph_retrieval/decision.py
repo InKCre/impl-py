@@ -5,10 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.schemas.ai import (
   FunctionTool,
   NamedToolChoice,
@@ -35,8 +32,8 @@ class RetrievalConfig(RetrievalContract):
 logger = logging.getLogger(__name__)
 RETRIEVAL_CONFIG_SCHEMA = "core.retrieval.v1"
 
-DeploymentConfigManager.register_schema(
-  RETRIEVAL_CONFIG_SCHEMA, RetrievalConfig, keys=(RETRIEVAL_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  RETRIEVAL_CONFIG_KEY, RETRIEVAL_CONFIG_SCHEMA, RetrievalConfig, ignore_mismatch=True
 )
 
 
@@ -79,13 +76,13 @@ class DecisionOutput(BaseModel):
 
 async def configured_decision_model() -> int | None:
   try:
-    config = await DeploymentConfigService.get(RETRIEVAL_CONFIG_KEY)
+    config = await _CONFIG.get()
   except Exception:
     logger.warning(
       "Retrieval decision configuration unavailable, using rules", exc_info=True
     )
     return None
-  if isinstance(config, RetrievalConfig) and config.decision_model:
+  if config is not None and config.decision_model:
     return int(config.decision_model)
   return None
 

@@ -7,10 +7,7 @@ from inkcre_core.libs.obsrv.backends import LokiBackend, PostgreSQLBackend
 from inkcre_core.libs.obsrv.database_traffic import install_pool_traffic_metrics
 from inkcre_core.libs.obsrv.runtime import ObservationRuntime
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from app.settings import settings
 from inkcre_core.schemas.observability import (
   CONFIG_KEY,
@@ -31,13 +28,13 @@ from inkcre_core.libs.obsrv.propagation import (
 )
 
 
-DeploymentConfigManager.register_schema(
-  CONFIG_SCHEMA, ObservabilityConfig, keys=(CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  CONFIG_KEY, CONFIG_SCHEMA, ObservabilityConfig, ignore_mismatch=True
 )
 
 
-DeploymentConfigManager.register_schema(
-  BACKEND_CONFIG_SCHEMA, ObservabilityBackendConfig, keys=(BACKEND_CONFIG_KEY,)
+_BACKEND_CONFIG = DeploymentConfig(
+  BACKEND_CONFIG_KEY, BACKEND_CONFIG_SCHEMA, ObservabilityBackendConfig
 )
 
 
@@ -50,16 +47,14 @@ async def initialize_telemetry() -> None:
   config = None
   try:
     async with asyncio.timeout(5):
-      selection = await DeploymentConfigService.get(BACKEND_CONFIG_KEY)
-      if selection is not None and not isinstance(selection, ObservabilityBackendConfig):
-        raise ValueError("unexpected observability backend schema")
+      selection = await _BACKEND_CONFIG.get()
       selected = selection.backend if selection is not None else "postgresql"
       if selected == "loki" or settings.obsrv.telemetry_enabled:
-        config = await DeploymentConfigService.get(CONFIG_KEY)
+        config = await _CONFIG.get()
     if selected == "postgresql":
       backend = PostgreSQLBackend(core.sessions)
     else:
-      if not isinstance(config, ObservabilityConfig) or settings.obsrv.loki_url is None:
+      if config is None or settings.obsrv.loki_url is None:
         raise ValueError("external backend needs deployment identity and private URL")
       url = settings.obsrv.loki_url
       if url.username or url.password or url.query or url.fragment:
@@ -85,7 +80,7 @@ async def initialize_telemetry() -> None:
   core.observability.start()
   if not settings.obsrv.telemetry_enabled:
     return
-  if not isinstance(config, ObservabilityConfig):
+  if config is None:
     DiagnosticLogger().warning("Telemetry configuration unavailable")
     return
   attributes: dict[str, str] = {

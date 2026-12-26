@@ -1,14 +1,10 @@
 from dataclasses import dataclass
 from io import BytesIO
-import typing
 
 from PIL import Image, UnidentifiedImageError
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import ImageContentPart
 from inkcre_core.schemas.info_base.block import BlockForm
@@ -37,8 +33,8 @@ class ImageResolverConfig(pydantic.BaseModel):
   text_model: int
 
 
-DeploymentConfigManager.register_schema(
-  IMAGE_RESOLVER_CONFIG_SCHEMA, ImageResolverConfig, keys=(IMAGE_RESOLVER_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, ImageResolverConfig
 )
 
 
@@ -108,10 +104,7 @@ class ImageResolver(
   get_text = lexical_text
 
   async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    config = typing.cast(
-      ImageResolverConfig | None,
-      await DeploymentConfigService.get(IMAGE_RESOLVER_CONFIG_KEY),
-    )
+    config = await _CONFIG.get()
     if config is None or (
       not refresh and not await RelationService.missing_targets(self.block_id, {"text"})
     ):

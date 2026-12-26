@@ -3,19 +3,18 @@ from __future__ import annotations
 from collections import defaultdict
 import typing
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
   SynthesisProposal,
   SynthesisWriteResult,
 )
 
 from ._shared import (
   Exploration,
+  exploration_config,
   _block_id,
   fetchsert_relation,
   recent_relation_endpoint_ids,
@@ -29,17 +28,13 @@ SYNTHESIS_BEHAVIOR = "core.organization.behavior.synthesis.v1"
 SYNTHESIS_CONFIG_KEY = "core.organization.synthesis"
 SYNTHESIS_CONFIG_SCHEMA = "core.organization.synthesis.config.v1"
 
-DeploymentConfigManager.register_schema(
-  SYNTHESIS_CONFIG_SCHEMA, BehaviorAgentConfig, keys=(SYNTHESIS_CONFIG_KEY,)
-)
-
 
 class SynthesisBehaviorResolver(
   Exploration,
   Resolver[str, str],
   rso_type=SYNTHESIS_BEHAVIOR,
 ):
-  config_key = SYNTHESIS_CONFIG_KEY
+  agent_config = exploration_config(SYNTHESIS_CONFIG_KEY, SYNTHESIS_CONFIG_SCHEMA)
   label = "organization behavior: synthesis"
   request = "Create only provenance-preserving, reusable multi-source synthesis."
   organization_description = (

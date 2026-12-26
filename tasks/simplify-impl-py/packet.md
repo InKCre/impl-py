@@ -35,6 +35,16 @@
 
 构造时仍接收 `SinkModel`，检查持久化 ID 后只保存 `self.id` 和 `self.config`。启动、恢复和注册不再另传 ID。外部自行编写的 Sink 子类如读取过 `self.model`，要改用实例 ID 和当前配置。保留热更新方法、启停及 [恢复时的意图复核](../../tests/test_sink_config.py)。运行代码净减 1 行，删除三处 ID 类型转换。
 
+## 部署配置的声明与读取 · 2026-12-26
+
+19 个已知用途各自注册过模型，读取时却只剩字符串键。Cron、音频、图片、Source 和扩展注册表靠类型转换继续使用，部分业务又独立检查模型。现在由 [DeploymentConfig](../../inkcre_core/business/deployment_config.py) 在现有目录登记已知用途，给出具体读取类型。六个整理行为共用 Agent 模型的声明，保留各自的键和 Schema ID。Source、语义检索和归档成员仍用所在事务拿到的行。没有新注册表、缓存或数据库变更。
+
+完整替换能改变 Schema，目录中的已知键只供发现。按实际 Schema 解码后再判断模型是否适合当前业务。视频、图检索、引用规则和观测身份保留原来的不匹配回退。未知 Schema 和无效值不会被这个选项吞掉。[规则和用法](../../docs/30-unit-tdd/business-pipeline-and-authority.md#部署配置由谁解释)。
+
+在一次性 PostgreSQL 17 上通过 HTTP 依次把 `core.cron` 写成 UTC、图片配置和香港时区，返回 201、200、200。改动前调度检查在读取图片模型的 `timezone` 时出现 `AttributeError`。改后当轮拒绝不匹配的类型，指出配置键和两种模型，修正后立即读取新时区。没有记录时仍用 UTC。[Cron 回归](../../tests/test_cron.py) 和[解码边界](../../tests/deployment_config/test_declaration.py)分别覆盖这一过程与相同字段的不同模型。
+
+相对 `0d5da716`，运行代码净减 81 行、8 个分支，测试净增 78 行。改动前后导出的 19 份目录项及完整 Schema 一致。Pyrefly 对 Cron、视频和整理行为的读取结果均能给出具体类型。`pdm run check` 离线 960 项通过、5 项跳过，独立 PostgreSQL 17 上 331 项通过、2 项跳过。
+
 ## 首轮整合记录
 
 **2026-12-15，统一由 `feat/simplify-impl-py` 提交审查。** 从 `d6aa9ee` 开始，依次为全仓简化 `5977353`、扩展设计 `719c9c5`、宿主实现 `302322e`、Job `13343cb`、数据访问 `c7a63cd`、MCP Sink `46aacad`、Resolver `640a87d`、Agent 和读取 `e3fc078`、数据库 `789fe9c`、CLI `57c4bfc`、Mail `3571026` 和 Memos `dacb474`。在 `fd83cca` 合入主线 `a6390ca` 的维护规则与合同测试，保留 Job 合同说明。随后在 `c61b1d2` 的共同基线上完成 Memos 批读 `efcaa5f`，再加入数据库分页 `6acf288` 和局部表达式索引 `3744af2`。已在 `4b5687b` 合入 [#304](https://github.com/InKCre/impl-py/pull/304) 的 `edc5d59`，随后简化词法投影 `ceb66b3` 和 Memos `535b97b`。

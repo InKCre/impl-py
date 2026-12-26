@@ -1,15 +1,11 @@
 from dataclasses import dataclass
 from io import BytesIO
-import typing
 
 import av
 from av.stream import Disposition
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import AudioContentPart
 
@@ -35,8 +31,8 @@ class AudioResolverConfig(pydantic.BaseModel):
   transcript_model: int
 
 
-DeploymentConfigManager.register_schema(
-  AUDIO_RESOLVER_CONFIG_SCHEMA, AudioResolverConfig, keys=(AUDIO_RESOLVER_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  AUDIO_RESOLVER_CONFIG_KEY, AUDIO_RESOLVER_CONFIG_SCHEMA, AudioResolverConfig
 )
 
 
@@ -123,10 +119,7 @@ class AudioResolver(
   get_text = lexical_text
 
   async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    config = typing.cast(
-      AudioResolverConfig | None,
-      await DeploymentConfigService.get(AUDIO_RESOLVER_CONFIG_KEY),
-    )
+    config = await _CONFIG.get()
     if config is None or (
       not refresh
       and not await RelationService.missing_targets(self.block_id, {"transcript"})
