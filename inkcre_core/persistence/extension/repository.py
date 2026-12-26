@@ -50,12 +50,17 @@ class ExtensionRepository(Repository):
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
     return await self._one_or_none(statement, lock=lock)
 
-  async def try_install_lock(self, name: str) -> bool:
-    result = await self._session.execute(
-      sqlalchemy.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
-      {"name": name},
+  async def install_identity(
+    self, name: str, nickname: str, peer_id: uuid.UUID
+  ) -> ExtensionInstallation | None:
+    """Lock the shared identity and return this Peer's selection in the same statement."""
+    statement = (
+      postgresql.insert(ExtensionModel)
+      .values(name=name, nickname=nickname)
+      .on_conflict_do_update(index_elements=["name"], set_={"nickname": nickname})
+      .returning(sqlmodel.col(ExtensionModel.installations)[str(peer_id)])
     )
-    return bool(result.scalar_one())
+    return (await self._session.scalars(statement)).one()
 
   async def lock_peer_for_selection(self, peer_id: uuid.UUID) -> None:
     await self._session.execute(

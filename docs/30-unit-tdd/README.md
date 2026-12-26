@@ -1,6 +1,6 @@
 # Python 内部设计
 
-- [业务与事务边界](business-pipeline-and-authority.md)
+- [业务与事务边界](business-pipeline-and-authority.md) · [怎样审计简化候选](business-pipeline-and-authority.md#从现象追到业务操作)
 - [块与 Resolver 的划分](resolver-boundaries.md)
 - [检索程序](retrieval-program.md)
 - [整理资料的效果范围](organization.md)

@@ -235,7 +235,9 @@ def _extension(row: PeerExtension) -> dict:
       if selected is not None
       else None
     ),
-    "running_version_locally": running.version if running is not None else None,
+    "running_version_locally": running.model.selection.version
+    if running is not None
+    else None,
   }
 
 

@@ -253,7 +253,7 @@ def test_video_uses_text_and_optional_frames_on_recompute(
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
   monkeypatch.setattr(_shared, "graph_uow", graph)
 
-  monkeypatch.setattr(media_interpretation, "get_or_create_descriptor", descriptor)
+  monkeypatch.setattr(media_interpretation, "find_descriptor", descriptor)
   monkeypatch.setattr(DeploymentConfigService, "get", get_config)
   monkeypatch.setattr(AgentManager, "can_execute", can_execute)
   monkeypatch.setattr(AgentManager, "get_definition", get_definition)
@@ -502,7 +502,7 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
 
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
   monkeypatch.setattr(_shared, "graph_uow", graph)
-  monkeypatch.setattr(media_interpretation, "get_or_create_descriptor", descriptor)
+  monkeypatch.setattr(media_interpretation, "find_descriptor", descriptor)
   monkeypatch.setattr(owner, "get_solved_content", solve)
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(AgentManager, "can_execute", can_execute)
@@ -630,6 +630,7 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
   monkeypatch.setattr(_shared, "graph_uow", graph)
 
   monkeypatch.setattr(media_interpretation, "get_or_create_descriptor", descriptor)
+  monkeypatch.setattr(media_interpretation, "find_descriptor", descriptor)
   monkeypatch.setattr(media_interpretation, "_candidates", candidates)
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(AgentManager, "can_execute", can_execute)
@@ -740,6 +741,7 @@ def test_automatic_media_interpretation_terminal_outcomes(
     return SubmitGraphResult(blocks=(GraphBlockIDMapping(local_id=-1, id=77),))
 
   monkeypatch.setattr(media_interpretation, "_candidates", candidates)
+  monkeypatch.setattr(media_interpretation, "find_descriptor", descriptor)
   monkeypatch.setattr(media_interpretation, "get_or_create_descriptor", descriptor)
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
   monkeypatch.setattr(DeploymentConfigService, "get", config)

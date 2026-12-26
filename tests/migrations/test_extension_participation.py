@@ -12,7 +12,7 @@ import pytest
 
 from app.business.extension.errors import ExtensionStateConflictError
 from app.business.extension.main import ExtensionHost
-from app.business.extension.state import ExtensionStateService
+from app.business.extension.state import ExtensionParticipation, ExtensionStateService
 from app.database_contract.connection import psycopg_database_url
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.extension.main import SelectExtensionCommand
@@ -212,9 +212,11 @@ def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
     store = ExtensionStateService()
     with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
       await store.resolve_legacy_python_participation(peer, name, "0.7.3")
-    await store.resolve_legacy_python_participation(peer, name, "0.7.4")
+    resolved = await store.resolve_legacy_python_participation(peer, name, "0.7.4")
     with pytest.raises(ExtensionStateConflictError, match="Cannot change"):
-      await store.select_participation(peer, name, "module_federation", "0.7.4")
+      await store.select_participation(
+        resolved.model_copy(update={"distribution": "module_federation"}), "Test"
+      )
 
   async_runner.run(scenario())
   with TestSession() as session:
@@ -302,7 +304,14 @@ def test_peer_can_persist_its_own_distribution_format(extension_identity, async_
   store = ExtensionStateService()
   async_runner.run(
     store.select_participation(
-      peer, selection.extension, selection.distribution, selection.version
+      ExtensionParticipation(
+        peer_id=peer,
+        name=selection.extension,
+        distribution=selection.distribution,
+        version=selection.version,
+        enabled=False,
+      ),
+      "Test",
     )
   )
   async_runner.run(store.set_participation_enabled(peer, name, True))
@@ -389,9 +398,14 @@ def test_selection_change_clears_schema_and_rejects_late_old_callback(
 
   async def scenario():
     store = ExtensionStateService()
-    old = await store.select_participation(peer, name, "python", "1.0.0")
+    old = await store.select_participation(
+      ExtensionParticipation(
+        peer_id=peer, name=name, distribution="python", version="1.0.0", enabled=False
+      ),
+      "Test",
+    )
     await store.update_participation_config_schema(old, {"title": "old"})
-    await store.select_participation(peer, name, "python", "2.0.0")
+    await store.select_participation(old.model_copy(update={"version": "2.0.0"}), "Test")
     with pytest.raises(ExtensionStateConflictError, match="selection changed"):
       await store.update_participation_config_schema(old, {"title": "late old schema"})
     row = await store.get_participation(peer, name)

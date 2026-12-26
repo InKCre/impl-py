@@ -35,6 +35,11 @@ def test_disable_cron_after_source_deletion(async_runner):
       for _ in range(2):
         stopped = await CronManager.patch(cron_id, stop)
         assert not stopped.enabled and stopped.job_parameters == parameters
+      edited = await CronManager.patch(
+        cron_id, CronUpdateForm(enabled=False, schedule="0 * * * *", job_timeout_seconds=90)
+      )
+      assert edited.job_parameters == parameters
+      assert edited.schedule == "0 * * * *" and edited.job_timeout_seconds == 90
       with pytest.raises(SourceNotFoundError):
         await CronManager.patch(cron_id, CronUpdateForm(enabled=True))
       with pytest.raises(SourceNotFoundError):

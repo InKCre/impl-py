@@ -1,8 +1,33 @@
 # Python 实现简化与跨模块重构
 
+## 第二轮 · 2026-12-26
+
+[草稿 #314](https://github.com/InKCre/impl-py/pull/314) 在 `feat/simplify-impl-py-2` 继续。以下是相对 `2dd1642b` 的审计。前一轮 #306 的统计另列在后。合入需另行授权。
+
+**问题出在把调用关系当成业务需求。** 手改凭据曾借用向导的清理行为，扩展宿主又为调用该行为保存 PATCH 基准、跨回调检查冲突。把断开账号留给明确的操作后，运行中已没有需要通用配置回调的第一方插件。删除回调路径和基准后，PATCH 可以直接在行锁内合并。对外升级影响见[配置写入和版本选择](../../docs/40-deployment/first-party-extension-distribution.md#配置写入和版本选择)。
+
+本轮按函数名、路由和写入调用筛过 `app`、`inkcre_core`、`extensions` 下 564 个 Python 文件，得到 104 处待核对的调用，包括集合操作等误报。再从写入端反查实际入口。这是定位线索的方法，不能证明已覆盖动态分派和仓外插件。可复用的追问方法见[从现象追到业务操作](../../docs/30-unit-tdd/business-pipeline-and-authority.md#从现象追到业务操作)。
+
+| 用同一初态对照的操作 | 需要守住的结果 |
+| --- | --- |
+| [扩展配置与安装](../../tests/test_extension_participation_lifecycle_races.py) | 冷热两个宿主并发 PATCH 保留各自修改和未提交字段。首次选择失败不能单独留下共享身份，更换选择失败不能改昵称。旧实现已在缺失 Peer 的用例中复现空记录。 |
+| [Sink 恢复](../../tests/test_sink_config.py) | 发现启用意图后又被停用的实例，恢复时不能写回启用，也不能启动。 |
+| [Twitter 授权](../../tests/extensions/twitter/test_setup_flow.py) | 轮询只显示到期结果。无论是否轮询，过期回调都不能绑定账号。用户拒绝或服务商失败时保留原账号。 |
+| [Cron 局部修改](../../tests/test_cron.py) | 来源删除后仍可停用和调整时间，保留原参数。重新启用和提交新参数仍检查任务。 |
+| [整理候选](../../tests/organization/integration/test_media_interpretation.py) | 查找候选和清除不存在的暂缓标记不创建描述块。首次写入标记仍能创建。 |
+| [Mail 首次采集](../../tests/extensions/mail/acceptance/test_mail_vertical.py) | 保留排除列表快照，既有来源不会随全局默认值漂移。此处核对了验收合同，未连接邮箱。 |
+
+本次运行代码净减 25 行，分支净增 2 个，其中宿主与扩展仓库的三个文件净减 43 行、4 个分支。回归测试净增 194 行。沿用现有数据库结构和安装函数。未部署，未接触真实 X 账号。
+
+在任务分支上运行 `pdm run check`，离线 957 项通过、5 项跳过。独立 PostgreSQL 17 实例上 330 项通过，跳过 Linux TCP_INFO 和可选的会计批量测量。Core 独立 wheel 和 12 个扩展 wheel 均通过检查。
+
+下一个可核对的候选是 11 个扩展同时写 `ExtensionBase[Config]` 和 `config_cls=Config`。先区分类型检查器与运行时各自需要的信息，再评估能否从同一处取得，保留已发布 wheel 的加载能力。
+
+## 首轮整合记录
+
 **2026-12-15，统一由 `feat/simplify-impl-py` 提交审查。** 从 `d6aa9ee` 开始，依次为全仓简化 `5977353`、扩展设计 `719c9c5`、宿主实现 `302322e`、Job `13343cb`、数据访问 `c7a63cd`、MCP Sink `46aacad`、Resolver `640a87d`、Agent 和读取 `e3fc078`、数据库 `789fe9c`、CLI `57c4bfc`、Mail `3571026` 和 Memos `dacb474`。在 `fd83cca` 合入主线 `a6390ca` 的维护规则与合同测试，保留 Job 合同说明。随后在 `c61b1d2` 的共同基线上完成 Memos 批读 `efcaa5f`，再加入数据库分页 `6acf288` 和局部表达式索引 `3744af2`。已在 `4b5687b` 合入 [#304](https://github.com/InKCre/impl-py/pull/304) 的 `edc5d59`，随后简化词法投影 `ceb66b3` 和 Memos `535b97b`。
 
-## 当前结果
+## 首轮结果
 
 | 版本 | 运行时 Python 行数 | AST 分支 | 显式 Any 引用 |
 | --- | ---: | ---: | ---: |

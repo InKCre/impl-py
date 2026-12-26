@@ -284,7 +284,7 @@ def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, as
   from inkcre_core.auth import create_peer_jwt
   from inkcre_core.schemas.extension import ExtensionModel
 
-  from app.business.extension.state import ExtensionStateService
+  from app.business.extension.state import ExtensionParticipation, ExtensionStateService
   from app.core import create_core
 
   peer = uuid.uuid4()
@@ -309,8 +309,14 @@ def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, as
     db.commit()
   store = ExtensionStateService()
   try:
-    async_runner.run(store.ensure(name, "Failed restore test"))
-    async_runner.run(store.select_participation(peer, name, "python", "0.0.0"))
+    async_runner.run(
+      store.select_participation(
+        ExtensionParticipation(
+          peer_id=peer, name=name, distribution="python", version="0.0.0", enabled=False
+        ),
+        "Failed restore test",
+      )
+    )
     async_runner.run(store.set_participation_enabled(peer, name, True))
     with TestClient(run.api_app) as client:
       deadline = time.monotonic() + 10

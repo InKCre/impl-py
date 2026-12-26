@@ -63,6 +63,13 @@ def behavior_resolvers() -> dict[ResolverType, type[_Behavior]]:
   }
 
 
+async def find_descriptor(
+  behavior: ResolverType, uow: GraphUnitOfWork
+) -> BlockModel | None:
+  resolver = ResolverManager.get(BlockModel(resolver=behavior, content=""))
+  return await resolver.get_existing_async(uow.blocks)
+
+
 async def get_or_create_descriptor(
   behavior: ResolverType,
   uow: GraphUnitOfWork,
@@ -96,10 +103,11 @@ async def candidate_seed_ids(
   if limit <= 0:
     return ()
   async with graph_uow() as uow:
-    descriptor = await get_or_create_descriptor(behavior, uow)
-    descriptor_id = _block_id(descriptor)
+    descriptor = await find_descriptor(behavior, uow)
+    if descriptor is None:
+      return ()
     return await uow.relations.random_incoming_sources(
-      descriptor_id, CANDIDATE_RELATION, limit
+      _block_id(descriptor), CANDIDATE_RELATION, limit
     )
 
 

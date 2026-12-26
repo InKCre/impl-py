@@ -56,6 +56,7 @@ from ._shared import (
   Neighborhood,
   _block_id,
   context_part,
+  find_descriptor,
   get_or_create_descriptor,
   record_candidate,
 )
@@ -192,7 +193,9 @@ def _deferred_content(outcome: str, reason: str) -> str:
 
 
 async def _clear_deferred(block_id: BlockID, uow: GraphUnitOfWork) -> None:
-  descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+  descriptor = await find_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+  if descriptor is None:
+    return
   await uow.relations.delete_outgoing_prefix(
     block_id, _block_id(descriptor), DEFERRED_RELATION_PREFIX
   )
@@ -234,21 +237,22 @@ async def _candidates(
   after_block: BlockID | None, *, retry_deferred: bool = False
 ) -> tuple[BlockModel, ...]:
   async with graph_uow() as uow:
-    preferred = None
-    excluded = None
-    if after_block is None or not retry_deferred:
-      descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
-      descriptor_id = _block_id(descriptor)
-      if after_block is None:
-        preferred = (CANDIDATE_RELATION, descriptor_id)
-      if not retry_deferred:
-        excluded = (DEFERRED_RELATION_PREFIX, descriptor_id)
+    descriptor = (
+      await find_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
+      if after_block is None or not retry_deferred
+      else None
+    )
+    descriptor_id = descriptor.id if descriptor else None
     return await uow.blocks.without_outgoing_relation(
       tuple(_RESOLVER_MODALITIES),
       _INTERPRETATION,
       limit=_CANDIDATE_LIMIT if after_block is None else _CANDIDATE_LIMIT + 1,
-      prefer_outgoing_to=preferred,
-      exclude_outgoing_prefix_to=excluded,
+      prefer_outgoing_to=(CANDIDATE_RELATION, descriptor_id)
+      if descriptor_id is not None and after_block is None
+      else None,
+      exclude_outgoing_prefix_to=(DEFERRED_RELATION_PREFIX, descriptor_id)
+      if descriptor_id is not None and not retry_deferred
+      else None,
       after_block=after_block,
     )
 

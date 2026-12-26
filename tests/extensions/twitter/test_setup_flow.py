@@ -61,6 +61,68 @@ def test_manual_edit_preserves_authorization_but_blocks_mismatched_use(
   async_runner.run(scenario())
 
 
+@pytest.mark.parametrize("poll", [False, True])
+def test_expiry_during_exchange_is_independent_of_polling(
+  app_config, async_runner, monkeypatch, poll
+):
+  async def scenario():
+    pending = await setup.begin_oauth()
+    before = await Extension.get_state_async()
+
+    async def exchange(*_args):
+      monkeypatch.setattr(setup, "_now", lambda: pending.expires_at)
+      if poll:
+        exchanging = await Extension.get_state_async()
+        assert (await setup.get_oauth_transaction(pending.id)).status == "expired"
+        assert await Extension.get_state_async() == exchanging
+      return {}, "456", "late"
+
+    monkeypatch.setattr(setup, "_exchange_code", exchange)
+    provider_state = before.oauth_transactions[pending.id].provider_state
+    mutations = AsyncMock(wraps=Extension.mutate_state_async)
+    monkeypatch.setattr(Extension, "mutate_state_async", mutations)
+    response = await setup.oauth_callback(code="test", state=provider_state)
+    assert response.status_code == 400
+    assert mutations.await_count == 2  # Claim once, finish once.
+    after = await Extension.get_state_async()
+    assert after.account is None
+    assert after.oauth_transactions[pending.id].pkce_verifier is None
+    assert (await setup.get_oauth_transaction(pending.id)).status == "expired"
+
+  async_runner.run(scenario())
+
+
+def test_unpolled_expired_setup_does_not_require_reset(
+  app_config, async_runner, monkeypatch
+):
+  pending = async_runner.run(setup.begin_oauth())
+  monkeypatch.setattr(setup, "_now", lambda: pending.expires_at)
+  replacement = setup.SaveOAuthAppRequest(client_id="new", client_secret="changed")
+  assert not async_runner.run(setup.save_oauth_app(replacement)).connected
+
+
+@pytest.mark.parametrize("error, status", [("access_denied", 400), (None, 502)])
+def test_failed_callback_closes_the_transaction_without_replacing_the_account(
+  app_config, async_runner, monkeypatch, error, status
+):
+  async def scenario():
+    await authorize()
+    pending = await setup.begin_oauth()
+    before = await Extension.get_state_async()
+    exchange = AsyncMock(side_effect=setup.TwitterProviderError("provider unavailable"))
+    monkeypatch.setattr(setup, "_exchange_code", exchange)
+    provider_state = before.oauth_transactions[pending.id].provider_state
+    response = await setup.oauth_callback(code="test", state=provider_state, error=error)
+    assert response.status_code == status
+    assert exchange.await_count == (0 if error else 1)
+    after = await Extension.get_state_async()
+    assert after.account == before.account
+    failed = after.oauth_transactions[pending.id]
+    assert failed.status == "failed" and failed.pkce_verifier is None
+
+  async_runner.run(scenario())
+
+
 def test_wizard_requires_confirmation_and_cancels_live_setup(app_config, async_runner):
   async def scenario():
     await authorize()

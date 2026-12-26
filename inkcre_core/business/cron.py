@@ -69,17 +69,18 @@ async def _save_template(
   uow: CronUnitOfWork, cron: CronModel, form: CronForm | CronUpdateForm
 ) -> CronModel:
   changes = form.model_dump()
-  # A deleted Source must not prevent stopping its remaining schedule.
-  if changes != {"enabled": False}:
-    if isinstance(form, CronUpdateForm):
-      _check_schedule(cron.schedule if form.schedule is MISSING else form.schedule)
-    # Validate the effective pair before a database lookup can flush partial edits.
+  if form.schedule is not MISSING or form.enabled is True:
+    _check_schedule(cron.schedule if form.schedule is MISSING else form.schedule)
+  changes_job = form.job_type is not MISSING or form.job_parameters is not MISSING
+  if changes_job or form.enabled is True:
     with input_path("job_parameters"):
-      changes["job_parameters"] = await JobManager.normalize_parameters(
+      parameters = await JobManager.normalize_parameters(
         cron.job_type if form.job_type is MISSING else form.job_type,
         cron.job_parameters if form.job_parameters is MISSING else form.job_parameters,
         uow,
       )
+    if form.job_parameters is not MISSING:
+      changes["job_parameters"] = parameters
   for field, value in changes.items():
     setattr(cron, field, value)
   await uow.crons.save(cron)
@@ -175,14 +176,12 @@ class CronManager:
   @classmethod
   async def create(cls, form: CronForm) -> CronModel:
     """Validate and create one Cron template."""
-    _check_schedule(form.schedule)
     async with cron_uow() as uow:
       return await _save_template(uow, CronModel(), form)
 
   @classmethod
   async def update(cls, cron_id: CronID, form: CronForm) -> CronModel:
     """Validate and replace the editable fields of one Cron template."""
-    _check_schedule(form.schedule)
     async with cron_uow() as uow:
       cron = await uow.crons.get(cron_id)
       if cron is None:

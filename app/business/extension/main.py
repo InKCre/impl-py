@@ -93,7 +93,6 @@ from .state import (
   ExtensionStateService,
   StateMutation,
   ConfigStateMutation,
-  config_baseline,
   require_enabled_selection,
 )
 
@@ -257,20 +256,14 @@ class _ActiveExtensionModel:
 
 @dataclass
 class RunningExtension:
-  name: str
-  version: str
+  model: _ActiveExtensionModel
   association: PythonReleaseDescriptor
-  acquired: AcquiredDistribution
   extension_class: type[ExtensionBase]
   claim: ExtensionRuntimeClaim
-  source_repository: str | None = None
 
   phase: typing.Literal["starting", "active", "draining", "stopping"] = "starting"
   users: set[asyncio.Task[object]] = field(default_factory=set)
   idle: asyncio.Event = field(default_factory=asyncio.Event)
-
-  def matches(self, pin: ExtensionParticipation) -> bool:
-    return pin.identity == ("python", self.version, self.source_repository)
 
 
 @dataclass(frozen=True)
@@ -544,10 +537,7 @@ class ExtensionHost:
             await self.pause_peer_execution()
             await asyncio.to_thread(self._apply, prepared)
             applied = True
-        await self.store.ensure(name, prepared.release.nickname)
-        selected = await self.store.select_participation(
-          peer_id, name, "python", version, source_repository=source_repository
-        )
+        selected = await self.store.select_participation(pin, prepared.release.nickname)
       except (Exception, asyncio.CancelledError) as error:
         self._operations[name] = Failure("install", str(error) or "Selection cancelled")
         if applied:
@@ -649,22 +639,18 @@ class ExtensionHost:
     async with self._runtime_lock:
       self._require_available(name)
       running = self.running.get(name)
-      if running is None:
-        return await self.store.update_config(name, config, peer_id=peer_id, patch=patch)
-      selection = await self.store.get_participation(peer_id, name)
-      if selection is None or not running.matches(selection):
-        raise ExtensionRestartRequiredError(f"{name} is running a different Peer selection")
-      baseline = await self.get(name) if patch else None
-      if baseline is not None:
-        config = {**baseline.config, **config}
-      extension = running.extension_class
-      validated = extension.validate_config(config)
-      token = config_baseline.set(baseline)
-      try:
-        await extension.update_config_async(validated)
-      finally:
-        config_baseline.reset(token)
-      return await self.get(name)
+      persisted = await self.store.update_config(
+        name,
+        config,
+        peer_id=peer_id,
+        patch=patch,
+        active=(running.model.selection, running.extension_class.__configcls__)
+        if running is not None
+        else None,
+      )
+      if running is not None:
+        running.model.config = dict(persisted.config)
+      return persisted
 
   async def _operation_consumers(
     self,
@@ -959,7 +945,7 @@ class ExtensionHost:
   ) -> RunningExtension:
     existing = self.running.get(state.name)
     if existing is not None:
-      if not existing.matches(selection):
+      if existing.model.selection.identity != selection.identity:
         raise ExtensionRestartRequiredError(
           f"A different selection of {state.name} is already running"
         )
@@ -1006,21 +992,12 @@ class ExtensionHost:
     try:
       with _startup_step("import"):
         extension = self._load(selection, modules)
-      extension.bind(
-        _ActiveExtensionModel(state.name, dict(state.config), self.store, selection)
-      )
+      model = _ActiveExtensionModel(state.name, dict(state.config), self.store, selection)
+      extension.bind(model)
     except BaseException:
       claim.release()
       raise
-    running = RunningExtension(
-      state.name,
-      selection.version,
-      association,
-      acquired,
-      extension,
-      claim,
-      selection.source_repository,
-    )
+    running = RunningExtension(model, association, extension, claim)
     try:
       with _startup_step("hook"):
         await extension.on_start_async(app)
@@ -1056,7 +1033,7 @@ class ExtensionHost:
         if cause is None:
           raise
         errors.append(error)
-    self.running.pop(running.name, None)
+    self.running.pop(running.model.name, None)
     if errors and cause is not None:
       raise BaseExceptionGroup("Extension cleanup failed", [cause, *errors])
 

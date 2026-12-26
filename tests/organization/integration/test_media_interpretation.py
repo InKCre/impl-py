@@ -44,6 +44,7 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
   SUBMIT_GRAPH_TOOL,
   MediaInterpretationBehaviorResolver,
+  _shared,
   media_interpretation,
 )
 from inkcre_core.business.organization_media import (
@@ -143,6 +144,25 @@ def _related(block: int, role: str) -> tuple[BlockModel, ...]:
       for relation in relations
       if (target := db.get(BlockModel, relation.to_block_id)) is not None
     )
+
+
+def test_scanning_and_clearing_absent_markers_leave_no_descriptor(
+  async_runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  behavior = "test.organization.unrecorded.v1"
+  monkeypatch.setitem(
+    ResolverManager.RESOLVER_CLS, behavior, MediaInterpretationBehaviorResolver
+  )
+  monkeypatch.setattr(media_interpretation, "MEDIA_INTERPRETATION_BEHAVIOR", behavior)
+
+  async def scenario() -> None:
+    assert await _shared.candidate_seed_ids(behavior, 1) == ()
+    await media_interpretation._candidates(None)
+    async with graph_uow() as uow:
+      await media_interpretation._clear_deferred(-1, uow)
+      assert await uow.blocks.find_content(behavior, "") is None
+
+  async_runner.run(scenario())
 
 
 def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
