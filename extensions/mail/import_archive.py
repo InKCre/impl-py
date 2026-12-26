@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import typing
@@ -24,6 +25,7 @@ from .archive import (
   parse_archive_message,
   read_archive,
 )
+from .archive_original import ArchiveOriginalError, ensure_archive_original
 from .archive_source import ArchiveSource, MailArchiveConfig
 from .reconcile import MailGraphReconciler, _persisted_id
 from .resolver import resolve_mime_content
@@ -57,38 +59,46 @@ async def _archive_source(uow: SourceUnitOfWork, archive: str) -> SourceModel:
   return source
 
 
+@dataclass(frozen=True)
+class ArchiveApplyResult:
+  email_id: int
+  created: bool
+  original_id: int
+
+
 async def apply_archive_message(
   parsed: ParsedArchiveMessage, *, archive: str, mailbox: str
-) -> tuple[int, bool]:
-  """One transaction per message, including the local MIME children."""
+) -> ArchiveApplyResult:
+  """One transaction per message, including MIME children and the original file."""
   async with AsyncExitStack() as writes, source_uow() as uow:
     await uow.graph.blocks.acquire_transaction_lock("extensions.mail.archive-import.v1")
     source = await _archive_source(uow, archive)
     reconciler = await MailGraphReconciler.for_source(uow, source)
     box = await reconciler.ensure_mailbox_anchor(CanonicalMailbox(name=mailbox))
     email, parts = await reconciler.reconcile_archive_message(box, parsed.fact)
-    if parts is None:
-      return _persisted_id(email), False
-
-    for part in parsed.fact.mime_parts:
-      metadata = parts[part.part_id]
-      resolver_id, content = resolve_mime_content(
-        part.metadata, parsed.attachments[part.part_id]
-      )
-      storage = await resolve_writable_storage_async(source, uow)
-      write_pointer = await writes.enter_async_context(storage.prepare_write(content))
-      pointer = await write_pointer(uow.graph.storage)
-      child = await uow.graph.blocks.create(
-        BlockForm(storage=storage.storage_id, resolver=resolver_id, content=pointer)
-      )
-      await uow.graph.relations.create(
-        _persisted_id(metadata), _persisted_id(child), "content"
-      )
-    return _persisted_id(email), True
+    if parts is not None:
+      for part in parsed.fact.mime_parts:
+        metadata = parts[part.part_id]
+        resolver_id, content = resolve_mime_content(
+          part.metadata, parsed.attachments[part.part_id]
+        )
+        storage = await resolve_writable_storage_async(source, uow)
+        write_pointer = await writes.enter_async_context(storage.prepare_write(content))
+        pointer = await write_pointer(uow.graph.storage)
+        child = await uow.graph.blocks.create(
+          BlockForm(storage=storage.storage_id, resolver=resolver_id, content=pointer)
+        )
+        await uow.graph.relations.create(
+          _persisted_id(metadata), _persisted_id(child), "content"
+        )
+    original = await ensure_archive_original(uow, writes, source, email, parsed)
+    return ArchiveApplyResult(
+      _persisted_id(email), parts is not None, _persisted_id(original)
+    )
 
 
 def _safe_error(stage: str, error: Exception) -> str:
-  if isinstance(error, (ArchiveReadError, ArchiveParseError)):
+  if isinstance(error, (ArchiveReadError, ArchiveParseError, ArchiveOriginalError)):
     return str(error)
   # Exceptions from database, storage, or email internals may contain
   # credentials or private message bytes. Report the operation and class only.
@@ -126,11 +136,10 @@ async def import_archive(
           if not registered:
             await register_archive_source()
             registered = True
-          email_id, created = await apply_archive_message(
-            parsed, archive=archive, mailbox=mailbox
-          )
-          status = "imported" if created else "existing"
-          result["block"] = email_id
+          persisted = await apply_archive_message(parsed, archive=archive, mailbox=mailbox)
+          status = "imported" if persisted.created else "existing"
+          result["block"] = persisted.email_id
+          result["original"] = persisted.original_id
         else:
           status = "parsed"
       except Exception as error:
