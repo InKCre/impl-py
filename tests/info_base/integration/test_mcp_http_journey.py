@@ -327,8 +327,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             SourceTypesModel(
               id=telegram_type,
               description="Telegram Source",
-              config_schema={},
-              collect_config_schema={},
             )
           )
           db.flush()

@@ -234,13 +234,12 @@ async def test_source_commands_use_their_own_catalog_schema_without_a_plugin(
     catalog = SourceTypesModel(
       id=f"test.{uuid.uuid4().hex}",
       description="Remote Source",
-      config_schema={},
       collect_config_schema={"properties": {"limit": {"maximum": 10}}},
       backfill_config_schema={"properties": {"limit": {"minimum": 11}}},
     )
     session.add(catalog)
     await session.flush()
-    source = SourceModel(type=catalog.id, config={})
+    source = SourceModel(type=catalog.id)
     await uow.sources.save(source)
     for handler, valid, invalid in (
       (SourceCollectJobHandler, 10, 11),

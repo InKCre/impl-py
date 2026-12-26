@@ -92,7 +92,7 @@ def test_invalid_file_attributes_do_not_hide_storage_pointer():
 
 
 async def test_transfer_url_consumes_unwrapped_pointer(monkeypatch):
-  storage = HTTPStorage(StorageModel(id=-1, type="http", name="HTTP", config={}))
+  storage = HTTPStorage(StorageModel(id=-1, type="http"))
   monkeypatch.setattr(StorageManager, "get_storage_async", AsyncMock(return_value=storage))
   pointer = "https://example.invalid/opaque?location=原件"
   block = BlockModel(
