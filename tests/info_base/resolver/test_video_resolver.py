@@ -60,8 +60,8 @@ _CONFIG_KEY = VIDEO_RESOLVER_CONFIG_KEY
 _CONFIG_SCHEMA = VIDEO_RESOLVER_CONFIG_SCHEMA
 
 
-def test_deployment_config_persists_credentials_without_exposing_validation_input(
-  monkeypatch, async_runner
+async def test_deployment_config_persists_credentials_without_exposing_validation_input(
+  monkeypatch,
 ):
   rows: dict[str, DeploymentConfigModel] = {}
 
@@ -91,33 +91,30 @@ def test_deployment_config_persists_credentials_without_exposing_validation_inpu
   monkeypatch.setattr(deployment_config, "configuration_transaction", transaction)
   monkeypatch.setattr(deployment_config, "configuration_read", transaction)
 
-  async def round_trip():
-    view = await DeploymentConfigService.replace(
-      _CONFIG_KEY,
-      _CONFIG_SCHEMA,
-      {
-        "text_model": 3,
-        "subtitle_lookup": _LOOKUP,
-      },
-    )
-    await DeploymentConfigService.patch(_CONFIG_KEY, {"text_model": 4})
-    restored = await DeploymentConfigService.get(_CONFIG_KEY)
-    assert isinstance(restored, VideoResolverConfig)
-    assert restored.text_model == 4 and restored.subtitle_lookup is not None
-    assert restored.subtitle_lookup.api_key.get_secret_value() == _LOOKUP["api_key"]
-    assert restored.subtitle_lookup.password is not None
-    assert restored.subtitle_lookup.password.get_secret_value() == _LOOKUP["password"]
-    mask = "**********"
-    assert restored.model_dump(mode="json")["subtitle_lookup"]["password"] == mask
-    assert restored.model_dump(mode="json")["subtitle_lookup"]["api_key"] == mask
-    assert rows[_CONFIG_KEY].value["subtitle_lookup"]["api_key"] == _LOOKUP["api_key"]
-    assert rows[_CONFIG_KEY].value["subtitle_lookup"]["password"] == _LOOKUP["password"]
-    for secret in (_LOOKUP["api_key"], _LOOKUP["password"]):
-      assert secret not in repr(restored)
-      assert secret not in repr(view)
-      assert secret not in repr(rows[_CONFIG_KEY])
-
-  async_runner.run(round_trip())
+  view = await DeploymentConfigService.replace(
+    _CONFIG_KEY,
+    _CONFIG_SCHEMA,
+    {
+      "text_model": 3,
+      "subtitle_lookup": _LOOKUP,
+    },
+  )
+  await DeploymentConfigService.patch(_CONFIG_KEY, {"text_model": 4})
+  restored = await DeploymentConfigService.get(_CONFIG_KEY)
+  assert isinstance(restored, VideoResolverConfig)
+  assert restored.text_model == 4 and restored.subtitle_lookup is not None
+  assert restored.subtitle_lookup.api_key.get_secret_value() == _LOOKUP["api_key"]
+  assert restored.subtitle_lookup.password is not None
+  assert restored.subtitle_lookup.password.get_secret_value() == _LOOKUP["password"]
+  mask = "**********"
+  assert restored.model_dump(mode="json")["subtitle_lookup"]["password"] == mask
+  assert restored.model_dump(mode="json")["subtitle_lookup"]["api_key"] == mask
+  assert rows[_CONFIG_KEY].value["subtitle_lookup"]["api_key"] == _LOOKUP["api_key"]
+  assert rows[_CONFIG_KEY].value["subtitle_lookup"]["password"] == _LOOKUP["password"]
+  for secret in (_LOOKUP["api_key"], _LOOKUP["password"]):
+    assert secret not in repr(restored)
+    assert secret not in repr(view)
+    assert secret not in repr(rows[_CONFIG_KEY])
 
   invalid = {"subtitle_lookup": {**_LOOKUP, "languages": None}, "text_model": 3}
   for bad_value in (invalid, {**invalid, "unexpected": _LOOKUP}):
@@ -328,18 +325,18 @@ def scene(monkeypatch):
     "Dialogue: 0,0:00:04.00,0:00:07.00,Default,,0,0,0,,Linked subtitle",
   ],
 )
-def test_linked_subtitles_before_embedded(scene, async_runner, content):
+async def test_linked_subtitles_before_embedded(scene, content):
   scene.blocks[3] = BlockModel(id=3, resolver="core.file.v1", content=content)
   scene.link(1, 3, "subtitle")
   scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(0, 2000, "Embedded"),))
-  result = async_runner.run(scene.resolver.get_faithful_text())
+  result = await scene.resolver.get_faithful_text()
   assert result.subtitle == "[00:04] Linked subtitle"
   assert not scene.asr_calls
 
 
-def test_embedded_subtitle_skips_asr_and_ocr_is_independent(scene, async_runner):
+async def test_embedded_subtitle_skips_asr_and_ocr_is_independent(scene):
   scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(5000, 6000, "Embedded"),))
-  result = async_runner.run(scene.resolver.get_faithful_text())
+  result = await scene.resolver.get_faithful_text()
   assert result == VideoFaithfulText(
     subtitle="[00:05] Embedded",
     text="[00:00] Flight plan\n[00:03] Launch window",
@@ -348,9 +345,9 @@ def test_embedded_subtitle_skips_asr_and_ocr_is_independent(scene, async_runner)
   assert scene.ocr_calls == [12] * len(scene.frames)
 
 
-def test_audio_and_ocr_use_configured_canonical_capabilities(scene, async_runner):
+async def test_audio_and_ocr_use_configured_canonical_capabilities(scene):
   scene.config = VideoResolverConfig(transcript_model=21, text_model=22)
-  result = async_runner.run(scene.resolver.get_faithful_text())
+  result = await scene.resolver.get_faithful_text()
   assert scene.asr_calls == [21, 21]
   assert scene.ocr_calls == [22] * len(scene.frames)
   assert set(scene.requirements) == {
@@ -364,16 +361,16 @@ def test_audio_and_ocr_use_configured_canonical_capabilities(scene, async_runner
   assert result.text == "[00:00] Flight plan\n[00:03] Launch window"
 
 
-def test_explicit_model_rejection_never_switches_models(scene, async_runner):
+async def test_explicit_model_rejection_never_switches_models(scene):
   scene.invalid_models = {11, 12}
-  result = async_runner.run(scene.resolver.get_faithful_text())
+  result = await scene.resolver.get_faithful_text()
   assert {model for model, _ in scene.requirements} == {11, 12}
   assert result == VideoFaithfulText()
   assert not scene.asr_calls and not scene.ocr_calls and not scene.frame_extractions
 
 
-def test_public_hash_match_preserves_provenance_and_does_not_suppress_asr(
-  scene, async_runner, monkeypatch
+async def test_public_hash_match_preserves_provenance_and_does_not_suppress_asr(
+  scene, monkeypatch
 ):
   scene.config = scene.config.model_copy(
     update={
@@ -417,39 +414,34 @@ def test_public_hash_match_preserves_provenance_and_does_not_suppress_asr(
   scene.solved = replace(scene.solved, duration_ms=10_000)
   scene.fail_asr = {b"a", b"b"}
 
-  async def verify():
-    index = await scene.resolver.get_faithful_text_channels()
-    assert scene.asr_calls == [11, 11]
-    subtitle, _ = index.channels
-    assert subtitle.source == "external_lookup" and subtitle.complete
-    assert subtitle.provenance == {
-      "provider": "opensubtitles",
-      "match_method": "moviehash",
-      "external_file_id": 9,
-      "language": "en",
-      "release": "Public edition",
-      "moviehash": "0000000000020000",
-      "subtitle_end_ms": 7000,
-      "video_duration_ms": 10_000,
-    }
-    scene.fail_asr.clear()
-    result = await scene.resolver.get_faithful_text()
-    assert result.subtitle == "[00:04] Linked subtitle" and result.transcript
-    assert scene.asr_calls == [11] * 4
-    explicit = scene.seed_child("subtitle", "Confirmed caption")
-    scene.link(1, subtitle.block_id, scene.writes[0][0])
-    index = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
-    assert index.channels[0].block_id == explicit.id
-    assert index.channels[0].source == "confirmed"
-
-  async_runner.run(verify())
+  index = await scene.resolver.get_faithful_text_channels()
+  assert scene.asr_calls == [11, 11]
+  subtitle, _ = index.channels
+  assert subtitle.source == "external_lookup" and subtitle.complete
+  assert subtitle.provenance == {
+    "provider": "opensubtitles",
+    "match_method": "moviehash",
+    "external_file_id": 9,
+    "language": "en",
+    "release": "Public edition",
+    "moviehash": "0000000000020000",
+    "subtitle_end_ms": 7000,
+    "video_duration_ms": 10_000,
+  }
+  scene.fail_asr.clear()
+  result = await scene.resolver.get_faithful_text()
+  assert result.subtitle == "[00:04] Linked subtitle" and result.transcript
+  assert scene.asr_calls == [11] * 4
+  explicit = scene.seed_child("subtitle", "Confirmed caption")
+  scene.link(1, subtitle.block_id, scene.writes[0][0])
+  index = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
+  assert index.channels[0].block_id == explicit.id
+  assert index.channels[0].source == "confirmed"
   assert paths == ["/api/v1/subtitles", "/api/v1/login", "/api/v1/download", "/clip.srt"]
   assert scene.writes[0][0].startswith("subtitle:external:v1:")
 
 
-def test_channel_and_chunk_failures_preserve_remaining_text(
-  scene, async_runner, monkeypatch
-):
+async def test_channel_and_chunk_failures_preserve_remaining_text(scene, monkeypatch):
   scene.config = scene.config.model_copy(
     update={
       "subtitle_lookup": OpenSubtitlesLookupConfig.model_validate(_LOOKUP),
@@ -477,7 +469,7 @@ def test_channel_and_chunk_failures_preserve_remaining_text(
   monkeypatch.setattr(
     video_faithful.LOGGER, "warning", lambda msg, *, extra: warnings.append(extra)
   )
-  result = async_runner.run(scene.resolver.get_faithful_text())
+  result = await scene.resolver.get_faithful_text()
   assert result.transcript == "[00:09] spoken"
   assert result.text == "[00:01] Flight plan\n[00:03] Launch window"
   assert {row["channel"] for row in warnings} == {
@@ -508,9 +500,7 @@ def test_faithful_text_is_projected_with_typed_options():
 
 
 @pytest.mark.parametrize("refresh", [False, True])
-def test_read_only_reads_latest_materialized_children(
-  scene, async_runner, monkeypatch, refresh
-):
+async def test_read_only_reads_latest_materialized_children(scene, monkeypatch, refresh):
   scene.seed_child("subtitle", "Old caption")
   scene.seed_child("subtitle", "Latest caption")
   scene.seed_child("transcript", "Stored transcript")
@@ -524,10 +514,8 @@ def test_read_only_reads_latest_materialized_children(
   monkeypatch.setattr(DeploymentConfigService, "get", forbidden)
   monkeypatch.setattr(video_faithful, "OpenSubtitlesLookupProvider", forbidden)
 
-  result = async_runner.run(
-    scene.resolver.get_faithful_text(
-      refresh=refresh, materialize_missing=False, include_transcript_with_subtitle=True
-    )
+  result = await scene.resolver.get_faithful_text(
+    refresh=refresh, materialize_missing=False, include_transcript_with_subtitle=True
   )
   assert result == VideoFaithfulText(
     subtitle="Latest caption", transcript="Stored transcript", text="Stored OCR"
@@ -544,16 +532,14 @@ def test_read_only_reads_latest_materialized_children(
     (True, False, 2),
   ],
 )
-def test_subtitled_video_asr_policy(
-  scene, async_runner, refresh, include_transcript, expected_calls
+async def test_subtitled_video_asr_policy(
+  scene, refresh, include_transcript, expected_calls
 ):
   scene.config = VideoResolverConfig(transcript_model=11)
   scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(0, 2000, "Embedded"),))
   scene.seed_child("subtitle", "[00:00] Embedded")
-  result = async_runner.run(
-    scene.resolver.get_faithful_text(
-      refresh=refresh, include_transcript_with_subtitle=include_transcript
-    )
+  result = await scene.resolver.get_faithful_text(
+    refresh=refresh, include_transcript_with_subtitle=include_transcript
   )
   assert result.subtitle == "[00:00] Embedded"
   assert len(scene.asr_calls) == expected_calls
@@ -562,9 +548,7 @@ def test_subtitled_video_asr_policy(
 
 
 @pytest.mark.parametrize("removed", [False, True])
-def test_provider_result_cannot_attach_to_stale_video(
-  scene, async_runner, monkeypatch, removed
-):
+async def test_provider_result_cannot_attach_to_stale_video(scene, monkeypatch, removed):
   version = datetime(2026, 1, 1, tzinfo=timezone.utc)
   scene.blocks[1].updated_at = version
   resolver = scene.resolver
@@ -581,13 +565,11 @@ def test_provider_result_cannot_attach_to_stale_video(
     return await transcribe(*args, **kwargs)
 
   monkeypatch.setattr(AIManager, "transcribe", change_video_during_transcription)
-  async_runner.run(resolver.get_faithful_text(refresh=True))
+  await resolver.get_faithful_text(refresh=True)
   assert scene.asr_calls and not scene.writes
 
 
-def test_refresh_appends_changed_text_and_preserves_empty_or_unchanged_roles(
-  scene, async_runner
-):
+async def test_refresh_appends_changed_text_and_preserves_empty_or_unchanged_roles(scene):
   scene.solved = replace(
     scene.solved, subtitle_cues=(SubtitleCue(0, 1000, "Changed caption"),)
   )
@@ -597,7 +579,7 @@ def test_refresh_appends_changed_text_and_preserves_empty_or_unchanged_roles(
   scene.ocr_text_override = "No text."
   resolver = scene.resolver
 
-  result = async_runner.run(resolver.get_faithful_text(refresh=True))
+  result = await resolver.get_faithful_text(refresh=True)
   assert result == VideoFaithfulText(
     subtitle="[00:00] Changed caption",
     transcript=old_transcript.content,
@@ -606,14 +588,12 @@ def test_refresh_appends_changed_text_and_preserves_empty_or_unchanged_roles(
   [(role, new)] = scene.writes
   assert role == "subtitle" and new.id != original.id
   assert scene.blocks[original.id].content == "Original caption"
-  assert async_runner.run(resolver.get_faithful_text(materialize_missing=False)) == result
-  assert async_runner.run(resolver.get_faithful_text(refresh=True)) == result
+  assert await resolver.get_faithful_text(materialize_missing=False) == result
+  assert await resolver.get_faithful_text(refresh=True) == result
   assert len(scene.writes) == 1
 
 
-def test_ocr_and_visual_sampling_share_deduplicated_keyframes(
-  scene, async_runner, monkeypatch
-):
+async def test_ocr_and_visual_sampling_share_deduplicated_keyframes(scene, monkeypatch):
   content = _make_video(colors=(12, 12, 210, 212, 12, 12))
   scene.solved = video._inspect_video(content)
   scene.config = VideoResolverConfig(text_model=12)
@@ -630,9 +610,7 @@ def test_ocr_and_visual_sampling_share_deduplicated_keyframes(
 
   monkeypatch.setattr(video_faithful, "extract_keyframes", extract)
   monkeypatch.setattr(AIManager, "ocr", ocr)
-  result = async_runner.run(
-    scene.resolver.prepare_for_interpretation(include_keyframes=True)
-  )
+  result = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
   assert result.solved == scene.solved and result.title_hint == "Briefing.mp4"
   assert [frame.timestamp_ms for frame in result.keyframes] == [0, 2000, 4000]
   assert scene.inspections == scene.frame_extractions == 1
@@ -642,27 +620,27 @@ def test_ocr_and_visual_sampling_share_deduplicated_keyframes(
   )
 
 
-def test_lexical_uses_faithful_pipeline_without_inline_child_text(scene, async_runner):
+async def test_lexical_uses_faithful_pipeline_without_inline_child_text(scene):
   scene.solved = replace(
     scene.solved, subtitle_cues=(SubtitleCue(0, 1000, "Embedded"),), subtitles=("Embedded",)
   )
   scene.blocks[2] = BlockModel(id=2, resolver="core.file.v1", content=_SRT)
   scene.link(1, 2, "subtitle")
   resolver = scene.resolver
-  lexical = async_runner.run(resolver.get_text(context="lexical", refresh=True))
+  lexical = await resolver.get_text(context="lexical", refresh=True)
   assert "video" in lexical and "width: 30" in lexical
   assert "Linked subtitle" not in lexical and "Flight plan" not in lexical
-  result = async_runner.run(resolver.get_faithful_text(materialize_missing=False))
+  result = await resolver.get_faithful_text(materialize_missing=False)
   assert result.subtitle == "[00:04] Linked subtitle"
   assert result.text == "[00:00] Flight plan\n[00:03] Launch window"
   assert result.transcript == "[00:01] spoken\n[00:09] spoken"
   assert scene.inspections == scene.frame_extractions == 1
-  assert async_runner.run(resolver.get_text(context="lexical")) == lexical
+  assert await resolver.get_text(context="lexical") == lexical
   assert len(scene.writes) == 3
 
 
-def test_read_only_hydrates_storage_backed_text_child_without_reading_video(
-  scene, async_runner, monkeypatch
+async def test_read_only_hydrates_storage_backed_text_child_without_reading_video(
+  scene, monkeypatch
 ):
   stored = scene.seed_child("subtitle", "blob-pointer", storage=-4)
   hydrated = []
@@ -674,20 +652,20 @@ def test_read_only_hydrates_storage_backed_text_child_without_reading_video(
     return "Stored subtitle from blob"
 
   monkeypatch.setattr(BlockModel, "get_hydrated_content", hydrate)
-  result = async_runner.run(scene.resolver.get_faithful_text(materialize_missing=False))
+  result = await scene.resolver.get_faithful_text(materialize_missing=False)
   assert result == VideoFaithfulText(subtitle="Stored subtitle from blob")
   assert hydrated == [stored.id]
   assert not scene.inspections and not scene.writes
 
 
-def test_direct_subtitle_file_edge_is_parsed_and_materialized(scene, async_runner):
+async def test_direct_subtitle_file_edge_is_parsed_and_materialized(scene):
   scene.blocks[2] = BlockModel(id=2, resolver="core.file.v1", content=_SRT)
   scene.link(1, 2, "subtitle")
-  result = async_runner.run(scene.resolver.get_faithful_text())
+  result = await scene.resolver.get_faithful_text()
   assert result.subtitle == "[00:04] Linked subtitle"
   content, child = scene.writes[0]
   assert content == 'subtitle:linked:v1:{"source_block_id":2}'
-  view = async_runner.run(scene.resolver.get_faithful_text_channels())
+  view = await scene.resolver.get_faithful_text_channels()
   assert view.channels[0].source == "linked_subtitle"
   assert view.channels[0].block_id == child.id
   assert view.channels[0].provenance == {"source_block_id": 2}
@@ -701,45 +679,38 @@ def test_direct_subtitle_file_edge_is_parsed_and_materialized(scene, async_runne
     content=_SRT.replace("Linked subtitle", "New source"),
   )
   scene.link(1, new_id, "subtitle")
-  new = async_runner.run(scene.resolver.get_faithful_text_channels()).channels[0]
+  new = (await scene.resolver.get_faithful_text_channels()).channels[0]
   assert new.block_id != child.id and new.provenance == {"source_block_id": new_id}
   assert sum(role.startswith("subtitle:") for role, _ in scene.writes) == 2
 
 
-def test_projected_channels_use_persisted_identity(scene, async_runner):
+async def test_projected_channels_use_persisted_identity(scene):
   source = "  hello world\n[00:00:01.000] second line\n"
   child = scene.seed_child("subtitle", source)
   scene.config = VideoResolverConfig(text_model=12)
   scene.ocr_text_override = "OCR"
 
-  async def verify():
-    index = await scene.resolver.get_faithful_text_channels()
-    subtitle, ocr = index.channels
-    assert subtitle.model_dump(exclude_none=True) == {
-      "role": "subtitle",
-      "block_id": child.id,
-      "total_chars": len(source),
-      "source": "confirmed",
-      "complete": True,
-    }
-    assert ocr.model_dump(exclude_none=True) == {
-      "role": "text",
-      "block_id": scene.writes[0][1].id,
-      "total_chars": len("[00:00] OCR"),
-      "source": "ocr",
-      "complete": True,
-    }
-    assert index == await scene.resolver.get_faithful_text_channels(
-      materialize_missing=False
-    )
-
-  async_runner.run(verify())
+  index = await scene.resolver.get_faithful_text_channels()
+  subtitle, ocr = index.channels
+  assert subtitle.model_dump(exclude_none=True) == {
+    "role": "subtitle",
+    "block_id": child.id,
+    "total_chars": len(source),
+    "source": "confirmed",
+    "complete": True,
+  }
+  assert ocr.model_dump(exclude_none=True) == {
+    "role": "text",
+    "block_id": scene.writes[0][1].id,
+    "total_chars": len("[00:00] OCR"),
+    "source": "ocr",
+    "complete": True,
+  }
+  assert index == await scene.resolver.get_faithful_text_channels(materialize_missing=False)
 
 
 @pytest.mark.parametrize("direct", [True, False])
-def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(
-  scene, async_runner, direct
-):
+async def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(scene, direct):
   scene.blocks[1].content = "storage pointer"
   scene.blocks[2] = BlockModel(
     id=2, resolver="core.text.v1", content='{"title":"Wrong title"}'
@@ -748,84 +719,79 @@ def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(
   scene.link(2, 1, "attachment")
   scene.link(1 if direct else 2, 3, "Captions.srt")
 
-  prepared = async_runner.run(scene.resolver.prepare_for_interpretation())
+  prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint is None and prepared.faithful_text.subtitle is None
   assert prepared.faithful_text.transcript
 
 
-def test_file_metadata_filename_precedes_explicit_title(scene, async_runner):
+async def test_file_metadata_filename_precedes_explicit_title(scene):
   scene.blocks[1].storage = 10
   scene.blocks[1].content = FileMetadata(filename="Owned name.mp4").wrap("storage pointer")
   title = scene.seed_child("FILE NAME", "Other title")
-  prepared = async_runner.run(scene.resolver.prepare_for_interpretation())
+  prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint == "Owned name.mp4"
   scene.blocks[1].content = "storage pointer"
   for _ in range(21):
     scene.link(1, title.id, "attachment")
-  prepared = async_runner.run(scene.resolver.prepare_for_interpretation())
+  prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint == "Other title"
 
 
-def test_partial_channels_retry_and_keep_complete_precedence(scene, async_runner):
+async def test_partial_channels_retry_and_keep_complete_precedence(scene):
   scene.fail_asr = {b"a"}
   scene.fail_ocr = {b"\x00"}
 
-  async def verify():
-    initial = await scene.resolver.get_faithful_text_channels()
-    transcript, ocr = initial.channels
-    assert (transcript.source, ocr.source) == ("asr", "ocr")
-    assert not transcript.complete and not ocr.complete
-    assert transcript.coverage == VideoChannelCoverage(
-      completed_units=1, failed_units=1, total_units=2
-    )
-    assert ocr.coverage == VideoChannelCoverage(
-      completed_units=10, failed_units=1, total_units=11
-    )
-    assert [role for role, _ in scene.writes] == [
-      'transcript:partial:v1:{"completed_units":1,"failed_units":1,"total_units":2}',
-      'text:partial:v1:{"completed_units":10,"failed_units":1,"total_units":11}',
-    ]
-    assert (
-      await scene.resolver.get_faithful_text_channels(materialize_missing=False) == initial
-    )
-    assert len(scene.asr_calls) == 2 and len(scene.ocr_calls) == 11
-    assert await scene.resolver.get_faithful_text_channels() == initial
-    assert len(scene.asr_calls) == 4 and len(scene.ocr_calls) == 22
-    assert len(scene.writes) == 2
+  initial = await scene.resolver.get_faithful_text_channels()
+  transcript, ocr = initial.channels
+  assert (transcript.source, ocr.source) == ("asr", "ocr")
+  assert not transcript.complete and not ocr.complete
+  assert transcript.coverage == VideoChannelCoverage(
+    completed_units=1, failed_units=1, total_units=2
+  )
+  assert ocr.coverage == VideoChannelCoverage(
+    completed_units=10, failed_units=1, total_units=11
+  )
+  assert [role for role, _ in scene.writes] == [
+    'transcript:partial:v1:{"completed_units":1,"failed_units":1,"total_units":2}',
+    'text:partial:v1:{"completed_units":10,"failed_units":1,"total_units":11}',
+  ]
+  assert (
+    await scene.resolver.get_faithful_text_channels(materialize_missing=False) == initial
+  )
+  assert len(scene.asr_calls) == 2 and len(scene.ocr_calls) == 11
+  assert await scene.resolver.get_faithful_text_channels() == initial
+  assert len(scene.asr_calls) == 4 and len(scene.ocr_calls) == 22
+  assert len(scene.writes) == 2
 
-    scene.fail_asr.add(b"b")
-    scene.ocr_text_override = "NO VISIBLE TEXT"
-    assert await scene.resolver.get_faithful_text_channels() == initial
-    assert len(scene.writes) == 2
+  scene.fail_asr.add(b"b")
+  scene.ocr_text_override = "NO VISIBLE TEXT"
+  assert await scene.resolver.get_faithful_text_channels() == initial
+  assert len(scene.writes) == 2
 
-    scene.ocr_text_override = None
-    scene.fail_ocr.add(b"\x02")  # This changes coverage while leaving OCR text intact.
-    changed = (await scene.resolver.get_faithful_text_channels()).channels[1]
-    assert changed.block_id != ocr.block_id and changed.total_chars == ocr.total_chars
-    assert changed.coverage == VideoChannelCoverage(
-      completed_units=9, failed_units=2, total_units=11
-    )
-    scene.fail_ocr.remove(b"\x02")
-    repeated = (await scene.resolver.get_faithful_text_channels()).channels[1]
-    assert repeated.block_id != changed.block_id and repeated.coverage == ocr.coverage
+  scene.ocr_text_override = None
+  scene.fail_ocr.add(b"\x02")  # This changes coverage while leaving OCR text intact.
+  changed = (await scene.resolver.get_faithful_text_channels()).channels[1]
+  assert changed.block_id != ocr.block_id and changed.total_chars == ocr.total_chars
+  assert changed.coverage == VideoChannelCoverage(
+    completed_units=9, failed_units=2, total_units=11
+  )
+  scene.fail_ocr.remove(b"\x02")
+  repeated = (await scene.resolver.get_faithful_text_channels()).channels[1]
+  assert repeated.block_id != changed.block_id and repeated.coverage == ocr.coverage
 
-    scene.fail_asr.clear()
-    scene.fail_ocr.clear()
-    complete = await scene.resolver.get_faithful_text_channels()
-    assert all(
-      channel.complete and channel.coverage is None for channel in complete.channels
-    )
-    assert [role for role, _ in scene.writes[-2:]] == ["transcript", "text"]
-    for role, _ in scene.writes[:2]:
-      scene.seed_child(role, "Newer partial")
-    assert (
-      await scene.resolver.get_faithful_text_channels(materialize_missing=False) == complete
-    )
-
-  async_runner.run(verify())
+  scene.fail_asr.clear()
+  scene.fail_ocr.clear()
+  complete = await scene.resolver.get_faithful_text_channels()
+  assert all(channel.complete and channel.coverage is None for channel in complete.channels)
+  assert [role for role, _ in scene.writes[-2:]] == ["transcript", "text"]
+  for role, _ in scene.writes[:2]:
+    scene.seed_child(role, "Newer partial")
+  assert (
+    await scene.resolver.get_faithful_text_channels(materialize_missing=False) == complete
+  )
 
 
-def test_linked_subtitle_invalidation_on_update_and_unlink(scene, async_runner):
+async def test_linked_subtitle_invalidation_on_update_and_unlink(scene):
   scene.config = VideoResolverConfig()
   t1 = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
   t2 = t1 + timedelta(minutes=5)
@@ -833,38 +799,35 @@ def test_linked_subtitle_invalidation_on_update_and_unlink(scene, async_runner):
   scene.blocks[20] = srt_block
   scene.link(1, 20, "subtitle")
 
-  async def verify():
-    first = await scene.resolver.get_faithful_text_channels()
-    assert len(first.channels) == 1
-    assert first.channels[0].source == "linked_subtitle"
-    assert first.channels[0].provenance == {
-      "source_block_id": 20,
-      "source_updated_at": t1.isoformat(),
-    }
+  first = await scene.resolver.get_faithful_text_channels()
+  assert len(first.channels) == 1
+  assert first.channels[0].source == "linked_subtitle"
+  assert first.channels[0].provenance == {
+    "source_block_id": 20,
+    "source_updated_at": t1.isoformat(),
+  }
 
-    # Updating the linked subtitle file invalidates the old normalization.
-    scene.blocks[20] = BlockModel(
-      id=20,
-      resolver="core.file.v1",
-      content="1\n00:00:01,000 --> 00:00:02,000\nUpdated caption\n",
-      updated_at=t2,
-    )
-    updated = await scene.resolver.get_faithful_text()
-    assert updated.subtitle == "[00:01] Updated caption"
+  # Updating the linked subtitle file invalidates the old normalization.
+  scene.blocks[20] = BlockModel(
+    id=20,
+    resolver="core.file.v1",
+    content="1\n00:00:01,000 --> 00:00:02,000\nUpdated caption\n",
+    updated_at=t2,
+  )
+  updated = await scene.resolver.get_faithful_text()
+  assert updated.subtitle == "[00:01] Updated caption"
 
-    # Removing the explicit subtitle link invalidates normalized linked children.
-    scene.relations = [
-      edge
-      for edge in scene.relations
-      if not (edge.to_block_id == 20 and edge.content == "subtitle")
-    ]
-    unlinked = await scene.resolver.get_faithful_text(materialize_missing=False)
-    assert unlinked.subtitle is None
-
-  async_runner.run(verify())
+  # Removing the explicit subtitle link invalidates normalized linked children.
+  scene.relations = [
+    edge
+    for edge in scene.relations
+    if not (edge.to_block_id == 20 and edge.content == "subtitle")
+  ]
+  unlinked = await scene.resolver.get_faithful_text(materialize_missing=False)
+  assert unlinked.subtitle is None
 
 
-def test_malformed_relation_and_blank_child_never_shadow_valid_channel(scene, async_runner):
+async def test_malformed_relation_and_blank_child_never_shadow_valid_channel(scene):
   scene.config = VideoResolverConfig()
   scene.seed_child(
     'subtitle:external:v1:{"external_file_id":7,"match_method":"moviehash","provider":"opensubtitles"}',
@@ -873,28 +836,22 @@ def test_malformed_relation_and_blank_child_never_shadow_valid_channel(scene, as
   scene.seed_child("subtitle", "   ")
   scene.seed_child("subtitle:external:v1:not-json", "[00:02] Corrupted")
 
-  async def verify():
-    channels = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
-    assert len(channels.channels) == 1
-    assert channels.channels[0].source == "external_lookup"
-    assert (await scene.resolver.get_faithful_text(materialize_missing=False)).subtitle == (
-      "[00:01] External cue"
-    )
-
-  async_runner.run(verify())
+  channels = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
+  assert len(channels.channels) == 1
+  assert channels.channels[0].source == "external_lookup"
+  assert (await scene.resolver.get_faithful_text(materialize_missing=False)).subtitle == (
+    "[00:01] External cue"
+  )
 
 
-def test_generic_file_label_is_not_used_as_title_hint(scene, async_runner):
+async def test_generic_file_label_is_not_used_as_title_hint(scene):
   scene.blocks[1] = BlockModel(id=1, resolver="core.video.v1", content="opaque", storage=1)
   scene.blocks[30] = BlockModel(id=30, resolver="core.file.v1", content="opaque", storage=1)
   scene.blocks[31] = BlockModel(id=31, resolver="core.text.v1", content="Sintel")
   scene.link(1, 31, "title")
   scene.link(1, 30, "title")
 
-  async def verify():
-    assert await scene.resolver._title_hint() == "Sintel"
-
-  async_runner.run(verify())
+  assert await scene.resolver._title_hint() == "Sintel"
 
 
 @pytest.mark.parametrize(
@@ -907,8 +864,8 @@ def test_generic_file_label_is_not_used_as_title_hint(scene, async_runner):
     (20, (RuntimeError("boom"), RuntimeError("boom")), "failed"),
   ],
 )
-def test_prepare_for_interpretation_reports_sampling_and_ocr_status(  # noqa: PLR0913
-  scene, async_runner, monkeypatch, text_model, ocr_outputs, expected_status
+async def test_prepare_for_interpretation_reports_sampling_and_ocr_status(
+  scene, monkeypatch, text_model, ocr_outputs, expected_status
 ):
   scene.config = VideoResolverConfig(text_model=text_model)
   scene.frames = tuple(
@@ -925,21 +882,18 @@ def test_prepare_for_interpretation_reports_sampling_and_ocr_status(  # noqa: PL
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(fake_ocr))
 
-  async def verify():
-    prepared = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
-    assert prepared.sampled_keyframe_count == 8
-    assert len(prepared.keyframes) == 6
-    assert prepared.ocr_status == expected_status
-    if expected_status == "extracted":
-      reused = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
-      assert reused.sampled_keyframe_count == 8
-      assert reused.ocr_status == "reused"
-
-  async_runner.run(verify())
+  prepared = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
+  assert prepared.sampled_keyframe_count == 8
+  assert len(prepared.keyframes) == 6
+  assert prepared.ocr_status == expected_status
+  if expected_status == "extracted":
+    reused = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
+    assert reused.sampled_keyframe_count == 8
+    assert reused.ocr_status == "reused"
 
 
-def test_prepare_reports_failed_ocr_status_when_inspection_or_keyframes_fail(
-  scene, async_runner, monkeypatch
+async def test_prepare_reports_failed_ocr_status_when_inspection_or_keyframes_fail(
+  scene, monkeypatch
 ):
   scene.config = VideoResolverConfig(text_model=20)
   scene.seed_child("subtitle", "[00:01] Fallback subtitle")
@@ -948,9 +902,7 @@ def test_prepare_reports_failed_ocr_status_when_inspection_or_keyframes_fail(
     return None
 
   monkeypatch.setattr(video_faithful, "keyframes", fail_keyframes)
-  prepared_kf_fail = async_runner.run(
-    scene.resolver.prepare_for_interpretation(include_keyframes=True)
-  )
+  prepared_kf_fail = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
   assert prepared_kf_fail.sampled_keyframe_count == 0
   assert prepared_kf_fail.ocr_status == "failed"
 
@@ -958,8 +910,8 @@ def test_prepare_reports_failed_ocr_status_when_inspection_or_keyframes_fail(
     raise RuntimeError("storage unavailable")
 
   monkeypatch.setattr(scene.resolver, "get_solved_content", fail_solve)
-  prepared_solve_fail = async_runner.run(
-    scene.resolver.prepare_for_interpretation(include_keyframes=True)
+  prepared_solve_fail = await scene.resolver.prepare_for_interpretation(
+    include_keyframes=True
   )
   assert prepared_solve_fail.sampled_keyframe_count == 0
   assert prepared_solve_fail.ocr_status == "failed"

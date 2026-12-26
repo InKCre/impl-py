@@ -122,16 +122,12 @@ def test_config_resource_replace_patch_read_and_explicit_failures(client):
       db.commit()
 
 
-def test_database_owned_timestamps_ignore_no_op_and_observe_row_changes(
-  async_runner,
-):
+async def test_database_owned_timestamps_ignore_no_op_and_observe_row_changes():
   key = f"tests.i0.{uuid.uuid4().hex}"
   block_ids: list[int] = []
 
   try:
-    config = async_runner.run(
-      DeploymentConfigService.replace(key, SCHEMA_ID, {"name": "first"})
-    )
+    config = await DeploymentConfigService.replace(key, SCHEMA_ID, {"name": "first"})
     with TestSession() as db:
       first = BlockModel(resolver="core.text.v1", content="first")
       second = BlockModel(resolver="core.text.v1", content="second")
@@ -173,15 +169,13 @@ def test_database_owned_timestamps_ignore_no_op_and_observe_row_changes(
       )
       db.commit()
 
-    assert (
-      async_runner.run(DeploymentConfigService.read(key)).updated_at == config.updated_at
-    )  # type: ignore[union-attr]
+    assert (await DeploymentConfigService.read(key)).updated_at == config.updated_at  # type: ignore[union-attr]
     with TestSession() as db:
       assert db.get(BlockModel, block_ids[0]).updated_at == block_updated_at  # type: ignore[union-attr]
       assert db.get(RelationModel, relation_id).updated_at == relation_updated_at  # type: ignore[union-attr]
 
     time.sleep(0.02)
-    patched = async_runner.run(DeploymentConfigService.patch(key, {"name": "second"}))
+    patched = await DeploymentConfigService.patch(key, {"name": "second"})
     with TestSession() as db:
       _execute(
         db,

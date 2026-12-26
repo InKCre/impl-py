@@ -1,4 +1,3 @@
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -53,7 +52,7 @@ def test_path_tie_can_appear_after_attenuation():
     ("XX000", "failed"),
   ],
 )
-def test_feature_projection_errors_use_public_codes_and_messages(
+async def test_feature_projection_errors_use_public_codes_and_messages(
   feature_name, sqlstate, code, monkeypatch
 ):
   class DatabaseError(RuntimeError):
@@ -68,8 +67,8 @@ def test_feature_projection_errors_use_public_codes_and_messages(
     raise ProgrammingError("secret SELECT", {}, cause)
 
   monkeypatch.setattr(feature, f"_{feature_name}", lookup)
-  result = asyncio.run(
-    feature.retrieve_features(FeatureQuery(query=" needle ", features=(feature_name,)))
+  result = await feature.retrieve_features(
+    FeatureQuery(query=" needle ", features=(feature_name,))
   )
   assert result.status == "failed" and not result.empty_lexical
   assert result.errors is not None
@@ -92,18 +91,18 @@ def test_feature_projection_errors_use_public_codes_and_messages(
     {"weights": [{"relation": "relation:20", "weight": 0.2}], "stop": False},
   ],
 )
-def test_invalid_decision_falls_back(output, monkeypatch):
+async def test_invalid_decision_falls_back(output, monkeypatch):
   calls = _configure_model(monkeypatch, output)
-  result, strategy = asyncio.run(_run_model())
+  result, strategy = await _run_model()
   assert calls == ["block:1", "block:2"]
   assert strategy.decision == "rules_fallback"
   assert strategy.deterministic
   assert [item.score for item in result.items] == [0.5, 0.25]
 
 
-def test_model_runs_for_every_expanded_node(monkeypatch):
+async def test_model_runs_for_every_expanded_node(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": False})
-  result, strategy = asyncio.run(_run_model())
+  result, strategy = await _run_model()
   assert calls == ["block:1", "block:2"]
   assert not strategy.deterministic
   assert strategy.decision == "model"
@@ -111,7 +110,7 @@ def test_model_runs_for_every_expanded_node(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["read", "missing", "label", "dispatch"])
-def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failure):
+async def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failure):
   calls = _configure_model(
     monkeypatch,
     {"weights": [{"relation": "relation:21", "weight": 0.5}], "stop": False},
@@ -145,7 +144,7 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
   monkeypatch.setattr(semantic, "get_entity_records", records)
   monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", dispatch)
-  result, strategy = asyncio.run(_run_model())
+  result, strategy = await _run_model()
   assert calls == ["block:2"]
   assert strategy.decision == "rules_fallback"
   assert strategy.deterministic is False
@@ -155,16 +154,18 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
   ]
 
 
-def test_model_stop_and_determinism(monkeypatch):
+async def test_model_stop_and_determinism(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": True})
-  result, strategy = asyncio.run(_run_model())
+  result, strategy = await _run_model()
   assert calls == ["block:1"]
   assert result.status == "not_found"
   assert strategy.decision == "model"
   assert not strategy.deterministic
 
 
-def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkeypatch):
+async def test_successful_model_does_not_remove_unlisted_edges_from_denominator(
+  monkeypatch,
+):
   requests = []
   calls = _configure_model(
     monkeypatch,
@@ -178,7 +179,7 @@ def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkey
     ], False
 
   monkeypatch.setattr(graph, "_edges", fanout)
-  result, strategy = asyncio.run(_run_model(depth=1))
+  result, strategy = await _run_model(depth=1)
   assert calls == ["block:1"]
   assert [row["relation"] for row in requests[0]["candidates"]] == [
     f"relation:{identity}" for identity in range(20, 36)
@@ -191,14 +192,14 @@ def test_successful_model_does_not_remove_unlisted_edges_from_denominator(monkey
   assert scores["block:18"] == 0.5 / 17
 
 
-def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
+async def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
   calls = _configure_model(monkeypatch, {"weights": [], "stop": False})
 
   async def no_edges(nodes, step, limit, disabled_contents):
     return [(node, []) for node in nodes], False
 
   monkeypatch.setattr(graph, "_edges", no_edges)
-  result, strategy = asyncio.run(_run_model())
+  result, strategy = await _run_model()
   assert strategy.decision == "model"
   assert strategy.deterministic is True
   assert calls == []
@@ -206,7 +207,7 @@ def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
 
 @pytest.mark.parametrize("config_fails", [True, False])
 @pytest.mark.parametrize("has_edges", [True, False])
-def test_unavailable_model_uses_rules_even_at_zero_calls(
+async def test_unavailable_model_uses_rules_even_at_zero_calls(
   config_fails, has_edges, monkeypatch
 ):
   async def config(key):
@@ -220,7 +221,7 @@ def test_unavailable_model_uses_rules_even_at_zero_calls(
 
   monkeypatch.setattr(DeploymentConfigService, "get", config)
   monkeypatch.setattr(graph, "_edges", edges)
-  result, strategy = asyncio.run(_run_model(depth=1))
+  result, strategy = await _run_model(depth=1)
   assert strategy.decision == "rules_fallback"
   assert strategy.deterministic is True
   assert [item.score for item in result.items] == ([0.5] if has_edges else [])

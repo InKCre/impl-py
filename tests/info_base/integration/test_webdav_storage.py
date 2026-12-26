@@ -31,70 +31,66 @@ def _storage_for(server: BaseTestServer) -> WebDAVStorage:
   return storage
 
 
-def test_webdav_stale_update_preserves_newer_bytes(async_runner):
-  async def run():
-    pointer = str(uuid4())
-    content = b"original"
-    stale_put_ready = asyncio.Event()
-    release_stale_put = asyncio.Event()
-    stale = b"stale update"
-    winner = b"\x00newer update\xff"
+async def test_webdav_stale_update_preserves_newer_bytes():
 
-    async def object_request(request: web.Request) -> web.Response:
-      nonlocal content
-      if request.method in {"GET", "HEAD"}:
-        return web.Response(
-          body=content, headers={"ETag": f'"{sha256(content).hexdigest()}"'}
+  pointer = str(uuid4())
+  content = b"original"
+  stale_put_ready = asyncio.Event()
+  release_stale_put = asyncio.Event()
+  stale = b"stale update"
+  winner = b"\x00newer update\xff"
+
+  async def object_request(request: web.Request) -> web.Response:
+    nonlocal content
+    if request.method in {"GET", "HEAD"}:
+      return web.Response(
+        body=content, headers={"ETag": f'"{sha256(content).hexdigest()}"'}
+      )
+    candidate = await request.read()
+    if candidate == stale:
+      stale_put_ready.set()
+      await release_stale_put.wait()
+    condition = request.headers["If-Match"]
+    if condition not in {"*", f'"{sha256(content).hexdigest()}"'}:
+      return web.Response(status=412)
+    content = candidate
+    return web.Response(status=204)
+
+  app = web.Application()
+  for method in ("GET", "HEAD", "PUT"):
+    app.router.add_route(method, f"/dav/{pointer}", object_request)
+  async with (
+    TestServer(app, host="127.0.0.1") as server,
+    AsyncSession() as stale_session,
+    AsyncSession() as winner_session,
+  ):
+    storage = _storage_for(server)
+    repository = StorageRepository(stale_session)
+    async with asyncio.TaskGroup() as tasks:
+      stale_update = tasks.create_task(storage.update_content(pointer, stale, repository))
+      await asyncio.wait_for(stale_put_ready.wait(), timeout=5)
+      try:
+        assert await _storage_for(server).update_content(
+          pointer, winner, StorageRepository(winner_session)
         )
-      candidate = await request.read()
-      if candidate == stale:
-        stale_put_ready.set()
-        await release_stale_put.wait()
-      condition = request.headers["If-Match"]
-      if condition not in {"*", f'"{sha256(content).hexdigest()}"'}:
-        return web.Response(status=412)
-      content = candidate
-      return web.Response(status=204)
-
-    app = web.Application()
-    for method in ("GET", "HEAD", "PUT"):
-      app.router.add_route(method, f"/dav/{pointer}", object_request)
-    async with (
-      TestServer(app, host="127.0.0.1") as server,
-      AsyncSession() as stale_session,
-      AsyncSession() as winner_session,
-    ):
-      storage = _storage_for(server)
-      repository = StorageRepository(stale_session)
-      async with asyncio.TaskGroup() as tasks:
-        stale_update = tasks.create_task(storage.update_content(pointer, stale, repository))
-        await asyncio.wait_for(stale_put_ready.wait(), timeout=5)
-        try:
-          assert await _storage_for(server).update_content(
-            pointer, winner, StorageRepository(winner_session)
-          )
-        finally:
-          release_stale_put.set()
-      assert stale_update.result() is False
-      assert await storage.read_content(pointer, repository) == winner
-
-  async_runner.run(run())
+      finally:
+        release_stale_put.set()
+    assert stale_update.result() is False
+    assert await storage.read_content(pointer, repository) == winner
 
 
 @pytest.mark.parametrize("etag", [None, 'W/"weak"', "*", '"first", "second"'])
-def test_webdav_update_requires_a_single_strong_etag(async_runner, etag):
-  async def run():
-    pointer = str(uuid4())
+async def test_webdav_update_requires_a_single_strong_etag(etag):
 
-    async def head(_request: web.Request) -> web.Response:
-      return web.Response(headers={} if etag is None else {"ETag": etag})
+  pointer = str(uuid4())
 
-    app = web.Application()
-    app.router.add_head(f"/dav/{pointer}", head)
-    async with TestServer(app, host="127.0.0.1") as server, AsyncSession() as session:
-      with pytest.raises(OSError, match="strong ETag"):
-        await _storage_for(server).update_content(
-          pointer, b"update", StorageRepository(session)
-        )
+  async def head(_request: web.Request) -> web.Response:
+    return web.Response(headers={} if etag is None else {"ETag": etag})
 
-  async_runner.run(run())
+  app = web.Application()
+  app.router.add_head(f"/dav/{pointer}", head)
+  async with TestServer(app, host="127.0.0.1") as server, AsyncSession() as session:
+    with pytest.raises(OSError, match="strong ETag"):
+      await _storage_for(server).update_content(
+        pointer, b"update", StorageRepository(session)
+      )

@@ -97,93 +97,85 @@ def _storage(config: StorageConfig) -> SFTPStorage:
 
 
 @pytest.mark.parametrize("use_key", [False, True], ids=["password", "encrypted-key"])
-def test_sftp_storage_round_trip(tmp_path, async_runner, use_key):
-  async def run():
-    async with _serve_sftp(tmp_path, use_key=use_key) as config:
-      writer = _storage(config)
-      reader = _storage(config)
-      contents = b"\x00\xffcontent\r\n"
-      pointer = await writer.write_content(contents, None)
-      assert await reader.get_raw_content(pointer) == contents
+async def test_sftp_storage_round_trip(tmp_path, use_key):
 
-      replacement = b"\x00updated\xfe"
-      assert await writer.update_content(pointer, replacement, None)
-      assert await reader.get_raw_content(pointer) == replacement
+  async with _serve_sftp(tmp_path, use_key=use_key) as config:
+    writer = _storage(config)
+    reader = _storage(config)
+    contents = b"\x00\xffcontent\r\n"
+    pointer = await writer.write_content(contents, None)
+    assert await reader.get_raw_content(pointer) == contents
 
-      assert await writer.delete_content(pointer, None)
-      assert await writer.delete_content(pointer, None)
-      with pytest.raises(LookupError):
-        await reader.get_raw_content(pointer)
+    replacement = b"\x00updated\xfe"
+    assert await writer.update_content(pointer, replacement, None)
+    assert await reader.get_raw_content(pointer) == replacement
 
-  async_runner.run(run())
+    assert await writer.delete_content(pointer, None)
+    assert await writer.delete_content(pointer, None)
+    with pytest.raises(LookupError):
+      await reader.get_raw_content(pointer)
 
 
-def test_sftp_update_does_not_restore_deleted_object(tmp_path, async_runner):
-  async def run():
-    reached_replace = asyncio.Event()
-    resume_replace = asyncio.Event()
+async def test_sftp_update_does_not_restore_deleted_object(tmp_path):
 
-    async def pause_before_replace() -> None:
-      reached_replace.set()
-      await resume_replace.wait()
+  reached_replace = asyncio.Event()
+  resume_replace = asyncio.Event()
 
-    async with _serve_sftp(tmp_path, before_replace=pause_before_replace) as config:
-      writer = _storage(config)
-      remover = _storage(config)
-      pointer = await writer.write_content(b"before", None)
-      async with asyncio.TaskGroup() as tasks:
-        update = tasks.create_task(writer.update_content(pointer, b"after", None))
-        try:
-          await asyncio.wait_for(reached_replace.wait(), timeout=5)
-          assert await remover.delete_content(pointer, None)
-        finally:
-          resume_replace.set()
+  async def pause_before_replace() -> None:
+    reached_replace.set()
+    await resume_replace.wait()
 
-      assert update.result() is False
-      with pytest.raises(LookupError):
-        await remover.get_raw_content(pointer)
+  async with _serve_sftp(tmp_path, before_replace=pause_before_replace) as config:
+    writer = _storage(config)
+    remover = _storage(config)
+    pointer = await writer.write_content(b"before", None)
+    async with asyncio.TaskGroup() as tasks:
+      update = tasks.create_task(writer.update_content(pointer, b"after", None))
+      try:
+        await asyncio.wait_for(reached_replace.wait(), timeout=5)
+        assert await remover.delete_content(pointer, None)
+      finally:
+        resume_replace.set()
 
-  async_runner.run(run())
+    assert update.result() is False
+    with pytest.raises(LookupError):
+      await remover.get_raw_content(pointer)
 
 
-def test_sftp_rejects_untrusted_server_key(tmp_path, async_runner):
-  async def run():
-    async with _serve_sftp(tmp_path) as config:
-      wrong_key = asyncssh.generate_private_key("ssh-ed25519")
-      public_key = wrong_key.export_public_key().decode("ascii").strip()
-      wrong_known_hosts = f"[{config['host']}]:{config['port']} {public_key}\n"
-      storage = _storage({**config, "known_hosts": wrong_known_hosts})
-      with pytest.raises(asyncssh.HostKeyNotVerifiable):
-        await storage.write_content(b"untrusted", None)
-      assert list((tmp_path / "objects").iterdir()) == []
+async def test_sftp_rejects_untrusted_server_key(tmp_path):
 
-  async_runner.run(run())
+  async with _serve_sftp(tmp_path) as config:
+    wrong_key = asyncssh.generate_private_key("ssh-ed25519")
+    public_key = wrong_key.export_public_key().decode("ascii").strip()
+    wrong_known_hosts = f"[{config['host']}]:{config['port']} {public_key}\n"
+    storage = _storage({**config, "known_hosts": wrong_known_hosts})
+    with pytest.raises(asyncssh.HostKeyNotVerifiable):
+      await storage.write_content(b"untrusted", None)
+    assert list((tmp_path / "objects").iterdir()) == []
 
 
-def test_sftp_request_deadline_also_bounds_shutdown(tmp_path, async_runner):
-  async def run():
-    resume_replace = asyncio.Event()
-    reached_replace = asyncio.Event()
+async def test_sftp_request_deadline_also_bounds_shutdown(tmp_path):
 
-    async def pause_before_replace() -> None:
-      reached_replace.set()
-      await resume_replace.wait()
+  resume_replace = asyncio.Event()
+  reached_replace = asyncio.Event()
 
-    async with _serve_sftp(tmp_path, before_replace=pause_before_replace) as config:
-      writer = _storage({**config, "timeout": 1})
-      pointer = await writer.write_content(b"before", None)
-      async with asyncio.TaskGroup() as tasks:
+  async def pause_before_replace() -> None:
+    reached_replace.set()
+    await resume_replace.wait()
 
-        async def expect_timeout() -> None:
-          with pytest.raises(TimeoutError):
-            await writer.update_content(pointer, b"after", None)
+  async with _serve_sftp(tmp_path, before_replace=pause_before_replace) as config:
+    writer = _storage({**config, "timeout": 1})
+    pointer = await writer.write_content(b"before", None)
+    async with asyncio.TaskGroup() as tasks:
 
-        update = tasks.create_task(expect_timeout())
-        try:
-          await asyncio.wait_for(reached_replace.wait(), timeout=3)
-          completed, _ = await asyncio.wait({update}, timeout=3)
-          assert update in completed
-        finally:
-          resume_replace.set()
+      async def expect_timeout() -> None:
+        with pytest.raises(TimeoutError):
+          await writer.update_content(pointer, b"after", None)
 
-  async_runner.run(run())
+      update = tasks.create_task(expect_timeout())
+      try:
+        await asyncio.wait_for(reached_replace.wait(), timeout=3)
+        completed, _ = await asyncio.wait({update}, timeout=3)
+        assert update in completed
+      finally:
+        resume_replace.set()

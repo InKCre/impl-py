@@ -505,45 +505,40 @@ def _assert_ingested_graph(run: CorpusRun) -> None:
 
 
 @pytest.mark.database
-def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall(
-  async_runner,
-):
+async def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall():
   manifest = load_manifest()
   verify_document_digests(manifest)
 
-  async def journey() -> None:
-    run = await _ingest_corpus(manifest)
-    try:
-      _assert_ingested_graph(run)
-      target = await asyncio.to_thread(
-        _ingest_text_memo,
-        "部署演练记录了星间链路故障注入的触发顺序。",
-      )
-      distractor = await asyncio.to_thread(
-        _ingest_text_memo,
-        "部署演练记录了卫星通信异常的排查过程。",
-      )
-      run.roots.update((target, distractor))
+  run = await _ingest_corpus(manifest)
+  try:
+    _assert_ingested_graph(run)
+    target = await asyncio.to_thread(
+      _ingest_text_memo,
+      "部署演练记录了星间链路故障注入的触发顺序。",
+    )
+    distractor = await asyncio.to_thread(
+      _ingest_text_memo,
+      "部署演练记录了卫星通信异常的排查过程。",
+    )
+    run.roots.update((target, distractor))
 
-      report = await LexicalRetrievalManager.maintain(
-        LexicalMaintenanceOptions(max_records=500)
-      )
-      assert not any(
-        diagnostic.block in run.roots and diagnostic.outcome == "failed"
-        for diagnostic in report.diagnostics
-      )
+    report = await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(max_records=500)
+    )
+    assert not any(
+      diagnostic.block in run.roots and diagnostic.outcome == "failed"
+      for diagnostic in report.diagnostics
+    )
 
-      technical = await LexicalRetrievalManager.retrieve_local("sqlite3_prepare_v2")
-      assert technical.matches[0].block.id == run.aliases["sqlite.architecture-source"]
-      assert technical.matches[0].evidence in {"label_substring", "text_substring"}
+    technical = await LexicalRetrievalManager.retrieve_local("sqlite3_prepare_v2")
+    assert technical.matches[0].block.id == run.aliases["sqlite.architecture-source"]
+    assert technical.matches[0].evidence in {"label_substring", "text_substring"}
 
-      chinese = await LexicalRetrievalManager.retrieve_local("链路故障注入")
-      assert chinese.matches[0].block.id == target
-      assert distractor not in {match.block.id for match in chinese.matches}
-    finally:
-      await _close_corpus(run)
-
-  async_runner.run(journey())
+    chinese = await LexicalRetrievalManager.retrieve_local("链路故障注入")
+    assert chinese.matches[0].block.id == target
+    assert distractor not in {match.block.id for match in chinese.matches}
+  finally:
+    await _close_corpus(run)
 
 
 def _provider_environment_available() -> bool:
@@ -772,13 +767,13 @@ def _deterministic_vector(text: str) -> tuple[float, float, float, float, float]
 
 
 @pytest.mark.database
-def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monkeypatch):
+async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
   manifest = load_manifest()
   provider_id: int | None = None
   model_ids: tuple[int, ...] = ()
   profile_id: int | None = None
   agent_id: int | None = None
-  rumination_backup = async_runner.run(DeploymentConfigService.read(RUMINATION_CONFIG_KEY))
+  rumination_backup = await DeploymentConfigService.read(RUMINATION_CONFIG_KEY)
 
   async def embed(_cls, _model, inputs, dimensions, *, records=None):
     assert dimensions == 5
@@ -857,8 +852,7 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
-  async def journey() -> None:
-    nonlocal provider_id, model_ids, profile_id, agent_id
+  try:
     run = await _ingest_corpus(manifest)
     try:
       (
@@ -884,11 +878,8 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
       assert model_calls == 4
     finally:
       await _close_corpus(run)
-
-  try:
-    async_runner.run(journey())
   finally:
-    async_runner.run(_restore_config(RUMINATION_CONFIG_KEY, rumination_backup))
+    await _restore_config(RUMINATION_CONFIG_KEY, rumination_backup)
     _cleanup_ai(
       provider_id=provider_id,
       model_ids=model_ids,
@@ -905,18 +896,15 @@ def test_vertical_quality_control_flow_with_deterministic_ai(async_runner, monke
     "to run real-provider semantic quality"
   ),
 )
-def test_real_provider_quality_and_rumination_gain(
-  async_runner,
-):
+async def test_real_provider_quality_and_rumination_gain():
   manifest = load_manifest()
   provider_id: int | None = None
   model_ids: tuple[int, ...] = ()
   profile_id: int | None = None
   agent_id: int | None = None
-  rumination_backup = async_runner.run(DeploymentConfigService.read(RUMINATION_CONFIG_KEY))
+  rumination_backup = await DeploymentConfigService.read(RUMINATION_CONFIG_KEY)
 
-  async def journey() -> None:
-    nonlocal provider_id, model_ids, profile_id, agent_id
+  try:
     run = await _ingest_corpus(manifest)
     try:
       (
@@ -941,11 +929,8 @@ def test_real_provider_quality_and_rumination_gain(
       )
     finally:
       await _close_corpus(run)
-
-  try:
-    async_runner.run(journey())
   finally:
-    async_runner.run(_restore_config(RUMINATION_CONFIG_KEY, rumination_backup))
+    await _restore_config(RUMINATION_CONFIG_KEY, rumination_backup)
     _cleanup_ai(
       provider_id=provider_id,
       model_ids=model_ids,

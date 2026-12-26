@@ -31,9 +31,7 @@ from tests.test_extension_startup_provision import (
 
 
 @pytest.mark.database
-def test_failed_first_selection_does_not_publish_a_shared_extension(
-  async_runner, monkeypatch
-):
+async def test_failed_first_selection_does_not_publish_a_shared_extension(monkeypatch):
   missing_peer = uuid.uuid4()
   name, version = f"inkcre/missing-{missing_peer.hex}", "1.2.3"
   candidate = release(name, version)
@@ -44,18 +42,22 @@ def test_failed_first_selection_does_not_publish_a_shared_extension(
     distribution_consumer=PipDistributionConsumer("https://registry.example"),
   )
   with pytest.raises(IntegrityError):
-    async_runner.run(host.select(name, "python", version, peer_id=missing_peer))
-  assert async_runner.run(host.store.get(name)) is None
+    await host.select(name, "python", version, peer_id=missing_peer)
+  assert await host.store.get(name) is None
 
 
 @pytest.mark.database
-def test_concurrent_peer_selections_preserve_each_others_installation(async_runner):
+async def test_concurrent_peer_selections_preserve_each_others_installation():
   python_peer, native_peer = uuid.uuid4(), uuid.uuid4()
   name = f"inkcre/concurrent-{python_peer.hex}"
   source = "https://github.com/InKCre/impl-py"
   store = ExtensionStateService()
 
-  async def scenario():
+  with TestSession() as session:
+    for peer in (python_peer, native_peer):
+      session.add(PeerModel(id=peer, name="concurrent-selection-test"))
+    session.commit()
+  try:
     nickname = "Concurrent selections test"
     python, native = await asyncio.gather(
       store.select_participation(
@@ -114,13 +116,6 @@ def test_concurrent_peer_selections_preserve_each_others_installation(async_runn
     assert unselected.version is None and not unselected.enabled
     assert await store.list_participations(native_peer) == ()
     assert await store.list_participations(python_peer) == (enabled,)
-
-  with TestSession() as session:
-    for peer in (python_peer, native_peer):
-      session.add(PeerModel(id=peer, name="concurrent-selection-test"))
-    session.commit()
-  try:
-    async_runner.run(scenario())
   finally:
     with TestSession() as session:
       for peer in (python_peer, native_peer):
@@ -136,8 +131,8 @@ def test_concurrent_peer_selections_preserve_each_others_installation(async_runn
 
 @pytest.mark.database
 @pytest.mark.parametrize("startup_restore", [False, True], ids=["enable", "restore"])
-def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
-  async_runner, monkeypatch, startup_restore: bool
+async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
+  monkeypatch, startup_restore: bool
 ):
   peer = uuid.uuid4()
   extension_id = f"race{peer.hex}"
@@ -155,7 +150,10 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
   app = fastapi.FastAPI()
   app.add_middleware(CoreMiddleware, core=core)
 
-  async def scenario():
+  with TestSession() as session:
+    session.add(PeerModel(id=peer, name="startup-race-test"))
+    session.commit()
+  try:
     published, finish_startup = asyncio.Event(), asyncio.Event()
     announcements = []
     inbound = PeerHTTPInbound("race.probe", "GET", probe)
@@ -285,14 +283,8 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
         await host.disable(name, peer_id=peer)
         await store.remove_participation(peer, name)
         await store.uninstall(name)
-
-  with TestSession() as session:
-    session.add(PeerModel(id=peer, name="startup-race-test"))
-    session.commit()
-  try:
-    async_runner.run(scenario())
   finally:
-    async_runner.run(core.aclose())
+    await core.aclose()
     with TestSession() as session:
       row = session.get(PeerModel, peer)
       if row is not None:
@@ -301,8 +293,8 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
 
 
 @pytest.mark.database
-def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
-  async_runner, monkeypatch
+async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
+  monkeypatch,
 ):
   from unittest.mock import AsyncMock, Mock, patch
 
@@ -338,7 +330,11 @@ def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
   monkeypatch.setattr(Source, "collect", collect)
   jobs: list[int] = []
 
-  async def scenario():
+  with TestSession() as session:
+    for peer in peers:
+      session.add(PeerModel(id=peer, name="claim-drain-test"))
+    session.commit()
+  try:
     first, second = hosts
     app = fastapi.FastAPI()
     with cores[0].bind():
@@ -418,18 +414,11 @@ def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
         assert await SourceManager.delete(source_id)
       with pytest.raises(SourceNotFoundError, match="does not exist"):
         await SourceManager.get_source_ins(source_id)
-
-  with TestSession() as session:
-    for peer in peers:
-      session.add(PeerModel(id=peer, name="claim-drain-test"))
-    session.commit()
-  try:
-    async_runner.run(scenario())
   finally:
     for host, core in zip(hosts, cores, strict=True):
       with core.bind():
-        async_runner.run(host.close_running())
-      async_runner.run(core.aclose())
+        await host.close_running()
+      await core.aclose()
     with TestSession() as session:
       for model, ids in [(JobModel, jobs), (PeerModel, peers), (ExtensionModel, [name])]:
         for key in ids:

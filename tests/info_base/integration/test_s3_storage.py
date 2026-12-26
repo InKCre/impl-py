@@ -78,51 +78,43 @@ def s3_storage(s3_endpoint):
   return storage
 
 
-def test_s3_round_trip(s3_storage, async_runner):
-  async def run():
-    async with AsyncSession() as session:
-      repository = StorageRepository(session)
-      original = b"\x00original\xff"
-      pointer = await s3_storage.create_content(original, repository)
-      assert await s3_storage.read_content(pointer, repository) == original
-      assert await s3_storage.update_content(pointer, b"", repository)
-      assert await s3_storage.read_content(pointer, repository) == b""
-      assert await s3_storage.delete_content(pointer, repository)
-      with pytest.raises(LookupError):
-        await s3_storage.read_content(pointer, repository)
-      assert not await s3_storage.update_content(pointer, b"no recreation", repository)
+async def test_s3_round_trip(s3_storage):
 
-  async_runner.run(run())
+  async with AsyncSession() as session:
+    repository = StorageRepository(session)
+    original = b"\x00original\xff"
+    pointer = await s3_storage.create_content(original, repository)
+    assert await s3_storage.read_content(pointer, repository) == original
+    assert await s3_storage.update_content(pointer, b"", repository)
+    assert await s3_storage.read_content(pointer, repository) == b""
+    assert await s3_storage.delete_content(pointer, repository)
+    with pytest.raises(LookupError):
+      await s3_storage.read_content(pointer, repository)
+    assert not await s3_storage.update_content(pointer, b"no recreation", repository)
 
 
-def test_s3_conditional_create_preserves_existing_bytes(
-  s3_storage, async_runner, monkeypatch
+async def test_s3_conditional_create_preserves_existing_bytes(s3_storage, monkeypatch):
+
+  original = b"original"
+  pointer = await s3_storage.write_content(original, None)
+  monkeypatch.setattr(remote, "uuid4", lambda: UUID(pointer))
+  with pytest.raises(StorageRequestError, match="HTTP 412"):
+    await s3_storage.write_content(b"colliding write", None)
+  assert await s3_storage.get_raw_content(pointer) == original
+
+
+async def test_s3_conditional_update_preserves_newer_bytes(
+  s3_endpoint, s3_storage, monkeypatch
 ):
-  async def run():
-    original = b"original"
-    pointer = await s3_storage.write_content(original, None)
-    monkeypatch.setattr(remote, "uuid4", lambda: UUID(pointer))
-    with pytest.raises(StorageRequestError, match="HTTP 412"):
-      await s3_storage.write_content(b"colliding write", None)
-    assert await s3_storage.get_raw_content(pointer) == original
 
-  async_runner.run(run())
+  async with AsyncSession() as session, aiohttp.ClientSession() as http:
+    repository = StorageRepository(session)
+    pointer = await s3_storage.create_content(b"original", repository)
+    async with http.head(f"{s3_endpoint}/{pointer}") as response:
+      assert response.status == 200
+      old_etag = response.headers["ETag"]
 
-
-def test_s3_conditional_update_preserves_newer_bytes(
-  s3_endpoint, s3_storage, async_runner, monkeypatch
-):
-  async def run():
-    async with AsyncSession() as session, aiohttp.ClientSession() as http:
-      repository = StorageRepository(session)
-      pointer = await s3_storage.create_content(b"original", repository)
-      async with http.head(f"{s3_endpoint}/{pointer}") as response:
-        assert response.status == 200
-        old_etag = response.headers["ETag"]
-
-      assert await s3_storage.update_content(pointer, b"newer", repository)
-      monkeypatch.setattr(s3_storage, "_update_condition", lambda response: old_etag)
-      assert not await s3_storage.update_content(pointer, b"stale write", repository)
-      assert await s3_storage.read_content(pointer, repository) == b"newer"
-
-  async_runner.run(run())
+    assert await s3_storage.update_content(pointer, b"newer", repository)
+    monkeypatch.setattr(s3_storage, "_update_condition", lambda response: old_etag)
+    assert not await s3_storage.update_content(pointer, b"stale write", repository)
+    assert await s3_storage.read_content(pointer, repository) == b"newer"

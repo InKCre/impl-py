@@ -2,14 +2,12 @@
 
 from typing import assert_type
 
-import pytest
 from pydantic import BaseModel
 
 from app.business.extension import ExtensionBase
 from tests.extensions.runtime_support import _TestActiveModel
 
 
-@pytest.mark.anyio
 async def test_typed_and_legacy_extensions_load_the_same_config_and_state():
   class Config(BaseModel):
     port: int

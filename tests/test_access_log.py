@@ -89,7 +89,7 @@ async def probe() -> None:
 @pytest.mark.parametrize(
   "failure", [None, RuntimeError("body failed"), asyncio.CancelledError()]
 )
-def test_stream_lifetime_and_trace_restoration(monkeypatch, async_runner, export, failure):
+async def test_stream_lifetime_and_trace_restoration(monkeypatch, export, failure):
   from unittest.mock import AsyncMock, MagicMock
   from opentelemetry.trace import Span
 
@@ -124,23 +124,20 @@ def test_stream_lifetime_and_trace_restoration(monkeypatch, async_runner, export
     middleware.logger.logger, "log", MagicMock(side_effect=OSError("logging failed"))
   )
 
-  async def scenario():
-    token = TRACE_ID.set("parent")
-    try:
-      scope = {"type": "http", "method": "GET", "path": "/stream"}
-      call = middleware(scope, AsyncMock(), send)
-      if failure is None:
+  token = TRACE_ID.set("parent")
+  try:
+    scope = {"type": "http", "method": "GET", "path": "/stream"}
+    call = middleware(scope, AsyncMock(), send)
+    if failure is None:
+      await call
+    else:
+      with pytest.raises(type(failure)) as raised:
         await call
-      else:
-        with pytest.raises(type(failure)) as raised:
-          await call
-        assert raised.value is failure
-      assert TRACE_ID.get() == "parent"
-      assert span.end.call_count == int(export)
-    finally:
-      TRACE_ID.reset(token)
-
-  async_runner.run(scenario())
+      assert raised.value is failure
+    assert TRACE_ID.get() == "parent"
+    assert span.end.call_count == int(export)
+  finally:
+    TRACE_ID.reset(token)
 
 
 if __name__ == "__main__":

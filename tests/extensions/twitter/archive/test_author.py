@@ -3,7 +3,6 @@
 import json
 from unittest.mock import AsyncMock
 
-import pytest
 
 from extensions.twitter.reconcile import POST_RESOLVER, REFERENCE_SCHEMA, USER_RESOLVER
 from extensions.twitter.resolver import ArchivePostResolver, BlockService
@@ -11,7 +10,6 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 
-@pytest.mark.anyio
 async def test_author_renames_affect_reading_but_never_lexical_text(monkeypatch):
   post = BlockModel(
     id=1,

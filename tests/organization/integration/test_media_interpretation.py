@@ -146,8 +146,8 @@ def _related(block: int, role: str) -> tuple[BlockModel, ...]:
     )
 
 
-def test_scanning_and_clearing_absent_markers_leave_no_descriptor(
-  async_runner, monkeypatch: pytest.MonkeyPatch
+async def test_scanning_and_clearing_absent_markers_leave_no_descriptor(
+  monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   behavior = "test.organization.unrecorded.v1"
   monkeypatch.setitem(
@@ -155,28 +155,25 @@ def test_scanning_and_clearing_absent_markers_leave_no_descriptor(
   )
   monkeypatch.setattr(media_interpretation, "MEDIA_INTERPRETATION_BEHAVIOR", behavior)
 
-  async def scenario() -> None:
-    assert await _shared.candidate_seed_ids(behavior, 1) == ()
-    await media_interpretation._candidates(None)
-    async with graph_uow() as uow:
-      await media_interpretation._clear_deferred(-1, uow)
-      assert await uow.blocks.find_content(behavior, "") is None
-
-  async_runner.run(scenario())
+  assert await _shared.candidate_seed_ids(behavior, 1) == ()
+  await media_interpretation._candidates(None)
+  async with graph_uow() as uow:
+    await media_interpretation._clear_deferred(-1, uow)
+    assert await uow.blocks.find_content(behavior, "") is None
 
 
-def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
-  async_runner, semantic_content_assets: Path
+async def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
+  semantic_content_assets: Path,
 ) -> None:
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   content = (semantic_content_assets / "document.pdf").read_bytes()
-  block = async_runner.run(_stored_media("core.pdf.v1", content))
-  record = async_runner.run(LexicalRetrievalManager._project(block))
+  block = await _stored_media("core.pdf.v1", content)
+  record = await LexicalRetrievalManager._project(block)
   assert "InKCre semantic content" in record.label
   assert record.text and "authoritative write-ahead log" in record.text
 
   resolver = ResolverManager.get(block)
-  assert async_runner.run(resolver.get_label()) == record.label
+  assert await resolver.get_label() == record.label
   # A storage pointer can return a different document between reads.
   updated = content.replace(b"semantic", b"modified").replace(
     b"write-ahead", b"transaction"
@@ -184,14 +181,13 @@ def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
   with patch.object(
     PostgreSQLBinaryStorage, "get_raw_content", side_effect=[updated, content]
   ):
-    text = async_runner.run(resolver.get_text(context="lexical", refresh=True))
+    text = await resolver.get_text(context="lexical", refresh=True)
     assert text and "authoritative transaction log" in text
     assert "title: InKCre modified content" in text
-    assert "InKCre modified content" in async_runner.run(resolver.get_label())
+    assert "InKCre modified content" in await resolver.get_label()
 
 
-def test_media_textualization_interpretation_and_lexical_recall(
-  async_runner,
+async def test_media_textualization_interpretation_and_lexical_recall(
   job_execution,
   monkeypatch: pytest.MonkeyPatch,
   semantic_content_assets: Path,
@@ -199,7 +195,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
   assert semantic_content_assets == ASSETS
   _reset_runtime_rows()
   register_core_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   backup = _backup_configs()
   provider_id: int | None = None
   model_id: int | None = None
@@ -251,54 +247,38 @@ def test_media_textualization_interpretation_and_lexical_recall(
       agent_id = agent.id
       assert agent_id is not None
 
-    async_runner.run(
-      DeploymentConfigService.replace(
-        IMAGE_RESOLVER_CONFIG_KEY,
-        IMAGE_RESOLVER_CONFIG_SCHEMA,
-        {"text_model": model_id},
-      )
+    await DeploymentConfigService.replace(
+      IMAGE_RESOLVER_CONFIG_KEY,
+      IMAGE_RESOLVER_CONFIG_SCHEMA,
+      {"text_model": model_id},
     )
-    async_runner.run(
-      DeploymentConfigService.replace(
-        AUDIO_RESOLVER_CONFIG_KEY,
-        AUDIO_RESOLVER_CONFIG_SCHEMA,
-        {"transcript_model": model_id},
-      )
+    await DeploymentConfigService.replace(
+      AUDIO_RESOLVER_CONFIG_KEY,
+      AUDIO_RESOLVER_CONFIG_SCHEMA,
+      {"transcript_model": model_id},
     )
-    async_runner.run(
-      DeploymentConfigService.replace(
-        VIDEO_RESOLVER_CONFIG_KEY,
-        VIDEO_RESOLVER_CONFIG_SCHEMA,
-        {"text_model": model_id, "transcript_model": model_id},
-      )
+    await DeploymentConfigService.replace(
+      VIDEO_RESOLVER_CONFIG_KEY,
+      VIDEO_RESOLVER_CONFIG_SCHEMA,
+      {"text_model": model_id, "transcript_model": model_id},
     )
-    async_runner.run(
-      DeploymentConfigService.replace(
-        MEDIA_INTERPRETATION_CONFIG_KEY,
-        MEDIA_INTERPRETATION_CONFIG_SCHEMA,
-        {
-          "image_agent": agent_id,
-          "audio_agent": 2**62,
-          "video_agent": agent_id,
-        },
-      )
+    await DeploymentConfigService.replace(
+      MEDIA_INTERPRETATION_CONFIG_KEY,
+      MEDIA_INTERPRETATION_CONFIG_SCHEMA,
+      {
+        "image_agent": agent_id,
+        "audio_agent": 2**62,
+        "video_agent": agent_id,
+      },
     )
 
-    image = async_runner.run(
-      _stored_media("core.image.v1", (ASSETS / "image.png").read_bytes())
+    image = await _stored_media("core.image.v1", (ASSETS / "image.png").read_bytes())
+    audio = await _stored_media("core.audio.v1", (ASSETS / "audio.wav").read_bytes())
+    video = await _stored_media(
+      "core.video.v1",
+      (ASSETS / "video-subtitled.mkv").read_bytes(),
     )
-    audio = async_runner.run(
-      _stored_media("core.audio.v1", (ASSETS / "audio.wav").read_bytes())
-    )
-    video = async_runner.run(
-      _stored_media(
-        "core.video.v1",
-        (ASSETS / "video-subtitled.mkv").read_bytes(),
-      )
-    )
-    pdf = async_runner.run(
-      _stored_media("core.pdf.v1", (ASSETS / "document.pdf").read_bytes())
-    )
+    pdf = await _stored_media("core.pdf.v1", (ASSETS / "document.pdf").read_bytes())
     assert image.id is not None and audio.id is not None and video.id is not None
 
     async def chat(_cls, model, messages, tools=(), tool_choice=None):
@@ -371,21 +351,19 @@ def test_media_textualization_interpretation_and_lexical_recall(
     monkeypatch.setattr(AIManager, "transcribe", classmethod(transcribe))
 
     # Automatic indexing must not use a model, nor consume explicit permission.
-    shallow = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    shallow = await LexicalRetrievalManager.maintain(materialize_missing=False)
     assert shallow.indexed == 4
     assert not faithful_calls
-    assert not async_runner.run(LexicalRetrievalManager.has_missing_or_stale_projection())
+    assert not await LexicalRetrievalManager.has_missing_or_stale_projection()
 
-    limited = async_runner.run(
-      LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+    limited = await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(max_records=1)
     )
     assert limited.next_after_block == image.id
     assert len(faithful_calls) == 1 and len(_related(image.id, "text")) == 1
     assert not _related(audio.id, "transcript")
-    first_maintenance = async_runner.run(
-      LexicalRetrievalManager.maintain(
-        LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
-      )
+    first_maintenance = await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
     )
     assert first_maintenance.failed == first_maintenance.unavailable == 0
     expected_roles: dict[int, tuple[str, ...]] = {
@@ -403,14 +381,12 @@ def test_media_textualization_interpretation_and_lexical_recall(
       video.id: "Flight software integration rehearsal",
     }
     for parent, clue in clues.items():
-      result = async_runner.run(LexicalRetrievalManager.retrieve_local(clue))
+      result = await LexicalRetrievalManager.retrieve_local(clue)
       assert result.matches
       assert result.matches[0].block.id in {
         child.id for role in expected_roles[parent] for child in _related(parent, role)
       }
-    pdf_body = async_runner.run(
-      LexicalRetrievalManager.retrieve_local("authoritative write-ahead log")
-    )
+    pdf_body = await LexicalRetrievalManager.retrieve_local("authoritative write-ahead log")
     assert pdf_body.matches[0].block.id == pdf.id
 
     assert not _related(video.id, "transcript")
@@ -425,10 +401,8 @@ def test_media_textualization_interpretation_and_lexical_recall(
       return await read(*args, **kwargs)
 
     monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
-    rebuild = async_runner.run(
-      LexicalRetrievalManager.rebuild(
-        LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
-      )
+    rebuild = await LexicalRetrievalManager.rebuild(
+      LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
     )
     assert rebuild.failed == rebuild.unavailable == 0
     assert len(faithful_calls) == faithful_call_count
@@ -437,7 +411,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
       for role in roles:
         assert len(_related(parent, role)) == 1
 
-    async_runner.run(JobManager.sync_job_types())
+    await JobManager.sync_job_types()
     with TestSession() as db:
       cron = CronModel(
         schedule="* * * * *",
@@ -450,9 +424,9 @@ def test_media_textualization_interpretation_and_lexical_recall(
       assert cron.id is not None
       cron_id = cron.id
 
-    job = async_runner.run(CronManager.run_now(cron_id))
+    job = await CronManager.run_now(cron_id)
     assert job.id is not None
-    assert async_runner.run(JobManager.run(job.id))
+    assert await JobManager.run(job.id)
     with TestSession() as db:
       persisted = db.get(JobModel, job.id)
       assert persisted is not None
@@ -477,10 +451,10 @@ def test_media_textualization_interpretation_and_lexical_recall(
     assert not _related(audio.id, "interpretation")
     assert len(_related(video.id, "interpretation")) == 1
 
-    interpretation_maintenance = async_runner.run(LexicalRetrievalManager.maintain())
+    interpretation_maintenance = await LexicalRetrievalManager.maintain()
     assert interpretation_maintenance.failed == 0
-    interpretation = async_runner.run(
-      LexicalRetrievalManager.retrieve_local("orbital integration strategy")
+    interpretation = await LexicalRetrievalManager.retrieve_local(
+      "orbital integration strategy"
     )
     assert len(interpretation.matches) == 2
     assert {match.block.id for match in interpretation.matches} == {
@@ -488,9 +462,9 @@ def test_media_textualization_interpretation_and_lexical_recall(
       _related(video.id, "interpretation")[0].id,
     }
 
-    second = async_runner.run(JobManager.create(MEDIA_INTERPRETATION_JOB_TYPE, {}))
+    second = await JobManager.create(MEDIA_INTERPRETATION_JOB_TYPE, {})
     assert second.id is not None
-    assert async_runner.run(JobManager.run(second.id))
+    assert await JobManager.run(second.id)
     with TestSession() as db:
       persisted = db.get(JobModel, second.id)
       assert persisted is not None
@@ -515,8 +489,8 @@ def test_media_textualization_interpretation_and_lexical_recall(
     _reset_runtime_rows()
 
 
-def test_media_job_scan_advances_past_failed_first_batch(
-  async_runner, job_execution, monkeypatch, caplog
+async def test_media_job_scan_advances_past_failed_first_batch(
+  job_execution, monkeypatch, caplog
 ):
   _reset_runtime_rows()
   register_core_resolvers()
@@ -534,7 +508,7 @@ def test_media_job_scan_advances_past_failed_first_batch(
       [BlockForm(resolver="core.text.v1", content="interpretation")], db
     )
   assert video.id is not None and interpretation.id is not None
-  async_runner.run(MediaInterpretationBehaviorResolver.record_candidate(video.id))
+  await MediaInterpretationBehaviorResolver.record_candidate(video.id)
 
   async def config(key):
     assert key == MEDIA_INTERPRETATION_CONFIG_KEY
@@ -582,11 +556,11 @@ def test_media_job_scan_advances_past_failed_first_batch(
       return persisted.state
 
   try:
-    default = async_runner.run(media_interpretation._candidates(None))
+    default = await media_interpretation._candidates(None)
     assert [block.id for block in default] == [video.id, *(b.id for b in images[:-1])]
 
-    async_runner.run(JobManager.sync_job_types())
-    first = async_runner.run(job_state(0))
+    await JobManager.sync_job_types()
+    first = await job_state(0)
     assert first["selected"] == first["failed"] == 20
     assert first["next_after_block"] == images[-1].id
     assert [d["block"] for d in first["diagnostics"]] == [b.id for b in images]
@@ -600,7 +574,7 @@ def test_media_job_scan_advances_past_failed_first_batch(
     assert "secret-value" not in json.dumps(first) + caplog.text
     assert "media.invalid" not in json.dumps(first) + caplog.text
 
-    second = async_runner.run(job_state(first["next_after_block"]))
+    second = await job_state(first["next_after_block"])
     assert second["selected"] == second["interpreted"] == 1
     assert second["failed"] == 0 and "next_after_block" not in second
     assert [block.id for block in _related(video.id, "interpretation")] == [
@@ -610,8 +584,8 @@ def test_media_job_scan_advances_past_failed_first_batch(
     _reset_runtime_rows()
 
 
-def test_automatic_media_job_defers_permanent_and_abstained_items(
-  async_runner, job_execution, monkeypatch
+async def test_automatic_media_job_defers_permanent_and_abstained_items(
+  job_execution, monkeypatch
 ):
   _reset_runtime_rows()
   register_core_resolvers()
@@ -698,18 +672,16 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
       return persisted.state
 
   try:
-    async_runner.run(JobManager.sync_job_types())
-    first = async_runner.run(run_job({}))
+    await JobManager.sync_job_types()
+    first = await run_job({})
     assert first["selected"] == 4
     assert first["interpreted"] == 1
     assert first["failed"] == 2
     assert first["no_output"] == 1
 
     # Internal deferral edges are hidden from Agent relation context.
-    neighborhood = async_runner.run(
-      media_interpretation.Neighborhood.load(abstained_video, "media")
-    )
-    ctx = async_runner.run(neighborhood.describe())
+    neighborhood = await media_interpretation.Neighborhood.load(abstained_video, "media")
+    ctx = await neighborhood.describe()
     assert not any(
       str(item["property"]).startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
       for item in ctx
@@ -717,15 +689,13 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
 
     # Second default run skips 404 and abstained, retrying only transient 503.
     attempts.clear()
-    second = async_runner.run(run_job({}))
+    second = await run_job({})
     assert second["selected"] == 1 and second["failed"] == 1
     assert attempts == [transient_503.id]
 
     # Re-marking candidate clears deferral and re-selects abstained_video.
-    async_runner.run(
-      MediaInterpretationBehaviorResolver.record_candidate(abstained_video.id)
-    )
-    candidate_ids = [b.id for b in async_runner.run(media_interpretation._candidates(None))]
+    await MediaInterpretationBehaviorResolver.record_candidate(abstained_video.id)
+    candidate_ids = [b.id for b in await media_interpretation._candidates(None)]
     assert abstained_video.id in candidate_ids and dead_404.id not in candidate_ids
 
     # Updating dead_404's block timestamp invalidates its deferral automatically.
@@ -737,13 +707,13 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
         ),
         {"id": dead_404.id},
       )
-    refreshed_ids = [b.id for b in async_runner.run(media_interpretation._candidates(None))]
+    refreshed_ids = [b.id for b in await media_interpretation._candidates(None)]
     assert dead_404.id in refreshed_ids
 
     # Explicit retry_deferred includes deferred items; succeeding clears deferral.
     succeed_abstained = True
     attempts.clear()
-    retried = async_runner.run(run_job({"retry_deferred": True}))
+    retried = await run_job({"retry_deferred": True})
     assert abstained_video.id in attempts
     assert retried["interpreted"] == 1
     assert _related(abstained_video.id, "interpretation")
@@ -756,99 +726,91 @@ def test_automatic_media_job_defers_permanent_and_abstained_items(
 
 
 @pytest.fixture
-def image_for_extraction(async_runner, semantic_content_assets):
+async def image_for_extraction(semantic_content_assets):
   _reset_runtime_rows()
   register_core_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   backup = _backup_configs()
 
   try:
-    async_runner.run(
-      DeploymentConfigService.replace(
-        IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 1}
-      )
+    await DeploymentConfigService.replace(
+      IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 1}
     )
-    yield async_runner.run(
-      _stored_media("core.image.v1", (semantic_content_assets / "image.png").read_bytes())
+    yield (
+      await _stored_media(
+        "core.image.v1", (semantic_content_assets / "image.png").read_bytes()
+      )
     )
   finally:
     _restore_configs(backup)
     _reset_runtime_rows()
 
 
-def test_extraction_without_models_indexes_embedded_subtitles(
-  async_runner, image_for_extraction, semantic_content_assets, monkeypatch
+async def test_extraction_without_models_indexes_embedded_subtitles(
+  image_for_extraction, semantic_content_assets, monkeypatch
 ):
   async def unconfigured(key):
     return None
 
   monkeypatch.setattr(DeploymentConfigService, "get", unconfigured)
 
-  async def scenario():
-    await _stored_media(
-      "core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes()
-    )
-    video = await _stored_media(
-      "core.video.v1", (semantic_content_assets / "video-subtitled.mkv").read_bytes()
-    )
-    report = await LexicalRetrievalManager.maintain(materialize_missing=False)
-    assert report.indexed == 3
-    await LexicalRetrievalManager.maintain()
-    assert video.id and len(_related(video.id, "subtitle")) == 1
-
-  async_runner.run(scenario())
+  await _stored_media("core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes())
+  video = await _stored_media(
+    "core.video.v1", (semantic_content_assets / "video-subtitled.mkv").read_bytes()
+  )
+  report = await LexicalRetrievalManager.maintain(materialize_missing=False)
+  assert report.indexed == 3
+  await LexicalRetrievalManager.maintain()
+  assert video.id and len(_related(video.id, "subtitle")) == 1
 
 
-def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
-  async_runner, monkeypatch, image_for_extraction
+async def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
+  monkeypatch, image_for_extraction
 ):
   image = image_for_extraction
 
-  async def exercise():
-    async with graph_uow() as uow:
-      text = await uow.blocks.create(
-        BlockForm(resolver="core.text.v1", content="already readable")
-      )
-    started = asyncio.Event()
-    release = asyncio.Event()
-    calls = 0
-
-    async def slow_ocr(_cls, *args, **kwargs):
-      nonlocal calls
-      calls += 1
-      started.set()
-      await release.wait()
-      return OCRResult(text=" ")
-
-    monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
-    maintenance = asyncio.create_task(
-      LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
+  async with graph_uow() as uow:
+    text = await uow.blocks.create(
+      BlockForm(resolver="core.text.v1", content="already readable")
     )
-    try:
-      async with asyncio.timeout(5):
-        await started.wait()
-        found = await LexicalRetrievalManager.retrieve_local("already readable")
-        assert [m.block.id for m in found.matches] == [text.id]
-        metadata = await LexicalRetrievalManager.retrieve_local("image")
-        assert [m.block.id for m in metadata.matches] == [image.id]
-        await LexicalRetrievalManager.maintain()
-    finally:
-      release.set()
-      await maintenance
-    await LexicalRetrievalManager.maintain()
-    assert calls == 1
-    await LexicalRetrievalManager.rebuild()
-    assert calls == 2
+  started = asyncio.Event()
+  release = asyncio.Event()
+  calls = 0
 
-  async_runner.run(exercise())
+  async def slow_ocr(_cls, *args, **kwargs):
+    nonlocal calls
+    calls += 1
+    started.set()
+    await release.wait()
+    return OCRResult(text=" ")
+
+  monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
+  maintenance = asyncio.create_task(
+    LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
+  )
+  try:
+    async with asyncio.timeout(5):
+      await started.wait()
+      found = await LexicalRetrievalManager.retrieve_local("already readable")
+      assert [m.block.id for m in found.matches] == [text.id]
+      metadata = await LexicalRetrievalManager.retrieve_local("image")
+      assert [m.block.id for m in metadata.matches] == [image.id]
+      await LexicalRetrievalManager.maintain()
+  finally:
+    release.set()
+    await maintenance
+  await LexicalRetrievalManager.maintain()
+  assert calls == 1
+  await LexicalRetrievalManager.rebuild()
+  assert calls == 2
 
 
 @pytest.mark.parametrize("missing", ["storage", "resolver"])
-def test_peer_without_source_handler_leaves_extraction_for_another_peer(
-  async_runner, monkeypatch, image_for_extraction, missing
+async def test_peer_without_source_handler_leaves_extraction_for_another_peer(
+  monkeypatch, image_for_extraction, missing
 ):
   image = image_for_extraction
-  async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
   reads = calls = 0
   read = PostgreSQLBinaryStorage.read_content
 
@@ -871,22 +833,22 @@ def test_peer_without_source_handler_leaves_extraction_for_another_peer(
     else:
       peer.delitem(ResolverManager.RESOLVER_CLS, "core.image.v1")
       reason = "unsupported_lexical_text"
-    unavailable = async_runner.run(LexicalRetrievalManager.maintain())
+    unavailable = await LexicalRetrievalManager.maintain()
     assert unavailable.unavailable == 1 and unavailable.failed == 0
     assert unavailable.diagnostics[0].reason == reason
     assert (reads, calls) == (0, 0)
-  async_runner.run(LexicalRetrievalManager.maintain())
-  async_runner.run(LexicalRetrievalManager.maintain())
+  await LexicalRetrievalManager.maintain()
+  await LexicalRetrievalManager.maintain()
   assert (reads, calls) == (1, 1)
   assert len(_related(image.id, "text")) == 1
-  assert async_runner.run(LexicalRetrievalManager.retrieve_local("transcribed")).matches
+  assert (await LexicalRetrievalManager.retrieve_local("transcribed")).matches
 
 
-def test_legacy_writer_invalidates_shallow_projection(
-  async_runner, monkeypatch, image_for_extraction
+async def test_legacy_writer_invalidates_shallow_projection(
+  monkeypatch, image_for_extraction
 ):
   image = image_for_extraction
-  async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
   # A pre-marker Peer replaces the projection without knowing about shallow_projection_at.
   with TestSession() as db, db.begin():
     db.connection().execute(
@@ -901,12 +863,12 @@ def test_legacy_writer_invalidates_shallow_projection(
     pytest.fail("An older writer's completed projection cannot be used to start extraction")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(unexpected))
-  async_runner.run(LexicalRetrievalManager.maintain())
-  assert async_runner.run(LexicalRetrievalManager.retrieve_local("legacy image")).matches
+  await LexicalRetrievalManager.maintain()
+  assert (await LexicalRetrievalManager.retrieve_local("legacy image")).matches
 
 
-def test_extraction_cannot_attach_stale_text_after_an_edit(
-  async_runner, monkeypatch, image_for_extraction
+async def test_extraction_cannot_attach_stale_text_after_an_edit(
+  monkeypatch, image_for_extraction
 ):
   image = image_for_extraction
 
@@ -916,14 +878,14 @@ def test_extraction_cannot_attach_stale_text_after_an_edit(
     return OCRResult(text="outdated transcript")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(edit_during_call))
-  async_runner.run(LexicalRetrievalManager.maintain())
+  await LexicalRetrievalManager.maintain()
   assert not _related(image.id, "text")
-  async_runner.run(LexicalRetrievalManager.maintain())
-  assert async_runner.run(LexicalRetrievalManager.retrieve_local("replacement")).matches
+  await LexicalRetrievalManager.maintain()
+  assert (await LexicalRetrievalManager.retrieve_local("replacement")).matches
 
 
-def test_child_uses_next_batch_when_parent_exhausts_budget(
-  async_runner, monkeypatch, image_for_extraction
+async def test_child_uses_next_batch_when_parent_exhausts_budget(
+  monkeypatch, image_for_extraction
 ):
   image = image_for_extraction
 
@@ -931,25 +893,18 @@ def test_child_uses_next_batch_when_parent_exhausts_budget(
     return OCRResult(text="bounded extraction")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
-  batch = async_runner.run(
-    LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+  batch = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+  assert batch.indexed == 1 and batch.next_after_block is not None
+  assert batch.next_after_block == image.id
+  assert not (await LexicalRetrievalManager.retrieve_local("bounded extraction")).matches
+  await LexicalRetrievalManager.maintain(
+    LexicalMaintenanceOptions(after_block=batch.next_after_block, max_records=1)
   )
-  assert batch.indexed == 1 and batch.next_after_block == image.id
-  assert not async_runner.run(
-    LexicalRetrievalManager.retrieve_local("bounded extraction")
-  ).matches
-  async_runner.run(
-    LexicalRetrievalManager.maintain(
-      LexicalMaintenanceOptions(after_block=batch.next_after_block, max_records=1)
-    )
-  )
-  assert async_runner.run(
-    LexicalRetrievalManager.retrieve_local("bounded extraction")
-  ).matches
+  assert (await LexicalRetrievalManager.retrieve_local("bounded extraction")).matches
 
 
-def test_late_sweep_cannot_reopen_a_cancelled_attempt(
-  async_runner, monkeypatch, image_for_extraction
+async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
+  monkeypatch, image_for_extraction
 ):
   calls = 0
   project = LexicalRetrievalManager._project
@@ -968,9 +923,9 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(cancelled))
   monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(delay_auto_write))
-  late = async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  late = await LexicalRetrievalManager.maintain(materialize_missing=False)
   assert late.indexed == 0 and late.deferred == 1
-  async_runner.run(LexicalRetrievalManager.maintain())
+  await LexicalRetrievalManager.maintain()
   assert calls == 1
-  found = async_runner.run(LexicalRetrievalManager.retrieve_local("image"))
+  found = await LexicalRetrievalManager.retrieve_local("image")
   assert [m.block.id for m in found.matches] == [image_for_extraction.id]

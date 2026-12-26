@@ -20,8 +20,8 @@ from inkcre_core.schemas.peer import (
   "failure", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout]
 )
 @pytest.mark.parametrize("broken_trace", [False, True])
-def test_only_retry_when_execution_cannot_have_started(
-  monkeypatch, async_runner, failure, broken_trace
+async def test_only_retry_when_execution_cannot_have_started(
+  monkeypatch, failure, broken_trace
 ):
   if broken_trace:
     from inkcre_core.libs.obsrv.telemetry import _Runtime
@@ -50,17 +50,17 @@ def test_only_retry_when_execution_cannot_have_started(
 
   save = PeerManager.delegate("example.save", {"body": {"value": 42}})
   if failure is httpx.ConnectTimeout:
-    result = async_runner.run(save)
+    result = await save
     assert isinstance(result, dict) and result["status"] == 201
     assert request.await_count == 2
     assert request.await_args_list[-1].kwargs["url"] == "https://second.invalid/save"
   else:
     with pytest.raises(PeerOutcomeUnknown):
-      async_runner.run(save)
+      await save
     request.assert_awaited_once()
 
 
-def test_http_distinguishes_omitted_body_from_json_null(monkeypatch, async_runner):
+async def test_http_distinguishes_omitted_body_from_json_null(monkeypatch):
   requests = []
 
   async def send(_client, request, **_kwargs):
@@ -74,7 +74,7 @@ def test_http_distinguishes_omitted_body_from_json_null(monkeypatch, async_runne
   )
   payloads: tuple[JSONValue, ...] = ({}, {"body": None}, {"body": {"x": None}})
   for payload in payloads:
-    async_runner.run(outbound.execute(payload))
+    await outbound.execute(payload)
   assert requests == [
     (b"", None),
     (b"null", "application/json"),

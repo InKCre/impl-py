@@ -22,7 +22,7 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.schemas.agent import AgentDefinitionModel
 
 
-def test_eligibility_follows_current_model_and_tool_availability(monkeypatch, async_runner):
+async def test_eligibility_follows_current_model_and_tool_availability(monkeypatch):
   class Local(AgentManager):
     _TOOLS = {}
 
@@ -46,15 +46,15 @@ def test_eligibility_follows_current_model_and_tool_availability(monkeypatch, as
   monkeypatch.setattr(Local, "get_definition", AsyncMock(return_value=agent))
   monkeypatch.setattr(AIManager, "can_execute", AsyncMock(return_value=True))
 
-  assert async_runner.run(Local.can_execute(1, "text"))
+  assert await Local.can_execute(1, "text")
   factory.return_value = Broken
   with pytest.raises(pydantic.PydanticInvalidForJsonSchema):
-    async_runner.run(Local.can_execute(1, "text"))
+    await Local.can_execute(1, "text")
   factory.return_value = pydantic.BaseModel
   with pytest.raises(AgentToolBindingError):
-    async_runner.run(Local.can_execute(1, "text"))
+    await Local.can_execute(1, "text")
   agent.tools = ("missing",)
-  assert not async_runner.run(Local.can_execute(1, "text"))
+  assert not await Local.can_execute(1, "text")
 
 
 def test_dynamic_schema_can_change_without_a_new_model():
@@ -78,8 +78,8 @@ def test_dynamic_schema_can_change_without_a_new_model():
   assert Local.get_tool("live").input_schema["title"] == "After"
 
 
-def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
-  monkeypatch, application_core_scope, async_runner
+async def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
+  monkeypatch, application_core_scope
 ):
   register_core_agent_tools()
   monkeypatch.setattr(
@@ -93,7 +93,7 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   types = [Plugin.__rsotype__, TextResolver.__rsotype__, Plugin.__rsotype__]
   result = schema.handler(schema.input_model.model_validate({"resolver_types": types}))
   assert inspect.isawaitable(result)
-  assert [r["resolver_type"] for r in async_runner.run(result)["resolvers"]] == types
+  assert [r["resolver_type"] for r in (await result)["resolvers"]] == types
 
   keys = ("resolver", "draft_graph")
   resolver, draft = AgentManager._bind_tools(keys)
@@ -112,12 +112,10 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   result = draft.handler(previous)
   assert inspect.isawaitable(result)
   with pytest.raises(UnknownDraftResolverError):
-    async_runner.run(result)
+    await result
 
 
-def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(
-  monkeypatch, async_runner
-):
+async def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(monkeypatch):
   from inkcre_core.business.info_base.resolver.markdown import MarkdownResolver
 
   register_core_agent_tools()
@@ -135,7 +133,7 @@ def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(
 
   result = draft.handler(previous)
   assert inspect.isawaitable(result)
-  assert async_runner.run(result)["blocks"][0]["content"] == "sample"
+  assert (await result)["blocks"][0]["content"] == "sample"
 
   class Changed(pydantic.BaseModel):
     title: str
@@ -144,7 +142,7 @@ def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(
   result = draft.handler(previous)
   assert inspect.isawaitable(result)
   with pytest.raises(ToolExecutionError) as failure:
-    async_runner.run(result)
+    await result
   assert failure.value.content == {"error": "resolver_input_changed"}
 
 
@@ -169,9 +167,7 @@ def test_resolver_tool_tracks_new_arguments_without_rebinding_old_threads(monkey
   assert not jsonschema.Draft202012Validator(unloaded).is_valid(request)
 
 
-def test_agent_binds_feature_query_and_read_only_retrieval_program(
-  async_runner, monkeypatch
-):
+async def test_agent_binds_feature_query_and_read_only_retrieval_program(monkeypatch):
   from uuid import UUID
   from inkcre_core.schemas.retrieval_program import RetrievalProgramResult
 
@@ -193,4 +189,4 @@ def test_agent_binds_feature_query_and_read_only_retrieval_program(
   request = run_program.input_model.model_validate({"script": "21 * 2"})
   response = run_program.handler(request)
   assert inspect.isawaitable(response)
-  assert async_runner.run(response)["value"] == 42
+  assert (await response)["value"] == 42

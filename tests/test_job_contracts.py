@@ -56,7 +56,7 @@ def test_custom_job_rejects_a_conflicting_model():
 
 
 @pytest.fixture
-def double(async_runner, monkeypatch, job_execution):
+async def double(monkeypatch, job_execution):
   kind = f"test.{uuid.uuid4().hex}.v1"
   monkeypatch.setattr(JobManager, "_handlers", {})
 
@@ -77,7 +77,7 @@ def double(async_runner, monkeypatch, job_execution):
     async def handle(cls, job: JobModel, parameters: Input) -> None:
       job.state = {"result": parameters.value * 2}
 
-  async_runner.run(JobManager.sync_job_types())
+  await JobManager.sync_job_types()
   yield Double
   with TestSession() as db, db.begin():
     db.connection().execute(delete(JobModel).filter_by(type=kind))
@@ -86,30 +86,27 @@ def double(async_runner, monkeypatch, job_execution):
 
 @pytest.mark.database
 @pytest.mark.parametrize(("override", "expected"), [(None, 37), (45, 45)])
-def test_submission_with_only_a_persisted_catalog(async_runner, double, override, expected):
+async def test_submission_with_only_a_persisted_catalog(double, override, expected):
   kind = double.type
 
-  async def scenario():
-    JobManager._handlers.clear()
-    with pytest.raises(jsonschema.ValidationError):
-      await JobManager.create(kind, {"value": 0})
-    job = await JobManager.create(kind, {"value": 21}, override)
-    assert job.id is not None and job.timeout_seconds == expected
-    assert not await JobManager.run(job.id)
+  JobManager._handlers.clear()
+  with pytest.raises(jsonschema.ValidationError):
+    await JobManager.create(kind, {"value": 0})
+  job = await JobManager.create(kind, {"value": 21}, override)
+  assert job.id is not None and job.timeout_seconds == expected
+  assert not await JobManager.run(job.id)
 
-    JobManager.register_handler(double)
-    assert await JobManager.run(job.id)
-    assert not await JobManager.run(job.id)
-    result = await JobManager.get(job.id)
-    assert result is not None and result.status == JobStatus.FINISHED
-    assert result.state == {"result": 42}
-
-  async_runner.run(scenario())
+  JobManager.register_handler(double)
+  assert await JobManager.run(job.id)
+  assert not await JobManager.run(job.id)
+  result = await JobManager.get(job.id)
+  assert result is not None and result.status == JobStatus.FINISHED
+  assert result.state == {"result": 42}
 
 
 @pytest.mark.database
 @pytest.mark.parametrize("scheduled", [True, False])
-def test_shutdown_waits_for_the_job_only(async_runner, double, monkeypatch, scheduled):
+async def test_shutdown_waits_for_the_job_only(double, monkeypatch, scheduled):
   from inkcre_core import Core, current_core
   from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 
@@ -123,33 +120,30 @@ def test_shutdown_waits_for_the_job_only(async_runner, double, monkeypatch, sche
 
   monkeypatch.setattr(double, "handle", handle)
 
-  async def scenario():
-    job = await JobManager.create(double.type, {"value": 1})
-    assert job.id
+  job = await JobManager.create(double.type, {"value": 1})
+  assert job.id
 
-    async def caller():
-      assert await JobManager.run(job.id)
-      await release.wait()
+  async def caller():
+    assert await JobManager.run(job.id)
+    await release.wait()
 
-    task = None
-    try:
-      if scheduled:
-        await JobManager.check()
-      else:
-        task = asyncio.create_task(caller())
-      await asyncio.wait_for(started.wait(), 2)
-      await Core(current_core().engine).aclose()
-      saved = await JobManager.get(job.id)
-      assert saved and saved.status == JobStatus.RUNNING
-      await asyncio.wait_for(JobManager.shutdown(), 2)
-      saved = await JobManager.get(job.id)
-      assert saved and saved.status == JobStatus.ABORTED
-    finally:
-      release.set()
-      if task:
-        await task
-
-  async_runner.run(scenario())
+  task = None
+  try:
+    if scheduled:
+      await JobManager.check()
+    else:
+      task = asyncio.create_task(caller())
+    await asyncio.wait_for(started.wait(), 2)
+    await Core(current_core().engine).aclose()
+    saved = await JobManager.get(job.id)
+    assert saved and saved.status == JobStatus.RUNNING
+    await asyncio.wait_for(JobManager.shutdown(), 2)
+    saved = await JobManager.get(job.id)
+    assert saved and saved.status == JobStatus.ABORTED
+  finally:
+    release.set()
+    if task:
+      await task
 
 
 @pytest.mark.database
@@ -157,8 +151,8 @@ def test_shutdown_waits_for_the_job_only(async_runner, double, monkeypatch, sche
   "failure,status",
   [(TimeoutError(), JobStatus.TIMED_OUT), (ValueError(), JobStatus.FAILED)],
 )
-def test_observer_failure_does_not_replace_job_outcome(
-  async_runner, double, monkeypatch, failure, status
+async def test_observer_failure_does_not_replace_job_outcome(
+  double, monkeypatch, failure, status
 ):
   from inkcre_core.business.job import LOGGER
   from inkcre_core.libs.obsrv import telemetry
@@ -176,9 +170,10 @@ def test_observer_failure_does_not_replace_job_outcome(
   monkeypatch.setattr(PROPAGATOR, "inject", broken)
   monkeypatch.setattr(telemetry, "record_event", broken)
   monkeypatch.setattr(LOGGER.logger, "log", broken)
-  job = async_runner.run(JobManager.create(double.type, {"value": 1}))
-  assert job.id and async_runner.run(JobManager.run(job.id))
-  assert async_runner.run(JobManager.get(job.id)).status == status
+  job = await JobManager.create(double.type, {"value": 1})
+  assert job.id and await JobManager.run(job.id)
+  saved = await JobManager.get(job.id)
+  assert saved and saved.status == status
 
 
 @pytest.mark.parametrize(
@@ -212,34 +207,31 @@ def test_summary_selection_is_enforced_even_without_local_handler(selection, val
 
 
 @pytest.mark.database
-def test_source_commands_use_their_own_catalog_schema_without_a_plugin(
-  async_runner, application_core_scope
+async def test_source_commands_use_their_own_catalog_schema_without_a_plugin(
+  application_core_scope,
 ):
   from inkcre_core.business.source import SourceBackfillJobHandler, SourceCollectJobHandler
 
-  async def scenario():
-    async with application_core_scope.sessions() as session:
-      uow = JobUnitOfWork(JobRepository(session), SourceRepository(session))
-      catalog = SourceTypesModel(
-        id=f"test.{uuid.uuid4().hex}",
-        description="Remote Source",
-        config_schema={},
-        collect_config_schema={"properties": {"limit": {"maximum": 10}}},
-        backfill_config_schema={"properties": {"limit": {"minimum": 11}}},
-      )
-      session.add(catalog)
-      await session.flush()
-      source = SourceModel(type=catalog.id, config={})
-      await uow.sources.save(source)
-      for handler, valid, invalid in (
-        (SourceCollectJobHandler, 10, 11),
-        (SourceBackfillJobHandler, 11, 10),
-      ):
-        params = {"source": source.id, "config": {"limit": valid}}
-        assert await JobManager.normalize_parameters(handler.type, params, uow) == params
-        params["config"] = {"limit": invalid}
-        with pytest.raises(jsonschema.ValidationError) as error:
-          await JobManager.normalize_parameters(handler.type, params, uow)
-        assert list(error.value.absolute_path) == ["config", "limit"]
-
-  async_runner.run(scenario())
+  async with application_core_scope.sessions() as session:
+    uow = JobUnitOfWork(JobRepository(session), SourceRepository(session))
+    catalog = SourceTypesModel(
+      id=f"test.{uuid.uuid4().hex}",
+      description="Remote Source",
+      config_schema={},
+      collect_config_schema={"properties": {"limit": {"maximum": 10}}},
+      backfill_config_schema={"properties": {"limit": {"minimum": 11}}},
+    )
+    session.add(catalog)
+    await session.flush()
+    source = SourceModel(type=catalog.id, config={})
+    await uow.sources.save(source)
+    for handler, valid, invalid in (
+      (SourceCollectJobHandler, 10, 11),
+      (SourceBackfillJobHandler, 11, 10),
+    ):
+      params = {"source": source.id, "config": {"limit": valid}}
+      assert await JobManager.normalize_parameters(handler.type, params, uow) == params
+      params["config"] = {"limit": invalid}
+      with pytest.raises(jsonschema.ValidationError) as error:
+        await JobManager.normalize_parameters(handler.type, params, uow)
+      assert list(error.value.absolute_path) == ["config", "limit"]

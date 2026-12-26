@@ -181,8 +181,7 @@ def current_peer(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("distribution", ["python", None])
-def test_startup_provisions_only_enabled_exact_python_selections(
-  async_runner,
+async def test_startup_provisions_only_enabled_exact_python_selections(
   monkeypatch: pytest.MonkeyPatch,
   distribution: typing.Literal["python"] | None,
 ) -> None:
@@ -205,7 +204,7 @@ def test_startup_provisions_only_enabled_exact_python_selections(
     return consumer.installed.get((name, version))
 
   monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", discover)
-  assert async_runner.run(host.provision_enabled_distributions()) is True
+  assert await host.provision_enabled_distributions() is True
 
   assert set(resolver.lookups) == {("inkcre/mail", "0.3.3")}
   assert consumer.downloads == [("inkcre/mail", "0.3.3")]
@@ -214,8 +213,8 @@ def test_startup_provisions_only_enabled_exact_python_selections(
 
 
 @pytest.mark.parametrize("installed_by_selected_repository", [True, False])
-def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
-  async_runner, monkeypatch: pytest.MonkeyPatch, installed_by_selected_repository: bool
+async def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
+  monkeypatch: pytest.MonkeyPatch, installed_by_selected_repository: bool
 ) -> None:
   selected = participation("inkcre/mail", "0.4.0", enabled=True).model_copy(
     update={"source_repository": "https://github.com/InKCre/impl-py"}
@@ -267,8 +266,8 @@ def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
     store=typing.cast(ExtensionStore, SelectionStore(selected)),
     registry_origin_resolver=unexpected_registry,
   )
-  assert async_runner.run(host.provision_enabled_distributions()) is False
-  result = async_runner.run(host._acquire(selected))
+  assert await host.provision_enabled_distributions() is False
+  result = await host._acquire(selected)
   assert result.association.project == "inkcre-ext-mail"
   assert result.acquired is acquired
   expected = (selected.source_repository, selected.name, selected.version)
@@ -278,8 +277,7 @@ def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
 
 
 @pytest.mark.parametrize("change_during", ["download", "apply"])
-def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
-  async_runner,
+async def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
   monkeypatch: pytest.MonkeyPatch,
   change_during: typing.Literal["download", "apply"],
 ) -> None:
@@ -305,7 +303,7 @@ def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
   )
 
   with pytest.raises(extension_main.ExtensionStateConflictError, match="changed"):
-    async_runner.run(host.provision_enabled_distributions())
+    await host.provision_enabled_distributions()
 
   assert store.selections == [replacement]
   assert consumer.applications == (
@@ -313,8 +311,7 @@ def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
   )
 
 
-def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
-  async_runner,
+async def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
   monkeypatch,
 ) -> None:
   selected = participation("inkcre/mail", "0.3.3", enabled=True, distribution=None)
@@ -332,7 +329,7 @@ def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
     return SimpleNamespace(phase="starting")
 
   monkeypatch.setattr(host, "_start", start)
-  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  await host.start_enabled(extension_main.fastapi.FastAPI())
   assert not host._operations.get("inkcre/mail")
 
   assert resolver.lookups == [("inkcre/mail", "0.3.3")]
@@ -350,8 +347,8 @@ def test_cold_restore_resolves_only_the_exact_enabled_legacy_pin(
   ) == ("python", "0.3.3", True)
 
 
-def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
-  async_runner, monkeypatch
+async def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
+  monkeypatch,
 ) -> None:
   unavailable = participation("inkcre/caldav", "0.3.0", enabled=True, distribution=None)
   healthy = participation("inkcre/mail", "0.3.3", enabled=True)
@@ -383,8 +380,8 @@ def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
     return SimpleNamespace(phase="starting")
 
   monkeypatch.setattr(host, "_start", start)
-  async_runner.run(host.provision_enabled_distributions())
-  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  await host.provision_enabled_distributions()
+  await host.start_enabled(extension_main.fastapi.FastAPI())
   assert not host._operations.get("inkcre/mail")
 
   assert consumer.applications == [(healthy.name, healthy.version)]
@@ -392,8 +389,8 @@ def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
   assert store.selections == [unavailable, healthy]
 
 
-def test_cold_start_prepares_concurrently_and_rechecks_intent_before_ordered_hooks(
-  async_runner, monkeypatch
+async def test_cold_start_prepares_concurrently_and_rechecks_intent_before_ordered_hooks(
+  monkeypatch,
 ) -> None:
   first = participation("inkcre/accounting", "0.2.1", enabled=True)
   changed = participation("inkcre/caldav", "0.7.0", enabled=True)
@@ -430,13 +427,13 @@ def test_cold_start_prepares_concurrently_and_rechecks_intent_before_ordered_hoo
 
   monkeypatch.setattr(host, "_acquire", acquire)
   monkeypatch.setattr(host, "_start", start)
-  async_runner.run(host.start_enabled(extension_main.fastapi.FastAPI()))
+  await host.start_enabled(extension_main.fastapi.FastAPI())
 
   assert calls == ["registry", first.name, last.name]
   assert isinstance(host._operations[changed.name], extension_main.Failure)
 
 
-def test_startup_rejects_enabled_module_federation_without_mutation(async_runner) -> None:
+async def test_startup_rejects_enabled_module_federation_without_mutation() -> None:
   selected = participation(
     "inkcre/mail", "0.3.3", enabled=True, distribution="module_federation"
   )
@@ -448,14 +445,12 @@ def test_startup_rejects_enabled_module_federation_without_mutation(async_runner
   )
 
   with pytest.raises(ExtensionCompatibilityError, match="module_federation"):
-    async_runner.run(host.provision_enabled_distributions())
+    await host.provision_enabled_distributions()
 
   assert store.selections == [selected]
 
 
-def test_startup_downloads_multiple_pins_into_isolated_directories(
-  async_runner, monkeypatch
-):
+async def test_startup_downloads_multiple_pins_into_isolated_directories(monkeypatch):
   mail = participation("inkcre/mail", "0.3.3", enabled=True)
   rss = participation("inkcre/rss", "0.2.2", enabled=True)
   resolver = ReleaseReader(
@@ -478,7 +473,7 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
     lambda name, version, _host_version: consumer.installed.get((name, version)),
   )
 
-  async_runner.run(host.provision_enabled_distributions())
+  await host.provision_enabled_distributions()
 
   assert sorted(consumer.downloads) == [
     ("inkcre/mail", "0.3.3"),
@@ -492,8 +487,8 @@ def test_startup_downloads_multiple_pins_into_isolated_directories(
   ("rejected", "partial_write"),
   [(None, False), ("inkcre/mail", False), ("inkcre/rss", False), ("inkcre/rss", True)],
 )
-def test_default_startup_applies_or_isolates_staged_wheels(
-  async_runner, monkeypatch, rejected, partial_write
+async def test_default_startup_applies_or_isolates_staged_wheels(
+  monkeypatch, rejected, partial_write
 ) -> None:
   selections = (
     participation("inkcre/mail", "0.3.3", enabled=True),
@@ -555,9 +550,7 @@ def test_default_startup_applies_or_isolates_staged_wheels(
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
   milestones = []
   assert (
-    async_runner.run(
-      host.provision_enabled_distributions(on_progress=lambda: milestones.append(True))
-    )
+    await host.provision_enabled_distributions(on_progress=lambda: milestones.append(True))
     is True
   )
   assert len(milestones) == len(selections) + (2 if rejected else 1)
@@ -576,24 +569,22 @@ def test_default_startup_applies_or_isolates_staged_wheels(
 
   monkeypatch.setattr(host, "_start", start)
   completed = []
-  async_runner.run(
-    host.start_enabled(
-      extension_main.fastapi.FastAPI(),
-      on_extension_completed=lambda: completed.append(len(started)),
-    )
+  await host.start_enabled(
+    extension_main.fastapi.FastAPI(),
+    on_extension_completed=lambda: completed.append(len(started)),
   )
   assert len(completed) == len(selections)
   assert started == [pin.name for pin in selections if pin.name != rejected]
   if rejected:
     assert host._operations[rejected] == extension_main.Failure("install", reason)
   else:
-    assert async_runner.run(host.provision_enabled_distributions()) is False
+    assert await host.provision_enabled_distributions() is False
   assert not host.startup_install_failures
 
 
 @pytest.mark.parametrize("schema_value, writes", [(True, False), (1, True)])
-def test_restored_schema_compares_json_types_and_ignores_key_order(
-  async_runner, schema_value, writes
+async def test_restored_schema_compares_json_types_and_ignores_key_order(
+  schema_value, writes
 ):
   pin = participation("inkcre/mail", "0.3.3", enabled=True).model_copy(
     update={"config_schema": {"enum": [True], "title": "Options"}}
@@ -604,7 +595,7 @@ def test_restored_schema_compares_json_types_and_ignores_key_order(
     ExtensionStore, SimpleNamespace(update_participation_config_schema=save)
   )
   model = extension_main._ActiveExtensionModel(pin.name, {}, store, pin)
-  async_runner.run(model.update_config_schema_async(new_schema))
+  await model.update_config_schema_async(new_schema)
   if writes:
     save.assert_awaited_once_with(pin, new_schema)
     assert model.selection.config_schema is not None
@@ -666,7 +657,7 @@ def test_environment_application_rejects_core_runtime_or_base_downgrade(
 
 
 @pytest.mark.parametrize("code", [0, 20, 1, -15])
-def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatch, code):
+async def test_prepare_restarts_only_after_a_successful_write(monkeypatch, code):
   from unittest.mock import Mock
   import run
   from app.runtime import ENVIRONMENT_UNCHANGED, RuntimePhase, RuntimeStatus
@@ -704,7 +695,7 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
   monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus())
   app = extension_main.fastapi.FastAPI()
   app.state.prepare_extensions = True
-  async_runner.run(run.bootstrap_when_database_is_ready(app))
+  await run.bootstrap_when_database_is_ready(app)
   assert run.RUNTIME_STATUS.as_dict()["provisioning_completed"] == 0
   assert host.startup_install_failures == (
     {name: tuple(failure) for name, failure in failures.items()}
@@ -719,8 +710,8 @@ def test_prepare_restarts_only_after_a_successful_write(async_runner, monkeypatc
   )
 
 
-def test_disabled_reader_requires_saved_data_exact_selection_and_local_ownership(
-  async_runner, monkeypatch, tmp_path
+async def test_disabled_reader_requires_saved_data_exact_selection_and_local_ownership(
+  monkeypatch, tmp_path
 ):
   from unittest.mock import AsyncMock, MagicMock
 
@@ -747,26 +738,23 @@ def test_disabled_reader_requires_saved_data_exact_selection_and_local_ownership
   spec = SimpleNamespace(origin=tmp_path / "shadow.py")
   monkeypatch.setattr(extension_main.importlib.util, "find_spec", lambda _: spec)
 
-  async def scenario():
+  await host._restore_reader(pin)
+  block_query.assert_awaited_once_with("extensions.github.")
+  block_query.return_value = True
+  await host._restore_reader(pin.model_copy(update={"version": "9.9.9"}))
+  await host._restore_reader(
+    pin.model_copy(update={"source_repository": "https://github.com/other/repo"})
+  )
+  discover.assert_not_awaited()
+  with pytest.raises(ExtensionCompatibilityError, match="shadowed"):
     await host._restore_reader(pin)
-    block_query.assert_awaited_once_with("extensions.github.")
-    block_query.return_value = True
-    await host._restore_reader(pin.model_copy(update={"version": "9.9.9"}))
-    await host._restore_reader(
-      pin.model_copy(update={"source_repository": "https://github.com/other/repo"})
-    )
-    discover.assert_not_awaited()
-    with pytest.raises(ExtensionCompatibilityError, match="shadowed"):
-      await host._restore_reader(pin)
-    modules.load.assert_not_called()
-    spec.origin = tmp_path / "owned.py"
-    await host._restore_reader(pin)
-    extension = modules.load.return_value
-    extension.load_decoders.assert_called_once_with()
-    extension.on_start_async.assert_not_called()
-    assert not host.running and host._loaded[pin.name] == pin.artifact
-
-  async_runner.run(scenario())
+  modules.load.assert_not_called()
+  spec.origin = tmp_path / "owned.py"
+  await host._restore_reader(pin)
+  extension = modules.load.return_value
+  extension.load_decoders.assert_called_once_with()
+  extension.on_start_async.assert_not_called()
+  assert not host.running and host._loaded[pin.name] == pin.artifact
 
 
 def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path):

@@ -61,7 +61,6 @@ def _repository_payload():
   }
 
 
-@pytest.mark.anyio
 async def test_repository_lookup_requests_only_the_named_project():
   def reply(request):
     assert str(request.url) == "https://api.github.com/graphql"
@@ -91,60 +90,52 @@ async def test_repository_lookup_requests_only_the_named_project():
     },
   ],
 )
-def test_fetch_reference_reports_missing_repository(monkeypatch, async_runner, payload):
-  async def collect():
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
-    async with httpx.AsyncClient(
-      base_url="https://api.github.com", transport=transport
-    ) as client:
-      monkeypatch.setattr(
-        stars,
-        "GitHubGraphQLAdapter",
-        lambda token: GitHubGraphQLAdapter(token, client=client),
-      )
-      source = stars.Source(7)
-      monkeypatch.setattr(
-        source,
-        "get_config",
-        AsyncMock(return_value=GitHubSourceConfig(github_token="fixture")),
-      )
-      with pytest.raises(
-        ValueError, match="GitHub repository Owner/Missing is unavailable"
-      ):
-        await source.fetch_reference("https://github.com/Owner/Missing")
+async def test_fetch_reference_reports_missing_repository(monkeypatch, payload):
 
-  async_runner.run(collect())
+  transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+  async with httpx.AsyncClient(
+    base_url="https://api.github.com", transport=transport
+  ) as client:
+    monkeypatch.setattr(
+      stars,
+      "GitHubGraphQLAdapter",
+      lambda token: GitHubGraphQLAdapter(token, client=client),
+    )
+    source = stars.Source(7)
+    monkeypatch.setattr(
+      source,
+      "get_config",
+      AsyncMock(return_value=GitHubSourceConfig(github_token="fixture")),
+    )
+    with pytest.raises(ValueError, match="GitHub repository Owner/Missing is unavailable"):
+      await source.fetch_reference("https://github.com/Owner/Missing")
 
 
-def test_fetch_reference_validates_url_before_loading_config(monkeypatch, async_runner):
+async def test_fetch_reference_validates_url_before_loading_config(monkeypatch):
   source = stars.Source(7)
   config = AsyncMock()
   monkeypatch.setattr(source, "get_config", config)
   url = "https://github.com/owner/repo/issues/12"
   with pytest.raises(ValueError, match="Expected a GitHub repository homepage"):
-    async_runner.run(source.fetch_reference(url))
+    await source.fetch_reference(url)
   config.assert_not_awaited()
   with pytest.raises(ValueError, match="Expected a GitHub repository homepage"):
-    async_runner.run(stars.Source.find_reference(url))
+    await stars.Source.find_reference(url)
 
 
-def test_fetch_repository_preserves_other_graphql_errors(async_runner):
-  async def collect():
-    transport = httpx.MockTransport(
-      lambda request: httpx.Response(
-        200,
-        json={
-          "data": {"repository": None},
-          "errors": [{"type": "FORBIDDEN", "path": ["repository"], "message": "Forbidden"}],
-        },
-      )
+async def test_fetch_repository_preserves_other_graphql_errors():
+
+  transport = httpx.MockTransport(
+    lambda request: httpx.Response(
+      200,
+      json={
+        "data": {"repository": None},
+        "errors": [{"type": "FORBIDDEN", "path": ["repository"], "message": "Forbidden"}],
+      },
     )
-    async with httpx.AsyncClient(
-      base_url="https://api.github.com", transport=transport
-    ) as client:
-      with pytest.raises(GitHubGraphQLError, match="Forbidden"):
-        await GitHubGraphQLAdapter("fixture", client=client).fetch_repository(
-          "Owner", "Repo"
-        )
-
-  async_runner.run(collect())
+  )
+  async with httpx.AsyncClient(
+    base_url="https://api.github.com", transport=transport
+  ) as client:
+    with pytest.raises(GitHubGraphQLError, match="Forbidden"):
+      await GitHubGraphQLAdapter("fixture", client=client).fetch_repository("Owner", "Repo")

@@ -1,6 +1,5 @@
 """Unit tests for ImageResolver and AudioResolver canonical OCR/ASR materialization."""
 
-import asyncio
 from io import BytesIO
 from types import SimpleNamespace
 import wave
@@ -39,7 +38,7 @@ def _wav_bytes() -> bytes:
   return output.getvalue()
 
 
-def test_image_resolver_uses_canonical_ocr_filters_sentinels_and_honors_refresh(
+async def test_image_resolver_uses_canonical_ocr_filters_sentinels_and_honors_refresh(
   monkeypatch: pytest.MonkeyPatch,
 ):
   png = _png_bytes()
@@ -89,26 +88,26 @@ def test_image_resolver_uses_canonical_ocr_filters_sentinels_and_honors_refresh(
   monkeypatch.setattr(AIManager, "ocr", classmethod(fake_ocr))
 
   # Sentinel response is filtered and does not materialize an empty child.
-  asyncio.run(resolver.get_text(context="lexical", materialize_missing=True))
+  await resolver.get_text(context="lexical", materialize_missing=True)
   assert ocr_calls == [(7, "image/png")]
   assert saved == []
 
   # Real OCR text materializes.
-  asyncio.run(resolver.get_text(context="lexical", materialize_missing=True))
+  await resolver.get_text(context="lexical", materialize_missing=True)
   assert saved == [("text", "Line A\nLine B", False)]
 
   # Ordinary call with existing child skips OCR.
-  asyncio.run(resolver.get_text(context="lexical", materialize_missing=True))
+  await resolver.get_text(context="lexical", materialize_missing=True)
   assert len(ocr_calls) == 2
 
   # refresh=True re-runs OCR and passes refresh=True to materialization.
   responses = iter([OCRResult(text="Updated OCR")])
-  asyncio.run(resolver.get_text(context="lexical", refresh=True, materialize_missing=True))
+  await resolver.get_text(context="lexical", refresh=True, materialize_missing=True)
   assert len(ocr_calls) == 3
   assert saved[-1] == ("text", "Updated OCR", True)
 
 
-def test_audio_resolver_uses_canonical_transcription_and_honors_refresh(
+async def test_audio_resolver_uses_canonical_transcription_and_honors_refresh(
   monkeypatch: pytest.MonkeyPatch,
 ):
   wav = _wav_bytes()
@@ -163,15 +162,15 @@ def test_audio_resolver_uses_canonical_transcription_and_honors_refresh(
   monkeypatch.setattr(materialization, "materialize_text_child", save_child)
   monkeypatch.setattr(AIManager, "transcribe", classmethod(fake_transcribe))
 
-  asyncio.run(resolver.get_text(context="lexical", materialize_missing=True))
+  await resolver.get_text(context="lexical", materialize_missing=True)
   assert asr_calls == [(9, "audio/wav")]
   assert saved == [("transcript", "spoken line", False)]
 
   # Ordinary call skips when child already exists.
-  asyncio.run(resolver.get_text(context="lexical", materialize_missing=True))
+  await resolver.get_text(context="lexical", materialize_missing=True)
   assert len(asr_calls) == 1
 
   # refresh=True re-runs transcription.
-  asyncio.run(resolver.get_text(context="lexical", refresh=True, materialize_missing=True))
+  await resolver.get_text(context="lexical", refresh=True, materialize_missing=True)
   assert len(asr_calls) == 2
   assert saved[-1] == ("transcript", "refreshed transcript", True)

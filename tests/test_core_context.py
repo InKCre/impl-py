@@ -11,7 +11,7 @@ from inkcre_core import Core, CoreOptions, current_core
 from inkcre_core.business.peer import PeerManager
 
 
-def test_concurrent_instances_keep_their_identity_and_restore_nested_scope(async_runner):
+async def test_concurrent_instances_keep_their_identity_and_restore_nested_scope():
   first = Core("postgresql+psycopg://one:one@127.0.0.1:1/one")
   second = Core("postgresql+psycopg://two:two@127.0.0.1:1/two")
   caller = current_core()
@@ -26,22 +26,19 @@ def test_concurrent_instances_keep_their_identity_and_restore_nested_scope(async
       assert core.sources is not other.sources
       return PeerManager.get_current_peer_ref()
 
-  async def run():
-    try:
-      result = await asyncio.gather(work(first, second), work(second, first))
-      assert result == [first.options.peer_id, second.options.peer_id]
-    finally:
-      await first.aclose()
-      await second.aclose()
-
-  async_runner.run(run())
+  try:
+    result = await asyncio.gather(work(first, second), work(second, first))
+    assert result == [first.options.peer_id, second.options.peer_id]
+  finally:
+    await first.aclose()
+    await second.aclose()
   assert current_core() is caller
   with pytest.raises(RuntimeError, match="closed"):
     with first.bind():
       pass
 
 
-def test_source_instances_follow_the_registered_class(async_runner, monkeypatch):
+async def test_source_instances_follow_the_registered_class(monkeypatch):
   from inkcre_core.business.source import SourceBase, SourceManager
   from inkcre_core.business.source.main import EmptySourceCommandConfig
   from inkcre_core.schemas.source import SourceModel
@@ -59,31 +56,31 @@ def test_source_instances_follow_the_registered_class(async_runner, monkeypatch)
   original = register()
   row = SourceModel(id=1, type=f"{original.__module__}.{original.__qualname__}")
   monkeypatch.setattr(SourceManager, "get", AsyncMock(return_value=row))
-  first = async_runner.run(SourceManager.get_source_ins(1))
+  first = await SourceManager.get_source_ins(1)
   assert type(first) is original
-  assert async_runner.run(SourceManager.get_source_ins(1)) is first
+  assert await SourceManager.get_source_ins(1) is first
   replacement = register()
-  assert type(async_runner.run(SourceManager.get_source_ins(1))) is replacement
+  assert type((await SourceManager.get_source_ins(1))) is replacement
 
 
-def test_borrowed_engine_is_not_disposed_and_options_are_explicit(async_runner):
+async def test_borrowed_engine_is_not_disposed_and_options_are_explicit():
   engine = create_async_engine("postgresql+psycopg://borrowed:x@127.0.0.1:1/test")
   options = CoreOptions(peer_name="external-consumer")
   core = Core(engine, options=options)
   with patch.object(type(engine), "dispose", new_callable=AsyncMock) as dispose:
-    async_runner.run(core.aclose())
-    async_runner.run(core.aclose())
+    await core.aclose()
+    await core.aclose()
     dispose.assert_not_awaited()
-  async_runner.run(engine.dispose())
+  await engine.dispose()
   assert core.options == options
   assert replace(options, peer_name="another") != core.options
 
 
-def test_owned_engine_is_disposed_once(async_runner):
+async def test_owned_engine_is_disposed_once():
   core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
   with patch.object(type(core.engine), "dispose", new_callable=AsyncMock) as dispose:
-    async_runner.run(core.aclose())
-    async_runner.run(core.aclose())
+    await core.aclose()
+    await core.aclose()
     dispose.assert_awaited_once()
 
 
@@ -97,7 +94,7 @@ def test_legacy_imports_share_model_and_service_identity():
   assert LegacyManager is InfoBaseManager
 
 
-def test_asgi_binding_covers_lifespan_and_requests(async_runner):
+async def test_asgi_binding_covers_lifespan_and_requests():
   from app.core import CoreMiddleware
 
   core = Core("postgresql+psycopg://test:x@127.0.0.1:1/test")
@@ -112,16 +109,13 @@ def test_asgi_binding_covers_lifespan_and_requests(async_runner):
   async def send(message):
     raise AssertionError("This probe does not send HTTP data")
 
-  async def run():
-    middleware = CoreMiddleware(application, core)
-    await middleware({"type": "lifespan"}, receive, send)
-    await middleware({"type": "http"}, receive, send)
-    await core.aclose()
-
-  async_runner.run(run())
+  middleware = CoreMiddleware(application, core)
+  await middleware({"type": "lifespan"}, receive, send)
+  await middleware({"type": "http"}, receive, send)
+  await core.aclose()
 
 
-def test_scheduler_drains_callbacks_independently_of_logging(async_runner, monkeypatch):
+async def test_scheduler_drains_callbacks_independently_of_logging(monkeypatch):
   from app import scheduler
   from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 
@@ -138,15 +132,12 @@ def test_scheduler_drains_callbacks_independently_of_logging(async_runner, monke
     finally:
       cleaned.set()
 
-  async def scenario():
-    callback = scheduler.scheduled_callback("poll", work, enable_backend=False)
-    task = asyncio.ensure_future(callback())
-    await asyncio.wait_for(entered.wait(), 2)
-    await scheduler.drain_scheduler()
-    assert task.cancelled() and cleaned.is_set()
-    assert not scheduler._running
-    entered.clear()
-    await callback()
-    assert not entered.is_set()
-
-  async_runner.run(scenario())
+  callback = scheduler.scheduled_callback("poll", work, enable_backend=False)
+  task = asyncio.ensure_future(callback())
+  await asyncio.wait_for(entered.wait(), 2)
+  await scheduler.drain_scheduler()
+  assert task.cancelled() and cleaned.is_set()
+  assert not scheduler._running
+  entered.clear()
+  await callback()
+  assert not entered.is_set()

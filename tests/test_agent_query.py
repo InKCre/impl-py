@@ -24,9 +24,6 @@ def _submit(key: str, answer: str) -> ToolCall:
   return ToolCall(id=key, tool=SUBMIT_QUERY_RESULT_TOOL, arguments={"answer": answer})
 
 
-pytestmark = pytest.mark.anyio
-
-
 @pytest.fixture
 def query():
   sink = AgentQuerySink(SinkModel(id=1, type=AGENT_QUERY_SINK_TYPE, config={"agent": 5}))

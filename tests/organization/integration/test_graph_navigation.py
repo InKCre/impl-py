@@ -33,7 +33,7 @@ def _blocks(count: int):
     delete_blocks(ids)
 
 
-def test_incident_edges_preserve_frontier_order_and_rebind_filters(async_runner):
+async def test_incident_edges_preserve_frontier_order_and_rebind_filters():
   with _blocks(3) as (_, (a, b, c)):
     with TestSession() as session:
       first = seed_relation(a, b, "cites", session)
@@ -55,30 +55,28 @@ def test_incident_edges_preserve_frontier_order_and_rebind_filters(async_runner)
         )
         return [(node, edge) for node, edge, *_ in rows]
 
-    assert async_runner.run(read([c, b, a], limit=4)) == [
+    assert await read([c, b, a], limit=4) == [
       (c, third.id),
       (b, first.id),
       (b, second.id),
       (b, third.id),
     ]
-    assert async_runner.run(read([a, c, a], limit=4)) == [
+    assert await read([a, c, a], limit=4) == [
       (a, first.id),
       (a, second.id),
       (c, third.id),
       (a, first.id),
     ]
-    assert async_runner.run(read([b], "in", ("cites",), ("supports",))) == [
+    assert await read([b], "in", ("cites",), ("supports",)) == [
       (b, first.id),
       (b, third.id),
     ]
-    assert async_runner.run(read([b], "in", ("cites", "supports"), ("cites",))) == [
-      (b, second.id)
-    ]
-    assert async_runner.run(read([a, b], "out", disabled=("supports",))) == [(a, first.id)]
-    assert async_runner.run(read([a, b], "out", ())) == []
+    assert await read([b], "in", ("cites", "supports"), ("cites",)) == [(b, second.id)]
+    assert await read([a, b], "out", disabled=("supports",)) == [(a, first.id)]
+    assert await read([a, b], "out", ()) == []
 
 
-def test_path_budget_counts_neighbors_even_behind_parallel_edges(async_runner):
+async def test_path_budget_counts_neighbors_even_behind_parallel_edges():
   with _blocks(4) as (_, (start, end, left, right)):
     with TestSession() as session:
       older = seed_relation(start, end, "supports", session)
@@ -99,24 +97,20 @@ def test_path_budget_counts_neighbors_even_behind_parallel_edges(async_runner):
       (end, start, "in"),
       (start, end, "both"),
     ):
-      path = async_runner.run(
-        find(source, target, direction=direction, max_explored_blocks=3)
-      )
+      path = await find(source, target, direction=direction, max_explored_blocks=3)
       assert path.status == "found"
       assert path.block_path == (source, target)
       assert path.relation_path == (newer.id,)
       assert path.graph.relations[0].id == newer.id
 
-    limited = async_runner.run(find(start, end, max_explored_blocks=2))
+    limited = await find(start, end, max_explored_blocks=2)
     assert limited.status == "limit_reached"
-    filtered = async_runner.run(
-      find(start, end, contents=("supports",), max_explored_blocks=2)
-    )
+    filtered = await find(start, end, contents=("supports",), max_explored_blocks=2)
     assert filtered.status == "found"
     assert filtered.relation_path == (older.id,)
 
 
-def test_path_joins_the_two_searches_with_the_newest_same_depth_proof(async_runner):
+async def test_path_joins_the_two_searches_with_the_newest_same_depth_proof():
   with _blocks(7) as (_, (start, left, right, middle, other, extra, end)):
     with TestSession() as session:
       seed_relation(start, left, "r", session)
@@ -129,15 +123,15 @@ def test_path_joins_the_two_searches_with_the_newest_same_depth_proof(async_runn
       session.commit()
 
     find = GraphNavigationRetrievalManager.find_path
-    path = async_runner.run(find(start, end, direction="out", max_hops=3))
+    path = await find(start, end, direction="out", max_hops=3)
     assert path.status == "found"
     assert path.block_path == (start, right, middle, end)
     assert path.relation_path == (first.id, second.id, last.id)
-    limited = async_runner.run(find(start, end, direction="out", max_hops=2))
+    limited = await find(start, end, direction="out", max_hops=2)
     assert limited.status == "limit_reached"
 
 
-def test_wide_component_preserves_cycle_evidence_in_both_directions(async_runner):
+async def test_wide_component_preserves_cycle_evidence_in_both_directions():
   with _blocks(203) as (focal, ids):
     root, *leaves, tail = ids
     with TestSession() as session:
@@ -156,12 +150,10 @@ def test_wide_component_preserves_cycle_evidence_in_both_directions(async_runner
       cycle = seed_relation(leaves[0], leaves[1], "supersedes", session)
       session.commit()
 
-    result = async_runner.run(
-      GraphNavigationRetrievalManager.get_connected_components(
-        (root, leaves[-1], leaves[0], root), contents=("supersedes",)
-      )
+    result = await GraphNavigationRetrievalManager.get_connected_components(
+      (root, leaves[-1], leaves[0], root), contents=("supersedes",)
     )
-    history = async_runner.run(SupersessionBehaviorResolver(focal).read_lineage(root))
+    history = await SupersessionBehaviorResolver(focal).read_lineage(root)
     assert not result.truncated
     (component,) = result.components
     assert component.seed_block_ids == (root, leaves[-1], leaves[0])
@@ -173,7 +165,7 @@ def test_wide_component_preserves_cycle_evidence_in_both_directions(async_runner
     assert {r.id for r in history.graph.relations} == tree_ids | {cycle.id, parallel.id}
 
 
-def test_component_budget_preserves_breadth_first_order_and_reserves_seeds(async_runner):
+async def test_component_budget_preserves_breadth_first_order_and_reserves_seeds():
   with _blocks(6) as (_, (root, left, right, child, other, isolated)):
     with TestSession() as session:
       first = seed_relation(root, left, "supersedes", session)
@@ -185,9 +177,7 @@ def test_component_budget_preserves_breadth_first_order_and_reserves_seeds(async
 
     components = GraphNavigationRetrievalManager.get_connected_components
     seeds = (root, isolated, -1, right)
-    result = async_runner.run(
-      components(seeds, contents=("supersedes",), max_explored_relations=3)
-    )
+    result = await components(seeds, contents=("supersedes",), max_explored_relations=3)
     assert result.truncated and result.missing_seed_block_ids == (-1,)
     main, singleton = result.components
     assert main.seed_block_ids == (root, right)
@@ -195,43 +185,41 @@ def test_component_budget_preserves_breadth_first_order_and_reserves_seeds(async
     assert singleton.member_block_ids == (isolated,)
     assert [r.id for r in result.proof_graph.relations] == [first.id, second.id, third.id]
 
-    limited = async_runner.run(
-      components(seeds, contents=("supersedes",), max_explored_blocks=4)
-    )
+    limited = await components(seeds, contents=("supersedes",), max_explored_blocks=4)
     assert limited.truncated
     assert {b.id for b in limited.proof_graph.blocks} == {root, left, right, isolated}
     assert [r.id for r in limited.proof_graph.relations] == [first.id, second.id]
 
 
-def test_exact_incidence_budget_and_cycle_in_lineage(async_runner):
+async def test_exact_incidence_budget_and_cycle_in_lineage():
   with _blocks(2) as (focal, (successor, predecessor)):
     history = SupersessionBehaviorResolver(focal).read_lineage
     edge = seed_relation(successor, predecessor, "supersedes")
     for start in (predecessor, successor):
-      exact = async_runner.run(history(start, max_explored_relations=2))
+      exact = await history(start, max_explored_relations=2)
       assert not exact.truncated and exact.current_block_ids == (successor,)
 
     back = seed_relation(predecessor, successor, "supersedes")
-    partial = async_runner.run(history(predecessor, max_explored_relations=1))
+    partial = await history(predecessor, max_explored_relations=1)
     assert partial.truncated and not partial.current_block_ids
     assert [r.id for r in partial.graph.relations] == [back.id]
-    cycle = async_runner.run(history(predecessor))
+    cycle = await history(predecessor)
     assert cycle.cycle_detected and not cycle.current_block_ids
     assert [r.id for r in cycle.graph.relations] == [back.id, edge.id]
 
 
-def test_self_loop_in_lineage(async_runner):
+async def test_self_loop_in_lineage():
   with _blocks(2) as (focal, (successor, predecessor)):
     history = SupersessionBehaviorResolver(focal).read_lineage
     edge = seed_relation(successor, predecessor, "supersedes")
     loop = seed_relation(successor, successor, "supersedes")
-    partial = async_runner.run(history(successor, max_explored_relations=3))
+    partial = await history(successor, max_explored_relations=3)
     assert partial.truncated and partial.current_block_ids == ()
     assert partial.cycle_detected
     assert [r.id for r in partial.graph.relations] == [loop.id, edge.id]
 
 
-def test_incomplete_relations_do_not_consume_graph_budgets(async_runner):
+async def test_incomplete_relations_do_not_consume_graph_budgets():
   with _blocks(2) as (focal, (start, end)):
     with TestSession() as session:
       edge = seed_relation(start, end, "supersedes", session)
@@ -244,18 +232,18 @@ def test_incomplete_relations_do_not_consume_graph_budgets(async_runner):
       )
       session.commit()
 
-    path = async_runner.run(
-      GraphNavigationRetrievalManager.find_path(start, end, max_explored_blocks=2)
+    path = await GraphNavigationRetrievalManager.find_path(
+      start, end, max_explored_blocks=2
     )
     assert path.status == "found" and path.relation_path == (edge.id,)
-    history = async_runner.run(
-      SupersessionBehaviorResolver(focal).read_lineage(start, max_explored_blocks=2)
+    history = await SupersessionBehaviorResolver(focal).read_lineage(
+      start, max_explored_blocks=2
     )
     assert not history.truncated and history.current_block_ids == (start,)
     assert [r.id for r in history.graph.relations] == [edge.id]
 
 
-def test_component_uses_one_snapshot_when_a_bridge_is_deleted(async_runner, monkeypatch):
+async def test_component_uses_one_snapshot_when_a_bridge_is_deleted(monkeypatch):
   with _blocks(3) as (_, (start, bridge, end)):
     first = seed_relation(start, bridge, "r")
     second = seed_relation(bridge, end, "r")
@@ -276,10 +264,10 @@ def test_component_uses_one_snapshot_when_a_bridge_is_deleted(async_runner, monk
 
     monkeypatch.setattr(RelationRepository, "get_component_edges", delete_after_first_read)
     components = GraphNavigationRetrievalManager.get_connected_components
-    before = async_runner.run(components((start, end), contents=("r",)))
+    before = await components((start, end), contents=("r",))
     assert {b.id for b in before.proof_graph.blocks} == {start, bridge, end}
     assert [r.id for r in before.proof_graph.relations] == [first.id, second.id]
 
-    after = async_runner.run(components((start, end), contents=("r",)))
+    after = await components((start, end), contents=("r",))
     assert [c.seed_block_ids for c in after.components] == [(start,), (end,)]
     assert not after.proof_graph.relations

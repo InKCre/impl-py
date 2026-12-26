@@ -74,7 +74,7 @@ def _cleanup(provider_id: int | None) -> None:
     db.commit()
 
 
-def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, async_runner):
+async def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch):
   provider_id: int | None = None
   try:
     with TestSession() as db:
@@ -131,42 +131,39 @@ def test_agent_definition_round_trip_and_active_thread_snapshot(monkeypatch, asy
       assert isinstance(agent.updated_at, datetime.datetime)
       assert agent.updated_at > previous_updated_at
 
-    async def scenario():
-      update = _IntegrationAgentManager.update_definition
-      with pytest.raises(pydantic.ValidationError) as error:
-        await update(agent_id, AgentUpdateForm(tools=("alpha", "alpha")))
-      assert error.value.errors()[0]["loc"] == ("tools",)
-      cleared = await update(agent_id, AgentUpdateForm(tools=(), tool_choice=None))
-      assert cleared.tools == () and cleared.tool_choice is None
-      choice = NamedToolChoice(tool="alpha")
-      await update(agent_id, AgentUpdateForm(tool_choice=choice))
-      edited = await update(agent_id, AgentUpdateForm(tools=("zeta", "alpha")))
-      assert edited.tools == ("alpha", "zeta") and edited.tool_choice == choice
+    update = _IntegrationAgentManager.update_definition
+    with pytest.raises(pydantic.ValidationError) as error:
+      await update(agent_id, AgentUpdateForm(tools=("alpha", "alpha")))
+    assert error.value.errors()[0]["loc"] == ("tools",)
+    cleared = await update(agent_id, AgentUpdateForm(tools=(), tool_choice=None))
+    assert cleared.tools == () and cleared.tool_choice is None
+    choice = NamedToolChoice(tool="alpha")
+    await update(agent_id, AgentUpdateForm(tool_choice=choice))
+    edited = await update(agent_id, AgentUpdateForm(tools=("zeta", "alpha")))
+    assert edited.tools == ("alpha", "zeta") and edited.tool_choice == choice
 
-      async def chat(_cls, model, messages, tools, tool_choice):
-        assert [tool.id for tool in tools] == ["alpha", "zeta"]
-        assert isinstance(tool_choice, NamedToolChoice)
-        return AssistantMessage(content="complete")
+    async def chat(_cls, model, messages, tools, tool_choice):
+      assert [tool.id for tool in tools] == ["alpha", "zeta"]
+      assert isinstance(tool_choice, NamedToolChoice)
+      return AssistantMessage(content="complete")
 
-      monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-      thread = await _IntegrationAgentManager.run(
-        agent_id,
-        UserMessage(content=(TextContentPart(text="initial input"),)),
-      )
-      assert thread.context_window_tokens == 2_048
-      persisted = await _IntegrationAgentManager._persistence.read(thread.id)
-      assert persisted.context_window_tokens == 2_048
-      assert thread.current_turn is not None
-      assert await thread.current_turn == TurnTermination.COMPLETED
-      assert isinstance(thread.messages[0], SystemMessage)
-      assert thread.messages[0].content == "Original system prompt"
-      assert [message.type for message in thread.messages] == [
-        "system",
-        "user",
-        "assistant",
-      ]
-
-    async_runner.run(scenario())
+    monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+    thread = await _IntegrationAgentManager.run(
+      agent_id,
+      UserMessage(content=(TextContentPart(text="initial input"),)),
+    )
+    assert thread.context_window_tokens == 2_048
+    persisted = await _IntegrationAgentManager._persistence.read(thread.id)
+    assert persisted.context_window_tokens == 2_048
+    assert thread.current_turn is not None
+    assert await thread.current_turn == TurnTermination.COMPLETED
+    assert isinstance(thread.messages[0], SystemMessage)
+    assert thread.messages[0].content == "Original system prompt"
+    assert [message.type for message in thread.messages] == [
+      "system",
+      "user",
+      "assistant",
+    ]
 
     with TestSession() as db:
       stored_agent = db.get(AgentDefinitionModel, agent_id)

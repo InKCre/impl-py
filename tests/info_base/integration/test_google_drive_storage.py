@@ -206,7 +206,7 @@ def _storage(config: dict, storage_id: int = 41) -> google_drive.GoogleDriveStor
   return google_drive.GoogleDriveStorage(_storage_record(config, storage_id))
 
 
-def test_drive_extension_publishes_storage_only_while_enabled(monkeypatch, async_runner):
+async def test_drive_extension_publishes_storage_only_while_enabled(monkeypatch):
   storage_class = google_drive.GoogleDriveStorage
   record = _storage_record(_DriveFixture().config)
   assert record.type == "extensions.google_drive.files"
@@ -237,105 +237,92 @@ def test_drive_extension_publishes_storage_only_while_enabled(monkeypatch, async
   monkeypatch.setattr("inkcre_core.persistence.info_base.uow.graph_uow", graph_uow)
   monkeypatch.setattr(SourceManager, "sync_source_types_async", AsyncMock())
 
-  async def run():
+  with pytest.raises(LookupError):
+    StorageManager.from_record(record)
+  sync_types.assert_not_awaited()
+
+  app = FastAPI()
+  for _ in range(2):
+    try:
+      started = await host._start_acquired(app, extension, selection, association, acquired)
+      assert started.extension_class is Extension
+      assert isinstance(StorageManager.from_record(record), storage_class)
+      sync_types.assert_awaited_once()
+      (published,) = sync_types.await_args_list[0].args[0]
+      assert published["id"] == record.type
+      assert published["writable"] is True
+      assert published["config_schema"] == storage_class.__configschema__
+    finally:
+      await host.close_running()
+
     with pytest.raises(LookupError):
       StorageManager.from_record(record)
-    sync_types.assert_not_awaited()
-
-    app = FastAPI()
-    for _ in range(2):
-      try:
-        started = await host._start_acquired(
-          app, extension, selection, association, acquired
-        )
-        assert started.extension_class is Extension
-        assert isinstance(StorageManager.from_record(record), storage_class)
-        sync_types.assert_awaited_once()
-        (published,) = sync_types.await_args_list[0].args[0]
-        assert published["id"] == record.type
-        assert published["writable"] is True
-        assert published["config_schema"] == storage_class.__configschema__
-      finally:
-        await host.close_running()
-
-      with pytest.raises(LookupError):
-        StorageManager.from_record(record)
-      sync_types.assert_awaited_once()
-      sync_types.reset_mock()
-
-  async_runner.run(run())
+    sync_types.assert_awaited_once()
+    sync_types.reset_mock()
 
 
-def test_drive_round_trip_including_large_and_empty_objects(monkeypatch, async_runner):
-  async def run():
-    async with _serve_drive(monkeypatch) as drive:
-      writer = _storage(drive.config)
-      reader = _storage(drive.config)
-      payload = b"\x00\xff" * (3 * 1024 * 1024)
-      pointer = await writer.write_content(payload, None)
-      next(iter(drive.files.values())).metadata["mimeType"] = "video/mp4"
-      assert await reader.get_raw_content(pointer) == payload
+async def test_drive_round_trip_including_large_and_empty_objects(monkeypatch):
 
-      limited_reader = _storage({**drive.config, "max_bytes": len(payload) - 1})
-      with pytest.raises(StorageContentTooLargeError):
-        await limited_reader.get_raw_content(pointer)
+  async with _serve_drive(monkeypatch) as drive:
+    writer = _storage(drive.config)
+    reader = _storage(drive.config)
+    payload = b"\x00\xff" * (3 * 1024 * 1024)
+    pointer = await writer.write_content(payload, None)
+    next(iter(drive.files.values())).metadata["mimeType"] = "video/mp4"
+    assert await reader.get_raw_content(pointer) == payload
 
-      assert await writer.update_content(pointer, b"", None)
-      assert await reader.get_raw_content(pointer) == b""
-      assert await writer.update_content(pointer, b"\x00replacement\xff", None)
-      assert await reader.get_raw_content(pointer) == b"\x00replacement\xff"
-      assert await writer.delete_content(pointer, None)
-      assert await writer.delete_content(pointer, None)
-      assert not await writer.update_content(pointer, b"not recreated", None)
-      with pytest.raises(LookupError):
-        await reader.get_raw_content(pointer)
-      assert not drive.files
+    limited_reader = _storage({**drive.config, "max_bytes": len(payload) - 1})
+    with pytest.raises(StorageContentTooLargeError):
+      await limited_reader.get_raw_content(pointer)
 
-      async with writer.prepare_write(b""):
-        assert len(drive.files) == 1
-      assert not drive.files
+    assert await writer.update_content(pointer, b"", None)
+    assert await reader.get_raw_content(pointer) == b""
+    assert await writer.update_content(pointer, b"\x00replacement\xff", None)
+    assert await reader.get_raw_content(pointer) == b"\x00replacement\xff"
+    assert await writer.delete_content(pointer, None)
+    assert await writer.delete_content(pointer, None)
+    assert not await writer.update_content(pointer, b"not recreated", None)
+    with pytest.raises(LookupError):
+      await reader.get_raw_content(pointer)
+    assert not drive.files
 
-  async_runner.run(run())
+    async with writer.prepare_write(b""):
+      assert len(drive.files) == 1
+    assert not drive.files
 
 
-def test_drive_recovers_committed_create_without_using_a_new_id(monkeypatch, async_runner):
-  async def run():
-    async with _serve_drive(monkeypatch) as drive:
-      drive.fail_after_upload = True
-      storage = _storage(drive.config)
-      pointer = await storage.write_content(b"\x00saved\xff", None)
-      assert await storage.get_raw_content(pointer) == b"\x00saved\xff"
-      assert len(drive.allocated) == len(drive.files) == 1
+async def test_drive_recovers_committed_create_without_using_a_new_id(monkeypatch):
 
-  async_runner.run(run())
+  async with _serve_drive(monkeypatch) as drive:
+    drive.fail_after_upload = True
+    storage = _storage(drive.config)
+    pointer = await storage.write_content(b"\x00saved\xff", None)
+    assert await storage.get_raw_content(pointer) == b"\x00saved\xff"
+    assert len(drive.allocated) == len(drive.files) == 1
 
 
-def test_drive_refuses_to_modify_files_outside_its_scope(monkeypatch, async_runner):
-  async def run():
-    async with _serve_drive(monkeypatch) as drive:
-      storage = _storage(drive.config)
-      pointer = await storage.write_content(b"preserve", None)
-      wrong_storage = _storage(drive.config, storage_id=42)
-      assert not await wrong_storage.delete_content(pointer, None)
-      assert not await wrong_storage.update_content(pointer, b"foreign write", None)
+async def test_drive_refuses_to_modify_files_outside_its_scope(monkeypatch):
 
-      moved_file = next(iter(drive.files.values()))
-      moved_file.metadata["parents"] = ["other-folder"]
-      assert not await storage.delete_content(pointer, None)
-      assert not await storage.update_content(pointer, b"foreign write", None)
-      with pytest.raises(LookupError):
-        await storage.get_raw_content(pointer)
-      assert moved_file.content == b"preserve"
+  async with _serve_drive(monkeypatch) as drive:
+    storage = _storage(drive.config)
+    pointer = await storage.write_content(b"preserve", None)
+    wrong_storage = _storage(drive.config, storage_id=42)
+    assert not await wrong_storage.delete_content(pointer, None)
+    assert not await wrong_storage.update_content(pointer, b"foreign write", None)
 
-  async_runner.run(run())
+    moved_file = next(iter(drive.files.values()))
+    moved_file.metadata["parents"] = ["other-folder"]
+    assert not await storage.delete_content(pointer, None)
+    assert not await storage.update_content(pointer, b"foreign write", None)
+    with pytest.raises(LookupError):
+      await storage.get_raw_content(pointer)
+    assert moved_file.content == b"preserve"
 
 
-def test_drive_rejects_upload_session_on_a_different_origin(monkeypatch, async_runner):
-  async def run():
-    async with _serve_drive(monkeypatch) as drive:
-      drive.location_host = "localhost"
-      with pytest.raises(OSError, match="unexpected upload session URL"):
-        await _storage(drive.config).write_content(b"no upload", None)
-      assert not drive.files
+async def test_drive_rejects_upload_session_on_a_different_origin(monkeypatch):
 
-  async_runner.run(run())
+  async with _serve_drive(monkeypatch) as drive:
+    drive.location_host = "localhost"
+    with pytest.raises(OSError, match="unexpected upload session URL"):
+      await _storage(drive.config).write_content(b"no upload", None)
+    assert not drive.files

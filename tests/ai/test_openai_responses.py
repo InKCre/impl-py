@@ -1,4 +1,3 @@
-import asyncio
 import json
 
 import httpx
@@ -118,7 +117,7 @@ def _config(**fields):
   return OpenAIResponsesConfig(api_key=pydantic.SecretStr("test-only"), **fields)
 
 
-def test_stateless_reasoning_and_tool_calls_survive_serialized_history(monkeypatch):
+async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(monkeypatch):
   first_output = [
     _reasoning_item(),
     _output_message("Checking two items", phase="commentary"),
@@ -148,45 +147,42 @@ def test_stateless_reasoning_and_tool_calls_survive_serialized_history(monkeypat
   config = _config(reasoning_effort="high")
   choice = NamedToolChoice(tool=_TOOL.id)
 
-  async def execute():
-    first = await dialect.chat(config, _MODEL, initial, (_TOOL,), choice)
-    assert first.content == "Checking two items"
-    assert first.tool_calls == (
-      ToolCall(id="call_a", tool="lookup", arguments={"item": "one"}),
-      ToolCall(id="call_b", tool="lookup", arguments={"item": "two"}),
-    )
-    persisted = first.model_dump_json()
-    assert "encrypted-opaque-test-state" not in repr(first)
-    history = validate_message_history(
-      initial
-      + (
-        AssistantMessage.model_validate_json(persisted),
-        ToolResultMessage(
-          results=(
-            ToolResult(tool_call_id="call_a", content={"found": 1}),
-            ToolResult(tool_call_id="call_b", content="missing", is_error=True),
-          ),
+  first = await dialect.chat(config, _MODEL, initial, (_TOOL,), choice)
+  assert first.content == "Checking two items"
+  assert first.tool_calls == (
+    ToolCall(id="call_a", tool="lookup", arguments={"item": "one"}),
+    ToolCall(id="call_b", tool="lookup", arguments={"item": "two"}),
+  )
+  persisted = first.model_dump_json()
+  assert "encrypted-opaque-test-state" not in repr(first)
+  history = validate_message_history(
+    initial
+    + (
+      AssistantMessage.model_validate_json(persisted),
+      ToolResultMessage(
+        results=(
+          ToolResult(tool_call_id="call_a", content={"found": 1}),
+          ToolResult(tool_call_id="call_b", content="missing", is_error=True),
         ),
-      )
-    )
-    second = await dialect.chat(config, _MODEL, history, (_TOOL,), "auto")
-    assert second.content is None
-    assert [call.id for call in second.tool_calls] == ["call_c"]
-    third = await dialect.chat(
-      config,
-      _MODEL,
-      history
-      + (
-        second,
-        ToolResultMessage(results=(ToolResult(tool_call_id="call_c", content=3),)),
       ),
-      (_TOOL,),
-      "auto",
     )
-    assert third.content == "Done"
-    assert third.tool_calls == ()
-
-  asyncio.run(execute())
+  )
+  second = await dialect.chat(config, _MODEL, history, (_TOOL,), "auto")
+  assert second.content is None
+  assert [call.id for call in second.tool_calls] == ["call_c"]
+  third = await dialect.chat(
+    config,
+    _MODEL,
+    history
+    + (
+      second,
+      ToolResultMessage(results=(ToolResult(tool_call_id="call_c", content=3),)),
+    ),
+    (_TOOL,),
+    "auto",
+  )
+  assert third.content == "Done"
+  assert third.tool_calls == ()
 
   assert all(client.is_closed() for client in clients)
   assert all(request["reasoning"] == {"effort": "high"} for request in requests)
@@ -246,9 +242,9 @@ def test_stateless_reasoning_and_tool_calls_survive_serialized_history(monkeypat
 
 
 @pytest.mark.parametrize("choice", [None, "none", "auto", "required"])
-def test_tool_choice_and_optional_reasoning(choice):
+async def test_tool_choice_and_optional_reasoning(choice):
   dialect, requests, _ = _wire_dialect([_output_message("Done")])
-  asyncio.run(dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,) if choice else (), choice))
+  await dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,) if choice else (), choice)
   request = requests[0]
   assert "reasoning" not in request
   if choice is None:
@@ -258,7 +254,7 @@ def test_tool_choice_and_optional_reasoning(choice):
     assert request["tool_choice"] == choice
 
 
-def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
+async def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
   dialect, requests, clients = _wire_dialect(
     [_reasoning_item(), _output_message(" FIRST LINE\nSECOND LINE ")]
   )
@@ -267,12 +263,10 @@ def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
     openai_compatible, "record_response_usage", lambda *args: usage.append(args)
   )
 
-  result = asyncio.run(
-    dialect.ocr(
-      _config(reasoning_effort="high"),
-      _MODEL,
-      ImageContentPart(data=b"frame", mime_type="image/jpeg"),
-    )
+  result = await dialect.ocr(
+    _config(reasoning_effort="high"),
+    _MODEL,
+    ImageContentPart(data=b"frame", mime_type="image/jpeg"),
   )
 
   assert result.text == "FIRST LINE\nSECOND LINE"
@@ -293,7 +287,7 @@ def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
   assert usage[0][0] == "ocr"
 
 
-def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypatch):
+async def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypatch):
   requests = []
   clients = []
 
@@ -323,14 +317,12 @@ def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypatch):
     openai_compatible, "record_response_usage", lambda *args: usage.append(args)
   )
 
-  result = asyncio.run(
-    dialect.transcribe(
-      _config(reasoning_effort="high"),
-      "gpt-4o-transcribe",
-      AudioContentPart(data=b"RIFFdata", mime_type="audio/wav"),
-      language="en",
-      prompt="technical terms",
-    )
+  result = await dialect.transcribe(
+    _config(reasoning_effort="high"),
+    "gpt-4o-transcribe",
+    AudioContentPart(data=b"RIFFdata", mime_type="audio/wav"),
+    language="en",
+    prompt="technical terms",
   )
 
   assert result.text == "Hello from responses provider"
@@ -362,11 +354,11 @@ def test_dialect_registration_uses_the_adapter_input_type(monkeypatch):
   assert AIManager._registration("derived").config_model is OpenAICompatibleConfig
 
 
-def test_responses_reasoning_config_is_separate_from_chat_completions():
+async def test_responses_reasoning_config_is_separate_from_chat_completions():
   config = {"api_key": "test-only", "reasoning_effort": "xhigh"}
   dialect, requests, _ = _wire_dialect([_output_message("Done")])
-  asyncio.run(
-    dialect.chat(OpenAIResponsesConfig.model_validate(config), _MODEL, (_USER,), (), None)
+  await dialect.chat(
+    OpenAIResponsesConfig.model_validate(config), _MODEL, (_USER,), (), None
   )
   assert requests[0]["reasoning"] == {"effort": "xhigh"}
   with pytest.raises(pydantic.ValidationError, match="reasoning_effort"):
@@ -375,7 +367,7 @@ def test_responses_reasoning_config_is_separate_from_chat_completions():
     OpenAIResponsesConfig.model_validate({**config, "reasoning_effort": "unknown"})
 
 
-def test_responses_accepts_canonical_history_without_continuation():
+async def test_responses_accepts_canonical_history_without_continuation():
   dialect, requests, _ = _wire_dialect([_output_message("Done")])
   assistant = AssistantMessage(
     content="Checking the item",
@@ -383,7 +375,7 @@ def test_responses_accepts_canonical_history_without_continuation():
   )
   assert "continuation" not in assistant.model_dump()
   results = ToolResultMessage(results=(ToolResult(tool_call_id="call_old", content=1),))
-  asyncio.run(dialect.chat(_config(), _MODEL, (_USER, assistant, results), (_TOOL,), None))
+  await dialect.chat(_config(), _MODEL, (_USER, assistant, results), (_TOOL,), None)
   assert requests[0]["input"][1:] == [
     {"role": "assistant", "content": "Checking the item"},
     {
@@ -408,14 +400,14 @@ def test_responses_accepts_canonical_history_without_continuation():
     ([], "returned no output items"),
   ],
 )
-def test_invalid_output_is_rejected_and_client_is_closed(output, error):
+async def test_invalid_output_is_rejected_and_client_is_closed(output, error):
   dialect, _, clients = _wire_dialect(output)
   with pytest.raises(AIOutputContractError, match=error):
-    asyncio.run(dialect.chat(_config(), _MODEL, (_USER,), (), None))
+    await dialect.chat(_config(), _MODEL, (_USER,), (), None)
   assert clients[0].is_closed()
 
 
-def test_incomplete_response_records_usage_without_returning_partial_tool_calls(
+async def test_incomplete_response_records_usage_without_returning_partial_tool_calls(
   monkeypatch,
 ):
   dialect, _, _ = _wire_dialect(
@@ -428,15 +420,15 @@ def test_incomplete_response_records_usage_without_returning_partial_tool_calls(
     openai_compatible, "record_response_usage", lambda *args: records.append(args)
   )
   with pytest.raises(AIOutputContractError, match="did not complete"):
-    asyncio.run(dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,), None))
+    await dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,), None)
   assert records == [("chat", ResponseUsage.model_validate(_USAGE), ("length",))]
 
 
-def test_responses_rejects_unsupported_input_before_creating_client():
+async def test_responses_rejects_unsupported_input_before_creating_client():
   dialect, _, clients = _wire_dialect()
   user = UserMessage(content=(AudioContentPart(data=b"audio", mime_type="audio/mpeg"),))
   with pytest.raises(AIInputUnavailableError, match="audio"):
-    asyncio.run(dialect.chat(_config(), _MODEL, (user,), (), None))
+    await dialect.chat(_config(), _MODEL, (user,), (), None)
   assert clients == []
 
 

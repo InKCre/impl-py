@@ -8,9 +8,6 @@ from extensions.twitter.api import OfficialAPI
 from tests.extensions.runtime_support import _TestActiveModel
 
 
-pytestmark = pytest.mark.anyio
-
-
 @pytest.fixture
 def app_config(monkeypatch):
   config = {"client_id": "app", "client_secret": "original"}

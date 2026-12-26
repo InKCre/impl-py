@@ -19,12 +19,10 @@ from tests.extension_program.harness import serve_extension
 
 
 @pytest.mark.database
-def test_accounting_mcp_program(async_runner, monkeypatch):
-  async def journey():
-    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-      await exercise(mcp)
+async def test_accounting_mcp_program(monkeypatch):
 
-  async_runner.run(journey())
+  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+    await exercise(mcp)
 
 
 async def exercise(mcp):
@@ -200,7 +198,7 @@ async def exercise(mcp):
   invoice = await post_pair(chart["1122"], chart["5001"])
   await post_pair(chart["1002"], chart["1122"])
   invoice_key = {"book": book, "tx": invoice["id"]}
-  assert (await query(f"accounting_voucher({invoice_key!r})")) == invoice
+  assert await query(f"accounting_voucher({invoice_key!r})") == invoice
   detail = await query(
     f"accounting_detail_ledger({{**{args!r}, 'account': {chart['1122']}}})"
   )
@@ -234,12 +232,10 @@ async def exercise(mcp):
 
 
 @pytest.mark.database
-def test_native_tools_trace_a_voucher_to_its_source(async_runner, monkeypatch):
-  async def journey():
-    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-      await trace(mcp)
+async def test_native_tools_trace_a_voucher_to_its_source(monkeypatch):
 
-  async_runner.run(journey())
+  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+    await trace(mcp)
 
 
 async def trace(mcp):

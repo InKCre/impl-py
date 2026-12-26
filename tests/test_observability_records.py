@@ -47,7 +47,7 @@ def test_record_and_query_reject_unbounded_or_ambiguous_input():
     )
 
 
-def test_loki_roundtrip_encodes_filters_and_does_not_leak_auth(async_runner):
+async def test_loki_roundtrip_encodes_filters_and_does_not_leak_auth():
   requests = []
   record = ObservationRecord(
     timestamp=NOW,
@@ -88,57 +88,52 @@ def test_loki_roundtrip_encodes_filters_and_does_not_leak_auth(async_runner):
       },
     )
 
-  async def scenario():
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-      backend = LokiBackend(
-        url="https://logs.example", deployment_id="deployment", client=client
+  async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+    backend = LokiBackend(
+      url="https://logs.example", deployment_id="deployment", client=client
+    )
+    await backend.write([record])
+    page = await backend.query(
+      ObservationQuery(
+        since=NOW - timedelta(seconds=1),
+        until=NOW + timedelta(seconds=1),
+        limit=1,
+        kind="event",
+        severity_min=9,
+        job_id=12,
+        text='a.b\n" | logfmt',
       )
-      await backend.write([record])
-      page = await backend.query(
-        ObservationQuery(
-          since=NOW - timedelta(seconds=1),
-          until=NOW + timedelta(seconds=1),
-          limit=1,
-          kind="event",
-          severity_min=9,
-          job_id=12,
-          text='a.b\n" | logfmt',
-        )
+    )
+    assert page.records == [record]
+    assert page.truncated and page.backend == "loki"
+    await backend.aclose()
+    assert not client.is_closed
+
+
+async def test_external_failure_is_not_empty_or_a_database_fallback():
+
+  async with httpx.AsyncClient(
+    transport=httpx.MockTransport(lambda _: httpx.Response(500, text="private token"))
+  ) as client:
+    backend = LokiBackend(
+      url="https://logs.example", deployment_id="deployment", client=client
+    )
+    runtime = ObservationRuntime(backend, selected="loki", peer_id="peer")
+    runtime.start()
+    assert runtime.emit(
+      ObservationRecord(
+        body="secret content", attributes={"query": "private", "inkcre.job.id": 12}
       )
-      assert page.records == [record]
-      assert page.truncated and page.backend == "loki"
-      await backend.aclose()
-      assert not client.is_closed
-
-  async_runner.run(scenario())
-
-
-def test_external_failure_is_not_empty_or_a_database_fallback(async_runner):
-  async def scenario():
-    async with httpx.AsyncClient(
-      transport=httpx.MockTransport(lambda _: httpx.Response(500, text="private token"))
-    ) as client:
-      backend = LokiBackend(
-        url="https://logs.example", deployment_id="deployment", client=client
-      )
-      runtime = ObservationRuntime(backend, selected="loki", peer_id="peer")
-      runtime.start()
-      assert runtime.emit(
-        ObservationRecord(
-          body="secret content", attributes={"query": "private", "inkcre.job.id": 12}
-        )
-      )
-      with pytest.raises(ObservabilityUnavailable, match="query failed") as error:
-        await runtime.query(ObservationQuery(since=NOW, until=NOW + timedelta(seconds=1)))
-      assert "private" not in str(error.value)
-      await runtime.aclose()
-      assert runtime.dropped == 1
-      assert runtime.status().backend == "loki"
-
-  async_runner.run(scenario())
+    )
+    with pytest.raises(ObservabilityUnavailable, match="query failed") as error:
+      await runtime.query(ObservationQuery(since=NOW, until=NOW + timedelta(seconds=1)))
+    assert "private" not in str(error.value)
+    await runtime.aclose()
+    assert runtime.dropped == 1
+    assert runtime.status().backend == "loki"
 
 
-def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypatch):
+async def test_metadata_and_instance_lifetimes_do_not_need_otlp(monkeypatch):
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
   caldav_metadata = {
@@ -166,124 +161,118 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
     "inkcre.caldav.conflict.differing_fields": ["completion"],
   }
 
-  async def scenario():
-    first = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
-    second = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
-    backends = [MagicMock(write=AsyncMock(), aclose=AsyncMock()) for _ in range(2)]
-    for core, backend in zip((first, second), backends):
-      core.observability = ObservationRuntime(
-        backend, selected="loki", peer_id=str(core.options.peer_id)
+  first = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
+  second = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
+  backends = [MagicMock(write=AsyncMock(), aclose=AsyncMock()) for _ in range(2)]
+  for core, backend in zip((first, second), backends):
+    core.observability = ObservationRuntime(
+      backend, selected="loki", peer_id=str(core.options.peer_id)
+    )
+    core.observability.start()
+  assert first.observability is not None
+  assert second.observability is not None
+  with first.bind():
+    emit_event("job.started", {"inkcre.job.id": 12})
+    with operation("job.execute", attributes={"inkcre.job.id": 12}):
+      record_ai_usage("chat", 0, None)
+    first.observability.emit(
+      ObservationRecord(body="secret prompt", attributes={"query": "private"})
+    )
+    with second.bind():
+      emit_event("job.started", {"inkcre.job.id": 24})
+      emit_event(
+        "caldav.exchange",
+        {**caldav_metadata, "calendar-data": "private"},
       )
-      core.observability.start()
-    assert first.observability is not None
-    assert second.observability is not None
-    with first.bind():
-      emit_event("job.started", {"inkcre.job.id": 12})
-      with operation("job.execute", attributes={"inkcre.job.id": 12}):
-        record_ai_usage("chat", 0, None)
-      first.observability.emit(
-        ObservationRecord(body="secret prompt", attributes={"query": "private"})
-      )
-      with second.bind():
-        emit_event("job.started", {"inkcre.job.id": 24})
-        emit_event(
-          "caldav.exchange",
-          {**caldav_metadata, "calendar-data": "private"},
-        )
-    await first.aclose()
-    first_records = backends[0].write.call_args.args[0]
-    assert [record.event_name for record in first_records] == [
-      "job.started",
-      "ai.usage",
-      "job.execute",
-      None,
-    ]
-    assert first_records[1].attributes["input_tokens"] == 0
-    assert "output_tokens" not in first_records[1].attributes
-    assert first_records[2].attributes["duration_ms"] >= 0
-    assert first_records[3].body == "application.log"
-    assert "query" not in first_records[3].attributes
-    assert second.observability.status().recording
-    await second.aclose()
-    assert backends[1].write.call_args.args[0][0].attributes["inkcre.job.id"] == 24
-    caldav = backends[1].write.call_args.args[0][1]
-    assert {key: caldav.attributes[key] for key in caldav_metadata} == caldav_metadata
-    assert "calendar-data" not in caldav.attributes
-
-  async_runner.run(scenario())
+  await first.aclose()
+  first_records = backends[0].write.call_args.args[0]
+  assert [record.event_name for record in first_records] == [
+    "job.started",
+    "ai.usage",
+    "job.execute",
+    None,
+  ]
+  assert first_records[1].attributes["input_tokens"] == 0
+  assert "output_tokens" not in first_records[1].attributes
+  assert first_records[2].attributes["duration_ms"] >= 0
+  assert first_records[3].body == "application.log"
+  assert "query" not in first_records[3].attributes
+  assert second.observability.status().recording
+  await second.aclose()
+  assert backends[1].write.call_args.args[0][0].attributes["inkcre.job.id"] == 24
+  caldav = backends[1].write.call_args.args[0][1]
+  assert {key: caldav.attributes[key] for key in caldav_metadata} == caldav_metadata
+  assert "calendar-data" not in caldav.attributes
 
 
 @pytest.mark.database
-def test_postgresql_preserves_legacy_job_association_and_filters_before_limit(async_runner):
+async def test_postgresql_preserves_legacy_job_association_and_filters_before_limit():
   job = (uuid.uuid4().int % 10**12) + 1
   trace = f"job.{job}"
   marker = f"observability-{uuid.uuid4().hex}"
   historical_attributes = {"legacy": {"nested": True}}
 
-  async def scenario():
-    sessions = current_core().sessions
-    backend = PostgreSQLBackend(sessions)
-    async with sessions.begin() as session:
-      legacy = LogModel(
-        timestamp=NOW,
-        severity_number=17,
-        severity_text="ERROR",
-        body=f"{marker} 100% transferred",
-        trace_id=trace,
-        attributes=historical_attributes,
-      )
-      session.add(legacy)
-      await session.flush()
-      legacy_id = legacy.id
-    try:
-      await backend.write(
-        [
-          ObservationRecord(
-            timestamp=NOW + timedelta(microseconds=offset),
-            severity_number=severity,
-            body=f"{marker} {body}",
-            trace_id=marker,
-            attributes={"inkcre.job.id": candidate_job},
-          )
-          for offset, (candidate_job, body, severity) in enumerate(
-            (
-              (job + 1, "100% wrong job", 17),
-              (job, "1000 wrong text", 17),
-              (job, "100% wrong severity", 9),
-            ),
-            start=1,
-          )
-        ]
-      )
-      page = await backend.query(
-        ObservationQuery(
-          since=NOW - timedelta(seconds=1),
-          until=NOW + timedelta(seconds=1),
-          job_id=job,
-          text=f"{marker} 100%",
-          severity_min=13,
-          limit=1,
+  sessions = current_core().sessions
+  backend = PostgreSQLBackend(sessions)
+  async with sessions.begin() as session:
+    legacy = LogModel(
+      timestamp=NOW,
+      severity_number=17,
+      severity_text="ERROR",
+      body=f"{marker} 100% transferred",
+      trace_id=trace,
+      attributes=historical_attributes,
+    )
+    session.add(legacy)
+    await session.flush()
+    legacy_id = legacy.id
+  try:
+    await backend.write(
+      [
+        ObservationRecord(
+          timestamp=NOW + timedelta(microseconds=offset),
+          severity_number=severity,
+          body=f"{marker} {body}",
+          trace_id=marker,
+          attributes={"inkcre.job.id": candidate_job},
         )
-      )
-      assert [(row.id, row.body) for row in page.records] == [
-        (f"pg.{legacy_id}", f"{marker} 100% transferred")
+        for offset, (candidate_job, body, severity) in enumerate(
+          (
+            (job + 1, "100% wrong job", 17),
+            (job, "1000 wrong text", 17),
+            (job, "100% wrong severity", 9),
+          ),
+          start=1,
+        )
       ]
-      assert not page.truncated
-      record = page.records[0]
-      assert record.kind == "log" and record.event_name is None
-      assert record.attributes == historical_attributes
-    finally:
-      from sqlmodel import col
+    )
+    page = await backend.query(
+      ObservationQuery(
+        since=NOW - timedelta(seconds=1),
+        until=NOW + timedelta(seconds=1),
+        job_id=job,
+        text=f"{marker} 100%",
+        severity_min=13,
+        limit=1,
+      )
+    )
+    assert [(row.id, row.body) for row in page.records] == [
+      (f"pg.{legacy_id}", f"{marker} 100% transferred")
+    ]
+    assert not page.truncated
+    record = page.records[0]
+    assert record.kind == "log" and record.event_name is None
+    assert record.attributes == historical_attributes
+  finally:
+    from sqlmodel import col
 
-      async with sessions.begin() as session:
-        await session.execute(
-          delete(LogModel).where(col(LogModel.trace_id).in_((trace, marker)))
-        )
-
-  async_runner.run(scenario())
+    async with sessions.begin() as session:
+      await session.execute(
+        delete(LogModel).where(col(LogModel.trace_id).in_((trace, marker)))
+      )
 
 
-def test_route_refuses_stale_backend_and_hides_invalid_body(async_runner):
+async def test_route_refuses_stale_backend_and_hides_invalid_body():
   from app.core import CoreMiddleware
   from app.routes.observability import ROUTER
 
@@ -301,59 +290,56 @@ def test_route_refuses_stale_backend_and_hides_invalid_body(async_runner):
     assert response.status_code == 422 and "bad-secret" not in response.text
     response = client.post("/observability", content=b"x" * (256 * 1024 + 1))
     assert response.status_code == 413
-  async_runner.run(core.aclose())
+  await core.aclose()
 
 
-def test_logging_preserves_extras_and_drops_malformed_records(async_runner, monkeypatch):
+async def test_logging_preserves_extras_and_drops_malformed_records(monkeypatch):
   import logging
   from inkcre_core.libs.obsrv.log_record import adapt_log_record, logging_scope
   from inkcre_core.libs.obsrv.runtime import ObservationLogHandler
 
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
 
-  async def scenario():
-    core = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
-    backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
-    runtime = ObservationRuntime(backend, selected="postgresql", peer_id="peer")
-    core.observability = runtime
-    runtime.start()
-    with core.bind():
-      emit_event("job.closed", {"inkcre.job.id": 12, "inkcre.job.status": "failed"})
-      with pytest.raises(RuntimeError, match="business error"):
-        with operation("test.operation"):
-          raise RuntimeError("business error")
-      with logging_scope("trace", enable_backend=True):
-        handler = ObservationLogHandler()
-        valid = logging.LogRecord("inkcre", 40, "", 1, "job %d", (12,), None)
-        valid.created = NOW.timestamp()
-        valid.job_id = 12
-        valid._private = "hidden"
-        logging.Formatter("%(asctime)s %(message)s").format(valid)
-        handler.emit(valid)
-        handler.emit(logging.LogRecord("inkcre", 20, "", 1, "%d", ("invalid",), None))
-        handler.emit(logging.LogRecord("inkcre", 20, "", 1, "x" * 8193, (), None))
-        nested = logging.LogRecord("inkcre", 20, "", 1, "fixed", (), None)
-        payload = {"unexpected": "nested"}
-        nested.extra_payload = payload
-        handler.emit(nested)
-        legacy = adapt_log_record(nested)
-        assert legacy.attributes == {"extra_payload": payload}
-        assert legacy.timestamp == datetime.fromtimestamp(nested.created)
-    await core.aclose()
-    records = backend.write.call_args.args[0]
-    assert len(records) == 3
-    assert all(record.severity_number == 17 for record in records)
-    log = records[-1]
-    assert log.kind == "log" and log.body == "job 12"
-    assert log.trace_id == "trace" and log.timestamp == NOW
-    assert log.attributes == {"job_id": 12, "inkcre.peer.id": "peer"}
-    assert runtime.dropped == 3
-
-  async_runner.run(scenario())
+  core = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
+  backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
+  runtime = ObservationRuntime(backend, selected="postgresql", peer_id="peer")
+  core.observability = runtime
+  runtime.start()
+  with core.bind():
+    emit_event("job.closed", {"inkcre.job.id": 12, "inkcre.job.status": "failed"})
+    with pytest.raises(RuntimeError, match="business error"):
+      with operation("test.operation"):
+        raise RuntimeError("business error")
+    with logging_scope("trace", enable_backend=True):
+      handler = ObservationLogHandler()
+      valid = logging.LogRecord("inkcre", 40, "", 1, "job %d", (12,), None)
+      valid.created = NOW.timestamp()
+      valid.job_id = 12
+      valid._private = "hidden"
+      logging.Formatter("%(asctime)s %(message)s").format(valid)
+      handler.emit(valid)
+      handler.emit(logging.LogRecord("inkcre", 20, "", 1, "%d", ("invalid",), None))
+      handler.emit(logging.LogRecord("inkcre", 20, "", 1, "x" * 8193, (), None))
+      nested = logging.LogRecord("inkcre", 20, "", 1, "fixed", (), None)
+      payload = {"unexpected": "nested"}
+      nested.extra_payload = payload
+      handler.emit(nested)
+      legacy = adapt_log_record(nested)
+      assert legacy.attributes == {"extra_payload": payload}
+      assert legacy.timestamp == datetime.fromtimestamp(nested.created)
+  await core.aclose()
+  records = backend.write.call_args.args[0]
+  assert len(records) == 3
+  assert all(record.severity_number == 17 for record in records)
+  log = records[-1]
+  assert log.kind == "log" and log.body == "job 12"
+  assert log.trace_id == "trace" and log.timestamp == NOW
+  assert log.attributes == {"job_id": 12, "inkcre.peer.id": "peer"}
+  assert runtime.dropped == 3
 
 
-def test_public_selector_is_authority_and_failed_external_config_never_defaults(
-  async_runner, monkeypatch
+async def test_public_selector_is_authority_and_failed_external_config_never_defaults(
+  monkeypatch,
 ):
   from app import observability
   from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -362,27 +348,24 @@ def test_public_selector_is_authority_and_failed_external_config_never_defaults(
   monkeypatch.setattr(observability.settings.obsrv, "telemetry_enabled", False)
   monkeypatch.setattr(observability.settings.obsrv, "loki_url", None)
 
-  async def scenario():
-    core = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
-    with core.bind():
-      get = AsyncMock(return_value=None)
-      monkeypatch.setattr(DeploymentConfigService, "get", get)
-      await observability.initialize_telemetry()
-      assert core.observability is not None
-      assert core.observability.selected == "postgresql"
-      assert isinstance(core.observability.backend, PostgreSQLBackend)
-      get.side_effect = [ObservabilityBackendConfig(backend="loki"), None]
-      await observability.initialize_telemetry()
-      assert core.observability.selected == "loki"
-      assert core.observability.backend is None
-      assert not core.observability.status().recording
-      get.side_effect = RuntimeError("secret configuration response")
-      await observability.initialize_telemetry()
-      assert core.observability.backend is None
-      assert "secret" not in (core.observability.error or "")
-    await core.aclose()
-
-  async_runner.run(scenario())
+  core = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
+  with core.bind():
+    get = AsyncMock(return_value=None)
+    monkeypatch.setattr(DeploymentConfigService, "get", get)
+    await observability.initialize_telemetry()
+    assert core.observability is not None
+    assert core.observability.selected == "postgresql"
+    assert isinstance(core.observability.backend, PostgreSQLBackend)
+    get.side_effect = [ObservabilityBackendConfig(backend="loki"), None]
+    await observability.initialize_telemetry()
+    assert core.observability.selected == "loki"
+    assert core.observability.backend is None
+    assert not core.observability.status().recording
+    get.side_effect = RuntimeError("secret configuration response")
+    await observability.initialize_telemetry()
+    assert core.observability.backend is None
+    assert "secret" not in (core.observability.error or "")
+  await core.aclose()
 
 
 @pytest.mark.parametrize("export", [False, True])
@@ -430,7 +413,7 @@ def test_token_counts_agree_across_outputs(monkeypatch, missing):
   unknown.add.assert_called_once_with(1, {"operation": "chat", "token.type": "output"})
 
 
-def test_optional_otlp_connection_belongs_to_bound_core(async_runner):
+async def test_optional_otlp_connection_belongs_to_bound_core():
   from inkcre_core.libs.obsrv.telemetry import _Runtime, get_export_connection
 
   first = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
@@ -438,22 +421,19 @@ def test_optional_otlp_connection_belongs_to_bound_core(async_runner):
   first.telemetry = _Runtime(connections={"logs": ("https://first.invalid", {}, 1)})
   second.telemetry = _Runtime(connections={"logs": ("https://second.invalid", {}, 1)})
 
-  async def scenario():
-    with first.bind():
+  with first.bind():
+    connection = get_export_connection("logs")
+    assert connection is not None and connection[0] == "https://first.invalid"
+    with second.bind():
       connection = get_export_connection("logs")
-      assert connection is not None and connection[0] == "https://first.invalid"
-      with second.bind():
-        connection = get_export_connection("logs")
-        assert connection is not None and connection[0] == "https://second.invalid"
-    await first.aclose()
-    assert first.telemetry is None
-    assert second.telemetry is not None
-    await second.aclose()
-
-  async_runner.run(scenario())
+      assert connection is not None and connection[0] == "https://second.invalid"
+  await first.aclose()
+  assert first.telemetry is None
+  assert second.telemetry is not None
+  await second.aclose()
 
 
-def test_capability_bounds_slow_body_and_concurrent_requests(async_runner, monkeypatch):
+async def test_capability_bounds_slow_body_and_concurrent_requests(monkeypatch):
   import asyncio
   from app.routes import observability
 
@@ -469,24 +449,21 @@ def test_capability_bounds_slow_body_and_concurrent_requests(async_runner, monke
     await asyncio.Event().wait()
     return {"type": "http.request", "body": b"", "more_body": False}
 
-  async def scenario():
-    with core.bind():
-      request = fastapi.Request({"type": "http"}, receive=receive)
-      runtime.requests_in_flight = 4
-      with pytest.raises(fastapi.HTTPException) as capacity:
-        await observability.observability(request)
-      assert capacity.value.status_code == 429
-      runtime.requests_in_flight = 0
-      with pytest.raises(fastapi.HTTPException) as timeout:
-        await observability.observability(request)
-      assert timeout.value.status_code == 408
-      assert runtime.requests_in_flight == 0
-    await core.aclose()
-
-  async_runner.run(scenario())
+  with core.bind():
+    request = fastapi.Request({"type": "http"}, receive=receive)
+    runtime.requests_in_flight = 4
+    with pytest.raises(fastapi.HTTPException) as capacity:
+      await observability.observability(request)
+    assert capacity.value.status_code == 429
+    runtime.requests_in_flight = 0
+    with pytest.raises(fastapi.HTTPException) as timeout:
+      await observability.observability(request)
+    assert timeout.value.status_code == 408
+    assert runtime.requests_in_flight == 0
+  await core.aclose()
 
 
-def test_cancelled_observers_do_not_cancel_their_callers(async_runner, monkeypatch):
+async def test_cancelled_observers_do_not_cancel_their_callers(monkeypatch):
   tracer = MagicMock()
   tracer.start_span.side_effect = asyncio.CancelledError
   monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
@@ -494,19 +471,14 @@ def test_cancelled_observers_do_not_cancel_their_callers(async_runner, monkeypat
     telemetry, "record_event", MagicMock(side_effect=asyncio.CancelledError)
   )
 
-  async def scenario():
+  with pytest.raises(ValueError, match="model failed"):
     with operation("ai.chat"):
       await telemetry.observe_safely(AsyncMock(side_effect=asyncio.CancelledError))
       raise ValueError("model failed")
 
-  with pytest.raises(ValueError, match="model failed"):
-    async_runner.run(scenario())
-
 
 @pytest.mark.parametrize("failure", [RuntimeError(), asyncio.CancelledError()])
-def test_dead_writer_still_closes_backend_and_owned_engine(
-  async_runner, monkeypatch, failure
-):
+async def test_dead_writer_still_closes_backend_and_owned_engine(monkeypatch, failure):
   core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
   backend = MagicMock(aclose=AsyncMock())
   runtime = ObservationRuntime(backend, selected="postgresql", peer_id="peer")
@@ -516,17 +488,14 @@ def test_dead_writer_still_closes_backend_and_owned_engine(
   monkeypatch.setattr(runtime, "_write", AsyncMock(side_effect=failure))
   monkeypatch.setattr(telemetry, "close_telemetry", AsyncMock(side_effect=OSError()))
 
-  async def scenario():
-    runtime.start()
-    await core.aclose()
-    await core.aclose()
-
-  async_runner.run(scenario())
+  runtime.start()
+  await core.aclose()
+  await core.aclose()
   backend.aclose.assert_awaited_once()
   dispose.assert_awaited_once()
 
 
-def test_caller_cancellation_during_observation_drain_propagates(async_runner, monkeypatch):
+async def test_caller_cancellation_during_observation_drain_propagates(monkeypatch):
   core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
   entered = asyncio.Event()
   backend = MagicMock(aclose=AsyncMock())
@@ -539,47 +508,39 @@ def test_caller_cancellation_during_observation_drain_propagates(async_runner, m
     entered.set()
     await asyncio.Event().wait()
 
-  async def scenario():
-    backend.write.side_effect = write
-    runtime.start()
-    runtime.emit(ObservationRecord(body="pending"))
-    closing = asyncio.create_task(core.aclose())
-    await asyncio.wait_for(entered.wait(), 2)
-    closing.cancel()
-    with pytest.raises(asyncio.CancelledError):
-      await closing
-
-  async_runner.run(scenario())
+  backend.write.side_effect = write
+  runtime.start()
+  runtime.emit(ObservationRecord(body="pending"))
+  closing = asyncio.create_task(core.aclose())
+  await asyncio.wait_for(entered.wait(), 2)
+  closing.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await closing
   backend.aclose.assert_awaited_once()
   dispose.assert_awaited_once()
 
 
 @pytest.mark.parametrize("privacy", [True, False])
-def test_caldav_conflict_content_exception_is_scoped_to_the_selected_event(
-  async_runner, privacy
-):
+async def test_caldav_conflict_content_exception_is_scoped_to_the_selected_event(privacy):
   from inkcre_core.libs.obsrv.setting import ObsrvSetting
 
-  async def scenario():
-    backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
-    runtime = ObservationRuntime(backend, selected="loki", peer_id="peer")
-    assert runtime.caldav_conflict_privacy and ObsrvSetting().caldav_conflict_privacy
-    runtime.caldav_conflict_privacy = privacy
-    runtime.start()
-    field = "inkcre.caldav.conflict.plaintext"
-    for event in ("caldav.conflict", "caldav.exchange"):
-      assert runtime.emit(
-        ObservationRecord(
-          kind="event",
-          event_name=event,
-          body="private",
-          attributes={field: ["pair"], "other": "private"},
-        )
+  backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
+  runtime = ObservationRuntime(backend, selected="loki", peer_id="peer")
+  assert runtime.caldav_conflict_privacy and ObsrvSetting().caldav_conflict_privacy
+  runtime.caldav_conflict_privacy = privacy
+  runtime.start()
+  field = "inkcre.caldav.conflict.plaintext"
+  for event in ("caldav.conflict", "caldav.exchange"):
+    assert runtime.emit(
+      ObservationRecord(
+        kind="event",
+        event_name=event,
+        body="private",
+        attributes={field: ["pair"], "other": "private"},
       )
-    await runtime.aclose()
-    conflict, exchange = backend.write.call_args.args[0]
-    assert (field in conflict.attributes) is not privacy
-    assert field not in exchange.attributes
-    assert "private" not in repr([conflict, exchange])
-
-  async_runner.run(scenario())
+    )
+  await runtime.aclose()
+  conflict, exchange = backend.write.call_args.args[0]
+  assert (field in conflict.attributes) is not privacy
+  assert field not in exchange.attributes
+  assert "private" not in repr([conflict, exchange])

@@ -1,21 +1,16 @@
 """Real PostgreSQL context and draft-to-submit graph proof."""
 
-from inkcre_core.business.deployment_config import DeploymentConfigService
-from tests.database import seed_block, seed_relation
-
-
 import copy
 import inspect
 import json
-import typing
 import uuid
 
 import pytest
-import sqlalchemy
 import sqlmodel
 
 from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.ai import AIManager
+from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.organization import (
   DRAFT_GRAPH_TOOL,
@@ -24,34 +19,34 @@ from inkcre_core.business.organization import (
   SUBMIT_GRAPH_TOOL,
   RuminationBehaviorResolver,
 )
-from tests.database import TestSession, delete_blocks
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   AssistantMessage,
   ChatCapability,
-  JSONValue,
   TextContentPart,
   ToolCall,
   ToolResultMessage,
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.main import SubmitGraphResult
 from inkcre_core.schemas.info_base.relation import RelationModel
+from tests.database import (
+  TestSession,
+  delete_blocks,
+  read_block,
+  read_relations,
+  seed_block,
+  seed_relation,
+)
 
 
 pytestmark = pytest.mark.database
 
 
-async def _invoke(handler, input) -> JSONValue:
-  result = handler(input)
-  if inspect.isawaitable(result):
-    result = await result
-  return typing.cast(JSONValue, result)
-
-
-def test_neighborhood_limits_and_self_loops(async_runner):
+async def test_neighborhood_limits_and_self_loops():
   from inkcre_core.business.organization._shared import Neighborhood, build_seed_message
 
   register_core_resolvers()
@@ -65,20 +60,27 @@ def test_neighborhood_limits_and_self_loops(async_runner):
         seed_relation(focal.id, other.id, str(i), db)
       seed_relation(focal.id, focal.id, "loop", db)
 
-    message = async_runner.run(build_seed_message("test", (), focal.id))
+    message = await build_seed_message("test", (), focal.id)
+    assert message is not None
+    assert isinstance(message.content[0], TextContentPart)
     rows = json.loads(message.content[0].text)["direct_relations"]
     assert [r["content"] for r in rows] == [str(i) for i in range(5, 24)] + ["loop"]
     assert rows[-1]["direction"] == "outgoing"
 
-    media = async_runner.run(Neighborhood.load(focal, "media"))
-    rows = async_runner.run(media.describe())
+    media = await Neighborhood.load(focal, "media")
+    rows = await media.describe()
     assert len(rows) == 21
     assert rows[0]["property"] == "loop"
     assert rows[-1]["property"] == "reply" and rows[-1]["direction"] == "incoming"
     assert all(set(r) == {"direction", "property", "other_block"} for r in rows)
-    assert all(set(r["other_block"]) == {"id", "label"} for r in rows)
+    assert rows[-1]["other_block"] == {
+      "id": other.id,
+      "label": "text <neighbor>",
+    }
 
-    message = async_runner.run(RuminationBehaviorResolver._build_initial_message(focal.id))
+    message = await RuminationBehaviorResolver._build_initial_message(focal.id)
+    assert message is not None
+    assert isinstance(message.content[0], TextContentPart)
     rows = json.loads(message.content[0].text)["direct_relations"]
     assert len(rows) == 26 and rows[-1]["direction"] == "self"
     assert [r["property"] for r in rows[:-1]] == ["reply", *map(str, range(24))]
@@ -86,7 +88,7 @@ def test_neighborhood_limits_and_self_loops(async_runner):
     delete_blocks([focal.id, other.id])
 
 
-def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runner):
+async def test_context_preserves_direction_and_draft_submit_maps_local_ids():
   register_core_resolvers()
   block_ids: list[int] = []
   try:
@@ -100,7 +102,7 @@ def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runne
     outgoing_relation = seed_relation(focal.id, outgoing.id, "highlight")
     incoming_relation = seed_relation(incoming.id, focal.id, "reference")
 
-    message = async_runner.run(RuminationBehaviorResolver._build_initial_message(focal.id))
+    message = await RuminationBehaviorResolver._build_initial_message(focal.id)
     assert message is not None
     text_part = message.content[0]
     assert isinstance(text_part, TextContentPart)
@@ -133,62 +135,35 @@ def test_context_preserves_direction_and_draft_submit_maps_local_ids(async_runne
       },
     ]
 
-    tools = {
-      tool.definition.id: tool
-      for tool in AgentManager._bind_tools((DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL))
-    }
-
-    async def draft_and_submit():
-      draft = tools[DRAFT_GRAPH_TOOL]
-      draft_input = draft.input_model.model_validate(
-        {
-          "resolver_type": "core.text.v1",
-          "input": {"text": "Specific reusable insight"},
-          "local_block_id_start": -11,
-        }
-      )
-      graph = await _invoke(draft.handler, draft_input)
-      assert isinstance(graph, dict)
-      relations = graph["relations"]
-      assert isinstance(relations, list)
-      relations.append(
-        {"content": "interpretation", "from_block_id": focal.id, "to_block_id": -11}
-      )
-      submit = tools[SUBMIT_GRAPH_TOOL]
-      submit_input = submit.input_model.model_validate({"graph": graph})
-      return await _invoke(submit.handler, submit_input)
-
-    result = async_runner.run(draft_and_submit())
-    assert isinstance(result, dict)
-    result_blocks = result["blocks"]
-    assert isinstance(result_blocks, list)
-    mapping = result_blocks[0]
-    assert isinstance(mapping, dict)
-    assert mapping["local_id"] == -11
-    block_ids.append(mapping["id"])
-    with TestSession() as db:
-      created = db.get(BlockModel, mapping["id"])
-      relation = db.get(
-        RelationModel,
-        db.connection()
-        .execute(
-          sqlalchemy.text(
-            "SELECT id FROM inkcre.relations "
-            "WHERE from_ = :from AND to_ = :to AND content = 'interpretation'"
-          ),
-          {"from": focal.id, "to": mapping["id"]},
-        )
-        .scalar_one(),
-      )
-    assert created is not None
-    assert created.content == "Specific reusable insight"
-    assert relation is not None
+    draft, submit = AgentManager._bind_tools((DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL))
+    draft_input = draft.input_model.model_validate(
+      {
+        "resolver_type": "core.text.v1",
+        "input": {"text": "Specific reusable insight"},
+        "local_block_id_start": -11,
+      }
+    )
+    response = draft.handler(draft_input)
+    assert inspect.isawaitable(response)
+    graph = await response
+    graph["relations"].append(
+      {"content": "interpretation", "from_block_id": focal.id, "to_block_id": -11}
+    )
+    result = submit.handler(submit.input_model.model_validate({"graph": graph}))
+    assert inspect.isawaitable(result)
+    (mapping,) = SubmitGraphResult.model_validate(await result).blocks
+    assert mapping.local_id == -11
+    block_ids.append(mapping.id)
+    created = read_block(mapping.id)
+    assert created and created.content == "Specific reusable insight"
+    (relation,) = read_relations(mapping.id, include_out=False, content="interpretation")
+    assert relation.from_block_id == focal.id
   finally:
     delete_blocks(block_ids)
 
 
-def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
-  monkeypatch, async_runner
+async def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
+  monkeypatch,
 ):
   register_core_resolvers()
   marker = uuid.uuid4().hex
@@ -242,12 +217,10 @@ def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
       agent_id = agent.id
       assert agent_id is not None
 
-    async_runner.run(
-      DeploymentConfigService.replace(
-        RUMINATION_CONFIG_KEY,
-        RUMINATION_CONFIG_SCHEMA,
-        {"agent": agent_id},
-      )
+    await DeploymentConfigService.replace(
+      RUMINATION_CONFIG_KEY,
+      RUMINATION_CONFIG_SCHEMA,
+      {"agent": agent_id},
     )
     focal = seed_block(
       BlockForm(resolver="core.text.v1", content=f"{marker}:coarse source document")
@@ -301,8 +274,8 @@ def test_explicit_rumination_runs_real_agent_tools_and_repeats_additively(
       return AssistantMessage(content="complete")
 
     monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-    async_runner.run(RuminationBehaviorResolver.ruminate(focal.id))
-    async_runner.run(RuminationBehaviorResolver.ruminate(focal.id))
+    await RuminationBehaviorResolver.ruminate(focal.id)
+    await RuminationBehaviorResolver.ruminate(focal.id)
 
     with TestSession() as db:
       derived = db.exec(

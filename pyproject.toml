@@ -178,6 +178,7 @@ search-path = [".", "scripts"]
 python-version = "3.12"
 
 [tool.pytest.ini_options]
+anyio_mode = "auto"
 testpaths = ["tests", "deploy/integrations/chatgpt/tests"]
 addopts = "--strict-markers"
 pythonpath = ["."]

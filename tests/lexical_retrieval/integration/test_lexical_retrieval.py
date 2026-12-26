@@ -54,43 +54,38 @@ def _text(content: str) -> int:
   return block.id
 
 
-def test_original_filename_and_body_find_the_same_block(async_runner):
+async def test_original_filename_and_body_find_the_same_block():
   _reset()
   register_core_resolvers()
 
-  async def scenario():
-    await StorageManager.setup_builtin_storages_async()
-    storage = await StorageManager.get_storage_async(-4)
-    assert isinstance(storage, WritableStorage)
-    async with graph_uow() as uow:
-      pointer = await storage.create_content(b"Content about stellar wind", uow.storage)
-      original = await uow.blocks.create(
-        BlockForm(
-          storage=-4,
-          resolver="core.text.v1",
-          content=FileMetadata(filename="观测报表.txt", media_type="text/plain").wrap(
-            pointer
-          ),
-        )
+  await StorageManager.setup_builtin_storages_async()
+  storage = await StorageManager.get_storage_async(-4)
+  assert isinstance(storage, WritableStorage)
+  async with graph_uow() as uow:
+    pointer = await storage.create_content(b"Content about stellar wind", uow.storage)
+    original = await uow.blocks.create(
+      BlockForm(
+        storage=-4,
+        resolver="core.text.v1",
+        content=FileMetadata(filename="观测报表.txt", media_type="text/plain").wrap(
+          pointer
+        ),
       )
-    assert original.id is not None
-    try:
-      report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
-      assert report.indexed == 1
-      for term in ("观测报表", "stellar wind"):
-        result = await LexicalRetrievalManager.retrieve_local(term)
-        assert [hit.block.id for hit in result.matches] == [original.id]
-    finally:
-      async with graph_uow() as uow:
-        await uow.blocks.delete(original.id)
-        await storage.delete_content(pointer, uow.storage)
+    )
+  assert original.id is not None
+  try:
+    report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+    assert report.indexed == 1
+    for term in ("观测报表", "stellar wind"):
+      result = await LexicalRetrievalManager.retrieve_local(term)
+      assert [hit.block.id for hit in result.matches] == [original.id]
+  finally:
+    async with graph_uow() as uow:
+      await uow.blocks.delete(original.id)
+      await storage.delete_content(pointer, uow.storage)
 
-  async_runner.run(scenario())
 
-
-def test_literal_chinese_ranking_freshness_and_cascade(
-  async_runner,
-):
+async def test_literal_chinese_ranking_freshness_and_cascade():
   _reset()
   register_core_resolvers()
   phrase = _text("alpha beta is one continuous technical identifier")
@@ -98,37 +93,29 @@ def test_literal_chinese_ranking_freshness_and_cascade(
   chinese = _text("这段材料记录了星间链路故障注入的完整过程")
   deleted = _text("ephemeral deletion clue")
 
-  report = async_runner.run(
-    LexicalRetrievalManager.maintain(
-      LexicalMaintenanceOptions(max_records=20, scan_page_size=2)
-    )
+  report = await LexicalRetrievalManager.maintain(
+    LexicalMaintenanceOptions(max_records=20, scan_page_size=2)
   )
   assert report.indexed == 4
   assert report.failed == report.unavailable == 0
 
-  ranked = async_runner.run(LexicalRetrievalManager.retrieve_local("alpha beta"))
+  ranked = await LexicalRetrievalManager.retrieve_local("alpha beta")
   assert [match.block.id for match in ranked.matches[:2]] == [phrase, terms_only]
   assert ranked.matches[0].evidence == "label_substring"
   assert ranked.matches[1].evidence == "terms"
 
-  chinese_result = async_runner.run(LexicalRetrievalManager.retrieve_local("链路故障"))
+  chinese_result = await LexicalRetrievalManager.retrieve_local("链路故障")
   assert chinese_result.matches[0].block.id == chinese
   assert chinese_result.matches[0].evidence == "label_substring"
 
-  async_runner.run(
-    BlockService.edit_block(phrase, content="replacement clue after authoritative edit")
-  )
-  assert not async_runner.run(
-    LexicalRetrievalManager.retrieve_local("continuous technical")
-  ).matches
-  update = async_runner.run(LexicalRetrievalManager.maintain())
+  await BlockService.edit_block(phrase, content="replacement clue after authoritative edit")
+  assert not (await LexicalRetrievalManager.retrieve_local("continuous technical")).matches
+  update = await LexicalRetrievalManager.maintain()
   assert update.indexed == 1
-  updated_result = async_runner.run(
-    LexicalRetrievalManager.retrieve_local("replacement clue")
-  )
+  updated_result = await LexicalRetrievalManager.retrieve_local("replacement clue")
   assert updated_result.matches[0].block.id == phrase
 
-  assert async_runner.run(BlockService.delete(deleted))
+  assert await BlockService.delete(deleted)
   with TestSession() as db:
     remaining = (
       db.connection()
@@ -143,17 +130,13 @@ def test_literal_chinese_ranking_freshness_and_cascade(
   assert remaining == 0
 
 
-def test_unknown_resolver_is_bounded_unavailable_diagnostic(
-  async_runner,
-):
+async def test_unknown_resolver_is_bounded_unavailable_diagnostic():
   _reset()
   block = seed_block(BlockForm(resolver="unknown.lexical.v1", content="opaque"))
   assert block.id is not None
 
-  report = async_runner.run(
-    LexicalRetrievalManager.maintain(
-      LexicalMaintenanceOptions(max_records=1, diagnostic_limit=1)
-    )
+  report = await LexicalRetrievalManager.maintain(
+    LexicalMaintenanceOptions(max_records=1, diagnostic_limit=1)
   )
 
   assert report.indexed == report.failed == 0
@@ -162,23 +145,20 @@ def test_unknown_resolver_is_bounded_unavailable_diagnostic(
   assert report.diagnostics[0].reason == "unknown_resolver"
 
 
-def test_direct_and_cron_created_jobs_share_exact_handler_path(
-  async_runner,
+async def test_direct_and_cron_created_jobs_share_exact_handler_path(
   job_execution,
 ):
   _reset()
   register_core_resolvers()
   _text("scheduled lexical maintenance clue")
-  async_runner.run(JobManager.sync_job_types())
+  await JobManager.sync_job_types()
 
-  direct = async_runner.run(
-    JobManager.create(
-      LEXICAL_MAINTAIN_JOB_TYPE,
-      {"options": {"max_records": 10, "scan_page_size": 10}},
-    )
+  direct = await JobManager.create(
+    LEXICAL_MAINTAIN_JOB_TYPE,
+    {"options": {"max_records": 10, "scan_page_size": 10}},
   )
   assert direct.id is not None
-  assert async_runner.run(JobManager.run(direct.id))
+  assert await JobManager.run(direct.id)
   with TestSession() as db:
     persisted = db.get(JobModel, direct.id)
     assert persisted is not None
@@ -190,21 +170,19 @@ def test_direct_and_cron_created_jobs_share_exact_handler_path(
     job_type=LEXICAL_REBUILD_JOB_TYPE,
     job_parameters={"options": {"max_records": 10}},
   )
-  cron = async_runner.run(CronManager.create(form))
+  cron = await CronManager.create(form)
   assert cron.id is not None
-  assert async_runner.run(CronManager.check()) == 1
-  cron = async_runner.run(CronManager.get(cron.id))
-  assert cron is not None and cron.last_job is not None
-  scheduled = async_runner.run(CronManager.run_now(cron.id))
-  repeated = async_runner.run(CronManager.run_now(cron.id))
+  assert await CronManager.check() == 1
+  cron = await CronManager.get(cron.id)
+  assert cron and cron.id is not None and cron.last_job is not None
+  scheduled = await CronManager.run_now(cron.id)
+  repeated = await CronManager.run_now(cron.id)
   assert repeated.id != scheduled.id
-  rebound = async_runner.run(
-    CronManager.update(cron.id, form.model_copy(update={"enabled": False}))
-  )
+  rebound = await CronManager.update(cron.id, form.model_copy(update={"enabled": False}))
   assert not rebound.enabled
   assert scheduled.type == LEXICAL_REBUILD_JOB_TYPE
   assert scheduled.id is not None
-  assert async_runner.run(JobManager.run(scheduled.id))
+  assert await JobManager.run(scheduled.id)
   with TestSession() as db:
     persisted = db.get(JobModel, scheduled.id)
     assert persisted is not None
@@ -223,8 +201,7 @@ async def _finish_automatic_batch(job_id: int) -> JobModel:
       await asyncio.sleep(0.01)
 
 
-def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
-  async_runner,
+async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   job_execution,
   monkeypatch,
 ):
@@ -242,57 +219,54 @@ def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   first_unavailable = unavailable[0].id
   assert first_unavailable is not None
 
-  async def exercise() -> None:
-    await JobManager.sync_job_types()
-    block = await BlockService.create(
-      BlockForm(resolver="core.text.v1", content="ordinary lexical sweep example")
+  await JobManager.sync_job_types()
+  block = await BlockService.create(
+    BlockForm(resolver="core.text.v1", content="ordinary lexical sweep example")
+  )
+  assert not (await LexicalRetrievalManager.retrieve_local("ordinary lexical")).matches
+  assert (await LexicalRetrievalManager.projection_coverage()).missing
+  pending = [
+    job
+    for job in await asyncio.gather(
+      lexical_job.schedule_automatic_lexical_maintenance(),
+      lexical_job.schedule_automatic_lexical_maintenance(),
     )
-    assert not (await LexicalRetrievalManager.retrieve_local("ordinary lexical")).matches
-    assert (await LexicalRetrievalManager.projection_coverage()).missing
-    pending = [
-      job
-      for job in await asyncio.gather(
-        lexical_job.schedule_automatic_lexical_maintenance(),
-        lexical_job.schedule_automatic_lexical_maintenance(),
-      )
-      if job is not None
-    ]
-    assert len(pending) == 1 and pending[0].id is not None
-    first = await _finish_automatic_batch(pending[0].id)
-    assert first.state["unavailable"] == 100
-    assert first.state["next_after_block"] == unavailable[99].id
+    if job is not None
+  ]
+  assert len(pending) == 1 and pending[0].id is not None
+  first = await _finish_automatic_batch(pending[0].id)
+  assert first.state["unavailable"] == 100
+  assert first.state["next_after_block"] == unavailable[99].id
 
-    followup = await lexical_job.schedule_automatic_lexical_maintenance()
-    assert followup is not None and followup.id is not None
-    finished = await _finish_automatic_batch(followup.id)
-    assert finished.state["next_after_block"] is None
-    assert finished.state["indexed"] == finished.state["unavailable"] == 1
-    indexed = await LexicalRetrievalManager.retrieve_local("ordinary lexical sweep")
-    assert [match.block.id for match in indexed.matches] == [block.id]
+  followup = await lexical_job.schedule_automatic_lexical_maintenance()
+  assert followup is not None and followup.id is not None
+  finished = await _finish_automatic_batch(followup.id)
+  assert finished.state["next_after_block"] is None
+  assert finished.state["indexed"] == finished.state["unavailable"] == 1
+  indexed = await LexicalRetrievalManager.retrieve_local("ordinary lexical sweep")
+  assert [match.block.id for match in indexed.matches] == [block.id]
 
-    assert block.id is not None
-    await BlockService.edit_block(block.id, content="edited ordinary lexical response")
-    await BlockService.edit_block(
-      first_unavailable, resolver="core.text.v1", content="recoverable lexical text"
-    )
-    assert await LexicalRetrievalManager.projection_coverage() == (
-      LexicalProjectionCoverage(total=102, missing_count=101, stale_count=1)
-    )
-    restarted = await lexical_job.schedule_automatic_lexical_maintenance()
-    assert restarted is not None and restarted.id is not None
-    await _finish_automatic_batch(restarted.id)
-    updated = await lexical_job.schedule_automatic_lexical_maintenance()
-    assert updated is not None and updated.id is not None
-    await _finish_automatic_batch(updated.id)
-    assert (await LexicalRetrievalManager.retrieve_local("edited ordinary")).matches
-    assert (await LexicalRetrievalManager.retrieve_local("recoverable lexical")).matches
-    assert not (await LexicalRetrievalManager.projection_coverage()).stale
-
-  async_runner.run(exercise())
+  assert block.id is not None
+  await BlockService.edit_block(block.id, content="edited ordinary lexical response")
+  await BlockService.edit_block(
+    first_unavailable, resolver="core.text.v1", content="recoverable lexical text"
+  )
+  assert await LexicalRetrievalManager.projection_coverage() == (
+    LexicalProjectionCoverage(total=102, missing_count=101, stale_count=1)
+  )
+  restarted = await lexical_job.schedule_automatic_lexical_maintenance()
+  assert restarted is not None and restarted.id is not None
+  await _finish_automatic_batch(restarted.id)
+  updated = await lexical_job.schedule_automatic_lexical_maintenance()
+  assert updated is not None and updated.id is not None
+  await _finish_automatic_batch(updated.id)
+  assert (await LexicalRetrievalManager.retrieve_local("edited ordinary")).matches
+  assert (await LexicalRetrievalManager.retrieve_local("recoverable lexical")).matches
+  assert not (await LexicalRetrievalManager.projection_coverage()).stale
 
 
-def test_automatic_retry_only_defers_unchanged_http_denials(
-  async_runner, job_execution, monkeypatch
+async def test_automatic_retry_only_defers_unchanged_http_denials(
+  job_execution, monkeypatch
 ):
   from aiohttp import ClientResponseError, RequestInfo
   from inkcre_core.schemas.info_base.query import BlockQueryFilters
@@ -318,39 +292,35 @@ def test_automatic_retry_only_defers_unchanged_http_denials(
     assert scheduled is not None and scheduled.id is not None
     return (await _finish_automatic_batch(scheduled.id)).state
 
-  async def exercise():
-    nonlocal status
-    await JobManager.sync_job_types()
-    assert (await sweep())["diagnostics"] == [
-      {"block": blocked, "outcome": "failed", "reason": "http_403"}
-    ]
-    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-    fresh = await BlockService.create(
-      BlockForm(resolver="core.text.v1", content="fresh item")
-    )
-    assert (await sweep())["indexed"] == 1
-    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-    await BlockService.edit_block(blocked, content="edited origin")
-    assert (await sweep())["failed"] == 1
-    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-    with monkeypatch.context() as patch:
-      patch.setattr(lexical_job, "_EXTERNAL_RETRY_DELAY", datetime.timedelta())
-      status = 503
-      assert (await sweep())["diagnostics"][0]["reason"] == "http_503"
-    assert (await sweep())["failed"] == 1
+  await JobManager.sync_job_types()
+  assert (await sweep())["diagnostics"] == [
+    {"block": blocked, "outcome": "failed", "reason": "http_403"}
+  ]
+  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
+  fresh = await BlockService.create(
+    BlockForm(resolver="core.text.v1", content="fresh item")
+  )
+  assert (await sweep())["indexed"] == 1
+  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
+  await BlockService.edit_block(blocked, content="edited origin")
+  assert (await sweep())["failed"] == 1
+  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
+  with monkeypatch.context() as patch:
+    patch.setattr(lexical_job, "_EXTERNAL_RETRY_DELAY", datetime.timedelta())
+    status = 503
+    assert (await sweep())["diagnostics"][0]["reason"] == "http_503"
+  assert (await sweep())["failed"] == 1
 
-    assert fresh.id is not None
-    await BlockService.edit_block(fresh.id, content="new name")
-    filters = BlockQueryFilters.model_validate({"resolver": {"eq": "core.text.v1"}})
-    assert await LexicalRetrievalManager.label_page(filters, limit=10, after=None) == [
-      {"id": blocked, "label": None},
-      {"id": fresh.id, "label": None},
-    ]
-
-  async_runner.run(exercise())
+  assert fresh.id is not None
+  await BlockService.edit_block(fresh.id, content="new name")
+  filters = BlockQueryFilters.model_validate({"resolver": {"eq": "core.text.v1"}})
+  assert await LexicalRetrievalManager.label_page(filters, limit=10, after=None) == [
+    {"id": blocked, "label": None},
+    {"id": fresh.id, "label": None},
+  ]
 
 
-def test_obsolete_projection_does_not_overwrite_concurrent_edit(async_runner, monkeypatch):
+async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatch):
   _reset()
   register_core_resolvers()
   block_id = _text("old contents during projection")
@@ -363,46 +333,38 @@ def test_obsolete_projection_does_not_overwrite_concurrent_edit(async_runner, mo
 
   with monkeypatch.context() as patch:
     patch.setattr(LexicalRetrievalManager, "_project", staticmethod(project_while_editing))
-    report = async_runner.run(LexicalRetrievalManager.maintain())
+    report = await LexicalRetrievalManager.maintain()
   assert report.indexed == 0 and report.deferred == 1
-  assert not async_runner.run(
-    LexicalRetrievalManager.retrieve_local("old contents")
-  ).matches
-  assert async_runner.run(LexicalRetrievalManager.maintain()).indexed == 1
-  assert async_runner.run(
-    LexicalRetrievalManager.retrieve_local("current lexical contents")
-  ).matches
+  assert not (await LexicalRetrievalManager.retrieve_local("old contents")).matches
+  assert (await LexicalRetrievalManager.maintain()).indexed == 1
+  assert (await LexicalRetrievalManager.retrieve_local("current lexical contents")).matches
 
 
-def test_bounded_rebuild_reuses_cutoff_and_finishes_at_exact_limit(async_runner):
+async def test_bounded_rebuild_reuses_cutoff_and_finishes_at_exact_limit():
   _reset()
   register_core_resolvers()
   first, second = _text("first existing"), _text("second existing")
-  assert async_runner.run(LexicalRetrievalManager.maintain()).indexed == 2
+  assert (await LexicalRetrievalManager.maintain()).indexed == 2
   options = LexicalMaintenanceOptions(max_records=1)
-  first_batch = async_runner.run(LexicalRetrievalManager.rebuild(options))
+  first_batch = await LexicalRetrievalManager.rebuild(options)
   assert first_batch.next_after_block == first
   assert first_batch.rebuild_cutoff is not None
   _text("created after cutoff")
-  second_batch = async_runner.run(
-    LexicalRetrievalManager.rebuild(
-      options.model_copy(
-        update={
-          "after_block": first,
-          "rebuild_cutoff": first_batch.rebuild_cutoff,
-        }
-      )
+  second_batch = await LexicalRetrievalManager.rebuild(
+    options.model_copy(
+      update={
+        "after_block": first,
+        "rebuild_cutoff": first_batch.rebuild_cutoff,
+      }
     )
   )
   assert second > first
   assert second_batch.indexed == 1 and second_batch.next_after_block is None
   assert second_batch.rebuild_cutoff == first_batch.rebuild_cutoff
-  assert not async_runner.run(
-    LexicalRetrievalManager.retrieve_local("created after cutoff")
-  ).matches
+  assert not (await LexicalRetrievalManager.retrieve_local("created after cutoff")).matches
 
 
-def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(async_runner):
+async def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph():
   from extensions.mail.resolver import EmailResolver
   from inkcre_core.business.info_base.resolver import ResolverManager
   from inkcre_core.schemas.info_base.query import BlockQueryFilters
@@ -419,10 +381,8 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
     assert value.id is not None
     return value.id
 
-  def search(query, limit=20, **filters):
-    return async_runner.run(
-      LexicalRetrievalManager.retrieve_targets(query, limit, **filters)
-    ).groups
+  async def search(query, limit=20, **filters):
+    return (await LexicalRetrievalManager.retrieve_targets(query, limit, **filters)).groups
 
   email = block(EmailResolver.__rsotype__, '{"subject":"One message"}')
   html = block("core.html.v1", "<p>sharedneedle richonly</p>")
@@ -435,43 +395,43 @@ def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_graph(as
   body = block("core.html.v1", "<p>webneedle</p>")
   original = block("core.html.v1", "<p>webneedle asideonly</p>")
   edge = seed_relation(body, original, "core.representation.original")
-  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 6
-  groups = search("sharedneedle", 2)
+  assert (await LexicalRetrievalManager.rebuild()).indexed == 6
+  groups = await search("sharedneedle", 2)
   assert {g.block.id for g in groups} == {email, attachment}
   message = next(g for g in groups if g.block.id == email)
   assert [m.block.id for m in message.matches] == [plain, html]
   assert "One message" in message.label
-  assert search("richonly")[0].matches[0].block.id == html
+  assert (await search("richonly"))[0].matches[0].block.id == html
   filters = BlockQueryFilters.model_validate({"resolver": {"eq": "core.html.v1"}})
-  assert {g.block.id for g in search("sharedneedle", filters=filters)} == {html, attachment}
-  assert (
-    len(async_runner.run(LexicalRetrievalManager.retrieve_local("sharedneedle")).matches)
-    == 3
-  )
-  assert len(search("webneedle")) == 1
-  assert search("asideonly")[0].block.id == body
+  assert {g.block.id for g in await search("sharedneedle", filters=filters)} == {
+    html,
+    attachment,
+  }
+  assert len((await LexicalRetrievalManager.retrieve_local("sharedneedle")).matches) == 3
+  assert len((await search("webneedle"))) == 1
+  assert (await search("asideonly"))[0].block.id == body
   # No projection updates are required to remove a claim or resolve ambiguity.
   seed_relation(attachment, original, "core.representation.original")
-  assert search("asideonly")[0].block.id == original
+  assert (await search("asideonly"))[0].block.id == original
   with TestSession() as session, session.begin():
     session.connection().execute(
       sqlalchemy.delete(RelationModel).where(col(RelationModel.to_block_id) == original)
     )
   assert edge.id is not None
-  assert len(search("webneedle")) == 2
-  async_runner.run(BlockService.edit_block(plain, content="revised"))
-  assert search("sharedneedle")[0].matches[0].block.id == html
-  async_runner.run(LexicalRetrievalManager.maintain())
-  assert search("revised")[0].block.id == email
-  async_runner.run(BlockService.delete(plain))
-  assert search("richonly")[0].block.id == email
-  assert not search("revised")
+  assert len((await search("webneedle"))) == 2
+  await BlockService.edit_block(plain, content="revised")
+  assert (await search("sharedneedle"))[0].matches[0].block.id == html
+  await LexicalRetrievalManager.maintain()
+  assert (await search("revised"))[0].block.id == email
+  await BlockService.delete(plain)
+  assert (await search("richonly"))[0].block.id == email
+  assert not await search("revised")
 
 
 @pytest.mark.parametrize(
   "custom_parts", [False, True], ids=["common", "registered-resolver"]
 )
-def test_lexical_target_evidence_is_bounded_in_sql(async_runner, monkeypatch, custom_parts):
+async def test_lexical_target_evidence_is_bounded_in_sql(monkeypatch, custom_parts):
   import fastapi
   import httpx
 
@@ -506,7 +466,7 @@ def test_lexical_target_evidence_is_bounded_in_sql(async_runner, monkeypatch, cu
     for part in parts:
       assert part.id is not None
       seed_relation(owner.id, part.id, relation, db)
-  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 25
+  assert (await LexicalRetrievalManager.rebuild()).indexed == 25
 
   def capture(_connection, cursor, statement, _parameters, _context, _many):
     if statement.lower().startswith("with hit as"):
@@ -519,7 +479,8 @@ def test_lexical_target_evidence_is_bounded_in_sql(async_runner, monkeypatch, cu
     {"query": "groupedneedle", "features": ["lexical"]}
   )
 
-  async def retrieve():
+  event.listen(engine, "after_cursor_execute", capture)
+  try:
     app = fastapi.FastAPI()
     app.include_router(ROUTER)
     async with httpx.AsyncClient(
@@ -562,17 +523,13 @@ def test_lexical_target_evidence_is_bounded_in_sql(async_runner, monkeypatch, cu
     assert {reason.summary for reason in item.reasons if reason.kind == "feature"} == {
       "共 24 条，显示 3 条"
     }
-
-  event.listen(engine, "after_cursor_execute", capture)
-  try:
-    async_runner.run(retrieve())
   finally:
     event.remove(engine, "after_cursor_execute", capture)
   assert [rows for _, rows in reads] == [8, 8, 3]
   assert all("join lateral" in sql and "count(" in sql for sql, _ in reads)
 
 
-def test_compact_targets_only_replace_evidence_blocks_with_references(async_runner):
+async def test_compact_targets_only_replace_evidence_blocks_with_references():
   import fastapi
   import httpx
 
@@ -587,30 +544,27 @@ def test_compact_targets_only_replace_evidence_blocks_with_references(async_runn
   )
   assert original.id is not None
   seed_relation(target, original.id, "core.representation.original")
-  assert async_runner.run(LexicalRetrievalManager.rebuild()).indexed == 2
+  assert (await LexicalRetrievalManager.rebuild()).indexed == 2
 
   app = fastapi.FastAPI()
   app.include_router(ROUTER)
 
-  async def compare():
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-      for filters in (None, {"resolver": {"eq": "core.html.v1"}}):
-        body = {"query": "needle", "limit": 1, "filters": filters}
-        full = await client.post("/lexical-retrieval/targets", json=body)
-        small = await client.post("/lexical-retrieval/targets?compact=true", json=body)
-        assert full.status_code == small.status_code == 200
-        expected = full.json()
-        (group,) = expected["groups"]
-        assert group["block"]["id"] == (original.id if filters else target)
-        assert [m["block"]["id"] for m in group["matches"]] == (
-          [original.id] if filters else [target, original.id]
-        )
-        for hit in group["matches"]:
-          assert "content" in hit["block"]
-          hit["block"] = {k: hit["block"][k] for k in ("id", "resolver")}
-        assert small.json() == expected
-        assert len(small.content) < len(full.content)
-
-  async_runner.run(compare())
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=app), base_url="http://test"
+  ) as client:
+    for filters in (None, {"resolver": {"eq": "core.html.v1"}}):
+      body = {"query": "needle", "limit": 1, "filters": filters}
+      full = await client.post("/lexical-retrieval/targets", json=body)
+      small = await client.post("/lexical-retrieval/targets?compact=true", json=body)
+      assert full.status_code == small.status_code == 200
+      expected = full.json()
+      (group,) = expected["groups"]
+      assert group["block"]["id"] == (original.id if filters else target)
+      assert [m["block"]["id"] for m in group["matches"]] == (
+        [original.id] if filters else [target, original.id]
+      )
+      for hit in group["matches"]:
+        assert "content" in hit["block"]
+        hit["block"] = {k: hit["block"][k] for k in ("id", "resolver")}
+      assert small.json() == expected
+      assert len(small.content) < len(full.content)

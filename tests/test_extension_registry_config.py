@@ -28,7 +28,7 @@ def test_registry_origin_rejects_non_origin_values(value: str):
     normalize_registry_origin(value)
 
 
-def test_executing_peer_registry_override_wins(monkeypatch, async_runner):
+async def test_executing_peer_registry_override_wins(monkeypatch):
   monkeypatch.setattr(
     PeerManager,
     "get_current_config_async",
@@ -42,12 +42,10 @@ def test_executing_peer_registry_override_wins(monkeypatch, async_runner):
     AsyncMock(side_effect=AssertionError("deployment config must not be read")),
   )
 
-  assert (
-    async_runner.run(resolve_extension_registry_origin()) == "https://peer.registry.test"
-  )
+  assert await resolve_extension_registry_origin() == "https://peer.registry.test"
 
 
-def test_deployment_registry_default_precedes_process_fallback(monkeypatch, async_runner):
+async def test_deployment_registry_default_precedes_process_fallback(monkeypatch):
   monkeypatch.setattr(
     PeerManager,
     "get_current_config_async",
@@ -63,13 +61,10 @@ def test_deployment_registry_default_precedes_process_fallback(monkeypatch, asyn
     ),
   )
 
-  assert (
-    async_runner.run(resolve_extension_registry_origin())
-    == "https://deployment.registry.test"
-  )
+  assert await resolve_extension_registry_origin() == "https://deployment.registry.test"
 
 
-def test_process_registry_origin_is_the_final_fallback(monkeypatch, async_runner):
+async def test_process_registry_origin_is_the_final_fallback(monkeypatch):
   monkeypatch.setattr(
     PeerManager,
     "get_current_config_async",
@@ -77,7 +72,7 @@ def test_process_registry_origin_is_the_final_fallback(monkeypatch, async_runner
   )
   monkeypatch.setattr(DeploymentConfigService, "get", AsyncMock(return_value=None))
 
-  assert async_runner.run(resolve_extension_registry_origin()) == normalize_registry_origin(
+  assert await resolve_extension_registry_origin() == normalize_registry_origin(
     settings.extension_registry_url
   )
 

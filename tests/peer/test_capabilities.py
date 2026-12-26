@@ -89,9 +89,7 @@ def remote(client, monkeypatch):
   "failure",
   [(EmbeddingProfileNotFoundError, 404), (SemanticRetrievalNotConfiguredError, 409)],
 )
-def test_semantic_failure_survives_round_trip(
-  client, remote, monkeypatch, async_runner, failure
-):
+async def test_semantic_failure_survives_round_trip(client, remote, monkeypatch, failure):
   error, status = failure
   monkeypatch.setattr(
     SemanticRetrievalManager,
@@ -109,12 +107,10 @@ def test_semantic_failure_survives_round_trip(
     assert response.status_code == status
     assert response.json() == {"detail": "profile failure"}
   with pytest.raises(error, match="profile failure"):
-    async_runner.run(SemanticRetrievalManager.retrieve("probe", route_to_peer=remote))
+    await SemanticRetrievalManager.retrieve("probe", route_to_peer=remote)
 
 
-def test_only_peer_v1_serializes_legacy_relation_names(
-  client, remote, monkeypatch, async_runner
-):
+async def test_only_peer_v1_serializes_legacy_relation_names(client, remote, monkeypatch):
   entity = {
     "id": 3,
     "from_": 1,
@@ -128,7 +124,7 @@ def test_only_peer_v1_serializes_legacy_relation_names(
   monkeypatch.setattr(
     SemanticRetrievalManager, "retrieve_local", AsyncMock(return_value=result)
   )
-  sdk = async_runner.run(SemanticRetrievalManager.retrieve("probe", route_to_peer=remote))
+  sdk = await SemanticRetrievalManager.retrieve("probe", route_to_peer=remote)
   assert isinstance(sdk.matches[0].entity.updated_at, datetime)
   body = {"query": "probe"}
   direct = client.post("/semantic-retrieval", json=body)
@@ -159,13 +155,13 @@ def test_only_peer_v1_serializes_legacy_relation_names(
     OrganizationAgentNotFoundError,
   ],
 )
-def test_organization_failure_survives_round_trip(
-  monkeypatch, async_runner, remote, operation, error
+async def test_organization_failure_survives_round_trip(
+  monkeypatch, remote, operation, error
 ):
   owner, method = operation
   monkeypatch.setattr(owner, f"{method}_local", AsyncMock(side_effect=error("unavailable")))
   with pytest.raises(error, match="unavailable"):
-    async_runner.run(getattr(owner, method)(12, route_to_peer=remote))
+    await getattr(owner, method)(12, route_to_peer=remote)
 
 
 @pytest.mark.parametrize("kind", ["lexical", "semantic"])
@@ -180,14 +176,14 @@ def test_unavailable_and_unknown_are_distinct(client, monkeypatch, kind):
   assert client.post(path, json={"query": "probe"}, params=target).status_code == 502
 
 
-def test_unrelated_404_is_not_a_missing_profile(monkeypatch, async_runner):
+async def test_unrelated_404_is_not_a_missing_profile(monkeypatch):
   response = {"status": 404, "body": {"detail": "Not Found"}}
   monkeypatch.setattr(PeerManager, "delegate", AsyncMock(return_value=response))
   with pytest.raises(SemanticRetrievalDelegationError):
-    async_runner.run(SemanticRetrievalManager.retrieve("probe", route_to_peer=uuid4()))
+    await SemanticRetrievalManager.retrieve("probe", route_to_peer=uuid4())
 
 
-def test_lexical_result_restores_block_types(monkeypatch, async_runner):
+async def test_lexical_result_restores_block_types(monkeypatch):
   block: dict[str, object] = {
     "id": 1,
     "resolver": "core.text.v1",
@@ -197,8 +193,8 @@ def test_lexical_result_restores_block_types(monkeypatch, async_runner):
   match = {"block": block, "label": "x", "excerpt": "x", "evidence": "terms", "rank": 1}
   dispatch = AsyncMock(return_value={"status": 200, "body": {"matches": [match]}})
   monkeypatch.setattr(PeerManager, "delegate", dispatch)
-  result = async_runner.run(LexicalRetrievalManager.retrieve("x", route_to_peer=uuid4()))
+  result = await LexicalRetrievalManager.retrieve("x", route_to_peer=uuid4())
   assert isinstance(result.matches[0].block.created_at, datetime)
   block["id"] = "bad-id"
   with pytest.raises(LexicalRetrievalDelegationError):
-    async_runner.run(LexicalRetrievalManager.retrieve("x", route_to_peer=uuid4()))
+    await LexicalRetrievalManager.retrieve("x", route_to_peer=uuid4())

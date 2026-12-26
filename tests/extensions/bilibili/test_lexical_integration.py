@@ -15,33 +15,29 @@ from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 pytestmark = pytest.mark.database
 
 
-def test_existing_maintenance_indexes_saved_bilibili_text(async_runner):
+async def test_existing_maintenance_indexes_saved_bilibili_text():
   clue = f"bilibili-reader-{uuid4().hex}"
   content = Video(
     aid="901",
     title="事务边界研究",
     description=f"这段已保存的简介包含唯一线索 {clue}。",
   )
-  created = async_runner.run(
-    BlockService.create(
-      BlockForm(
-        resolver=VideoResolver.__rsotype__,
-        content=content.model_dump_json(exclude_none=True),
-      )
+  created = await BlockService.create(
+    BlockForm(
+      resolver=VideoResolver.__rsotype__,
+      content=content.model_dump_json(exclude_none=True),
     )
   )
   assert created.id is not None
   try:
-    report = async_runner.run(
-      LexicalRetrievalManager.maintain(
-        LexicalMaintenanceOptions(max_records=100_000, scan_page_size=100)
-      )
+    report = await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(max_records=100_000, scan_page_size=100)
     )
     assert report.indexed >= 1
-    result = async_runner.run(LexicalRetrievalManager.retrieve_local(clue))
+    result = await LexicalRetrievalManager.retrieve_local(clue)
     match = next(value for value in result.matches if value.block.id == created.id)
     assert match.label == content.title
     assert clue in match.excerpt
     assert match.evidence == "text_substring"
   finally:
-    async_runner.run(BlockService.delete(created.id))
+    await BlockService.delete(created.id)

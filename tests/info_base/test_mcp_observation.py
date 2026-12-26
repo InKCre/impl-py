@@ -102,7 +102,9 @@ def test_programs_do_not_expose_values_or_messages(events):
   assert events[-1]["inkcre.mcp.error_code"] == "unknown_tool"
 
 
-def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkeypatch):
+async def test_overlapping_http_requests_share_trace_but_not_request_id(
+  events, monkeypatch
+):
   provider = TracerProvider()
   runtime = telemetry._Runtime(tracer=provider.get_tracer("test"))
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime)
@@ -120,7 +122,7 @@ def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkey
       assert trace.get_current_span().get_span_context().trace_id == int(trace_id, 16)
     return fastapi.Response(status_code=200)
 
-  async def run():
+  try:
     async with httpx.AsyncClient(
       transport=httpx.ASGITransport(app=app),
       base_url="http://localhost",
@@ -140,8 +142,5 @@ def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkey
       for request_id, stage in zip(ids[2:], ("authentication", "transport"), strict=True):
         (event,) = [e for e in events if e["inkcre.request.id"] == request_id]
         assert event["inkcre.mcp.stage"] == stage and event["outcome"] == "error"
-
-  try:
-    asyncio.run(run())
   finally:
     provider.shutdown()

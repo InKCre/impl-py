@@ -78,15 +78,15 @@ def block(resolver: str, content: dict) -> BlockModel:
     ),
   ],
 )
-def test_web_records_project_without_browser(
-  async_runner, resolver_cls, resolver_id, content, expected
+async def test_web_records_project_without_browser(
+  resolver_cls, resolver_id, content, expected
 ):
   label, text = expected
   value = block(resolver_id, content)
   reader = resolver_cls(value)
-  assert async_runner.run(reader.get_label()) == label
-  assert async_runner.run(reader.get_text(context="lexical")) == text
-  projection = async_runner.run(LexicalRetrievalManager._project(value))
+  assert await reader.get_label() == label
+  assert await reader.get_text(context="lexical") == text
+  projection = await LexicalRetrievalManager._project(value)
   assert (projection.block, projection.label, projection.text) == (41, label, text)
 
 
@@ -99,12 +99,8 @@ def test_web_records_project_without_browser(
     (VIDEO_RESOLVER, {"aid": "200"}, "av200"),
   ],
 )
-def test_sparse_identity_has_a_readable_fallback(
-  async_runner, resolver_id, content, expected
-):
-  projection = async_runner.run(
-    LexicalRetrievalManager._project(block(resolver_id, content))
-  )
+async def test_sparse_identity_has_a_readable_fallback(resolver_id, content, expected):
+  projection = await LexicalRetrievalManager._project(block(resolver_id, content))
   assert projection.label == projection.text == expected
 
 
@@ -119,9 +115,9 @@ def test_sparse_identity_has_a_readable_fallback(
     {"aid": "200", "unexpected": "cannot silently reinterpret a future record"},
   ],
 )
-def test_malformed_v1_records_fail_instead_of_inventing_text(async_runner, content):
+async def test_malformed_v1_records_fail_instead_of_inventing_text(content):
   with pytest.raises(pydantic.ValidationError):
-    async_runner.run(VideoResolver(block(VIDEO_RESOLVER, content)).get_text())
+    await VideoResolver(block(VIDEO_RESOLVER, content)).get_text()
 
 
 def test_unknown_version_is_not_guessed():

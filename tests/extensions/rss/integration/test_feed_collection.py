@@ -710,7 +710,7 @@ async def _exercise_atom_and_failures() -> None:
     await server.close()
 
 
-def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner):
+async def test_replay_rechecks_membership_and_edits_between_item_commits():
   feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
   feed_id = feed.id
   assert feed_id is not None
@@ -718,40 +718,38 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
   second = CanonicalFeedItem(alternate_url="https://example.org/2")
   by_digest: dict[str, ItemMetadata] = {}
 
-  def replay(item: CanonicalFeedItem):
-    return async_runner.run(
-      FeedGraphReconciler.reconcile_item(feed_id, item, (), by_digest=by_digest)
-    )
+  async def replay(item: CanonicalFeedItem):
+    return await FeedGraphReconciler.reconcile_item(feed_id, item, (), by_digest=by_digest)
 
   created = [feed_id]
   try:
-    first_id = replay(first).block_id
+    first_id = (await replay(first)).block_id
     created.append(first_id)
-    second_id = replay(second).block_id
+    second_id = (await replay(second)).block_id
     created.append(second_id)
     by_digest.clear()
-    assert replay(first).block_id == first_id
-    assert replay(second).block_id == second_id
+    assert (await replay(first)).block_id == first_id
+    assert (await replay(second)).block_id == second_id
 
     with TestSession() as db, db.begin():
       db.get_one(BlockModel, second_id).content = first.model_dump_json()
     with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
-      replay(first)
+      await replay(first)
     with TestSession() as db, db.begin():
       db.get_one(BlockModel, second_id).content = '{"title":"bad","authors":42}'
     with pytest.raises(FeedGraphIntegrityError, match="invalid canonical content"):
-      replay(first)
+      await replay(first)
     with TestSession() as db, db.begin():
       sibling = db.get_one(BlockModel, second_id)
       sibling.content = second.model_dump_json()
       sibling.resolver = "core.text.v1"
     with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
-      replay(first)
+      await replay(first)
     with TestSession() as db, db.begin():
       db.delete(db.get_one(BlockModel, second_id))
       duplicate = seed_relation(first_id, feed_id, FEED_RELATION, db)
     with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
-      replay(first)
+      await replay(first)
     with TestSession() as db, db.begin():
       db.connection().execute(
         sqlmodel.update(RelationModel)
@@ -759,16 +757,16 @@ def test_replay_rechecks_membership_and_edits_between_item_commits(async_runner)
         .values(from_block_id=None)
       )
     with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
-      replay(first)
+      await replay(first)
     with TestSession() as db, db.begin():
       db.get_one(BlockModel, feed_id).resolver = "core.text.v1"
     with pytest.raises(FeedGraphIntegrityError, match="does not exist"):
-      replay(second)
+      await replay(second)
   finally:
     delete_blocks(created)
 
 
-def test_materialize_preserves_missing_targets_and_per_item_results(async_runner):
+async def test_materialize_preserves_missing_targets_and_per_item_results():
   Extension._init_resolvers()
   api = fastapi.FastAPI()
   register_api(api.router)
@@ -797,12 +795,12 @@ def test_materialize_preserves_missing_targets_and_per_item_results(async_runner
           from_block_id=broken.id, to_block_id=None, content=CONTENT_RELATION
         )
       )
-    rows = async_runner.run(materialize()).json()["results"]
+    rows = (await materialize()).json()["results"]
     assert [row["status"] for row in rows] == ["existing", "failed", "existing"]
     assert rows[0] == rows[2] and rows[0]["content_block_id"] == child.id
     assert rows[1]["error"]
     seed_relation(broken.id, child.id, CONTENT_RELATION)
-    assert "more than one" in async_runner.run(materialize()).json()["results"][1]["error"]
+    assert "more than one" in (await materialize()).json()["results"][1]["error"]
 
     from extensions.rss.resolver import EnclosureResolver
 
@@ -811,8 +809,8 @@ def test_materialize_preserves_missing_targets_and_per_item_results(async_runner
     with TestSession() as db, db.begin():
       db.get_one(BlockModel, valid.id).content = "{}"
     with pytest.raises(pydantic.ValidationError):
-      async_runner.run(retained.materialize_content(target_storage_id=-4))
-    assert async_runner.run(materialize()).json()["results"][0]["status"] == "failed"
+      await retained.materialize_content(target_storage_id=-4)
+    assert (await materialize()).json()["results"][0]["status"] == "failed"
 
     with mock.patch.dict(ResolverManager.RESOLVER_CLS):
       del ResolverManager.RESOLVER_CLS[ENCLOSURE_RESOLVER_ID]
@@ -821,36 +819,34 @@ def test_materialize_preserves_missing_targets_and_per_item_results(async_runner
         async def materialize_content(self, *, target_storage_id: int):
           raise RuntimeError(f"replacement received {target_storage_id}")
 
-      replaced = async_runner.run(materialize()).json()["results"]
+      replaced = (await materialize()).json()["results"]
       assert [row["error"] for row in replaced] == ["replacement received -4"] * 3
   finally:
     delete_blocks([valid.id, broken.id, child.id])
 
 
 @pytest.fixture
-def feed_runtime(async_runner):
-  JobManager.start()
+async def feed_runtime(job_execution):
   register_core_resolvers()
   Extension._init_resolvers()
   Extension._init_sources()
-  async_runner.run(SourceManager.sync_source_types_async())
-  async_runner.run(JobManager.sync_job_types())
-  async_runner.run(StorageManager.setup_builtin_storages_async())
-  return async_runner
+  await SourceManager.sync_source_types_async()
+  await JobManager.sync_job_types()
+  await StorageManager.setup_builtin_storages_async()
 
 
-def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(
+async def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(
   feed_runtime,
 ):
-  feed_runtime.run(_exercise_rss())
+  await _exercise_rss()
 
 
-def test_atom_family_failure_and_automatic_enclosure_materialization(feed_runtime):
-  feed_runtime.run(_exercise_atom_and_failures())
+async def test_atom_family_failure_and_automatic_enclosure_materialization(feed_runtime):
+  await _exercise_atom_and_failures()
 
 
 @pytest.mark.parametrize("family", ["rss", "atom"])
-def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, family):
+async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, family):
   from extensions.rss.http import HTTPBytesResponse
   from extensions.rss.schema import FeedSourceState
 
@@ -877,7 +873,7 @@ def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, fam
     with TestSession() as db, db.begin():
       db.get_one(SourceModel, source_id).state = observed
     with mock.patch("extensions.rss.service.fetch_http_bytes", delayed_response):
-      job = feed_runtime.run(_run_job(source_id))
+      job = await _run_job(source_id)
     assert job.status == JobStatus.FINISHED and job.state["not_modified"]
     with TestSession() as db:
       assert db.get_one(SourceModel, source_id).state == advanced
@@ -886,7 +882,7 @@ def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime, fam
 
 
 @pytest.fixture
-def replay_feed(feed_runtime):
+async def replay_feed(feed_runtime):
   from extensions.rss.http import HTTPBytesResponse
 
   url = "https://example.org/feed"
@@ -894,7 +890,7 @@ def replay_feed(feed_runtime):
     "extensions.rss.rss.Source", FeedSourceConfig(feed_url=url, fetch_full_text=False)
   )
 
-  def collect(
+  async def collect(
     download: bool,
     *,
     attached: tuple[int, ...] = (),
@@ -923,8 +919,8 @@ def replay_feed(feed_runtime):
       {"content-type": "application/rss+xml"},
     )
     with mock.patch("extensions.rss.service.fetch_http_bytes", return_value=response):
-      job = feed_runtime.run(
-        _run_job(source_id, {"download_enclosures": download, "fetch_full_text": text})
+      job = await _run_job(
+        source_id, {"download_enclosures": download, "fetch_full_text": text}
       )
     assert job.status == JobStatus.FINISHED
     return job
@@ -935,7 +931,7 @@ def replay_feed(feed_runtime):
     _cleanup({source_id})
 
 
-def test_enclosures_moved_during_download_are_rechecked(replay_feed):
+async def test_enclosures_moved_during_download_are_rechecked(replay_feed):
   url, collect = replay_feed
   requested: list[str] = []
 
@@ -950,24 +946,24 @@ def test_enclosures_moved_during_download_are_rechecked(replay_feed):
         edge.from_block_id = ids[new]
     raise TimeoutError("simulated download failure")
 
-  ids = collect(False).state["primary_item_block_ids"]
+  ids = (await collect(False)).state["primary_item_block_ids"]
   with mock.patch("extensions.rss.enrichment.fetch_http_bytes", download):
-    job = collect(True, attached=(2, 4, 7))
+    job = await collect(True, attached=(2, 4, 7))
   assert requested == [f"{url}/2", f"{url}/7", f"{url}/4"]
   assert [d["item_index"] for d in job.state["diagnostics"]] == [2, 3, 6]
   assert job.state["enrichment"]["results"]["failed"] == 3
 
 
-def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
+async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
   url, collect = replay_feed
-  ids = collect(False).state["primary_item_block_ids"]
+  ids = (await collect(False)).state["primary_item_block_ids"]
   with TestSession() as db, db.begin():
     child = seed_block(BlockForm(resolver="core.text.v1", content="cached"), db)
     assert child.id is not None
     for key in ids:
       seed_relation(key, child.id, FULL_TEXT_RELATION, db)
 
-  cached = collect(False, text=True)
+  cached = await collect(False, text=True)
   assert cached.state["enrichment"]["results"]["full_text_existing"] == len(ids)
 
   requested: list[str] = []
@@ -984,7 +980,7 @@ def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
     raise TimeoutError("article unavailable")
 
   with mock.patch("extensions.rss.enrichment.fetch_http_bytes", fetch):
-    job = collect(False, text=True, changed=1)
+    job = await collect(False, text=True, changed=1)
   assert requested == [f"{url}/article/{key}" for key in ("1-edited", "3", "5")]
   assert [d["item_index"] for d in job.state["diagnostics"]] == [1, 3, 5]
   assert job.state["enrichment"]["results"]["full_text_existing"] == 5
@@ -997,26 +993,24 @@ def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
       )
     )
     seed_relation(ids[5], child.id, FULL_TEXT_RELATION, db)
-  duplicate = collect(False, text=True, changed=1)
+  duplicate = await collect(False, text=True, changed=1)
   (error,) = duplicate.state["diagnostics"]
   assert error["item_index"] == 0 and "more than one" in error["message"]
   assert duplicate.state["enrichment"]["results"]["full_text_existing"] == 7
 
 
-def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
+async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
   feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
   assert feed.id is not None
   item = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
   owned = {feed.id}
 
-  def replay(*titles: str) -> dict[int, str | None]:
+  async def replay(*titles: str) -> dict[int, str | None]:
     attachments = tuple(
       CanonicalEnclosure(family="rss", url="https://example.org/file", title=title)
       for title in titles
     )
-    result = async_runner.run(
-      FeedGraphReconciler.reconcile_item(feed.id, item, attachments)
-    )
+    result = await FeedGraphReconciler.reconcile_item(feed.id, item, attachments)
     owned.add(result.block_id)
     links = read_relations(result.block_id, content=ENCLOSURE_RELATION)
     owned.update(link.to_block_id for link in links)
@@ -1029,14 +1023,14 @@ def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
       }
 
   try:
-    original = replay("one", "two")
+    original = await replay("one", "two")
     assert set(original.values()) == {"one", "two"}
-    updated = replay("three", "four")
+    updated = await replay("three", "four")
     assert updated.keys() == original.keys()
     assert set(updated.values()) == {"three", "four"}
-    single = replay("five")
+    single = await replay("five")
     assert single.keys() < original.keys() and list(single.values()) == ["five"]
-    assert replay() == {}
+    assert await replay() == {}
     (owner,) = read_relations(feed.id, content=FEED_RELATION)
     with TestSession() as db, db.begin():
       db.connection().execute(
@@ -1045,6 +1039,6 @@ def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay(async_runner):
         )
       )
     with pytest.raises(FeedGraphIntegrityError, match="exact metadata"):
-      replay()
+      await replay()
   finally:
     delete_blocks(list(owned))

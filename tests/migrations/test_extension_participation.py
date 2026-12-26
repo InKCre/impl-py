@@ -185,40 +185,34 @@ def legacy_selection(extension_identity):
   return peer, name
 
 
-def test_disable_unresolved_extension_without_installing_it(legacy_selection, async_runner):
+async def test_disable_unresolved_extension_without_installing_it(legacy_selection):
   peer, name = legacy_selection
 
-  async def scenario():
-    host = ExtensionHost()
-    stopped = await host.disable(name, peer_id=peer)
-    assert not stopped.enabled and stopped.identity == (None, "0.7.4", None)
-    assert await host.disable(name, peer_id=peer) == stopped
-    with pytest.raises(ExtensionStateConflictError, match="unresolved"):
-      await host.store.set_participation_enabled(peer, name, True)
-    with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
-      await host.store.resolve_legacy_python_participation(peer, name, "0.7.4")
-    await host.unselect(name, peer_id=peer)
-    assert await host.store.get_participation(peer, name) is None
-
-  async_runner.run(scenario())
+  host = ExtensionHost()
+  stopped = await host.disable(name, peer_id=peer)
+  assert not stopped.enabled and stopped.identity == (None, "0.7.4", None)
+  assert await host.disable(name, peer_id=peer) == stopped
+  with pytest.raises(ExtensionStateConflictError, match="unresolved"):
+    await host.store.set_participation_enabled(peer, name, True)
+  with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
+    await host.store.resolve_legacy_python_participation(peer, name, "0.7.4")
+  await host.unselect(name, peer_id=peer)
+  assert await host.store.get_participation(peer, name) is None
 
 
-def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
-  legacy_selection, async_runner
+async def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
+  legacy_selection,
 ):
   peer, name = legacy_selection
 
-  async def scenario():
-    store = ExtensionStateService()
-    with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
-      await store.resolve_legacy_python_participation(peer, name, "0.7.3")
-    resolved = await store.resolve_legacy_python_participation(peer, name, "0.7.4")
-    with pytest.raises(ExtensionStateConflictError, match="Cannot change"):
-      await store.select_participation(
-        resolved.model_copy(update={"distribution": "module_federation"}), "Test"
-      )
-
-  async_runner.run(scenario())
+  store = ExtensionStateService()
+  with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
+    await store.resolve_legacy_python_participation(peer, name, "0.7.3")
+  resolved = await store.resolve_legacy_python_participation(peer, name, "0.7.4")
+  with pytest.raises(ExtensionStateConflictError, match="Cannot change"):
+    await store.select_participation(
+      resolved.model_copy(update={"distribution": "module_federation"}), "Test"
+    )
   with TestSession() as session:
     extension = session.get(ExtensionModel, name)
     assert extension is not None and extension.config == {"shared": True}
@@ -231,9 +225,7 @@ def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
     }
 
 
-def test_peer_roles_enforce_shared_extension_identity_and_state(
-  extension_identity, async_runner
-):
+async def test_peer_roles_enforce_shared_extension_identity_and_state(extension_identity):
   peer, name = extension_identity
   owner_url = psycopg_database_url(os.environ["MIGRATION_DATABASE_URL"])
   with psycopg.connect(owner_url, autocommit=True) as connection:
@@ -283,15 +275,15 @@ def test_peer_roles_enforce_shared_extension_identity_and_state(
 
   store = ExtensionStateService()
   original_state = {"shared": True, "core": True}
-  assert async_runner.run(store.read_state(name)) == original_state
-  async_runner.run(store.mutate_state(name, lambda state: {**state, "native": True}))
-  async_runner.run(store.remove_participation(peer, name))
+  assert await store.read_state(name) == original_state
+  await store.mutate_state(name, lambda state: {**state, "native": True})
+  await store.remove_participation(peer, name)
   with pytest.raises(ExtensionStateConflictError, match="state is not empty"):
-    async_runner.run(store.uninstall(name))
-  assert async_runner.run(store.read_state(name)) == {**original_state, "native": True}
+    await store.uninstall(name)
+  assert await store.read_state(name) == {**original_state, "native": True}
 
 
-def test_peer_can_persist_its_own_distribution_format(extension_identity, async_runner):
+async def test_peer_can_persist_its_own_distribution_format(extension_identity):
   peer, name = extension_identity
   selection = SelectExtensionCommand.model_validate(
     {
@@ -302,20 +294,18 @@ def test_peer_can_persist_its_own_distribution_format(extension_identity, async_
     }
   )
   store = ExtensionStateService()
-  async_runner.run(
-    store.select_participation(
-      ExtensionParticipation(
-        peer_id=peer,
-        name=selection.extension,
-        distribution=selection.distribution,
-        version=selection.version,
-        enabled=False,
-      ),
-      "Test",
-    )
+  await store.select_participation(
+    ExtensionParticipation(
+      peer_id=peer,
+      name=selection.extension,
+      distribution=selection.distribution,
+      version=selection.version,
+      enabled=False,
+    ),
+    "Test",
   )
-  async_runner.run(store.set_participation_enabled(peer, name, True))
-  row = async_runner.run(store.get_participation(peer, name))
+  await store.set_participation_enabled(peer, name, True)
+  row = await store.get_participation(peer, name)
   assert row is not None and row.distribution == "kotlin_apk" and row.enabled
 
 
@@ -391,25 +381,22 @@ def test_single_table_cutover_keeps_versions_and_independent_writes(historical_d
     ).fetchall() == [("0.3.2", False), ("0.3.4", True)]
 
 
-def test_selection_change_clears_schema_and_rejects_late_old_callback(
-  extension_identity, async_runner
+async def test_selection_change_clears_schema_and_rejects_late_old_callback(
+  extension_identity,
 ):
   peer, name = extension_identity
 
-  async def scenario():
-    store = ExtensionStateService()
-    old = await store.select_participation(
-      ExtensionParticipation(
-        peer_id=peer, name=name, distribution="python", version="1.0.0", enabled=False
-      ),
-      "Test",
-    )
-    await store.update_participation_config_schema(old, {"title": "old"})
-    await store.select_participation(old.model_copy(update={"version": "2.0.0"}), "Test")
-    with pytest.raises(ExtensionStateConflictError, match="selection changed"):
-      await store.update_participation_config_schema(old, {"title": "late old schema"})
-    row = await store.get_participation(peer, name)
-    assert row is not None
-    assert (row.distribution, row.version, row.config_schema) == ("python", "2.0.0", None)
-
-  async_runner.run(scenario())
+  store = ExtensionStateService()
+  old = await store.select_participation(
+    ExtensionParticipation(
+      peer_id=peer, name=name, distribution="python", version="1.0.0", enabled=False
+    ),
+    "Test",
+  )
+  await store.update_participation_config_schema(old, {"title": "old"})
+  await store.select_participation(old.model_copy(update={"version": "2.0.0"}), "Test")
+  with pytest.raises(ExtensionStateConflictError, match="selection changed"):
+    await store.update_participation_config_schema(old, {"title": "late old schema"})
+  row = await store.get_participation(peer, name)
+  assert row is not None
+  assert (row.distribution, row.version, row.config_schema) == ("python", "2.0.0", None)

@@ -153,10 +153,10 @@ async def _execute_job(job_type: str, parameters: dict) -> JobModel:
 
 
 @pytest.fixture
-def configured_video_agent(async_runner, isolated_video_graph):
+async def configured_video_agent(isolated_video_graph):
   register_core_resolvers()
   register_core_organization_behaviors()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   with TestSession() as db:
     provider = AIProviderModel(
       name="Media Interpretation test provider",
@@ -204,8 +204,8 @@ def configured_video_agent(async_runner, isolated_video_graph):
       db.commit()
 
 
-def test_video_interpretation_jobs_revisions_and_lexical_recall(
-  async_runner, job_execution, configured_video_agent, monkeypatch, semantic_content_assets
+async def test_video_interpretation_jobs_revisions_and_lexical_recall(
+  job_execution, configured_video_agent, monkeypatch, semantic_content_assets
 ):
   agent_id, model_id = configured_video_agent
   silent = (semantic_content_assets / "video.mp4").read_bytes()
@@ -345,183 +345,174 @@ def test_video_interpretation_jobs_revisions_and_lexical_recall(
   monkeypatch.setattr(AlibabaModelStudioDialect, "ocr", ocr)
   monkeypatch.setattr(video_faithful, "OpenSubtitlesLookupProvider", Lookup)
 
-  async def journey():
-    nonlocal ocr_text
-    await JobManager.sync_job_types()
-    with TestSession() as db:
-      explicit_type = db.get(JobTypeModel, EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE)
-      assert explicit_type is not None
-      assert (
-        explicit_type.parameters_schema == MediaInterpretationRequest.model_json_schema()
-      )
-      assert db.get(JobTypeModel, MEDIA_INTERPRETATION_JOB_TYPE) is not None
+  await JobManager.sync_job_types()
+  with TestSession() as db:
+    explicit_type = db.get(JobTypeModel, EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE)
+    assert explicit_type is not None
+    assert explicit_type.parameters_schema == MediaInterpretationRequest.model_json_schema()
+    assert db.get(JobTypeModel, MEDIA_INTERPRETATION_JOB_TYPE) is not None
 
-    assert not await MediaInterpretationBehaviorResolver.can_handle_automatic()
-    await DeploymentConfigService.replace(
-      MEDIA_INTERPRETATION_CONFIG_KEY,
-      MEDIA_INTERPRETATION_CONFIG_SCHEMA,
-      {"image_agent": agent_id, "audio_agent": agent_id, "video_agent": agent_id},
-    )
-    await DeploymentConfigService.replace(
-      VIDEO_RESOLVER_CONFIG_KEY,
-      VIDEO_RESOLVER_CONFIG_SCHEMA,
-      {
-        "transcript_model": model_id,
-        "text_model": model_id,
-        "subtitle_lookup": {
-          "api_key": "offline-subtitle-key",
-          "username": "offline",
-          "password": "offline-subtitle-password",
-        },
+  assert not await MediaInterpretationBehaviorResolver.can_handle_automatic()
+  await DeploymentConfigService.replace(
+    MEDIA_INTERPRETATION_CONFIG_KEY,
+    MEDIA_INTERPRETATION_CONFIG_SCHEMA,
+    {"image_agent": agent_id, "audio_agent": agent_id, "video_agent": agent_id},
+  )
+  await DeploymentConfigService.replace(
+    VIDEO_RESOLVER_CONFIG_KEY,
+    VIDEO_RESOLVER_CONFIG_SCHEMA,
+    {
+      "transcript_model": model_id,
+      "text_model": model_id,
+      "subtitle_lookup": {
+        "api_key": "offline-subtitle-key",
+        "username": "offline",
+        "password": "offline-subtitle-password",
       },
-    )
-    restored = await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY)
-    assert (
-      isinstance(restored, VideoResolverConfig) and restored.subtitle_lookup is not None
-    )
-    assert restored.subtitle_lookup.api_key.get_secret_value() == "offline-subtitle-key"
-    assert await MediaInterpretationBehaviorResolver.can_handle_automatic()
+    },
+  )
+  restored = await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY)
+  assert isinstance(restored, VideoResolverConfig) and restored.subtitle_lookup is not None
+  assert restored.subtitle_lookup.api_key.get_secret_value() == "offline-subtitle-key"
+  assert await MediaInterpretationBehaviorResolver.can_handle_automatic()
 
-    subtitled_id = await _store_video(embedded)
-    spoken_id = await _store_video(spoken, filename="Telemetry.mp4")
-    linked_id = await _store_video(silent)
-    parent = seed_block(
-      BlockForm(resolver="core.text.v1", content='{"title":"Recovery drill"}')
+  subtitled_id = await _store_video(embedded)
+  spoken_id = await _store_video(spoken, filename="Telemetry.mp4")
+  linked_id = await _store_video(silent)
+  parent = seed_block(
+    BlockForm(resolver="core.text.v1", content='{"title":"Recovery drill"}')
+  )
+  srt = await _store_file(
+    b"1\n00:00:01,000 --> 00:00:02,000\nExplicit linked cue\n",
+    filename="Explicit.srt",
+  )
+  assert parent.id is not None and srt.id is not None
+  seed_relation(parent.id, linked_id, "attachment")
+  seed_relation(linked_id, srt.id, "subtitle")
+  sibling = await _store_file(
+    b"1\n00:00:01,000 --> 00:00:02,000\nUnlinked sibling cue\n",
+    filename="Recovery drill.srt",
+  )
+  assert sibling.id is not None
+  seed_relation(parent.id, sibling.id, "Recovery drill.srt")
+  seed_relation(linked_id, sibling.id, "attachment")
+
+  # Prefix matching must preserve the colon delimiter and escape LIKE wildcards.
+  for content in ("caption_%/", "caption_%/:v1", "caption_%/suffix", "caption_AX/:v1"):
+    seed_relation(linked_id, sibling.id, content)
+  async with graph_uow() as uow:
+    exact = await uow.relations.get_outgoing_blocks((linked_id,), "caption_%/")
+    prefixed = await uow.relations.get_outgoing_blocks(
+      (linked_id,), "caption_%/", include_prefixed=True
     )
-    srt = await _store_file(
-      b"1\n00:00:01,000 --> 00:00:02,000\nExplicit linked cue\n",
-      filename="Explicit.srt",
+  assert {edge.content for edge, _ in exact} == {"caption_%/"}
+  assert {edge.content for edge, _ in prefixed} == {"caption_%/", "caption_%/:v1"}
+
+  for video_id in (subtitled_id, spoken_id, linked_id):
+    await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video_id})
+  assert [block for block, _ in chat_calls] == [subtitled_id, spoken_id, linked_id]
+  assert asr_calls == ["offline-video"]
+  assert lookup_calls == [spoken]
+  assert _SUBTITLE in (await _children(subtitled_id, "subtitle"))[0].content
+  assert _TRANSCRIPT in (await _children(spoken_id, "transcript"))[0].content
+  (linked,) = await _children(linked_id, "subtitle")
+  assert linked.content == "[00:01] Explicit linked cue"
+  linked_channel = video_contexts[linked_id]["faithful_text_channels"][0]
+  assert linked_channel["source"] == "linked_subtitle"
+  assert linked_channel["provenance"] == {
+    "source_block_id": srt.id,
+    "source_updated_at": srt.updated_at.isoformat(),
+  }
+  assert video_contexts[linked_id]["focal_block"]["facts"]["title_hint"] is None
+  spoken_context = video_contexts[spoken_id]
+  assert spoken_context["focal_block"]["facts"]["title_hint"] == "Telemetry.mp4"
+  external, transcript, _ = spoken_context["faithful_text_channels"]
+  assert external["source"] == "external_lookup"
+  assert external["provenance"]["match_method"] == "title_query"
+  assert external["provenance"]["query"] == "Telemetry.mp4"
+  assert transcript["source"] == "asr" and transcript["complete"]
+  (old,) = await _children(subtitled_id, "interpretation")
+  assert old.resolver == "core.markdown.v1" and old.id is not None
+  (entity,) = await _children(old.id, "discusses")
+  assert entity.resolver == "core.markdown.v1" and entity.content == "# Orbital checkout"
+  assert not read_relations(old.id, content="edited")
+  (old_ocr,) = await _children(subtitled_id, "text")
+  await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id})
+  assert len(chat_calls) == 3
+
+  fallback = [await _store_video(silent) for _ in range(3)]
+  marked = await _store_video(silent)
+  await MediaInterpretationBehaviorResolver.record_candidate(marked)
+  job = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  assert job.state["selected"] == job.state["interpreted"] == 4
+  assert [block for block, _ in chat_calls[3:]] == [marked, *fallback]
+  assert "Matched public caption" in (await _children(marked, "subtitle"))[0].content
+  repeat = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  assert repeat.state["selected"] == 0 and len(chat_calls) == 7
+
+  ocr_text = "Revised payload label"
+  await _execute_job(
+    EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id, "recompute": True}
+  )
+  first, revised = await _children(subtitled_id, "interpretation")
+  new_ocr = (await _children(subtitled_id, "text"))[-1]
+  assert (
+    first.id == old.id and revised.id != old.id and revised.resolver == "core.markdown.v1"
+  )
+  assert [
+    edge.to_block_id for edge in read_relations(old.id, include_in=False, content="edited")
+  ] == [revised.id]
+  assert new_ocr.id != old_ocr.id and ocr_text in new_ocr.content
+  assert len(await _children(subtitled_id, "subtitle")) == 1
+  assert len(await _children(subtitled_id, "text")) == 2
+
+  maintenance = await LexicalRetrievalManager.maintain(materialize_missing=False)
+  assert maintenance.failed == 0 and maintenance.unavailable == 0
+  for query, child_id in (
+    (_SUBTITLE, (await _children(subtitled_id, "subtitle"))[0].id),
+    (_TRANSCRIPT, (await _children(spoken_id, "transcript"))[0].id),
+    (_OCR, old_ocr.id),
+    (ocr_text, new_ocr.id),
+    (_INTERPRETATION, revised.id),
+  ):
+    result = await LexicalRetrievalManager.retrieve_local(query)
+    assert child_id in {match.block.id for match in result.matches}
+    assert subtitled_id not in {match.block.id for match in result.matches}
+
+  long_video = await _store_video(silent)
+  long_text = (_OPENING + " and sensor inspection. " + "sensor logs " * 8 + "\n") * 230
+  assert len(long_text) > 24_000
+  subtitle = seed_block(BlockForm(resolver="core.text.v1", content=long_text + _TAIL))
+  assert subtitle.id is not None
+  seed_relation(long_video, subtitle.id, "subtitle")
+  await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": long_video})
+  assert (
+    len(read_pages) >= 3
+    and read_pages[0]["truncated"] is True
+    and read_pages[-1]["has_more"] is False
+  )
+  (long_interpretation,) = await _children(long_video, "interpretation")
+  assert _OPENING in long_interpretation.content and _TAIL in long_interpretation.content
+
+  await DeploymentConfigService.replace(
+    VIDEO_RESOLVER_CONFIG_KEY, VIDEO_RESOLVER_CONFIG_SCHEMA, {}
+  )
+  with TestSession() as db:
+    model = db.get(AIModelModel, model_id)
+    assert model is not None
+    model.capabilities = (
+      ChatCapability(
+        input_modalities=("text",),
+        output_modalities=("text",),
+        features=("tool_calling",),
+      ),
     )
-    assert parent.id is not None and srt.id is not None
-    seed_relation(parent.id, linked_id, "attachment")
-    seed_relation(linked_id, srt.id, "subtitle")
-    sibling = await _store_file(
-      b"1\n00:00:01,000 --> 00:00:02,000\nUnlinked sibling cue\n",
-      filename="Recovery drill.srt",
-    )
-    assert sibling.id is not None
-    seed_relation(parent.id, sibling.id, "Recovery drill.srt")
-    seed_relation(linked_id, sibling.id, "attachment")
-
-    # Prefix matching must preserve the colon delimiter and escape LIKE wildcards.
-    for content in ("caption_%/", "caption_%/:v1", "caption_%/suffix", "caption_AX/:v1"):
-      seed_relation(linked_id, sibling.id, content)
-    async with graph_uow() as uow:
-      exact = await uow.relations.get_outgoing_blocks((linked_id,), "caption_%/")
-      prefixed = await uow.relations.get_outgoing_blocks(
-        (linked_id,), "caption_%/", include_prefixed=True
-      )
-    assert {edge.content for edge, _ in exact} == {"caption_%/"}
-    assert {edge.content for edge, _ in prefixed} == {"caption_%/", "caption_%/:v1"}
-
-    for video_id in (subtitled_id, spoken_id, linked_id):
-      await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video_id})
-    assert [block for block, _ in chat_calls] == [subtitled_id, spoken_id, linked_id]
-    assert asr_calls == ["offline-video"]
-    assert lookup_calls == [spoken]
-    assert _SUBTITLE in (await _children(subtitled_id, "subtitle"))[0].content
-    assert _TRANSCRIPT in (await _children(spoken_id, "transcript"))[0].content
-    (linked,) = await _children(linked_id, "subtitle")
-    assert linked.content == "[00:01] Explicit linked cue"
-    linked_channel = video_contexts[linked_id]["faithful_text_channels"][0]
-    assert linked_channel["source"] == "linked_subtitle"
-    assert linked_channel["provenance"] == {
-      "source_block_id": srt.id,
-      "source_updated_at": srt.updated_at.isoformat(),
-    }
-    assert video_contexts[linked_id]["focal_block"]["facts"]["title_hint"] is None
-    spoken_context = video_contexts[spoken_id]
-    assert spoken_context["focal_block"]["facts"]["title_hint"] == "Telemetry.mp4"
-    external, transcript, _ = spoken_context["faithful_text_channels"]
-    assert external["source"] == "external_lookup"
-    assert external["provenance"]["match_method"] == "title_query"
-    assert external["provenance"]["query"] == "Telemetry.mp4"
-    assert transcript["source"] == "asr" and transcript["complete"]
-    (old,) = await _children(subtitled_id, "interpretation")
-    assert old.resolver == "core.markdown.v1" and old.id is not None
-    (entity,) = await _children(old.id, "discusses")
-    assert entity.resolver == "core.markdown.v1" and entity.content == "# Orbital checkout"
-    assert not read_relations(old.id, content="edited")
-    (old_ocr,) = await _children(subtitled_id, "text")
-    await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id})
-    assert len(chat_calls) == 3
-
-    fallback = [await _store_video(silent) for _ in range(3)]
-    marked = await _store_video(silent)
-    await MediaInterpretationBehaviorResolver.record_candidate(marked)
-    job = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
-    assert job.state["selected"] == job.state["interpreted"] == 4
-    assert [block for block, _ in chat_calls[3:]] == [marked, *fallback]
-    assert "Matched public caption" in (await _children(marked, "subtitle"))[0].content
-    repeat = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
-    assert repeat.state["selected"] == 0 and len(chat_calls) == 7
-
-    ocr_text = "Revised payload label"
-    await _execute_job(
-      EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id, "recompute": True}
-    )
-    first, revised = await _children(subtitled_id, "interpretation")
-    new_ocr = (await _children(subtitled_id, "text"))[-1]
-    assert (
-      first.id == old.id and revised.id != old.id and revised.resolver == "core.markdown.v1"
-    )
-    assert [
-      edge.to_block_id
-      for edge in read_relations(old.id, include_in=False, content="edited")
-    ] == [revised.id]
-    assert new_ocr.id != old_ocr.id and ocr_text in new_ocr.content
-    assert len(await _children(subtitled_id, "subtitle")) == 1
-    assert len(await _children(subtitled_id, "text")) == 2
-
-    maintenance = await LexicalRetrievalManager.maintain(materialize_missing=False)
-    assert maintenance.failed == 0 and maintenance.unavailable == 0
-    for query, child_id in (
-      (_SUBTITLE, (await _children(subtitled_id, "subtitle"))[0].id),
-      (_TRANSCRIPT, (await _children(spoken_id, "transcript"))[0].id),
-      (_OCR, old_ocr.id),
-      (ocr_text, new_ocr.id),
-      (_INTERPRETATION, revised.id),
-    ):
-      result = await LexicalRetrievalManager.retrieve_local(query)
-      assert child_id in {match.block.id for match in result.matches}
-      assert subtitled_id not in {match.block.id for match in result.matches}
-
-    long_video = await _store_video(silent)
-    long_text = (_OPENING + " and sensor inspection. " + "sensor logs " * 8 + "\n") * 230
-    assert len(long_text) > 24_000
-    subtitle = seed_block(BlockForm(resolver="core.text.v1", content=long_text + _TAIL))
-    assert subtitle.id is not None
-    seed_relation(long_video, subtitle.id, "subtitle")
-    await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": long_video})
-    assert (
-      len(read_pages) >= 3
-      and read_pages[0]["truncated"] is True
-      and read_pages[-1]["has_more"] is False
-    )
-    (long_interpretation,) = await _children(long_video, "interpretation")
-    assert _OPENING in long_interpretation.content and _TAIL in long_interpretation.content
-
-    await DeploymentConfigService.replace(
-      VIDEO_RESOLVER_CONFIG_KEY, VIDEO_RESOLVER_CONFIG_SCHEMA, {}
-    )
-    with TestSession() as db:
-      model = db.get(AIModelModel, model_id)
-      assert model is not None
-      model.capabilities = (
-        ChatCapability(
-          input_modalities=("text",),
-          output_modalities=("text",),
-          features=("tool_calling",),
-        ),
-      )
-      db.commit()
-    empty = await _store_video(silent)
-    before = len(chat_calls)
-    await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": empty})
-    result = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
-    assert result.state["unavailable"] == 1
-    (diagnostic,) = cast(list[dict[str, Any]], result.state["diagnostics"])
-    assert diagnostic["reason"] == "media_input_unavailable"
-    assert len(chat_calls) == before and not await _children(empty, "interpretation")
-
-  async_runner.run(journey())
+    db.commit()
+  empty = await _store_video(silent)
+  before = len(chat_calls)
+  await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": empty})
+  result = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  assert result.state["unavailable"] == 1
+  (diagnostic,) = cast(list[dict[str, Any]], result.state["diagnostics"])
+  assert diagnostic["reason"] == "media_input_unavailable"
+  assert len(chat_calls) == before and not await _children(empty, "interpretation")

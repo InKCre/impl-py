@@ -36,15 +36,15 @@ def _account() -> GitHubAccount:
 
 
 @pytest.fixture
-def source(async_runner):
-  async_runner.run(SourceManager.sync_source_types_async())
+async def source():
+  await SourceManager.sync_source_types_async()
   return SourceModel(type=f"{Source.__module__}.{Source.__qualname__}", config={}, state={})
 
 
-def test_replay_preserves_foreign_edges_and_retires_previous_lists(async_runner, source):
+async def test_replay_preserves_foreign_edges_and_retires_previous_lists(source):
   viewer, owner = _account(), _account()
 
-  async def journey():
+  with pytest.raises(GitHubSourceBindingError):
     # Node IDs are scoped by resolver. These three IDs may coincide.
     repo = GitHubRepository(
       node_id=viewer.node_id,
@@ -103,20 +103,15 @@ def test_replay_preserves_foreign_edges_and_retires_previous_lists(async_runner,
       assert foreign.id in {e.id for e in edges}
       assert not await graph.relations.get(folder)
       await GitHubGraphReconciler(uow).reconcile(source.id, GitHubSnapshot(account=owner))
-
-  async def verify_rollback():
-    async with source_uow() as uow:
-      assert not await uow.graph.blocks.find_json_field(
-        ACCOUNT_RESOLVER_ID, "node_id", viewer.node_id
-      )
-
-  with pytest.raises(GitHubSourceBindingError):
-    async_runner.run(journey())
-  async_runner.run(verify_rollback())
+  async with source_uow() as uow:
+    assert not await uow.graph.blocks.find_json_field(
+      ACCOUNT_RESOLVER_ID, "node_id", viewer.node_id
+    )
 
 
-def test_unrelated_corruption_after_a_batch_still_aborts_sync(async_runner, source):
-  async def journey():
+async def test_unrelated_corruption_after_a_batch_still_aborts_sync(source):
+
+  with pytest.raises(GitHubGraphIntegrityError, match="multiple Blocks"):
     async with source_uow() as uow:
       await uow.sources.save(source)
       assert source.id
@@ -135,42 +130,37 @@ def test_unrelated_corruption_after_a_batch_still_aborts_sync(async_runner, sour
       await uow.graph.blocks.create(duplicate)
       await GitHubGraphReconciler(uow).reconcile(source.id, snapshot)
 
-  with pytest.raises(GitHubGraphIntegrityError, match="multiple Blocks"):
-    async_runner.run(journey())
 
+async def test_source_anchor_follows_rename_between_read_and_lock(source):
 
-def test_source_anchor_follows_rename_between_read_and_lock(async_runner, source):
-  async def journey():
+  async with source_uow() as uow:
+    await uow.sources.save(source)
+  assert source.id and source.block
+  try:
     async with source_uow() as uow:
-      await uow.sources.save(source)
-    assert source.id and source.block
-    try:
-      async with source_uow() as uow:
-        old = await uow.sources.get(source.id)
-        assert old and old.nickname is None
-        patch = SourceUpdateForm(nickname="renamed")
-        renamed = await SourceManager.update(source.id, patch)
-        assert renamed.updated_at > source.updated_at
-        anchor = await SourceManager.ensure_block_async(old, uow)
-        assert json.loads(anchor.content)["nickname"] == "renamed"
+      old = await uow.sources.get(source.id)
+      assert old and old.nickname is None
+      patch = SourceUpdateForm(nickname="renamed")
+      renamed = await SourceManager.update(source.id, patch)
+      assert renamed.updated_at > source.updated_at
+      anchor = await SourceManager.ensure_block_async(old, uow)
+      assert json.loads(anchor.content)["nickname"] == "renamed"
 
-      async with source_uow() as uow:
-        anchor = await SourceManager.ensure_block_async(source, uow)
-        assert anchor.id == source.block
-        assert json.loads(anchor.content)["nickname"] == "renamed"
-        anchor.content = "{}"
-        await uow.graph.blocks.save(anchor)
+    async with source_uow() as uow:
+      anchor = await SourceManager.ensure_block_async(source, uow)
+      assert anchor.id == source.block
+      assert json.loads(anchor.content)["nickname"] == "renamed"
+      anchor.content = "{}"
+      await uow.graph.blocks.save(anchor)
 
-      # An unchanged nickname still repairs a damaged anchor.
-      same = await SourceManager.update(source.id, patch)
-      assert same.updated_at == renamed.updated_at
-      async with source_uow() as uow:
-        repaired = await uow.graph.blocks.get(source.block)
-        assert repaired and json.loads(repaired.content)["nickname"] == "renamed"
+    # An unchanged nickname still repairs a damaged anchor.
+    same = await SourceManager.update(source.id, patch)
+    assert same.updated_at == renamed.updated_at
+    async with source_uow() as uow:
+      repaired = await uow.graph.blocks.get(source.block)
+      assert repaired and json.loads(repaired.content)["nickname"] == "renamed"
 
-    finally:
-      await SourceManager.delete(source.id)
-      async with source_uow() as uow:
-        await uow.graph.blocks.delete(source.block)
-
-  async_runner.run(journey())
+  finally:
+    await SourceManager.delete(source.id)
+    async with source_uow() as uow:
+      await uow.graph.blocks.delete(source.block)

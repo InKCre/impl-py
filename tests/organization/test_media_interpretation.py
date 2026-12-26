@@ -78,9 +78,7 @@ def test_media_interpretation_config_only_selects_agents():
 
 
 @pytest.mark.parametrize("image_agent", [False, True])
-def test_video_uses_text_and_optional_frames_on_recompute(
-  async_runner, monkeypatch, image_agent
-):
+async def test_video_uses_text_and_optional_frames_on_recompute(monkeypatch, image_agent):
   block = BlockModel(id=1, resolver="core.video.v1", content="Clip.mp4")
   parent = BlockModel(id=2, resolver="core.text.v1", content="Collection")
   neighbor = RelationModel(id=1, from_block_id=2, to_block_id=1, content="attachment")
@@ -262,9 +260,9 @@ def test_video_uses_text_and_optional_frames_on_recompute(
   )
   install_agent(monkeypatch, chat)
 
-  async_runner.run(MediaInterpretationBehaviorResolver.interpret_local(1))
+  await MediaInterpretationBehaviorResolver.interpret_local(1)
   assert not calls and not messages
-  async_runner.run(MediaInterpretationBehaviorResolver.interpret_local(1, recompute=True))
+  await MediaInterpretationBehaviorResolver.interpret_local(1, recompute=True)
   assert calls == [(True, image_agent)]
   (submitted,) = submissions
   assert [block.id for block in submitted.blocks] == [-1, -2]
@@ -345,7 +343,7 @@ def test_video_job_profile_matches_registered_handlers():
     assert entry.default_timeout_seconds == handler.default_timeout_seconds
 
 
-def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
+async def test_video_peer_delegation_and_http_inbound(monkeypatch):
   local, remote = UUID(int=1), UUID(int=2)
   local_calls = []
 
@@ -380,9 +378,9 @@ def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
     return {"status": result.status_code}
 
   monkeypatch.setattr(PeerManager, "delegate", delegate)
-  async_runner.run(MediaInterpretationBehaviorResolver.interpret(1, route_to_peer=local))
-  async_runner.run(
-    MediaInterpretationBehaviorResolver.interpret(2, recompute=True, route_to_peer=remote)
+  await MediaInterpretationBehaviorResolver.interpret(1, route_to_peer=local)
+  await MediaInterpretationBehaviorResolver.interpret(
+    2, recompute=True, route_to_peer=remote
   )
   assert local_calls == [(1, False), (2, True)]
   assert (
@@ -395,7 +393,7 @@ def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
 
   monkeypatch.setattr(PeerManager, "delegate", invalid_response)
   with pytest.raises(OrganizationDelegationError):
-    async_runner.run(MediaInterpretationBehaviorResolver.interpret(2, route_to_peer=remote))
+    await MediaInterpretationBehaviorResolver.interpret(2, route_to_peer=remote)
 
 
 @pytest.mark.parametrize(
@@ -417,8 +415,7 @@ def test_video_peer_delegation_and_http_inbound(async_runner, monkeypatch):
     ),
   ],
 )
-def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
-  async_runner,
+async def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
   monkeypatch,
   modality,
   owner,
@@ -508,19 +505,16 @@ def test_raw_media_explicit_and_automatic(  # noqa: PLR0913
   monkeypatch.setattr(AgentManager, "can_execute", can_execute)
   install_agent(monkeypatch, chat)
 
-  async def verify():
-    behavior = MediaInterpretationBehaviorResolver
-    assert await behavior.can_handle_block(1) and await behavior.can_handle_automatic()
-    await behavior.interpret_local(1)
-    await behavior.interpret_local(1)
-    await behavior.interpret_local(1, recompute=True)
-    already_interpreted_payload = json.loads(messages[1].content[0].text)
-    assert already_interpreted_payload["previous_interpretation_block_id"] == 2
-    assert '"content":"edited"' in " ".join(already_interpreted_payload["guidance"])
-
-  async_runner.run(verify())
+  behavior = MediaInterpretationBehaviorResolver
+  assert await behavior.can_handle_block(1) and await behavior.can_handle_automatic()
+  await behavior.interpret_local(1)
+  await behavior.interpret_local(1)
+  await behavior.interpret_local(1, recompute=True)
+  already_interpreted_payload = json.loads(messages[1].content[0].text)
+  assert already_interpreted_payload["previous_interpretation_block_id"] == 2
+  assert '"content":"edited"' in " ".join(already_interpreted_payload["guidance"])
   already_interpreted = False
-  report = async_runner.run(MediaInterpretationBehaviorResolver.interpret_missing_media())
+  report = await MediaInterpretationBehaviorResolver.interpret_missing_media()
   assert report.selected == report.interpreted == 1
   assert len(messages) == 3
   for message in messages:
@@ -545,7 +539,7 @@ def test_dedicated_video_tool_was_removed():
 
 
 @pytest.mark.parametrize("input_type", ["text", "frames", "unavailable"])
-def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type):
+async def test_automatic_video_without_raw_video(monkeypatch, input_type):
   block = BlockModel(id=1, resolver=VideoResolver.__rsotype__, content="video")
   invoked = False
 
@@ -638,7 +632,7 @@ def test_automatic_video_without_raw_video(async_runner, monkeypatch, input_type
   install_agent(monkeypatch, chat)
   monkeypatch.setattr(VideoResolver, "prepare_for_interpretation", prepare)
 
-  report = async_runner.run(MediaInterpretationBehaviorResolver.interpret_missing_media())
+  report = await MediaInterpretationBehaviorResolver.interpret_missing_media()
   assert report.selected == 1
   if input_type == "unavailable":
     assert not invoked and report.unavailable == 1
@@ -681,8 +675,8 @@ def agent_events(monkeypatch, request):
   ],
 )
 @pytest.mark.usefixtures("agent_events")
-def test_automatic_media_interpretation_terminal_outcomes(
-  async_runner, monkeypatch, replies, reason
+async def test_automatic_media_interpretation_terminal_outcomes(
+  monkeypatch, replies, reason
 ):
   block = BlockModel(id=1, resolver="core.image.v1", content="pic.png")
   submitted: list[GraphForm] = []
@@ -785,7 +779,7 @@ def test_automatic_media_interpretation_terminal_outcomes(
 
   install_agent(monkeypatch, chat, tools=(SUBMIT_GRAPH_TOOL,), budget=5)
 
-  report = async_runner.run(MediaInterpretationBehaviorResolver.interpret_missing_media())
+  report = await MediaInterpretationBehaviorResolver.interpret_missing_media()
   assert report.selected == 1 and report.failed == report.unavailable == 0
   assert len(user_messages) == len(replies)
   if len(replies) == 2:
@@ -811,8 +805,8 @@ def test_automatic_media_interpretation_terminal_outcomes(
   [("1", "1", False), ("9", "1", False), ("1", "9", False), ("1", "1", True)],
 )
 @pytest.mark.usefixtures("agent_events")
-def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
-  async_runner, monkeypatch, requested, executed, failed
+async def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
+  monkeypatch, requested, executed, failed
 ):
   block = BlockModel(id=1, resolver="core.image.v1", content="pic.png")
   submitted: list[GraphForm] = []
@@ -866,10 +860,10 @@ def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
   )
 
   if executed == "1" and not failed:
-    assert async_runner.run(media_interpretation._run_agent(block, 5)) == "completed"
+    assert await media_interpretation._run_agent(block, 5) == "completed"
   else:
     with pytest.raises(OrganizationBudgetExceededError):
-      async_runner.run(media_interpretation._run_agent(block, 5))
+      await media_interpretation._run_agent(block, 5)
   assert calls == 2
   assert [graph.relations[0].from_block_id for graph in submitted] == (
     [] if failed else [int(executed)]
@@ -877,8 +871,8 @@ def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
 
 
 @pytest.mark.parametrize("scenario", ["deleted", "edited"])
-def test_record_deferred_skips_when_block_deleted_or_edited_mid_batch(
-  async_runner, monkeypatch, scenario
+async def test_record_deferred_skips_when_block_deleted_or_edited_mid_batch(
+  monkeypatch, scenario
 ):
   import datetime
 
@@ -907,9 +901,7 @@ def test_record_deferred_skips_when_block_deleted_or_edited_mid_batch(
     )
 
   monkeypatch.setattr(media_interpretation, "graph_uow", graph)
-  async_runner.run(
-    media_interpretation._record_deferred(
-      original, "failed", "http_404", attempt_started_at=t0
-    )
+  await media_interpretation._record_deferred(
+    original, "failed", "http_404", attempt_started_at=t0
   )
   assert created == []

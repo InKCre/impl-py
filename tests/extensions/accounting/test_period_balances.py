@@ -276,5 +276,5 @@ async def exercise_boundaries():
 
 
 @pytest.mark.database
-def test_midmonth_balances_against_postings(async_runner):
-  async_runner.run(exercise_boundaries())
+async def test_midmonth_balances_against_postings():
+  await exercise_boundaries()

@@ -646,24 +646,21 @@ def test_connection_address_preserves_public_prefix_and_requires_peer_auth(memo_
     ("unknown.bin", "application/x-inkcre-unknown", "core.file.v1"),
   ),
 )
-def test_memos_declared_media_type_selects_exact_semantic_content(
-  async_runner,
+async def test_memos_declared_media_type_selects_exact_semantic_content(
   filename,
   media_type,
   resolver_id,
 ):
   Extension._init_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   tracked_block_ids: set[int] = set()
   tracked_blob_ids = set()
 
   try:
-    solved = async_runner.run(
-      AttachmentApplicationService.create(
-        filename=filename,
-        media_type=media_type,
-        content=(SEMANTIC_ASSETS / filename).read_bytes(),
-      )
+    solved = await AttachmentApplicationService.create(
+      filename=filename,
+      media_type=media_type,
+      content=(SEMANTIC_ASSETS / filename).read_bytes(),
     )
     _track_attachment(solved, tracked_block_ids, tracked_blob_ids)
     with TestSession() as db_session:
@@ -680,67 +677,63 @@ def test_memos_declared_media_type_selects_exact_semantic_content(
         origin="inkcre/memos",
       )
       assert not read_relations(solved.block_id, db_session=db_session)
-    assert async_runner.run(
-      AttachmentApplicationService.download(solved.block_id, filename)
-    ) == (media_type, (SEMANTIC_ASSETS / filename).read_bytes())
+    assert await AttachmentApplicationService.download(solved.block_id, filename) == (
+      media_type,
+      (SEMANTIC_ASSETS / filename).read_bytes(),
+    )
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
 
-def test_orphan_attach_reorder_download_and_owned_removal_round_trip(async_runner):
+async def test_orphan_attach_reorder_download_and_owned_removal_round_trip():
   Extension._init_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   tracked_block_ids: set[int] = set()
   tracked_blob_ids = set()
 
   try:
-    first = async_runner.run(_png("first"))
-    second = async_runner.run(_png("second"))
+    first = await _png("first")
+    second = await _png("second")
     first_blob_id = _track_attachment(first, tracked_block_ids, tracked_blob_ids)
     second_blob_id = _track_attachment(second, tracked_block_ids, tracked_blob_ids)
 
-    memo = async_runner.run(
-      MemoApplicationService.create(
-        CanonicalMemo(
-          body="attachment proof",
-          created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
-          updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
-        ),
-        attachment_ids=(first.block_id, second.block_id),
-      )
+    memo = await MemoApplicationService.create(
+      CanonicalMemo(
+        body="attachment proof",
+        created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
+        updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
+      ),
+      attachment_ids=(first.block_id, second.block_id),
     )
     tracked_block_ids.add(memo.block_id)
     assert memo.attachment_ids == (first.block_id, second.block_id)
-    assert async_runner.run(
-      AttachmentApplicationService.download(first.block_id, "first.png")
-    ) == ("image/png", b"first")
+    assert await AttachmentApplicationService.download(first.block_id, "first.png") == (
+      "image/png",
+      b"first",
+    )
 
-    reordered = async_runner.run(
-      MemoApplicationService.update(
-        memo.block_id,
-        CanonicalMemoPatch(body="attachment proof updated"),
-        attachment_ids=(second.block_id, first.block_id),
-      )
+    reordered = await MemoApplicationService.update(
+      memo.block_id,
+      CanonicalMemoPatch(body="attachment proof updated"),
+      attachment_ids=(second.block_id, first.block_id),
     )
     assert reordered.attachment_ids == (second.block_id, first.block_id)
 
-    page = async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=50))
+    page = await MemoApplicationService.list_top_level(archived=False, limit=50)
     assert reordered in page.memos
 
-    third = async_runner.run(_png("third", memo.block_id))
+    third = await _png("third", memo.block_id)
     third_blob_id = _track_attachment(third, tracked_block_ids, tracked_blob_ids)
     assert third.owner_memo_id == memo.block_id
-    async_runner.run(AttachmentApplicationService.delete(first.block_id))
-    page = async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=50))
+    await AttachmentApplicationService.delete(first.block_id)
+    page = await MemoApplicationService.list_top_level(archived=False, limit=50)
     remaining = next(item for item in page.memos if item.block_id == memo.block_id)
     assert remaining.attachment_ids == (second.block_id, third.block_id)
 
-    reduced = async_runner.run(
-      MemoApplicationService.update(
-        memo.block_id,
-        None,
-        attachment_ids=(second.block_id,),
-      )
+    reduced = await MemoApplicationService.update(
+      memo.block_id,
+      None,
+      attachment_ids=(second.block_id,),
     )
     assert reduced.attachment_ids == (second.block_id,)
 
@@ -756,7 +749,7 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(async_runne
         ("attachment:0", second.block_id)
       ]
 
-    async_runner.run(AttachmentApplicationService.delete(second.block_id))
+    await AttachmentApplicationService.delete(second.block_id)
     with TestSession() as db_session:
       assert read_block(second.block_id, db_session) is None
       assert db_session.get(StorageBlobModel, second_blob_id) is None
@@ -764,7 +757,7 @@ def test_orphan_attach_reorder_download_and_owned_removal_round_trip(async_runne
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
 
-def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data(async_runner):
+async def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data():
   Extension._init_resolvers()
   ids: set[int] = set()
 
@@ -791,32 +784,26 @@ def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data(async
 
     event.listen(BlockModel, "load", record_load)
     try:
-      first = async_runner.run(
-        MemoApplicationService.list_top_level(archived=False, limit=2)
-      )
+      first = await MemoApplicationService.list_top_level(archived=False, limit=2)
     finally:
       event.remove(BlockModel, "load", record_load)
     assert legacy in loaded and outside_page not in loaded
     assert [memo.block_id for memo in first.memos] == [legacy, later]
     assert first.next_cursor is not None
-    second = async_runner.run(
-      MemoApplicationService.list_top_level(
-        archived=False, limit=1, after=first.next_cursor
-      )
+    second = await MemoApplicationService.list_top_level(
+      archived=False, limit=1, after=first.next_cursor
     )
     assert second.memos[0].block_id == earlier
     add('{"body":7,"created_at":null,"updated_at":null,"archived":true}')
     with pytest.raises(ValueError, match="body"):
-      async_runner.run(MemoApplicationService.list_top_level(archived=False, limit=1))
+      await MemoApplicationService.list_top_level(archived=False, limit=1)
   finally:
     _cleanup(ids, set())
 
 
-def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
-  async_runner,
-):
+async def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets():
   Extension._init_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   tracked_block_ids: set[int] = set()
   tracked_blob_ids = set()
 
@@ -829,87 +816,74 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
     )
 
   try:
-    exclusive = async_runner.run(_png("exclusive"))
-    shared = async_runner.run(_png("shared"))
-    comment_owned = async_runner.run(_png("comment"))
+    exclusive = await _png("exclusive")
+    shared = await _png("shared")
+    comment_owned = await _png("comment")
     exclusive_blob_id = _track_attachment(exclusive, tracked_block_ids, tracked_blob_ids)
     shared_blob_id = _track_attachment(shared, tracked_block_ids, tracked_blob_ids)
     comment_blob_id = _track_attachment(comment_owned, tracked_block_ids, tracked_blob_ids)
 
-    target = async_runner.run(MemoApplicationService.create(canonical("target")))
+    target = await MemoApplicationService.create(canonical("target"))
     tracked_block_ids.add(target.block_id)
-    parent = async_runner.run(
-      MemoApplicationService.create(
-        canonical("parent", MemoVisibility.PROTECTED),
-        attachment_ids=(exclusive.block_id, shared.block_id),
-      )
+    parent = await MemoApplicationService.create(
+      canonical("parent", MemoVisibility.PROTECTED),
+      attachment_ids=(exclusive.block_id, shared.block_id),
     )
     tracked_block_ids.add(parent.block_id)
 
-    comment = async_runner.run(
-      MemoApplicationService.create_comment(
-        parent.block_id,
-        canonical("comment", MemoVisibility.PUBLIC),
-        attachment_ids=(comment_owned.block_id,),
-      )
+    comment = await MemoApplicationService.create_comment(
+      parent.block_id,
+      canonical("comment", MemoVisibility.PUBLIC),
+      attachment_ids=(comment_owned.block_id,),
     )
     tracked_block_ids.add(comment.block_id)
     assert comment.parent_id == parent.block_id
     assert comment.canonical.visibility is MemoVisibility.PROTECTED
 
-    nested = async_runner.run(
-      MemoApplicationService.create_comment(comment.block_id, canonical("nested"))
+    nested = await MemoApplicationService.create_comment(
+      comment.block_id, canonical("nested")
     )
-    sibling = async_runner.run(
-      MemoApplicationService.create_comment(parent.block_id, canonical("sibling"))
+    sibling = await MemoApplicationService.create_comment(
+      parent.block_id, canonical("sibling")
     )
     tracked_block_ids.update((nested.block_id, sibling.block_id))
 
-    updated = async_runner.run(
-      MemoApplicationService.update(
-        comment.block_id,
-        CanonicalMemoPatch(
-          body="comment updated",
-          visibility=MemoVisibility.PUBLIC,
-        ),
-      )
+    updated = await MemoApplicationService.update(
+      comment.block_id,
+      CanonicalMemoPatch(
+        body="comment updated",
+        visibility=MemoVisibility.PUBLIC,
+      ),
     )
     assert updated.canonical.body == "comment updated"
     assert updated.canonical.visibility is MemoVisibility.PROTECTED
 
-    page = async_runner.run(MemoApplicationService.list_comments(parent.block_id, limit=10))
+    page = await MemoApplicationService.list_comments(parent.block_id, limit=10)
     assert page.total_size == 2
     assert {item.block_id for item in page.comments} == {
       comment.block_id,
       sibling.block_id,
     }
     assert all(item.parent_id == parent.block_id for item in page.comments)
-    empty = async_runner.run(
-      MemoApplicationService.list_comments(
-        parent.block_id, limit=1, after_block_id=comment.block_id
-      )
+    empty = await MemoApplicationService.list_comments(
+      parent.block_id, limit=1, after_block_id=comment.block_id
     )
     assert empty.comments == () and empty.total_size == 2 and empty.next_block_id is None
 
     seed_relation(sibling.block_id, shared.block_id, "attachment:0")
     with pytest.raises(AttachmentOwnershipError, match="multiple memo owners"):
-      async_runner.run(AttachmentApplicationService.delete(shared.block_id))
-    async_runner.run(
-      MemoApplicationService.update(sibling.block_id, None, attachment_ids=())
-    )
-    assert (
-      async_runner.run(
-        AttachmentApplicationService.download(shared.block_id, "shared.png")
-      )[1]
-      == b"shared"
-    )
+      await AttachmentApplicationService.delete(shared.block_id)
+    await MemoApplicationService.update(sibling.block_id, None, attachment_ids=())
+    assert (await AttachmentApplicationService.download(shared.block_id, "shared.png"))[
+      1
+    ] == b"shared"
 
-    async_runner.run(MemoApplicationService.delete(sibling.block_id))
+    await MemoApplicationService.delete(sibling.block_id)
     with TestSession() as db_session:
       assert read_block(sibling.block_id, db_session) is None
       assert read_block(parent.block_id, db_session) is not None
 
-    disputed = async_runner.run(MemoApplicationService.create(canonical("two parents")))
+    disputed = await MemoApplicationService.create(canonical("two parents"))
     tracked_block_ids.add(disputed.block_id)
     with TestSession() as db_session:
       seed_relation(parent.block_id, target.block_id, "reference", db_session)
@@ -919,14 +893,11 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
       seed_relation(parent.block_id, nested.block_id, "parent", db_session)
       db_session.commit()
 
-    async def plan_deletion():
-      async with graph_uow() as uow:
-        return await owned_deletion_plan(parent.block_id, uow)
-
-    plan = async_runner.run(plan_deletion())
+    async with graph_uow() as uow:
+      plan = await owned_deletion_plan(parent.block_id, uow)
     assert plan.comment_ids == (nested.block_id, comment.block_id)
     assert set(plan.attachment_ids) == {exclusive.block_id, comment_owned.block_id}
-    async_runner.run(MemoApplicationService.delete(parent.block_id))
+    await MemoApplicationService.delete(parent.block_id)
     with TestSession() as db_session:
       assert read_block(disputed.block_id, db_session) is not None
       assert read_block(parent.block_id, db_session) is None
@@ -950,19 +921,17 @@ def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets(
     _cleanup(tracked_block_ids, tracked_blob_ids)
 
 
-def test_generic_reference_preserves_direct_attachment_when_detached(async_runner):
+async def test_generic_reference_preserves_direct_attachment_when_detached():
   Extension._init_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   tracked_block_ids: set[int] = set()
   tracked_blob_ids: set[UUID] = set()
   try:
-    attachment = async_runner.run(_png("referenced"))
+    attachment = await _png("referenced")
     blob_id = _track_attachment(attachment, tracked_block_ids, tracked_blob_ids)
-    memo = async_runner.run(
-      MemoApplicationService.create(
-        CanonicalMemo(body="Owner", created_at=None, updated_at=None),
-        attachment_ids=(attachment.block_id,),
-      )
+    memo = await MemoApplicationService.create(
+      CanonicalMemo(body="Owner", created_at=None, updated_at=None),
+      attachment_ids=(attachment.block_id,),
     )
     tracked_block_ids.add(memo.block_id)
     reference = seed_block(BlockForm(resolver="core.text.v1", content="Reference"))
@@ -971,7 +940,7 @@ def test_generic_reference_preserves_direct_attachment_when_detached(async_runne
     seed_relation(reference.id, attachment.block_id, "reference")
 
     with pytest.raises(AttachmentOwnershipError, match="is referenced"):
-      async_runner.run(AttachmentApplicationService.delete(attachment.block_id))
+      await AttachmentApplicationService.delete(attachment.block_id)
     assert [
       relation.to_block_id
       for relation in read_relations(
@@ -979,12 +948,10 @@ def test_generic_reference_preserves_direct_attachment_when_detached(async_runne
       )
     ] == [attachment.block_id]
 
-    updated = async_runner.run(
-      MemoApplicationService.update(memo.block_id, None, attachment_ids=())
-    )
+    updated = await MemoApplicationService.update(memo.block_id, None, attachment_ids=())
     assert updated.attachment_ids == ()
-    assert async_runner.run(
-      AttachmentApplicationService.download(attachment.block_id, "referenced.png")
+    assert await AttachmentApplicationService.download(
+      attachment.block_id, "referenced.png"
     ) == ("image/png", b"referenced")
     with TestSession() as session:
       assert session.get(StorageBlobModel, blob_id) is not None
@@ -1071,8 +1038,8 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(
     _cleanup(tracked_block_ids, set())
 
 
-def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
-  async_runner, monkeypatch
+async def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
+  monkeypatch,
 ):
   from unittest.mock import Mock
   from extensions.memos.family import attachment
@@ -1080,7 +1047,7 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
   failed_log = Mock(side_effect=OSError("log sink closed"))
   monkeypatch.setattr(attachment, "logger", Mock(exception=failed_log))
   Extension._init_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   tracked_block_ids: set[int] = set()
   tracked_blob_ids = set()
 
@@ -1088,21 +1055,19 @@ def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails(
     attachment_id, target_id = _seed_legacy_attachment(
       "residue.png", b"residue", tracked_block_ids, tracked_blob_ids
     )
-    memo = async_runner.run(
-      MemoApplicationService.create(
-        CanonicalMemo(
-          body="primary delete proof",
-          created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
-          updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
-        ),
-        attachment_ids=(attachment_id,),
-      )
+    memo = await MemoApplicationService.create(
+      CanonicalMemo(
+        body="primary delete proof",
+        created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
+        updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
+      ),
+      attachment_ids=(attachment_id,),
     )
     tracked_block_ids.add(memo.block_id)
 
     # Ambiguous content must prevent cleanup without rolling back the primary deletion.
     seed_relation(attachment_id, target_id, "content")
-    async_runner.run(MemoApplicationService.delete(memo.block_id))
+    await MemoApplicationService.delete(memo.block_id)
     failed_log.assert_called()
 
     with TestSession() as db_session:
@@ -1209,15 +1174,15 @@ def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(
     _cleanup(tracked_block_ids, set())
 
 
-def test_concurrent_memos_cannot_claim_the_same_attachment(async_runner):
+async def test_concurrent_memos_cannot_claim_the_same_attachment():
   import asyncio
 
   Extension._init_resolvers()
-  async_runner.run(StorageManager.setup_builtin_storages_async())
+  await StorageManager.setup_builtin_storages_async()
   tracked_block_ids: set[int] = set()
   tracked_blob_ids = set()
 
-  async def scenario():
+  try:
     attachment = await AttachmentApplicationService.create(
       filename="ownership.txt", media_type="text/plain", content=b"exclusive"
     )
@@ -1241,8 +1206,5 @@ def test_concurrent_memos_cannot_claim_the_same_attachment(async_runner):
         attachment.block_id, include_out=False, content="attachment:0", db_session=db
       )
       assert len(owners) == 1 and owners[0].from_block_id == winners[0].block_id
-
-  try:
-    async_runner.run(scenario())
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)

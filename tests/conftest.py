@@ -1,6 +1,5 @@
 """Hermetic process environment for the repository test suite."""
 
-import asyncio
 import os
 from pathlib import Path
 import runpy
@@ -40,14 +39,16 @@ def semantic_content_assets() -> Path:
 
 
 @pytest.fixture
-def async_runner():
-  from app.engine import ASYNC_DB_ENGINE
+def anyio_backend():
+  return "asyncio"
 
-  with asyncio.Runner() as runner:
-    try:
-      yield runner
-    finally:
-      runner.run(ASYNC_DB_ENGINE.dispose())
+
+@pytest.fixture
+async def _database_pool():
+  from app.core import CORE
+
+  yield
+  await CORE.engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -59,15 +60,18 @@ def application_core_scope(request: pytest.FixtureRequest):
   from app.core import CORE
 
   with CORE.bind():
+    # Dispose pooled connections on the same loop that created them.
+    if "anyio_backend" in request.fixturenames:
+      request.getfixturevalue("_database_pool")
     yield CORE
 
 
 @pytest.fixture
-def job_execution(async_runner):
+async def job_execution(anyio_backend):
   from inkcre_core.business.job import JobManager
 
   JobManager.start()
   try:
     yield
   finally:
-    async_runner.run(JobManager.shutdown())
+    await JobManager.shutdown()

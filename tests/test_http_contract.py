@@ -242,7 +242,7 @@ def test_contradictory_relation_names_do_not_silently_change_the_graph() -> None
   assert TestClient(app).post("/relations", json=conflict).status_code == 422
 
 
-def test_environment_application_drains_response_background_work(monkeypatch, async_runner):
+async def test_environment_application_drains_response_background_work(monkeypatch):
   import asyncio
   from datetime import datetime, timezone
   from unittest.mock import AsyncMock
@@ -275,28 +275,25 @@ def test_environment_application_drains_response_background_work(monkeypatch, as
     run.EXTENSION_HOST, "close_running_for_environment_application", close
   )
 
-  async def scenario():
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=api_app),
-      base_url="http://test",
-      headers={"Authorization": "Bearer " + create_peer_jwt(run.settings.jwt_secret)},
-    ) as client:
-      request = asyncio.create_task(client.post("/jobs", json={"type": "test"}))
-      await asyncio.wait_for(background.wait(), 2)
-      pause = asyncio.create_task(run.pause_peer_execution())
-      try:
-        await asyncio.sleep(0)
-        assert (await client.get("/jobs")).status_code == 503
-        assert (await client.get("/livez")).status_code == 200
-        assert (await client.get("/extension-management/no-such-route")).status_code != 503
-        close.assert_not_awaited()
-      finally:
-        release.set()
-        await asyncio.wait_for(pause, 2)
-      assert (await request).status_code == 201
-      close.assert_awaited_once()
-
-  async_runner.run(scenario())
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=api_app),
+    base_url="http://test",
+    headers={"Authorization": "Bearer " + create_peer_jwt(run.settings.jwt_secret)},
+  ) as client:
+    request = asyncio.create_task(client.post("/jobs", json={"type": "test"}))
+    await asyncio.wait_for(background.wait(), 2)
+    pause = asyncio.create_task(run.pause_peer_execution())
+    try:
+      await asyncio.sleep(0)
+      assert (await client.get("/jobs")).status_code == 503
+      assert (await client.get("/livez")).status_code == 200
+      assert (await client.get("/extension-management/no-such-route")).status_code != 503
+      close.assert_not_awaited()
+    finally:
+      release.set()
+      await asyncio.wait_for(pause, 2)
+    assert (await request).status_code == 201
+    close.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

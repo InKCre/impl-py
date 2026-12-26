@@ -1,6 +1,5 @@
 """Use the kernel's actual per-socket counter and a reused PostgreSQL connection."""
 
-import asyncio
 from collections import Counter
 import socket
 import sys
@@ -52,7 +51,7 @@ def test_tcp_counter_measures_receive_not_send():
 
 @pytest.mark.database
 @requires_tcp_info
-def test_postgres_lease_bytes_are_attributed_on_a_reused_connection():
+async def test_postgres_lease_bytes_are_attributed_on_a_reused_connection():
   class ByteCounter:
     def __init__(self):
       self.counts: Counter[tuple[str, str]] = Counter()
@@ -60,39 +59,36 @@ def test_postgres_lease_bytes_are_attributed_on_a_reused_connection():
     def add(self, value, attributes):
       self.counts[(attributes["origin"], attributes["operation"])] += value
 
-  async def scenario():
-    core = Core(settings.database_url, pool_pre_ping=True)
-    counter = ByteCounter()
-    core.telemetry = _Runtime(database_received=counter)  # type: ignore[arg-type]
-    try:
-      with core.bind():
-        install_pool_traffic_metrics(core.engine.sync_engine)
-        backend_ids = []
-        for origin, operation, size in (
-          ("http", "caldav.REPORT", 24_000),
-          ("job", "inkcre.caldav.nextcloud-writeback.v1", 48_000),
-        ):
-          with database_traffic_scope(origin, operation):
-            async with core.sessions.begin() as session:
-              result = await session.execute(
-                text("select pg_backend_pid(), repeat('x', :size)"), {"size": size}
-              )
-              pid, payload = result.one()
-              backend_ids.append(pid)
-              assert len(payload) == size
+  core = Core(settings.database_url, pool_pre_ping=True)
+  counter = ByteCounter()
+  core.telemetry = _Runtime(database_received=counter)  # type: ignore[arg-type]
+  try:
+    with core.bind():
+      install_pool_traffic_metrics(core.engine.sync_engine)
+      backend_ids = []
+      for origin, operation, size in (
+        ("http", "caldav.REPORT", 24_000),
+        ("job", "inkcre.caldav.nextcloud-writeback.v1", 48_000),
+      ):
+        with database_traffic_scope(origin, operation):
+          async with core.sessions.begin() as session:
+            result = await session.execute(
+              text("select pg_backend_pid(), repeat('x', :size)"), {"size": size}
+            )
+            pid, payload = result.one()
+            backend_ids.append(pid)
+            assert len(payload) == size
 
-        assert backend_ids[0] == backend_ids[1]
-        expected = {
-          ("http", "caldav.REPORT"): 24_000,
-          ("job", "inkcre.caldav.nextcloud-writeback.v1"): 48_000,
-        }
-        assert set(counter.counts) == {*expected, ("runtime", "database_pool")}
-        for key, size in expected.items():
-          assert size <= counter.counts[key] < size + 4000
-    finally:
-      await core.aclose()
-
-  asyncio.run(scenario())
+      assert backend_ids[0] == backend_ids[1]
+      expected = {
+        ("http", "caldav.REPORT"): 24_000,
+        ("job", "inkcre.caldav.nextcloud-writeback.v1"): 48_000,
+      }
+      assert set(counter.counts) == {*expected, ("runtime", "database_pool")}
+      for key, size in expected.items():
+        assert size <= counter.counts[key] < size + 4000
+  finally:
+    await core.aclose()
 
 
 def test_diagnostic_socket_failure_does_not_replace_the_query_error(monkeypatch):

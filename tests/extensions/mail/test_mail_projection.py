@@ -20,30 +20,24 @@ from extensions.mail.resolver import EmailResolver
     ("{}", "email"),
   ],
 )
-def test_email_lexical_reads_only_its_own_content(
-  async_runner, monkeypatch, content, expected
-):
+async def test_email_lexical_reads_only_its_own_content(monkeypatch, content, expected):
   def unexpected_read(*args, **kwargs):
     pytest.fail("Email lexical maintenance traversed a graph neighbor")
 
   monkeypatch.setattr(EmailResolver, "get_relations", unexpected_read)
   monkeypatch.setattr(BlockService, "get_many", unexpected_read)
   block = BlockModel(id=101, resolver=EMAIL_RESOLVER, content=content)
-  projection = async_runner.run(
-    LexicalRetrievalManager._project(block, materialize_missing=False)
-  )
+  projection = await LexicalRetrievalManager._project(block, materialize_missing=False)
   assert projection.text == expected
   assert (
-    async_runner.run(
-      EmailResolver(block).get_text(
-        context="lexical", refresh=True, materialize_missing=False
-      )
+    await EmailResolver(block).get_text(
+      context="lexical", refresh=True, materialize_missing=False
     )
     == expected
   )
 
 
-def test_email_text_reads_only_the_chosen_body(async_runner, monkeypatch):
+async def test_email_text_reads_only_the_chosen_body(monkeypatch):
   email = BlockModel(id=1, resolver=EMAIL_RESOLVER, content='{"subject":"Report"}')
   plain = BlockModel(id=2, resolver="core.text.v1", storage=-4, content="invalid pointer")
   html = BlockModel(id=3, resolver="core.html.v1", content="<p>Selected</p>")
@@ -65,4 +59,4 @@ def test_email_text_reads_only_the_chosen_body(async_runner, monkeypatch):
   )
   monkeypatch.setattr(BlockService, "get_many", AsyncMock(return_value=(html, plain)))
   reader = EmailResolver(email, edges)
-  assert async_runner.run(reader.get_text()).strip() == "Report\n\nSelected"
+  assert (await reader.get_text()).strip() == "Report\n\nSelected"

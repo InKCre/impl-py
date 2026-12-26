@@ -50,7 +50,7 @@ def _cleanup(provider_id: int | None) -> None:
     db.commit()
 
 
-def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_runner):
+async def test_ai_facts_round_trip_typed_capabilities_and_database_invariants():
   provider_id: int | None = None
   try:
     with TestSession() as db:
@@ -98,20 +98,20 @@ def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_ru
       assert isinstance(profile.updated_at, datetime.datetime)
       assert profile.updated_at > prior
 
-      loaded = async_runner.run(AIManager.get_model(model.id))
+      loaded = await AIManager.get_model(model.id)
       assert loaded is not None
       assert loaded.native_model_id == "integration-model"
-      target = async_runner.run(AIManager._load_target_async(model.id))
+      target = await AIManager._load_target_async(model.id)
       assert (target.model.id, target.provider.id) == (model.id, provider_id)
 
       provider.enabled = False
       db.commit()
       with pytest.raises(AIProviderDisabledError):
-        async_runner.run(AIManager._load_target_async(model.id))
+        await AIManager._load_target_async(model.id)
       model.enabled = False
       db.commit()
       with pytest.raises(AIModelDisabledError):
-        async_runner.run(AIManager._load_target_async(model.id))
+        await AIManager._load_target_async(model.id)
 
       model.native_model_id = "forbidden-change"
       db.add(model)
@@ -131,8 +131,8 @@ def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(async_ru
     ("core.openai-responses.v1", {"api_key": ""}, InvalidAIProviderConfigError),
   ],
 )
-def test_persisted_provider_must_have_valid_local_adapter_to_execute(
-  async_runner, dialect, config, execution_error
+async def test_persisted_provider_must_have_valid_local_adapter_to_execute(
+  dialect, config, execution_error
 ):
   provider_id = None
   try:
@@ -160,10 +160,10 @@ def test_persisted_provider_must_have_valid_local_adapter_to_execute(
       assert provider.dialect == dialect
       assert provider.config == config
 
-    assert async_runner.run(AIManager.get_model(model_id)) is not None
+    assert await AIManager.get_model(model_id) is not None
     requirement = AIExecutionRequirement("chat", frozenset({"text"}), frozenset({"text"}))
-    assert not async_runner.run(AIManager.can_execute(model_id, requirement))
+    assert not await AIManager.can_execute(model_id, requirement)
     with pytest.raises(execution_error):
-      async_runner.run(AIManager.chat(model_id, ()))
+      await AIManager.chat(model_id, ())
   finally:
     _cleanup(provider_id)

@@ -95,38 +95,35 @@ def test_readyz_detects_missing_builtin_storage(readyz_app, monkeypatch):
 
 
 @pytest.mark.database
-def test_readyz_returns_503_while_catalog_is_locked(readyz_app, monkeypatch, async_runner):
+async def test_readyz_returns_503_while_catalog_is_locked(readyz_app, monkeypatch):
   from app.settings import settings
 
-  async def scenario():
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=readyz_app), base_url="http://test"
-    ) as client:
-      assert (await client.get("/readyz")).status_code == 200
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=readyz_app), base_url="http://test"
+  ) as client:
+    assert (await client.get("/readyz")).status_code == 200
 
-      with (
-        database_connection(os.environ["MIGRATION_DATABASE_URL"]) as owner,
-        monkeypatch.context() as patch,
-      ):
-        owner.execute("LOCK TABLE inkcre.storages IN ACCESS EXCLUSIVE MODE")
-        patch.setattr(settings, "readyz_timeout_seconds", 0.25)
-        response = await asyncio.wait_for(client.get("/readyz"), timeout=2)
-        assert response.status_code == 503
-        assert response.json()["database"]["reason"] == "probe_timeout"
-        assert response.json()["runtime"]["phase"] == "ready"
-        result = await asyncio.wait_for(
-          asyncio.to_thread(
-            check_database_readiness,
-            os.environ["INKCRE_TEST_DATABASE_URL"],
-            timeout_seconds=0.25,
-          ),
-          timeout=2,
-        )
-        assert result.components["database"]["reason"] == "probe_timeout"
+    with (
+      database_connection(os.environ["MIGRATION_DATABASE_URL"]) as owner,
+      monkeypatch.context() as patch,
+    ):
+      owner.execute("LOCK TABLE inkcre.storages IN ACCESS EXCLUSIVE MODE")
+      patch.setattr(settings, "readyz_timeout_seconds", 0.25)
+      response = await asyncio.wait_for(client.get("/readyz"), timeout=2)
+      assert response.status_code == 503
+      assert response.json()["database"]["reason"] == "probe_timeout"
+      assert response.json()["runtime"]["phase"] == "ready"
+      result = await asyncio.wait_for(
+        asyncio.to_thread(
+          check_database_readiness,
+          os.environ["INKCRE_TEST_DATABASE_URL"],
+          timeout_seconds=0.25,
+        ),
+        timeout=2,
+      )
+      assert result.components["database"]["reason"] == "probe_timeout"
 
-      assert (await client.get("/readyz")).status_code == 200
-
-  async_runner.run(scenario())
+    assert (await client.get("/readyz")).status_code == 200
 
 
 @pytest.mark.database
@@ -149,8 +146,8 @@ def test_readyz_reuses_connection_and_recovers_after_disconnect(readyz_app):
 
 
 @pytest.mark.database
-def test_readyz_abandons_unresponsive_transport_on_timeout_and_shutdown(
-  readyz_app, monkeypatch, async_runner
+async def test_readyz_abandons_unresponsive_transport_on_timeout_and_shutdown(
+  readyz_app, monkeypatch
 ):
   import run
 
@@ -244,4 +241,4 @@ def test_readyz_abandons_unresponsive_transport_on_timeout_and_shutdown(
         task.cancel()
       await asyncio.gather(*connections, return_exceptions=True)
 
-  async_runner.run(asyncio.wait_for(scenario(), timeout=10))
+  await asyncio.wait_for(scenario(), timeout=10)

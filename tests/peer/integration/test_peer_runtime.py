@@ -21,7 +21,7 @@ pytestmark = pytest.mark.database
 CAPABILITY = "core.peer.integration.v1"
 
 
-def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async_runner):
+async def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch):
   original_options = current_core().options
   original_inbounds = current_core().inbounds
   original_outbounds = current_core().outbounds
@@ -39,7 +39,7 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       replace(current_core().options, peer_id=local, peer_name="integration-local"),
     )
 
-    async_runner.run(PeerManager.register_self())
+    await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
     PeerManager.register_inbound(PeerHTTPInbound(CAPABILITY, "POST", "/integration-action"))
     with TestSession() as db:
@@ -91,15 +91,15 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       )
       db.commit()
 
-    registered_again = async_runner.run(PeerManager.register_self())
+    registered_again = await PeerManager.register_self()
     assert registered_again.name == "Human name"
     assert registered_again.application_version == APPLICATION_VERSION
 
-    unchanged = async_runner.run(PeerManager.register_self())
+    unchanged = await PeerManager.register_self()
     assert unchanged.name == "Human name"
     assert unchanged.config == registered_again.config
 
-    published = async_runner.run(PeerManager.publish_self())
+    published = await PeerManager.publish_self()
     assert published.capabilities == [
       {
         "id": CAPABILITY,
@@ -112,7 +112,7 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
         },
       }
     ]
-    expiry = async_runner.run(PeerManager.renew_self_lease(45))
+    expiry = await PeerManager.renew_self_lease(45)
     with TestSession() as db:
       remaining = (
         db.connection()
@@ -128,13 +128,13 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       )
     assert 40 < float(remaining) <= 45
 
-    candidates = async_runner.run(PeerManager._candidates(CAPABILITY, None))
+    candidates = await PeerManager._candidates(CAPABILITY, None)
     assert [candidate.peer.id for candidate in candidates] == [live]
-    assert async_runner.run(PeerManager._candidates(CAPABILITY, live))[0].peer.id == live
-    assert async_runner.run(PeerManager._candidates(CAPABILITY, expired)) == ()
+    assert (await PeerManager._candidates(CAPABILITY, live))[0].peer.id == live
+    assert await PeerManager._candidates(CAPABILITY, expired) == ()
 
-    async_runner.run(PeerManager.clear_self_lease())
-    cleared = async_runner.run(PeerManager.get_async(local))
+    await PeerManager.clear_self_lease()
+    cleared = await PeerManager.get_async(local)
     assert cleared is not None
     assert cleared.lease_expires_at is None
   finally:
@@ -149,8 +149,8 @@ def test_real_snapshot_database_lease_and_candidate_filtering(monkeypatch, async
       db.commit()
 
 
-def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
-  monkeypatch, async_runner
+async def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
+  monkeypatch,
 ):
   core = current_core()
   local, observer = uuid.uuid4(), uuid.uuid4()
@@ -177,23 +177,23 @@ def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
       monkeypatch.setattr(core, "options", replace(core.options, peer_id=local))
 
   try:
-    async_runner.run(PeerManager.register_self())
+    await PeerManager.register_self()
     edit_peer(config={"http_public_base_url": "https://initial.example"})
-    async_runner.run(PeerManager.refresh_self(45))
-    async_runner.run(PeerManager.maintain_self(45))
+    await PeerManager.refresh_self(45)
+    await PeerManager.maintain_self(45)
 
     edit_peer(config={"http_public_base_url": "https://updated.example/core/"})
-    async_runner.run(PeerManager.clear_self_lease())
-    assert async_runner.run(candidates()) == ()
-    async_runner.run(PeerManager.maintain_self(45))
-    (candidate,) = async_runner.run(candidates())
+    await PeerManager.clear_self_lease()
+    assert await candidates() == ()
+    await PeerManager.maintain_self(45)
+    (candidate,) = await candidates()
     assert candidate.advertisement.inbound.parameters["url"] == (
       "https://updated.example/core/integration-action"
     )
     previous_expiry = candidate.peer.lease_expires_at
 
-    async_runner.run(PeerManager.maintain_self(90))
-    (candidate,) = async_runner.run(candidates())
+    await PeerManager.maintain_self(90)
+    (candidate,) = await candidates()
     renewed_expiry = candidate.peer.lease_expires_at
     assert previous_expiry is not None and renewed_expiry is not None
     assert renewed_expiry > previous_expiry
@@ -201,8 +201,8 @@ def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
     # Invalid external configuration still blocks both publication and renewal.
     edit_peer(config={"http_public_base_url": "not-an-http-url"})
     with pytest.raises(ValueError, match="Current Peer config is invalid"):
-      async_runner.run(PeerManager.maintain_self(90))
-    (candidate,) = async_runner.run(candidates())
+      await PeerManager.maintain_self(90)
+    (candidate,) = await candidates()
     assert candidate.peer.lease_expires_at == renewed_expiry
     assert candidate.advertisement.inbound.parameters["url"] == (
       "https://updated.example/core/integration-action"
@@ -211,9 +211,9 @@ def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
     # An external edit to the snapshot is repaired even with unchanged local inputs.
     edit_peer(config={"http_public_base_url": "https://updated.example/core/"})
     edit_peer(capabilities=[])
-    assert async_runner.run(candidates()) == ()
-    async_runner.run(PeerManager.maintain_self(90))
-    (candidate,) = async_runner.run(candidates())
+    assert await candidates() == ()
+    await PeerManager.maintain_self(90)
+    (candidate,) = await candidates()
     assert candidate.advertisement.inbound.parameters["url"] == (
       "https://updated.example/core/integration-action"
     )
@@ -221,22 +221,22 @@ def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
 
     edit_peer(config={"http_public_base_url": "https://recovered.example"})
     with pytest.raises(exc.IntegrityError, match="peer lease TTL must be positive"):
-      async_runner.run(PeerManager.maintain_self(0))
-    (candidate,) = async_runner.run(candidates())
+      await PeerManager.maintain_self(0)
+    (candidate,) = await candidates()
     assert candidate.peer.lease_expires_at == renewed_expiry
     assert candidate.advertisement.inbound.parameters["url"] == (
       "https://updated.example/core/integration-action"
     )
-    async_runner.run(PeerManager.maintain_self(90))
-    (candidate,) = async_runner.run(candidates())
+    await PeerManager.maintain_self(90)
+    (candidate,) = await candidates()
     assert candidate.advertisement.inbound.parameters["url"] == (
       "https://recovered.example/integration-action"
     )
 
     PeerManager.unregister_inbound(CAPABILITY)
-    async_runner.run(PeerManager.maintain_self(90))
-    assert async_runner.run(candidates()) == ()
-    peer = async_runner.run(PeerManager.get_with_lease(local))
+    await PeerManager.maintain_self(90)
+    assert await candidates() == ()
+    peer = await PeerManager.get_with_lease(local)
     assert peer is not None and peer["lease_active"] and peer["capabilities"] == []
   finally:
     with TestSession() as db:
@@ -246,7 +246,7 @@ def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
       db.commit()
 
 
-def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, async_runner):
+async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch):
   """An unavailable Extension remains visible while the Core serves requests."""
   from fastapi.testclient import TestClient
 
@@ -279,15 +279,13 @@ def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch, as
     db.commit()
   store = ExtensionStateService()
   try:
-    async_runner.run(
-      store.select_participation(
-        ExtensionParticipation(
-          peer_id=peer, name=name, distribution="python", version="0.0.0", enabled=False
-        ),
-        "Failed restore test",
-      )
+    await store.select_participation(
+      ExtensionParticipation(
+        peer_id=peer, name=name, distribution="python", version="0.0.0", enabled=False
+      ),
+      "Failed restore test",
     )
-    async_runner.run(store.set_participation_enabled(peer, name, True))
+    await store.set_participation_enabled(peer, name, True)
     with TestClient(run.api_app) as client:
       deadline = time.monotonic() + 10
       while True:

@@ -1,8 +1,11 @@
 """Development traces preserve real Turn outcomes and tool feedback."""
 
 import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import replace
 import json
 import logging
+from unittest.mock import AsyncMock
 
 import pydantic
 import pytest
@@ -20,10 +23,19 @@ from inkcre_core.schemas.ai import (
   TextContentPart,
 )
 from inkcre_core.schemas.ai.chat import AssistantContinuation
-from dataclasses import replace
-from inkcre_core import current_core
+from inkcre_core import Core, CoreOptions, current_core
 from inkcre_core.libs.obsrv.log_record import TRACE_ID
 from tests.agent.runtime import make_thread
+
+
+@asynccontextmanager
+async def debug_trace():
+  core = Core(current_core().engine, options=CoreOptions(agent_debug=True))
+  with core.bind():
+    try:
+      yield
+    finally:
+      await core.aclose()
 
 
 class _Input(pydantic.BaseModel):
@@ -31,10 +43,9 @@ class _Input(pydantic.BaseModel):
 
 
 @pytest.mark.parametrize("budget", [1, 2])
-def test_trace_retains_tool_errors_and_actual_budget_outcome(monkeypatch, caplog, budget):
-  monkeypatch.setattr(
-    current_core(), "options", replace(current_core().options, agent_debug=True)
-  )
+async def test_trace_retains_tool_errors_and_actual_budget_outcome(
+  monkeypatch, caplog, budget
+):
   caplog.set_level(logging.INFO, logger="inkcre")
   invoked = []
 
@@ -42,33 +53,29 @@ def test_trace_retains_tool_errors_and_actual_budget_outcome(monkeypatch, caplog
     invoked.append(input.value)
     raise ValueError("diagnostic tool failure")
 
-  calls = 0
+  request = AssistantMessage(
+    continuation=AssistantContinuation(
+      dialect="test", items=({"encrypted_content": "private-continuation"},)
+    ),
+    tool_calls=(
+      ToolCall(id="bad-input", tool="sample", arguments={"value": "invalid"}),
+      ToolCall(id="failure", tool="sample", arguments={"value": 7}),
+    ),
+  )
+  monkeypatch.setattr(
+    AIManager,
+    "chat",
+    AsyncMock(side_effect=[request, AssistantMessage(content="finished")]),
+  )
 
-  async def chat(cls, *args):
-    nonlocal calls
-    calls += 1
-    if calls == 1:
-      return AssistantMessage(
-        continuation=AssistantContinuation(
-          dialect="test", items=({"encrypted_content": "private-continuation"},)
-        ),
-        tool_calls=(
-          ToolCall(id="bad-input", tool="sample", arguments={"value": "invalid"}),
-          ToolCall(id="failure", tool="sample", arguments={"value": 7}),
-        ),
-      )
-    return AssistantMessage(content="finished")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  async def run():
-    tool = BoundAgentTool(
-      definition=FunctionTool(
-        id="sample", description="sample", input_schema=_Input.model_json_schema()
-      ),
-      input_model=_Input,
-      handler=handler,
-    )
+  tool = BoundAgentTool(
+    definition=FunctionTool(
+      id="sample", description="sample", input_schema=_Input.model_json_schema()
+    ),
+    input_model=_Input,
+    handler=handler,
+  )
+  async with debug_trace():
     thread = await make_thread((tool,), budget=budget)
     token = TRACE_ID.set("job.debug-example")
     try:
@@ -77,9 +84,7 @@ def test_trace_retains_tool_errors_and_actual_budget_outcome(monkeypatch, caplog
       )
     finally:
       TRACE_ID.reset(token)
-    return outcome, str(thread.id)
-
-  outcome, ident = asyncio.run(run())
+  ident = str(thread.id)
   assert invoked == [7]
   assert "private-continuation" not in caplog.text
   assert outcome == (
@@ -99,28 +104,23 @@ def test_trace_retains_tool_errors_and_actual_budget_outcome(monkeypatch, caplog
   assert events[-1]["model_calls"] == budget
 
 
-def test_trace_records_cancellation_without_turn_recovery(monkeypatch, caplog):
-  monkeypatch.setattr(
-    current_core(), "options", replace(current_core().options, agent_debug=True)
-  )
+async def test_trace_records_cancellation_without_turn_recovery(monkeypatch, caplog):
   caplog.set_level(logging.INFO, logger="inkcre")
 
-  async def run():
-    entered = asyncio.Event()
+  entered = asyncio.Event()
 
-    async def chat(cls, *args):
-      entered.set()
-      await asyncio.Event().wait()
+  async def chat(cls, *args):
+    entered.set()
+    await asyncio.Event().wait()
 
-    monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  async with debug_trace():
     thread = await make_thread((), tool_choice=None, budget=2)
     task = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
     await entered.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
       await task
-
-  asyncio.run(run())
   events = [
     json.loads(r.getMessage()) for r in caplog.records if r.name == "inkcre.agent.debug"
   ]
@@ -128,7 +128,7 @@ def test_trace_records_cancellation_without_turn_recovery(monkeypatch, caplog):
   assert events[-1]["model_calls"] == 1
 
 
-def test_debug_disabled_and_broken_destination_do_not_raise(monkeypatch):
+async def test_debug_disabled_and_broken_destination_do_not_raise(monkeypatch):
   import uuid
   from inkcre_core.business.agent.debug import trace
   from inkcre_core.libs.obsrv.main import get_logger
@@ -140,28 +140,21 @@ def test_debug_disabled_and_broken_destination_do_not_raise(monkeypatch):
   def broken_destination(*args, **kwargs):
     raise OSError("destination unavailable")
 
-  async def run():
-    trace("example", uuid.uuid4(), unsupported=object())
-    assert core.debug_writer is None
-    monkeypatch.setattr(core, "options", replace(core.options, agent_debug=True))
-    trace("example", uuid.uuid4(), unsupported=object())
-    monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", broken_destination)
-    trace("example", uuid.uuid4(), value="valid payload")
-    writer = current_core().debug_writer
-    assert writer is not None
-    await writer.flush()
-
-  asyncio.run(run())
+  trace("example", uuid.uuid4(), unsupported=object())
+  assert core.debug_writer is None
+  monkeypatch.setattr(core, "options", replace(core.options, agent_debug=True))
+  trace("example", uuid.uuid4(), unsupported=object())
+  monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", broken_destination)
+  trace("example", uuid.uuid4(), value="valid payload")
+  writer = current_core().debug_writer
+  assert writer is not None
+  await writer.flush()
 
 
-def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
+async def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
   import threading
   from inkcre_core.business.agent import debug
 
-  monkeypatch.setattr(
-    current_core(), "options", replace(current_core().options, agent_debug=True)
-  )
-  monkeypatch.setattr(current_core(), "debug_writer", None)
   entered = threading.Event()
   release = threading.Event()
   delivered = []
@@ -178,7 +171,7 @@ def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
   monkeypatch.setattr(debug, "_emit", blocked)
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
-  async def run():
+  async with debug_trace():
     thread = await make_thread((), tool_choice=None, budget=1)
     try:
       turn = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
@@ -186,6 +179,4 @@ def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
       assert not delivered
     finally:
       release.set()
-
-  asyncio.run(run())
   assert "agent.turn.finished" in delivered

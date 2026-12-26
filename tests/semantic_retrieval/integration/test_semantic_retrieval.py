@@ -138,12 +138,10 @@ def _profile(db):
   return provider_id, profile_id
 
 
-def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypatch):
+async def test_real_maintenance_freshness_and_global_retrieval(monkeypatch):
   monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
   register_core_resolvers()
-  previous_config = async_runner.run(
-    DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-  )
+  previous_config = await DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
   provider_id: int | None = None
   profile_id: int | None = None
   block_ids: list[int] = []
@@ -174,12 +172,10 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       beta_id = beta.id
       relation_id = relation.id
 
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": profile_id},
-      )
+    await DeploymentConfigService.replace(
+      SEMANTIC_RETRIEVAL_CONFIG_KEY,
+      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+      {"default_profile": profile_id},
     )
 
     async def embed(_cls, model, inputs, dimensions, *, records=None):
@@ -187,23 +183,19 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       return tuple(_vector(text) for text in inputs)
 
     monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-    maintenance = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        options=EmbeddingMaintenanceOptions(
-          max_embeddings=10_000,
-          batch_size=4,
-          scan_page_size=1,
-        )
+    maintenance = await SemanticRetrievalManager.maintain(
+      options=EmbeddingMaintenanceOptions(
+        max_embeddings=10_000,
+        batch_size=4,
+        scan_page_size=1,
       )
     )
     assert maintenance.unavailable >= 1
     assert maintenance.embedded >= 4
 
-    result = async_runner.run(
-      SemanticRetrievalManager.retrieve(
-        f"find {ALPHA}",
-        options=VectorRetrievalOptions(limit=3),
-      )
+    result = await SemanticRetrievalManager.retrieve(
+      f"find {ALPHA}",
+      options=VectorRetrievalOptions(limit=3),
     )
     assert [(match.type, match.entity.id) for match in result.matches] == [
       ("block", alpha_id),
@@ -223,40 +215,36 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       )
       return result, strategy
 
-    attenuated, strategy = async_runner.run(propagation())
+    attenuated, strategy = await propagation()
     assert strategy.deterministic
     assert strategy.similarity_missing == 0
     (item,) = attenuated.items
     assert item.entity == f"block:{beta_id}"
     assert item.score == pytest.approx(0.4875, abs=1e-7)
-    missing_profile, strategy = async_runner.run(propagation(2**63 - 1))
+    missing_profile, strategy = await propagation(2**63 - 1)
     assert strategy.similarity_missing == 1
     assert missing_profile.items[0].score == 0.5
 
-    blocks_only = async_runner.run(
-      SemanticRetrievalManager.retrieve(
-        f"find {ALPHA}",
-        profile_id,
-        VectorRetrievalOptions(
-          limit=5,
-          min_score=0.5,
-          entity_types={"block"},
-        ),
-      )
+    blocks_only = await SemanticRetrievalManager.retrieve(
+      f"find {ALPHA}",
+      profile_id,
+      VectorRetrievalOptions(
+        limit=5,
+        min_score=0.5,
+        entity_types={"block"},
+      ),
     )
     assert [(match.type, match.entity.id) for match in blocks_only.matches] == [
       ("block", alpha_id),
       ("block", beta_id),
     ]
 
-    relation_text = async_runner.run(
-      RelationService.get_text(
-        RelationModel(
-          id=relation_id,
-          from_block_id=alpha_id,
-          to_block_id=beta_id,
-          content="owns",
-        )
+    relation_text = await RelationService.get_text(
+      RelationModel(
+        id=relation_id,
+        from_block_id=alpha_id,
+        to_block_id=beta_id,
+        content="owns",
       )
     )
     assert relation_text == (
@@ -271,29 +259,25 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       db.add(alpha_row)
       db.commit()
 
-    stale = async_runner.run(SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id))
+    stale = await SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
     stale_identities = {(match.type, match.entity.id) for match in stale.matches}
     assert ("block", alpha_id) not in stale_identities
     assert ("relation", relation_id) not in stale_identities
     assert ("block", beta_id) in stale_identities
 
-    stale_similarity, strategy = async_runner.run(propagation())
+    stale_similarity, strategy = await propagation()
     assert strategy.similarity_missing == 1
     assert stale_similarity.items[0].score == 0.5
-    repeated, strategy = async_runner.run(
-      propagation(direction="both", depth=2, include_seeds=True)
-    )
+    repeated, strategy = await propagation(direction="both", depth=2, include_seeds=True)
     assert strategy.similarity_missing == 2
     assert {item.entity: item.score for item in repeated.items} == {
       f"block:{alpha_id}": 1.25,
       f"block:{beta_id}": 0.5,
     }
 
-    refreshed = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
-      )
+    refreshed = await SemanticRetrievalManager.maintain(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
     )
     assert refreshed.embedded == 2
 
@@ -307,17 +291,13 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
         {"profile": profile_id, "block": beta_id},
       )
       db.commit()
-    mixed_dimensions = async_runner.run(
-      SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
-    )
+    mixed_dimensions = await SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
     assert ("block", beta_id) not in {
       (match.type, match.entity.id) for match in mixed_dimensions.matches
     }
-    dimension_repair = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
-      )
+    dimension_repair = await SemanticRetrievalManager.maintain(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
     )
     assert dimension_repair.embedded == 1
 
@@ -328,15 +308,11 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       profile_row.name = "Updated semantic retrieval integration profile"
       db.add(profile_row)
       db.commit()
-    invalidated = async_runner.run(
-      SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
-    )
+    invalidated = await SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
     assert invalidated.matches == ()
-    rebuilt = async_runner.run(
-      SemanticRetrievalManager.rebuild(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10_000, batch_size=4),
-      )
+    rebuilt = await SemanticRetrievalManager.rebuild(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=10_000, batch_size=4),
     )
     assert rebuilt.embedded >= 4
 
@@ -356,11 +332,9 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       raise RuntimeError("provider unavailable")
 
     monkeypatch.setattr(AIManager, "embed", classmethod(provider_failure))
-    failed = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
-      )
+    failed = await SemanticRetrievalManager.maintain(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
     )
     assert failed.failed == 1
     with TestSession() as db:
@@ -383,11 +357,9 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       return ((0.0, 0.0, 1.0),)
 
     monkeypatch.setattr(AIManager, "embed", classmethod(wrong_cardinality))
-    invalid_batch = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=2, batch_size=2),
-      )
+    invalid_batch = await SemanticRetrievalManager.maintain(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=2, batch_size=2),
     )
     assert invalid_batch.failed == 2
     with TestSession() as db:
@@ -395,35 +367,29 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       assert db.get(BlockEmbeddingModel, (profile_id, second_failure_block_id)) is None
 
     monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-    first_resumed_batch = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
-      )
+    first_resumed_batch = await SemanticRetrievalManager.maintain(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
     )
     assert first_resumed_batch.embedded == 1
-    second_resumed_batch = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
-      )
+    second_resumed_batch = await SemanticRetrievalManager.maintain(
+      profile_id,
+      EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
     )
     assert second_resumed_batch.embedded == 1
 
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": 9_223_372_036_854_775_000},
-      )
+    await DeploymentConfigService.replace(
+      SEMANTIC_RETRIEVAL_CONFIG_KEY,
+      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+      {"default_profile": 9_223_372_036_854_775_000},
     )
     with pytest.raises(EmbeddingProfileNotFoundError):
-      async_runner.run(SemanticRetrievalManager.retrieve("dangling default"))
+      await SemanticRetrievalManager.retrieve("dangling default")
   finally:
-    async_runner.run(_cleanup(provider_id, profile_id, tuple(block_ids), previous_config))
+    await _cleanup(provider_id, profile_id, tuple(block_ids), previous_config)
 
 
-def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
+async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch):
   from inkcre_core.business.retrieval_program.host import RetrievalHost
 
   register_core_resolvers()
@@ -440,9 +406,7 @@ def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
     return tuple((1.0, 0.0, 0.0) for _ in inputs)
 
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-  previous_config = async_runner.run(
-    DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-  )
+  previous_config = await DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
   provider_id = profile_id = None
   block_ids: tuple[int, ...] = ()
   try:
@@ -467,14 +431,12 @@ def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
       edge_ids = incoming.id, outgoing.id
       db.commit()
 
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": profile_id},
-      )
+    await DeploymentConfigService.replace(
+      SEMANTIC_RETRIEVAL_CONFIG_KEY,
+      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+      {"default_profile": profile_id},
     )
-    async_runner.run(SemanticRetrievalManager.maintain(profile_id))
+    await SemanticRetrievalManager.maintain(profile_id)
     assert "default indexing" in batches
     assert all(sentinel not in text for text in batches)
 
@@ -492,46 +454,43 @@ def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
         )
       db.commit()
 
-    async def verify():
-      await SemanticRetrievalManager.rebuild(profile_id)
-      matches = await SemanticRetrievalManager.retrieve_local("ordinary query", profile_id)
-      assert ("block", public_id) in {
-        (match.type, match.entity.id) for match in matches.matches
-      }
-      assert all(
-        (
-          match.entity.id != private_id
-          if match.type == "block"
-          else match.entity.id not in edge_ids
-        )
-        for match in matches.matches
+    await SemanticRetrievalManager.rebuild(profile_id)
+    matches = await SemanticRetrievalManager.retrieve_local("ordinary query", profile_id)
+    assert ("block", public_id) in {
+      (match.type, match.entity.id) for match in matches.matches
+    }
+    assert all(
+      (
+        match.entity.id != private_id
+        if match.type == "block"
+        else match.entity.id not in edge_ids
       )
-      similarities = await SemanticRetrievalManager.relation_similarity_reader(
-        "ordinary query", profile_id
-      )
-      assert await similarities(edge_ids) == {}
+      for match in matches.matches
+    )
+    similarities = await SemanticRetrievalManager.relation_similarity_reader(
+      "ordinary query", profile_id
+    )
+    assert await similarities(edge_ids) == {}
 
-      host = RetrievalHost()
-      documents = [
-        (f"block:{private_id}", sentinel),
-        (f"block:{public_id}", "default indexing"),
-        *((f"relation:{edge_id}", f"{sentinel} edge") for edge_id in edge_ids),
-      ]
-      index = await host.project(documents, "semantic")
-      assert index is not None
-      assert [
-        hit[0] for hit in await host.search_projection(index, "ordinary query", 5)
-      ] == [f"block:{public_id}"]
-      lexical = await host.project(documents, "lexical")
-      assert lexical is not None
-      assert f"block:{private_id}" in {
-        hit[0] for hit in await host.search_projection(lexical, sentinel, 5)
-      }
-      await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
-      lexical_result = await LexicalRetrievalManager.retrieve_local(sentinel)
-      assert [hit.block.id for hit in lexical_result.matches] == [private_id]
-
-    async_runner.run(verify())
+    host = RetrievalHost()
+    documents = [
+      (f"block:{private_id}", sentinel),
+      (f"block:{public_id}", "default indexing"),
+      *((f"relation:{edge_id}", f"{sentinel} edge") for edge_id in edge_ids),
+    ]
+    index = await host.project(documents, "semantic")
+    assert index is not None
+    assert [hit[0] for hit in await host.search_projection(index, "ordinary query", 5)] == [
+      f"block:{public_id}"
+    ]
+    lexical = await host.project(documents, "lexical")
+    assert lexical is not None
+    assert f"block:{private_id}" in {
+      hit[0] for hit in await host.search_projection(lexical, sentinel, 5)
+    }
+    await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+    lexical_result = await LexicalRetrievalManager.retrieve_local(sentinel)
+    assert [hit.block.id for hit in lexical_result.matches] == [private_id]
     assert all(sentinel not in text for text in batches)
   finally:
-    async_runner.run(_cleanup(provider_id, profile_id, block_ids, previous_config))
+    await _cleanup(provider_id, profile_id, block_ids, previous_config)
