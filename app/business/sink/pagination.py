@@ -17,7 +17,9 @@ class _Cursor(pydantic.BaseModel):
   key: pydantic.StrictStr | PostgresInteger
 
 
-def page_after(cursor: str | None, scope: dict, *, numeric: bool) -> str | int | None:
+def page_after[Key: (int, str)](
+  cursor: str | None, scope: dict, key_type: type[Key]
+) -> Key | None:
   if cursor is None:
     return None
   try:
@@ -26,10 +28,9 @@ def page_after(cursor: str | None, scope: dict, *, numeric: bool) -> str | int |
     )
   except (ValueError, binascii.Error) as error:
     raise ValueError("Invalid pagination cursor") from error
-  if (
-    json.dumps(decoded.scope, sort_keys=True) != json.dumps(scope, sort_keys=True)
-    or (type(decoded.key) is int) != numeric
-  ):
+  if not isinstance(decoded.key, key_type) or json.dumps(
+    decoded.scope, sort_keys=True
+  ) != json.dumps(scope, sort_keys=True):
     raise ValueError("Cursor does not match tool, branch or conditions")
   return decoded.key
 

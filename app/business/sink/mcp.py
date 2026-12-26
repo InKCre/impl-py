@@ -385,59 +385,60 @@ async def _query_sources(
   return await asyncio.gather(*(search(scope) for scope in scopes))
 
 
-async def _query_entities(arguments: QueryArguments) -> CallToolResult:
-  query, features, filters = arguments.query, arguments.features, arguments.filters
-  limit, cursor = arguments.limit, arguments.cursor
-  source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
-  if query is None:
-    if source_scopes or not include_info_base:
-      return _tool_error(
-        "invalid_arguments",
-        "Source scopes require a lexical text query",
-        reason="missing_query",
-      )
-    if filters is None or not filters.has_conditions:
-      return _tool_error(
-        "invalid_arguments",
-        "Without text, provide at least one exact Block filter",
-        reason="missing_filter",
-      )
-    if features is not None:
-      return _tool_error(
-        "invalid_arguments",
-        "Condition-only queries do not accept retrieval features",
-        reason="unexpected_features",
-      )
-    scope = {
-      "tool": "query",
-      "branch": "labels" if arguments.labels_only else "conditions",
-      "filters": filters.model_dump(mode="json", exclude_none=True),
-    }
-    try:
-      after = page_after(cursor, scope, numeric=True)
-    except ValueError as error:
-      return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
-    if arguments.labels_only:
-      rows = await LexicalRetrievalManager.label_page(
-        filters, limit=limit, after=typing.cast(int | None, after)
-      )
-      return _tool_result(page_result(rows, limit=limit, scope=scope))
-    rows = await BlockService.query_blocks(
-      filters, limit=limit, after=typing.cast(int | None, after)
+async def _block_page(arguments: QueryArguments) -> CallToolResult:
+  filters, limit = arguments.filters, arguments.limit
+  if arguments.source_scopes or not arguments.include_info_base:
+    return _tool_error(
+      "invalid_arguments",
+      "Source scopes require a lexical text query",
+      reason="missing_query",
     )
+  if filters is None or not filters.has_conditions:
+    return _tool_error(
+      "invalid_arguments",
+      "Without text, provide at least one exact Block filter",
+      reason="missing_filter",
+    )
+  if arguments.features is not None:
+    return _tool_error(
+      "invalid_arguments",
+      "Condition-only queries do not accept retrieval features",
+      reason="unexpected_features",
+    )
+  scope = {
+    "tool": "query",
+    "branch": "labels" if arguments.labels_only else "conditions",
+    "filters": filters.model_dump(mode="json", exclude_none=True),
+  }
+  try:
+    after = page_after(arguments.cursor, scope, int)
+  except ValueError as error:
+    return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
+  if arguments.labels_only:
+    rows = await LexicalRetrievalManager.label_page(filters, limit=limit, after=after)
+  else:
+    rows = await BlockService.query_blocks(filters, limit=limit, after=after)
     for row in rows:
       row["entity"] = f"block:{row['id']}"
       for field in ("created_at", "updated_at"):
-        row[field] = row[field].isoformat() if row[field] is not None else None
-    return _tool_result(page_result(rows, limit=limit, scope=scope))
+        if row[field] is not None:
+          row[field] = row[field].isoformat()
+  return _tool_result(page_result(rows, limit=limit, scope=scope))
 
+
+async def _query_entities(arguments: QueryArguments) -> CallToolResult:
+  if arguments.query is None:
+    return await _block_page(arguments)
+
+  features, filters, limit = arguments.features, arguments.filters, arguments.limit
+  source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
   if arguments.labels_only:
     return _tool_error(
       "invalid_arguments",
       "labels_only requires filters without text",
       reason="labels_with_text",
     )
-  if not features or limit > 50 or cursor is not None:
+  if not features or limit > 50 or arguments.cursor is not None:
     return _tool_error(
       "invalid_arguments",
       "Text query requires features, limit <= 50 and no cursor",
