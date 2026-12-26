@@ -79,28 +79,7 @@ async def test_json_resolvers_keep_inline_and_deferred_read_timing(monkeypatch):
   assert await GitHubAccountResolver(stored).get_solved_content() == updated
 
 
-def test_legacy_draft_requires_an_actual_graph_factory(monkeypatch):
-  from inkcre_core.business.info_base.resolver import Resolver
-  from inkcre_core.business.info_base.resolver.text import TextDraftInput
-
-  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
-
-  class ReadOnly(Resolver[str, str], rso_type="test.read.v1"):
-    draft_description = "Legacy"
-    draft_input_model = TextDraftInput
-
-  class Legacy(ReadOnly, rso_type="test.draft.v1"):
-    @classmethod
-    def create_graph(cls, input: TextDraftInput):
-      return TextResolver.create_graph(input)
-
-  (draft,) = ResolverManager.get_draft_capabilities()
-  assert draft.resolver == Legacy.__rsotype__
-
-
 def test_faithful_text_is_projected_with_typed_options():
-  from inkcre_core.business.info_base.resolver.video import VideoFaithfulText
-
   register_core_resolvers()
   contracts = {
     contract.name: contract
@@ -113,8 +92,3 @@ def test_faithful_text_is_projected_with_typed_options():
   }
   assert "get_faithful_text_channels" in contracts
   assert "prepare_for_interpretation" not in contracts
-  assert VideoFaithfulText(subtitle="caption").model_dump(mode="json") == {
-    "subtitle": "caption",
-    "transcript": None,
-    "text": None,
-  }

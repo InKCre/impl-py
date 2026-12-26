@@ -86,8 +86,15 @@ async def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
     ResolverManager, "RESOLVER_CLS", {TextResolver.__rsotype__: TextResolver}
   )
 
-  class Plugin(TextResolver, rso_type="test.draft.v1"):
-    pass
+  from inkcre_core.business.info_base.resolver import Resolver
+  from inkcre_core.business.info_base.resolver.text import TextDraftInput
+
+  class ReadOnly(Resolver[str, str], rso_type="test.read.v1"):
+    draft_description = "Legacy"
+    draft_input_model = TextDraftInput
+
+  class Plugin(ReadOnly, rso_type="test.draft.v1"):
+    create_graph = TextResolver.create_graph
 
   (schema,) = AgentManager._bind_tools(("get_draft_graph_schema",))
   types = [Plugin.__rsotype__, TextResolver.__rsotype__, Plugin.__rsotype__]
@@ -97,6 +104,10 @@ async def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
 
   keys = ("resolver", "draft_graph")
   resolver, draft = AgentManager._bind_tools(keys)
+  with pytest.raises(pydantic.ValidationError):
+    draft.input_model.model_validate(
+      {"resolver_type": ReadOnly.__rsotype__, "input": {"text": "sample"}}
+    )
   resolver.definition.input_schema.clear()
   assert AgentManager.get_tool("resolver").input_schema
 

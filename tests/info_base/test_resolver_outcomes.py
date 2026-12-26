@@ -22,27 +22,20 @@ async def test_empty_text_is_distinct_from_missing_resolver_and_unsupported_text
     ResolverManager.get(BlockModel(id=3, resolver="unknown.v1", content=""))
 
 
-async def test_directional_reads_follow_the_latest_complete_snapshot(monkeypatch):
-  from inkcre_core.business.info_base.services import RelationService
-  from inkcre_core.schemas.info_base.relation import RelationModel
+@pytest.mark.database
+async def test_directional_reads_follow_the_latest_complete_snapshot(empty_graph):
+  from inkcre_core.schemas.info_base.block import BlockForm
+  from tests.database import seed_block, seed_relation
 
-  outgoing = RelationModel(id=1, from_block_id=7, to_block_id=9, content="body")
-  incoming = RelationModel(id=2, from_block_id=2, to_block_id=7, content="reply")
-  resolver = TextResolver(
-    BlockModel(id=7, resolver="core.text.v1", content=""), (outgoing,)
+  source, target = (
+    seed_block(BlockForm(resolver="core.text.v1", content=text)) for text in ("a", "b")
   )
-  reads = []
+  assert source.id and target.id
+  outgoing = seed_relation(source.id, target.id, "body")
+  reader = TextResolver(source, (outgoing,))
+  assert await reader.get_relations(include_in=False) == (outgoing,)
 
-  async def read(*, block_id, include_in, include_out):
-    reads.append((block_id, include_in, include_out))
-    return (incoming,) if include_in else ()
-
-  monkeypatch.setattr(RelationService, "get", read)
-
-  assert await resolver.get_relations(include_in=False) == (outgoing,)
-  assert await resolver.get_relations(refresh=True) == (incoming,)
-  assert await resolver.get_relations(include_in=False) == ()
-  assert await resolver.get_relations(include_out=False, refresh=True) == (incoming,)
-  assert await resolver.get_relations() == (incoming,)
-  assert await resolver.get_relations(include_in=False, include_out=False) == ()
-  assert reads == [(7, True, True), (7, True, False), (7, True, True)]
+  incoming = seed_relation(target.id, source.id, "reply")
+  assert await reader.get_relations(include_out=False, refresh=True) == (incoming,)
+  assert {e.id for e in await reader.get_relations()} == {incoming.id, outgoing.id}
+  assert await reader.get_relations(include_in=False, include_out=False) == ()

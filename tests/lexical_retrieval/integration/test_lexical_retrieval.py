@@ -59,17 +59,18 @@ async def test_original_filename_and_body_find_the_same_block():
       BlockForm(
         storage=-4,
         resolver="core.text.v1",
-        content=FileMetadata(filename="观测报表.txt", media_type="text/plain").wrap(
+        content=FileMetadata(filename=" 观测报表.txt ", media_type="text/plain").wrap(
           pointer
         ),
       )
     )
   assert original.id is not None
-  report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+  report = await LexicalRetrievalManager.maintain(materialize_missing=False)
   assert report.indexed == 1
   for term in ("观测报表", "stellar wind"):
     result = await LexicalRetrievalManager.retrieve_local(term)
-    assert [hit.block.id for hit in result.matches] == [original.id]
+    (hit,) = result.matches
+    assert hit.block.id == original.id and hit.label == "观测报表.txt"
 
 
 async def test_literal_chinese_ranking_freshness_and_cascade():
