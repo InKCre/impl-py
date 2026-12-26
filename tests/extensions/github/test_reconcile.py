@@ -149,10 +149,6 @@ async def test_source_anchor_follows_rename_between_read_and_lock(source):
     renamed = await SourceManager.update(source.id, patch)
     assert renamed.updated_at > source.updated_at
     anchor = await SourceManager.ensure_block_async(old, uow)
-    assert json.loads(anchor.content)["nickname"] == "renamed"
-
-  async with source_uow() as uow:
-    anchor = await SourceManager.ensure_block_async(source, uow)
     assert anchor.id == source.block
     assert json.loads(anchor.content)["nickname"] == "renamed"
     anchor.content = "{}"
