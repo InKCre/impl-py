@@ -332,3 +332,51 @@ async def test_search_deadlines(monkeypatch, caplog, deadline):
   assert failure.value.code == "timeout"
   assert "TimeoutError" in caplog.text
   assert not any(b"SEARCH" in line for line in server.commands)
+
+
+async def test_search_diagnostics_distinguish_scope_and_result_limit(monkeypatch):
+  from inkcre_core.libs.obsrv import telemetry
+  from inkcre_core.libs.obsrv.runtime import _METADATA
+
+  events = []
+
+  def record(name, attributes, **kwargs):
+    if name == "mail.search":
+      assert attributes.keys() <= _METADATA
+      assert not any(
+        word in str(attributes)
+        for word in (USERNAME, TEST_SECRET, "账单", "INBOX", "Bank", "example.test")
+      )
+      events.append(attributes)
+
+  monkeypatch.setattr(telemetry, "record_event", record)
+  with imap_server("broken") as server:
+    page = await search(server, "账单")
+    assert page.coverage == "partial"
+    event = events[-1]
+    assert event["inkcre.mail.fallback"] == "probe_matched"
+    assert event["inkcre.mail.mode"] == "subject_sender"
+    assert (
+      event["inkcre.mail.probe_count"] == event["inkcre.mail.text_count"] == len(MESSAGES)
+    )
+    assert event["inkcre.mail.hit_count"] == event["inkcre.mail.candidate_count"] == 1
+    for stage in (
+      "connect",
+      "login",
+      "select",
+      "folders",
+      "text",
+      "probe",
+      "headers",
+      "fetch",
+    ):
+      assert event[f"inkcre.mail.{stage}_ms"] >= 0
+  with imap_server("normal") as server:
+    page = await search(server, "账单", limit=1)
+    assert page.coverage == "partial"
+    event = events[-1]
+    assert event["inkcre.mail.mode"] == "text"
+    assert event["inkcre.mail.candidate_count"] == 2
+    assert event["inkcre.mail.checked_count"] == event["inkcre.mail.limit"] == 1
+    assert "inkcre.mail.fallback" not in event
+    assert "inkcre.mail.headers_ms" not in event

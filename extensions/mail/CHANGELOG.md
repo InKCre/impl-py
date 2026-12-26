@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.3 - 2026-12-26
+
+### Fixed
+
+- 实时搜索记录脱敏的阶段耗时、搜索范围和候选计数，帮助判断慢查询和部分覆盖的原因。 (#search-diagnostics)
+
+
 ## 0.8.2 - 2026-12-25
 
 ### Fixed

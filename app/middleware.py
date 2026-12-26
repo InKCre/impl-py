@@ -10,6 +10,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from inkcre_core.auth import decode_peer_jwt, create_peer_jwt as sign_peer_jwt
+from app.mcp_transport import MCPTransportObservation
 from app.settings import settings
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.libs.obsrv.runtime import current_observability
@@ -77,9 +78,11 @@ _DAV_METHODS = {"PROPFIND", "REPORT", "PROPPATCH", "MKCALENDAR", "MKCOL", "MOVE"
 
 
 @contextmanager
-def _http_operation(scope: Scope, attributes: dict[str, str | int]) -> Generator[Operation]:
+def _http_operation(
+  scope: Scope, attributes: dict[str, str | int], receive: Receive
+) -> Generator[tuple[Operation, MCPTransportObservation | None]]:
   if not is_enabled() and current_observability() is None:
-    yield Operation()
+    yield Operation(), None
     return
   carrier = {
     key.decode("ascii"): value.decode("latin-1")
@@ -113,6 +116,11 @@ def _http_operation(scope: Scope, attributes: dict[str, str | int]) -> Generator
   }:
     group = "other"
   attributes["http.request.method"] = method
+  transport = None
+  if re.fullmatch(r"/sinks/[0-9]+/mcp/?", scope["path"]):
+    # Only export a route template, never the raw sink ID or a download token.
+    attributes["http.route"] = "/sinks/{sink_id}/mcp"
+    transport = MCPTransportObservation(scope, attributes, receive)
   with (
     database_traffic_scope("http", f"{group}.{database_method}"),
     operation(
@@ -122,11 +130,11 @@ def _http_operation(scope: Scope, attributes: dict[str, str | int]) -> Generator
       kind=SpanKind.SERVER,
     ) as observation,
   ):
-    yield observation
+    yield observation, transport
 
 
 class LoggingMiddleware:
-  """Observe the ASGI call without buffering or driving the response stream."""
+  """Forward ASGI frames immediately and observe the whole request lifetime."""
 
   def __init__(self, app: ASGIApp) -> None:
     self.app = app
@@ -137,10 +145,6 @@ class LoggingMiddleware:
       return await self.app(scope, receive, send)
 
     attributes: dict[str, str | int] = {}
-    # Mounted MCP paths include a deployment-specific sink ID.
-    is_mcp = re.fullmatch(r"/sinks/[0-9]+/mcp/?", scope["path"]) is not None
-    if is_mcp:
-      attributes["http.route"] = "/sinks/{sink_id}/mcp"
     method, path = scope["method"], scope["path"]
     started = time.monotonic()
     status: int = 0
@@ -151,28 +155,25 @@ class LoggingMiddleware:
         status = message["status"]
         MutableHeaders(scope=message)["X-trace-ID"] = trace_id
         attributes["http.response.status_code"] = status
-        if is_mcp and status >= 400:
-          attributes["inkcre.mcp.stage"] = (
-            "authentication" if status in (401, 403) else "transport"
-          )
-          observation.outcome = "error"
-        elif status >= 500:
+        if status >= 500:
           observation.outcome = "error"
         route = getattr(scope.get("route"), "path", None)
-        if not is_mcp and isinstance(route, str):
+        if transport is None and isinstance(route, str):
           observation.set_attribute("http.route", route)
+      if transport is not None:
+        record_safely(transport.observe, message, observation)
       await send(message)
 
     with (
       http_request_scope() as trace_id,
-      _http_operation(scope, attributes) as observation,
+      _http_operation(scope, attributes, receive) as (observation, transport),
     ):
       scope.setdefault("state", {})["trace_id"] = trace_id
       try:
         self.logger.debug(
           "Request started: %s %s", method, path, extra={"method": method, "path": path}
         )
-        await self.app(scope, receive, traced_send)
+        await self.app(scope, transport.receive if transport else receive, traced_send)
       except Exception as error:
         message = record_safely(str, error)
         self.logger.error(

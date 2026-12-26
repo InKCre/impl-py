@@ -4,6 +4,23 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.33.0 - 2026-12-26
+
+### Added
+
+- 检索程序的 `Query.expand()` 现可逐跳选择出边、入边或双向，默认仍沿出边查找。请在新建会话中使用 `direction` 参数。 (#graph-expansion)
+- 新建检索会话可用 `Hit.paths()` 从单个 Block 精确匹配指定的关系序列，每个终点返回一条完整路径和匹配路线总数。超出本轮边预算时返回错误。 (#graph-paths)
+
+### Changed
+
+- 图扩展、传导和逐点读边复用参数化查询，减少批量读取邻居时构造 SQL 的开销。保留每个节点的访问顺序和原有的边预算。 (#graph-frontier)
+
+### Fixed
+
+- 修复大量平行关系遮住较早路径造成的漏报。连通分组和替代历史按层批量读取关系，在刚好读完预算内的全部关系时也能正确报告完整结果。 (#graph-navigation)
+- MCP 连接异常现在按调用来源、传输和协议错误分类，可区分隧道探测与工具调用，并关联邮件搜索的阶段耗时。 (#mcp-transport)
+
+
 ## 0.32.1 - 2026-12-25
 
 ### Fixed

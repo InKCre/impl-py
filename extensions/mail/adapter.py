@@ -20,6 +20,7 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginEr
 from imapclient.imapclient import SocketTimeout
 
 from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
+from inkcre_core.libs.obsrv.telemetry import operation
 from libs.obsrv.main import get_logger
 
 from .live_search import LiteralSearchAbort, LiveSearchSession, search_probe
@@ -499,7 +500,8 @@ class IMAPAdapter:
   ) -> SourceSearchPage:
     session = LiveSearchSession(self.parameters)
     try:
-      return await self._search_mailbox(session, mailbox, query, limit, exclusions)
+      with operation("mail.search", attributes=session.metrics):
+        return await self._search_mailbox(session, mailbox, query, limit, exclusions)
     except Exception as error:
       if isinstance(error, SourceSearchError):
         LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
@@ -529,11 +531,11 @@ class IMAPAdapter:
   async def _open_search_mailbox(
     self, session: LiveSearchSession, mailbox: str, exclusions: MailboxExclusionPolicy
   ) -> tuple[IMAPClient, str, int]:
-    client = await session.run(session.connect)
+    client = await session.run("connect", session.connect)
     if self.parameters.security == "starttls":
-      await session.run(client.starttls)
-    await session.run(lambda: session.login(client))
-    folders = await session.run(client.list_folders)
+      await session.run("connect", client.starttls)
+    await session.run("login", lambda: session.login(client))
+    folders = await session.run("folders", client.list_folders)
     match = next(_visible_mailboxes(folders, exclusions, mailbox), None)
     if match is None:
       raise SourceSearchError(
@@ -541,7 +543,9 @@ class IMAPAdapter:
       )
     name, _attributes = match
     try:
-      selected = await session.run(lambda: client.select_folder(name, readonly=True))
+      selected = await session.run(
+        "select", lambda: client.select_folder(name, readonly=True)
+      )
     except IMAPClientError as error:
       if "[NONEXISTENT]" not in str(error).upper():
         raise
@@ -563,12 +567,18 @@ class IMAPAdapter:
     )
 
     try:
-      candidates = await session.run(lambda: session.search(client, "TEXT", query))
-      if candidates and await session.run(
-        lambda: session.search(client, "TEXT", search_probe(query))
-      ):
-        candidates = None
+      candidates = await session.run("text", lambda: session.search(client, "TEXT", query))
+      session.metrics["inkcre.mail.text_count"] = len(candidates)
+      if candidates:
+        probe = await session.run(
+          "probe", lambda: session.search(client, "TEXT", search_probe(query))
+        )
+        session.metrics["inkcre.mail.probe_count"] = len(probe)
+        if probe:
+          session.metrics["inkcre.mail.fallback"] = "probe_matched"
+          candidates = None
     except LiteralSearchAbort as error:
+      session.metrics["inkcre.mail.fallback"] = "literal_abort"
       LOGGER.info("IMAP TEXT literal failed: %s", type(error).__qualname__)
       session.close()
       client, name, uid_validity = await self._open_search_mailbox(
@@ -578,6 +588,7 @@ class IMAPAdapter:
     except IMAPClientAbortError:
       raise
     except IMAPClientError as error:
+      session.metrics["inkcre.mail.fallback"] = "text_rejected"
       LOGGER.info("IMAP TEXT search unavailable: %s", type(error).__qualname__)
       candidates = None
 
@@ -587,7 +598,9 @@ class IMAPAdapter:
       last_error = None
       for field, label in (("SUBJECT", "subject"), ("FROM", "sender")):
         try:
-          candidates.update(await session.run(lambda: session.search(client, field, query)))
+          candidates.update(
+            await session.run("headers", lambda: session.search(client, field, query))
+          )
         except IMAPClientAbortError:
           raise
         except IMAPClientError as error:
@@ -598,6 +611,10 @@ class IMAPAdapter:
       if not fields and last_error is not None:
         raise last_error
 
+    session.metrics["inkcre.mail.mode"] = "_".join(label for _, label in fields) or "text"
+    session.metrics["inkcre.mail.candidate_count"] = len(candidates)
+    session.metrics["inkcre.mail.limit"] = limit
+    checked = 0
     batch_size = 20
     budget = 3 * batch_size if fields else limit
     hits = []
@@ -606,12 +623,14 @@ class IMAPAdapter:
     needle = query.casefold()
     for batch in batched(nlargest(budget, candidates), batch_size):
       rows = await session.run(
-        lambda: client.fetch(batch, [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"])
+        "fetch",
+        lambda: client.fetch(batch, [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"]),
       )
       for uid in batch:
         row = rows.get(uid)
         if row is None:
           continue
+        checked += 1
         raw = row.get(f"BODY[{headers}]<0>".encode(), b"")
         message = email.message_from_bytes(raw or b"", policy=email.policy.default)
         subject = str(message.get("Subject") or "")
@@ -637,6 +656,8 @@ class IMAPAdapter:
           break
       if len(hits) == limit:
         break
+    session.metrics["inkcre.mail.checked_count"] = checked
+    session.metrics["inkcre.mail.hit_count"] = len(hits)
     labels = " and ".join(label for _, label in fields)
     suffix = f" ({labels} only)" if fields else ""
     return SourceSearchPage(

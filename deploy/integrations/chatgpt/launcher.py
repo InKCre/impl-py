@@ -143,6 +143,8 @@ def main():
     "--mcp.server-url=" + local + f"/sinks/{sink_id}/mcp",
     "--mcp.extra-headers=Authorization: env:INKCRE_MCP_AUTHORIZATION",
     "--mcp.discovery-extra-headers=Authorization: env:INKCRE_MCP_AUTHORIZATION",
+    "--mcp.extra-headers=X-InKCre-MCP-Client: tunnel",
+    "--mcp.discovery-extra-headers=X-InKCre-MCP-Client: tunnel_discovery",
     "--health.listen-addr=127.0.0.1:0",
     "--health.url-file=" + str(health_file),
   ]

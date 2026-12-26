@@ -8,6 +8,8 @@ import imaplib
 import logging
 import re
 import socket
+import time
+from typing import Literal
 from secrets import choice
 from string import ascii_letters, digits
 
@@ -54,14 +56,21 @@ def _quoted(value: str) -> bytes:
   return b'"' + value.encode().replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
 
 
+type SearchPhase = Literal[
+  "connect", "login", "folders", "select", "text", "probe", "headers", "fetch"
+]
+
+
 class LiveSearchSession:
   def __init__(self, parameters: IMAPParameters):
     self.parameters = parameters
+    self.metrics: dict[str, str | int] = {}
     self.client: IMAPClient | None = None
     self._pending: asyncio.Task | None = None
     self._utf8_literal = False
 
-  async def run[T](self, operation: Callable[[], T]) -> T:
+  async def run[T](self, phase: SearchPhase, operation: Callable[[], T]) -> T:
+    started = time.perf_counter()
     token = _PRIVATE_IMAP_OPERATION.set(True)
     try:
       pending = self._pending = asyncio.create_task(asyncio.to_thread(operation))
@@ -69,6 +78,11 @@ class LiveSearchSession:
         return await asyncio.shield(pending)
     finally:
       _PRIVATE_IMAP_OPERATION.reset(token)
+      # Retries, both header searches and multiple FETCH batches add up.
+      key = f"inkcre.mail.{phase}_ms"
+      self.metrics[key] = int(self.metrics.get(key, 0)) + round(
+        (time.perf_counter() - started) * 1000
+      )
 
   def connect(self) -> IMAPClient:
     client = IMAPClient(
