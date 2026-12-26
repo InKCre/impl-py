@@ -4,7 +4,7 @@ import fastapi
 import pydantic
 
 from inkcre_core.configuration import declared_models
-from inkcre_core.schemas.sink import SinkModel, SinkTypeID
+from inkcre_core.schemas.sink import SinkID, SinkModel, SinkTypeID
 
 
 ConfigT = typing.TypeVar("ConfigT", bound=pydantic.BaseModel)
@@ -38,7 +38,7 @@ class SinkBase(typing.Generic[ConfigT]):
   def __init__(self, model: SinkModel) -> None:
     if model.id is None:
       raise ValueError("Sink must be persisted before it can run")
-    self.model = model
+    self.id: typing.Final[SinkID] = model.id
     self.config = typing.cast(ConfigT, self.__configcls__.model_validate(model.config))
 
   async def on_start(self, app: fastapi.FastAPI) -> None:

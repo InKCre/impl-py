@@ -138,18 +138,18 @@ class SinkManager:
   async def enable(cls, sink_id: SinkID, peer: PeerRef) -> SinkModel:
     async with cls._lock(sink_id):
       sink = await cls._set_peer_enabled(sink_id, peer, True)
-      await cls._start(sink_id, sink)
+      await cls._start(sink)
       return sink
 
   @classmethod
-  async def _start(cls, sink_id: SinkID, sink: SinkModel) -> None:
-    if sink_id in cls._running:
+  async def _start(cls, sink: SinkModel) -> None:
+    if sink.id in cls._running:
       return
     if cls._app is None:
       raise SinkStateConflictError("Sink runtime has not started")
     instance = cls._require_type(sink.type)(sink)
     await instance.on_start(cls._app)
-    cls._running[sink_id] = instance
+    cls._running[instance.id] = instance
 
   @classmethod
   async def disable(cls, sink_id: SinkID, peer: PeerRef) -> SinkModel:
@@ -169,7 +169,7 @@ class SinkManager:
         async with cls._lock(sink.id):
           current = await cls.get(sink.id)
           if peer in current.enabled:
-            await cls._start(sink.id, current)
+            await cls._start(current)
       except Exception:
         logger.exception("Sink failed to start", extra={"sink": sink.id, "type": sink.type})
 

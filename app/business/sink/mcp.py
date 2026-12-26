@@ -570,7 +570,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     self._register_tools(server)
     self._register_extension_tools(server)
     self._register_resources(server)
-    server.sink_id = typing.cast(int, self.model.id)
+    server.sink_id = self.id
     return server
 
   async def on_start(self, app: fastapi.FastAPI) -> None:
@@ -581,7 +581,6 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       stateless_http=True,
       transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    sink_id = typing.cast(int, self.model.id)
     session_ready = asyncio.get_running_loop().create_future()
     session_stop = asyncio.Event()
 
@@ -596,7 +595,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         raise
 
     session_task = asyncio.create_task(
-      run_session_manager(), name=f"mcp-sink-{sink_id}-sessions"
+      run_session_manager(), name=f"mcp-sink-{self.id}-sessions"
     )
     try:
       await session_ready
@@ -605,9 +604,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       await asyncio.gather(session_task, return_exceptions=True)
       raise
     mount = Mount(
-      f"/sinks/{sink_id}",
+      f"/sinks/{self.id}",
       app=_BearerPAT(child, lambda: self.config.pat),
-      name=f"sink-{sink_id}-mcp",
+      name=f"sink-{self.id}-mcp",
     )
     app.router.routes.append(mount)
     app.openapi_schema = None

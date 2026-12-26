@@ -29,6 +29,12 @@
 
 相对 `9dbef510`，运行代码净减 8 行，分支净增 5 个，测试净增 53 行。新增分支用于寻找匹配的基类、兼容旧声明和拒绝缺失模型的 Source。`pdm run check` 离线 959 项通过、5 项跳过，独立 PostgreSQL 17 上 330 项通过、2 项跳过。没有数据库结构变化。
 
+## 运行中的 Sink 保留哪些数据 · 2026-12-26
+
+[D-391](../knowledge-lifecycle-capabilities/decisions/D391-D400.md) 要求运行实例绑定一个已持久化的 Sink，接收经过校验的配置更新。两个内置 Sink 对启动记录的全部读取仅有三处 `model.id`，但实例会同时保留启动配置和更新后的配置。用临时 PAT 更新后释放调用方引用，通过弱引用确认旧实现仍持有含旧 PAT 的行对象，新实现已释放它。这个实验只检查对象的生命周期，不能证明旧凭据曾被用于鉴权或内存已被擦除。
+
+构造时仍接收 `SinkModel`，检查持久化 ID 后只保存 `self.id` 和 `self.config`。启动、恢复和注册不再另传 ID。外部自行编写的 Sink 子类如读取过 `self.model`，要改用实例 ID 和当前配置。保留热更新方法、启停及 [恢复时的意图复核](../../tests/test_sink_config.py)。运行代码净减 1 行，删除三处 ID 类型转换。
+
 ## 首轮整合记录
 
 **2026-12-15，统一由 `feat/simplify-impl-py` 提交审查。** 从 `d6aa9ee` 开始，依次为全仓简化 `5977353`、扩展设计 `719c9c5`、宿主实现 `302322e`、Job `13343cb`、数据访问 `c7a63cd`、MCP Sink `46aacad`、Resolver `640a87d`、Agent 和读取 `e3fc078`、数据库 `789fe9c`、CLI `57c4bfc`、Mail `3571026` 和 Memos `dacb474`。在 `fd83cca` 合入主线 `a6390ca` 的维护规则与合同测试，保留 Job 合同说明。随后在 `c61b1d2` 的共同基线上完成 Memos 批读 `efcaa5f`，再加入数据库分页 `6acf288` 和局部表达式索引 `3744af2`。已在 `4b5687b` 合入 [#304](https://github.com/InKCre/impl-py/pull/304) 的 `edc5d59`，随后简化词法投影 `ceb66b3` 和 Memos `535b97b`。

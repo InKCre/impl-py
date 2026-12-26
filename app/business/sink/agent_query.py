@@ -84,7 +84,7 @@ class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE
     self._routes: tuple[BaseRoute, ...] = ()
 
   async def on_start(self, app: fastapi.FastAPI) -> None:
-    sink_id = typing.cast(int, self.model.id)
+    sink_id = self.id
     router = fastapi.APIRouter(dependencies=[fastapi.Depends(require_peer_jwt)])
 
     @router.post(

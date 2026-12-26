@@ -20,7 +20,7 @@ def test_sink_config_updates_one_snapshot_and_only_publishes_valid_changes(
     sink = await SinkManager.create("core.mcp.v1", config={"pat": "initial"})
     assert sink.id is not None
     running = MCPSink(sink)
-    SinkManager._running[sink.id] = running
+    SinkManager._running[running.id] = running
     try:
       sql_reads.clear()
       changed = await SinkManager.update_config(sink.id, {"pat": "new"})
@@ -28,6 +28,7 @@ def test_sink_config_updates_one_snapshot_and_only_publishes_valid_changes(
       assert changed.config == {"pat": "new", "extensions": {}}
       with pytest.raises(pydantic.ValidationError):
         await SinkManager.update_config(sink.id, {"pat": ""})
+      assert running.id == sink.id
       assert running.config.pat == "new"
       assert (await SinkManager.get(sink.id)).config == changed.config
     finally:
@@ -57,7 +58,8 @@ def test_sink_restore_cannot_reenable_a_sink_disabled_after_discovery(
       monkeypatch.setattr(SinkManager, "list", AsyncMock(return_value=(old,)))
       await SinkManager.shutdown()
       await SinkManager.startup(app, peer)
-      assert SinkManager.get_running(sink.id) is not None
+      running = SinkManager.get_running(sink.id)
+      assert running is not None and running.id == sink.id
       await SinkManager.disable(sink.id, peer)
       await SinkManager.startup(app, peer)
       assert SinkManager.get_running(sink.id) is None
