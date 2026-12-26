@@ -69,7 +69,7 @@ class Node:
   links: list[RelationModel] = field(default_factory=list)
 
   def targets(self, label: str) -> list[int]:
-    return [link.to_ for link in self.links if link.content == edge(label)]
+    return [link.to_block_id for link in self.links if link.content == edge(label)]
 
   def posting(self, *, dimensions: bool) -> Data:
     prefix = edge("dimension:")
@@ -77,7 +77,7 @@ class Node:
       **view(self.block),
       "account_id": self.targets("account")[0],
       "dimensions": {
-        link.content.removeprefix(prefix): link.to_
+        link.content.removeprefix(prefix): link.to_block_id
         for link in self.links
         if link.content.startswith(prefix)
       }
@@ -171,7 +171,7 @@ class Graph:
   async def links(self, links: Sequence[tuple[int, int, str]]) -> None:
     for batch in batches(links):
       await self.uow.relations.create_many(
-        RelationCreateForm(from_=origin, to_=target, content=edge(label))
+        RelationCreateForm(from_block_id=origin, to_block_id=target, content=edge(label))
         for origin, target, label in batch
       )
 

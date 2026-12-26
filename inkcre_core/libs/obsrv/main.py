@@ -1,17 +1,30 @@
 import logging
 import sys
+from typing import Any
 from .setting import ObsrvSetting
 
-__all__ = ["get_logger"]
+__all__ = ["DiagnosticLogger", "get_logger"]
 
 LOGGER = logging.getLogger("inkcre")
+
+
+class DiagnosticLogger(logging.LoggerAdapter[logging.Logger]):
+  """Keep a broken formatter, filter or handler out of application control flow."""
+
+  def __init__(self, name: str = "inkcre") -> None:
+    super().__init__(logging.getLogger(name))
+
+  def log(self, level: int, msg: object, *args: object, **kwargs: Any) -> None:
+    from .telemetry import record_safely
+
+    # Account for the adapter and record_safely when attributing the log.
+    kwargs["stacklevel"] = kwargs.get("stacklevel", 1) + 2
+    record_safely(self.logger.log, level, msg, *args, **kwargs)
 
 
 def setup_obsrv(config: ObsrvSetting) -> logging.Logger:
   """Setup observability components."""
 
-  global LOGGER
-  LOGGER = logging.getLogger("inkcre")
   LOGGER.setLevel(logging.DEBUG)
 
   LOGGER.handlers.clear()
@@ -28,7 +41,7 @@ def setup_obsrv(config: ObsrvSetting) -> logging.Logger:
 
   LOGGER.addHandler(ObservationLogHandler(level=config.logging_backend_level))
   if config.logging_backend == "logtail":
-    LOGGER.warning(
+    DiagnosticLogger().warning(
       "Legacy Logtail writer settings no longer select storage; configure "
       "inkcre.observability.backend and a supported read/write backend"
     )
@@ -37,10 +50,4 @@ def setup_obsrv(config: ObsrvSetting) -> logging.Logger:
 
 
 def get_logger() -> logging.Logger:
-  """Get the application logger instance.
-
-  Returns:
-      Logger instance for the application
-  """
-  global LOGGER
   return LOGGER

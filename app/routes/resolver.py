@@ -34,11 +34,10 @@ def list_resolvers(
 
 
 def _methods(resolver_id: str, limit: int | None, cursor: str | None) -> dict:
-  if resolver_id not in ResolverManager.RESOLVER_CLS:
+  table = ResolverManager.method_table(resolver_id)
+  if table is None:
     raise fastapi.HTTPException(404, f"Resolver {resolver_id!r} not registered")
-  methods, after = name_page(
-    ResolverManager.get_method_contracts(resolver_id), limit, cursor, lambda item: item.name
-  )
+  methods, after = name_page(table.values(), limit, cursor, lambda item: item.name)
   return {
     "resolver": resolver_id,
     "methods": [item.describe() for item in methods],
@@ -61,7 +60,7 @@ async def block_resolver_methods(
   limit: int | None = fastapi.Query(None, gt=0),
   cursor: str | None = None,
 ) -> dict:
-  block = await BlockService.get(block_id)
+  block = (await BlockService.metadata((block_id,))).get(block_id)
   if block is None:
     raise fastapi.HTTPException(404, f"Block {block_id} not found")
   return _methods(block.resolver, limit, cursor)

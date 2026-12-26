@@ -24,34 +24,31 @@ def live_keys(dump: bytes) -> set[str]:
   return {key.decode("ascii") for key in PROJECTION_KEYS.findall(dump)}
 
 
-def test_idle_dump_lists_exactly_the_reachable_handles(async_runner):
+async def test_idle_dump_lists_exactly_the_reachable_handles():
   assert MONTY_VERSION == "1.7.0", "re-verify this contract before upgrading Monty"
 
-  async def run():
-    handles: dict[str, Any] = {
-      name: PROJECTION_HANDLE + key.encode("ascii") for name, key in KEYS.items()
-    }
-    async with AsyncMonty(max_processes=1) as pool:
-      async with pool.checkout(script_name="contract.py", limits=LIMITS) as session:
-        await session.feed_run(
-          "def keep(value):\n  return lambda: value\n"
-          "held = keep(a)\n"
-          "box = {'nested': [(b, 1)]}\n"
-          "cycle = [c]\n"
-          "cycle.append(cycle)\n"
-          "a = b = c = None\n",
-          inputs=handles,
-        )
-        first = await session.dump()
-        assert live_keys(first) == set(KEYS.values())
+  handles: dict[str, Any] = {
+    name: PROJECTION_HANDLE + key.encode("ascii") for name, key in KEYS.items()
+  }
+  async with AsyncMonty(max_processes=1) as pool:
+    async with pool.checkout(script_name="contract.py", limits=LIMITS) as session:
+      await session.feed_run(
+        "def keep(value):\n  return lambda: value\n"
+        "held = keep(a)\n"
+        "box = {'nested': [(b, 1)]}\n"
+        "cycle = [c]\n"
+        "cycle.append(cycle)\n"
+        "a = b = c = None\n",
+        inputs=handles,
+      )
+      first = await session.dump()
+      assert live_keys(first) == set(KEYS.values())
 
-      # A restored session keeps the same reachable handles.
-      async with pool.checkout(script_name="contract.py", limits=LIMITS) as session:
-        await session.load_session(first)
-        assert live_keys(await session.dump()) == set(KEYS.values())
-        await session.feed_run("held = None\ncycle = None\n")
-        assert live_keys(await session.dump()) == {KEYS["b"]}
-        await session.feed_run("box = None\n")
-        assert live_keys(await session.dump()) == set()
-
-  async_runner.run(run())
+    # A restored session keeps the same reachable handles.
+    async with pool.checkout(script_name="contract.py", limits=LIMITS) as session:
+      await session.load_session(first)
+      assert live_keys(await session.dump()) == set(KEYS.values())
+      await session.feed_run("held = None\ncycle = None\n")
+      assert live_keys(await session.dump()) == {KEYS["b"]}
+      await session.feed_run("box = None\n")
+      assert live_keys(await session.dump()) == set()

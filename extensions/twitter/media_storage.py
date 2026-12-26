@@ -9,7 +9,7 @@ import fastapi
 import pydantic
 from sqlalchemy.exc import NoResultFound
 
-from app.business.peer import PeerHTTPInbound
+from app.business.peer.routes import peer_capability
 from app.middleware import require_peer_jwt
 from inkcre_core.business.info_base.resolver.inspection import detect_media_type
 from inkcre_core.business.info_base.storage import (
@@ -29,9 +29,6 @@ from .model import TwitterMedia
 from .reconcile import MEDIA_RESOLVER, _block_id
 
 
-MEDIA_MATERIALIZE_INBOUND = PeerHTTPInbound(
-  "extensions.twitter.media.materialize.v1", "POST", "/twitter/media/materialize"
-)
 _CONTENT_RELATION = "content"
 _IMAGE_RESOLVER = "core.image.v1"
 _VIDEO_RESOLVER = "core.video.v1"
@@ -140,16 +137,15 @@ async def _read_media(
 async def _existing_content(
   uow: GraphUnitOfWork, block_id: int, resolver: str
 ) -> MaterializeMediaResult | None:
-  for relation in await uow.relations.get(
-    block_id, include_in=False, include_out=True, content=_CONTENT_RELATION
+  for relation, child in await uow.relations.get_outgoing_blocks(
+    (block_id,), _CONTENT_RELATION
   ):
-    child = await uow.blocks.get(relation.to_)
-    if child is None or child.resolver != resolver or child.storage is None:
+    if child.resolver != resolver or child.storage is None:
       continue
     storage = await uow.storage.get(child.storage)
     if storage.type != "http":
       return MaterializeMediaResult(
-        content_block_id=relation.to_, storage_id=child.storage, status="existing"
+        content_block_id=relation.to_block_id, storage_id=child.storage, status="existing"
       )
   return None
 
@@ -197,6 +193,7 @@ async def save_captured_media(
 
 def register_media_route(router: fastapi.APIRouter) -> None:
   @router.post("/media/materialize")
+  @peer_capability("extensions.twitter.media.materialize.v1")
   async def materialize_media(
     body: MaterializeMediaRequest,
     claims: Annotated[dict, fastapi.Depends(require_peer_jwt)],

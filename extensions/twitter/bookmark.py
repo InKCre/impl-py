@@ -1,6 +1,5 @@
 import pydantic
 import sqlmodel
-import typing
 from inkcre_core.business.source import SourceBase
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.job import JobModel
@@ -61,16 +60,13 @@ def _selected_batch(batch: TwitterBatch, primary_ids: tuple[str, ...]) -> Twitte
 
 
 class Source(
-  SourceBase[SourceConfig],
-  config_cls=SourceConfig,
-  collect_config_cls=CollectConfig,
-  backfill_config_cls=BackfillConfig,
+  SourceBase[SourceConfig, CollectConfig, BackfillConfig],
 ):
   """Twitter Bookmark as Source"""
 
   API_BASE_URL = "https://api.x.com/2"
 
-  async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
+  async def collect(self, job: JobModel, config: CollectConfig) -> None:
     """Collect all new bookmarks and its notes.
 
     What is new bookmarks?
@@ -83,9 +79,8 @@ class Source(
 
     Docs https://docs.x.com/x-api/bookmarks/get-bookmarks
     """
-    collect_config = typing.cast(CollectConfig, config)
-    full = collect_config.full
-    result_limit = collect_config.result_limit
+    full = config.full
+    result_limit = config.result_limit
 
     page = job.state.get("page") if job.state else None
 
@@ -121,20 +116,19 @@ class Source(
       job.state = job.state or {}
       job.state["page"] = bookmarks_res.next_page
 
-  async def backfill(self, job: JobModel, config: pydantic.BaseModel) -> None:
+  async def backfill(self, job: JobModel, config: BackfillConfig) -> None:
     """Fetch a bounded range without advancing the ordinary collection marker."""
-    backfill = typing.cast(BackfillConfig, config)
     api_client = await TwitterAPI.new()
     page = None
     scanned = saved = pages = 0
-    end = backfill.skip + backfill.limit
+    end = config.skip + config.limit
     cursors: set[str] = set()
     seen: set[str] = set()
     job.state = {"scanned": 0, "saved": 0, "pages": 0, "exhausted": False}
 
     while scanned < end:
       response = await api_client.get_bookmarks(
-        page=page, max_results=min(backfill.page_size, end - scanned)
+        page=page, max_results=min(config.page_size, end - scanned)
       )
       ids = response.primary_post_ids
       if seen.intersection(ids) or len(set(ids)) != len(ids):
@@ -143,7 +137,7 @@ class Source(
         raise ValueError("X returned a repeated bookmark pagination token")
       if not ids and response.next_page:
         raise ValueError("X returned an empty bookmark page with a continuation token")
-      selected = ids[max(0, backfill.skip - scanned) : end - scanned]
+      selected = ids[max(0, config.skip - scanned) : end - scanned]
       if selected:
         actor_id = response.bookmark_user_id
         if actor_id is None:

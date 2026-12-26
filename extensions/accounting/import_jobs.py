@@ -30,7 +30,6 @@ class GnuCashImport(
   JobHandler[ImportParameters],
   job_type="inkcre.accounting.gnucash-import.v1",
   description="Inspect or atomically apply a GnuCash XML v2 import",
-  parameters_model=ImportParameters,
   default_timeout_seconds=1200,
 ):
   @classmethod

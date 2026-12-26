@@ -6,14 +6,8 @@ from app.business.extension.main import ExtensionBase
 class RssExtensionConfig(sqlmodel.SQLModel):
   """Configuration for RSS extension."""
 
-  ...
 
-
-class Extension(
-  ExtensionBase[RssExtensionConfig],
-  ext_id="rss",
-  config_cls=RssExtensionConfig,
-):
+class Extension(ExtensionBase[RssExtensionConfig], ext_id="rss"):
   """RSS/Atom Feed Extension.
 
   This extension provides two source types:

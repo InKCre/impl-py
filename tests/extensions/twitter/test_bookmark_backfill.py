@@ -1,6 +1,5 @@
 """Bounded backfill traverses provider cursors without changing the ordinary marker."""
 
-import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -48,7 +47,7 @@ def capture(monkeypatch):
   return api, saved, source, repository
 
 
-def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
+async def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
   api, saved, source, repository = capture
   api.get_bookmarks.side_effect = [
     page(range(1, 6), "a"),
@@ -56,8 +55,8 @@ def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
     page(range(11, 13), "c"),
   ]
   job = JobModel(type="source.backfill", timeout_seconds=60)
-  asyncio.run(
-    bookmark.Source(3).backfill(job, bookmark.BackfillConfig(skip=7, limit=5, page_size=5))
+  await bookmark.Source(3).backfill(
+    job, bookmark.BackfillConfig(skip=7, limit=5, page_size=5)
   )
   assert saved == ["8", "9", "10", "11", "12"]
   assert api.get_bookmarks.call_args_list[-1].kwargs == {"page": "b", "max_results": 2}
@@ -73,11 +72,11 @@ def test_backfill_range_crosses_pages_and_stops_at_limit(capture):
   }
 
 
-def test_backfill_reports_exhaustion_before_requested_range(capture):
+async def test_backfill_reports_exhaustion_before_requested_range(capture):
   api, saved, _, _ = capture
   api.get_bookmarks.return_value = page([1, 2])
   job = JobModel(type="source.backfill", timeout_seconds=60)
-  asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(skip=200)))
+  await bookmark.Source(3).backfill(job, bookmark.BackfillConfig(skip=200))
   assert saved == []
   assert job.state["scanned"] == 2
   assert job.state["saved"] == 0
@@ -85,11 +84,11 @@ def test_backfill_reports_exhaustion_before_requested_range(capture):
   api.get_bookmarks.assert_awaited_once()
 
 
-def test_backfill_treats_empty_cursor_as_exhausted(capture):
+async def test_backfill_treats_empty_cursor_as_exhausted(capture):
   api, saved, _, _ = capture
   api.get_bookmarks.return_value = page([], "")
   job = JobModel(type="source.backfill", timeout_seconds=60)
-  asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
+  await bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5))
   assert saved == []
   assert job.state == {
     "scanned": 0,
@@ -101,7 +100,7 @@ def test_backfill_treats_empty_cursor_as_exhausted(capture):
   api.get_bookmarks.assert_awaited_once()
 
 
-def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch):
+async def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch):
   api, saved, source, repository = capture
   api.get_bookmarks.side_effect = [page([1, 2], "a"), page([3, 4], "b")]
   persist = bookmark.persist_bookmarks
@@ -114,7 +113,7 @@ def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch
   monkeypatch.setattr(bookmark, "persist_bookmarks", fail_second_page)
   job = JobModel(type="source.backfill", timeout_seconds=60)
   with pytest.raises(RuntimeError, match="storage unavailable"):
-    asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
+    await bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5))
   assert saved == ["1", "2"]
   assert job.state["saved"] == 2
   assert job.state["next_page"] == "a"
@@ -130,11 +129,11 @@ def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch
     (page([], "b"), "empty bookmark page"),
   ],
 )
-def test_backfill_stops_on_ambiguous_provider_continuation(capture, second, error):
+async def test_backfill_stops_on_ambiguous_provider_continuation(capture, second, error):
   api, saved, _, _ = capture
   api.get_bookmarks.side_effect = [page([1, 2], "a"), second]
   job = JobModel(type="source.backfill", timeout_seconds=60)
   with pytest.raises(ValueError, match=error):
-    asyncio.run(bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5)))
+    await bookmark.Source(3).backfill(job, bookmark.BackfillConfig(limit=5))
   assert saved == ["1", "2"]
   assert job.state["saved"] == 2

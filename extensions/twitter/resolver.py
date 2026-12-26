@@ -16,50 +16,47 @@ from .reconcile import MEDIA_RESOLVER, POST_RESOLVER, REFERENCE_SCHEMA, USER_RES
 
 
 class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"):
-  """Tweet Resolver."""
+  async def _tweet(self, refresh: bool) -> Tweet:
+    return Tweet.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   async def _get_solved_content(
     self,
     *,
     refresh: bool = False,
     materialize_missing: bool = True,
+    include_media: bool = True,
   ) -> Tweet:
-    tweet_dict = json.loads(await self.get_raw_content(refresh=refresh))
-    tweet = Tweet(**tweet_dict)
+    tweet = await self._tweet(refresh)
 
-    relations = await self.get_relations(include_in=False, refresh=refresh)
+    links = [
+      edge
+      for edge in await self.get_relations(include_in=False, refresh=refresh)
+      if edge.content == "entities:url"
+      or (include_media and edge.content.startswith("attachment:"))
+    ]
+    blocks = {
+      block.id: block
+      for block in await BlockService.get_many({edge.to_block_id for edge in links})
+    }
     tweet.attachments = []
     tweet.links = []
-    attachments = {
-      block.id: block
-      for block in await BlockService.get_many(
-        tuple(
-          relation.to_
-          for relation in relations
-          if relation.content.startswith("attachment:")
-          or relation.content == "entities:url"
-        )
+    for edge in links:
+      block = blocks.get(edge.to_block_id)
+      if block is None:
+        continue
+      solved = await ResolverManager.get(block).get_solved_content(
+        refresh=refresh, materialize_missing=materialize_missing
       )
-    }
-    for relation in relations:
-      if relation.content.startswith("attachment:") or relation.content == "entities:url":
-        block = attachments.get(relation.to_)
-        if block is not None:
-          attachment_resolver = ResolverManager.get(block)
-          solved = await attachment_resolver.get_solved_content(
-            refresh=refresh,
-            materialize_missing=materialize_missing,
-          )
-          if relation.content.startswith("attachment:"):
-            tweet.attachments.append(solved)
-          elif isinstance(solved, str):
-            tweet.links.append(solved)
-
+      if edge.content == "entities:url":
+        if isinstance(solved, str):
+          tweet.links.append(solved)
+      else:
+        tweet.attachments.append(solved)
     return tweet
 
   async def read_references(self) -> list[MaterialReference]:
     """Read persisted URL entities on earlier archived tweets."""
-    tweet = await self.get_solved_content(materialize_missing=False)
+    tweet = await self._get_solved_content(include_media=False, materialize_missing=False)
     return [MaterialReference(url=url) for url in tweet.links or () if url]
 
   async def get_text(
@@ -70,16 +67,10 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     materialize_missing: bool = True,
   ) -> str:
     """Return the text of the tweet."""
-    if context == "lexical":
-      return Tweet.model_validate_json(await self.get_raw_content(refresh=refresh)).text
-    solved = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
-    return solved.text
+    return (await self._tweet(refresh)).text
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    root = Tweet.model_validate_json(await self.get_raw_content(refresh=refresh))
+    root = await self._tweet(refresh)
     return format_label(
       "tweet",
       root.text or str(root.id),
@@ -162,7 +153,7 @@ class ArchivePostResolver(
           continue
         if reference != {"schema": REFERENCE_SCHEMA, "type": "author"}:
           continue
-        author = await BlockService.get(relation.to_)
+        author = await BlockService.get(relation.to_block_id)
         if author is not None and author.resolver == USER_RESOLVER:
           value = json.loads(author.content)
           if set(value) != {"id"}:

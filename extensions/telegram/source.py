@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import datetime
 import time
@@ -10,7 +11,7 @@ import telegram
 
 from app.business.info_base.services import BlockService
 from app.business.source import SourceBase, SourceManager
-from app.persistence.source.uow import source_uow
+from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
@@ -44,9 +45,10 @@ class UpdateContent:
   caption: BlockForm | None = None
 
 
-def _source_state(
-  source: SourceModel | None, setup: TelegramSourceConfig, bot_id: int
-) -> TelegramSourceState:
+async def _locked_state(
+  uow: SourceUnitOfWork, source_id: int, setup: TelegramSourceConfig, bot_id: int
+) -> tuple[SourceModel, TelegramSourceState]:
+  source = await uow.sources.get(source_id, lock=True)
   if source is None:
     raise ValueError("Telegram Source no longer exists")
   if TelegramSourceConfig.model_validate(source.config) != setup:
@@ -54,7 +56,7 @@ def _source_state(
   state = TelegramSourceState.model_validate(source.state or {})
   if state.bot_id is not None and state.bot_id != bot_id:
     raise ValueError("Telegram Source token resolves to a different bot")
-  return state
+  return source, state
 
 
 def _polling_cursor(state: TelegramSourceState, cutoff: int) -> int | None:
@@ -131,17 +133,14 @@ def _semantic_text(message: telegram.Message, *, caption: bool = False) -> Block
   return BlockForm(resolver="core.text.v1", content=value)
 
 
-class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
+class Source(SourceBase[TelegramSourceConfig]):
   """Collect useful content sent privately by one configured Telegram identity."""
 
   async def _pin_bot(self, setup: TelegramSourceConfig, bot_id: int) -> TelegramSourceState:
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id, lock=True)
-      if source is None:
-        raise ValueError("Telegram Source no longer exists")
-      state = _source_state(source, setup, bot_id)
+      source, state = await _locked_state(uow, self._id, setup, bot_id)
       if state.bot_id is None:
-        state = state.model_copy(update={"bot_id": bot_id})
+        state.bot_id = bot_id
         source.state = state.model_dump(mode="json", exclude_defaults=True)
         await uow.sources.save(source)
       return state
@@ -154,10 +153,7 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
     content: UpdateContent = UpdateContent(),
   ) -> PersistedUpdate:
     async with source_uow() as uow:
-      source = await uow.sources.get(self._id, lock=True)
-      if source is None:
-        raise ValueError("Telegram Source no longer exists")
-      state = _source_state(source, setup, bot_id)
+      source, state = await _locked_state(uow, self._id, setup, bot_id)
       now = int(time.time())
       cutoff = now - UPDATE_RECEIPT_LIFETIME
       polling = setup.mode == "polling"
@@ -245,7 +241,8 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
           reply_to_message_id=message.message_id,
         )
     except telegram.error.TelegramError as error:
-      LOGGER.warning("Telegram completion notification failed", exc_info=True)
+      with suppress(Exception):
+        LOGGER.warning("Telegram completion notification failed", exc_info=True)
       self._diagnostic(diagnostics, update_id, "acknowledgement", str(error))
 
   async def _ingest_update(
@@ -304,7 +301,8 @@ class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
           raise RuntimeError("persisted Telegram media message disappeared")
         await TelegramMessageResolver(block).materialize_content()
       except Exception as error:
-        LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
+        with suppress(Exception):
+          LOGGER.warning("Telegram attachment enrichment failed", exc_info=True)
         self._diagnostic(diagnostics, update_id, "materialization", str(error))
         await self._notify(bot, message, "partial", diagnostics, update_id)
         return "partial"

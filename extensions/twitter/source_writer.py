@@ -33,12 +33,12 @@ async def persist_bookmarks(
     for native_id in primary_post_ids
   }
   existing = {
-    (relation.from_, relation.to_, relation.content)
+    (relation.from_block_id, relation.to_block_id, relation.content)
     for relation in await graph.relations.get_outgoing_many(
       (actor_id,), to_ids={target for _, target, _ in desired}
     )
   }
   await graph.relations.create_many(
-    RelationCreateForm(from_=origin, to_=target, content=content)
+    RelationCreateForm(from_block_id=origin, to_block_id=target, content=content)
     for origin, target, content in sorted(desired - existing)
   )

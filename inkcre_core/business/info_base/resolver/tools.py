@@ -1,8 +1,9 @@
-from copy import deepcopy
 from functools import lru_cache
 import typing
 
 import pydantic
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 
 from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
@@ -54,54 +55,33 @@ class ResolverMetaToolInput(
   pass
 
 
-def _resolver_input_model() -> type[pydantic.BaseModel]:
-  common = ResolverManager.get_common_method_contracts()
-  names = {item.name for item in common}
-  methods = tuple(
-    method
-    for key in tuple(ResolverManager.RESOLVER_CLS)
-    for method in ResolverManager.get_method_contracts(key)
-    if method.name in names
-  )
-  return _bound_input(common, methods)
+def _resolver_input_model() -> type[ResolverMetaToolInput]:
+  return _bound_input(ResolverManager.get_common_method_variants())
 
 
 @lru_cache(maxsize=1)
 def _bound_input(
-  common: tuple[ResolverMethodContract, ...], methods: tuple[ResolverMethodContract, ...]
+  methods: tuple[ResolverMethodContract, ...],
 ) -> type[ResolverMetaToolInput]:
-  variants: list[type[pydantic.BaseModel]] = []
-  seen: set[tuple[str, tuple[tuple[str, str, str, str], ...]]] = set()
-  for contract in common + methods:
-    signature = (
-      contract.name,
-      tuple(
-        (name, repr(field.annotation), repr(field.default), repr(field.metadata))
-        for name, field in contract.input_model.model_fields.items()
+  common = ResolverManager.get_common_method_contracts()
+  variants = [
+    pydantic.create_model(
+      f"{contract.name}_Call_{index}",
+      __config__=pydantic.ConfigDict(extra="forbid"),
+      block_id=(int, ...),
+      method=(
+        typing.cast(typing.Any, typing.Literal)[contract.name],
+        pydantic.Field(description=contract.description),
+      ),
+      arguments=(
+        contract.input_model,
+        ...
+        if any(field.is_required() for field in contract.input_model.model_fields.values())
+        else pydantic.Field(default_factory=contract.input_model),
       ),
     )
-    if signature in seen:
-      continue
-    seen.add(signature)
-    variants.append(
-      pydantic.create_model(
-        f"{contract.name}_Call_{len(variants)}",
-        __config__=pydantic.ConfigDict(extra="forbid"),
-        block_id=(int, ...),
-        method=(
-          typing.cast(typing.Any, typing.Literal)[contract.name],
-          pydantic.Field(description=contract.description),
-        ),
-        arguments=(
-          contract.input_model,
-          ...
-          if any(
-            field.is_required() for field in contract.input_model.model_fields.values()
-          )
-          else pydantic.Field(default_factory=contract.input_model),
-        ),
-      )
-    )
+    for index, contract in enumerate(methods)
+  ]
 
   variants.append(
     pydantic.create_model(
@@ -110,7 +90,7 @@ def _bound_input(
       method=(
         str,
         pydantic.Field(
-          json_schema_extra={"not": {"enum": [contract.name for contract in common]}}
+          json_schema_extra={"not": {"enum": [method.name for method in common]}}
         ),
       ),
     )
@@ -131,19 +111,20 @@ def _bound_input(
     typing.Annotated[ResolverDescribeInput | invoke, pydantic.Field(discriminator="action")]
   ]
 
-  def schema(*args, **kwargs) -> dict[str, JSONValue]:
-    result = method_contract.model_json_schema(*args, **kwargs)
-    envelope = provider_envelope.model_json_schema(*args, **kwargs)
-    result.update(type="object", properties=envelope["properties"])
-    result.setdefault("$defs", {}).update(envelope.get("$defs", {}))
-    return result
-
-  default_schema = schema()
-
   class BoundResolverInput(ResolverMetaToolInput):
     @classmethod
-    def model_json_schema(cls, *args, **kwargs) -> dict[str, JSONValue]:
-      return schema(*args, **kwargs) if args or kwargs else deepcopy(default_schema)
+    def __get_pydantic_json_schema__(
+      cls, core_schema: CoreSchema, handler: pydantic.GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+      # One generator owns the references shared by the union and provider properties.
+      def schema(model: type[pydantic.BaseModel]) -> JsonSchemaValue:
+        return handler.resolve_ref_schema(handler(model.__pydantic_core_schema__))
+
+      return {
+        **schema(method_contract),
+        "type": "object",
+        "properties": schema(provider_envelope)["properties"],
+      }
 
   return BoundResolverInput
 
@@ -153,25 +134,22 @@ async def _invoke(
 ) -> dict[str, JSONValue]:
   if block is None:
     return {"error": "not_found"}
-  if block.resolver not in ResolverManager.RESOLVER_CLS:
+  methods = ResolverManager.method_table(block.resolver)
+  if methods is None:
     return {
       "error": "resolver_unavailable",
       "message": f"Resolver {block.resolver!r} is not registered.",
     }
-  contract = ResolverManager.get_method_contract(block.resolver, call.method)
+  contract = methods.get(call.method)
   if contract is None:
     return {
       "error": "method_unavailable",
       "message": "Method does not exist; use describe for available method contracts.",
-      "available_methods": [
-        item.name for item in ResolverManager.get_method_contracts(block.resolver)
-      ],
+      "available_methods": list[JSONValue](methods),
     }
   try:
     # Repeated calls share one read, never a mutable Block or its hydration cache.
-    value = await ResolverManager.invoke_method(
-      BlockModel.model_validate(block), call.method, call.arguments
-    )
+    value = await contract.invoke(BlockModel.model_validate(block), call.arguments)
     projected = project_json(value)
   except pydantic.ValidationError as error:
     return {
@@ -197,15 +175,16 @@ async def _invoke(
 
 @AgentManager.tool(
   RESOLVER_TOOL,
+  cache_by_input_model=True,
   input_model_factory=_resolver_input_model,
   description="Describe or invoke public typed read methods on exact Block Resolvers.",
 )
 async def resolver(input: ResolverMetaToolInput) -> JSONValue:
   request = input.root
   if request.action == "describe":
-    found = await BlockService.get_many(request.block_ids)
+    found = await BlockService.metadata(request.block_ids)
     registered = ResolverManager.RESOLVER_CLS.keys()
-    ids = set(request.resolver_types) | {block.resolver for block in found}
+    ids = set(request.resolver_types) | {block.resolver for block in found.values()}
     if not request.block_ids and not request.resolver_types:
       ids.update(registered)
     return typing.cast(
@@ -221,7 +200,7 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
           }
           for resolver_id in sorted(ids & registered)
         ],
-        "missing_blocks": sorted(set(request.block_ids) - {block.id for block in found}),
+        "missing_blocks": sorted(set(request.block_ids).difference(found)),
         "missing_resolvers": sorted(ids - registered),
       },
     )

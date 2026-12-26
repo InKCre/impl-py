@@ -6,7 +6,8 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
-from .job import JobID, JobTypeID
+from inkcre_core.schemas.job import JobID, JobTypeID
+from inkcre_core.schemas.patch import MISSING, Omittable
 
 
 CronID: typing.TypeAlias = int
@@ -101,7 +102,7 @@ class CronForm(pydantic.BaseModel):
   enabled: bool = True
   job_type: JobTypeID
   job_parameters: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
-  job_timeout_seconds: int | None = pydantic.Field(default=None, gt=0)
+  job_timeout_seconds: pydantic.PositiveInt | None = None
 
 
 class CronUpdateForm(pydantic.BaseModel):
@@ -109,8 +110,8 @@ class CronUpdateForm(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
-  schedule: str = pydantic.Field(default=None, min_length=1)  # pyrefly: ignore[bad-assignment]
-  enabled: bool = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  job_type: JobTypeID = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  job_parameters: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
-  job_timeout_seconds: int | None = pydantic.Field(default=None, gt=0)
+  schedule: Omittable[str] = pydantic.Field(default=MISSING, min_length=1)
+  enabled: Omittable[bool] = MISSING
+  job_type: Omittable[JobTypeID] = MISSING
+  job_parameters: Omittable[dict[str, typing.Any]] = MISSING
+  job_timeout_seconds: Omittable[pydantic.PositiveInt | None] = MISSING

@@ -1,21 +1,20 @@
 from __future__ import annotations
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
   ExistingReferentAnchorProposal,
   ExistingReferentAnchorResult,
 )
 
 from ._shared import (
   Exploration,
+  exploration_config,
   fetchsert_relation,
   relation_result,
-  require_distinct_blocks,
+  require_distinct,
+  require_endpoints,
 )
 
 HAS_MENTION_RELATION = "has mention"
@@ -24,19 +23,14 @@ REFERENT_ANCHORING_BEHAVIOR = "core.organization.behavior.existing-referent-anch
 REFERENT_ANCHORING_CONFIG_KEY = "core.organization.existing_referent_anchoring"
 REFERENT_ANCHORING_CONFIG_SCHEMA = "core.organization.existing_referent_anchoring.config.v1"
 
-DeploymentConfigManager.register_schema(
-  REFERENT_ANCHORING_CONFIG_SCHEMA,
-  BehaviorAgentConfig,
-  keys=(REFERENT_ANCHORING_CONFIG_KEY,),
-)
-
 
 class ExistingReferentAnchoringBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=REFERENT_ANCHORING_BEHAVIOR,
 ):
-  config_key = REFERENT_ANCHORING_CONFIG_KEY
+  agent_config = exploration_config(
+    REFERENT_ANCHORING_CONFIG_KEY, REFERENT_ANCHORING_CONFIG_SCHEMA
+  )
   label = "organization behavior: existing referent anchoring"
   request = "Anchor only resolved source mentions to existing identity-bearing Blocks."
   organization_description = (
@@ -65,117 +59,72 @@ class ExistingReferentAnchoringBehaviorResolver(
       selected_text=selected_text,
       referent_block_id=referent_block_id,
     )
+    source_id, target_id = proposal.source_block_id, proposal.referent_block_id
+    require_distinct(source_id, target_id)
     async with graph_uow() as uow:
-      await require_distinct_blocks(
-        proposal.source_block_id, proposal.referent_block_id, uow
+      matches = await uow.blocks.content_match_flags(
+        (source_id, target_id), "core.text.v1", proposal.selected_text
       )
-      source = await uow.blocks.get(proposal.source_block_id)
-      if source is None:  # pragma: no cover - require_distinct_blocks invariant
-        raise ValueError("Source Block does not exist")
-
-      existing = await cls._existing_path(
-        proposal.source_block_id,
-        proposal.selected_text,
-        proposal.referent_block_id,
-        uow,
-      )
+      require_endpoints(source_id, target_id, matches)
+      source_is_fragment = matches[source_id]
+      existing = await cls._existing_path(proposal, source_is_fragment, uow)
       if existing is not None:
-        fragment_id, has_mention, refers_to = existing
-        return ExistingReferentAnchorResult(
-          fragment_block_id=fragment_id,
-          fragment_created=False,
-          has_mention=(
-            relation_result(has_mention, False) if has_mention is not None else None
-          ),
-          refers_to=relation_result(refers_to, False),
-        )
-
-      source_is_fragment = (
-        source.resolver == "core.text.v1" and source.content == proposal.selected_text
-      )
-      if source_is_fragment:
-        fragment_id = proposal.source_block_id
-        fragment_created = False
-        has_mention_result = None
+        mention, reference = existing
+        fragment_id = reference.from_block_id
+        link = relation_result(reference, False)
+      elif source_is_fragment:
+        mention = None
+        fragment_id = source_id
+        link = await fetchsert_relation(source_id, target_id, REFERS_TO_RELATION, uow)
       else:
         fragment = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.selected_text)
         )
-        if fragment.id is None:  # pragma: no cover - persisted Block invariant
-          raise RuntimeError("Persisted referring fragment has no ID")
+        assert fragment.id is not None
         fragment_id = fragment.id
-        fragment_created = True
-        has_mention, created = await fetchsert_relation(
-          proposal.source_block_id,
-          fragment_id,
-          HAS_MENTION_RELATION,
-          uow,
-        )
-        has_mention_result = relation_result(has_mention, created)
+        mention = await uow.relations.create(source_id, fragment_id, HAS_MENTION_RELATION)
+        reference = await uow.relations.create(fragment_id, target_id, REFERS_TO_RELATION)
+        link = relation_result(reference, True)
 
-      refers_to, created = await fetchsert_relation(
-        fragment_id,
-        proposal.referent_block_id,
-        REFERS_TO_RELATION,
-        uow,
-      )
+      created = link.created and mention is not None
       return ExistingReferentAnchorResult(
         fragment_block_id=fragment_id,
-        fragment_created=fragment_created,
-        has_mention=has_mention_result,
-        refers_to=relation_result(refers_to, created),
+        fragment_created=created,
+        has_mention=relation_result(mention, created) if mention is not None else None,
+        refers_to=link,
       )
 
   @staticmethod
   async def _existing_path(
-    source_block_id: BlockID,
-    selected_text: str,
-    referent_block_id: BlockID,
+    proposal: ExistingReferentAnchorProposal,
+    source_is_fragment: bool,
     uow: GraphUnitOfWork,
-  ) -> tuple[BlockID, RelationModel | None, RelationModel] | None:
-    source = await uow.blocks.get(source_block_id)
-    if (
-      source is not None
-      and source.resolver == "core.text.v1"
-      and source.content == selected_text
-    ):
-      refers_to = next(
-        (
-          relation
-          for relation in (
-            await uow.relations.get(
-              source_block_id, include_in=False, content=REFERS_TO_RELATION
-            )
-          )
-          if relation.to_ == referent_block_id
-        ),
-        None,
-      )
-      if refers_to is not None:
-        return source_block_id, None, refers_to
+  ) -> tuple[RelationModel | None, RelationModel] | None:
+    source, target = proposal.source_block_id, proposal.referent_block_id
 
-    for has_mention in await uow.relations.get(
-      source_block_id, include_in=False, content=HAS_MENTION_RELATION
-    ):
-      fragment = await uow.blocks.get(has_mention.to_)
-      if (
-        fragment is None
-        or fragment.resolver != "core.text.v1"
-        or fragment.content != selected_text
-      ):
-        continue
-      refers_to = next(
-        (
-          relation
-          for relation in (
-            await uow.relations.get(
-              has_mention.to_, include_in=False, content=REFERS_TO_RELATION
-            )
-          )
-          if relation.to_ == referent_block_id
-        ),
-        None,
+    async def reference(block_id: BlockID) -> RelationModel | None:
+      links = await uow.relations.get(
+        block_id, include_in=False, content=REFERS_TO_RELATION
       )
-      if refers_to is not None:
-        return has_mention.to_, has_mention, refers_to
+      return next((link for link in links if link.to_block_id == target), None)
+
+    if source_is_fragment and (direct := await reference(source)):
+      return None, direct
+
+    # Keep both original traversal orders when multiple paths match the same text.
+    mentions = await uow.relations.get(
+      source, include_in=False, content=HAS_MENTION_RELATION
+    )
+    candidates = await uow.relations.matching_source_ids(
+      {link.to_block_id for link in mentions},
+      target,
+      REFERS_TO_RELATION,
+      resolver="core.text.v1",
+      content=proposal.selected_text,
+    )
+    for mention in mentions:
+      if mention.to_block_id in candidates and (
+        link := await reference(mention.to_block_id)
+      ):
+        return mention, link
     return None

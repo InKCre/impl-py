@@ -43,13 +43,13 @@ class StorageTypesModel(sqlmodel.SQLModel, table=True):
     sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
   )
   """Description of this storage type."""
-  config_schema: dict = sqlmodel.Field(
+  config_schema: dict[str, object] = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.JSONB,
       server_default=sqlalchemy.text("'{}'::jsonb"),
       nullable=False,
     ),
-    default=dict,
+    default_factory=dict,
   )
   writable: bool = sqlmodel.Field(
     default=False,
@@ -90,5 +90,5 @@ class StorageModel(sqlmodel.SQLModel, table=True):
       server_default=sqlalchemy.text("'{}'::jsonb"),
       nullable=False,
     ),
-    default=dict,
+    default_factory=dict,
   )

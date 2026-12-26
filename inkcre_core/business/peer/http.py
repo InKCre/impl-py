@@ -114,7 +114,6 @@ class PeerHTTPOutbound:
       rendered = ", ".join(sorted(reserved))
       raise PeerProtocolError(f"Peer HTTP payload attempted reserved headers: {rendered}")
 
-    query = [(name, value) for name, values in request.query.items() for value in values]
     headers = [
       (name, value) for name, values in request.headers.items() for value in values
     ]
@@ -123,21 +122,16 @@ class PeerHTTPOutbound:
       options.jwt_secret, lifetime_seconds=options.jwt_default_lifetime_seconds
     )
     headers.append(("authorization", f"Bearer {token}"))
-    kwargs: dict[str, typing.Any] = {
-      "method": self.parameters.method,
-      "url": self.parameters.url,
-      "params": query,
-      "headers": headers,
-    }
-    if "body" in request.model_fields_set:
-      kwargs["json"] = request.body
+    # HTTPX treats json=None as omission. Only an explicit JSON null needs raw bytes.
+    explicit_null = request.body is None and "body" in request.model_fields_set
+    if explicit_null and "content-type" not in request.headers:
+      headers.append(("content-type", "application/json"))
 
     with operation(
       "peer.http",
       attributes={"inkcre.peer.target_id": str(self.peer.id)},
       kind=SpanKind.CLIENT,
     ) as observation:
-      span = observation.span
       propagated = inject_context()
       if propagated:
         headers[:] = [
@@ -150,14 +144,21 @@ class PeerHTTPOutbound:
         async with httpx.AsyncClient(
           timeout=current_core().options.peer_http_timeout_seconds,
         ) as client:
-          response = await client.request(**kwargs)
+          response = await client.request(
+            method=self.parameters.method,
+            url=self.parameters.url,
+            params=request.query,
+            headers=headers,
+            json=request.body,
+            content=b"null" if explicit_null else None,
+          )
       except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
-        span.set_attribute("inkcre.peer.outcome", "not_executed")
+        observation.set_attribute("inkcre.peer.outcome", "not_executed")
         raise PeerRequestNotExecuted(
           f"Could not dispatch to Peer {self.peer.id}"
         ) from error
       except httpx.RequestError as error:
-        span.set_attribute("inkcre.peer.outcome", "unknown")
+        observation.set_attribute("inkcre.peer.outcome", "unknown")
         raise PeerOutcomeUnknown(
           f"Peer {self.peer.id} dispatch outcome is unknown"
         ) from error
@@ -165,13 +166,13 @@ class PeerHTTPOutbound:
       if (
         response.headers.get(PEER_EXECUTION_HEADER, "").strip().lower() == PEER_NOT_EXECUTED
       ):
-        span.set_attribute("inkcre.peer.outcome", "not_executed")
+        observation.set_attribute("inkcre.peer.outcome", "not_executed")
         raise PeerRequestNotExecuted(
           f"Peer {self.peer.id} reported that execution did not begin"
         )
 
-      span.set_attribute("inkcre.peer.outcome", "responded")
-      span.set_attribute("http.response.status_code", response.status_code)
+      observation.set_attribute("inkcre.peer.outcome", "responded")
+      observation.set_attribute("http.response.status_code", response.status_code)
       if response.status_code >= 500:
         observation.outcome = "error"
 

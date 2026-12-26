@@ -1,11 +1,12 @@
 """Offline canonical routing and wire-level ASR/OCR tests."""
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 from openai import AsyncOpenAI
@@ -13,9 +14,16 @@ import pydantic
 import pytest
 
 from app.schemas.ai import OCRResult as LegacyOCRResult
+from inkcre_core.business.agent import (
+  READ_TOOL_OUTPUT_TOOL,
+  AgentManager,
+  AgentRuntimeConfig,
+  ToolOutputTruncationConfig,
+)
 from inkcre_core.business.ai import (
   AICapabilityUnavailableError,
   AIExecutionRequirement,
+  AIFeatureUnavailableError,
   AIInputUnavailableError,
   AIManager,
   AIModelDisabledError,
@@ -29,12 +37,17 @@ from inkcre_core.business.ai import (
   OpenAICompatibleDialect,
   UnknownAIDialectError,
 )
-from inkcre_core.business.ai import main as ai
-from inkcre_core.business.ai.dialects import alibaba_model_studio, openai_compatible
+from inkcre_core.business.ai import main as ai, requirements
+from inkcre_core.business.ai.dialects import openai_compatible
+from inkcre_core.libs.obsrv import telemetry
+from inkcre_core.schemas.agent import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
+  AssistantMessage,
   AudioContentPart,
+  ChatCapability,
+  EmbeddingCapability,
   FunctionTool,
   ImageContentPart,
   OCRCapability,
@@ -70,17 +83,27 @@ def _client(handler: Callable[[httpx.Request], httpx.Response]) -> AsyncOpenAI:
 
 @pytest.fixture
 def catalog(monkeypatch: pytest.MonkeyPatch):
+  # The test owns its adapters. Never restore bound methods onto a shared instance.
+  monkeypatch.setattr(AIManager, "_DIALECTS", {})
+  AIManager.register_dialect(OPENAI)(OpenAICompatibleDialect)
+  AIManager.register_dialect(ALIBABA)(AlibabaModelStudioDialect)
   models = {
     41: AIModelModel(id=41, provider=7, native_model_id="exact-asr", capabilities=(ASR,)),
     42: AIModelModel(id=42, provider=7, native_model_id="exact-ocr", capabilities=(OCR,)),
   }
   providers = {
     7: AIProviderModel(
-      id=7, name="provider", dialect=OPENAI, config={"api_key": "test-key"}
+      id=7,
+      name="provider",
+      dialect=OPENAI,
+      config={"api_key": "test-key", "base_url": "http://127.0.0.1:1/v1"},
     )
   }
 
   class Catalog:
+    async def get_model(self, model_id: int) -> AIModelModel | None:
+      return models.get(model_id)
+
     async def execution_records(
       self, id_: int
     ) -> tuple[AIModelModel | None, AIProviderModel | None]:
@@ -91,6 +114,7 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
   async def uow():
     yield Catalog()
 
+  monkeypatch.setattr(ai, "ai_uow", uow)
   monkeypatch.setattr(ai, "ai_read_uow", uow)
   return models, providers
 
@@ -111,14 +135,16 @@ def test_canonical_capabilities_and_segment_validation():
 
 
 @pytest.mark.parametrize("declared", [ASR, OCR])
-def test_manager_executes_only_the_selected_model(
-  async_runner,
+async def test_manager_executes_only_the_selected_model(
   monkeypatch,
   catalog,
   declared: TranscriptionCapability | OCRCapability,
 ):
   capability = declared.type
   model_id = 41 if capability == "transcription" else 42
+  events = Mock()
+  monkeypatch.setattr(telemetry, "record_event", events)
+  assert not telemetry.is_enabled()
 
   def handle(request: httpx.Request) -> httpx.Response:
     if capability == "transcription":
@@ -128,11 +154,8 @@ def test_manager_executes_only_the_selected_model(
     return httpx.Response(200, json=_chat_response(" visible "))
 
   client = _client(handle)
-  registration = AIManager._registration(OPENAI)
-  monkeypatch.setitem(
-    AIManager._DIALECTS,
-    OPENAI,
-    replace(registration, adapter=OpenAICompatibleDialect(lambda _: client)),
+  monkeypatch.setattr(
+    AIManager._registration(OPENAI).adapter, "_client_factory", lambda _: client
   )
   requirement = AIExecutionRequirement(
     capability,
@@ -140,93 +163,136 @@ def test_manager_executes_only_the_selected_model(
     frozenset(declared.output_modalities),
     frozenset(declared.features),
   )
-  assert async_runner.run(AIManager.can_execute(model_id, requirement))
+  assert await AIManager.can_execute(model_id, requirement)
+  events.assert_not_called()
   if capability == "transcription":
-    assert async_runner.run(AIManager.transcribe(model_id, AUDIO)).text == "  spoken  "
+    assert (await AIManager.transcribe(model_id, AUDIO)).text == "  spoken  "
+    totals = {}
   else:
-    assert async_runner.run(AIManager.ocr(model_id, IMAGE)).text == "visible"
+    assert (await AIManager.ocr(model_id, IMAGE)).text == "visible"
+    totals = {"input_tokens": 3, "output_tokens": 1}
   assert client.is_closed()
+  events.assert_any_call("ai.usage", {"inkcre.operation": capability, **totals})
 
 
-@pytest.mark.parametrize("declared", [ASR, OCR])
 @pytest.mark.parametrize(
-  "case",
+  "operation",
   [
-    ("model_missing", AIModelNotFoundError),
-    ("model_disabled", AIModelDisabledError),
-    ("provider_missing", AIProviderNotFoundError),
-    ("provider_disabled", AIProviderDisabledError),
-    ("unknown_dialect", UnknownAIDialectError),
-    ("invalid_config", InvalidAIProviderConfigError),
-    ("capability_missing", AICapabilityUnavailableError),
-    ("input_unavailable", AICapabilityUnavailableError),
-    ("output_unavailable", AICapabilityUnavailableError),
-    ("dialect_input_unavailable", AIInputUnavailableError),
+    (41, requirements.TRANSCRIPTION, lambda model: AIManager.transcribe(model, AUDIO)),
+    (42, requirements.OCR, lambda model: AIManager.ocr(model, IMAGE)),
   ],
+  ids=("transcribe", "ocr"),
 )
-def test_manager_rejects_unavailable_exact_target(
-  async_runner,
-  monkeypatch,
+async def test_manager_rejects_unavailable_exact_target(
+  monkeypatch: pytest.MonkeyPatch,
   catalog,
-  declared: TranscriptionCapability | OCRCapability,
-  case: tuple[str, type[Exception]],
+  operation: tuple[int, AIExecutionRequirement, Callable[[int], Awaitable[object]]],
 ):
-  failure, error_type = case
+  model_id, requirement, execute = operation
   models, providers = catalog
-  capability = declared.type
-  model_id = 41 if capability == "transcription" else 42
   model, provider = models[model_id], providers[7]
-  if failure == "model_missing":
-    model_id = 999
-  elif failure == "model_disabled":
-    model.enabled = False
-  elif failure == "provider_missing":
-    model.provider = 999
-  elif failure == "provider_disabled":
-    provider.enabled = False
-  elif failure == "unknown_dialect":
-    provider.dialect = "test.unregistered.v1"
-  elif failure == "invalid_config":
-    provider.config = {}
-  elif failure == "capability_missing":
-    model.capabilities = ()
-  elif failure == "input_unavailable":
-    model.capabilities = (declared.model_copy(update={"input_modalities": ("text",)}),)
-  elif failure == "output_unavailable":
-    model.capabilities = (declared.model_copy(update={"output_modalities": ("image",)}),)
-  elif failure == "dialect_input_unavailable":
-    adapter = AIManager._registration(OPENAI).adapter
-    monkeypatch.setattr(adapter, "supported_input_modalities", {})
-
-  # No invalid target may start a request, even when another model exists.
+  (declared,) = model.capabilities
+  no_input = declared.model_copy(update={"input_modalities": ("text",)})
+  no_output = declared.model_copy(update={"output_modalities": ("image",)})
+  adapter = AIManager._registration(OPENAI).adapter
   factory = Mock(side_effect=AssertionError("unexpected client"))
-  monkeypatch.setattr(AIManager._registration(OPENAI).adapter, "_client_factory", factory)
-  requirement = AIExecutionRequirement(
-    capability, frozenset(declared.input_modalities), frozenset(declared.output_modalities)
-  )
-  assert not async_runner.run(AIManager.can_execute(model_id, requirement))
-  with pytest.raises(error_type):
-    if capability == "transcription":
-      async_runner.run(AIManager.transcribe(model_id, AUDIO))
-    else:
-      async_runner.run(AIManager.ocr(model_id, IMAGE))
+  monkeypatch.setattr(adapter, "_client_factory", factory)
+
+  async def rejects(identity: int, error: type[Exception]):
+    assert not await AIManager.can_execute(identity, requirement)
+    with pytest.raises(error):
+      await execute(identity)
+
+  await rejects(999, AIModelNotFoundError)
+  for record, field, value, error in (
+    (model, "enabled", False, AIModelDisabledError),
+    (model, "provider", 999, AIProviderNotFoundError),
+    (model, "capabilities", (), AICapabilityUnavailableError),
+    (model, "capabilities", (no_input,), AICapabilityUnavailableError),
+    (model, "capabilities", (no_output,), AICapabilityUnavailableError),
+    (provider, "enabled", False, AIProviderDisabledError),
+    (provider, "dialect", "test.unregistered.v1", UnknownAIDialectError),
+    (provider, "config", {}, InvalidAIProviderConfigError),
+    (adapter, "supported_input_modalities", {}, AIInputUnavailableError),
+  ):
+    with monkeypatch.context() as change:
+      change.setattr(record, field, value)
+      await rejects(model_id, error)
   factory.assert_not_called()
 
 
-def test_media_type_required_and_alibaba_has_no_timestamps(async_runner, catalog):
+async def test_media_type_required_and_alibaba_has_no_timestamps(catalog):
   _, providers = catalog
   providers[7].dialect = ALIBABA
-  requirement = AIExecutionRequirement(
-    "transcription", frozenset({"audio"}), frozenset({"text"})
-  )
-  assert async_runner.run(AIManager.can_execute(41, requirement))
-  assert not async_runner.run(
-    AIManager.can_execute(41, replace(requirement, features=frozenset({"timestamps"})))
+  requirement = requirements.TRANSCRIPTION
+  assert await AIManager.can_execute(41, requirement)
+  assert not await AIManager.can_execute(
+    41, replace(requirement, features=frozenset({"timestamps"}))
   )
   with pytest.raises(AIInputUnavailableError, match="AudioContentPart"):
-    async_runner.run(AIManager.transcribe(41, cast(AudioContentPart, IMAGE)))
+    await AIManager.transcribe(41, cast(AudioContentPart, IMAGE))
   with pytest.raises(AIInputUnavailableError, match="ImageContentPart"):
-    async_runner.run(AIManager.ocr(42, cast(ImageContentPart, AUDIO)))
+    await AIManager.ocr(42, cast(ImageContentPart, AUDIO))
+
+
+async def test_chat_checks_the_whole_history_and_effective_tools(catalog, monkeypatch):
+  models, _ = catalog
+  chat = ChatCapability(input_modalities=("text",), output_modalities=("text",))
+  models[41].capabilities = (chat,)
+  agent = AgentDefinitionModel(
+    name="reader", system_prompt="sys", model=41, tools=(), max_model_calls_per_turn=1
+  )
+  monkeypatch.setattr(AgentManager, "get_definition", AsyncMock(return_value=agent))
+  send = AsyncMock(return_value=AssistantMessage(content="done"))
+  monkeypatch.setattr(AIManager._registration(OPENAI).adapter, "chat", send)
+  text = UserMessage(content=(TextContentPart(text="question"),))
+  history = (UserMessage(content=(IMAGE,)), AssistantMessage(content="seen"), text)
+  assert await AgentManager.can_execute(1, "text")
+  assert not await AgentManager.can_execute(1, "image")
+  with pytest.raises(AICapabilityUnavailableError):
+    await AIManager.chat(41, history)
+
+  async def run(runtime: AgentRuntimeConfig):
+    thread = await AgentManager.create_thread(1, runtime=runtime)
+    await thread.start_turn(text)
+
+  reader = AgentRuntimeConfig(truncation=ToolOutputTruncationConfig(expose_reader="always"))
+  with pytest.raises(AIFeatureUnavailableError):
+    await run(reader)
+  agent.tool_choice = "auto"
+  assert not await AgentManager.can_execute(1, "text")
+  models[41].capabilities = (chat.model_copy(update={"features": ("tool_calling",)}),)
+  assert await AgentManager.can_execute(1, "text")
+  with pytest.raises(ValueError, match="requires at least one Tool"):
+    await run(AgentRuntimeConfig())
+  send.assert_not_awaited()
+  await run(reader)
+  (call,) = send.await_args_list
+  assert [tool.id for tool in call.args[3]] == [READ_TOOL_OUTPUT_TOOL]
+
+
+async def test_embedding_with_legacy_adapter(catalog, monkeypatch):
+  models, _ = catalog
+  models[41].capabilities = (
+    EmbeddingCapability(input_modalities=("text",), output_modalities=("vector",)),
+  )
+  adapter = AIManager._registration(OPENAI).adapter
+  monkeypatch.setattr(adapter, "supported_input_modalities", {})
+  assert not await AIManager.can_execute(41, requirements.EMBEDDING)
+
+  payload = {"data": [{"index": 0, "embedding": [0.5]}], "usage": {"prompt_tokens": 4}}
+  client = _client(lambda _: httpx.Response(200, json=payload))
+  monkeypatch.setattr(adapter, "_client_factory", lambda _: client)
+  usage = Mock(side_effect=RuntimeError("observation unavailable"))
+  monkeypatch.setattr(telemetry, "record_event", usage)
+  assert await AIManager.embed(41, ("text",), 1) == ((0.5,),)
+  assert client.is_closed()
+  usage.assert_any_call("ai.usage", {"inkcre.operation": "embeddings", "input_tokens": 4})
+
+  for vector, reason in (((1.0, 0.0), "dimension"), ((0.0,), "non-zero")):
+    monkeypatch.setattr(adapter, "embed", AsyncMock(return_value=(vector,)))
+    with pytest.raises(AIOutputContractError, match=reason):
+      await AIManager.embed(41, ("text",), 1)
 
 
 def _chat_response(content: str | None) -> dict:
@@ -246,7 +312,7 @@ def _chat_response(content: str | None) -> dict:
   }
 
 
-def test_openai_verbose_transcription_multipart(async_runner, monkeypatch):
+async def test_openai_verbose_transcription_multipart(monkeypatch):
   def handle(request: httpx.Request) -> httpx.Response:
     assert request.url.path == "/v1/audio/transcriptions"
     assert request.method == "POST"
@@ -275,10 +341,8 @@ def test_openai_verbose_transcription_multipart(async_runner, monkeypatch):
   record = Mock()
   monkeypatch.setattr(openai_compatible, "record_response_usage", record)
   client = _client(handle)
-  result = async_runner.run(
-    OpenAICompatibleDialect(lambda _: client).transcribe(
-      CONFIG, "whisper-1", AUDIO, language="en", prompt="Names"
-    )
+  result = await OpenAICompatibleDialect(lambda _: client).transcribe(
+    CONFIG, "whisper-1", AUDIO, language="en", prompt="Names"
   )
   assert result == TranscriptionResult(
     text="speech",
@@ -291,7 +355,7 @@ def test_openai_verbose_transcription_multipart(async_runner, monkeypatch):
 
 
 @pytest.mark.parametrize("shape", ["string", "json", "malformed", "http_error"])
-def test_openai_transcription_response_variants(async_runner, shape):
+async def test_openai_transcription_response_variants(shape):
   def handle(request: httpx.Request) -> httpx.Response:
     assert b'name="language"' not in request.content
     assert b'name="prompt"' not in request.content
@@ -314,7 +378,7 @@ def test_openai_transcription_response_variants(async_runner, shape):
   client = _client(handle)
   dialect = OpenAICompatibleDialect(lambda _: client)
   if shape in {"string", "json"}:
-    assert async_runner.run(dialect.transcribe(CONFIG, "asr", AUDIO)) == (
+    assert await dialect.transcribe(CONFIG, "asr", AUDIO) == (
       TranscriptionResult(text="speech")
     )
   else:
@@ -322,14 +386,14 @@ def test_openai_transcription_response_variants(async_runner, shape):
 
     expected = AIOutputContractError if shape == "malformed" else openai.BadRequestError
     with pytest.raises(expected):
-      async_runner.run(dialect.transcribe(CONFIG, "asr", AUDIO))
+      await dialect.transcribe(CONFIG, "asr", AUDIO)
   assert client.is_closed()
 
 
 @pytest.mark.parametrize(
   ("prompt", "response"), [(None, " text \n"), ("Read labels", None)]
 )
-def test_openai_ocr_vision_wire_and_empty_result(async_runner, prompt, response):
+async def test_openai_ocr_vision_wire_and_empty_result(prompt, response):
   def handle(request: httpx.Request) -> httpx.Response:
     assert request.url.path == "/v1/chat/completions"
     body = json.loads(request.content)
@@ -352,10 +416,14 @@ def test_openai_ocr_vision_wire_and_empty_result(async_runner, prompt, response)
 
   client = _client(handle)
   dialect = OpenAICompatibleDialect(lambda _: client)
-  assert async_runner.run(dialect.ocr(CONFIG, "vision", IMAGE, prompt=prompt)).text == (
+  assert (await dialect.ocr(CONFIG, "vision", IMAGE, prompt=prompt)).text == (
     (response or "").strip()
   )
   assert client.is_closed()
+
+
+def _event_stream(chunks: Iterable[object]) -> str:
+  return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
 
 
 def _sse(*contents: str) -> str:
@@ -371,11 +439,39 @@ def _sse(*contents: str) -> str:
       },
     ]
   )
-  return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+  return _event_stream(chunks)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_stream_reports_last_known_usage_once_and_closes(monkeypatch, interrupted):
+  async def stream():
+    yield b'data: {"choices": [], "usage": {"prompt_tokens": 3}}\n\n'
+    yield _sse("text").removesuffix("data: [DONE]\n\n").encode()
+    if interrupted:
+      raise asyncio.CancelledError
+    yield b"data: [DONE]\n\n"
+
+  client = _client(
+    lambda _: httpx.Response(
+      200, content=stream(), headers={"content-type": "text/event-stream"}
+    )
+  )
+  events = Mock()
+  monkeypatch.setattr(telemetry, "record_event", events)
+  request = AlibabaModelStudioDialect(lambda _: client).ocr(CONFIG, "qwen", IMAGE)
+  if interrupted:
+    with pytest.raises(asyncio.CancelledError):
+      await request
+  else:
+    assert (await request).text == "text"
+  assert client.is_closed()
+  events.assert_called_once_with(
+    "ai.usage", {"inkcre.operation": "ocr", "input_tokens": 8, "output_tokens": 2}
+  )
 
 
 @pytest.mark.parametrize("model", ["qwen-plus", "qwen3.5-omni-flash"])
-def test_alibaba_chat_requests_text_modalities(async_runner, model):
+async def test_alibaba_chat_requests_text_modalities(model):
   tool = FunctionTool(id="record_video_organization", description="Record", input_schema={})
 
   def handle(request: httpx.Request) -> httpx.Response:
@@ -407,7 +503,7 @@ def test_alibaba_chat_requests_text_modalities(async_runner, model):
 
   dialect = AlibabaModelStudioDialect(lambda _: _client(handle))
   message = UserMessage(content=(TextContentPart(text="Record video 42."),))
-  result = async_runner.run(dialect.chat(CONFIG, model, (message,), (tool,), None))
+  result = await dialect.chat(CONFIG, model, (message,), (tool,), None)
   (call,) = result.tool_calls
   assert call.tool == tool.id and call.arguments == {"video_block_id": 42}
 
@@ -421,7 +517,7 @@ def test_alibaba_chat_requests_text_modalities(async_runner, model):
     ("qwen3.5-omni-flash", False),
   ],
 )
-def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model, is_asr):
+async def test_alibaba_recognition_streams_with_usage(monkeypatch, model, is_asr):
   is_omni = model == "qwen3.5-omni-flash"
   prompt = "Speech context" if is_omni else None
   language = "zh" if prompt else None
@@ -474,17 +570,17 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
     )
 
   record = Mock()
-  monkeypatch.setattr(alibaba_model_studio, "record_response_usage", record)
+  monkeypatch.setattr(openai_compatible, "record_response_usage", record)
   client = _client(handle)
   dialect = AlibabaModelStudioDialect(lambda _: client)
   if is_asr:
-    result = async_runner.run(
-      dialect.transcribe(CONFIG, model, AUDIO, language=language, prompt=prompt)
+    result = await dialect.transcribe(
+      CONFIG, model, AUDIO, language=language, prompt=prompt
     )
     assert result == TranscriptionResult(text="one two")
   else:
     expected = "" if is_omni else "one two"
-    assert async_runner.run(dialect.ocr(CONFIG, model, IMAGE)) == OCRResult(text=expected)
+    assert await dialect.ocr(CONFIG, model, IMAGE) == OCRResult(text=expected)
   assert client.is_closed()
   operation, usage, reasons = record.call_args.args
   assert operation == ("transcription" if is_asr else "ocr")
@@ -495,96 +591,57 @@ def test_alibaba_recognition_streams_with_usage(async_runner, monkeypatch, model
 @pytest.mark.parametrize(
   "raw", ["NO_VISIBLE_TEXT", "[NO_VISIBLE_TEXT]", "`NO_VISIBLE_TEXT`."]
 )
-def test_alibaba_omni_ocr_strips_bracketless_no_visible_text_sentinel(async_runner, raw):
+async def test_alibaba_omni_ocr_strips_bracketless_no_visible_text_sentinel(raw):
   client = _client(
     lambda _request: httpx.Response(
       200, text=_sse(raw), headers={"content-type": "text/event-stream"}
     )
   )
   dialect = AlibabaModelStudioDialect(lambda _: client)
-  assert async_runner.run(dialect.ocr(CONFIG, "qwen3.5-omni-flash", IMAGE)) == OCRResult(
-    text=""
-  )
+  assert await dialect.ocr(CONFIG, "qwen3.5-omni-flash", IMAGE) == OCRResult(text="")
   assert client.is_closed()
 
 
-def test_alibaba_stream_chat_separates_distinct_tool_call_ids_reusing_index(async_runner):
+async def test_alibaba_stream_chat_separates_distinct_tool_call_ids_reusing_index():
   from inkcre_core.schemas.ai import TextContentPart, ToolCall, UserMessage
 
+  def chunk(
+    function: dict[str, str], *, call_id: str | None = None, finish: str | None = None
+  ):
+    call: dict[str, object] = {"index": 0, "function": function}
+    if call_id:
+      call.update(id=call_id, type="function")
+    choice = {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": finish}
+    return {
+      "id": "c1",
+      "object": "chat.completion.chunk",
+      "created": 1,
+      "model": "qwen3.5-omni-flash",
+      "choices": [choice],
+    }
+
   events = [
-    {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [
-        {
-          "index": 0,
-          "delta": {
-            "tool_calls": [
-              {
-                "index": 0,
-                "id": "call_1",
-                "type": "function",
-                "function": {"name": "resolver", "arguments": '{"a":'},
-              }
-            ]
-          },
-          "finish_reason": None,
-        }
-      ],
-    },
-    {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [
-        {
-          "index": 0,
-          "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]},
-          "finish_reason": None,
-        }
-      ],
-    },
-    {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [
-        {
-          "index": 0,
-          "delta": {
-            "tool_calls": [
-              {
-                "index": 0,
-                "id": "call_2",
-                "type": "function",
-                "function": {"name": "submit_graph", "arguments": '{"b":2}'},
-              }
-            ]
-          },
-          "finish_reason": "tool_calls",
-        }
-      ],
-    },
+    chunk({"name": "resolver", "arguments": '{"a":'}, call_id="call_1"),
+    chunk({"arguments": "1}"}),
+    chunk(
+      {"name": "submit_graph", "arguments": '{"b":2}'},
+      call_id="call_2",
+      finish="tool_calls",
+    ),
   ]
-  sse = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in events) + "data: [DONE]\n\n"
+  sse = _event_stream(events)
   client = _client(
     lambda _request: httpx.Response(
       200, text=sse, headers={"content-type": "text/event-stream"}
     )
   )
   dialect = AlibabaModelStudioDialect(lambda _: client)
-  result = async_runner.run(
-    dialect.chat(
-      CONFIG,
-      "qwen3.5-omni-flash",
-      (UserMessage(content=(TextContentPart(text="hi"),)),),
-      (),
-      None,
-    )
+  result = await dialect.chat(
+    CONFIG,
+    "qwen3.5-omni-flash",
+    (UserMessage(content=(TextContentPart(text="hi"),)),),
+    (),
+    None,
   )
   assert result.tool_calls == (
     ToolCall(id="call_1", tool="resolver", arguments={"a": 1}),

@@ -3,7 +3,6 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from heapq import nlargest
-from itertools import batched
 
 import sqlalchemy as sa
 import sqlmodel
@@ -57,16 +56,16 @@ def attachment_positions(relations: tuple[RelationModel, ...]) -> tuple[Relation
 
 
 def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> MemoLinks:
-  outgoing = tuple(edge for edge in relations if edge.from_ == block_id)
+  outgoing = tuple(edge for edge in relations if edge.from_block_id == block_id)
   positions = attachment_positions(outgoing)
-  parents = [edge.to_ for edge in outgoing if edge.content == PARENT_RELATION]
+  parents = [edge.to_block_id for edge in outgoing if edge.content == PARENT_RELATION]
   if len(parents) > 1:
     raise ValueError("Memo has more than one parent relation")
   return MemoLinks(
-    attachment_ids=tuple(edge.to_ for edge in positions),
+    attachment_ids=tuple(edge.to_block_id for edge in positions),
     parent_id=parents[0] if parents else None,
     reference_ids=tuple(
-      edge.to_ for edge in outgoing if edge.content == REFERENCE_RELATION
+      edge.to_block_id for edge in outgoing if edge.content == REFERENCE_RELATION
     ),
   )
 
@@ -81,11 +80,9 @@ def is_attachment(block: BlockModel) -> bool:
 async def attachment_blocks(
   uow: GraphUnitOfWork, ids: set[int], *, lock: bool = False
 ) -> dict[int, BlockModel]:
-  # Lock in identity order across batches, independently of display order.
   return {
     block.id: block
-    for page in batched(sorted(ids), 1000)
-    for block in await uow.blocks.get_many(page, lock=lock)
+    for block in await uow.blocks.get_many(ids, lock=lock)
     if block.id is not None
   }
 
@@ -95,18 +92,12 @@ async def attachment_owners(
 ) -> defaultdict[int, list[RelationModel]]:
   """Include owners outside the selected page to detect conflicting claims."""
   owners: defaultdict[int, list[RelationModel]] = defaultdict(list)
-  for page in batched(ids, 1000):
-    cursor = None
-    while True:
-      rows = await uow.relations.get_endpoint_page(
-        page, endpoint="to", cursor=cursor, limit=1000
-      )
-      for edge in rows:
-        if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
-          owners[edge.to_].append(edge)
-      if len(rows) < 1000:
-        break
-      cursor = rows[-1].id
+
+  def collect(edge: RelationModel) -> None:
+    if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
+      owners[edge.to_block_id].append(edge)
+
+  await uow.relations.scan_for_endpoints(ids, endpoint="to", visit=collect)
   return owners
 
 
@@ -136,7 +127,7 @@ class MemoRead:
     ids = tuple(block.id for block in roots if block.id is not None)
     outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
     for edge in await uow.relations.get_outgoing_many(ids):
-      outgoing[edge.from_].append(edge)
+      outgoing[edge.from_block_id].append(edge)
     rows.links = {key: solve_memo_links(key, tuple(outgoing[key])) for key in ids}
     await rows.load_attachments(
       uow, {key for links in rows.links.values() for key in links.attachment_ids}
@@ -156,10 +147,11 @@ class MemoRead:
       for key, block in self.blocks.items()
       if block.file_metadata is None and block.resolver == ATTACHMENT_RESOLVER
     )
-    for page in batched(legacy_ids, 1000):
-      for edge, target in await uow.relations.get_outgoing_blocks(page, CONTENT_RELATION):
-        self.relations[edge.from_].append(edge)
-        self.blocks[edge.to_] = target
+    for edge, target in await uow.relations.get_outgoing_blocks(
+      legacy_ids, CONTENT_RELATION
+    ):
+      self.relations[edge.from_block_id].append(edge)
+      self.blocks[edge.to_block_id] = target
 
 
 class MemoNotFoundError(LookupError):
@@ -208,54 +200,52 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
   """Traverse only exclusive parent/attachment ownership, never references."""
   await require_root(root_id, uow, lock=True)
 
-  visited: set[int] = set()
-  comment_ids: list[int] = []
-  attachment_ids: list[int] = []
+  root_links = await uow.relations.get(root_id)
+  links = root_links
+  level = {root_id}
+  # Insertion order records breadth first, so reversing it visits descendants first.
+  tree = {root_id: None}
+  while level:
+    children = {
+      edge.from_block_id
+      for edge in links
+      if edge.content == PARENT_RELATION and edge.to_block_id in level
+    } - tree.keys()
+    links = await uow.relations.get_for_endpoints(children, contents=(PARENT_RELATION,))
+    parents: defaultdict[int, list[int]] = defaultdict(list)
+    for edge in links:
+      parents[edge.from_block_id].append(edge.to_block_id)
+    level = {
+      block.id
+      for block in (await uow.blocks.metadata(children)).values()
+      if block.resolver == MEMO_RESOLVER
+      and len(parents[block.id]) == 1
+      and parents[block.id][0] in level
+    }
+    tree.update(dict.fromkeys(level))
 
-  stack: list[tuple[int, bool]] = [(root_id, False)]
-  while stack:
-    memo_id, expanded = stack.pop()
-    if expanded:
-      if memo_id != root_id:
-        comment_ids.append(memo_id)
-      continue
-    if memo_id in visited:
-      continue
-    visited.add(memo_id)
-    relations = await uow.relations.get(memo_id)
-    candidates = [
-      edge.to_
-      for edge in relations
-      if edge.from_ == memo_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
-    ]
-    blocks = await attachment_blocks(uow, set(candidates))
-    owners = await attachment_owners(uow, set(blocks))
-    for key in candidates:
-      if key not in blocks or not is_attachment(blocks[key]):
-        continue
-      if len(owners[key]) == 1 and owners[key][0].from_ == memo_id:
-        attachment_ids.append(key)
-
-    stack.append((memo_id, True))
-    for relation in relations:
-      if relation.to_ != memo_id or relation.content != PARENT_RELATION:
-        continue
-      child_id = relation.from_
-      parents = await uow.relations.get(
-        child_id, include_in=False, include_out=True, content=PARENT_RELATION
-      )
-      if (
-        len(parents) != 1
-        or parents[0].to_ != memo_id
-        or await find_root(child_id, uow) is None
-      ):
-        continue
-      if child_id not in visited:
-        stack.append((child_id, False))
-
+  comments = tuple(tree)[1:]
+  candidates = {
+    edge.to_block_id
+    for edge in root_links
+    if edge.from_block_id == root_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
+  } | {
+    edge.to_block_id
+    for edge in await uow.relations.get_outgoing_many(
+      comments, content_prefix=ATTACHMENT_RELATION_PREFIX
+    )
+  }
+  blocks = await attachment_blocks(uow, candidates)
+  owners = await attachment_owners(uow, set(blocks))
   return OwnedDeletionPlan(
-    comment_ids=tuple(comment_ids),
-    attachment_ids=tuple(dict.fromkeys(attachment_ids)),
+    comment_ids=comments[::-1],
+    attachment_ids=tuple(
+      key
+      for key, block in blocks.items()
+      if is_attachment(block)
+      and len(owners[key]) == 1
+      and owners[key][0].from_block_id in tree
+    ),
   )
 
 

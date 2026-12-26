@@ -43,9 +43,9 @@ def _matched_rows(query: RelationAggregateQuery):
     relation = aliased(RelationModel)
     target = blocks[edge.name] = aliased(BlockModel)
     near, far = (
-      (col(relation.from_), col(relation.to_))
+      (col(relation.from_block_id), col(relation.to_block_id))
       if edge.direction == "out"
-      else (col(relation.to_), col(relation.from_))
+      else (col(relation.to_block_id), col(relation.from_block_id))
     )
     statement = statement.join(
       relation,

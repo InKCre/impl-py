@@ -3,12 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import datetime
 import json
-import logging
 import random
 import typing
 
 import pydantic
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.configuration import ConfigContract
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import (
@@ -26,7 +26,6 @@ from .contracts import (
   CapabilityDelegationUnavailable,
   DuplicatePeerRegistrationError,
   PeerInbound,
-  PeerOutcomeUnknown,
   PeerOutboundFactory,
   PeerProtocolConfigurationError,
   PeerRequestNotExecuted,
@@ -35,7 +34,7 @@ from .http import PeerHTTPOutbound
 from inkcre_core.persistence.peer.uow import peer_uow
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -67,7 +66,7 @@ class PeerManager:
         current_core().options.application_version,
         cls._config_contract.json_schema(),
       )
-    logger.info("Peer registered", extra={"peer": str(peer.id), "name": peer.name})
+    logger.info("Peer registered", extra={"peer": str(peer.id), "peer_name": peer.name})
     return peer
 
   @classmethod
@@ -243,8 +242,6 @@ class PeerManager:
         if route_to_peer is not None:
           break
         continue
-      except PeerOutcomeUnknown:
-        raise
     raise CapabilityDelegationUnavailable(
       f"No eligible Peer completed capability {capability!r}; attempted={attempted}"
     )

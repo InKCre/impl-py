@@ -9,12 +9,8 @@ from inkcre_core.business.job import JobHandler
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.job import JobModel
 
-from .newsletter import (
-  MAILING_LIST_RESOLVER,
-  NEWSLETTER_HTML_RESOLVER,
-  NEWSLETTER_TEXT_RESOLVER,
-)
-from .reconcile import EMAIL_RESOLVER, HTML_RESOLVER, TEXT_RESOLVER, _json, _persisted_id
+from .newsletter import BODY_RESOLVERS, MAILING_LIST_RESOLVER
+from .reconcile import EMAIL_RESOLVER, _json, _persisted_id
 from .schema import CanonicalMailingList
 
 
@@ -35,17 +31,16 @@ async def _change_reading_mode(
 ) -> int:
   # Keep the original publishes edges so changing back needs no IMAP replay.
   edges = await graph.relations.get_outgoing_many(list_ids, content="publishes")
-  emails = await graph.blocks.get_many({edge.to_ for edge in edges})
+  emails = await graph.blocks.get_many({edge.to_block_id for edge in edges})
   components = await graph.relations.get_outgoing_many(
     {_persisted_id(email) for email in emails if email.resolver == EMAIL_RESOLVER}
   )
   body_ids = {
-    edge.to_ for edge in components if (_json(edge.content) or {}).get("role") == "body"
+    edge.to_block_id
+    for edge in components
+    if (_json(edge.content) or {}).get("role") == "body"
   }
-  replacements = {
-    TEXT_RESOLVER: NEWSLETTER_TEXT_RESOLVER,
-    HTML_RESOLVER: NEWSLETTER_HTML_RESOLVER,
-  }
+  replacements = dict(BODY_RESOLVERS.values())
   if not as_newsletter:
     replacements = {value: key for key, value in replacements.items()}
   count = 0
@@ -64,7 +59,6 @@ class ManageMailingList(
   JobHandler[MailingListSettings],
   job_type="extensions.mail.manage_mailing_list.v1",
   description="Set the local name and newsletter reading mode of an existing mailing list",
-  parameters_model=MailingListSettings,
   default_timeout_seconds=300,
 ):
   @classmethod

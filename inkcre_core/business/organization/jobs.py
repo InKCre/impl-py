@@ -1,7 +1,7 @@
 import asyncio
 
 from inkcre_core.database_contract import jobs as contracts
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
+from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.business.source import SourceManager
@@ -44,9 +44,9 @@ EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE = contracts.EXPLICIT_MEDIA_INTERPRETATION
 MEDIA_INTERPRETATION_JOB_TYPE = contracts.MEDIA_INTERPRETATION.id
 
 
-class ExplicitRuminationJobHandler(
-  JobHandler[RuminationRequest], job_type=contracts.EXPLICIT_RUMINATION
-):
+class ExplicitRuminationJobHandler(JobHandler[RuminationRequest]):
+  definition = contracts.EXPLICIT_RUMINATION
+
   @classmethod
   async def can_handle(cls, parameters: RuminationRequest) -> bool:
     del parameters
@@ -58,9 +58,9 @@ class ExplicitRuminationJobHandler(
     await RuminationBehaviorResolver.ruminate_local(parameters.block)
 
 
-class ExplicitMediaInterpretationJobHandler(
-  JobHandler[MediaInterpretationRequest], job_type=contracts.EXPLICIT_MEDIA_INTERPRETATION
-):
+class ExplicitMediaInterpretationJobHandler(JobHandler[MediaInterpretationRequest]):
+  definition = contracts.EXPLICIT_MEDIA_INTERPRETATION
+
   @classmethod
   async def can_handle(cls, parameters: MediaInterpretationRequest) -> bool:
     return await MediaInterpretationBehaviorResolver.can_handle_block(parameters.block)
@@ -90,43 +90,44 @@ class _Automatic:
     await cls.behavior.run_automatic(parameters.max_seeds)
 
 
-class RuminationJobHandler(_Automatic, _AutomaticJob, job_type=contracts.RUMINATION):
+class RuminationJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.RUMINATION
   behavior = RuminationBehaviorResolver
 
 
-class SupersessionJobHandler(_Automatic, _AutomaticJob, job_type=contracts.SUPERSESSION):
+class SupersessionJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.SUPERSESSION
   behavior = SupersessionBehaviorResolver
 
 
-class RefinementJobHandler(_Automatic, _AutomaticJob, job_type=contracts.REFINEMENT):
+class RefinementJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.REFINEMENT
   behavior = RefinementBehaviorResolver
 
 
-class EvidenceStanceJobHandler(
-  _Automatic, _AutomaticJob, job_type=contracts.EVIDENCE_STANCE
-):
+class EvidenceStanceJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.EVIDENCE_STANCE
   behavior = EvidenceStanceBehaviorResolver
 
 
-class SynthesisJobHandler(_Automatic, _AutomaticJob, job_type=contracts.SYNTHESIS):
+class SynthesisJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.SYNTHESIS
   behavior = SynthesisBehaviorResolver
 
 
-class ExistingReferentAnchoringJobHandler(
-  _Automatic, _AutomaticJob, job_type=contracts.REFERENT_ANCHORING
-):
+class ExistingReferentAnchoringJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.REFERENT_ANCHORING
   behavior = ExistingReferentAnchoringBehaviorResolver
 
 
-class DuplicateAssertionJobHandler(
-  _Automatic, _AutomaticJob, job_type=contracts.DUPLICATE_ASSERTION
-):
+class DuplicateAssertionJobHandler(_Automatic, _AutomaticJob):
+  definition = contracts.DUPLICATE_ASSERTION
   behavior = DuplicateAssertionBehaviorResolver
 
 
-class ReferenceExpansionJobHandler(
-  JobHandler[contracts.ReferenceExpansionParameters], job_type=contracts.REFERENCE_EXPANSION
-):
+class ReferenceExpansionJobHandler(JobHandler[contracts.ReferenceExpansionParameters]):
+  definition = contracts.REFERENCE_EXPANSION
+
   @classmethod
   async def can_handle(cls, parameters: contracts.ReferenceExpansionParameters) -> bool:
     async with graph_uow() as uow:
@@ -171,19 +172,12 @@ class ReferenceExpansionJobHandler(
         job.state["summary_job"] = summary.id
 
 
-class MaterialSummaryJobHandler(
-  JobHandler[contracts.MaterialSummaryParameters], job_type=contracts.MATERIAL_SUMMARY
-):
+class MaterialSummaryJobHandler(JobHandler[contracts.MaterialSummaryParameters]):
+  definition = contracts.MATERIAL_SUMMARY
+
   @classmethod
   async def can_handle(cls, parameters: contracts.MaterialSummaryParameters) -> bool:
-    return await AIManager.can_execute(
-      parameters.root.model,
-      AIExecutionRequirement(
-        capability="chat",
-        input_modalities=frozenset({"text"}),
-        output_modalities=frozenset({"text"}),
-      ),
-    )
+    return await AIManager.can_execute(parameters.root.model, requirements.chat())
 
   @classmethod
   async def handle(
@@ -224,9 +218,9 @@ class MaterialSummaryJobHandler(
     }
 
 
-class MediaInterpretationJobHandler(
-  JobHandler[MediaInterpretationJobParameters], job_type=contracts.MEDIA_INTERPRETATION
-):
+class MediaInterpretationJobHandler(JobHandler[MediaInterpretationJobParameters]):
+  definition = contracts.MEDIA_INTERPRETATION
+
   @classmethod
   async def can_handle(cls, parameters: MediaInterpretationJobParameters) -> bool:
     del parameters

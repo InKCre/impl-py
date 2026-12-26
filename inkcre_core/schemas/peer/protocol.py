@@ -14,7 +14,7 @@ PEER_NOT_EXECUTED = "not-executed"
 _HTTP_TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 
-def _normalized_multimap(value: typing.Any) -> dict[str, tuple[str, ...]]:
+def _normalized_multimap(value: object) -> dict[str, tuple[str, ...]]:
   if value is None:
     return {}
   if not isinstance(value, dict):
@@ -34,19 +34,19 @@ def _normalized_multimap(value: typing.Any) -> dict[str, tuple[str, ...]]:
   return normalized
 
 
+_Multimap = typing.Annotated[
+  dict[str, tuple[str, ...]], pydantic.BeforeValidator(_normalized_multimap)
+]
+
+
 class PeerProtocolRequest(pydantic.BaseModel):
   """One protocol payload; query, headers, and JSON body may coexist."""
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  query: dict[str, tuple[str, ...]] = pydantic.Field(default_factory=dict)
-  headers: dict[str, tuple[str, ...]] = pydantic.Field(default_factory=dict)
+  query: _Multimap = pydantic.Field(default_factory=dict)
+  headers: _Multimap = pydantic.Field(default_factory=dict)
   body: JSONValue = None
-
-  @pydantic.field_validator("query", "headers", mode="before")
-  @classmethod
-  def normalized_maps(cls, value: typing.Any) -> dict[str, tuple[str, ...]]:
-    return _normalized_multimap(value)
 
 
 class PeerProtocolResponse(pydantic.BaseModel):
@@ -55,13 +55,8 @@ class PeerProtocolResponse(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   status: int = pydantic.Field(ge=100, le=599)
-  headers: dict[str, tuple[str, ...]] = pydantic.Field(default_factory=dict)
+  headers: _Multimap = pydantic.Field(default_factory=dict)
   body: JSONValue = None
-
-  @pydantic.field_validator("headers", mode="before")
-  @classmethod
-  def normalized_headers(cls, value: typing.Any) -> dict[str, tuple[str, ...]]:
-    return _normalized_multimap(value)
 
 
 class PeerHTTPInboundParameters(pydantic.BaseModel):

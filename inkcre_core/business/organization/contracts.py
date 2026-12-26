@@ -24,3 +24,10 @@ class OrganizationBudgetExceededError(OrganizationExecutionError):
 
 class OrganizationDelegationError(OrganizationError):
   pass
+
+
+ORGANIZATION_ERRORS: dict[type[RuntimeError], tuple[int, str]] = {
+  OrganizationBlockNotFoundError: (404, "block-not-found"),
+  OrganizationNotConfiguredError: (409, "organization-not-configured"),
+  OrganizationAgentNotFoundError: (409, "organization-agent-unavailable"),
+}

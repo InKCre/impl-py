@@ -381,7 +381,7 @@ async def require_draft(graph: Graph, book: int, tx: int):
 
 async def remove_draft_parts(graph: Graph, tx: int) -> None:
   for line in await graph.outgoing((tx,), "posting"):
-    await graph.uow.blocks.delete(line.to_)
+    await graph.uow.blocks.delete(line.to_block_id)
   links = [
     *await graph.outgoing((tx,), "currency"),
     *await graph.outgoing((tx,), "evidence"),
@@ -641,7 +641,9 @@ async def attach_evidence(
   graph: Graph, book: int, tx: int, target: int, *, add: bool
 ) -> Data:
   await graph.block(tx, "transaction", book)
-  current = [link for link in await graph.outgoing((tx,), "evidence") if link.to_ == target]
+  current = [
+    link for link in await graph.outgoing((tx,), "evidence") if link.to_block_id == target
+  ]
   if add and not current:
     if target == tx or target not in await graph.known_ids((target,)):
       fail("block_id", "evidence must be a different existing block", 404)
@@ -793,13 +795,13 @@ async def repair_reversal(graph: Graph, doc: Data) -> None:
   tx = doc["id"]
   while found := await graph.outgoing((tx,), "reverses"):
     links.append(found[0])
-    tx = found[0].to_
+    tx = found[0].to_block_id
   source = content(await graph.block(tx, "transaction"))
   if len(links) % 2:
     doc["original_kind"] = source.get("original_kind", source["kind"])
   else:
     del doc["original_kind"]
-    doc.update(kind=source["kind"], reinstates=links[0].to_)
+    doc.update(kind=source["kind"], reinstates=links[0].to_block_id)
     await graph.uow.relations.delete_many({row_id(links[0])})
   await graph.write(await graph.block(doc["id"], "transaction"), voucher_header(doc))
 

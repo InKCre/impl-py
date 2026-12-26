@@ -64,11 +64,9 @@ class AgentExtension:
     del thread, plan
     return None
 
-  def on_event(
-    self, thread: Thread, event: AgentEvent
-  ) -> object | typing.Awaitable[object]:
+  def on_event(self, thread: Thread, event: AgentEvent) -> None:
+    """Observe a snapshot synchronously. Hand off slow work to your own consumer."""
     del thread, event
-    return None
 
 
 @dataclass(frozen=True)

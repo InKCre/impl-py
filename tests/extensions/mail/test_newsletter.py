@@ -244,21 +244,21 @@ def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(mo
   assert len(_walk_body_structure(structure)) == 3
 
 
-def test_body_resolver_indexes_clean_text_and_keeps_original(async_runner):
+async def test_body_resolver_indexes_clean_text_and_keeps_original():
   resolver = ResolverManager.get(
     BlockModel(id=100, resolver=NEWSLETTER_HTML_RESOLVER, content=HTML)
   )
-  text = async_runner.run(resolver.get_text(context="lexical", materialize_missing=False))
-  assert "Article one" in text and "Article two" in text
+  text = await resolver.get_text(context="lexical", materialize_missing=False)
+  assert text and "Article one" in text and "Article two" in text
   assert "Preview noise" not in text and "token=secret" not in text
   assert "https://example.org/one" not in text and "cid:diagram" not in text
   assert "https://example.org/reference" in text
   assert "left | right" in text and "# Two useful" not in text
-  default_text = async_runner.run(resolver.get_text(materialize_missing=False))
-  assert "id=a%2Fb&edition=x%2By" in default_text
-  solved = async_runner.run(resolver.get_solved_content(materialize_missing=False))
+  default_text = await resolver.get_text(materialize_missing=False)
+  assert default_text and "id=a%2Fb&edition=x%2By" in default_text
+  solved = await resolver.get_solved_content(materialize_missing=False)
   assert "id=a%2Fb&amp;edition=x%2By" in solved
-  assert async_runner.run(resolver.get_raw_content()) == HTML
+  assert await resolver.get_raw_content() == HTML
 
 
 def test_image_share_controls_do_not_remove_image_articles():

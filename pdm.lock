@@ -5,7 +5,7 @@
 groups = ["default", "app", "dev", "extension-preview", "extension-publisher"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:a2e34b60a00753a0551ccab92eb9be2d807276465b9daa3a14c0c5dd5ffb8768"
+content_hash = "sha256:767df76b3e0da3e0928ac309d6e82477693c94c2a5b6cb76cde655a4a7c2b7b5"
 
 [[metadata.targets]]
 requires_python = ">=3.12,<3.13"

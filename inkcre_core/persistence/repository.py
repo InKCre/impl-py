@@ -1,10 +1,21 @@
 from collections.abc import Callable, Mapping, Sequence
 import datetime
 
-from sqlalchemy import Select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Select, or_
+from sqlalchemy.dialects.postgresql import Insert, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
+
+
+def publish_by_id(statement: Insert, *columns: str) -> Insert:
+  """Only rewrite rows whose publisher-owned fields changed."""
+  updates = {name: statement.excluded[name] for name in columns}
+  table = statement.table.c
+  return statement.on_conflict_do_update(
+    index_elements=["id"],
+    set_=updates,
+    where=or_(*(table[key].is_distinct_from(value) for key, value in updates.items())),
+  )
 
 
 class Repository:
@@ -18,6 +29,16 @@ class Repository:
     return (
       await self._session.execute(sqlmodel.select(sqlmodel.func.current_timestamp()))
     ).scalar_one()
+
+  async def _scan[T](self, statement: Select[tuple[T]], visit: Callable[[T], None]) -> None:
+    """Keep a single snapshot and release the cursor even if validation fails."""
+    rows = await self._session.stream_scalars(statement.execution_options(yield_per=256))
+    try:
+      async for batch in rows.partitions():
+        for row in batch:
+          visit(row)
+    finally:
+      await rows.close()
 
   async def _one_or_none[T](
     self, statement: Select[tuple[T]], *, lock: bool, skip_locked: bool = False
@@ -59,10 +80,4 @@ class Repository:
     """Publish definitions by id, updating only the fields owned by the publisher."""
     if not rows:
       return
-    statement = insert(model).values(rows)
-    await self._session.execute(
-      statement.on_conflict_do_update(
-        index_elements=["id"],
-        set_={name: statement.excluded[name] for name in columns},
-      )
-    )
+    await self._session.execute(publish_by_id(insert(model).values(rows), *columns))

@@ -15,6 +15,7 @@ from .contracts import (
   BoundAgentTool,
   DuplicateAgentToolRegistrationError,
   MissingAgentToolError,
+  ToolExecution,
   ToolExecutionError,
 )
 from .events import (
@@ -104,6 +105,7 @@ __all__ = [
   "ThreadID",
   "ThreadPersistenceBackend",
   "ThreadState",
+  "ToolExecution",
   "ToolExecutionEndEvent",
   "ToolExecutionError",
   "ToolExecutionStartEvent",

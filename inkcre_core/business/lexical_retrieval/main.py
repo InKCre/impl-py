@@ -3,12 +3,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import datetime
-import logging
 import typing
 
 from aiohttp import ClientResponseError
-import pydantic
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -16,6 +15,7 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
@@ -34,10 +34,10 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalTarget,
   LexicalTargets,
 )
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 LEXICAL_RETRIEVAL_CAPABILITY = "core.feature_retrieval.lexical.v1"
 _EXCERPT_LIMIT = 280
@@ -96,6 +96,10 @@ class _ReportBuilder:
 class LexicalRetrievalManager:
   """Sole owner of lexical records, maintenance, ranking, and delegation."""
 
+  peer_call = PeerCall(
+    LEXICAL_RETRIEVAL_CAPABILITY, "Lexical retrieval", LexicalRetrievalDelegationError
+  )
+
   @classmethod
   async def retrieve(
     cls,
@@ -105,29 +109,15 @@ class LexicalRetrievalManager:
     filters: BlockQueryFilters | None = None,
     route_to_peer: PeerRef | None = None,
   ) -> LexicalRetrievalResult:
-    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
     if route_to_peer is None or route_to_peer == PeerManager.get_current_peer_ref():
-      return await cls.retrieve_local(request.query, request.limit, filters=request.filters)
+      return await cls.retrieve_local(query, limit, filters=filters)
 
-    payload = PeerProtocolRequest(
-      body=typing.cast(typing.Any, request.model_dump(mode="json", exclude_none=True))
+    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
+    return await cls.peer_call.result(
+      route_to_peer,
+      request.model_dump(mode="json", exclude_none=True),
+      LexicalRetrievalResult,
     )
-    result = await PeerManager.delegate(
-      LEXICAL_RETRIEVAL_CAPABILITY,
-      typing.cast(typing.Any, payload.model_dump(mode="json", exclude_unset=True)),
-      route_to_peer=route_to_peer,
-    )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-      if response.status != 200 or "body" not in response.model_fields_set:
-        raise LexicalRetrievalDelegationError(
-          f"Lexical retrieval Peer returned HTTP {response.status}"
-        )
-      return LexicalRetrievalResult.model_validate(response.body)
-    except pydantic.ValidationError as error:
-      raise LexicalRetrievalDelegationError(
-        "Lexical retrieval Peer returned an invalid response"
-      ) from error
 
   @classmethod
   async def retrieve_local(
@@ -373,9 +363,7 @@ class LexicalRetrievalManager:
       if block is None:
         continue
       try:
-        await ResolverManager.get(block).get_text(
-          context="lexical", materialize_missing=True
-        )
+        await ResolverManager.get(block).materialize_lexical_children()
       except Exception:
         logger.exception("Lexical child extraction failed", extra={"block": block_id})
 
@@ -390,12 +378,13 @@ class LexicalRetrievalManager:
       resolver = ResolverManager.get(block)
       metadata = block.file_metadata
       filename = metadata.filename if metadata else None
-      label = (filename or "").strip() or await resolver.get_label()
+      # Lexical text can also supply the facts used for the label.
       text = await resolver.get_text(
         context="lexical",
         materialize_missing=materialize_missing
         and not resolver.materializes_lexical_children,
       )
+      label = (filename or "").strip() or await resolver.get_label()
     except UnknownResolverError as error:
       raise _ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:

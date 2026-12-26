@@ -1,6 +1,6 @@
 # 会计扩展
 
-`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.21 <0.4.0`）。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
+`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。兼容的 `core-py` 版本见 [pyproject.toml](pyproject.toml) 的 `host-sdk-version`。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
 
 ## 安装和启用
 

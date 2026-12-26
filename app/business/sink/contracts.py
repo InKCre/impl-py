@@ -5,7 +5,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.feature_retrieval import QueryText
-from inkcre_core.schemas.retrieval import FeatureName
+from inkcre_core.schemas.retrieval import FeatureName, require_supplied_value
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -43,9 +43,6 @@ class QueryArguments(pydantic.BaseModel):
   include_info_base: pydantic.StrictBool = True
   labels_only: pydantic.StrictBool = False
 
-  @pydantic.field_validator("query", "features", "filters", "cursor", mode="before")
-  @classmethod
-  def reject_null(cls, value: object) -> object:
-    if value is None:
-      raise ValueError("Omit the field or provide a value of the required type")
-    return value
+  _require_values = pydantic.field_validator(
+    "query", "features", "filters", "cursor", mode="before"
+  )(require_supplied_value)

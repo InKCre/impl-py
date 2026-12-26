@@ -1,40 +1,22 @@
 from __future__ import annotations
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
-from inkcre_core.business.info_base.resolver import Resolver
-from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
-  RelationWriteResult,
-)
+from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
-from ._shared import (
-  Exploration,
-  fetchsert_relation,
-  has_directed_path,
-  recent_relation_endpoint_ids,
-  relation_result,
-  require_distinct_blocks,
-)
-from .supersession import EDITED_RELATION
+from ._shared import Exploration, exploration_config, record_predecessor
+from .supersession import recent_edit_endpoints
 
 REFINES_RELATION = "refines"
 REFINEMENT_BEHAVIOR = "core.organization.behavior.refinement.v1"
 REFINEMENT_CONFIG_KEY = "core.organization.refinement"
 REFINEMENT_CONFIG_SCHEMA = "core.organization.refinement.config.v1"
 
-DeploymentConfigManager.register_schema(
-  REFINEMENT_CONFIG_SCHEMA, BehaviorAgentConfig, keys=(REFINEMENT_CONFIG_KEY,)
-)
-
 
 class RefinementBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=REFINEMENT_BEHAVIOR,
 ):
-  config_key = REFINEMENT_CONFIG_KEY
+  agent_config = exploration_config(REFINEMENT_CONFIG_KEY, REFINEMENT_CONFIG_SCHEMA)
   label = "organization behavior: refinement"
   request = "Determine only useful non-dominating refinement relations."
   organization_description = (
@@ -55,26 +37,12 @@ class RefinementBehaviorResolver(
     refinement_block_id: BlockID,
     predecessor_block_id: BlockID,
   ) -> RelationWriteResult:
-    async with graph_uow() as uow:
-      await require_distinct_blocks(refinement_block_id, predecessor_block_id, uow)
-      if await has_directed_path(
-        predecessor_block_id,
-        refinement_block_id,
-        REFINES_RELATION,
-        uow,
-      ):
-        raise ValueError(
-          f"Cannot refine: an existing refines path runs from predecessor "
-          f"{predecessor_block_id} to refinement {refinement_block_id}"
-        )
-      relation, created = await fetchsert_relation(
-        refinement_block_id,
-        predecessor_block_id,
-        REFINES_RELATION,
-        uow,
-      )
-      return relation_result(relation, created)
+    return await record_predecessor(
+      refinement_block_id,
+      predecessor_block_id,
+      REFINES_RELATION,
+      f"Cannot refine: an existing refines path runs from predecessor "
+      f"{predecessor_block_id} to refinement {refinement_block_id}",
+    )
 
-  @staticmethod
-  async def _signals(limit: int) -> tuple[BlockID, ...]:
-    return await recent_relation_endpoint_ids(limit, contents=(EDITED_RELATION,))
+  _signals = staticmethod(recent_edit_endpoints)

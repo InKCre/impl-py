@@ -9,6 +9,7 @@ import sys
 
 from fastapi import FastAPI, Response
 import httpx
+import pytest
 import uvicorn
 
 from app.access_log import access_log_config
@@ -82,6 +83,51 @@ async def probe() -> None:
     finally:
       server.should_exit = True
       await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("body failed"), asyncio.CancelledError()])
+async def test_stream_lifetime_and_trace_restoration(monkeypatch, failure):
+  from unittest.mock import AsyncMock, MagicMock
+  from opentelemetry.trace import Span
+
+  from inkcre_core import current_core
+  from inkcre_core.libs.obsrv import telemetry
+  from inkcre_core.libs.obsrv.log_record import TRACE_ID
+
+  tracer = MagicMock()
+  span = MagicMock(spec=Span)
+  span.set_attribute.side_effect = RuntimeError("observer unavailable")
+  tracer.start_span.return_value = span
+  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
+
+  async def stream(scope, receive, send):
+    assert TRACE_ID.get() == scope["state"]["trace_id"] != "parent"
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"part", "more_body": True})
+    assert TRACE_ID.get() == scope["state"]["trace_id"]
+    span.end.assert_not_called()
+    raise failure
+
+  async def send(message):
+    if message["type"] == "http.response.start":
+      assert dict(message["headers"])[b"x-trace-id"].decode() == TRACE_ID.get()
+    assert TRACE_ID.get() != "parent"
+
+  middleware = LoggingMiddleware(stream)
+  monkeypatch.setattr(
+    middleware.logger.logger, "log", MagicMock(side_effect=OSError("logging failed"))
+  )
+
+  token = TRACE_ID.set("parent")
+  try:
+    scope = {"type": "http", "method": "GET", "path": "/stream"}
+    with pytest.raises(type(failure)) as raised:
+      await middleware(scope, AsyncMock(), send)
+    assert raised.value is failure
+    assert TRACE_ID.get() == "parent"
+    span.end.assert_called_once_with()
+  finally:
+    TRACE_ID.reset(token)
 
 
 if __name__ == "__main__":

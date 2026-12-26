@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextvars import ContextVar
 import typing
 import uuid
 
@@ -12,7 +11,11 @@ from inkcre_core.persistence.extension.repository import ExtensionRepository
 from inkcre_core.persistence.extension.uow import extension_read, extension_uow
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 
-from .errors import ExtensionNotInstalledError, ExtensionStateConflictError
+from .errors import (
+  ExtensionNotInstalledError,
+  ExtensionRestartRequiredError,
+  ExtensionStateConflictError,
+)
 
 
 class InstalledExtension(pydantic.BaseModel):
@@ -48,6 +51,12 @@ class ExtensionParticipation(pydantic.BaseModel):
     return self.distribution, self.version, self.source_repository
 
 
+class PeerExtension(typing.NamedTuple):
+  name: str
+  nickname: str | None
+  selection: ExtensionParticipation | None
+
+
 def require_enabled_selection(
   selection: ExtensionParticipation, current: ExtensionParticipation | None
 ) -> ExtensionParticipation:
@@ -63,19 +72,6 @@ ConfigStateMutation: typing.TypeAlias = Callable[
   [dict[str, typing.Any], dict[str, typing.Any]],
   tuple[dict[str, typing.Any], dict[str, typing.Any]],
 ]
-
-
-# SDK hooks call back through either config write path. Scope the PATCH condition
-# to that invocation, never to the shared model or the process-wide host.
-config_baseline: ContextVar[InstalledExtension | None] = ContextVar(
-  "config_baseline", default=None
-)
-
-
-def _check_baseline(row: ExtensionModel) -> None:
-  expected = config_baseline.get()
-  if expected is not None and expected.name == row.name and expected.config != row.config:
-    raise ExtensionStateConflictError(f"{row.name} configuration changed during update")
 
 
 class ExtensionStateService:
@@ -107,12 +103,28 @@ class ExtensionStateService:
     async with extension_uow() as repository:
       return tuple(self._extension(row) for row in await repository.list())
 
-  async def page(
-    self, *, limit: int, cursor: str | None
-  ) -> tuple[typing.Sequence[InstalledExtension], str | None]:
+  async def peer_extensions(
+    self,
+    peer_id: uuid.UUID,
+    *,
+    name: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+  ) -> tuple[typing.Sequence[PeerExtension], str | None]:
     async with extension_uow() as repository:
-      rows, next_cursor = await repository.page(limit, cursor)
-      return [self._extension(row) for row in rows], next_cursor
+      rows, next_cursor = await repository.peer_extensions(
+        peer_id, name=name, limit=limit, cursor=cursor
+      )
+    return [
+      PeerExtension(
+        name,
+        nickname,
+        self._participation(name, peer_id, installation)
+        if installation is not None
+        else None,
+      )
+      for name, nickname, installation in rows
+    ], next_cursor
 
   async def get(self, name: str) -> InstalledExtension | None:
     async with extension_uow() as repository:
@@ -134,21 +146,6 @@ class ExtensionStateService:
       assert model is not None
       return self._extension(model), current
 
-  async def ensure(self, name: str, nickname: str) -> InstalledExtension:
-    async with extension_uow() as repository:
-      locked = await repository.try_install_lock(name)
-      if not locked:
-        raise ExtensionStateConflictError(
-          f"Another Extension identity operation for {name} is in progress"
-        )
-      row = await repository.get(name, lock=True)
-      if row is None:
-        row = ExtensionModel(name=name, nickname=nickname, config={}, state={})
-      else:
-        row.nickname = nickname
-      await repository.save(row)
-      return self._extension(row)
-
   async def uninstall(self, name: str) -> None:
     async with extension_uow() as repository:
       row = await self._locked(repository, name)
@@ -169,25 +166,34 @@ class ExtensionStateService:
     *,
     peer_id: uuid.UUID | None = None,
     patch: bool = False,
+    active: tuple[ExtensionParticipation, type[pydantic.BaseModel]] | None = None,
   ) -> InstalledExtension:
     async with extension_uow() as repository:
       row = await self._locked(repository, name)
-      _check_baseline(row)
-      if patch:
-        config = {**row.config, **config}
+      candidate = row.config | config if patch else config
       if peer_id is not None:
         selection = row.installations.get(str(peer_id))
-        if selection and selection["config_schema"] is not None:
-          jsonschema.Draft202012Validator(selection["config_schema"]).validate(config)
-      row.config = config
+        if active is not None:
+          expected, config_type = active
+          if (
+            selection is None
+            or self._participation(name, peer_id, selection).identity != expected.identity
+          ):
+            raise ExtensionRestartRequiredError(
+              f"{name} is running a different Peer selection"
+            )
+          # Validate the complete value, but a patch does not own omitted keys.
+          validated = config_type.model_validate(candidate)
+          candidate = (
+            row.config | validated.model_dump(mode="json", include=set(config))
+            if patch
+            else validated.model_dump(mode="json")
+          )
+        elif selection and selection["config_schema"] is not None:
+          jsonschema.Draft202012Validator(selection["config_schema"]).validate(candidate)
+      row.config = candidate
       await repository.save(row)
       return self._extension(row)
-
-  async def read_config(self, name: str) -> dict[str, typing.Any]:
-    state = await self.get(name)
-    if state is None:
-      raise ExtensionNotInstalledError(f"{name} is not installed")
-    return dict(state.config)
 
   async def read_state(self, name: str) -> dict[str, typing.Any]:
     state = await self.get(name)
@@ -211,7 +217,6 @@ class ExtensionStateService:
   ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]:
     async with extension_uow() as repository:
       row = await self._locked(repository, name)
-      _check_baseline(row)
       config, state = transform(dict(row.config), dict(row.state))
       row.config = config
       row.state = state
@@ -219,10 +224,10 @@ class ExtensionStateService:
       return dict(row.config), dict(row.state)
 
   async def list_participations(
-    self, peer_id: uuid.UUID, *, names: tuple[str, ...] | None = None
+    self, peer_id: uuid.UUID
   ) -> tuple[ExtensionParticipation, ...]:
     async with extension_uow() as repository:
-      rows = await repository.list_participations(peer_id, names=names)
+      rows = await repository.list_participations(peer_id)
       return tuple(
         self._participation(name, peer_id, installation) for name, installation in rows
       )
@@ -239,39 +244,31 @@ class ExtensionStateService:
       )
 
   async def select_participation(
-    self,
-    peer_id: uuid.UUID,
-    name: str,
-    distribution: str,
-    version: str,
-    *,
-    source_repository: str | None = None,
+    self, pin: ExtensionParticipation, nickname: str
   ) -> ExtensionParticipation:
+    name, peer_id = pin.name, pin.peer_id
     async with extension_uow() as repository:
       await repository.lock_peer_for_selection(peer_id)
-      extension = await self._locked(repository, name)
-      current = extension.installations.get(str(peer_id))
+      current = await repository.install_identity(name, nickname, peer_id)
       if current is not None:
-        if (current["distribution"], current["version"], current["source_repository"]) == (
-          distribution,
-          version,
-          source_repository,
-        ):
-          return self._participation(name, peer_id, current)
-        if current["enabled"]:
+        previous = self._participation(name, peer_id, current)
+        if previous.identity == pin.identity:
+          return previous
+        if previous.enabled:
           raise ExtensionStateConflictError(
             f"Cannot change {name} selection while it is enabled on this Peer"
           )
-      patch: dict[str, typing.Any] = {
-        "distribution": distribution,
-        "version": version,
-        "source_repository": source_repository,
-        "config_schema": None,
-      }
-      if current is None:
-        patch["enabled"] = False
       installation = await repository.patch_participation(
-        name, peer_id, patch, expected=None if current is None else {}
+        name,
+        peer_id,
+        {
+          "distribution": pin.distribution,
+          "version": pin.version,
+          "source_repository": pin.source_repository,
+          "config_schema": None,
+          "enabled": False,
+        },
+        expected=None if current is None else {},
       )
       assert installation is not None
       return self._participation(name, peer_id, installation)
@@ -305,7 +302,7 @@ class ExtensionStateService:
       current = await repository.get_participation(name, peer_id, lock=True)
       if current is None:
         raise ExtensionNotInstalledError(f"{name} has no selection on this Peer")
-      if current["distribution"] is None and (enabled or current["enabled"]):
+      if enabled and current["distribution"] is None:
         raise ExtensionStateConflictError(
           f"{name} has unresolved legacy distribution; select its exact distribution first"
         )

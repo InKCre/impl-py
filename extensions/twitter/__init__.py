@@ -1,11 +1,11 @@
 import typing
 from typing import Optional as Opt
 
-from fastapi import APIRouter
+from fastapi import APIRouter, params
 from pydantic import Field
 import sqlmodel
 
-from app.business.extension.main import ExtensionBase, PublicHTTPRoute
+from app.business.extension.main import ExtensionBase
 from app.business.info_base.resolver import ResolverManager
 from app.business.source import SourceManager
 from inkcre_core.schemas.info_base.storage import StorageID
@@ -34,10 +34,7 @@ from .setup_flow import TwitterExtensionState
 
 
 class Extension(
-  ExtensionBase[TwitterExtensionConfig],
-  ext_id="twitter",
-  config_cls=TwitterExtensionConfig,
-  state_cls=TwitterExtensionState,
+  ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ext_id="twitter"
 ):
   @classmethod
   def _init_resolvers(cls):
@@ -82,9 +79,7 @@ class Extension(
     from inkcre_core.business.job import JobManager
 
     from . import media_collection  # noqa: F401
-    from .setup_flow import _reconcile_oauth_state
 
-    await _reconcile_oauth_state()
     await super().on_start_async(app)
     await JobManager.sync_job_types()
 
@@ -99,51 +94,6 @@ class Extension(
     router.include_router(archive_http_router, prefix="/x-monkey")
 
   @classmethod
-  def api_dependencies(cls) -> list[typing.Any]:
-    """Setup and media commands attach Peer auth at their own routes."""
+  def api_dependencies(cls) -> list[params.Depends]:
+    """Setup, media and session exchange require Peer JWT on their own routes."""
     return []
-
-  @classmethod
-  def peer_inbounds(cls) -> tuple[typing.Any, ...]:
-    from .media_storage import MEDIA_MATERIALIZE_INBOUND
-    from .setup_flow import TWITTER_SETUP_INBOUNDS
-
-    return (*TWITTER_SETUP_INBOUNDS, MEDIA_MATERIALIZE_INBOUND)
-
-  @classmethod
-  def public_http_routes(cls) -> tuple[PublicHTTPRoute, ...]:
-    return (
-      PublicHTTPRoute(method="GET", path="/auth/callback"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/session"),
-      PublicHTTPRoute(method="GET", path="/x-monkey/account"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/disconnect"),
-      PublicHTTPRoute(method="GET", path="/x-monkey/api/v1/session"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/api/v1/archive/query"),
-      PublicHTTPRoute(method="POST", path="/x-monkey/api/v1/archive/submit"),
-    )
-
-  @classmethod
-  async def update_config_async(
-    cls,
-    value: dict[str, typing.Any] | TwitterExtensionConfig,
-  ) -> TwitterExtensionConfig:
-    """Keep generic config writes consistent with setup-owned OAuth state."""
-    from .setup_flow import _fingerprint, _invalidate_mismatched_oauth_state
-
-    validated = (
-      TwitterExtensionConfig.model_validate(value) if isinstance(value, dict) else value
-    )
-
-    def update(config_model, state_model):
-      config = typing.cast(TwitterExtensionConfig, config_model)
-      state = typing.cast(TwitterExtensionState, state_model)
-      if _fingerprint(validated) != _fingerprint(config):
-        state, _ = _invalidate_mismatched_oauth_state(
-          validated,
-          state,
-          reason="OAuth App changed",
-        )
-      return validated, state
-
-    config, _ = await cls.mutate_config_and_state_async(update)
-    return config

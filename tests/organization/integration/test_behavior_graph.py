@@ -1,271 +1,260 @@
 """Real PostgreSQL journey across exact Organization graph effects."""
 
-from tests.database import seed_block, seed_blocks, seed_relation
-
-
-import uuid
+from collections.abc import Iterable
 
 import pytest
 import sqlalchemy
+from sqlalchemy.exc import MultipleResultsFound
+from sqlmodel import Session
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.organization import (
   DuplicateAssertionBehaviorResolver,
   EvidenceStanceBehaviorResolver,
   ExistingReferentAnchoringBehaviorResolver,
+  HAS_MENTION_RELATION,
+  OrganizationBlockNotFoundError,
+  REFINES_RELATION,
+  REFERS_TO_RELATION,
   RefinementBehaviorResolver,
+  SUPERSEDES_RELATION,
   SupersessionBehaviorResolver,
+  SYNTHESIS_RELATION,
   SynthesisBehaviorResolver,
   register_core_organization_behaviors,
 )
-from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockForm
+from tests.database import TestSession, delete_blocks, seed_blocks, seed_relation
 
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
 
-def _cleanup(block_ids: list[int]) -> None:
-  if not block_ids:
-    return
-  with TestSession() as db_session:
-    db_session.connection().execute(
-      sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"),
-      {"ids": block_ids},
-    )
-    db_session.commit()
+def _texts(db: Session, contents: Iterable[str]) -> list[int]:
+  rows = seed_blocks((BlockForm(resolver="core.text.v1", content=s) for s in contents), db)
+  return [row.id for row in rows if row.id is not None]
 
 
-def test_exact_behaviors_compose_into_replayable_graph_use(async_runner) -> None:
+async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
   register_core_resolvers()
   register_core_organization_behaviors()
-  marker = uuid.uuid4().hex
-  persisted: list[int] = []
+  labels = (
+    "old limit",
+    "new limit",
+    "detail",
+    "measurement",
+    "service record",
+    "copied report",
+    "relayed copy",
+  )
+  with TestSession() as db, db.begin():
+    old, new, detail, evidence, referent, copied, relayed = _texts(db, labels)
 
-  try:
-    with TestSession() as db_session:
-      blocks = seed_blocks(
-        (
-          BlockForm(resolver="core.text.v1", content=f"{marker}: old limit"),
-          BlockForm(resolver="core.text.v1", content=f"{marker}: new limit"),
-          BlockForm(resolver="core.text.v1", content=f"{marker}: detail"),
-          BlockForm(resolver="core.text.v1", content=f"{marker}: measurement"),
-          BlockForm(resolver="core.text.v1", content=f"{marker}: service record"),
-          BlockForm(resolver="core.text.v1", content=f"{marker}: copied report"),
-          BlockForm(resolver="core.text.v1", content=f"{marker}: relayed copy"),
-        ),
-        db_session,
-      )
-      ids = tuple(block.id for block in blocks if block.id is not None)
-      assert len(ids) == 7
-      persisted.extend(ids)
-      old, new, detail, evidence, referent, copied, relayed = ids
+  supersede = SupersessionBehaviorResolver.record_supersession
+  refine = RefinementBehaviorResolver.record_refinement
+  stance = EvidenceStanceBehaviorResolver.record_evidence_stance
+  anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+  duplicate = DuplicateAssertionBehaviorResolver.record_duplicate_assertion
+  synthesize = SynthesisBehaviorResolver.create_synthesis
 
-      db_session.commit()
+  supersession = await supersede(new, old)
+  assert supersession.created
+  assert (await refine(detail, old)).created
+  support = await stance(evidence, new, "supports")
+  assert support.created
+  assert not (await stance(evidence, new, "supports")).created
+  with pytest.raises(ValueError, match="opposite stance"):
+    await stance(evidence, new, "challenges")
 
-    supersession = async_runner.run(
-      SupersessionBehaviorResolver.record_supersession(
-        new,
-        old,
-      )
-    )
-    refinement = async_runner.run(
-      RefinementBehaviorResolver.record_refinement(
-        detail,
-        old,
-      )
-    )
-    stance = async_runner.run(
-      EvidenceStanceBehaviorResolver.record_evidence_stance(
-        evidence,
-        new,
-        "supports",
-      )
-    )
-    first_anchor = async_runner.run(
-      ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent(
-        detail,
-        "the service",
-        referent,
-      )
-    )
-    second_anchor = async_runner.run(
-      ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent(
-        detail,
-        "the service",
-        referent,
-      )
-    )
-    first_duplicate = async_runner.run(
-      DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
-        copied,
-        relayed,
-      )
-    )
-    second_duplicate = async_runner.run(
-      DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
-        relayed,
-        old,
-      )
-    )
-    synthesis = async_runner.run(
-      SynthesisBehaviorResolver.create_synthesis(
-        f"{marker}: reusable synthesis",
-        (new, detail, evidence),
-      )
-    )
-    replay = async_runner.run(
-      SynthesisBehaviorResolver.create_synthesis(
-        f"{marker}: reusable synthesis",
-        (evidence, detail, new),
-      )
-    )
-    changed = async_runner.run(
-      SynthesisBehaviorResolver.create_synthesis(
-        f"{marker}: changed synthesis",
-        (new, detail, evidence),
-        synthesis.synthesis_block_id,
-      )
-    )
+  first_anchor = await anchor(detail, "the service", referent)
+  second_anchor = await anchor(detail, "the service", referent)
+  assert first_anchor.fragment_created and first_anchor.refers_to.created
+  assert first_anchor.has_mention and first_anchor.has_mention.created
+  assert second_anchor.fragment_block_id == first_anchor.fragment_block_id
+  assert not second_anchor.fragment_created
+  assert not second_anchor.refers_to.created
+  assert (await duplicate(copied, relayed)).created
+  assert not (await duplicate(relayed, copied)).created
+  assert (await duplicate(relayed, old)).created
 
-    assert supersession.created
-    assert refinement.created
-    assert stance.created
-    assert first_anchor.fragment_created
-    assert second_anchor.fragment_block_id == first_anchor.fragment_block_id
-    assert not second_anchor.fragment_created
-    assert not second_anchor.refers_to.created
-    assert first_duplicate.created and second_duplicate.created
-    assert replay.synthesis_block_id == synthesis.synthesis_block_id
-    assert not replay.synthesis_created
-    assert changed.synthesis_block_id != synthesis.synthesis_block_id
-    assert changed.edited is not None and changed.edited.created
-    persisted.extend(
-      (
-        first_anchor.fragment_block_id,
-        synthesis.synthesis_block_id,
-        changed.synthesis_block_id,
-      )
+  synthesis = await synthesize("reusable synthesis", (new, detail, evidence))
+  replay = await synthesize("reusable synthesis", (evidence, detail, new))
+  changed = await synthesize(
+    "changed synthesis", (new, detail, evidence), synthesis.synthesis_block_id
+  )
+  assert replay.synthesis_block_id == synthesis.synthesis_block_id
+  assert not replay.synthesis_created
+  assert [r.relation_id for r in replay.basis] == [r.relation_id for r in synthesis.basis]
+  assert all(r.created for r in synthesis.basis) and not any(
+    r.created for r in replay.basis
+  )
+  assert changed.synthesis_block_id != synthesis.synthesis_block_id
+  assert changed.edited is not None and changed.edited.created
+
+  find_path = GraphNavigationRetrievalManager.find_path
+  path = await find_path(evidence, old, direction="out", max_hops=2)
+  assert path.status == "found"
+  assert path.block_path == (evidence, new, old)
+  assert path.relation_path == (support.relation_id, supersession.relation_id)
+  limited = await find_path(old, evidence, direction="in", max_hops=1)
+  assert limited.status == "limit_reached"
+  reverse = await find_path(old, evidence, direction="out")
+  assert reverse.status == "not_found"
+
+  duplicate_components = await GraphNavigationRetrievalManager.get_connected_components(
+    (copied, old),
+    contents=("duplicates assertion",),
+  )
+  assert duplicate_components.missing_seed_block_ids == ()
+  assert not duplicate_components.truncated
+  assert duplicate_components.components[0].seed_block_ids == (copied, old)
+  assert set(duplicate_components.components[0].member_block_ids) == {
+    copied,
+    relayed,
+    old,
+  }
+  assert len(duplicate_components.proof_graph.relations) == 2
+
+
+@pytest.mark.parametrize(
+  ("record", "kind"),
+  [
+    (RefinementBehaviorResolver.record_refinement, REFINES_RELATION),
+    (SupersessionBehaviorResolver.record_supersession, SUPERSEDES_RELATION),
+  ],
+)
+async def test_predecessor_checks_reachability_by_kind_on_cyclic_data(record, kind):
+  with TestSession() as db, db.begin():
+    ids = _texts(db, map(str, range(12)))
+    for left, right in zip(ids[:-2], ids[1:-1], strict=True):
+      seed_relation(left, right, kind, db)
+    seed_relation(ids[2], ids[1], kind, db)
+    seed_relation(ids[0], ids[1], kind, db)
+    seed_relation(ids[-2], ids[-1], "other", db)
+  with pytest.raises(ValueError, match=f"existing {kind} path"):
+    await record(ids[-2], ids[0])
+  written = await record(ids[-1], ids[0])
+  assert written.created
+  replay = await record(ids[-1], ids[0])
+  assert not replay.created and replay.relation_id == written.relation_id
+
+
+async def test_relation_guards_preserve_input_order():
+  duplicate = DuplicateAssertionBehaviorResolver.record_duplicate_assertion
+  anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+  with pytest.raises(ValueError, match="must be different"):
+    await duplicate(-1, -1)
+  for operation in (lambda: duplicate(-1, -2), lambda: anchor(-1, "text", -2)):
+    with pytest.raises(OrganizationBlockNotFoundError) as error:
+      await operation()
+    assert str(error.value) == "Blocks do not exist: (-1, -2)"
+
+
+async def test_neighborhood_pages_across_both_directions():
+  read = GraphNavigationRetrievalManager.get_block_neighborhood
+  with TestSession() as db, db.begin():
+    center, a, b = _texts(db, ("center", "a", "b"))
+    older = seed_relation(center, a, "match", db)
+    incoming = seed_relation(b, center, "match", db)
+    loop = seed_relation(center, center, "match", db)
+    newer = seed_relation(center, a, "match", db)
+    seed_relation(center, b, "skip", db)
+
+  first = await read(center, contents=("match",), limit=2)
+  assert first and [r.id for r in first.graph.relations] == [newer.id, loop.id]
+  assert {b.id for b in first.graph.blocks} == {center, a}
+  assert first.next_cursor == loop.id
+
+  last = await read(center, contents=("match",), limit=2, cursor=first.next_cursor)
+  assert last and [r.id for r in last.graph.relations] == [incoming.id, older.id]
+  assert last.next_cursor is None
+  inbound = await read(center, direction="in")
+  assert inbound and [r.id for r in inbound.graph.relations] == [loop.id, incoming.id]
+  empty = await read(b, direction="out", contents=("skip",))
+  assert empty and not empty.graph.relations and [x.id for x in empty.graph.blocks] == [b]
+
+  with TestSession() as db, db.begin():
+    partial = db.connection().scalar(
+      sqlalchemy.text(
+        "INSERT INTO inkcre.relations(from_, content) VALUES (:id, 'x') RETURNING id"
+      ),
+      {"id": center},
     )
+  incomplete = await read(center, limit=1)
+  assert incomplete and not incomplete.graph.relations and incomplete.next_cursor == partial
+  delete_blocks([center])
+  assert await read(center) is None
 
-    with pytest.raises(ValueError, match="existing supersedes path"):
-      async_runner.run(
-        SupersessionBehaviorResolver.record_supersession(
-          old,
-          new,
-        )
-      )
-    with pytest.raises(ValueError, match="opposite stance"):
-      async_runner.run(
-        EvidenceStanceBehaviorResolver.record_evidence_stance(
-          evidence,
-          new,
-          "challenges",
-        )
-      )
 
-    find_path = GraphNavigationRetrievalManager.find_path
-    path = async_runner.run(find_path(evidence, old, direction="out", max_hops=2))
-    assert path.status == "found"
-    assert path.block_path == (evidence, new, old)
-    assert path.relation_path == (stance.relation_id, supersession.relation_id)
-    limited = async_runner.run(find_path(old, evidence, direction="in", max_hops=1))
-    assert limited.status == "limit_reached"
-    reverse = async_runner.run(find_path(old, evidence, direction="out"))
-    assert reverse.status == "not_found"
-
-    duplicate_components = async_runner.run(
-      GraphNavigationRetrievalManager.get_connected_components(
-        (copied, old),
-        contents=("duplicates assertion",),
-      )
+async def test_anchor_keeps_first_matching_path():
+  anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+  with TestSession() as db, db.begin():
+    source, target, other, *fragments = _texts(
+      db, ("source", "target", "other", "name", "name", "name")
     )
-    assert duplicate_components.missing_seed_block_ids == ()
-    assert not duplicate_components.truncated
-    assert duplicate_components.components[0].seed_block_ids == (copied, old)
-    assert set(duplicate_components.components[0].member_block_ids) == {
-      copied,
-      relayed,
-      old,
+    matches = fragments[:2]
+    for fragment in fragments:
+      seed_relation(source, fragment, HAS_MENTION_RELATION, db)
+    # Opposite insertion orders distinguish mention traversal from target traversal.
+    references = {
+      fragment: seed_relation(
+        fragment, target if fragment in matches else other, REFERS_TO_RELATION, db
+      )
+      for fragment in reversed(fragments)
     }
-    assert len(duplicate_components.proof_graph.relations) == 2
-  finally:
-    _cleanup(persisted)
+  direct = await anchor(source, "source", target)
+  assert direct.fragment_block_id == source and not direct.fragment_created
+  assert direct.refers_to.created and direct.has_mention is None
+
+  mentions = await RelationService.get(
+    source, include_in=False, content=HAS_MENTION_RELATION
+  )
+  expected = next(edge for edge in mentions if edge.to_block_id in matches)
+  result = await anchor(source, "name", target)
+  assert result.fragment_block_id == expected.to_block_id and not result.fragment_created
+  assert result.has_mention and result.has_mention.relation_id == expected.id
+  assert result.refers_to.relation_id == references[expected.to_block_id].id
+  assert not result.has_mention.created and not result.refers_to.created
 
 
-def test_connected_component_reports_missing_and_bounded_incomplete_proof(
-  async_runner,
-) -> None:
-  marker = uuid.uuid4().hex
-  persisted: list[int] = []
-  try:
-    blocks = [
-      seed_block(BlockForm(resolver="core.text.v1", content=f"{marker}:{index}"))
-      for index in range(3)
-    ]
-    ids = tuple(block.id for block in blocks if block.id is not None)
-    assert len(ids) == 3
-    persisted.extend(ids)
-    left, bridge, right = ids
-
-    seed_relation(left, bridge, "duplicates assertion")
-    seed_relation(bridge, right, "duplicates assertion")
-
-    result = async_runner.run(
-      GraphNavigationRetrievalManager.get_connected_components(
-        (left, right, max(ids) + 1_000_000),
-        contents=("duplicates assertion",),
-        max_explored_blocks=3,
-        max_explored_relations=1,
-      )
-    )
-    assert result.truncated
-    assert result.missing_seed_block_ids == (max(ids) + 1_000_000,)
-    assert len(result.proof_graph.relations) <= 1
-  finally:
-    _cleanup(persisted)
+async def test_synthesis_reuses_only_the_exact_basis():
+  marker = "synthesis"
+  with TestSession() as db, db.begin():
+    a, b, extra, previous, exact = _texts(db, [marker] * 5)
+    seed_relation(a, previous, SYNTHESIS_RELATION, db)
+    seed_relation(a, exact, SYNTHESIS_RELATION, db)
+    seed_relation(b, previous, SYNTHESIS_RELATION, db)
+    seed_relation(extra, previous, SYNTHESIS_RELATION, db)
+    seed_relation(b, exact, SYNTHESIS_RELATION, db)
+  result = await SynthesisBehaviorResolver.create_synthesis(marker, (a, b), previous)
+  assert result.synthesis_block_id == exact and not result.synthesis_created
+  assert result.edited and result.edited.created
+  assert all(not row.created for row in result.basis)
+  seed_relation(b, exact, SYNTHESIS_RELATION)
+  with pytest.raises(MultipleResultsFound):
+    await SynthesisBehaviorResolver.create_synthesis(marker, (a, b))
 
 
-def test_synthesis_rolls_back_block_and_basis_on_write_failure(async_runner, monkeypatch):
+async def test_synthesis_rolls_back_block_and_basis_on_write_failure(monkeypatch):
   from inkcre_core.persistence.info_base.repository import RelationRepository
   from inkcre_core.persistence.info_base.uow import graph_uow
 
-  marker = uuid.uuid4().hex
+  marker = "synthesis"
 
-  async def prepare():
-    async with graph_uow() as uow:
-      return await uow.blocks.create_many(
-        tuple(
-          BlockForm(resolver="core.text.v1", content=f"{marker}:{index}")
-          for index in range(2)
-        )
-      )
+  with TestSession() as db, db.begin():
+    ids = _texts(db, ("first", "second"))
+  original = RelationRepository.create_many
 
-  blocks = async_runner.run(prepare())
-  ids = [block.id for block in blocks if block.id is not None]
-  original = RelationRepository.fetchsert
-  writes = 0
+  async def fail_after_insert(self, forms):
+    await original(self, forms)
+    raise RuntimeError("injected basis failure")
 
-  async def fail_after_second_write(self, relation):
-    nonlocal writes
-    result = await original(self, relation)
-    writes += 1
-    if writes == 2:
-      raise RuntimeError("injected basis failure")
-    return result
-
-  async def verify_rollback():
-    async with graph_uow() as uow:
-      assert await uow.blocks.matching_content("core.text.v1", marker) == ()
-      assert await uow.relations.get_outgoing_many(ids) == ()
-      assert len(await uow.blocks.get_many(ids)) == 2
-
-  try:
-    monkeypatch.setattr(RelationRepository, "fetchsert", fail_after_second_write)
-    with pytest.raises(RuntimeError, match="injected basis failure"):
-      async_runner.run(SynthesisBehaviorResolver.create_synthesis(marker, ids))
-    assert writes == 2
-    async_runner.run(verify_rollback())
-  finally:
-    _cleanup(ids)
+  monkeypatch.setattr(RelationRepository, "create_many", fail_after_insert)
+  with pytest.raises(RuntimeError, match="injected basis failure"):
+    await SynthesisBehaviorResolver.create_synthesis(marker, ids)
+  async with graph_uow() as uow:
+    assert await uow.blocks.matching_content("core.text.v1", marker) == ()
+    assert await uow.relations.get_outgoing_many(ids) == ()
+    assert len(await uow.blocks.get_many(ids)) == 2

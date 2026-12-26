@@ -1,6 +1,5 @@
 """Hermetic process environment for the repository test suite."""
 
-import asyncio
 import os
 from pathlib import Path
 import runpy
@@ -40,14 +39,16 @@ def semantic_content_assets() -> Path:
 
 
 @pytest.fixture
-def async_runner():
-  from app.engine import ASYNC_DB_ENGINE
+def anyio_backend():
+  return "asyncio"
 
-  with asyncio.Runner() as runner:
-    try:
-      yield runner
-    finally:
-      runner.run(ASYNC_DB_ENGINE.dispose())
+
+@pytest.fixture
+async def _database_pool():
+  from app.core import CORE
+
+  yield
+  await CORE.engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -59,15 +60,130 @@ def application_core_scope(request: pytest.FixtureRequest):
   from app.core import CORE
 
   with CORE.bind():
+    # Dispose pooled connections on the same loop that created them.
+    if "anyio_backend" in request.fixturenames:
+      request.getfixturevalue("_database_pool")
     yield CORE
 
 
 @pytest.fixture
-def job_execution(async_runner):
+async def job_execution(anyio_backend):
   from inkcre_core.business.job import JobManager
 
   JobManager.start()
   try:
     yield
   finally:
-    async_runner.run(JobManager.shutdown())
+    await JobManager.shutdown()
+
+
+@pytest.fixture
+def seed_record(request: pytest.FixtureRequest, application_core_scope):
+  """Commit prerequisite rows and remove them in reverse dependency order."""
+  from sqlmodel import SQLModel
+  from tests.database import TestSession
+
+  # application_core_scope checks both disposable database URLs for marked tests.
+  if request.node.get_closest_marker("database") is None:
+    pytest.fail("database fixtures require the database marker")
+  created: list[SQLModel] = []
+
+  def insert[T: SQLModel](record: T) -> T:
+    with TestSession() as db, db.begin():
+      db.add(record)
+    created.append(record)
+    return record
+
+  yield insert
+  if created:
+    with TestSession() as db, db.begin():
+      for row in reversed(created):
+        db.delete(row)
+        db.flush()
+
+
+@pytest.fixture
+def create_storage(seed_record):
+  from inkcre_core.schemas.info_base.storage import StorageModel
+
+  def create(kind: str, **config) -> int:
+    storage = seed_record(StorageModel(type=kind, config=config))
+    assert storage.id is not None
+    return storage.id
+
+  return create
+
+
+@pytest.fixture
+def create_model(seed_record):
+  from inkcre_core.schemas.ai import AIModelCapability, AIModelModel, AIProviderModel
+
+  def create(
+    *capabilities: AIModelCapability,
+    dialect: str = "core.openai-compatible.v1",
+    native_model_id: str = "offline-model",
+    config: dict[str, object] | None = None,
+  ) -> AIModelModel:
+    provider = seed_record(
+      AIProviderModel(
+        name="Test provider",
+        dialect=dialect,
+        config={"api_key": "unused", "base_url": "http://127.0.0.1:1/v1"}
+        if config is None
+        else config,
+      )
+    )
+    assert provider.id is not None
+    return seed_record(
+      AIModelModel(
+        provider=provider.id,
+        native_model_id=native_model_id,
+        capabilities=capabilities,
+      )
+    )
+
+  return create
+
+
+@pytest.fixture
+def empty_graph(seed_record):
+  """Isolate committed graph effects in the explicitly disposable test database."""
+  from sqlalchemy import text
+  from tests.database import TestSession
+
+  def clear():
+    with TestSession() as db, db.begin():
+      # A leaked async transaction cannot finish while this sync fixture is blocked.
+      db.connection().execute(text("SET LOCAL lock_timeout = '5s'"))
+      db.connection().execute(
+        text("TRUNCATE inkcre.blocks, inkcre.storage_blobs, inkcre.jobs CASCADE")
+      )
+
+  clear()
+  yield
+  # Remove graph references before seed_record deletes their targets.
+  clear()
+
+
+@pytest.fixture
+async def embedding_profile(empty_graph, create_model, seed_record):
+  from tests.database import isolated_config
+  from inkcre_core.business.deployment_config import DeploymentConfigService
+  from inkcre_core.business.semantic_retrieval import (
+    SEMANTIC_RETRIEVAL_CONFIG_KEY,
+    SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+  )
+  from inkcre_core.schemas.ai import EmbeddingCapability, EmbeddingProfileModel
+
+  model = create_model(
+    EmbeddingCapability(input_modalities=("text",), output_modalities=("vector",)),
+  )
+  profile = seed_record(EmbeddingProfileModel(ai_model=model.id, dimensions=3))
+  assert profile.id is not None
+  with isolated_config(SEMANTIC_RETRIEVAL_CONFIG_KEY):
+    await DeploymentConfigService.replace(
+      SEMANTIC_RETRIEVAL_CONFIG_KEY,
+      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+      {"default_profile": profile.id},
+    )
+    yield profile

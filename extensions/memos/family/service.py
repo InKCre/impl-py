@@ -1,3 +1,5 @@
+from contextlib import suppress
+
 from app.business.info_base.resolver import ResolverManager
 from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockModel
@@ -89,7 +91,7 @@ class MemoApplicationService:
         if len(parents) > 1:
           raise ValueError(f"Memo memos/{block_id} has multiple parent relations")
         if parents:
-          parent = await graph.find_root(parents[0].to_, uow)
+          parent = await graph.find_root(parents[0].to_block_id, uow)
           if parent is None:
             raise ValueError(f"Memo memos/{block_id} has a missing parent")
           parent_canonical = CanonicalMemo.from_block_content(parent.content)
@@ -152,9 +154,10 @@ class MemoApplicationService:
         async with graph_uow() as uow:
           await uow.blocks.delete(comment_id)
       except Exception:
-        logger.exception(
-          "Best-effort memo comment cleanup failed",
-          extra={"memo_id": block_id, "comment_id": comment_id},
-        )
+        with suppress(Exception):
+          logger.exception(
+            "Best-effort memo comment cleanup failed",
+            extra={"memo_id": block_id, "comment_id": comment_id},
+          )
 
     await AttachmentApplicationService.cleanup_detached(plan.attachment_ids, block_id)

@@ -1,1 +1,3 @@
 用中文沟通。保留他人改动，遵守本机 AGENTS.local.md 的授权和数据保护要求。未经授权不操作生产或发布。
+
+审计简化候选时，先追问删掉这项行为后谁会在哪一步失去什么。参见[从现象追到业务操作](docs/30-unit-tdd/business-pipeline-and-authority.md#从现象追到业务操作)。

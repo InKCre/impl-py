@@ -17,34 +17,15 @@ import fastapi
 from fastapi.responses import HTMLResponse
 import httpx
 import pydantic
-from app.business.peer import PeerHTTPInbound, PeerManager
+from app.business.peer import PeerManager
+from app.business.peer.routes import peer_capability
 from app.middleware import require_peer_jwt
 
 
 if typing.TYPE_CHECKING:
-  from . import TwitterExtensionConfig
+  from . import Extension, TwitterExtensionConfig
 
 
-TWITTER_SETUP_STATUS_CAPABILITY = "inkcre.twitter.setup.status.v1"
-TWITTER_OAUTH_APP_CONFIGURE_CAPABILITY = "inkcre.twitter.oauth-app.configure.v1"
-TWITTER_OAUTH_BEGIN_CAPABILITY = "inkcre.twitter.oauth.begin.v1"
-TWITTER_OAUTH_TRANSACTION_READ_CAPABILITY = "inkcre.twitter.oauth.transaction.read.v1"
-TWITTER_OAUTH_DISCONNECT_CAPABILITY = "inkcre.twitter.oauth.disconnect.v1"
-TWITTER_SETUP_INBOUNDS = (
-  PeerHTTPInbound(TWITTER_SETUP_STATUS_CAPABILITY, "GET", "/twitter/setup"),
-  PeerHTTPInbound(
-    TWITTER_OAUTH_APP_CONFIGURE_CAPABILITY, "PUT", "/twitter/setup/oauth-app"
-  ),
-  PeerHTTPInbound(
-    TWITTER_OAUTH_BEGIN_CAPABILITY, "POST", "/twitter/setup/oauth-transactions"
-  ),
-  PeerHTTPInbound(
-    TWITTER_OAUTH_TRANSACTION_READ_CAPABILITY,
-    "POST",
-    "/twitter/setup/oauth-transaction",
-  ),
-  PeerHTTPInbound(TWITTER_OAUTH_DISCONNECT_CAPABILITY, "DELETE", "/twitter/setup/account"),
-)
 AUTHORIZE_URL = "https://x.com/i/oauth2/authorize"
 TOKEN_URL = "https://api.x.com/2/oauth2/token"  # noqa: S105
 CURRENT_USER_URL = "https://api.x.com/2/users/me"
@@ -80,10 +61,35 @@ class OAuthTransaction(pydantic.BaseModel):
   closed_at: datetime.datetime | None = None
   error: str | None = None
 
+  @property
+  def is_open(self) -> bool:
+    return self.status in {"pending", "exchanging"}
+
+  @property
+  def timed_out(self) -> bool:
+    return self.is_open and self.expires_at <= _now()
+
 
 class TwitterExtensionState(pydantic.BaseModel):
   account: TwitterAccount | None = None
   oauth_transactions: dict[str, OAuthTransaction] = pydantic.Field(default_factory=dict)
+
+  def connected_account(self, config: TwitterExtensionConfig) -> TwitterAccount | None:
+    if (
+      self.account is None
+      or self.account.reconnect_required
+      or not config.client_id
+      or not config.client_secret
+      or self.account.app_fingerprint != _fingerprint(config)
+    ):
+      return None
+    return self.account
+
+  def disconnect(self, reason: str) -> None:
+    self.account = None
+    for key, transaction in self.oauth_transactions.items():
+      if transaction.is_open:
+        self.oauth_transactions[key] = _terminal(transaction, "expired", error=reason)
 
 
 class OAuthTransactionView(pydantic.BaseModel):
@@ -120,21 +126,16 @@ class TwitterSetupError(RuntimeError): ...
 class TwitterSetupConflict(TwitterSetupError): ...
 
 
+class OAuthTransactionNotFound(TwitterSetupError): ...
+
+
 class TwitterProviderError(TwitterSetupError): ...
 
 
-def _extension():
+def _extension() -> type[Extension]:
   from . import Extension
 
   return Extension
-
-
-async def _state() -> TwitterExtensionState:
-  return typing.cast(TwitterExtensionState, await _extension().get_state_async())
-
-
-def _config() -> TwitterExtensionConfig:
-  return _extension().get_config()
 
 
 def _fingerprint(config: TwitterExtensionConfig) -> str:
@@ -198,104 +199,32 @@ def _terminal(
   )
 
 
-def _invalidate_mismatched_oauth_state(
-  config: TwitterExtensionConfig,
-  state: TwitterExtensionState,
-  *,
-  reason: str,
-) -> tuple[TwitterExtensionState, bool]:
-  fingerprint = _fingerprint(config)
-  changed = state.account is not None and state.account.app_fingerprint != fingerprint
-  if changed:
-    state.account = None
-  transactions = {
-    key: _terminal(value, "expired", error=reason)
-    if value.status in {"pending", "exchanging"} and value.app_fingerprint != fingerprint
-    else value
-    for key, value in state.oauth_transactions.items()
-  }
-  if transactions != state.oauth_transactions:
-    state.oauth_transactions = transactions
-    changed = True
-  return state, changed
-
-
-async def _reconcile_oauth_state() -> TwitterExtensionState:
-  config = _config()
-  state = await _state()
-  _, changed = _invalidate_mismatched_oauth_state(
-    config,
-    state.model_copy(deep=True),
-    reason="OAuth App changed",
-  )
-  if not changed:
-    return state
-
-  def reconcile(config_model, state_model):
-    from . import TwitterExtensionConfig
-
-    current_config = typing.cast(TwitterExtensionConfig, config_model)
-    current_state = typing.cast(TwitterExtensionState, state_model)
-    reconciled, _ = _invalidate_mismatched_oauth_state(
-      current_config,
-      current_state,
-      reason="OAuth App changed",
-    )
-    return current_config, reconciled
-
-  _, reconciled = await _extension().mutate_config_and_state_async(reconcile)
-  return typing.cast(TwitterExtensionState, reconciled)
-
-
 async def get_setup_status() -> TwitterSetupStatus:
+  state = await _extension().get_state_async()
+  return await _setup_status(_extension().get_config(), state)
+
+
+async def _setup_status(
+  config: TwitterExtensionConfig, state: TwitterExtensionState
+) -> TwitterSetupStatus:
   from .archive_session import x_monkey_base_url
 
-  config = _config()
-  state = await _reconcile_oauth_state()
-  configured = bool(config.client_id and config.client_secret)
-  account = state.account
-  connected = (
-    account is not None
-    and configured
-    and not account.reconnect_required
-    and account.app_fingerprint == _fingerprint(config)
-  )
+  account = state.connected_account(config)
   return TwitterSetupStatus(
     callback_url=await _redirect_uri(),
     x_monkey_base_url=await x_monkey_base_url(),
-    connected=connected,
-    user_id=account.user_id if connected and account is not None else None,
-    handle=account.handle if connected and account is not None else None,
-    scopes=account.scopes if connected and account is not None else (),
-    reconnect_required=bool(account and account.reconnect_required),
+    connected=account is not None,
+    user_id=account.user_id if account else None,
+    handle=account.handle if account else None,
+    scopes=account.scopes if account else (),
+    reconnect_required=bool(state.account and state.account.reconnect_required),
   )
 
 
 async def save_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
-  current_config = _config()
-  current_state = await _state()
-  next_config = current_config.model_copy(
-    update={
-      "backend": "official",
-      "client_id": body.client_id.strip(),
-      "client_secret": body.client_secret,
-    }
-  )
-  fingerprint_changed = _fingerprint(next_config) != _fingerprint(current_config)
-  has_live_setup = current_state.account is not None or any(
-    value.status in {"pending", "exchanging"}
-    for value in current_state.oauth_transactions.values()
-  )
-  if fingerprint_changed and has_live_setup and not body.confirm_account_reset:
-    raise TwitterSetupConflict(
-      "Replacing the OAuth App requires confirmation because it disconnects the account"
-    )
-
-  def update(config_model, state_model):
-    from . import TwitterExtensionConfig
-
-    config = typing.cast(TwitterExtensionConfig, config_model)
-    state = typing.cast(TwitterExtensionState, state_model)
+  def update(
+    config: TwitterExtensionConfig, state: TwitterExtensionState
+  ) -> tuple[TwitterExtensionConfig, TwitterExtensionState]:
     next_config = config.model_copy(
       update={
         "backend": "official",
@@ -303,29 +232,23 @@ async def save_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
         "client_secret": body.client_secret,
       }
     )
-    changed = _fingerprint(next_config) != _fingerprint(config)
-    live_setup = state.account is not None or any(
-      value.status in {"pending", "exchanging"}
-      for value in state.oauth_transactions.values()
-    )
-    if changed and live_setup and not body.confirm_account_reset:
-      raise TwitterSetupConflict(
-        "Replacing the OAuth App requires confirmation because it disconnects the account"
-      )
-    if changed:
-      state, _ = _invalidate_mismatched_oauth_state(
-        next_config,
-        state,
-        reason="OAuth App changed",
-      )
+    if _fingerprint(next_config) != _fingerprint(config):
+      if not body.confirm_account_reset and (
+        state.account is not None
+        or any(t.is_open and not t.timed_out for t in state.oauth_transactions.values())
+      ):
+        raise TwitterSetupConflict(
+          "Replacing the OAuth App requires confirmation because it disconnects the account"
+        )
+      state.disconnect("OAuth App changed")
     return next_config, state
 
-  await _extension().mutate_config_and_state_async(update)
-  return await get_setup_status()
+  config, state = await _extension().mutate_config_and_state_async(update)
+  return await _setup_status(config, state)
 
 
 async def begin_oauth() -> OAuthTransactionView:
-  config = _config()
+  config = _extension().get_config()
   if config.backend != "official" or not config.client_id or not config.client_secret:
     raise TwitterSetupConflict("Configure the Twitter OAuth App first")
   transaction_id = str(uuid.uuid4())
@@ -343,12 +266,11 @@ async def begin_oauth() -> OAuthTransactionView:
     expires_at=now + TRANSACTION_LIFETIME,
   )
 
-  def update(model: pydantic.BaseModel) -> pydantic.BaseModel:
-    state = typing.cast(TwitterExtensionState, model)
+  def update(state: TwitterExtensionState) -> TwitterExtensionState:
     current_time = _now()
     transactions = {
       key: _terminal(value, "expired", error="Superseded by a newer setup")
-      if value.status in {"pending", "exchanging"}
+      if value.is_open
       else value
       for key, value in state.oauth_transactions.items()
       if value.closed_at is None or value.closed_at + TERMINAL_RETENTION > current_time
@@ -383,24 +305,12 @@ async def begin_oauth() -> OAuthTransactionView:
 
 
 async def get_oauth_transaction(transaction_id: str) -> OAuthTransactionView:
-  transaction = (await _state()).oauth_transactions.get(transaction_id)
+  state = await _extension().get_state_async()
+  transaction = state.oauth_transactions.get(transaction_id)
   if transaction is None:
-    raise TwitterSetupError("OAuth transaction not found")
-  if transaction.status in {"pending", "exchanging"} and transaction.expires_at <= _now():
-
-    def expire(model: pydantic.BaseModel) -> pydantic.BaseModel:
-      state = typing.cast(TwitterExtensionState, model)
-      current = state.oauth_transactions.get(transaction_id)
-      if current is not None and current.status in {"pending", "exchanging"}:
-        state.oauth_transactions[transaction_id] = _terminal(
-          current, "expired", error="OAuth transaction expired"
-        )
-      return state
-
-    state = typing.cast(
-      TwitterExtensionState, await _extension().mutate_state_async(expire)
-    )
-    transaction = state.oauth_transactions[transaction_id]
+    raise OAuthTransactionNotFound("OAuth transaction not found")
+  if transaction.timed_out:
+    transaction = _terminal(transaction, "expired", error="OAuth transaction expired")
   return _transaction_view(transaction_id, transaction)
 
 
@@ -474,43 +384,60 @@ async def _exchange_code(
 
 
 async def _claim_callback(provider_state: str) -> tuple[str, OAuthTransaction]:
-  box: dict[str, typing.Any] = {}
+  claimed: list[tuple[str, OAuthTransaction]] = []
 
-  def claim(model: pydantic.BaseModel) -> pydantic.BaseModel:
-    state = typing.cast(TwitterExtensionState, model)
-    matched = next(
-      (
-        (key, value)
-        for key, value in state.oauth_transactions.items()
-        if value.provider_state == provider_state
-      ),
-      None,
-    )
-    if matched is None:
-      raise TwitterSetupConflict("OAuth transaction is unknown")
-    transaction_id, transaction = matched
-    if transaction.status != "pending" or transaction.expires_at <= _now():
-      raise TwitterSetupConflict("OAuth transaction is no longer active")
-    box["id"] = transaction_id
-    box["transaction"] = transaction
-    state.oauth_transactions[transaction_id] = transaction.model_copy(
-      update={"status": "exchanging"}
-    )
-    return state
+  def claim(state: TwitterExtensionState) -> TwitterExtensionState:
+    for key, transaction in state.oauth_transactions.items():
+      if transaction.provider_state != provider_state:
+        continue
+      if transaction.status != "pending" or transaction.timed_out:
+        raise TwitterSetupConflict("OAuth transaction is no longer active")
+      transaction.status = "exchanging"
+      claimed.append((key, transaction))
+      return state
+    raise TwitterSetupConflict("OAuth transaction is unknown")
 
   await _extension().mutate_state_async(claim)
-  return typing.cast(str, box["id"]), typing.cast(OAuthTransaction, box["transaction"])
+  return claimed[0]
+
+
+async def _authorize(
+  transaction: OAuthTransaction, code: str | None, error: str | None
+) -> TwitterAccount | TwitterSetupError:
+  if error:
+    return TwitterSetupConflict(
+      "Twitter authorization was declined"
+      if error == "access_denied"
+      else "Twitter returned an authorization error"
+    )
+  if not code:
+    return TwitterSetupConflict("Missing authorization code")
+  config = _extension().get_config()
+  if _fingerprint(config) != transaction.app_fingerprint:
+    return TwitterSetupConflict("OAuth App changed during authorization")
+  try:
+    token, user_id, handle = await _exchange_code(config, transaction, code)
+  except (httpx.HTTPError, TwitterProviderError) as failure:
+    return TwitterProviderError(_bounded_provider_error(failure))
+  raw_scope = token.get("scope", "")
+  scopes = tuple(raw_scope.split()) if isinstance(raw_scope, str) else SCOPES
+  return TwitterAccount(
+    token=token,
+    user_id=user_id,
+    handle=handle,
+    scopes=scopes,
+    app_fingerprint=transaction.app_fingerprint,
+    authorization_id=str(uuid.uuid4()),
+    connected_at=_now(),
+  )
 
 
 async def _finish_callback(
   transaction_id: str,
   transaction: OAuthTransaction,
-  *,
-  account: TwitterAccount | None = None,
-  error: str | None = None,
-) -> None:
-  def finish(model: pydantic.BaseModel) -> pydantic.BaseModel:
-    state = typing.cast(TwitterExtensionState, model)
+  result: TwitterAccount | TwitterSetupError,
+) -> OAuthTransaction:
+  def finish(state: TwitterExtensionState) -> TwitterExtensionState:
     current = state.oauth_transactions.get(transaction_id)
     if (
       current is None
@@ -519,16 +446,22 @@ async def _finish_callback(
       or current.app_fingerprint != transaction.app_fingerprint
     ):
       raise TwitterSetupConflict("OAuth transaction was superseded")
-    if account is None:
-      state.oauth_transactions[transaction_id] = _terminal(
-        current, "failed", error=error or "Twitter authorization failed"
+    if current.timed_out:
+      completed = _terminal(current, "expired", error="OAuth transaction expired")
+    elif isinstance(result, TwitterSetupError):
+      completed = _terminal(current, "failed", error=str(result))
+    elif _fingerprint(_extension().get_config()) != transaction.app_fingerprint:
+      completed = _terminal(
+        current, "failed", error="OAuth App changed during authorization"
       )
     else:
-      state.account = account
-      state.oauth_transactions[transaction_id] = _terminal(current, "succeeded")
+      state.account = result
+      completed = _terminal(current, "succeeded")
+    state.oauth_transactions[transaction_id] = completed
     return state
 
-  await _extension().mutate_state_async(finish)
+  state = await _extension().mutate_state_async(finish)
+  return state.oauth_transactions[transaction_id]
 
 
 def _callback_html(status_code: int, title: str, message: str) -> HTMLResponse:
@@ -549,120 +482,67 @@ async def oauth_callback(
   error_description: str | None = None,
 ) -> HTMLResponse:
   del error_description
-  transaction_id: str | None = None
-  transaction: OAuthTransaction | None = None
   if not state:
     return _callback_html(400, "Twitter setup failed", "Missing OAuth state.")
   try:
     transaction_id, transaction = await _claim_callback(state)
-    if error:
-      message = (
-        "Twitter authorization was declined"
-        if error == "access_denied"
-        else "Twitter returned an authorization error"
-      )
-      await _finish_callback(transaction_id, transaction, error=message)
-      return _callback_html(400, "Twitter setup declined", message)
-    if not code:
-      raise TwitterSetupConflict("Missing authorization code")
-    config = _config()
-    if _fingerprint(config) != transaction.app_fingerprint:
-      raise TwitterSetupConflict("OAuth App changed during authorization")
-    token, user_id, handle = await _exchange_code(config, transaction, code)
-    raw_scope = token.get("scope", "")
-    scopes = tuple(raw_scope.split()) if isinstance(raw_scope, str) else SCOPES
-    account = TwitterAccount(
-      token=token,
-      user_id=user_id,
-      handle=handle,
-      scopes=scopes,
-      app_fingerprint=transaction.app_fingerprint,
-      authorization_id=str(uuid.uuid4()),
-      connected_at=_now(),
-    )
-    await _finish_callback(transaction_id, transaction, account=account)
-  except TwitterSetupConflict as failure:
-    message = _bounded_provider_error(failure)
-    try:
-      if transaction_id is not None and transaction is not None:
-        await _finish_callback(transaction_id, transaction, error=message)
-    except TwitterSetupError:
-      pass
-    return _callback_html(400, "Twitter setup failed", message)
-  except (httpx.HTTPError, TwitterSetupError) as failure:
-    message = _bounded_provider_error(failure)
-    try:
-      if transaction_id is not None and transaction is not None:
-        await _finish_callback(transaction_id, transaction, error=message)
-    except TwitterSetupError:
-      pass
+    result = await _authorize(transaction, code, error)
+    completed = await _finish_callback(transaction_id, transaction, result)
+  except TwitterSetupConflict as conflict:
+    return _callback_html(400, "Twitter setup failed", _bounded_provider_error(conflict))
+  if completed.status == "succeeded":
+    return _callback_html(200, "Twitter connected", "Authorization completed successfully.")
+  message = completed.error or "Twitter authorization failed"
+  if completed.status == "failed" and isinstance(result, TwitterProviderError):
     return _callback_html(502, "Twitter is unavailable", message)
-  return _callback_html(200, "Twitter connected", "Authorization completed successfully.")
+  title = "Twitter setup declined" if error else "Twitter setup failed"
+  return _callback_html(400, title, message)
 
 
 async def disconnect_account() -> TwitterSetupStatus:
-  def disconnect(model: pydantic.BaseModel) -> pydantic.BaseModel:
-    state = typing.cast(TwitterExtensionState, model)
-    state.account = None
-    state.oauth_transactions = {
-      key: _terminal(value, "expired", error="Account disconnected")
-      if value.status in {"pending", "exchanging"}
-      else value
-      for key, value in state.oauth_transactions.items()
-    }
+  def disconnect(state: TwitterExtensionState) -> TwitterExtensionState:
+    state.disconnect("Account disconnected")
     return state
 
-  await _extension().mutate_state_async(disconnect)
-  return await get_setup_status()
+  state = await _extension().mutate_state_async(disconnect)
+  return await _setup_status(_extension().get_config(), state)
 
 
-def _http_error(error: TwitterSetupError) -> typing.NoReturn:
-  if str(error) == "OAuth transaction not found":
-    status = fastapi.status.HTTP_404_NOT_FOUND
-  elif isinstance(error, TwitterProviderError):
-    status = fastapi.status.HTTP_502_BAD_GATEWAY
-  else:
-    status = fastapi.status.HTTP_409_CONFLICT
-  raise fastapi.HTTPException(status_code=status, detail=str(error)) from error
+async def _setup_response[T](action: typing.Awaitable[T]) -> T:
+  try:
+    return await action
+  except TwitterSetupError as error:
+    status = 404 if isinstance(error, OAuthTransactionNotFound) else 409
+    raise fastapi.HTTPException(status_code=status, detail=str(error)) from error
 
 
 def register_setup_routes(router: fastapi.APIRouter) -> None:
   protected = fastapi.APIRouter(dependencies=[fastapi.Depends(require_peer_jwt)])
 
-  @protected.get("/setup", response_model=TwitterSetupStatus)
-  async def setup_status():
-    try:
-      return await get_setup_status()
-    except TwitterSetupError as failure:
-      _http_error(failure)
+  @protected.get("/setup")
+  @peer_capability("inkcre.twitter.setup.status.v1")
+  async def setup_status() -> TwitterSetupStatus:
+    return await _setup_response(get_setup_status())
 
-  @protected.put("/setup/oauth-app", response_model=TwitterSetupStatus)
-  async def configure_oauth_app(body: SaveOAuthAppRequest):
-    try:
-      return await save_oauth_app(body)
-    except TwitterSetupError as failure:
-      _http_error(failure)
+  @protected.put("/setup/oauth-app")
+  @peer_capability("inkcre.twitter.oauth-app.configure.v1")
+  async def configure_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
+    return await _setup_response(save_oauth_app(body))
 
-  @protected.post("/setup/oauth-transactions", response_model=OAuthTransactionView)
-  async def create_oauth_transaction():
-    try:
-      return await begin_oauth()
-    except TwitterSetupError as failure:
-      _http_error(failure)
+  @protected.post("/setup/oauth-transactions")
+  @peer_capability("inkcre.twitter.oauth.begin.v1")
+  async def create_oauth_transaction() -> OAuthTransactionView:
+    return await _setup_response(begin_oauth())
 
-  @protected.post("/setup/oauth-transaction", response_model=OAuthTransactionView)
-  async def read_oauth_transaction(body: OAuthTransactionRequest):
-    try:
-      return await get_oauth_transaction(body.transaction_id)
-    except TwitterSetupError as failure:
-      _http_error(failure)
+  @protected.post("/setup/oauth-transaction")
+  @peer_capability("inkcre.twitter.oauth.transaction.read.v1")
+  async def read_oauth_transaction(body: OAuthTransactionRequest) -> OAuthTransactionView:
+    return await _setup_response(get_oauth_transaction(body.transaction_id))
 
-  @protected.delete("/setup/account", response_model=TwitterSetupStatus)
-  async def delete_account():
-    try:
-      return await disconnect_account()
-    except TwitterSetupError as failure:
-      _http_error(failure)
+  @protected.delete("/setup/account")
+  @peer_capability("inkcre.twitter.oauth.disconnect.v1")
+  async def delete_account() -> TwitterSetupStatus:
+    return await _setup_response(disconnect_account())
 
   router.include_router(protected)
   router.add_api_route(

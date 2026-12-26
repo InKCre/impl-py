@@ -1,10 +1,13 @@
-"""Email lexical maintenance needs only the indexed Block, including on refresh."""
+"""Text projections read only the message fields they present."""
+
+from unittest.mock import AsyncMock
 
 import pytest
 
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from extensions.mail.reconcile import EMAIL_RESOLVER
 from extensions.mail.resolver import EmailResolver
 
@@ -17,24 +20,46 @@ from extensions.mail.resolver import EmailResolver
     ("{}", "email"),
   ],
 )
-def test_email_lexical_reads_only_its_own_content(
-  async_runner, monkeypatch, content, expected
-):
+async def test_email_lexical_reads_only_its_own_content(monkeypatch, content, expected):
   def unexpected_read(*args, **kwargs):
     pytest.fail("Email lexical maintenance traversed a graph neighbor")
 
   monkeypatch.setattr(EmailResolver, "get_relations", unexpected_read)
   monkeypatch.setattr(BlockService, "get_many", unexpected_read)
   block = BlockModel(id=101, resolver=EMAIL_RESOLVER, content=content)
-  projection = async_runner.run(
-    LexicalRetrievalManager._project(block, materialize_missing=False)
-  )
+  projection = await LexicalRetrievalManager._project(block, materialize_missing=False)
   assert projection.text == expected
   assert (
-    async_runner.run(
-      EmailResolver(block).get_text(
-        context="lexical", refresh=True, materialize_missing=False
-      )
+    await EmailResolver(block).get_text(
+      context="lexical", refresh=True, materialize_missing=False
     )
     == expected
   )
+
+
+async def test_email_text_reads_only_the_chosen_body(monkeypatch):
+  email = BlockModel(id=1, resolver=EMAIL_RESOLVER, content='{"subject":"Report"}')
+  plain = BlockModel(id=2, resolver="core.text.v1", storage=-4, content="invalid pointer")
+  html = BlockModel(id=3, resolver="core.html.v1", content="<p>Selected</p>")
+  edges = (
+    RelationModel(from_block_id=1, to_block_id=1, content="parent:0"),
+    RelationModel(
+      from_block_id=1, to_block_id=4, content='{"role":"attachment","part_id":"2"}'
+    ),
+    RelationModel(
+      from_block_id=1,
+      to_block_id=2,
+      content='{"role":"body","part_id":"1.1","alternative_groups":["1"]}',
+    ),
+    RelationModel(
+      from_block_id=1,
+      to_block_id=3,
+      content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}',
+    ),
+  )
+  fetch = AsyncMock(return_value=(html, plain))
+  monkeypatch.setattr(BlockService, "get_many", fetch)
+  reader = EmailResolver(email, edges)
+  assert (await reader.get_text()).strip() == "Report\n\nSelected"
+  (read,) = fetch.await_args_list
+  assert set(read.args[0]) == {plain.id, html.id}

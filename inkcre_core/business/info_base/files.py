@@ -75,7 +75,7 @@ async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
   if _is_core_file(block):
     return block
   candidates = {
-    link.to_: target
+    link.to_block_id: target
     for link, target in await graph.relations.get_outgoing_blocks((block_id,), "content")
     if _is_core_file(target)
   }

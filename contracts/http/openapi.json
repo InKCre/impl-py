@@ -397,9 +397,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Create Relation Relations Post"
+                  "$ref": "#/components/schemas/RelationModel"
                 }
               }
             }
@@ -443,8 +441,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "type": "object",
-                    "additionalProperties": true
+                    "$ref": "#/components/schemas/RelationModel"
                   },
                   "title": "Response Get Relations By Block Relations By Block  Block Id  Get"
                 }
@@ -3082,9 +3079,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Block Neighborhood Blocks  Block Id  Neighborhood Get"
+                  "$ref": "#/components/schemas/BlockNeighborhood"
                 }
               }
             }
@@ -3126,9 +3121,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Relation Neighborhood Relations  Relation Id  Neighborhood Get"
+                  "$ref": "#/components/schemas/RelationNeighborhood"
                 }
               }
             }
@@ -3169,9 +3162,26 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Graph Path Graph Path Post"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PathFound"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PathNotFound"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PathLimitReached"
+                    }
+                  ],
+                  "title": "Response Graph Path Graph Path Post",
+                  "discriminator": {
+                    "propertyName": "status",
+                    "mapping": {
+                      "found": "#/components/schemas/PathFound",
+                      "not_found": "#/components/schemas/PathNotFound",
+                      "limit_reached": "#/components/schemas/PathLimitReached"
+                    }
+                  }
                 }
               }
             }
@@ -3212,9 +3222,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Graph Components Graph Components Post"
+                  "$ref": "#/components/schemas/ConnectedComponentsResult"
                 }
               }
             }
@@ -3234,9 +3242,6 @@
     },
     "/retrieval/programs/help": {
       "get": {
-        "tags": [
-          "retrieval"
-        ],
         "summary": "Retrieval Program Help",
         "operationId": "retrieval_program_help_retrieval_programs_help_get",
         "responses": {
@@ -3255,9 +3260,6 @@
     },
     "/retrieval/programs": {
       "post": {
-        "tags": [
-          "retrieval"
-        ],
         "summary": "Retrieve Program",
         "operationId": "retrieve_program_retrieval_programs_post",
         "requestBody": {
@@ -3394,6 +3396,113 @@
         }
       }
     },
+    "/lexical-retrieval": {
+      "post": {
+        "tags": [
+          "lexical-retrieval"
+        ],
+        "summary": "Retrieve",
+        "operationId": "retrieve_lexical_retrieval_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LexicalRetrievalResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lexical-retrieval/targets": {
+      "post": {
+        "tags": [
+          "lexical-retrieval"
+        ],
+        "summary": "Retrieve Targets",
+        "description": "With compact=true, only matches[].block becomes {id, resolver}. Targets remain full.",
+        "operationId": "retrieve_targets_lexical_retrieval_targets_post",
+        "parameters": [
+          {
+            "name": "compact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Compact"
+            }
+          },
+          {
+            "name": "matches_limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 8,
+              "title": "Matches Limit"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LexicalTargets"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/retrieval/semantic": {
       "post": {
         "tags": [
@@ -3436,9 +3545,48 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Retrieve Semantic Retrieval Semantic Post"
+                  "$ref": "#/components/schemas/SemanticRetrievalResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/semantic-retrieval": {
+      "post": {
+        "tags": [
+          "semantic-retrieval"
+        ],
+        "summary": "Retrieve",
+        "operationId": "retrieve_semantic_retrieval_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SemanticRetrievalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerSemanticResultV1"
                 }
               }
             }
@@ -4155,154 +4303,6 @@
         "responses": {
           "204": {
             "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/semantic-retrieval": {
-      "post": {
-        "tags": [
-          "semantic-retrieval"
-        ],
-        "summary": "Retrieve",
-        "operationId": "retrieve_semantic_retrieval_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SemanticRetrievalRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SemanticRetrievalResult"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/lexical-retrieval": {
-      "post": {
-        "tags": [
-          "lexical-retrieval"
-        ],
-        "summary": "Retrieve",
-        "operationId": "retrieve_lexical_retrieval_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LexicalRetrievalRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LexicalRetrievalResult"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/lexical-retrieval/targets": {
-      "post": {
-        "tags": [
-          "lexical-retrieval"
-        ],
-        "summary": "Retrieve Targets",
-        "description": "With compact=true, only matches[].block becomes {id, resolver}. Targets remain full.",
-        "operationId": "retrieve_targets_lexical_retrieval_targets_post",
-        "parameters": [
-          {
-            "name": "compact",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Compact"
-            }
-          },
-          {
-            "name": "matches_limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 50,
-              "minimum": 1,
-              "default": 8,
-              "title": "Matches Limit"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LexicalRetrievalRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LexicalTargets"
-                }
-              }
-            }
           },
           "422": {
             "description": "Validation Error",
@@ -5079,6 +5079,35 @@
         ],
         "title": "BlockModel"
       },
+      "BlockNeighborhood": {
+        "properties": {
+          "focal_block": {
+            "type": "integer",
+            "title": "Focal Block"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "focal_block",
+          "graph"
+        ],
+        "title": "BlockNeighborhood"
+      },
       "BlockQueryFilters": {
         "properties": {
           "resolver": {
@@ -5197,6 +5226,67 @@
           "output_modalities"
         ],
         "title": "ChatCapability"
+      },
+      "ConnectedComponentsResult": {
+        "properties": {
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectedSeedComponent"
+            },
+            "type": "array",
+            "title": "Components"
+          },
+          "proof_graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          },
+          "missing_seed_block_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Missing Seed Block Ids"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "components",
+          "proof_graph",
+          "missing_seed_block_ids",
+          "truncated"
+        ],
+        "title": "ConnectedComponentsResult",
+        "description": "Bounded seed partition plus an endpoint-closed spanning proof."
+      },
+      "ConnectedSeedComponent": {
+        "properties": {
+          "seed_block_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Seed Block Ids"
+          },
+          "member_block_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Member Block Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "seed_block_ids",
+          "member_block_ids"
+        ],
+        "title": "ConnectedSeedComponent",
+        "description": "One observed undirected component containing one or more input seeds."
       },
       "CronForm": {
         "properties": {
@@ -5976,6 +6066,32 @@
         "title": "GraphForm",
         "description": "Flat command for adding arbitrarily connected Blocks and Relations."
       },
+      "GraphModel": {
+        "properties": {
+          "blocks": {
+            "items": {
+              "$ref": "#/components/schemas/BlockModel"
+            },
+            "type": "array",
+            "title": "Blocks"
+          },
+          "relations": {
+            "items": {
+              "$ref": "#/components/schemas/RelationModel"
+            },
+            "type": "array",
+            "title": "Relations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "blocks",
+          "relations"
+        ],
+        "title": "GraphModel",
+        "description": "Endpoint-closed persisted graph read model."
+      },
       "GraphPathForm": {
         "properties": {
           "from_block_id": {
@@ -6033,21 +6149,21 @@
             "type": "string",
             "title": "Content"
           },
-          "from_": {
+          "from_block_id": {
             "type": "integer",
-            "title": "From"
+            "title": "From Block Id"
           },
-          "to_": {
+          "to_block_id": {
             "type": "integer",
-            "title": "To"
+            "title": "To Block Id"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "content",
-          "from_",
-          "to_"
+          "from_block_id",
+          "to_block_id"
         ],
         "title": "GraphRelationForm",
         "description": "A Relation declaration over the GraphForm signed Block-ID namespace."
@@ -6573,6 +6689,174 @@
         ],
         "title": "OCRCapability"
       },
+      "PathFound": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "found",
+            "title": "Status",
+            "default": "found"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          },
+          "block_path": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Block Path"
+          },
+          "relation_path": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Relation Path"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "graph",
+          "block_path",
+          "relation_path"
+        ],
+        "title": "PathFound"
+      },
+      "PathLimitReached": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "limit_reached",
+            "title": "Status",
+            "default": "limit_reached"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PathLimitReached"
+      },
+      "PathNotFound": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "not_found",
+            "title": "Status",
+            "default": "not_found"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PathNotFound"
+      },
+      "PeerRelationMatchV1": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "relation",
+            "title": "Type"
+          },
+          "entity": {
+            "$ref": "#/components/schemas/PeerRelationV1"
+          },
+          "score": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": -1.0,
+            "title": "Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "entity",
+          "score"
+        ],
+        "title": "PeerRelationMatchV1"
+      },
+      "PeerRelationV1": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "from_": {
+            "type": "integer",
+            "title": "From"
+          },
+          "to_": {
+            "type": "integer",
+            "title": "To"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "from_",
+          "to_",
+          "content",
+          "updated_at"
+        ],
+        "title": "PeerRelationV1"
+      },
+      "PeerSemanticResultV1": {
+        "properties": {
+          "profile": {
+            "type": "integer",
+            "title": "Profile"
+          },
+          "metric": {
+            "type": "string",
+            "const": "cosine",
+            "title": "Metric"
+          },
+          "matches": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/BlockSemanticRetrievalMatch"
+                },
+                {
+                  "$ref": "#/components/schemas/PeerRelationMatchV1"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "type",
+                "mapping": {
+                  "block": "#/components/schemas/BlockSemanticRetrievalMatch",
+                  "relation": "#/components/schemas/PeerRelationMatchV1"
+                }
+              }
+            },
+            "type": "array",
+            "title": "Matches"
+          }
+        },
+        "type": "object",
+        "required": [
+          "profile",
+          "metric",
+          "matches"
+        ],
+        "title": "PeerSemanticResultV1"
+      },
       "ProgramDiagnostic": {
         "properties": {
           "kind": {
@@ -6709,21 +6993,21 @@
             "type": "string",
             "title": "Content"
           },
-          "from_": {
+          "from_block_id": {
             "type": "integer",
-            "title": "From"
+            "title": "From Block Id"
           },
-          "to_": {
+          "to_block_id": {
             "type": "integer",
-            "title": "To"
+            "title": "To Block Id"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "content",
-          "from_",
-          "to_"
+          "from_block_id",
+          "to_block_id"
         ],
         "title": "RelationCreateForm",
         "description": "Standalone Relation creation command with persisted Block endpoints."
@@ -6750,14 +7034,14 @@
             "format": "date-time",
             "title": "Updated At"
           },
-          "from_": {
+          "from_block_id": {
             "type": "integer",
-            "title": "From",
+            "title": "From Block Id",
             "default": 0
           },
-          "to_": {
+          "to_block_id": {
             "type": "integer",
-            "title": "To",
+            "title": "To Block Id",
             "default": 0
           }
         },
@@ -6767,6 +7051,24 @@
           "content"
         ],
         "title": "RelationModel"
+      },
+      "RelationNeighborhood": {
+        "properties": {
+          "focal_relation": {
+            "type": "integer",
+            "title": "Focal Relation"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "focal_relation",
+          "graph"
+        ],
+        "title": "RelationNeighborhood"
       },
       "RelationSemanticRetrievalMatch": {
         "properties": {

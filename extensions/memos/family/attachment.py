@@ -1,3 +1,4 @@
+from contextlib import suppress
 import datetime
 
 from sqlalchemy.exc import NoResultFound
@@ -44,7 +45,7 @@ class AttachmentStorageUnavailableError(LookupError):
 def _single_owner(key: int, owners: list[RelationModel]) -> int | None:
   if len(owners) > 1:
     raise AttachmentOwnershipError(f"Attachment attachments/{key} has multiple memo owners")
-  return owners[0].from_ if owners else None
+  return owners[0].from_block_id if owners else None
 
 
 async def _owner_id(key: int, uow: GraphUnitOfWork) -> int | None:
@@ -99,7 +100,7 @@ async def _check_claims(
   requested = set(ids)
   if len(requested) != len(ids):
     raise AttachmentOwnershipError("Attachment list contains duplicate identities")
-  affected = requested | {edge.to_ for edge in current}
+  affected = requested | {edge.to_block_id for edge in current}
   blocks = await attachment_blocks(uow, affected, lock=True)
   valid = {key for key, block in blocks.items() if is_attachment(block)}
   owners = await attachment_owners(uow, valid)
@@ -112,7 +113,7 @@ async def _check_claims(
   return {
     key: blocks[key]
     for key in valid - requested
-    if all(edge.from_ == memo_id for edge in owners[key])
+    if all(edge.from_block_id == memo_id for edge in owners[key])
   }
 
 
@@ -126,11 +127,13 @@ async def set_memo_attachments(
   """The caller owns the new or locked memo. Preserve the identity of each shared slot."""
   removed = await _check_claims(memo_id, ids, uow, current)
   for edge, key in zip(current, ids, strict=False):
-    edge.to_ = key
+    edge.to_block_id = key
   for edge in current[len(ids) :]:
     await uow.relations.remove(edge)
   await uow.relations.create_many(
-    RelationCreateForm(from_=memo_id, to_=key, content=f"{ATTACHMENT_RELATION_PREFIX}{i}")
+    RelationCreateForm(
+      from_block_id=memo_id, to_block_id=key, content=f"{ATTACHMENT_RELATION_PREFIX}{i}"
+    )
     for i, key in enumerate(ids[len(current) :], start=len(current))
   )
   deferred = []
@@ -169,7 +172,7 @@ async def _delete_component(
         f"Attachment attachments/{attachment_id} must have exactly one content relation"
       )
     link, content_block = targets[0]
-    content_id = link.to_
+    content_id = link.to_block_id
     references = await uow.relations.get(content_id, include_out=False)
     if content_block.file_metadata is not None or any(
       edge.id != link.id for edge in references
@@ -236,7 +239,7 @@ class AttachmentApplicationService:
         raise RuntimeError("Persisted attachment has no block ID")
       if memo_id is not None:
         current = await memo_attachments(memo_id, uow)
-        await _check_claims(memo_id, tuple(edge.to_ for edge in current), uow)
+        await _check_claims(memo_id, tuple(edge.to_block_id for edge in current), uow)
         await uow.relations.create(
           memo_id, block.id, f"{ATTACHMENT_RELATION_PREFIX}{len(current)}"
         )
@@ -291,7 +294,7 @@ class AttachmentApplicationService:
     async with graph_uow() as uow:
       # Lock the memo first, as in replacement. Recheck ownership after waiting.
       owners = (await attachment_owners(uow, {attachment_id}))[attachment_id]
-      owner = owners[0].from_ if len(owners) == 1 else None
+      owner = owners[0].from_block_id if len(owners) == 1 else None
       memo = await find_root(owner, uow, lock=True) if owner is not None else None
       block = await _attachment(attachment_id, uow, lock=True)
       if block is None:
@@ -304,7 +307,7 @@ class AttachmentApplicationService:
         current = await memo_attachments(owner, uow)
         position = 0
         for edge in current:
-          if edge.to_ == attachment_id:
+          if edge.to_block_id == attachment_id:
             await uow.relations.remove(edge)
           else:
             edge.content = f"{ATTACHMENT_RELATION_PREFIX}{position}"
@@ -320,7 +323,8 @@ class AttachmentApplicationService:
           if block is not None:
             await _delete_component(block, uow)
       except Exception:
-        logger.exception(
-          "Best-effort memo attachment cleanup failed",
-          extra={"memo_id": memo_id, "attachment_id": attachment_id},
-        )
+        with suppress(Exception):
+          logger.exception(
+            "Best-effort memo attachment cleanup failed",
+            extra={"memo_id": memo_id, "attachment_id": attachment_id},
+          )

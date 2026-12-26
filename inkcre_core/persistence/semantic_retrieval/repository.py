@@ -128,8 +128,8 @@ class SemanticRetrievalRepository(Repository):
           col(RelationEmbeddingModel.relation) == col(RelationModel.id),
         ),
       )
-      .join(from_block, col(from_block.id) == col(RelationModel.from_))
-      .join(to_block, col(to_block.id) == col(RelationModel.to_))
+      .join(from_block, col(from_block.id) == col(RelationModel.from_block_id))
+      .join(to_block, col(to_block.id) == col(RelationModel.to_block_id))
       .where(col(RelationModel.id) > cursor, *self._vector_eligible(from_block, to_block))
       .order_by(col(RelationModel.id))
       .limit(page_size)
@@ -180,8 +180,8 @@ class SemanticRetrievalRepository(Repository):
         RelationEmbeddingModel,
         col(RelationEmbeddingModel.relation) == col(RelationModel.id),
       )
-      .join(from_block, col(from_block.id) == col(RelationModel.from_))
-      .join(to_block, col(to_block.id) == col(RelationModel.to_))
+      .join(from_block, col(from_block.id) == col(RelationModel.from_block_id))
+      .join(to_block, col(to_block.id) == col(RelationModel.to_block_id))
       .where(
         *self._vector_eligible(from_block, to_block),
         col(RelationEmbeddingModel.profile) == profile.id,

@@ -7,6 +7,7 @@ import sqlalchemy.dialects.postgresql
 import sqlmodel
 
 from inkcre_core.schemas.ai import AIModelID, ToolChoice
+from inkcre_core.schemas.patch import MISSING, Omittable
 
 
 AgentID: typing.TypeAlias = int
@@ -60,6 +61,11 @@ class ToolChoiceType(sqlalchemy.TypeDecorator):
     return _TOOL_CHOICE_ADAPTER.validate_python(value)
 
 
+AgentTools = typing.Annotated[
+  tuple[str, ...], pydantic.AfterValidator(normalize_agent_tools)
+]
+
+
 class AgentForm(pydantic.BaseModel):
   """Editable Agent definition, without execution or database-managed fields."""
 
@@ -68,14 +74,9 @@ class AgentForm(pydantic.BaseModel):
   name: str
   system_prompt: str
   model: AIModelID
-  tools: tuple[str, ...] = ()
+  tools: AgentTools = ()
   tool_choice: ToolChoice | None = None
-  max_model_calls_per_turn: int = pydantic.Field(gt=0)
-
-  @pydantic.field_validator("tools")
-  @classmethod
-  def canonical_tools(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-    return normalize_agent_tools(value)
+  max_model_calls_per_turn: pydantic.PositiveInt
 
 
 class AgentUpdateForm(pydantic.BaseModel):
@@ -83,12 +84,12 @@ class AgentUpdateForm(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
-  name: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  system_prompt: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  model: AIModelID = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
+  name: Omittable[str] = MISSING
+  system_prompt: Omittable[str] = MISSING
+  model: Omittable[AIModelID] = MISSING
   tools: tuple[str, ...] = ()
   tool_choice: ToolChoice | None = None
-  max_model_calls_per_turn: int = pydantic.Field(default=None, gt=0)  # pyrefly: ignore[bad-assignment]
+  max_model_calls_per_turn: Omittable[pydantic.PositiveInt] = MISSING
 
 
 class AgentDefinitionModel(sqlmodel.SQLModel, table=True):
@@ -157,11 +158,6 @@ class AgentDefinitionModel(sqlmodel.SQLModel, table=True):
   @classmethod
   def canonical_tools(cls, value: typing.Iterable[str]) -> tuple[str, ...]:
     return normalize_agent_tools(value)
-
-  @pydantic.field_validator("tool_choice", mode="before")
-  @classmethod
-  def canonical_tool_choice(cls, value: typing.Any) -> ToolChoice | None:
-    return _TOOL_CHOICE_ADAPTER.validate_python(value)
 
   @pydantic.field_validator("max_model_calls_per_turn")
   @classmethod

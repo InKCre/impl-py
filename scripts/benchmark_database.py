@@ -61,7 +61,9 @@ async def benchmark(nodes: int, iterations: int, concurrency: int) -> dict:
         for node in range(1, nodes + 1)
       ),
       relations=tuple(
-        GraphRelationForm(from_=-node, to_=-(node + 1), content="benchmark edge")
+        GraphRelationForm(
+          from_block_id=-node, to_block_id=-(node + 1), content="benchmark edge"
+        )
         for node in range(1, nodes)
       ),
     )

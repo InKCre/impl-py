@@ -123,17 +123,15 @@ class InfoBaseManager:
       for arc in star.out_arcs:
         to_id = visit(arc.to_graph)
         relations.append(
-          GraphRelationForm.model_validate(
-            arc.relation,
-            update={"from_": block_id, "to_": to_id},
+          GraphRelationForm(
+            from_block_id=block_id, to_block_id=to_id, content=arc.relation.content
           )
         )
       for arc in star.in_arcs:
         from_id = visit(arc.from_graph)
         relations.append(
-          GraphRelationForm.model_validate(
-            arc.relation,
-            update={"from_": from_id, "to_": block_id},
+          GraphRelationForm(
+            from_block_id=from_id, to_block_id=block_id, content=arc.relation.content
           )
         )
       return block_id

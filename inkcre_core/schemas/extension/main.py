@@ -31,14 +31,17 @@ class InstallExtensionCommand(pydantic.BaseModel):
   version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
 
 
-class SelectExtensionCommand(pydantic.BaseModel):
+class SelectExtensionInput(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  action: typing.Literal["select"]
-  extension: ExtensionName
   distribution: NativeDistribution
   version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
   source_repository: ExtensionSourceRepository | None = None
+
+
+class SelectExtensionCommand(SelectExtensionInput):
+  action: typing.Literal["select"]
+  extension: ExtensionName
 
 
 class ExtensionStatusCommand(pydantic.BaseModel):
@@ -103,14 +106,6 @@ class ExtensionPeerStatus(pydantic.BaseModel):
   peer_id: uuid.UUID
   supported_distributions: tuple[NativeDistribution, ...]
   extensions: tuple[ExtensionPeerStatusRow, ...]
-
-
-class SelectExtensionInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  distribution: NativeDistribution
-  version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
-  source_repository: ExtensionSourceRepository | None = None
 
 
 ExtensionManagementCommand: typing.TypeAlias = typing.Annotated[

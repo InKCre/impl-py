@@ -34,7 +34,7 @@ def test_location_retains_machine_path_without_remote_file_access():
       file_location(value)
 
 
-def test_failed_current_file_keeps_successful_body_readable(monkeypatch, async_runner):
+async def test_failed_current_file_keeps_successful_body_readable(monkeypatch):
   metadata = FileMetadata(
     location="inkcre-peer-file://a143b185-f43d-47d1-8ef7-1d3857284b01/Users/a/note.docx",
     format="docx",
@@ -55,7 +55,7 @@ def test_failed_current_file_keeps_successful_body_readable(monkeypatch, async_r
   monkeypatch.setattr(
     reader,
     "get_relations",
-    AsyncMock(return_value=(SimpleNamespace(content="body", to_=20),)),
+    AsyncMock(return_value=(SimpleNamespace(content="body", to_block_id=20),)),
   )
   monkeypatch.setattr(
     BlockService,
@@ -66,11 +66,11 @@ def test_failed_current_file_keeps_successful_body_readable(monkeypatch, async_r
       )
     ),
   )
-  text = async_runner.run(reader.get_text(materialize_missing=False))
+  text = await reader.get_text(materialize_missing=False)
   assert "上次成功正文" in text and "原件已失效" in text and "不含脚注" in text
   monkeypatch.setattr(reader, "get_relations", AsyncMock(return_value=()))
   with pytest.raises(ValueError, match="正文关系"):
-    async_runner.run(reader.get_text())
+    await reader.get_text()
 
 
 @pytest.mark.parametrize(
@@ -85,7 +85,7 @@ def test_failed_current_file_keeps_successful_body_readable(monkeypatch, async_r
     ),
   ],
 )
-def test_v2_uses_the_body_format(monkeypatch, async_runner, resolver, content, expected):
+async def test_v2_uses_the_body_format(monkeypatch, resolver, content, expected):
   from extensions.local_files.resolver import LocalFileV2Resolver
 
   register_core_resolvers()
@@ -103,18 +103,18 @@ def test_v2_uses_the_body_format(monkeypatch, async_runner, resolver, content, e
   monkeypatch.setattr(
     reader,
     "get_relations",
-    AsyncMock(return_value=(SimpleNamespace(content="body", to_=20),)),
+    AsyncMock(return_value=(SimpleNamespace(content="body", to_block_id=20),)),
   )
   block = BlockModel(
     id=20, resolver=resolver, content=content, storage=None, created_at=now, updated_at=now
   )
   monkeypatch.setattr(BlockService, "get", AsyncMock(return_value=block))
-  assert expected in async_runner.run(reader.get_text(materialize_missing=False))
+  assert expected in await reader.get_text(materialize_missing=False)
   legacy = object.__new__(LocalFileResolver)
   monkeypatch.setattr(legacy, "get_raw_content", reader.get_raw_content)
   monkeypatch.setattr(legacy, "get_relations", reader.get_relations)
   with pytest.raises(ValueError, match="类型不符"):
-    async_runner.run(legacy.get_text())
+    await legacy.get_text()
 
 
 @pytest.fixture(params=["v1", "v2"])
@@ -140,14 +140,14 @@ def local_file(request):
   )
 
 
-def test_file_projection_needs_no_neighbors(local_file, monkeypatch, async_runner):
+async def test_file_projection_needs_no_neighbors(local_file, monkeypatch):
   now = datetime.datetime.now(datetime.UTC)
   root = BlockModel(**local_file.model_dump(), id=17, created_at=now, updated_at=now)
   relations = AsyncMock()
   load = AsyncMock()
   monkeypatch.setattr(RelationService, "get", relations)
   monkeypatch.setattr(BlockService, "get", load)
-  record = async_runner.run(LexicalRetrievalManager._project(root))
+  record = await LexicalRetrievalManager._project(root)
   assert record.label == "本地文件 <中 A.txt>"
   assert record.text == "/Notes/中 A.txt\n原件已失效\n提取失败：文件损坏"
   relations.assert_not_awaited()
@@ -155,7 +155,7 @@ def test_file_projection_needs_no_neighbors(local_file, monkeypatch, async_runne
 
 
 @pytest.mark.database
-def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file, async_runner):
+async def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file):
   from tests.database import TestSession, seed_blocks, seed_relation
 
   old, new = uuid4().hex, uuid4().hex
@@ -166,19 +166,20 @@ def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file, asyn
     assert root.id is not None and body.id is not None
     seed_relation(root.id, body.id, "body", db)
 
-  def hits(term):
-    result = async_runner.run(LexicalRetrievalManager.retrieve_local(term))
+  async def hits(term):
+    result = await LexicalRetrievalManager.retrieve_local(term)
     return [match.block.id for match in result.matches]
 
   window = LexicalMaintenanceOptions(after_block=min(root.id, body.id) - 1)
   try:
-    async_runner.run(LexicalRetrievalManager.maintain(window))
-    assert hits(old) == [body.id]
-    async_runner.run(BlockService.edit_block(body.id, content=new))
-    async_runner.run(LexicalRetrievalManager.maintain(window))
-    assert hits(old) == []
-    assert hits(new) == [body.id]
-    assert new in async_runner.run(ResolverManager.get(root).get_text())
+    await LexicalRetrievalManager.maintain(window)
+    assert await hits(old) == [body.id]
+    await BlockService.edit_block(body.id, content=new)
+    await LexicalRetrievalManager.maintain(window)
+    assert await hits(old) == []
+    assert await hits(new) == [body.id]
+    text = await ResolverManager.get(root).get_text()
+    assert text and new in text
   finally:
-    async_runner.run(BlockService.delete(root.id))
-    async_runner.run(BlockService.delete(body.id))
+    await BlockService.delete(root.id)
+    await BlockService.delete(body.id)

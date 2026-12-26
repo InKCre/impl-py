@@ -65,7 +65,7 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   )
   expected = int(manifests[0].content.removeprefix(ZIP_MANIFEST)) if manifests else None
   positions_index = {
-    int(link.content.removeprefix(ZIP_POSITION)): link.to_
+    int(link.content.removeprefix(ZIP_POSITION)): link.to_block_id
     for link in await graph.relations.get_outgoing_many(
       (archive_id,), content_prefix=ZIP_POSITION
     )
@@ -101,7 +101,9 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   if expected is None:
     links.append(
       RelationCreateForm(
-        from_=archive_id, to_=archive_id, content=f"{ZIP_MANIFEST}{len(members)}"
+        from_block_id=archive_id,
+        to_block_id=archive_id,
+        content=f"{ZIP_MANIFEST}{len(members)}",
       )
     )
     legacy = defaultdict(list)
@@ -117,7 +119,9 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
         positions[index] = block
         links.append(
           RelationCreateForm(
-            from_=archive_id, to_=_result(block)["id"], content=f"{ZIP_POSITION}{index}"
+            from_block_id=archive_id,
+            to_block_id=_result(block)["id"],
+            content=f"{ZIP_POSITION}{index}",
           )
         )
 
@@ -128,7 +132,11 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
     if block.resolver == FILE_RESOLVER:
       identity = _result(block)["id"]
       positions[lost_edges[identity]] = block
-      links.append(RelationCreateForm(from_=identity, to_=archive_id, content=ZIP_MEMBER))
+      links.append(
+        RelationCreateForm(
+          from_block_id=identity, to_block_id=archive_id, content=ZIP_MEMBER
+        )
+      )
 
   missing = [
     (index, member) for index, member in enumerate(members) if index not in positions
@@ -139,9 +147,11 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
     identity = _result(block)["id"]
     links.extend(
       (
-        RelationCreateForm(from_=identity, to_=archive_id, content=ZIP_MEMBER),
         RelationCreateForm(
-          from_=archive_id, to_=identity, content=f"{ZIP_POSITION}{index}"
+          from_block_id=identity, to_block_id=archive_id, content=ZIP_MEMBER
+        ),
+        RelationCreateForm(
+          from_block_id=archive_id, to_block_id=identity, content=f"{ZIP_POSITION}{index}"
         ),
       )
     )

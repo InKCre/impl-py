@@ -4,7 +4,6 @@ These offline adapter regressions substitute provider I/O, not identity logic.
 PostgreSQL collect/backfill journeys separately prove the persisted consequences.
 """
 
-import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,7 +13,7 @@ import pytest
 from extensions.twitter.api import OfficialAPI, TwikitAPI
 
 
-def test_official_bookmark_actor_is_the_request_account(monkeypatch):
+async def test_official_bookmark_actor_is_the_request_account(monkeypatch):
   client = OfficialAPI(
     "app", "secret", token={}, user_id="123", user_handle="account_a", authorization_id="a"
   )
@@ -33,7 +32,7 @@ def test_official_bookmark_actor_is_the_request_account(monkeypatch):
     }
 
   monkeypatch.setattr(client, "_request", request)
-  result = asyncio.run(client.get_bookmarks())
+  result = await client.get_bookmarks()
   assert result.bookmark_user_id == "123"
   assert result.primary_post_ids == ("5",)
   assert result.batch.posts[0].authorId == "7"
@@ -41,7 +40,7 @@ def test_official_bookmark_actor_is_the_request_account(monkeypatch):
 
 
 @pytest.mark.parametrize("resolve_actor", [False, True])
-def test_twikit_cookie_page_does_not_require_actor_resolution(
+async def test_twikit_cookie_page_does_not_require_actor_resolution(
   monkeypatch, tmp_path, resolve_actor
 ):
   cookies = tmp_path / "cookies.json"
@@ -59,19 +58,16 @@ def test_twikit_cookie_page_does_not_require_actor_resolution(
   bookmarks = AsyncMock(return_value=({}, None))
   monkeypatch.setattr(client._client.gql, "bookmarks", bookmarks)
 
-  async def fetch():
-    try:
-      result = await client.get_bookmarks()
-      assert result.primary_post_ids == ()
-      assert result.bookmark_user_id is None
-      bookmarks.assert_awaited_once()
-      settings.assert_not_awaited()
-      lookup.assert_not_awaited()
-      if resolve_actor:
-        assert await client.get_authenticated_user_id() == "123"
-        lookup.assert_awaited_once_with("actual")
-      assert client.user_handle == "not_the_actor"
-    finally:
-      await client._client.http.aclose()
-
-  asyncio.run(fetch())
+  try:
+    result = await client.get_bookmarks()
+    assert result.primary_post_ids == ()
+    assert result.bookmark_user_id is None
+    bookmarks.assert_awaited_once()
+    settings.assert_not_awaited()
+    lookup.assert_not_awaited()
+    if resolve_actor:
+      assert await client.get_authenticated_user_id() == "123"
+      lookup.assert_awaited_once_with("actual")
+    assert client.user_handle == "not_the_actor"
+  finally:
+    await client._client.http.aclose()

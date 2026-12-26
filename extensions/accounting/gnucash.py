@@ -301,7 +301,7 @@ async def source_block(graph: Graph, job: int):
   files = await graph.outgoing((job,), "source_file")
   if not files:
     fail("source_file", "source file was discarded", 404)
-  source = await graph.uow.blocks.get(files[0].to_)
+  source = await graph.uow.blocks.get(files[0].to_block_id)
   if source is None or source.resolver not in {FILE_RESOLVER, resolver("source_file")}:
     fail("source_file", "source file is missing", 404)
   return source
@@ -427,7 +427,7 @@ async def import_prices(graph: Graph, parsed: Parsed, units: dict) -> None:
       by_pair[pair] = {
         link.content.split(":", 2)[1]: link.content
         for link in await graph.outgoing((source,), "price", prefixed=True)
-        if link.to_ == target
+        if link.to_block_id == target
       }
     label = f"price:{price['guid']}:" + encoded(
       {k: price[k] for k in ("value", "at", "source", "type")}

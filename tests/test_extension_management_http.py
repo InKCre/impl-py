@@ -86,3 +86,41 @@ def test_delegated_extension_management_errors(
 
   assert (response.status_code, response.json()["detail"]) == expected
   dispatch.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+  "source",
+  [{}, {"source_repository": None}, {"source_repository": "https://github.com/owner/repo"}],
+)
+def test_delegated_selection_preserves_repository_intent(
+  management_client, monkeypatch, source
+):
+  dispatch = AsyncMock(return_value={"status": 409, "body": {"detail": "enabled"}})
+  monkeypatch.setattr(PeerManager, "delegate", dispatch)
+  body = {"distribution": "python", "version": "1.2.3", **source}
+  response = management_client.post(
+    "/extensions/example/reader/selection",
+    params={"route_to_peer": str(TARGET_PEER)},
+    json=body,
+  )
+  assert response.status_code == 409
+  (call,) = dispatch.await_args_list
+  assert call.args[1]["body"] == {
+    "action": "select",
+    "extension": "example/reader",
+    **body,
+  }
+
+
+@pytest.mark.parametrize(
+  "path", ["/extensions/example/reader/disable", "/extension-management/v2"]
+)
+def test_management_not_found_is_typed(management_client, monkeypatch, path):
+  from app.business.extension.errors import ExtensionNotInstalledError
+
+  local = AsyncMock(side_effect=ExtensionNotInstalledError("unknown reader"))
+  monkeypatch.setattr(EXTENSION_HOST, "manage_local", local)
+  command = {"action": "disable", "extension": "example/reader"}
+  response = management_client.post(path, json=command)
+  assert response.status_code == 404
+  assert response.json() == {"detail": "unknown reader"}

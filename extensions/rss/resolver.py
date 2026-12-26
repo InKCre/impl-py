@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from typing import Protocol, cast
+
 from lxml import html as lxml_html
 
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import (
+  JSONResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -12,6 +15,7 @@ from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 
+from .enrichment import EnclosureMaterializationService, MaterializationResult
 from .reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
@@ -46,21 +50,8 @@ def _plain_text(value: str | None, media_type: str | None = None) -> str | None:
   return normalized
 
 
-class FeedResolver(Resolver[CanonicalFeed, str], rso_type=FEED_RESOLVER_ID):
+class FeedResolver(JSONResolver[CanonicalFeed], rso_type=FEED_RESOLVER_ID):
   """Resolve canonical feed metadata."""
-
-  def __post_init__(self, raw_content: str | None = None) -> None:
-    if raw_content is not None:
-      self.set_solved_content(CanonicalFeed.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> CanonicalFeed:
-    del materialize_missing
-    return CanonicalFeed.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   @classmethod
   def create_block(cls, content: CanonicalFeed, storage=None) -> BlockForm:
@@ -117,9 +108,9 @@ class FeedItemResolver(
       include_out=True,
       refresh=refresh,
     )
-    feed_ids = [r.to_ for r in relations if r.content == FEED_RELATION]
-    enclosure_ids = [r.to_ for r in relations if r.content == ENCLOSURE_RELATION]
-    full_text_ids = [r.to_ for r in relations if r.content == FULL_TEXT_RELATION]
+    feed_ids = [r.to_block_id for r in relations if r.content == FEED_RELATION]
+    enclosure_ids = [r.to_block_id for r in relations if r.content == ENCLOSURE_RELATION]
+    full_text_ids = [r.to_block_id for r in relations if r.content == FULL_TEXT_RELATION]
     if len(feed_ids) > 1 or len(full_text_ids) > 1:
       raise FeedGraphIntegrityError(
         f"feed item {self.block_id} has ambiguous graph-owned projections"
@@ -233,7 +224,7 @@ class EnclosureResolver(
       refresh=refresh,
     )
     content_ids = [
-      relation.to_ for relation in relations if relation.content == CONTENT_RELATION
+      relation.to_block_id for relation in relations if relation.content == CONTENT_RELATION
     ]
     if len(content_ids) > 1:
       raise FeedGraphIntegrityError(
@@ -275,14 +266,35 @@ class EnclosureResolver(
     )
     return format_label("feed enclosure", root.title or root.url)
 
-  async def materialize_content(self, *, target_storage_id: int):
+  async def materialize_content(self, *, target_storage_id: int) -> MaterializationResult:
     """Execute the enclosure-specific lazy materialization command."""
-    from .enrichment import EnclosureMaterializationService
-
     return await EnclosureMaterializationService.materialize(
-      self.block_id,
-      target_storage_id=target_storage_id,
+      self.block_id, target_storage_id=target_storage_id
     )
+
+
+class _Download(Protocol):
+  async def materialize_content(
+    self, *, target_storage_id: int
+  ) -> MaterializationResult: ...
+
+
+async def load_enclosure(block_id: int) -> Resolver | None:
+  block = await BlockService.get(block_id)
+  return ResolverManager.get(block) if block is not None else None
+
+
+async def materialize_loaded(
+  resolver: Resolver, target_storage_id: int
+) -> MaterializationResult:
+  """Use only the resolver just loaded for this command. Plugins own their reads."""
+  if type(resolver) is EnclosureResolver:
+    return await EnclosureMaterializationService.materialize(
+      resolver._block, target_storage_id=target_storage_id
+    )
+  return await cast(_Download, resolver).materialize_content(
+    target_storage_id=target_storage_id
+  )
 
 
 __all__ = ["EnclosureResolver", "FeedItemResolver", "FeedResolver"]

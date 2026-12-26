@@ -37,12 +37,10 @@ async def _upload_file(name: str, raw: bytes) -> int:
 
 
 @pytest.mark.database
-def test_bill_rest_full_flow_and_contract(async_runner, monkeypatch):
-  async def journey():
-    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-      await exercise(mcp)
+async def test_bill_rest_full_flow_and_contract(monkeypatch):
 
-  async_runner.run(journey())
+  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+    await exercise(mcp)
 
 
 async def exercise(mcp):

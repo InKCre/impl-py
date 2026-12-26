@@ -22,6 +22,15 @@ class JobTypeProfile:
   parameters_schema: JsonObject
   default_timeout_seconds: int
 
+  @classmethod
+  def from_definition(cls, spec: jobs.JobDefinition) -> "JobTypeProfile":
+    return cls(
+      spec.id,
+      spec.description,
+      spec.parameters_model.model_json_schema(),
+      spec.default_timeout_seconds,
+    )
+
 
 @dataclass(frozen=True)
 class StorageProfile:
@@ -233,15 +242,7 @@ BUILTIN_STORAGE_TYPES += (
 )
 
 
-BUILTIN_JOB_TYPES = tuple(
-  JobTypeProfile(
-    spec.id,
-    spec.description,
-    spec.parameters_model.model_json_schema(),
-    spec.default_timeout_seconds,
-  )
-  for spec in jobs.BUILTINS
-)
+BUILTIN_JOB_TYPES = tuple(JobTypeProfile.from_definition(spec) for spec in jobs.BUILTINS)
 
 
 BUILTIN_STORAGES = (

@@ -4,11 +4,7 @@ from app.business.extension import ExtensionBase
 from .config import MemosConfig
 
 
-class Extension(
-  ExtensionBase[MemosConfig],
-  ext_id="memos",
-  config_cls=MemosConfig,
-):
+class Extension(ExtensionBase[MemosConfig], ext_id="memos"):
   """Own memo-family semantics and expose selected product access modes."""
 
   @classmethod
@@ -23,12 +19,6 @@ class Extension(
 
     register_connection_route(router)
     register_backend(router)
-
-  @classmethod
-  def peer_inbounds(cls):
-    from .connection import MEMOS_CONNECTION_INBOUND
-
-    return (MEMOS_CONNECTION_INBOUND,)
 
   @classmethod
   def _init_resolvers(cls):

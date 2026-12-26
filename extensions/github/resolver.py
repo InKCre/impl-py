@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import typing
 
-
-from app.business.info_base.resolver import Resolver, TextProjectionContext
+from app.business.info_base.resolver import JSONResolver, TextProjectionContext
 from app.persistence.info_base.repository import BlockRepository
 from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm, BlockModel
@@ -22,45 +21,26 @@ class GitHubGraphIntegrityError(RuntimeError):
   """Exact GitHub graph identity is ambiguous or malformed."""
 
 
-class _GitHubResolverMixin:
-  content_model: typing.ClassVar[type[GitHubAccount | GitHubRepository | GitHubList]]
+type GitHubNode = GitHubAccount | GitHubRepository | GitHubList
 
-  def __post_init__(self, raw_content: str | None = None) -> None:
-    if raw_content is not None:
-      resolver = typing.cast(Resolver[typing.Any, str], self)
-      resolver.set_solved_content(self.content_model.model_validate_json(raw_content))
 
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> typing.Any:
-    del materialize_missing
-    resolver = typing.cast(Resolver[typing.Any, str], self)
-    return self.content_model.model_validate_json(
-      await resolver.get_raw_content(refresh=refresh)
-    )
-
+class GitHubResolver[Node: GitHubNode](JSONResolver[Node], rso_type=None):
   @classmethod
-  def create_block(cls, content, storage=None) -> BlockForm:
+  def create_block(cls, content: Node, storage: int | None = None) -> BlockForm:
     canonical = cls.content_model.model_validate(content)
     return BlockForm(
-      resolver=typing.cast(typing.Any, cls).__rsotype__,
+      resolver=cls.__rsotype__,
       content=canonical.model_dump_json(),
       storage=storage,
     )
 
   @classmethod
-  def create_graph(cls, content) -> StarsGraphForm:
+  def create_graph(cls, content: Node) -> StarsGraphForm:
     return StarsGraphForm(block=cls.create_block(content))
 
   async def get_existing_async(self, blocks: BlockRepository) -> BlockModel | None:
-    resolver = typing.cast(Resolver[typing.Any, str], self)
-    content = self.content_model.model_validate_json(resolver._block.content)
-    matches = await blocks.find_json_field(
-      resolver._block.resolver, "node_id", content.node_id
-    )
+    content = self.decode_json(self._block.content)
+    matches = await blocks.find_json_field(self._block.resolver, "node_id", content.node_id)
     if len(matches) > 1:
       raise GitHubGraphIntegrityError(
         f"GitHub node {content.node_id!r} resolves to multiple Blocks"
@@ -69,13 +49,10 @@ class _GitHubResolverMixin:
 
 
 class GitHubAccountResolver(
-  _GitHubResolverMixin,
-  Resolver[GitHubAccount, str],
+  GitHubResolver[GitHubAccount],
   rso_type=ACCOUNT_RESOLVER_ID,
 ):
   """Resolve one GitHub user or organization account."""
-
-  content_model = GitHubAccount
 
   async def get_text(
     self,
@@ -92,18 +69,15 @@ class GitHubAccountResolver(
     return f"{account.name} (@{account.login})" if account.name else f"@{account.login}"
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    account = GitHubAccount.model_validate_json(await self.get_raw_content(refresh=refresh))
+    account = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label(f"github {account.kind}", account.login)
 
 
 class GitHubRepositoryResolver(
-  _GitHubResolverMixin,
-  Resolver[GitHubRepository, str],
+  GitHubResolver[GitHubRepository],
   rso_type=REPOSITORY_RESOLVER_ID,
 ):
   """Resolve one GitHub Repository."""
-
-  content_model = GitHubRepository
 
   @classmethod
   def create_graph(
@@ -145,20 +119,15 @@ class GitHubRepositoryResolver(
     return "\n".join(parts)
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    repository = GitHubRepository.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    repository = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label("github repository", repository.name_with_owner)
 
 
 class GitHubListResolver(
-  _GitHubResolverMixin,
-  Resolver[GitHubList, str],
+  GitHubResolver[GitHubList],
   rso_type=LIST_RESOLVER_ID,
 ):
   """Resolve one GitHub List independently of current membership."""
-
-  content_model = GitHubList
 
   @classmethod
   def create_graph(
@@ -206,7 +175,7 @@ class GitHubListResolver(
     return "\n".join(part for part in (list_.name, list_.description) if part)
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    list_ = GitHubList.model_validate_json(await self.get_raw_content(refresh=refresh))
+    list_ = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     return format_label("github list", list_.name)
 
 

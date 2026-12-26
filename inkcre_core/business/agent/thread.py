@@ -4,20 +4,21 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from enum import StrEnum
+from functools import partial
 import hashlib
 import inspect
 from itertools import count
 import json
 import time
-import traceback
 import typing
 
 import pydantic
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.libs.obsrv.telemetry import operation
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.libs.obsrv.telemetry import operation, record_safely
 from inkcre_core.schemas.ai import (
+  AIModelID,
   AssistantMessage,
   FunctionTool,
   JSONValue,
@@ -37,7 +38,12 @@ from .compaction import (
   summarize_branch,
   summarize_for_compaction,
 )
-from .contracts import AgentTurnActiveError, BoundAgentTool, ToolExecutionError
+from .contracts import (
+  AgentTurnActiveError,
+  BoundAgentTool,
+  ToolExecution,
+  ToolExecutionError,
+)
 from .debug import trace
 from .events import (
   AgentEndEvent,
@@ -61,10 +67,10 @@ from .session import (
   BranchSummaryEntry,
   CompactionEntry,
   CustomEntry,
-  MessageEntry,
   SessionEntry,
   build_llm_messages,
   get_branch,
+  messages_from_branch,
   new_entry_id,
 )
 from .truncation import (
@@ -74,10 +80,18 @@ from .truncation import (
   build_read_tool_output_bound_tool,
   read_output_page,
   truncate_tool_result,
+  truncated_output_id,
 )
 
 
-logger = get_logger().getChild("agent.thread")
+logger = DiagnosticLogger("inkcre.agent.thread")
+
+
+type StepCommitted = Callable[[AssistantMessage, tuple[ToolExecution, ...]], None]
+
+
+async def _resolve[T](value: typing.Awaitable[T] | T) -> T:
+  return await value if inspect.isawaitable(value) else value
 
 
 class TurnTermination(StrEnum):
@@ -103,10 +117,11 @@ class Thread:
     self._tools = {tool.definition.id: tool for tool in tools}
     self._runtime = runtime or AgentRuntimeConfig()
     self._output_reader_tool = build_read_tool_output_bound_tool(self._read_tool_output)
-    self._listeners: list[AgentEventListener] = []
+    self._listeners: dict[object, AgentEventListener] = {}
     self._steering_queue: deque[UserMessage] = deque()
     self._follow_up_queue: deque[UserMessage] = deque()
     self.current_turn: asyncio.Task[TurnTermination] | None = None
+    self._accepting_abort = False
     self._state_op_active = False
     self._turn_index = 0
     self._model_calls = 0
@@ -124,19 +139,19 @@ class Thread:
     return self._state.leaf_id
 
   @property
-  def model(self):
+  def model(self) -> AIModelID:
     return self._state.model
 
   @property
-  def tools(self):
+  def tools(self) -> tuple[FunctionTool, ...]:
     return self._state.tools
 
   @property
-  def tool_choice(self):
+  def tool_choice(self) -> ToolChoice | None:
     return self._state.tool_choice
 
   @property
-  def max_model_calls_per_turn(self):
+  def max_model_calls_per_turn(self) -> int:
     return self._state.max_model_calls_per_turn
 
   @property
@@ -152,11 +167,16 @@ class Thread:
     return self._runtime
 
   def subscribe(self, listener: AgentEventListener) -> Callable[[], None]:
-    self._listeners.append(listener)
+    """Deliver private snapshots synchronously. Listeners must return immediately.
+
+    For async processing, subscribe with your own queue's put_nowait and own
+    its capacity, consumer and shutdown. Use on_step_committed for results.
+    """
+    key = object()
+    self._listeners[key] = listener
 
     def unsubscribe() -> None:
-      if listener in self._listeners:
-        self._listeners.remove(listener)
+      self._listeners.pop(key, None)
 
     return unsubscribe
 
@@ -167,9 +187,16 @@ class Thread:
     self._follow_up_queue.append(message)
 
   def abort(self) -> bool:
-    if self.current_turn is not None and not self.current_turn.done():
-      return self.current_turn.cancel()
-    return False
+    """Stop a running turn. Its outcome is final before agent_end is delivered."""
+    return (
+      self._accepting_abort and self.current_turn is not None and self.current_turn.cancel()
+    )
+
+  def _check_abort(self) -> None:
+    # A synchronous callback can request cancellation without yielding to asyncio.
+    task = asyncio.current_task()
+    if self._accepting_abort and task is not None and task.cancelling():
+      raise asyncio.CancelledError
 
   def get_branch(self) -> tuple[SessionEntry, ...]:
     return get_branch(self._state.entries, self._state.leaf_id)
@@ -190,41 +217,23 @@ class Thread:
     self._state = await self._persistence.append_entries(self.id, (entry,))
     return entry
 
-  def _active_branch_tool_call_ids(self) -> tuple[str, ...]:
-    return tuple(
-      call.id
-      for entry in self.get_branch()
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
-      for call in entry.message.tool_calls
-    )
-
   def _branch_tool_outputs(
-    self, entries: tuple[SessionEntry, ...], allowed_calls: set[str]
+    self, entries: tuple[SessionEntry, ...] | None = None
   ) -> tuple[StoredToolOutput, ...]:
     if not self.tool_outputs:
       return ()
-    # Providers can reuse a call ID. The result's output ID identifies the actual spill.
-    output_ids = {
-      output_id
-      for entry in entries
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, ToolResultMessage)
-      for result in entry.message.results
-      if result.tool_call_id in allowed_calls
-      and isinstance(result.content, dict)
-      and result.content.get("truncated") is True
-      and isinstance(output_id := result.content.get("output_id"), str)
+    messages = self.messages if entries is None else messages_from_branch(entries)
+    # Providers can reuse a call ID on another branch. Match the exact spill as well.
+    visible = {
+      (result.tool_call_id, truncated_output_id(result))
+      for message in messages
+      if isinstance(message, ToolResultMessage)
+      for result in message.results
     }
     return tuple(
       output
       for output in self.tool_outputs
-      if output.output_id in output_ids and output.tool_call_id in allowed_calls
-    )
-
-  def _active_tool_outputs(self) -> tuple[StoredToolOutput, ...]:
-    if not self.tool_outputs:
-      return ()
-    return self._branch_tool_outputs(
-      self.get_branch(), set(self._active_branch_tool_call_ids())
+      if (output.tool_call_id, output.output_id) in visible
     )
 
   def read_tool_output(
@@ -235,7 +244,7 @@ class Thread:
     )
 
   def _read_tool_output(self, input: ReadToolOutputInput) -> JSONValue:
-    return read_output_page(self._active_tool_outputs(), input, self._runtime.truncation)
+    return read_output_page(self._branch_tool_outputs(), input, self._runtime.truncation)
 
   def _ensure_idle(self) -> None:
     if self._state_op_active or (
@@ -253,14 +262,11 @@ class Thread:
     self._ensure_idle()
     self._state_op_active = True
     try:
-      old_branch = get_branch(self._state.entries, self._state.leaf_id)
-      new_branch = get_branch(self._state.entries, entry_id)
-      if not summarize_abandoned:
-        self._state = await self._persistence.set_leaf(self.id, entry_id)
-        return self._state.leaf_id
-
-      new_ids = {entry.id for entry in new_branch}
-      abandoned = tuple(entry for entry in old_branch if entry.id not in new_ids)
+      target = get_branch(self.entries, entry_id)
+      abandoned = ()
+      if summarize_abandoned:
+        new_ids = {entry.id for entry in target}
+        abandoned = tuple(entry for entry in self.get_branch() if entry.id not in new_ids)
       if not abandoned:
         self._state = await self._persistence.set_leaf(self.id, entry_id)
         return self._state.leaf_id
@@ -276,7 +282,7 @@ class Thread:
       summary_entry = BranchSummaryEntry(
         id=new_entry_id(existing),
         parent_id=entry_id,
-        from_entry_id=old_branch[-1].id if old_branch else entry_id,
+        from_entry_id=abandoned[-1].id,
         summary=summary,
       )
       self._state = await self._persistence.append_entries(self.id, (summary_entry,))
@@ -292,21 +298,8 @@ class Thread:
   ) -> Thread:
     target_leaf = self._state.leaf_id if entry_id is None else entry_id
     branch_entries = get_branch(self._state.entries, target_leaf)
-    allowed_calls = {
-      call.id
-      for entry in branch_entries
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
-      for call in entry.message.tool_calls
-    }
-    state = ThreadState(
-      model=self._state.model,
-      tools=self._state.tools,
-      tool_choice=self._state.tool_choice,
-      max_model_calls_per_turn=self._state.max_model_calls_per_turn,
-      entries=branch_entries,
-      leaf_id=branch_entries[-1].id if branch_entries else None,
-      tool_outputs=self._branch_tool_outputs(branch_entries, allowed_calls),
-      context_window_tokens=self.context_window_tokens,
+    state = self._state.with_history(
+      branch_entries, target_leaf, self._branch_tool_outputs(branch_entries)
     )
     thread_id, persisted = await self._persistence.create(state)
     return Thread(
@@ -338,72 +331,82 @@ class Thread:
       self._state_op_active = False
 
   def start_turn(
-    self, input: UserMessage, *, model_call_limit: int | None = None
+    self,
+    input: UserMessage,
+    *,
+    model_call_limit: int | None = None,
+    on_step_committed: StepCommitted | None = None,
   ) -> asyncio.Task[TurnTermination]:
-    """Schedule one complete model/Tool turn with an optional lower model-call limit."""
+    """Run a turn. Apply the caller's business decision after each persisted step.
+
+    The callback runs synchronously before event delivery and the next model call.
+    Its failure propagates to the caller, unlike a diagnostic listener failure.
+    """
     self._ensure_idle()
     limit = self.max_model_calls_per_turn
     if model_call_limit is not None:
       if model_call_limit < 1:
         raise ValueError("Turn model-call limit must be positive")
       limit = min(limit, model_call_limit)
+    self._accepting_abort = True
     self.current_turn = asyncio.create_task(
-      self._run_turn(input, limit),
+      self._run_turn(input, limit, on_step_committed),
       name=f"agent-thread-{self.id}",
     )
     return self.current_turn
 
-  async def _emit(self, event: AgentEvent) -> None:
-    for listener in tuple(self._listeners):
+  def _emit[**P](
+    self, build: Callable[P, AgentEvent], /, *args: P.args, **kwargs: P.kwargs
+  ) -> None:
+    if not self._listeners and not self._runtime.extensions:
+      return
+    event = record_safely(build, *args, **kwargs)
+    if event is None:
+      return
+    extensions = (partial(hook.on_event, self) for hook in self._runtime.extensions)
+    for listener in (*self._listeners.values(), *extensions):
       try:
-        pending = listener(event)
-        if inspect.isawaitable(pending):
-          await pending
-      except Exception:
+        result = listener(event.model_copy(deep=True))
+        if not inspect.isawaitable(result):
+          continue
+        # Discard only an unstarted coroutine from a legacy async callback.
+        if (
+          inspect.iscoroutine(result)
+          and inspect.getcoroutinestate(result) == inspect.CORO_CREATED
+        ):
+          result.close()
+        logger.warning("Agent listeners must be synchronous. Use queue.put_nowait.")
+      except (Exception, asyncio.CancelledError):
         logger.exception("Agent event listener failed", extra={"event": event.type})
-    for extension in self._runtime.extensions:
-      try:
-        pending = extension.on_event(self, event)
-        if inspect.isawaitable(pending):
-          await pending
-      except Exception:
-        logger.exception("Agent extension on_event failed", extra={"event": event.type})
 
-  def _can_use_output_reader(self) -> bool:
-    if self._state.tool_choice == "none":
-      return False
-    if any(tool.id == READ_TOOL_OUTPUT_TOOL for tool in self._state.tools):
-      return False
+    self._check_abort()
+
+  def _can_use_output_reader(self, *, has_output: bool) -> bool:
     mode = self._runtime.truncation.expose_reader
-    if mode == "never":
-      return False
-    if mode == "always":
-      return True
-    return bool(self._active_tool_outputs())
+    return (
+      (mode == "always" or (mode == "on_truncation" and has_output))
+      and self.tool_choice != "none"
+      and not any(tool.id == READ_TOOL_OUTPUT_TOOL for tool in self.tools)
+    )
 
-  def _effective_tools(self) -> tuple[FunctionTool, ...]:
-    if not self._can_use_output_reader():
-      return self._state.tools
-    return self._state.tools + (self._output_reader_tool.definition,)
-
-  def _effective_tool_choice(self) -> ToolChoice | None:
-    choice = self._state.tool_choice
+  def _model_tools(self) -> tuple[tuple[FunctionTool, ...], ToolChoice | None]:
+    choice = self.tool_choice
+    has_output = bool(self._branch_tool_outputs())
+    if not self._can_use_output_reader(has_output=has_output):
+      return self.tools, choice
     if (
-      isinstance(choice, NamedToolChoice)
+      has_output
+      and isinstance(choice, NamedToolChoice)
       and choice.tool != READ_TOOL_OUTPUT_TOOL
-      and self._can_use_output_reader()
-      and bool(self._active_tool_outputs())
     ):
-      return "auto"
-    return choice
+      choice = "auto"
+    return (*self.tools, self._output_reader_tool.definition), choice
 
   def _drain_queue(
     self,
     queue: deque[UserMessage],
     mode: typing.Literal["one-at-a-time", "all"],
   ) -> tuple[UserMessage, ...]:
-    if not queue:
-      return ()
     if mode == "one-at-a-time":
       return (queue.popleft(),)
     items = tuple(queue)
@@ -433,34 +436,28 @@ class Thread:
     if plan is None:
       return None
 
-    await self._emit(
-      CompactionStartEvent(
-        thread_id=self.id,
-        reason=reason,
-        tokens_before=tokens_before,
-      )
+    self._emit(
+      CompactionStartEvent, thread_id=self.id, reason=reason, tokens_before=tokens_before
     )
 
-    async def abort_compaction() -> None:
-      await self._emit(
-        CompactionEndEvent(
-          thread_id=self.id,
-          reason=reason,
-          compacted=False,
-          tokens_before=tokens_before,
-          tokens_after=tokens_before,
-          entry_id=None,
-        )
+    def abort_compaction() -> None:
+      self._emit(
+        CompactionEndEvent,
+        thread_id=self.id,
+        reason=reason,
+        compacted=False,
+        tokens_before=tokens_before,
+        tokens_after=tokens_before,
+        entry_id=None,
       )
 
     summary_override: str | None = None
     details_override: dict[str, JSONValue] | None = None
     for extension in self._runtime.extensions:
-      pending = extension.before_compact(self, plan)
-      override = await pending if inspect.isawaitable(pending) else pending
+      override = await _resolve(extension.before_compact(self, plan))
       if override is not None:
         if override.cancel:
-          await abort_compaction()
+          abort_compaction()
           return None
         if override.summary is not None:
           summary_override = override.summary
@@ -480,7 +477,7 @@ class Thread:
         )
       except Exception:
         if reason == "manual":
-          await abort_compaction()
+          abort_compaction()
           raise
         logger.warning(
           "Auto compaction summarization failed; skipping compaction", exc_info=True
@@ -488,7 +485,7 @@ class Thread:
         summary = None
 
     if summary is None:
-      await abort_compaction()
+      abort_compaction()
       return None
 
     existing = {entry.id for entry in self._state.entries}
@@ -505,17 +502,16 @@ class Thread:
     tokens_after = estimate_messages_tokens(
       build_llm_messages(self._state.entries, self._state.leaf_id)
     )
-    await self._emit(
-      CompactionEndEvent(
-        thread_id=self.id,
-        reason=reason,
-        compacted=True,
-        tokens_before=tokens_before,
-        tokens_after=tokens_after,
-        entry_id=entry.id,
-      )
+    self._emit(
+      CompactionEndEvent,
+      thread_id=self.id,
+      reason=reason,
+      compacted=True,
+      tokens_before=tokens_before,
+      tokens_after=tokens_after,
+      entry_id=entry.id,
     )
-    await trace(
+    trace(
       "agent.compaction.completed",
       self.id,
       turn=self._turn_index,
@@ -526,7 +522,9 @@ class Thread:
     )
     return entry
 
-  async def _run_turn(self, input: UserMessage, model_call_limit: int) -> TurnTermination:
+  async def _run_turn(
+    self, input: UserMessage, model_call_limit: int, on_step_committed: StepCommitted | None
+  ) -> TurnTermination:
     self._turn_index += 1
     self._model_calls = 0
     with operation(
@@ -536,9 +534,8 @@ class Thread:
         "inkcre.agent.turn": self._turn_index,
       },
     ) as observation:
-      span = observation.span
       started = time.monotonic()
-      await trace(
+      trace(
         "agent.turn.started",
         self.id,
         turn=self._turn_index,
@@ -547,17 +544,17 @@ class Thread:
         max_model_calls=model_call_limit,
       )
 
-      async def finish(outcome: str, **details: object) -> None:
-        span.set_attribute("inkcre.agent.outcome", outcome)
-        await self._emit(
-          AgentEndEvent(
-            thread_id=self.id,
-            turn_index=self._turn_index,
-            termination=outcome,
-            model_calls=self._model_calls,
-          )
+      def finish(outcome: str, **details: object) -> None:
+        self._accepting_abort = False
+        observation.set_attribute("inkcre.agent.outcome", outcome)
+        self._emit(
+          AgentEndEvent,
+          thread_id=self.id,
+          turn_index=self._turn_index,
+          termination=outcome,
+          model_calls=self._model_calls,
         )
-        await trace(
+        trace(
           "agent.turn.finished",
           self.id,
           turn=self._turn_index,
@@ -568,36 +565,30 @@ class Thread:
         )
 
       try:
-        outcome = await self._execute_turn(input, model_call_limit)
+        outcome = await self._execute_turn(input, model_call_limit, on_step_committed)
       except asyncio.CancelledError:
-        await finish("cancelled")
+        finish("cancelled")
         raise
       except Exception as error:
-        await finish(
-          "failed",
-          error_type=type(error).__name__,
-          error=str(error),
-          traceback=traceback.format_exc(),
-        )
+        finish("failed", error=error)
         raise
-      await finish(outcome.value)
-      span.set_attribute("inkcre.agent.model_calls", self._model_calls)
+      finish(outcome.value)
+      observation.set_attribute("inkcre.agent.model_calls", self._model_calls)
       return outcome
 
   async def _execute_turn(
-    self, input: UserMessage, model_call_limit: int
+    self, input: UserMessage, model_call_limit: int, on_step_committed: StepCommitted | None
   ) -> TurnTermination:
     self._state = await self._persistence.discard_trailing_incomplete_tool_calls(self.id)
 
     effective_input = input
     for extension in self._runtime.extensions:
-      pending = extension.before_agent_start(self, effective_input)
-      updated = await pending if inspect.isawaitable(pending) else pending
+      updated = await _resolve(extension.before_agent_start(self, effective_input))
       if updated is not None:
         effective_input = updated
 
     self._state = await self._persistence.append(self.id, (effective_input,))
-    await self._emit(AgentStartEvent(thread_id=self.id, turn_index=self._turn_index))
+    self._emit(AgentStartEvent, thread_id=self.id, turn_index=self._turn_index)
 
     while True:
       llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
@@ -616,18 +607,16 @@ class Thread:
             llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
 
       for extension in self._runtime.extensions:
-        pending = extension.transform_context(self, llm_messages)
-        transformed = await pending if inspect.isawaitable(pending) else pending
+        transformed = await _resolve(extension.transform_context(self, llm_messages))
         if transformed is not None:
           llm_messages = transformed
 
       self._model_calls += 1
-      await self._emit(
-        TurnStartEvent(
-          thread_id=self.id,
-          turn_index=self._turn_index,
-          step=self._model_calls,
-        )
+      self._emit(
+        TurnStartEvent,
+        thread_id=self.id,
+        turn_index=self._turn_index,
+        step=self._model_calls,
       )
       with operation(
         "agent.step",
@@ -637,27 +626,19 @@ class Thread:
           "inkcre.agent.model_call": self._model_calls,
         },
       ):
-        await trace(
+        trace(
           "agent.model.started",
           self.id,
           turn=self._turn_index,
           call=self._model_calls,
         )
-        await self._emit(
-          MessageStartEvent(
-            thread_id=self.id,
-            role="assistant",
-            step=self._model_calls,
-          )
+        self._emit(
+          MessageStartEvent, thread_id=self.id, role="assistant", step=self._model_calls
         )
         started = time.monotonic()
-        assistant = await AIManager.chat(
-          self._state.model,
-          llm_messages,
-          self._effective_tools(),
-          self._effective_tool_choice(),
-        )
-        await trace(
+        tools, choice = self._model_tools()
+        assistant = await AIManager.chat(self._state.model, llm_messages, tools, choice)
+        trace(
           "agent.model.completed",
           self.id,
           turn=self._turn_index,
@@ -665,77 +646,50 @@ class Thread:
           response=assistant,
           elapsed_seconds=time.monotonic() - started,
         )
-        await self._emit(
-          MessageEndEvent(
-            thread_id=self.id,
-            message=assistant,
-            step=self._model_calls,
-          )
+        self._emit(
+          MessageEndEvent, thread_id=self.id, message=assistant, step=self._model_calls
         )
+        await self._commit_step(assistant, on_step_committed)
         if not assistant.tool_calls:
-          self._state = await self._persistence.append(self.id, (assistant,))
-          await self._emit(
-            TurnEndEvent(
-              thread_id=self.id,
-              turn_index=self._turn_index,
-              step=self._model_calls,
-              tool_call_count=0,
-            )
-          )
-          if (self._steering_queue or self._follow_up_queue) and (
-            self._model_calls >= model_call_limit
-          ):
+          if not self._steering_queue and not self._follow_up_queue:
+            return TurnTermination.COMPLETED
+          if self._model_calls >= model_call_limit:
             return TurnTermination.MAX_MODEL_CALLS
-          steering = self._drain_queue(self._steering_queue, self._runtime.steering_mode)
-          if steering:
-            self._state = await self._persistence.append(self.id, steering)
-            await self._emit(
-              SteeringAppliedEvent(
-                thread_id=self.id,
-                message_count=len(steering),
-              )
-            )
-            continue
 
+        if self._steering_queue:
+          steering = self._drain_queue(self._steering_queue, self._runtime.steering_mode)
+          self._state = await self._persistence.append(self.id, steering)
+          self._emit(SteeringAppliedEvent, thread_id=self.id, message_count=len(steering))
+        elif not assistant.tool_calls:
           follow_ups = self._drain_queue(
             self._follow_up_queue, self._runtime.follow_up_mode
           )
-          if follow_ups:
-            self._state = await self._persistence.append(self.id, follow_ups)
-            await self._emit(
-              FollowUpAppliedEvent(
-                thread_id=self.id,
-                message_count=len(follow_ups),
-              )
-            )
-            continue
-          return TurnTermination.COMPLETED
-
-        results, new_stored_outputs = await self._execute_tool_batch(assistant)
-        self._state = await self._persistence.append(
-          self.id,
-          (assistant, ToolResultMessage(results=results)),
-          tool_outputs=new_stored_outputs,
-        )
-        await self._emit(
-          TurnEndEvent(
-            thread_id=self.id,
-            turn_index=self._turn_index,
-            step=self._model_calls,
-            tool_call_count=len(results),
-          )
-        )
-        steering = self._drain_queue(self._steering_queue, self._runtime.steering_mode)
-        if steering:
-          self._state = await self._persistence.append(self.id, steering)
-          await self._emit(
-            SteeringAppliedEvent(
-              thread_id=self.id,
-              message_count=len(steering),
-            )
-          )
+          self._state = await self._persistence.append(self.id, follow_ups)
+          self._emit(FollowUpAppliedEvent, thread_id=self.id, message_count=len(follow_ups))
         if self._model_calls >= model_call_limit:
           return TurnTermination.MAX_MODEL_CALLS
+
+  async def _commit_step(
+    self, assistant: AssistantMessage, on_step_committed: StepCommitted | None
+  ) -> None:
+    """Publish one completed step only after its messages and outputs are stored."""
+    messages: tuple[Message, ...] = (assistant,)
+    executions: tuple[ToolExecution, ...] = ()
+    outputs: tuple[StoredToolOutput, ...] = ()
+    if assistant.tool_calls:
+      executions, outputs = await self._execute_tool_batch(assistant)
+      messages += (ToolResultMessage(results=tuple(item.result for item in executions)),)
+    self._state = await self._persistence.append(self.id, messages, tool_outputs=outputs)
+    if on_step_committed is not None:
+      on_step_committed(assistant, executions)
+      self._check_abort()
+    self._emit(
+      TurnEndEvent,
+      thread_id=self.id,
+      turn_index=self._turn_index,
+      step=self._model_calls,
+      tool_call_count=len(executions),
+    )
 
   def _tool_output_id_allocator(self) -> Callable[[], str]:
     highest = max(
@@ -754,7 +708,7 @@ class Thread:
   async def _execute_tool_batch(
     self,
     assistant: AssistantMessage,
-  ) -> tuple[tuple[ToolResult, ...], tuple[StoredToolOutput, ...]]:
+  ) -> tuple[tuple[ToolExecution, ...], tuple[StoredToolOutput, ...]]:
     allocate_output_id = self._tool_output_id_allocator()
     tasks = tuple(
       asyncio.create_task(
@@ -772,13 +726,13 @@ class Thread:
       await asyncio.gather(*tasks, return_exceptions=True)
       raise
     return (
-      tuple(result for result, _ in outcomes),
+      tuple(execution for execution, _ in outcomes),
       tuple(output for _, output in outcomes if output is not None),
     )
 
   async def _execute_tool_call(
     self, call: ToolCall, allocate_output_id: Callable[[], str]
-  ) -> tuple[ToolResult, StoredToolOutput | None]:
+  ) -> tuple[ToolExecution, StoredToolOutput | None]:
     with operation(
       "agent.tool",
       attributes={
@@ -791,24 +745,23 @@ class Thread:
         ).hexdigest(),
       },
     ) as observation:
-      span = observation.span
       tool = self._resolve_tool(call.tool)
       if tool is not None:
-        span.set_attribute("gen_ai.tool.name", tool.definition.id)
-      await trace(
+        observation.set_attribute("gen_ai.tool.name", tool.definition.id)
+      trace(
         "agent.tool.started",
         self.id,
         turn=self._turn_index,
         call=self._model_calls,
         tool_call=call,
       )
-      await self._emit(ToolExecutionStartEvent(thread_id=self.id, tool_call=call))
+      self._emit(ToolExecutionStartEvent, thread_id=self.id, tool_call=call)
       started = time.monotonic()
       try:
-        result, output = await self._invoke_tool_call(call, tool, allocate_output_id)
+        execution, output = await self._invoke_tool_call(call, tool, allocate_output_id)
       except asyncio.CancelledError:
-        span.set_attribute("inkcre.agent.outcome", "cancelled")
-        await trace(
+        observation.set_attribute("inkcre.agent.outcome", "cancelled")
+        trace(
           "agent.tool.cancelled",
           self.id,
           turn=self._turn_index,
@@ -819,7 +772,8 @@ class Thread:
         )
         raise
       elapsed = time.monotonic() - started
-      await trace(
+      result = execution.result
+      trace(
         "agent.tool.completed",
         self.id,
         turn=self._turn_index,
@@ -828,58 +782,60 @@ class Thread:
         result=result,
         elapsed_seconds=elapsed,
       )
-      await self._emit(
-        ToolExecutionEndEvent(
-          thread_id=self.id,
-          tool_call=call,
-          result=result,
-          truncated=output is not None,
-          elapsed_seconds=elapsed,
-        )
+      self._emit(
+        ToolExecutionEndEvent,
+        thread_id=self.id,
+        tool_call=execution.call,
+        result=result,
+        truncated=output is not None,
+        elapsed_seconds=elapsed,
       )
-      span.set_attribute(
+      observation.set_attribute(
         "inkcre.agent.outcome", "error" if result.is_error else "completed"
       )
       if result.is_error:
-        span.set_attribute("error.type", "ToolResultError")
+        observation.set_attribute("error.type", "ToolResultError")
         observation.outcome = "error"
-      return result, output
+      return execution, output
 
   def _resolve_tool(self, tool_id: str) -> BoundAgentTool | None:
     tool = self._tools.get(tool_id)
     if tool is not None:
       return tool
-    if tool_id == READ_TOOL_OUTPUT_TOOL and self._can_use_output_reader():
+    if tool_id == READ_TOOL_OUTPUT_TOOL and self._can_use_output_reader(
+      has_output=bool(self._branch_tool_outputs())
+    ):
       return self._output_reader_tool
     return None
 
-  async def _invoke_tool_call(
+  async def _invoke_tool_call[Input: pydantic.BaseModel](
     self,
     call: ToolCall,
-    tool: BoundAgentTool | None,
+    tool: BoundAgentTool[Input] | None,
     allocate_output_id: Callable[[], str],
-  ) -> tuple[ToolResult, StoredToolOutput | None]:
+  ) -> tuple[ToolExecution, StoredToolOutput | None]:
     if tool is None:
-      return ToolResult(
+      result = ToolResult(
         tool_call_id=call.id,
         content={"error": "unknown_tool", "tool": call.tool},
         is_error=True,
-      ), None
+      )
+      return ToolExecution(call, result), None
 
     effective_call = call
     for extension in self._runtime.extensions:
-      pending = extension.before_tool_call(self, effective_call)
-      decision = await pending if inspect.isawaitable(pending) else pending
+      decision = await _resolve(extension.before_tool_call(self, effective_call))
       if decision is None:
         continue
       if decision.action == "block":
-        return ToolResult(
+        result = ToolResult(
           tool_call_id=effective_call.id,
           content=decision.error
           if decision.error is not None
           else {"error": "blocked_by_extension", "tool": effective_call.tool},
           is_error=True,
-        ), None
+        )
+        return ToolExecution(effective_call, result), None
       if decision.action == "modify" and decision.arguments is not None:
         effective_call = ToolCall(
           id=effective_call.id,
@@ -887,6 +843,7 @@ class Thread:
           arguments=decision.arguments,
         )
 
+    successful_input = None
     try:
       tool_input = tool.input_model.model_validate(effective_call.arguments)
     except pydantic.ValidationError as error:
@@ -897,10 +854,9 @@ class Thread:
       )
     else:
       try:
-        content = tool.handler(tool_input)
-        if inspect.isawaitable(content):
-          content = await content
+        content = await _resolve(tool.handler(tool_input))
         result = ToolResult(tool_call_id=effective_call.id, content=content)
+        successful_input = tool_input
       except ToolExecutionError as error:
         result = ToolResult(
           tool_call_id=effective_call.id,
@@ -908,16 +864,14 @@ class Thread:
           is_error=True,
         )
       except Exception as error:
-        await trace(
+        trace(
           "agent.tool.exception",
           self.id,
           turn=self._turn_index,
           call=self._model_calls,
           tool_call_id=effective_call.id,
           tool=effective_call.tool,
-          error_type=type(error).__name__,
-          error=str(error),
-          traceback=traceback.format_exc(),
+          error=error,
         )
         logger.exception(
           "Unexpected Agent Tool failure", extra={"tool": effective_call.tool}
@@ -929,21 +883,17 @@ class Thread:
         )
 
     for extension in self._runtime.extensions:
-      pending = extension.after_tool_call(self, effective_call, result)
-      updated = await pending if inspect.isawaitable(pending) else pending
+      updated = await _resolve(extension.after_tool_call(self, effective_call, result))
       if updated is not None:
         result = updated
 
-    reader_available = (
-      self._runtime.truncation.expose_reader != "never"
-      and self._state.tool_choice != "none"
-      and not any(item.id == READ_TOOL_OUTPUT_TOOL for item in self._state.tools)
-    )
-    return truncate_tool_result(
+    result, output = truncate_tool_result(
       effective_call.tool,
       result,
       allocate_output_id,
       self._runtime.truncation,
       truncate_output=tool.truncate_output,
-      reader_available=reader_available,
+      # The notice describes the next model call, after this output is committed.
+      reader_available=self._can_use_output_reader(has_output=True),
     )
+    return ToolExecution(effective_call, result, successful_input), output

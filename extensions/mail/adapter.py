@@ -42,7 +42,7 @@ from .schema import (
   MessageFact,
   MimePartFact,
   ParticipantFact,
-  ParticipantRole,
+  PARTICIPANT_ROLES,
 )
 
 
@@ -188,16 +188,8 @@ def _canonical_address(address: str) -> str:
 
 def _participants(message: email.message.Message) -> tuple[ParticipantFact, ...]:
   result: list[ParticipantFact] = []
-  header_roles: tuple[tuple[str, ParticipantRole], ...] = (
-    ("From", "from"),
-    ("Sender", "sender"),
-    ("Reply-To", "reply_to"),
-    ("To", "to"),
-    ("Cc", "cc"),
-    ("Bcc", "bcc"),
-  )
-  for header, role in header_roles:
-    values = message.get_all(header, [])
+  for role in PARTICIPANT_ROLES:
+    values = message.get_all(role.replace("_", "-"), [])
     for order, (name, address) in enumerate(email.utils.getaddresses(values)):
       if not address:
         continue

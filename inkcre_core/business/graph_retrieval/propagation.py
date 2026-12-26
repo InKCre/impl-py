@@ -32,7 +32,7 @@ async def seed_blocks(items: Sequence[RetrievalItem], limit: int) -> dict[int, f
     if kind == "block":
       blocks = (key,)
     elif (relation := relations.get(key)) is not None:
-      blocks = (relation.from_, relation.to_)
+      blocks = (relation.from_block_id, relation.to_block_id)
     else:
       continue
     for block in blocks:

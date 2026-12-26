@@ -24,7 +24,7 @@ github = "extensions.github:Extension"
 name = "inkcre/github"
 nickname = "GitHub"
 host-sdk = "core-py"
-host-sdk-version = ">=0.3.18 <0.4.0"
+host-sdk-version = ">=0.3.22 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.github"]

@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
-import logging
 import math
 import typing
 
-import pydantic
-
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
-from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.business.ai import AIManager, requirements
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -17,6 +15,7 @@ from inkcre_core.business.info_base.resolver import (
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.persistence.semantic_retrieval.uow import (
   semantic_read_uow,
   semantic_retrieval_uow,
@@ -31,7 +30,7 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
@@ -48,7 +47,7 @@ from inkcre_core.schemas.semantic_retrieval import (
 )
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 SEMANTIC_RETRIEVAL_CONFIG_KEY = "semantic_retrieval"
 SEMANTIC_RETRIEVAL_CONFIG_SCHEMA = "core.semantic_retrieval.config.v1"
@@ -83,7 +82,6 @@ class _ProjectionUnavailable(Exception):
 class _Candidate:
   entity_type: SemanticEntityType
   entity_id: int
-  entity: BlockModel | RelationModel
   text: str
 
 
@@ -101,10 +99,7 @@ class _ReportBuilder:
   embedded: int = 0
   unavailable: int = 0
   failed: int = 0
-  diagnostics: list[EmbeddingMaintenanceDiagnostic] | None = None
-
-  def __post_init__(self) -> None:
-    self.diagnostics = []
+  diagnostics: list[EmbeddingMaintenanceDiagnostic] = field(default_factory=list)
 
   def record(
     self,
@@ -117,9 +112,8 @@ class _ReportBuilder:
       self.unavailable += 1
     else:
       self.failed += 1
-    diagnostics = typing.cast(list[EmbeddingMaintenanceDiagnostic], self.diagnostics)
-    if len(diagnostics) < self.diagnostic_limit:
-      diagnostics.append(
+    if len(self.diagnostics) < self.diagnostic_limit:
+      self.diagnostics.append(
         EmbeddingMaintenanceDiagnostic(
           entity_type=entity_type,
           entity=entity,
@@ -134,19 +128,27 @@ class _ReportBuilder:
       embedded=self.embedded,
       unavailable=self.unavailable,
       failed=self.failed,
-      diagnostics=tuple(self.diagnostics or ()),
+      diagnostics=tuple(self.diagnostics),
     )
 
 
-DeploymentConfigManager.register_schema(
-  SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-  SemanticRetrievalConfig,
-  keys=(SEMANTIC_RETRIEVAL_CONFIG_KEY,),
+_CONFIG = DeploymentConfig(
+  SEMANTIC_RETRIEVAL_CONFIG_KEY, SEMANTIC_RETRIEVAL_CONFIG_SCHEMA, SemanticRetrievalConfig
 )
 
 
 class SemanticRetrievalManager:
   """Single use-domain owner for projection, records, ranking and defaults."""
+
+  peer_call = PeerCall(
+    SEMANTIC_RETRIEVAL_CAPABILITY,
+    "Semantic retrieval",
+    SemanticRetrievalDelegationError,
+    failures={
+      EmbeddingProfileNotFoundError: (404, "embedding-profile-not-found"),
+      SemanticRetrievalNotConfiguredError: (409, "semantic-retrieval-not-configured"),
+    },
+  )
 
   @classmethod
   async def get_profile(
@@ -175,12 +177,8 @@ class SemanticRetrievalManager:
   ) -> tuple[EmbeddingProfileModel, AIModelModel | None, AIProviderModel | None]:
     if profile is None:
       async with semantic_read_uow() as repository:
-        record, records = await repository.configured_profile(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-      config = (
-        DeploymentConfigManager.restore_record(record) if record is not None else None
-      )
-      if config is not None and not isinstance(config, SemanticRetrievalConfig):
-        raise TypeError("Semantic retrieval config registry returned the wrong model")
+        record, records = await repository.configured_profile(_CONFIG.key)
+      config = _CONFIG.restore(record)
       if config is None or config.default_profile is None:
         raise SemanticRetrievalNotConfiguredError(
           "Semantic retrieval default Profile is not configured"
@@ -204,14 +202,7 @@ class SemanticRetrievalManager:
       selected = await cls._load_profile(profile)
     except (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError):
       return False
-    return await AIManager.can_execute(
-      selected.ai_model,
-      AIExecutionRequirement(
-        capability="embedding",
-        input_modalities=frozenset({"text"}),
-        output_modalities=frozenset({"vector"}),
-      ),
-    )
+    return await AIManager.can_execute(selected.ai_model, requirements.EMBEDDING)
 
   @classmethod
   async def retrieve(
@@ -235,28 +226,11 @@ class SemanticRetrievalManager:
         request.options,
       )
 
-    payload = PeerProtocolRequest(
-      body=typing.cast(
-        typing.Any,
-        request.model_dump(mode="json", exclude_none=True),
-      )
+    return await cls.peer_call.result(
+      route_to_peer,
+      request.model_dump(mode="json", exclude_none=True),
+      SemanticRetrievalResult,
     )
-    result = await PeerManager.delegate(
-      SEMANTIC_RETRIEVAL_CAPABILITY,
-      typing.cast(typing.Any, payload.model_dump(mode="json", exclude_unset=True)),
-      route_to_peer=route_to_peer,
-    )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-      if response.status != 200 or "body" not in response.model_fields_set:
-        raise SemanticRetrievalDelegationError(
-          f"Semantic retrieval Peer returned HTTP {response.status}"
-        )
-      return SemanticRetrievalResult.model_validate(response.body)
-    except pydantic.ValidationError as error:
-      raise SemanticRetrievalDelegationError(
-        "Semantic retrieval Peer returned an invalid response"
-      ) from error
 
   @classmethod
   async def retrieve_local(
@@ -269,9 +243,8 @@ class SemanticRetrievalManager:
     if not query.strip():
       raise ValueError("query must not be empty")
     retrieval_options = options or VectorRetrievalOptions()
-    selected, model, provider = await cls._load_profile_execution(profile)
+    selected, query_vector = await cls._embed_query(query, profile)
     profile_id = cls._profile_id(selected)
-    query_vector = await cls._embed_query(selected, query, records=(model, provider))
 
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.retrieve_matches(selected, query_vector, retrieval_options)
@@ -286,7 +259,7 @@ class SemanticRetrievalManager:
       key=lambda match: (
         -match.score,
         match.type,
-        typing.cast(int, match.entity.id),
+        match.entity.id,
       )
     )
     return SemanticRetrievalResult(
@@ -296,25 +269,20 @@ class SemanticRetrievalManager:
 
   @classmethod
   async def _embed_query(
-    cls,
-    profile: EmbeddingProfileModel,
-    query: str,
-    *,
-    records: tuple[AIModelModel | None, AIProviderModel | None],
-  ) -> Vector:
-    vector = (
-      await AIManager.embed(profile.ai_model, (query,), profile.dimensions, records=records)
-    )[0]
-    cls._require_non_zero_vector(vector)
-    return vector
+    cls, query: str, profile: EmbeddingProfileID | None
+  ) -> tuple[EmbeddingProfileModel, Vector]:
+    selected, model, provider = await cls._load_profile_execution(profile)
+    (vector,) = await AIManager.embed(
+      selected.ai_model, (query,), selected.dimensions, records=(model, provider)
+    )
+    return selected, vector
 
   @classmethod
   async def relation_similarity_reader(
     cls, query: str, profile: EmbeddingProfileID | None
   ) -> typing.Callable[[tuple[int, ...]], typing.Awaitable[dict[int, float]]]:
     """Embed once and compare only requested, current Relation projections."""
-    selected, model, provider = await cls._load_profile_execution(profile)
-    vector = await cls._embed_query(selected, query, records=(model, provider))
+    selected, vector = await cls._embed_query(query, profile)
 
     async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
       async with semantic_retrieval_uow(
@@ -378,12 +346,15 @@ class SemanticRetrievalManager:
     report = _ReportBuilder(profile_id, options.diagnostic_limit)
     batch: list[_Candidate] = []
 
-    async def offer(entity_type: SemanticEntityType, entity) -> bool:
-      entity_id = typing.cast(int | None, entity.id)
+    async def offer(entity: BlockModel | RelationModel) -> bool:
+      entity_id = entity.id
+      entity_type: SemanticEntityType = (
+        "block" if isinstance(entity, BlockModel) else "relation"
+      )
       if entity_id is None:
         raise RuntimeError("Persisted semantic candidate is missing its ID")
       try:
-        text = await cls._project(entity_type, entity)
+        text = await cls._project(entity)
       except _ProjectionUnavailable as error:
         report.record(entity_type, entity_id, "unavailable", str(error))
         return True
@@ -394,7 +365,7 @@ class SemanticRetrievalManager:
         )
         report.record(entity_type, entity_id, "failed", type(error).__name__)
         return True
-      batch.append(_Candidate(entity_type, entity_id, entity, text))
+      batch.append(_Candidate(entity_type, entity_id, text))
       if (
         len(batch) >= options.batch_size
         or report.embedded + len(batch) >= options.max_embeddings
@@ -425,7 +396,7 @@ class SemanticRetrievalManager:
       report.embedded += len(current)
       return report.embedded < options.max_embeddings
 
-    for entity_type in typing.cast(tuple[SemanticEntityType, ...], ("block", "relation")):
+    for entity_type in ("block", "relation"):
       cursor = 0
       while report.embedded + len(batch) < options.max_embeddings:
         page = await cls._candidate_page(
@@ -437,7 +408,7 @@ class SemanticRetrievalManager:
         )
         cursor = page.next_cursor
         for entity in page.entities:
-          if not await offer(entity_type, entity):
+          if not await offer(entity):
             return report.build()
           if report.embedded >= options.max_embeddings:
             return report.build()
@@ -446,21 +417,17 @@ class SemanticRetrievalManager:
     await flush()
     return report.build()
 
-  @classmethod
-  async def _project(
-    cls,
-    entity_type: SemanticEntityType,
-    entity: BlockModel | RelationModel,
-  ) -> str:
+  @staticmethod
+  async def _project(entity: BlockModel | RelationModel) -> str:
     try:
-      if entity_type == "block":
-        resolver = ResolverManager.get(typing.cast(BlockModel, entity))
+      if isinstance(entity, BlockModel):
+        resolver = ResolverManager.get(entity)
         if not resolver.vector_index:
           raise _ProjectionUnavailable("vector_index_disabled")
         text = await resolver.get_text()
       else:
         text = await RelationService.get_text(
-          typing.cast(RelationModel, entity),
+          entity,
           excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
         )
     except UnknownResolverError as error:
@@ -482,8 +449,6 @@ class SemanticRetrievalManager:
       tuple(candidate.text for candidate in candidates),
       profile.dimensions,
     )
-    for vector in vectors:
-      cls._require_non_zero_vector(vector)
 
     profile_id = cls._profile_id(profile)
     blocks = []
@@ -572,11 +537,6 @@ class SemanticRetrievalManager:
     if profile.id is None:
       raise RuntimeError("Persisted Embedding Profile is missing its ID")
     return profile.id
-
-  @staticmethod
-  def _require_non_zero_vector(vector) -> None:
-    if not any(value != 0 for value in vector):
-      raise InvalidSemanticVectorError("Semantic vectors must be non-zero")
 
   @staticmethod
   def _score(distance: float) -> float:

@@ -5,7 +5,7 @@ from inkcre_core.schemas.info_base.main import StarsGraphForm
 
 from .inspection import decode_text, decode_unicode_bytes
 from .label import format_label
-from .main import Resolver, TextProjectionContext
+from .main import Draftable, Resolver, TextProjectionContext
 
 
 class MarkdownDraftInput(pydantic.BaseModel):
@@ -16,9 +16,10 @@ class MarkdownDraftInput(pydantic.BaseModel):
   text: str
 
 
-class MarkdownResolver(Resolver[str, str | bytes], rso_type="core.markdown.v1"):
+class MarkdownResolver(
+  Resolver[str, str | bytes], Draftable[MarkdownDraftInput], rso_type="core.markdown.v1"
+):
   draft_description = "Create one Markdown semantic content Block."
-  draft_input_model = MarkdownDraftInput
   _get_solved_content = decode_text(decode_unicode_bytes)
 
   @classmethod

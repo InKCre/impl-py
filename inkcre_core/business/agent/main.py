@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 import inspect
 import typing
@@ -8,12 +8,13 @@ import typing
 import pydantic
 
 from inkcre_core.utils.pagination import name_page
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
+from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.schemas import AgentDefinitionModel
-from inkcre_core.schemas.agent import AgentID, AgentForm, AgentUpdateForm
+from inkcre_core.schemas.agent import AgentID, AgentForm, AgentTools, AgentUpdateForm
 from inkcre_core.schemas.ai import ChatCapability, FunctionTool, SystemMessage, UserMessage
 
 from inkcre_core.persistence.agent.uow import agent_uow
+from inkcre_core.validation import input_path
 
 from .contracts import (
   AgentNotFoundError,
@@ -34,47 +35,51 @@ from .thread import Thread
 from .debug import trace
 
 
-HandlerT = typing.TypeVar("HandlerT", bound=typing.Callable[..., object])
+_AGENT_TOOLS = pydantic.TypeAdapter(AgentTools)
+HandlerT = typing.TypeVar("HandlerT", bound=AgentToolHandler)
 
 
-@dataclass(frozen=True)
-class _ToolRegistration:
-  handler: AgentToolHandler
+@dataclass
+class _ToolRegistration[Input: pydantic.BaseModel]:
+  _template: BoundAgentTool[Input] | None = field(init=False, default=None)
+
+  handler: AgentToolHandler[Input]
   description: str | typing.Callable[[], str]
-  input_model: type[pydantic.BaseModel]
-  input_model_factory: AgentToolInputModelFactory | None
+  input_model: type[Input]
+  cache_by_input_model: bool
+  input_model_factory: AgentToolInputModelFactory[Input] | None
   truncate_output: bool = True
 
   @cached_property
   def resolved_description(self) -> str:
     return self.description() if callable(self.description) else self.description
 
-  @cached_property
-  def static_schema(self) -> dict[str, pydantic.JsonValue]:
-    return self.input_model.model_json_schema()
-
-  def resolve(self, tool_id: str) -> tuple[FunctionTool, type[pydantic.BaseModel]]:
-    if self.input_model_factory is None:
-      model, schema = self.input_model, self.static_schema
-    else:
+  def prepare(self, tool_id: str) -> BoundAgentTool[Input]:
+    model = self.input_model
+    if self.input_model_factory is not None:
       model = self.input_model_factory()
-      if not isinstance(model, type) or not issubclass(model, pydantic.BaseModel):
+      if not isinstance(model, type) or not issubclass(model, self.input_model):
         raise AgentToolBindingError(
-          f"Agent Tool {tool_id!r} did not produce a Pydantic input model"
+          f"Agent Tool {tool_id!r} requires an input model derived from "
+          f"{self.input_model.__name__}"
         )
-      schema = model.model_json_schema()
-    return FunctionTool(
-      id=tool_id, description=self.resolved_description, input_schema=schema
-    ), model
-
-  def bind(self, tool_id: str) -> BoundAgentTool:
-    definition, model = self.resolve(tool_id)
-    return BoundAgentTool(
-      definition,
-      model,
-      self.handler,
-      truncate_output=self.truncate_output,
+    previous = self._template
+    if previous is not None and previous.input_model is model:
+      return previous
+    definition = FunctionTool(
+      id=tool_id,
+      description=self.resolved_description,
+      input_schema=model.model_json_schema(),
     )
+    prepared = BoundAgentTool(definition, model, self.handler, self.truncate_output)
+    if self.input_model_factory is None or self.cache_by_input_model:
+      self._template = prepared
+    return prepared
+
+  def bind(self, tool_id: str) -> BoundAgentTool[Input]:
+    template = self.prepare(tool_id)
+    # Each thread owns its mutable JSON schema, even on a frozen FunctionTool.
+    return replace(template, definition=template.definition.model_copy(deep=True))
 
 
 class AgentManager:
@@ -109,12 +114,12 @@ class AgentManager:
       record = await agents.get(agent_id, for_update=True)
       if record is None:
         raise AgentNotFoundError(f"Agent {agent_id} does not exist")
-      changes = form.model_dump(exclude_unset=True)
-      candidate = AgentForm.model_validate(
-        {**{field: getattr(record, field) for field in AgentForm.model_fields}, **changes}
-      )
-      for field in changes:
-        setattr(record, field, getattr(candidate, field))
+      for key in form.model_fields_set:
+        value = getattr(form, key)
+        if key == "tools":
+          with input_path("tools"):
+            value = _AGENT_TOOLS.validate_python(form.tools)
+        setattr(record, key, value)
       await agents.save(record)
     return record
 
@@ -137,12 +142,15 @@ class AgentManager:
     ], after
 
   @classmethod
-  def get_tool(cls, tool_id: str) -> FunctionTool:
+  def _registration(cls, tool_id: str) -> _ToolRegistration:
     registration = cls._TOOLS.get(tool_id)
     if registration is None:
       raise MissingAgentToolError(f"Agent Tool {tool_id!r} is not registered")
-    definition, _ = registration.resolve(tool_id)
-    return definition
+    return registration
+
+  @classmethod
+  def get_tool(cls, tool_id: str) -> FunctionTool:
+    return cls._registration(tool_id).bind(tool_id).definition
 
   @classmethod
   async def can_execute(cls, agent_id: AgentID, input_modality: str) -> bool:
@@ -152,17 +160,14 @@ class AgentManager:
       return False
     try:
       for key in definition.tools:
-        cls.get_tool(key)
+        cls._registration(key).prepare(key)
     except MissingAgentToolError:
       return False
-    requires_tools = bool(definition.tools) or definition.tool_choice is not None
     return await AIManager.can_execute(
       definition.model,
-      AIExecutionRequirement(
-        capability="chat",
-        input_modalities=frozenset({"text", input_modality}),
-        output_modalities=frozenset({"text"}),
-        features=frozenset({"tool_calling"}) if requires_tools else frozenset(),
+      requirements.chat(
+        input_modality,
+        has_tools=bool(definition.tools),
         tool_choice=definition.tool_choice,
       ),
     )
@@ -173,10 +178,14 @@ class AgentManager:
     tool_id: str,
     *,
     description: str | typing.Callable[[], str],
+    cache_by_input_model: bool = False,
     input_model_factory: AgentToolInputModelFactory | None = None,
     truncate_output: bool = True,
   ) -> typing.Callable[[HandlerT], HandlerT]:
-    """Register one function as a typed Agent Tool and return it unchanged."""
+    """Register a Tool and return its handler unchanged.
+
+    Set cache_by_input_model only if a schema change always produces a new model class.
+    """
     if not tool_id:
       raise AgentToolBindingError("Agent Tool ID must not be empty")
 
@@ -197,6 +206,7 @@ class AgentManager:
         if (
           existing.handler is handler
           and existing.description == description
+          and existing.cache_by_input_model == cache_by_input_model
           and existing.input_model_factory is input_model_factory
           and existing.truncate_output is truncate_output
         ):
@@ -206,7 +216,8 @@ class AgentManager:
         )
 
       cls._TOOLS[tool_id] = _ToolRegistration(
-        handler=typing.cast(AgentToolHandler, handler),
+        cache_by_input_model=cache_by_input_model,
+        handler=handler,
         description=description,
         input_model=annotation,
         input_model_factory=input_model_factory,
@@ -248,7 +259,7 @@ class AgentManager:
       messages=(SystemMessage(content=definition.system_prompt),),
     )
     thread_id, persisted = await cls._persistence.create(state)
-    await trace(
+    trace(
       "agent.thread.created",
       thread_id,
       agent_id=agent_id,
@@ -272,10 +283,4 @@ class AgentManager:
 
   @classmethod
   def _bind_tools(cls, tool_ids: tuple[str, ...]) -> tuple[BoundAgentTool, ...]:
-    bound: list[BoundAgentTool] = []
-    for key in tool_ids:
-      registration = cls._TOOLS.get(key)
-      if registration is None:
-        raise MissingAgentToolError(f"Agent definition references unavailable Tool {key!r}")
-      bound.append(registration.bind(key))
-    return tuple(bound)
+    return tuple(cls._registration(key).bind(key) for key in tool_ids)

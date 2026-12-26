@@ -33,7 +33,7 @@ from app.business.sink.skill import SKILL_URI
 from app.core import CoreMiddleware
 from app.database_contract import INTERNAL_SCHEMA
 from app.database_contract.connection import normalized_database_url
-from app.routes import lexical_retrieval, retrieval, semantic_retrieval
+from app.routes import retrieval
 from inkcre_core import Core
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.ai.contracts import AIDialectAdapter
@@ -142,7 +142,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
   journey_database, monkeypatch, caplog
 ):
   from app.middleware import LoggingMiddleware
-  from app.observability import TelemetryMiddleware
   from inkcre_core.libs.obsrv.log_record import TRACE_ID
   from inkcre_core.libs.obsrv.runtime import _METADATA
 
@@ -163,7 +162,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     elif name == "http.server":
       http_events[TRACE_ID.get()] = dict(attributes)
 
-  monkeypatch.setattr("app.observability.is_enabled", lambda: True)
+  monkeypatch.setattr("app.middleware.is_enabled", lambda: True)
   monkeypatch.setattr("inkcre_core.libs.obsrv.telemetry.record_event", record)
   owner, translation = journey_database
   monkeypatch.setattr(SinkManager, "_running", {})
@@ -270,11 +269,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
     app = fastapi.FastAPI(lifespan=lifespan)
     app.add_middleware(LoggingMiddleware)
-    app.add_middleware(TelemetryMiddleware)
     app.add_middleware(CoreMiddleware, core=core)
     app.include_router(retrieval.ROUTER)
-    app.include_router(lexical_retrieval.ROUTER)
-    app.include_router(semantic_retrieval.ROUTER)
     server = ReadyServer(uvicorn.Config(app, log_level="error", lifespan="on"))
     transport_logger = logging.getLogger("uvicorn.error")
     transport_logger.addHandler(caplog.handler)
@@ -325,13 +321,12 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               },
             )
           )
+          db.add(ExtensionModel(name="test/unselected"))
           telegram_type = "extensions.telegram.source.Source"
           db.add(
             SourceTypesModel(
               id=telegram_type,
               description="Telegram Source",
-              config_schema={},
-              collect_config_schema={},
             )
           )
           db.flush()
@@ -411,7 +406,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               ),
             ]
           ),
-          relations=(GraphRelationForm(from_=-3, to_=-4, content="supports"),),
+          relations=(
+            GraphRelationForm(from_block_id=-3, to_block_id=-4, content="supports"),
+          ),
         )
         mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
         target_ids = {mapping[-1], mapping[-2]}
@@ -544,7 +541,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert second_page["next_cursor"] is None
             sinks = await call("system_resources", collection="sinks", id=str(sink_id))
             assert sinks["results"][0]["running_locally"]
-            extensions = await call("system_resources", collection="extensions")
+            extensions = await call("system_resources", collection="extensions", limit=1)
             assert extensions["results"] == [
               {
                 "id": "test/telegram",
@@ -558,6 +555,17 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 "running_version_locally": None,
               }
             ]
+            assert extensions["next_cursor"] == "test/telegram"
+            page = await call(
+              "system_resources", collection="extensions", cursor=extensions["next_cursor"]
+            )
+            assert page["next_cursor"] is None
+            (unselected,) = page["results"]
+            assert unselected["id"] == "test/unselected"
+            assert unselected["local_selection"] is None
+            assert page == await call(
+              "system_resources", collection="extensions", id="test/unselected"
+            )
             for value in (sources, telegram, first_page, second_page, sinks, extensions):
               serialized = json.dumps(value)
               assert all(secret not in serialized for secret in (source_secret, pat))
@@ -596,8 +604,13 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               "query", filters={"resolver": {"eq": "core.source.v1"}}
             )
             assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
-            methods = await call("resolver_methods", blocks=[anchor.id])
-            (method,) = methods["external_reads"][0]["methods"]
+            methods = await call(
+              "resolver_methods", blocks=[mapping[-8], anchor.id, mapping[-1], anchor.id]
+            )
+            assert methods["errors"][0]["resolver"] == "legacy/unloaded"
+            (external,) = methods["external_reads"]
+            assert external["block"] == anchor.id
+            (method,) = external["methods"]
             assert method["accepts_text_query"]
             assert "organization" in method["input_schema"]["required"]
             options = {"organization": "example"}

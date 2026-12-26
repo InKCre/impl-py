@@ -4,10 +4,10 @@ from inkcre_core.schemas.info_base.main import (
   SubmitGraphResult,
   StarsGraphForm,
 )
-from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.info_base.relation import RelationCreateForm
+from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
+from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 
+from inkcre_core.persistence.info_base.repository import BlockRepository
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 
 
@@ -22,8 +22,8 @@ async def persist_graph(graph: GraphForm, uow: GraphUnitOfWork) -> SubmitGraphRe
   persisted_ids = {mapping.local_id: mapping.id for mapping in mappings}
   await uow.relations.create_many(
     RelationCreateForm(
-      from_=persisted_ids.get(form.from_, form.from_),
-      to_=persisted_ids.get(form.to_, form.to_),
+      from_block_id=persisted_ids.get(form.from_block_id, form.from_block_id),
+      to_block_id=persisted_ids.get(form.to_block_id, form.to_block_id),
       content=form.content,
     )
     for form in graph.relations
@@ -45,30 +45,40 @@ async def get_related_block(
     return await uow.blocks.get_related(block_id, content=content, outgoing=outgoing)
 
 
-async def persist_stars(graph: StarsGraphForm, uow: GraphUnitOfWork) -> BlockModel:
-  """Reconcile exact resolver identities and relations within one transaction."""
+async def reconcile_block(form: BlockForm, blocks: BlockRepository) -> BlockModel:
+  """Let the resolver define identity, including extension-specific keys."""
   from .resolver import ResolverManager
 
-  candidate = BlockModel.model_validate(graph.block)
-  existing = await ResolverManager.get(candidate).get_existing_async(uow.blocks)
-  block = existing if existing is not None else await uow.blocks.create(graph.block)
-  if block.id is None:
-    raise RuntimeError("Persisted star Block is missing its database ID")
-  for arc in graph.out_arcs:
-    target = await persist_stars(arc.to_graph, uow)
-    if target.id is None:
+  resolver = ResolverManager.get(BlockModel.model_validate(form))
+  existing = await resolver.get_existing_async(blocks)
+  return existing if existing is not None else await blocks.create(form)
+
+
+async def persist_stars(graph: StarsGraphForm, uow: GraphUnitOfWork) -> BlockModel:
+  """Reconcile each star before visiting its outgoing and then incoming arcs."""
+
+  async def visit(star: StarsGraphForm) -> tuple[BlockModel, BlockID]:
+    block = await reconcile_block(star.block, uow.blocks)
+    if block.id is None:
       raise RuntimeError("Persisted star Block is missing its database ID")
-    await uow.relations.fetchsert(
-      RelationModel(from_=block.id, to_=target.id, content=arc.relation.content)
-    )
-  for arc in graph.in_arcs:
-    source = await persist_stars(arc.from_graph, uow)
-    if source.id is None:
-      raise RuntimeError("Persisted star Block is missing its database ID")
-    await uow.relations.fetchsert(
-      RelationModel(from_=source.id, to_=block.id, content=arc.relation.content)
-    )
-  return block
+    for arc in star.out_arcs:
+      _, target = await visit(arc.to_graph)
+      await uow.relations.fetchsert(
+        RelationModel(
+          from_block_id=block.id, to_block_id=target, content=arc.relation.content
+        )
+      )
+    for arc in star.in_arcs:
+      _, source = await visit(arc.from_graph)
+      await uow.relations.fetchsert(
+        RelationModel(
+          from_block_id=source, to_block_id=block.id, content=arc.relation.content
+        )
+      )
+    return block, block.id
+
+  root, _ = await visit(graph)
+  return root
 
 
 async def submit_stars(graph: StarsGraphForm) -> BlockModel:

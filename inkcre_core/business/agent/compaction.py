@@ -5,7 +5,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import json
 import math
-import typing
+from typing import TypeGuard
 
 import pydantic
 
@@ -23,11 +23,12 @@ from inkcre_core.schemas.ai import (
 
 from .session import (
   BranchSummaryEntry,
-  CompactionEntry,
   MessageEntry,
   SessionEntry,
   get_branch,
+  retained_history,
 )
+from .truncation import truncated_output_id
 
 
 class CompactionConfig(pydantic.BaseModel):
@@ -109,28 +110,19 @@ def extract_compaction_details(
   entries: Sequence[MessageEntry | BranchSummaryEntry],
   previous_details: dict[str, JSONValue] | None = None,
 ) -> dict[str, JSONValue]:
-  tools_used: list[str] = []
-  seen_tools: set[str] = set()
-  output_ids: list[str] = []
-  seen_outputs: set[str] = set()
-  previous_count = 0
+  previous = previous_details or {}
 
-  if previous_details:
-    prev_tools = previous_details.get("tools_used")
-    if isinstance(prev_tools, list):
-      for item in prev_tools:
-        if isinstance(item, str) and item not in seen_tools:
-          seen_tools.add(item)
-          tools_used.append(item)
-    prev_outputs = previous_details.get("output_ids")
-    if isinstance(prev_outputs, list):
-      for item in prev_outputs:
-        if isinstance(item, str) and item not in seen_outputs:
-          seen_outputs.add(item)
-          output_ids.append(item)
-    prev_total = previous_details.get("compacted_messages")
-    if isinstance(prev_total, int):
-      previous_count = prev_total
+  def previous_ids(key: str) -> dict[str, None]:
+    values = previous.get(key)
+    if not isinstance(values, list):
+      return {}
+    return dict.fromkeys(item for item in values if isinstance(item, str))
+
+  tools_used = previous_ids("tools_used")
+  output_ids = previous_ids("output_ids")
+  previous_count = previous.get("compacted_messages")
+  if not isinstance(previous_count, int):
+    previous_count = 0
 
   for entry in entries:
     if not isinstance(entry, MessageEntry):
@@ -138,22 +130,23 @@ def extract_compaction_details(
     msg = entry.message
     if isinstance(msg, AssistantMessage):
       for call in msg.tool_calls:
-        if call.tool not in seen_tools:
-          seen_tools.add(call.tool)
-          tools_used.append(call.tool)
+        tools_used[call.tool] = None
     elif isinstance(msg, ToolResultMessage):
       for result in msg.results:
-        if isinstance(result.content, dict) and result.content.get("truncated") is True:
-          oid = result.content.get("output_id")
-          if isinstance(oid, str) and oid not in seen_outputs:
-            seen_outputs.add(oid)
-            output_ids.append(oid)
+        if (output_id := truncated_output_id(result)) is not None:
+          output_ids[output_id] = None
 
   return {
-    "tools_used": typing.cast(JSONValue, tools_used),
-    "output_ids": typing.cast(JSONValue, output_ids),
+    "tools_used": [*tools_used],
+    "output_ids": [*output_ids],
     "compacted_messages": previous_count + len(entries),
   }
+
+
+def _can_summarize(entry: SessionEntry) -> TypeGuard[MessageEntry | BranchSummaryEntry]:
+  return isinstance(entry, BranchSummaryEntry) or (
+    isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage)
+  )
 
 
 def select_compaction_cut(
@@ -164,45 +157,14 @@ def select_compaction_cut(
   min_messages_to_compact: int,
   tokens_before: int | None = None,
 ) -> CompactionPlan | None:
-  branch = get_branch(entries, leaf_id)
-  if not branch:
-    return None
-
-  last_compaction: CompactionEntry | None = None
-  last_compaction_idx = -1
-  for index, entry in enumerate(branch):
-    if isinstance(entry, CompactionEntry):
-      last_compaction = entry
-      last_compaction_idx = index
-
-  active_entries: list[MessageEntry | BranchSummaryEntry] = []
-  if last_compaction is not None:
-    if last_compaction.first_kept_entry_id is not None:
-      for entry in branch[:last_compaction_idx]:
-        if isinstance(entry, (MessageEntry, BranchSummaryEntry)) and (
-          entry.id == last_compaction.first_kept_entry_id or active_entries
-        ):
-          if not (
-            isinstance(entry, MessageEntry) and isinstance(entry.message, SystemMessage)
-          ):
-            active_entries.append(entry)
-    for entry in branch[last_compaction_idx + 1 :]:
-      if isinstance(entry, (MessageEntry, BranchSummaryEntry)) and not (
-        isinstance(entry, MessageEntry) and isinstance(entry.message, SystemMessage)
-      ):
-        active_entries.append(entry)
-  else:
-    for entry in branch:
-      if isinstance(entry, (MessageEntry, BranchSummaryEntry)) and not (
-        isinstance(entry, MessageEntry) and isinstance(entry.message, SystemMessage)
-      ):
-        active_entries.append(entry)
-
+  last_compaction, retained = retained_history(
+    get_branch(entries, leaf_id), can_start=_can_summarize
+  )
+  active_entries = tuple(e for e in retained if _can_summarize(e))
   if len(active_entries) < min_messages_to_compact:
     return None
 
   kept_tokens = 0
-  cut_index = len(active_entries)
   for idx in range(len(active_entries) - 1, -1, -1):
     entry = active_entries[idx]
     if isinstance(entry, MessageEntry):
@@ -218,17 +180,15 @@ def select_compaction_cut(
   # Never start the kept tail with a ToolResultMessage (would orphan its AssistantMessage).
   while (
     cut_index > 0
-    and isinstance(active_entries[cut_index], MessageEntry)
-    and isinstance(
-      typing.cast(MessageEntry, active_entries[cut_index]).message, ToolResultMessage
-    )
+    and isinstance(first := active_entries[cut_index], MessageEntry)
+    and isinstance(first.message, ToolResultMessage)
   ):
     cut_index -= 1
 
   if cut_index < min_messages_to_compact:
     return None
 
-  to_summarize = tuple(active_entries[:cut_index])
+  to_summarize = active_entries[:cut_index]
   first_kept = active_entries[cut_index].id if cut_index < len(active_entries) else None
   computed_tokens = (
     tokens_before
@@ -402,12 +362,7 @@ async def summarize_branch(
   context_window_tokens: int | None = None,
   reserve_tokens: int = 16_384,
 ) -> str:
-  message_entries = tuple(
-    entry
-    for entry in entries
-    if isinstance(entry, BranchSummaryEntry)
-    or (isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage))
-  )
+  message_entries = tuple(e for e in entries if _can_summarize(e))
   if not message_entries:
     return "Empty branch."
 

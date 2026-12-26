@@ -362,16 +362,12 @@ class OfficialAPI(TwitterAPI):
     *,
     expected_authorization_id: str | None = None,
   ) -> OfficialAPI:
-    from .setup_flow import TwitterExtensionState, TwitterSetupConflict, _fingerprint
+    from .setup_flow import TwitterSetupConflict
 
+    state = await Extension.get_state_async()
     config = Extension.get_config()
-    state = typing.cast(TwitterExtensionState, await Extension.get_state_async())
-    account = state.account
-    if (
-      account is None
-      or account.reconnect_required
-      or account.app_fingerprint != _fingerprint(config)
-    ):
+    account = state.connected_account(config)
+    if account is None:
       raise TwitterSetupConflict("Twitter account is not connected")
     if (
       expected_authorization_id is not None
@@ -408,20 +404,7 @@ class OfficialAPI(TwitterAPI):
     body: Opt[dict] = None,
     retried: int = 0,
   ) -> dict:
-    from .setup_flow import TwitterExtensionState, TwitterSetupConflict, _fingerprint
-
-    latest = typing.cast(TwitterExtensionState, await Extension.get_state_async())
-    latest_config = Extension.get_config()
-    if (
-      latest.account is None
-      or latest.account.reconnect_required
-      or latest.account.authorization_id != self.__authorization_id
-      or latest.account.app_fingerprint != _fingerprint(latest_config)
-    ):
-      raise TwitterSetupConflict("Twitter authorization changed before provider access")
-    self.__token = dict(latest.account.token)
-    request_token = dict(self.__token)
-    endpoint_with_params = endpoint.format(**path_params) if path_params else endpoint
+    from .setup_flow import TwitterExtensionState, TwitterSetupConflict
 
     rate_limit_reset_at = self.rate_limit_reset.get(endpoint)
     if rate_limit_reset_at is not None:
@@ -429,11 +412,16 @@ class OfficialAPI(TwitterAPI):
       self.rate_limit_reset.pop(endpoint, None)
       self.request_records.pop(endpoint, None)
 
-    async def update_token(token: dict[str, typing.Any], **_: typing.Any) -> None:
-      from .setup_flow import TwitterExtensionState, TwitterSetupConflict
+    latest = await Extension.get_state_async()
+    account = latest.connected_account(Extension.get_config())
+    if account is None or account.authorization_id != self.__authorization_id:
+      raise TwitterSetupConflict("Twitter authorization changed before provider access")
+    self.__token = dict(account.token)
+    request_token = dict(self.__token)
+    endpoint_with_params = endpoint.format(**path_params) if path_params else endpoint
 
-      def update(model: pydantic.BaseModel) -> pydantic.BaseModel:
-        state = typing.cast(TwitterExtensionState, model)
+    async def update_token(token: dict[str, typing.Any], **_: typing.Any) -> None:
+      def update(state: TwitterExtensionState) -> TwitterExtensionState:
         if (
           state.account is None or state.account.authorization_id != self.__authorization_id
         ):
@@ -447,10 +435,7 @@ class OfficialAPI(TwitterAPI):
       self.__token = dict(token)
 
     async def require_reconnect() -> None:
-      from .setup_flow import TwitterExtensionState
-
-      def update(model: pydantic.BaseModel) -> pydantic.BaseModel:
-        state = typing.cast(TwitterExtensionState, model)
+      def update(state: TwitterExtensionState) -> TwitterExtensionState:
         if (
           state.account is not None
           and state.account.authorization_id == self.__authorization_id

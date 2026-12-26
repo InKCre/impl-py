@@ -1,30 +1,24 @@
 from dataclasses import dataclass
 from io import BytesIO
-import typing
 
 import av
 from av.stream import Disposition
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import AudioContentPart
 
-from .contracts import (
-  ResolverContentError,
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
+from .contracts import ResolverContentError
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
   inspect_bytes,
+  lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_transcript_text
+from .materialization import try_materialize_text
 
 
 AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
@@ -37,8 +31,8 @@ class AudioResolverConfig(pydantic.BaseModel):
   transcript_model: int
 
 
-DeploymentConfigManager.register_schema(
-  AUDIO_RESOLVER_CONFIG_SCHEMA, AudioResolverConfig, keys=(AUDIO_RESOLVER_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  AUDIO_RESOLVER_CONFIG_KEY, AUDIO_RESOLVER_CONFIG_SCHEMA, AudioResolverConfig
 )
 
 
@@ -50,6 +44,28 @@ class AudioSolvedContent(ByteContentFacts):
   channels: int | None
   sample_rate_hz: int | None
   bitrate_bps: int | None
+
+  async def content_part(self, resolver: Resolver) -> AudioContentPart | None:
+    mime_type = self.media_type("audio", self.container)
+    if mime_type is None:
+      return None
+    return AudioContentPart(
+      data=self.content, mime_type=mime_type, transfer_url=await resolver.get_transfer_url()
+    )
+
+  def lexical_text(self) -> str:
+    return format_lexical_facts(
+      "audio",
+      (
+        ("media type", self.detected_media_type),
+        ("container", self.container),
+        ("codec", self.codec),
+        ("duration ms", self.duration_ms),
+        ("channels", self.channels),
+        ("sample rate Hz", self.sample_rate_hz),
+        ("bitrate bps", self.bitrate_bps),
+      ),
+    )
 
 
 def _container_name(format_name: str | None) -> str | None:
@@ -108,46 +124,20 @@ class AudioResolver(
   materializes_lexical_children = True
 
   _get_solved_content = inspect_bytes(_inspect_audio)
+  get_text = lexical_text
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    if materialize_missing:
-      config = typing.cast(
-        AudioResolverConfig | None,
-        await DeploymentConfigService.get(AUDIO_RESOLVER_CONFIG_KEY),
+  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
+    config = await _CONFIG.get()
+    if config is None or (
+      not refresh
+      and not await RelationService.missing_targets(self.block_id, {"transcript"})
+    ):
+      return
+    solved = await self.get_solved_content(materialize_missing=False)
+    if part := await solved.content_part(self):
+      await try_materialize_text(
+        self._block, config.transcript_model, part, refresh=refresh
       )
-      media_type = solved.media_type("audio", solved.container)
-      if config is not None and media_type is not None:
-        await try_materialize_transcript_text(
-          block=self._block,
-          model=config.transcript_model,
-          audio=AudioContentPart(
-            data=solved.content,
-            mime_type=media_type,
-            transfer_url=await self.get_transfer_url(),
-          ),
-          refresh=refresh,
-        )
-    return format_lexical_facts(
-      "audio",
-      (
-        ("media type", solved.detected_media_type),
-        ("container", solved.container),
-        ("codec", solved.codec),
-        ("duration ms", solved.duration_ms),
-        ("channels", solved.channels),
-        ("sample rate Hz", solved.sample_rate_hz),
-        ("bitrate bps", solved.bitrate_bps),
-      ),
-    )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

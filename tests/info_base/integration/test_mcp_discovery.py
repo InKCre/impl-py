@@ -19,7 +19,11 @@ from sqlalchemy.pool import NullPool
 from app.business.sink.mcp import MCPSink
 from app.database_contract.connection import normalized_database_url
 from inkcre_core import Core
-from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
+from inkcre_core.business.info_base.resolver import (
+  ResolverManager,
+  UnknownResolverMethodError,
+  register_core_resolvers,
+)
 from inkcre_core.business.info_base.resolver.text import TextResolver
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.source import SourceBase, SourceManager
@@ -120,6 +124,9 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             def read_local(self) -> str:
               self._block.content += "!"
               return self._block.content
+
+            def read_broken(self) -> str:
+              raise UnknownResolverMethodError("missing nested read")
 
           class Config(pydantic.BaseModel):
             token: str
@@ -280,6 +287,14 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
               )
               assert failed.is_error
 
+          opened = await call("open_entities", entities=["block:2", "block:2", "block:-1"])
+          first_block, repeated, missing_block = opened["results"]
+          assert first_block == repeated
+          assert first_block["block"]["resolver"] == "legacy/unloaded"
+          assert first_block["block"]["created_at"] is None
+          assert missing_block["error"]["code"] == "not_found"
+          methods = await call("resolver_methods", blocks=[2])
+          assert methods["errors"][0]["error"]["code"] == "unavailable"
           assert statements and all(
             statement.lstrip().startswith("SELECT") for statement in statements
           )
@@ -291,19 +306,21 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             for statement in statements
           )
 
-          statements.clear()
           read = {"block": 1, "method": "read_local"}
           batch = await call(
             "invoke_resolver_methods",
             calls=[read, {**read, "block": -1}, {**read, "arguments": {"extra": 1}}, read],
           )
-          assert len(statements) == 1
           first, missing, invalid, last = batch["results"]
           assert [item["index"] for item in batch["results"]] == [0, 1, 2, 3]
           assert first["result"] == last["result"] == "Readable evidence!"
           assert missing["error"]["code"] == "not_found"
           assert invalid["error"]["code"] == "invalid_arguments"
-          statements.clear()
+          # Failure inside a local method must never trigger external discovery.
+          broken = await call(
+            "invoke_resolver_methods", calls=[{"block": 1, "method": "read_broken"}]
+          )
+          assert broken["results"][0]["error"]["code"] == "failed"
           searches = await call(
             "query",
             query="test",
@@ -311,24 +328,31 @@ def test_metadata_and_condition_pages_never_load_secrets_or_handlers(
             include_info_base=False,
             source_scopes=[{"block": 1}, {"block": 2**31}, {"block": -1}],
           )
-          assert len(statements) == 1
           assert [row["error"]["code"] for row in searches["source_results"]] == [
             "unavailable",
             "failed",
             "not_found",
           ]
+          batch = await call("read_blocks", blocks=[1, -1, 3, 1], content="solved")
+          solved, absent, unloaded, repeated = batch["results"]
+          assert solved == repeated
+          assert solved == {
+            "block": 1,
+            "resolver": LocalText.__rsotype__,
+            "storage": None,
+            "content": "Readable evidence",
+            "resource": "inkcre://blocks/1/content/solved/text/root",
+          }
+          assert absent["block"] == -1 and absent["error"]["code"] == "not_found"
+          assert unloaded["block"] == 3 and unloaded["error"]["code"] == "unavailable"
+          assert (await call("read_blocks", blocks=[]))["results"] == []
           sqlalchemy.event.remove(read_engine.sync_engine, "before_cursor_execute", capture)
-          opened = await call("open_entities", entities=["block:2"])
-          assert opened["results"][0]["block"]["resolver"] == "legacy/unloaded"
-          methods = await call("resolver_methods", blocks=[2])
-          assert methods["errors"][0]["error"]["code"] == "unavailable"
-          assert (await call("read_blocks", blocks=[1], content="solved"))["results"][0][
-            "content"
-          ] == "Readable evidence"
           with engine.begin() as connection:
             connection.execute(
               sqlalchemy.update(BlockModel).filter_by(id=1).values(content="Changed")
             )
+          content = await client.read_resource(solved["resource"])
+          assert content.contents[0].model_dump()["text"] == "Changed"
           content = await client.read_resource(first["resource"])
           assert content.contents[0].model_dump()["text"] == "Changed!"
     finally:

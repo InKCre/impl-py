@@ -1,5 +1,7 @@
 __all__ = [
   "Vector",
+  "BlockRow",
+  "RelationRow",
   "OutArcForm",
   "InArcForm",
   "StarsGraphForm",
@@ -15,13 +17,26 @@ import typing
 import pydantic
 import sqlmodel
 
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID
-from inkcre_core.schemas.info_base.relation import RelationForm
+from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
+from inkcre_core.schemas.info_base.relation import (
+  RelationCreateForm,
+  RelationForm,
+  RelationModel,
+)
 
 
+def _nested_row[T: sqlmodel.SQLModel](model: type[T]) -> pydantic.BeforeValidator:
+  # Nested SQLModel table constructors skip field validation for dictionaries.
+  def parse(value: object) -> T:
+    return value if isinstance(value, model) else model.model_validate(value)
+
+  return pydantic.BeforeValidator(parse)
+
+
+BlockRow: typing.TypeAlias = typing.Annotated[BlockModel, _nested_row(BlockModel)]
+RelationRow: typing.TypeAlias = typing.Annotated[RelationModel, _nested_row(RelationModel)]
 Vector: typing.TypeAlias = tuple[float, ...]
 NegativeBlockID: typing.TypeAlias = typing.Annotated[int, pydantic.Field(lt=0)]
-NonZeroBlockID: typing.TypeAlias = int
 
 
 class OutArcForm(sqlmodel.SQLModel):
@@ -58,13 +73,10 @@ class GraphBlockForm(BlockForm):
   id: NegativeBlockID
 
 
-class GraphRelationForm(RelationForm):
+class GraphRelationForm(RelationCreateForm):
   """A Relation declaration over the GraphForm signed Block-ID namespace."""
 
-  from_: NonZeroBlockID
-  to_: NonZeroBlockID
-
-  @pydantic.field_validator("from_", "to_")
+  @pydantic.field_validator("from_block_id", "to_block_id")
   @classmethod
   def require_non_zero_endpoint(cls, value: int) -> int:
     if value == 0:
@@ -82,14 +94,14 @@ class GraphForm(sqlmodel.SQLModel):
 
   @pydantic.model_validator(mode="after")
   def validate_local_block_references(self) -> "GraphForm":
-    local_ids = [block.id for block in self.blocks]
-    if len(local_ids) != len(set(local_ids)):
+    local_ids = {block.id for block in self.blocks}
+    if len(local_ids) != len(self.blocks):
       raise ValueError("GraphForm new Block IDs must be unique")
 
     unresolved = {
       endpoint
       for relation in self.relations
-      for endpoint in (relation.from_, relation.to_)
+      for endpoint in (relation.from_block_id, relation.to_block_id)
       if endpoint < 0 and endpoint not in local_ids
     }
     if unresolved:

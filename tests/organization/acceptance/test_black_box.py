@@ -323,7 +323,7 @@ def _snapshot_graph(block_ids_before: set[int]) -> dict[str, typing.Any]:
   visible_relations = [
     relation
     for relation in relations
-    if relation.from_ in visible_ids or relation.to_ in visible_ids
+    if relation.from_block_id in visible_ids or relation.to_block_id in visible_ids
   ]
   return {
     "blocks": [
@@ -333,9 +333,9 @@ def _snapshot_graph(block_ids_before: set[int]) -> dict[str, typing.Any]:
     "relations": [
       {
         "id": relation.id,
-        "from": relation.from_,
+        "from": relation.from_block_id,
         "content": relation.content,
-        "to": relation.to_,
+        "to": relation.to_block_id,
       }
       for relation in visible_relations
     ],
@@ -371,7 +371,7 @@ async def _use_readback() -> dict[str, typing.Any]:
       dict.fromkeys(
         endpoint
         for relation in duplicate_edges
-        for endpoint in (relation.from_, relation.to_)
+        for endpoint in (relation.from_block_id, relation.to_block_id)
       )
     )
     duplicate_components = (
@@ -386,7 +386,7 @@ async def _use_readback() -> dict[str, typing.Any]:
     lineage = await ResolverManager.invoke_method(
       descriptor,
       "read_lineage",
-      {"focal_block_id": supersession_edges[0].from_},
+      {"focal_block_id": supersession_edges[0].from_block_id},
     )
     lineage = lineage.model_dump(mode="json")
 
@@ -460,13 +460,11 @@ async def _cleanup(  # noqa: PLR0913
     "requires a migrated PostgreSQL database and Organization acceptance chat provider"
   ),
 )
-def test_two_information_worlds_are_organized_for_human_review(
-  async_runner,
-) -> None:
+async def test_two_information_worlds_are_organized_for_human_review() -> None:
   manifest = load_manifest()
   register_core_resolvers()
   register_core_organization_behaviors()
-  async_runner.run(JobManager.sync_job_types())
+  await JobManager.sync_job_types()
   with TestSession() as db_session:
     block_ids_before = {
       _required_id(block_id)
@@ -484,36 +482,32 @@ def test_two_information_worlds_are_organized_for_human_review(
   job_results: list[dict[str, typing.Any]] = []
   try:
     aliases = _ingest(manifest)
-    async_runner.run(_maintain_lexical_projection())
-    provider_id, model_id = async_runner.run(_create_provider_and_model())
+    await _maintain_lexical_projection()
+    provider_id, model_id = await _create_provider_and_model()
     agent_ids = _create_agents(model_id)
     config_backups = {
-      behavior.config_key: async_runner.run(
-        DeploymentConfigService.read(behavior.config_key)
-      )
+      behavior.config_key: (await DeploymentConfigService.read(behavior.config_key))
       for behavior in _BEHAVIORS
     }
-    async_runner.run(_configure_agents(agent_ids))
-    job_results.extend(async_runner.run(_run_round(1)))
+    await _configure_agents(agent_ids)
+    job_results.extend((await _run_round(1)))
     _apply_upstream_change(manifest, aliases)
-    async_runner.run(_maintain_lexical_projection())
-    job_results.extend(async_runner.run(_run_round(2)))
+    await _maintain_lexical_projection()
+    job_results.extend((await _run_round(2)))
 
     evidence = {
       "aliases": aliases,
       "jobs": job_results,
       "graph": _snapshot_graph(block_ids_before),
-      "later_use": async_runner.run(_use_readback()),
+      "later_use": (await _use_readback()),
     }
     print("ORGANIZATION_ACCEPTANCE_EVIDENCE=" + json.dumps(evidence, ensure_ascii=False))
   finally:
-    async_runner.run(
-      _cleanup(
-        block_ids_before=block_ids_before,
-        job_ids_before=job_ids_before,
-        config_backups=config_backups,
-        agent_ids=agent_ids.values(),
-        model_id=model_id,
-        provider_id=provider_id,
-      )
+    await _cleanup(
+      block_ids_before=block_ids_before,
+      job_ids_before=job_ids_before,
+      config_backups=config_backups,
+      agent_ids=agent_ids.values(),
+      model_id=model_id,
+      provider_id=provider_id,
     )

@@ -58,7 +58,10 @@ def main() -> None:
     except click.ClickException as error:
         failure, code = {"detail": error.format_message()}, 2
     except ValidationError as error:
-        failure, code = {"detail": json.loads(error.json(include_url=False))}, 2
+        failure, code = (
+            {"detail": json.loads(error.json(include_url=False, include_input=False))},
+            2,
+        )
     except (OSError, httpx.RequestError) as error:
         failure, code = {"detail": str(error)}, 1
     except (KeyboardInterrupt, click.Abort):

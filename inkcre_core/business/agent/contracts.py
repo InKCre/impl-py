@@ -2,18 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-import typing
 
 import pydantic
 
-from inkcre_core.schemas.ai import FunctionTool, JSONValue
+from inkcre_core.schemas.ai import FunctionTool, JSONValue, ToolCall, ToolResult
 
 
-AgentToolHandler: typing.TypeAlias = Callable[
-  [pydantic.BaseModel],
+type AgentToolHandler[Input: pydantic.BaseModel] = Callable[
+  [Input],
   JSONValue | Awaitable[JSONValue],
 ]
-AgentToolInputModelFactory: typing.TypeAlias = Callable[[], type[pydantic.BaseModel]]
+type AgentToolInputModelFactory[Input: pydantic.BaseModel] = Callable[[], type[Input]]
 
 
 class AgentError(RuntimeError):
@@ -49,10 +48,20 @@ class ToolExecutionError(Exception):
 
 
 @dataclass(frozen=True)
-class BoundAgentTool:
+class BoundAgentTool[Input: pydantic.BaseModel]:
   """One run-local Tool schema, validation model and code-owned handler."""
 
   definition: FunctionTool
-  input_model: type[pydantic.BaseModel]
-  handler: AgentToolHandler
+  input_model: type[Input]
+  handler: AgentToolHandler[Input]
   truncate_output: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecution:
+  """One effective call and its model-facing result, in declaration order."""
+
+  call: ToolCall
+  result: ToolResult
+  # Only a successful handler can attest to execution. Hooks may rewrite the result.
+  successful_input: pydantic.BaseModel | None = None

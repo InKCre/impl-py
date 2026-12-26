@@ -542,7 +542,9 @@ class RetrievalHost:
       relations = await uow.relations.get_many(
         {identity for kind, identity in keys.values() if kind == "relation"}
       )
-    endpoints = {relation.id: (relation.from_, relation.to_) for relation in relations}
+    endpoints = {
+      relation.id: (relation.from_block_id, relation.to_block_id) for relation in relations
+    }
     block_ids = {identity for kind, identity in keys.values() if kind == "block"}
     block_ids.update(identity for pair in endpoints.values() for identity in pair)
     async with graph_read_uow() as uow:

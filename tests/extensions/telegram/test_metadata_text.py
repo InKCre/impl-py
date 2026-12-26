@@ -5,7 +5,7 @@ from extensions.telegram.schema import TelegramAttachment
 from inkcre_core.schemas.info_base.block import BlockModel
 
 
-def test_text_uses_attachment_metadata_without_reading_the_copy(async_runner, monkeypatch):
+async def test_text_uses_attachment_metadata_without_reading_the_copy(monkeypatch):
   attachment = TelegramAttachment(
     kind="video", file_id="example", file_unique_id="example-id", filename="footage.mp4"
   )
@@ -21,7 +21,7 @@ def test_text_uses_attachment_metadata_without_reading_the_copy(async_runner, mo
   monkeypatch.setattr(TelegramAttachmentResolver, "get_relations", unexpected)
   for context in ("lexical", "default"):
     assert (
-      async_runner.run(TelegramAttachmentResolver(block).get_text(context=context))
+      await TelegramAttachmentResolver(block).get_text(context=context)
       == "footage.mp4\nvideo"
     )
 
@@ -36,8 +36,8 @@ def test_text_uses_attachment_metadata_without_reading_the_copy(async_runner, mo
     ),
   ],
 )
-def test_message_text_keeps_legacy_caption_and_projects_pending_file(
-  async_runner, monkeypatch, data, expected
+async def test_message_text_keeps_legacy_caption_and_projects_pending_file(
+  monkeypatch, data, expected
 ):
   block = BlockModel(
     id=12,
@@ -52,6 +52,4 @@ def test_message_text_keeps_legacy_caption_and_projects_pending_file(
     pytest.fail("Message text must not inspect related Blocks")
 
   monkeypatch.setattr(TelegramMessageResolver, "get_relations", unexpected)
-  assert (
-    async_runner.run(TelegramMessageResolver(block).get_text(context="lexical")) == expected
-  )
+  assert await TelegramMessageResolver(block).get_text(context="lexical") == expected

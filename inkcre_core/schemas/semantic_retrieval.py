@@ -8,9 +8,8 @@ from inkcre_core.database_contract.jobs import (
   EmbeddingMaintenanceJobParameters as EmbeddingMaintenanceJobParameters,
 )
 from inkcre_core.schemas.ai import EmbeddingProfileID
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.main import BlockRow, RelationRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.info_base.relation import RelationModel
 
 
 SemanticEntityType: typing.TypeAlias = typing.Literal["block", "relation"]
@@ -68,7 +67,7 @@ class BlockSemanticRetrievalMatch(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: typing.Literal["block"] = "block"
-  entity: BlockModel
+  entity: BlockRow
   score: float = pydantic.Field(ge=-1, le=1)
 
 
@@ -76,7 +75,7 @@ class RelationSemanticRetrievalMatch(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: typing.Literal["relation"] = "relation"
-  entity: RelationModel
+  entity: RelationRow
   score: float = pydantic.Field(ge=-1, le=1)
 
 

@@ -156,241 +156,240 @@ def _copies(content: str) -> int:
 
 
 @pytest.mark.database
-def test_webhook_authentication_replay_order_and_attachment(async_runner, bot):
-  async def scenario():
-    source_id = await _new_source()
-    url = f"/telegram/webhook?source_id={source_id}"
-    text = f"telegram webhook {uuid.uuid4()}"
-    async with _client() as client:
-      assert (await client.post(url, json=_update(12, text=text))).status_code == 401
-      assert (
-        await client.post(
-          url,
-          json=_update(12, text=text),
-          headers={
-            "X-Telegram-Bot-Api-Secret-Token": "different",
-          },
-        )
-      ).status_code == 401
-      assert (await client.post(url, json={}, headers=HEADERS)).status_code == 400
-      assert (await client.post(SAVE, json={"block": -1})).status_code == 401
-      ignored = await client.post(
-        url, json=_update(13, user_id=99, text=text), headers=HEADERS
-      )
-      assert ignored.status_code == 204 and _copies(text) == 0
+async def test_webhook_authentication_replay_order_and_attachment(bot):
 
-      responses = await asyncio.gather(
-        *[client.post(url, json=_update(12, text=text), headers=HEADERS) for _ in range(4)]
+  source_id = await _new_source()
+  url = f"/telegram/webhook?source_id={source_id}"
+  text = f"telegram webhook {uuid.uuid4()}"
+  async with _client() as client:
+    assert (await client.post(url, json=_update(12, text=text))).status_code == 401
+    assert (
+      await client.post(
+        url,
+        json=_update(12, text=text),
+        headers={
+          "X-Telegram-Bot-Api-Secret-Token": "different",
+        },
       )
-      assert all(response.status_code == 204 for response in responses)
-      assert _copies(text) == 1 and bot.reactions == [12]
-
-    caption = f"telegram caption {uuid.uuid4()}"
-    photo = _update(
-      11,
-      message_id=800,
-      caption=caption,
-      reply_to_message=_update(799, text="Earlier")["message"],
-      photo=[
-        {
-          "file_id": "small",
-          "file_unique_id": "small-unique",
-          "height": 10,
-          "width": 21,
-        },
-        {
-          "file_id": "file",
-          "file_unique_id": "unique",
-          "height": 20,
-          "width": 42,
-          "file_size": 1,
-        },
-      ],
+    ).status_code == 401
+    assert (await client.post(url, json={}, headers=HEADERS)).status_code == 400
+    assert (await client.post(SAVE, json={"block": -1})).status_code == 401
+    ignored = await client.post(
+      url, json=_update(13, user_id=99, text=text), headers=HEADERS
     )
+    assert ignored.status_code == 204 and _copies(text) == 0
+
+    responses = await asyncio.gather(
+      *[client.post(url, json=_update(12, text=text), headers=HEADERS) for _ in range(4)]
+    )
+    assert all(response.status_code == 204 for response in responses)
+    assert _copies(text) == 1 and bot.reactions == [12]
+
+  caption = f"telegram caption {uuid.uuid4()}"
+  photo = _update(
+    11,
+    message_id=800,
+    caption=caption,
+    reply_to_message=_update(799, text="Earlier")["message"],
+    photo=[
+      {
+        "file_id": "small",
+        "file_unique_id": "small-unique",
+        "height": 10,
+        "width": 21,
+      },
+      {
+        "file_id": "file",
+        "file_unique_id": "unique",
+        "height": 20,
+        "width": 42,
+        "file_size": 1,
+      },
+    ],
+  )
+  async with _client() as client:
+    assert (await client.post(url, json=photo, headers=HEADERS)).status_code == 204
+    assert (await client.post(url, json=photo, headers=HEADERS)).status_code == 204
+    assert (
+      await client.post(url, json=_update(12, text=text), headers=HEADERS)
+    ).status_code == 204
+  source = await SourceManager.get(source_id)
+  assert source is not None and source.block is not None
+  (message_link,) = read_relations(source.block, content=SOURCE_RELATION)
+  message_block = read_block(message_link.to_block_id)
+  assert message_block is not None and message_block.resolver == MESSAGE_RESOLVER
+  saved = json.loads(message_block.content)
+  assert "caption" not in saved and "attachment" not in saved
+  message = TelegramMessage.model_validate(saved)
+  assert message.message_id == 800 and message.reply_to_message_id == 799
+  assert message.date == datetime.datetime.fromtimestamp(1770000000, tz=datetime.UTC)
+  assert message.chat_id == 17 and message.media_type == "photo"
+  assert message.file_id == "file" and message.file_unique_id == "unique"
+  assert message.pending_file is not None and message.pending_file.size == 1
+  assert bot.requested_files == []
+  assert read_relations(message_link.to_block_id, content="content") == ()
+  (caption_link,) = read_relations(message_link.to_block_id, content="caption")
+  caption_block = read_block(caption_link.to_block_id)
+  assert caption_block is not None and caption_block.content == caption
+  assert bot.reactions == [12, 800]
+  assert _copies(text) == 1
+
+  with TestSession() as session:
+    pool = StorageModel(type="writable_pool", config={"storage_ids": [-4]})
+    session.add(pool)
+    session.commit()
+    pool_id = pool.id
+    assert pool_id is not None
+  await SourceManager.update(source_id, SourceUpdateForm(storage=pool_id))
+  try:
+    auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
     async with _client() as client:
-      assert (await client.post(url, json=photo, headers=HEADERS)).status_code == 204
-      assert (
-        await client.post(url, json=_update(12, text=text), headers=HEADERS)
-      ).status_code == 204
-    source = await SourceManager.get(source_id)
-    assert source is not None and source.block is not None
-    (message_link,) = read_relations(source.block, content=SOURCE_RELATION)
-    message_block = read_block(message_link.to_)
-    assert message_block is not None and message_block.resolver == MESSAGE_RESOLVER
-    saved = json.loads(message_block.content)
-    assert "caption" not in saved and "attachment" not in saved
-    message = TelegramMessage.model_validate(saved)
-    assert message.message_id == 800 and message.reply_to_message_id == 799
-    assert message.date == datetime.datetime.fromtimestamp(1770000000, tz=datetime.UTC)
-    assert message.chat_id == 17 and message.media_type == "photo"
-    assert message.file_id == "file" and message.file_unique_id == "unique"
-    assert message.pending_file is not None and message.pending_file.size == 1
-    assert bot.requested_files == []
-    assert read_relations(message_link.to_, content="content") == ()
-    (caption_link,) = read_relations(message_link.to_, content="caption")
-    caption_block = read_block(caption_link.to_)
-    assert caption_block is not None and caption_block.content == caption
-    assert bot.reactions == [12, 800]
-    assert _copies(text) == 1
-
+      response = await client.post(
+        SAVE, json={"block": message_link.to_block_id}, headers=auth
+      )
+      assert response.status_code == 200, response.text
+      repeated = await client.post(
+        SAVE, json={"block": message_link.to_block_id}, headers=auth
+      )
+    assert repeated.status_code == 200 and repeated.json()["id"] == response.json()["id"]
+    (content_link,) = read_relations(message_link.to_block_id, content="content")
+    content = read_block(content_link.to_block_id)
+    assert content is not None and content.id == response.json()["id"]
+    assert content.storage == -4
+    assert content.resolver == "core.image.v1"
+    assert content.file_metadata is not None
+    assert content.file_metadata.size == len(PHOTO_BYTES)
+    assert content.file_metadata.origin == "inkcre/telegram"
+    result = response.json()
+    assert "file_metadata" not in result
+    assert json.loads(result["content"]) == {
+      "pointer": content.storage_pointer,
+      "file_metadata": {"size": len(PHOTO_BYTES), "origin": "inkcre/telegram"},
+    }
+    assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
+    assert bot.requested_files == ["file"]
+    materialized_root = read_block(message_link.to_block_id)
+    assert materialized_root is not None
+    assert json.loads(materialized_root.content) == {
+      key: value for key, value in saved.items() if key != "pending_file"
+    }
+  finally:
+    await SourceManager.update(source_id, SourceUpdateForm(storage=None))
     with TestSession() as session:
-      pool = StorageModel(type="writable_pool", config={"storage_ids": [-4]})
-      session.add(pool)
+      session.delete(session.get_one(StorageModel, pool_id))
       session.commit()
-      pool_id = pool.id
-      assert pool_id is not None
-    await SourceManager.update(source_id, SourceUpdateForm(storage=pool_id))
-    try:
-      auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
-      async with _client() as client:
-        response = await client.post(SAVE, json={"block": message_link.to_}, headers=auth)
-        assert response.status_code == 200, response.text
-        repeated = await client.post(SAVE, json={"block": message_link.to_}, headers=auth)
-      assert repeated.status_code == 200 and repeated.json()["id"] == response.json()["id"]
-      (content_link,) = read_relations(message_link.to_, content="content")
-      content = read_block(content_link.to_)
-      assert content is not None and content.id == response.json()["id"]
-      assert content.storage == -4
-      assert content.resolver == "core.image.v1"
-      assert content.file_metadata is not None
-      assert content.file_metadata.size == len(PHOTO_BYTES)
-      assert content.file_metadata.origin == "inkcre/telegram"
-      result = response.json()
-      assert "file_metadata" not in result
-      assert json.loads(result["content"]) == {
-        "pointer": content.storage_pointer,
-        "file_metadata": {"size": len(PHOTO_BYTES), "origin": "inkcre/telegram"},
-      }
-      assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
-      assert bot.requested_files == ["file"]
-      materialized_root = read_block(message_link.to_)
-      assert materialized_root is not None
-      assert json.loads(materialized_root.content) == {
-        key: value for key, value in saved.items() if key != "pending_file"
-      }
-    finally:
-      await SourceManager.update(source_id, SourceUpdateForm(storage=None))
-      with TestSession() as session:
-        session.delete(session.get_one(StorageModel, pool_id))
-        session.commit()
-
-  async_runner.run(scenario())
 
 
 @pytest.mark.database
 @pytest.mark.parametrize("migrated", [False, True])
-def test_download_on_receive_and_retry_legacy_attachment(async_runner, bot, migrated):
-  async def scenario():
-    source_id = await _new_source({**WEBHOOK_SETUP, "download_attachments": True})
-    url = f"/telegram/webhook?source_id={source_id}"
-    document = {
-      "file_id": "file",
-      "file_unique_id": "document",
-      "file_name": "original.txt",
-      "mime_type": "text/plain",
-    }
-    async with _client() as client:
-      assert (
-        await client.post(url, json=_update(14, document=document), headers=HEADERS)
-      ).status_code == 204
-    source = await SourceManager.get(source_id)
-    assert source is not None and source.block is not None
-    (message_link,) = read_relations(source.block, content=SOURCE_RELATION)
-    (content_link,) = read_relations(message_link.to_, content="content")
-    content = read_block(content_link.to_)
-    assert content is not None and content.file_metadata is not None
-    assert content.file_metadata.filename == "original.txt"
-    assert content.file_metadata.media_type == "text/plain"
-    assert bot.requested_files == ["file"]
+async def test_download_on_receive_and_retry_legacy_attachment(bot, migrated):
 
-    file = {"file_id": "file", "file_unique_id": "legacy"}
-    if migrated:
-      payload = dict(
-        file,
-        message_id=None,
-        date=None,
-        has_media=True,
-        media_type="document",
-        pending_file={"filename": "legacy.txt"},
-      )
-    else:
-      payload = dict(file, kind="document", filename="legacy.txt")
-    legacy = seed_block(
-      BlockForm(
-        resolver=MESSAGE_RESOLVER if migrated else ATTACHMENT_RESOLVER,
-        content=json.dumps(payload),
-      )
+  source_id = await _new_source({**WEBHOOK_SETUP, "download_attachments": True})
+  url = f"/telegram/webhook?source_id={source_id}"
+  document = {
+    "file_id": "file",
+    "file_unique_id": "document",
+    "file_name": "original.txt",
+    "mime_type": "text/plain",
+  }
+  async with _client() as client:
+    assert (
+      await client.post(url, json=_update(14, document=document), headers=HEADERS)
+    ).status_code == 204
+  source = await SourceManager.get(source_id)
+  assert source is not None and source.block is not None
+  (message_link,) = read_relations(source.block, content=SOURCE_RELATION)
+  (content_link,) = read_relations(message_link.to_block_id, content="content")
+  content = read_block(content_link.to_block_id)
+  assert content is not None and content.file_metadata is not None
+  assert content.file_metadata.filename == "original.txt"
+  assert content.file_metadata.media_type == "text/plain"
+  assert bot.requested_files == ["file"]
+
+  file = {"file_id": "file", "file_unique_id": "legacy"}
+  if migrated:
+    payload = dict(
+      file,
+      message_id=None,
+      date=None,
+      has_media=True,
+      media_type="document",
+      pending_file={"filename": "legacy.txt"},
     )
-    assert legacy.id is not None
-    seed_relation(source.block, legacy.id, SOURCE_RELATION)
-    auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
-    async with _client() as client:
-      bot.file_available = False
-      failed = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
-      assert failed.status_code == 409
-      assert read_relations(legacy.id, content="content") == ()
-      bot.file_available = True
-      success = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
-    assert success.status_code == 200, success.text
-    materialized = json.loads(success.json()["content"])
-    assert materialized["file_metadata"]["filename"] == "legacy.txt"
-    assert bot.requested_files == ["file", "file", "file"]
-    if migrated:
-      root = read_block(legacy.id)
-      assert root is not None
-      saved = TelegramMessage.model_validate_json(root.content)
-      assert saved.message_id is None and saved.date is None
-      assert saved.file_unique_id == "legacy" and saved.pending_file is None
-      assert len(read_relations(legacy.id, content="content")) == 1
-      assert len(read_relations(legacy.id, content=SOURCE_RELATION)) == 1
-
-  async_runner.run(scenario())
+  else:
+    payload = dict(file, kind="document", filename="legacy.txt")
+  legacy = seed_block(
+    BlockForm(
+      resolver=MESSAGE_RESOLVER if migrated else ATTACHMENT_RESOLVER,
+      content=json.dumps(payload),
+    )
+  )
+  assert legacy.id is not None
+  seed_relation(source.block, legacy.id, SOURCE_RELATION)
+  auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  async with _client() as client:
+    bot.file_available = False
+    failed = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
+    assert failed.status_code == 409
+    assert read_relations(legacy.id, content="content") == ()
+    bot.file_available = True
+    success = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
+  assert success.status_code == 200, success.text
+  materialized = json.loads(success.json()["content"])
+  assert materialized["file_metadata"]["filename"] == "legacy.txt"
+  assert bot.requested_files == ["file", "file", "file"]
+  if migrated:
+    root = read_block(legacy.id)
+    assert root is not None
+    saved = TelegramMessage.model_validate_json(root.content)
+    assert saved.message_id is None and saved.date is None
+    assert saved.file_unique_id == "legacy" and saved.pending_file is None
+    assert len(read_relations(legacy.id, content="content")) == 1
+    assert len(read_relations(legacy.id, content=SOURCE_RELATION)) == 1
 
 
 @pytest.mark.database
-def test_webhook_retries_rolled_back_delivery_and_polling_can_resume(
-  async_runner, bot, monkeypatch
+async def test_webhook_retries_rolled_back_delivery_and_polling_can_resume(
+  bot, monkeypatch
 ):
-  async def scenario():
-    source_id = await _new_source()
-    url = f"/telegram/webhook?source_id={source_id}"
-    text = f"telegram retry {uuid.uuid4()}"
-    payload = _update(53, text=text)
-    async with _client() as client:
 
-      async def fail_save(self, source):
-        del self, source
-        raise RuntimeError("temporary storage failure")
+  source_id = await _new_source()
+  url = f"/telegram/webhook?source_id={source_id}"
+  text = f"telegram retry {uuid.uuid4()}"
+  payload = _update(53, text=text)
+  async with _client() as client:
 
-      with monkeypatch.context() as failing_transaction:
-        failing_transaction.setattr(SourceRepository, "save", fail_save)
-        response = await client.post(url, json=payload, headers=HEADERS)
-      assert response.status_code >= 500
-      assert _copies(text) == 0 and bot.reactions == []
-      assert (await client.post(url, json=payload, headers=HEADERS)).status_code == 204
-      assert _copies(text) == 1 and bot.reactions == [53] and bot.replies == [53]
+    async def fail_save(self, source):
+      del self, source
+      raise RuntimeError("temporary storage failure")
 
-      source = Source(source_id)
-      job = JobModel(type=SOURCE_COLLECT_JOB_TYPE, parameters={"source": source_id})
-      config = source.validate_collect_config({})
-      await source.collect(job, config)
-      assert job.state["skipped"] and bot.offsets == []
+    with monkeypatch.context() as failing_transaction:
+      failing_transaction.setattr(SourceRepository, "save", fail_save)
+      response = await client.post(url, json=payload, headers=HEADERS)
+    assert response.status_code >= 500
+    assert _copies(text) == 0 and bot.reactions == []
+    assert (await client.post(url, json=payload, headers=HEADERS)).status_code == 204
+    assert _copies(text) == 1 and bot.reactions == [53] and bot.replies == [53]
 
-      await SourceManager.update(source_id, SourceUpdateForm(config=SETUP))
-      assert (await client.post(url, json=payload, headers=HEADERS)).status_code == 401
-      next_text = f"telegram polling {uuid.uuid4()}"
-      next_payload = _update(54, text=next_text)
-      for pending_payload in (payload, next_payload):
-        update = telegram.Update.de_json(pending_payload, None)
-        assert update is not None
-        bot.pending.append(update)
-      await source.collect(job, config)
-      assert bot.offsets == [None, 55] and bot.pending == []
-      assert bot.reactions == [53, 54] and _copies(text) == _copies(next_text) == 1
-      assert job.state["counts"]["saved"] == job.state["counts"]["duplicates"] == 1
+    source = Source(source_id)
+    job = JobModel(type=SOURCE_COLLECT_JOB_TYPE, parameters={"source": source_id})
+    config = source.validate_collect_config({})
+    await source.collect(job, config)
+    assert job.state["skipped"] and bot.offsets == []
 
-      await SourceManager.update(source_id, SourceUpdateForm(config=WEBHOOK_SETUP))
-      assert (await client.post(url, json=next_payload, headers=HEADERS)).status_code == 204
-      assert _copies(next_text) == 1 and bot.reactions == [53, 54]
+    await SourceManager.update(source_id, SourceUpdateForm(config=SETUP))
+    assert (await client.post(url, json=payload, headers=HEADERS)).status_code == 401
+    next_text = f"telegram polling {uuid.uuid4()}"
+    next_payload = _update(54, text=next_text)
+    for pending_payload in (payload, next_payload):
+      update = telegram.Update.de_json(pending_payload, None)
+      assert update is not None
+      bot.pending.append(update)
+    await source.collect(job, config)
+    assert bot.offsets == [None, 55] and bot.pending == []
+    assert bot.reactions == [53, 54] and _copies(text) == _copies(next_text) == 1
+    assert job.state["counts"]["saved"] == job.state["counts"]["duplicates"] == 1
 
-  async_runner.run(scenario())
+    await SourceManager.update(source_id, SourceUpdateForm(config=WEBHOOK_SETUP))
+    assert (await client.post(url, json=next_payload, headers=HEADERS)).status_code == 204
+    assert _copies(next_text) == 1 and bot.reactions == [53, 54]

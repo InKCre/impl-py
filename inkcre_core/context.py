@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
-import asyncio
 
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 if TYPE_CHECKING:
   from .libs.obsrv.runtime import ObservationRuntime
   from .libs.obsrv.telemetry import _Runtime
+  from .business.agent.debug import DebugWriter
   from .business.job import _Execution
   from .business.peer.contracts import PeerInbound, PeerOutboundFactory
   from .business.peer.main import _ConfirmedPublication
-  from .business.source.main import SourceBase
 
 
 @dataclass(frozen=True)
@@ -90,13 +89,12 @@ class Core:
       else None
     )
     self.admit: Callable[[type], AbstractContextManager[bool]] | None = None
-    self.sources: dict[int, SourceBase] = {}
     self.inbounds: dict[str, PeerInbound] = {}
     self.outbounds: dict[str, PeerOutboundFactory] = {}
     self._confirmed_peer_publication: _ConfirmedPublication | None = None
     self.active_jobs: dict[int, _Execution] = {}
-    self.pending_jobs: dict[int, asyncio.Task[bool]] = {}
     self.accepting_jobs = False
+    self.debug_writer: DebugWriter | None = None
     self.observability: ObservationRuntime | None = None
     self.telemetry: _Runtime | None = None
     self._closed = False
@@ -117,20 +115,25 @@ class Core:
     if self._closed:
       return
     with self.bind():
-      if self.pending_jobs or self.active_jobs:
+      if self.active_jobs:
         from .business.job import JobManager
 
         await JobManager.shutdown()
       self.accepting_jobs = False
-      self.sources.clear()
       self.inbounds.clear()
       self.outbounds.clear()
-      from .libs.obsrv.telemetry import close_telemetry
+      from .libs.obsrv.telemetry import close_telemetry, observe_safely
 
-      await close_telemetry()
-      if self.observability is not None:
-        await self.observability.aclose()
+      try:
+        async with AsyncExitStack() as observers:
+          observers.push_async_callback(observe_safely, close_telemetry)
+          if self.observability is not None:
+            observers.push_async_callback(observe_safely, self.observability.aclose)
+          if self.debug_writer is not None:
+            observers.push_async_callback(observe_safely, self.debug_writer.flush)
+      finally:
+        self.debug_writer = None
         self.observability = None
-      if self._owns_engine:
-        await self.engine.dispose()
-      self._closed = True
+        if self._owns_engine:
+          await self.engine.dispose()
+        self._closed = True

@@ -1,32 +1,26 @@
 from dataclasses import dataclass
 from io import BytesIO
-import typing
 
 from PIL import Image, UnidentifiedImageError
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import ImageContentPart
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.main import OutArcForm, StarsGraphForm
 from inkcre_core.schemas.info_base.relation import RelationForm
 
-from .contracts import (
-  ResolverContentError,
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
+from .contracts import ResolverContentError
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
   format_lexical_facts,
   inspect_bytes,
+  lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_ocr_text
+from .materialization import try_materialize_text
 
 
 IMAGE_RESOLVER_CONFIG_KEY = "core.resolver.image"
@@ -39,8 +33,8 @@ class ImageResolverConfig(pydantic.BaseModel):
   text_model: int
 
 
-DeploymentConfigManager.register_schema(
-  IMAGE_RESOLVER_CONFIG_SCHEMA, ImageResolverConfig, keys=(IMAGE_RESOLVER_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, ImageResolverConfig
 )
 
 
@@ -50,6 +44,26 @@ class ImageSolvedContent(ByteContentFacts):
   width: int | None
   height: int | None
   frame_count: int | None
+
+  async def content_part(self, resolver: Resolver) -> ImageContentPart | None:
+    mime_type = self.media_type("image", self.format)
+    if mime_type is None:
+      return None
+    return ImageContentPart(
+      data=self.content, mime_type=mime_type, transfer_url=await resolver.get_transfer_url()
+    )
+
+  def lexical_text(self) -> str:
+    return format_lexical_facts(
+      "image",
+      (
+        ("media type", self.detected_media_type),
+        ("format", self.format),
+        ("width", self.width),
+        ("height", self.height),
+        ("frames", self.frame_count),
+      ),
+    )
 
 
 def _inspect_image(content: bytes) -> ImageSolvedContent:
@@ -95,44 +109,17 @@ class ImageResolver(
     )
 
   _get_solved_content = inspect_bytes(_inspect_image)
+  get_text = lexical_text
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    if materialize_missing:
-      config = typing.cast(
-        ImageResolverConfig | None,
-        await DeploymentConfigService.get(IMAGE_RESOLVER_CONFIG_KEY),
-      )
-      media_type = solved.media_type("image", solved.format)
-      if config is not None and media_type is not None:
-        await try_materialize_ocr_text(
-          block=self._block,
-          model=config.text_model,
-          image=ImageContentPart(
-            data=solved.content,
-            mime_type=media_type,
-            transfer_url=await self.get_transfer_url(),
-          ),
-          refresh=refresh,
-        )
-    return format_lexical_facts(
-      "image",
-      (
-        ("media type", solved.detected_media_type),
-        ("format", solved.format),
-        ("width", solved.width),
-        ("height", solved.height),
-        ("frames", solved.frame_count),
-      ),
-    )
+  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
+    config = await _CONFIG.get()
+    if config is None or (
+      not refresh and not await RelationService.missing_targets(self.block_id, {"text"})
+    ):
+      return
+    solved = await self.get_solved_content(materialize_missing=False)
+    if part := await solved.content_part(self):
+      await try_materialize_text(self._block, config.text_model, part, refresh=refresh)
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

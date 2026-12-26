@@ -4,33 +4,35 @@ import asyncio
 import json
 from typing import Any
 
-from inkcre_core.business.info_base.resolver import Resolver, ResolverManager
-from inkcre_core.business.info_base.resolver.contracts import TextProjectionContext
+import pydantic
+
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.resolver.references import MaterialReference
 from inkcre_core.business.source.materials import UnsupportedReference, collect_reference
 from inkcre_core.business.source.webpage import WebpageError
 from inkcre_core.context import execution_scope
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
-from ._shared import fetchsert_relation, record_candidate
+from ._shared import BehaviorResolver, fetchsert_relation
 from .reference_policy import CollectionRule
 
+_REFERENCES = pydantic.TypeAdapter(list[MaterialReference])
 REFERENCE_PREFIX = '{"type":"material reference",'
 
 
 async def _read(block_id: int) -> list[MaterialReference]:
   async with graph_uow() as uow:
     block = await uow.blocks.get(block_id)
-  if block is None or not ResolverManager.get_method_contract(
-    block.resolver, "read_references"
+  if (
+    block is None
+    or (method := ResolverManager.get_method_contract(block.resolver, "read_references"))
+    is None
   ):
     raise ValueError("Block does not expose references")
-  with execution_scope(type(ResolverManager.get(block))) as active:
+  with execution_scope(method.owner) as active:
     if not active:
       raise ValueError("Inactive Resolver")
-    items = await ResolverManager.invoke_method(block, "read_references", {})
-  return [MaterialReference.model_validate(item) for item in items]
+    return _REFERENCES.validate_python(await method.invoke(block, {}))
 
 
 async def collected_references(block_id: int) -> dict[str, int]:
@@ -38,7 +40,7 @@ async def collected_references(block_id: int) -> dict[str, int]:
     edges = await uow.relations.get_outgoing_many(
       [block_id], content_prefix=REFERENCE_PREFIX
     )
-  return {json.loads(edge.content)["url"]: edge.to_ for edge in edges}
+  return {json.loads(edge.content)["url"]: edge.to_block_id for edge in edges}
 
 
 async def _shared_originals(urls: set[str]) -> dict[str, tuple[int, str]]:
@@ -48,7 +50,7 @@ async def _shared_originals(urls: set[str]) -> dict[str, tuple[int, str]]:
   result = {}
   for edge in edges:
     data = json.loads(edge.content)
-    result[data["url"]] = edge.to_, data["final_url"]
+    result[data["url"]] = edge.to_block_id, data["final_url"]
   return result
 
 
@@ -77,6 +79,8 @@ async def expand_references(
       if item.role not in {"inline", "credit", "promotion", "action"}
       and item.kind != "pull_request"
     }
+  if not candidates:
+    return []
   existing = await collected_references(block_id)
   missing = candidates.keys() - existing.keys()
   shared = (
@@ -114,26 +118,12 @@ async def expand_references(
 
 
 class ReferenceExpansionBehaviorResolver(
-  Resolver[str, str], rso_type="core.organization.behavior.reference-expansion.v1"
+  BehaviorResolver, rso_type="core.organization.behavior.reference-expansion.v1"
 ):
   organization_description = (
     "Choose direct references of one Block and link collected originals."
   )
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    return "organization behavior: reference expansion"
-
-  @classmethod
-  async def record_candidate(cls, block_id: int) -> CandidateWriteResult:
-    return await record_candidate(cls.__rsotype__, block_id)
+  label = "organization behavior: reference expansion"
 
   expand_references = staticmethod(expand_references)

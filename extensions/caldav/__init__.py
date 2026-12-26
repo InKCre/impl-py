@@ -2,7 +2,7 @@ from app.business.extension import ExtensionBase
 from .config import CalDAVConfig
 
 
-class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav", config_cls=CalDAVConfig):
+class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav"):
   @classmethod
   def api_dependencies(cls):
     return []
@@ -14,12 +14,6 @@ class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav", config_cls=CalDAVC
 
     register_connection_route(router)
     register_protocol(router)
-
-  @classmethod
-  def peer_inbounds(cls):
-    from .connection import CONNECTION_INBOUND
-
-    return (CONNECTION_INBOUND,)
 
   @classmethod
   def _init_resolvers(cls):

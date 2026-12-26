@@ -65,7 +65,7 @@ def test_movie_hash_windows_endianness_and_uint64_overflow():
 
 
 @pytest.mark.parametrize("authenticated", [True, False])
-def test_hash_match_is_downloaded_without_duration_or_query(async_runner, authenticated):
+async def test_hash_match_is_downloaded_without_duration_or_query(authenticated):
   paths = []
 
   def handle(request: httpx.Request) -> httpx.Response:
@@ -102,7 +102,7 @@ def test_hash_match_is_downloaded_without_duration_or_query(async_runner, authen
     )
     return _link(7)
 
-  result = async_runner.run(_provider(handle, authenticated=authenticated).lookup(VIDEO))
+  result = await _provider(handle, authenticated=authenticated).lookup(VIDEO)
   assert result == SubtitleLookupMatch(
     cues=(SubtitleCue(4000, 7000, "Text"),),
     match_method="moviehash",
@@ -119,9 +119,7 @@ def test_hash_match_is_downloaded_without_duration_or_query(async_runner, authen
 
 
 @pytest.mark.parametrize("matching_duration", [True, False])
-def test_title_search_follows_hash_miss_and_checks_parsed_duration(
-  async_runner, matching_duration
-):
+async def test_title_search_follows_hash_miss_and_checks_parsed_duration(matching_duration):
   requests = []
 
   def handle(request: httpx.Request) -> httpx.Response:
@@ -146,10 +144,8 @@ def test_title_search_follows_hash_miss_and_checks_parsed_duration(
       200, text=LONG_CAPTION if matching_duration and path == "/9" else SHORT_CAPTION
     )
 
-  result = async_runner.run(
-    _provider(handle).lookup(
-      VIDEO, query=" /videos/Example Film.mkv ", video_duration_ms=120_000
-    )
+  result = await _provider(handle).lookup(
+    VIDEO, query=" /videos/Example Film.mkv ", video_duration_ms=120_000
   )
   if matching_duration:
     assert result == SubtitleLookupMatch(
@@ -177,9 +173,7 @@ def test_title_search_follows_hash_miss_and_checks_parsed_duration(
 
 
 @pytest.mark.parametrize("off_site", [False, True])
-def test_search_only_replays_canonical_redirect_on_original_endpoint(
-  async_runner, off_site
-):
+async def test_search_only_replays_canonical_redirect_on_original_endpoint(off_site):
   requests = []
 
   def handle(request: httpx.Request) -> httpx.Response:
@@ -193,7 +187,7 @@ def test_search_only_replays_canonical_redirect_on_original_endpoint(
     assert request.url.params["moviehash"] == MOVIE_HASH
     return _hits()
 
-  assert async_runner.run(_provider(handle).lookup(VIDEO)) is None
+  assert await _provider(handle).lookup(VIDEO) is None
   assert len(requests) == (1 if off_site else 2)
 
 
@@ -204,8 +198,8 @@ def test_search_only_replays_canonical_redirect_on_original_endpoint(
     ("other.example", "api.opensubtitles.com"),
   ],
 )
-def test_login_routes_only_to_official_api_and_signed_file_redirect_has_no_credentials(
-  async_runner, advertised_host, download_host
+async def test_login_stays_on_official_api_and_download_redirect_has_no_credentials(
+  advertised_host, download_host
 ):
   def handle(request: httpx.Request) -> httpx.Response:
     route = request.url.path
@@ -224,7 +218,7 @@ def test_login_routes_only_to_official_api_and_signed_file_redirect_has_no_crede
     assert request.url.host == "cdn.example"
     return httpx.Response(200, text=SHORT_CAPTION)
 
-  match = async_runner.run(_provider(handle, authenticated=True).lookup(VIDEO))
+  match = await _provider(handle, authenticated=True).lookup(VIDEO)
   assert match is not None and match.cues == (SubtitleCue(4000, 7000, "Text"),)
 
 
@@ -237,8 +231,8 @@ def test_login_routes_only_to_official_api_and_signed_file_redirect_has_no_crede
     ("Sintel", False, "", True),
   ],
 )
-def test_duration_window_allows_credits_without_assuming_attribution(
-  async_runner, title, forced, first_cue, matched
+async def test_duration_window_allows_credits_without_assuming_attribution(
+  title, forced, first_cue, matched
 ):
   def handle(request: httpx.Request) -> httpx.Response:
     if request.url.path == f"{API}/subtitles":
@@ -253,9 +247,7 @@ def test_duration_window_allows_credits_without_assuming_attribution(
     text = first_cue + "\n2\n" + late if first_cue else "1\n" + late
     return httpx.Response(200, text=text)
 
-  cues = async_runner.run(
-    _provider(handle).lookup(b"", query="Sintel", video_duration_ms=888_000)
-  )
+  cues = await _provider(handle).lookup(b"", query="Sintel", video_duration_ms=888_000)
   assert bool(cues) is matched
 
 
@@ -270,16 +262,12 @@ def test_duration_window_allows_credits_without_assuming_attribution(
     ("VID_20260901.mp4", 120_000),
   ],
 )
-def test_fuzzy_lookup_requires_meaningful_title_and_known_duration(
-  async_runner, query, duration
-):
+async def test_fuzzy_lookup_requires_meaningful_title_and_known_duration(query, duration):
   def handle(_: httpx.Request) -> httpx.Response:
     pytest.fail("lookup should never query external titles for this input")
 
   assert (
-    async_runner.run(
-      _provider(handle).lookup(b"short bytes", query=query, video_duration_ms=duration)
-    )
+    await _provider(handle).lookup(b"short bytes", query=query, video_duration_ms=duration)
     is None
   )
 
@@ -296,7 +284,7 @@ def test_fuzzy_lookup_requires_meaningful_title_and_known_duration(
     ("file", 403),
   ],
 )
-def test_unavailable_http_or_auth_never_breaks_lookup(async_runner, stage, status):
+async def test_unavailable_http_or_auth_never_breaks_lookup(stage, status):
   def handle(request: httpx.Request) -> httpx.Response:
     path = request.url.path.rsplit("/", 1)[-1]
     if path == stage:
@@ -308,10 +296,10 @@ def test_unavailable_http_or_auth_never_breaks_lookup(async_runner, stage, statu
     pytest.fail(f"unexpected request {request.url}")
 
   lookup = _provider(handle, authenticated=stage == "login")
-  assert async_runner.run(lookup.lookup(VIDEO)) is None
+  assert await lookup.lookup(VIDEO) is None
 
 
-def test_moviehash_match_is_not_rejected_by_duration_mismatch(async_runner):
+async def test_moviehash_match_is_not_rejected_by_duration_mismatch():
   def handle(request: httpx.Request) -> httpx.Response:
     if request.url.path == f"{API}/subtitles":
       return _hits(7, moviehash_match=True, language="en")
@@ -319,21 +307,18 @@ def test_moviehash_match_is_not_rejected_by_duration_mismatch(async_runner):
       return _link(7)
     return httpx.Response(200, text=SHORT_CAPTION)
 
-  match = async_runner.run(_provider(handle).lookup(VIDEO, video_duration_ms=900_000))
+  match = await _provider(handle).lookup(VIDEO, video_duration_ms=900_000)
   assert match is not None
   assert match.match_method == "moviehash"
   assert match.subtitle_end_ms == 7_000
   assert match.video_duration_ms == 900_000
 
 
-def test_network_timeout_and_unparseable_api_response(async_runner):
+async def test_network_timeout_and_unparseable_api_response():
   def timeout(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("timeout", request=request)
 
-  assert async_runner.run(_provider(timeout).lookup(VIDEO)) is None
+  assert await _provider(timeout).lookup(VIDEO) is None
   assert (
-    async_runner.run(
-      _provider(lambda _: httpx.Response(200, text="unexpected")).lookup(VIDEO)
-    )
-    is None
+    await _provider(lambda _: httpx.Response(200, text="unexpected")).lookup(VIDEO) is None
   )

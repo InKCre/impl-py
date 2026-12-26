@@ -92,7 +92,10 @@ async def _semantic(
       label = await read_label(match.entity) or f"block:{match.entity.id}"
     else:
       relation = match.entity
-      label = f"block:{relation.from_} → {relation.content[:160]} → block:{relation.to_}"
+      label = (
+        f"block:{relation.from_block_id} → {relation.content[:160]} → "
+        f"block:{relation.to_block_id}"
+      )
     items.append(
       RetrievalItem(
         entity=f"{match.type}:{match.entity.id}",

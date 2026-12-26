@@ -27,32 +27,27 @@ from inkcre_core.schemas.retrieval_program import ProgramError, RetrievalProgram
     ("'一' * 2\n" + "#一" * 10000, "limit", "script_size"),
   ],
 )
-def test_invalid_scripts_and_limits(async_runner, monkeypatch, script, kind, limit):
+async def test_invalid_scripts_and_limits(monkeypatch, script, kind, limit):
   async def unexpected(*args, **kwargs):
     pytest.fail("Rejected script must not execute a read or save a snapshot")
 
   monkeypatch.setattr(program.RetrievalHost, "feature", unexpected)
   monkeypatch.setattr(program, "session_uow", unexpected)
 
-  async def run():
-    pool = program.RetrievalPool()
-    try:
-      with pytest.raises(ProgramError) as error:
-        await program.run_retrieval_program(
-          RetrievalProgramRequest(script=script), pool=pool
-        )
-      diagnostic = error.value.diagnostic
-      assert diagnostic.kind == kind
-      assert diagnostic.limit == limit
-      if kind == "preflight":
-        assert diagnostic.line and diagnostic.column
-    finally:
-      await pool.close()
-
-  async_runner.run(run())
+  pool = program.RetrievalPool()
+  try:
+    with pytest.raises(ProgramError) as error:
+      await program.run_retrieval_program(RetrievalProgramRequest(script=script), pool=pool)
+    diagnostic = error.value.diagnostic
+    assert diagnostic.kind == kind
+    assert diagnostic.limit == limit
+    if kind == "preflight":
+      assert diagnostic.line and diagnostic.column
+  finally:
+    await pool.close()
 
 
-def test_total_deadline_cancels_host_work(async_runner, monkeypatch):
+async def test_total_deadline_cancels_host_work(monkeypatch):
   import asyncio
 
   @asynccontextmanager
@@ -64,10 +59,8 @@ def test_total_deadline_cancels_host_work(async_runner, monkeypatch):
   monkeypatch.setattr(program, "REQUEST_SECONDS", 0.1)
   monkeypatch.setattr(program, "session_uow", slow_database)
   with pytest.raises(ProgramError) as error:
-    async_runner.run(
-      program.run_retrieval_program(
-        RetrievalProgramRequest(script="1", session=UUID(int=1))
-      )
+    await program.run_retrieval_program(
+      RetrievalProgramRequest(script="1", session=UUID(int=1))
     )
   assert error.value.diagnostic.limit == "request_time"
 
@@ -85,7 +78,7 @@ def empty_sessions(monkeypatch):
   monkeypatch.setattr(program, "session_uow", session_uow)
 
 
-def test_full_page_of_eight_step_paths_fits_vm(async_runner, monkeypatch, empty_sessions):
+async def test_full_page_of_eight_step_paths_fits_vm(monkeypatch, empty_sessions):
   async def feature(self, *args):
     return [("block:40000", "one", "pdf", "", 1.0, [])]
 
@@ -107,13 +100,14 @@ def test_full_page_of_eight_step_paths_fits_vm(async_runner, monkeypatch, empty_
       'assert p.paths[-1].steps()[-1].block == "block:41099"\np'
     )
   )
-  result = async_runner.run(program.run_retrieval_program(request))
-  assert len(result.value["paths"]) == 100
-  assert result.value["paths"][-1]["steps"][-1]["block"] == "block:41099"
+  result = await program.run_retrieval_program(request)
+  assert isinstance(result.value, dict)
+  paths = result.value["paths"]
+  assert isinstance(paths, list) and len(paths) == 100
 
 
-def test_hits_captures_scores_and_reasons_without_rerunning_features(
-  async_runner, monkeypatch, empty_sessions
+async def test_hits_captures_scores_and_reasons_without_rerunning_features(
+  monkeypatch, empty_sessions
 ):
   calls = []
 
@@ -126,35 +120,32 @@ def test_hits_captures_scores_and_reasons_without_rerunning_features(
 
   monkeypatch.setattr(RetrievalHost, "feature", feature)
 
-  async def run():
-    result = await program.run_retrieval_program(
-      RetrievalProgramRequest(
-        script=(
-          'items = fetch(lexical("test"))\n'
-          "snapshot = hits(items + [items[0]])\n"
-          'items[0].reasons[0]["summary"] = "changed"\n'
-          "fetched = fetch(snapshot)\n"
-          "fetched[0].reasons.clear()\n"
-          "rows = [(h.entity, h.score, h.reasons) for h in fetch(snapshot)]\n"
-          "[len(fetch(hits([]))), rows,\n"
-          " fetch(snapshot.top(1))[0].entity]"
-        )
+  result = await program.run_retrieval_program(
+    RetrievalProgramRequest(
+      script=(
+        'items = fetch(lexical("test"))\n'
+        "snapshot = hits(items + [items[0]])\n"
+        'items[0].reasons[0]["summary"] = "changed"\n'
+        "fetched = fetch(snapshot)\n"
+        "fetched[0].reasons.clear()\n"
+        "rows = [(h.entity, h.score, h.reasons) for h in fetch(snapshot)]\n"
+        "[len(fetch(hits([]))), rows,\n"
+        " fetch(snapshot.top(1))[0].entity]"
       )
     )
-    assert result.value == [
-      0,
-      [
-        ["block:1", 0.5, [{"kind": "script", "summary": "original"}]],
-        ["block:2", 0.9, []],
-      ],
-      "block:2",
-    ]
-    assert len(calls) == 1
+  )
+  assert result.value == [
+    0,
+    [
+      ["block:1", 0.5, [{"kind": "script", "summary": "original"}]],
+      ["block:2", 0.9, []],
+    ],
+    "block:2",
+  ]
+  assert len(calls) == 1
 
-    with pytest.raises(ProgramError) as error:
-      await program.run_retrieval_program(
-        RetrievalProgramRequest(script='hits(fetch(lexical("test")) * 251)')
-      )
-    assert error.value.diagnostic.limit == "result_count"
-
-  async_runner.run(run())
+  with pytest.raises(ProgramError) as error:
+    await program.run_retrieval_program(
+      RetrievalProgramRequest(script='hits(fetch(lexical("test")) * 251)')
+    )
+  assert error.value.diagnostic.limit == "result_count"

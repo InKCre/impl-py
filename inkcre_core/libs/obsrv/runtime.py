@@ -1,8 +1,7 @@
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import timezone
 import logging
-import uuid
 from queue import Empty, Full, Queue
 from threading import Lock
 from typing import Any
@@ -10,7 +9,7 @@ from typing import Any
 from opentelemetry import trace
 
 from .backends import ObservationBackend, ObservabilityUnavailable
-from .log_record import TRACE_ID, SPAN_ID, ENABLE_LOG_BACKEND, adapt_log_record
+from .log_record import TRACE_ID, SPAN_ID, ENABLE_LOG_BACKEND, log_fields
 from .records import (
   BackendName,
   RecordKind,
@@ -264,23 +263,25 @@ class ObservationRuntime:
     self._closed = True
     with self._lock:
       self._accepting = False
-    if self._task is not None:
-      try:
+    try:
+      if self._task is not None:
         async with asyncio.timeout(5):
-          await self._task
-      except TimeoutError:
-        self.error = "Recording drain timed out; pending records were dropped"
-      finally:
-        self._task = None
-    while not self.queue.empty():
-      self.queue.get_nowait()
-      self.dropped += 1
-    if self.backend is not None:
-      try:
-        async with asyncio.timeout(2):
-          await self.backend.aclose()
-      except Exception:
-        self.error = "Selected backend shutdown did not complete"
+          (result,) = await asyncio.gather(self._task, return_exceptions=True)
+          if isinstance(result, BaseException):
+            self.error = "Recording worker stopped unexpectedly"
+    except TimeoutError:
+      self.error = "Recording drain timed out; pending records were dropped"
+    finally:
+      self._task = None
+      while not self.queue.empty():
+        self.queue.get_nowait()
+        self.dropped += 1
+      if self.backend is not None:
+        try:
+          async with asyncio.timeout(2):
+            await self.backend.aclose()
+        except Exception:
+          self.error = "Selected backend shutdown did not complete"
 
 
 def record_event(
@@ -325,21 +326,7 @@ class ObservationLogHandler(logging.Handler):
     if runtime is None or not ENABLE_LOG_BACKEND.get():
       return
     try:
-      adapted = adapt_log_record(record)
-      runtime.emit(
-        ObservationRecord(
-          id=str(uuid.uuid4()),
-          timestamp=datetime.fromtimestamp(record.created, timezone.utc),
-          kind="log",
-          event_name=None,
-          severity_number=adapted.severity_number,
-          severity_text=adapted.severity_text,
-          body=adapted.body,
-          trace_id=adapted.trace_id,
-          span_id=adapted.span_id,
-          attributes=adapted.attributes,
-        )
-      )
+      runtime.emit(ObservationRecord.model_validate(log_fields(record, tz=timezone.utc)))
     except Exception:
       runtime.dropped += 1
       runtime.error = "Application log could not be adapted"

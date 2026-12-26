@@ -4,9 +4,54 @@
 
 按[共享扩展发布纪律](../_shared/20-product-tdd/extension-release-and-installation.md)及[文档发布规则](../_shared/20-product-tdd/extension-documentation-hosting.md)处理可交付制品。
 
+## 声明配置和状态
+
+从 Python Host SDK 0.3.22 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。
+
+```python
+class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
+  ...
+
+class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ext_id="twitter"):
+  ...
+```
+
+省略第二个类型时使用 SDK 的空状态。直接继承未带参数的 `ExtensionBase` 默认使用空配置和空状态。`SourceBase[Config]` 和 `SinkBase[Config]` 同样读取各自的配置模型。
+
+先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.22`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
+
+扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.22 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
+
+## 声明输入和能力
+
+同一版本的 SDK 也支持在执行器上声明各自的输入。以 [Mail](../../extensions/mail/source.py) 为例。
+
+```python
+class Source(
+  SourceBase[MailSourceConfig, MailCollectConfig, MailBackfillConfig],
+  SearchableSource[MailSearchInput],
+):
+  ...
+```
+
+- Source 的三个参数依次为实例配置、采集输入和回填输入。只给实例配置时，采集接受空对象并拒绝未知键，默认不支持回填。搜索单独声明。旧 wheel 的 `collect_config_cls`、`backfill_config_cls` 和 `search_input` 仍可用。
+- 自定义 Job 在 `JobHandler[P]` 上声明参数，保留字符串 `job_type`、说明和超时，省去 `parameters_model`。AI 方言用 `AIDialectAdapter[Config]` 声明配置。旧式显式模型应与声明一致或为其子类。Agent 工具的动态输入工厂也须返回处理器能接收的模型类。
+- 一份 JSON 就是全部解析结果时，用 `JSONResolver[Content]`。默认直接解码内联内容，设 `decode_inline = False` 可推迟到首次读取。存储指针始终在取回内容后解码。泛型中间类用 `rso_type=None` 跳过注册，具体类再指定 ID 和模型。需要读取关系或处理多种表示的解析器继续自行实现。
+- 支持草拟图的 Resolver 声明 `Draftable[Input]`、`draft_description` 和 `create_graph`，也可继续用旧的 `draft_input_model` 指明输入。基类已移除返回 `None` 的 `create_block`、`create_graph` 占位方法。需要判断能否草拟时，请向 `ResolverManager` 查询当前能力，避免依赖基类属性是否存在。
+
+## 配置写入和版本选择
+
+管理接口的 PUT 替换配置，PATCH 只浅合并提交的键。宿主锁定扩展记录后再合并并校验。运行中使用本机已加载的配置模型，未运行时使用该 Peer 已保存的 Schema（如有）。提交成功后更新本机运行实例的配置，其他 Peer 不会收到配置广播。
+
+宿主不再把管理请求交给扩展的 `update_config_async`。升级前检查自定义扩展是否依赖这次回调执行额外操作。扩展仍可主动调用 SDK 保存配置，或在自己的业务入口同时修改配置和状态。Twitter 建议与宿主一起更新，旧版扩展在启动或查看设置时仍可能清理凭据不匹配的授权。需要断开账号时，请显式断开或在设置向导中确认更换应用。
+
+安装时，共享扩展名称、昵称与本 Peer 的版本选择一起提交。数据库写入失败会一起回滚。此前已应用到 Python 环境的制品不会随数据库回滚，仍按安装流程处理进程重启。
+
 ## 热停用和冷恢复
 
 已安装且与已导入代码一致时，启用、停用和再启用可以在当前解释器完成。停用先拒绝本机新的采集、回填、扩展 Job 与来源搜索，再等待已经接纳的工作。若等待超出 Peer HTTP 超时预算，管理请求返回冲突，原实例继续接单。安装改写了共享环境时仍需要切换解释器。
+
+对启用中、尚未标明发行类型的旧选择，冷启动先核对注册表中的精确版本。确认可用后，在版本与启用意图仍匹配时写回 Python 类型，沿用该次核验结果检查本地安装包。缺包时保留已确认的类型，本次不启动扩展。已停用的旧选择可直接取消。
 
 停用后仍可能显示已加载版本。冷启动仅在本 Peer 保有精确的 Python 选择、已保存配置 Schema 且存在对应历史 Block 时，尝试恢复[已审查版本](../../app/business/extension/main.py)的本地解码器。宿主核对包身份与导入路径，GitHub 选择还需匹配第一方仓库和本机来源记录。该路径不会自动下载或启用扩展。
 

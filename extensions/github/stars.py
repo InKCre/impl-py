@@ -33,9 +33,7 @@ def _repository_slug(url: str) -> tuple[str, str] | None:
   return owner, name
 
 
-class Source(
-  SourceBase[GitHubSourceConfig], ReferenceSource, config_cls=GitHubSourceConfig
-):
+class Source(SourceBase[GitHubSourceConfig], ReferenceSource):
   """Synchronize the authenticated GitHub Account's Stars and Lists."""
 
   @classmethod

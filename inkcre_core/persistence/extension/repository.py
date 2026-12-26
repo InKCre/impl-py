@@ -18,21 +18,49 @@ class ExtensionRepository(Repository):
     )
     return tuple(rows)
 
-  async def page(
-    self, limit: int, cursor: str | None
-  ) -> tuple[typing.Sequence[ExtensionModel], str | None]:
-    return await self._page(ExtensionModel, lambda row: row.name, limit, cursor)
+  async def peer_extensions(
+    self,
+    peer_id: uuid.UUID,
+    *,
+    name: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+  ) -> tuple[
+    typing.Sequence[tuple[str, str | None, ExtensionInstallation | None]], str | None
+  ]:
+    # Keep shared extensions even when this Peer has no installation.
+    key = sqlmodel.col(ExtensionModel.name)
+    statement = sqlalchemy.select(
+      key,
+      sqlmodel.col(ExtensionModel.nickname),
+      sqlmodel.col(ExtensionModel.installations)[str(peer_id)],
+    ).order_by(key)
+    if name is not None:
+      statement = statement.where(key == name)
+    if cursor is not None:
+      statement = statement.where(key > cursor)
+    if limit is not None:
+      statement = statement.limit(limit + 1)
+    rows = (await self._session.execute(statement)).tuples().all()
+    if limit is None or len(rows) <= limit:
+      return rows, None
+    return rows[:limit], rows[limit - 1][0]
 
   async def get(self, name: str, *, lock: bool = False) -> ExtensionModel | None:
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
     return await self._one_or_none(statement, lock=lock)
 
-  async def try_install_lock(self, name: str) -> bool:
-    result = await self._session.execute(
-      sqlalchemy.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
-      {"name": name},
+  async def install_identity(
+    self, name: str, nickname: str, peer_id: uuid.UUID
+  ) -> ExtensionInstallation | None:
+    """Lock the shared identity and return this Peer's selection in the same statement."""
+    statement = (
+      postgresql.insert(ExtensionModel)
+      .values(name=name, nickname=nickname)
+      .on_conflict_do_update(index_elements=["name"], set_={"nickname": nickname})
+      .returning(sqlmodel.col(ExtensionModel.installations)[str(peer_id)])
     )
-    return bool(result.scalar_one())
+    return (await self._session.scalars(statement)).one()
 
   async def lock_peer_for_selection(self, peer_id: uuid.UUID) -> None:
     await self._session.execute(
@@ -49,7 +77,7 @@ class ExtensionRepository(Repository):
     await self._session.delete(row)
 
   async def list_participations(
-    self, peer_id: uuid.UUID, *, names: tuple[str, ...] | None = None
+    self, peer_id: uuid.UUID
   ) -> tuple[tuple[str, ExtensionInstallation], ...]:
     name_column = sqlmodel.col(ExtensionModel.name)
     installations = sqlmodel.col(ExtensionModel.installations)
@@ -59,10 +87,7 @@ class ExtensionRepository(Repository):
       .where(installations.bool_op("?")(key))
       .order_by(name_column)
     )
-    if names is not None:
-      statement = statement.where(name_column.in_(names))
-    rows = await self._session.execute(statement)
-    return tuple((name, installation) for name, installation in rows)
+    return tuple((await self._session.execute(statement)).tuples())
 
   async def get_participation(
     self, name: str, peer_id: uuid.UUID, *, lock: bool = False

@@ -10,7 +10,7 @@ import typing
 import pydantic
 
 from inkcre_core.business.info_base.resolver import ResolverManager
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 from .contracts import ContentMode, ResolverMethodCall
@@ -34,7 +34,7 @@ class Resource(typing.TypedDict):
   mime_type: typing.NotRequired[str]
 
 
-def block_preview(block: BlockModel) -> dict[str, pydantic.JsonValue]:
+def block_preview(block: BlockMetadata | BlockModel) -> dict[str, pydantic.JsonValue]:
   return {
     "id": block.id,
     "resolver": block.resolver,
@@ -47,8 +47,8 @@ def block_preview(block: BlockModel) -> dict[str, pydantic.JsonValue]:
 def relation_preview(relation: RelationModel) -> dict[str, pydantic.JsonValue]:
   return {
     "id": relation.id,
-    "from_block_id": relation.from_,
-    "to_block_id": relation.to_,
+    "from_block_id": relation.from_block_id,
+    "to_block_id": relation.to_block_id,
     "content": relation.content,
     "updated_at": relation.updated_at.isoformat(),
   }
@@ -84,11 +84,15 @@ def decode_selector(selector: str) -> Selector:
   return tuple(value)
 
 
-def resource_prefix(read: Read) -> str:
+def resource_info(read: Read) -> tuple[str, str]:
+  """URI prefix and display name of a replayable local read."""
   base = f"inkcre://blocks/{read.block}"
   if isinstance(read, BlockRead):
-    return f"{base}/content/{read.mode}"
-  return f"{base}/resolver/{read.method}/{encode_json(read.arguments)}"
+    return f"{base}/content/{read.mode}", f"Block {read.block} {read.mode} content"
+  return (
+    f"{base}/resolver/{read.method}/{encode_json(read.arguments)}",
+    f"Block {read.block} Resolver method {read.method}",
+  )
 
 
 def method_read(block_id: int, method: str, arguments: str) -> ResolverMethodCall:
@@ -98,13 +102,10 @@ def method_read(block_id: int, method: str, arguments: str) -> ResolverMethodCal
   return ResolverMethodCall(block=block_id, method=method, arguments=decoded)
 
 
-async def read_value(block: BlockModel, read: Read) -> object:
-  """Only local reads can be replayed via a resource URI."""
-  if isinstance(read, ResolverMethodCall):
-    return await ResolverManager.invoke_method(block, read.method, read.arguments)
-  if read.mode == "raw":
+async def read_content(block: BlockModel, mode: ContentMode) -> object:
+  if mode == "raw":
     return block.content
-  if read.mode == "hydrated":
+  if mode == "hydrated":
     return await block.get_hydrated_content()
   return await ResolverManager.get(block).get_solved_content()
 

@@ -1,10 +1,6 @@
 """Real RSS/Atom HTTP doubles collected through PostgreSQL source jobs."""
 
 from __future__ import annotations
-from inkcre_core import current_core
-
-from tests.database import read_block, read_relations
-
 
 import asyncio
 from pathlib import Path
@@ -19,25 +15,32 @@ import sqlmodel
 
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
-from tests.database import TestSession
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.source import SourceModel
+from tests.database import (
+  TestSession,
+  read_block,
+  read_relations,
+  seed_block,
+  seed_relation,
+)
 from extensions.rss import Extension
 from extensions.rss.api import register_api
 from extensions.rss.reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
+  ENCLOSURE_RESOLVER_ID,
   FEED_RELATION,
   FEED_RESOLVER_ID,
   FULL_TEXT_RELATION,
+  FeedGraphIntegrityError,
+  FeedGraphReconciler,
+  ItemMetadata,
 )
-from extensions.rss.reconcile import FeedGraphReconciler
 from extensions.rss.schema import (
   CanonicalEnclosure,
   CanonicalFeed,
@@ -46,7 +49,7 @@ from extensions.rss.schema import (
 )
 
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
 ASSETS = Path(__file__).parents[3] / "assets" / "semantic-content"
 
@@ -271,450 +274,604 @@ def _feed_items(feed_block_id: int) -> list[tuple[BlockModel, CanonicalFeedItem]
   with TestSession() as db_session:
     relations = db_session.exec(
       sqlmodel.select(RelationModel).where(
-        RelationModel.to_ == feed_block_id,
+        RelationModel.to_block_id == feed_block_id,
         RelationModel.content == FEED_RELATION,
       )
     ).all()
     return [
       (
-        db_session.get_one(BlockModel, relation.from_),
+        db_session.get_one(BlockModel, relation.from_block_id),
         CanonicalFeedItem.model_validate_json(
-          db_session.get_one(BlockModel, relation.from_).content
+          db_session.get_one(BlockModel, relation.from_block_id).content
         ),
       )
       for relation in relations
     ]
 
 
-def _graph_block_ids(source_id: int) -> tuple[set[int], set[object]]:
-  feed_roots = _feed_roots(source_id)
-  if not feed_roots:
-    return set(), set()
-  block_ids = {block.id for block, _ in feed_roots if block.id is not None}
-  blob_ids: set[object] = set()
-  with TestSession() as db_session:
-    frontier = list(block_ids)
-    while frontier:
-      current = frontier.pop()
-      relations = read_relations(current, db_session=db_session)
-      for relation in relations:
-        other = relation.to_ if relation.from_ == current else relation.from_
-        if other not in block_ids:
-          block_ids.add(other)
-          frontier.append(other)
-    for block_id in block_ids:
-      block = db_session.get(BlockModel, block_id)
-      if block is not None and block.storage == -4:
-        blob_ids.add(PostgreSQLBlobPointer.model_validate_json(block.content).blob_id)
-  return block_ids, blob_ids
-
-
-def _cleanup(source_ids: set[int]) -> None:
-  all_block_ids: set[int] = set()
-  all_blob_ids: set[object] = set()
-  for source_id in source_ids:
-    block_ids, blob_ids = _graph_block_ids(source_id)
-    all_block_ids.update(block_ids)
-    all_blob_ids.update(blob_ids)
-  with TestSession() as db_session:
-    if all_block_ids:
-      for block in db_session.exec(
-        sqlmodel.select(BlockModel).where(
-          BlockModel.id.in_(all_block_ids)  # pyrefly: ignore[missing-attribute]
-        )
-      ).all():
-        db_session.delete(block)
-    for source_id in source_ids:
-      source = db_session.get(SourceModel, source_id)
-      if source is not None:
-        db_session.delete(source)
-    if all_blob_ids:
-      for blob in db_session.exec(
-        sqlmodel.select(StorageBlobModel).where(
-          StorageBlobModel.id.in_(all_blob_ids)  # pyrefly: ignore[missing-attribute]
-        )
-      ).all():
-        db_session.delete(blob)
-    db_session.commit()
-  for source_id in source_ids:
-    current_core().sources.pop(source_id, None)
-
-
-async def _exercise_rss() -> None:
-  server = FeedHTTPDouble()
-  await server.start()
-  source_ids: set[int] = set()
-  webdav_storage_id = None
-  pool_id = None
+@pytest.fixture
+async def server(feed_runtime):
+  http = FeedHTTPDouble()
+  await http.start()
   try:
-    source_id = _create_source(
-      "extensions.rss.rss.Source",
-      FeedSourceConfig(feed_url=f"{server.base_url}/rss.xml"),
-    )
-    source_ids.add(source_id)
-
-    first_job = await JobManager.create(
-      SOURCE_COLLECT_JOB_TYPE,
-      {"source": source_id, "config": {}},
-    )
-    assert first_job.id is not None
-    claims = await asyncio.gather(
-      JobManager.run(first_job.id),
-      JobManager.run(first_job.id),
-    )
-    assert sorted(claims) == [False, True]
-    first_job = _reload_job(first_job.id)
-    assert first_job.status == JobStatus.FINISHED
-    assert first_job.state["items"] == {
-      "created": 2,
-      "updated": 0,
-      "unchanged": 0,
-      "skipped": 0,
-    }
-    assert any(item["code"] == "malformed_item" for item in first_job.state["diagnostics"])
-    assert server.feed_requests == 1
-
-    feed_block, feed = _feed_root(source_id)
-    assert feed.family == "rss"
-    assert feed.declared_self_url == f"{server.base_url}/rss.xml"
-    assert feed_block.id is not None
-    items = _feed_items(feed_block.id)
-    assert len(items) == 2
-    exact_item = next(item for item in items if item[1].source_native_id == "rss-guid-1")
-    exact_item_id = exact_item[0].id
-    assert exact_item_id is not None
-    full_text = read_relations(
-      exact_item_id,
-      include_in=False,
-      include_out=True,
-      content=FULL_TEXT_RELATION,
-    )
-    assert len(full_text) == 1
-    assert "independently fetched main text" in (
-      await ResolverManager.get(exact_item[0]).get_text(materialize_missing=False) or ""
-    )
-
-    not_modified_job = await _run_job(source_id)
-    assert not_modified_job.status == JobStatus.FINISHED
-    assert not_modified_job.state["not_modified"] is True
-    assert len(_feed_items(feed_block.id)) == 2
-
-    server.rss_revision = 2
-    server.rss_etag = '"rss-v2"'
-    update_job = await _run_job(source_id)
-    assert update_job.status == JobStatus.FINISHED
-    assert update_job.state["items"] == {
-      "created": 1,
-      "updated": 1,
-      "unchanged": 0,
-      "skipped": 1,
-    }
-    assert len(_feed_items(feed_block.id)) == 3
-    updated_item = next(
-      item
-      for item in _feed_items(feed_block.id)
-      if item[1].source_native_id == "rss-guid-1"
-    )
-    assert updated_item[0].id == exact_item_id
-    assert updated_item[1].title == "First article updated"
-
-    enclosure_relations = read_relations(
-      exact_item_id,
-      include_in=False,
-      include_out=True,
-      content=ENCLOSURE_RELATION,
-    )
-    assert len(enclosure_relations) == 7
-    enclosure_ids: dict[str, int] = {}
-    for relation in enclosure_relations:
-      enclosure_block = read_block(relation.to_)
-      assert enclosure_block is not None
-      enclosure = CanonicalEnclosure.model_validate_json(enclosure_block.content)
-      enclosure_ids[enclosure.url.rsplit("/", 1)[-1]] = relation.to_
-    expected_resolvers = {
-      "image.png": "core.image.v1",
-      "audio.wav": "core.audio.v1",
-      "video.mp4": "core.video.v1",
-      "document.pdf": "core.pdf.v1",
-      "book.epub": "core.epub.v1",
-      "archive.zip": "core.zip.v1",
-      "unknown.bin": "core.file.v1",
-    }
-    api = fastapi.FastAPI()
-    router = fastapi.APIRouter(prefix="/rss")
-    register_api(router)
-    api.include_router(router)
-    with TestSession() as db_session:
-      storage = StorageModel(
-        type="webdav",
-        config={
-          "endpoint": f"{server.base_url}/webdav",
-          "username": "fixture",
-          "password": "fixture",
-        },
-      )
-      db_session.add(storage)
-      db_session.commit()
-      webdav_storage_id = storage.id
-      assert webdav_storage_id is not None
-      pool = StorageModel(type="writable_pool", config={"storage_ids": [webdav_storage_id]})
-      db_session.add(pool)
-      db_session.commit()
-      pool_id = pool.id
-      assert pool_id is not None
-
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=api),
-      base_url="http://test",
-    ) as client:
-      for name, storage_id in (("image.png", -4), ("unknown.bin", pool_id)):
-        payload = {
-          "enclosure_block_ids": [enclosure_ids[name]],
-          "target_storage_id": storage_id,
-        }
-        first, second = await asyncio.gather(
-          client.post("/rss/enclosures/materialize", json=payload),
-          client.post("/rss/enclosures/materialize", json=payload),
-        )
-        results = (first.json()["results"][0], second.json()["results"][0])
-        assert {item["status"] for item in results} == {"created", "existing"}, results
-        assert results[0]["content_block_id"] == results[1]["content_block_id"]
-      ordered_names = tuple(expected_resolvers)
-      response = await client.post(
-        "/rss/enclosures/materialize",
-        json={
-          "enclosure_block_ids": [
-            *(enclosure_ids[name] for name in ordered_names),
-            2_147_000_000,
-          ]
-        },
-      )
-    assert response.status_code == 200
-    results = response.json()["results"]
-    assert [result["resolver_id"] for result in results[:-1]] == [
-      expected_resolvers[name] for name in ordered_names
-    ]
-    assert results[-1]["status"] == "failed"
-    for name in ordered_names:
-      content_relations = read_relations(
-        enclosure_ids[name],
-        include_in=False,
-        include_out=True,
-        content=CONTENT_RELATION,
-      )
-      assert len(content_relations) == 1
-      content_block = read_block(content_relations[0].to_)
-      assert content_block is not None
-      expected_bytes = (ASSETS / name).read_bytes()
-      assert await content_block.get_hydrated_content() == expected_bytes
-      if name == "unknown.bin":
-        assert content_block.storage == webdav_storage_id
-        assert server.webdav_objects == {content_block.content: expected_bytes}
-      assert await ResolverManager.get(content_block).get_solved_content() is not None
-
-    server.rss_etag = '"rss-v3"'
-    replay_job = await _run_job(source_id)
-    assert replay_job.state["items"] == {
-      "created": 0,
-      "updated": 0,
-      "unchanged": 2,
-      "skipped": 1,
-    }
-
-    server.omit_first_rss_item = True
-    server.rss_etag = '"rss-v4"'
-    missing_old_job = await _run_job(source_id)
-    assert missing_old_job.status == JobStatus.FINISHED
-    assert len(_feed_items(feed_block.id)) == 3
-
-    alternate_feed_url = f"{server.base_url}/rss-alt.xml"
-    with TestSession() as db_session:
-      source = db_session.get_one(SourceModel, source_id)
-      source.config = {**source.config, "feed_url": alternate_feed_url}
-      db_session.add(source)
-      db_session.commit()
-    changed_url_job = await _run_job(source_id)
-    assert changed_url_job.status == JobStatus.FINISHED
-    assert changed_url_job.state.get("not_modified") is not True
-    assert len(_feed_items(feed_block.id)) == 3
-    with TestSession() as db_session:
-      state = db_session.get_one(SourceModel, source_id).state
-      assert state["snapshot_configured_url"] == alternate_feed_url
-      assert state["snapshot_feed_block_id"] == feed_block.id
-
-    before_scheduled = server.feed_requests
-    await _run_job(source_id)
-    assert server.feed_requests == before_scheduled + 1
-
-    no_self_feed_url = f"{server.base_url}/rss-no-self.xml"
-    with TestSession() as db_session:
-      source = db_session.get_one(SourceModel, source_id)
-      source.config = {**source.config, "feed_url": no_self_feed_url}
-      db_session.add(source)
-      db_session.commit()
-    new_feed_job = await _run_job(source_id)
-    assert new_feed_job.status == JobStatus.FINISHED
-    roots_after_identity_change = _feed_roots(source_id)
-    assert len(roots_after_identity_change) == 2
-    with TestSession() as db_session:
-      new_state = db_session.get_one(SourceModel, source_id).state
-      assert new_state["snapshot_feed_block_id"] != feed_block.id
-
-    discard_source_id = _create_source(
-      "extensions.rss.rss.Source",
-      FeedSourceConfig(
-        feed_url=f"{server.base_url}/rss.xml",
-        fetch_full_text=False,
-        unidentified_item_behavior="discard",
-      ),
-    )
-    source_ids.add(discard_source_id)
-    discard_job = await _run_job(discard_source_id)
-    assert discard_job.state["items"] == {
-      "created": 1,
-      "updated": 0,
-      "unchanged": 0,
-      "skipped": 1,
-    }
-
-    server.omit_first_rss_item = False
-    retry_source_id = _create_source(
-      "extensions.rss.rss.Source",
-      FeedSourceConfig(
-        feed_url=f"{server.base_url}/rss.xml",
-        fetch_full_text=False,
-        unidentified_item_behavior="discard",
-      ),
-    )
-    source_ids.add(retry_source_id)
-    original_reconcile_item = FeedGraphReconciler.reconcile_item
-    reconcile_calls = 0
-
-    async def fail_second_primary(*args, **kwargs):
-      nonlocal reconcile_calls
-      reconcile_calls += 1
-      if reconcile_calls == 2:
-        raise RuntimeError("injected second-primary failure")
-      return await original_reconcile_item(*args, **kwargs)
-
-    with mock.patch.object(
-      FeedGraphReconciler,
-      "reconcile_item",
-      side_effect=fail_second_primary,
-    ):
-      failed_job = await _run_job(retry_source_id)
-    assert failed_job.status == JobStatus.FAILED
-    assert any(
-      diagnostic["code"] == "primary_persistence_failed"
-      for diagnostic in failed_job.state["diagnostics"]
-    )
-    with TestSession() as db_session:
-      assert db_session.get_one(SourceModel, retry_source_id).state == {}
-    retry_job = await _run_job(retry_source_id)
-    assert retry_job.status == JobStatus.FINISHED
-    assert retry_job.state["items"] == {
-      "created": 1,
-      "updated": 0,
-      "unchanged": 1,
-      "skipped": 1,
-    }
+    yield http
   finally:
-    _cleanup(source_ids)
-    if webdav_storage_id is not None:
-      with TestSession() as db_session:
-        if pool_id is not None:
-          db_session.delete(db_session.get_one(StorageModel, pool_id))
-        db_session.delete(db_session.get_one(StorageModel, webdav_storage_id))
-        db_session.commit()
-    await server.close()
+    await http.close()
 
 
-async def _exercise_atom_and_failures() -> None:
-  server = FeedHTTPDouble()
-  await server.start()
-  source_ids: set[int] = set()
-  try:
-    source_id = _create_source(
-      "extensions.rss.atom.Source",
-      FeedSourceConfig(
-        feed_url=f"{server.base_url}/atom.xml",
-        fetch_full_text=False,
-        download_enclosures=True,
-      ),
+async def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(
+  server, create_storage
+):
+  source_id = _create_source(
+    "extensions.rss.rss.Source",
+    FeedSourceConfig(feed_url=f"{server.base_url}/rss.xml"),
+  )
+
+  first_job = await JobManager.create(
+    SOURCE_COLLECT_JOB_TYPE,
+    {"source": source_id, "config": {}},
+  )
+  assert first_job.id is not None
+  claims = await asyncio.gather(
+    JobManager.run(first_job.id),
+    JobManager.run(first_job.id),
+  )
+  assert sorted(claims) == [False, True]
+  first_job = _reload_job(first_job.id)
+  assert first_job.status == JobStatus.FINISHED
+  assert first_job.state["items"] == {
+    "created": 2,
+    "updated": 0,
+    "unchanged": 0,
+    "skipped": 0,
+  }
+  assert any(item["code"] == "malformed_item" for item in first_job.state["diagnostics"])
+  assert server.feed_requests == 1
+
+  feed_block, feed = _feed_root(source_id)
+  assert feed.family == "rss"
+  assert feed.declared_self_url == f"{server.base_url}/rss.xml"
+  assert feed_block.id is not None
+  items = _feed_items(feed_block.id)
+  assert len(items) == 2
+  exact_item = next(item for item in items if item[1].source_native_id == "rss-guid-1")
+  exact_item_id = exact_item[0].id
+  assert exact_item_id is not None
+  full_text = read_relations(
+    exact_item_id,
+    include_in=False,
+    include_out=True,
+    content=FULL_TEXT_RELATION,
+  )
+  assert len(full_text) == 1
+  assert "independently fetched main text" in (
+    await ResolverManager.get(exact_item[0]).get_text(materialize_missing=False) or ""
+  )
+
+  not_modified_job = await _run_job(source_id)
+  assert not_modified_job.status == JobStatus.FINISHED
+  assert not_modified_job.state["not_modified"] is True
+  assert len(_feed_items(feed_block.id)) == 2
+
+  server.rss_revision = 2
+  server.rss_etag = '"rss-v2"'
+  update_job = await _run_job(source_id)
+  assert update_job.status == JobStatus.FINISHED
+  assert update_job.state["items"] == {
+    "created": 1,
+    "updated": 1,
+    "unchanged": 0,
+    "skipped": 1,
+  }
+  assert len(_feed_items(feed_block.id)) == 3
+  updated_item = next(
+    item for item in _feed_items(feed_block.id) if item[1].source_native_id == "rss-guid-1"
+  )
+  assert updated_item[0].id == exact_item_id
+  assert updated_item[1].title == "First article updated"
+
+  enclosure_relations = read_relations(
+    exact_item_id,
+    include_in=False,
+    include_out=True,
+    content=ENCLOSURE_RELATION,
+  )
+  assert len(enclosure_relations) == 7
+  enclosure_ids: dict[str, int] = {}
+  for relation in enclosure_relations:
+    enclosure_block = read_block(relation.to_block_id)
+    assert enclosure_block is not None
+    enclosure = CanonicalEnclosure.model_validate_json(enclosure_block.content)
+    enclosure_ids[enclosure.url.rsplit("/", 1)[-1]] = relation.to_block_id
+  expected_resolvers = {
+    "image.png": "core.image.v1",
+    "audio.wav": "core.audio.v1",
+    "video.mp4": "core.video.v1",
+    "document.pdf": "core.pdf.v1",
+    "book.epub": "core.epub.v1",
+    "archive.zip": "core.zip.v1",
+    "unknown.bin": "core.file.v1",
+  }
+  api = fastapi.FastAPI()
+  router = fastapi.APIRouter(prefix="/rss")
+  register_api(router)
+  api.include_router(router)
+  webdav_storage_id = create_storage(
+    "webdav", endpoint=f"{server.base_url}/webdav", username="fixture", password="fixture"
+  )
+  pool_id = create_storage("writable_pool", storage_ids=[webdav_storage_id])
+
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=api),
+    base_url="http://test",
+  ) as client:
+    for name, storage_id in (("image.png", -4), ("unknown.bin", pool_id)):
+      payload = {
+        "enclosure_block_ids": [enclosure_ids[name]],
+        "target_storage_id": storage_id,
+      }
+      first, second = await asyncio.gather(
+        client.post("/rss/enclosures/materialize", json=payload),
+        client.post("/rss/enclosures/materialize", json=payload),
+      )
+      results = (first.json()["results"][0], second.json()["results"][0])
+      assert {item["status"] for item in results} == {"created", "existing"}, results
+      assert results[0]["content_block_id"] == results[1]["content_block_id"]
+    ordered_names = tuple(expected_resolvers)
+    response = await client.post(
+      "/rss/enclosures/materialize",
+      json={
+        "enclosure_block_ids": [
+          *(enclosure_ids[name] for name in ordered_names),
+          2_147_000_000,
+        ]
+      },
     )
-    source_ids.add(source_id)
-
-    wrong_family_job = await _run_job(source_id)
-    assert wrong_family_job.status == JobStatus.FAILED
-    with TestSession() as db_session:
-      source = db_session.get_one(SourceModel, source_id)
-      assert source.state == {}
-
-    server.atom_returns_wrong_family = False
-    atom_job = await _run_job(source_id)
-    assert atom_job.status == JobStatus.FINISHED
-    feed_block, feed = _feed_root(source_id)
-    assert feed.family == "atom"
-    assert feed_block.id is not None
-    items = _feed_items(feed_block.id)
-    assert len(items) == 1
-    item_id = items[0][0].id
-    assert item_id is not None
-    assert not read_relations(
-      item_id,
-      include_in=False,
-      include_out=True,
-      content=FULL_TEXT_RELATION,
-    )
-    enclosure = read_relations(
-      item_id,
-      include_in=False,
-      include_out=True,
-      content=ENCLOSURE_RELATION,
-    )
-    assert len(enclosure) == 1
-    content = read_relations(
-      enclosure[0].to_,
+  assert response.status_code == 200
+  results = response.json()["results"]
+  assert [result["resolver_id"] for result in results[:-1]] == [
+    expected_resolvers[name] for name in ordered_names
+  ]
+  assert results[-1]["status"] == "failed"
+  for name in ordered_names:
+    content_relations = read_relations(
+      enclosure_ids[name],
       include_in=False,
       include_out=True,
       content=CONTENT_RELATION,
     )
-    assert len(content) == 1
-    semantic = read_block(content[0].to_)
-    assert semantic is not None
-    assert semantic.resolver == "core.image.v1"
-    assert await semantic.get_hydrated_content() == (ASSETS / "image.png").read_bytes()
+    assert len(content_relations) == 1
+    content_block = read_block(content_relations[0].to_block_id)
+    assert content_block is not None
+    expected_bytes = (ASSETS / name).read_bytes()
+    assert await content_block.get_hydrated_content() == expected_bytes
+    if name == "unknown.bin":
+      assert content_block.storage == webdav_storage_id
+      assert server.webdav_objects == {content_block.content: expected_bytes}
+    assert await ResolverManager.get(content_block).get_solved_content() is not None
 
-    requests_before_invalid_job = server.feed_requests
-    with pytest.raises(pydantic.ValidationError, match="config.full"):
-      await _run_job(source_id, {"full": True})
-    assert server.feed_requests == requests_before_invalid_job
-  finally:
-    _cleanup(source_ids)
-    await server.close()
+  server.rss_etag = '"rss-v3"'
+  replay_job = await _run_job(source_id)
+  assert replay_job.state["items"] == {
+    "created": 0,
+    "updated": 0,
+    "unchanged": 2,
+    "skipped": 1,
+  }
+
+  assert (
+    replay_job.state["primary_item_block_ids"] == update_job.state["primary_item_block_ids"]
+  )
+
+  server.omit_first_rss_item = True
+  server.rss_etag = '"rss-v4"'
+  missing_old_job = await _run_job(source_id)
+  assert missing_old_job.status == JobStatus.FINISHED
+  assert len(_feed_items(feed_block.id)) == 3
+
+  alternate_feed_url = f"{server.base_url}/rss-alt.xml"
+  with TestSession() as db_session:
+    source = db_session.get_one(SourceModel, source_id)
+    source.config = {**source.config, "feed_url": alternate_feed_url}
+    db_session.add(source)
+    db_session.commit()
+  changed_url_job = await _run_job(source_id)
+  assert changed_url_job.status == JobStatus.FINISHED
+  assert changed_url_job.state.get("not_modified") is not True
+  assert len(_feed_items(feed_block.id)) == 3
+  with TestSession() as db_session:
+    state = db_session.get_one(SourceModel, source_id).state
+    assert state["snapshot_configured_url"] == alternate_feed_url
+    assert state["snapshot_feed_block_id"] == feed_block.id
+
+  before_scheduled = server.feed_requests
+  await _run_job(source_id)
+  assert server.feed_requests == before_scheduled + 1
+
+  no_self_feed_url = f"{server.base_url}/rss-no-self.xml"
+  with TestSession() as db_session:
+    source = db_session.get_one(SourceModel, source_id)
+    source.config = {**source.config, "feed_url": no_self_feed_url}
+    db_session.add(source)
+    db_session.commit()
+  new_feed_job = await _run_job(source_id)
+  assert new_feed_job.status == JobStatus.FINISHED
+  roots_after_identity_change = _feed_roots(source_id)
+  assert len(roots_after_identity_change) == 2
+  with TestSession() as db_session:
+    new_state = db_session.get_one(SourceModel, source_id).state
+    assert new_state["snapshot_feed_block_id"] != feed_block.id
+
+  discard_source_id = _create_source(
+    "extensions.rss.rss.Source",
+    FeedSourceConfig(
+      feed_url=f"{server.base_url}/rss.xml",
+      fetch_full_text=False,
+      unidentified_item_behavior="discard",
+    ),
+  )
+  discard_job = await _run_job(discard_source_id)
+  assert discard_job.state["items"] == {
+    "created": 1,
+    "updated": 0,
+    "unchanged": 0,
+    "skipped": 1,
+  }
+
+  # The second article now has two membership edges. The first article must
+  # commit, but the failed round cannot advance the subscription checkpoint.
+  server.omit_first_rss_item = False
+  server.rss_etag = '"rss-v5"'
+  feed_id = discard_job.state["feed"]["block_id"]
+  (second_id,) = discard_job.state["primary_item_block_ids"]
+  duplicate = seed_relation(second_id, feed_id, FEED_RELATION)
+  failed = await _run_job(discard_source_id)
+  assert failed.status == JobStatus.FAILED
+  assert failed.state["items"]["created"] == 1
+  assert failed.state["diagnostics"][-1]["code"] == "primary_persistence_failed"
+  with TestSession() as db, db.begin():
+    assert db.get_one(SourceModel, discard_source_id).state["etag"] == '"rss-v4"'
+    db.delete(duplicate)
+  retry = await _run_job(discard_source_id)
+  assert retry.status == JobStatus.FINISHED
+  assert retry.state["items"] == {
+    "created": 0,
+    "updated": 0,
+    "unchanged": 2,
+    "skipped": 1,
+  }
 
 
-def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(
-  async_runner,
-):
-  JobManager.start()
+async def test_atom_family_failure_and_automatic_enclosure_materialization(server):
+  source_id = _create_source(
+    "extensions.rss.atom.Source",
+    FeedSourceConfig(
+      feed_url=f"{server.base_url}/atom.xml",
+      fetch_full_text=False,
+      download_enclosures=True,
+    ),
+  )
+
+  wrong_family_job = await _run_job(source_id)
+  assert wrong_family_job.status == JobStatus.FAILED
+  with TestSession() as db_session:
+    source = db_session.get_one(SourceModel, source_id)
+    assert source.state == {}
+
+  server.atom_returns_wrong_family = False
+  atom_job = await _run_job(source_id)
+  assert atom_job.status == JobStatus.FINISHED
+  feed_block, feed = _feed_root(source_id)
+  assert feed.family == "atom"
+  assert feed_block.id is not None
+  items = _feed_items(feed_block.id)
+  assert len(items) == 1
+  item_id = items[0][0].id
+  assert item_id is not None
+  assert not read_relations(
+    item_id,
+    include_in=False,
+    include_out=True,
+    content=FULL_TEXT_RELATION,
+  )
+  enclosure = read_relations(
+    item_id,
+    include_in=False,
+    include_out=True,
+    content=ENCLOSURE_RELATION,
+  )
+  assert len(enclosure) == 1
+  content = read_relations(
+    enclosure[0].to_block_id,
+    include_in=False,
+    include_out=True,
+    content=CONTENT_RELATION,
+  )
+  assert len(content) == 1
+  semantic = read_block(content[0].to_block_id)
+  assert semantic is not None
+  assert semantic.resolver == "core.image.v1"
+  assert await semantic.get_hydrated_content() == (ASSETS / "image.png").read_bytes()
+
+  requests_before_invalid_job = server.feed_requests
+  with pytest.raises(pydantic.ValidationError, match="config.full"):
+    await _run_job(source_id, {"full": True})
+  assert server.feed_requests == requests_before_invalid_job
+
+
+async def test_replay_rechecks_membership_and_edits_between_item_commits():
+  feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
+  feed_id = feed.id
+  assert feed_id is not None
+  first = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
+  second = CanonicalFeedItem(alternate_url="https://example.org/2")
+  by_digest: dict[str, ItemMetadata] = {}
+
+  async def replay(item: CanonicalFeedItem):
+    return await FeedGraphReconciler.reconcile_item(feed_id, item, (), by_digest=by_digest)
+
+  first_id = (await replay(first)).block_id
+  second_id = (await replay(second)).block_id
+  with TestSession() as db, db.begin():
+    db.get_one(BlockModel, second_id).content = first.model_dump_json()
+  with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
+    await replay(first)
+  with TestSession() as db, db.begin():
+    db.get_one(BlockModel, second_id).content = '{"title":"bad","authors":42}'
+  with pytest.raises(FeedGraphIntegrityError, match="invalid canonical content"):
+    await replay(first)
+  with TestSession() as db, db.begin():
+    db.delete(db.get_one(BlockModel, second_id))
+    db.get_one(BlockModel, first_id).resolver = "core.text.v1"
+  with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
+    await replay(first)
+
+
+async def test_materialize_preserves_missing_targets_and_per_item_results():
+  Extension._init_resolvers()
+  api = fastapi.FastAPI()
+  register_api(api.router)
+  content = CanonicalEnclosure(
+    family="rss", url="https://example.org/file"
+  ).model_dump_json()
+  form = BlockForm(resolver=ENCLOSURE_RESOLVER_ID, content=content)
+  valid, broken = seed_block(form), seed_block(form)
+  child = seed_block(BlockForm(resolver="core.file.v1", content="file"))
+  assert valid.id is not None and broken.id is not None and child.id is not None
+
+  async def materialize():
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=api), base_url="http://test"
+    ) as client:
+      return await client.post(
+        "/enclosures/materialize",
+        json={"enclosure_block_ids": [valid.id, broken.id, valid.id]},
+      )
+
+  seed_relation(valid.id, child.id, CONTENT_RELATION)
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      sqlmodel.insert(RelationModel).values(
+        from_block_id=broken.id, to_block_id=None, content=CONTENT_RELATION
+      )
+    )
+  rows = (await materialize()).json()["results"]
+  assert [row["status"] for row in rows] == ["existing", "failed", "existing"]
+  assert rows[0] == rows[2] and rows[0]["content_block_id"] == child.id
+  assert rows[1]["error"]
+  seed_relation(broken.id, child.id, CONTENT_RELATION)
+  assert "more than one" in (await materialize()).json()["results"][1]["error"]
+
+  from extensions.rss.resolver import EnclosureResolver
+
+  retained = ResolverManager.get(valid)
+  assert isinstance(retained, EnclosureResolver)
+  with TestSession() as db, db.begin():
+    db.get_one(BlockModel, valid.id).content = "{}"
+  with pytest.raises(pydantic.ValidationError):
+    await retained.materialize_content(target_storage_id=-4)
+  assert (await materialize()).json()["results"][0]["status"] == "failed"
+
+  with mock.patch.dict(ResolverManager.RESOLVER_CLS):
+    del ResolverManager.RESOLVER_CLS[ENCLOSURE_RESOLVER_ID]
+
+    class Replacement(EnclosureResolver, rso_type=ENCLOSURE_RESOLVER_ID):
+      async def materialize_content(self, *, target_storage_id: int):
+        raise RuntimeError(f"replacement received {target_storage_id}")
+
+    replaced = (await materialize()).json()["results"]
+    assert [row["error"] for row in replaced] == ["replacement received -4"] * 3
+
+
+@pytest.fixture
+async def feed_runtime(job_execution):
   register_core_resolvers()
   Extension._init_resolvers()
   Extension._init_sources()
-  async_runner.run(SourceManager.sync_source_types_async())
-  async_runner.run(JobManager.sync_job_types())
-  async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(_exercise_rss())
+  await SourceManager.sync_source_types_async()
+  await JobManager.sync_job_types()
+  await StorageManager.setup_builtin_storages_async()
 
 
-def test_atom_family_failure_and_automatic_enclosure_materialization(
-  async_runner,
-):
-  JobManager.start()
-  register_core_resolvers()
-  Extension._init_resolvers()
-  Extension._init_sources()
-  async_runner.run(SourceManager.sync_source_types_async())
-  async_runner.run(JobManager.sync_job_types())
-  async_runner.run(StorageManager.setup_builtin_storages_async())
-  async_runner.run(_exercise_atom_and_failures())
+async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime):
+  from extensions.rss.http import HTTPBytesResponse
+  from extensions.rss.schema import FeedSourceState
+
+  url = "https://example.org/subscription"
+  source_id = _create_source("extensions.rss.rss.Source", FeedSourceConfig(feed_url=url))
+  observed = FeedSourceState(snapshot_configured_url=url, etag='"old"').model_dump(
+    mode="json"
+  )
+  advanced = {
+    **observed,
+    "etag": '"new"',
+    "last_successful_contentful_snapshot_observed_at": "2026-02-01T00:00:00Z",
+  }
+
+  async def delayed_response(request_url, *, options, etag, last_modified):
+    assert request_url == url and etag == observed["etag"]
+    with TestSession() as db, db.begin():
+      db.get_one(SourceModel, source_id).state = advanced
+    return HTTPBytesResponse(304, b"", url, etag, last_modified, None, {})
+
+  with TestSession() as db, db.begin():
+    db.get_one(SourceModel, source_id).state = observed
+  with mock.patch("extensions.rss.service.fetch_http_bytes", delayed_response):
+    job = await _run_job(source_id)
+  assert job.status == JobStatus.FINISHED and job.state["not_modified"]
+  with TestSession() as db:
+    assert db.get_one(SourceModel, source_id).state == advanced
+
+
+@pytest.fixture
+def replay_feed(feed_runtime):
+  from extensions.rss.http import HTTPBytesResponse
+
+  url = "https://example.org/feed"
+  source_id = _create_source(
+    "extensions.rss.rss.Source", FeedSourceConfig(feed_url=url, fetch_full_text=False)
+  )
+
+  async def collect(
+    download: bool,
+    *,
+    attached: tuple[int, ...] = (),
+    text: bool = False,
+    changed: int | None = None,
+  ) -> JobModel:
+    items = "".join(
+      f'<item><guid isPermaLink="false">{i}</guid><title>Item {i}</title>'
+      + f"<link>{url}/article/{i}{'-edited' if i == changed else ''}</link>"
+      + (
+        f'<enclosure url="{url}/{i}" type="image/png" length="42"/>'
+        if i in attached
+        else ""
+      )
+      + "</item>"
+      for i in range(8)
+    )
+    body = f'<rss version="2.0"><channel><title>Feed</title>{items}</channel></rss>'
+    response = HTTPBytesResponse(
+      200,
+      body.encode(),
+      url,
+      None,
+      None,
+      "application/rss+xml",
+      {"content-type": "application/rss+xml"},
+    )
+    with mock.patch("extensions.rss.service.fetch_http_bytes", return_value=response):
+      job = await _run_job(
+        source_id, {"download_enclosures": download, "fetch_full_text": text}
+      )
+    assert job.status == JobStatus.FINISHED
+    return job
+
+  return url, collect
+
+
+async def test_enclosures_moved_during_download_are_rechecked(replay_feed):
+  url, collect = replay_feed
+  requested: list[str] = []
+
+  async def download(media_url: str, *, options):
+    requested.append(media_url)
+    # The unexpected download at index 3 must invalidate the prefetched index 4.
+    moves = {f"{url}/2": (7, 3), f"{url}/7": (4, 6)}
+    if media_url in moves:
+      old, new = moves[media_url]
+      with TestSession() as db, db.begin():
+        (edge,) = read_relations(ids[old], content=ENCLOSURE_RELATION, db_session=db)
+        edge.from_block_id = ids[new]
+    raise TimeoutError("simulated download failure")
+
+  ids = (await collect(False)).state["primary_item_block_ids"]
+  with mock.patch("extensions.rss.enrichment.fetch_http_bytes", download):
+    job = await collect(True, attached=(2, 4, 7))
+  assert requested == [f"{url}/2", f"{url}/7", f"{url}/4"]
+  assert [d["item_index"] for d in job.state["diagnostics"]] == [2, 3, 6]
+  assert job.state["enrichment"]["results"]["failed"] == 3
+
+
+async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
+  url, collect = replay_feed
+  ids = (await collect(False)).state["primary_item_block_ids"]
+  with TestSession() as db, db.begin():
+    child = seed_block(BlockForm(resolver="core.text.v1", content="cached"), db)
+    assert child.id is not None
+    for key in ids:
+      seed_relation(key, child.id, FULL_TEXT_RELATION, db)
+
+  cached = await collect(False, text=True)
+  assert cached.state["enrichment"]["results"]["full_text_existing"] == len(ids)
+
+  requested: list[str] = []
+
+  async def fetch(article_url: str, *, options):
+    # The changed URL forces a read at 1. The gap at 3 was not predictable,
+    # and a second removal must invalidate the batch containing 5.
+    requested.append(article_url)
+    if len(requested) <= 2:
+      with TestSession() as db, db.begin():
+        key = ids[2 * len(requested) + 1]
+        (edge,) = read_relations(key, content=FULL_TEXT_RELATION, db_session=db)
+        db.delete(edge)
+    raise TimeoutError("article unavailable")
+
+  with mock.patch("extensions.rss.enrichment.fetch_http_bytes", fetch):
+    job = await collect(False, text=True, changed=1)
+  assert requested == [f"{url}/article/{key}" for key in ("1-edited", "3", "5")]
+  assert [d["item_index"] for d in job.state["diagnostics"]] == [1, 3, 5]
+  assert job.state["enrichment"]["results"]["full_text_existing"] == 5
+
+  with TestSession() as db, db.begin():
+    seed_relation(ids[0], child.id, FULL_TEXT_RELATION, db)
+    db.connection().execute(
+      sqlmodel.insert(RelationModel).values(
+        from_block_id=ids[3], to_block_id=None, content=FULL_TEXT_RELATION
+      )
+    )
+    seed_relation(ids[5], child.id, FULL_TEXT_RELATION, db)
+  duplicate = await collect(False, text=True, changed=1)
+  (error,) = duplicate.state["diagnostics"]
+  assert error["item_index"] == 0 and "more than one" in error["message"]
+  assert duplicate.state["enrichment"]["results"]["full_text_existing"] == 7
+
+
+async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
+  feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
+  assert feed.id is not None
+  item = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
+
+  async def replay(*titles: str) -> dict[int, str | None]:
+    attachments = tuple(
+      CanonicalEnclosure(family="rss", url="https://example.org/file", title=title)
+      for title in titles
+    )
+    result = await FeedGraphReconciler.reconcile_item(feed.id, item, attachments)
+    links = read_relations(result.block_id, content=ENCLOSURE_RELATION)
+    with TestSession() as db:
+      return {
+        link.to_block_id: CanonicalEnclosure.model_validate_json(
+          db.get_one(BlockModel, link.to_block_id).content
+        ).title
+        for link in links
+      }
+
+  original = await replay("one", "two")
+  assert set(original.values()) == {"one", "two"}
+  updated = await replay("three", "four")
+  assert updated.keys() == original.keys()
+  assert set(updated.values()) == {"three", "four"}
+  single = await replay("five")
+  assert single.keys() < original.keys() and list(single.values()) == ["five"]
+  assert await replay() == {}
+  (owner,) = read_relations(feed.id, content=FEED_RELATION)
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      sqlmodel.insert(RelationModel).values(
+        from_block_id=owner.from_block_id, to_block_id=None, content=ENCLOSURE_RELATION
+      )
+    )
+  with pytest.raises(FeedGraphIntegrityError, match="exact metadata"):
+    await replay()

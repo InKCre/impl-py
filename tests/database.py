@@ -12,6 +12,7 @@ import sqlmodel
 from sqlalchemy.pool import NullPool
 
 from app.settings import settings
+from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
@@ -38,10 +39,7 @@ def _fixture_transaction(
 def seed_blocks(
   forms: Iterable[BlockForm], session: sqlmodel.Session
 ) -> tuple[BlockModel, ...]:
-  rows = tuple(
-    BlockModel.model_validate(form.model_dump(include=set(BlockForm.model_fields)))
-    for form in forms
-  )
+  rows = tuple(BlockModel.from_form(form) for form in forms)
   session.add_all(rows)
   session.flush()
   return rows
@@ -52,16 +50,28 @@ def seed_block(form: BlockForm, session: sqlmodel.Session | None = None) -> Bloc
     return seed_blocks((form,), db)[0]
 
 
+def delete_blocks(block_ids: list[int]) -> None:
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      sqlmodel.delete(BlockModel).where(sqlmodel.col(BlockModel.id).in_(block_ids))
+    )
+
+
 def read_block(block_id: int, session: sqlmodel.Session | None = None) -> BlockModel | None:
   with _fixture_transaction(session) as db:
     return db.get(BlockModel, block_id)
 
 
 def seed_relation(
-  from_: int, to_: int, content: str, db_session: sqlmodel.Session | None = None
+  from_block_id: int,
+  to_block_id: int,
+  content: str,
+  db_session: sqlmodel.Session | None = None,
 ) -> RelationModel:
   with _fixture_transaction(db_session) as db:
-    row = RelationModel(from_=from_, to_=to_, content=content)
+    row = RelationModel(
+      from_block_id=from_block_id, to_block_id=to_block_id, content=content
+    )
     db.add(row)
     db.flush()
     return row
@@ -76,9 +86,9 @@ def read_relations(
 ) -> tuple[RelationModel, ...]:
   directions = []
   if include_in:
-    directions.append(sqlmodel.col(RelationModel.to_) == block_id)
+    directions.append(sqlmodel.col(RelationModel.to_block_id) == block_id)
   if include_out:
-    directions.append(sqlmodel.col(RelationModel.from_) == block_id)
+    directions.append(sqlmodel.col(RelationModel.from_block_id) == block_id)
   if not directions:
     return ()
   statement = sqlmodel.select(RelationModel).where(sqlalchemy.or_(*directions))
@@ -86,3 +96,22 @@ def read_relations(
     statement = statement.where(RelationModel.content == content)
   with _fixture_transaction(db_session) as db:
     return tuple(db.exec(statement).all())
+
+
+@contextmanager
+def isolated_config(*keys: str):
+  """Allow committed config changes and restore just the selected keys."""
+  clear = sqlmodel.delete(DeploymentConfigModel).where(
+    sqlmodel.col(DeploymentConfigModel.key).in_(keys)
+  )
+  with TestSession() as db, db.begin():
+    backup = [
+      row.model_dump() for key in keys if (row := db.get(DeploymentConfigModel, key))
+    ]
+    db.connection().execute(clear)
+  try:
+    yield
+  finally:
+    with TestSession() as db, db.begin():
+      db.connection().execute(clear)
+      db.add_all(DeploymentConfigModel.model_validate(value) for value in backup)

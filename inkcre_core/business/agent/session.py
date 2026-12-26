@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 import typing
 import uuid
 
@@ -66,19 +66,21 @@ SessionEntry: typing.TypeAlias = typing.Annotated[
 
 
 def new_entry_id(existing: Collection[str] = ()) -> str:
-  seen = set(existing)
   while True:
     candidate = uuid.uuid4().hex[:8]
-    if candidate not in seen:
+    if candidate not in existing:
       return candidate
 
 
 def entries_from_messages(
-  messages: Sequence[Message], *, start_parent_id: str | None = None
+  messages: Sequence[Message],
+  *,
+  start_parent_id: str | None = None,
+  existing: Iterable[str] = (),
 ) -> tuple[MessageEntry, ...]:
   parent_id = start_parent_id
   entries: list[MessageEntry] = []
-  used: set[str] = set()
+  used = set(existing)
   for message in messages:
     entry_id = new_entry_id(used)
     used.add(entry_id)
@@ -87,93 +89,64 @@ def entries_from_messages(
   return tuple(entries)
 
 
-def validate_session_tree(
-  entries: Sequence[SessionEntry], leaf_id: str | None
-) -> str | None:
-  if not entries:
-    if leaf_id is not None:
-      raise ValueError(f"Session leaf_id {leaf_id!r} does not exist in empty tree")
-    return None
-
+def get_branch(
+  entries: Sequence[SessionEntry], leaf_id: str | None, *, validate_all: bool = False
+) -> tuple[SessionEntry, ...]:
+  """Read one path. At snapshot admission also check every off-path parent chain."""
   by_id: dict[str, SessionEntry] = {}
   for entry in entries:
     if entry.id in by_id:
       raise ValueError(f"Duplicate session entry ID: {entry.id!r}")
     by_id[entry.id] = entry
-
-  for entry in entries:
-    if entry.parent_id is not None and entry.parent_id not in by_id:
-      raise ValueError(
-        f"Session entry {entry.id!r} references missing parent {entry.parent_id!r}"
-      )
-
-  state: dict[str, int] = {}
-  for entry in entries:
-    if state.get(entry.id, 0) == 2:
-      continue
-    trail: list[str] = []
-    cursor: SessionEntry | None = entry
-    while cursor is not None:
-      status = state.get(cursor.id, 0)
-      if status == 1:
-        raise ValueError(f"Cycle detected in session tree at {cursor.id!r}")
-      if status == 2:
-        break
-      state[cursor.id] = 1
-      trail.append(cursor.id)
-      cursor = by_id[cursor.parent_id] if cursor.parent_id is not None else None
-    for visited_id in trail:
-      state[visited_id] = 2
-
-  resolved_leaf = entries[-1].id if leaf_id is None else leaf_id
-  if resolved_leaf not in by_id:
-    raise ValueError(f"Session leaf_id {resolved_leaf!r} does not exist")
-  return resolved_leaf
-
-
-def get_branch(
-  entries: Sequence[SessionEntry], leaf_id: str | None
-) -> tuple[SessionEntry, ...]:
   if not entries:
     if leaf_id is not None:
       raise ValueError(f"Session leaf_id {leaf_id!r} does not exist in empty tree")
     return ()
-  by_id: dict[str, SessionEntry] = {}
-  for entry in entries:
-    if entry.id in by_id:
-      raise ValueError(f"Duplicate session entry ID: {entry.id!r}")
-    by_id[entry.id] = entry
-  resolved_leaf = entries[-1].id if leaf_id is None else leaf_id
-  if resolved_leaf not in by_id:
-    raise ValueError(f"Session leaf_id {resolved_leaf!r} does not exist")
-  chain: list[SessionEntry] = []
-  visited: set[str] = set()
-  cursor: SessionEntry | None = by_id[resolved_leaf]
-  while cursor is not None:
-    if cursor.id in visited:
-      raise ValueError(f"Cycle detected in session tree at {cursor.id!r}")
-    visited.add(cursor.id)
-    chain.append(cursor)
-    if cursor.parent_id is None:
-      cursor = None
-    elif cursor.parent_id not in by_id:
-      raise ValueError(
-        f"Session entry {cursor.id!r} references missing parent {cursor.parent_id!r}"
-      )
-    else:
-      cursor = by_id[cursor.parent_id]
-  chain.reverse()
-  return tuple(chain)
+  if leaf_id is None:
+    leaf_id = entries[-1].id
+  if leaf_id not in by_id:
+    raise ValueError(f"Session leaf_id {leaf_id!r} does not exist")
+
+  checked: set[str] = set()
+
+  def ancestors(key: str) -> dict[str, SessionEntry]:
+    path: dict[str, SessionEntry] = {}
+    while key not in checked:
+      if key in path:
+        raise ValueError(f"Cycle detected in session tree at {key!r}")
+      entry = by_id[key]
+      path[key] = entry
+      if entry.parent_id is None:
+        break
+      key = entry.parent_id
+      if key not in by_id:
+        raise ValueError(f"Session entry {entry.id!r} references missing parent {key!r}")
+    return path
+
+  branch = ancestors(leaf_id)
+  if validate_all:
+    checked.update(branch)
+    for key in by_id:
+      if key not in checked:
+        checked.update(ancestors(key))
+  return tuple(reversed(branch.values()))
+
+
+def validate_session_tree(
+  entries: Sequence[SessionEntry], leaf_id: str | None
+) -> str | None:
+  branch = get_branch(entries, leaf_id, validate_all=True)
+  return branch[-1].id if branch else None
+
+
+def messages_from_branch(branch: Sequence[SessionEntry]) -> tuple[Message, ...]:
+  return tuple(entry.message for entry in branch if isinstance(entry, MessageEntry))
 
 
 def branch_messages(
   entries: Sequence[SessionEntry], leaf_id: str | None
 ) -> tuple[Message, ...]:
-  return tuple(
-    entry.message
-    for entry in get_branch(entries, leaf_id)
-    if isinstance(entry, MessageEntry)
-  )
+  return messages_from_branch(get_branch(entries, leaf_id))
 
 
 def _format_compaction_message(entry: CompactionEntry) -> UserMessage:
@@ -190,13 +163,29 @@ def _format_branch_summary_message(entry: BranchSummaryEntry) -> UserMessage:
   return UserMessage(content=(TextContentPart(text=text),))
 
 
+def retained_history(
+  branch: tuple[SessionEntry, ...],
+  *,
+  can_start: Callable[[SessionEntry], bool] = lambda _: True,
+) -> tuple[CompactionEntry | None, tuple[SessionEntry, ...]]:
+  """The latest summary replaces the prefix before its first retained entry."""
+  latest = next((e for e in reversed(branch) if isinstance(e, CompactionEntry)), None)
+  if latest is None:
+    return None, branch
+  # Replay accepts any saved marker. A new summary can only resume at an
+  # entry it can summarize. Missing markers fall back to the latest summary.
+  start = next(
+    i
+    for i, entry in enumerate(branch)
+    if entry is latest or (entry.id == latest.first_kept_entry_id and can_start(entry))
+  )
+  return latest, branch[start:]
+
+
 def build_llm_messages(
   entries: Sequence[SessionEntry], leaf_id: str | None
 ) -> tuple[Message, ...]:
   branch = get_branch(entries, leaf_id)
-  if not branch:
-    return ()
-
   system_entry_id: str | None = None
   result: list[Message] = []
   for entry in branch:
@@ -206,45 +195,12 @@ def build_llm_messages(
         result.append(entry.message)
       break
 
-  last_compaction_index: int | None = None
-  for index, entry in enumerate(branch):
-    if isinstance(entry, CompactionEntry):
-      last_compaction_index = index
-
-  if last_compaction_index is None:
-    for entry in branch:
-      if entry.id == system_entry_id:
-        continue
-      if isinstance(entry, MessageEntry):
-        result.append(entry.message)
-      elif isinstance(entry, BranchSummaryEntry):
-        result.append(_format_branch_summary_message(entry))
-    return validate_message_history(result)
-
-  compaction = typing.cast(CompactionEntry, branch[last_compaction_index])
-  result.append(_format_compaction_message(compaction))
-
-  if compaction.first_kept_entry_id is not None:
-    kept_start: int | None = None
-    for index in range(last_compaction_index):
-      if branch[index].id == compaction.first_kept_entry_id:
-        kept_start = index
-        break
-    if kept_start is not None:
-      for entry in branch[kept_start:last_compaction_index]:
-        if entry.id == system_entry_id:
-          continue
-        if isinstance(entry, MessageEntry):
-          result.append(entry.message)
-        elif isinstance(entry, BranchSummaryEntry):
-          result.append(_format_branch_summary_message(entry))
-
-  for entry in branch[last_compaction_index + 1 :]:
-    if entry.id == system_entry_id:
-      continue
-    if isinstance(entry, MessageEntry):
+  compaction, retained = retained_history(branch)
+  if compaction is not None:
+    result.append(_format_compaction_message(compaction))
+  for entry in retained:
+    if isinstance(entry, MessageEntry) and entry.id != system_entry_id:
       result.append(entry.message)
     elif isinstance(entry, BranchSummaryEntry):
       result.append(_format_branch_summary_message(entry))
-
   return validate_message_history(result)

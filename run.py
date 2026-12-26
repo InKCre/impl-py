@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import contextlib
-import datetime
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -15,15 +15,18 @@ import time
 
 import fastapi
 import uvicorn
+from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from inkcre_core.libs.obsrv.main import setup_obsrv
+from inkcre_core.libs.obsrv.main import DiagnosticLogger, setup_obsrv
+from inkcre_core.libs.obsrv.telemetry import observe_safely
 
 from app.settings import settings
 from app.access_log import access_log_config
 
-logger = setup_obsrv(settings.obsrv)
+setup_obsrv(settings.obsrv)
+logger = DiagnosticLogger()
 
 SKIP_EXTENSION_START: bool = os.getenv("SKIP_EXTENSION_START", "").lower() in (
   "1",
@@ -36,8 +39,7 @@ from app.core import CORE, CoreMiddleware
 from app.routes.file import ROUTER as file_router
 from app.routes.block import ROUTER as block_router
 from app.routes.relation import ROUTER as relation_router
-from app.routes.extension import PEER_INBOUND as extension_peer_inbound
-from app.routes.extension import ROUTER as extension_router
+from app.routes.extension import MANAGEMENT_PATH, ROUTER as extension_router
 from app.routes.source import ROUTER as source_router
 from app.routes.job import ROUTER as job_router
 from app.routes.cron import ROUTER as cron_router
@@ -46,25 +48,15 @@ from app.routes.ai import ROUTER as ai_router
 from app.routes.entities import ROUTER as entities_router
 from app.routes.resolver import ROUTER as resolver_router
 from app.routes.graph_navigation import ROUTER as graph_navigation_router
-from app.routes.retrieval import PROGRAMS_INBOUND as retrieval_programs_inbound
 from app.routes.retrieval import ROUTER as retrieval_router
 from app.routes.peer import ROUTER as peer_router
 from app.routes.deployment_config import ROUTER as deployment_config_router
 from app.routes.info_base import ROUTER as info_base_router
-from app.routes.lexical_retrieval import PEER_INBOUND as lexical_retrieval_peer_inbound
-from app.routes.lexical_retrieval import ROUTER as lexical_retrieval_router
-from app.routes.lexical_retrieval import TARGETS_INBOUND as lexical_targets_inbound
-from app.routes.organization import PEER_INBOUNDS as organization_peer_inbounds
 from app.routes.organization import ROUTER as organization_router
-from app.routes.semantic_retrieval import PEER_INBOUND as semantic_retrieval_peer_inbound
-from app.routes.semantic_retrieval import ROUTER as semantic_retrieval_router
 from app.routes.sink import ROUTER as sink_router
 from app.routes.download import ROUTER as download_router
 from app.routes.telemetry import ROUTER as telemetry_router
-from app.routes.observability import (
-  ROUTER as observability_router,
-  PEER_INBOUND as observability_peer_inbound,
-)
+from app.routes.observability import ROUTER as observability_router
 from inkcre_core.business.source import SourceManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
@@ -72,13 +64,14 @@ from inkcre_core.business.lexical_retrieval.job import (
   schedule_automatic_lexical_maintenance,
 )
 from app.business.extension import EXTENSION_HOST
+from app.business.peer.routes import peer_inbounds
 from inkcre_core.business.peer import PeerManager
 from app.business.sink import SinkManager
 
 # Register the media and organization Job handlers in the serving Peer.
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from app.middleware import LoggingMiddleware, require_peer_jwt
-from app.observability import TelemetryMiddleware, initialize_telemetry
+from app.observability import initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
 from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import (
@@ -91,10 +84,11 @@ from app.runtime import (
 )
 
 
-from app.scheduler import drain_scheduler, scheduler, start_scheduler, with_trace_id
+from app.scheduler import drain_scheduler, scheduler, start_scheduler, schedule_interval
 
 
-_REQUEST_CONDITION = asyncio.Condition()
+_REQUESTS_DRAINED = asyncio.Event()
+_REQUESTS_DRAINED.set()
 _PEER_EXECUTION_OPEN = True
 _ACTIVE_PEER_REQUESTS = 0
 _HEALTH_PATHS = {"/heartbeat", "/livez", "/readyz"}
@@ -104,9 +98,8 @@ _RETRY_HEADERS = {"Retry-After": "3"}
 async def pause_peer_execution() -> None:
   """Drain Core work before a shared Python environment can be changed."""
   global _PEER_EXECUTION_OPEN
-  async with _REQUEST_CONDITION:
-    _PEER_EXECUTION_OPEN = False
-    await _REQUEST_CONDITION.wait_for(lambda: _ACTIVE_PEER_REQUESTS == 0)
+  _PEER_EXECUTION_OPEN = False
+  await _REQUESTS_DRAINED.wait()
   if scheduler.running:
     scheduler.pause()
   await JobManager.shutdown()
@@ -143,16 +136,10 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   with bootstrap_step("peer_registration"):
     await PeerManager.register_self()
     PeerManager.setup_builtin_outbounds()
-    PeerManager.register_inbound(semantic_retrieval_peer_inbound)
-    PeerManager.register_inbound(retrieval_programs_inbound)
-    PeerManager.register_inbound(lexical_retrieval_peer_inbound)
-    PeerManager.register_inbound(lexical_targets_inbound)
-    for inbound in organization_peer_inbounds:
+    for inbound in peer_inbounds(app.routes):
       PeerManager.register_inbound(inbound)
-    PeerManager.register_inbound(extension_peer_inbound)
-    PeerManager.register_inbound(observability_peer_inbound)
 
-  await initialize_telemetry()
+  await observe_safely(initialize_telemetry)
 
   with bootstrap_step("core_registration"):
     register_core_resolvers()
@@ -184,55 +171,27 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   start_scheduler()
 
   if settings.peer_lease_renew_interval_seconds > 0:
-    scheduler.add_job(
-      with_trace_id(
-        "PeerManager.refresh_self", PeerManager.maintain_self, enable_backend=False
-      ),
-      "interval",
-      seconds=settings.peer_lease_renew_interval_seconds,
-      args=[settings.peer_lease_ttl_seconds],
-      id="peer.refresh_self",
-      replace_existing=True,
+    schedule_interval(
+      "peer.refresh_self",
+      "PeerManager.refresh_self",
+      partial(PeerManager.maintain_self, settings.peer_lease_ttl_seconds),
+      settings.peer_lease_renew_interval_seconds,
     )
-
-  scheduler.add_job(
-    with_trace_id("JobManager.check", JobManager.check, enable_backend=False),
-    "interval",
-    seconds=30,
-    next_run_time=datetime.datetime.now(datetime.timezone.utc),
-    id="jobs.check",
-    replace_existing=True,
+  schedule_interval("jobs.check", "JobManager.check", JobManager.check, 30, immediate=True)
+  schedule_interval(
+    "jobs.check_abort_requests",
+    "JobManager.check_abort_requests",
+    JobManager.check_abort_requests,
+    2,
   )
-  scheduler.add_job(
-    with_trace_id(
-      "JobManager.check_abort_requests",
-      JobManager.check_abort_requests,
-      enable_backend=False,
-    ),
-    "interval",
-    seconds=2,
-    id="jobs.check_abort_requests",
-    replace_existing=True,
-  )
-  scheduler.add_job(
-    with_trace_id("CronManager.check", CronManager.check, enable_backend=False),
-    "interval",
-    seconds=30,
-    id="crons.check",
-    replace_existing=True,
-  )
+  schedule_interval("crons.check", "CronManager.check", CronManager.check, 30)
   if settings.lexical_maintenance_interval_seconds:
-    scheduler.add_job(
-      with_trace_id(
-        "lexical.maintain_automatic",
-        schedule_automatic_lexical_maintenance,
-        enable_backend=False,
-      ),
-      "interval",
-      seconds=settings.lexical_maintenance_interval_seconds,
-      next_run_time=datetime.datetime.now(datetime.timezone.utc),
-      id="lexical.maintain_automatic",
-      replace_existing=True,
+    schedule_interval(
+      "lexical.maintain_automatic",
+      "lexical.maintain_automatic",
+      schedule_automatic_lexical_maintenance,
+      settings.lexical_maintenance_interval_seconds,
+      immediate=True,
     )
 
 
@@ -350,52 +309,49 @@ async def lifespan(app: fastapi.FastAPI):
 api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)
 
 
-@api_app.middleware("http")
-async def peer_execution_gate(request: fastapi.Request, call_next):
-  """Reject new work while a Python environment application is in progress."""
-  global _ACTIVE_PEER_REQUESTS
-  path = request.url.path
-  if path in _HEALTH_PATHS:
-    return await call_next(request)
-  if not RUNTIME_STATUS.ready:
-    database = getattr(request.app.state, "database_readiness", None)
-    if (
-      path == extension_peer_inbound.path
-      and request.method == extension_peer_inbound.method
-      and database is not None
-      and database.ready
-      and RUNTIME_STATUS.phase in {RuntimePhase.STARTING, RuntimePhase.FAILED}
-    ):
-      request.state.extension_startup = RUNTIME_STATUS.as_dict()
-      return await call_next(request)
-    return JSONResponse(
-      status_code=503,
-      content={"detail": "Peer runtime is not ready"},
-      headers=_RETRY_HEADERS,
+class PeerExecutionGate:
+  """Drain through the last response body and its background work before reload."""
+
+  def __init__(self, app: ASGIApp) -> None:
+    self.app = app
+
+  async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    global _ACTIVE_PEER_REQUESTS
+    if scope["type"] != "http" or scope["path"] in _HEALTH_PATHS:
+      return await self.app(scope, receive, send)
+    if not RUNTIME_STATUS.ready:
+      database = getattr(scope["app"].state, "database_readiness", None)
+      if (
+        scope["path"] == MANAGEMENT_PATH
+        and scope["method"] == "POST"
+        and database is not None
+        and database.ready
+        and RUNTIME_STATUS.phase in {RuntimePhase.STARTING, RuntimePhase.FAILED}
+      ):
+        scope.setdefault("state", {})["extension_startup"] = RUNTIME_STATUS.as_dict()
+        return await self.app(scope, receive, send)
+      detail = "Peer runtime is not ready"
+    elif scope["path"].startswith(("/extension-management/", "/extensions/")):
+      return await self.app(scope, receive, send)
+    elif not _PEER_EXECUTION_OPEN:
+      detail = "Peer execution is paused for Python environment application"
+    else:
+      # Admission and release are synchronous on the serving loop, even on cancellation.
+      _REQUESTS_DRAINED.clear()
+      _ACTIVE_PEER_REQUESTS += 1
+      try:
+        return await self.app(scope, receive, send)
+      finally:
+        _ACTIVE_PEER_REQUESTS -= 1
+        if not _ACTIVE_PEER_REQUESTS:
+          _REQUESTS_DRAINED.set()
+    await JSONResponse(status_code=503, content={"detail": detail}, headers=_RETRY_HEADERS)(
+      scope, receive, send
     )
-  control_path = path.startswith("/extension-management/") or path.startswith(
-    "/extensions/"
-  )
-  if control_path:
-    return await call_next(request)
-  async with _REQUEST_CONDITION:
-    if not _PEER_EXECUTION_OPEN:
-      return JSONResponse(
-        status_code=503,
-        content={"detail": "Peer execution is paused for Python environment application"},
-        headers=_RETRY_HEADERS,
-      )
-    _ACTIVE_PEER_REQUESTS += 1
-  try:
-    return await call_next(request)
-  finally:
-    async with _REQUEST_CONDITION:
-      _ACTIVE_PEER_REQUESTS -= 1
-      _REQUEST_CONDITION.notify_all()
 
 
+api_app.add_middleware(PeerExecutionGate)
 api_app.add_middleware(LoggingMiddleware)
-api_app.add_middleware(TelemetryMiddleware)
 
 api_app.add_middleware(
   CORSMiddleware,
@@ -491,8 +447,6 @@ core_router.include_router(peer_router)
 core_router.include_router(deployment_config_router)
 core_router.include_router(info_base_router)
 core_router.include_router(organization_router)
-core_router.include_router(semantic_retrieval_router)
-core_router.include_router(lexical_retrieval_router)
 core_router.include_router(sink_router)
 core_router.include_router(telemetry_router)
 core_router.include_router(observability_router)

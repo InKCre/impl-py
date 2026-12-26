@@ -1,8 +1,6 @@
-import typing
-
 import pydantic
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
 from inkcre_core.schemas.info_base.storage import StorageID
 from inkcre_core.schemas.source import SourceModel
@@ -20,8 +18,8 @@ class SourceDeploymentConfig(pydantic.BaseModel):
   default_storage: StorageID = POSTGRESQL_BINARY_STORAGE_ID
 
 
-DeploymentConfigManager.register_schema(
-  SOURCE_CONFIG_SCHEMA_ID, SourceDeploymentConfig, keys=(SOURCE_CONFIG_KEY,)
+_CONFIG = DeploymentConfig(
+  SOURCE_CONFIG_KEY, SOURCE_CONFIG_SCHEMA_ID, SourceDeploymentConfig
 )
 
 
@@ -31,11 +29,7 @@ async def resolve_writable_storage_async(
   """Resolve storage using the caller's Source/graph/config transaction."""
   storage_id = source.storage
   if storage_id is None:
-    record = await uow.configuration.get(SOURCE_CONFIG_KEY)
-    persisted = None if record is None else DeploymentConfigManager.restore_record(record)
-    storage_id = (
-      POSTGRESQL_BINARY_STORAGE_ID
-      if persisted is None
-      else typing.cast(SourceDeploymentConfig, persisted).default_storage
-    )
+    record = await uow.configuration.get(_CONFIG.key)
+    config = _CONFIG.restore(record) or SourceDeploymentConfig()
+    storage_id = config.default_storage
   return await StorageManager.resolve_write_target(storage_id, uow.graph.storage)

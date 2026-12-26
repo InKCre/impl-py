@@ -11,8 +11,8 @@ from extensions.accounting.api import api
 
 
 @pytest.mark.database
-def test_accounting_round_trips(async_runner):
-  two, fifty = async_runner.run(measure())
+async def test_accounting_round_trips():
+  two, fifty = await measure()
   assert two == fifty
   limits = {
     "book": 9,

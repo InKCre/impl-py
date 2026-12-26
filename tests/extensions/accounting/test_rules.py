@@ -91,7 +91,7 @@ async def period_profit(rest):
 
 
 @pytest.mark.database
-def test_a_reversal_is_corrected_by_a_new_voucher(async_runner):
+async def test_a_reversal_is_corrected_by_a_new_voucher():
   async def run(rest):
     await rest.post("2026-12-01", "cash", "income", "120")
     transfer = await rest(
@@ -105,7 +105,7 @@ def test_a_reversal_is_corrected_by_a_new_voucher(async_runner):
     assert report["reconciliation"]["profit"] == "120"
     assert report["can_issue"]
 
-  async_runner.run(scenario(run))
+  await scenario(run)
 
 
 async def reverse_reversal(rest, reversal):
@@ -125,7 +125,7 @@ async def reverse_reversal(rest, reversal):
 
 
 @pytest.mark.database
-def test_rebuilding_repairs_chains_recorded_before_the_rule(async_runner):
+async def test_rebuilding_repairs_chains_recorded_before_the_rule():
   async def run(rest):
     async with graph_uow() as uow:
       party = (await catalog.add_party(Graph(uow), rest.book, PARTY))["id"]
@@ -168,11 +168,11 @@ def test_rebuilding_repairs_chains_recorded_before_the_rule(async_runner):
     # The restored sale is an ordinary voucher again.
     await rest.reverse(chains[-1])
 
-  async_runner.run(scenario(run))
+  await scenario(run)
 
 
 @pytest.mark.database
-def test_period_status_agrees_with_posting(async_runner):
+async def test_period_status_agrees_with_posting():
   async def run(rest):
     action = {"reason": "月结"}
     draft = await rest(
@@ -193,11 +193,11 @@ def test_period_status_agrees_with_posting(async_runner):
     assert (await rest("GET", "/periods/2026-11"))["accepts_postings"]
     await rest("POST", f"/transactions/{draft['id']}/post", {})
 
-  async_runner.run(scenario(run))
+  await scenario(run)
 
 
 @pytest.mark.database
-def test_traces_add_up_to_every_report_row(async_runner):
+async def test_traces_add_up_to_every_report_row():
   async def run(rest):
     async with graph_uow() as uow:
       party = {"party": (await catalog.add_party(Graph(uow), rest.book, PARTY))["id"]}
@@ -256,14 +256,14 @@ def test_traces_add_up_to_every_report_row(async_runner):
     problem = await rest("GET", f"/reports/{definition}", status=422, period="2026-12")
     assert problem["issues"][0]["row"] == "old"
 
-  async_runner.run(scenario(run))
+  await scenario(run)
 
 
 PARTY = catalog.Party(name="客户")
 
 
 @pytest.mark.database
-def test_rest_and_program_share_incomplete_foreign_drafts(async_runner):
+async def test_rest_and_program_share_incomplete_foreign_drafts():
   async def run(rest):
     async with graph_uow() as uow:
       dollar = await catalog.add_commodity(Graph(uow), rest.book, Commodity(code="USD"))
@@ -293,7 +293,7 @@ def test_rest_and_program_share_incomplete_foreign_drafts(async_runner):
         posted = await program("post", tx=tx)
       assert posted["state"] == "posted" and posted["lines"][0]["base_value"] == "72"
 
-  async_runner.run(scenario(run))
+  await scenario(run)
 
 
 def imported(quantity, state="posted"):
@@ -373,7 +373,7 @@ def imported(quantity, state="posted"):
 
 
 @pytest.mark.database
-def test_imports_use_the_same_amount_rules_and_stay_reversible(async_runner):
+async def test_imports_use_the_same_amount_rules_and_stay_reversible():
   async def run(rest):
     async with graph_uow() as uow:
       graph = Graph(uow)
@@ -412,7 +412,7 @@ def test_imports_use_the_same_amount_rules_and_stay_reversible(async_runner):
     [voucher] = (await rest("GET", "/transactions"))["rows"]
     await rest.reverse(voucher["id"])
 
-  async_runner.run(scenario(run))
+  await scenario(run)
 
 
 def test_definitions_reject_rows_a_statement_cannot_calculate():

@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
+from collections.abc import AsyncIterator
 import dataclasses
+from typing import Literal
 
 import pydantic
 
-from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import ResolverManager
+from app.persistence.info_base.uow import graph_uow
+from app.schemas.info_base.relation import RelationModel
 from app.schemas.job import JobModel
 from utils.datetime_ import get_datetimez
 
 from .adapter import FeedParserContext, parse_feed_snapshot
 from .http import HTTPFetchOptions, fetch_http_bytes
-from .reconcile import FeedGraphReconciler, ReconcileResult
+from .reconcile import FeedGraphReconciler, ItemMetadata, ReconcileResult
 from .schema import (
   FeedCollectJobConfig,
   FeedFamily,
@@ -29,6 +33,65 @@ class EffectiveRunConfig:
   download_enclosures: bool
   target_storage_id: int
 
+  @classmethod
+  def resolve(
+    cls, source: FeedSourceConfig, job: FeedCollectJobConfig
+  ) -> EffectiveRunConfig:
+    def option[T](override: T | None, default: T) -> T:
+      return default if override is None else override
+
+    return cls(
+      fetch_full_text=option(job.fetch_full_text, source.fetch_full_text),
+      download_enclosures=option(job.download_enclosures, source.download_enclosures),
+      target_storage_id=option(job.target_storage_id, source.target_storage_id),
+    )
+
+
+async def _next_enclosures(page: list[int]) -> tuple[int, tuple[int, ...]]:
+  """Return the number of articles consumed and the last one's download targets."""
+  from .resolver import FeedItemResolver
+
+  outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
+  async with graph_uow() as graph:
+    blocks = {b.id: b for b in await graph.blocks.get_many(page)}
+    for edge in await graph.relations.get_outgoing_many(page):
+      outgoing[edge.from_block_id].append(edge)
+
+  for count, item_id in enumerate(page, 1):
+    block = blocks.get(item_id)
+    if block is None:
+      continue
+    # Only the registered inline feed reader is known to need just outgoing edges.
+    inline = (
+      block.storage is None
+      and ResolverManager.RESOLVER_CLS.get(block.resolver) is FeedItemResolver
+    )
+    resolver = (
+      FeedItemResolver(block, tuple(outgoing[item_id]))
+      if inline
+      else ResolverManager.get(block)
+    )
+    solved = await resolver.get_solved_content(materialize_missing=False)
+    if not isinstance(solved, SolvedFeedItem):
+      raise TypeError("feed item resolver returned an unexpected solved value")
+    if solved.enclosure_block_ids or not inline:
+      return count, solved.enclosure_block_ids
+  return len(page), ()
+
+
+async def _enclosures(
+  item_ids: list[int], page_ends: list[int]
+) -> AsyncIterator[tuple[int, int]]:
+  # The feed only predicts batch boundaries. After any actual download the
+  # remaining articles must be read again, even if the feed predicted none.
+  start = 0
+  for stop in (*page_ends, len(item_ids)):
+    while start < stop:
+      consumed, targets = await _next_enclosures(item_ids[start : min(start + 128, stop)])
+      start += consumed
+      for target in targets:
+        yield start - 1, target
+
 
 class FeedCollectionService:
   """Execute one bounded collection command for either protocol wrapper."""
@@ -38,43 +101,20 @@ class FeedCollectionService:
     self._expected_family = expected_family
 
   @staticmethod
-  def _effective_run_config(
-    source_config: FeedSourceConfig,
-    job_config: FeedCollectJobConfig,
-  ) -> EffectiveRunConfig:
-    return EffectiveRunConfig(
-      fetch_full_text=(
-        source_config.fetch_full_text
-        if job_config.fetch_full_text is None
-        else job_config.fetch_full_text
-      ),
-      download_enclosures=(
-        source_config.download_enclosures
-        if job_config.download_enclosures is None
-        else job_config.download_enclosures
-      ),
-      target_storage_id=(
-        source_config.target_storage_id
-        if job_config.target_storage_id is None
-        else job_config.target_storage_id
-      ),
-    )
-
-  @staticmethod
-  def _admit_unidentified_item(
+  def _skip_reason(
     item: ParsedFeedItem,
     source_config: FeedSourceConfig,
     previous_state: FeedSourceState,
-  ) -> tuple[bool, str | None]:
+  ) -> Literal["unidentified_item_discarded", "unidentified_item_before_watermark"] | None:
     if item.item.identity() is not None:
-      return True, None
+      return None
     if source_config.unidentified_item_behavior == "discard":
-      return False, "unidentified_item_discarded"
+      return "unidentified_item_discarded"
     watermark = previous_state.last_successful_contentful_snapshot_observed_at
     source_time = item.item.source_time()
     if source_time is not None and watermark is not None and source_time <= watermark:
-      return False, "unidentified_item_before_watermark"
-    return True, None
+      return "unidentified_item_before_watermark"
+    return None
 
   async def collect(
     self,
@@ -84,7 +124,7 @@ class FeedCollectionService:
     job_config: FeedCollectJobConfig,
   ) -> FeedSourceState:
     """Collect primary graphs and return state that may advance after success."""
-    effective = self._effective_run_config(source_config, job_config)
+    effective = EffectiveRunConfig.resolve(source_config, job_config)
     request_state = (
       previous_state
       if previous_state.snapshot_configured_url == source_config.feed_url
@@ -107,18 +147,11 @@ class FeedCollectionService:
       etag=request_state.etag,
       last_modified=request_state.last_modified,
     )
+    counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0}
     if response.status == 304:
-      job.state.update(
-        {
-          "not_modified": True,
-          "items": {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0},
-        }
-      )
+      job.state.update(not_modified=True, items=counts)
       return previous_state.model_copy(
-        update={
-          "etag": response.etag,
-          "last_modified": response.last_modified,
-        }
+        update={"etag": response.etag, "last_modified": response.last_modified}
       )
 
     snapshot_observed_at = get_datetimez()
@@ -140,31 +173,25 @@ class FeedCollectionService:
       if previous_state.snapshot_feed_block_id == feed_result.block_id
       else FeedSourceState()
     )
-    counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0}
-    item_block_ids: list[int] = []
-    reconciled_items: list[tuple[ParsedFeedItem, ReconcileResult]] = []
-
+    summary = {
+      "snapshot_observed_at": snapshot_observed_at.isoformat(),
+      "feed": dataclasses.asdict(feed_result),
+      "items": counts,
+    }
+    reconciled_items: list[ReconcileResult] = []
+    page_ends: list[int] = []
+    by_digest: dict[str, ItemMetadata] = {}
     for index, parsed_item in enumerate(snapshot.items):
-      admitted, skip_code = self._admit_unidentified_item(
-        parsed_item,
-        source_config,
-        admission_state,
-      )
-      if not admitted:
+      if reason := self._skip_reason(parsed_item, source_config, admission_state):
         counts["skipped"] += 1
-        diagnostics.append(
-          {
-            "scope": "item",
-            "code": skip_code or "item_not_admitted",
-            "item_index": index,
-          }
-        )
+        diagnostics.append({"scope": "item", "code": reason, "item_index": index})
         continue
       try:
         result = await FeedGraphReconciler.reconcile_item(
           feed_result.block_id,
           parsed_item.item,
           parsed_item.enclosures,
+          by_digest=by_digest,
         )
       except Exception as error:
         diagnostics.append(
@@ -175,18 +202,14 @@ class FeedCollectionService:
             "message": str(error),
           }
         )
-        job.state.update(
-          {
-            "snapshot_observed_at": snapshot_observed_at.isoformat(),
-            "feed": dataclasses.asdict(feed_result),
-            "items": counts,
-          }
-        )
+        job.state.update(summary)
         raise
       counts[result.action] += 1
-      item_block_ids.append(result.block_id)
-      reconciled_items.append((parsed_item, result))
+      reconciled_items.append(result)
+      if effective.download_enclosures and parsed_item.enclosures:
+        page_ends.append(len(reconciled_items))
 
+    del by_digest, snapshot
     enrichment_counts = {
       "full_text_created": 0,
       "full_text_existing": 0,
@@ -199,12 +222,12 @@ class FeedCollectionService:
     if effective.fetch_full_text:
       from .enrichment import FullTextEnrichmentService
 
-      for index, (_, result) in enumerate(reconciled_items):
+      full_text = FullTextEnrichmentService(
+        [(item.block_id, item.alternate_url_changed) for item in reconciled_items]
+      )
+      for index in range(len(reconciled_items)):
         try:
-          enriched = await FullTextEnrichmentService.materialize(
-            result.block_id,
-            refresh=result.alternate_url_changed,
-          )
+          enriched = await full_text.materialize_item(index)
           enrichment_counts[f"full_text_{enriched.status}"] += 1
         except Exception as error:
           enrichment_counts["failed"] += 1
@@ -217,51 +240,33 @@ class FeedCollectionService:
             }
           )
 
+    item_ids = [item.block_id for item in reconciled_items]
     if effective.download_enclosures:
-      for index, (_, result) in enumerate(reconciled_items):
-        block = await BlockService.get(result.block_id)
-        if block is None:
+      from .resolver import load_enclosure, materialize_loaded
+
+      async for index, enclosure_block_id in _enclosures(item_ids, page_ends):
+        resolver = await load_enclosure(enclosure_block_id)
+        if resolver is None:
           continue
-        solved = await ResolverManager.get(block).get_solved_content(
-          materialize_missing=False
-        )
-        if not isinstance(solved, SolvedFeedItem):
-          raise TypeError("feed item resolver returned an unexpected solved value")
-        for enclosure_block_id in solved.enclosure_block_ids:
-          enclosure_block = await BlockService.get(enclosure_block_id)
-          if enclosure_block is None:
-            continue
-          resolver = ResolverManager.get(enclosure_block)
-          try:
-            materialized = await resolver.materialize_content(  # type: ignore[attr-defined]
-              target_storage_id=effective.target_storage_id
-            )
-            enrichment_counts[f"enclosure_{materialized.status}"] += 1
-          except Exception as error:
-            enrichment_counts["failed"] += 1
-            diagnostics.append(
-              {
-                "scope": "enclosure",
-                "code": "materialization_failed",
-                "item_index": index,
-                "enclosure_block_id": enclosure_block_id,
-                "message": str(error),
-              }
-            )
+        try:
+          materialized = await materialize_loaded(resolver, effective.target_storage_id)
+          enrichment_counts[f"enclosure_{materialized.status}"] += 1
+        except Exception as error:
+          enrichment_counts["failed"] += 1
+          diagnostics.append(
+            {
+              "scope": "enclosure",
+              "code": "materialization_failed",
+              "item_index": index,
+              "enclosure_block_id": enclosure_block_id,
+              "message": str(error),
+            }
+          )
 
     job.state.update(
-      {
-        "snapshot_observed_at": snapshot_observed_at.isoformat(),
-        "feed": dataclasses.asdict(feed_result),
-        "items": counts,
-        "primary_item_block_ids": item_block_ids,
-        "enrichment": {
-          "fetch_full_text": effective.fetch_full_text,
-          "download_enclosures": effective.download_enclosures,
-          "target_storage_id": effective.target_storage_id,
-          "results": enrichment_counts,
-        },
-      }
+      summary,
+      primary_item_block_ids=item_ids,
+      enrichment={**dataclasses.asdict(effective), "results": enrichment_counts},
     )
     return FeedSourceState(
       etag=response.etag,

@@ -2,12 +2,8 @@ from dataclasses import dataclass
 from io import BytesIO
 import zipfile
 
-from .contracts import (
-  ResolverContentError,
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
-from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes
+from .contracts import ResolverContentError
+from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes, lexical_text
 from .main import Resolver
 
 
@@ -18,6 +14,18 @@ class ZIPSolvedContent(ByteContentFacts):
   total_uncompressed_bytes: int
   compression_methods: tuple[int, ...]
   encrypted_member_count: int
+
+  def lexical_text(self) -> str:
+    return format_lexical_facts(
+      "ZIP",
+      (
+        ("media type", self.detected_media_type),
+        ("members", self.member_count),
+        ("compressed bytes", self.total_compressed_bytes),
+        ("uncompressed bytes", self.total_uncompressed_bytes),
+        ("encrypted members", self.encrypted_member_count),
+      ),
+    )
 
 
 def _inspect_zip(content: bytes) -> ZIPSolvedContent:
@@ -44,28 +52,7 @@ class ZIPResolver(
   rso_type="core.zip.v1",
 ):
   _get_solved_content = inspect_bytes(_inspect_zip)
-
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    del materialize_missing
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    return format_lexical_facts(
-      "ZIP",
-      (
-        ("media type", solved.detected_media_type),
-        ("members", solved.member_count),
-        ("compressed bytes", solved.total_compressed_bytes),
-        ("uncompressed bytes", solved.total_uncompressed_bytes),
-        ("encrypted members", solved.encrypted_member_count),
-      ),
-    )
+  get_text = lexical_text
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

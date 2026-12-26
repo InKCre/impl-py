@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -9,7 +9,7 @@ import math
 import os
 import sys
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeGuard
 from urllib.parse import urlsplit
 import uuid
 
@@ -71,8 +71,8 @@ def _current_runtime() -> _Runtime | None:
 
 def _diagnostic(reason: str) -> None:
   try:
-    print(f"OpenTelemetry: {reason}", file=sys.stderr)
-  except Exception:
+    print(f"Observability: {reason}", file=sys.stderr)
+  except (Exception, asyncio.CancelledError):
     pass
 
 
@@ -376,11 +376,27 @@ async def close_telemetry() -> None:
     )
 
 
-def _record(action: Callable[[], object]) -> None:
+async def observe_safely(action: Callable[[], Awaitable[None]]) -> None:
+  """Optional observers can fail to start or stop. Caller cancellation still propagates."""
   try:
-    action()
-  except Exception:
+    await action()
+  except (Exception, asyncio.CancelledError) as error:
+    if isinstance(error, asyncio.CancelledError):
+      task = asyncio.current_task()
+      if task is not None and task.cancelling():
+        raise
+    _diagnostic("observer startup or shutdown failed")
+
+
+def record_safely[T, **P](
+  action: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T | None:
+  """Synchronous recording has no await point for caller cancellation."""
+  try:
+    return action(*args, **kwargs)
+  except (Exception, asyncio.CancelledError):
     _diagnostic("recording failed; optional telemetry may be lost")
+    return None
 
 
 # A remote trace can cover multiple concurrent requests. Only bind locally
@@ -389,12 +405,12 @@ HTTP_REQUEST_ID: ContextVar[str | None] = ContextVar("http_request_id", default=
 
 
 @contextmanager
-def http_request_scope() -> Generator[None, None, None]:
+def http_request_scope() -> Generator[str, None, None]:
   request_id = f"fastapi.request.${uuid.uuid4()}"
   token = HTTP_REQUEST_ID.set(request_id)
   fallback = TRACE_ID.set(request_id)
   try:
-    yield
+    yield request_id
   finally:
     TRACE_ID.reset(fallback)
     HTTP_REQUEST_ID.reset(token)
@@ -402,16 +418,16 @@ def http_request_scope() -> Generator[None, None, None]:
 
 @dataclass
 class Operation:
-  """One execution scope's result, independent of whether its Span is recorded.
+  """Business code owns the outcome. Optional SDK writes cannot change it."""
 
-  Business boundaries set outcome when they return a failure or handle cancellation.
-  Span methods remain available explicitly through span; Span status is not a metric.
-  Those standard SDK methods require the caller's admitted primitive metadata values;
-  the facade isolates its own SDK calls, not arbitrary caller code inside the scope.
-  """
-
-  span: Span
+  span: Span = INVALID_SPAN
   outcome: Literal["success", "partial", "error", "cancelled"] = "success"
+
+  def set_attribute(self, key: str, value: AttributeValue) -> None:
+    record_safely(self.span.set_attribute, key, value)
+
+  def set_attributes(self, attributes: Mapping[str, AttributeValue]) -> None:
+    record_safely(self.span.set_attributes, attributes)
 
 
 @contextmanager
@@ -431,34 +447,11 @@ def operation(
   request_id = HTTP_REQUEST_ID.get()
   correlation = {"inkcre.request.id": request_id} if request_id else {}
   runtime = _current_runtime()
-  if runtime is None:
-    observation = Operation(INVALID_SPAN)
-    started = time.perf_counter()
-    try:
-      yield observation
-    except BaseException as error:
-      observation.outcome = (
-        "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
-      )
-      raise
-    finally:
-      record_event(
-        name,
-        {
-          **(attributes or {}),
-          **correlation,
-          "inkcre.operation": name,
-          "outcome": observation.outcome,
-          "duration_ms": (time.perf_counter() - started) * 1000,
-        },
-        kind="span",
-      )
-    return
-
   span = INVALID_SPAN
-  if runtime.tracer is not None:
-    try:
-      span = runtime.tracer.start_span(
+  if runtime is not None and runtime.tracer is not None:
+    span = (
+      record_safely(
+        runtime.tracer.start_span,
         name,
         attributes=attributes,
         context=context,
@@ -467,86 +460,88 @@ def operation(
         record_exception=False,
         set_status_on_exception=False,
       )
-    except Exception:
-      _diagnostic("span creation failed; operation metrics remain available")
+      or INVALID_SPAN
+    )
   observation = Operation(span)
   started = time.perf_counter()
   activation = ExitStack()
-  _record(
-    lambda: activation.enter_context(
-      use_span(span, record_exception=False, set_status_on_exception=False)
+  if runtime is not None:
+    record_safely(
+      lambda: activation.enter_context(
+        use_span(span, record_exception=False, set_status_on_exception=False)
+      )
     )
-  )
   try:
     yield observation
   except BaseException as error:
     observation.outcome = (
       "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
     )
-    _record(partial(span.set_attribute, "error.type", type(error).__name__))
+    observation.set_attribute("error.type", type(error).__name__)
     raise
   finally:
-    # Some attributes (e.g. HTTP status and item errors) only exist at exit.
+    elapsed = time.perf_counter() - started
     final_attributes = {**(attributes or {}), **correlation}
-    if span is not INVALID_SPAN:
-      _record(partial(span.set_attributes, final_attributes))
+    observation.set_attributes(final_attributes)
     if observation.outcome in ("error", "cancelled"):
-      _record(partial(span.set_status, StatusCode.ERROR))
-    _record(partial(span.set_attribute, "inkcre.outcome", observation.outcome))
-    record_event(
+      record_safely(span.set_status, StatusCode.ERROR)
+    observation.set_attribute("inkcre.outcome", observation.outcome)
+    record_safely(
+      record_event,
       name,
       {
         **final_attributes,
         "inkcre.operation": name,
         "outcome": observation.outcome,
-        "duration_ms": (time.perf_counter() - started) * 1000,
+        "duration_ms": elapsed * 1000,
       },
       kind="span",
     )
     labels = {"operation": name, "outcome": observation.outcome}
-    if runtime.operations is not None:
-      _record(partial(runtime.operations.add, 1, labels))
-    if runtime.duration is not None:
-      _record(partial(runtime.duration.record, time.perf_counter() - started, labels))
-    _record(activation.close)
-    _record(span.end)
+    if runtime is not None and runtime.operations is not None:
+      record_safely(runtime.operations.add, 1, labels)
+    if runtime is not None and runtime.duration is not None:
+      record_safely(runtime.duration.record, elapsed, labels)
+    record_safely(activation.close)
+    record_safely(span.end)
 
 
 def emit_event(name: str, attributes: Mapping[str, AttributeValue]) -> None:
   """Emit a fixed event name and admitted metadata without a Python logging bridge."""
-  record_event(name, attributes)
+  record_safely(record_event, name, attributes)
   runtime = _current_runtime()
   if runtime is not None and runtime.logger is not None:
     from opentelemetry._logs import SeverityNumber
 
-    _record(
-      partial(
-        runtime.logger.emit,
-        body=name,
-        severity_number=SeverityNumber.INFO,
-        attributes=attributes,
-      )
+    record_safely(
+      runtime.logger.emit,
+      body=name,
+      severity_number=SeverityNumber.INFO,
+      attributes=attributes,
     )
 
 
+def is_token_count(value: object) -> TypeGuard[int]:
+  return type(value) is int and 0 <= value < 2**63
+
+
 def record_ai_usage(
-  operation: str, input_tokens: int | None, output_tokens: int | None
+  operation: str, input_tokens: object, output_tokens: object, *, span: Span = INVALID_SPAN
 ) -> None:
-  """Count known nonnegative provider usage and count missing fields separately."""
-  known = {
-    kind: value
-    for kind, value in (("input", input_tokens), ("output", output_tokens))
-    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**63 - 1
-  }
-  values: dict[str, str | int] = {"inkcre.operation": operation}
-  values.update({kind + "_tokens": value for kind, value in known.items()})
-  record_event("ai.usage", values)
+  """Use the same provider totals for local events, spans and counters."""
   runtime = _current_runtime()
-  if runtime is None or runtime.tokens is None or runtime.missing_usage is None:
-    return
-  for kind in ("input", "output"):
+  values: dict[str, str | int] = {"inkcre.operation": operation}
+  for kind, value in (("input", input_tokens), ("output", output_tokens)):
     labels = {"operation": operation, "token.type": kind}
-    if kind in known:
-      _record(partial(runtime.tokens.add, known[kind], labels))
+    source = f"inkcre.ai.usage.{kind}.source"
+    if is_token_count(value):
+      values[f"{kind}_tokens"] = value
+      record_safely(span.set_attribute, source, "provider")
+      record_safely(span.set_attribute, f"gen_ai.usage.{kind}_tokens", value)
+      if runtime is not None and runtime.tokens is not None:
+        record_safely(runtime.tokens.add, value, labels)
     else:
-      _record(partial(runtime.missing_usage.add, 1, labels))
+      record_safely(span.set_attribute, source, "unavailable")
+      if runtime is not None and runtime.missing_usage is not None:
+        record_safely(runtime.missing_usage.add, 1, labels)
+  record_safely(record_event, "ai.usage", values)

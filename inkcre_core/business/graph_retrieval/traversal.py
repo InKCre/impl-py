@@ -42,7 +42,11 @@ class ComponentTraversal:
             self.truncated = True
             break
           self.remaining_relations -= 1
-          neighbor = relation.to_ if relation.from_ == current else relation.from_
+          neighbor = (
+            relation.to_block_id
+            if relation.from_block_id == current
+            else relation.from_block_id
+          )
           if neighbor not in members:
             if (
               neighbor not in self.explored_blocks

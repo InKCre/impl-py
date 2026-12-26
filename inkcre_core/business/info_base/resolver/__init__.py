@@ -13,6 +13,8 @@ from .contracts import (
   UnknownResolverMethodError,
 )
 from .main import (
+  Draftable,
+  JSONResolver,
   Resolver,
   ResolverDraftCapability,
   ResolverManager,
@@ -21,6 +23,8 @@ from .main import (
 
 __all__ = [
   "ResolverManager",
+  "Draftable",
+  "JSONResolver",
   "Resolver",
   "register_core_resolvers",
   "CORE_RESOLVER_IDS",

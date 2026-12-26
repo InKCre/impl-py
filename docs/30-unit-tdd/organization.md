@@ -31,6 +31,7 @@ Agent 只有在分配了 `linked_materials` 后才能通过此工具选取材料
 Peer HTTP 入口为 `POST /organization/media-interpretation`，成功返回空正文的 204。
 自动 Job `core.organization.media_interpretation.v1` 每批最多选择 20 个缺少 `interpretation` 的媒体 Block，
 优先考虑指向该行为描述 Block 的 `candidate for` 标记。Job 报告解读、不可用、失败和无输出的数量。
+首次写入候选或暂缓标记时才创建相应的行为描述块。并发标记同一行为时复用描述块，每个来源块只产生一条候选关系。重新标记媒体时，候选写入与清除该项的暂缓标记在同一事务内完成。描述块不存在时，候选标记查询返回空，媒体仍按普通条件入选，清除暂缓标记直接结束。
 对明确弃权（`insufficient_evidence`）或永久读取/解码失败（`http_403`、`http_404`、`http_410`、`ResolverContentError`）的媒体，
 自动批次会在媒体块指向行为描述块的 `media_interpretation:deferred:v1:<json>` 关系上记录暂缓标记，
 避免后续默认/定时批次重复消耗模型与远端请求额度；瞬态错误（如 `http_429`、`http_5xx`、`agent_not_locally_executable`、`media_input_unavailable`）不会写入暂缓标记。

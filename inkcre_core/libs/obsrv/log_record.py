@@ -1,9 +1,18 @@
-__all__ = ["LogModel", "adapt_log_record", "TRACE_ID", "SPAN_ID", "ENABLE_LOG_BACKEND"]
+__all__ = [
+  "LogModel",
+  "adapt_log_record",
+  "logging_scope",
+  "TRACE_ID",
+  "SPAN_ID",
+  "ENABLE_LOG_BACKEND",
+]
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import datetime
-from typing import Mapping, Any, Dict, Optional as Opt
+from typing import Mapping, Any, Dict, Optional as Opt, TypedDict
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 import sqlmodel
@@ -15,6 +24,17 @@ TRACE_ID: ContextVar[str | None] = ContextVar("TRACE_ID", default=None)
 SPAN_ID: ContextVar[str | None] = ContextVar("SPAN_ID", default=None)
 ENABLE_LOG_BACKEND: ContextVar[bool] = ContextVar("ENABLE_LOG_BACKEND", default=False)
 """Whether the log backend emit the logs or not"""
+
+
+@contextmanager
+def logging_scope(trace_id: str, *, enable_backend: bool) -> Generator[None]:
+  trace_token = TRACE_ID.set(trace_id)
+  backend_token = ENABLE_LOG_BACKEND.set(enable_backend)
+  try:
+    yield
+  finally:
+    ENABLE_LOG_BACKEND.reset(backend_token)
+    TRACE_ID.reset(trace_token)
 
 
 LOGGING_TO_OTEL: Mapping[int, int] = {
@@ -66,43 +86,31 @@ class LogModel(sqlmodel.SQLModel, table=True):
   )
 
 
-def adapt_log_record(
-  record: logging.LogRecord,
-) -> LogModel:
-  attributes = {
-    k: v
-    for k, v in record.__dict__.items()
-    if k
-    not in {
-      "name",
-      "msg",
-      "message",
-      "args",
-      "levelname",
-      "levelno",
-      "pathname",
-      "filename",
-      "module",
-      "exc_info",
-      "exc_text",
-      "stack_info",
-      "lineno",
-      "funcName",
-      "created",
-      "msecs",
-      "relativeCreated",
-      "thread",
-      "threadName",
-      "processName",
-      "process",
-      "taskName",
-      "asctime",
-    }
-    and not k.startswith("_")
-  }
+# Formatters add message and asctime after LogRecord construction.
+_STANDARD_FIELDS = vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys() | {
+  "message",
+  "asctime",
+}
 
-  return LogModel(
-    timestamp=datetime.datetime.fromtimestamp(record.created),
+
+class _LogFields(TypedDict):
+  timestamp: datetime.datetime
+  severity_number: int
+  severity_text: str
+  body: str
+  trace_id: str | None
+  span_id: str | None
+  attributes: dict[str, object]
+
+
+def log_fields(record: logging.LogRecord, *, tz: datetime.tzinfo | None) -> _LogFields:
+  attributes = {
+    key: value
+    for key, value in vars(record).items()
+    if key not in _STANDARD_FIELDS and not key.startswith("_")
+  }
+  return _LogFields(
+    timestamp=datetime.datetime.fromtimestamp(record.created, tz),
     severity_number=logging_level_to_otel(record.levelno),
     severity_text=record.levelname,
     body=record.getMessage(),
@@ -110,3 +118,7 @@ def adapt_log_record(
     span_id=SPAN_ID.get(),
     attributes=attributes,
   )
+
+
+def adapt_log_record(record: logging.LogRecord) -> LogModel:
+  return LogModel(**log_fields(record, tz=None))

@@ -1,7 +1,6 @@
 """J1–J3: real IMAP -> Job -> graph -> Resolver/Storage acceptance."""
 
 from __future__ import annotations
-from inkcre_core import current_core
 
 import collections.abc
 import datetime
@@ -37,7 +36,7 @@ from extensions.mail.reconcile import (
   MAILBOX_RESOLVER,
   MIME_PART_RESOLVER,
 )
-from extensions.mail.resolver import MailMaterializationUnavailable
+from extensions.mail.resolver import MailMaterializationUnavailable, MailMimePartResolver
 from extensions.mail.schema import (
   CanonicalEmail,
   CanonicalMailbox,
@@ -102,7 +101,6 @@ def _reset_acceptance_database() -> None:
     }
     db.add(extension)
     db.commit()
-  current_core().sources.clear()
 
 
 async def _bootstrap_runtime_catalogs() -> None:
@@ -160,7 +158,7 @@ def _locator(mailbox_id: int, uid: int) -> RelationModel | None:
   with TestSession() as db:
     matches = []
     for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_ == mailbox_id)
+      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == mailbox_id)
     ).all():
       try:
         content = json.loads(relation.content)
@@ -176,7 +174,7 @@ def _components(email_id: int) -> list[tuple[RelationModel, BlockModel, dict]]:
   with TestSession() as db:
     result = []
     for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_ == email_id)
+      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == email_id)
     ).all():
       try:
         content = json.loads(relation.content)
@@ -184,7 +182,7 @@ def _components(email_id: int) -> list[tuple[RelationModel, BlockModel, dict]]:
         continue
       if content.get("role") not in {"body", "attachment", "inline"}:
         continue
-      block = db.get(BlockModel, relation.to_)
+      block = db.get(BlockModel, relation.to_block_id)
       assert block is not None
       result.append((relation, block, content))
     return result
@@ -229,11 +227,11 @@ def _set_extension_exclusion(name: str) -> None:
     db.commit()
 
 
-def test_mail_collection_backfill_and_materialization(
-  async_runner, dovecot: DovecotHarness
+async def test_mail_collection_backfill_and_materialization(
+  dovecot: DovecotHarness,
 ) -> None:
   _reset_acceptance_database()
-  async_runner.run(_bootstrap_runtime_catalogs())
+  await _bootstrap_runtime_catalogs()
   dovecot.create_mailbox("Excluded")
 
   historical_uid = dovecot.append(
@@ -241,25 +239,23 @@ def test_mail_collection_backfill_and_materialization(
     CORPUS / "historical-parent.eml",
     internal_date=datetime.datetime(2026, 8, 1, 9, tzinfo=UTC),
   )
-  source = async_runner.run(
-    SourceManager.create(
-      MAIL_SOURCE_TYPE,
-      nickname="Real Dovecot acceptance",
-      config={
-        "protocol": "imap",
-        "parameters": {
-          "host": "127.0.0.1",
-          "port": dovecot.port,
-          "security": "plain",
-          "username": dovecot.username,
-          "password": dovecot.password,
-        },
-        "excluded_mailboxes": None,
-        "ordinary_mark_as_seen": True,
-        "backfill_mark_as_seen": False,
-        "synchronize_deletions": False,
+  source = await SourceManager.create(
+    MAIL_SOURCE_TYPE,
+    nickname="Real Dovecot acceptance",
+    config={
+      "protocol": "imap",
+      "parameters": {
+        "host": "127.0.0.1",
+        "port": dovecot.port,
+        "security": "plain",
+        "username": dovecot.username,
+        "password": dovecot.password,
       },
-    )
+      "excluded_mailboxes": None,
+      "ordinary_mark_as_seen": True,
+      "backfill_mark_as_seen": False,
+      "synchronize_deletions": False,
+    },
   )
   assert source.id is not None
   current_date = source.created_at + datetime.timedelta(seconds=5)
@@ -280,187 +276,186 @@ def test_mail_collection_backfill_and_materialization(
     internal_date=current_date,
   )
 
-  async def journeys() -> None:
-    first = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    assert first.status == JobStatus.FINISHED
-    assert first.state["diagnostics"] == []
-    assert first.state["counts"]["messages"] == 2
-    inbox = _mailbox("INBOX")
-    assert inbox is not None and inbox.id is not None
-    assert _mailbox("Excluded") is None
-    assert _email("safety-property-historical@inkcre.acceptance") is None
+  first = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  assert first.status == JobStatus.FINISHED
+  assert first.state["diagnostics"] == []
+  assert first.state["counts"]["messages"] == 2
+  inbox = _mailbox("INBOX")
+  assert inbox is not None and inbox.id is not None
+  assert _mailbox("Excluded") is None
+  assert _email("safety-property-historical@inkcre.acceptance") is None
 
-    reply = _email("deep-module-reply@inkcre.acceptance")
-    removal = _email("ownership-before-mechanism@inkcre.acceptance")
-    sparse_parent = _email("deep-module-parent@inkcre.acceptance")
-    assert reply is not None and reply.id is not None
-    assert removal is not None and removal.id is not None
-    assert sparse_parent is not None and sparse_parent.id is not None
-    assert CanonicalEmail.model_validate_json(sparse_parent.content).subject is None
-    assert _locator(inbox.id, reply_uid).to_ == reply.id  # type: ignore[union-attr]
-    assert _locator(inbox.id, removal_uid).to_ == removal.id  # type: ignore[union-attr]
-    assert "\\Seen" in dovecot.flags("INBOX", reply_uid)
-    assert {"\\Flagged", "\\Seen"} <= _flag_names(inbox.id, reply_uid)
+  reply = _email("deep-module-reply@inkcre.acceptance")
+  removal = _email("ownership-before-mechanism@inkcre.acceptance")
+  sparse_parent = _email("deep-module-parent@inkcre.acceptance")
+  assert reply is not None and reply.id is not None
+  assert removal is not None and removal.id is not None
+  assert sparse_parent is not None and sparse_parent.id is not None
+  assert CanonicalEmail.model_validate_json(sparse_parent.content).subject is None
+  assert _locator(inbox.id, reply_uid).to_block_id == reply.id  # type: ignore[union-attr]
+  assert _locator(inbox.id, removal_uid).to_block_id == removal.id  # type: ignore[union-attr]
+  assert "\\Seen" in dovecot.flags("INBOX", reply_uid)
+  assert {"\\Flagged", "\\Seen"} <= _flag_names(inbox.id, reply_uid)
 
-    components = _components(reply.id)
-    assert {value["role"] for _, _, value in components} == {
-      "body",
-      "inline",
-      "attachment",
+  components = _components(reply.id)
+  assert {value["role"] for _, _, value in components} == {
+    "body",
+    "inline",
+    "attachment",
+  }
+  mime_components = [item for item in components if item[1].resolver == MIME_PART_RESOLVER]
+  assert len(mime_components) == 2
+  with TestSession() as db:
+    participant_roles = {
+      json.loads(relation.content)["role"]
+      for relation in db.exec(
+        sqlmodel.select(RelationModel).where(RelationModel.from_block_id == reply.id)
+      ).all()
+      if (
+        (target := db.get(BlockModel, relation.to_block_id)) is not None
+        and target.resolver == EMAIL_ADDRESS_RESOLVER
+      )
     }
-    mime_components = [
-      item for item in components if item[1].resolver == MIME_PART_RESOLVER
-    ]
-    assert len(mime_components) == 2
-    with TestSession() as db:
-      participant_roles = {
-        json.loads(relation.content)["role"]
-        for relation in db.exec(
-          sqlmodel.select(RelationModel).where(RelationModel.from_ == reply.id)
-        ).all()
-        if (
-          (target := db.get(BlockModel, relation.to_)) is not None
-          and target.resolver == EMAIL_ADDRESS_RESOLVER
+  assert participant_roles == {"from", "to", "cc"}
+
+  before_repeat = _graph_counts()
+  repeated = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  assert repeated.status == JobStatus.FINISHED
+  assert repeated.state["diagnostics"] == []
+  assert _graph_counts() == before_repeat
+
+  parent_uid = dovecot.append(
+    "INBOX",
+    CORPUS / "missing-parent.eml",
+    internal_date=current_date + datetime.timedelta(seconds=2),
+  )
+  dovecot.replace_flags("INBOX", reply_uid, ("\\Answered",))
+  changed = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  assert changed.status == JobStatus.FINISHED
+  completed_parent = _email("deep-module-parent@inkcre.acceptance")
+  assert completed_parent is not None and completed_parent.id == sparse_parent.id
+  assert CanonicalEmail.model_validate_json(completed_parent.content).subject
+  assert _locator(inbox.id, parent_uid).to_block_id == completed_parent.id  # type: ignore[union-attr]
+  assert _flag_names(inbox.id, reply_uid) == {"\\Answered"}
+
+  solved = await ResolverManager.get(reply).get_solved_content(materialize_missing=False)
+  assert isinstance(solved, SolvedEmail)
+  assert len(solved.bodies) == 2
+  assert len(solved.mime_parts) == 2
+  assert all(
+    isinstance(part.solved_content, SolvedMimePart) and part.solved_content.content is None
+    for part in solved.mime_parts
+  )
+  with TestSession() as db:
+    assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
+
+  inline = next(block for _, block, value in components if value["role"] == "inline")
+  attachment = next(
+    block for _, block, value in components if value["role"] == "attachment"
+  )
+  lexical = await LexicalRetrievalManager.maintain(
+    LexicalMaintenanceOptions(max_records=500)
+  )
+  assert lexical.failed == 0
+  attachment_match = await LexicalRetrievalManager.retrieve_local(
+    "deep-module-field-note.pdf"
+  )
+  assert attachment_match.matches[0].block.id == attachment.id
+  with TestSession() as db:
+    assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
+    assert not db.exec(
+      sqlmodel.select(RelationModel).where(
+        RelationModel.from_block_id == attachment.id,
+        RelationModel.content == "content",
+      )
+    ).all()
+
+  inline_root = CanonicalMimePart.model_validate_json(inline.content)
+  assert inline_root.content_id == "architecture-map@inkcre.acceptance"
+  resolver = ResolverManager.get(inline)
+  assert isinstance(resolver, MailMimePartResolver)
+  stored = await resolver.materialize_content()
+  assert stored is not None
+
+  materialized = await resolver.get_solved_content(materialize_missing=False)
+  assert materialized.content is not None
+  assert materialized.content.block.id == stored.id
+  assert materialized.content.block.resolver == "core.image.v1"
+  assert materialized.content.block.storage == -4
+  with TestSession() as db:
+    blobs = db.exec(sqlmodel.select(StorageBlobModel)).all()
+    assert len(blobs) == 1 and blobs[0].data.startswith(b"\x89PNG")
+
+  configured = MailSourceConfig.model_validate(_source(source.id).config)
+  _set_source_config(
+    source.id,
+    configured.model_copy(
+      update={
+        "parameters": configured.parameters.model_copy(
+          update={"password": "remote-access-disabled"}
         )
       }
-    assert participant_roles == {"from", "to", "cc"}
+    ),
+  )
+  existing = await ResolverManager.get(inline).get_solved_content()
+  assert isinstance(existing, SolvedMimePart) and existing.content is not None
+  with pytest.raises(MailMaterializationUnavailable):
+    await ResolverManager.get(attachment).get_solved_content()
+  _set_source_config(source.id, configured)
 
-    before_repeat = _graph_counts()
-    repeated = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    assert repeated.status == JobStatus.FINISHED
-    assert repeated.state["diagnostics"] == []
-    assert _graph_counts() == before_repeat
+  checkpoint_before = MailSourceState.model_validate(_source(source.id).state)
+  backfill = await _run_job(
+    SOURCE_BACKFILL_JOB_TYPE,
+    source.id,
+    {"since": "2026-08-01", "before": "2026-08-02"},
+  )
+  assert backfill.status == JobStatus.FINISHED
+  assert backfill.state["diagnostics"] == []
+  historical = _email("safety-property-historical@inkcre.acceptance")
+  assert historical is not None
+  assert "\\Seen" not in dovecot.flags("INBOX", historical_uid)
+  assert MailSourceState.model_validate(_source(source.id).state) == checkpoint_before
 
-    parent_uid = dovecot.append(
-      "INBOX",
-      CORPUS / "missing-parent.eml",
-      internal_date=current_date + datetime.timedelta(seconds=2),
-    )
-    dovecot.replace_flags("INBOX", reply_uid, ("\\Answered",))
-    changed = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    assert changed.status == JobStatus.FINISHED
-    completed_parent = _email("deep-module-parent@inkcre.acceptance")
-    assert completed_parent is not None and completed_parent.id == sparse_parent.id
-    assert CanonicalEmail.model_validate_json(completed_parent.content).subject
-    assert _locator(inbox.id, parent_uid).to_ == completed_parent.id  # type: ignore[union-attr]
-    assert _flag_names(inbox.id, reply_uid) == {"\\Answered"}
+  graph_after_backfill = _graph_counts()
+  repeated_backfill = await _run_job(
+    SOURCE_BACKFILL_JOB_TYPE,
+    source.id,
+    {"since": "2026-08-01", "before": "2026-08-02"},
+  )
+  assert repeated_backfill.status == JobStatus.FINISHED
+  assert _graph_counts() == graph_after_backfill
+  empty = await _run_job(
+    SOURCE_BACKFILL_JOB_TYPE,
+    source.id,
+    {"since": "2026-08-02", "before": "2026-08-03"},
+  )
+  assert empty.status == JobStatus.FINISHED and empty.state["messages"] == 0
 
-    solved = await ResolverManager.get(reply).get_solved_content(materialize_missing=False)
-    assert isinstance(solved, SolvedEmail)
-    assert len(solved.bodies) == 2
-    assert len(solved.mime_parts) == 2
-    assert all(
-      isinstance(part.solved_content, SolvedMimePart)
-      and part.solved_content.content is None
-      for part in solved.mime_parts
-    )
-    with TestSession() as db:
-      assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
+  inherited = MailSourceConfig.model_validate(_source(source.id).config)
+  assert inherited.excluded_mailboxes is not None
+  assert inherited.excluded_mailboxes.names == ["Excluded"]
+  _set_extension_exclusion("Archive")
+  await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  unchanged = MailSourceConfig.model_validate(_source(source.id).config)
+  assert unchanged.excluded_mailboxes is not None
+  assert unchanged.excluded_mailboxes.names == ["Excluded"]
+  _set_source_config(source.id, unchanged.model_copy(update={"excluded_mailboxes": None}))
+  await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  rematerialized = MailSourceConfig.model_validate(_source(source.id).config)
+  assert rematerialized.excluded_mailboxes is not None
+  assert rematerialized.excluded_mailboxes.names == ["Archive"]
 
-    inline = next(block for _, block, value in components if value["role"] == "inline")
-    attachment = next(
-      block for _, block, value in components if value["role"] == "attachment"
-    )
-    lexical = await LexicalRetrievalManager.maintain(
-      LexicalMaintenanceOptions(max_records=500)
-    )
-    assert lexical.failed == 0
-    attachment_match = await LexicalRetrievalManager.retrieve_local(
-      "deep-module-field-note.pdf"
-    )
-    assert attachment_match.matches[0].block.id == attachment.id
-    with TestSession() as db:
-      assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
-      assert not db.exec(
-        sqlmodel.select(RelationModel).where(
-          RelationModel.from_ == attachment.id,
-          RelationModel.content == "content",
-        )
-      ).all()
+  dovecot.expunge("INBOX", removal_uid)
+  ignored_removal = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  assert ignored_removal.status == JobStatus.FINISHED
+  assert _locator(inbox.id, removal_uid) is not None
 
-    inline_root = CanonicalMimePart.model_validate_json(inline.content)
-    assert inline_root.content_id == "architecture-map@inkcre.acceptance"
-    materialized = await ResolverManager.get(inline).get_solved_content()
-    assert isinstance(materialized, SolvedMimePart)
-    assert materialized.content is not None
-    assert materialized.content.block.resolver == "core.image.v1"
-    assert materialized.content.block.storage == -4
-    with TestSession() as db:
-      blobs = db.exec(sqlmodel.select(StorageBlobModel)).all()
-      assert len(blobs) == 1 and blobs[0].data.startswith(b"\x89PNG")
-
-    configured = MailSourceConfig.model_validate(_source(source.id).config)
-    _set_source_config(
-      source.id,
-      configured.model_copy(
-        update={
-          "parameters": configured.parameters.model_copy(
-            update={"password": "remote-access-disabled"}
-          )
-        }
-      ),
-    )
-    existing = await ResolverManager.get(inline).get_solved_content()
-    assert isinstance(existing, SolvedMimePart) and existing.content is not None
-    with pytest.raises(MailMaterializationUnavailable):
-      await ResolverManager.get(attachment).get_solved_content()
-    _set_source_config(source.id, configured)
-
-    checkpoint_before = MailSourceState.model_validate(_source(source.id).state)
-    backfill = await _run_job(
-      SOURCE_BACKFILL_JOB_TYPE,
-      source.id,
-      {"since": "2026-08-01", "before": "2026-08-02"},
-    )
-    assert backfill.status == JobStatus.FINISHED
-    assert backfill.state["diagnostics"] == []
-    historical = _email("safety-property-historical@inkcre.acceptance")
-    assert historical is not None
-    assert "\\Seen" not in dovecot.flags("INBOX", historical_uid)
-    assert MailSourceState.model_validate(_source(source.id).state) == checkpoint_before
-
-    graph_after_backfill = _graph_counts()
-    repeated_backfill = await _run_job(
-      SOURCE_BACKFILL_JOB_TYPE,
-      source.id,
-      {"since": "2026-08-01", "before": "2026-08-02"},
-    )
-    assert repeated_backfill.status == JobStatus.FINISHED
-    assert _graph_counts() == graph_after_backfill
-    empty = await _run_job(
-      SOURCE_BACKFILL_JOB_TYPE,
-      source.id,
-      {"since": "2026-08-02", "before": "2026-08-03"},
-    )
-    assert empty.status == JobStatus.FINISHED and empty.state["messages"] == 0
-
-    inherited = MailSourceConfig.model_validate(_source(source.id).config)
-    assert inherited.excluded_mailboxes is not None
-    assert inherited.excluded_mailboxes.names == ["Excluded"]
-    _set_extension_exclusion("Archive")
-    await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    unchanged = MailSourceConfig.model_validate(_source(source.id).config)
-    assert unchanged.excluded_mailboxes is not None
-    assert unchanged.excluded_mailboxes.names == ["Excluded"]
-    _set_source_config(source.id, unchanged.model_copy(update={"excluded_mailboxes": None}))
-    await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    rematerialized = MailSourceConfig.model_validate(_source(source.id).config)
-    assert rematerialized.excluded_mailboxes is not None
-    assert rematerialized.excluded_mailboxes.names == ["Archive"]
-
-    dovecot.expunge("INBOX", removal_uid)
-    ignored_removal = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    assert ignored_removal.status == JobStatus.FINISHED
-    assert _locator(inbox.id, removal_uid) is not None
-
-    synchronized = rematerialized.model_copy(update={"synchronize_deletions": True})
-    _set_source_config(source.id, synchronized)
-    dovecot.expunge("INBOX", parent_uid)
-    applied_removal = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-    assert applied_removal.status == JobStatus.FINISHED
-    assert _locator(inbox.id, parent_uid) is None
-    assert _locator(inbox.id, removal_uid) is not None
-    assert _email("deep-module-parent@inkcre.acceptance") is not None
-    assert _email("ownership-before-mechanism@inkcre.acceptance") is not None
-
-  async_runner.run(journeys())
+  synchronized = rematerialized.model_copy(update={"synchronize_deletions": True})
+  _set_source_config(source.id, synchronized)
+  dovecot.expunge("INBOX", parent_uid)
+  applied_removal = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  assert applied_removal.status == JobStatus.FINISHED
+  assert _locator(inbox.id, parent_uid) is None
+  assert _locator(inbox.id, removal_uid) is not None
+  assert _email("deep-module-parent@inkcre.acceptance") is not None
+  assert _email("ownership-before-mechanism@inkcre.acceptance") is not None

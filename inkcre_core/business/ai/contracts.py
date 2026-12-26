@@ -20,7 +20,7 @@ from inkcre_core.schemas.info_base.main import Vector
 
 @dataclass(frozen=True)
 class AIExecutionRequirement:
-  """Static capability shape used for peer-local execution eligibility."""
+  """Capabilities needed by an operation, independent of the selected model."""
 
   capability: AICapabilityType
   input_modalities: frozenset[str]
@@ -73,7 +73,7 @@ class AIOutputContractError(RuntimeError):
   """A provider response violated the canonical capability result contract."""
 
 
-class AIDialectAdapter(abc.ABC):
+class AIDialectAdapter[Config: pydantic.BaseModel](abc.ABC):
   """Graph-blind provider config/client construction and wire translation."""
 
   supported_features: dict[AICapabilityType, frozenset[str]] = {}
@@ -82,7 +82,7 @@ class AIDialectAdapter(abc.ABC):
   @abc.abstractmethod
   async def embed(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
@@ -91,7 +91,7 @@ class AIDialectAdapter(abc.ABC):
   @abc.abstractmethod
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -100,7 +100,7 @@ class AIDialectAdapter(abc.ABC):
 
   async def transcribe(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     audio: AudioContentPart,
     *,
@@ -111,7 +111,7 @@ class AIDialectAdapter(abc.ABC):
 
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     image: ImageContentPart,
     *,

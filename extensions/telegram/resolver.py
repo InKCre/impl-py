@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import mimetypes
-from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 
 import telegram
 
 from app.business.info_base.services import BlockService
-from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
+from app.business.info_base.resolver import (
+  JSONResolver,
+  Resolver,
+  ResolverManager,
+  TextProjectionContext,
+)
 from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.resolver.label import format_label
 from app.business.source.config import resolve_writable_storage_async
@@ -44,20 +47,10 @@ def _id(block: BlockModel) -> int:
 
 
 class TelegramMessageResolver(
-  Resolver[TelegramMessage, str],
+  JSONResolver[TelegramMessage],
   rso_type=MESSAGE_RESOLVER,
 ):
   """Resolve a Telegram media message or a published 0.1.0 message."""
-
-  def __post_init__(self, raw_content):
-    if raw_content is not None:
-      self.set_solved_content(TelegramMessage.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
-  ) -> TelegramMessage:
-    del materialize_missing
-    return TelegramMessage.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   @classmethod
   def create_block(cls, content: TelegramMessage, storage: int | None = None) -> BlockForm:
@@ -131,7 +124,7 @@ class TelegramAttachmentResolver(
       include_in=False, include_out=True, refresh=refresh
     )
     content_ids = [
-      relation.to_ for relation in relations if relation.content == CONTENT_RELATION
+      relation.to_block_id for relation in relations if relation.content == CONTENT_RELATION
     ]
     if len(content_ids) > 1:
       raise RuntimeError(
@@ -187,7 +180,7 @@ async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceMode
   sources = [
     source
     for relation in relations
-    if (source := await uow.sources.get_by_block(relation.from_)) is not None
+    if (source := await uow.sources.get_by_block(relation.from_block_id)) is not None
   ]
   if len(sources) != 1:
     raise TelegramMaterializationUnavailable(
@@ -206,7 +199,7 @@ async def _get_materialized_content(
     raise RuntimeError("Telegram media has multiple content children")
   if not relations:
     return None
-  content = await uow.graph.blocks.get(relations[0].to_)
+  content = await uow.graph.blocks.get(relations[0].to_block_id)
   if content is None:
     raise RuntimeError("Telegram media content child is missing")
   return content
@@ -282,12 +275,7 @@ async def _materialize_content(
       raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
     storage = await resolve_writable_storage_async(live_source, uow)
 
-  write = (
-    storage.prepare_write(body)
-    if hasattr(storage, "prepare_write")
-    else nullcontext(partial(storage.create_content, body))
-  )
-  async with write as write_pointer, source_uow() as uow:
+  async with storage.prepare_write(body) as write_pointer, source_uow() as uow:
     root = await uow.graph.blocks.get(block_id, lock=True)
     if root is None or root.resolver != root_resolver:
       raise TelegramMaterializationUnavailable("Telegram media block no longer exists")

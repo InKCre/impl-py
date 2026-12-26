@@ -28,7 +28,6 @@ class MediaCollection(
   JobHandler[MediaCollectionParameters],
   job_type="extensions.twitter.collect_media.v1",
   description="Save captured X media to the selected writable Storage",
-  parameters_model=MediaCollectionParameters,
   default_timeout_seconds=1800,
 ):
   @classmethod

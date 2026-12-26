@@ -12,8 +12,8 @@ from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 _ID = col(RelationModel.id)
-_FROM = col(RelationModel.from_)
-_TO = col(RelationModel.to_)
+_FROM = col(RelationModel.from_block_id)
+_TO = col(RelationModel.to_block_id)
 _CONTENT = col(RelationModel.content)
 _CONTENTS = sa.bindparam("contents", expanding=True)
 _EDGE_LIMIT = sa.bindparam("edge_limit", type_=sa.BigInteger)
@@ -86,7 +86,7 @@ def incident_edges_query(direction: GraphDirection, *, filtered: bool, excluding
     edges = edges.where(_CONTENT.not_in(disabled))
   incident = edges.order_by(_ID).limit(_EDGE_LIMIT).lateral("incident")
   return (
-    sa.select(block, incident.c.id, incident.c.from_, incident.c.to_, incident.c.content)
+    sa.select(block, incident)
     .select_from(_FRONTIER.join(incident, sa.true()))
     .order_by(_FRONTIER.c.position, incident.c.id)
     .limit(_EDGE_LIMIT)

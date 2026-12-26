@@ -1,15 +1,12 @@
 """Opt-in selection for newly archived members of a collection."""
 
-import logging
 from typing import Annotated
 from urllib.parse import urlsplit
 
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.resolver.references import MaterialReference
 from inkcre_core.business.job import JobManager
 from inkcre_core.database_contract.jobs import (
@@ -20,7 +17,7 @@ from inkcre_core.persistence.source.uow import SourceUnitOfWork
 
 CONFIG_KEY = "core.organization.reference-expansion"
 CONFIG_SCHEMA = CONFIG_KEY + ".v1"
-LOGGER = logging.getLogger(__name__)
+LOGGER = DiagnosticLogger(__name__)
 
 Hostname = Annotated[
   str,
@@ -54,12 +51,12 @@ class ReferencePolicy(pydantic.BaseModel):
   collections: dict[pydantic.PositiveInt, CollectionRule]
 
 
-DeploymentConfigManager.register_schema(CONFIG_SCHEMA, ReferencePolicy, keys=(CONFIG_KEY,))
+_CONFIG = DeploymentConfig(CONFIG_KEY, CONFIG_SCHEMA, ReferencePolicy, ignore_mismatch=True)
 
 
 async def collection_rule(collection: int) -> CollectionRule | None:
-  config = await DeploymentConfigService.get(CONFIG_KEY)
-  return config.collections.get(collection) if isinstance(config, ReferencePolicy) else None
+  config = await _CONFIG.get()
+  return config.collections.get(collection) if config is not None else None
 
 
 async def admit_archived_member(
@@ -68,12 +65,11 @@ async def admit_archived_member(
   """Queue a configured collection's new member alongside its archive commit."""
   try:
     async with uow.savepoint():
-      record = await uow.configuration.get(CONFIG_KEY)
-      if (
-        record is None
-        or record.schema_id != CONFIG_SCHEMA
-        or collection not in ReferencePolicy.model_validate(record.value).collections
-      ):
+      record = await uow.configuration.get(_CONFIG.key)
+      if record is not None and record.schema_id != _CONFIG.schema_id:
+        return
+      policy = _CONFIG.restore(record)
+      if policy is None or collection not in policy.collections:
         return
       admission = uow.graph.job_admission
       assert admission is not None

@@ -10,12 +10,13 @@ SEMANTIC_MAINTAIN_JOB_TYPE = contracts.SEMANTIC_MAINTAIN.id
 SEMANTIC_REBUILD_JOB_TYPE = contracts.SEMANTIC_REBUILD.id
 
 
-class SemanticMaintainJobHandler(
-  JobHandler[EmbeddingMaintenanceJobParameters], job_type=contracts.SEMANTIC_MAINTAIN
-):
-  @classmethod
-  async def can_handle(cls, parameters: EmbeddingMaintenanceJobParameters) -> bool:
-    return await SemanticRetrievalManager.can_maintain(parameters.profile)
+async def _can_maintain(parameters: EmbeddingMaintenanceJobParameters) -> bool:
+  return await SemanticRetrievalManager.can_maintain(parameters.profile)
+
+
+class SemanticMaintainJobHandler(JobHandler[EmbeddingMaintenanceJobParameters]):
+  definition = contracts.SEMANTIC_MAINTAIN
+  can_handle = staticmethod(_can_maintain)
 
   @classmethod
   async def handle(
@@ -25,12 +26,9 @@ class SemanticMaintainJobHandler(
     job.state = report.model_dump(mode="json")
 
 
-class SemanticRebuildJobHandler(
-  JobHandler[EmbeddingMaintenanceJobParameters], job_type=contracts.SEMANTIC_REBUILD
-):
-  @classmethod
-  async def can_handle(cls, parameters: EmbeddingMaintenanceJobParameters) -> bool:
-    return await SemanticRetrievalManager.can_maintain(parameters.profile)
+class SemanticRebuildJobHandler(JobHandler[EmbeddingMaintenanceJobParameters]):
+  definition = contracts.SEMANTIC_REBUILD
+  can_handle = staticmethod(_can_maintain)
 
   @classmethod
   async def handle(

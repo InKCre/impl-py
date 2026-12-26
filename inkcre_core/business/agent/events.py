@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 import datetime
 import typing
 
@@ -155,4 +155,4 @@ AgentEvent: typing.TypeAlias = typing.Annotated[
   pydantic.Field(discriminator="type"),
 ]
 
-AgentEventListener: typing.TypeAlias = Callable[[AgentEvent], object | Awaitable[object]]
+AgentEventListener: typing.TypeAlias = Callable[[AgentEvent], None]

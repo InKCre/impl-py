@@ -10,6 +10,7 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
   DEFAULT_MAX_EXPLORED_RELATIONS,
   GraphDirection,
 )
+from inkcre_core.schemas.patch import MISSING, Omittable
 
 
 class EntityReference(pydantic.BaseModel):
@@ -26,16 +27,16 @@ class EntitiesGetForm(pydantic.BaseModel):
 
 class BlockUpdateForm(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
-  content: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  resolver: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  storage: int | None = None
+  content: Omittable[str] = MISSING
+  resolver: Omittable[str] = MISSING
+  storage: Omittable[int | None] = MISSING
 
 
 class RelationUpdateForm(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
-  from_block_id: int = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  to_block_id: int = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  content: str = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
+  from_block_id: Omittable[int] = MISSING
+  to_block_id: Omittable[int] = MISSING
+  content: Omittable[str] = MISSING
 
 
 class GraphPathForm(pydantic.BaseModel):

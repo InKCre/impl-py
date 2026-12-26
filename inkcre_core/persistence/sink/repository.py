@@ -38,7 +38,8 @@ class SinkRepository(Repository):
     return await self._one_or_none(statement, lock=lock)
 
   async def save(self, sink: SinkModel) -> None:
-    await self._save_and_refresh(sink)
+    self._session.add(sink)
+    await self._session.flush()
 
   async def delete(self, sink: SinkModel) -> None:
     await self._session.delete(sink)

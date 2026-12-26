@@ -163,6 +163,7 @@ class CanonicalMimePart(pydantic.BaseModel):
 
 
 ParticipantRole = typing.Literal["from", "sender", "reply_to", "to", "cc", "bcc"]
+PARTICIPANT_ROLES: tuple[ParticipantRole, ...] = typing.get_args(ParticipantRole)
 
 
 class ParticipantFact(pydantic.BaseModel):

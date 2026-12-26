@@ -66,6 +66,7 @@ class DraftGraphInput(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid")
 
+  _resolver_input: pydantic.BaseModel = pydantic.PrivateAttr()
   resolver_type: str
   input: dict[str, JSONValue] = pydantic.Field(
     description="Arguments matching the selected Resolver's input_schema."

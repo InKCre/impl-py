@@ -58,7 +58,7 @@ async def pending_items(graph: Graph, book: int, *, offset: int, limit: int) -> 
     )
   reversal_ids = [doc["id"] for doc in docs if doc["kind"] == "reversal"]
   reversed_ids = {
-    link.to_
+    link.to_block_id
     for batch in batches(reversal_ids)
     for link in await graph.outgoing(batch, "reverses")
   }
@@ -206,7 +206,7 @@ async def revoke(graph: Graph, book: int, identity: int, body: Action) -> dict:
   if data["revoked"] is not None:
     fail("settlement", "settlement already revoked", 409)
   sources = await graph.outgoing((identity,), "settlement_source")
-  links = await graph.outgoing((sources[0].to_,), f"settles:{identity}")
+  links = await graph.outgoing((sources[0].to_block_id,), f"settles:{identity}")
   await graph.uow.relations.delete_many({row_id(link) for link in links})
   return await graph.write(
     row,

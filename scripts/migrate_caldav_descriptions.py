@@ -24,8 +24,8 @@ async def migrate(session: AsyncSession, *, apply: bool) -> dict[str, int]:
 
   root_ids = tuple(
     await session.scalars(
-      select(col(RelationModel.from_))
-      .join(BlockModel, col(BlockModel.id) == col(RelationModel.from_))
+      select(col(RelationModel.from_block_id))
+      .join(BlockModel, col(BlockModel.id) == col(RelationModel.from_block_id))
       .where(
         col(BlockModel.resolver) == CALENDAR,
         col(RelationModel.content).startswith(PROPERTY_PREFIX, autoescape=True),
@@ -46,9 +46,9 @@ async def migrate(session: AsyncSession, *, apply: bool) -> dict[str, int]:
       continue
     if link.representation != "text" or edge.id is None:
       raise ValueError("Invalid legacy calendar description relation")
-    properties[edge.from_].append((link, edge.id, edge.to_))
+    properties[edge.from_block_id].append((link, edge.id, edge.to_block_id))
     description_edges.append(edge.id)
-    target_uses[edge.to_] += 1
+    target_uses[edge.to_block_id] += 1
 
   targets = {}
   for target in await blocks.get_many(tuple(target_uses), lock=True):
@@ -65,8 +65,8 @@ async def migrate(session: AsyncSession, *, apply: bool) -> dict[str, int]:
           ~select(col(RelationModel.id))
           .where(
             sqlalchemy.or_(
-              col(RelationModel.from_) == col(BlockModel.id),
-              col(RelationModel.to_) == col(BlockModel.id),
+              col(RelationModel.from_block_id) == col(BlockModel.id),
+              col(RelationModel.to_block_id) == col(BlockModel.id),
             ),
             col(RelationModel.id).not_in(description_edges),
           )

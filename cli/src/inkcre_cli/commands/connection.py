@@ -23,7 +23,7 @@ def list_connections(inv: Invocation):
         {
             "default": data.default,
             "connections": {
-                name: {"base_url": str(value.base_url)} for name, value in data.connections.items()
+                name: {"base_url": store.address(value)} for name, value in data.connections.items()
             },
         }
     )
@@ -50,7 +50,7 @@ def set_connection(inv: Invocation, name, schema, input_file, input_json):
         return inv.show(store.Connection.model_json_schema())
     value = store.Connection.model_validate(load_input(input_file, input_json))
     data = store.load(inv.local_file)
-    data.connections[name] = value
+    data.connections[name] = value.model_dump(mode="json")
     if data.default is None:
         data.default = name
     store.save(inv.local_file, data)
@@ -77,8 +77,7 @@ def use(inv: Invocation, name):
 def delete(inv: Invocation, name):
     """删除本机连接；不操作远端部署。"""
     data = store.load(inv.local_file)
-    store.select(data, name)
-    del data.connections[name]
+    del data.connections[store.require_name(data, name)]
     if data.default == name:
         data.default = None
     store.save(inv.local_file, data)

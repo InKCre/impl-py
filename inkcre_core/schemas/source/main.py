@@ -77,23 +77,23 @@ class SourceTypesModel(sqlmodel.SQLModel, table=True):
     """
   description: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text))
   """Description of this source type."""
-  config_schema: dict = sqlmodel.Field(
+  config_schema: dict[str, object] = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.JSONB,
       server_default=sqlalchemy.text("'{}'::jsonb"),
       nullable=False,
     ),
-    default=dict,
+    default_factory=dict,
   )
-  collect_config_schema: dict = sqlmodel.Field(
+  collect_config_schema: dict[str, object] = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.JSONB,
       server_default=sqlalchemy.text("'{}'::jsonb"),
       nullable=False,
     ),
-    default=dict,
+    default_factory=dict,
   )
-  backfill_config_schema: dict | None = sqlmodel.Field(
+  backfill_config_schema: dict[str, object] | None = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.JSONB,
       nullable=True,
@@ -130,7 +130,7 @@ class SourceModel(sqlmodel.SQLModel, table=True):
       server_default=sqlalchemy.text("'{}'::jsonb"),
       nullable=False,
     ),
-    default=dict,
+    default_factory=dict,
   )
   storage: Opt[StorageID] = sqlmodel.Field(
     default=None,

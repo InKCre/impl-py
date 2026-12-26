@@ -132,8 +132,8 @@ class LexicalRepository(Repository):
         sqlalchemy.case(*preferences).label("priority"),
       )
       .select_from(hit)
-      .join(RelationModel, col(RelationModel.to_) == hit.c.id)
-      .join(owner, col(owner.id) == col(RelationModel.from_))
+      .join(RelationModel, col(RelationModel.to_block_id) == hit.c.id)
+      .join(owner, col(owner.id) == col(RelationModel.from_block_id))
       .subquery()
     )
     unique = (

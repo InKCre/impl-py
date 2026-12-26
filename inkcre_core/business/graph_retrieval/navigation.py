@@ -63,7 +63,7 @@ class _Frontier:
           chunk, endpoint=endpoint, contents=contents, limit=max_explored_blocks + 1
         )
         for relation in relations:
-          current, neighbor = relation.from_, relation.to_
+          current, neighbor = relation.from_block_id, relation.to_block_id
           if endpoint == "to":
             current, neighbor = neighbor, current
           if neighbor in self.depth or relation.id is None:
@@ -115,37 +115,30 @@ class GraphNavigationRetrievalManager:
     if not 1 <= limit <= MAX_NEIGHBORHOOD_LIMIT:
       raise ValueError(f"limit must be between 1 and {MAX_NEIGHBORHOOD_LIMIT}")
     async with graph_uow() as uow:
-      focal = await uow.blocks.get(focal_block)
-      if focal is None:
-        return None
-
-      by_id: dict[RelationID, RelationModel] = {}
-      for endpoint in _ENDPOINTS[direction]:
-        rows = await uow.relations.get_endpoint_page(
-          (focal_block,),
-          endpoint=endpoint,
-          contents=contents,
-          cursor=cursor,
-          limit=limit + 1,
-        )
-        by_id.update((row.id, row) for row in rows if row.id is not None)
-      ids = sorted(by_id, reverse=True)
-      page = [by_id[key] for key in ids[:limit]]
+      rows = await uow.relations.get_endpoint_page(
+        (focal_block,),
+        endpoint="both" if direction == "both" else _ENDPOINTS[direction][0],
+        contents=contents,
+        cursor=cursor,
+        limit=limit + 1,
+      )
+      page = rows[:limit]
       endpoint_ids = {focal_block}
       for relation in page:
-        endpoint_ids.update((relation.from_, relation.to_))
+        endpoint_ids.update((relation.from_block_id, relation.to_block_id))
       blocks = await uow.blocks.get_many(endpoint_ids)
       existing_ids = {block.id for block in blocks}
+      if focal_block not in existing_ids:
+        return None
       closed_relations = tuple(
         relation
         for relation in page
-        if relation.from_ in existing_ids and relation.to_ in existing_ids
+        if relation.from_block_id in existing_ids and relation.to_block_id in existing_ids
       )
-      next_cursor = ids[limit - 1] if len(ids) > limit else None
       return BlockNeighborhood(
         focal_block=focal_block,
         graph=GraphModel(blocks=blocks, relations=closed_relations),
-        next_cursor=next_cursor,
+        next_cursor=page[-1].id if len(rows) > limit else None,
       )
 
   @classmethod
@@ -157,8 +150,8 @@ class GraphNavigationRetrievalManager:
       relation = await uow.relations.get_by_id(focal_relation)
       if relation is None:
         return None
-      blocks = await uow.blocks.get_many((relation.from_, relation.to_))
-      if {block.id for block in blocks} != {relation.from_, relation.to_}:
+      blocks = await uow.blocks.get_many((relation.from_block_id, relation.to_block_id))
+      if {block.id for block in blocks} != {relation.from_block_id, relation.to_block_id}:
         return None
       return RelationNeighborhood(
         focal_relation=focal_relation,
@@ -184,12 +177,10 @@ class GraphNavigationRetrievalManager:
     if len(seeds) > max_explored_blocks:
       raise ValueError("seed blocks exceed max_explored_blocks")
     async with graph_uow(repeatable_read=True) as uow:
-      existing_blocks = await uow.blocks.get_many(seeds)
-      existing_seed_ids = {block.id for block in existing_blocks if block.id is not None}
-      missing = tuple(seed for seed in seeds if seed not in existing_seed_ids)
-      assigned_seeds: set[BlockID] = set()
+      pending = await uow.blocks.existing_ids(seeds)
+      missing = tuple(seed for seed in seeds if seed not in pending)
       traversal = ComponentTraversal(
-        explored_blocks=set(existing_seed_ids),
+        explored_blocks=pending.copy(),
         max_explored_blocks=max_explored_blocks,
         remaining_relations=max_explored_relations,
       )
@@ -197,13 +188,13 @@ class GraphNavigationRetrievalManager:
       components: list[ConnectedSeedComponent] = []
 
       for seed in seeds:
-        if seed not in existing_seed_ids or seed in assigned_seeds:
+        if seed not in pending:
           continue
 
         members, tree = await traversal.walk(seed, uow, contents=relation_contents)
         proof_relations.extend(tree)
+        pending.difference_update(members)
         component_seeds = tuple(seed_id for seed_id in seeds if seed_id in members)
-        assigned_seeds.update(component_seeds)
         components.append(
           ConnectedSeedComponent(
             seed_block_ids=component_seeds,
@@ -240,16 +231,18 @@ class GraphNavigationRetrievalManager:
         f"max_explored_blocks must be between 1 and {MAX_MAX_EXPLORED_BLOCKS}"
       )
     async with graph_uow(repeatable_read=True) as uow:
-      endpoints = await uow.blocks.get_many((from_block, to_block))
-      if {block.id for block in endpoints} != {from_block, to_block}:
-        return PathNotFound()
       if from_block == to_block:
+        endpoints = await uow.blocks.get_many((from_block,))
+        if not endpoints:
+          return PathNotFound()
         return PathFound(
           graph=GraphModel(blocks=endpoints, relations=()),
           block_path=(from_block,),
           relation_path=(),
         )
 
+      if len(await uow.blocks.existing_ids((from_block, to_block))) != 2:
+        return PathNotFound()
       if max_explored_blocks < 2:
         return PathLimitReached()
       forward = _Frontier(from_block, direction)
