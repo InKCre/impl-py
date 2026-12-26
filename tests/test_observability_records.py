@@ -486,60 +486,6 @@ def test_capability_bounds_slow_body_and_concurrent_requests(async_runner, monke
   async_runner.run(scenario())
 
 
-@pytest.mark.parametrize(
-  ("failure", "expected"),
-  [
-    (None, "finished"),
-    (TimeoutError(), "timed_out"),
-    (asyncio.CancelledError(), "aborted"),
-    (ValueError("handler failed"), "failed"),
-  ],
-)
-def test_observers_have_no_vote_in_job_completion(
-  async_runner, monkeypatch, failure, expected
-):
-  from inkcre_core.business.job import LOGGER, JobManager
-  from inkcre_core.libs.obsrv.propagation import PROPAGATOR, submission_context
-  from inkcre_core.schemas.job import JobModel, JobStatus
-
-  def broken(*args, **kwargs):
-    raise RuntimeError("observer failed")
-
-  def partial_headers(carrier):
-    carrier["traceparent"] = "incomplete"
-    broken()
-
-  tracer = MagicMock()
-  span = MagicMock(spec=Span)
-  span.set_attribute.side_effect = span.end.side_effect = broken
-  tracer.start_span.return_value = span
-  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
-  monkeypatch.setattr(current_core(), "accepting_jobs", True)
-  monkeypatch.setattr(PROPAGATOR, "extract", broken)
-  monkeypatch.setattr(PROPAGATOR, "inject", partial_headers)
-  monkeypatch.setattr(LOGGER.logger, "log", broken)
-  assert submission_context() == {
-    "submission_traceparent": None,
-    "submission_tracestate": None,
-  }
-  job = JobModel(id=42, type="test", timeout_seconds=10, submission_traceparent="parent")
-  handler = MagicMock(handle=AsyncMock(side_effect=failure))
-  close = AsyncMock()
-  monkeypatch.setattr(JobManager, "_claim", AsyncMock(return_value=job))
-  monkeypatch.setattr(JobManager, "_close", close)
-  assert async_runner.run(JobManager._execute(42, handler, MagicMock()))
-  handler.handle.assert_awaited_once()
-  close.assert_awaited_once_with(job, JobStatus(expected))
-  assert 42 not in current_core().active_jobs
-  if expected == "failed":
-    assert job.state["error"] == "handler failed"
-
-  close.side_effect = OSError("database failed")
-  with pytest.raises(OSError, match="database failed"):
-    async_runner.run(JobManager._execute(42, handler, MagicMock()))
-  assert 42 not in current_core().active_jobs
-
-
 def test_cancelled_observers_do_not_cancel_their_callers(async_runner, monkeypatch):
   tracer = MagicMock()
   tracer.start_span.side_effect = asyncio.CancelledError

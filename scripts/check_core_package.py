@@ -34,8 +34,10 @@ async def main():
   core = Core('postgresql+psycopg://unused:x@127.0.0.1:1/unused')
   with core.bind():
     assert PeerManager.get_current_peer_ref() == core.options.peer_id
-    assert not core.accepting_jobs
-    assert not core.pending_jobs
+    assert not await JobManager.run(1)
+    JobManager.start()
+    await JobManager.shutdown()
+    assert not await JobManager.run(1)
   await core.aclose()
 
 asyncio.run(main())

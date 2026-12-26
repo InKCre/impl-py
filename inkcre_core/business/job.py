@@ -28,18 +28,6 @@ class UnknownJobTypeError(ValueError):
   """A submitted exact Job type is absent from the deployment catalog."""
 
 
-@dataclasses.dataclass
-class _Execution:
-  task: asyncio.Task
-  phase: typing.Literal["claiming", "running", "cancelling", "closing"] = "claiming"
-
-  def cancel(self) -> None:
-    # Interrupt the handler only. Claim and terminal writes must finish atomically.
-    if self.phase == "running" and not self.task.cancelling():
-      self.phase = "cancelling"
-      self.task.cancel()
-
-
 def _failure_message(error: Exception) -> str:
   try:
     return str(error)
@@ -175,9 +163,9 @@ class JobManager:
   async def normalize_parameters(
     cls,
     job_type: JobTypeID,
-    parameters: dict[str, typing.Any],
+    parameters: dict[str, object],
     uow: JobUnitOfWork,
-  ) -> dict[str, typing.Any]:
+  ) -> dict[str, object]:
     normalized, _ = await cls._prepare_parameters(job_type, parameters, uow)
     return normalized
 
@@ -201,7 +189,7 @@ class JobManager:
   async def create(
     cls,
     job_type: JobTypeID,
-    parameters: dict[str, typing.Any],
+    parameters: dict[str, object],
     timeout_seconds: int | None = None,
   ) -> JobModel:
     """Validate and persist one independent pending Job."""
@@ -214,7 +202,7 @@ class JobManager:
   async def create_in_uow(
     cls,
     job_type: JobTypeID,
-    parameters: dict[str, typing.Any],
+    parameters: dict[str, object],
     timeout_seconds: int | None = None,
     *,
     uow: JobUnitOfWork,
@@ -290,15 +278,13 @@ class JobManager:
   @classmethod
   async def check_abort_requests(cls) -> None:
     """Read this Peer's active abort requests in one batch."""
-    if not current_core().active_jobs:
+    active = current_core().active_jobs
+    if not active:
       return
     async with job_uow() as uow:
-      ids = await uow.jobs.abort_requests(tuple(current_core().active_jobs))
+      ids = await uow.jobs.abort_requests(tuple(active))
     for job_id in ids:
-      if job_id is None:
-        continue
-      execution = current_core().active_jobs.get(job_id)
-      if execution is not None:
+      if job_id is not None and (execution := active.get(job_id)):
         execution.cancel()
 
   @classmethod
@@ -310,107 +296,143 @@ class JobManager:
     """Stop admission and drain handlers before their Extension resources close."""
     core = current_core()
     core.accepting_jobs = False
-    scheduled = tuple(core.pending_jobs.values())
-    for task in scheduled:
-      if not task.cancelling():
-        task.cancel()
     executions = tuple(core.active_jobs.values())
     for execution in executions:
       execution.cancel()
-    await asyncio.gather(
-      *scheduled, *(item.task for item in executions), return_exceptions=True
-    )
-    core.pending_jobs.clear()
+    await asyncio.gather(*(item.task for item in executions), return_exceptions=True)
 
   @classmethod
-  async def _claim(cls, job_id: JobID) -> JobModel | None:
-    if not current_core().accepting_jobs:
+  def _start(cls, job: JobModel) -> asyncio.Task[bool] | None:
+    core = current_core()
+    job_id = job.id
+    if not core.accepting_jobs or job_id is None or job_id in core.active_jobs:
       return None
-    async with job_uow() as uow:
-      return await uow.jobs.claim(job_id)
-
-  @classmethod
-  async def _close(cls, job: JobModel, status: JobStatus) -> bool:
-    if not status.terminal:
-      raise ValueError("Job may close only to a terminal status")
-    async with asyncio.timeout(10):
-      async with job_uow() as uow:
-        closed = await uow.jobs.close(job, status)
-    if closed:
-      emit_event(
-        "job.closed", {"inkcre.job.id": job.id or 0, "inkcre.job.status": status.value}
-      )
-    return closed
+    handler = cls._handlers.get(job.type)
+    if handler is None:
+      return None
+    execution = _Execution(job_id, handler, job.parameters)
+    core.active_jobs[job_id] = execution
+    execution.task.add_done_callback(lambda _: core.active_jobs.pop(job_id))
+    return execution.task
 
   @classmethod
   async def run(cls, job_id: JobID) -> bool:
-    """Check local eligibility, atomically claim, then execute one Job."""
-    if not current_core().accepting_jobs:
+    """Await just this Job. Shutdown must never cancel or drain the caller's task."""
+    core = current_core()
+    if not core.accepting_jobs:
       return False
-    candidate = await cls.get(job_id)
-    if candidate is None or candidate.status != JobStatus.PENDING:
+    job = await cls.get(job_id)
+    if job is None or job.status != JobStatus.PENDING:
       return False
-    handler = cls._handlers.get(candidate.type)
-    if handler is None:
+    task = cls._start(job)
+    if task is None:
       return False
     try:
-      parameters = handler.validate_parameters(candidate.parameters)
+      return await task
+    except asyncio.CancelledError:
+      # Shutdown can withdraw an eligibility check before a Job is claimed.
+      caller = asyncio.current_task()
+      if core.accepting_jobs or (caller and caller.cancelling()):
+        raise
+      return False
+
+  @classmethod
+  async def expire_overdue(cls) -> int:
+    """Use database time to close abandoned overdue running Jobs."""
+    async with job_uow() as uow:
+      return await uow.jobs.expire_overdue()
+
+  @classmethod
+  async def check(cls) -> None:
+    """Discovery already read the inputs. Only a successful claim permits execution."""
+    if not current_core().accepting_jobs:
+      return
+    async with job_uow() as uow:
+      pending = await uow.jobs.pending()
+    if not current_core().accepting_jobs:
+      return
+    for job in pending:
+      with logging_scope(f"job.{job.id}", enable_backend=True):
+        if task := cls._start(job):
+          task.add_done_callback(_report_failure)
+    await cls.expire_overdue()
+
+
+def _report_failure(task: asyncio.Task[bool]) -> None:
+  if not task.cancelled():
+    try:
+      task.result()
+    except Exception:
+      LOGGER.exception("Scheduled Job failed")
+
+
+class _Execution:
+  """One Core-owned task. Only discovery and the handler are interruptible."""
+
+  def __init__(
+    self, job_id: JobID, handler: type[JobHandler], parameters: dict[str, object]
+  ):
+    self.interruptible = True
+    self.task = asyncio.create_task(
+      self._run(job_id, handler, parameters), name=f"job.{job_id}"
+    )
+
+  def cancel(self) -> None:
+    if self.interruptible and not self.task.cancelling():
+      self.task.cancel()
+
+  async def _run[P: pydantic.BaseModel](
+    self, job_id: JobID, handler: type[JobHandler[P]], raw: dict[str, object]
+  ) -> bool:
+    try:
+      parameters = handler.validate_parameters(raw)
       owner = await handler.execution_owner(parameters)
     except pydantic.ValidationError as error:
       LOGGER.exception("Persisted Job parameters are invalid", extra={"job_id": job_id})
-      return await cls._execute(job_id, handler, error)
+      return await self._execute(job_id, handler, error)
     if owner is None:
       return False
     with execution_scope(owner) as admitted:
-      if not admitted:
-        return False
-      return await cls._execute(job_id, handler, parameters)
+      return admitted and await self._execute(job_id, handler, parameters)
 
-  @classmethod
-  async def _execute(
-    cls,
+  async def _execute[P: pydantic.BaseModel](
+    self,
     job_id: JobID,
-    handler: type[JobHandler],
-    parameters: pydantic.BaseModel | pydantic.ValidationError,
+    handler: type[JobHandler[P]],
+    parameters: P | pydantic.ValidationError,
   ) -> bool:
-    core = current_core()
-    if job_id in core.active_jobs:
+    self.interruptible = False
+    if not current_core().accepting_jobs:
       return False
-    task = asyncio.current_task()
-    assert task is not None
-    if core.pending_jobs.get(job_id) is task:
-      del core.pending_jobs[job_id]
-    execution = _Execution(task)
-    core.active_jobs[job_id] = execution
-    try:
-      claimed = await cls._claim(job_id)
-      if claimed is None:
-        return False
-      with (
-        database_traffic_scope("job", claimed.type),
-        operation(
-          "job.execute",
-          attributes={"inkcre.job.id": job_id},
-          context=Context(),
-          links=submission_links(
-            claimed.submission_traceparent, claimed.submission_tracestate
-          ),
-        ) as observation,
-      ):
-        status = await cls._handle(execution, claimed, handler, parameters, observation)
-        execution.phase = "closing"
-        await cls._close(claimed, status)
-        observation.set_attribute("inkcre.job.status", status.value)
-      return True
-    finally:
-      del core.active_jobs[job_id]
+    async with job_uow() as uow:
+      job = await uow.jobs.claim(job_id)
+    if job is None:
+      return False
+    with (
+      database_traffic_scope("job", job.type),
+      operation(
+        "job.execute",
+        attributes={"inkcre.job.id": job_id},
+        context=Context(),
+        links=submission_links(job.submission_traceparent, job.submission_tracestate),
+      ) as observation,
+    ):
+      status = await self._handle(job, handler, parameters, observation)
+      async with asyncio.timeout(10):
+        async with job_uow() as uow:
+          closed = await uow.jobs.close(job, status)
+      if closed:
+        emit_event(
+          "job.closed", {"inkcre.job.id": job_id, "inkcre.job.status": status.value}
+        )
+      observation.set_attribute("inkcre.job.status", status.value)
+    return True
 
-  @staticmethod
-  async def _handle(
-    execution: _Execution,
+  async def _handle[P: pydantic.BaseModel](
+    self,
     job: JobModel,
-    handler: type[JobHandler],
-    parameters: pydantic.BaseModel | pydantic.ValidationError,
+    handler: type[JobHandler[P]],
+    parameters: P | pydantic.ValidationError,
     observation: Operation,
   ) -> JobStatus:
     if isinstance(parameters, pydantic.ValidationError):
@@ -424,7 +446,7 @@ class JobManager:
     if not current_core().accepting_jobs:
       observation.outcome = "cancelled"
       return JobStatus.ABORTED
-    execution.phase = "running"
+    self.interruptible = True
     emit_event("job.started", {"inkcre.job.id": job.id or 0})
     try:
       async with asyncio.timeout(job.timeout_seconds):
@@ -443,46 +465,6 @@ class JobManager:
       job.state = {**job.state, "error": _failure_message(error)}
       LOGGER.exception("Job execution failed", extra={"job_id": job.id})
       return JobStatus.FAILED
+    finally:
+      self.interruptible = False
     return JobStatus.FINISHED
-
-  @classmethod
-  async def expire_overdue(cls) -> int:
-    """Use database time to close abandoned overdue running Jobs."""
-    async with job_uow() as uow:
-      return await uow.jobs.expire_overdue()
-
-  @classmethod
-  async def check(cls) -> None:
-    """Schedule locally eligible pending Jobs and converge running timeouts."""
-    core = current_core()
-    if not core.accepting_jobs:
-      return
-    async with job_uow() as uow:
-      pending = await uow.jobs.pending()
-    # Shutdown may have drained the previous set while discovery was awaiting SQL.
-    if not core.accepting_jobs:
-      return
-
-    for job in pending:
-      if job.id is None or job.type not in cls._handlers:
-        continue
-      if job.id in core.pending_jobs or job.id in core.active_jobs:
-        continue
-      task = asyncio.create_task(cls._run_scheduled(job.id), name=f"job.{job.id}")
-      core.pending_jobs[job.id] = task
-
-      def forget(finished: asyncio.Task[bool], job_id: int = job.id) -> None:
-        if core.pending_jobs.get(job_id) is finished:
-          del core.pending_jobs[job_id]
-
-      task.add_done_callback(forget)
-    await cls.expire_overdue()
-
-  @classmethod
-  async def _run_scheduled(cls, job_id: JobID) -> bool:
-    with logging_scope(f"job.{job_id}", enable_backend=True):
-      try:
-        return await cls.run(job_id)
-      except Exception:
-        LOGGER.exception("Scheduled Job failed", extra={"job_id": job_id})
-        return False

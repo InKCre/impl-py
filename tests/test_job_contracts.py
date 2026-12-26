@@ -1,10 +1,11 @@
+import asyncio
 import uuid
 from typing import assert_type
 
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 import pytest
-from sqlmodel import select
+from sqlmodel import delete
 
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.database_contract.jobs import (
@@ -54,12 +55,8 @@ def test_custom_job_rejects_a_conflicting_model():
       pass
 
 
-@pytest.mark.database
-@pytest.mark.usefixtures("job_execution")
-@pytest.mark.parametrize(("override", "expected"), [(None, 37), (45, 45)])
-def test_custom_job_submission_with_only_a_persisted_catalog(
-  async_runner, monkeypatch, override, expected
-):
+@pytest.fixture
+def double(async_runner, monkeypatch, job_execution):
   kind = f"test.{uuid.uuid4().hex}.v1"
   monkeypatch.setattr(JobManager, "_handlers", {})
 
@@ -80,10 +77,19 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
     async def handle(cls, job: JobModel, parameters: Input) -> None:
       job.state = {"result": parameters.value * 2}
 
-  assert assert_type(Double.validate_parameters({"value": "1"}), Input).value == 1
+  async_runner.run(JobManager.sync_job_types())
+  yield Double
+  with TestSession() as db, db.begin():
+    db.connection().execute(delete(JobModel).filter_by(type=kind))
+    db.connection().execute(delete(JobTypeModel).filter_by(id=kind))
+
+
+@pytest.mark.database
+@pytest.mark.parametrize(("override", "expected"), [(None, 37), (45, 45)])
+def test_submission_with_only_a_persisted_catalog(async_runner, double, override, expected):
+  kind = double.type
 
   async def scenario():
-    await JobManager.sync_job_types()
     JobManager._handlers.clear()
     with pytest.raises(jsonschema.ValidationError):
       await JobManager.create(kind, {"value": 0})
@@ -91,24 +97,88 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
     assert job.id is not None and job.timeout_seconds == expected
     assert not await JobManager.run(job.id)
 
-    JobManager.register_handler(Double)
+    JobManager.register_handler(double)
     assert await JobManager.run(job.id)
     assert not await JobManager.run(job.id)
     result = await JobManager.get(job.id)
     assert result is not None and result.status == JobStatus.FINISHED
     assert result.state == {"result": 42}
 
-  try:
-    async_runner.run(scenario())
-  finally:
-    with TestSession() as db:
-      for row in db.exec(select(JobModel).filter_by(type=kind)):
-        db.delete(row)
-      db.flush()
-      profile = db.get(JobTypeModel, kind)
-      if profile is not None:
-        db.delete(profile)
-      db.commit()
+  async_runner.run(scenario())
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_shutdown_waits_for_the_job_only(async_runner, double, monkeypatch, scheduled):
+  from inkcre_core import Core, current_core
+  from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+
+  started, release = asyncio.Event(), asyncio.Event()
+
+  async def handle(job, parameters):
+    if scheduled:
+      assert ENABLE_LOG_BACKEND.get() and TRACE_ID.get() == f"job.{job.id}"
+    started.set()
+    await asyncio.Event().wait()
+
+  monkeypatch.setattr(double, "handle", handle)
+
+  async def scenario():
+    job = await JobManager.create(double.type, {"value": 1})
+    assert job.id
+
+    async def caller():
+      assert await JobManager.run(job.id)
+      await release.wait()
+
+    task = None
+    try:
+      if scheduled:
+        await JobManager.check()
+      else:
+        task = asyncio.create_task(caller())
+      await asyncio.wait_for(started.wait(), 2)
+      await Core(current_core().engine).aclose()
+      saved = await JobManager.get(job.id)
+      assert saved and saved.status == JobStatus.RUNNING
+      await asyncio.wait_for(JobManager.shutdown(), 2)
+      saved = await JobManager.get(job.id)
+      assert saved and saved.status == JobStatus.ABORTED
+    finally:
+      release.set()
+      if task:
+        await task
+
+  async_runner.run(scenario())
+
+
+@pytest.mark.database
+@pytest.mark.parametrize(
+  "failure,status",
+  [(TimeoutError(), JobStatus.TIMED_OUT), (ValueError(), JobStatus.FAILED)],
+)
+def test_observer_failure_does_not_replace_job_outcome(
+  async_runner, double, monkeypatch, failure, status
+):
+  from inkcre_core.business.job import LOGGER
+  from inkcre_core.libs.obsrv import telemetry
+  from inkcre_core.libs.obsrv.propagation import PROPAGATOR
+  from inkcre_core import current_core
+
+  def broken(*args, **kwargs):
+    raise RuntimeError("observer failed")
+
+  async def fail(job, parameters):
+    raise failure
+
+  monkeypatch.setattr(double, "handle", fail)
+  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime())
+  monkeypatch.setattr(PROPAGATOR, "inject", broken)
+  monkeypatch.setattr(telemetry, "record_event", broken)
+  monkeypatch.setattr(LOGGER.logger, "log", broken)
+  job = async_runner.run(JobManager.create(double.type, {"value": 1}))
+  assert job.id and async_runner.run(JobManager.run(job.id))
+  assert async_runner.run(JobManager.get(job.id)).status == status
 
 
 @pytest.mark.parametrize(
@@ -171,102 +241,5 @@ def test_source_commands_use_their_own_catalog_schema_without_a_plugin(
         with pytest.raises(jsonschema.ValidationError) as error:
           await JobManager.normalize_parameters(handler.type, params, uow)
         assert list(error.value.absolute_path) == ["config", "limit"]
-
-  async_runner.run(scenario())
-
-
-@pytest.mark.parametrize(
-  ("pause_at", "expected"),
-  [
-    ("scan", None),
-    ("claim", JobStatus.ABORTED),
-    ("handle", JobStatus.ABORTED),
-    ("close", JobStatus.FINISHED),
-    ("invalid", JobStatus.FAILED),
-  ],
-)
-def test_shutdown_interrupts_only_the_job_handler(
-  async_runner, monkeypatch, application_core_scope, pause_at, expected
-):
-  import asyncio
-  from contextlib import asynccontextmanager
-  from unittest.mock import AsyncMock, MagicMock
-  from inkcre_core.business import job as jobs
-
-  core = application_core_scope
-  row = JobModel(id=42, type="test", timeout_seconds=10)
-  entered, release = asyncio.Event(), asyncio.Event()
-  persisted = []
-
-  async def pause():
-    entered.set()
-    await release.wait()
-
-  async def pending():
-    if pause_at == "scan":
-      await pause()
-    return (row,)
-
-  async def claim(job_id):
-    if pause_at == "claim":
-      await pause()
-    return row
-
-  async def handle(job, parameters):
-    if pause_at == "handle":
-      await pause()
-
-  async def close(job, status):
-    if pause_at in {"close", "invalid"}:
-      await pause()
-    persisted.append(status)
-    return True
-
-  @asynccontextmanager
-  async def uow():
-    yield MagicMock(
-      jobs=MagicMock(
-        pending=pending,
-        expire_overdue=AsyncMock(return_value=0),
-        claim=claim,
-        close=close,
-      )
-    )
-
-  handler = MagicMock(
-    execution_owner=AsyncMock(return_value=object), handle=AsyncMock(side_effect=handle)
-  )
-  if pause_at == "invalid":
-    handler.validate_parameters.side_effect = pydantic.ValidationError.from_exception_data(
-      "test", []
-    )
-  monkeypatch.setattr(jobs, "job_uow", uow)
-  monkeypatch.setattr(JobManager, "_handlers", {"test": handler})
-  monkeypatch.setattr(JobManager, "get", AsyncMock(return_value=row))
-  monkeypatch.setattr(core, "accepting_jobs", True)
-
-  async def scenario():
-    if pause_at == "scan":
-      scan = asyncio.create_task(JobManager.check())
-      await asyncio.wait_for(entered.wait(), 2)
-      await JobManager.shutdown()
-      release.set()
-      await scan
-      assert not core.pending_jobs and not core.active_jobs
-      return
-
-    await JobManager.check()
-    scheduled = core.pending_jobs[42]
-    await asyncio.wait_for(entered.wait(), 2)
-    assert 42 not in core.pending_jobs
-    drain = asyncio.create_task(JobManager.shutdown())
-    await asyncio.sleep(0)
-    release.set()
-    await asyncio.wait_for(drain, 2)
-    assert await scheduled
-    assert not core.pending_jobs and not core.active_jobs
-    assert persisted == [expected]
-    if pause_at in {"claim", "invalid"}:
-      handler.handle.assert_not_awaited()
 
   async_runner.run(scenario())

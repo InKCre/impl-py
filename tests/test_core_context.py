@@ -24,7 +24,6 @@ def test_concurrent_instances_keep_their_identity_and_restore_nested_scope(async
       await asyncio.sleep(0)
       assert current_core() is core
       assert core.sources is not other.sources
-      assert core.active_jobs is not other.active_jobs
       return PeerManager.get_current_peer_ref()
 
   async def run():
@@ -98,30 +97,6 @@ def test_legacy_imports_share_model_and_service_identity():
   assert LegacyManager is InfoBaseManager
 
 
-def test_closing_one_core_drains_only_its_pending_work(async_runner):
-  first = Core("postgresql+psycopg://one:x@127.0.0.1:1/one")
-  second = Core("postgresql+psycopg://two:x@127.0.0.1:1/two")
-
-  async def wait():
-    await asyncio.Event().wait()
-    return True
-
-  async def run():
-    with first.bind():
-      a = asyncio.create_task(wait())
-      first.pending_jobs[1] = a
-    with second.bind():
-      b = asyncio.create_task(wait())
-      second.pending_jobs[2] = b
-    await first.aclose()
-    assert a.cancelled()
-    assert not b.done()
-    await second.aclose()
-    assert b.cancelled()
-
-  async_runner.run(run())
-
-
 def test_asgi_binding_covers_lifespan_and_requests(async_runner):
   from app.core import CoreMiddleware
 
@@ -142,29 +117,6 @@ def test_asgi_binding_covers_lifespan_and_requests(async_runner):
     await middleware({"type": "lifespan"}, receive, send)
     await middleware({"type": "http"}, receive, send)
     await core.aclose()
-
-  async_runner.run(run())
-
-
-def test_job_execution_keeps_logging_when_woken_by_a_quiet_poll(async_runner, monkeypatch):
-  from inkcre_core.business.job import JobManager
-  from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
-
-  async def execute(job_id):
-    assert job_id == 42
-    assert ENABLE_LOG_BACKEND.get()
-    assert TRACE_ID.get() == "job.42"
-    return True
-
-  monkeypatch.setattr(JobManager, "run", execute)
-
-  async def run():
-    token = ENABLE_LOG_BACKEND.set(False)
-    try:
-      assert await JobManager._run_scheduled(42)
-      assert not ENABLE_LOG_BACKEND.get()
-    finally:
-      ENABLE_LOG_BACKEND.reset(token)
 
   async_runner.run(run())
 

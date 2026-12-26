@@ -309,6 +309,7 @@ def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
   from extensions.github import Extension
   from extensions.github.stars import Source
   from inkcre_core.business.job import JobManager
+  from inkcre_core.persistence.job.repository import JobRepository
   from inkcre_core.business.source import SourceManager, SOURCE_COLLECT_JOB_TYPE
   from inkcre_core.business.source.main import SourceNotFoundError
   from inkcre_core.schemas.job import JobModel
@@ -370,14 +371,14 @@ def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
       assert pin.config_schema
       assert await first.select(name, "python", version, peer_id=peers[0]) == pin
       entered, resume = asyncio.Event(), asyncio.Event()
-      claim = JobManager._claim
+      claim = JobRepository.claim
 
-      async def delayed_claim(job_id):
+      async def delayed_claim(repo, job_id):
         entered.set()
         await resume.wait()
-        return await claim(job_id)
+        return await claim(repo, job_id)
 
-      with patch.object(JobManager, "_claim", delayed_claim):
+      with patch.object(JobRepository, "claim", delayed_claim):
         work = asyncio.create_task(JobManager.run(before))
         await asyncio.wait_for(entered.wait(), 5)
         with patch.object(settings, "peer_http_timeout_seconds", 0.01):
