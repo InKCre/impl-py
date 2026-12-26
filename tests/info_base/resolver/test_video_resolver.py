@@ -1,24 +1,16 @@
 """Video Resolver projection, faithful text, and deployment configuration."""
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from dataclasses import replace
-from datetime import datetime, timedelta, timezone
 import json
-from types import SimpleNamespace
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 import httpx
-import pydantic
 import pytest
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
-from app.routes.deployment_config import ROUTER as CONFIG_ROUTER
-from inkcre_core.business import deployment_config
+from app.engine import ASYNC_DB_ENGINE
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.deployment_config import DeploymentConfigService
-from inkcre_core.business.info_base import commands
-from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.resolver import video, video_faithful
 from inkcre_core.business.info_base.resolver.subtitle_lookup import (
   OpenSubtitlesLookupConfig,
@@ -39,7 +31,7 @@ from inkcre_core.business.info_base.resolver.video_media import (
   VideoKeyframe,
   extract_keyframes,
 )
-from inkcre_core.persistence.info_base import uow
+from inkcre_core.business.info_base.services import BlockService, RelationService
 from inkcre_core.schemas.ai import (
   AudioContentPart,
   ImageContentPart,
@@ -48,59 +40,33 @@ from inkcre_core.schemas.ai import (
   TranscriptionSegment,
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
-from inkcre_core.schemas.info_base.block import BlockModel, FileMetadata
-from inkcre_core.schemas.info_base.main import GraphBlockIDMapping, SubmitGraphResult
-from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
+from tests.database import (
+  TestSession,
+  read_block,
+  read_relations,
+  seed_block,
+  seed_relation,
+)
 from tests.info_base.resolver.test_video_media import _make_video
-
+from tests.media import media_graph as media_graph
 
 _LOOKUP = {"api_key": "fake-subtitle-key", "username": "user", "password": "fake-password"}
 _SRT = "1\n00:00:04,000 --> 00:00:07,000\nLinked subtitle\n"
-_CONFIG_KEY = VIDEO_RESOLVER_CONFIG_KEY
-_CONFIG_SCHEMA = VIDEO_RESOLVER_CONFIG_SCHEMA
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("media_graph")]
 
 
-async def test_deployment_config_persists_credentials_without_exposing_validation_input(
-  monkeypatch,
-):
-  rows: dict[str, DeploymentConfigModel] = {}
-
-  class Repository:
-    async def replace(self, key, schema, value):
-      # Apply a JSON round trip at the same boundary as the JSONB repository.
-      now = datetime.now(timezone.utc)
-      rows[key] = DeploymentConfigModel(
-        key=key,
-        schema_id=schema,
-        value=json.loads(json.dumps(value)),
-        created_at=now,
-        updated_at=now,
-      )
-      return rows[key], True
-
-    async def get(self, key, *, for_update=False):
-      return rows.get(key)
-
-    async def save(self, record):
-      record.value = json.loads(json.dumps(record.value))
-
-  @asynccontextmanager
-  async def transaction() -> AsyncGenerator[Repository, None]:
-    yield Repository()
-
-  monkeypatch.setattr(deployment_config, "configuration_transaction", transaction)
-  monkeypatch.setattr(deployment_config, "configuration_read", transaction)
-
+async def test_deployment_config_round_trips_credentials_without_exposing_them():
   view = await DeploymentConfigService.replace(
-    _CONFIG_KEY,
-    _CONFIG_SCHEMA,
+    VIDEO_RESOLVER_CONFIG_KEY,
+    VIDEO_RESOLVER_CONFIG_SCHEMA,
     {
       "text_model": 3,
       "subtitle_lookup": _LOOKUP,
     },
   )
-  await DeploymentConfigService.patch(_CONFIG_KEY, {"text_model": 4})
-  restored = await DeploymentConfigService.get(_CONFIG_KEY)
+  await DeploymentConfigService.patch(VIDEO_RESOLVER_CONFIG_KEY, {"text_model": 4})
+  restored = await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY)
   assert isinstance(restored, VideoResolverConfig)
   assert restored.text_model == 4 and restored.subtitle_lookup is not None
   assert restored.subtitle_lookup.api_key.get_secret_value() == _LOOKUP["api_key"]
@@ -109,37 +75,19 @@ async def test_deployment_config_persists_credentials_without_exposing_validatio
   mask = "**********"
   assert restored.model_dump(mode="json")["subtitle_lookup"]["password"] == mask
   assert restored.model_dump(mode="json")["subtitle_lookup"]["api_key"] == mask
-  assert rows[_CONFIG_KEY].value["subtitle_lookup"]["api_key"] == _LOOKUP["api_key"]
-  assert rows[_CONFIG_KEY].value["subtitle_lookup"]["password"] == _LOOKUP["password"]
+  with TestSession() as db:
+    stored = db.get(DeploymentConfigModel, VIDEO_RESOLVER_CONFIG_KEY)
+    assert stored is not None
+  assert stored.value["subtitle_lookup"]["api_key"] == _LOOKUP["api_key"]
+  assert stored.value["subtitle_lookup"]["password"] == _LOOKUP["password"]
   for secret in (_LOOKUP["api_key"], _LOOKUP["password"]):
     assert secret not in repr(restored)
     assert secret not in repr(view)
-    assert secret not in repr(rows[_CONFIG_KEY])
-
-  invalid = {"subtitle_lookup": {**_LOOKUP, "languages": None}, "text_model": 3}
-  for bad_value in (invalid, {**invalid, "unexpected": _LOOKUP}):
-    with pytest.raises(pydantic.ValidationError) as error:
-      VideoResolverConfig.model_validate(bad_value)
-    assert _LOOKUP["api_key"] not in str(error.value)
-    assert _LOOKUP["password"] not in str(error.value)
-  app = FastAPI()
-  app.include_router(CONFIG_ROUTER)
-  client = TestClient(app)
-  for body in (
-    {"value": invalid},
-    {
-      "schema": _CONFIG_SCHEMA,
-      "value": {**invalid, "subtitle_lookup": [_LOOKUP]},
-    },
-  ):
-    response = client.put(f"/configs/{_CONFIG_KEY}", json=body)
-    assert response.status_code == 422
-    assert _LOOKUP["api_key"] not in response.text
-    assert _LOOKUP["password"] not in response.text
+    assert secret not in repr(stored)
 
 
 class _Scene:
-  """In-memory graph boundary with real Resolver dispatch and materialization."""
+  """Only codecs, model responses and deployment choices are simulated."""
 
   def __init__(self, monkeypatch):
     self.config = VideoResolverConfig(transcript_model=11, text_model=12)
@@ -160,10 +108,8 @@ class _Scene:
     self.frames = tuple(
       VideoKeyframe(i * 1000, bytes([i]), "image/jpeg") for i in range(11)
     )
-    self.blocks = {1: BlockModel(id=1, resolver="core.video.v1", content="Briefing.mp4")}
-    self.relations: list[RelationModel] = []
-    self.in_transaction = False
-    self.writes: list[tuple[str, BlockModel]] = []
+    self.root = seed_block(BlockForm(resolver="core.video.v1", content="Briefing.mp4"))
+    self.seeded: set[int] = set()
     self.frame_extractions = 0
     self.ocr_text_override: str | None = None
     self.asr_calls: list[int] = []
@@ -173,10 +119,6 @@ class _Scene:
     self.fail_asr: set[bytes] = set()
     self.fail_ocr: set[bytes] = set()
 
-    register_core_resolvers()
-    monkeypatch.setattr(video, "graph_uow", self.graph)
-    monkeypatch.setattr(uow, "graph_uow", self.graph)
-    monkeypatch.setattr(commands, "persist_graph", self.persist)
     monkeypatch.setattr(DeploymentConfigService, "get", self.get_config)
     monkeypatch.setattr(
       VideoResolver, "_get_solved_content", lambda _resolver, **kw: self.inspect(**kw)
@@ -189,76 +131,33 @@ class _Scene:
 
   @property
   def resolver(self):
-    return VideoResolver(self.blocks[1])
+    return VideoResolver(self.root)
 
-  def seed_child(self, role: str, text: str, *, storage: int | None = None):
-    child_id = max(self.blocks) + 1
-    child = BlockModel(id=child_id, resolver="core.text.v1", content=text, storage=storage)
-    self.blocks[child_id] = child
-    self.link(1, child_id, role)
-    return child
+  @property
+  def in_transaction(self):
+    pool = ASYNC_DB_ENGINE.pool
+    assert isinstance(pool, AsyncAdaptedQueuePool)
+    return pool.checkedout() > 0
 
-  def link(self, source: int, target: int, role: str):
-    self.relations.append(
-      RelationModel(
-        id=len(self.relations) + 1, from_block_id=source, to_block_id=target, content=role
-      )
-    )
+  def seed_child(self, role: str, text: str, *, resolver="core.text.v1", storage=None):
+    with TestSession() as db, db.begin():
+      child = seed_block(BlockForm(resolver=resolver, content=text, storage=storage), db)
+      assert self.root.id is not None and child.id is not None
+      edge = seed_relation(self.root.id, child.id, role, db)
+      assert edge.id is not None
+      self.seeded.add(edge.id)
+      return child
 
-  @asynccontextmanager
-  async def graph(self):
-    assert not self.in_transaction
-    self.in_transaction = True
-    try:
-      yield SimpleNamespace(
-        blocks=SimpleNamespace(get=self.get_block, get_many=self.get_blocks),
-        relations=SimpleNamespace(
-          get_endpoint_page=self.get_page,
-          get_outgoing_blocks=self.get_outgoing_blocks,
-        ),
-      )
-    finally:
-      self.in_transaction = False
-
-  async def get_block(self, block_id, *, lock=False):
-    return self.blocks.get(block_id)
-
-  async def get_blocks(self, ids):
-    return tuple(self.blocks[i] for i in dict.fromkeys(ids) if i in self.blocks)
-
-  async def get_page(self, ids, *, endpoint, contents=(), limit, cursor=None):
-    return tuple(
-      edge
-      for edge in reversed(self.relations)
-      if (edge.from_block_id if endpoint == "from" else edge.to_block_id) in ids
-      and (not contents or edge.content in contents)
-      and (cursor is None or edge.id < cursor)
-    )[:limit]
-
-  async def get_outgoing_blocks(self, ids, content, *, include_prefixed=False):
-    return tuple(
-      (edge, self.blocks[edge.to_block_id])
-      for edge in self.relations
-      if edge.from_block_id in ids
-      and (
-        edge.content == content
-        or (include_prefixed and edge.content.startswith(f"{content}:"))
-      )
-      and edge.to_block_id in self.blocks
-    )
-
-  async def persist(self, graph, _uow):
-    assert self.in_transaction
-    (block,) = graph.blocks
-    (edge,) = graph.relations
-    assert (edge.from_block_id, edge.to_block_id, block.resolver) == (
-      1,
-      block.id,
-      "core.text.v1",
-    )
-    child = self.seed_child(edge.content, block.content)
-    self.writes.append((edge.content, child))
-    return SubmitGraphResult(blocks=(GraphBlockIDMapping(local_id=block.id, id=child.id),))
+  @property
+  def writes(self):
+    with TestSession() as db:
+      assert self.root.id is not None
+      edges = read_relations(self.root.id, include_in=False, db_session=db)
+      return [
+        (e.content, db.get(BlockModel, e.to_block_id))
+        for e in sorted(edges, key=lambda e: e.id or 0)
+        if e.id not in self.seeded
+      ]
 
   async def get_config(self, key):
     assert not self.in_transaction and key == VIDEO_RESOLVER_CONFIG_KEY
@@ -326,8 +225,7 @@ def scene(monkeypatch):
   ],
 )
 async def test_linked_subtitles_before_embedded(scene, content):
-  scene.blocks[3] = BlockModel(id=3, resolver="core.file.v1", content=content)
-  scene.link(1, 3, "subtitle")
+  scene.seed_child("subtitle", content, resolver="core.file.v1")
   scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(0, 2000, "Embedded"),))
   result = await scene.resolver.get_faithful_text()
   assert result.subtitle == "[00:04] Linked subtitle"
@@ -433,7 +331,7 @@ async def test_public_hash_match_preserves_provenance_and_does_not_suppress_asr(
   assert result.subtitle == "[00:04] Linked subtitle" and result.transcript
   assert scene.asr_calls == [11] * 4
   explicit = scene.seed_child("subtitle", "Confirmed caption")
-  scene.link(1, subtitle.block_id, scene.writes[0][0])
+  seed_relation(scene.root.id, subtitle.block_id, scene.writes[0][0])
   index = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
   assert index.channels[0].block_id == explicit.id
   assert index.channels[0].source == "confirmed"
@@ -447,11 +345,8 @@ async def test_channel_and_chunk_failures_preserve_remaining_text(scene, monkeyp
       "subtitle_lookup": OpenSubtitlesLookupConfig.model_validate(_LOOKUP),
     }
   )
-  scene.blocks[1].content = "storage pointer"
-  scene.blocks[2] = BlockModel(
-    id=2, resolver="core.text.v1", content='{"title":"Launch briefing"}'
-  )
-  scene.link(1, 2, "Title")
+  scene.root.content = "storage pointer"
+  scene.seed_child("Title", '{"title":"Launch briefing"}')
   scene.fail_asr = {b"a"}
   scene.fail_ocr = {b"\x00"}
   warnings = []
@@ -478,25 +373,6 @@ async def test_channel_and_chunk_failures_preserve_remaining_text(scene, monkeyp
     "ocr_frame",
   }
   assert "fake-password" not in str(warnings)
-
-
-def test_faithful_text_is_projected_with_typed_options():
-  contracts = {
-    contract.name: contract
-    for contract in ResolverManager.get_method_contracts("core.video.v1")
-  }
-  assert contracts["get_faithful_text"].input_model().model_dump() == {
-    "refresh": False,
-    "materialize_missing": True,
-    "include_transcript_with_subtitle": False,
-  }
-  assert "get_faithful_text_channels" in contracts
-  assert "prepare_for_interpretation" not in contracts
-  assert json.loads(VideoFaithfulText(subtitle="caption").model_dump_json()) == {
-    "subtitle": "caption",
-    "transcript": None,
-    "text": None,
-  }
 
 
 @pytest.mark.parametrize("refresh", [False, True])
@@ -549,20 +425,15 @@ async def test_subtitled_video_asr_policy(
 
 @pytest.mark.parametrize("removed", [False, True])
 async def test_provider_result_cannot_attach_to_stale_video(scene, monkeypatch, removed):
-  version = datetime(2026, 1, 1, tzinfo=timezone.utc)
-  scene.blocks[1].updated_at = version
   resolver = scene.resolver
-  transcribe = scene.transcribe
 
   async def change_video_during_transcription(*args, **kwargs):
-    if removed:
-      scene.blocks.pop(1, None)
-    else:
-      old = scene.blocks[1]
-      scene.blocks[1] = old.model_copy(
-        update={"updated_at": version + timedelta(seconds=1)}
-      )
-    return await transcribe(*args, **kwargs)
+    if not scene.asr_calls:
+      if removed:
+        await BlockService.delete(scene.root.id)
+      else:
+        await BlockService.edit_block(scene.root.id, content="New version.mp4")
+    return await scene.transcribe(*args, **kwargs)
 
   monkeypatch.setattr(AIManager, "transcribe", change_video_during_transcription)
   await resolver.get_faithful_text(refresh=True)
@@ -587,7 +458,8 @@ async def test_refresh_appends_changed_text_and_preserves_empty_or_unchanged_rol
   )
   [(role, new)] = scene.writes
   assert role == "subtitle" and new.id != original.id
-  assert scene.blocks[original.id].content == "Original caption"
+  previous = read_block(original.id)
+  assert previous is not None and previous.content == "Original caption"
   assert await resolver.get_faithful_text(materialize_missing=False) == result
   assert await resolver.get_faithful_text(refresh=True) == result
   assert len(scene.writes) == 1
@@ -624,8 +496,7 @@ async def test_lexical_uses_faithful_pipeline_without_inline_child_text(scene):
   scene.solved = replace(
     scene.solved, subtitle_cues=(SubtitleCue(0, 1000, "Embedded"),), subtitles=("Embedded",)
   )
-  scene.blocks[2] = BlockModel(id=2, resolver="core.file.v1", content=_SRT)
-  scene.link(1, 2, "subtitle")
+  scene.seed_child("subtitle", _SRT, resolver="core.file.v1")
   resolver = scene.resolver
   lexical = await resolver.get_text(context="lexical", refresh=True)
   assert "video" in lexical and "width: 30" in lexical
@@ -659,28 +530,26 @@ async def test_read_only_hydrates_storage_backed_text_child_without_reading_vide
 
 
 async def test_direct_subtitle_file_edge_is_parsed_and_materialized(scene):
-  scene.blocks[2] = BlockModel(id=2, resolver="core.file.v1", content=_SRT)
-  scene.link(1, 2, "subtitle")
+  source = scene.seed_child("subtitle", _SRT, resolver="core.file.v1")
   result = await scene.resolver.get_faithful_text()
   assert result.subtitle == "[00:04] Linked subtitle"
   content, child = scene.writes[0]
-  assert content == 'subtitle:linked:v1:{"source_block_id":2}'
+  assert content.startswith("subtitle:linked:v1:")
   view = await scene.resolver.get_faithful_text_channels()
   assert view.channels[0].source == "linked_subtitle"
   assert view.channels[0].block_id == child.id
-  assert view.channels[0].provenance == {"source_block_id": 2}
+  assert view.channels[0].provenance == {
+    "source_block_id": source.id,
+    "source_updated_at": source.updated_at.isoformat(),
+  }
   assert sum(role.startswith("subtitle:") for role, _ in scene.writes) == 1
   assert not scene.asr_calls
 
-  new_id = max(scene.blocks) + 1
-  scene.blocks[new_id] = BlockModel(
-    id=new_id,
-    resolver="core.file.v1",
-    content=_SRT.replace("Linked subtitle", "New source"),
+  other = scene.seed_child(
+    "subtitle", _SRT.replace("Linked subtitle", "New source"), resolver="core.file.v1"
   )
-  scene.link(1, new_id, "subtitle")
   new = (await scene.resolver.get_faithful_text_channels()).channels[0]
-  assert new.block_id != child.id and new.provenance == {"source_block_id": new_id}
+  assert new.block_id != child.id and new.provenance["source_block_id"] == other.id
   assert sum(role.startswith("subtitle:") for role, _ in scene.writes) == 2
 
 
@@ -711,13 +580,12 @@ async def test_projected_channels_use_persisted_identity(scene):
 
 @pytest.mark.parametrize("direct", [True, False])
 async def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(scene, direct):
-  scene.blocks[1].content = "storage pointer"
-  scene.blocks[2] = BlockModel(
-    id=2, resolver="core.text.v1", content='{"title":"Wrong title"}'
-  )
-  scene.blocks[3] = BlockModel(id=3, resolver="core.file.v1", content=_SRT)
-  scene.link(2, 1, "attachment")
-  scene.link(1 if direct else 2, 3, "Captions.srt")
+  scene.root.content = "storage pointer"
+  parent = seed_block(BlockForm(resolver="core.text.v1", content='{"title":"Wrong title"}'))
+  caption = seed_block(BlockForm(resolver="core.file.v1", content=_SRT))
+  assert parent.id is not None and caption.id is not None
+  seed_relation(parent.id, scene.root.id, "attachment")
+  seed_relation(scene.root.id if direct else parent.id, caption.id, "Captions.srt")
 
   prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint is None and prepared.faithful_text.subtitle is None
@@ -725,14 +593,15 @@ async def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(scene,
 
 
 async def test_file_metadata_filename_precedes_explicit_title(scene):
-  scene.blocks[1].storage = 10
-  scene.blocks[1].content = FileMetadata(filename="Owned name.mp4").wrap("storage pointer")
+  scene.root.storage = 10
+  scene.root.content = FileMetadata(filename="Owned name.mp4").wrap("storage pointer")
   title = scene.seed_child("FILE NAME", "Other title")
   prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint == "Owned name.mp4"
-  scene.blocks[1].content = "storage pointer"
-  for _ in range(21):
-    scene.link(1, title.id, "attachment")
+  scene.root.content = "storage pointer"
+  with TestSession() as db, db.begin():
+    for _ in range(21):
+      seed_relation(scene.root.id, title.id, "attachment", db)
   prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint == "Other title"
 
@@ -793,36 +662,27 @@ async def test_partial_channels_retry_and_keep_complete_precedence(scene):
 
 async def test_linked_subtitle_invalidation_on_update_and_unlink(scene):
   scene.config = VideoResolverConfig()
-  t1 = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
-  t2 = t1 + timedelta(minutes=5)
-  srt_block = BlockModel(id=20, resolver="core.file.v1", content=_SRT, updated_at=t1)
-  scene.blocks[20] = srt_block
-  scene.link(1, 20, "subtitle")
+  source = scene.seed_child("subtitle", _SRT, resolver="core.file.v1")
 
   first = await scene.resolver.get_faithful_text_channels()
   assert len(first.channels) == 1
   assert first.channels[0].source == "linked_subtitle"
   assert first.channels[0].provenance == {
-    "source_block_id": 20,
-    "source_updated_at": t1.isoformat(),
+    "source_block_id": source.id,
+    "source_updated_at": source.updated_at.isoformat(),
   }
 
   # Updating the linked subtitle file invalidates the old normalization.
-  scene.blocks[20] = BlockModel(
-    id=20,
-    resolver="core.file.v1",
-    content="1\n00:00:01,000 --> 00:00:02,000\nUpdated caption\n",
-    updated_at=t2,
+  await BlockService.edit_block(
+    source.id, content="1\n00:00:01,000 --> 00:00:02,000\nUpdated caption\n"
   )
   updated = await scene.resolver.get_faithful_text()
   assert updated.subtitle == "[00:01] Updated caption"
 
   # Removing the explicit subtitle link invalidates normalized linked children.
-  scene.relations = [
-    edge
-    for edge in scene.relations
-    if not (edge.to_block_id == 20 and edge.content == "subtitle")
-  ]
+  (link,) = read_relations(source.id, content="subtitle")
+  assert link.id is not None
+  await RelationService.delete(link.id)
   unlinked = await scene.resolver.get_faithful_text(materialize_missing=False)
   assert unlinked.subtitle is None
 
@@ -845,13 +705,11 @@ async def test_malformed_relation_and_blank_child_never_shadow_valid_channel(sce
 
 
 async def test_generic_file_label_is_not_used_as_title_hint(scene):
-  scene.blocks[1] = BlockModel(id=1, resolver="core.video.v1", content="opaque", storage=1)
-  scene.blocks[30] = BlockModel(id=30, resolver="core.file.v1", content="opaque", storage=1)
-  scene.blocks[31] = BlockModel(id=31, resolver="core.text.v1", content="Sintel")
-  scene.link(1, 31, "title")
-  scene.link(1, 30, "title")
+  scene.root.content, scene.root.storage = "opaque", -4
+  scene.seed_child("title", "Sintel")
+  scene.seed_child("title", "opaque", resolver="core.file.v1", storage=-4)
 
-  assert await scene.resolver._title_hint() == "Sintel"
+  assert (await scene.resolver.prepare_for_interpretation()).title_hint == "Sintel"
 
 
 @pytest.mark.parametrize(
@@ -892,26 +750,19 @@ async def test_prepare_for_interpretation_reports_sampling_and_ocr_status(
     assert reused.ocr_status == "reused"
 
 
-async def test_prepare_reports_failed_ocr_status_when_inspection_or_keyframes_fail(
-  scene, monkeypatch
+@pytest.mark.parametrize("stage", ["inspection", "keyframes"])
+async def test_extraction_failure_preserves_subtitles_and_reports_ocr_failure(
+  scene, monkeypatch, stage
 ):
   scene.config = VideoResolverConfig(text_model=20)
   scene.seed_child("subtitle", "[00:01] Fallback subtitle")
-
-  async def fail_keyframes(_block_id, _solved):
-    return None
-
-  monkeypatch.setattr(video_faithful, "keyframes", fail_keyframes)
-  prepared_kf_fail = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
-  assert prepared_kf_fail.sampled_keyframe_count == 0
-  assert prepared_kf_fail.ocr_status == "failed"
-
-  async def fail_solve(*_args, **_kwargs):
-    raise RuntimeError("storage unavailable")
-
-  monkeypatch.setattr(scene.resolver, "get_solved_content", fail_solve)
-  prepared_solve_fail = await scene.resolver.prepare_for_interpretation(
-    include_keyframes=True
-  )
-  assert prepared_solve_fail.sampled_keyframe_count == 0
-  assert prepared_solve_fail.ocr_status == "failed"
+  if stage == "inspection":
+    failure = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+    monkeypatch.setattr(VideoResolver, "get_solved_content", failure)
+  else:
+    failure = Mock(side_effect=RuntimeError("codec unavailable"))
+    monkeypatch.setattr(video_faithful, "extract_keyframes", failure)
+  prepared = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
+  failure.assert_called_once()
+  assert prepared.faithful_text.subtitle == "[00:01] Fallback subtitle"
+  assert prepared.sampled_keyframe_count == 0 and prepared.ocr_status == "failed"

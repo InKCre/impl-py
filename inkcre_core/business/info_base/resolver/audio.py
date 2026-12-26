@@ -18,7 +18,7 @@ from .inspection import (
   lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_transcript_text
+from .materialization import try_materialize_text
 
 
 AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
@@ -44,6 +44,14 @@ class AudioSolvedContent(ByteContentFacts):
   channels: int | None
   sample_rate_hz: int | None
   bitrate_bps: int | None
+
+  async def content_part(self, resolver: Resolver) -> AudioContentPart | None:
+    mime_type = self.media_type("audio", self.container)
+    if mime_type is None:
+      return None
+    return AudioContentPart(
+      data=self.content, mime_type=mime_type, transfer_url=await resolver.get_transfer_url()
+    )
 
   def lexical_text(self) -> str:
     return format_lexical_facts(
@@ -126,17 +134,9 @@ class AudioResolver(
     ):
       return
     solved = await self.get_solved_content(materialize_missing=False)
-    media_type = solved.media_type("audio", solved.container)
-    if media_type is not None:
-      await try_materialize_transcript_text(
-        block=self._block,
-        model=config.transcript_model,
-        refresh=refresh,
-        audio=AudioContentPart(
-          data=solved.content,
-          mime_type=media_type,
-          transfer_url=await self.get_transfer_url(),
-        ),
+    if part := await solved.content_part(self):
+      await try_materialize_text(
+        self._block, config.transcript_model, part, refresh=refresh
       )
 
   async def get_label(self, *, refresh: bool = False) -> str:

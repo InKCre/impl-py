@@ -214,6 +214,38 @@ def test_patch_errors_identify_only_the_submitted_field() -> None:
     assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
 
 
+def test_failing_subtitle_config_never_exposes_credentials():
+  import pydantic
+  from app.routes.deployment_config import ROUTER
+  from inkcre_core.business.info_base.resolver.video import (
+    VIDEO_RESOLVER_CONFIG_KEY,
+    VIDEO_RESOLVER_CONFIG_SCHEMA,
+    VideoResolverConfig,
+  )
+
+  credentials = {"api_key": "fake-api-key", "password": "fake-password", "username": "user"}
+  invalid = {"subtitle_lookup": {**credentials, "languages": None}, "text_model": 3}
+  for bad_value in (invalid, {**invalid, "unexpected": credentials}):
+    with pytest.raises(pydantic.ValidationError) as error:
+      VideoResolverConfig.model_validate(bad_value)
+    assert credentials["api_key"] not in str(error.value)
+    assert credentials["password"] not in str(error.value)
+  app = FastAPI()
+  app.include_router(ROUTER)
+  client = TestClient(app)
+  for body in (
+    {"value": invalid},
+    {
+      "schema": VIDEO_RESOLVER_CONFIG_SCHEMA,
+      "value": {**invalid, "subtitle_lookup": [credentials]},
+    },
+  ):
+    response = client.put(f"/configs/{VIDEO_RESOLVER_CONFIG_KEY}", json=body)
+    assert response.status_code == 422
+    assert credentials["api_key"] not in response.text
+    assert credentials["password"] not in response.text
+
+
 def test_relation_names_are_canonical_for_new_and_existing_producers() -> None:
   from inspect import signature
 

@@ -4,6 +4,7 @@ from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   ResolverMethodInputError,
   TextResolver,
+  register_core_resolvers,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 
@@ -95,3 +96,25 @@ def test_legacy_draft_requires_an_actual_graph_factory(monkeypatch):
 
   (draft,) = ResolverManager.get_draft_capabilities()
   assert draft.resolver == Legacy.__rsotype__
+
+
+def test_faithful_text_is_projected_with_typed_options():
+  from inkcre_core.business.info_base.resolver.video import VideoFaithfulText
+
+  register_core_resolvers()
+  contracts = {
+    contract.name: contract
+    for contract in ResolverManager.get_method_contracts("core.video.v1")
+  }
+  assert contracts["get_faithful_text"].input_model().model_dump() == {
+    "refresh": False,
+    "materialize_missing": True,
+    "include_transcript_with_subtitle": False,
+  }
+  assert "get_faithful_text_channels" in contracts
+  assert "prepare_for_interpretation" not in contracts
+  assert VideoFaithfulText(subtitle="caption").model_dump(mode="json") == {
+    "subtitle": "caption",
+    "transcript": None,
+    "text": None,
+  }

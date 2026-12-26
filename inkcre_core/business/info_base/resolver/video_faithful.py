@@ -86,10 +86,15 @@ class VideoChannelRelation(NamedTuple):
     return self.complete and self.source != "external_lookup"
 
 
-def video_channel_relation(prefix: str, metadata: dict[str, JSONValue]) -> str:
-  payload = {key: value for key, value in metadata.items() if value is not None}
-  encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-  return f"{prefix}:{encoded}"
+class ChannelRevision(NamedTuple):
+  kind: Literal["linked", "external", "partial"]
+  metadata: dict[str, JSONValue]
+
+  def encode(self, role: VideoTextRole) -> tuple[str, str]:
+    prefix = f"{role}:{self.kind}:v1"
+    payload = {k: v for k, v in self.metadata.items() if v is not None}
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return prefix, f"{prefix}:{encoded}"
 
 
 _PROVENANCE_ADAPTER = pydantic.TypeAdapter(dict[str, JSONValue])
@@ -138,17 +143,17 @@ class ExtractionOutcome:
   text: str
   completed_units: int
   failed_units: int
-  total_units: int
 
-  def relation_content(self, role: Literal["transcript", "text"]) -> str:
+  @property
+  def revision(self) -> ChannelRevision | None:
     if not self.failed_units:
-      return role
-    return video_channel_relation(
-      f"{role}:partial:v1",
+      return None
+    return ChannelRevision(
+      "partial",
       {
         "completed_units": self.completed_units,
         "failed_units": self.failed_units,
-        "total_units": self.total_units,
+        "total_units": self.completed_units + self.failed_units,
       },
     )
 
@@ -246,9 +251,9 @@ async def media_subtitles(
   solved: VideoSolvedContent,
   lookup: OpenSubtitlesLookupConfig | None,
   query: str | None,
-) -> tuple[str, str] | None:
+) -> tuple[str, ChannelRevision | None] | None:
   if embedded_text := format_timestamped_subtitles(solved.subtitle_cues):
-    return embedded_text, "subtitle"
+    return embedded_text, None
   if lookup is not None:
     with channel_attempt(block_id, "public_subtitle"):
       match = await OpenSubtitlesLookupProvider(lookup).lookup(
@@ -260,7 +265,7 @@ async def media_subtitles(
           for field in fields(match)
           if field.name != "cues"
         }
-        return text, video_channel_relation("subtitle:external:v1", provenance)
+        return text, ChannelRevision("external", provenance)
       warn_channel(block_id, "public_subtitle", "no_matched_cues")
   return None
 
@@ -271,7 +276,7 @@ async def transcribe(
   with channel_attempt(block_id, "transcript"):
     if not await AIManager.can_execute(model, requirements.TRANSCRIPTION):
       warn_channel(block_id, "transcript", "model_unavailable")
-      return ExtractionOutcome("", 0, 0, 0)
+      return ExtractionOutcome("", 0, 0)
     chunks = await asyncio.to_thread(extract_audio_chunks, solved.content)
     if not chunks:
       warn_channel(block_id, "transcript", "no_audio_chunks")
@@ -286,9 +291,8 @@ async def transcribe(
       format_timestamped_transcript(results),
       len(results),
       len(chunks) - len(results),
-      len(chunks),
     )
-  return ExtractionOutcome("", 0, 0, 0)
+  return ExtractionOutcome("", 0, 0)
 
 
 async def keyframes(
@@ -330,7 +334,6 @@ async def recognize_text(
     format_timestamped_ocr(recognized),
     len(recognized),
     len(frames) - len(recognized),
-    len(frames),
   )
 
 

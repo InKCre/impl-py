@@ -27,7 +27,6 @@ from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  AudioContentPart,
   ImageContentPart,
   TextContentPart,
   UserContentPart,
@@ -258,34 +257,12 @@ async def _can_execute(agent: int, modality: _Modality) -> bool:
 
 async def _raw_media(
   resolver: Resolver, *, refresh: bool
-) -> tuple[dict[str, typing.Any], UserContentPart] | None:
+) -> tuple[dict[str, str | int | None], UserContentPart] | None:
   solved = await resolver.get_solved_content(refresh=refresh, materialize_missing=False)
-  transfer_url = await resolver.get_transfer_url()
-  media: UserContentPart
-  facts: dict[str, typing.Any]
+  facts: dict[str, str | int | None]
   if isinstance(solved, ImageSolvedContent):
-    media_type = solved.detected_media_type or (
-      f"image/{solved.format}" if solved.format is not None else None
-    )
-    if media_type is None:
-      return None
-    media = ImageContentPart(
-      data=solved.content,
-      mime_type=media_type,
-      transfer_url=transfer_url,
-    )
     facts = {"format": solved.format, "width": solved.width, "height": solved.height}
   elif isinstance(solved, AudioSolvedContent):
-    media_type = solved.detected_media_type or (
-      f"audio/{solved.container}" if solved.container is not None else None
-    )
-    if media_type is None:
-      return None
-    media = AudioContentPart(
-      data=solved.content,
-      mime_type=media_type,
-      transfer_url=transfer_url,
-    )
     facts = {
       "container": solved.container,
       "codec": solved.codec,
@@ -293,7 +270,8 @@ async def _raw_media(
     }
   else:
     return None
-  return facts, media
+  media = await solved.content_part(resolver)
+  return (facts, media) if media is not None else None
 
 
 async def _message(

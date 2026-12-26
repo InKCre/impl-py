@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from fractions import Fraction
 from io import BytesIO
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 import av
 import pydantic
@@ -29,6 +29,7 @@ from .main import Resolver, ResolverManager
 from .materialization import materialize_text_child
 from .subtitle_lookup import OpenSubtitlesLookupConfig
 from .video_faithful import (
+  ChannelRevision,
   VideoChannelCoverage,
   VideoChannelRelation,
   VideoChannelSource,
@@ -120,6 +121,24 @@ class PreparedVideo:
     return VideoFaithfulTextIndex(channels=self.channels)
 
 
+class _Channel(NamedTuple):
+  relation: VideoChannelRelation
+  child: BlockModel
+  text: str
+
+  def describe(self) -> VideoTextChannel:
+    assert self.child.id is not None
+    return VideoTextChannel(
+      role=self.relation.role,
+      block_id=self.child.id,
+      total_chars=len(self.text),
+      source=self.relation.source,
+      complete=self.relation.complete,
+      coverage=self.relation.coverage,
+      provenance=self.relation.provenance,
+    )
+
+
 _RELATION_LIMIT = 20
 
 
@@ -172,11 +191,8 @@ class VideoResolver(
 
   async def _read_faithful_children(
     self, *, refresh: bool = False
-  ) -> tuple[
-    dict[VideoTextRole, tuple[tuple[VideoChannelRelation, BlockModel], ...]],
-    tuple[BlockModel, ...],
-  ]:
-    children: dict[VideoTextRole, tuple[tuple[VideoChannelRelation, BlockModel], ...]] = {}
+  ) -> tuple[dict[VideoTextRole, _Channel], tuple[BlockModel, ...]]:
+    candidates: dict[VideoTextRole, list[tuple[int, VideoChannelRelation, BlockModel]]] = {}
     files: list[tuple[int, BlockModel]] = []
     active_files: dict[BlockID, BlockModel] = {}
     normalized_sources: set[BlockID] = set()
@@ -195,7 +211,7 @@ class VideoResolver(
             ):
               files.append((edge.id or 0, child))
               active_files[child.id] = child
-        candidates = []
+        candidates[role] = []
         for edge, child in outgoing:
           if child.resolver != "core.text.v1":
             continue
@@ -210,10 +226,15 @@ class VideoResolver(
               if recorded_version != current_version:
                 continue
               normalized_sources.add(source_id)
-            candidates.append((edge.id or 0, relation, child))
-        if candidates:
-          candidates.sort(key=lambda item: (item[1].preferred, item[0]), reverse=True)
-          children[role] = tuple((relation, child) for _, relation, child in candidates)
+            candidates[role].append((edge.id or 0, relation, child))
+    # Hydration may read remote storage. Finish the graph transaction first.
+    children: dict[VideoTextRole, _Channel] = {}
+    for role, choices in candidates.items():
+      choices.sort(key=lambda item: (item[1].preferred, item[0]), reverse=True)
+      for _, relation, child in choices:
+        if value := await self._child_text(role, child):
+          children[role] = _Channel(relation, child, value)
+          break
     return children, tuple(
       child
       for _, child in sorted(files, key=lambda item: item[0])
@@ -253,38 +274,6 @@ class VideoResolver(
         return None
       cursor = outgoing[-1].id
       assert cursor is not None
-
-  async def _prepare_channels(
-    self,
-    candidates_by_role: dict[
-      VideoTextRole, tuple[tuple[VideoChannelRelation, BlockModel], ...]
-    ],
-  ) -> tuple[
-    dict[VideoTextRole, tuple[VideoChannelRelation, BlockModel]],
-    dict[VideoTextRole, str],
-    tuple[VideoTextChannel, ...],
-  ]:
-    selected: dict[VideoTextRole, tuple[VideoChannelRelation, BlockModel]] = {}
-    channels = []
-    text = {}
-    for role, candidates in candidates_by_role.items():
-      for relation, child in candidates:
-        if value := await self._child_text(role, child):
-          selected[role] = relation, child
-          text[role] = value
-          channels.append(
-            VideoTextChannel(
-              role=role,
-              block_id=cast(BlockID, child.id),
-              total_chars=len(value),
-              source=relation.source,
-              complete=relation.complete,
-              coverage=relation.coverage,
-              provenance=relation.provenance,
-            )
-          )
-          break
-    return selected, text, tuple(channels)
 
   async def get_faithful_text(
     self,
@@ -344,73 +333,75 @@ class VideoResolver(
     include_keyframes: bool = False,
     solved: VideoSolvedContent | None = None,
   ) -> PreparedVideo:
-    candidates_by_role, subtitle_files = await self._read_faithful_children(refresh=refresh)
-    children, text, channels = await self._prepare_channels(candidates_by_role)
+    children, subtitle_files = await self._read_faithful_children(refresh=refresh)
+    title = None
+    frames: tuple[VideoKeyframe, ...] | None = None
+    ocr_status: VideoOCRStatus | None = None
+
+    def prepared() -> PreparedVideo:
+      samples = frames or ()
+      return PreparedVideo(
+        VideoFaithfulText(**{role: c.text for role, c in children.items()}),
+        tuple(c.describe() for c in children.values()),
+        solved,
+        title,
+        video_faithful.select_visual_frames(samples) if include_keyframes else (),
+        sampled_keyframe_count=len(samples),
+        ocr_status=ocr_status,
+      )
 
     def needs(role: VideoTextRole) -> bool:
-      return refresh or role not in text or not children[role][0].complete
+      return refresh or role not in children or not children[role].relation.complete
 
-    confirmed_subtitle = "subtitle" in text and children["subtitle"][0].preferred
     if not materialize_missing or not (
       include_media_facts
       or subtitle_files
       or any(needs(role) for role in video_faithful.ROLE_SOURCES)
     ):
-      return PreparedVideo(VideoFaithfulText(**text), channels, solved, None, ())
+      return prepared()
 
     saved = False
 
     async def save(
-      role: VideoTextRole,
-      extracted: str,
-      relation_content: str,
-      *,
-      relation_prefix: str | None = None,
+      role: VideoTextRole, extracted: str, revision: ChannelRevision | None
     ) -> bool:
       nonlocal saved
       if not (cleaned := extracted.strip()):
         return False
-      previous = (children[role][1], text[role].strip()) if role in text else None
+      prior = children.get(role)
+      prefix, content = revision.encode(role) if revision else (None, role)
       retained = await materialize_text_child(
         self._block,
-        role,
+        content,
         cleaned,
-        refresh=refresh or relation_prefix is not None,
-        relation_content=relation_content,
-        relation_prefix=relation_prefix,
-        relation_filter=lambda content: parse_video_channel_relation(content) is not None,
-        previous=previous,
+        refresh=refresh or revision is not None,
+        revision_prefix=prefix,
+        valid_revision=lambda value: parse_video_channel_relation(value) is not None,
+        previous=(prior.child, prior.text.strip()) if prior else None,
       )
-      saved |= retained is not None
-      return retained is not None
-
-    async def save_extraction(
-      role: Literal["transcript", "text"], outcome: video_faithful.ExtractionOutcome
-    ) -> None:
-      await save(
-        role,
-        outcome.text,
-        outcome.relation_content(role),
-        relation_prefix=f"{role}:partial:v1" if outcome.failed_units else None,
-      )
+      saved |= retained
+      return retained
 
     linked = False
     for subtitle_file in subtitle_files:
       if extracted := await video_faithful.linked_subtitle(
         self.block_id, subtitle_file, refresh=refresh
       ):
-        relation = video_faithful.video_channel_relation(
-          "subtitle:linked:v1",
-          {
-            "source_block_id": subtitle_file.id,
-            "source_updated_at": video_faithful.source_version(subtitle_file),
-          },
+        linked |= await save(
+          "subtitle",
+          extracted,
+          ChannelRevision(
+            "linked",
+            {
+              "source_block_id": subtitle_file.id,
+              "source_updated_at": video_faithful.source_version(subtitle_file),
+            },
+          ),
         )
-        if await save(
-          "subtitle", extracted, relation, relation_prefix="subtitle:linked:v1"
-        ):
-          linked = confirmed_subtitle = True
 
+    confirmed_subtitle = linked or (
+      "subtitle" in children and children["subtitle"].relation.preferred
+    )
     needs_media_subtitle = needs("subtitle") and not linked
     title = (
       await self._title_hint() if needs_media_subtitle or include_media_facts else None
@@ -424,14 +415,15 @@ class VideoResolver(
         return config.transcript_model
       return None
 
-    ocr_status: VideoOCRStatus | None = None
-    ocr_model = config.text_model if needs("text") else None
+    ocr_model = None
     if not needs("text"):
       ocr_status = "reused"
-    elif ocr_model is None or not await video_faithful.can_recognize_text(
-      self.block_id, ocr_model
+    elif config.text_model is not None and await video_faithful.can_recognize_text(
+      self.block_id, config.text_model
     ):
-      ocr_model = None
+      ocr_model = config.text_model
+      ocr_status = "failed"  # Until inspection and frame extraction both succeed.
+    else:
       ocr_status = "unconfigured"
 
     if solved is None and (
@@ -443,11 +435,7 @@ class VideoResolver(
       with video_faithful.channel_attempt(self.block_id, "video_inspection"):
         solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
 
-    frames: tuple[VideoKeyframe, ...] = ()
-    if solved is None:
-      if ocr_model is not None:
-        ocr_status = "failed"
-    else:
+    if solved is not None:
       if needs_media_subtitle and (
         subtitle := await video_faithful.media_subtitles(
           self.block_id,
@@ -456,46 +444,25 @@ class VideoResolver(
           title,
         )
       ):
-        extracted, relation = subtitle
-        prefix = "subtitle:external:v1" if relation != "subtitle" else None
-        if await save("subtitle", extracted, relation, relation_prefix=prefix):
-          confirmed_subtitle |= relation == "subtitle"
+        extracted, revision = subtitle
+        if await save("subtitle", extracted, revision):
+          confirmed_subtitle |= revision is None
       if solved.has_audio and (model := transcript_model()) is not None:
-        await save_extraction(
-          "transcript", await video_faithful.transcribe(self.block_id, solved, model)
-        )
-      keyframes_failed = False
+        transcript = await video_faithful.transcribe(self.block_id, solved, model)
+        await save("transcript", transcript.text, transcript.revision)
       if include_keyframes or ocr_model is not None:
-        extracted_frames = await video_faithful.keyframes(self.block_id, solved)
-        if extracted_frames is None:
-          keyframes_failed = True
-          frames = ()
-        else:
-          frames = extracted_frames
-      if ocr_model is not None and frames:
+        frames = await video_faithful.keyframes(self.block_id, solved)
+      if ocr_model is not None and frames is not None:
         outcome = await video_faithful.recognize_text(self.block_id, frames, ocr_model)
-        await save_extraction("text", outcome)
-        if outcome.text.strip():
+        if outcome.text:
+          await save("text", outcome.text, outcome.revision)
           ocr_status = "partial" if outcome.failed_units else "extracted"
-        elif outcome.failed_units:
-          ocr_status = "failed"
-        else:
+        elif not outcome.failed_units:
           ocr_status = "no_visible_text"
-      elif ocr_model is not None:
-        ocr_status = "failed" if keyframes_failed else "no_visible_text"
 
     if saved:
-      candidates_by_role, _ = await self._read_faithful_children()
-      _, text, channels = await self._prepare_channels(candidates_by_role)
-    return PreparedVideo(
-      VideoFaithfulText(**text),
-      channels,
-      solved,
-      title,
-      video_faithful.select_visual_frames(frames) if include_keyframes else (),
-      sampled_keyframe_count=len(frames),
-      ocr_status=ocr_status,
-    )
+      children, _ = await self._read_faithful_children()
+    return prepared()
 
   async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
     await self._materialize_faithful_text(refresh=refresh)

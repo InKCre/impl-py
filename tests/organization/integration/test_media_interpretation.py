@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
@@ -55,6 +55,7 @@ from inkcre_core.schemas.ai import (
   TextContentPart,
   ToolResultMessage,
   TranscriptionResult,
+  TranscriptionSegment,
   UserMessage,
 )
 from inkcre_core.schemas.cron import CronModel
@@ -81,6 +82,67 @@ def _related(block: int, role: str) -> tuple[BlockModel, ...]:
       for relation in relations
       if (target := db.get(BlockModel, relation.to_block_id)) is not None
     )
+
+
+async def test_ocr_skips_sentinels_reuses_text_and_appends_only_changes(
+  image_for_extraction, monkeypatch
+):
+  image = image_for_extraction
+  assert image.id is not None
+  resolver = ResolverManager.get(image)
+  ocr = AsyncMock(
+    side_effect=[
+      OCRResult(text="NO_VISIBLE_TEXT"),
+      OCRResult(text="  Line A\nLine B  "),
+      OCRResult(text="Line A\nLine B"),
+      OCRResult(text="Updated OCR"),
+    ]
+  )
+  monkeypatch.setattr(AIManager, "ocr", ocr)
+  await resolver.get_text(context="lexical")
+  assert not _related(image.id, "text")
+  await resolver.get_text(context="lexical")
+  await resolver.get_text(context="lexical")
+  assert ocr.await_count == 2
+  model, part = ocr.await_args_list[0].args
+  assert (model, part.mime_type) == (1, "image/png")
+  await resolver.get_text(context="lexical", refresh=True)
+  await resolver.get_text(context="lexical", refresh=True)
+  assert sorted(c.content for c in _related(image.id, "text")) == [
+    "Line A\nLine B",
+    "Updated OCR",
+  ]
+
+
+async def test_transcript_uses_segments_and_preserves_history_on_refresh(
+  semantic_content_assets, monkeypatch
+):
+  await DeploymentConfigService.replace(
+    AUDIO_RESOLVER_CONFIG_KEY, AUDIO_RESOLVER_CONFIG_SCHEMA, {"transcript_model": 9}
+  )
+  audio = await store_media(
+    "core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes()
+  )
+  assert audio.id is not None
+  resolver = ResolverManager.get(audio)
+  segment = TranscriptionSegment(start_ms=0, end_ms=1000, text="spoken line")
+  transcribe = AsyncMock(
+    side_effect=[
+      TranscriptionResult(text="", segments=(segment,)),
+      TranscriptionResult(text="refreshed transcript"),
+    ]
+  )
+  monkeypatch.setattr(AIManager, "transcribe", transcribe)
+  await resolver.get_text(context="lexical")
+  await resolver.get_text(context="lexical")
+  transcribe.assert_awaited_once()
+  model, part = transcribe.await_args_list[0].args
+  assert (model, part.mime_type) == (9, "audio/wav")
+  await resolver.get_text(context="lexical", refresh=True)
+  assert sorted(c.content for c in _related(audio.id, "transcript")) == [
+    "refreshed transcript",
+    "spoken line",
+  ]
 
 
 async def test_scanning_and_clearing_absent_markers_leave_no_descriptor(

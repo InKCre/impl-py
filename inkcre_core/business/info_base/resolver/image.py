@@ -20,7 +20,7 @@ from .inspection import (
   lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_ocr_text
+from .materialization import try_materialize_text
 
 
 IMAGE_RESOLVER_CONFIG_KEY = "core.resolver.image"
@@ -44,6 +44,14 @@ class ImageSolvedContent(ByteContentFacts):
   width: int | None
   height: int | None
   frame_count: int | None
+
+  async def content_part(self, resolver: Resolver) -> ImageContentPart | None:
+    mime_type = self.media_type("image", self.format)
+    if mime_type is None:
+      return None
+    return ImageContentPart(
+      data=self.content, mime_type=mime_type, transfer_url=await resolver.get_transfer_url()
+    )
 
   def lexical_text(self) -> str:
     return format_lexical_facts(
@@ -110,18 +118,8 @@ class ImageResolver(
     ):
       return
     solved = await self.get_solved_content(materialize_missing=False)
-    media_type = solved.media_type("image", solved.format)
-    if media_type is not None:
-      await try_materialize_ocr_text(
-        block=self._block,
-        model=config.text_model,
-        refresh=refresh,
-        image=ImageContentPart(
-          data=solved.content,
-          mime_type=media_type,
-          transfer_url=await self.get_transfer_url(),
-        ),
-      )
+    if part := await solved.content_part(self):
+      await try_materialize_text(self._block, config.text_model, part, refresh=refresh)
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh
