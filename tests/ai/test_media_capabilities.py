@@ -1,7 +1,7 @@
 """Offline canonical routing and wire-level ASR/OCR tests."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
@@ -173,76 +173,56 @@ async def test_manager_executes_only_the_selected_model(
   assert "inkcre.ai.usage.input.source" not in operation.args[1]
 
 
-@pytest.mark.parametrize("declared", [ASR, OCR])
 @pytest.mark.parametrize(
-  "case",
+  "operation",
   [
-    ("model_missing", AIModelNotFoundError),
-    ("model_disabled", AIModelDisabledError),
-    ("provider_missing", AIProviderNotFoundError),
-    ("provider_disabled", AIProviderDisabledError),
-    ("unknown_dialect", UnknownAIDialectError),
-    ("invalid_config", InvalidAIProviderConfigError),
-    ("capability_missing", AICapabilityUnavailableError),
-    ("input_unavailable", AICapabilityUnavailableError),
-    ("output_unavailable", AICapabilityUnavailableError),
-    ("dialect_input_unavailable", AIInputUnavailableError),
+    (41, requirements.TRANSCRIPTION, lambda model: AIManager.transcribe(model, AUDIO)),
+    (42, requirements.OCR, lambda model: AIManager.ocr(model, IMAGE)),
   ],
+  ids=("transcribe", "ocr"),
 )
 async def test_manager_rejects_unavailable_exact_target(
-  monkeypatch,
+  monkeypatch: pytest.MonkeyPatch,
   catalog,
-  declared: TranscriptionCapability | OCRCapability,
-  case: tuple[str, type[Exception]],
+  operation: tuple[int, AIExecutionRequirement, Callable[[int], Awaitable[object]]],
 ):
-  failure, error_type = case
+  model_id, requirement, execute = operation
   models, providers = catalog
-  capability = declared.type
-  model_id = 41 if capability == "transcription" else 42
   model, provider = models[model_id], providers[7]
-  if failure == "model_missing":
-    model_id = 999
-  elif failure == "model_disabled":
-    model.enabled = False
-  elif failure == "provider_missing":
-    model.provider = 999
-  elif failure == "provider_disabled":
-    provider.enabled = False
-  elif failure == "unknown_dialect":
-    provider.dialect = "test.unregistered.v1"
-  elif failure == "invalid_config":
-    provider.config = {}
-  elif failure == "capability_missing":
-    model.capabilities = ()
-  elif failure == "input_unavailable":
-    model.capabilities = (declared.model_copy(update={"input_modalities": ("text",)}),)
-  elif failure == "output_unavailable":
-    model.capabilities = (declared.model_copy(update={"output_modalities": ("image",)}),)
-  elif failure == "dialect_input_unavailable":
-    adapter = AIManager._registration(OPENAI).adapter
-    monkeypatch.setattr(adapter, "supported_input_modalities", {})
-
-  # No invalid target may start a request, even when another model exists.
+  (declared,) = model.capabilities
+  no_input = declared.model_copy(update={"input_modalities": ("text",)})
+  no_output = declared.model_copy(update={"output_modalities": ("image",)})
+  adapter = AIManager._registration(OPENAI).adapter
   factory = Mock(side_effect=AssertionError("unexpected client"))
-  monkeypatch.setattr(AIManager._registration(OPENAI).adapter, "_client_factory", factory)
-  requirement = AIExecutionRequirement(
-    capability, frozenset(declared.input_modalities), frozenset(declared.output_modalities)
-  )
-  assert not await AIManager.can_execute(model_id, requirement)
-  with pytest.raises(error_type):
-    if capability == "transcription":
-      await AIManager.transcribe(model_id, AUDIO)
-    else:
-      await AIManager.ocr(model_id, IMAGE)
+  monkeypatch.setattr(adapter, "_client_factory", factory)
+
+  async def rejects(identity: int, error: type[Exception]):
+    assert not await AIManager.can_execute(identity, requirement)
+    with pytest.raises(error):
+      await execute(identity)
+
+  await rejects(999, AIModelNotFoundError)
+  for record, field, value, error in (
+    (model, "enabled", False, AIModelDisabledError),
+    (model, "provider", 999, AIProviderNotFoundError),
+    (model, "capabilities", (), AICapabilityUnavailableError),
+    (model, "capabilities", (no_input,), AICapabilityUnavailableError),
+    (model, "capabilities", (no_output,), AICapabilityUnavailableError),
+    (provider, "enabled", False, AIProviderDisabledError),
+    (provider, "dialect", "test.unregistered.v1", UnknownAIDialectError),
+    (provider, "config", {}, InvalidAIProviderConfigError),
+    (adapter, "supported_input_modalities", {}, AIInputUnavailableError),
+  ):
+    with monkeypatch.context() as change:
+      change.setattr(record, field, value)
+      await rejects(model_id, error)
   factory.assert_not_called()
 
 
 async def test_media_type_required_and_alibaba_has_no_timestamps(catalog):
   _, providers = catalog
   providers[7].dialect = ALIBABA
-  requirement = AIExecutionRequirement(
-    "transcription", frozenset({"audio"}), frozenset({"text"})
-  )
+  requirement = requirements.TRANSCRIPTION
   assert await AIManager.can_execute(41, requirement)
   assert not await AIManager.can_execute(
     41, replace(requirement, features=frozenset({"timestamps"}))
@@ -432,6 +412,10 @@ async def test_openai_ocr_vision_wire_and_empty_result(prompt, response):
   assert client.is_closed()
 
 
+def _event_stream(chunks: Iterable[object]) -> str:
+  return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
 def _sse(*contents: str) -> str:
   chunks: list[dict[str, pydantic.JsonValue]] = [
     {"choices": [{"index": 0, "delta": {"content": content}}]} for content in contents
@@ -445,7 +429,7 @@ def _sse(*contents: str) -> str:
       },
     ]
   )
-  return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+  return _event_stream(chunks)
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -626,66 +610,31 @@ async def test_alibaba_omni_ocr_strips_bracketless_no_visible_text_sentinel(raw)
 async def test_alibaba_stream_chat_separates_distinct_tool_call_ids_reusing_index():
   from inkcre_core.schemas.ai import TextContentPart, ToolCall, UserMessage
 
+  def chunk(
+    function: dict[str, str], *, call_id: str | None = None, finish: str | None = None
+  ):
+    call: dict[str, object] = {"index": 0, "function": function}
+    if call_id:
+      call.update(id=call_id, type="function")
+    choice = {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": finish}
+    return {
+      "id": "c1",
+      "object": "chat.completion.chunk",
+      "created": 1,
+      "model": "qwen3.5-omni-flash",
+      "choices": [choice],
+    }
+
   events = [
-    {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [
-        {
-          "index": 0,
-          "delta": {
-            "tool_calls": [
-              {
-                "index": 0,
-                "id": "call_1",
-                "type": "function",
-                "function": {"name": "resolver", "arguments": '{"a":'},
-              }
-            ]
-          },
-          "finish_reason": None,
-        }
-      ],
-    },
-    {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [
-        {
-          "index": 0,
-          "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]},
-          "finish_reason": None,
-        }
-      ],
-    },
-    {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [
-        {
-          "index": 0,
-          "delta": {
-            "tool_calls": [
-              {
-                "index": 0,
-                "id": "call_2",
-                "type": "function",
-                "function": {"name": "submit_graph", "arguments": '{"b":2}'},
-              }
-            ]
-          },
-          "finish_reason": "tool_calls",
-        }
-      ],
-    },
+    chunk({"name": "resolver", "arguments": '{"a":'}, call_id="call_1"),
+    chunk({"arguments": "1}"}),
+    chunk(
+      {"name": "submit_graph", "arguments": '{"b":2}'},
+      call_id="call_2",
+      finish="tool_calls",
+    ),
   ]
-  sse = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in events) + "data: [DONE]\n\n"
+  sse = _event_stream(events)
   client = _client(
     lambda _request: httpx.Response(
       200, text=sse, headers={"content-type": "text/event-stream"}
