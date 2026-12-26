@@ -9,12 +9,8 @@ from inkcre_core.business.job import JobHandler
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.job import JobModel
 
-from .newsletter import (
-  MAILING_LIST_RESOLVER,
-  NEWSLETTER_HTML_RESOLVER,
-  NEWSLETTER_TEXT_RESOLVER,
-)
-from .reconcile import EMAIL_RESOLVER, HTML_RESOLVER, TEXT_RESOLVER, _json, _persisted_id
+from .newsletter import BODY_RESOLVERS, MAILING_LIST_RESOLVER
+from .reconcile import EMAIL_RESOLVER, _json, _persisted_id
 from .schema import CanonicalMailingList
 
 
@@ -44,10 +40,7 @@ async def _change_reading_mode(
     for edge in components
     if (_json(edge.content) or {}).get("role") == "body"
   }
-  replacements = {
-    TEXT_RESOLVER: NEWSLETTER_TEXT_RESOLVER,
-    HTML_RESOLVER: NEWSLETTER_HTML_RESOLVER,
-  }
+  replacements = dict(BODY_RESOLVERS.values())
   if not as_newsletter:
     replacements = {value: key for key, value in replacements.items()}
   count = 0

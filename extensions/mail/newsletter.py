@@ -9,8 +9,15 @@ from bs4 import BeautifulSoup, Tag
 MAILING_LIST_RESOLVER = "extensions.mail.mailing_list.v1"
 NEWSLETTER_HTML_RESOLVER = "extensions.mail.newsletter_html.v1"
 NEWSLETTER_TEXT_RESOLVER = "extensions.mail.newsletter_text.v1"
-HTML_BODY_RESOLVERS = {"core.html.v1", NEWSLETTER_HTML_RESOLVER}
-TEXT_BODY_RESOLVERS = {"core.text.v1", NEWSLETTER_TEXT_RESOLVER}
+TEXT_RESOLVER = "core.text.v1"
+HTML_RESOLVER = "core.html.v1"
+# Each pair lists the ordinary and newsletter Resolver for the same body format.
+BODY_RESOLVERS = {
+  "text/plain": (TEXT_RESOLVER, NEWSLETTER_TEXT_RESOLVER),
+  "text/html": (HTML_RESOLVER, NEWSLETTER_HTML_RESOLVER),
+}
+TEXT_BODY_RESOLVERS = set(BODY_RESOLVERS["text/plain"])
+HTML_BODY_RESOLVERS = set(BODY_RESOLVERS["text/html"])
 
 _CONTROL = re.compile(
   r"(?:unsubscribe(?: from (?:this list|these emails))?|"

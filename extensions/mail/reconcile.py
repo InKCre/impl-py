@@ -18,6 +18,7 @@ from .schema import (
   CanonicalEmailAddress,
   CanonicalMailFlag,
   CanonicalMailingList,
+  CanonicalMimePart,
   ComponentRelation,
   ContainsRelation,
   EmbeddedReferenceRelation,
@@ -27,11 +28,10 @@ from .schema import (
   PARTICIPANT_ROLES,
 )
 from .newsletter import (
-  HTML_BODY_RESOLVERS,
+  BODY_RESOLVERS,
   MAILING_LIST_RESOLVER,
-  NEWSLETTER_HTML_RESOLVER,
-  NEWSLETTER_TEXT_RESOLVER,
-  TEXT_BODY_RESOLVERS,
+  HTML_RESOLVER as HTML_RESOLVER,
+  TEXT_RESOLVER as TEXT_RESOLVER,
 )
 
 
@@ -40,8 +40,6 @@ MAILBOX_RESOLVER = "extensions.mail.mailbox.v1"
 EMAIL_ADDRESS_RESOLVER = "extensions.mail.email_address.v1"
 MAIL_FLAG_RESOLVER = "extensions.mail.flag.v1"
 MIME_PART_RESOLVER = "extensions.mail.mime_part.v1"
-TEXT_RESOLVER = "core.text.v1"
-HTML_RESOLVER = "core.html.v1"
 
 _HTML_REFERENCE = re.compile(
   r"(?:src|href)\s*=\s*['\"]\s*([^'\"\s>]+)",
@@ -90,6 +88,27 @@ def _json(content: str) -> dict[str, typing.Any] | None:
   except (TypeError, json.JSONDecodeError):
     return None
   return value if isinstance(value, dict) else None
+
+
+def _embedded_links(
+  html: list[tuple[int, str]], parts: typing.Iterable[tuple[int, CanonicalMimePart]]
+) -> typing.Iterator[RelationModel]:
+  labels: dict[str, int] = {}
+  for target, metadata in parts:
+    if metadata.content_id:
+      labels[f"cid:{metadata.content_id.casefold()}"] = target
+    if metadata.content_location:
+      labels[metadata.content_location] = target
+  for source, text in html:
+    for match in _HTML_REFERENCE.finditer(text):
+      reference = match[1]
+      target = labels.get(reference.casefold()) or labels.get(reference)
+      if target is not None:
+        yield RelationModel(
+          from_block_id=source,
+          to_block_id=target,
+          content=compact_json(EmbeddedReferenceRelation(reference=reference)),
+        )
 
 
 class MailGraphReconciler:
@@ -183,11 +202,12 @@ class MailGraphReconciler:
 
     publication = await self._reconcile_mailing_list(email, fact)
     outgoing = await self.uow.graph.relations.get(email_id, include_in=False)
-    part_blocks, html_bodies = await self._reconcile_components(
+    embedded = await self._reconcile_components(
       email_id, fact, outgoing, as_newsletter=publication is not None
     )
     await self._reconcile_headers(email_id, fact, outgoing)
-    await self._reconcile_embedded_references(html_bodies, part_blocks)
+    for relation in embedded:
+      await self.uow.graph.relations.fetchsert(relation)
     if organize and new_email and publication is not None:
       from inkcre_core.business.organization.reference_policy import admit_archived_member
 
@@ -412,7 +432,9 @@ class MailGraphReconciler:
     existing: tuple[RelationModel, ...],
     *,
     as_newsletter: bool,
-  ) -> tuple[dict[str, BlockModel], list[tuple[BlockModel, str]]]:
+  ) -> typing.Iterator[RelationModel]:
+    graph = self.uow.graph
+    components = (*fact.bodies, *fact.mime_parts)
     by_part_id = {
       str(value["part_id"]): relation
       for relation in existing
@@ -420,36 +442,33 @@ class MailGraphReconciler:
       and value.get("role") in {"body", "attachment", "inline"}
       and "part_id" in value
     }
-    part_ids = {part.part_id for part in (*fact.bodies, *fact.mime_parts)}
-    targets = {r.to_block_id for key, r in by_part_id.items() if key in part_ids}
-    blocks = {b.id: b for b in await self.uow.graph.blocks.get_many(targets)}
-    part_blocks: dict[str, BlockModel] = {}
-    html_bodies: list[tuple[BlockModel, str]] = []
+    targets = {
+      edge.to_block_id for part in components if (edge := by_part_id.get(part.part_id))
+    }
+    blocks = {b.id: b for b in await graph.blocks.get_many(targets)}
+
+    def previous(part_id: str) -> BlockModel | None:
+      edge = by_part_id.get(part_id)
+      return blocks.get(edge.to_block_id) if edge else None
+
+    async def attach(resolver: str, content: str, relation: str) -> BlockModel:
+      block = await graph.blocks.create(BlockForm(resolver=resolver, content=content))
+      await graph.relations.create(email_id, _persisted_id(block), relation)
+      return block
+
+    html: list[tuple[int, str]] = []
     for body in fact.bodies:
-      resolver = TEXT_RESOLVER if body.media_type == "text/plain" else HTML_RESOLVER
-      if as_newsletter:
-        resolver = (
-          NEWSLETTER_TEXT_RESOLVER
-          if body.media_type == "text/plain"
-          else NEWSLETTER_HTML_RESOLVER
-        )
-      relation = by_part_id.get(body.part_id)
-      block = blocks.get(relation.to_block_id) if relation is not None else None
+      compatible = BODY_RESOLVERS[body.media_type]
+      normal, newsletter = compatible
+      resolver = newsletter if as_newsletter else normal
       component = compact_json(
         ComponentRelation(
-          role="body",
-          part_id=body.part_id,
-          alternative_groups=body.alternative_groups,
+          role="body", part_id=body.part_id, alternative_groups=body.alternative_groups
         )
       )
-      compatible = (
-        TEXT_BODY_RESOLVERS if body.media_type == "text/plain" else HTML_BODY_RESOLVERS
-      )
+      block = previous(body.part_id)
       if block is None or block.resolver not in compatible:
-        block = await self.uow.graph.blocks.create(
-          BlockForm(resolver=resolver, content=body.content),
-        )
-        await self.uow.graph.relations.create(email_id, _persisted_id(block), component)
+        block = await attach(resolver, body.content, component)
       elif (
         block.content != body.content
         or block.storage is not None
@@ -458,32 +477,27 @@ class MailGraphReconciler:
         block.storage = None
         block.content = body.content
         block.resolver = resolver
-        await self.uow.graph.blocks.save(block)
-      if relation is not None and relation.content != component:
-        relation.content = component
-        await self.uow.graph.relations.save(relation)
-      part_blocks[body.part_id] = block
-      if resolver in HTML_BODY_RESOLVERS:
-        html_bodies.append((block, body.content))
+        await graph.blocks.save(block)
+      edge = by_part_id.get(body.part_id)
+      if edge is not None and edge.content != component:
+        edge.content = component
+        await graph.relations.save(edge)
+      if body.media_type == "text/html":
+        html.append((_persisted_id(block), body.content))
 
+    parts: dict[str, tuple[int, CanonicalMimePart]] = {}
     for part in fact.mime_parts:
-      relation = by_part_id.get(part.part_id)
-      block = blocks.get(relation.to_block_id) if relation is not None else None
+      block = previous(part.part_id)
       content = part.metadata.model_dump_json()
       if block is None or block.resolver != MIME_PART_RESOLVER:
-        block = await self.uow.graph.blocks.create(
-          BlockForm(resolver=MIME_PART_RESOLVER, content=content),
-        )
-        await self.uow.graph.relations.create(
-          email_id,
-          _persisted_id(block),
-          compact_json(ComponentRelation(role=part.role, part_id=part.part_id)),
-        )
+        relation = ComponentRelation(role=part.role, part_id=part.part_id)
+        block = await attach(MIME_PART_RESOLVER, content, compact_json(relation))
       elif block.content != content:
         block.content = content
-        await self.uow.graph.blocks.save(block)
-      part_blocks[part.part_id] = block
-    return part_blocks, html_bodies
+        await graph.blocks.save(block)
+      parts[part.part_id] = (_persisted_id(block), part.metadata)
+
+    return _embedded_links(html, parts.values())
 
   async def _reconcile_headers(
     self, email_id: int, fact: MessageFact, outgoing: tuple[RelationModel, ...]
@@ -583,33 +597,3 @@ class MailGraphReconciler:
       for target, contents in resolved
       for content in contents
     ]
-
-  async def _reconcile_embedded_references(
-    self,
-    html_bodies: list[tuple[BlockModel, str]],
-    parts: dict[str, BlockModel],
-  ) -> None:
-    labeled_parts: dict[str, BlockModel] = {}
-    for block in parts.values():
-      if block.resolver != MIME_PART_RESOLVER:
-        continue
-      value = _json(block.content) or {}
-      content_id = value.get("content_id")
-      location = value.get("content_location")
-      if content_id:
-        labeled_parts[f"cid:{str(content_id).casefold()}"] = block
-      if location:
-        labeled_parts[str(location)] = block
-    for html_block, source in html_bodies:
-      html_id = _persisted_id(html_block)
-      for reference in _HTML_REFERENCE.findall(source):
-        target = labeled_parts.get(reference.casefold()) or labeled_parts.get(reference)
-        if target is None:
-          continue
-        await self.uow.graph.relations.fetchsert(
-          RelationModel(
-            from_block_id=html_id,
-            to_block_id=_persisted_id(target),
-            content=compact_json(EmbeddedReferenceRelation(reference=reference)),
-          ),
-        )
