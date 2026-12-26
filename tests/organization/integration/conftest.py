@@ -1,7 +1,5 @@
 """Isolated PostgreSQL data for Organization workflows."""
 
-from contextlib import contextmanager
-
 import pytest
 
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -17,64 +15,43 @@ from inkcre_core.business.organization import (
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelCapability,
-  AIModelModel,
-  AIProviderModel,
   ChatCapability,
   OCRCapability,
   TranscriptionCapability,
 )
-from tests.database import TestSession, isolated_config
+from tests.database import isolated_config
 from tests.media import media_graph as media_graph
 
 from .media import TEXT_CHAT
 
 
-@contextmanager
-def _agent(
-  tools: tuple[str, ...], budget: int, capabilities: tuple[AIModelCapability, ...]
-):
-  with TestSession() as db:
-    provider = AIProviderModel(
-      name="Organization test provider",
-      dialect="core.alibaba-model-studio.v1",
-      config={"api_key": "offline-ai-test-key"},
+@pytest.fixture
+def create_agent(seed_record, create_model):
+  def create(
+    tools: tuple[str, ...], budget: int, capabilities: tuple[AIModelCapability, ...]
+  ) -> tuple[int, int]:
+    model = create_model(
+      *capabilities, dialect="core.alibaba-model-studio.v1", native_model_id="offline-media"
     )
-    db.add(provider)
-    db.flush()
-    assert provider.id is not None
-    model = AIModelModel(
-      provider=provider.id,
-      native_model_id="offline-media",
-      capabilities=capabilities,
-    )
-    db.add(model)
-    db.flush()
     assert model.id is not None
-    agent = AgentDefinitionModel(
-      name="Organization test Agent",
-      model=model.id,
-      system_prompt="Record grounded interpretations.",
-      tool_choice="auto",
-      tools=tools,
-      max_model_calls_per_turn=budget,
+    agent = seed_record(
+      AgentDefinitionModel(
+        name="Organization test Agent",
+        model=model.id,
+        system_prompt="Record grounded interpretations.",
+        tool_choice="auto",
+        tools=tools,
+        max_model_calls_per_turn=budget,
+      )
     )
-    db.add(agent)
-    db.commit()
     assert agent.id is not None
-  try:
-    yield agent.id, model.id
-  finally:
-    with TestSession() as db:
-      db.delete(agent)
-      db.flush()
-      db.delete(model)
-      db.flush()
-      db.delete(provider)
-      db.commit()
+    return agent.id, model.id
+
+  return create
 
 
 @pytest.fixture
-def media_agent(media_graph):
+def media_agent(media_graph, create_agent):
   capabilities = (
     ChatCapability(
       input_modalities=("text", "image", "audio"),
@@ -84,16 +61,13 @@ def media_agent(media_graph):
     TranscriptionCapability(input_modalities=("audio",), output_modalities=("text",)),
     OCRCapability(input_modalities=("image",), output_modalities=("text",)),
   )
-  with _agent((RESOLVER_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL), 8, capabilities) as ids:
-    yield ids
+  return create_agent((RESOLVER_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL), 8, capabilities)
 
 
 @pytest.fixture
-async def configured_rumination(empty_graph):
-  with (
-    _agent((DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL), 3, (TEXT_CHAT,)) as (agent, model),
-    isolated_config(RUMINATION_CONFIG_KEY),
-  ):
+async def configured_rumination(empty_graph, create_agent):
+  agent, model = create_agent((DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL), 3, (TEXT_CHAT,))
+  with isolated_config(RUMINATION_CONFIG_KEY):
     await DeploymentConfigService.replace(
       RUMINATION_CONFIG_KEY, RUMINATION_CONFIG_SCHEMA, {"agent": agent}
     )

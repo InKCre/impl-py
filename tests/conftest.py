@@ -78,37 +78,76 @@ async def job_execution(anyio_backend):
 
 
 @pytest.fixture
-def create_storage():
-  """Track only the temporary storage targets this test creates."""
+def seed_record(request: pytest.FixtureRequest, application_core_scope):
+  """Commit prerequisite rows and remove them in reverse dependency order."""
+  from sqlmodel import SQLModel
   from tests.database import TestSession
-  from inkcre_core.schemas.info_base.storage import StorageModel
 
-  created: list[StorageModel] = []
+  # application_core_scope checks both disposable database URLs for marked tests.
+  if request.node.get_closest_marker("database") is None:
+    pytest.fail("database fixtures require the database marker")
+  created: list[SQLModel] = []
 
-  def create(kind: str, **config) -> int:
-    record = StorageModel(type=kind, config=config)
+  def insert[T: SQLModel](record: T) -> T:
     with TestSession() as db, db.begin():
       db.add(record)
     created.append(record)
-    assert record.id is not None
-    return record.id
+    return record
 
-  yield create
+  yield insert
   if created:
     with TestSession() as db, db.begin():
-      for record in reversed(created):
-        db.delete(record)
+      for row in reversed(created):
+        db.delete(row)
+        db.flush()
 
 
 @pytest.fixture
-def empty_graph(request: pytest.FixtureRequest, application_core_scope, create_storage):
+def create_storage(seed_record):
+  from inkcre_core.schemas.info_base.storage import StorageModel
+
+  def create(kind: str, **config) -> int:
+    storage = seed_record(StorageModel(type=kind, config=config))
+    assert storage.id is not None
+    return storage.id
+
+  return create
+
+
+@pytest.fixture
+def create_model(seed_record):
+  from inkcre_core.schemas.ai import AIModelCapability, AIModelModel, AIProviderModel
+
+  def create(
+    *capabilities: AIModelCapability,
+    dialect: str = "core.openai-compatible.v1",
+    native_model_id: str = "offline-model",
+    config: dict[str, object] | None = None,
+  ) -> AIModelModel:
+    provider = seed_record(
+      AIProviderModel(
+        name="Test provider",
+        dialect=dialect,
+        config={"api_key": "unused"} if config is None else config,
+      )
+    )
+    assert provider.id is not None
+    return seed_record(
+      AIModelModel(
+        provider=provider.id,
+        native_model_id=native_model_id,
+        capabilities=capabilities,
+      )
+    )
+
+  return create
+
+
+@pytest.fixture
+def empty_graph(application_core_scope, seed_record):
   """Isolate committed graph effects in the explicitly disposable test database."""
   from sqlalchemy import text
   from tests.database import TestSession
-
-  # application_core_scope checks both database URLs for marked tests.
-  if request.node.get_closest_marker("database") is None:
-    pytest.fail("empty_graph requires the database marker")
 
   def clear():
     application_core_scope.sources.clear()
@@ -121,5 +160,29 @@ def empty_graph(request: pytest.FixtureRequest, application_core_scope, create_s
 
   clear()
   yield
-  # Blocks and Sources must be removed before create_storage drops their targets.
+  # Remove graph references before seed_record deletes their targets.
   clear()
+
+
+@pytest.fixture
+async def embedding_profile(empty_graph, create_model, seed_record):
+  from tests.database import isolated_config
+  from inkcre_core.business.deployment_config import DeploymentConfigService
+  from inkcre_core.business.semantic_retrieval import (
+    SEMANTIC_RETRIEVAL_CONFIG_KEY,
+    SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+  )
+  from inkcre_core.schemas.ai import EmbeddingCapability, EmbeddingProfileModel
+
+  model = create_model(
+    EmbeddingCapability(input_modalities=("text",), output_modalities=("vector",)),
+  )
+  profile = seed_record(EmbeddingProfileModel(ai_model=model.id, dimensions=3))
+  assert profile.id is not None
+  with isolated_config(SEMANTIC_RETRIEVAL_CONFIG_KEY):
+    await DeploymentConfigService.replace(
+      SEMANTIC_RETRIEVAL_CONFIG_KEY,
+      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+      {"default_profile": profile.id},
+    )
+    yield profile

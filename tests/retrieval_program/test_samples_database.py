@@ -34,21 +34,14 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval.main import (
-  SEMANTIC_RETRIEVAL_CONFIG_KEY,
-  SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
   SemanticRetrievalManager,
 )
 from inkcre_core.persistence.retrieval_program.repository import SessionRepository
 from inkcre_core.schemas.ai import (
-  AIModelModel,
-  AIProviderModel,
   AssistantMessage,
   BlockEmbeddingModel,
-  EmbeddingCapability,
-  EmbeddingProfileModel,
   ToolCall,
 )
-from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
@@ -62,7 +55,7 @@ SAMPLES = Path(__file__).parent / "samples"
 
 
 @pytest.fixture
-async def graph_fixture(monkeypatch):
+async def graph_fixture(monkeypatch, empty_graph):
   register_core_resolvers()
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, "pdf", TextResolver)
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, "memos", TextResolver)
@@ -80,14 +73,8 @@ async def graph_fixture(monkeypatch):
     cites = seed_relation(source, dest, "cites", db)
     seed_relation(source, dest, "supersedes", db)
     seed_relation(dest, note, "derived_from", db)
-  try:
-    await LexicalRetrievalManager.rebuild()
-    yield source, dest, note, cites.id
-  finally:
-    with TestSession() as db, db.begin():
-      db.connection().execute(
-        delete(BlockModel).where(col(BlockModel.id).in_([source, dest, note]))
-      )
+  await LexicalRetrievalManager.rebuild()
+  return source, dest, note, cites.id
 
 
 async def test_paths_count_parallel_walks_before_paging_and_enforce_budget(graph_fixture):
@@ -137,43 +124,15 @@ async def test_paths_distinguish_absent_edges_from_deleted_start(graph_fixture):
 
 
 @pytest.fixture
-def models(monkeypatch, graph_fixture):
+def models(monkeypatch, graph_fixture, embedding_profile):
   source, _, _, _ = graph_fixture
+  model_id = embedding_profile.ai_model
   with TestSession() as db, db.begin():
-    provider = AIProviderModel(
-      name="Monty samples",
-      dialect="core.openai-compatible.v1",
-      config={"api_key": "unused"},
-    )
-    db.add(provider)
-    db.flush()
-    model = AIModelModel(
-      provider=provider.id,
-      native_model_id="monty-samples",
-      capabilities=(
-        EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
-      ),
-    )
-    db.add(model)
-    db.flush()
-    profile = EmbeddingProfileModel(name="Monty samples", ai_model=model.id, dimensions=3)
-    db.add(profile)
-    db.flush()
     db.add(
       BlockEmbeddingModel(
-        profile=profile.id,
-        block=source,
-        embedding=[1.0, 0.0, 0.0],
+        profile=embedding_profile.id, block=source, embedding=[1.0, 0.0, 0.0]
       )
     )
-    provider_id, model_id, profile_id = provider.id, model.id, profile.id
-    config = db.get(DeploymentConfigModel, SEMANTIC_RETRIEVAL_CONFIG_KEY)
-    previous = (config.schema_id, config.value) if config else None
-    if config is None:
-      config = DeploymentConfigModel(key=SEMANTIC_RETRIEVAL_CONFIG_KEY)
-      db.add(config)
-    config.schema_id = SEMANTIC_RETRIEVAL_CONFIG_SCHEMA
-    config.value = {"default_profile": profile_id}
 
   async def embed(_cls, model, inputs, dimensions, *, records=None):
     assert model == model_id and dimensions == 3
@@ -193,26 +152,7 @@ def models(monkeypatch, graph_fixture):
 
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
   monkeypatch.setattr(AIManager, "chat", chat)
-  try:
-    yield model_id
-  finally:
-    with TestSession() as db, db.begin():
-      config = db.get(DeploymentConfigModel, SEMANTIC_RETRIEVAL_CONFIG_KEY)
-      assert config is not None
-      if previous is None:
-        db.delete(config)
-      else:
-        config.schema_id, config.value = previous
-      db.connection().execute(
-        delete(BlockEmbeddingModel).where(col(BlockEmbeddingModel.profile) == profile_id)
-      )
-      db.connection().execute(
-        delete(EmbeddingProfileModel).where(col(EmbeddingProfileModel.id) == profile_id)
-      )
-      db.connection().execute(delete(AIModelModel).where(col(AIModelModel.id) == model_id))
-      db.connection().execute(
-        delete(AIProviderModel).where(col(AIProviderModel.id) == provider_id)
-      )
+  return model_id
 
 
 async def test_scripts_and_restore_via_http(graph_fixture, models, monkeypatch):

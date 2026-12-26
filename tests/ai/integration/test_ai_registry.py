@@ -1,14 +1,13 @@
 """Real PostgreSQL proof for shared AI facts and database-owned invariants."""
 
 import datetime
-import time
 
 import pytest
 import sqlalchemy
 import sqlalchemy.exc
 
 from inkcre_core.business.ai import (
-  AIExecutionRequirement,
+  requirements,
   AIManager,
   AIModelDisabledError,
   AIProviderDisabledError,
@@ -28,98 +27,59 @@ from inkcre_core.schemas.ai import (
 pytestmark = pytest.mark.database
 
 
-def _cleanup(provider_id: int | None) -> None:
-  if provider_id is None:
-    return
+async def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(
+  create_model, seed_record
+):
+  created = create_model(
+    EmbeddingCapability(input_modalities=("text",), output_modalities=("vector",)),
+    ChatCapability(
+      input_modalities=("text",),
+      output_modalities=("text",),
+      features=("tool_calling",),
+    ),
+    native_model_id="integration-model",
+    config={"api_key": "test-key", "base_url": "https://provider.example/v1"},
+  )
+  profile_id = seed_record(EmbeddingProfileModel(ai_model=created.id, dimensions=2)).id
   with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text(
-        "DELETE FROM inkcre.embedding_profiles WHERE ai_model IN "
-        "(SELECT id FROM inkcre.ai_models WHERE provider = :provider)"
-      ),
-      {"provider": provider_id},
-    )
-    db.connection().execute(
-      sqlalchemy.text("DELETE FROM inkcre.ai_models WHERE provider = :provider"),
-      {"provider": provider_id},
-    )
-    db.connection().execute(
-      sqlalchemy.text("DELETE FROM inkcre.ai_providers WHERE id = :provider"),
-      {"provider": provider_id},
-    )
+    model = db.get(AIModelModel, created.id)
+    provider = db.get(AIProviderModel, created.provider)
+    profile = db.get(EmbeddingProfileModel, profile_id)
+    assert model is not None and model.id is not None
+    assert provider is not None and profile is not None
+    assert [capability.type for capability in model.capabilities] == [
+      "chat",
+      "embedding",
+    ]
+    assert profile.created_at.tzinfo is not None
+    prior = profile.updated_at
+    profile.name = "updated"
+    db.add(profile)
     db.commit()
+    db.refresh(profile)
+    assert isinstance(profile.updated_at, datetime.datetime)
+    assert profile.updated_at > prior
 
+    loaded = await AIManager.get_model(model.id)
+    assert loaded is not None
+    assert loaded.native_model_id == "integration-model"
+    target = await AIManager._load_target_async(model.id)
+    assert (target.model.id, target.provider.id) == (model.id, created.provider)
 
-async def test_ai_facts_round_trip_typed_capabilities_and_database_invariants():
-  provider_id: int | None = None
-  try:
-    with TestSession() as db:
-      provider = AIProviderModel(
-        name="integration provider",
-        dialect="core.openai-compatible.v1",
-        config={"api_key": "test-key", "base_url": "https://provider.example/v1"},
-      )
-      db.add(provider)
-      db.flush()
-      provider_id = provider.id
-      assert provider_id is not None
-      model = AIModelModel(
-        provider=provider_id,
-        native_model_id="integration-model",
-        capabilities=(
-          EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
-          ChatCapability(
-            input_modalities=["text"],
-            output_modalities=["text"],
-            features=["tool_calling"],
-          ),
-        ),
-      )
-      db.add(model)
-      db.flush()
-      assert model.id is not None
-      profile = EmbeddingProfileModel(ai_model=model.id, dimensions=2)
-      db.add(profile)
+    provider.enabled = False
+    db.commit()
+    with pytest.raises(AIProviderDisabledError):
+      await AIManager._load_target_async(model.id)
+    model.enabled = False
+    db.commit()
+    with pytest.raises(AIModelDisabledError):
+      await AIManager._load_target_async(model.id)
+
+    model.native_model_id = "forbidden-change"
+    db.add(model)
+    with pytest.raises(sqlalchemy.exc.IntegrityError):
       db.commit()
-      db.refresh(model)
-      db.refresh(profile)
-
-      assert [capability.type for capability in model.capabilities] == [
-        "chat",
-        "embedding",
-      ]
-      assert profile.created_at.tzinfo is not None
-      prior = profile.updated_at
-      time.sleep(0.002)
-      profile.name = "updated"
-      db.add(profile)
-      db.commit()
-      db.refresh(profile)
-      assert isinstance(profile.updated_at, datetime.datetime)
-      assert profile.updated_at > prior
-
-      loaded = await AIManager.get_model(model.id)
-      assert loaded is not None
-      assert loaded.native_model_id == "integration-model"
-      target = await AIManager._load_target_async(model.id)
-      assert (target.model.id, target.provider.id) == (model.id, provider_id)
-
-      provider.enabled = False
-      db.commit()
-      with pytest.raises(AIProviderDisabledError):
-        await AIManager._load_target_async(model.id)
-      model.enabled = False
-      db.commit()
-      with pytest.raises(AIModelDisabledError):
-        await AIManager._load_target_async(model.id)
-
-      model.native_model_id = "forbidden-change"
-      db.add(model)
-      with pytest.raises(sqlalchemy.exc.IntegrityError):
-        db.commit()
-      db.rollback()
-  finally:
-    _cleanup(provider_id)
+    db.rollback()
 
 
 @pytest.mark.parametrize(
@@ -132,38 +92,20 @@ async def test_ai_facts_round_trip_typed_capabilities_and_database_invariants():
   ],
 )
 async def test_persisted_provider_must_have_valid_local_adapter_to_execute(
-  dialect, config, execution_error
+  dialect, config, execution_error, create_model
 ):
-  provider_id = None
-  try:
-    with TestSession() as db:
-      provider = AIProviderModel(
-        name="peer-specific provider", dialect=dialect, config=config
-      )
-      db.add(provider)
-      db.flush()
-      provider_id = provider.id
-      assert provider_id is not None
-      model = AIModelModel(
-        provider=provider_id,
-        native_model_id="peer-specific-model",
-        capabilities=(
-          ChatCapability(input_modalities=["text"], output_modalities=["text"]),
-        ),
-      )
-      db.add(model)
-      db.flush()
-      model_id = model.id
-      assert model_id is not None
-      db.commit()
-      db.refresh(provider)
-      assert provider.dialect == dialect
-      assert provider.config == config
-
-    assert await AIManager.get_model(model_id) is not None
-    requirement = AIExecutionRequirement("chat", frozenset({"text"}), frozenset({"text"}))
-    assert not await AIManager.can_execute(model_id, requirement)
-    with pytest.raises(execution_error):
-      await AIManager.chat(model_id, ())
-  finally:
-    _cleanup(provider_id)
+  model = create_model(
+    ChatCapability(input_modalities=("text",), output_modalities=("text",)),
+    dialect=dialect,
+    config=config,
+  )
+  with TestSession() as db:
+    provider = db.get(AIProviderModel, model.provider)
+    assert provider is not None
+    assert provider.dialect == dialect and provider.config == config
+  model_id = model.id
+  assert model_id is not None
+  assert await AIManager.get_model(model_id) is not None
+  assert not await AIManager.can_execute(model_id, requirements.chat())
+  with pytest.raises(execution_error):
+    await AIManager.chat(model_id, ())
