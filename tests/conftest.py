@@ -113,6 +113,8 @@ def empty_graph(request: pytest.FixtureRequest, application_core_scope, create_s
   def clear():
     application_core_scope.sources.clear()
     with TestSession() as db, db.begin():
+      # A leaked async transaction cannot finish while this sync fixture is blocked.
+      db.connection().execute(text("SET LOCAL lock_timeout = '5s'"))
       db.connection().execute(
         text("TRUNCATE inkcre.blocks, inkcre.storage_blobs, inkcre.jobs CASCADE")
       )
