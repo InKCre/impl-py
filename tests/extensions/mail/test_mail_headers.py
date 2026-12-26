@@ -191,6 +191,8 @@ async def test_email_id_stays_within_source_and_never_absorbs_a_second_uid():
       uid=1, uid_validity=4, root=CanonicalEmail(email_id="same-provider-id")
     )
     first = await mail.reconcile_message(inbox, message)
+    assert unrelated.id and first.id
+    await uow.graph.relations.create(unrelated.id, first.id, "user link")
     foreign = await other.reconcile_message(unrelated, message)
     assert first.id != foreign.id
     assert (await mail.reconcile_message(archive, message)).id == first.id

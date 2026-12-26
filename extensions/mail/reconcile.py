@@ -90,6 +90,12 @@ def _json(content: str) -> dict[str, typing.Any] | None:
   return value if isinstance(value, dict) else None
 
 
+def _membership(edge: RelationModel) -> dict[str, object] | None:
+  """Only a contains relation establishes a mailbox occurrence."""
+  value = _json(edge.content)
+  return value if value and value.get("type") == "contains" else None
+
+
 def _embedded_links(
   html: list[tuple[int, str]], parts: typing.Iterable[tuple[int, CanonicalMimePart]]
 ) -> typing.Iterator[RelationModel]:
@@ -157,12 +163,8 @@ class MailGraphReconciler:
     relations = await self.uow.graph.relations.get(mailbox_id, include_in=False)
     legacy_email_ids: set[int] = set()
     for relation in relations:
-      value = _json(relation.content)
-      if (
-        value
-        and value.get("type") == "contains"
-        and value.get("uid_validity") != uid_validity
-      ):
+      value = _membership(relation)
+      if value and value.get("uid_validity") != uid_validity:
         if "flags" not in value:
           legacy_email_ids.add(relation.to_block_id)
         await self.uow.graph.relations.remove(relation)
@@ -302,21 +304,18 @@ class MailGraphReconciler:
       await relations.remove(tag)
 
   async def _locate_email(self, mailbox_id: int, fact: MessageFact) -> BlockModel | None:
-    scoped = (
-      await self._source_scoped_candidates(fact.root.email_id) if fact.root.email_id else []
+    if fact.root.email_id:
+      scoped = await self._source_scoped_candidates(fact.root.email_id)
+      if selected := await self._select_candidate(scoped, mailbox_id, fact):
+        return selected
+    if not fact.root.message_id:
+      return None
+    candidates = await self.uow.graph.blocks.find_json_field(
+      EMAIL_RESOLVER, "message_id", fact.root.message_id
     )
-    selected = await self._select_candidate(scoped, mailbox_id, fact, strong=True)
-    if selected is not None:
-      return selected
-
-    message_candidates = (
-      await self.uow.graph.blocks.find_json_field(
-        EMAIL_RESOLVER, "message_id", fact.root.message_id
-      )
-      if fact.root.message_id
-      else []
+    return await self._select_candidate(
+      candidates, mailbox_id, fact, anchors_only=bool(fact.mime_parts)
     )
-    return await self._select_candidate(message_candidates, mailbox_id, fact, strong=False)
 
   async def _select_candidate(
     self,
@@ -324,9 +323,8 @@ class MailGraphReconciler:
     mailbox_id: int,
     fact: MessageFact,
     *,
-    strong: bool,
+    anchors_only: bool = False,
   ) -> BlockModel | None:
-    anchors_only = not strong and bool(fact.mime_parts)
     eligible = {
       _persisted_id(candidate): candidate
       for candidate in candidates
@@ -338,24 +336,17 @@ class MailGraphReconciler:
     relations = self.uow.graph.relations
     if anchors_only:
       # A MIME part must not inherit another occurrence's materialization source.
-      cursor = None
-      while eligible:
-        page = await relations.get_endpoint_page(
-          tuple(eligible), endpoint="to", cursor=cursor, limit=256
-        )
-        for edge in page:
-          if (_json(edge.content) or {}).get("type") == "contains":
-            eligible.pop(edge.to_block_id, None)
-        if len(page) < 256:
-          break
-        cursor = page[-1].id
+      def exclude_used(edge: RelationModel) -> None:
+        if _membership(edge):
+          eligible.pop(edge.to_block_id, None)
+
+      await relations.scan_for_endpoints(tuple(eligible), endpoint="to", visit=exclude_used)
     else:
       for edge in await relations.get_outgoing_many((mailbox_id,), to_ids=tuple(eligible)):
-        value = _json(edge.content)
-        if (
-          value
-          and value.get("type") == "contains"
-          and (value.get("uid_validity"), value.get("uid")) != (fact.uid_validity, fact.uid)
+        value = _membership(edge)
+        if value and (value.get("uid_validity"), value.get("uid")) != (
+          fact.uid_validity,
+          fact.uid,
         ):
           eligible.pop(edge.to_block_id, None)
     return next(iter(eligible.values())) if len(eligible) == 1 else None
@@ -403,8 +394,7 @@ class MailGraphReconciler:
     return [
       relation
       for relation in await repo.outgoing_integer_candidates(mailbox_id, "uid", uid)
-      if (value := _json(relation.content))
-      and value.get("type") == "contains"
+      if (value := _membership(relation))
       and value.get("uid_validity") == uid_validity
       and value.get("uid") == uid
     ]
@@ -422,7 +412,7 @@ class MailGraphReconciler:
     memberships = await graph.relations.get_outgoing_many(
       {edge.to_block_id for edge in managed}, to_ids=[_persisted_id(c) for c in candidates]
     )
-    scoped = {edge.to_block_id for edge in memberships}
+    scoped = {edge.to_block_id for edge in memberships if _membership(edge)}
     return [c for c in candidates if c.id in scoped]
 
   async def _reconcile_components(

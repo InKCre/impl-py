@@ -1014,12 +1014,13 @@ class RelationRepository(Repository):
     self,
     block_ids: typing.Collection[BlockID],
     *,
-    contents: typing.Collection[str],
     visit: typing.Callable[[RelationModel], None],
+    contents: typing.Collection[str] | None = None,
+    endpoint: RelationEndpoint = "both",
   ) -> None:
     """Visit each matching edge once, even when both endpoints are selected."""
-    if block_ids and contents:
-      await self._scan(self._for_endpoints(block_ids, contents), visit)
+    if block_ids and (contents is None or contents):
+      await self._scan(self._for_endpoints(block_ids, contents, endpoint), visit)
 
   async def read_incident_edges(
     self,

@@ -23,7 +23,7 @@ from extensions.mail.schema import (
 )
 
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
 
 async def test_mailbox_snapshots_replace_without_crossing_occurrences():
@@ -89,8 +89,6 @@ async def test_mailbox_snapshots_replace_without_crossing_occurrences():
     assert json.loads(remaining.content)["flags"][0]["name"] == "\\Draft"
     await mail.clear_stale_epoch(archive.id, 5)
     assert not await graph.relations.get(email.id)
-    for block_id in (email.id, archive.id, inbox.id, anchor.id):
-      assert await graph.blocks.delete(block_id)
 
 
 @pytest.mark.parametrize("action", ["snapshot", "expunge", "epoch"])
@@ -161,12 +159,9 @@ async def test_retiring_a_legacy_tag_preserves_other_owners_and_references(actio
       "has",
       "references",
     }
-    for block_id in (*flags, email.id, inbox.id, archive.id, note.id):
-      assert await graph.blocks.delete(block_id)
 
 
 async def test_source_lock_preserves_progress_and_detects_deletion():
-
   await SourceManager.sync_source_types_async()
   source = await SourceManager.create(
     f"{Source.__module__}.{Source.__qualname__}",
@@ -190,16 +185,9 @@ async def test_source_lock_preserves_progress_and_detects_deletion():
 
   change = FlagChangeFact(uid=7, uid_validity=4, flags=())
   assert not await reader._apply(source, mailbox_id, change)
-  async with source_uow() as uow:
-    current = await uow.sources.get(source.id)
-    assert current and current.block
-    anchor = current.block
   assert await SourceManager.delete(source.id)
   assert not await reader._apply(source, mailbox_id, change)
   with pytest.raises(ValueError, match="provenance"):
     await reader._apply(
       source, mailbox_id, MessageFact(uid=7, uid_validity=4, root=CanonicalEmail())
     )
-  async with source_uow() as uow:
-    assert await uow.graph.blocks.delete(mailbox_id)
-    assert await uow.graph.blocks.delete(anchor)

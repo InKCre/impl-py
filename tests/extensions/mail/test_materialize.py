@@ -20,7 +20,7 @@ from inkcre_core.schemas.info_base.block import BlockForm
 
 @pytest.mark.database
 async def test_materialization_during_drain_serves_only_saved_blocks(
-  application_core_scope, monkeypatch
+  application_core_scope, monkeypatch, empty_graph
 ):
 
   register_core_resolvers()

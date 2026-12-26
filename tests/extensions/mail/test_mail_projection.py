@@ -57,6 +57,9 @@ async def test_email_text_reads_only_the_chosen_body(monkeypatch):
       content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}',
     ),
   )
-  monkeypatch.setattr(BlockService, "get_many", AsyncMock(return_value=(html, plain)))
+  fetch = AsyncMock(return_value=(html, plain))
+  monkeypatch.setattr(BlockService, "get_many", fetch)
   reader = EmailResolver(email, edges)
   assert (await reader.get_text()).strip() == "Report\n\nSelected"
+  (read,) = fetch.await_args_list
+  assert set(read.args[0]) == {plain.id, html.id}
