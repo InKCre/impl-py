@@ -5,7 +5,7 @@ from itertools import batched
 import pydantic
 
 from app.business.source import SourceManager
-from app.schemas.info_base.block import BlockModel
+from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from app.persistence.source.uow import SourceUnitOfWork
 
@@ -16,11 +16,11 @@ from .resolver import (
   GitHubAccountResolver,
   GitHubGraphIntegrityError,
   GitHubListResolver,
+  GitHubNode,
+  GitHubResolver,
   GitHubRepositoryResolver,
 )
 from .schema import (
-  GitHubAccount,
-  GitHubList,
   GitHubRepository,
   GitHubSnapshot,
   GitHubSourceState,
@@ -54,14 +54,12 @@ def _id(block: BlockModel) -> int:
   return block.id
 
 
-type _Node = GitHubAccount | GitHubRepository | GitHubList
 type _NodeIDs = dict[str, dict[str, int]]
 
 _WRITE_BATCH_SIZE = 512
 _RESOLVERS = {
-  REPOSITORY_RESOLVER_ID: GitHubRepositoryResolver,
-  ACCOUNT_RESOLVER_ID: GitHubAccountResolver,
-  LIST_RESOLVER_ID: GitHubListResolver,
+  cls.__rsotype__: cls
+  for cls in (GitHubRepositoryResolver, GitHubAccountResolver, GitHubListResolver)
 }
 
 
@@ -114,16 +112,17 @@ class GitHubGraphReconciler:
   async def _upsert_blocks(self, data: GitHubSnapshot | GitHubRepository) -> _NodeIDs:
     blocks = self.uow.graph.blocks
     await blocks.acquire_transaction_lock(_GITHUB_WRITE_LOCK)
-    pending: dict[str, dict[str, _Node]] = {resolver: {} for resolver in _RESOLVERS}
+    pending: dict[str, dict[str, GitHubNode]] = {resolver: {} for resolver in _RESOLVERS}
     nodes: _NodeIDs = {resolver: {} for resolver in _RESOLVERS}
     changed: list[tuple[BlockModel, str]] = []
+
+    def stage[Node: GitHubNode](resolver: type[GitHubResolver[Node]], node: Node) -> None:
+      pending[resolver.__rsotype__][node.node_id] = node
 
     def observe(block: BlockModel) -> None:
       resolver = block.resolver
       try:
-        node_id = (
-          _RESOLVERS[resolver].content_model.model_validate_json(block.content).node_id
-        )
+        node_id = _RESOLVERS[resolver].decode_json(block.content).node_id
       except (pydantic.ValidationError, TypeError, KeyError) as error:
         raise GitHubGraphIntegrityError(
           f"GitHub Block {_id(block)} has malformed canonical content"
@@ -139,18 +138,18 @@ class GitHubGraphReconciler:
           changed.append((block, content))
 
     if isinstance(data, GitHubRepository):
-      pending[REPOSITORY_RESOLVER_ID][data.node_id] = data
+      stage(GitHubRepositoryResolver, data)
       for block in await blocks.find_json_field_many(
         (REPOSITORY_RESOLVER_ID,), "node_id", (data.node_id,)
       ):
         observe(block)
     else:
       for fact in data.repositories:
-        pending[REPOSITORY_RESOLVER_ID][fact.repository.node_id] = fact.repository
-        pending[ACCOUNT_RESOLVER_ID][fact.owner.node_id] = fact.owner
-      pending[ACCOUNT_RESOLVER_ID][data.account.node_id] = data.account
+        stage(GitHubRepositoryResolver, fact.repository)
+        stage(GitHubAccountResolver, fact.owner)
+      stage(GitHubAccountResolver, data.account)
       for item in data.lists:
-        pending[LIST_RESOLVER_ID][item.list.node_id] = item.list
+        stage(GitHubListResolver, item.list)
       # A complete snapshot also validates unrelated identities before any writes.
       if hasattr(blocks, "scan_by_resolvers"):
         await blocks.scan_by_resolvers(tuple(_RESOLVERS), observe)
@@ -167,7 +166,7 @@ class GitHubGraphReconciler:
     for resolver, group in pending.items():
       for items in batched(group.items(), _WRITE_BATCH_SIZE):
         created = await blocks.create_many(
-          _RESOLVERS[resolver].create_block(node) for _, node in items
+          BlockForm(resolver=resolver, content=node.model_dump_json()) for _, node in items
         )
         self.blocks_created += len(created)
         for (node_id, _), block in zip(items, created, strict=True):

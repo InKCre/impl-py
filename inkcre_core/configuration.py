@@ -17,6 +17,21 @@ def declared_models(cls: type, base: type) -> tuple[type[pydantic.BaseModel], ..
   return ()
 
 
+def input_model(
+  cls: type, base: type, explicit: type[pydantic.BaseModel] | None
+) -> type[pydantic.BaseModel]:
+  """Resolve a single input, including inherited and pre-generic registrations."""
+  for parent in cls.__mro__:
+    if models := declared_models(parent, base):
+      (expected,) = models
+      if explicit is not None and not issubclass(explicit, expected):
+        raise TypeError(f"{cls.__qualname__} expects {expected.__name__}")
+      return explicit or expected
+  if explicit is None:
+    raise TypeError(f"{cls.__qualname__} requires an input model")
+  return explicit
+
+
 class ConfigContract(typing.Generic[ConfigModelT]):
   """Apply one Pydantic model as a complete configuration contract.
 

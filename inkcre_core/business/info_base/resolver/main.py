@@ -14,11 +14,11 @@ from weakref import WeakSet, WeakValueDictionary, ref
 import pydantic
 
 from inkcre_core.business.info_base.services import RelationService
+from inkcre_core.configuration import declared_models, input_model
 from inkcre_core.context import can_execute, execution_scope
 from inkcre_core.schemas.info_base.main import StarsGraphForm
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID, ResolverType, BlockModel
+from inkcre_core.schemas.info_base.block import BlockID, ResolverType, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.info_base.storage import StorageID
 
 from inkcre_core.persistence.info_base.repository import BlockRepository
 
@@ -32,23 +32,32 @@ from .contracts import (
 )
 
 
+@typing.runtime_checkable
+class Draftable[Input: pydantic.BaseModel](typing.Protocol):
+  """A draft consumes the exact model advertised for its Resolver."""
+
+  @classmethod
+  @abc.abstractmethod
+  def create_graph(cls, input: Input, /) -> StarsGraphForm: ...
+
+
 @dataclass(frozen=True)
-class ResolverDraftCapability:
+class ResolverDraftCapability[Input: pydantic.BaseModel]:
   """One code-owned Resolver graph-drafting contract."""
 
   resolver: ResolverType
   description: str
-  input_model: type[pydantic.BaseModel]
-  resolver_cls: type["Resolver"]
+  input_model: type[Input]
+  resolver_cls: type[Draftable[Input]]
 
 
 @dataclass(frozen=True)
-class ResolverMethodContract:
+class ResolverMethodContract[Input: pydantic.BaseModel]:
   """One typed public read method on a registered Resolver."""
 
   name: str
   description: str
-  input_model: type[pydantic.BaseModel]
+  input_model: type[Input]
 
   @cached_property
   def _schema(self) -> dict[str, pydantic.JsonValue]:
@@ -79,10 +88,10 @@ class ResolverMethodContract:
 
 
 @dataclass(frozen=True)
-class ExternalResolverMethod(ResolverMethodContract):
+class ExternalResolverMethod[Input: pydantic.BaseModel](ResolverMethodContract[Input]):
   """An instance-bound external read, available only through explicit calls."""
 
-  invoke: Callable[[pydantic.BaseModel], Awaitable[typing.Any]]
+  invoke: Callable[[Input], Awaitable[typing.Any]]
   accepts_text_query: bool = False
 
 
@@ -212,6 +221,7 @@ class ResolverManager:
       owner is None
       or owner.draft_description is None
       or owner.draft_input_model is None
+      or not issubclass(owner, Draftable)
       or not can_execute(owner)
     ):
       return None
@@ -409,11 +419,14 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     """Describe explicit external reads without contacting an external provider."""
     return ()
 
-  def __init_subclass__(cls, rso_type: str, **kwargs) -> None:
+  def __init_subclass__(cls, rso_type: str | None, **kwargs) -> None:
     cls._read_methods = None
-    cls.__rsotype__ = rso_type
-    ResolverManager.register_resolver(cls)
-    return super().__init_subclass__(**kwargs)
+    if rso_type is not None:
+      cls.__rsotype__ = rso_type
+      if inputs := declared_models(cls, Draftable):
+        (cls.draft_input_model,) = inputs
+      ResolverManager.register_resolver(cls)
+    super().__init_subclass__(**kwargs)
 
   def __init__(self, block: BlockModel, relations: Opt[tuple[RelationModel, ...]] = None):
     """Should never override __init__ in subclasses, use __post_init__ instead.
@@ -435,17 +448,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     self.__post_init__(inline_content)
 
   def __post_init__(self, raw_content: Opt[RawContentTV] = None) -> None:
-    """Subclass post-initialization hook.
-
-    It's suggest to set __solved_content here if possible:
-    ```python
-    async def __post_init__(self, raw_content):
-      if raw_content is not None:
-        ... # anyhow from raw_content
-        self.set_solved_content(solved_content)
-    ```
-    """
-    ...
+    """Optionally decode inline content. Storage pointers arrive as None."""
 
   @property
   def block_id(self) -> BlockID:
@@ -540,12 +543,6 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       self.__relations = None
     return relations
 
-  @classmethod
-  def create_block(cls, content, storage: Opt[StorageID] = None) -> BlockForm: ...
-
-  @classmethod
-  def create_graph(cls, *args, **kwargs) -> StarsGraphForm: ...
-
   async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
     """Older extensions implement extraction as a side effect of lexical text."""
     await self.get_text(context="lexical", materialize_missing=True, refresh=refresh)
@@ -576,3 +573,32 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   async def get_existing_async(self, blocks: BlockRepository) -> Opt[BlockModel]:
     """Reconcile the exact resolver/content identity in the caller's transaction."""
     return await blocks.find_content(self._block.resolver, self._block.content)
+
+
+class JSONResolver[Content: pydantic.BaseModel](
+  Resolver[Content, str | bytes], rso_type=None
+):
+  """One JSON document is the complete solved content, without relation reads."""
+
+  content_model: typing.ClassVar[type[pydantic.BaseModel]]
+  decode_inline: typing.ClassVar[bool] = True
+
+  def __init_subclass__(cls, rso_type: str | None, **kwargs) -> None:
+    if rso_type is not None:
+      base = next(parent for parent in cls.__bases__ if issubclass(parent, JSONResolver))
+      cls.content_model = input_model(cls, base, getattr(cls, "content_model", None))
+    super().__init_subclass__(rso_type=rso_type, **kwargs)
+
+  @classmethod
+  def decode_json(cls, raw: str | bytes) -> Content:
+    return typing.cast(Content, cls.content_model.model_validate_json(raw))
+
+  def __post_init__(self, raw_content: str | bytes | None = None) -> None:
+    if self.decode_inline and raw_content is not None:
+      self.set_solved_content(self.decode_json(raw_content))
+
+  async def _get_solved_content(
+    self, *, refresh: bool = False, materialize_missing: bool = True
+  ) -> Content:
+    del materialize_missing
+    return self.decode_json(await self.get_raw_content(refresh=refresh))

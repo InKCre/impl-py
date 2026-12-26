@@ -10,7 +10,6 @@ from inkcre_core.business.source import (
   SearchableSource,
   SourceBase,
   SourceSearchError,
-  SourceSearchInput,
   SourceSearchPage,
   SourceTextSearchInput,
 )
@@ -73,21 +72,16 @@ async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
 
 
 class Source(
-  SourceBase[MailSourceConfig],
-  SearchableSource,
-  collect_config_cls=MailCollectConfig,
-  backfill_config_cls=MailBackfillConfig,
+  SourceBase[MailSourceConfig, MailCollectConfig, MailBackfillConfig],
+  SearchableSource[MailSearchInput],
 ):
   """Collect Mail through one configured public protocol access context."""
 
-  search_input = MailSearchInput
-
   async def search(
-    self, source: SourceModel, arguments: SourceSearchInput
+    self, source: SourceModel, arguments: MailSearchInput
   ) -> SourceSearchPage:
     try:
       async with asyncio.timeout(MAIL_SEARCH_TIMEOUT):
-        options = typing.cast(MailSearchInput, arguments)
         setup = MailSourceConfig.model_validate(source.config)
         state = MailSourceState.model_validate(source.state or {})
         exclusions = setup.excluded_mailboxes
@@ -97,7 +91,7 @@ class Source(
         if state.binding is not None and state.binding != adapter.binding:
           raise SourceSearchError("unavailable", "Mail Source access binding changed")
         return await adapter.search_mailbox(
-          options.mailbox, options.query, options.limit, exclusions
+          arguments.mailbox, arguments.query, arguments.limit, exclusions
         )
     except TimeoutError as error:
       LOGGER.warning("Mail search failed: %s (timeout)", type(error).__qualname__)
@@ -105,11 +99,11 @@ class Source(
         "timeout", "Mail search timed out. Retry or check Source and IMAP latency."
       ) from None
 
-  async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
+  async def collect(self, job: JobModel, config: MailCollectConfig) -> None:
     await self._sync(job, None)
 
-  async def backfill(self, job: JobModel, config: pydantic.BaseModel) -> None:
-    await self._sync(job, typing.cast(MailBackfillConfig, config))
+  async def backfill(self, job: JobModel, config: MailBackfillConfig) -> None:
+    await self._sync(job, config)
 
   async def _sync(self, job: JobModel, interval: MailBackfillConfig | None) -> None:
     source, setup = await self._load_effective_source()

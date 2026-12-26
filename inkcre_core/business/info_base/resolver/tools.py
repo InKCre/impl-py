@@ -55,7 +55,7 @@ class ResolverMetaToolInput(
   pass
 
 
-def _resolver_input_model() -> type[pydantic.BaseModel]:
+def _resolver_input_model() -> type[ResolverMetaToolInput]:
   return _bound_input(ResolverManager.get_common_method_variants())
 
 

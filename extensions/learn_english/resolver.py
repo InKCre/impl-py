@@ -1,5 +1,9 @@
 from app.business.info_base.resolver.label import format_label
-from app.business.info_base.resolver.main import Resolver, TextProjectionContext
+from app.business.info_base.resolver.main import (
+  Draftable,
+  JSONResolver,
+  TextProjectionContext,
+)
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 
@@ -7,7 +11,8 @@ from .schema import LexicalItem
 
 
 class LexicalResolver(
-  Resolver[LexicalItem, str],
+  JSONResolver[LexicalItem],
+  Draftable[LexicalItem],
   rso_type="extensions.learn_english.lexical.v1",
 ):
   """Resolver for english lexical like words, phrases, idioms, etc.
@@ -27,7 +32,6 @@ class LexicalResolver(
     "Create one English lexical item such as a word, phrase, or idiom, "
     "with optional parts of speech."
   )
-  draft_input_model = LexicalItem
 
   @classmethod
   def create_graph(cls, input: LexicalItem) -> StarsGraphForm:
@@ -37,19 +41,6 @@ class LexicalResolver(
         content=input.model_dump_json(),
       )
     )
-
-  def __post_init__(self, raw_content=None):
-    if raw_content is not None:
-      self.set_solved_content(LexicalItem.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> LexicalItem:
-    del materialize_missing
-    return LexicalItem.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   async def get_text(
     self,

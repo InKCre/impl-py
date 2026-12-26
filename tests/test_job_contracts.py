@@ -61,6 +61,35 @@ def test_job_definition_is_also_the_decoder_for_legacy_registration(monkeypatch)
       definition = AGENT_QUERY
 
 
+def test_custom_job_derives_its_decoder_and_rejects_a_conflicting_model(monkeypatch):
+  monkeypatch.setattr(JobManager, "_handlers", {})
+
+  class Input(pydantic.BaseModel):
+    count: int
+
+  with pytest.raises(TypeError, match="expects Input"):
+
+    class Mismatch(JobHandler[Input], job_type=AGENT_QUERY):
+      pass
+
+  class Custom(
+    JobHandler[Input],
+    job_type="test.count.v1",
+    description="Count",
+    default_timeout_seconds=30,
+  ):
+    @classmethod
+    async def can_handle(cls, parameters: Input) -> bool:
+      return True
+
+    @classmethod
+    async def handle(cls, job: JobModel, parameters: Input) -> None:
+      job.state = {"count": parameters.count}
+
+  assert Custom.contract().parameters_model is Input
+  assert assert_type(Custom.validate_parameters({"count": "2"}), Input) == Input(count=2)
+
+
 @pytest.mark.database
 def test_catalog_sync_only_rewrites_changed_rows(async_runner, application_core_scope):
   async def scenario():

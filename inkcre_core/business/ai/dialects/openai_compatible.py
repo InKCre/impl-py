@@ -117,11 +117,8 @@ class _TranscriptionResponse(pydantic.BaseModel):
   usage: object = None
 
 
-@AIManager.register_dialect(
-  "core.openai-compatible.v1",
-  config_model=OpenAICompatibleConfig,
-)
-class OpenAICompatibleDialect(AIDialectAdapter):
+@AIManager.register_dialect("core.openai-compatible.v1")
+class OpenAICompatibleDialect(AIDialectAdapter[OpenAICompatibleConfig]):
   """Translate canonical AI contracts through the OpenAI Python SDK."""
 
   supported_features: dict[AICapabilityType, frozenset[str]] = {
@@ -145,18 +142,14 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       base_url=config.base_url,
     )
 
-  @staticmethod
-  def _config(config: pydantic.BaseModel) -> OpenAICompatibleConfig:
-    return typing.cast(OpenAICompatibleConfig, config)
-
   async def embed(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
   ) -> tuple[Vector, ...]:
-    client = self._client_factory(self._config(config))
+    client = self._client_factory(config)
     async with openai_request(client, "embedding") as observation:
       response = await client.embeddings.create(
         model=native_model_id,
@@ -327,7 +320,7 @@ class OpenAICompatibleDialect(AIDialectAdapter):
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -344,14 +337,14 @@ class OpenAICompatibleDialect(AIDialectAdapter):
 
   async def _complete_chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     *,
     capability: typing.Literal["chat", "ocr"],
     **tool_options: typing.Unpack[_ToolOptions],
   ) -> ChatCompletion:
-    client = self._client_factory(self._config(config))
+    client = self._client_factory(config)
     async with openai_request(client, capability) as observation:
       response = await client.chat.completions.create(
         model=native_model_id,
@@ -416,14 +409,14 @@ class OpenAICompatibleDialect(AIDialectAdapter):
 
   async def transcribe(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     audio: AudioContentPart,
     *,
     language: str | None = None,
     prompt: str | None = None,
   ) -> TranscriptionResult:
-    client = self._client_factory(self._config(config))
+    client = self._client_factory(config)
     return await self.transcribe_audio(
       client,
       native_model_id,
@@ -443,7 +436,7 @@ class OpenAICompatibleDialect(AIDialectAdapter):
 
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     image: ImageContentPart,
     *,

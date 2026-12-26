@@ -66,3 +66,62 @@ def test_inherited_reads_share_validation_but_keep_the_resolver_title(
   assert (
     async_runner.run(ResolverManager.invoke_method(block, "read_part", {"size": 8})) == 8
   )
+
+
+def test_json_resolvers_keep_inline_and_deferred_read_timing(async_runner, monkeypatch):
+  from typing import assert_type
+  from unittest.mock import AsyncMock
+
+  from pydantic import ValidationError
+
+  from extensions.bilibili.resolver import UserResolver
+  from extensions.github.resolver import GitHubAccountResolver
+  from extensions.github.schema import GitHubAccount
+
+  account = GitHubAccount(
+    node_id="1", kind="user", login="sample", url="https://example.org"
+  )
+  block = BlockModel(id=1, resolver=GitHubAccountResolver.__rsotype__, content="invalid")
+  with pytest.raises(ValidationError):
+    GitHubAccountResolver(block)
+  lazy = UserResolver(
+    BlockModel(id=2, resolver=UserResolver.__rsotype__, content="invalid")
+  )
+  with pytest.raises(ValidationError):
+    async_runner.run(lazy.get_solved_content())
+
+  block.content = account.model_dump_json()
+  reader = GitHubAccountResolver(block)
+  read = AsyncMock(return_value=account.model_dump_json().encode())
+  monkeypatch.setattr(BlockModel, "get_hydrated_content", read)
+
+  async def scenario():
+    assert assert_type(await reader.get_solved_content(), GitHubAccount) == account
+    read.assert_not_awaited()
+    assert await reader.get_solved_content(refresh=True) == account
+    read.assert_awaited_once_with(refresh=True)
+    stored = BlockModel(id=3, resolver=reader.__rsotype__, storage=1, content="pointer")
+    assert await GitHubAccountResolver(stored).get_solved_content() == account
+    read.assert_awaited_with(refresh=False)
+
+  async_runner.run(scenario())
+
+
+def test_legacy_draft_requires_an_actual_graph_factory(monkeypatch):
+  from inkcre_core.business.info_base.resolver import Resolver
+  from inkcre_core.business.info_base.resolver.text import TextDraftInput
+
+  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
+
+  class ReadOnly(Resolver[str, str], rso_type="test.read.v1"):
+    draft_description = "Legacy"
+    draft_input_model = TextDraftInput
+
+  class Legacy(ReadOnly, rso_type="test.draft.v1"):
+    @classmethod
+    def create_graph(cls, input: TextDraftInput):
+      return TextResolver.create_graph(input)
+
+  (draft,) = ResolverManager.get_draft_capabilities()
+  assert draft.resolver_cls is Legacy
+  assert draft.input_model is TextDraftInput

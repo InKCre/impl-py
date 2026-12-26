@@ -9,6 +9,7 @@ from inkcre_core.context import execution_scope
 from app.business.info_base.services import BlockService
 from app.business.info_base.commands import get_related_block
 from app.business.info_base.resolver import (
+  JSONResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -403,17 +404,9 @@ class EmailResolver(
 
 
 class MailboxResolver(
-  Resolver[CanonicalMailbox, str],
+  JSONResolver[CanonicalMailbox],
   rso_type=MAILBOX_RESOLVER,
 ):
-  def __post_init__(self, raw_content=None) -> None:
-    if raw_content is not None:
-      self.set_solved_content(CanonicalMailbox.model_validate_json(raw_content))
-
-  async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
-    del materialize_missing
-    return CanonicalMailbox.model_validate_json(await self.get_raw_content(refresh=refresh))
-
   async def get_text(
     self,
     *,
@@ -432,19 +425,9 @@ class MailboxResolver(
 
 
 class EmailAddressResolver(
-  Resolver[CanonicalEmailAddress, str],
+  JSONResolver[CanonicalEmailAddress],
   rso_type=EMAIL_ADDRESS_RESOLVER,
 ):
-  def __post_init__(self, raw_content=None) -> None:
-    if raw_content is not None:
-      self.set_solved_content(CanonicalEmailAddress.model_validate_json(raw_content))
-
-  async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
-    del materialize_missing
-    return CanonicalEmailAddress.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-
   async def get_text(
     self,
     *,
@@ -461,19 +444,9 @@ class EmailAddressResolver(
 
 
 class MailFlagResolver(
-  Resolver[CanonicalMailFlag, str],
+  JSONResolver[CanonicalMailFlag],
   rso_type=MAIL_FLAG_RESOLVER,
 ):
-  def __post_init__(self, raw_content=None) -> None:
-    if raw_content is not None:
-      self.set_solved_content(CanonicalMailFlag.model_validate_json(raw_content))
-
-  async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
-    del materialize_missing
-    return CanonicalMailFlag.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-
   async def get_text(
     self,
     *,

@@ -6,6 +6,7 @@ import typing
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 
+from inkcre_core.configuration import input_model
 from inkcre_core.database_contract.jobs import JobDefinition
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID, JobTypeProfile
 from inkcre_core.persistence.job.uow import JobUnitOfWork, job_uow
@@ -69,13 +70,20 @@ class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
     if job_type is not None and declared is not None:
       raise TypeError("Specify a Job definition or job_type, not both")
     if isinstance(job_type, str):
-      if description is None or parameters_model is None or default_timeout_seconds is None:
-        raise TypeError("A custom Job requires a description, parameter model and timeout")
-      spec = JobDefinition(job_type, description, parameters_model, default_timeout_seconds)
+      if description is None or default_timeout_seconds is None:
+        raise TypeError("A custom Job requires a description and timeout")
+      spec = JobDefinition(
+        job_type,
+        description,
+        input_model(cls, JobHandler, parameters_model),
+        default_timeout_seconds,
+      )
     else:
       spec = job_type or declared
       if not isinstance(spec, JobDefinition):
         raise TypeError("A Job handler requires a definition")
+      if job_type is not None:
+        input_model(cls, JobHandler, spec.parameters_model)
       if (description, parameters_model, default_timeout_seconds) != (None, None, None):
         raise TypeError("A Job definition already specifies all catalog fields")
     if spec.default_timeout_seconds <= 0:

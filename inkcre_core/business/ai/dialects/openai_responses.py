@@ -2,7 +2,6 @@ import json
 import typing
 from collections.abc import Callable, Sequence
 
-import pydantic
 from openai import AsyncOpenAI, omit
 from openai.types.responses import (
   Response,
@@ -61,11 +60,8 @@ OpenAIResponsesClientFactory: typing.TypeAlias = Callable[
 ]
 
 
-@AIManager.register_dialect(
-  _DIALECT,
-  config_model=OpenAIResponsesConfig,
-)
-class OpenAIResponsesDialect(AIDialectAdapter):
+@AIManager.register_dialect(_DIALECT)
+class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
   """Translate canonical chat and replay provider items for stateless reasoning."""
 
   supported_features = {
@@ -87,7 +83,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def embed(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
@@ -211,7 +207,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -224,14 +220,14 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def transcribe(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     audio: AudioContentPart,
     *,
     language: str | None = None,
     prompt: str | None = None,
   ) -> TranscriptionResult:
-    client = self._client_factory(typing.cast(OpenAIResponsesConfig, config))
+    client = self._client_factory(config)
     return await OpenAICompatibleDialect.transcribe_audio(
       client,
       native_model_id,
@@ -242,7 +238,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     image: ImageContentPart,
     *,
@@ -260,7 +256,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def _respond(  # noqa: PLR0913
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     messages: Sequence[Message],
     *,
@@ -268,7 +264,6 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     tool_choice: ToolChoice | None = None,
     capability: typing.Literal["chat", "ocr"] = "chat",
   ) -> Response:
-    config = typing.cast(OpenAIResponsesConfig, config)
     items = self._input_items(messages)
     tool_params: list[ToolParam] = [
       {

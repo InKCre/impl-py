@@ -112,7 +112,7 @@ def _draft_model(
       payload = payload_model(snapshot[self.resolver_type]).model_validate(
         {"input": self.input}
       )
-      object.__setattr__(self, "_resolver_input", getattr(payload, "input"))
+      self._resolver_input = getattr(payload, "input")
       return self
 
   return BoundDraftGraphInput
@@ -146,7 +146,13 @@ async def get_draft_graph_schema(input: GetDraftGraphSchemaInput) -> JSONValue:
 )
 async def draft_graph(input: DraftGraphInput) -> JSONValue:
   capability = ResolverManager.get_draft_capability(input.resolver_type)
-  resolver_input = typing.cast(pydantic.BaseModel, getattr(input, "_resolver_input"))
+  resolver_input = input._resolver_input
+  if not isinstance(resolver_input, capability.input_model):
+    # A hot reload can replace the class behind the thread's exact Resolver ID.
+    try:
+      resolver_input = capability.input_model.model_validate(input.input)
+    except pydantic.ValidationError as error:
+      raise ToolExecutionError({"error": "resolver_input_changed"}) from error
   stars = capability.resolver_cls.create_graph(resolver_input)
   graph = InfoBaseManager.normalize_graph(stars, input.local_block_id_start)
   return typing.cast(JSONValue, graph.model_dump(mode="json"))
@@ -161,7 +167,7 @@ async def submit_graph(input: SubmitGraphInput) -> JSONValue:
   return typing.cast(JSONValue, result.model_dump(mode="json"))
 
 
-def _candidate_input_model() -> type[pydantic.BaseModel]:
+def _candidate_input_model() -> type[RecordOrganizationCandidateInput]:
   snapshot = behavior_resolvers()
   if not snapshot:
     raise RuntimeError("No Organization Behavior Resolver is registered")

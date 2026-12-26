@@ -66,7 +66,6 @@ class ManageMailingList(
   JobHandler[MailingListSettings],
   job_type="extensions.mail.manage_mailing_list.v1",
   description="Set the local name and newsletter reading mode of an existing mailing list",
-  parameters_model=MailingListSettings,
   default_timeout_seconds=300,
 ):
   @classmethod

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import pydantic
 
+from inkcre_core.configuration import input_model
 from inkcre_core.libs.obsrv.telemetry import Operation
 from inkcre_core.persistence.ai.uow import ai_read_uow, ai_uow
 from inkcre_core.schemas.ai import (
@@ -43,22 +44,32 @@ from .contracts import (
 )
 from .telemetry import model_attributes, model_operation
 
-AdapterT = typing.TypeVar("AdapterT", bound=type[AIDialectAdapter])
+AdapterT = typing.TypeVar("AdapterT", bound=AIDialectAdapter)
 
 
 @dataclass(frozen=True)
-class _DialectRegistration:
-  adapter: AIDialectAdapter
-  adapter_type: type[AIDialectAdapter]
-  config_model: type[pydantic.BaseModel]
+class _DialectRegistration[Config: pydantic.BaseModel]:
+  adapter: AIDialectAdapter[Config]
+  config_model: type[Config]
+
+  def bind(
+    self, model: AIModelModel, provider: AIProviderModel
+  ) -> "_ExecutionTarget[Config]":
+    try:
+      config = self.config_model.model_validate(provider.config)
+    except pydantic.ValidationError as error:
+      raise InvalidAIProviderConfigError(
+        f"AI provider {provider.id} does not satisfy dialect {provider.dialect!r}"
+      ) from error
+    return _ExecutionTarget(model, provider, self.adapter, config)
 
 
 @dataclass(frozen=True)
-class _ExecutionTarget:
+class _ExecutionTarget[Config: pydantic.BaseModel]:
   model: AIModelModel
   provider: AIProviderModel
-  adapter: AIDialectAdapter
-  config: pydantic.BaseModel
+  adapter: AIDialectAdapter[Config]
+  config: Config
 
   def require_modalities(
     self, request: AIExecutionRequirement, *, check_adapter: bool = True
@@ -132,24 +143,21 @@ class AIManager:
     cls,
     dialect_id: AIDialectID,
     *,
-    config_model: type[pydantic.BaseModel],
-  ) -> typing.Callable[[AdapterT], AdapterT]:
+    config_model: type[pydantic.BaseModel] | None = None,
+  ) -> typing.Callable[[type[AdapterT]], type[AdapterT]]:
     """Bind one adapter class to an exact ID and return it unchanged."""
 
-    def decorator(adapter_type: AdapterT) -> AdapterT:
+    def decorator(adapter_type: type[AdapterT]) -> type[AdapterT]:
+      model = input_model(adapter_type, AIDialectAdapter, config_model)
       existing = cls._DIALECTS.get(dialect_id)
       if existing is not None:
-        if existing.adapter_type is adapter_type and existing.config_model is config_model:
+        if type(existing.adapter) is adapter_type and existing.config_model is model:
           return adapter_type
         raise DuplicateAIDialectRegistrationError(
           f"AI dialect {dialect_id!r} is already registered by "
-          f"{existing.adapter_type.__qualname__}"
+          f"{type(existing.adapter).__qualname__}"
         )
-      cls._DIALECTS[dialect_id] = _DialectRegistration(
-        adapter=adapter_type(),
-        adapter_type=adapter_type,
-        config_model=config_model,
-      )
+      cls._DIALECTS[dialect_id] = _DialectRegistration(adapter_type(), model)
       return adapter_type
 
     return decorator
@@ -185,18 +193,12 @@ class AIManager:
       )
     if not provider.enabled:
       raise AIProviderDisabledError(f"AI provider {provider.id} is disabled")
-    registration = cls._registration(provider.dialect)
-    try:
-      config = registration.config_model.model_validate(provider.config)
-    except pydantic.ValidationError as error:
-      raise InvalidAIProviderConfigError(
-        f"AI provider {provider.id} does not satisfy dialect {provider.dialect!r}"
-      ) from error
+    target = cls._registration(provider.dialect).bind(model, provider)
     if observation is not None:
       observation.set_attributes(
         model_attributes(model.native_model_id, provider.dialect, model.provider),
       )
-    return _ExecutionTarget(model, provider, registration.adapter, config)
+    return target
 
   @classmethod
   async def can_execute(

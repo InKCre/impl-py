@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import typing
-
-from inkcre_core.business.info_base.resolver import Resolver, TextProjectionContext
+from inkcre_core.business.info_base.resolver import JSONResolver, TextProjectionContext
 
 from .schema import (
   FOLDER_RESOLVER,
@@ -18,20 +16,8 @@ from .schema import (
 )
 
 
-RecordT = typing.TypeVar("RecordT", bound=BilibiliRecord)
-
-
-class _Reader(typing.Generic[RecordT]):
-  content_model: type[RecordT]
-
-  async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
-  ) -> RecordT:
-    del materialize_missing
-    resolver = typing.cast(Resolver[RecordT, str], self)
-    return self.content_model.model_validate_json(
-      await resolver.get_raw_content(refresh=refresh)
-    )
+class _Reader[Record: BilibiliRecord](JSONResolver[Record], rso_type=None):
+  decode_inline = False
 
   async def get_text(
     self,
@@ -40,35 +26,29 @@ class _Reader(typing.Generic[RecordT]):
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
+    """get text"""
     del context, materialize_missing
-    resolver = typing.cast(Resolver[RecordT, str], self)
-    value = await resolver.get_solved_content(refresh=refresh, materialize_missing=False)
+    value = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     description = value.description if isinstance(value, (Folder, Video)) else None
     return "\n".join(part for part in (record_title(value), description) if part)
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    resolver = typing.cast(Resolver[RecordT, str], self)
+    """get label"""
     return record_title(
-      await resolver.get_solved_content(refresh=refresh, materialize_missing=False)
+      await self.get_solved_content(refresh=refresh, materialize_missing=False)
     )
 
 
-class UserResolver(_Reader[User], Resolver[User, str], rso_type=USER_RESOLVER):
-  content_model = User
+class UserResolver(_Reader[User], rso_type=USER_RESOLVER): ...
 
 
-class FolderResolver(_Reader[Folder], Resolver[Folder, str], rso_type=FOLDER_RESOLVER):
-  content_model = Folder
+class FolderResolver(_Reader[Folder], rso_type=FOLDER_RESOLVER): ...
 
 
-class VideoResolver(_Reader[Video], Resolver[Video, str], rso_type=VIDEO_RESOLVER):
-  content_model = Video
+class VideoResolver(_Reader[Video], rso_type=VIDEO_RESOLVER): ...
 
 
-class MembershipResolver(
-  _Reader[Membership], Resolver[Membership, str], rso_type=MEMBERSHIP_RESOLVER
-):
-  content_model = Membership
+class MembershipResolver(_Reader[Membership], rso_type=MEMBERSHIP_RESOLVER): ...
 
 
 __all__ = ["FolderResolver", "MembershipResolver", "UserResolver", "VideoResolver"]

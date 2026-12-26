@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-import typing
-
-import pydantic
-
 from app.business.source.main import SourceNotFoundError
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.job import JobModel
@@ -25,7 +21,7 @@ class FeedSourceMixin:
       raise SourceNotFoundError(f"Source {self._id} does not exist")
     return source
 
-  async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
+  async def collect(self, job: JobModel, config: FeedCollectJobConfig) -> None:
     async with source_uow() as uow:
       observed = await self._source(uow, lock=False)
 
@@ -33,7 +29,7 @@ class FeedSourceMixin:
       FeedSourceConfig.model_validate(observed.config),
       validate_source_state(observed.state or {}),
       job,
-      typing.cast(FeedCollectJobConfig, config),
+      config,
     )
 
     # Fetching and enrichment run outside the transaction. A late response

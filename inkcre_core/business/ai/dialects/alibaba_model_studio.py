@@ -3,7 +3,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Unpack
 
-import pydantic
 from opentelemetry import trace
 from opentelemetry.trace import INVALID_SPAN
 
@@ -61,10 +60,7 @@ def _is_qwen_omni(model: str) -> bool:
   return model.startswith("qwen") and "-omni-" in model
 
 
-@AIManager.register_dialect(
-  "core.alibaba-model-studio.v1",
-  config_model=OpenAICompatibleConfig,
-)
+@AIManager.register_dialect("core.alibaba-model-studio.v1")
 class AlibabaModelStudioDialect(OpenAICompatibleDialect):
   """Translate canonical chat through Model Studio's multimodal extensions."""
 
@@ -93,7 +89,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -120,14 +116,14 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
 
   async def _stream_chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     *,
     capability: Literal["chat", "ocr", "transcription"],
     **options: Unpack[_StreamOptions],
   ) -> tuple[str, dict[int, _StreamCall]]:
-    client = self._client_factory(self._config(config))
+    client = self._client_factory(config)
     async with openai_request(client, capability) as observation:
       span = (
         record_safely(trace.get_current_span) if is_enabled() else None
@@ -178,7 +174,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
 
   async def transcribe(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     audio: AudioContentPart,
     *,
@@ -218,7 +214,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
 
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     image: ImageContentPart,
     *,

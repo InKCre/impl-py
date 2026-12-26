@@ -9,6 +9,7 @@ import pytest
 from inkcre_core.business.agent import (
   AgentManager,
   AgentToolBindingError,
+  ToolExecutionError,
   register_core_agent_tools,
 )
 from inkcre_core.business.ai import AIManager
@@ -52,12 +53,20 @@ def test_eligibility_reuses_descriptions_but_rechecks_local_binding(
   Local.get_tool("search").input_schema.clear()
   assert Local._bind_tools(agent.tools)[0].definition.input_schema
   schema.assert_called_once_with()
+  monkeypatch.delattr(Input, "model_json_schema")
 
   factory.return_value = None
   with pytest.raises(AgentToolBindingError):
     async_runner.run(Local.can_execute(1, "text"))
 
-  class Broken(pydantic.BaseModel):
+  class Unrelated(pydantic.BaseModel):
+    other: int
+
+  factory.return_value = Unrelated
+  with pytest.raises(AgentToolBindingError, match="search.*Input"):
+    Local._bind_tools(agent.tools)
+
+  class Broken(Input):
     callback: Callable[[], str]
 
   factory.return_value = Broken
@@ -121,6 +130,41 @@ def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   assert inspect.isawaitable(result)
   with pytest.raises(UnknownDraftResolverError):
     async_runner.run(result)
+
+
+def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(
+  monkeypatch, async_runner
+):
+  from inkcre_core.business.info_base.resolver.markdown import MarkdownResolver
+
+  register_core_agent_tools()
+  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
+
+  class First(TextResolver, rso_type="test.reload.v1"):
+    pass
+
+  (draft,) = AgentManager._bind_tools(("draft_graph",))
+  request = {"resolver_type": First.__rsotype__, "input": {"text": "sample"}}
+  previous = draft.input_model.model_validate(request)
+  assert previous.model_dump(exclude_unset=True) == request
+  ResolverManager.RESOLVER_CLS.clear()
+
+  class Replacement(MarkdownResolver, rso_type="test.reload.v1"):
+    pass
+
+  result = draft.handler(previous)
+  assert inspect.isawaitable(result)
+  assert async_runner.run(result)["blocks"][0]["content"] == "sample"
+
+  class Changed(pydantic.BaseModel):
+    title: str
+
+  monkeypatch.setattr(Replacement, "draft_input_model", Changed)
+  result = draft.handler(previous)
+  assert inspect.isawaitable(result)
+  with pytest.raises(ToolExecutionError) as failure:
+    async_runner.run(result)
+  assert failure.value.content == {"error": "resolver_input_changed"}
 
 
 def test_draft_tools_only_admit_requested_resolvers(

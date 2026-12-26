@@ -8,7 +8,12 @@ from pathlib import Path
 import telegram
 
 from app.business.info_base.services import BlockService
-from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
+from app.business.info_base.resolver import (
+  JSONResolver,
+  Resolver,
+  ResolverManager,
+  TextProjectionContext,
+)
 from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.resolver.label import format_label
 from app.business.source.config import resolve_writable_storage_async
@@ -44,20 +49,10 @@ def _id(block: BlockModel) -> int:
 
 
 class TelegramMessageResolver(
-  Resolver[TelegramMessage, str],
+  JSONResolver[TelegramMessage],
   rso_type=MESSAGE_RESOLVER,
 ):
   """Resolve a Telegram media message or a published 0.1.0 message."""
-
-  def __post_init__(self, raw_content):
-    if raw_content is not None:
-      self.set_solved_content(TelegramMessage.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
-  ) -> TelegramMessage:
-    del materialize_missing
-    return TelegramMessage.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   @classmethod
   def create_block(cls, content: TelegramMessage, storage: int | None = None) -> BlockForm:

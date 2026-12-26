@@ -22,6 +22,7 @@ from inkcre_core.schemas.ai import (
   AIProviderModel,
   AssistantMessage,
   ChatCapability,
+  JSONValue,
   NamedToolChoice,
   SystemMessage,
   TextContentPart,
@@ -42,12 +43,12 @@ class _IntegrationAgentManager(AgentManager):
 
 
 @_IntegrationAgentManager.tool("alpha", description="Return a probe value")
-async def _alpha(input: _ProbeInput):
+async def _alpha(input: _ProbeInput) -> JSONValue:
   return {"value": input.value}
 
 
 @_IntegrationAgentManager.tool("zeta", description="Return another probe value")
-async def _zeta(input: _ProbeInput):
+async def _zeta(input: _ProbeInput) -> JSONValue:
   return {"value": input.value}
 
 

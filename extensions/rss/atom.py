@@ -9,8 +9,7 @@ AtomSourceConfig = FeedSourceConfig
 
 class Source(
   FeedSourceMixin,
-  SourceBase[FeedSourceConfig],
-  collect_config_cls=FeedCollectJobConfig,
+  SourceBase[FeedSourceConfig, FeedCollectJobConfig],
 ):
   """Collect one configured Atom feed through the shared feed service."""
 

@@ -6,6 +6,7 @@ from lxml import html as lxml_html
 
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import (
+  JSONResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -49,21 +50,8 @@ def _plain_text(value: str | None, media_type: str | None = None) -> str | None:
   return normalized
 
 
-class FeedResolver(Resolver[CanonicalFeed, str], rso_type=FEED_RESOLVER_ID):
+class FeedResolver(JSONResolver[CanonicalFeed], rso_type=FEED_RESOLVER_ID):
   """Resolve canonical feed metadata."""
-
-  def __post_init__(self, raw_content: str | None = None) -> None:
-    if raw_content is not None:
-      self.set_solved_content(CanonicalFeed.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> CanonicalFeed:
-    del materialize_missing
-    return CanonicalFeed.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   @classmethod
   def create_block(cls, content: CanonicalFeed, storage=None) -> BlockForm:

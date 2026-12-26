@@ -17,7 +17,7 @@ if TYPE_CHECKING:
   from .business.job import _Execution
   from .business.peer.contracts import PeerInbound, PeerOutboundFactory
   from .business.peer.main import _ConfirmedPublication
-  from .business.source.main import SourceBase
+  from .business.source.main import RegisteredSource
 
 
 @dataclass(frozen=True)
@@ -91,7 +91,7 @@ class Core:
       else None
     )
     self.admit: Callable[[type], AbstractContextManager[bool]] | None = None
-    self.sources: dict[int, SourceBase] = {}
+    self.sources: dict[int, RegisteredSource] = {}
     self.inbounds: dict[str, PeerInbound] = {}
     self.outbounds: dict[str, PeerOutboundFactory] = {}
     self._confirmed_peer_publication: _ConfirmedPublication | None = None

@@ -42,12 +42,41 @@ def test_typed_and_legacy_extensions_load_the_same_config_and_state(async_runner
     Legacy.unbind()
 
 
+def test_source_command_types_match_legacy_keywords(monkeypatch):
+  from extensions.twitter.bookmark import (
+    BackfillConfig,
+    CollectConfig,
+    Source,
+    SourceConfig,
+  )
+  from inkcre_core.business.source import SourceBase, SourceManager
+
+  monkeypatch.setattr(SourceManager, "_SOURCE_CLASSES", {})
+
+  class Legacy(
+    SourceBase[SourceConfig],
+    collect_config_cls=CollectConfig,
+    backfill_config_cls=BackfillConfig,
+  ):
+    async def collect(self, job, config):
+      pass
+
+  legacy, typed = Legacy(1), Source(1)
+  collect = assert_type(typed.validate_collect_config({}), CollectConfig)
+  backfill = assert_type(typed.validate_backfill_config({}), BackfillConfig)
+  assert legacy.validate_collect_config({}) == collect
+  assert legacy.validate_backfill_config({}) == backfill
+
+
 def test_source_mixin_and_sink_publish_their_typed_config():
   from extensions.rss.atom import Source
   from extensions.rss.schema import FeedCollectJobConfig, FeedSourceConfig
 
   assert Source.__configschema__ == FeedSourceConfig.model_json_schema()
   assert Source.__collectconfigcls__ is FeedCollectJobConfig
+  assert Source.__backfillconfigcls__ is None
+  request = assert_type(Source(1).validate_collect_config({}), FeedCollectJobConfig)
+  assert isinstance(request, FeedCollectJobConfig)
   assert MCPSink.__configschema__ == MCPSinkConfig.model_json_schema()
   sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "value"}))
   assert assert_type(sink.config, MCPSinkConfig).pat == "value"
