@@ -73,8 +73,63 @@ class Hit:
     """Read the current relations for this entity on each call."""
     return [Edge(row) for row in _host_edges(self.entity, direction, _tree(via))]
 
+  def paths(
+    self,
+    steps: list[tuple[Literal["out", "in", "both"], str]],
+    limit: int = 3,
+    offset: int = 0,
+  ) -> PathPage:
+    """Follow 1–8 (direction, exact content) steps from this Block in a fresh snapshot.
+    Repeated visits are allowed. Excludes self-loops. One proof per endpoint,
+    ordered by relation ID sequence. Limit 1–100 after matching. All graph
+    operations share 2,000 edge reads per turn. Budget exhaustion fails the call.
+    A final page or single path returns JSON value. Saved paths do not refresh.
+    """
+    total, rows = _host_paths(self.entity, steps, limit, offset)
+    paths = [MatchedPath(self.entity, edges, count) for count, edges in rows]
+    return PathPage(total, offset, offset + len(paths) < total, paths)
+
   def _row(self):
     return self.entity, self.title, self.resolver, self.created_at, self.score, self.reasons
+
+
+@dataclass(frozen=True)
+class PathStep:
+  """Direction is relative to the walk. Block is the next node."""
+  relation: str
+  direction: Literal["out", "in"]
+  content: str
+  block: str
+
+
+@dataclass(frozen=True)
+class MatchedPath:
+  """One proof and the exact number of matching walks to that endpoint as decimal text."""
+  start: str
+  _edges: list[tuple]
+  walk_count: str
+
+  def steps(self) -> list[PathStep]:
+    """Read the ordered steps captured with this path, without accessing the graph again."""
+    return [PathStep(*edge) for edge in self._edges]
+
+  def _value(self):
+    return {
+      "start": self.start,
+      "walk_count": self.walk_count,
+      "steps": [
+        {"relation": s.relation, "direction": s.direction, "content": s.content, "block": s.block}
+        for s in self.steps()
+      ],
+    }
+
+
+@dataclass(frozen=True)
+class PathPage:
+  total_endpoints: int
+  offset: int
+  has_more: bool
+  paths: list[MatchedPath]
 
 
 class Edge:
@@ -172,6 +227,13 @@ def fetch(query: Query) -> list[Hit]:
 def inkcre_finish__(result):
   if isinstance(result, Query):
     return fetch(result)
+  if isinstance(result, MatchedPath):
+    return result._value()
+  if isinstance(result, PathPage):
+    return {
+      "total_endpoints": result.total_endpoints, "offset": result.offset, "has_more": result.has_more,
+      "paths": [p._value() for p in result.paths],
+    }
   return result
 
 
