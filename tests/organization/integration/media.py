@@ -10,6 +10,13 @@ from inkcre_core.schemas.job import JobModel, JobStatus
 from tests.database import TestSession
 
 
+TEXT_CHAT = ChatCapability(
+  input_modalities=("text",),
+  output_modalities=("text",),
+  features=("tool_calling",),
+)
+
+
 async def store_media(
   resolver: str, data: bytes, *, filename: str | None = None
 ) -> BlockModel:
@@ -52,10 +59,4 @@ def use_text_only_model(model_id: int) -> None:
   with TestSession() as db, db.begin():
     model = db.get(AIModelModel, model_id)
     assert model is not None
-    model.capabilities = (
-      ChatCapability(
-        input_modalities=("text",),
-        output_modalities=("text",),
-        features=("tool_calling",),
-      ),
-    )
+    model.capabilities = (TEXT_CHAT,)

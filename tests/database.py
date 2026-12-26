@@ -12,6 +12,7 @@ import sqlmodel
 from sqlalchemy.pool import NullPool
 
 from app.settings import settings
+from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
@@ -95,3 +96,22 @@ def read_relations(
     statement = statement.where(RelationModel.content == content)
   with _fixture_transaction(db_session) as db:
     return tuple(db.exec(statement).all())
+
+
+@contextmanager
+def isolated_config(*keys: str):
+  """Allow committed config changes and restore just the selected keys."""
+  clear = sqlmodel.delete(DeploymentConfigModel).where(
+    sqlmodel.col(DeploymentConfigModel.key).in_(keys)
+  )
+  with TestSession() as db, db.begin():
+    backup = [
+      row.model_dump() for key in keys if (row := db.get(DeploymentConfigModel, key))
+    ]
+    db.connection().execute(clear)
+  try:
+    yield
+  finally:
+    with TestSession() as db, db.begin():
+      db.connection().execute(clear)
+      db.add_all(DeploymentConfigModel.model_validate(value) for value in backup)
