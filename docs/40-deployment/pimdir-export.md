@@ -125,6 +125,8 @@ placement 是否属于该来源。可迁移的活跃、无冲突 placement 使�
 
 ## 导入 InKCre
 
+日程、待办和联系人可以分别导入，不依赖 Mail 或 People。只保留原有客户端时，也可以直接[连接 InKCre 的日历和通讯录](../../extensions/caldav/docs/global/pimalaya.md)。邮件导入步骤需要提供 `extensions.mail.import_archive` 的 Mail 版本。尚未启用时，可以先保留导出的 Maildir。
+
 先根据 `manifest.json` 核对原集合到目标集合的映射，审阅项目与队列报告，
 仅选择含正文的导出目录。邮件按所选来源建立一个本地 archive Source，
 为每个原邮箱分别指定稳定、唯一的邮箱名称。同一来源多次导入时保持这些名称一致。
