@@ -8,6 +8,7 @@ import pydantic
 import pytest
 
 from inkcre_core.business.agent import (
+  READ_TOOL_OUTPUT_TOOL,
   AgentEvent,
   AgentExtension,
   AgentRuntimeConfig,
@@ -19,7 +20,6 @@ from inkcre_core.business.agent import (
   CompactionOverride,
   CustomEntry,
   InMemoryThreadPersistenceBackend,
-  READ_TOOL_OUTPUT_TOOL,
   Thread,
   ThreadState,
   ToolExecutionError,
@@ -52,7 +52,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
   VideoContentPart,
 )
-from tests.agent.runtime import make_thread
+from tests.agent.runtime import make_thread, script_model
 
 
 class _TextInput(pydantic.BaseModel):
@@ -79,12 +79,6 @@ def _tool(
 
 def _user(text: str) -> UserMessage:
   return UserMessage(content=(TextContentPart(text=text),))
-
-
-def _model(monkeypatch, *replies: AssistantMessage | Exception) -> AsyncMock:
-  chat = AsyncMock(side_effect=replies)
-  monkeypatch.setattr(AIManager, "chat", chat)
-  return chat
 
 
 async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
@@ -153,7 +147,7 @@ async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
 async def test_line_limit_and_reader_error_are_visible_to_the_model(monkeypatch):
   logs = "\n".join(f"log-{i:03d}" for i in range(250))
   read = ToolCall(id="bad", tool=READ_TOOL_OUTPUT_TOOL, arguments={"output_id": "missing"})
-  _model(
+  script_model(
     monkeypatch,
     AssistantMessage(tool_calls=(ToolCall(id="head", tool="logs", arguments={}),)),
     AssistantMessage(tool_calls=(read,)),
@@ -278,7 +272,7 @@ async def test_auto_and_manual_compaction_preserve_tool_pairs_and_history(
 async def test_branch_summary_can_be_retried_and_forked_without_abandoned_messages(
   monkeypatch,
 ):
-  _model(
+  script_model(
     monkeypatch,
     AssistantMessage(content="first reply"),
     AssistantMessage(content="abandoned reply"),
@@ -354,7 +348,7 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
       ToolCall(id="b1", tool="blocked", arguments={"value": "x"}),
     )
   )
-  chat = _model(
+  chat = script_model(
     monkeypatch,
     request,
     AssistantMessage(content="steered"),
@@ -399,7 +393,7 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
 
 async def test_each_subscription_owns_only_its_delivery(monkeypatch):
   answer = AssistantMessage(content="ok")
-  _model(monkeypatch, answer, answer)
+  script_model(monkeypatch, answer, answer)
   thread = await make_thread(())
   events: list[AgentEvent] = []
   first = thread.subscribe(events.append)
@@ -419,7 +413,7 @@ async def test_event_payloads_are_private_to_each_observer(monkeypatch):
   committed = []
 
   call = ToolCall(id="e", tool="echo", arguments={"value": "original"})
-  _model(monkeypatch, AssistantMessage(tool_calls=(call,)))
+  script_model(monkeypatch, AssistantMessage(tool_calls=(call,)))
 
   def mutate(event):
     if event.type == "message_end":
@@ -467,7 +461,7 @@ async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_fa
       raise asyncio.CancelledError
 
   message = AssistantMessage(tool_calls=(ToolCall(id="e", tool="echo", arguments={}),))
-  _model(monkeypatch, message, ValueError("model failed"))
+  script_model(monkeypatch, message, ValueError("model failed"))
 
   thread = await make_thread(
     (_tool("echo", lambda _: "done"),),
@@ -485,7 +479,7 @@ async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_fa
 
 
 async def test_legacy_async_observers_are_never_run(monkeypatch):
-  _model(monkeypatch, AssistantMessage(content="ok"))
+  script_model(monkeypatch, AssistantMessage(content="ok"))
   extension = AgentExtension()
   on_event, listener = AsyncMock(), AsyncMock()
   monkeypatch.setattr(extension, "on_event", on_event)
@@ -539,7 +533,7 @@ async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcom
       if event.type == "agent_end":
         endings.append(event.termination)
 
-  chat = _model(monkeypatch, AssistantMessage(content="done"))
+  chat = script_model(monkeypatch, AssistantMessage(content="done"))
 
   thread = await make_thread((), runtime=AgentRuntimeConfig(extensions=(Stop(),)))
   task = thread.start_turn(_user("run"))
@@ -559,7 +553,7 @@ async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcom
 async def test_committed_step_can_stop_follow_up_without_an_observer(
   monkeypatch, subscribed
 ):
-  chat = _model(monkeypatch, AssistantMessage(content="done"))
+  chat = script_model(monkeypatch, AssistantMessage(content="done"))
 
   thread = await make_thread(())
   if subscribed:
@@ -607,7 +601,7 @@ async def test_discard_incomplete_root_call():
 
 async def test_follow_up_survives_turn_budget_exhaustion(monkeypatch):
   answer = AssistantMessage(content="ok")
-  _model(monkeypatch, answer, answer, answer)
+  script_model(monkeypatch, answer, answer, answer)
   thread = await make_thread(())
   queued = _user("queued-after-budget")
   thread.follow_up(queued)
@@ -645,7 +639,7 @@ async def test_uncommitted_tool_batch_leaves_no_outputs(monkeypatch, cancel):
   calls = tuple(
     ToolCall(id=name, tool=name, arguments={}) for name in ("spill", "slow", "bad")
   )
-  _model(monkeypatch, AssistantMessage(tool_calls=calls))
+  script_model(monkeypatch, AssistantMessage(tool_calls=calls))
   thread = await make_thread(
     (_tool("slow", slow), _tool("bad", Mock()), _tool("spill", lambda _: "x" * 10_000)),
     runtime=AgentRuntimeConfig(extensions=(_Broken(),)),
@@ -873,7 +867,7 @@ async def test_summary_folds_full_transcript_in_order(
 async def test_empty_summary_aborts_compaction_without_persisting(monkeypatch, prior_folds):
   backend = InMemoryThreadPersistenceBackend()
   replies = [AssistantMessage(content="first fold")] * prior_folds
-  chat = _model(monkeypatch, *replies, AssistantMessage(content=" "))
+  chat = script_model(monkeypatch, *replies, AssistantMessage(content=" "))
 
   thread = await make_thread((), backend=backend, context_window_tokens=1_024)
   snapshot = await backend.append(
@@ -893,7 +887,9 @@ async def test_empty_summary_aborts_compaction_without_persisting(monkeypatch, p
 
 async def test_invalid_tool_input_is_not_echoed_to_the_model(monkeypatch):
   bad = ToolCall(id="bad", tool="strict", arguments={"value": ["X" * 3_000]})
-  _model(monkeypatch, AssistantMessage(tool_calls=(bad,)), AssistantMessage(content="done"))
+  script_model(
+    monkeypatch, AssistantMessage(tool_calls=(bad,)), AssistantMessage(content="done")
+  )
   handler = Mock()
   thread = await make_thread((_tool("strict", handler),))
   assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED

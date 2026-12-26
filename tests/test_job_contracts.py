@@ -28,6 +28,7 @@ def test_serving_peer_binds_every_builtin_to_its_catalog_model():
   for key, profile in BUILTIN_JOB_TYPES_BY_ID.items():
     handler = run.JobManager._handlers[key]
     assert handler.parameters_model.model_json_schema() == profile.parameters_schema
+    assert handler.default_timeout_seconds == profile.default_timeout_seconds
 
 
 def test_job_definition_is_also_the_decoder_for_legacy_registration(monkeypatch):

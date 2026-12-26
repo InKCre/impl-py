@@ -5,60 +5,50 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-import sqlalchemy
 
 from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AlibabaModelStudioDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import video_faithful
 from inkcre_core.business.info_base.resolver.subtitle_lookup import SubtitleLookupMatch
+from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
   VideoResolverConfig,
 )
-from inkcre_core.business.info_base.resolver import register_core_resolvers
-from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
+from inkcre_core.business.info_base.resolver.video_media import SubtitleCue
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
   DRAFT_GRAPH_TOOL,
-  SUBMIT_GRAPH_TOOL,
   MEDIA_INTERPRETATION_CONFIG_KEY,
   MEDIA_INTERPRETATION_CONFIG_SCHEMA,
+  SUBMIT_GRAPH_TOOL,
   MediaInterpretationBehaviorResolver,
-  register_core_organization_behaviors,
 )
 from inkcre_core.business.organization.jobs import (
   EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE,
   MEDIA_INTERPRETATION_JOB_TYPE,
 )
-from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
-  AIModelModel,
-  AIProviderModel,
   AssistantMessage,
-  ChatCapability,
   ImageContentPart,
-  OCRCapability,
+  JSONValue,
   OCRResult,
   TextContentPart,
   ToolCall,
   ToolResultMessage,
-  JSONValue,
-  TranscriptionCapability,
   TranscriptionResult,
   UserMessage,
 )
-from inkcre_core.schemas.deployment_config import DeploymentConfigModel
-from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
-from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
+from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.job import JobTypeModel
 from inkcre_core.schemas.organization import MediaInterpretationRequest
-from inkcre_core.business.info_base.resolver.video_media import SubtitleCue
 from tests.database import TestSession, read_relations, seed_block, seed_relation
 
+from .media import execute_job, store_media, use_text_only_model
 
 pytestmark = pytest.mark.database
 _SUBTITLE = "Flight software integration rehearsal"
@@ -69,62 +59,8 @@ _OPENING = "Bridge load monitoring"
 _TAIL = "Final decision: authorize QUARTZ-LANTERN"
 
 
-def _reset_graph():
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text(
-        "TRUNCATE TABLE inkcre.block_lexical_records, inkcre.jobs, inkcre.crons, "
-        "inkcre.relations, inkcre.blocks, inkcre.storage_blobs CASCADE"
-      )
-    )
-    db.commit()
-
-
-@pytest.fixture
-def isolated_video_graph():
-  keys = (
-    VIDEO_RESOLVER_CONFIG_KEY,
-    MEDIA_INTERPRETATION_CONFIG_KEY,
-  )
-  with TestSession() as db:
-    backup = []
-    for key in keys:
-      if (row := db.get(DeploymentConfigModel, key)) is not None:
-        backup.append(row.model_dump())
-        db.delete(row)
-    db.commit()
-  _reset_graph()
-  try:
-    yield
-  finally:
-    _reset_graph()
-    with TestSession() as db:
-      for key in keys:
-        row = db.get(DeploymentConfigModel, key)
-        if row is not None:
-          db.delete(row)
-      db.flush()
-      db.add_all(DeploymentConfigModel.model_validate(value) for value in backup)
-      db.commit()
-
-
-async def _store_file(
-  data: bytes, *, resolver: str = "core.file.v1", filename: str | None = None
-):
-  async with graph_uow() as uow:
-    storage = StorageManager.from_record(await uow.storage.get(-4))
-    assert isinstance(storage, WritableStorage)
-    pointer = await storage.create_content(data, uow.storage)
-    content = FileMetadata(filename=filename).wrap(pointer) if filename else pointer
-    block = await uow.blocks.create(
-      BlockForm(resolver=resolver, storage=-4, content=content)
-    )
-    assert block.id is not None
-    return block
-
-
 async def _store_video(data: bytes, *, filename: str | None = None) -> int:
-  block = await _store_file(data, resolver="core.video.v1", filename=filename)
+  block = await store_media("core.video.v1", data, filename=filename)
   assert block.id is not None
   return block.id
 
@@ -141,73 +77,10 @@ async def _children(block: int, role: str):
   )
 
 
-async def _execute_job(job_type: str, parameters: dict) -> JobModel:
-  job = await JobManager.create(job_type, parameters)
-  assert job.id is not None
-  assert await JobManager.run(job.id)
-  with TestSession() as db:
-    persisted = db.get(JobModel, job.id)
-    assert persisted is not None
-    assert persisted.status == JobStatus.FINISHED, persisted
-  return persisted
-
-
-@pytest.fixture
-async def configured_video_agent(isolated_video_graph):
-  register_core_resolvers()
-  register_core_organization_behaviors()
-  await StorageManager.setup_builtin_storages_async()
-  with TestSession() as db:
-    provider = AIProviderModel(
-      name="Media Interpretation test provider",
-      dialect="core.alibaba-model-studio.v1",
-      config={"api_key": "offline-ai-test-key"},
-    )
-    db.add(provider)
-    db.flush()
-    assert provider.id is not None
-    model = AIModelModel(
-      provider=provider.id,
-      native_model_id="offline-video",
-      capabilities=(
-        ChatCapability(
-          input_modalities=("text", "image"),
-          output_modalities=("text",),
-          features=("tool_calling",),
-        ),
-        TranscriptionCapability(input_modalities=("audio",), output_modalities=("text",)),
-        OCRCapability(input_modalities=("image",), output_modalities=("text",)),
-      ),
-    )
-    db.add(model)
-    db.flush()
-    assert model.id is not None
-    agent = AgentDefinitionModel(
-      name="Media Interpretation test Agent",
-      model=model.id,
-      system_prompt="Record grounded video interpretations.",
-      tools=(RESOLVER_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL),
-      max_model_calls_per_turn=8,
-    )
-    db.add(agent)
-    db.commit()
-    assert agent.id is not None
-  try:
-    yield agent.id, model.id
-  finally:
-    with TestSession() as db:
-      db.delete(agent)
-      db.flush()
-      db.delete(model)
-      db.flush()
-      db.delete(provider)
-      db.commit()
-
-
 async def test_video_interpretation_jobs_revisions_and_lexical_recall(
-  job_execution, configured_video_agent, monkeypatch, semantic_content_assets
+  job_execution, media_agent, monkeypatch, semantic_content_assets
 ):
-  agent_id, model_id = configured_video_agent
+  agent_id, model_id = media_agent
   silent = (semantic_content_assets / "video.mp4").read_bytes()
   embedded = (semantic_content_assets / "video-subtitled.mkv").read_bytes()
   # A synthetic spoken sentence muxed with a plain video track, without subtitles.
@@ -220,7 +93,7 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   ocr_text = _OCR
 
   async def chat(self, config, native_model_id, messages, tools, tool_choice):  # noqa: PLR0913
-    assert native_model_id == "offline-video"
+    assert native_model_id == "offline-media"
     base_tools = {RESOLVER_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL}
     tool_ids = {tool.id for tool in tools}
     assert base_tools <= tool_ids
@@ -318,7 +191,7 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
     return TranscriptionResult(text=_TRANSCRIPT)
 
   async def ocr(self, config, native_model_id, image, **options):
-    assert native_model_id == "offline-video"
+    assert native_model_id == "offline-media"
     assert image.mime_type == "image/jpeg" and image.data.startswith(b"\xff\xd8")
     return OCRResult(text=ocr_text)
 
@@ -382,14 +255,16 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   parent = seed_block(
     BlockForm(resolver="core.text.v1", content='{"title":"Recovery drill"}')
   )
-  srt = await _store_file(
+  srt = await store_media(
+    "core.file.v1",
     b"1\n00:00:01,000 --> 00:00:02,000\nExplicit linked cue\n",
     filename="Explicit.srt",
   )
   assert parent.id is not None and srt.id is not None
   seed_relation(parent.id, linked_id, "attachment")
   seed_relation(linked_id, srt.id, "subtitle")
-  sibling = await _store_file(
+  sibling = await store_media(
+    "core.file.v1",
     b"1\n00:00:01,000 --> 00:00:02,000\nUnlinked sibling cue\n",
     filename="Recovery drill.srt",
   )
@@ -409,9 +284,9 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   assert {edge.content for edge, _ in prefixed} == {"caption_%/", "caption_%/:v1"}
 
   for video_id in (subtitled_id, spoken_id, linked_id):
-    await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video_id})
+    await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video_id})
   assert [block for block, _ in chat_calls] == [subtitled_id, spoken_id, linked_id]
-  assert asr_calls == ["offline-video"]
+  assert asr_calls == ["offline-media"]
   assert lookup_calls == [spoken]
   assert _SUBTITLE in (await _children(subtitled_id, "subtitle"))[0].content
   assert _TRANSCRIPT in (await _children(spoken_id, "transcript"))[0].content
@@ -437,21 +312,21 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   assert entity.resolver == "core.markdown.v1" and entity.content == "# Orbital checkout"
   assert not read_relations(old.id, content="edited")
   (old_ocr,) = await _children(subtitled_id, "text")
-  await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id})
+  await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id})
   assert len(chat_calls) == 3
 
   fallback = [await _store_video(silent) for _ in range(3)]
   marked = await _store_video(silent)
   await MediaInterpretationBehaviorResolver.record_candidate(marked)
-  job = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  job = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   assert job.state["selected"] == job.state["interpreted"] == 4
   assert [block for block, _ in chat_calls[3:]] == [marked, *fallback]
   assert "Matched public caption" in (await _children(marked, "subtitle"))[0].content
-  repeat = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  repeat = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   assert repeat.state["selected"] == 0 and len(chat_calls) == 7
 
   ocr_text = "Revised payload label"
-  await _execute_job(
+  await execute_job(
     EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": subtitled_id, "recompute": True}
   )
   first, revised = await _children(subtitled_id, "interpretation")
@@ -485,7 +360,7 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   subtitle = seed_block(BlockForm(resolver="core.text.v1", content=long_text + _TAIL))
   assert subtitle.id is not None
   seed_relation(long_video, subtitle.id, "subtitle")
-  await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": long_video})
+  await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": long_video})
   assert (
     len(read_pages) >= 3
     and read_pages[0]["truncated"] is True
@@ -497,21 +372,11 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   await DeploymentConfigService.replace(
     VIDEO_RESOLVER_CONFIG_KEY, VIDEO_RESOLVER_CONFIG_SCHEMA, {}
   )
-  with TestSession() as db:
-    model = db.get(AIModelModel, model_id)
-    assert model is not None
-    model.capabilities = (
-      ChatCapability(
-        input_modalities=("text",),
-        output_modalities=("text",),
-        features=("tool_calling",),
-      ),
-    )
-    db.commit()
+  use_text_only_model(model_id)
   empty = await _store_video(silent)
   before = len(chat_calls)
-  await _execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": empty})
-  result = await _execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": empty})
+  result = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   assert result.state["unavailable"] == 1
   (diagnostic,) = cast(list[dict[str, Any]], result.state["diagnostics"])
   assert diagnostic["reason"] == "media_input_unavailable"

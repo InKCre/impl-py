@@ -1,5 +1,7 @@
 """Exercise real tool binding, execution and persistence with a scripted model."""
 
+from unittest.mock import AsyncMock
+
 from inkcre_core.business.agent import (
   AgentManager,
   AgentRuntimeConfig,
@@ -9,7 +11,7 @@ from inkcre_core.business.agent import (
   ThreadState,
 )
 from inkcre_core.business.ai import AIManager
-from inkcre_core.schemas.ai import SystemMessage, ToolChoice
+from inkcre_core.schemas.ai import AssistantMessage, SystemMessage, ToolChoice
 
 
 async def make_thread(  # noqa: PLR0913
@@ -34,6 +36,12 @@ async def make_thread(  # noqa: PLR0913
     )
   )
   return Thread(ident, state, backend, tools, runtime=runtime)
+
+
+def script_model(monkeypatch, *replies: AssistantMessage | Exception) -> AsyncMock:
+  chat = AsyncMock(side_effect=replies)
+  monkeypatch.setattr(AIManager, "chat", chat)
+  return chat
 
 
 def install_agent(monkeypatch, chat, *, tools=(), budget=5, extensions=()):
