@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import re
 
 import pydantic
@@ -8,6 +9,7 @@ from inkcre_core.libs.obsrv.backends import LokiBackend, PostgreSQLBackend
 from inkcre_core.libs.obsrv.database_traffic import (
   database_traffic_scope,
   install_pool_traffic_metrics,
+  observe_database_bytes,
 )
 from inkcre_core.libs.obsrv.runtime import ObservationRuntime, current_observability
 
@@ -205,6 +207,7 @@ class TelemetryMiddleware:
         context=extract_context(carrier),
         kind=SpanKind.SERVER,
       ) as observation,
+      observe_database_bytes(attributes) if transport is not None else nullcontext(),
     ):
       span = observation.span
 

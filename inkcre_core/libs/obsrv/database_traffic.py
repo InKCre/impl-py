@@ -1,7 +1,9 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import partial
+import re
 import socket
 import struct
 import sys
@@ -32,13 +34,86 @@ class _SocketOwner(Protocol):
   def fileno(self) -> int: ...
 
 
+@dataclass
+class _Reading:
+  received: int | None = None
+  incomplete: bool = False
+  active: dict[int, tuple[_SocketOwner, int]] = field(default_factory=dict)
+  functions: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+  def add(self, delta: int | None) -> None:
+    if delta is None:
+      self.incomplete = True
+    else:
+      self.received = (self.received or 0) + delta
+
+  def snapshot(self) -> int | None:
+    # Extension callbacks are serial and share an already checked-out transaction.
+    total = self.received or 0
+    for connection, baseline in self.active.values():
+      current = _bytes_received(connection)
+      if current is None:
+        self.incomplete = True
+        return None
+      total += max(0, current - baseline)
+    return total
+
+  def export(self, attributes: dict[str, str | int]) -> None:
+    if self.incomplete or self.active:
+      attributes["inkcre.database.incomplete"] = 1
+    elif self.received is not None:
+      attributes["inkcre.database.received_bytes"] = self.received
+      if self.functions:
+        ranked = sorted(self.functions.items(), key=lambda item: -item[1][1])
+        attributes["inkcre.database.functions"] = ",".join(
+          f"{name}={calls}/{size}" for name, (calls, size) in ranked[:8]
+        )
+        if len(ranked) > 8:
+          attributes["inkcre.database.omitted_functions"] = len(ranked) - 8
+
+
+_READINGS = ContextVar[tuple[_Reading, ...]]("database_readings", default=())
+
+
+@contextmanager
+def observe_database_bytes(attributes: dict[str, str | int]) -> Generator[None, None, None]:
+  """Report inclusive lease traffic on an event, never as Prometheus dimensions."""
+  reading = _Reading()
+  token = _READINGS.set((*_READINGS.get(), reading))
+  try:
+    yield
+  finally:
+    _READINGS.reset(token)
+    reading.export(attributes)
+
+
+@contextmanager
+def database_function(name: str) -> Generator[None, None, None]:
+  """Measure one registered callback within a serial extension program."""
+  readings = _READINGS.get()
+  if not readings or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", name):
+    yield
+    return
+  reading = readings[-1]
+  before = reading.snapshot()
+  try:
+    yield
+  finally:
+    after = reading.snapshot()
+    if before is not None and after is not None:
+      count, size = reading.functions.get(name, (0, 0))
+      reading.functions[name] = (count + 1, size + max(0, after - before))
+
+
 @contextmanager
 def database_traffic_scope(origin: str, operation: str) -> Generator[None, None, None]:
   """Set bounded, caller-owned labels for the next database connection lease."""
   token = _SCOPE.set((origin, operation))
+  parent = _READINGS.set(())
   try:
     yield
   finally:
+    _READINGS.reset(parent)
     _SCOPE.reset(token)
 
 
@@ -69,22 +144,32 @@ def install_pool_traffic_metrics(engine: "Engine") -> None:
   add = partial(_add, counter)
 
   def checkout(_connection, entry: "ConnectionPoolEntry", _proxy) -> None:
-    total = _bytes_received(entry.driver_connection)
-    if total is None:
+    readings = _READINGS.get()
+    connection = entry.driver_connection
+    total = _bytes_received(connection)
+    if total is None or connection is None:
+      for reading in readings:
+        reading.incomplete = True
       return
+    for reading in readings:
+      reading.active[id(entry)] = (connection, total)
     add(total - entry.info.get(_BASELINE, 0), _POOL)
     entry.info[_BASELINE] = total
-    entry.info[_LEASE_SCOPE] = _SCOPE.get()
+    entry.info[_LEASE_SCOPE] = (_SCOPE.get(), readings)
 
   def checkin(_connection, entry: "ConnectionPoolEntry") -> None:
-    scope = entry.info.pop(_LEASE_SCOPE, None)
-    if scope is None:
+    lease = entry.info.pop(_LEASE_SCOPE, None)
+    if lease is None:
       return
+    scope, readings = lease
     total = _bytes_received(entry.driver_connection)
-    if total is None:
-      return
-    add(total - entry.info[_BASELINE], scope)
-    entry.info[_BASELINE] = total
+    delta = max(0, total - entry.info[_BASELINE]) if total is not None else None
+    for reading in readings:
+      reading.active.pop(id(entry))
+      reading.add(delta)
+    if total is not None and delta is not None:
+      add(delta, scope)
+      entry.info[_BASELINE] = total
 
   def invalidate(connection, entry: "ConnectionPoolEntry", _exception) -> None:
     checkin(connection, entry)
@@ -101,6 +186,7 @@ def observe_direct_connection(
   """Measure connection traffic while its socket is still open."""
   runtime = _current_runtime()
   counter = runtime.database_received if runtime else None
+  readings = _READINGS.get()
   baseline = (
     _bytes_received(connection) if reuse and sys.platform == "linux" and counter else 0
   )
@@ -109,5 +195,10 @@ def observe_direct_connection(
   finally:
     if sys.platform == "linux" and counter is not None:
       total = _bytes_received(connection)
-      if baseline is not None and total is not None:
-        _add(counter, max(0, total - baseline), _SCOPE.get())
+      delta = (
+        max(0, total - baseline) if baseline is not None and total is not None else None
+      )
+      for reading in readings:
+        reading.add(delta)
+      if delta is not None:
+        _add(counter, delta, _SCOPE.get())
