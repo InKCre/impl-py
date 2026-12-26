@@ -68,14 +68,10 @@ class GitHubGraphReconciler:
 
   def __init__(self, uow: SourceUnitOfWork):
     self.uow = uow
-    self.blocks_created = 0
-    self.blocks_updated = 0
-    self.relations_created = 0
-    self.relations_deleted = 0
 
   async def persist_repository(self, repository: GitHubRepository) -> int:
     """Save the repository itself with the same identity as a Stars snapshot."""
-    nodes = await self._upsert_blocks(repository)
+    nodes, _, _ = await self._upsert_blocks(repository)
     return nodes[REPOSITORY_RESOLVER_ID][repository.node_id]
 
   async def reconcile(
@@ -91,8 +87,8 @@ class GitHubGraphReconciler:
       )
 
     source_block_id = _id(await SourceManager.ensure_block_async(source, self.uow))
-    nodes = await self._upsert_blocks(snapshot)
-    await self._reconcile_relations(source_block_id, snapshot, nodes)
+    nodes, created, updated = await self._upsert_blocks(snapshot)
+    added, removed = await self._reconcile_relations(source_block_id, snapshot, nodes)
 
     if state.account_node_id is None:
       state.account_node_id = snapshot.account.node_id
@@ -103,13 +99,15 @@ class GitHubGraphReconciler:
       stars=len(snapshot.starred_repository_node_ids),
       lists=len(snapshot.lists),
       memberships=sum(len(item.repository_node_ids) for item in snapshot.lists),
-      blocks_created=self.blocks_created,
-      blocks_updated=self.blocks_updated,
-      relations_created=self.relations_created,
-      relations_deleted=self.relations_deleted,
+      blocks_created=created,
+      blocks_updated=updated,
+      relations_created=added,
+      relations_deleted=removed,
     )
 
-  async def _upsert_blocks(self, data: GitHubSnapshot | GitHubRepository) -> _NodeIDs:
+  async def _upsert_blocks(
+    self, data: GitHubSnapshot | GitHubRepository
+  ) -> tuple[_NodeIDs, int, int]:
     blocks = self.uow.graph.blocks
     await blocks.acquire_transaction_lock(_GITHUB_WRITE_LOCK)
     pending: dict[str, dict[str, GitHubNode]] = {resolver: {} for resolver in _RESOLVERS}
@@ -158,20 +156,18 @@ class GitHubGraphReconciler:
         block.content = content
         block.storage = None
       await blocks.save_many(block for block, _ in batch)
-    self.blocks_updated += len(changed)
     for resolver, group in pending.items():
       for items in batched(group.items(), _WRITE_BATCH_SIZE):
         created = await blocks.create_many(
           BlockForm(resolver=resolver, content=node.model_dump_json()) for _, node in items
         )
-        self.blocks_created += len(created)
         for (node_id, _), block in zip(items, created, strict=True):
           nodes[resolver][node_id] = _id(block)
-    return nodes
+    return nodes, sum(map(len, pending.values())), len(changed)
 
   async def _reconcile_relations(
     self, source: int, snapshot: GitHubSnapshot, nodes: _NodeIDs
-  ) -> None:
+  ) -> tuple[int, int]:
     account = nodes[ACCOUNT_RESOLVER_ID][snapshot.account.node_id]
     repos = {
       fact.repository.node_id: nodes[REPOSITORY_RESOLVER_ID][fact.repository.node_id]
@@ -213,51 +209,34 @@ class GitHubGraphReconciler:
     current_repos = set(repos.values())
     removed: list[int] = []
 
+    # A relation belongs to this snapshot only inside one of these endpoint pairs.
+    scope = {
+      "collects": (({source}, accounts),),
+      "stars": (({account}, repositories),),
+      "owns": (({account}, known_lists), (accounts, current_repos)),
+      "contains": ((managed_lists, repositories),),
+    }
+
     def observe(edge: RelationModel) -> None:
-      key = (edge.from_block_id, edge.to_block_id, edge.content)
+      key = edge.from_block_id, edge.to_block_id, edge.content
       if key in missing:
         missing.remove(key)
-      elif (
-        (
-          edge.content == "collects"
-          and edge.from_block_id == source
-          and edge.to_block_id in accounts
-        )
-        or (
-          edge.content == "stars"
-          and edge.from_block_id == account
-          and edge.to_block_id in repositories
-        )
-        or (
-          edge.content == "owns"
-          and edge.from_block_id == account
-          and edge.to_block_id in known_lists
-        )
-        or (
-          edge.content == "contains"
-          and edge.from_block_id in managed_lists
-          and edge.to_block_id in repositories
-        )
-        or (
-          edge.content == "owns"
-          and edge.from_block_id in accounts
-          and edge.to_block_id in current_repos
-        )
+      elif any(
+        edge.from_block_id in starts and edge.to_block_id in ends
+        for starts, ends in scope[edge.content]
       ):
-        if edge.id is not None:
-          removed.append(edge.id)
-        self.relations_deleted += 1
+        assert edge.id is not None
+        removed.append(edge.id)
 
     endpoints = {source, account} | managed_lists | current_repos
-    contents = ("collects", "stars", "owns", "contains")
-    await relations.scan_for_endpoints(endpoints, contents=contents, visit=observe)
+    await relations.scan_for_endpoints(endpoints, contents=tuple(scope), visit=observe)
     await relations.delete_many(removed)
     for batch in batched(missing, _WRITE_BATCH_SIZE):
       await relations.create_many(
         RelationCreateForm(from_block_id=start, to_block_id=end, content=content)
         for start, end, content in batch
       )
-    self.relations_created += len(missing)
+    return len(missing), len(removed)
 
 
 __all__ = ["GitHubGraphReconciler", "GitHubReconcileReport", "GitHubSourceBindingError"]
