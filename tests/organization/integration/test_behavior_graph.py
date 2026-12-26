@@ -367,10 +367,10 @@ def test_lineage_keeps_cycle_edges_beyond_the_spanning_tree(async_runner):
     forward = seed_relation(b.id, a.id, SUPERSEDES_RELATION, db)
   try:
     read = SupersessionBehaviorResolver(a).read_lineage
-    # From b the final edge exhausts the budget. From a one direction remains unchecked.
-    complete = async_runner.run(read(b.id, max_explored_relations=2))
-    assert complete.current_block_ids == (b.id,) and not complete.truncated
-    assert async_runner.run(read(a.id, max_explored_relations=2)).truncated
+    # Each endpoint visits the edge once. Spending the exact budget is complete.
+    for start in (a.id, b.id):
+      complete = async_runner.run(read(start, max_explored_relations=2))
+      assert complete.current_block_ids == (b.id,) and not complete.truncated
     back = seed_relation(a.id, b.id, SUPERSEDES_RELATION)
     partial = async_runner.run(read(a.id, max_explored_relations=1))
     assert partial.truncated and not partial.current_block_ids

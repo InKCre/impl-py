@@ -31,6 +31,11 @@ from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, S
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.info_base.aggregation import aggregate_relations
+from inkcre_core.persistence.info_base.graph import (
+  component_edges_query,
+  incident_edges_query,
+  path_neighbors_query,
+)
 from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
@@ -1027,39 +1032,19 @@ class RelationRepository(Repository):
   ) -> list[tuple[BlockID, RelationID, BlockID, BlockID, str]]:
     if not blocks:
       return []
-    frontier = sqlalchemy.values(
-      sqlalchemy.column("block_id", sqlalchemy.Integer),
-      sqlalchemy.column("position", sqlalchemy.Integer),
-      name="frontier",
-    ).data([(block, position) for position, block in enumerate(blocks)])
-    block = frontier.c.block_id
-    identity = sqlmodel.col(RelationModel.id)
-    origin = sqlmodel.col(RelationModel.from_block_id)
-    target = sqlmodel.col(RelationModel.to_block_id)
-    content = sqlmodel.col(RelationModel.content)
-    endpoints = []
-    if direction != "in":
-      endpoints.append(origin == block)
-    if direction != "out":
-      endpoints.append(target == block)
-    statement = sqlalchemy.select(identity, origin, target, content).where(
-      sqlalchemy.or_(*endpoints), origin != target
+    query = incident_edges_query(
+      direction, filtered=contents is not None, excluding=bool(disabled_contents)
     )
-    if contents is not None:
-      statement = statement.where(content.in_(contents))
-    if disabled_contents:
-      statement = statement.where(content.not_in(disabled_contents))
-    incident = statement.order_by(identity).limit(limit).lateral("incident")
-    query = (
-      sqlalchemy.select(block, incident)
-      .select_from(frontier.join(incident, sqlalchemy.true()))
-      .order_by(frontier.c.position, incident.c.id)
-      .limit(limit)
+    rows = await self._session.execute(
+      query,
+      {
+        "block_ids": list(blocks),
+        "contents": contents,
+        "disabled_contents": disabled_contents,
+        "edge_limit": limit,
+      },
     )
-    return [
-      (node, edge, source, dest, value)
-      for node, edge, source, dest, value in await self._session.execute(query)
-    ]
+    return [(node, edge, source, dest, value) for node, edge, source, dest, value in rows]
 
   async def delete_many(self, relation_ids: typing.Collection[RelationID]) -> None:
     if relation_ids:
@@ -1672,6 +1657,36 @@ class RelationRepository(Repository):
   async def exists(self, source: BlockID, target: BlockID, content: str) -> bool:
     match = self._exact(source, target, content).exists()
     return bool(await self._session.scalar(sqlalchemy.select(match)))
+
+  async def get_path_neighbors(
+    self,
+    block_ids: typing.Sequence[BlockID],
+    *,
+    endpoint: typing.Literal["from", "to"],
+    contents: typing.Collection[str],
+    limit: int,
+  ) -> tuple[RelationModel, ...]:
+    statement = path_neighbors_query(endpoint, bool(contents))
+    parameters = {
+      "block_ids": block_ids,
+      "contents": tuple(contents),
+      "neighbor_limit": limit,
+    }
+    return tuple(await self._session.scalars(statement, parameters))
+
+  async def get_component_edges(
+    self,
+    block_ids: typing.Sequence[BlockID],
+    *,
+    contents: tuple[str, ...],
+    limit: int,
+  ) -> list[tuple[BlockID, RelationModel]]:
+    """Visit each Block's outgoing then incoming Relations, newest first per side."""
+    rows = await self._session.execute(
+      component_edges_query(),
+      {"block_ids": list(block_ids), "contents": contents, "edge_limit": limit},
+    )
+    return [(block, row) for block, row in rows]
 
   async def fetchsert(self, relation: RelationModel) -> RelationModel:
     """Reuse one exact match or insert, rejecting ambiguous duplicates."""

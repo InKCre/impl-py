@@ -1,0 +1,3 @@
+memo = fetch(scan(Block.resolver == "memos"))[0]
+saved = memo.paths([("in", "derived_from"), ("both", "cites")])
+saved

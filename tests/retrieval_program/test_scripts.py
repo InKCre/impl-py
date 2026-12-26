@@ -13,6 +13,8 @@ from inkcre_core.schemas.retrieval_program import ProgramError, RetrievalProgram
   [
     ("fetch(lexical('q'))\nfor hit in lexical('q'):\n  pass", "preflight", None),
     ("lexical(123)", "preflight", None),
+    ("lexical('q').expand(direction='back')", "preflight", None),
+    ("fetch(lexical('q'))[0].paths([('bad', 'x')])", "preflight", None),
     ("lexical(", "preflight", None),
     ("import requests", "runtime", None),
     ("import no_such_retrieval_module", "runtime", None),
@@ -70,8 +72,48 @@ def test_total_deadline_cancels_host_work(async_runner, monkeypatch):
   assert error.value.diagnostic.limit == "request_time"
 
 
+@pytest.fixture
+def empty_sessions(monkeypatch):
+  class Repository:
+    async def save(self, *args):
+      return True
+
+  @asynccontextmanager
+  async def session_uow():
+    yield Repository()
+
+  monkeypatch.setattr(program, "session_uow", session_uow)
+
+
+def test_full_page_of_eight_step_paths_fits_vm(async_runner, monkeypatch, empty_sessions):
+  async def feature(self, *args):
+    return [("block:40000", "one", "pdf", "", 1.0, [])]
+
+  async def paths(self, ref, steps, limit, offset):
+    prefix = [
+      (f"relation:{110000 + i}", "out", "step", f"block:{40000 + i}") for i in range(1, 8)
+    ]
+    return 100, [
+      ("1", [*prefix, (f"relation:{111000 + i}", "out", "step", f"block:{41000 + i}")])
+      for i in range(100)
+    ]
+
+  monkeypatch.setattr(RetrievalHost, "feature", feature)
+  monkeypatch.setattr(RetrievalHost, "paths", paths)
+  request = RetrievalProgramRequest(
+    script=(
+      'a = fetch(lexical("test"))[0]\n'
+      'p = a.paths([("out", "step")] * 8, limit=100)\n'
+      'assert p.paths[-1].steps()[-1].block == "block:41099"\np'
+    )
+  )
+  result = async_runner.run(program.run_retrieval_program(request))
+  assert len(result.value["paths"]) == 100
+  assert result.value["paths"][-1]["steps"][-1]["block"] == "block:41099"
+
+
 def test_hits_captures_scores_and_reasons_without_rerunning_features(
-  async_runner, monkeypatch
+  async_runner, monkeypatch, empty_sessions
 ):
   calls = []
 
@@ -82,16 +124,7 @@ def test_hits_captures_scores_and_reasons_without_rerunning_features(
       ("block:2", "two", "pdf", "", 0.9, []),
     ]
 
-  class Repository:
-    async def save(self, *args):
-      return True
-
-  @asynccontextmanager
-  async def session_uow():
-    yield Repository()
-
   monkeypatch.setattr(RetrievalHost, "feature", feature)
-  monkeypatch.setattr(program, "session_uow", session_uow)
 
   async def run():
     result = await program.run_retrieval_program(

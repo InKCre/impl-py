@@ -1,0 +1,1 @@
+sources.expand(Relation.content.in_(["cites", "derived_from"]), direction="both")

@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing
 from graphlib import CycleError, TopologicalSorter
 
-from inkcre_core.business.graph_navigation_retrieval.main import ComponentSearch
+from inkcre_core.business.graph_retrieval.traversal import ComponentTraversal
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
@@ -76,35 +76,29 @@ class SupersessionBehaviorResolver(
     """Read supersedes history; incomplete or cyclic graphs have no current frontier."""
     if max_explored_blocks < 1 or max_explored_relations < 1:
       raise ValueError("exploration bounds must be positive")
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       if not await uow.blocks.existing_ids((focal_block_id,)):
         raise ValueError("Focal Block does not exist")
-      search = ComponentSearch(
-        uow,
-        (SUPERSEDES_RELATION,),
-        {focal_block_id},
-        max_explored_blocks,
-        max_explored_relations,
+      traversal = ComponentTraversal(
+        explored_blocks={focal_block_id},
+        max_explored_blocks=max_explored_blocks,
+        remaining_relations=max_explored_relations,
       )
-      visited, relations = await search.walk(focal_block_id, keep="all")
+      visited, relations = await traversal.walk(
+        focal_block_id, uow, contents=(SUPERSEDES_RELATION,), include_non_tree_edges=True
+      )
       cycle_detected = self._cycle_detected(visited, relations)
       incoming = {relation.to_block_id for relation in relations}
       current_block_ids = (
         ()
-        if search.truncated or cycle_detected
+        if traversal.truncated or cycle_detected
         else tuple(sorted(block_id for block_id in visited if block_id not in incoming))
       )
       blocks = await uow.blocks.get_many(visited)
-      existing = {block.id for block in blocks}
-      closed_relations = tuple(
-        relation
-        for relation in relations
-        if relation.from_block_id in existing and relation.to_block_id in existing
-      )
     return SupersessionLineage(
-      graph=GraphModel(blocks=blocks, relations=closed_relations),
+      graph=GraphModel(blocks=blocks, relations=relations),
       current_block_ids=current_block_ids,
-      truncated=search.truncated,
+      truncated=traversal.truncated,
       cycle_detected=cycle_detected,
     )
 

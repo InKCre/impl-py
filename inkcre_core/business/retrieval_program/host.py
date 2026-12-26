@@ -6,7 +6,7 @@ import math
 import re
 from struct import Struct
 from uuid import uuid4
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -22,6 +22,7 @@ from inkcre_core.business.graph_retrieval.propagation import (
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.services import RelationService, get_entity_records
 from inkcre_core.business.retrieval import fuse, ranked, split_ref
+from inkcre_core.business.retrieval_program.paths import match_paths
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.persistence.retrieval_program.scan import COMPARISONS, scan_uow
@@ -33,9 +34,11 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.graph_navigation_retrieval import MAX_MAX_HOPS, GraphDirection
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.retrieval import (
+  EntityRef,
   FeatureName,
   RetrievalItem,
   RetrievalResult,
@@ -59,6 +62,8 @@ type HitRow = tuple[str, str, str, str, float, list[dict[str, Any]]]
 type EdgeRow = tuple[str, HitRow, HitRow, float]
 type Condition = tuple[str, Any, Any]
 type GraphTurns = AsyncGenerator[EdgeBatch | RetrievalResult, list[WeightedEdges]]
+
+_PATH_INPUT = TypeAdapter(tuple[EntityRef, list[tuple[GraphDirection, str]]])
 
 
 def _count(value: int, cap: int) -> int:
@@ -170,6 +175,7 @@ class RetrievalHost:
       "_host_fuse": self.fuse,
       "_host_text": self.text,
       "_host_edges": self.edges,
+      "_host_paths": self.paths,
       "_host_expand": self.expand,
       "_host_propagate": self.propagate,
       "_host_conduct_start": self.conduct_start,
@@ -320,7 +326,7 @@ class RetrievalHost:
     ]
 
   async def edges(
-    self, ref: str, direction: Literal["in", "out", "both"], via: Condition | None
+    self, ref: str, direction: GraphDirection, via: Condition | None
   ) -> list[EdgeRow]:
     budget = self._edge_limit()
     kind, identity = split_ref(ref)
@@ -346,6 +352,30 @@ class RetrievalHost:
       ]
     )
 
+  async def paths(
+    self, ref: str, steps: list[tuple[GraphDirection, str]], limit: int, offset: int
+  ):
+    _count(limit, MAX_RESULTS)
+    if type(offset) is not int or not 0 <= offset <= MAX_EDGES:
+      raise ValueError("Invalid path offset")
+    if not steps or len(steps) > MAX_MAX_HOPS:
+      raise ValueError(f"Expected 1 to {MAX_MAX_HOPS} path steps")
+    ref, steps = _PATH_INPUT.validate_python((ref, steps), strict=True)
+    kind, start = split_ref(ref)
+    if kind != "block":
+      raise ValueError("A path must start at a Block")
+    for _, label in steps:
+      _bounded_text(label)
+    matches, self.remaining_edges = await match_paths(start, steps, self._edge_limit())
+    page = list(matches.values())[offset : offset + limit]
+    return len(matches), [
+      (
+        str(proof.walks),
+        [(e.ref, e.direction, e.content, f"block:{e.neighbor}") for e in proof.edges],
+      )
+      for proof in page
+    ]
+
   async def _seeds(self, rows: list[HitRow]) -> dict[int, float]:
     return await seed_blocks(_rows(rows), 50)
 
@@ -358,9 +388,11 @@ class RetrievalHost:
       raise ValueError("Graph propagation failed")
     return await self._pack(result.items)
 
-  async def expand(self, rows: list[HitRow], via: Condition | None) -> list[HitRow]:
+  async def expand(
+    self, rows: list[HitRow], via: Condition | None, direction: GraphDirection = "out"
+  ) -> list[HitRow]:
     options = ExpansionOptions(
-      direction="out", limit=MAX_RESULTS, max_edges=self._edge_limit()
+      direction=direction, limit=MAX_RESULTS, max_edges=self._edge_limit()
     )
     options = options.model_copy(update={"relation_contents": _contents(via)})
     result = await expand(
