@@ -35,6 +35,7 @@ jobs:
       pull_number: ${{ steps.identity.outputs.pull_number }}
       head_sha: ${{ steps.identity.outputs.head_sha }}
       artifact_name: ${{ steps.identity.outputs.artifact_name }}
+      preview_mode: ${{ steps.identity.outputs.preview_mode }}
       selected: ${{ steps.checks.outputs.selected }}
     steps:
       - name: Checkout the trusted controller
@@ -55,6 +56,8 @@ jobs:
       - name: Verify required checks for the candidate commit
         if: steps.identity.outputs.operation == 'deploy'
         id: checks
+        env:
+          PREVIEW_MODE: ${{ steps.identity.outputs.preview_mode }}
         uses: ./.github/actions/preview-verify
         with:
           github_token: ${{ github.token }}
@@ -73,6 +76,7 @@ jobs:
     environment: preview
     env:
       HEAD_SHA: ${{ needs.identity.outputs.head_sha }}
+      PREVIEW_MODE: ${{ needs.identity.outputs.preview_mode }}
       PR_NUMBER: ${{ needs.identity.outputs.pull_number }}
     steps:
       - name: Checkout the trusted controller

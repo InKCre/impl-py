@@ -12,16 +12,17 @@ if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 
 preview_selection() {
-  local pull
+  local pull mode
   pull="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")" || return
-  jq -er --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" '
+  mode="$(preview_mode <<<"$pull")" || return
+  jq -er --arg mode "$mode" --arg requested "$PREVIEW_MODE" --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" '
     if .base.repo.full_name != $repo or .head.repo.full_name != $repo or .base.ref != "main"
       then error("Unexpected preview PR repository or target branch")
     elif (.head.sha | type) != "string" or (.head.sha | test("^[a-f0-9]{40}$") | not)
       then error("Invalid preview PR head")
     elif .state != "open" and .state != "closed"
       then error("Unexpected preview PR state")
-    else (.state == "open" and .head.sha == $sha) | tostring
+    else (.state == "open" and .head.sha == $sha and $mode != "none" and $mode == $requested) | tostring
     end
   ' <<<"$pull"
 }
@@ -39,13 +40,14 @@ case "${1:-}" in
     ;;
   preview|preview-current)
     require_env PR_NUMBER
+    require_env PREVIEW_MODE
     case "$PR_NUMBER" in
       ''|*[!0-9]*) echo "Invalid pull request number" >&2; exit 1 ;;
     esac
     if [ "$1" = preview-current ]; then
       selected="$(preview_selection)"
       if [ "$selected" = false ]; then
-        echo "Preview candidate has closed or been superseded."
+        echo "Preview candidate is no longer requested or current."
       fi
       emit_output selected "$selected"
       exit 0
@@ -65,7 +67,7 @@ esac
 for _ in $(seq 1 120); do
   selected="$(preview_selection)"
   if [ "$selected" = false ]; then
-    echo "Preview candidate has closed or been superseded."
+    echo "Preview candidate is no longer requested or current."
     emit_output selected false
     exit 0
   fi
