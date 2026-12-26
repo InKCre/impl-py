@@ -1,0 +1,93 @@
+"""Parameterized graph reads. Only statement shapes are cached, never graph data."""
+
+from functools import cache
+from typing import Literal
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.orm import aliased
+from sqlmodel import col
+
+from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
+from inkcre_core.schemas.info_base.relation import RelationModel
+
+_ID = col(RelationModel.id)
+_FROM = col(RelationModel.from_)
+_TO = col(RelationModel.to_)
+_CONTENT = col(RelationModel.content)
+_CONTENTS = sa.bindparam("contents", expanding=True)
+_EDGE_LIMIT = sa.bindparam("edge_limit", type_=sa.BigInteger)
+
+# A single array parameter preserves caller order at every frontier width.
+_FRONTIER = (
+  sa.func.unnest(sa.bindparam("block_ids", type_=ARRAY(sa.Integer)))
+  .table_valued("block_id", with_ordinality="position")
+  .render_derived()
+)
+
+
+@cache
+def path_neighbors_query(endpoint: Literal["from", "to"], filtered: bool):
+  """Keep the newest matching proof per neighbor across an equal-depth frontier."""
+  current, neighbor = (_FROM, _TO) if endpoint == "from" else (_TO, _FROM)
+  proofs = sa.select(RelationModel).where(
+    current.in_(sa.bindparam("block_ids", expanding=True)),
+    neighbor.is_not(None),
+  )
+  if filtered:
+    proofs = proofs.where(_CONTENT.in_(_CONTENTS))
+  # Collapse parallel edges before limiting, then restore discovery order for ties.
+  neighbors = (
+    proofs.distinct(neighbor)
+    .order_by(neighbor, _ID.desc())
+    .limit(sa.bindparam("neighbor_limit"))
+    .subquery()
+  )
+  return sa.select(aliased(RelationModel, neighbors)).order_by(neighbors.c.id.desc())
+
+
+@cache
+def component_edges_query():
+  """Visit outgoing then incoming edges, newest first on each side."""
+  sides = []
+  for side, (current, neighbor) in enumerate(((_FROM, _TO), (_TO, _FROM))):
+    sides.append(
+      sa.select(RelationModel, sa.literal(side).label("side"))
+      .where(
+        current == _FRONTIER.c.block_id, neighbor.is_not(None), _CONTENT.in_(_CONTENTS)
+      )
+      .order_by(_ID.desc())
+      .limit(_EDGE_LIMIT)
+    )
+  # UNION ALL preserves both incidences of a self-loop in the scan budget.
+  incident = sa.union_all(*sides).lateral("incident")
+  return (
+    sa.select(_FRONTIER.c.block_id, aliased(RelationModel, incident))
+    .select_from(_FRONTIER.join(incident, sa.true()))
+    .order_by(_FRONTIER.c.position, incident.c.side, incident.c.id.desc())
+    .limit(_EDGE_LIMIT)
+  )
+
+
+@cache
+def incident_edges_query(direction: GraphDirection, *, filtered: bool, excluding: bool):
+  """Preserve parallel edges in ascending ID order, without self-loops."""
+  block = _FRONTIER.c.block_id
+  endpoints = []
+  if direction != "in":
+    endpoints.append(_FROM == block)
+  if direction != "out":
+    endpoints.append(_TO == block)
+  edges = sa.select(_ID, _FROM, _TO, _CONTENT).where(sa.or_(*endpoints), _FROM != _TO)
+  if filtered:
+    edges = edges.where(_CONTENT.in_(_CONTENTS))
+  if excluding:
+    disabled = sa.bindparam("disabled_contents", expanding=True)
+    edges = edges.where(_CONTENT.not_in(disabled))
+  incident = edges.order_by(_ID).limit(_EDGE_LIMIT).lateral("incident")
+  return (
+    sa.select(block, incident.c.id, incident.c.from_, incident.c.to_, incident.c.content)
+    .select_from(_FRONTIER.join(incident, sa.true()))
+    .order_by(_FRONTIER.c.position, incident.c.id)
+    .limit(_EDGE_LIMIT)
+  )

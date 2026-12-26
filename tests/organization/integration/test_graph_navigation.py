@@ -10,6 +10,8 @@ from sqlalchemy import event
 from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.organization import SupersessionBehaviorResolver
 from inkcre_core.persistence.info_base.repository import RelationRepository
+from inkcre_core.persistence.info_base.uow import graph_read_uow
+from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.relation import RelationModel
 from tests.database import TestSession, seed_blocks, seed_relation
@@ -34,6 +36,51 @@ def _blocks(count: int):
         sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"), {"ids": ids}
       )
       session.commit()
+
+
+def test_incident_edges_preserve_frontier_order_and_rebind_filters(async_runner):
+  with _blocks(3) as (_, (a, b, c)):
+    with TestSession() as session:
+      first = seed_relation(a, b, "cites", session)
+      second = seed_relation(a, b, "supports", session)
+      seed_relation(b, b, "supports", session)
+      third = seed_relation(c, b, "cites", session)
+      session.commit()
+
+    async def read(
+      nodes, direction: GraphDirection = "both", contents=None, disabled=(), limit=20
+    ):
+      async with graph_read_uow() as uow:
+        rows = await uow.relations.read_incident_edges(
+          nodes,
+          direction=direction,
+          contents=contents,
+          disabled_contents=disabled,
+          limit=limit,
+        )
+        return [(node, edge) for node, edge, *_ in rows]
+
+    assert async_runner.run(read([c, b, a], limit=4)) == [
+      (c, third.id),
+      (b, first.id),
+      (b, second.id),
+      (b, third.id),
+    ]
+    assert async_runner.run(read([a, c, a], limit=4)) == [
+      (a, first.id),
+      (a, second.id),
+      (c, third.id),
+      (a, first.id),
+    ]
+    assert async_runner.run(read([b], "in", ("cites",), ("supports",))) == [
+      (b, first.id),
+      (b, third.id),
+    ]
+    assert async_runner.run(read([b], "in", ("cites", "supports"), ("cites",))) == [
+      (b, second.id)
+    ]
+    assert async_runner.run(read([a, b], "out", disabled=("supports",))) == [(a, first.id)]
+    assert async_runner.run(read([a, b], "out", ())) == []
 
 
 def test_path_budget_counts_neighbors_even_behind_parallel_edges(async_runner):
