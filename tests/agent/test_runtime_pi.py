@@ -81,158 +81,96 @@ def _user(text: str) -> UserMessage:
   return UserMessage(content=(TextContentPart(text=text),))
 
 
+def _model(monkeypatch, *replies: AssistantMessage | Exception) -> AsyncMock:
+  chat = AsyncMock(side_effect=replies)
+  monkeypatch.setattr(AIManager, "chat", chat)
+  return chat
+
+
 async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
-  long_lines = [f"line-{i:04d} " + ("x" * 90) for i in range(250)]
-  full_text = "\n".join(long_lines) + "\nTAIL-MARKER"
-  assert len(full_text) > 8_000
-
-  seen_tools_per_step: list[list[str]] = []
-  recovered_pages: list[str] = []
-  next_offset = 0
-
-  async def emit_long(input: _TextInput):
-    return {"payload": full_text, "tag": input.value}
-
-  async def emit_short(input: _TextInput):
-    return {"ok": True, "tag": input.value}
-
-  step = 0
+  lines = [f"line-{i:04d} " + "x" * 90 for i in range(250)]
+  payload = {"text": "\n".join(lines) + "\nTAIL-MARKER"}
+  pages: list[str] = []
+  offset = 0
 
   async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal step, next_offset
-    step += 1
-    seen_tools_per_step.append([t.id for t in tools])
-    if step == 1:
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(id="c1", tool="emit_long", arguments={"value": "a"}),
-          ToolCall(id="c2", tool="emit_short", arguments={"value": "b"}),
-        )
-      )
+    nonlocal offset
     last = messages[-1]
+    available = {tool.id for tool in tools}
+    if isinstance(last, UserMessage):
+      assert READ_TOOL_OUTPUT_TOOL not in available
+      return AssistantMessage(
+        tool_calls=(
+          ToolCall(id="long", tool="document", arguments={}),
+          ToolCall(id="short", tool="status", arguments={}),
+          ToolCall(id="raw", tool="raw", arguments={}),
+        )
+      )
+
+    assert READ_TOOL_OUTPUT_TOOL in available
     assert isinstance(last, ToolResultMessage)
-    if step == 2:
-      long_res = next(r for r in last.results if r.tool_call_id == "c1")
-      short_res = next(r for r in last.results if r.tool_call_id == "c2")
-      assert short_res.content == {"ok": True, "tag": "b"}
-      assert isinstance(long_res.content, dict)
-      assert long_res.content["truncated"] is True
-      assert "mode" not in long_res.content
-      assert long_res.content["offset"] == 0
-      assert long_res.content["has_more"] is True
-      next_offset = long_res.content["next_offset"]
-      assert next_offset == long_res.content["returned_chars"]
-      assert READ_TOOL_OUTPUT_TOOL in seen_tools_per_step[-1]
-      assert isinstance(long_res.content["content"], str)
-      recovered_pages.append(long_res.content["content"])
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(
-            id="read-1",
-            tool=READ_TOOL_OUTPUT_TOOL,
-            arguments={
-              "output_id": long_res.content["output_id"],
-              "offset": long_res.content["next_offset"],
-            },
-          ),
-        )
-      )
-    page = last.results[0].content
-    assert isinstance(page, dict)
-    assert isinstance(page["content"], str)
-    assert page["offset"] == next_offset
-    next_offset += len(page["content"])
-    assert page["next_offset"] == next_offset
-    total_chars = page["total_chars"]
-    assert isinstance(total_chars, int)
-    assert page["has_more"] == (next_offset < total_chars)
-    recovered_pages.append(page["content"])
-    if page["has_more"]:
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(
-            id=f"read-{step}",
-            tool=READ_TOOL_OUTPUT_TOOL,
-            arguments={"output_id": page["output_id"], "offset": page["next_offset"]},
-          ),
-        )
-      )
-    return AssistantMessage(content="all read")
+    first, *other = last.results
+    page = first.content
+    assert isinstance(page, dict) and isinstance(page["content"], str)
+    if not pages:
+      short, raw = other
+      assert short.content == {"ok": True}
+      assert raw.content == "Z" * 10_000
+      assert page["truncated"] and page["has_more"] and "mode" not in page
+      assert page["returned_chars"] == len(page["content"])
+      assert "line-0000" in page["content"] and "TAIL-MARKER" not in page["content"]
+    assert page["offset"] == offset
+    pages.append(page["content"])
+    offset += len(page["content"])
+    assert page["next_offset"] == offset
+    assert isinstance(page["total_chars"], int)
+    assert page["has_more"] == (offset < page["total_chars"])
+    if not page["has_more"]:
+      return AssistantMessage(content="all read")
+    read = ToolCall(
+      id=f"read-{offset}",
+      tool=READ_TOOL_OUTPUT_TOOL,
+      arguments={"output_id": page["output_id"], "offset": offset},
+    )
+    return AssistantMessage(tool_calls=(read,))
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
   thread = await make_thread(
-    (_tool("emit_long", emit_long), _tool("emit_short", emit_short)),
+    (
+      _tool("document", lambda _: payload),
+      _tool("status", lambda _: {"ok": True}),
+      _tool("raw", lambda _: "Z" * 10_000, truncate_output=False),
+    ),
     runtime=AgentRuntimeConfig(
       truncation=ToolOutputTruncationConfig(max_chars=4_000, max_lines=60)
     ),
   )
-  outcome = await thread.start_turn(_user("go"))
-  assert outcome == TurnTermination.COMPLETED
-  assert READ_TOOL_OUTPUT_TOOL not in seen_tools_per_step[0]
-  assert READ_TOOL_OUTPUT_TOOL in seen_tools_per_step[1]
-  reconstructed = json.loads("".join(recovered_pages))
-  assert reconstructed == {"payload": full_text, "tag": "a"}
+  assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
+  assert json.loads("".join(pages)) == payload
 
 
-async def test_tool_output_truncation_head_opt_out_and_unknown_id(monkeypatch):
-  async def head_tool(input: _TextInput):
-    return "\n".join(f"log-{i:03d}" for i in range(250))
-
-  async def raw_tool(input: _TextInput):
-    return "Z" * 10_000
-
-  calls = 0
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal calls
-    calls += 1
-    if calls == 1:
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(id="t1", tool="head_tool", arguments={"value": "1"}),
-          ToolCall(id="t2", tool="raw_tool", arguments={"value": "2"}),
-        )
-      )
-    if calls == 2:
-      last = messages[-1]
-      assert isinstance(last, ToolResultMessage)
-      head_res = next(r for r in last.results if r.tool_call_id == "t1")
-      raw_res = next(r for r in last.results if r.tool_call_id == "t2")
-      assert isinstance(head_res.content, dict)
-      assert isinstance(head_res.content["content"], str)
-      assert "log-249" not in head_res.content["content"]
-      assert head_res.content["content"].startswith("log-000")
-      assert raw_res.content == "Z" * 10_000
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(
-            id="bad-read",
-            tool=READ_TOOL_OUTPUT_TOOL,
-            arguments={"output_id": "out_999", "offset": 0},
-          ),
-        )
-      )
-    last = messages[-1]
-    assert isinstance(last, ToolResultMessage)
-    err_content = last.results[0].content
-    assert last.results[0].is_error is True
-    assert isinstance(err_content, dict)
-    assert err_content["error"] == "unknown_output_id"
-    return AssistantMessage(content="done")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
+async def test_line_limit_and_reader_error_are_visible_to_the_model(monkeypatch):
+  logs = "\n".join(f"log-{i:03d}" for i in range(250))
+  read = ToolCall(id="bad", tool=READ_TOOL_OUTPUT_TOOL, arguments={"output_id": "missing"})
+  _model(
+    monkeypatch,
+    AssistantMessage(tool_calls=(ToolCall(id="head", tool="logs", arguments={}),)),
+    AssistantMessage(tool_calls=(read,)),
+    AssistantMessage(content="done"),
+  )
   thread = await make_thread(
-    (
-      _tool("head_tool", head_tool),
-      _tool("raw_tool", raw_tool, truncate_output=False),
-    ),
-    runtime=AgentRuntimeConfig(
-      truncation=ToolOutputTruncationConfig(max_chars=8_000, max_lines=50)
-    ),
+    (_tool("logs", lambda _: logs),),
+    runtime=AgentRuntimeConfig(truncation=ToolOutputTruncationConfig(max_lines=50)),
   )
   assert await thread.start_turn(_user("check")) == TurnTermination.COMPLETED
+  head, _, failure, _ = thread.messages[-4:]
+  assert isinstance(head, ToolResultMessage) and isinstance(failure, ToolResultMessage)
+  assert isinstance(head.results[0].content, dict)
+  page = head.results[0].content["content"]
+  assert isinstance(page, str) and page.startswith("log-000") and "log-249" not in page
+  (error,) = failure.results
+  assert error.is_error and isinstance(error.content, dict)
+  assert error.content["error"] == "unknown_output_id"
 
 
 @pytest.mark.parametrize("marker", ["note", "branch"])
@@ -272,33 +210,29 @@ async def test_auto_and_manual_compaction_preserve_tool_pairs_and_history(
   monkeypatch, context_window_tokens
 ):
   assert estimate_text_tokens("你好世界hello") > 2
-  seen_prompts: list[tuple] = []
-  compaction_calls = 0
-
-  async def echo_tool(input: _TextInput):
-    return {"echo": input.value * 750}
+  calls = iter(
+    [
+      AssistantMessage(
+        tool_calls=(ToolCall(id=f"call-{step}", tool="echo", arguments={"value": "abc"}),)
+      )
+      for step in range(1, 5)
+    ]
+    + [AssistantMessage(content="finished")]
+  )
+  summaries: list[str] = []
 
   async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal compaction_calls
-    if not tools and tool_choice is None and isinstance(messages[0], SystemMessage):
-      if "compaction assistant" in messages[0].content:
-        compaction_calls += 1
-        return AssistantMessage(content=f"SUMMARY-{compaction_calls}: kept facts")
-    seen_prompts.append(tuple(messages))
-    step_idx = len(seen_prompts)
-    if step_idx <= 4:
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(id=f"call-{step_idx}", tool="echo", arguments={"value": "abc"}),
-        )
-      )
-    return AssistantMessage(content="finished")
+    if tools:
+      return next(calls)
+    assert tool_choice is None
+    summaries.append(f"SUMMARY-{len(summaries)}: kept facts")
+    return AssistantMessage(content=summaries[-1])
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
 
   events = []
   thread = await make_thread(
-    (_tool("echo", echo_tool),),
+    (_tool("echo", lambda input: {"echo": input.value * 750}),),
     context_window_tokens=context_window_tokens,
     runtime=AgentRuntimeConfig(
       truncation=ToolOutputTruncationConfig(enabled=False),
@@ -309,16 +243,16 @@ async def test_auto_and_manual_compaction_preserve_tool_pairs_and_history(
       ),
     ),
   )
-  thread.subscribe(lambda ev: events.append(ev))
+  thread.subscribe(events.append)
   initial = "start " * 90_000 if context_window_tokens is None else "start"
   outcome = await thread.start_turn(_user(initial))
   assert outcome == TurnTermination.COMPLETED
   assert thread.context_window_tokens == context_window_tokens
   if context_window_tokens is None:
-    assert compaction_calls == 0
+    assert not summaries
     assert not any(isinstance(e, CompactionEntry) for e in thread.entries)
   else:
-    assert compaction_calls >= 1
+    assert summaries
     assert any(isinstance(e, CompactionEntry) for e in thread.entries)
     assert any(e.type == "compaction_end" and e.compacted for e in events)
     llm_view = build_llm_messages(thread.entries, thread.leaf_id)
@@ -336,51 +270,44 @@ async def test_auto_and_manual_compaction_preserve_tool_pairs_and_history(
     custom_instructions="Keep call-4", min_messages_to_compact=1
   )
   assert manual is not None
-  assert manual.summary == f"SUMMARY-{compaction_calls}: kept facts"
+  assert manual.summary == summaries[-1]
   assert manual.details["tools_used"] == ["echo"]
 
 
-async def test_session_tree_branching_custom_entries_and_fork(monkeypatch):
-  async def chat(cls, model, messages, tools, tool_choice):
-    if not tools and tool_choice is None and "branch summarization" in messages[0].content:
-      return AssistantMessage(content="ABANDONED-BRANCH-SUMMARY")
-    last = messages[-1]
-    assert isinstance(last, UserMessage)
-    assert isinstance(last.content[0], TextContentPart)
-    return AssistantMessage(content=f"reply:{last.content[0].text}")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  thread = await make_thread(())
+async def test_branch_summary_can_be_retried_and_forked_without_abandoned_messages(
+  monkeypatch,
+):
+  _model(
+    monkeypatch,
+    AssistantMessage(content="first reply"),
+    AssistantMessage(content="abandoned reply"),
+    RuntimeError("summary unavailable"),
+    AssistantMessage(content="retained insight"),
+  )
+  backend = InMemoryThreadPersistenceBackend()
+  thread = await make_thread((), backend=backend)
   await thread.start_turn(_user("first"))
-  custom = await thread.append_custom("ui.state", {"tab": 1})
-  assert isinstance(custom, CustomEntry)
-  branch_point = thread.leaf_id
-  assert branch_point is not None
+  checkpoint = await thread.append_custom("ui.state", {"tab": 1})
+  await thread.start_turn(_user("abandoned"))
+  before = await backend.read(thread.id)
+  assert AssistantMessage(content="abandoned reply") in before.messages
+  with pytest.raises(RuntimeError, match="summary unavailable"):
+    await thread.branch(checkpoint.id, summarize_abandoned=True)
+  assert thread.leaf_id == before.leaf_id
+  assert await backend.read(thread.id) == before
 
-  await thread.start_turn(_user("abandoned-path"))
-  assert "reply:abandoned-path" in [
-    m.content for m in thread.messages if isinstance(m, AssistantMessage)
-  ]
-
-  await thread.branch(branch_point, summarize_abandoned=True)
-  assert any(isinstance(e, BranchSummaryEntry) for e in thread.get_branch())
-  llm_view = build_llm_messages(thread.entries, thread.leaf_id)
-  assert not any(
-    isinstance(m, AssistantMessage) and m.content == "reply:abandoned-path"
-    for m in llm_view
-  )
-  assert any(
-    isinstance(m, UserMessage)
-    and isinstance(m.content[0], TextContentPart)
-    and "[Branch Summary from" in m.content[0].text
-    and "ABANDONED-BRANCH-SUMMARY" in m.content[0].text
-    for m in llm_view
-  )
-
+  await thread.branch(checkpoint.id, summarize_abandoned=True)
   forked = await thread.fork()
-  assert forked.id != thread.id
-  assert len(forked.get_branch()) == len(thread.get_branch())
+  assert forked.id != thread.id and forked.get_branch() == thread.get_branch()
+  assert checkpoint in forked.entries
+  summary = forked.entries[-1]
+  assert isinstance(summary, BranchSummaryEntry) and summary.from_entry_id == before.leaf_id
+  prompt = build_llm_messages(forked.entries, forked.leaf_id)
+  assert AssistantMessage(content="abandoned reply") not in prompt
+  assert isinstance(prompt[-1], UserMessage) and isinstance(
+    prompt[-1].content[0], TextContentPart
+  )
+  assert "retained insight" in prompt[-1].content[0].text
 
 
 async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
@@ -419,34 +346,21 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
         committed.append(event)
 
   hook = _Hook()
-  calls = 0
-
-  async def echo(input: _TextInput):
-    return {"arg": input.value}
-
-  async def blocked(input: _TextInput):
-    raise AssertionError("blocked tool must not execute")
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal calls
-    calls += 1
-    if calls == 1:
-      return AssistantMessage(
-        tool_calls=(
-          ToolCall(id="e1", tool="echo", arguments={"value": "orig"}),
-          ToolCall(id="b1", tool="blocked", arguments={"value": "x"}),
-        )
-      )
-    if calls == 2:
-      return AssistantMessage(content="step2")
-    if calls == 3:
-      return AssistantMessage(content="steered-done")
-    return AssistantMessage(content="followup-done")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
+  blocked = Mock()
+  request = AssistantMessage(
+    tool_calls=(
+      ToolCall(id="e1", tool="echo", arguments={"value": "orig"}),
+      ToolCall(id="b1", tool="blocked", arguments={"value": "x"}),
+    )
+  )
+  chat = _model(
+    monkeypatch,
+    request,
+    AssistantMessage(content="steered"),
+    AssistantMessage(content="followed up"),
+  )
   thread = await make_thread(
-    (_tool("echo", echo), _tool("blocked", blocked)),
+    (_tool("echo", lambda input: {"arg": input.value}), _tool("blocked", blocked)),
     runtime=AgentRuntimeConfig(
       steering_mode="one-at-a-time",
       follow_up_mode="all",
@@ -458,7 +372,8 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
   thread.follow_up(_user("follow-2"))
   outcome = await thread.start_turn(_user("hello"))
   assert outcome == TurnTermination.COMPLETED
-  assert calls == 3
+  assert chat.await_count == 3
+  blocked.assert_not_called()
   user_texts = [
     m.content[0].text
     for m in thread.messages
@@ -482,9 +397,8 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
 
 
 async def test_each_subscription_owns_only_its_delivery(monkeypatch):
-  monkeypatch.setattr(
-    AIManager, "chat", AsyncMock(return_value=AssistantMessage(content="ok"))
-  )
+  answer = AssistantMessage(content="ok")
+  _model(monkeypatch, answer, answer)
   thread = await make_thread(())
   events: list[AgentEvent] = []
   first = thread.subscribe(events.append)
@@ -503,13 +417,8 @@ async def test_event_payloads_are_private_to_each_observer(monkeypatch):
   seen = []
   committed = []
 
-  async def chat(cls, *args):
-    return AssistantMessage(
-      tool_calls=(ToolCall(id="e", tool="echo", arguments={"value": "original"}),)
-    )
-
-  async def echo(input: _TextInput):
-    return {"values": [input.value]}
+  call = ToolCall(id="e", tool="echo", arguments={"value": "original"})
+  _model(monkeypatch, AssistantMessage(tool_calls=(call,)))
 
   def mutate(event):
     if event.type == "message_end":
@@ -527,10 +436,10 @@ async def test_event_payloads_are_private_to_each_observer(monkeypatch):
         seen.extend(event.tool_executions)
         event.tool_executions[0].result.content["values"].append("observer")
 
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
   thread = await make_thread(
-    (_tool("echo", echo),), budget=1, runtime=AgentRuntimeConfig(extensions=(Observe(),))
+    (_tool("echo", lambda input: {"values": [input.value]}),),
+    budget=1,
+    runtime=AgentRuntimeConfig(extensions=(Observe(),)),
   )
   thread.subscribe(mutate)
   await thread.start_turn(
@@ -556,16 +465,11 @@ async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_fa
     def on_event(self, thread, event):
       raise asyncio.CancelledError
 
-  async def echo(input: _TextInput):
-    return "done"
-
   message = AssistantMessage(tool_calls=(ToolCall(id="e", tool="echo", arguments={}),))
-  monkeypatch.setattr(
-    AIManager, "chat", AsyncMock(side_effect=[message, ValueError("model failed")])
-  )
+  _model(monkeypatch, message, ValueError("model failed"))
 
   thread = await make_thread(
-    (_tool("echo", echo),),
+    (_tool("echo", lambda _: "done"),),
     budget=1,
     runtime=AgentRuntimeConfig(extensions=(Cancelled(),)),
   )
@@ -580,9 +484,7 @@ async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_fa
 
 
 async def test_legacy_async_observers_are_never_run(monkeypatch):
-  monkeypatch.setattr(
-    AIManager, "chat", AsyncMock(return_value=AssistantMessage(content="ok"))
-  )
+  _model(monkeypatch, AssistantMessage(content="ok"))
   extension = AgentExtension()
   on_event, listener = AsyncMock(), AsyncMock()
   monkeypatch.setattr(extension, "on_event", on_event)
@@ -636,8 +538,7 @@ async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcom
       if event.type == "agent_end":
         endings.append(event.termination)
 
-  chat = AsyncMock(return_value=AssistantMessage(content="done"))
-  monkeypatch.setattr(AIManager, "chat", chat)
+  chat = _model(monkeypatch, AssistantMessage(content="done"))
 
   thread = await make_thread((), runtime=AgentRuntimeConfig(extensions=(Stop(),)))
   task = thread.start_turn(_user("run"))
@@ -657,8 +558,7 @@ async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcom
 async def test_committed_step_can_stop_follow_up_without_an_observer(
   monkeypatch, subscribed
 ):
-  chat = AsyncMock(return_value=AssistantMessage(content="done"))
-  monkeypatch.setattr(AIManager, "chat", chat)
+  chat = _model(monkeypatch, AssistantMessage(content="done"))
 
   thread = await make_thread(())
   if subscribed:
@@ -697,8 +597,7 @@ def test_json_resolver_head_truncation():
   assert "OPENING" in str(res.content["content"])
 
 
-async def test_root_recovery_and_empty_compaction(monkeypatch):
-
+async def test_discard_incomplete_root_call():
   backend = InMemoryThreadPersistenceBackend()
   incomplete = AssistantMessage(
     tool_calls=(ToolCall(id="c-root", tool="echo", arguments={}),)
@@ -715,31 +614,20 @@ async def test_root_recovery_and_empty_compaction(monkeypatch):
   recovered = await backend.discard_trailing_incomplete_tool_calls(tid)
   assert recovered.messages == ()
 
-  async def chat(cls, model, messages, tools, tool_choice):
-    if not tools and tool_choice is None and "compaction" in messages[0].content:
-      return AssistantMessage(content=None)
-    return AssistantMessage(content="ok")
 
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  async def echo(input: _TextInput):
-    return "A" * 9_000
-
-  thread = await make_thread(
-    (_tool("echo", echo),),
-    budget=1,
-    runtime=AgentRuntimeConfig(compaction=CompactionConfig(keep_recent_tokens=256)),
+async def test_follow_up_survives_turn_budget_exhaustion(monkeypatch):
+  answer = AssistantMessage(content="ok")
+  _model(monkeypatch, answer, answer, answer)
+  thread = await make_thread(())
+  queued = _user("queued-after-budget")
+  thread.follow_up(queued)
+  assert (
+    await thread.start_turn(_user("first"), model_call_limit=1)
+    == TurnTermination.MAX_MODEL_CALLS
   )
-  thread.follow_up(_user("queued-after-budget"))
-  assert await thread.start_turn(_user("go")) == TurnTermination.MAX_MODEL_CALLS
-  # Queued follow-up is preserved when budget is already exhausted.
-  assert len(thread._follow_up_queue) == 1
-
-  # Empty compaction summary must not drop messages.
-  await thread.start_turn(_user("Must preserve constraint ALPHA " * 70))
-  assert await thread.compact(min_messages_to_compact=1) is None
-  assert not any(isinstance(e, CompactionEntry) for e in thread.entries)
-  assert _user("Must preserve constraint ALPHA " * 70) in thread.messages
+  assert queued not in thread.messages
+  assert await thread.start_turn(_user("next")) == TurnTermination.COMPLETED
+  assert thread.messages[-2:] == (queued, answer)
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -764,25 +652,12 @@ async def test_uncommitted_tool_batch_leaves_no_outputs(monkeypatch, cancel):
     finally:
       cancelled.set()
 
-  async def bad(input: _TextInput):
-    raise AssertionError("should not run")
-
-  async def spill(input: _TextInput):
-    return "x" * 10_000
-
-  async def chat(cls, *args):
-    return AssistantMessage(
-      tool_calls=(
-        ToolCall(id="spill", tool="spill", arguments={}),
-        ToolCall(id="s1", tool="slow", arguments={}),
-        ToolCall(id="b1", tool="bad", arguments={}),
-      )
-    )
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
+  calls = tuple(
+    ToolCall(id=name, tool=name, arguments={}) for name in ("spill", "slow", "bad")
+  )
+  _model(monkeypatch, AssistantMessage(tool_calls=calls))
   thread = await make_thread(
-    (_tool("slow", slow), _tool("bad", bad), _tool("spill", spill)),
+    (_tool("slow", slow), _tool("bad", Mock()), _tool("spill", lambda _: "x" * 10_000)),
     runtime=AgentRuntimeConfig(extensions=(_Broken(),)),
     backend=backend,
   )
@@ -1004,16 +879,11 @@ async def test_summary_folds_full_transcript_in_order(
   assert summary == f"fold-{len(chunks)}"
 
 
-async def test_empty_later_summary_aborts_compaction_without_persisting(monkeypatch):
+@pytest.mark.parametrize("prior_folds", [0, 1])
+async def test_empty_summary_aborts_compaction_without_persisting(monkeypatch, prior_folds):
   backend = InMemoryThreadPersistenceBackend()
-  chunks = 0
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal chunks
-    chunks += 1
-    return AssistantMessage(content="first fold" if chunks == 1 else " ")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  replies = [AssistantMessage(content="first fold")] * prior_folds
+  chat = _model(monkeypatch, *replies, AssistantMessage(content=" "))
 
   thread = await make_thread((), backend=backend, context_window_tokens=1_024)
   snapshot = await backend.append(
@@ -1026,46 +896,9 @@ async def test_empty_later_summary_aborts_compaction_without_persisting(monkeypa
   )
   await thread.refresh()
   assert await thread.compact() is None
-  assert chunks == 2
+  assert chat.await_count == prior_folds + 1
   assert await backend.read(thread.id) == snapshot
   assert thread.entries == snapshot.entries
-
-
-async def test_branch_summary_failure_preserves_leaf_and_allows_retry(monkeypatch):
-  backend = InMemoryThreadPersistenceBackend()
-  should_fail = True
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal should_fail
-    if should_fail:
-      should_fail = False
-      raise RuntimeError("summary model unavailable")
-    return AssistantMessage(content="Recovered abandoned branch summary.")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  thread = await make_thread((), backend=backend)
-  await backend.append(
-    thread.id,
-    (_user("root"), AssistantMessage(content="a1"), _user("abandoned")),
-  )
-  await thread.refresh()
-  root_user_id = thread.entries[1].id
-  original_leaf = thread.leaf_id
-
-  with pytest.raises(RuntimeError, match="summary model unavailable"):
-    await thread.branch(root_user_id, summarize_abandoned=True)
-
-  assert thread.leaf_id == original_leaf
-  assert (await backend.read(thread.id)).leaf_id == original_leaf
-
-  new_leaf = await thread.branch(root_user_id, summarize_abandoned=True)
-  assert new_leaf != root_user_id
-  assert any(
-    isinstance(entry, BranchSummaryEntry)
-    and entry.summary == "Recovered abandoned branch summary."
-    for entry in thread.get_branch()
-  )
 
 
 async def test_json_line_count_and_validation_error_omits_input(monkeypatch):
@@ -1086,40 +919,13 @@ async def test_json_line_count_and_validation_error_omits_input(monkeypatch):
   assert isinstance(truncated_result.content, dict)
   assert truncated_result.content["truncated"] is True
 
-  class _StrictInput(pydantic.BaseModel):
-    a: str
-    b: str
-
-  async def handler(input: pydantic.BaseModel) -> bool:
-    assert isinstance(input, _StrictInput)
-    return bool(input.a + input.b)
-
-  tool = BoundAgentTool(
-    definition=FunctionTool(
-      id="strict", description="strict", input_schema=_StrictInput.model_json_schema()
-    ),
-    input_model=_StrictInput,
-    handler=handler,
-  )
-
-  step = 0
-  seen_error: list[ToolResult] = []
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    nonlocal step
-    step += 1
-    if step == 1:
-      return AssistantMessage(
-        tool_calls=(ToolCall(id="bad", tool="strict", arguments={"extra": "X" * 3_000}),)
-      )
-    assert isinstance(messages[-1], ToolResultMessage)
-    seen_error.extend(messages[-1].results)
-    return AssistantMessage(content="done")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  thread = await make_thread((tool,))
+  bad = ToolCall(id="bad", tool="strict", arguments={"value": ["X" * 3_000]})
+  _model(monkeypatch, AssistantMessage(tool_calls=(bad,)), AssistantMessage(content="done"))
+  handler = Mock()
+  thread = await make_thread((_tool("strict", handler),))
   assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
-  assert len(seen_error) == 1 and seen_error[0].is_error
-  rendered = json.dumps(seen_error[0].content)
+  handler.assert_not_called()
+  feedback = thread.messages[-2]
+  assert isinstance(feedback, ToolResultMessage) and feedback.results[0].is_error
+  rendered = json.dumps(feedback.results[0].content)
   assert "X" * 100 not in rendered

@@ -18,6 +18,7 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.libs.obsrv.telemetry import operation, record_safely
 from inkcre_core.schemas.ai import (
+  AIModelID,
   AssistantMessage,
   FunctionTool,
   JSONValue,
@@ -62,10 +63,10 @@ from .session import (
   BranchSummaryEntry,
   CompactionEntry,
   CustomEntry,
-  MessageEntry,
   SessionEntry,
   build_llm_messages,
   get_branch,
+  messages_from_branch,
   new_entry_id,
 )
 from .truncation import (
@@ -83,6 +84,10 @@ logger = DiagnosticLogger("inkcre.agent.thread")
 
 
 type StepCommitted = Callable[[AssistantMessage, tuple[ToolExecution, ...]], None]
+
+
+async def _resolve[T](value: typing.Awaitable[T] | T) -> T:
+  return await value if inspect.isawaitable(value) else value
 
 
 class TurnTermination(StrEnum):
@@ -130,19 +135,19 @@ class Thread:
     return self._state.leaf_id
 
   @property
-  def model(self):
+  def model(self) -> AIModelID:
     return self._state.model
 
   @property
-  def tools(self):
+  def tools(self) -> tuple[FunctionTool, ...]:
     return self._state.tools
 
   @property
-  def tool_choice(self):
+  def tool_choice(self) -> ToolChoice | None:
     return self._state.tool_choice
 
   @property
-  def max_model_calls_per_turn(self):
+  def max_model_calls_per_turn(self) -> int:
     return self._state.max_model_calls_per_turn
 
   @property
@@ -213,27 +218,18 @@ class Thread:
   ) -> tuple[StoredToolOutput, ...]:
     if not self.tool_outputs:
       return ()
-    if entries is None:
-      entries = self.get_branch()
-    allowed_calls = {
-      call.id
-      for entry in entries
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage)
-      for call in entry.message.tool_calls
-    }
-    # Providers can reuse a call ID. The result's output ID identifies the actual spill.
-    output_ids = {
-      output_id
-      for entry in entries
-      if isinstance(entry, MessageEntry) and isinstance(entry.message, ToolResultMessage)
-      for result in entry.message.results
-      if result.tool_call_id in allowed_calls
-      and (output_id := truncated_output_id(result)) is not None
+    messages = self.messages if entries is None else messages_from_branch(entries)
+    # Providers can reuse a call ID on another branch. Match the exact spill as well.
+    visible = {
+      (result.tool_call_id, truncated_output_id(result))
+      for message in messages
+      if isinstance(message, ToolResultMessage)
+      for result in message.results
     }
     return tuple(
       output
       for output in self.tool_outputs
-      if output.output_id in output_ids and output.tool_call_id in allowed_calls
+      if (output.tool_call_id, output.output_id) in visible
     )
 
   def read_tool_output(
@@ -262,14 +258,11 @@ class Thread:
     self._ensure_idle()
     self._state_op_active = True
     try:
-      old_branch = get_branch(self._state.entries, self._state.leaf_id)
-      new_branch = get_branch(self._state.entries, entry_id)
-      if not summarize_abandoned:
-        self._state = await self._persistence.set_leaf(self.id, entry_id)
-        return self._state.leaf_id
-
-      new_ids = {entry.id for entry in new_branch}
-      abandoned = tuple(entry for entry in old_branch if entry.id not in new_ids)
+      target = get_branch(self.entries, entry_id)
+      abandoned = ()
+      if summarize_abandoned:
+        new_ids = {entry.id for entry in target}
+        abandoned = tuple(entry for entry in self.get_branch() if entry.id not in new_ids)
       if not abandoned:
         self._state = await self._persistence.set_leaf(self.id, entry_id)
         return self._state.leaf_id
@@ -285,7 +278,7 @@ class Thread:
       summary_entry = BranchSummaryEntry(
         id=new_entry_id(existing),
         parent_id=entry_id,
-        from_entry_id=old_branch[-1].id if old_branch else entry_id,
+        from_entry_id=abandoned[-1].id,
         summary=summary,
       )
       self._state = await self._persistence.append_entries(self.id, (summary_entry,))
@@ -301,15 +294,8 @@ class Thread:
   ) -> Thread:
     target_leaf = self._state.leaf_id if entry_id is None else entry_id
     branch_entries = get_branch(self._state.entries, target_leaf)
-    state = ThreadState(
-      model=self._state.model,
-      tools=self._state.tools,
-      tool_choice=self._state.tool_choice,
-      max_model_calls_per_turn=self._state.max_model_calls_per_turn,
-      entries=branch_entries,
-      leaf_id=branch_entries[-1].id if branch_entries else None,
-      tool_outputs=self._branch_tool_outputs(branch_entries),
-      context_window_tokens=self.context_window_tokens,
+    state = self._state.with_history(
+      branch_entries, target_leaf, self._branch_tool_outputs(branch_entries)
     )
     thread_id, persisted = await self._persistence.create(state)
     return Thread(
@@ -464,8 +450,7 @@ class Thread:
     summary_override: str | None = None
     details_override: dict[str, JSONValue] | None = None
     for extension in self._runtime.extensions:
-      pending = extension.before_compact(self, plan)
-      override = await pending if inspect.isawaitable(pending) else pending
+      override = await _resolve(extension.before_compact(self, plan))
       if override is not None:
         if override.cancel:
           abort_compaction()
@@ -594,8 +579,7 @@ class Thread:
 
     effective_input = input
     for extension in self._runtime.extensions:
-      pending = extension.before_agent_start(self, effective_input)
-      updated = await pending if inspect.isawaitable(pending) else pending
+      updated = await _resolve(extension.before_agent_start(self, effective_input))
       if updated is not None:
         effective_input = updated
 
@@ -619,8 +603,7 @@ class Thread:
             llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
 
       for extension in self._runtime.extensions:
-        pending = extension.transform_context(self, llm_messages)
-        transformed = await pending if inspect.isawaitable(pending) else pending
+        transformed = await _resolve(extension.transform_context(self, llm_messages))
         if transformed is not None:
           llm_messages = transformed
 
@@ -838,8 +821,7 @@ class Thread:
 
     effective_call = call
     for extension in self._runtime.extensions:
-      pending = extension.before_tool_call(self, effective_call)
-      decision = await pending if inspect.isawaitable(pending) else pending
+      decision = await _resolve(extension.before_tool_call(self, effective_call))
       if decision is None:
         continue
       if decision.action == "block":
@@ -869,9 +851,7 @@ class Thread:
       )
     else:
       try:
-        content = tool.handler(tool_input)
-        if inspect.isawaitable(content):
-          content = await content
+        content = await _resolve(tool.handler(tool_input))
         result = ToolResult(tool_call_id=effective_call.id, content=content)
         successful_input = tool_input
       except ToolExecutionError as error:
@@ -900,8 +880,7 @@ class Thread:
         )
 
     for extension in self._runtime.extensions:
-      pending = extension.after_tool_call(self, effective_call, result)
-      updated = await pending if inspect.isawaitable(pending) else pending
+      updated = await _resolve(extension.after_tool_call(self, effective_call, result))
       if updated is not None:
         result = updated
 
