@@ -2013,3 +2013,109 @@ def test_propfind_renders_sync_token_in_discovery_snapshot(dav, monkeypatch):
     assert current and current != token
   finally:
     dav.delete(path)
+
+
+def test_local_import_previews_splits_creates_and_skips_existing_uid(dav, tmp_path, capsys):
+  from scripts.import_dav import create, inspect_collection, load_resources, run
+
+  path = create_calendar(dav)
+  url = str(dav.base_url).rstrip("/") + path
+  first_uid, second_uid, conflict_uid = (uuid4().hex for _ in range(3))
+  original = calendar("First import").replace("inkcre-roundtrip", first_uid)
+  separate = calendar("Already on server").replace("inkcre-roundtrip", second_uid)
+  conflict = calendar("Local candidate").replace("inkcre-roundtrip", conflict_uid)
+  source = tmp_path / "calendar.ics"
+  # One exported calendar contains multiple UID groups and recurring exceptions.
+  source.write_text(
+    original.replace("END:VCALENDAR\r\n", "")
+    + "".join(
+      body[body.index("BEGIN:VEVENT") :].replace("END:VCALENDAR\r\n", "")
+      for body in (separate, conflict)
+    )
+    + "END:VCALENDAR\r\n"
+  )
+  resources = load_resources([source])
+  assert len(resources) == 3
+  first = next(resource for resource in resources if resource.uid == first_uid)
+  assert first.content.count(b"BEGIN:VEVENT") == 2
+  try:
+    before = inspect_collection(dav, url)
+    for href, body in (
+      ("old-filename.ics", separate),
+      ("conflicting.ics", conflict.replace("Local candidate", "Remote edit")),
+    ):
+      assert (
+        dav.put(path + href, content=body, headers={"If-None-Match": "*"}).status_code
+        == 201
+      )
+    # A UID may have appeared under a different href since inspection.
+    raced = next(resource for resource in resources if resource.uid == second_uid)
+    assert create(dav, before, raced)[0] == "conflict"
+    assert dav.get(path + raced.href).status_code == 404
+    token = collection_token(dav, path)
+    assert run(dav, url, resources, apply=False) == 1
+    preview = capsys.readouterr().out
+    assert "conflict=1, create=1, skip=1" in preview
+    assert collection_token(dav, path) == token
+    assert dav.get(path + first.href).status_code == 404
+    assert run(dav, url, resources, apply=True) == 1
+    assert "conflict=1, created=1, skip=1" in capsys.readouterr().out
+    stored = dav.get(path + first.href)
+    assert stored.status_code == 200
+    assert first_uid in stored.text
+    assert "RECURRENCE-ID:20261021T010000Z" in stored.text
+    assert "Remote edit" in dav.get(path + "conflicting.ics").text
+    token = collection_token(dav, path)
+    assert run(dav, url, resources, apply=True) == 1
+    assert "conflict=1, skip=2" in capsys.readouterr().out
+    assert collection_token(dav, path) == token
+  finally:
+    dav.delete(path)
+
+
+def test_local_import_contacts_and_completed_related_tasks(dav, tmp_path, capsys):
+  from scripts.import_dav import load_resources, run
+
+  assert dav.request("PROPFIND", "/caldav/", headers={"Depth": "1"}).status_code == 207
+  parent_uid, child_uid, contact_uid = (uuid4().hex for _ in range(3))
+  task_wire = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//InKCre//Test//EN\r\n"
+    "BEGIN:VTODO\r\n"
+    f"UID:{parent_uid}\r\nDTSTAMP:20261020T000000Z\r\nSUMMARY:Parent\r\nEND:VTODO\r\n"
+    "BEGIN:VTODO\r\n"
+    f"UID:{child_uid}\r\nDTSTAMP:20261020T000000Z\r\nSUMMARY:Child\r\n"
+    f"RELATED-TO;RELTYPE=PARENT:{parent_uid}\r\n"
+    "STATUS:COMPLETED\r\nCOMPLETED:20261020T090000Z\r\nPERCENT-COMPLETE:100\r\n"
+    "END:VTODO\r\nEND:VCALENDAR\r\n"
+  )
+  contact_wire = (
+    "BEGIN:VCARD\r\nVERSION:3.0\r\n"
+    f"UID:{contact_uid}\r\nFN:测试联系人\r\nN:测试;联系人;;;\r\n"
+    "EMAIL:synthetic@example.invalid\r\nPHOTO;ENCODING=b;TYPE=PNG:aGVsbG8=\r\n"
+    "END:VCARD\r\n"
+  )
+  paths = [
+    ("tasks", tmp_path / "tasks.ics", task_wire),
+    ("contacts", tmp_path / "contacts.vcf", contact_wire),
+  ]
+  for kind, source, wire in paths:
+    source.write_text(wire)
+    resources = load_resources([source])
+    path = f"/caldav/inkcre/{kind}/"
+    url = str(dav.base_url).rstrip("/") + path
+    try:
+      assert run(dav, url, resources, apply=False) == 0
+      assert f"create={len(resources)}" in capsys.readouterr().out
+      assert run(dav, url, resources, apply=True) == 0
+      assert f"created={len(resources)}" in capsys.readouterr().out
+      assert run(dav, url, resources, apply=True) == 0
+      assert f"skip={len(resources)}" in capsys.readouterr().out
+      stored = {resource.uid: dav.get(path + resource.href).text for resource in resources}
+      if kind == "tasks":
+        assert f"RELATED-TO;RELTYPE=PARENT:{parent_uid}" in stored[child_uid]
+        assert "COMPLETED:20261020T090000Z" in stored[child_uid]
+      else:
+        assert "PHOTO;ENCODING=b;TYPE=PNG:aGVsbG8=" in stored[contact_uid]
+    finally:
+      for resource in resources:
+        dav.delete(path + resource.href)
