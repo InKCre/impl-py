@@ -202,13 +202,33 @@ async def test_disable_unresolved_extension_without_installing_it(legacy_selecti
 
 async def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
   legacy_selection,
+  monkeypatch,
+  application_core_scope,
 ):
+  from unittest.mock import ANY, AsyncMock, Mock
+  from fastapi import FastAPI
+  from app.business.extension import main as extensions
+  from tests.extension_releases import ReleaseReader, acquired_distribution, release
+
   peer, name = legacy_selection
 
   store = ExtensionStateService()
   with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
     await store.resolve_legacy_python_participation(peer, name, "0.7.3")
-  resolved = await store.resolve_legacy_python_participation(peer, name, "0.7.4")
+  descriptor = release(name, "0.7.4")
+  registry = ReleaseReader(descriptor)
+  host = ExtensionHost(store=store, release_client=registry, distribution_consumer=Mock())
+  acquired = acquired_distribution(descriptor)
+  monkeypatch.setattr(application_core_scope, "admit", None)
+  monkeypatch.setattr(extensions.PeerManager, "get_current_peer_ref", lambda: peer)
+  monkeypatch.setattr(extensions.AcquiredDistribution, "discover", lambda *_: acquired)
+  start = AsyncMock(return_value=Mock())
+  monkeypatch.setattr(host, "_start_acquired", start)
+  await host.start_enabled(FastAPI())
+  assert registry.lookups == [(name, "0.7.4")]
+  resolved = await store.get_participation(peer, name)
+  assert resolved and resolved.enabled and resolved.identity == ("python", "0.7.4", None)
+  start.assert_awaited_once_with(ANY, ANY, resolved, descriptor.python, acquired)
   with pytest.raises(ExtensionStateConflictError, match="Cannot change"):
     await store.select_participation(
       resolved.model_copy(update={"distribution": "module_federation"}), "Test"

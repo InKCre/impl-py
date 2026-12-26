@@ -23,7 +23,7 @@ from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
 from tests.database import TestSession
-from tests.test_extension_startup_provision import (
+from tests.extension_releases import (
   acquired_distribution,
   release,
   ReleaseReader,
@@ -38,7 +38,7 @@ async def test_failed_first_selection_does_not_publish_a_shared_extension(monkey
   acquired = acquired_distribution(candidate)
   monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", lambda *_: acquired)
   host = ExtensionHost(
-    release_client=ReleaseReader({(name, version): candidate}),
+    release_client=ReleaseReader(candidate),
     distribution_consumer=PipDistributionConsumer("https://registry.example"),
   )
   with pytest.raises(IntegrityError):
@@ -142,7 +142,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
   candidate_release = release(name, version)
   acquired = acquired_distribution(candidate_release)
   host = ExtensionHost(
-    release_client=ReleaseReader({(name, version): candidate_release}),
+    release_client=ReleaseReader(candidate_release),
     distribution_consumer=PipDistributionConsumer("https://registry.example"),
   )
   store = ExtensionStateService()
@@ -313,7 +313,7 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
     for p in peers
   ]
   descriptor = release(name, version)
-  registry = ReleaseReader({(name, version): descriptor})
+  registry = ReleaseReader(descriptor)
   hosts = [
     ExtensionHost(
       release_client=registry,

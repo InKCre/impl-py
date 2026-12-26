@@ -499,23 +499,6 @@ class ExtensionHost:
       typing.assert_never(command)
     return await self.status(peer_id, command.extension)
 
-  def _resolve(
-    self,
-    name: str,
-    version: str,
-    *,
-    allow_yanked: bool,
-    release_client: ReleaseResolver,
-  ) -> ExtensionReleaseDescriptor:
-    release = release_client.get(name, version)
-    if release.state is ReleaseState.yanked and allow_yanked:
-      LOGGER.warning("Using yanked exact Release %s@%s", name, version)
-    elif release.state is not ReleaseState.published:
-      raise ExtensionCompatibilityError(
-        f"{name}@{version} is not available for this operation"
-      )
-    return release
-
   async def select(
     self,
     name: str,
@@ -690,11 +673,46 @@ class ExtensionHost:
     consumer = self.distribution_consumer or PipDistributionConsumer(origin)
     return release_client, consumer
 
+  async def _registry_release(
+    self,
+    pin: ExtensionParticipation,
+    registry: tuple[ReleaseResolver, DistributionConsumer] | None,
+    *,
+    restore: bool,
+  ) -> tuple[ExtensionReleaseDescriptor, DistributionConsumer]:
+    with _startup_step("registry_config"):
+      resolver, consumer = registry or await self._operation_consumers()
+    with _startup_step("registry_release"):
+      release = await asyncio.to_thread(resolver.get, pin.name, pin.version)
+    if release.state is ReleaseState.yanked and restore:
+      LOGGER.warning("Using yanked exact Release %s@%s", pin.name, pin.version)
+    elif release.state is not ReleaseState.published:
+      raise ExtensionCompatibilityError(
+        f"{pin.name}@{pin.version} is not available for this operation"
+      )
+    return release, consumer
+
   @staticmethod
   async def _discover(pin: ExtensionParticipation) -> AcquiredDistribution | None:
-    return await asyncio.to_thread(
-      AcquiredDistribution.discover, pin.name, pin.version, CORE_VERSION
-    )
+    with _startup_step("discover"):
+      return await asyncio.to_thread(
+        AcquiredDistribution.discover, pin.name, pin.version, CORE_VERSION
+      )
+
+  async def _require_installed(self, pin: ExtensionParticipation) -> AcquiredDistribution:
+    if pin.distribution != "python":
+      raise ExtensionCompatibilityError(f"Cannot start {pin.distribution} on this Peer")
+    if self._loaded.get(pin.name) not in (None, pin.artifact):
+      raise ExtensionRestartRequiredError(
+        f"{pin.name} was already imported from a different selection"
+      )
+    installed = await self._discover(pin)
+    if installed is None:
+      raise ExtensionEnvironmentApplicationRequiredError(
+        f"{pin.name}@{pin.version} is selected but absent from this Peer’s "
+        "Python environment"
+      )
+    return installed
 
   async def _prepare_python(
     self,
@@ -705,12 +723,9 @@ class ExtensionHost:
     registry: tuple[ReleaseResolver, DistributionConsumer] | None = None,
   ) -> Installed | Staged:
     name, version, source_repository = pin.name, pin.version, pin.source_repository
-    with _startup_step("discover"):
-      installed = await self._discover(pin)
-    if installed is None and wheel_dir is None:
-      raise ExtensionEnvironmentApplicationRequiredError(
-        f"{name}@{version} is selected but absent from this Peer’s Python environment"
-      )
+    installed = (
+      await self._require_installed(pin) if wheel_dir is None else await self._discover(pin)
+    )
     if not restore and installed is None:
       if self.pause_peer_execution is None:
         raise ExtensionEnvironmentApplicationRequiredError(
@@ -733,12 +748,7 @@ class ExtensionHost:
           installed=installed,
         )
     else:
-      with _startup_step("registry_config"):
-        release_client, consumer = registry or await self._operation_consumers()
-      with _startup_step("registry_release"):
-        release = await asyncio.to_thread(
-          self._resolve, name, version, allow_yanked=restore, release_client=release_client
-        )
+      release, consumer = await self._registry_release(pin, registry, restore=restore)
     association = require_python_association(release)
     if installed is None and source_repository is None:
       assert wheel_dir is not None
@@ -950,36 +960,9 @@ class ExtensionHost:
     *,
     registry: tuple[ReleaseResolver, DistributionConsumer] | None = None,
   ) -> Installed:
-    if selection.distribution != "python":
-      raise ExtensionCompatibilityError(
-        f"Cannot start {selection.distribution} on this Peer"
-      )
-    if self._loaded.get(selection.name) not in (None, selection.artifact):
-      raise ExtensionRestartRequiredError(
-        f"{selection.name} was already imported from a different selection"
-      )
     installed = await self._prepare_python(selection, None, restore=True, registry=registry)
     assert isinstance(installed, Installed)
     return installed
-
-  async def _start(
-    self,
-    app: fastapi.FastAPI,
-    state: InstalledExtension,
-    selection: ExtensionParticipation,
-    installed: Installed | None = None,
-  ) -> RunningExtension:
-    existing = self.running.get(state.name)
-    if existing is not None:
-      if existing.model.selection.identity != selection.identity:
-        raise ExtensionRestartRequiredError(
-          f"A different selection of {state.name} is already running"
-        )
-      return existing
-    prepared = installed or await self._acquire(selection)
-    return await self._start_acquired(
-      app, state, selection, prepared.association, prepared.acquired
-    )
 
   def _load(
     self, pin: ExtensionParticipation, modules: DistributionModules
@@ -1076,7 +1059,17 @@ class ExtensionHost:
     with _startup_step("selection"):
       state, pin = await self.store.get_activation(pin)
     existing = self.running.get(name)
-    running = await self._start(app, state, pin, installed)
+    if existing is None:
+      prepared = installed or await self._acquire(pin)
+      running = await self._start_acquired(
+        app, state, pin, prepared.association, prepared.acquired
+      )
+    elif existing.model.selection.identity != pin.identity:
+      raise ExtensionRestartRequiredError(
+        f"A different selection of {name} is already running"
+      )
+    else:
+      running = existing
     publish = False
     publication_error = None
     try:
@@ -1279,22 +1272,18 @@ class ExtensionHost:
             if pin.name in install_failures:
               self._operations[pin.name] = Failure("install", install_failures[pin.name])
               continue
-            if pin.distribution is None:
-              resolver, _ = await self._operation_consumers()
-              release = await asyncio.to_thread(
-                self._resolve,
-                pin.name,
-                pin.version,
-                allow_yanked=True,
-                release_client=resolver,
-              )
-              require_python_association(release)
-              pin = await self.store.resolve_legacy_python_participation(
-                peer_id, pin.name, pin.version
-              )
             prepared = await pending[pin.name] if pin.name in pending else None
             if isinstance(prepared, Exception):
               raise prepared
+            if pin.distribution is None:
+              release, _ = await self._registry_release(pin, registry, restore=True)
+              association = require_python_association(release)
+              pin = await self.store.resolve_legacy_python_participation(
+                peer_id, pin.name, pin.version
+              )
+              acquired = await self._require_installed(pin)
+              self._validate_installed_association(acquired, association)
+              prepared = Installed(release, association, acquired)
             await self._activate(app, pin, online=False, installed=prepared)
           except Exception as error:
             self._operations[pin.name] = Failure("activate", str(error))
