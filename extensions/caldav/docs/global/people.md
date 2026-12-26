@@ -1,5 +1,7 @@
 # 在 MCP 中按人查询
 
+本扩展通过 CardDAV 管理通讯录，通过 CalDAV 管理日历。可以直接用名片上的邮箱查邀请，无需启用 People。新建或修改名片不会自动创建人物，也不会确认邮箱归属。
+
 使用支持扩展程序的 Python Host SDK 0.3.21 或更高版本。在 MCP Sink 的 `extensions` 中授予 `inkcre/caldav` 读取权限后，用 `query_extensions` 执行 `help("caldav")` 查看函数签名和分页方式。此能力只读，查询活跃的 DAV 集合成员，不读取照片或附件内容。
 
 ```python
