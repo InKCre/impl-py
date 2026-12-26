@@ -89,7 +89,7 @@ def _model(monkeypatch, *replies: AssistantMessage | Exception) -> AsyncMock:
 
 async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
   lines = [f"line-{i:04d} " + "x" * 90 for i in range(250)]
-  payload = {"text": "\n".join(lines) + "\nTAIL-MARKER"}
+  payload = {"results": [{"result": "\n".join(lines) + "\nTAIL-MARKER"}]}
   pages: list[str] = []
   offset = 0
 
@@ -118,7 +118,8 @@ async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
       assert raw.content == "Z" * 10_000
       assert page["truncated"] and page["has_more"] and "mode" not in page
       assert page["returned_chars"] == len(page["content"])
-      assert "line-0000" in page["content"] and "TAIL-MARKER" not in page["content"]
+      assert "line-0000" in page["content"] and "line-0030" in page["content"]
+      assert "TAIL-MARKER" not in page["content"]
     assert page["offset"] == offset
     pages.append(page["content"])
     offset += len(page["content"])
@@ -574,27 +575,16 @@ async def test_committed_step_can_stop_follow_up_without_an_observer(
   assert [message.type for message in thread.messages] == ["system", "user", "assistant"]
 
 
-def test_json_resolver_head_truncation():
-  wrapped = {
-    "results": [
-      {
-        "index": 0,
-        "block_id": 1,
-        "method": "get_text",
-        "result": "OPENING\n" + ("subtitle line\n" * 800) + "TAIL",
-      }
-    ]
-  }
-  res, stored = truncate_tool_result(
-    "resolver",
-    ToolResult(tool_call_id="c1", content=wrapped),
+def test_json_line_limit_distinguishes_escaped_newlines_from_literal_text():
+  result, record = truncate_tool_result(
+    "list_tool",
+    ToolResult(tool_call_id="c1", content=["literal \\n and a\nb", "c\nd"]),
     lambda: "out_1",
-    ToolOutputTruncationConfig(max_chars=4_000, max_lines=200),
+    ToolOutputTruncationConfig(max_lines=4),
   )
-  assert stored is not None and isinstance(res.content, dict)
-  assert isinstance(res.content["returned_chars"], int)
-  assert res.content["returned_chars"] > 1_000
-  assert "OPENING" in str(res.content["content"])
+  assert record is not None and record.total_lines == 6
+  assert isinstance(result.content, dict) and result.content["truncated"]
+  assert str(result.content["content"]).endswith("c\\n")
 
 
 async def test_discard_incomplete_root_call():
@@ -901,24 +891,7 @@ async def test_empty_summary_aborts_compaction_without_persisting(monkeypatch, p
   assert thread.entries == snapshot.entries
 
 
-async def test_json_line_count_and_validation_error_omits_input(monkeypatch):
-  from inkcre_core.business.agent.truncation import (
-    serialize_tool_content,
-    truncate_tool_result,
-  )
-
-  serialized, total_lines, is_json = serialize_tool_content(["a\nb", "c\nd"])
-  assert is_json and total_lines == 6
-  truncated_result, record = truncate_tool_result(
-    "list_tool",
-    ToolResult(tool_call_id="c1", content=["a\nb", "c\nd"]),
-    lambda: "out_1",
-    ToolOutputTruncationConfig(max_chars=1_000, max_lines=4),
-  )
-  assert record is not None and record.total_lines == 6
-  assert isinstance(truncated_result.content, dict)
-  assert truncated_result.content["truncated"] is True
-
+async def test_invalid_tool_input_is_not_echoed_to_the_model(monkeypatch):
   bad = ToolCall(id="bad", tool="strict", arguments={"value": ["X" * 3_000]})
   _model(monkeypatch, AssistantMessage(tool_calls=(bad,)), AssistantMessage(content="done"))
   handler = Mock()
