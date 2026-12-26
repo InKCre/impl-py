@@ -54,7 +54,7 @@ from ._shared import (
   context_part,
   find_descriptor,
   get_or_create_descriptor,
-  record_candidate,
+  BehaviorResolver,
 )
 from .contracts import (
   ORGANIZATION_ERRORS,
@@ -179,13 +179,16 @@ def _deferred_content(outcome: str, reason: str) -> str:
   return f"{DEFERRED_RELATION_PREFIX}{payload}"
 
 
-async def _clear_deferred(block_id: BlockID, uow: GraphUnitOfWork) -> None:
-  descriptor = await find_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
-  if descriptor is None:
-    return
-  await uow.relations.delete_outgoing_prefix(
-    block_id, _block_id(descriptor), DEFERRED_RELATION_PREFIX
-  )
+async def _finish_if_interpreted(block_id: BlockID) -> bool:
+  """A persisted interpretation ends deferral even if a different Peer wrote it."""
+  async with graph_uow() as uow:
+    if await _latest_interpretation(block_id, uow) is None:
+      return False
+    if descriptor := await find_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow):
+      await uow.relations.delete_outgoing_prefix(
+        block_id, _block_id(descriptor), DEFERRED_RELATION_PREFIX
+      )
+    return True
 
 
 async def _record_deferred(
@@ -204,14 +207,12 @@ async def _record_deferred(
       return
     descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
     descriptor_id = _block_id(descriptor)
-    recent_candidates = await uow.relations.get_endpoint_page(
-      (block_id,), endpoint="from", contents=(CANDIDATE_RELATION,), limit=5
+    candidates = await uow.relations.get_outgoing_many(
+      (block_id,), to_ids=(descriptor_id,), content=CANDIDATE_RELATION
     )
     if any(
-      edge.to_block_id == descriptor_id
-      and edge.updated_at is not None
-      and edge.updated_at >= attempt_started_at
-      for edge in recent_candidates
+      edge.updated_at is not None and edge.updated_at >= attempt_started_at
+      for edge in candidates
     ):
       return
     await uow.relations.delete_outgoing_prefix(
@@ -422,7 +423,7 @@ async def _run_agent(
 
 
 class MediaInterpretationBehaviorResolver(
-  Resolver[str, str], rso_type=MEDIA_INTERPRETATION_BEHAVIOR
+  BehaviorResolver, rso_type=MEDIA_INTERPRETATION_BEHAVIOR
 ):
   peer_call = PeerCall(
     MEDIA_INTERPRETATION_CAPABILITY,
@@ -433,24 +434,12 @@ class MediaInterpretationBehaviorResolver(
 
   organization_description = "Interpret image, audio, or video content into a useful graph."
 
-  async def get_text(
-    self,
-    *,
-    context: typing.Literal["default", "lexical"] = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, refresh, materialize_missing
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    del refresh
-    return "organization behavior: media interpretation"
+  label = "organization behavior: media interpretation"
 
   @classmethod
   async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult:
-    result = await record_candidate(cls.__rsotype__, block_id)
     async with graph_uow() as uow:
+      result = await cls._write_candidate(block_id, uow)
       await uow.relations.delete_outgoing_prefix(
         block_id, result.descriptor_block_id, DEFERRED_RELATION_PREFIX
       )
@@ -508,9 +497,7 @@ class MediaInterpretationBehaviorResolver(
         f"Media interpretation Agent {agent} cannot interpret {modality}"
       )
     await _run_agent(block, agent, recompute=recompute, previous=previous)
-    async with graph_uow() as uow:
-      if await _latest_interpretation(block_id, uow) is not None:
-        await _clear_deferred(block_id, uow)
+    await _finish_if_interpreted(block_id)
 
   @classmethod
   async def interpret_missing_media(
@@ -525,7 +512,7 @@ async def _interpret_missing_media(
   config = await _CONFIG.get()
   if config is None:
     return MediaInterpretationReport()
-  selected = interpreted = unavailable = failed = no_output = 0
+  interpreted = unavailable = failed = no_output = 0
   diagnostics: list[MediaInterpretationDiagnostic] = []
 
   def diagnostic(
@@ -547,15 +534,10 @@ async def _interpret_missing_media(
     block_id = _block_id(block)
     modality = _RESOLVER_MODALITIES[block.resolver]
     agent = _agent(config, modality)
-    selected += 1
     attempt_started_at = datetime.datetime.now(datetime.timezone.utc)
     try:
-      async with graph_uow() as uow:
-        previous = await _latest_interpretation(block_id, uow)
-      if previous is not None:
+      if await _finish_if_interpreted(block_id):
         interpreted += 1
-        async with graph_uow() as uow:
-          await _clear_deferred(block_id, uow)
         continue
       if not await _can_execute(agent, modality):
         unavailable += 1
@@ -566,8 +548,9 @@ async def _interpret_missing_media(
         unavailable += 1
         diagnostic(block_id, modality, "unavailable", "media_input_unavailable")
         continue
-      async with graph_uow() as uow:
-        interpretation = await _latest_interpretation(block_id, uow)
+      if await _finish_if_interpreted(block_id):
+        interpreted += 1
+        continue
     except Exception as error:
       failed += 1
       reason = type(error).__name__
@@ -586,25 +569,20 @@ async def _interpret_missing_media(
           block, "failed", reason, attempt_started_at=attempt_started_at
         )
       continue
-    if interpretation is None:
-      no_output += 1
-      reason = (
-        "insufficient_evidence"
-        if outcome == "abstained"
-        else "missing_interpretation_relation"
+    no_output += 1
+    reason = (
+      "insufficient_evidence"
+      if outcome == "abstained"
+      else "missing_interpretation_relation"
+    )
+    diagnostic(block_id, modality, "no_output", reason)
+    if outcome == "abstained":
+      await _record_deferred(
+        block, "no_output", reason, attempt_started_at=attempt_started_at
       )
-      diagnostic(block_id, modality, "no_output", reason)
-      if outcome == "abstained":
-        await _record_deferred(
-          block, "no_output", reason, attempt_started_at=attempt_started_at
-        )
-    else:
-      interpreted += 1
-      async with graph_uow() as uow:
-        await _clear_deferred(block_id, uow)
 
   return MediaInterpretationReport(
-    selected=selected,
+    selected=len(batch),
     interpreted=interpreted,
     unavailable=unavailable,
     failed=failed,

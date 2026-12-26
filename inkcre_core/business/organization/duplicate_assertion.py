@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
@@ -14,7 +13,6 @@ DUPLICATE_ASSERTION_CONFIG_SCHEMA = "core.organization.duplicate_assertion.confi
 
 class DuplicateAssertionBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=DUPLICATE_ASSERTION_BEHAVIOR,
 ):
   agent_config = exploration_config(

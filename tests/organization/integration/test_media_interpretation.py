@@ -145,20 +145,24 @@ async def test_transcript_uses_segments_and_preserves_history_on_refresh(
   ]
 
 
-async def test_scanning_and_clearing_absent_markers_leave_no_descriptor(
-  monkeypatch: pytest.MonkeyPatch,
-) -> None:
-  behavior = "test.organization.unrecorded.v1"
-  monkeypatch.setitem(
-    ResolverManager.RESOLVER_CLS, behavior, MediaInterpretationBehaviorResolver
-  )
-  monkeypatch.setattr(media_interpretation, "MEDIA_INTERPRETATION_BEHAVIOR", behavior)
+async def test_first_concurrent_candidates_share_one_descriptor():
+  media = MediaInterpretationBehaviorResolver
+  with TestSession() as db, db.begin():
+    records = seed_blocks(
+      (BlockForm(resolver="core.image.v1", content=str(i)) for i in range(3)), db
+    )
+    ids = [row.id for row in records if row.id is not None]
 
-  assert await _shared.candidate_seed_ids(behavior, 1) == ()
+  assert await _shared.candidate_seed_ids(media.__rsotype__, 3) == ()
   await media_interpretation._candidates(None)
   async with graph_uow() as uow:
-    await media_interpretation._clear_deferred(-1, uow)
-    assert await uow.blocks.find_content(behavior, "") is None
+    assert await uow.blocks.find_content(media.__rsotype__, "") is None
+
+  marked = await asyncio.gather(*(media.record_candidate(key) for key in ids * 2))
+  assert len({item.descriptor_block_id for item in marked}) == 1
+  assert sum(item.created for item in marked) == len(ids)
+  assert len({item.relation_id for item in marked}) == len(ids)
+  assert set(await _shared.candidate_seed_ids(media.__rsotype__, 3)) == set(ids)
 
 
 async def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(

@@ -4,14 +4,12 @@ import json
 from hashlib import sha256
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.info_base.resolver import Resolver, ResolverManager
-from inkcre_core.business.info_base.resolver.contracts import TextProjectionContext
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import SystemMessage, TextContentPart, UserMessage
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
-from ._shared import record_candidate
+from ._shared import BehaviorResolver
 from .contracts import OrganizationBlockNotFoundError, OrganizationExecutionError
 
 
@@ -142,28 +140,12 @@ async def summarize_material(block_id: int, *, model: int) -> int:
     return result.id
 
 
-class MaterialSummaryBehaviorResolver(
-  Resolver[str, str], rso_type=MATERIAL_SUMMARY_BEHAVIOR
-):
+class MaterialSummaryBehaviorResolver(BehaviorResolver, rso_type=MATERIAL_SUMMARY_BEHAVIOR):
   organization_description = (
     "Create a source-linked summary of one Block's readable text for later review."
   )
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    return "organization behavior: material summary"
-
-  @classmethod
-  async def record_candidate(cls, block_id: int) -> CandidateWriteResult:
-    return await record_candidate(cls.__rsotype__, block_id)
+  label = "organization behavior: material summary"
 
   summarize_material = staticmethod(summarize_material)
   current_summary = staticmethod(current_summary)

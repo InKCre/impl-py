@@ -6,16 +6,14 @@ from typing import Any
 
 import pydantic
 
-from inkcre_core.business.info_base.resolver import Resolver, ResolverManager
-from inkcre_core.business.info_base.resolver.contracts import TextProjectionContext
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.resolver.references import MaterialReference
 from inkcre_core.business.source.materials import UnsupportedReference, collect_reference
 from inkcre_core.business.source.webpage import WebpageError
 from inkcre_core.context import execution_scope
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 
-from ._shared import fetchsert_relation, record_candidate
+from ._shared import BehaviorResolver, fetchsert_relation
 from .reference_policy import CollectionRule
 
 _REFERENCES = pydantic.TypeAdapter(list[MaterialReference])
@@ -120,26 +118,12 @@ async def expand_references(
 
 
 class ReferenceExpansionBehaviorResolver(
-  Resolver[str, str], rso_type="core.organization.behavior.reference-expansion.v1"
+  BehaviorResolver, rso_type="core.organization.behavior.reference-expansion.v1"
 ):
   organization_description = (
     "Choose direct references of one Block and link collected originals."
   )
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    return "organization behavior: reference expansion"
-
-  @classmethod
-  async def record_candidate(cls, block_id: int) -> CandidateWriteResult:
-    return await record_candidate(cls.__rsotype__, block_id)
+  label = "organization behavior: reference expansion"
 
   expand_references = staticmethod(expand_references)

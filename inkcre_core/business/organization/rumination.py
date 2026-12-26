@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import typing
 
 from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.info_base.resolver import (
-  Resolver,
   ResolverManager,
   UnknownResolverError,
   UnsupportedResolverCapability,
@@ -15,7 +13,6 @@ from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.schemas.ai import UserMessage
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization import RuminationConfig, RuminationRequest
-from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 from inkcre_core.schemas.peer import PeerRef
 
 from ._shared import (
@@ -23,7 +20,7 @@ from ._shared import (
   context_part,
   configured_agent_available,
   continue_after_seed_failure,
-  record_candidate,
+  BehaviorResolver,
   run_configured_agent,
   select_seeds,
 )
@@ -46,7 +43,7 @@ _CONFIG = DeploymentConfig(
 
 
 class RuminationBehaviorResolver(
-  Resolver[str, str],
+  BehaviorResolver,
   rso_type=RUMINATION_BEHAVIOR,
 ):
   peer_call = PeerCall(
@@ -60,26 +57,7 @@ class RuminationBehaviorResolver(
     "Open-ended reconsideration of one information Block that may add a useful graph."
   )
 
-  async def get_text(
-    self,
-    *,
-    context: typing.Literal["default", "lexical"] = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, refresh, materialize_missing
-    return self.organization_description
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    del refresh
-    return "organization behavior: rumination"
-
-  @classmethod
-  async def record_candidate(
-    cls,
-    block_id: BlockID,
-  ) -> CandidateWriteResult:
-    return await record_candidate(cls.__rsotype__, block_id)
+  label = "organization behavior: rumination"
 
   @classmethod
   async def can_run_automatic(cls) -> bool:

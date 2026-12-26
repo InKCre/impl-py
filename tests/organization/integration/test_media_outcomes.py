@@ -56,6 +56,8 @@ async def test_raw_media_is_sent_once_until_recompute(
   )
   report = await Media.interpret_missing_media()
   assert report.selected == report.interpreted == 1
+  async with graph_uow() as uow:
+    assert await uow.blocks.find_content(Media.__rsotype__, "") is None
   (edge,) = read_relations(block.id, content="interpretation")
   await Media.interpret_local(block.id)
   await Media.interpret_local(block.id, recompute=True)

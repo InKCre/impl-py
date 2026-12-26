@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import defaultdict
 import typing
 
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
@@ -31,7 +30,6 @@ SYNTHESIS_CONFIG_SCHEMA = "core.organization.synthesis.config.v1"
 
 class SynthesisBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=SYNTHESIS_BEHAVIOR,
 ):
   agent_config = exploration_config(SYNTHESIS_CONFIG_KEY, SYNTHESIS_CONFIG_SCHEMA)

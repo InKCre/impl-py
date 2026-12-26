@@ -4,7 +4,6 @@ import typing
 from graphlib import CycleError, TopologicalSorter
 
 from inkcre_core.business.graph_retrieval.traversal import ComponentTraversal
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
 from inkcre_core.schemas.info_base.block import BlockID
@@ -34,7 +33,6 @@ async def recent_edit_endpoints(limit: int) -> tuple[BlockID, ...]:
 
 class SupersessionBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=SUPERSESSION_BEHAVIOR,
 ):
   agent_config = exploration_config(SUPERSESSION_CONFIG_KEY, SUPERSESSION_CONFIG_SCHEMA)

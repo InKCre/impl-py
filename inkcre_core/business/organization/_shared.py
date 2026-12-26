@@ -74,17 +74,43 @@ async def get_or_create_descriptor(
   behavior: ResolverType,
   uow: GraphUnitOfWork,
 ) -> BlockModel:
+  if descriptor := await find_descriptor(behavior, uow):
+    return descriptor
+  # First writers of different candidates still need the same descriptor.
+  await uow.blocks.acquire_transaction_lock(f"organization.descriptor:{behavior}")
   return await reconcile_block(BlockForm(resolver=behavior, content=""), uow.blocks)
 
 
-async def record_candidate(
-  behavior: ResolverType,
-  block_id: BlockID,
-) -> CandidateWriteResult:
-  async with graph_uow() as uow:
-    if not await uow.blocks.existing_ids((block_id,)):
+class BehaviorResolver(Resolver[str, str], rso_type=None):
+  """A built-in behavior describes itself and accepts candidate Blocks."""
+
+  organization_description: str
+  label: str
+
+  async def get_text(
+    self,
+    *,
+    context: typing.Literal["default", "lexical"] = "default",
+    refresh: bool = False,
+    materialize_missing: bool = True,
+  ) -> str:
+    return self.organization_description
+
+  async def get_label(self, *, refresh: bool = False) -> str:
+    return self.label
+
+  @classmethod
+  async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult:
+    async with graph_uow() as uow:
+      return await cls._write_candidate(block_id, uow)
+
+  @classmethod
+  async def _write_candidate(
+    cls, block_id: BlockID, uow: GraphUnitOfWork
+  ) -> CandidateWriteResult:
+    if await uow.blocks.lock_resolver(block_id) is None:
       raise OrganizationBlockNotFoundError(f"Block {block_id} does not exist")
-    descriptor = await get_or_create_descriptor(behavior, uow)
+    descriptor = await get_or_create_descriptor(cls.__rsotype__, uow)
     descriptor_id = _block_id(descriptor)
     if block_id == descriptor_id:
       raise ValueError("An Organization behavior cannot be its own candidate")
@@ -429,20 +455,14 @@ def _relation_id(relation: RelationModel) -> RelationID:
   return relation.id
 
 
-class Exploration:
+class Exploration(BehaviorResolver, rso_type=None):
   """Shared execution for the six built-in bounded-context judgments."""
 
-  __rsotype__: ResolverType
   agent_config: DeploymentConfig[BehaviorAgentConfig]
-  label: str
   request: str
-  organization_description: str
   judgment_contract: tuple[str, ...]
 
-  @staticmethod
-  async def _signals(limit: int) -> tuple[BlockID, ...] | None:
-    return None
-
+  # These six published reads have shorter descriptions than Resolver's defaults.
   async def get_text(
     self,
     *,
@@ -450,14 +470,16 @@ class Exploration:
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
+    """get text"""
     return self.organization_description
 
   async def get_label(self, *, refresh: bool = False) -> str:
+    """get label"""
     return self.label
 
-  @classmethod
-  async def record_candidate(cls, block_id: BlockID) -> CandidateWriteResult:
-    return await record_candidate(cls.__rsotype__, block_id)
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...] | None:
+    return None
 
   @classmethod
   async def can_run_automatic(cls) -> bool:

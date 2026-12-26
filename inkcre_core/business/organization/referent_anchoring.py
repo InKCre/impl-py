@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -27,7 +26,6 @@ REFERENT_ANCHORING_CONFIG_SCHEMA = "core.organization.existing_referent_anchorin
 
 class ExistingReferentAnchoringBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=REFERENT_ANCHORING_BEHAVIOR,
 ):
   agent_config = exploration_config(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
@@ -15,7 +14,6 @@ REFINEMENT_CONFIG_SCHEMA = "core.organization.refinement.config.v1"
 
 class RefinementBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=REFINEMENT_BEHAVIOR,
 ):
   agent_config = exploration_config(REFINEMENT_CONFIG_KEY, REFINEMENT_CONFIG_SCHEMA)

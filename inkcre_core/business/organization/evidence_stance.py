@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import typing
 
-from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
@@ -23,7 +22,6 @@ EVIDENCE_STANCE_CONFIG_SCHEMA = "core.organization.evidence_stance.config.v1"
 
 class EvidenceStanceBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=EVIDENCE_STANCE_BEHAVIOR,
 ):
   _signals = staticmethod(recent_relation_endpoint_ids)
