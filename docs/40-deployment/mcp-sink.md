@@ -14,6 +14,8 @@
 2. HTTP 200 只表示请求得到了响应。看工具的 `outcome` 区分成功、部分失败（`partial`）、失败（`error`）和取消。查 `inkcre.mcp.stage`、`inkcre.mcp.error_code` 和可选的 `reason`。例如 `validation`、`invalid_arguments` 和 `missing_features` 表示文本检索未指定检索方式，尚未访问索引。
 3. 核对 `inkcre.mcp.result_count` 和 `inkcre.mcp.error_count`。前者是结果行数，可能包含失败行。后者还计入独立的检索分支和来源错误。多种错误同时出现时，主错误按次数选取，`inkcre.mcp.failures` 列出最多 12 组分类和次数。检索完成且零命中仍算成功。来源数、命中数和覆盖不完整的来源数分别记在 `source_count`、`source_hit_count` 和 `partial_count`（同一前缀）。来源声明覆盖不完整本身不算报错。
 4. 排查慢调用时对照单次工具和 HTTP 的 `duration_ms`，以及 `inkcre.mcp.batch_size` 和 `inkcre.mcp.label_count`。后者表示同批请求中的 `get_label` 次数。请求间隔还需要客户端记录才能解释。
+5. Linux 上启用数据库流量指标后，按 `inkcre.database.received_bytes` 排查大读取。它是 Core 从 PostgreSQL 连接接收的 TCP 字节数，含协议和事务开销，不含连接池建连和借出前的探测。同一请求的 HTTP 总量已包含工具、资源或发现事件，统计时只选一层。缺少样本时省略该字段，检测到采样中断时标记 `inkcre.database.incomplete=1`。不要把缺值当成零。
+6. 扩展程序的工具事件还会按接收量列出前八个注册函数。例如 `inkcre.database.functions=notes_texts=3/4200,notes_add=1/80` 表示三次读取合计 4200 字节，一次添加接收 80 字节。共享事务中按串行调用的起止计数取差，函数之外的事务开销只计入总量。更多函数的种类数见 `inkcre.database.omitted_functions`。这些字段仅用于事件和追踪，函数名不进入指标标签。
 
 诊断事件只保留已知分类和计数等元数据。未识别的来源错误码归入 `other`。不采集检索词、脚本、密码、标签内容、游标、资源 URI 或原始错误消息。请求标识不作为指标标签。
 

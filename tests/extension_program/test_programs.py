@@ -178,3 +178,47 @@ def test_query_transactions_are_read_only(async_runner):
   with pytest.raises(DBAPIError) as caught:
     async_runner.run(attempt_write())
   assert getattr(caught.value.orig, "sqlstate", None) == "25006"
+
+
+@pytest.mark.database
+def test_extension_traffic_uses_registered_names_for_serial_calls(
+  async_runner, monkeypatch
+):
+  from contextlib import ExitStack
+  from itertools import count
+  from types import SimpleNamespace
+
+  from inkcre_core.libs.obsrv import database_traffic, telemetry
+
+  events = []
+  samples = count(step=10)
+  monkeypatch.setattr(database_traffic, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(database_traffic, "_bytes_received", lambda conn: next(samples))
+  monkeypatch.setattr(
+    database_traffic,
+    "_current_runtime",
+    lambda: telemetry._Runtime(database_received=Mock()),
+  )
+  monkeypatch.setattr(
+    telemetry,
+    "record_event",
+    lambda name, attrs, **kw: events.append(attrs) if name == "mcp.tool" else None,
+  )
+
+  async def journey():
+    async with serve_extension(monkeypatch, NAME) as mcp:
+      mcp.grant(write=True)
+      with ExitStack() as listeners:
+
+        def listen(engine, name, callback):
+          event.listen(engine, name, callback)
+          listeners.callback(event.remove, engine, name, callback)
+
+        monkeypatch.setattr(database_traffic, "event", SimpleNamespace(listen=listen))
+        database_traffic.install_pool_traffic_metrics(CORE.engine.sync_engine)
+        await mcp.action(add("private-note") + "\nnotes_texts()\nnotes_texts()")
+      assert events[-1]["inkcre.database.functions"] == "notes_texts=2/20,notes_add=1/10"
+      assert events[-1]["inkcre.database.received_bytes"] >= 30
+      assert "private-note" not in str(events)
+
+  async_runner.run(journey())

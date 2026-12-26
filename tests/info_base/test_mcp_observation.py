@@ -1,4 +1,6 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import fastapi
 import httpx
@@ -10,7 +12,7 @@ import pytest
 from app.business.sink.mcp_observation import ToolSummary, extension_reason, observe
 from app.middleware import LoggingMiddleware
 from app.observability import TelemetryMiddleware
-from inkcre_core.libs.obsrv import telemetry
+from inkcre_core.libs.obsrv import database_traffic, telemetry
 from inkcre_core.libs.obsrv.log_record import TRACE_ID
 from inkcre_core.libs.obsrv.runtime import _METADATA
 
@@ -106,7 +108,10 @@ def test_programs_do_not_expose_values_or_messages(events):
 
 def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkeypatch):
   provider = TracerProvider()
-  runtime = telemetry._Runtime(tracer=provider.get_tracer("test"))
+  runtime = telemetry._Runtime(tracer=provider.get_tracer("test"), database_received=Mock())
+  monkeypatch.setattr(database_traffic, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(database_traffic, "_current_runtime", lambda: runtime)
+  monkeypatch.setattr(database_traffic, "_bytes_received", lambda conn: conn.size)
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime)
   app = fastapi.FastAPI()
   app.add_middleware(LoggingMiddleware)
@@ -116,9 +121,15 @@ def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkey
 
   @app.post("/sinks/{sink}/mcp")
   async def endpoint(sink: int) -> fastapi.Response:
+    with database_traffic.observe_direct_connection(Mock(size=7)):
+      await asyncio.sleep(0)
     if sink != 1:
       return fastapi.Response(status_code=sink)
-    with observe("mcp.tool", {}):
+    with (
+      observe("mcp.tool", {}),
+      database_traffic.database_function("notes_texts"),
+      database_traffic.observe_direct_connection(Mock(size=13)),
+    ):
       await asyncio.sleep(0)
       assert trace.get_current_span().get_span_context().trace_id == int(trace_id, 16)
     return fastapi.Response(status_code=200)
@@ -140,8 +151,15 @@ def test_overlapping_http_requests_share_trace_but_not_request_id(events, monkey
         assert sorted(
           e["inkcre.operation"] for e in events if e["inkcre.request.id"] == request_id
         ) == ["http.server", "mcp.tool"]
+        entries = {
+          e["inkcre.operation"]: e for e in events if e["inkcre.request.id"] == request_id
+        }
+        assert entries["http.server"]["inkcre.database.received_bytes"] == 20
+        assert entries["mcp.tool"]["inkcre.database.received_bytes"] == 13
+        assert entries["mcp.tool"]["inkcre.database.functions"] == "notes_texts=1/13"
       for request_id, stage in zip(ids[2:], ("authentication", "transport"), strict=True):
         (event,) = [e for e in events if e["inkcre.request.id"] == request_id]
+        assert event["inkcre.database.received_bytes"] == 7
         assert event["inkcre.mcp.stage"] == stage and event["outcome"] == "error"
 
   try:

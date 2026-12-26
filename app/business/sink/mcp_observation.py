@@ -16,6 +16,7 @@ from mcp_types import CallToolResult
 from pydantic import ValidationError
 
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
+from inkcre_core.libs.obsrv.database_traffic import observe_database_bytes
 from inkcre_core.libs.obsrv.telemetry import Operation, operation
 
 from .contracts import QueryArguments
@@ -273,7 +274,7 @@ def _failure(attrs: Attributes, stage: str, code: str, count: int = 1) -> None:
 @contextmanager
 def observe(name: str, attrs: Attributes) -> Generator[Operation, None, None]:
   """Include SDK rejections and crashes before the SDK turns them into replies."""
-  with operation(name, attributes=attrs) as observation:
+  with operation(name, attributes=attrs) as observation, observe_database_bytes(attrs):
     token = _Current.set(attrs)
     try:
       yield observation
