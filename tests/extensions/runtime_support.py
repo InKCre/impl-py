@@ -8,7 +8,7 @@ import typing
 import fastapi
 from fastapi.testclient import TestClient
 
-from app.business.extension import ExtensionBase
+from inkcre_extension_runtime_core_py import ExtensionBase
 
 
 @dataclass

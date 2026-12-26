@@ -21,7 +21,13 @@
 
 在任务分支上运行 `pdm run check`，离线 957 项通过、5 项跳过。独立 PostgreSQL 17 实例上 330 项通过，跳过 Linux TCP_INFO 和可选的会计批量测量。Core 独立 wheel 和 12 个扩展 wheel 均通过检查。
 
-下一个可核对的候选是 11 个扩展同时写 `ExtensionBase[Config]` 和 `config_cls=Config`。先区分类型检查器与运行时各自需要的信息，再评估能否从同一处取得，保留已发布 wheel 的加载能力。
+## 配置模型只声明一次 · 2026-12-26
+
+11 个扩展、6 个 Source 和 2 个 Sink 曾同时在泛型和关键字里指定配置模型。删除重复声明后，宿主从直接基类的泛型参数取得模型，旧 wheel 显式传入的类型仍然优先。Twitter 同时声明状态类型。改动前 Pyrefly 将 `get_config()` 和 `get_state_async()` 推断为 `Unknown`，[新测试](../../tests/test_configuration_models.py) 同时检查具体返回类型和读取结果。Python 3.12 使用锁文件已有的 `typing_extensions` 给状态参数设置默认值。
+
+用 `9dbef510` 和工作树分别构建、补齐元数据并校验 12 个 wheel。两组在新版宿主都能加载。对照改前的 12 个扩展、6 个 Source 和 2 个 Sink，配置 Schema、模型类型和注册信息相同。保留无字段但拒绝未知键的配置，以及有独立用途的采集和回填参数。按 0.3.21 检查时，发现流程拒绝全部 11 个使用新声明的 wheel。本次新增 Bilibili、Learn English 两个最低版本调整，Google Drive 无变化。[升级顺序与兼容边界](../../docs/40-deployment/first-party-extension-distribution.md#声明配置和状态)。
+
+相对 `9dbef510`，运行代码净减 8 行，分支净增 5 个，测试净增 53 行。新增分支用于寻找匹配的基类、兼容旧声明和拒绝缺失模型的 Source。`pdm run check` 离线 959 项通过、5 项跳过，独立 PostgreSQL 17 上 330 项通过、2 项跳过。没有数据库结构变化。
 
 ## 首轮整合记录
 

@@ -178,7 +178,7 @@ def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       left: int = 0
       right: int = 0
 
-    class Candidate(ExtensionBase[Config], ext_id=extension_id, config_cls=Config):
+    class Candidate(ExtensionBase[Config], ext_id=extension_id):
       @classmethod
       async def update_config_async(cls, value):
         raise AssertionError("Generic config writes must not invoke an Extension command")

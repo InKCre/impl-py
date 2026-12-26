@@ -20,11 +20,7 @@ class MailExtensionConfig(pydantic.BaseModel):
   )
 
 
-class Extension(
-  ExtensionBase[MailExtensionConfig],
-  ext_id="mail",
-  config_cls=MailExtensionConfig,
-):
+class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
   """Collect and solve Mail without introducing a Mail-specific browsing surface."""
 
   @classmethod

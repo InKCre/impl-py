@@ -45,6 +45,7 @@ dependencies = [
 
 [project.optional-dependencies]
 app = [
+    "typing-extensions>=4.16,<5",
     "inkcre-extension-runtime-core-py @ https://github.com/InKCre/ext-reg/releases/download/runtime-core-py-v0.2.0/inkcre_extension_runtime_core_py-0.2.0-py3-none-any.whl",
     "authlib>=1.7.2,<2.0.0",
     "fastapi (>=0.139.2,<0.140.0)",

@@ -5,14 +5,8 @@ from app.business.extension.main import ExtensionBase
 class GithubExtensionConfig(sqlmodel.SQLModel):
   """Configuration for GitHub extension."""
 
-  ...
 
-
-class Extension(
-  ExtensionBase[GithubExtensionConfig],
-  ext_id="github",
-  config_cls=GithubExtensionConfig,
-):
+class Extension(ExtensionBase[GithubExtensionConfig], ext_id="github"):
   """Synchronize GitHub Stars and Lists into reusable graph facts."""
 
   @classmethod

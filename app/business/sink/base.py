@@ -3,6 +3,7 @@ import typing
 import fastapi
 import pydantic
 
+from inkcre_core.configuration import declared_models
 from inkcre_core.schemas.sink import SinkModel, SinkTypeID
 
 
@@ -23,11 +24,13 @@ class SinkBase(typing.Generic[ConfigT]):
     **kwargs: typing.Any,
   ) -> None:
     super().__init_subclass__(**kwargs)
-    if sink_type is None or config_cls is None:
+    models = declared_models(cls, SinkBase)
+    model = config_cls or (models[0] if models else None)
+    if sink_type is None or model is None:
       return
     cls.__sinktype__ = sink_type
-    cls.__configcls__ = config_cls
-    cls.__configschema__ = config_cls.model_json_schema()
+    cls.__configcls__ = model
+    cls.__configschema__ = model.model_json_schema()
     from .main import SinkManager
 
     SinkManager.register_sink_type(cls)

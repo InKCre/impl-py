@@ -25,11 +25,7 @@ class TelegramExtensionConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
 
 
-class Extension(
-  ExtensionBase[TelegramExtensionConfig],
-  ext_id="telegram",
-  config_cls=TelegramExtensionConfig,
-):
+class Extension(ExtensionBase[TelegramExtensionConfig], ext_id="telegram"):
   """Collect useful content sent directly to one sender-bound Telegram bot."""
 
   @classmethod

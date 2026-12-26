@@ -23,7 +23,7 @@ from app.middleware import require_peer_jwt
 
 
 if typing.TYPE_CHECKING:
-  from . import TwitterExtensionConfig
+  from . import Extension, TwitterExtensionConfig
 
 
 AUTHORIZE_URL = "https://x.com/i/oauth2/authorize"
@@ -129,14 +129,14 @@ class TwitterSetupConflict(TwitterSetupError): ...
 class TwitterProviderError(TwitterSetupError): ...
 
 
-def _extension():
+def _extension() -> type[Extension]:
   from . import Extension
 
   return Extension
 
 
 async def _state() -> TwitterExtensionState:
-  return typing.cast(TwitterExtensionState, await _extension().get_state_async())
+  return await _extension().get_state_async()
 
 
 def _config() -> TwitterExtensionConfig:

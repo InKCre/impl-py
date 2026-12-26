@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from types import get_original_bases
 import typing
 
 import pydantic
@@ -6,6 +7,14 @@ import pydantic
 
 ConfigModelT = typing.TypeVar("ConfigModelT", bound=pydantic.BaseModel)
 PERSIST_CONFIG_SECRETS = "persist_config_secrets"
+
+
+def declared_models(cls: type, base: type) -> tuple[type[pydantic.BaseModel], ...]:
+  """Read the declared model types of the specified base, skipping unrelated mixins."""
+  for parent in get_original_bases(cls):
+    if typing.get_origin(parent) is base:
+      return typing.get_args(parent)
+  return ()
 
 
 class ConfigContract(typing.Generic[ConfigModelT]):

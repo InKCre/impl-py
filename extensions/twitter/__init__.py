@@ -34,10 +34,7 @@ from .setup_flow import TwitterExtensionState
 
 
 class Extension(
-  ExtensionBase[TwitterExtensionConfig],
-  ext_id="twitter",
-  config_cls=TwitterExtensionConfig,
-  state_cls=TwitterExtensionState,
+  ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ext_id="twitter"
 ):
   @classmethod
   def _init_resolvers(cls):

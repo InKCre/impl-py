@@ -2,7 +2,7 @@ from app.business.extension import ExtensionBase
 from .config import CalDAVConfig
 
 
-class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav", config_cls=CalDAVConfig):
+class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav"):
   @classmethod
   def api_dependencies(cls):
     return []

@@ -10,7 +10,6 @@ RssSourceConfig = FeedSourceConfig
 class Source(
   FeedSourceMixin,
   SourceBase[FeedSourceConfig],
-  config_cls=FeedSourceConfig,
   collect_config_cls=FeedCollectJobConfig,
 ):
   """Collect one configured RSS 2.0 feed through the shared feed service."""

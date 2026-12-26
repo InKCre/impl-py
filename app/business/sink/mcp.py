@@ -548,7 +548,7 @@ class _SinkMCPServer(MCPServer):
       return await super().read_resource(uri, context)
 
 
-class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
+class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
   """Expose InKCre evidence and graph navigation through MCP."""
 
   _close: typing.Callable[[], typing.Awaitable[None]] | None = None

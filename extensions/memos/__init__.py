@@ -4,11 +4,7 @@ from app.business.extension import ExtensionBase
 from .config import MemosConfig
 
 
-class Extension(
-  ExtensionBase[MemosConfig],
-  ext_id="memos",
-  config_cls=MemosConfig,
-):
+class Extension(ExtensionBase[MemosConfig], ext_id="memos"):
   """Own memo-family semantics and expose selected product access modes."""
 
   @classmethod

@@ -51,7 +51,7 @@ def test_source_instances_follow_the_registered_class(async_runner, monkeypatch)
   monkeypatch.setattr(current_core(), "sources", {})
 
   def register():
-    class Plugin(SourceBase[EmptySourceCommandConfig], config_cls=EmptySourceCommandConfig):
+    class Plugin(SourceBase[EmptySourceCommandConfig]):
       async def collect(self, job, config):
         pass
 

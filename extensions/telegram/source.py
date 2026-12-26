@@ -133,7 +133,7 @@ def _semantic_text(message: telegram.Message, *, caption: bool = False) -> Block
   return BlockForm(resolver="core.text.v1", content=value)
 
 
-class Source(SourceBase[TelegramSourceConfig], config_cls=TelegramSourceConfig):
+class Source(SourceBase[TelegramSourceConfig]):
   """Collect useful content sent privately by one configured Telegram identity."""
 
   async def _pin_bot(self, setup: TelegramSourceConfig, bot_id: int) -> TelegramSourceState:

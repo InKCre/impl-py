@@ -62,7 +62,6 @@ def _selected_batch(batch: TwitterBatch, primary_ids: tuple[str, ...]) -> Twitte
 
 class Source(
   SourceBase[SourceConfig],
-  config_cls=SourceConfig,
   collect_config_cls=CollectConfig,
   backfill_config_cls=BackfillConfig,
 ):

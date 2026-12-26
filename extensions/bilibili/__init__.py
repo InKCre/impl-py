@@ -7,9 +7,7 @@ class BilibiliConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
 
 
-class Extension(
-  ExtensionBase[BilibiliConfig], ext_id="bilibili", config_cls=BilibiliConfig
-):
+class Extension(ExtensionBase[BilibiliConfig], ext_id="bilibili"):
   @classmethod
   def _init_resolvers(cls) -> None:
     from . import resolver as resolver_module  # noqa: F401

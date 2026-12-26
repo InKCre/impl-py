@@ -7,9 +7,7 @@ class AccountingConfig(BaseModel):
   """No installation-specific configuration is required."""
 
 
-class Extension(
-  ExtensionBase[AccountingConfig], ext_id="accounting", config_cls=AccountingConfig
-):
+class Extension(ExtensionBase[AccountingConfig], ext_id="accounting"):
   @classmethod
   def python_program(cls):
     from .program import PROGRAM

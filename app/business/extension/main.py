@@ -16,13 +16,15 @@ from types import EllipsisType
 import typing
 
 import fastapi
-from inkcre_extension_runtime_core_py import EmptyConfig
+from inkcre_extension_runtime_core_py import EmptyConfig, EmptyState
 from inkcre_extension_runtime_core_py import ExtensionBase as RuntimeExtensionBase
 import pydantic
 from packaging.utils import canonicalize_name
+from typing_extensions import TypeVar
 
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
+from inkcre_core.configuration import declared_models
 from inkcre_core.context import current_core
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import JSONValue
@@ -160,20 +162,39 @@ def _management_error(response: PeerProtocolResponse) -> ExtensionDelegationErro
   return None
 
 
+ConfigT = TypeVar("ConfigT", bound=pydantic.BaseModel)
+StateT = TypeVar("StateT", bound=pydantic.BaseModel, default=EmptyState)
+
+
 class _BoundConfig:
   """The legacy class attribute reads the same configuration as the runtime."""
 
-  def __get__[T: pydantic.BaseModel](
-    self, instance: object, owner: type[ExtensionBase[T]]
+  def __get__[T: pydantic.BaseModel, S: pydantic.BaseModel](
+    self, instance: object, owner: type[ExtensionBase[T, S]]
   ) -> T:
     return owner.get_config()
 
 
-class ExtensionBase[ConfigT: pydantic.BaseModel](RuntimeExtensionBase, ext_id="_facade"):
-  """Core import facade retaining the established one-parameter type spelling."""
+class ExtensionBase(RuntimeExtensionBase[ConfigT, StateT], ext_id="_facade"):
+  """Use ExtensionBase[Config] or ExtensionBase[Config, State] for typed extensions."""
 
   config = _BoundConfig()
   route_inbounds = staticmethod(peer_inbounds)
+
+  def __init_subclass__(
+    cls,
+    ext_id: str,
+    config_cls: type[ConfigT] | None = None,
+    state_cls: type[StateT] | None = None,
+    **kwargs: typing.Any,
+  ) -> None:
+    config, state = typing.cast(
+      tuple[type[ConfigT], type[StateT]],
+      declared_models(cls, ExtensionBase) or (EmptyConfig, EmptyState),
+    )
+    super().__init_subclass__(
+      ext_id=ext_id, config_cls=config_cls or config, state_cls=state_cls or state, **kwargs
+    )
 
   # Remove this bridge once Core pins a Runtime wheel with route_inbounds.
   if not hasattr(RuntimeExtensionBase, "published_peer_capabilities"):
@@ -205,7 +226,12 @@ class ExtensionBase[ConfigT: pydantic.BaseModel](RuntimeExtensionBase, ext_id="_
 
   @classmethod
   def validate_config(cls, config: dict[str, object]) -> ConfigT:
-    return cls.__configcls__.model_validate(config)
+    return _config_model(cls).model_validate(config)
+
+
+def _config_model(cls: type[ExtensionBase[ConfigT, StateT]]) -> type[ConfigT]:
+  # The Runtime sets this generic class attribute in __init_subclass__.
+  return cls.__configcls__  # pyrefly: ignore[missing-attribute]
 
 
 @dataclass
@@ -644,7 +670,7 @@ class ExtensionHost:
         config,
         peer_id=peer_id,
         patch=patch,
-        active=(running.model.selection, running.extension_class.__configcls__)
+        active=(running.model.selection, _config_model(running.extension_class))
         if running is not None
         else None,
       )

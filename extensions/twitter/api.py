@@ -362,9 +362,9 @@ class OfficialAPI(TwitterAPI):
     *,
     expected_authorization_id: str | None = None,
   ) -> OfficialAPI:
-    from .setup_flow import TwitterExtensionState, TwitterSetupConflict
+    from .setup_flow import TwitterSetupConflict
 
-    state = typing.cast(TwitterExtensionState, await Extension.get_state_async())
+    state = await Extension.get_state_async()
     config = Extension.get_config()
     account = state.connected_account(config)
     if account is None:
@@ -412,7 +412,7 @@ class OfficialAPI(TwitterAPI):
       self.rate_limit_reset.pop(endpoint, None)
       self.request_records.pop(endpoint, None)
 
-    latest = typing.cast(TwitterExtensionState, await Extension.get_state_async())
+    latest = await Extension.get_state_async()
     account = latest.connected_account(Extension.get_config())
     if account is None or account.authorization_id != self.__authorization_id:
       raise TwitterSetupConflict("Twitter authorization changed before provider access")

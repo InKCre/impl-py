@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from inkcre_core.context import can_execute, current_core
+from inkcre_core.configuration import declared_models
 
 import abc
 import jsonschema  # pyrefly: ignore[untyped-import]
@@ -55,23 +56,26 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
   used instead of caching configuration separately.
   """
 
-  __configschema__: dict
-  """Source configuration JSON schema"""
-  __configcls__: type[ConfigTV]
-  __collectconfigcls__: type[pydantic.BaseModel]
-  __backfillconfigcls__: type[pydantic.BaseModel] | None
+  __configschema__: typing.ClassVar[dict[str, typing.Any]]
+  __configcls__: typing.ClassVar[type[pydantic.BaseModel]]
+  __collectconfigcls__: typing.ClassVar[type[pydantic.BaseModel]]
+  __backfillconfigcls__: typing.ClassVar[type[pydantic.BaseModel] | None]
 
   def __init_subclass__(
     cls,
-    config_cls: type[ConfigTV],
+    config_cls: type[ConfigTV] | None = None,
     collect_config_cls: type[pydantic.BaseModel] = EmptySourceCommandConfig,
     backfill_config_cls: type[pydantic.BaseModel] | None = None,
     **kwargs,
   ) -> None:
-    cls.__configcls__ = config_cls  # pyrefly: ignore[no-access]
-    cls.__configschema__ = config_cls.model_json_schema()
-    cls.__collectconfigcls__ = collect_config_cls  # pyrefly: ignore[no-access]
-    cls.__backfillconfigcls__ = backfill_config_cls  # pyrefly: ignore[no-access]
+    models = declared_models(cls, SourceBase)
+    model = config_cls or (models[0] if models else None)
+    if model is None:
+      raise TypeError("Declare SourceBase[Config] or provide config_cls")
+    cls.__configcls__ = model
+    cls.__configschema__ = model.model_json_schema()
+    cls.__collectconfigcls__ = collect_config_cls
+    cls.__backfillconfigcls__ = backfill_config_cls
     SourceManager.add_source_type(cls)
     return super().__init_subclass__(**kwargs)
 
@@ -107,7 +111,7 @@ class SourceBase(abc.ABC, typing.Generic[ConfigTV]):
     """Read and validate current Source configuration in a short scope."""
     async with source_uow() as uow:
       source = await _require_source(uow.sources, self._id)
-      return self.__configcls__.model_validate(source.config)
+      return typing.cast(ConfigTV, self.__configcls__.model_validate(source.config))
 
   def validate_collect_config(self, config: dict) -> pydantic.BaseModel:
     return self.__collectconfigcls__.model_validate(config)
@@ -250,7 +254,7 @@ class SourceManager:
       model = source_class.__collectconfigcls__ if source_class else None
     else:
       schema = catalog.config_schema
-      model = source_class.__configcls__ if source_class else None  # pyrefly: ignore[missing-attribute]
+      model = source_class.__configcls__ if source_class else None
     if schema is None:
       raise UnsupportedSourceCommandError(
         f"Source type {type_!r} does not support {command}"

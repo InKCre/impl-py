@@ -75,11 +75,7 @@ async def submit_query_result(input: AgentQueryResult) -> JSONValue:
   return typing.cast(JSONValue, input.model_dump(mode="json"))
 
 
-class AgentQuerySink(
-  SinkBase[AgentQueryConfig],
-  sink_type=AGENT_QUERY_SINK_TYPE,
-  config_cls=AgentQueryConfig,
-):
+class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE):
   """Answer information needs by composing registered info-base read tools."""
 
   def __init__(self, model: SinkModel) -> None:

@@ -75,7 +75,6 @@ async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
 class Source(
   SourceBase[MailSourceConfig],
   SearchableSource,
-  config_cls=MailSourceConfig,
   collect_config_cls=MailCollectConfig,
   backfill_config_cls=MailBackfillConfig,
 ):

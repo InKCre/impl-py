@@ -4,6 +4,22 @@
 
 按[共享扩展发布纪律](../_shared/20-product-tdd/extension-release-and-installation.md)及[文档发布规则](../_shared/20-product-tdd/extension-documentation-hosting.md)处理可交付制品。
 
+## 声明配置和状态
+
+从 Python Host SDK 0.3.22 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。
+
+```python
+class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
+  ...
+
+class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ext_id="twitter"):
+  ...
+```
+
+省略第二个类型时使用 SDK 的空状态。直接继承未带参数的 `ExtensionBase` 默认使用空配置和空状态。`SourceBase[Config]` 和 `SinkBase[Config]` 同样读取各自的配置模型。采集、回填命令有独立的输入，仍用 `collect_config_cls` 和 `backfill_config_cls` 声明。
+
+先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.22`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
+
 ## 配置写入和版本选择
 
 管理接口的 PUT 替换配置，PATCH 只浅合并提交的键。宿主锁定扩展记录后再合并并校验。运行中使用本机已加载的配置模型，未运行时使用该 Peer 已保存的 Schema（如有）。提交成功后更新本机运行实例的配置，其他 Peer 不会收到配置广播。
