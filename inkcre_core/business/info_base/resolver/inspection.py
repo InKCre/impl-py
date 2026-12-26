@@ -33,6 +33,8 @@ class ByteContentFacts:
 
 def detect_media_type(content: bytes) -> str | None:
   """Return bounded signature detection without inventing an unknown value."""
+  if not content:
+    return None
   try:
     detected = puremagic.from_string(content, mime=True)
   except puremagic.PureError:

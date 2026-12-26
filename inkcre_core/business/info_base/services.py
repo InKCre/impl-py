@@ -2,7 +2,12 @@ from collections.abc import Awaitable, Callable, Coroutine
 from functools import wraps
 import typing
 
-from inkcre_core.schemas.info_base.block import BlockModel, BlockID, BlockMetadata
+from inkcre_core.schemas.info_base.block import (
+  BlockModel,
+  BlockID,
+  BlockMetadata,
+  ResolverType,
+)
 from inkcre_core.schemas.info_base.relation import (
   RelationModel,
   RelationID,
@@ -72,6 +77,7 @@ class BlockService:
 
 class RelationService:
   get_many = classmethod(_graph_method(RelationRepository.get_many, _relations))
+  aggregate = classmethod(_graph_method(RelationRepository.aggregate, _relations))
   get_by_id = classmethod(_graph_method(RelationRepository.get_by_id, _relations))
   missing_targets = classmethod(
     _graph_method(RelationRepository.missing_targets, _relations)
@@ -89,6 +95,7 @@ class RelationService:
     relation: RelationModel,
     *,
     refresh: bool = False,
+    excluded_resolvers: tuple[ResolverType, ...] = (),
   ) -> str | None:
     """Project one directed dynamic property through Block-local endpoint labels."""
     if not relation.content.strip():
@@ -103,6 +110,9 @@ class RelationService:
     from_block = endpoints.get(relation.from_block_id)
     to_block = endpoints.get(relation.to_block_id)
     if from_block is None or to_block is None:
+      return None
+
+    if from_block.resolver in excluded_resolvers or to_block.resolver in excluded_resolvers:
       return None
 
     from inkcre_core.business.info_base.resolver import ResolverManager

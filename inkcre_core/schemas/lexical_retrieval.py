@@ -169,6 +169,9 @@ class LexicalTargets(pydantic.BaseModel):
   groups: tuple[LexicalTarget, ...]
 
 
+DEFERRED_HTTP_REASONS = ("http_403", "http_404", "http_410")
+
+
 class LexicalMaintenanceDiagnostic(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -190,5 +193,16 @@ class LexicalMaintenanceReport(pydantic.BaseModel):
 
 
 class LexicalProjectionCoverage(pydantic.BaseModel):
-  missing: bool
-  stale: bool
+  total: int
+  missing_count: int
+  stale_count: int
+
+  @pydantic.computed_field
+  @property
+  def missing(self) -> bool:
+    return self.missing_count > 0
+
+  @pydantic.computed_field
+  @property
+  def stale(self) -> bool:
+    return self.stale_count > 0

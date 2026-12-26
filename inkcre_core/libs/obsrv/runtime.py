@@ -40,6 +40,12 @@ _METADATA = frozenset(
     "inkcre.caldav.if_match",
     "inkcre.caldav.put.changed_fields",
     "inkcre.caldav.put.etag_returned",
+    "inkcre.caldav.conflict.request_version",
+    "inkcre.caldav.conflict.schedule_fields",
+    "inkcre.caldav.conflict.description_change",
+    "inkcre.caldav.conflict.current_completed_at",
+    "inkcre.caldav.conflict.snapshot",
+    "inkcre.caldav.conflict.jwe",
     "inkcre.caldav.conflict.condition",
     "inkcre.caldav.conflict.current_version",
     "inkcre.caldav.conflict.current_completed",
@@ -51,6 +57,21 @@ _METADATA = frozenset(
     "inkcre.thread.id",
     "inkcre.agent.id",
     "inkcre.tool.id",
+    "inkcre.sink.id",
+    "inkcre.request.id",
+    "inkcre.mcp.batch_size",
+    "inkcre.mcp.result_count",
+    "inkcre.mcp.error_count",
+    "inkcre.mcp.stage",
+    "inkcre.mcp.error_code",
+    "inkcre.mcp.failures",
+    "inkcre.mcp.source_count",
+    "inkcre.mcp.source_hit_count",
+    "inkcre.mcp.partial_count",
+    "inkcre.mcp.label_count",
+    "inkcre.mcp.total",
+    "inkcre.mcp.missing_count",
+    "inkcre.mcp.stale_count",
     "inkcre.tool_call.id",
     "inkcre.resolver.id",
     "inkcre.block.id",
@@ -116,6 +137,7 @@ class ObservationRuntime:
     self.peer_id = peer_id
     self.error = error
     self.allow_external_content = allow_external_content
+    self.caldav_conflict_privacy = True
     self.queue: Queue[ObservationRecord] = Queue(maxsize=1024)
     self._lock = Lock()
     self.dropped = 0
@@ -153,7 +175,14 @@ class ObservationRuntime:
       return False
     attributes.setdefault("inkcre.peer.id", self.peer_id)
     if self.selected == "loki" and not self.allow_external_content:
-      attributes = {key: value for key, value in attributes.items() if key in _METADATA}
+      allowed = _METADATA
+      if (
+        not self.caldav_conflict_privacy
+        and record.kind == "event"
+        and record.event_name == "caldav.conflict"
+      ):
+        allowed = allowed | {"inkcre.caldav.conflict.plaintext"}
+      attributes = {key: value for key, value in attributes.items() if key in allowed}
       record = record.model_copy(
         update={
           "body": record.event_name
@@ -249,8 +278,9 @@ def record_event(
     "failed",
     "timed_out",
   }
-  severity = 17 if failure else 9
-  severity_text = "ERROR" if failure else "INFO"
+  severity, severity_text = (17, "ERROR") if failure else (9, "INFO")
+  if attributes.get("outcome") == "partial":
+    severity, severity_text = 13, "WARN"
   try:
     runtime.emit(
       ObservationRecord(

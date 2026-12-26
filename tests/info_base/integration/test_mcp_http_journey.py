@@ -141,6 +141,29 @@ def journey_database():
 def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
   journey_database, monkeypatch, caplog
 ):
+  from app.middleware import LoggingMiddleware
+  from inkcre_core.libs.obsrv.log_record import TRACE_ID
+  from inkcre_core.libs.obsrv.runtime import _METADATA
+
+  events = []
+  http_events = {}
+  resources = []
+  discoveries = []
+  trace_ids = []
+
+  def record(name, attributes, **options):
+    if name == "mcp.tool":
+      events.append(dict(attributes))
+      trace_ids.append(TRACE_ID.get())
+    elif name == "mcp.discovery":
+      discoveries.append(dict(attributes))
+    elif name == "mcp.resource":
+      resources.append(dict(attributes))
+    elif name == "http.server":
+      http_events[TRACE_ID.get()] = dict(attributes)
+
+  monkeypatch.setattr("app.middleware.is_enabled", lambda: True)
+  monkeypatch.setattr("inkcre_core.libs.obsrv.telemetry.record_event", record)
   owner, translation = journey_database
   monkeypatch.setattr(SinkManager, "_running", {})
   monkeypatch.setattr(SinkManager, "_locks", {})
@@ -245,6 +268,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           await SinkManager.shutdown()
 
     app = fastapi.FastAPI(lifespan=lifespan)
+    app.add_middleware(LoggingMiddleware)
     app.add_middleware(CoreMiddleware, core=core)
     app.include_router(retrieval.ROUTER)
     server = ReadyServer(uvicorn.Config(app, log_level="error", lifespan="on"))
@@ -464,7 +488,14 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert annotations is not None and annotations.read_only_hint is True
               assert annotations.open_world_hint is True
               assert annotations.destructive_hint is False
+            assert discoveries[-1]["inkcre.mcp.result_count"] == len(tools)
+            rejected = await client.call_tool("read_blocks", {"blocks": "sensitive-string"})
+            assert rejected.is_error
+            assert events[-1]["reason"] == "invalid_blocks"
+            assert "sensitive-string" not in str(events[-1])
             skill = await client.read_resource(SKILL_URI)
+            assert resources[-1]["outcome"] == "success"
+            assert SKILL_URI not in str(resources)
             (resource,) = skill.contents
             content = resource.model_dump()["text"]
             assert all(
@@ -551,7 +582,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert "results" in await call("system_resources", collection=collection)
             status = await call("lexical_index_status")
             assert status["has_missing_or_stale_projection"] is True
-            assert status["coverage"] == {"missing": True, "stale": False}
+            assert status["coverage"]["missing"] and not status["coverage"]["stale"]
+            assert 0 < status["coverage"]["missing_count"] < status["coverage"]["total"]
             assert status["maintain"]["job_type_installed"] is True
             assert status["maintain"]["latest"] is None
 
@@ -606,6 +638,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               include_info_base=False,
             )
             assert remote["results"] == []
+            assert events[-1]["outcome"] == "success"
+            assert events[-1]["inkcre.mcp.source_hit_count"] == 1
             assert "lexical_index_coverage" not in remote
             assert remote["source_results"] == [native["result"]]
             failed_sources = await call(
@@ -618,6 +652,10 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               ],
               include_info_base=False,
             )
+            assert events[-1]["outcome"] == "error"
+            assert events[-1]["inkcre.mcp.stage"] == "source"
+            assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
+            assert events[-1]["inkcre.mcp.error_count"] == 2
             assert [row["error"]["code"] for row in failed_sources["source_results"]] == [
               "unavailable",
               "unavailable",
@@ -629,6 +667,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               source_scopes=[scope, {"block": -1}],
             )
             assert combined["results"]
+            assert events[-1]["outcome"] == "partial"
+            assert events[-1]["inkcre.mcp.source_count"] == 2
+            assert events[-1]["inkcre.mcp.error_code"] == "not_found"
             assert combined["source_results"][0] == native["result"]
             assert combined["source_results"][1]["error"]["code"] == "not_found"
             local = await call("query", query=NEEDLE, features=["lexical"])
@@ -645,10 +686,30 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             missing = await call(
               "query", query=UNINDEXED_NEEDLE, features=["lexical"], filters=and_filter
             )
+            event = events[-1]
+            assert event.keys() <= _METADATA
+            assert event["inkcre.tool.id"] == "query"
+            assert trace_ids[-1] is not None
+            query_trace = trace_ids[-1]
+            assert event["inkcre.request.id"] == query_trace
+            query_duration = event["duration_ms"]
+            assert event["inkcre.sink.id"] == sink_id
+            assert event["inkcre.retrieval.method"] == "lexical"
+            assert event["inkcre.mcp.total"] == 3
+            assert event["inkcre.mcp.missing_count"] == 1
+            assert event["inkcre.mcp.stale_count"] == event["inkcre.mcp.result_count"] == 0
+            assert event["duration_ms"] >= 0 and event["outcome"] == "success"
+            assert UNINDEXED_NEEDLE not in str(event) and pat not in str(event)
             assert missing == {
               "results": [],
               "errors": [],
-              "lexical_index_coverage": {"missing": True, "stale": False},
+              "lexical_index_coverage": {
+                "missing": True,
+                "stale": False,
+                "total": 3,
+                "missing_count": 1,
+                "stale_count": 0,
+              },
             }
             covered = await call(
               "query",
@@ -657,7 +718,39 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               filters={"resolver": {"eq": "test.distractor.v1"}},
             )
             assert covered["results"] == []
-            assert covered["lexical_index_coverage"] == {"missing": False, "stale": False}
+            assert covered["lexical_index_coverage"] == {
+              "missing": False,
+              "stale": False,
+              "total": 6,
+              "missing_count": 0,
+              "stale_count": 0,
+            }
+            labels = await call("query", filters=and_filter, labels_only=True, limit=2)
+            tail = await call(
+              "query",
+              filters=and_filter,
+              labels_only=True,
+              limit=2,
+              cursor=labels["next_cursor"],
+            )
+            assert events[-1]["inkcre.retrieval.method"] == "labels"
+            assert tail["next_cursor"] is None
+            page_rows = labels["results"] + tail["results"]
+            assert [row["id"] for row in page_rows] == sorted(expected_condition_ids)
+            assert all(set(row) == {"id", "label"} for row in page_rows)
+            assert {row["id"] for row in page_rows if row["label"]} == target_ids
+            batch = await call(
+              "invoke_resolver_methods",
+              calls=[{"block": mapping[-9], "method": "get_label"} for _ in range(38)],
+            )
+            assert len(batch["results"]) == 38
+            event = events[-1]
+            assert event.keys() <= _METADATA
+            assert event["inkcre.tool.id"] == "invoke_resolver_methods"
+            assert event["inkcre.mcp.batch_size"] == event["inkcre.mcp.label_count"] == 38
+            assert event["inkcre.mcp.result_count"] == 38
+            assert event["inkcre.mcp.error_count"] == 0
+            assert batch["results"][0]["result"] not in str(event)
             assert (await call("lexical_index_status"))["maintain"]["latest"] is None
             provider_calls = len(calls)
             for filters, expected_ids in (
@@ -791,6 +884,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               },
               {"query": NEEDLE, "features": ["lexical"], "include_info_base": "false"},
               {"query": "   ", "filters": and_filter},
+              {"query": NEEDLE, "features": ["lexical"], "labels_only": True},
+              {"filters": and_filter, "cursor": labels["next_cursor"]},
               {"filters": and_filter, "cursor": None},
               {"filters": {"storage": {"eq": True}}},
               {"filters": {"storage": {"eq": "-1"}}},
@@ -802,6 +897,14 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               response = await client.call_tool("query", arguments)
               assert response.is_error and response.structured_content is not None
               assert response.structured_content["error"]["code"] == "invalid_arguments"
+              assert events[-1]["outcome"] == "error"
+              assert events[-1]["inkcre.mcp.stage"] == "validation"
+              assert events[-1]["inkcre.mcp.error_code"] == "invalid_arguments"
+              assert NEEDLE not in str(events[-1])
+              if arguments == {"query": NEEDLE}:
+                assert events[-1]["reason"] == "missing_features"
+              if "modes" in arguments:
+                assert events[-1]["reason"] == "invalid_modes"
 
             async def broken_metadata(*_args, **_kwargs):
               raise ValueError("database failure details")
@@ -813,6 +916,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               response = await client.call_tool("query", {"filters": and_filter})
             assert response.is_error
             assert response.structured_content is None
+            assert events[-1]["inkcre.mcp.error_code"] == "unexpected"
+            assert "database failure details" not in str(events[-1])
             assert response.content[0].model_dump()["text"] == "Error executing tool query"
             for collection in ("sources", "blocks"):
               assert (
@@ -877,6 +982,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               "submit_lexical_maintenance", {"operation": "rebuild"}
             )
             assert unavailable.is_error
+            assert events[-1]["reason"] == "missing_job_type"
             assert unavailable.structured_content["error"]["code"] == "unavailable"
             await JobManager.sync_job_types()
 
@@ -991,6 +1097,17 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         shutdown_start = len(caplog.records)
         server.should_exit = True
         await asyncio.wait_for(server_task, timeout=10)
+        request = http_events[query_trace]
+        assert request["inkcre.request.id"] == query_trace
+        assert len({event["inkcre.request.id"] for event in events}) == len(events)
+        assert all(event.keys() <= _METADATA for event in events)
+        assert all(
+          event["inkcre.request.id"] in http_events
+          for event in events + resources + discoveries
+        )
+        assert request["http.route"] == "/sinks/{sink_id}/mcp"
+        assert request["http.response.status_code"] == 200
+        assert request["duration_ms"] >= query_duration
         async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
           with pytest.raises(httpx.ConnectError):
             await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})

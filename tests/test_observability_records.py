@@ -152,6 +152,12 @@ def test_metadata_and_instance_lifetimes_do_not_need_otlp(async_runner, monkeypa
     "inkcre.caldav.delivered_versions": ["path-hash:version"],
     "inkcre.caldav.put.changed_fields": ["alarm"],
     "inkcre.caldav.put.etag_returned": False,
+    "inkcre.caldav.conflict.request_version": "f" * 64,
+    "inkcre.caldav.conflict.schedule_fields": ["due"],
+    "inkcre.caldav.conflict.description_change": "edited",
+    "inkcre.caldav.conflict.current_completed_at": "2026-10-21T01:00:00+00:00",
+    "inkcre.caldav.conflict.snapshot": "encrypted",
+    "inkcre.caldav.conflict.jwe": ["a" * 1024, "b"],
     "inkcre.caldav.conflict.condition": "version",
     "inkcre.caldav.conflict.current_version": "a" * 64,
     "inkcre.caldav.conflict.current_completed": False,
@@ -602,3 +608,34 @@ def test_caller_cancellation_during_observation_drain_propagates(async_runner, m
   async_runner.run(scenario())
   backend.aclose.assert_awaited_once()
   dispose.assert_awaited_once()
+
+
+@pytest.mark.parametrize("privacy", [True, False])
+def test_caldav_conflict_content_exception_is_scoped_to_the_selected_event(
+  async_runner, privacy
+):
+  from inkcre_core.libs.obsrv.setting import ObsrvSetting
+
+  async def scenario():
+    backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
+    runtime = ObservationRuntime(backend, selected="loki", peer_id="peer")
+    assert runtime.caldav_conflict_privacy and ObsrvSetting().caldav_conflict_privacy
+    runtime.caldav_conflict_privacy = privacy
+    runtime.start()
+    field = "inkcre.caldav.conflict.plaintext"
+    for event in ("caldav.conflict", "caldav.exchange"):
+      assert runtime.emit(
+        ObservationRecord(
+          kind="event",
+          event_name=event,
+          body="private",
+          attributes={field: ["pair"], "other": "private"},
+        )
+      )
+    await runtime.aclose()
+    conflict, exchange = backend.write.call_args.args[0]
+    assert (field in conflict.attributes) is not privacy
+    assert field not in exchange.attributes
+    assert "private" not in repr([conflict, exchange])
+
+  async_runner.run(scenario())

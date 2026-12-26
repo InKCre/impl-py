@@ -3,13 +3,18 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from app.routes import agent, block, cron, relation
+from app.business.extension import EXTENSION_HOST
+from app.runtime import RuntimePhase, RuntimeStatus
 from inkcre_core.auth import create_peer_jwt
+from inkcre_core.business.peer import PeerManager
+from inkcre_core.schemas.extension import ExtensionPeerStatus
 
 from run import api_app, settings
 
@@ -66,6 +71,116 @@ with (
     timeout=30,
   )
   assert not list(tmp_path.iterdir())
+
+
+def test_unavailable_runtime_tells_clients_when_to_retry(monkeypatch) -> None:
+  client = TestClient(api_app)
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=False))
+  starting = client.get("/extensions")
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  monkeypatch.setattr("run._PEER_EXECUTION_OPEN", False)
+  paused = client.get("/peers/self")
+
+  for response in (starting, paused):
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "3"
+  assert starting.json() == {"detail": "Peer runtime is not ready"}
+
+
+def test_startup_exposes_read_only_extension_status_after_database_is_ready(monkeypatch):
+  from unittest.mock import AsyncMock
+
+  peer_id = UUID(int=1)
+  runtime = RuntimeStatus(RuntimePhase.STARTING, step="extension_environment")
+  status = AsyncMock(
+    return_value=ExtensionPeerStatus(
+      peer_id=peer_id, supported_distributions=("python",), extensions=()
+    )
+  )
+  manage = AsyncMock()
+  monkeypatch.setattr("run.RUNTIME_STATUS", runtime)
+  monkeypatch.setattr(PeerManager, "get_current_peer_ref", lambda: peer_id)
+  monkeypatch.setattr(EXTENSION_HOST, "status", status)
+  monkeypatch.setattr(EXTENSION_HOST, "manage_local", manage)
+  database = SimpleNamespace(ready=False)
+  monkeypatch.setattr(api_app.state, "database_readiness", database, raising=False)
+  client = TestClient(api_app)
+  path = "/extension-management/v2"
+  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+
+  waiting = client.post(path, json={"action": "status"}, headers=headers)
+  assert waiting.status_code == 503
+  assert "extensions" not in waiting.json()
+  status.assert_not_awaited()
+
+  database.ready = True
+  assert client.post(path, json={"action": "status"}).status_code == 401
+  restoring = client.post(path, json={"action": "status"}, headers=headers)
+  assert restoring.status_code == 503
+  assert restoring.headers["Retry-After"] == "3"
+  assert restoring.json()["runtime"]["step"] == "extension_environment"
+  assert restoring.json()["runtime"]["extensions_completed"] == 0
+  runtime.step = "extensions"
+  runtime.complete_extension()
+  api_app.state.database_readiness = SimpleNamespace(ready=True, as_dict=lambda: {})
+  health = client.get("/readyz")
+  assert health.status_code == 503
+  assert health.json()["runtime"]["extensions_completed"] == 1
+  assert restoring.json()["extensions"] == []
+  status.assert_awaited_once_with(peer_id, None, startup=True)
+
+  action = {"action": "enable", "extension": "inkcre/accounting"}
+  assert client.post(path, json=action, headers=headers).status_code == 503
+  manage.assert_not_awaited()
+
+
+def test_extension_status_routes_to_the_requested_peer_and_preserves_retry_after(
+  monkeypatch,
+):
+  target = UUID(int=2)
+  requests = []
+
+  async def delegate(capability, payload, *, route_to_peer):
+    requests.append((capability, payload, route_to_peer))
+    if len(requests) == 1:
+      return {
+        "status": 503,
+        "headers": {"retry-after": ["3"]},
+        "body": {"detail": "Peer runtime is not ready"},
+      }
+    return {
+      "status": 200,
+      "body": {
+        "peer_id": str(target),
+        "supported_distributions": ["python"],
+        "extensions": [],
+      },
+    }
+
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  monkeypatch.setattr(PeerManager, "delegate", delegate)
+  client = TestClient(api_app)
+  url = f"/extensions/inkcre/accounting/status?route_to_peer={target}"
+  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+
+  reloading = client.get(url, headers=headers)
+  assert reloading.status_code == 503
+  assert reloading.headers["Retry-After"] == "3"
+  assert reloading.json() == {"detail": "Peer runtime is not ready"}
+  ready = client.get(url, headers=headers)
+  assert ready.status_code == 200
+  assert ready.json()["peer_id"] == str(target)
+  assert (
+    requests
+    == [
+      (
+        "core.extension.management.v2",
+        {"body": {"action": "status", "extension": "inkcre/accounting"}},
+        target,
+      )
+    ]
+    * 2
+  )
 
 
 def test_peer_routes_require_authentication_before_validation_or_dispatch(

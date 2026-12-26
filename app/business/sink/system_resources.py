@@ -25,6 +25,7 @@ from inkcre_core.business.source.job import (
 )
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.lexical_retrieval import DEFERRED_HTTP_REASONS
 from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.schemas.source import SourceModel
 
@@ -111,7 +112,12 @@ def _diagnostics(entries: object, *, lexical: bool) -> list[dict]:
     if not isinstance(entry, dict):
       continue
     if lexical and entry.get("outcome") in ("unavailable", "failed"):
-      known = ("unknown_resolver", "unsupported_lexical_text", "empty_label")
+      known = (
+        "unknown_resolver",
+        "unsupported_lexical_text",
+        "empty_label",
+        *DEFERRED_HTTP_REASONS,
+      )
       reason = entry.get("reason")
       result.append(
         {

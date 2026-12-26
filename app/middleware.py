@@ -1,7 +1,7 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 import time
-import uuid
+import re
 
 from fastapi import HTTPException, Request
 import jwt
@@ -12,9 +12,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from inkcre_core.auth import decode_peer_jwt, create_peer_jwt as sign_peer_jwt
 from app.settings import settings
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
-from inkcre_core.libs.obsrv.log_record import TRACE_ID
+from inkcre_core.libs.obsrv.runtime import current_observability
 from inkcre_core.libs.obsrv.propagation import extract_context
-from inkcre_core.libs.obsrv.telemetry import Operation, is_enabled, operation, record_safely
+from inkcre_core.libs.obsrv.telemetry import (
+  Operation,
+  http_request_scope,
+  is_enabled,
+  operation,
+  record_safely,
+)
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 
@@ -71,8 +77,8 @@ _DAV_METHODS = {"PROPFIND", "REPORT", "PROPPATCH", "MKCALENDAR", "MKCOL", "MOVE"
 
 
 @contextmanager
-def _http_operation(scope: Scope) -> Generator[Operation]:
-  if not is_enabled():
+def _http_operation(scope: Scope, attributes: dict[str, str | int]) -> Generator[Operation]:
+  if not is_enabled() and current_observability() is None:
     yield Operation()
     return
   carrier = {
@@ -99,17 +105,19 @@ def _http_operation(scope: Scope) -> Generator[Operation]:
     "readyz",
     "relations",
     "semantic-retrieval",
+    "sinks",
     "sources",
     "telemetry",
     "telegram",
     "twitter",
   }:
     group = "other"
+  attributes["http.request.method"] = method
   with (
     database_traffic_scope("http", f"{group}.{database_method}"),
     operation(
       "http.server",
-      attributes={"http.request.method": method},
+      attributes=attributes,
       context=extract_context(carrier),
       kind=SpanKind.SERVER,
     ) as observation,
@@ -128,9 +136,11 @@ class LoggingMiddleware:
     if scope["type"] != "http":
       return await self.app(scope, receive, send)
 
-    trace_id = f"fastapi.request.${uuid.uuid4()}"
-    scope.setdefault("state", {})["trace_id"] = trace_id
-    token = TRACE_ID.set(trace_id)
+    attributes: dict[str, str | int] = {}
+    # Mounted MCP paths include a deployment-specific sink ID.
+    is_mcp = re.fullmatch(r"/sinks/[0-9]+/mcp/?", scope["path"]) is not None
+    if is_mcp:
+      attributes["http.route"] = "/sinks/{sink_id}/mcp"
     method, path = scope["method"], scope["path"]
     started = time.monotonic()
     status: int = 0
@@ -140,43 +150,50 @@ class LoggingMiddleware:
       if message["type"] == "http.response.start":
         status = message["status"]
         MutableHeaders(scope=message)["X-trace-ID"] = trace_id
-        observation.set_attribute("http.response.status_code", status)
-        if status >= 500:
+        attributes["http.response.status_code"] = status
+        if is_mcp and status >= 400:
+          attributes["inkcre.mcp.stage"] = (
+            "authentication" if status in (401, 403) else "transport"
+          )
+          observation.outcome = "error"
+        elif status >= 500:
           observation.outcome = "error"
         route = getattr(scope.get("route"), "path", None)
-        if isinstance(route, str):
+        if not is_mcp and isinstance(route, str):
           observation.set_attribute("http.route", route)
       await send(message)
 
-    try:
-      self.logger.debug(
-        "Request started: %s %s", method, path, extra={"method": method, "path": path}
-      )
-      with _http_operation(scope) as observation:
+    with (
+      http_request_scope() as trace_id,
+      _http_operation(scope, attributes) as observation,
+    ):
+      scope.setdefault("state", {})["trace_id"] = trace_id
+      try:
+        self.logger.debug(
+          "Request started: %s %s", method, path, extra={"method": method, "path": path}
+        )
         await self.app(scope, receive, traced_send)
-    except Exception as error:
-      message = record_safely(str, error)
-      self.logger.error(
-        "Request failed: %s %s - %s",
-        method,
-        path,
-        message,
-        extra={
-          "error.type": type(error).__name__,
-          "error.message": message,
-          "duration_ms": int((time.monotonic() - started) * 1000),
-        },
-      )
-      raise
-    else:
-      self.logger.debug(
-        "Request completed: %s %s",
-        method,
-        path,
-        extra={
-          "status_code": status,
-          "duration_ms": int((time.monotonic() - started) * 1000),
-        },
-      )
-    finally:
-      TRACE_ID.reset(token)
+      except Exception as error:
+        message = record_safely(str, error)
+        self.logger.error(
+          "Request failed: %s %s - %s",
+          method,
+          path,
+          message,
+          extra={
+            "error.type": type(error).__name__,
+            "error.message": message,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+          },
+        )
+        raise
+      else:
+        self.logger.debug(
+          "Request completed: %s %s",
+          method,
+          path,
+          extra={
+            "status_code": status,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+          },
+        )

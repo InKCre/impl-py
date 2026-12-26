@@ -88,11 +88,14 @@ class Invocation:
     def local_file(self) -> Path:
         return connection.file_path(self.connections_file)
 
+    def selected_connection(self) -> connection.Connection:
+        _, selected = connection.select(connection.load(self.local_file), self.connection_name)
+        return selected
+
     @property
     def client(self) -> CoreRESTClient:
         if self._client is None:
-            _, selected = connection.select(connection.load(self.local_file), self.connection_name)
-            self._client = CoreRESTClient(selected)
+            self._client = CoreRESTClient(self.selected_connection())
         return self._client
 
     def close(self) -> None:
@@ -106,11 +109,12 @@ class Invocation:
         *,
         params: dict | None = None,
         body: Any = None,
+        timeout: float | None = None,
         strip: tuple[str, ...] = (),
         selectors: dict[str, str] | None = None,
     ) -> Any:
         try:
-            return self.client.request(method, path, params=params, body=body)
+            return self.client.request(method, path, params=params, body=body, timeout=timeout)
         except CommandError as error:
             if error.status == 422 and isinstance(error.detail, list):
                 detail = []

@@ -4,10 +4,13 @@ import argparse
 import asyncio
 import contextlib
 from functools import partial
+import json
 import os
+from pathlib import Path
 import signal
 import socket
 import sys
+import tempfile
 import time
 
 import fastapi
@@ -33,9 +36,10 @@ SKIP_EXTENSION_START: bool = os.getenv("SKIP_EXTENSION_START", "").lower() in (
 
 from fastapi.middleware.cors import CORSMiddleware
 from app.core import CORE, CoreMiddleware
+from app.routes.file import ROUTER as file_router
 from app.routes.block import ROUTER as block_router
 from app.routes.relation import ROUTER as relation_router
-from app.routes.extension import ROUTER as extension_router
+from app.routes.extension import MANAGEMENT_PATH, ROUTER as extension_router
 from app.routes.source import ROUTER as source_router
 from app.routes.job import ROUTER as job_router
 from app.routes.cron import ROUTER as cron_router
@@ -50,6 +54,7 @@ from app.routes.deployment_config import ROUTER as deployment_config_router
 from app.routes.info_base import ROUTER as info_base_router
 from app.routes.organization import ROUTER as organization_router
 from app.routes.sink import ROUTER as sink_router
+from app.routes.download import ROUTER as download_router
 from app.routes.telemetry import ROUTER as telemetry_router
 from app.routes.observability import ROUTER as observability_router
 from inkcre_core.business.source import SourceManager
@@ -68,7 +73,7 @@ from inkcre_core.business.organization import jobs as organization_jobs  # noqa:
 from app.middleware import LoggingMiddleware, require_peer_jwt
 from app.observability import initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
-from app.health import check_database_readiness
+from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import (
   ENVIRONMENT_UNCHANGED,
   RUNTIME_STATUS,
@@ -87,6 +92,7 @@ _REQUESTS_DRAINED.set()
 _PEER_EXECUTION_OPEN = True
 _ACTIVE_PEER_REQUESTS = 0
 _HEALTH_PATHS = {"/heartbeat", "/livez", "/readyz"}
+_RETRY_HEADERS = {"Retry-After": "3"}
 
 
 async def pause_peer_execution() -> None:
@@ -145,7 +151,9 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
   if not SKIP_EXTENSION_START:
     with bootstrap_step("extensions"):
-      await EXTENSION_HOST.start_enabled(app)
+      await EXTENSION_HOST.start_enabled(
+        app, on_extension_completed=RUNTIME_STATUS.complete_extension
+      )
   with bootstrap_step("source_types"):
     await SourceManager.sync_source_types_async()
 
@@ -189,25 +197,33 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
 async def prepare_extension_environment() -> bool:
   """Apply exact pins in a process isolated from the serving interpreter."""
-  process = await asyncio.create_subprocess_exec(
-    sys.executable,
-    "-m",
-    "scripts.container",
-    "_provision_extensions",
-    start_new_session=True,
-  )
-  try:
-    code = await process.wait()
-  except asyncio.CancelledError:
-    with contextlib.suppress(ProcessLookupError):
-      os.killpg(process.pid, signal.SIGTERM)
-    await process.wait()
-    raise
-  if code == ENVIRONMENT_UNCHANGED:
-    return False
-  if code != 0:
-    raise RuntimeError(f"Extension environment preparation exited with status {code}")
-  return True
+  with tempfile.TemporaryDirectory(prefix="inkcre-extension-failures-") as directory:
+    report = Path(directory) / "failures.json"
+    process = await asyncio.create_subprocess_exec(
+      sys.executable,
+      "-m",
+      "scripts.container",
+      "_provision_extensions",
+      str(report),
+      start_new_session=True,
+    )
+    RUNTIME_STATUS.provisioning_progress_path = report.with_suffix(".progress")
+    try:
+      code = await process.wait()
+    except asyncio.CancelledError:
+      with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+      await process.wait()
+      raise
+    finally:
+      RUNTIME_STATUS.provisioning_progress_path = None
+    if code not in (0, ENVIRONMENT_UNCHANGED):
+      raise RuntimeError(f"Extension environment preparation exited with status {code}")
+    failures = json.loads(report.read_text(encoding="utf-8"))
+    EXTENSION_HOST.startup_install_failures = {
+      name: (version, reason) for name, (version, reason) in failures.items()
+    }
+  return code == 0
 
 
 async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
@@ -222,6 +238,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
     RUNTIME_STATUS.set(RuntimePhase.WAITING_FOR_DATABASE, database.reason)
     await asyncio.sleep(retry_seconds)
 
+  RUNTIME_STATUS.extensions_completed = 0
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   try:
     if getattr(app.state, "prepare_extensions", False):
@@ -255,6 +272,8 @@ async def lifespan(app: fastapi.FastAPI):
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
   app.state.database_readiness = None
+  app.state.database_readiness_probe = ReadinessProbe()
+  app.state.database_probe = None
   bootstrap_task = asyncio.create_task(bootstrap_when_database_is_ready(app))
 
   try:
@@ -264,6 +283,7 @@ async def lifespan(app: fastapi.FastAPI):
       logger.info("Application shutdown")
       runtime_was_ready = RUNTIME_STATUS.ready
       RUNTIME_STATUS.set(RuntimePhase.STOPPING, "application_shutdown")
+      app.state.database_readiness_probe.close()
       bootstrap_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await bootstrap_task
@@ -300,6 +320,16 @@ class PeerExecutionGate:
     if scope["type"] != "http" or scope["path"] in _HEALTH_PATHS:
       return await self.app(scope, receive, send)
     if not RUNTIME_STATUS.ready:
+      database = getattr(scope["app"].state, "database_readiness", None)
+      if (
+        scope["path"] == MANAGEMENT_PATH
+        and scope["method"] == "POST"
+        and database is not None
+        and database.ready
+        and RUNTIME_STATUS.phase in {RuntimePhase.STARTING, RuntimePhase.FAILED}
+      ):
+        scope.setdefault("state", {})["extension_startup"] = RUNTIME_STATUS.as_dict()
+        return await self.app(scope, receive, send)
       detail = "Peer runtime is not ready"
     elif scope["path"].startswith(("/extension-management/", "/extensions/")):
       return await self.app(scope, receive, send)
@@ -315,7 +345,9 @@ class PeerExecutionGate:
         _ACTIVE_PEER_REQUESTS -= 1
         if not _ACTIVE_PEER_REQUESTS:
           _REQUESTS_DRAINED.set()
-    await JSONResponse(status_code=503, content={"detail": detail})(scope, receive, send)
+    await JSONResponse(status_code=503, content={"detail": detail}, headers=_RETRY_HEADERS)(
+      scope, receive, send
+    )
 
 
 api_app.add_middleware(PeerExecutionGate)
@@ -357,19 +389,38 @@ def liveness() -> dict[str, str]:
 api_app.get("/heartbeat", include_in_schema=False)(liveness)
 
 
+async def _probe_database_readiness(app: fastapi.FastAPI, timeout: float):
+  checker = app.state.database_readiness_probe
+  try:
+    return await asyncio.wait_for(asyncio.to_thread(checker.check, timeout), timeout)
+  except TimeoutError:
+    checker.close()
+    app.state.database_readiness_probe = ReadinessProbe()
+    return None
+
+
 @api_app.get("/readyz")
 async def readiness(request: fastapi.Request) -> JSONResponse:
   """Report database and runtime compatibility without mutating either."""
   database = request.app.state.database_readiness
+  database_status = {"status": "pending"}
   if RUNTIME_STATUS.ready:
-    database = await asyncio.to_thread(check_database_readiness)
+    timeout = settings.readyz_timeout_seconds
+    probe = getattr(request.app.state, "database_probe", None)
+    if probe is None or probe.done():
+      probe = asyncio.create_task(_probe_database_readiness(request.app, timeout))
+      request.app.state.database_probe = probe
+    # A disconnected HTTP client does not cancel the shared probe or its deadline.
+    database = await asyncio.shield(probe)
+    if database is None:
+      database_status = {"status": "error", "reason": "probe_timeout"}
   runtime = RUNTIME_STATUS.as_dict()
   ready = database is not None and database.ready and RUNTIME_STATUS.ready
   return JSONResponse(
     status_code=200 if ready else 503,
     content={
       "status": "ready" if ready else "not_ready",
-      "database": database.as_dict() if database is not None else {"status": "pending"},
+      "database": database.as_dict() if database is not None else database_status,
       "runtime": runtime,
     },
   )
@@ -380,6 +431,7 @@ core_router = fastapi.APIRouter(
 )
 
 core_router.include_router(block_router)
+core_router.include_router(file_router)
 core_router.include_router(relation_router)
 core_router.include_router(extension_router)
 core_router.include_router(source_router)
@@ -399,6 +451,7 @@ core_router.include_router(sink_router)
 core_router.include_router(telemetry_router)
 core_router.include_router(observability_router)
 api_app.include_router(core_router)
+api_app.include_router(download_router)
 
 
 async def serve(host: str, port: int, listener: socket.socket | None = None) -> None:
@@ -417,7 +470,14 @@ async def serve(host: str, port: int, listener: socket.socket | None = None) -> 
       await server.serve(sockets=[server_socket])
 
 
+_STARTUP_INSTALL_FAILURES = "_INKCRE_STARTUP_INSTALL_FAILURES"
+
+
 def main() -> None:
+  failures = json.loads(os.environ.pop(_STARTUP_INSTALL_FAILURES, "{}"))
+  EXTENSION_HOST.startup_install_failures = {
+    name: (version, reason) for name, (version, reason) in failures.items()
+  }
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--host", default=settings.host)
   parser.add_argument("--port", type=int, default=settings.port)
@@ -436,6 +496,10 @@ def main() -> None:
       argv = [argument for argument in sys.argv if argument != "--prepare-extensions"]
       if listener is not None:
         listener.set_inheritable(True)
+      if EXTENSION_HOST.startup_install_failures:
+        os.environ[_STARTUP_INSTALL_FAILURES] = json.dumps(
+          EXTENSION_HOST.startup_install_failures
+        )
       os.execv(sys.executable, [sys.executable, *argv])
 
 

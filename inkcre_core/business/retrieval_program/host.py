@@ -501,11 +501,41 @@ class RetrievalHost:
       raise ValueError("Invalid verdicts from the decision model")
     return verdicts
 
+  async def _vector_exclusions(self, refs: list[str] | tuple[str, ...]) -> set[str]:
+    excluded = ResolverManager.vector_excluded_resolvers()
+    if not excluded:
+      return set()
+    keys = {ref: split_ref(ref) for ref in refs}
+    async with graph_read_uow() as uow:
+      relations = await uow.relations.get_many(
+        {identity for kind, identity in keys.values() if kind == "relation"}
+      )
+    endpoints = {
+      relation.id: (relation.from_block_id, relation.to_block_id) for relation in relations
+    }
+    block_ids = {identity for kind, identity in keys.values() if kind == "block"}
+    block_ids.update(identity for pair in endpoints.values() for identity in pair)
+    async with graph_read_uow() as uow:
+      blocks = await uow.blocks.get_many(block_ids)
+    hidden = {block.id for block in blocks if block.resolver in excluded}
+    return {
+      ref
+      for ref, (kind, identity) in keys.items()
+      if (
+        identity in hidden
+        if kind == "block"
+        else any(endpoint in hidden for endpoint in endpoints.get(identity, ()))
+      )
+    }
+
   async def project(self, documents: list[tuple[str, str]], kind: str) -> bytes | None:
     if kind not in ("lexical", "semantic"):
       raise ValueError("Unknown projection kind")
     if len(documents) > MAX_ROWS:
       raise limit_error("result_count", f"Projection exceeds {MAX_ROWS} documents")
+    if kind == "semantic":
+      excluded = await self._vector_exclusions([ref for ref, _ in documents])
+      documents = [(ref, text) for ref, text in documents if ref not in excluded]
     texts = [_bounded_text(text) for _, text in documents]
     size = sum(len(text.encode()) for text in texts)
     if size > 1024 * 1024:
@@ -586,6 +616,7 @@ class RetrievalHost:
       ]
     else:
       kind = "semantic"
+      excluded = await self._vector_exclusions(projection.refs)
       (query,) = await AIManager.embed(projection.model, (text,), projection.dimensions)
       query_norm = math.hypot(*query)
       if not query_norm:
@@ -594,7 +625,7 @@ class RetrievalHost:
       scores = []
       for ref, vector in zip(projection.refs, vectors, strict=True):
         norm = math.hypot(*vector)
-        if norm:
+        if norm and ref not in excluded:
           score = sum(left * right for left, right in zip(query, vector, strict=True))
           scores.append((ref, score / (query_norm * norm)))
     return await self.rank(

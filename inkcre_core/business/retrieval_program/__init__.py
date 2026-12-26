@@ -2,11 +2,8 @@
 
 import ast
 import asyncio
-from collections.abc import Callable
 from importlib.resources import files
-import inspect
 import logging
-import os
 import re
 from typing import Any
 from uuid import UUID, uuid4
@@ -14,21 +11,23 @@ import zlib
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_monty import (
-  AsyncFunctionSnapshot,
-  AsyncMonty,
-  AsyncMontySession,
-  AsyncNameLookupSnapshot,
   MontyClassProxy,
-  MontyComplete,
   MontyCrashedError,
   MontyError,
   MontyRuntimeError,
   MontySyntaxError,
   MontyTypingError,
-  ResourceLimits,
   __version__ as MONTY_VERSION,
 )
 
+from inkcre_core.business.python_program import (
+  LIMITS,
+  MAX_OUTPUT_BYTES,
+  POOL,
+  REQUEST_SECONDS,
+  ProgramPool as RetrievalPool,
+  feed,
+)
 from inkcre_core.persistence.retrieval_program.repository import SessionState, session_uow
 from inkcre_core.schemas.retrieval import RetrievalItem
 from inkcre_core.schemas.retrieval_program import (
@@ -47,46 +46,10 @@ SCRIPT_NAME = "retrieval.py"
 PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8")
 FINALIZER = "inkcre_finish__"
 STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
-REQUEST_SECONDS = 15.0
 SESSION_VERSION = f"{MONTY_VERSION}:3"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
-MAX_OUTPUT_BYTES = 256 * 1024
-LIMITS: ResourceLimits = {
-  "max_memory": 8 * 1024 * 1024,
-  "max_feed_duration_secs": 2.0,
-  "max_turn_duration_secs": 0.5,
-  # Collect unreachable cycles before their projection handles enter the dump.
-  "gc_interval": 0,
-}
 JSON_VALUE = TypeAdapter(JsonValue)
-
-
-class RetrievalPool:
-  def __init__(self) -> None:
-    self._lock = asyncio.Lock()
-    self._pool: AsyncMonty | None = None
-
-  async def get(self) -> AsyncMonty:
-    async with self._lock:
-      if self._pool is None:
-        pool = AsyncMonty(
-          max_processes=int(os.getenv("INKCRE_RETRIEVAL_MAX_PROCESSES", "2")),
-          request_timeout=4.0,
-          checkout_timeout=REQUEST_SECONDS,
-        )
-        await pool.__aenter__()
-        self._pool = pool
-      return self._pool
-
-  async def close(self) -> None:
-    async with self._lock:
-      if self._pool is not None:
-        await self._pool.__aexit__(None, None, None)
-        self._pool = None
-
-
-POOL = RetrievalPool()
 
 
 async def close_retrieval_pool() -> None:
@@ -105,39 +68,6 @@ async def _load(identity: UUID) -> SessionState:
   if snapshot is None:
     raise _expired()
   return snapshot
-
-
-def _discard_print(_stream: str, _text: str) -> None:
-  pass
-
-
-async def _feed(
-  session: AsyncMontySession,
-  code: str,
-  bindings: dict[str, Callable],
-  *,
-  internal: bool = False,
-) -> Any:
-  snapshot = await session.feed_start(
-    code,
-    external_lookup=bindings,
-    print_callback=_discard_print,
-    skip_type_check=internal,
-  )
-  while not isinstance(snapshot, MontyComplete):
-    match snapshot:
-      case AsyncNameLookupSnapshot():
-        snapshot = await snapshot.resume_auto()
-      case AsyncFunctionSnapshot() if (
-        not snapshot.is_os_function and snapshot.function_name in bindings
-      ):
-        result = bindings[snapshot.function_name](*snapshot.args, **snapshot.kwargs)
-        if inspect.isawaitable(result):
-          result = await result
-        snapshot = await snapshot.resume({"return_value": result})
-      case _:
-        raise ValueError("Only retrieval host functions are available")
-  return snapshot.output
 
 
 def _is_class(value: object, name: str) -> bool:
@@ -217,7 +147,7 @@ async def _run(
       type_check_format="concise",
     ) as session:
       if state is None:
-        await _feed(session, PRELUDE, bindings, internal=True)
+        await feed(session, PRELUDE, bindings, internal=True)
       else:
         snapshot = state.snapshot
         try:
@@ -234,7 +164,7 @@ async def _run(
         except (MontyError, zlib.error) as error:
           raise _expired() from error
       # Evaluate temporary Query objects before the Monty feed releases them.
-      result = await _feed(session, script, bindings)
+      result = await feed(session, script, bindings)
       output = _result(result, request.session or uuid4())
       blob = await session.dump()
       if len(blob) > MAX_SNAPSHOT_BYTES:

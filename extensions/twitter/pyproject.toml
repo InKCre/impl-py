@@ -29,7 +29,7 @@ twitter = "extensions.twitter:Extension"
 name = "inkcre/twitter"
 nickname = "Twitter"
 host-sdk = "core-py"
-host-sdk-version = ">=0.3.20 <0.4.0"
+host-sdk-version = ">=0.3.22 <0.4.0"
 
 [tool.setuptools]
 packages = ["extensions.twitter"]

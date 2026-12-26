@@ -272,7 +272,11 @@ def register_protocol(router: APIRouter) -> None:
       else {}
     )
     storage_token = attachment_storage_id.set(config.attachment_storage_id)
-    state = PutState(body) if request.method == "PUT" else None
+    state = (
+      PutState(body, conflict_public_key=config.conflict_public_key)
+      if request.method == "PUT"
+      else None
+    )
     put_token = put_state.set(state)
     sync_token = sync_state.set(
       SyncState()

@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import datetime
 import typing
 
+from aiohttp import ClientResponseError
+
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -218,6 +220,15 @@ class LexicalRetrievalManager:
     )
 
   @classmethod
+  async def label_page(
+    cls, filters: BlockQueryFilters, *, limit: int, after: int | None
+  ) -> list[dict]:
+    if not filters.has_conditions:
+      raise ValueError("At least one Block filter is required")
+    async with lexical_read_uow() as repository:
+      return await repository.label_page(filters, limit=limit, after=after)
+
+  @classmethod
   async def projection_coverage(
     cls, filters: BlockQueryFilters | None = None
   ) -> LexicalProjectionCoverage:
@@ -293,6 +304,9 @@ class LexicalRetrievalManager:
             )
         except _ProjectionUnavailable as error:
           report.record(block_id, "unavailable", str(error))
+        except ClientResponseError as error:
+          # HTTP exceptions include the original (potentially signed) URL.
+          report.record(block_id, "failed", f"http_{error.status}")
         except Exception as error:
           logger.exception("Lexical projection failed", extra={"block": block_id})
           report.record(block_id, "failed", type(error).__name__)

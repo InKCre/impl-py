@@ -95,14 +95,21 @@ def install_pool_traffic_metrics(engine: "Engine") -> None:
 
 
 @contextmanager
-def observe_direct_connection(connection: _SocketOwner) -> Generator[None, None, None]:
-  """Measure a short-lived connection while its socket is still open."""
+def observe_direct_connection(
+  connection: _SocketOwner, *, reuse: bool = False
+) -> Generator[None, None, None]:
+  """Measure connection traffic while its socket is still open."""
   runtime = _current_runtime()
   counter = runtime.database_received if runtime else None
+  baseline = (
+    record_safely(_bytes_received, connection)
+    if reuse and sys.platform == "linux" and counter
+    else 0
+  )
   try:
     yield
   finally:
     if sys.platform == "linux" and counter is not None:
       total = record_safely(_bytes_received, connection)
-      if total is not None:
-        _add(counter, total, _SCOPE.get())
+      if baseline is not None and total is not None:
+        _add(counter, max(0, total - baseline), _SCOPE.get())

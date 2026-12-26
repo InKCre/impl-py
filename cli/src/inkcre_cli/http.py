@@ -1,7 +1,11 @@
 import json
 import time
+from collections.abc import Callable, Iterable
+from datetime import UTC
 from email import policy
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
+from functools import cached_property
 from typing import Any, cast
 
 import httpx
@@ -42,14 +46,33 @@ def decode(response: httpx.Response) -> Any:
     return response.json()
 
 
-class CoreRESTClient:
-    def __init__(self, connection: Connection):
-        self.connection = connection
-        self.base_url = str(connection.base_url).rstrip("/")
-        self.client = httpx.Client(timeout=30)
+def retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0.0, date.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return None
 
-    def close(self) -> None:
-        self.client.close()
+
+class _CoreREST[ClientT: (httpx.Client, httpx.AsyncClient)]:
+    def __init__(self, select_connection: Callable[[], Connection], client: ClientT):
+        self.select_connection = select_connection
+        self.client = client
+
+    @cached_property
+    def connection(self) -> Connection:
+        return self.select_connection()
+
+    @property
+    def base_url(self) -> str:
+        return str(self.connection.base_url).rstrip("/")
 
     def build_request(
         self,
@@ -58,6 +81,7 @@ class CoreRESTClient:
         *,
         params: dict[str, Any] | None = None,
         body: Any = None,
+        content: Iterable[bytes] | None = None,
         authenticated: bool = True,
         timeout: float | None = None,
     ) -> httpx.Request:
@@ -83,6 +107,8 @@ class CoreRESTClient:
             kwargs["params"] = {key: value for key, value in params.items() if value is not None}
         if body is not None:
             kwargs["json"] = body
+        if content is not None:
+            kwargs["content"] = content
         return self.client.build_request(method, self.base_url + path, **kwargs)
 
     @staticmethod
@@ -93,7 +119,11 @@ class CoreRESTClient:
                 detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
             except ValueError:
                 detail = response.text
-            raise CommandError(detail, status=response.status_code)
+            raise CommandError(
+                detail,
+                status=response.status_code,
+                retry_after=retry_after(response.headers.get("retry-after")),
+            )
         try:
             return decode(response)
         except (ValueError, KeyError, IndexError, TypeError) as error:
@@ -101,5 +131,20 @@ class CoreRESTClient:
                 f"无法解码 Core 响应: {error}", status=response.status_code
             ) from error
 
+
+class CoreRESTClient(_CoreREST[httpx.Client]):
+    def __init__(self, connection: Connection):
+        super().__init__(lambda: connection, httpx.Client(timeout=30))
+
+    def close(self) -> None:
+        self.client.close()
+
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         return self.read_response(self.client.send(self.build_request(method, path, **kwargs)))
+
+
+class AsyncCoreRESTClient(_CoreREST[httpx.AsyncClient]):
+    async def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        return self.read_response(
+            await self.client.send(self.build_request(method, path, **kwargs))
+        )

@@ -16,11 +16,13 @@ import typing
 from urllib.parse import urlsplit, urlunsplit
 
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 from imapclient.imapclient import SocketTimeout
 
 from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
+from libs.obsrv.main import get_logger
 
+from .live_search import LiteralSearchAbort, LiveSearchSession, search_probe
 from .schema import (
   BodyFact,
   CanonicalEmail,
@@ -45,6 +47,9 @@ from .schema import (
 
 _MESSAGE_ID = re.compile(r"<\s*([^<>\s]+)\s*>")
 _SPECIAL_USES = frozenset({"\\Sent", "\\Drafts", "\\Junk", "\\Trash", "\\Archive"})
+
+
+LOGGER = get_logger().getChild(__name__)
 
 
 class MailAdapterError(RuntimeError):
@@ -338,6 +343,29 @@ def _message_headers(
         yield uid, row
 
 
+def _visible_mailboxes(
+  folders: typing.Iterable[tuple[tuple[bytes, ...], bytes | None, str]],
+  excluded: MailboxExclusionPolicy,
+  only_mailbox: str | None,
+) -> typing.Iterator[tuple[str, set[str]]]:
+  excluded_names = {name.casefold() for name in excluded.names}
+  excluded_uses = {"\\noselect", *(name.casefold() for name in excluded.special_uses)}
+  for attributes, _delimiter, normalized_name in folders:
+    if only_mailbox is not None and not (
+      only_mailbox == normalized_name
+      or only_mailbox.casefold() == normalized_name.casefold() == "inbox"
+    ):
+      continue
+    if normalized_name.casefold() in excluded_names:
+      continue
+    rendered_attributes = {
+      _text(item) or "" for item in attributes if _text(item) is not None
+    }
+    if not excluded_uses.isdisjoint(item.casefold() for item in rendered_attributes):
+      continue
+    yield normalized_name, rendered_attributes
+
+
 class IMAPAdapter:
   """One short-lived, serialized async facade over IMAPClient."""
 
@@ -435,29 +463,13 @@ class IMAPAdapter:
   def _discover_mailboxes(
     self,
     excluded: MailboxExclusionPolicy,
-    only_mailbox: str | None = None,
   ) -> tuple[MailboxFact, ...]:
     client = self._connected()
     capabilities = _capabilities(client)
     discovered: list[MailboxFact] = []
-    for attributes, _delimiter, name in client.list_folders():
-      normalized_name = str(name)
-      if only_mailbox is not None and not (
-        only_mailbox == normalized_name
-        or only_mailbox.casefold() == normalized_name.casefold() == "inbox"
-      ):
-        continue
-      if normalized_name.casefold() in {name.casefold() for name in excluded.names}:
-        continue
-      rendered_attributes = {
-        _text(item) or "" for item in attributes if _text(item) is not None
-      }
-      if "\\Noselect" in rendered_attributes:
-        continue
-      if {item.casefold() for item in rendered_attributes} & {
-        item.casefold() for item in excluded.special_uses
-      }:
-        continue
+    for normalized_name, rendered_attributes in _visible_mailboxes(
+      client.list_folders(), excluded, None
+    ):
       selected = client.select_folder(normalized_name, readonly=True)
       uid_validity = _number(selected[b"UIDVALIDITY"])
       mailbox_id = None
@@ -485,50 +497,152 @@ class IMAPAdapter:
   async def search_mailbox(
     self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
   ) -> SourceSearchPage:
-    return await self._run(self._search_mailbox, mailbox, query, limit, exclusions)
+    session = LiveSearchSession(self.parameters)
+    try:
+      return await self._search_mailbox(session, mailbox, query, limit, exclusions)
+    except Exception as error:
+      if isinstance(error, SourceSearchError):
+        LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
+        raise
+      if isinstance(error, TimeoutError):
+        code, message = "timeout", "IMAP search timed out. Retry or check server latency."
+      elif isinstance(error, LoginError):
+        code, message = (
+          "authentication_failed",
+          "IMAP login rejected. Check the account and app password.",
+        )
+      elif isinstance(error, IMAPClientError):
+        code, message = (
+          "unsupported_protocol",
+          "IMAP search command failed. Check the server's IMAP and UTF-8 support.",
+        )
+      else:
+        code, message = (
+          "unavailable",
+          "IMAP search unavailable. Check the connection and Source settings.",
+        )
+      LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, code)
+      raise SourceSearchError(code, message) from None
+    finally:
+      session.close()
 
-  def _search_mailbox(
-    self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
+  async def _open_search_mailbox(
+    self, session: LiveSearchSession, mailbox: str, exclusions: MailboxExclusionPolicy
+  ) -> tuple[IMAPClient, str, int]:
+    client = await session.run(session.connect)
+    if self.parameters.security == "starttls":
+      await session.run(client.starttls)
+    await session.run(lambda: session.login(client))
+    folders = await session.run(client.list_folders)
+    match = next(_visible_mailboxes(folders, exclusions, mailbox), None)
+    if match is None:
+      raise SourceSearchError(
+        "not_found", "Mailbox is unavailable. Check its name and Source exclusions."
+      )
+    name, _attributes = match
+    try:
+      selected = await session.run(lambda: client.select_folder(name, readonly=True))
+    except IMAPClientError as error:
+      if "[NONEXISTENT]" not in str(error).upper():
+        raise
+      raise SourceSearchError(
+        "not_found", "Mailbox no longer exists. Check its name."
+      ) from None
+    return client, name, _number(selected[b"UIDVALIDITY"])
+
+  async def _search_mailbox(
+    self,
+    session: LiveSearchSession,
+    mailbox: str,
+    query: str,
+    limit: int,
+    exclusions: MailboxExclusionPolicy,
   ) -> SourceSearchPage:
-    matches = self._discover_mailboxes(exclusions, mailbox)
-    if not matches:
-      raise SourceSearchError("unavailable", "Mailbox is unavailable within this Source")
-    (selected,) = matches
-    client = self._connected()
-    uids = nlargest(
-      limit + 1,
-      client.search(["TEXT", query], charset=None if query.isascii() else "UTF-8"),
+    client, name, uid_validity = await self._open_search_mailbox(
+      session, mailbox, exclusions
     )
+
+    try:
+      candidates = await session.run(lambda: session.search(client, "TEXT", query))
+      if candidates and await session.run(
+        lambda: session.search(client, "TEXT", search_probe(query))
+      ):
+        candidates = None
+    except LiteralSearchAbort as error:
+      LOGGER.info("IMAP TEXT literal failed: %s", type(error).__qualname__)
+      session.close()
+      client, name, uid_validity = await self._open_search_mailbox(
+        session, mailbox, exclusions
+      )
+      candidates = None
+    except IMAPClientAbortError:
+      raise
+    except IMAPClientError as error:
+      LOGGER.info("IMAP TEXT search unavailable: %s", type(error).__qualname__)
+      candidates = None
+
+    fields: list[tuple[str, str]] = []
+    if candidates is None:
+      candidates = set()
+      last_error = None
+      for field, label in (("SUBJECT", "subject"), ("FROM", "sender")):
+        try:
+          candidates.update(await session.run(lambda: session.search(client, field, query)))
+        except IMAPClientAbortError:
+          raise
+        except IMAPClientError as error:
+          LOGGER.info("IMAP header search unavailable: %s", type(error).__qualname__)
+          last_error = error
+        else:
+          fields.append((field, label))
+      if not fields and last_error is not None:
+        raise last_error
+
+    batch_size = 20
+    budget = 3 * batch_size if fields else limit
     hits = []
-    if uids:
-      client.normalise_times = False
-      headers = "HEADER.FIELDS (SUBJECT FROM)"
-      rows = client.fetch(uids[:limit], [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"])
-      for uid in uids[:limit]:
+    client.normalise_times = False
+    headers = "HEADER.FIELDS (SUBJECT FROM)"
+    needle = query.casefold()
+    for batch in batched(nlargest(budget, candidates), batch_size):
+      rows = await session.run(
+        lambda: client.fetch(batch, [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"])
+      )
+      for uid in batch:
         row = rows.get(uid)
         if row is None:
           continue
         raw = row.get(f"BODY[{headers}]<0>".encode(), b"")
         message = email.message_from_bytes(raw or b"", policy=email.policy.default)
-        subject = str(message.get("Subject") or "")[:512] or None
-        sender = str(message.get("From") or "")[:512] or None
+        subject = str(message.get("Subject") or "")
+        sender = str(message.get("From") or "")
+        if fields and not any(
+          needle in str(message.get(field) or "").casefold() for field, _ in fields
+        ):
+          continue
         internal_date = row.get(b"INTERNALDATE")
         hits.append(
           SourceSearchHit(
             locator={
-              "mailbox": selected.mailbox.name,
-              "uid_validity": selected.uid_validity,
+              "mailbox": name,
+              "uid_validity": uid_validity,
               "uid": uid,
             },
-            label=subject,
-            excerpt=sender,
+            label=subject[:512] or None,
+            excerpt=sender[:512] or None,
             timestamp=_normalized_internal_date(internal_date) if internal_date else None,
           )
         )
+        if len(hits) == limit:
+          break
+      if len(hits) == limit:
+        break
+    labels = " and ".join(label for _, label in fields)
+    suffix = f" ({labels} only)" if fields else ""
     return SourceSearchPage(
       hits=tuple(hits),
-      coverage="partial" if len(uids) > limit or len(hits) < len(uids) else "complete",
-      scope=selected.mailbox.name,
+      coverage="partial" if fields or len(hits) < len(candidates) else "complete",
+      scope=name[: 512 - len(suffix)] + suffix,
     )
 
   async def read_ordinary_changes(

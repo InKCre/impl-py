@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import typing
 
 import fastapi
+from fastapi.responses import JSONResponse
 
 from app.business.extension import (
   EXTENSION_HOST,
@@ -18,6 +19,7 @@ from inkcre_core.schemas.extension import (
   EnableExtensionCommand,
   ExtensionManagementCommand,
   ExtensionPeerStatus,
+  ExtensionStatusCommand,
   SelectExtensionCommand,
   SelectExtensionInput,
   UnselectExtensionCommand,
@@ -29,6 +31,7 @@ from .validation import request_input
 
 
 ROUTER = fastapi.APIRouter(tags=["extension"])
+MANAGEMENT_PATH = "/extension-management/v2"
 
 
 def _coordinate(namespace: str, name: str) -> str:
@@ -40,7 +43,11 @@ def _host_errors() -> Generator[None]:
   try:
     yield
   except ExtensionDelegationError as error:
-    raise fastapi.HTTPException(error.status_code or 502, error.detail) from error
+    raise fastapi.HTTPException(
+      error.status_code or 502,
+      error.detail,
+      headers={"Retry-After": error.retry_after} if error.retry_after is not None else None,
+    ) from error
   except ExtensionHostError as error:
     status = 404 if isinstance(error, ExtensionNotInstalledError) else 409
     raise fastapi.HTTPException(status, str(error)) from error
@@ -81,6 +88,16 @@ async def select_extension(
       extension=_coordinate(namespace, name),
       **body.model_dump(exclude_unset=True),
     ),
+    route_to_peer,
+  )
+
+
+@ROUTER.get("/extensions/{namespace}/{name}/status")
+async def extension_status(
+  namespace: str, name: str, route_to_peer: PeerRef | None = None
+) -> ExtensionPeerStatus:
+  return await _manage_extension(
+    ExtensionStatusCommand(action="status", extension=_coordinate(namespace, name)),
     route_to_peer,
   )
 
@@ -141,9 +158,20 @@ async def disable_extension(
   )
 
 
-@ROUTER.post("/extension-management/v2", include_in_schema=False)
+@ROUTER.post(MANAGEMENT_PATH, include_in_schema=False, response_model=ExtensionPeerStatus)
 @peer_capability(EXTENSION_HOST.peer_call.capability)
-async def manage_extension_v2(body: ExtensionManagementCommand) -> ExtensionPeerStatus:
+async def manage_extension_v2(
+  request: fastapi.Request, body: ExtensionManagementCommand
+) -> ExtensionPeerStatus | JSONResponse:
+  startup = getattr(request.state, "extension_startup", None)
+  if startup is not None:
+    content: dict[str, typing.Any] = {"detail": "Peer runtime is not ready"}
+    if isinstance(body, ExtensionStatusCommand):
+      status = await EXTENSION_HOST.status(
+        PeerManager.get_current_peer_ref(), body.extension, startup=True
+      )
+      content.update(status.model_dump(mode="json"), runtime=startup)
+    return JSONResponse(status_code=503, headers={"Retry-After": "3"}, content=content)
   return await _manage_extension(body, None)
 
 

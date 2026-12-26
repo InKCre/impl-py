@@ -4,12 +4,13 @@ import sqlalchemy
 from pgvector.sqlalchemy import VECTOR
 import sqlalchemy.orm
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 from sqlmodel import col
 
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockModel, ResolverType
 from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -39,6 +40,19 @@ type ProfileExecutionRecords = tuple[
 
 
 class SemanticRetrievalRepository(Repository):
+  def __init__(
+    self, session: AsyncSession, excluded_resolvers: tuple[ResolverType, ...] = ()
+  ) -> None:
+    super().__init__(session)
+    self._excluded_resolvers = excluded_resolvers
+
+  def _vector_eligible(self, *blocks):
+    return [
+      col(block.resolver).not_in(self._excluded_resolvers)
+      for block in blocks
+      if self._excluded_resolvers
+    ]
+
   async def configured_profile(
     self, key: str
   ) -> tuple[DeploymentConfigModel | None, ProfileExecutionRecords]:
@@ -91,7 +105,7 @@ class SemanticRetrievalRepository(Repository):
           col(BlockEmbeddingModel.block) == col(BlockModel.id),
         ),
       )
-      .where(col(BlockModel.id) > cursor)
+      .where(col(BlockModel.id) > cursor, *self._vector_eligible(BlockModel))
       .order_by(col(BlockModel.id))
       .limit(page_size)
     )
@@ -116,14 +130,14 @@ class SemanticRetrievalRepository(Repository):
       )
       .join(from_block, col(from_block.id) == col(RelationModel.from_block_id))
       .join(to_block, col(to_block.id) == col(RelationModel.to_block_id))
-      .where(col(RelationModel.id) > cursor)
+      .where(col(RelationModel.id) > cursor, *self._vector_eligible(from_block, to_block))
       .order_by(col(RelationModel.id))
       .limit(page_size)
     )
     return (await self._session.execute(statement)).all()
 
-  @staticmethod
   def _block_matches(
+    self,
     profile: EmbeddingProfileModel,
     query_vector: Vector | sqlalchemy.BindParameter,
     options: VectorRetrievalOptions,
@@ -137,6 +151,7 @@ class SemanticRetrievalRepository(Repository):
       .join(BlockEmbeddingModel, col(BlockEmbeddingModel.block) == col(BlockModel.id))
       .where(
         *block_predicates(options.filters),
+        *self._vector_eligible(BlockModel),
         col(BlockEmbeddingModel.profile) == profile.id,
         col(BlockEmbeddingModel.updated_at) >= profile.updated_at,
         col(BlockEmbeddingModel.updated_at) >= col(BlockModel.updated_at),
@@ -150,9 +165,8 @@ class SemanticRetrievalRepository(Repository):
       statement = statement.where(distance <= 1 - options.min_score)
     return statement, distance
 
-  @staticmethod
   def _fresh_relation_distances(
-    profile: EmbeddingProfileModel, query_vector: Vector | sqlalchemy.BindParameter
+    self, profile: EmbeddingProfileModel, query_vector: Vector | sqlalchemy.BindParameter
   ):
     from_block = sqlalchemy.orm.aliased(BlockModel)
     to_block = sqlalchemy.orm.aliased(BlockModel)
@@ -169,6 +183,7 @@ class SemanticRetrievalRepository(Repository):
       .join(from_block, col(from_block.id) == col(RelationModel.from_block_id))
       .join(to_block, col(to_block.id) == col(RelationModel.to_block_id))
       .where(
+        *self._vector_eligible(from_block, to_block),
         col(RelationEmbeddingModel.profile) == profile.id,
         col(RelationEmbeddingModel.updated_at) >= profile.updated_at,
         col(RelationEmbeddingModel.updated_at) >= col(RelationModel.updated_at),
@@ -180,14 +195,13 @@ class SemanticRetrievalRepository(Repository):
     )
     return statement, distance
 
-  @classmethod
   def _relation_matches(
-    cls,
+    self,
     profile: EmbeddingProfileModel,
     query_vector: Vector | sqlalchemy.BindParameter,
     options: VectorRetrievalOptions,
   ):
-    statement, distance = cls._fresh_relation_distances(profile, query_vector)
+    statement, distance = self._fresh_relation_distances(profile, query_vector)
     statement = statement.order_by(distance, col(RelationModel.id)).limit(options.limit)
     if options.min_score is not None:
       statement = statement.where(distance <= 1 - options.min_score)

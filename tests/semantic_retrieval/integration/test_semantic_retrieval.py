@@ -10,7 +10,9 @@ import pytest
 import sqlalchemy
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.info_base.resolver import register_core_resolvers
+from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
+from inkcre_core.business.info_base.resolver.text import TextResolver
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 import sys
 from inkcre_core.business.graph_retrieval import SemanticPropagation, propagate
 from inkcre_core.schemas.graph_retrieval import PropagationOptions
@@ -25,10 +27,12 @@ from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   BlockEmbeddingModel,
+  RelationEmbeddingModel,
   EmbeddingCapability,
   EmbeddingProfileModel,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
@@ -98,6 +102,42 @@ async def _cleanup(
     )
 
 
+def _profile(db):
+  provider = AIProviderModel(
+    name="Semantic retrieval integration provider",
+    dialect="core.openai-compatible.v1",
+    config={"api_key": "unused"},
+  )
+  db.add(provider)
+  db.flush()
+  provider_id = provider.id
+  assert provider_id is not None
+  model = AIModelModel(
+    provider=provider_id,
+    native_model_id="semantic-retrieval-integration-model",
+    capabilities=(
+      EmbeddingCapability(
+        input_modalities=["text"],
+        output_modalities=["vector"],
+      ),
+    ),
+  )
+  db.add(model)
+  db.flush()
+  assert model.id is not None
+  profile = EmbeddingProfileModel(
+    name="Semantic retrieval integration profile",
+    ai_model=model.id,
+    dimensions=3,
+  )
+  db.add(profile)
+  db.flush()
+  profile_id = profile.id
+  assert profile_id is not None
+
+  return provider_id, profile_id
+
+
 def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypatch):
   monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
   register_core_resolvers()
@@ -109,37 +149,7 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
   block_ids: list[int] = []
   try:
     with TestSession() as db:
-      provider = AIProviderModel(
-        name="Semantic retrieval integration provider",
-        dialect="core.openai-compatible.v1",
-        config={"api_key": "unused"},
-      )
-      db.add(provider)
-      db.flush()
-      provider_id = provider.id
-      assert provider_id is not None
-      model = AIModelModel(
-        provider=provider_id,
-        native_model_id="semantic-retrieval-integration-model",
-        capabilities=(
-          EmbeddingCapability(
-            input_modalities=["text"],
-            output_modalities=["vector"],
-          ),
-        ),
-      )
-      db.add(model)
-      db.flush()
-      assert model.id is not None
-      profile = EmbeddingProfileModel(
-        name="Semantic retrieval integration profile",
-        ai_model=model.id,
-        dimensions=3,
-      )
-      db.add(profile)
-      db.flush()
-      profile_id = profile.id
-      assert profile_id is not None
+      provider_id, profile_id = _profile(db)
 
       unavailable = BlockModel(resolver="core.image.v1", content="not-read")
       alpha = BlockModel(resolver="core.text.v1", content=f"{ALPHA} systems")
@@ -411,3 +421,117 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       async_runner.run(SemanticRetrievalManager.retrieve("dangling default"))
   finally:
     async_runner.run(_cleanup(provider_id, profile_id, tuple(block_ids), previous_config))
+
+
+def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
+  from inkcre_core.business.retrieval_program.host import RetrievalHost
+
+  register_core_resolvers()
+  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy())
+
+  class LocalTextResolver(TextResolver, rso_type="test.vector-opt-out"):
+    vector_index = False
+
+  sentinel = "lexicalonlysentinel"
+  batches = []
+
+  async def embed(_cls, model, inputs, dimensions, *, records=None):
+    batches.extend(inputs)
+    return tuple((1.0, 0.0, 0.0) for _ in inputs)
+
+  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+  previous_config = async_runner.run(
+    DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
+  )
+  provider_id = profile_id = None
+  block_ids: tuple[int, ...] = ()
+  try:
+    with TestSession() as db:
+      provider_id, profile_id = _profile(db)
+      private = BlockModel(resolver=LocalTextResolver.__rsotype__, content=sentinel)
+      public = BlockModel(resolver="core.text.v1", content="default indexing")
+      db.add_all((private, public))
+      db.flush()
+      assert private.id is not None and public.id is not None
+      private_id, public_id = private.id, public.id
+      block_ids = (private_id, public_id)
+      incoming = RelationModel(
+        from_block_id=public_id, to_block_id=private_id, content="incoming edge"
+      )
+      outgoing = RelationModel(
+        from_block_id=private_id, to_block_id=public_id, content="outgoing edge"
+      )
+      db.add_all((incoming, outgoing))
+      db.flush()
+      assert incoming.id is not None and outgoing.id is not None
+      edge_ids = incoming.id, outgoing.id
+      db.commit()
+
+    async_runner.run(
+      DeploymentConfigService.replace(
+        SEMANTIC_RETRIEVAL_CONFIG_KEY,
+        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+        {"default_profile": profile_id},
+      )
+    )
+    async_runner.run(SemanticRetrievalManager.maintain(profile_id))
+    assert "default indexing" in batches
+    assert all(sentinel not in text for text in batches)
+
+    with TestSession() as db:
+      assert db.get(BlockEmbeddingModel, (profile_id, public_id)) is not None
+      assert db.get(BlockEmbeddingModel, (profile_id, private_id)) is None
+      assert all(
+        db.get(RelationEmbeddingModel, (profile_id, edge)) is None for edge in edge_ids
+      )
+      # Simulate embeddings left by a previous version of this Resolver.
+      db.add(BlockEmbeddingModel(profile=profile_id, block=private_id, embedding=[1, 0, 0]))
+      for edge in edge_ids:
+        db.add(
+          RelationEmbeddingModel(profile=profile_id, relation=edge, embedding=[1, 0, 0])
+        )
+      db.commit()
+
+    async def verify():
+      await SemanticRetrievalManager.rebuild(profile_id)
+      matches = await SemanticRetrievalManager.retrieve_local("ordinary query", profile_id)
+      assert ("block", public_id) in {
+        (match.type, match.entity.id) for match in matches.matches
+      }
+      assert all(
+        (
+          match.entity.id != private_id
+          if match.type == "block"
+          else match.entity.id not in edge_ids
+        )
+        for match in matches.matches
+      )
+      similarities = await SemanticRetrievalManager.relation_similarity_reader(
+        "ordinary query", profile_id
+      )
+      assert await similarities(edge_ids) == {}
+
+      host = RetrievalHost()
+      documents = [
+        (f"block:{private_id}", sentinel),
+        (f"block:{public_id}", "default indexing"),
+        *((f"relation:{edge_id}", f"{sentinel} edge") for edge_id in edge_ids),
+      ]
+      index = await host.project(documents, "semantic")
+      assert index is not None
+      assert [
+        hit[0] for hit in await host.search_projection(index, "ordinary query", 5)
+      ] == [f"block:{public_id}"]
+      lexical = await host.project(documents, "lexical")
+      assert lexical is not None
+      assert f"block:{private_id}" in {
+        hit[0] for hit in await host.search_projection(lexical, sentinel, 5)
+      }
+      await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+      lexical_result = await LexicalRetrievalManager.retrieve_local(sentinel)
+      assert [hit.block.id for hit in lexical_result.matches] == [private_id]
+
+    async_runner.run(verify())
+    assert all(sentinel not in text for text in batches)
+  finally:
+    async_runner.run(_cleanup(provider_id, profile_id, block_ids, previous_config))

@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Event
 from uuid import uuid4
 import xml.etree.ElementTree as ET
@@ -359,6 +360,105 @@ def task(uid, parent=None):
   )
 
 
+def test_task_put_versions_allow_immediate_edit_and_protect_peer_completion(dav, nextcloud):
+  path = create_calendar(dav)
+  href = path + "mobile.ics"
+  other = path + "other.ics"
+  mobile = {"User-Agent": "DAVx5/test"}
+  nextcloud.configure(path.removeprefix("/caldav/").strip("/"))
+  body = task(uuid4().hex).replace(
+    "END:VTODO",
+    "SEQUENCE:0\r\nDESCRIPTION:手机\r\n 备注\r\nDUE;VALUE=DATE:20261224\r\n"
+    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:提醒\r\n"
+    "END:VALARM\r\nEND:VTODO",
+  )
+  try:
+    created = dav.put(href, content=body, headers={**mobile, "If-None-Match": "*"})
+    assert created.status_code == 201
+    assert created.headers.get("etag") == f'"{sha256(body.encode()).hexdigest()}"'
+    # No intervening GET or REPORT. DAVx⁵ has only the PUT response to work with.
+    edited = body.replace("SEQUENCE:0", "SEQUENCE:1").replace("20261224", "20261225")
+    saved = dav.put(
+      href, content=edited, headers={**mobile, "If-Match": created.headers["etag"]}
+    )
+    assert saved.status_code == 204
+    digest = sha256(edited.encode()).hexdigest()
+    assert saved.headers.get("etag") == f'"{digest}"'
+    assert nextcloud.jobs()[0].parameters["content_sha256"] == digest
+    stored = dav.get(href)
+    assert (
+      stored.content == edited.encode() and stored.headers["etag"] == saved.headers["etag"]
+    )
+
+    completed = edited.replace("SEQUENCE:1", "SEQUENCE:2\r\nSTATUS:COMPLETED")
+    peer = dav.put(href, content=completed, headers={"If-Match": saved.headers["etag"]})
+    assert peer.status_code == 204
+    assert dav.put(other, content=task(uuid4().hex)).status_code == 201
+    stale = dav.put(
+      href, content=body, headers={**mobile, "If-Match": saved.headers["etag"]}
+    )
+    assert stale.status_code == 412
+    assert dav.put(href, content=body, headers=mobile).status_code == 428
+    assert dav.get(href).content == completed.encode()
+    # DAVx⁵ lists member versions before fetching the changed bodies.
+    listing = dav.request(
+      "PROPFIND",
+      path,
+      headers={**mobile, "Depth": "1"},
+      content='<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>',
+    )
+    assert listing.status_code == 207
+    versions = {
+      r.findtext("{DAV:}href"): r.findtext(".//{DAV:}getetag")
+      for r in ET.fromstring(listing.content).findall("{DAV:}response")
+    }
+    assert versions[href] == peer.headers["etag"]
+    assert versions[other] == dav.get(other).headers["etag"]
+    report = dav.request(
+      "REPORT",
+      path,
+      headers={**mobile, "Depth": "1"},
+      content=(
+        '<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">'
+        "<D:prop><D:getetag/><C:calendar-data/></D:prop>"
+        f"<D:href>{href}</D:href><D:href>{other}</D:href></C:calendar-multiget>"
+      ),
+    )
+    assert report.status_code == 207
+    responses = {
+      r.findtext("{DAV:}href"): r
+      for r in ET.fromstring(report.content).findall("{DAV:}response")
+    }
+    assert set(responses) == {href, other}
+    for name, entry in responses.items():
+      assert entry.findtext(".//{DAV:}getetag") == versions[name]
+    assert responses[href].findtext(
+      ".//{urn:ietf:params:xml:ns:caldav}calendar-data"
+    ) == completed.replace("\r\n", "\n")
+  finally:
+    dav.delete(path)
+
+
+@pytest.mark.parametrize("variant", ["lf", "linked", "sanitized"])
+def test_transformed_task_put_omits_validator(dav, variant):
+  path = create_calendar(dav)
+  href = path + "changed.ics"
+  body = task(uuid4().hex)
+  if variant == "lf":
+    body = body.replace("\r\n", "\n")
+  elif variant == "linked":
+    body = body.replace("SUMMARY:", "URL:https://example.org/\r\nSUMMARY:")
+  else:
+    body = body.replace("SUMMARY:", "SUMMARY:\x01")
+  try:
+    created = dav.put(href, content=body)
+    assert created.status_code == 201
+    assert "etag" not in created.headers and "last-modified" not in created.headers
+    assert dav.get(href).content != body.encode()
+  finally:
+    dav.delete(path)
+
+
 def test_repeat_save_redelivers_task_version_before_rescheduling(dav, nextcloud):
   path = create_calendar(dav)
   href = path + "due.ics"
@@ -491,6 +591,11 @@ def test_resaved_task_note_edit_requires_a_version_and_preserves_literal_marks(
       )
       event = events[-1]
       assert event["inkcre.caldav.conflict.condition"] == kind
+      assert (
+        event["inkcre.caldav.conflict.request_version"] == sha256(note.encode()).hexdigest()
+      )
+      assert event["inkcre.caldav.conflict.description_change"] == "edited"
+      assert "inkcre.caldav.conflict.snapshot" not in event
       assert event["inkcre.caldav.conflict.current_version"] == tag.strip('"')
       assert "description" in event["inkcre.caldav.conflict.differing_fields"]
     assert "private" not in repr(events)
@@ -534,7 +639,7 @@ def test_task_completion_survives_timestamp_only_resave(dav):
     assert created.status_code == 201
     before = dav.get(href)
     etag = before.headers["etag"]
-    assert "etag" not in created.headers
+    assert created.headers.get("etag") == etag
     token = collection_token(dav, path)
 
     resaved = before.text.replace("20261021T000000Z", "20261021T010000Z")
@@ -570,6 +675,7 @@ def test_task_completion_survives_timestamp_only_resave(dav):
   ("old_line", "new_line", "category"),
   [
     ("SUMMARY:Graph task", "SUMMARY:private-renamed-task", "title"),
+    ("DUE:20261021T010000Z", "DUE:20261022T010000Z", "schedule"),
     (
       "ACKNOWLEDGED:20261021T000000Z",
       "ACKNOWLEDGED:20261021T010000Z",
@@ -632,6 +738,10 @@ def test_independent_task_edit_rejects_stale_completion(
       "etag"
     ].strip('"')
     assert rejected["inkcre.caldav.conflict.current_completed"] is False
+    if category == "schedule":
+      assert rejected["inkcre.caldav.conflict.schedule_fields"] == ["due"]
+    else:
+      assert "inkcre.caldav.conflict.schedule_fields" not in rejected
     assert rejected["inkcre.caldav.conflict.request_completed"] is True
     assert (
       rejected["inkcre.caldav.conflict.request_completed_at"] == "2026-10-21T02:00:00+00:00"
@@ -1270,3 +1380,90 @@ def test_legacy_promotion_is_atomic_keeps_root_id_and_unknown_fields(
   assert result.status_code == 200 and "X-UNKNOWN;X-PARAM=kept:retained" in result.text
   assert vobject.readOne(result.text).photo.value == PHOTO
   dav.delete(path)
+
+
+@pytest.mark.parametrize("condition,status", [({}, 428), ({"If-None-Match": "*"}, 412)])
+def test_conflict_snapshot_protects_content_by_default_and_preserves_the_two_originals(
+  dav, monkeypatch, condition, status
+):
+  from joserfc import jwe
+  from joserfc.jwk import ECKey
+  from extensions.caldav import sync_observation
+  from inkcre_core.libs.obsrv.records import ObservationRecord
+  from scripts.read_caldav_conflict import read_pair
+
+  events = []
+  snapshots = []
+  monkeypatch.setattr(sync_observation, "current_observability", lambda: object())
+  monkeypatch.setattr(sync_observation, "emit_event", lambda _, attrs: events.append(attrs))
+  monkeypatch.setattr(
+    sync_observation, "record_event", lambda _, attrs: snapshots.append(attrs)
+  )
+  key = ECKey.generate_key("P-256")
+  path = create_calendar(dav)
+  href = path + "conflict.ics"
+  original = task(uuid4().hex).replace("Graph task", "private-original")
+  try:
+    assert dav.put(href, content=original).status_code == 201
+    current = dav.get(href)
+    note = "private-note" + "中文" * 400
+    edit = current.text.replace(
+      "END:VTODO", f"DUE:20261023T123400Z\r\nDESCRIPTION:{note}\r\nEND:VTODO"
+    )
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.description_change"] == "added"
+    assert not snapshots
+    from types import SimpleNamespace
+
+    runtime = SimpleNamespace(caldav_conflict_privacy=False)
+    monkeypatch.setattr(sync_observation, "current_observability", lambda: runtime)
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "plaintext"
+    record = ObservationRecord(
+      body="caldav.conflict", attributes=snapshots.pop()
+    ).model_dump()
+    assert "inkcre.caldav.conflict.jwe" not in record["attributes"]
+    assert read_pair(record, None) == {"current": current.content, "request": edit.encode()}
+    assert "private" not in repr(events)
+    runtime.caldav_conflict_privacy = True
+    with TestSession() as session:
+      installed = session.get_one(ExtensionModel, "inkcre/caldav")
+      installed.config = {**installed.config, "conflict_public_key": key.as_pem().decode()}
+      session.commit()
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "encrypted"
+    (snapshot,) = snapshots
+    record = ObservationRecord(body="caldav.conflict", attributes=snapshot).model_dump()
+    assert read_pair(record, key) == {"current": current.content, "request": edit.encode()}
+    record["attributes"]["inkcre.caldav.conflict.request_version"] = "0" * 64
+    with pytest.raises(ValueError, match="versions"):
+      read_pair(record, key)
+    assert snapshot["inkcre.caldav.path_key"] == events[-1]["inkcre.caldav.path_key"]
+    assert (
+      snapshot["inkcre.caldav.conflict.request_version"]
+      == sha256(edit.encode()).hexdigest()
+    )
+    assert snapshot["inkcre.caldav.conflict.current_version"] == current.headers[
+      "etag"
+    ].strip('"')
+    assert "private" not in repr([snapshots, events])
+    assert dav.get(href).content == current.content
+
+    huge = edit.replace(note, "private" * 4000)
+    assert dav.put(href, content=huge, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "too-large"
+
+    def fail(*args, **kwargs):
+      raise RuntimeError("private-error")
+
+    monkeypatch.setattr(jwe, "encrypt_compact", fail)
+    assert dav.put(href, content=edit, headers=condition).status_code == status
+    assert events[-1]["inkcre.caldav.conflict.snapshot"] == "failed"
+    assert (
+      dav.put(href, content=edit, headers={"If-Match": current.headers["etag"]}).status_code
+      == 204
+    )
+    assert len(snapshots) == 1
+    assert "private" not in repr(events)
+  finally:
+    dav.delete(path)

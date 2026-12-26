@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 import logging
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from .runtime import record_event
+from .log_record import TRACE_ID
 
 from opentelemetry.context import Context
 from opentelemetry.trace import INVALID_SPAN, Link, Span, SpanKind, StatusCode, use_span
@@ -397,12 +399,29 @@ def record_safely[T, **P](
     return None
 
 
+# A remote trace can cover multiple concurrent requests. Only bind locally
+# generated IDs, never an inbound request header or a JSON-RPC identifier.
+HTTP_REQUEST_ID: ContextVar[str | None] = ContextVar("http_request_id", default=None)
+
+
+@contextmanager
+def http_request_scope() -> Generator[str, None, None]:
+  request_id = f"fastapi.request.${uuid.uuid4()}"
+  token = HTTP_REQUEST_ID.set(request_id)
+  fallback = TRACE_ID.set(request_id)
+  try:
+    yield request_id
+  finally:
+    TRACE_ID.reset(fallback)
+    HTTP_REQUEST_ID.reset(token)
+
+
 @dataclass
 class Operation:
   """Business code owns the outcome. Optional SDK writes cannot change it."""
 
   span: Span = INVALID_SPAN
-  outcome: Literal["success", "error", "cancelled"] = "success"
+  outcome: Literal["success", "partial", "error", "cancelled"] = "success"
 
   def set_attribute(self, key: str, value: AttributeValue) -> None:
     record_safely(self.span.set_attribute, key, value)
@@ -425,6 +444,8 @@ def operation(
   Exceptions and cancellation propagate unchanged. Their messages, stack traces and
   status descriptions are never recorded by this context manager.
   """
+  request_id = HTTP_REQUEST_ID.get()
+  correlation = {"inkcre.request.id": request_id} if request_id else {}
   runtime = _current_runtime()
   span = INVALID_SPAN
   if runtime is not None and runtime.tracer is not None:
@@ -460,14 +481,16 @@ def operation(
     raise
   finally:
     elapsed = time.perf_counter() - started
-    if observation.outcome != "success":
+    final_attributes = {**(attributes or {}), **correlation}
+    observation.set_attributes(final_attributes)
+    if observation.outcome in ("error", "cancelled"):
       record_safely(span.set_status, StatusCode.ERROR)
     observation.set_attribute("inkcre.outcome", observation.outcome)
     record_safely(
       record_event,
       name,
       {
-        **(attributes or {}),
+        **final_attributes,
         "inkcre.operation": name,
         "outcome": observation.outcome,
         "duration_ms": elapsed * 1000,

@@ -1,6 +1,7 @@
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from joserfc.jwk import ECKey
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from inkcre_core.schemas.info_base.storage import StorageID
@@ -65,3 +66,22 @@ class CalDAVConfig(BaseModel):
     lt=2**31,
     description="新增内嵌媒体的可写存储或存储池 ID。留空使用 PostgreSQL。",
   )
+
+  conflict_public_key: str | None = Field(
+    default=None,
+    max_length=256,
+    description="单任务冲突对照用 P-256 公钥 PEM。默认保护模式下留空仅输出脱敏差异。",
+  )
+
+  @field_validator("conflict_public_key")
+  @classmethod
+  def validate_public_key(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    try:
+      key = ECKey.import_key(value)
+      if key.curve_name == "P-256" and key.as_pem().decode().strip() == value.strip():
+        return value
+    except Exception:
+      pass
+    raise ValueError("Expected a P-256 public key in PEM format")

@@ -1,9 +1,10 @@
 import base64
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 import mimetypes
+import re
 from typing import Any
 from urllib.parse import unquote_to_bytes
 
@@ -66,7 +67,10 @@ def declared_media_type(prop: Any) -> str | None:
 
 
 def extract(
-  text: str, *, linked_descriptions: Iterable[PropertyValue] = ()
+  text: str,
+  *,
+  linked_descriptions: Iterable[PropertyValue] = (),
+  preserve_inline: bool = False,
 ) -> tuple[str, list[PropertyValue]]:
   document = vobject.readOne(text)
   properties = []
@@ -136,11 +140,14 @@ def extract(
           )
         )
       del component.contents[name]
+  # Graph saves must preserve the full wire representation chosen at PUT.
+  if preserve_inline and not properties and text.startswith("BEGIN:VCALENDAR\r\n"):
+    return text, properties
   return document.serialize(validate=False), properties
 
 
 def compose(remainder: str, properties: list[PropertyValue]) -> str:
-  # extract() has already validated the components and serialized this calendar.
+  # An inline calendar is already the full wire representation.
   if not properties and remainder.startswith("BEGIN:VCALENDAR\r\n"):
     return remainder
   document = vobject.readOne(remainder)
@@ -188,8 +195,26 @@ def compose(remainder: str, properties: list[PropertyValue]) -> str:
   return document.serialize(validate=False)
 
 
-def normalize(text: str) -> str:
+def _content_lines(text: str) -> Counter[str]:
+  # Compare the validated serialization with its source, allowing field order
+  # and RFC 5545 line folding to differ, but not repairs or added fields.
+  return Counter(re.sub(r"\r\n[ \t]", "", text).split("\r\n"))
+
+
+def normalize(text: str, *, submitted_task: bytearray | None = None) -> str:
   remainder, properties = extract(text)
+  if (
+    submitted_task is not None
+    and not properties
+    and submitted_task.startswith(b"BEGIN:VCALENDAR\r\n")
+    and submitted_task.endswith(b"END:VCALENDAR\r\n")
+  ):
+    try:
+      original = submitted_task.decode()
+    except UnicodeDecodeError:
+      return remainder
+    if _content_lines(original) == _content_lines(remainder):
+      return original
   return compose(remainder, properties)
 
 

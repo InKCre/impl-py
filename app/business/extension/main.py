@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from collections.abc import Generator
 import importlib.metadata
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import EllipsisType
 import typing
 
@@ -36,6 +39,7 @@ from inkcre_core.schemas.extension import (
 )
 from inkcre_core.schemas.peer import CapabilityID, PeerProtocolResponse, PeerRef
 from app.business.peer.routes import peer_inbounds
+from app.business.extension_program.contract import ExtensionProgram
 from app.settings import settings
 from app.version import CORE_VERSION
 from app.runtime import request_process_restart
@@ -46,6 +50,9 @@ from .distribution import (
   DistributionConsumer,
   DistributionModules,
   PipDistributionConsumer,
+  StartupWheelInstallError,
+  StartupWheelPlanError,
+  apply_startup_wheels,
 )
 from .config import resolve_extension_registry_origin
 from .errors import (
@@ -87,11 +94,29 @@ from .state import (
   StateMutation,
   ConfigStateMutation,
   config_baseline,
+  require_enabled_selection,
 )
 
 
 LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 EXTENSION_MANAGEMENT_CAPABILITY = "core.extension.management.v2"
+_STARTUP_PREPARATION_CONCURRENCY = 4
+_startup_timings: ContextVar[dict[str, float] | None] = ContextVar(
+  "extension_startup_timings", default=None
+)
+
+
+@contextlib.contextmanager
+def _startup_step(step: str) -> Generator[None, None, None]:
+  timings = _startup_timings.get()
+  if timings is None:
+    yield
+    return
+  started = time.perf_counter()
+  try:
+    yield
+  finally:
+    timings[step] = timings.get(step, 0) + time.perf_counter() - started
 
 
 # Only audited decoder hooks can run without activating their distribution.
@@ -113,16 +138,26 @@ _REVIEWED_READERS = {
 class ExtensionDelegationError(RuntimeError):
   """The selected Peer returned an error or an invalid management response."""
 
-  def __init__(self, detail: JSONValue, *, status_code: int | None = None) -> None:
+  def __init__(
+    self,
+    detail: JSONValue,
+    *,
+    status_code: int | None = None,
+    retry_after: str | None = None,
+  ) -> None:
     super().__init__(detail)
     self.detail = detail
     self.status_code = status_code
+    self.retry_after = retry_after
 
 
 def _management_error(response: PeerProtocolResponse) -> ExtensionDelegationError | None:
   match response.status, response.body:
-    case (404 | 409 | 422) as status, {"detail": detail}:
-      return ExtensionDelegationError(detail, status_code=status)
+    case (404 | 409 | 422 | 503) as status, {"detail": detail}:
+      retry = response.headers.get("retry-after", ()) if status == 503 else ()
+      return ExtensionDelegationError(
+        detail, status_code=status, retry_after=next(iter(retry), None)
+      )
   return None
 
 
@@ -160,6 +195,11 @@ class ExtensionBase[ConfigT: pydantic.BaseModel](RuntimeExtensionBase, ext_id="_
       return cls.__dict__["__runtime_publication__"].peer_inbounds
 
   @classmethod
+  def python_program(cls) -> ExtensionProgram | None:
+    """Describe functions that a host may expose while this extension is active."""
+    return None
+
+  @classmethod
   async def on_start_async(cls, app: fastapi.FastAPI) -> None:
     cls.get_config()
     await super().on_start_async(app)
@@ -188,7 +228,13 @@ class _ActiveExtensionModel:
   async def update_config_schema_async(
     self, schema: dict[str, typing.Any]
   ) -> _ActiveExtensionModel:
-    await self.store.update_participation_config_schema(self.selection, schema)
+    if json.dumps(self.selection.config_schema, sort_keys=True) != json.dumps(
+      schema, sort_keys=True
+    ):
+      with _startup_step("schema"):
+        self.selection = await self.store.update_participation_config_schema(
+          self.selection, schema
+        )
     return self
 
   async def read_state_async(self) -> dict[str, typing.Any]:
@@ -280,6 +326,7 @@ class ExtensionHost:
     self._loaded: dict[str, tuple[str, str | None]] = {}
     self._runtime_lock = asyncio.Lock()
     self._operations: dict[str, Operation] = {}
+    self.startup_install_failures: dict[str, tuple[str, str]] = {}
     self._environment_application_pending = False
     self.pause_peer_execution: typing.Callable[[], typing.Awaitable[None]] | None = None
 
@@ -337,6 +384,8 @@ class ExtensionHost:
     self,
     peer_id: PeerRef,
     extension: str | None = None,
+    *,
+    startup: bool = False,
   ) -> ExtensionPeerStatus:
     if extension is not None:
       validate_coordinate(extension)
@@ -360,7 +409,7 @@ class ExtensionHost:
       else:
         distribution, version, repository = selected.identity
         schema, enabled = selected.config_schema, selected.enabled
-        if distribution == "python" and not restart_required:
+        if distribution == "python" and not restart_required and not startup:
           try:
             different = loaded not in (None, selected.artifact)
             restart_required = different or await self._discover(selected) is None
@@ -544,14 +593,14 @@ class ExtensionHost:
   def _assert_environment_packages_preserved(
     cls,
     before: dict[str, str],
-    allowed_project: str,
+    *allowed_projects: str,
   ) -> None:
     after = cls._environment_package_versions()
-    allowed = canonicalize_name(allowed_project)
+    allowed = {canonicalize_name(project) for project in allowed_projects}
     changed = sorted(
       name
       for name, version in before.items()
-      if name != allowed and after.get(name) != version
+      if name not in allowed and after.get(name) != version
     )
     if changed:
       raise ExtensionCompatibilityError(
@@ -644,7 +693,8 @@ class ExtensionHost:
     registry: tuple[ReleaseResolver, DistributionConsumer] | None = None,
   ) -> Installed | Staged:
     name, version, source_repository = pin.name, pin.version, pin.source_repository
-    installed = await self._discover(pin)
+    with _startup_step("discover"):
+      installed = await self._discover(pin)
     if installed is None and wheel_dir is None:
       raise ExtensionEnvironmentApplicationRequiredError(
         f"{name}@{version} is selected but absent from this Peer’s Python environment"
@@ -671,10 +721,12 @@ class ExtensionHost:
           installed=installed,
         )
     else:
-      release_client, consumer = registry or await self._operation_consumers()
-      release = await asyncio.to_thread(
-        self._resolve, name, version, allow_yanked=restore, release_client=release_client
-      )
+      with _startup_step("registry_config"):
+        release_client, consumer = registry or await self._operation_consumers()
+      with _startup_step("registry_release"):
+        release = await asyncio.to_thread(
+          self._resolve, name, version, allow_yanked=restore, release_client=release_client
+        )
     association = require_python_association(release)
     if installed is None and source_repository is None:
       assert wheel_dir is not None
@@ -687,8 +739,11 @@ class ExtensionHost:
     self._validate_installed_association(installed, association)
     return Installed(release, association, installed)
 
-  async def provision_enabled_distributions(self) -> bool:
+  async def provision_enabled_distributions(
+    self, *, on_progress: typing.Callable[[], None] = lambda: None
+  ) -> bool:
     """Apply missing exact enabled Python pins before this process starts serving."""
+    self.startup_install_failures.clear()
     peer_id = PeerManager.get_current_peer_ref()
     selections = tuple(
       row for row in await self.store.list_participations(peer_id) if row.enabled
@@ -709,43 +764,160 @@ class ExtensionHost:
 
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
       wheel_dir = Path(directory)
-      plan: list[tuple[ExtensionParticipation, Installed | Staged]] = []
-      for index, selection in enumerate(selections):
-        await self._require_enabled(selection)
+      slots = asyncio.Semaphore(_STARTUP_PREPARATION_CONCURRENCY)
+
+      async def prepare(
+        index: int, selection: ExtensionParticipation
+      ) -> Installed | Staged | None:
         selection_wheel_dir = wheel_dir / str(index)
         selection_wheel_dir.mkdir()
-        try:
-          prepared = await self._prepare_python(
-            selection,
-            selection_wheel_dir,
-            restore=True,
-            registry=registry,
+        async with slots:
+          try:
+            return await self._prepare_python(
+              selection, selection_wheel_dir, restore=True, registry=registry
+            )
+          except (ExtensionAcquisitionError, ExtensionRegistryError) as error:
+            LOGGER.warning(
+              "Could not prepare enabled Extension %s@%s: %s",
+              selection.name,
+              selection.version,
+              error,
+            )
+            return None
+          finally:
+            on_progress()
+
+      started = time.monotonic()
+      prepared = await asyncio.gather(
+        *(prepare(index, selection) for index, selection in enumerate(selections)),
+        return_exceptions=True,
+      )
+      for result in prepared:
+        if isinstance(result, BaseException):
+          raise result
+      staged = tuple(
+        (selection, result)
+        for selection, result in zip(selections, prepared, strict=True)
+        if isinstance(result, Staged)
+      )
+      LOGGER.info(
+        "Prepared %d missing Extension distributions out of %d enabled in %.2fs",
+        len(staged),
+        len(selections),
+        time.monotonic() - started,
+      )
+      await self._require_startup_selections(peer_id, selections)
+      if not staged:
+        return False
+
+      started = time.monotonic()
+      write_failed = False
+      if self.distribution_consumer is None:
+        applied, write_failed = await asyncio.to_thread(
+          self._apply_startup_batch, staged, wheel_dir, on_progress
+        )
+      else:
+        for selection, result in staged:
+          await self._require_enabled(selection)
+          await asyncio.to_thread(self._apply, result)
+          await self._require_enabled(selection)
+          on_progress()
+        applied = {selection.name for selection, _ in staged}
+      await self._require_startup_selections(peer_id, selections)
+
+      for selection, result in zip(selections, prepared, strict=True):
+        if not isinstance(result, Installed) and selection.name not in applied:
+          continue
+        assert isinstance(result, (Installed, Staged))
+        acquired = await self._discover(selection)
+        if acquired is None:
+          raise ExtensionAcquisitionError(
+            f"{selection.name}@{selection.version} is missing after startup installation"
           )
-        except (ExtensionAcquisitionError, ExtensionRegistryError) as error:
+        self._validate_installed_association(acquired, result.association)
+        LOGGER.info(
+          "Verified restored Extension distribution %s@%s",
+          selection.name,
+          selection.version,
+        )
+      LOGGER.info(
+        "Applied %d Extension distributions in %.2fs",
+        len(applied),
+        time.monotonic() - started,
+      )
+    return bool(applied) or write_failed
+
+  def _apply_startup_batch(
+    self,
+    staged: tuple[tuple[ExtensionParticipation, Staged], ...],
+    directory: Path,
+    on_progress: typing.Callable[[], None],
+  ) -> tuple[set[str], bool]:
+    applied: set[str] = set()
+    write_failed = False
+    failed_batch_plans = 0
+    # Bound the extra resolutions when many wheels are broken.
+    batch_plan_budget = max(1, len(staged) // 2)
+    constraints = directory / "startup-constraints.txt"
+
+    def attempt(batch: tuple[tuple[ExtensionParticipation, Staged], ...]) -> None:
+      nonlocal failed_batch_plans, write_failed
+      projects = tuple(canonicalize_name(item.association.project) for _, item in batch)
+      before = self._environment_package_versions()
+      protected = {
+        name: version for name, version in before.items() if name not in projects
+      }
+      constraints.write_text(
+        "".join(f"{name}==={version}\n" for name, version in sorted(protected.items())),
+        encoding="utf-8",
+      )
+      try:
+        apply_startup_wheels(
+          tuple(item.wheel for _, item in batch), constraints, set(protected)
+        )
+      except (StartupWheelPlanError, StartupWheelInstallError) as error:
+        install_failed = isinstance(error, StartupWheelInstallError)
+        if install_failed:
+          write_failed = True
+          importlib.invalidate_caches()
+          self._assert_environment_packages_preserved(before, *projects)
+        if len(batch) == 1:
+          selection, _ = batch[0]
+          self.startup_install_failures[selection.name] = (selection.version, str(error))
           LOGGER.warning(
-            "Could not prepare enabled Extension %s@%s: %s",
+            "Could not install enabled Extension %s@%s: %s",
             selection.name,
             selection.version,
             error,
           )
-          continue
-        plan.append((selection, prepared))
+          on_progress()
+        elif install_failed:
+          for item in batch:
+            attempt((item,))
+        else:
+          failed_batch_plans += 1
+          split = len(batch) // 2
+          resolve(batch[:split])
+          resolve(batch[split:])
+      else:
+        importlib.invalidate_caches()
+        self._assert_environment_packages_preserved(before, *projects)
+        applied.update(selection.name for selection, _ in batch)
+        on_progress()
 
-      applied = False
-      for selection, prepared in plan:
-        if isinstance(prepared, Installed):
-          continue
-        await self._require_enabled(selection)
-        await asyncio.to_thread(self._apply, prepared)
-        applied = True
-        await self._require_enabled(selection)
-        LOGGER.info(
-          "Restored enabled Extension distribution %s@%s before process startup",
-          selection.name,
-          selection.version,
-        )
+    def resolve(batch: tuple[tuple[ExtensionParticipation, Staged], ...]) -> None:
+      if failed_batch_plans >= batch_plan_budget:
+        for item in batch:
+          attempt((item,))
+      else:
+        attempt(batch)
 
-    # A later pip invocation can invalidate an earlier selection.
+    resolve(staged)
+    return applied, write_failed
+
+  async def _require_startup_selections(
+    self, peer_id: PeerRef, selections: tuple[ExtensionParticipation, ...]
+  ) -> None:
     current = await self.store.list_participations(peer_id)
     if {p.name: p.identity for p in current if p.enabled} != {
       p.name: p.identity for p in selections
@@ -753,38 +925,37 @@ class ExtensionHost:
       raise ExtensionStateConflictError(
         "Peer selections changed during startup restoration"
       )
-    if applied:
-      for selection, _ in plan:
-        await self._prepare_python(selection, None, restore=True, registry=registry)
-    return applied
 
   async def _require_enabled(
     self, selection: ExtensionParticipation
   ) -> ExtensionParticipation:
     current = await self.store.get_participation(selection.peer_id, selection.name)
-    if current is None or not current.enabled or current.identity != selection.identity:
-      raise ExtensionStateConflictError(
-        f"{selection.name} selection or enabled intent changed while startup was running"
-      )
-    return current
+    return require_enabled_selection(selection, current)
 
   async def _acquire(
-    self, state: InstalledExtension, selection: ExtensionParticipation
-  ) -> tuple[PythonReleaseDescriptor, AcquiredDistribution]:
+    self,
+    selection: ExtensionParticipation,
+    *,
+    registry: tuple[ReleaseResolver, DistributionConsumer] | None = None,
+  ) -> Installed:
     if selection.distribution != "python":
       raise ExtensionCompatibilityError(
         f"Cannot start {selection.distribution} on this Peer"
       )
-    if self._loaded.get(state.name) not in (None, selection.artifact):
+    if self._loaded.get(selection.name) not in (None, selection.artifact):
       raise ExtensionRestartRequiredError(
-        f"{state.name} was already imported from a different selection"
+        f"{selection.name} was already imported from a different selection"
       )
-    installed = await self._prepare_python(selection, None, restore=True)
+    installed = await self._prepare_python(selection, None, restore=True, registry=registry)
     assert isinstance(installed, Installed)
-    return installed.association, installed.acquired
+    return installed
 
   async def _start(
-    self, app: fastapi.FastAPI, state: InstalledExtension, selection: ExtensionParticipation
+    self,
+    app: fastapi.FastAPI,
+    state: InstalledExtension,
+    selection: ExtensionParticipation,
+    installed: Installed | None = None,
   ) -> RunningExtension:
     existing = self.running.get(state.name)
     if existing is not None:
@@ -793,8 +964,10 @@ class ExtensionHost:
           f"A different selection of {state.name} is already running"
         )
       return existing
-    association, acquired = await self._acquire(state, selection)
-    return await self._start_acquired(app, state, selection, association, acquired)
+    prepared = installed or await self._acquire(selection)
+    return await self._start_acquired(
+      app, state, selection, prepared.association, prepared.acquired
+    )
 
   def _load(
     self, pin: ExtensionParticipation, modules: DistributionModules
@@ -831,7 +1004,8 @@ class ExtensionHost:
     except ExtensionRuntimeClaimConflictError as error:
       raise ExtensionStateConflictError(str(error)) from error
     try:
-      extension = self._load(selection, modules)
+      with _startup_step("import"):
+        extension = self._load(selection, modules)
       extension.bind(
         _ActiveExtensionModel(state.name, dict(state.config), self.store, selection)
       )
@@ -848,7 +1022,8 @@ class ExtensionHost:
       selection.source_repository,
     )
     try:
-      await extension.on_start_async(app)
+      with _startup_step("hook"):
+        await extension.on_start_async(app)
       modules.assert_origins()
     except BaseException as error:
       await self._stop(running, cause=error)
@@ -886,17 +1061,24 @@ class ExtensionHost:
       raise BaseExceptionGroup("Extension cleanup failed", [cause, *errors])
 
   async def _activate(
-    self, app: fastapi.FastAPI, pin: ExtensionParticipation, *, online: bool
+    self,
+    app: fastapi.FastAPI,
+    pin: ExtensionParticipation,
+    *,
+    online: bool,
+    installed: Installed | None = None,
   ) -> ExtensionParticipation:
     name = pin.name
     current_core().admit = self._admit
-    pin = await self._require_enabled(pin)
+    with _startup_step("selection"):
+      state, pin = await self.store.get_activation(pin)
     existing = self.running.get(name)
-    running = await self._start(app, await self.get(name), pin)
+    running = await self._start(app, state, pin, installed)
     publish = False
     publication_error = None
     try:
-      current = await self._require_enabled(pin)
+      with _startup_step("selection"):
+        current = await self._require_enabled(pin)
       publish = online and bool(running.extension_class.published_peer_capabilities())
       if publish:
         try:
@@ -1023,34 +1205,107 @@ class ExtensionHost:
     self._load(pin, modules).load_decoders()
     modules.assert_origins()
 
-  async def start_enabled(self, app: fastapi.FastAPI) -> None:
+  async def start_enabled(
+    self,
+    app: fastapi.FastAPI,
+    *,
+    on_extension_completed: typing.Callable[[], None] | None = None,
+  ) -> None:
     """Restore exact local selections without installing into the serving process."""
     self.fastapi_app = app
     peer_id = PeerManager.get_current_peer_ref()
     current_core().admit = self._admit
     async with self._runtime_lock:
-      for pin in await self.store.list_participations(peer_id):
+      pins = await self.store.list_participations(peer_id)
+      install_failures = {
+        pin.name: self.startup_install_failures[pin.name][1]
+        for pin in pins
+        if pin.enabled
+        and pin.name in self.startup_install_failures
+        and self.startup_install_failures[pin.name][0] == pin.version
+      }
+      self.startup_install_failures.clear()
+      prepare_pins = tuple(
+        pin
+        for pin in pins
+        if pin.enabled
+        and pin.distribution == "python"
+        and pin.name not in self.running
+        and pin.name not in install_failures
+      )
+      registry = None
+      registry_error = None
+      if any(pin.source_repository is None for pin in prepare_pins):
+        started = time.perf_counter()
         try:
-          if not pin.enabled:
-            await self._restore_reader(pin)
-            continue
-          if pin.distribution is None:
-            resolver, _ = await self._operation_consumers()
-            release = await asyncio.to_thread(
-              self._resolve,
-              pin.name,
-              pin.version,
-              allow_yanked=True,
-              release_client=resolver,
-            )
-            require_python_association(release)
-            pin = await self.store.resolve_legacy_python_participation(
-              peer_id, pin.name, pin.version
-            )
-          await self._activate(app, pin, online=False)
+          registry = await self._operation_consumers()
         except Exception as error:
-          self._operations[pin.name] = Failure("activate", str(error))
-          LOGGER.exception("Cold restore failed for %s", pin.name)
+          registry_error = error
+        LOGGER.info(
+          "Cold restore Registry configuration in %.3fs", time.perf_counter() - started
+        )
+
+      slots = asyncio.Semaphore(_STARTUP_PREPARATION_CONCURRENCY)
+      timings_by_name = {pin.name: {} for pin in pins}
+
+      async def prepare(pin: ExtensionParticipation) -> Installed | Exception:
+        timings = timings_by_name[pin.name]
+        token = _startup_timings.set(timings)
+        try:
+          if pin.source_repository is None and registry_error is not None:
+            raise ExtensionRegistryError(
+              "Could not configure the Peer Extension Registry"
+            ) from (registry_error)
+          async with slots:
+            return await self._acquire(pin, registry=registry)
+        except Exception as error:
+          return error
+        finally:
+          _startup_timings.reset(token)
+
+      async with asyncio.TaskGroup() as tasks:
+        pending = {pin.name: tasks.create_task(prepare(pin)) for pin in prepare_pins}
+        # Imports and hooks publish process-wide routes and catalogs in selection order.
+        for pin in pins:
+          timings = timings_by_name[pin.name]
+          token = _startup_timings.set(timings)
+          try:
+            if not pin.enabled:
+              await self._restore_reader(pin)
+              continue
+            if pin.name in install_failures:
+              self._operations[pin.name] = Failure("install", install_failures[pin.name])
+              continue
+            if pin.distribution is None:
+              resolver, _ = await self._operation_consumers()
+              release = await asyncio.to_thread(
+                self._resolve,
+                pin.name,
+                pin.version,
+                allow_yanked=True,
+                release_client=resolver,
+              )
+              require_python_association(release)
+              pin = await self.store.resolve_legacy_python_participation(
+                peer_id, pin.name, pin.version
+              )
+            prepared = await pending[pin.name] if pin.name in pending else None
+            if isinstance(prepared, Exception):
+              raise prepared
+            await self._activate(app, pin, online=False, installed=prepared)
+          except Exception as error:
+            self._operations[pin.name] = Failure("activate", str(error))
+            LOGGER.exception("Cold restore failed for %s", pin.name)
+          finally:
+            _startup_timings.reset(token)
+            if pin.enabled:
+              if on_extension_completed is not None:
+                on_extension_completed()
+              LOGGER.info(
+                "Cold restore timings for %s: %s",
+                pin.name,
+                " ".join(f"{key}={seconds:.3f}" for key, seconds in timings.items()),
+              )
 
   async def close_running(self) -> None:
     async with self._runtime_lock:

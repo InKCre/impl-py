@@ -6,7 +6,6 @@ import random
 import typing
 from typing import Optional as Opt
 import sqlalchemy
-from sqlalchemy.orm import Mapped
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +15,10 @@ import sqlmodel
 from inkcre_core.database_contract import INTERNAL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
+from inkcre_core.schemas.info_base.aggregation import (
+  RelationAggregate,
+  RelationAggregateQuery,
+)
 from inkcre_core.schemas.info_base.block import BlockID, BlockMetadata, ResolverType
 from inkcre_core.schemas.info_base.relation import (
   RelationCreateForm,
@@ -27,7 +30,8 @@ from inkcre_core.schemas.info_base.relation import (
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.persistence.discovery import metadata_page
-from inkcre_core.persistence.info_base.filters import block_predicates
+from inkcre_core.persistence.info_base.aggregation import aggregate_relations
+from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 
@@ -108,16 +112,8 @@ def _publication_changes(current, previous):
   )
 
 
-def _safe_jsonb(
-  value: Mapped[str] | sqlalchemy.ColumnElement[str],
-) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  return sqlalchemy.case(
-    (sqlalchemy.func.pg_input_is_valid(value, "jsonb"), sqlalchemy.cast(value, JSONB))
-  )
-
-
 def _block_json() -> sqlalchemy.ColumnElement[dict[str, object] | None]:
-  return _safe_jsonb(sqlmodel.col(BlockModel.content))
+  return safe_jsonb(sqlmodel.col(BlockModel.content))
 
 
 def _is_file_content(content):
@@ -152,7 +148,7 @@ def _sha256_text(value):
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
   content = sqlmodel.col(BlockModel.content)
-  json_content = _safe_jsonb(content)
+  json_content = safe_jsonb(content)
   projected = sqlalchemy.case(
     (
       sqlalchemy.and_(
@@ -170,7 +166,7 @@ def _publication_block_digests(block_ids, projected_resolvers, ignored_content_k
     else_=content,
   )
   pointer_json = sqlalchemy.case(
-    (_is_file_content(json_content), _safe_jsonb(json_content["pointer"].astext)),
+    (_is_file_content(json_content), safe_jsonb(json_content["pointer"].astext)),
     else_=json_content,
   )
   pointer = sqlalchemy.case(
@@ -398,11 +394,16 @@ def _has_active_outgoing_prefix(
 
 class BlockRepository(Repository):
   async def create_many(self, forms: Iterable[BlockForm]) -> tuple[BlockModel, ...]:
-    """Insert producer fields and load database identities in one flush."""
-    blocks = tuple(BlockModel.from_form(form) for form in forms)
-    if blocks:
-      await self.save_many(blocks)
-    return blocks
+    """Bulk insert producer fields and return persistent Blocks in input order."""
+    fields = set(BlockForm.model_fields)
+    values = [form.model_dump(include=fields) for form in forms]
+    if not values:
+      return ()
+    await self._session.flush()
+    statement = sqlalchemy.insert(BlockModel).returning(
+      BlockModel, sort_by_parameter_order=True
+    )
+    return tuple(await self._session.scalars(statement, values))
 
   async def get_many(
     self, block_ids: typing.Collection[BlockID], *, lock: bool = False
@@ -514,12 +515,16 @@ class BlockRepository(Repository):
     if resolvers:
       await self._scan(self._by_resolvers(resolvers), visit)
 
-  async def get_by_file_origin(self, origin: str) -> tuple[BlockModel, ...]:
+  async def get_by_file_origin(
+    self, origin: str, *, lock: bool = False
+  ) -> tuple[BlockModel, ...]:
     content = _block_json()
     statement = sqlmodel.select(BlockModel).where(
       _is_file_content(content),
       sqlalchemy.func.jsonb_extract_path_text(content, "file_metadata", "origin") == origin,
     )
+    if lock:
+      statement = statement.order_by(sqlmodel.col(BlockModel.id)).with_for_update()
     return tuple(
       block
       for block in await self._session.scalars(statement)
@@ -721,6 +726,89 @@ class BlockRepository(Repository):
     )
     return (await self._session.scalars(statement)).first()
 
+  async def get_incoming_blocks(
+    self,
+    to_id: BlockID,
+    content: str,
+    *,
+    resolvers: typing.Collection[str],
+    json_ranges: tuple[str, typing.Collection[tuple[str, str]]] | None = None,
+  ) -> tuple[BlockModel, ...]:
+    """Read source Blocks of a named edge to one target, limited by resolver.
+
+    If specified, the inline JSON text field must match at least one inclusive range.
+    """
+    statement = (
+      sqlmodel.select(BlockModel)
+      .join(RelationModel, sqlmodel.col(BlockModel.id) == RelationModel.from_block_id)
+      .where(
+        RelationModel.to_block_id == to_id,
+        RelationModel.content == content,
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+      )
+      .order_by(sqlmodel.col(BlockModel.id))
+    )
+    if json_ranges is not None:
+      field, ranges = json_ranges
+      if not ranges:
+        return ()
+      value = _inline_json_text(resolvers, field).collate("C")
+      statement = statement.where(
+        sqlalchemy.or_(
+          *(sqlalchemy.and_(value >= first, value <= last) for first, last in ranges)
+        )
+      )
+    return tuple(await self._session.scalars(statement))
+
+  async def get_with_outgoing(
+    self,
+    block_ids: typing.Collection[BlockID],
+    *,
+    members: typing.Sequence[
+      tuple[typing.Collection[BlockID], str, typing.Collection[str]]
+    ] = (),
+    content_prefix: str,
+  ) -> tuple[tuple[BlockModel, RelationModel | None], ...]:
+    """Read selected Blocks and their matching outgoing edges in one snapshot.
+
+    Member selections add source Blocks by target IDs, edge content and source
+    resolvers. Blocks with no matching outgoing edge are returned with None.
+    """
+    identity = sqlmodel.col(BlockModel.id)
+    origin = sqlmodel.col(RelationModel.from_block_id)
+    label_column = sqlmodel.col(RelationModel.content)
+    selections = [
+      sqlalchemy.select(identity)
+      .join(RelationModel, identity == origin)
+      .where(
+        sqlmodel.col(RelationModel.to_block_id).in_(tuple(targets)),
+        label_column == label,
+        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+      )
+      for targets, label, resolvers in members
+      if targets
+    ]
+    if block_ids:
+      selections.append(sqlalchemy.select(identity).where(identity.in_(tuple(block_ids))))
+    if not selections:
+      return ()
+    selection = selections[0] if len(selections) == 1 else sqlalchemy.union(*selections)
+    statement = (
+      sqlmodel.select(BlockModel, RelationModel)
+      .outerjoin(
+        RelationModel,
+        sqlalchemy.and_(
+          origin == identity,
+          label_column.startswith(content_prefix, autoescape=True),
+        ),
+      )
+      .where(identity.in_(selection))
+      .order_by(identity, sqlmodel.col(RelationModel.id))
+    )
+    return tuple(
+      (block, relation) for block, relation in await self._session.execute(statement)
+    )
+
   async def select_ids(
     self,
     limit: int,
@@ -826,7 +914,7 @@ type RelationEndpoint = typing.Literal["from", "to", "both"]
 def _accept_legacy_endpoints[**P](
   write: Callable[P, Awaitable[RelationModel]],
 ) -> Callable[P, typing.Coroutine[object, object, RelationModel]]:
-  """Keep the typed SDK signature while accepting pre-0.3.20 extension calls."""
+  """Keep the typed SDK signature while accepting pre-0.3.22 extension calls."""
 
   @wraps(write)
   async def invoke(*args: P.args, **kwargs: P.kwargs) -> RelationModel:
@@ -848,17 +936,16 @@ class RelationRepository(Repository):
   async def create_many(
     self, forms: Iterable[RelationCreateForm]
   ) -> tuple[RelationModel, ...]:
-    """Insert directed relations without committing the surrounding operation."""
-    relations = tuple(
-      RelationModel(
-        from_block_id=form.from_block_id, to_block_id=form.to_block_id, content=form.content
-      )
-      for form in forms
+    """Bulk insert directed Relations and return them in input order."""
+    fields = set(RelationCreateForm.model_fields)
+    values = [form.model_dump(include=fields) for form in forms]
+    if not values:
+      return ()
+    await self._session.flush()
+    statement = sqlalchemy.insert(RelationModel).returning(
+      RelationModel, sort_by_parameter_order=True
     )
-    if relations:
-      self._session.add_all(relations)
-      await self._session.flush()
-    return relations
+    return tuple(await self._session.scalars(statement, values))
 
   async def get_many(
     self, relation_ids: typing.Collection[RelationID]
@@ -1016,6 +1103,9 @@ class RelationRepository(Repository):
       )
     )
 
+  async def aggregate(self, query: RelationAggregateQuery) -> tuple[RelationAggregate, ...]:
+    return await aggregate_relations(self._session, query)
+
   async def find_json_field_many(
     self, content_prefix: str, field: str, values: typing.Collection[str]
   ) -> tuple[RelationModel, ...]:
@@ -1027,7 +1117,7 @@ class RelationRepository(Repository):
       sqlmodel.select(RelationModel)
       .where(
         content.startswith(content_prefix, autoescape=True),
-        _safe_jsonb(content)[field].astext.in_(tuple(values)),
+        safe_jsonb(content)[field].astext.in_(tuple(values)),
       )
       .order_by(sqlmodel.col(RelationModel.id))
     )
@@ -1065,7 +1155,7 @@ class RelationRepository(Repository):
     self, source: BlockID, field: str, value: int
   ) -> tuple[RelationModel, ...]:
     """Exclude only different integers. The caller checks all remaining JSON facts."""
-    key = _safe_jsonb(sqlmodel.col(RelationModel.content))[field].astext
+    key = safe_jsonb(sqlmodel.col(RelationModel.content))[field].astext
     # Keep missing or non-integer keys and payloads PostgreSQL cannot decode.
     other = sqlalchemy.func.nullif(key, str(value))
     statement = sqlmodel.select(RelationModel).where(

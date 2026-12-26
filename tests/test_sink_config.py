@@ -21,7 +21,7 @@ def test_sink_config_updates_one_snapshot_and_only_publishes_valid_changes(
       sql_reads.clear()
       changed = await SinkManager.update_config(sink.id, {"pat": "new"})
       assert len(sql_reads) == 1
-      assert changed.config == {"pat": "new"}
+      assert changed.config == {"pat": "new", "extensions": {}}
       with pytest.raises(pydantic.ValidationError):
         await SinkManager.update_config(sink.id, {"pat": ""})
       assert running.config.pat == "new"

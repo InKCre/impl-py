@@ -19,6 +19,8 @@ jobs:
     if: github.repository == 'InKCre/impl-py' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
+      actions: write
+      checks: read
       contents: write
       pull-requests: write
     steps:
@@ -41,5 +43,6 @@ jobs:
       - name: Prepare or refresh Version PR
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PROJECTS: ${{ inputs.projects }}
         run: bash scripts/automation/release_pr.sh

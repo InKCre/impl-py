@@ -2,4 +2,10 @@
 
 使用已获准的部署连接。从命令行自身的帮助获取当前版本的操作。先确认选中的环境再发出写入。
 
+用 `inkcre-cli extension upgrade <namespace/name> --version <版本>` 升级已选择的 Extension。版本与来源已一致时直接返回。原来启用的 Extension 会短暂停用，命令会等到新版本运行。原来未启用时只更新选择。
+
+省略 `--source-repository <URL>` 和 `--registry` 时沿用当前来源。`--peer <Peer ID>` 指定目标 Peer，需要接入的 Core 支持转发 Extension 状态查询。`--timeout-seconds` 调整总等待上限（默认 300 秒）。中途失败时，可按报错中的状态和命令继续处理。
+
 [用户指南](https://inkcre.dev/guide/connect-cli) · [独立开发验证](docs/development.md)
+
+用 `inkcre-cli upload <文件> [更多文件…]` 上传本机文件。每项返回文件块 ID 或错误，可使用 `--json` 获取结构化结果。文件大小上限为 16 MiB。

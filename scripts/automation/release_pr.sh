@@ -38,10 +38,13 @@ git config user.name github-actions[bot]
 git config user.email 41898282+github-actions[bot]@users.noreply.github.com
 git add --all
 git commit -m "$title"
+pr_head="$(git rev-parse HEAD)"
 if [ -z "$expected_sha" ] ||
   [ "$(git rev-parse "$expected_sha^")" != "$root_sha" ] ||
   ! git diff --quiet "$expected_sha" HEAD; then
   git push --force-with-lease="refs/heads/$branch:$expected_sha" origin "HEAD:refs/heads/$branch"
+else
+  pr_head="$expected_sha"
 fi
 
 pr_number="$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number // empty')"
@@ -50,3 +53,6 @@ if [ -n "$pr_number" ]; then
 else
   gh pr create --base main --head "$branch" --title "$title" --body-file "$body"
 fi
+
+# Resolve the open PR again after creation and use the head actually pushed.
+bash scripts/automation/release_pr_checks.sh "$pr_head"

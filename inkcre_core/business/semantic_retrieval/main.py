@@ -258,7 +258,7 @@ class SemanticRetrievalManager:
     profile_id = cls._profile_id(selected)
     query_vector = await cls._embed_query(selected, query, records=(model, provider))
 
-    async with semantic_read_uow() as repository:
+    async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.retrieve_matches(selected, query_vector, retrieval_options)
     matches: list[SemanticRetrievalMatch] = [
       BlockSemanticRetrievalMatch(entity=entity, score=cls._score(distance))
@@ -302,7 +302,9 @@ class SemanticRetrievalManager:
     vector = await cls._embed_query(selected, query, records=(model, provider))
 
     async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
-      async with semantic_retrieval_uow() as repository:
+      async with semantic_retrieval_uow(
+        ResolverManager.vector_excluded_resolvers()
+      ) as repository:
         distances = await repository.relation_distances(selected, vector, ids)
       return {identity: cls._score(distance) for identity, distance in distances.items()}
 
@@ -437,9 +439,15 @@ class SemanticRetrievalManager:
   ) -> str:
     try:
       if entity_type == "block":
-        text = await ResolverManager.get(typing.cast(BlockModel, entity)).get_text()
+        resolver = ResolverManager.get(typing.cast(BlockModel, entity))
+        if not resolver.vector_index:
+          raise _ProjectionUnavailable("vector_index_disabled")
+        text = await resolver.get_text()
       else:
-        text = await RelationService.get_text(typing.cast(RelationModel, entity))
+        text = await RelationService.get_text(
+          typing.cast(RelationModel, entity),
+          excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
+        )
     except UnknownResolverError as error:
       raise _ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:
@@ -485,7 +493,9 @@ class SemanticRetrievalManager:
     rebuild_cutoff: datetime.datetime | None,
   ) -> _CandidatePage:
     profile_id = cls._profile_id(profile)
-    async with semantic_retrieval_uow() as repository:
+    async with semantic_retrieval_uow(
+      ResolverManager.vector_excluded_resolvers()
+    ) as repository:
       if entity_type == "block":
         rows = await repository.candidate_blocks(profile_id, cursor, page_size)
         entities = tuple(

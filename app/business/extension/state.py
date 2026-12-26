@@ -9,7 +9,7 @@ import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 
 from inkcre_core.persistence.extension.repository import ExtensionRepository
-from inkcre_core.persistence.extension.uow import extension_uow
+from inkcre_core.persistence.extension.uow import extension_read, extension_uow
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 
 from .errors import ExtensionNotInstalledError, ExtensionStateConflictError
@@ -52,6 +52,16 @@ class PeerExtension(typing.NamedTuple):
   name: str
   nickname: str | None
   selection: ExtensionParticipation | None
+
+
+def require_enabled_selection(
+  selection: ExtensionParticipation, current: ExtensionParticipation | None
+) -> ExtensionParticipation:
+  if current is None or not current.enabled or current.identity != selection.identity:
+    raise ExtensionStateConflictError(
+      f"{selection.name} selection or enabled intent changed while startup was running"
+    )
+  return current
 
 
 StateMutation: typing.TypeAlias = Callable[[dict[str, typing.Any]], dict[str, typing.Any]]
@@ -130,6 +140,21 @@ class ExtensionStateService:
     async with extension_uow() as repository:
       row = await repository.get(name)
       return self._extension(row) if row is not None else None
+
+  async def get_activation(
+    self, selection: ExtensionParticipation
+  ) -> tuple[InstalledExtension, ExtensionParticipation]:
+    async with extension_read() as repository:
+      model = await repository.get(selection.name)
+      installation = model.installations.get(str(selection.peer_id)) if model else None
+      current = require_enabled_selection(
+        selection,
+        self._participation(selection.name, selection.peer_id, installation)
+        if installation is not None
+        else None,
+      )
+      assert model is not None
+      return self._extension(model), current
 
   async def ensure(self, name: str, nickname: str) -> InstalledExtension:
     async with extension_uow() as repository:
@@ -227,7 +252,7 @@ class ExtensionStateService:
   async def get_participation(
     self, peer_id: uuid.UUID, name: str
   ) -> ExtensionParticipation | None:
-    async with extension_uow() as repository:
+    async with extension_read() as repository:
       installation = await repository.get_participation(name, peer_id)
       return (
         self._participation(name, peer_id, installation)

@@ -22,7 +22,7 @@ _LEGACY_ENDPOINT_NAMES = {"from_block_id": "from_", "to_block_id": "to_"}
 
 
 def normalize_relation_keywords(kwargs: dict[str, object]) -> None:
-  """Accept pre-0.3.20 extension keywords without advertising them in signatures."""
+  """Accept pre-0.3.22 extension keywords without advertising them in signatures."""
   for name, old in _LEGACY_ENDPOINT_NAMES.items():
     if old in kwargs:
       if name in kwargs:
