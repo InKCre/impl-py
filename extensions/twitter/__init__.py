@@ -82,9 +82,7 @@ class Extension(
     from inkcre_core.business.job import JobManager
 
     from . import media_collection  # noqa: F401
-    from .setup_flow import _reconcile_oauth_state
 
-    await _reconcile_oauth_state()
     await super().on_start_async(app)
     await JobManager.sync_job_types()
 
@@ -102,29 +100,3 @@ class Extension(
   def api_dependencies(cls) -> list[params.Depends]:
     """Setup, media and session exchange require Peer JWT on their own routes."""
     return []
-
-  @classmethod
-  async def update_config_async(
-    cls,
-    value: dict[str, typing.Any] | TwitterExtensionConfig,
-  ) -> TwitterExtensionConfig:
-    """Keep generic config writes consistent with setup-owned OAuth state."""
-    from .setup_flow import _fingerprint, _invalidate_mismatched_oauth_state
-
-    validated = (
-      TwitterExtensionConfig.model_validate(value) if isinstance(value, dict) else value
-    )
-
-    def update(config_model, state_model):
-      config = typing.cast(TwitterExtensionConfig, config_model)
-      state = typing.cast(TwitterExtensionState, state_model)
-      if _fingerprint(validated) != _fingerprint(config):
-        state, _ = _invalidate_mismatched_oauth_state(
-          validated,
-          state,
-          reason="OAuth App changed",
-        )
-      return validated, state
-
-    config, _ = await cls.mutate_config_and_state_async(update)
-    return config
