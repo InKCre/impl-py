@@ -367,7 +367,7 @@ class ExtensionHost:
     if task is None:
       yield running is not None and running.phase == "active"
       return
-    # A task admitted before draining may still resolve its cached Source.
+    # A task admitted before draining may still resolve its Source.
     if running is None or running.phase != "active" or task in running.users:
       yield running is not None and task in running.users
       return

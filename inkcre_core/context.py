@@ -16,7 +16,6 @@ if TYPE_CHECKING:
   from .business.job import _Execution
   from .business.peer.contracts import PeerInbound, PeerOutboundFactory
   from .business.peer.main import _ConfirmedPublication
-  from .business.source.main import RegisteredSource
 
 
 @dataclass(frozen=True)
@@ -90,7 +89,6 @@ class Core:
       else None
     )
     self.admit: Callable[[type], AbstractContextManager[bool]] | None = None
-    self.sources: dict[int, RegisteredSource] = {}
     self.inbounds: dict[str, PeerInbound] = {}
     self.outbounds: dict[str, PeerOutboundFactory] = {}
     self._confirmed_peer_publication: _ConfirmedPublication | None = None
@@ -122,7 +120,6 @@ class Core:
 
         await JobManager.shutdown()
       self.accepting_jobs = False
-      self.sources.clear()
       self.inbounds.clear()
       self.outbounds.clear()
       from .libs.obsrv.telemetry import close_telemetry, observe_safely

@@ -1,7 +1,6 @@
 """J1–J3: real IMAP -> Job -> graph -> Resolver/Storage acceptance."""
 
 from __future__ import annotations
-from inkcre_core import current_core
 
 import collections.abc
 import datetime
@@ -102,7 +101,6 @@ def _reset_acceptance_database() -> None:
     }
     db.add(extension)
     db.commit()
-  current_core().sources.clear()
 
 
 async def _bootstrap_runtime_catalogs() -> None:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from inkcre_core.context import can_execute, current_core
+from inkcre_core.context import can_execute
 from inkcre_core.configuration import declared_models
 
 import abc
@@ -209,20 +209,15 @@ class SourceManager:
 
   @classmethod
   async def get_source_ins(cls, source_id: SourceID) -> RegisteredSource:
-    """Reuse an instance only for a live Source and its current plugin class."""
-    source = await cls.get(source_id)
-    cache = current_core().sources
-    if source is None:
-      cache.pop(source_id, None)
-      raise SourceNotFoundError(f"Source {source_id} does not exist")
+    """Resolve the current implementation. Only persisted state spans operations."""
+    async with source_uow() as uow:
+      source = await _require_source(uow.sources, source_id)
     source_class = cls.source_class(source.type)
     if source_class is None:
       raise ValueError(f"Source class {source.type} not registered.")
     if not can_execute(source_class):
       raise SourceNotFoundError("Source is inactive on this Peer")
-    if type(cache.get(source_id)) is not source_class:
-      cache[source_id] = source_class(_id=source_id)
-    return cache[source_id]
+    return source_class(_id=source_id)
 
   @classmethod
   async def create(
@@ -349,8 +344,7 @@ class SourceManager:
       if source is None:
         return False
       await uow.sources.delete(source)
-    current_core().sources.pop(source_id, None)
-    return True
+      return True
 
   @classmethod
   async def ensure_block_async(

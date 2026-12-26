@@ -23,7 +23,6 @@ async def test_concurrent_instances_keep_their_identity_and_restore_nested_scope
         assert current_core() is other
       await asyncio.sleep(0)
       assert current_core() is core
-      assert core.sources is not other.sources
       return PeerManager.get_current_peer_ref()
 
   try:
@@ -36,31 +35,6 @@ async def test_concurrent_instances_keep_their_identity_and_restore_nested_scope
   with pytest.raises(RuntimeError, match="closed"):
     with first.bind():
       pass
-
-
-async def test_source_instances_follow_the_registered_class(monkeypatch):
-  from inkcre_core.business.source import SourceBase, SourceManager
-  from inkcre_core.business.source.main import EmptySourceCommandConfig
-  from inkcre_core.schemas.source import SourceModel
-
-  monkeypatch.setattr(SourceManager, "_SOURCE_CLASSES", {})
-  monkeypatch.setattr(current_core(), "sources", {})
-
-  def register():
-    class Plugin(SourceBase[EmptySourceCommandConfig]):
-      async def collect(self, job, config):
-        pass
-
-    return Plugin
-
-  original = register()
-  row = SourceModel(id=1, type=f"{original.__module__}.{original.__qualname__}")
-  monkeypatch.setattr(SourceManager, "get", AsyncMock(return_value=row))
-  first = await SourceManager.get_source_ins(1)
-  assert type(first) is original
-  assert await SourceManager.get_source_ins(1) is first
-  replacement = register()
-  assert type((await SourceManager.get_source_ins(1))) is replacement
 
 
 async def test_borrowed_engine_is_not_disposed_and_options_are_explicit():

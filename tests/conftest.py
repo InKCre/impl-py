@@ -146,13 +146,12 @@ def create_model(seed_record):
 
 
 @pytest.fixture
-def empty_graph(application_core_scope, seed_record):
+def empty_graph(seed_record):
   """Isolate committed graph effects in the explicitly disposable test database."""
   from sqlalchemy import text
   from tests.database import TestSession
 
   def clear():
-    application_core_scope.sources.clear()
     with TestSession() as db, db.begin():
       # A leaked async transaction cannot finish while this sync fixture is blocked.
       db.connection().execute(text("SET LOCAL lock_timeout = '5s'"))

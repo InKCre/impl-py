@@ -313,7 +313,7 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
 
 
 @pytest.fixture
-def corpus_rows(request: pytest.FixtureRequest, application_core_scope):
+def corpus_rows(request: pytest.FixtureRequest):
   # One writer owns this disposable database. Previously committed rows may
   # have identical URLs or be linked to the new graph. Never follow those links.
   models = (JobModel, SourceModel, BlockModel, StorageBlobModel)
@@ -328,9 +328,6 @@ def corpus_rows(request: pytest.FixtureRequest, application_core_scope):
       db.connection().execute(
         sqlmodel.delete(model).where(sqlmodel.col(model.id).in_(created))
       )
-      if model is SourceModel:
-        for source_id in created:
-          application_core_scope.sources.pop(source_id, None)
 
 
 @asynccontextmanager
