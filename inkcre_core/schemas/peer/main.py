@@ -38,7 +38,7 @@ _CAPABILITIES_ADAPTER = pydantic.TypeAdapter(tuple[PeerCapabilityAdvertisement, 
 
 
 def normalize_capability_snapshot(
-  value: typing.Any,
+  value: object,
 ) -> tuple[PeerCapabilityAdvertisement, ...]:
   """Validate, de-duplicate, and deterministically order one full snapshot."""
   capabilities = _CAPABILITIES_ADAPTER.validate_python(value or ())

@@ -159,11 +159,6 @@ class AgentDefinitionModel(sqlmodel.SQLModel, table=True):
   def canonical_tools(cls, value: typing.Iterable[str]) -> tuple[str, ...]:
     return normalize_agent_tools(value)
 
-  @pydantic.field_validator("tool_choice", mode="before")
-  @classmethod
-  def canonical_tool_choice(cls, value: typing.Any) -> ToolChoice | None:
-    return _TOOL_CHOICE_ADAPTER.validate_python(value)
-
   @pydantic.field_validator("max_model_calls_per_turn")
   @classmethod
   def positive_model_call_budget(cls, value: int) -> int:

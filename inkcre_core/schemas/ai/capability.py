@@ -10,7 +10,7 @@ AIModality: typing.TypeAlias = str
 AIFeature: typing.TypeAlias = str
 
 
-def _canonical_string_set(value: typing.Any) -> tuple[str, ...]:
+def _canonical_string_set(value: object) -> tuple[str, ...]:
   if not isinstance(value, (list, tuple, set, frozenset)):
     raise ValueError("value must be an array of strings")
   items = tuple(value)
@@ -31,15 +31,9 @@ class AICapability(pydantic.BaseModel):
   output_modalities: tuple[AIModality, ...]
   features: tuple[AIFeature, ...] = ()
 
-  _normalize_input_modalities = pydantic.field_validator("input_modalities", mode="before")(
-    _canonical_string_set
-  )
-  _normalize_output_modalities = pydantic.field_validator(
-    "output_modalities", mode="before"
+  _normalize_sets = pydantic.field_validator(
+    "input_modalities", "output_modalities", "features", mode="before"
   )(_canonical_string_set)
-  _normalize_features = pydantic.field_validator("features", mode="before")(
-    _canonical_string_set
-  )
 
 
 class EmbeddingCapability(AICapability):
@@ -67,9 +61,14 @@ AIModelCapability: typing.TypeAlias = typing.Annotated[
 CAPABILITIES_ADAPTER = pydantic.TypeAdapter(tuple[AIModelCapability, ...])
 
 
-def normalize_capabilities(value: typing.Any) -> tuple[AIModelCapability, ...]:
+def normalize_capabilities(value: object) -> tuple[AIModelCapability, ...]:
   """Validate and canonically order one declaration per capability type."""
-  capabilities = CAPABILITIES_ADAPTER.validate_python(value)
+  return order_capabilities(CAPABILITIES_ADAPTER.validate_python(value))
+
+
+def order_capabilities(
+  capabilities: tuple[AIModelCapability, ...],
+) -> tuple[AIModelCapability, ...]:
   types = tuple(capability.type for capability in capabilities)
   if len(types) != len(set(types)):
     raise ValueError("duplicate AI capability types are not allowed")

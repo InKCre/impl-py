@@ -6,7 +6,12 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
-from .capability import CAPABILITIES_ADAPTER, AIModelCapability, normalize_capabilities
+from .capability import (
+  CAPABILITIES_ADAPTER,
+  AIModelCapability,
+  normalize_capabilities,
+  order_capabilities,
+)
 
 
 AIDialectID: typing.TypeAlias = str
@@ -145,10 +150,7 @@ class AIModelModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  @pydantic.field_validator("capabilities", mode="before")
-  @classmethod
-  def canonical_capabilities(cls, value: typing.Any) -> tuple[AIModelCapability, ...]:
-    return normalize_capabilities(value)
+  _order_capabilities = pydantic.field_validator("capabilities")(order_capabilities)
 
 
 class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
