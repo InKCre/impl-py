@@ -214,24 +214,6 @@ def scene(monkeypatch):
   return _Scene(monkeypatch)
 
 
-@pytest.mark.parametrize(
-  "content",
-  [
-    _SRT,
-    "WEBVTT\n\n00:04.000 --> 00:07.000\nLinked subtitle",
-    "[Events]\n"
-    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-    "Dialogue: 0,0:00:04.00,0:00:07.00,Default,,0,0,0,,Linked subtitle",
-  ],
-)
-async def test_linked_subtitles_before_embedded(scene, content):
-  scene.seed_child("subtitle", content, resolver="core.file.v1")
-  scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(0, 2000, "Embedded"),))
-  result = await scene.resolver.get_faithful_text()
-  assert result.subtitle == "[00:04] Linked subtitle"
-  assert not scene.asr_calls
-
-
 async def test_embedded_subtitle_skips_asr_and_ocr_is_independent(scene):
   scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(5000, 6000, "Embedded"),))
   result = await scene.resolver.get_faithful_text()
@@ -530,6 +512,7 @@ async def test_read_only_hydrates_storage_backed_text_child_without_reading_vide
 
 
 async def test_direct_subtitle_file_edge_is_parsed_and_materialized(scene):
+  scene.solved = replace(scene.solved, subtitle_cues=(SubtitleCue(0, 2000, "Embedded"),))
   source = scene.seed_child("subtitle", _SRT, resolver="core.file.v1")
   result = await scene.resolver.get_faithful_text()
   assert result.subtitle == "[00:04] Linked subtitle"
@@ -713,40 +696,30 @@ async def test_generic_file_label_is_not_used_as_title_hint(scene):
 
 
 @pytest.mark.parametrize(
-  ("text_model", "ocr_outputs", "expected_status"),
+  ("text_model", "text", "fail_first", "expected_status"),
   [
-    (None, (), "unconfigured"),
-    (20, ("", ""), "no_visible_text"),
-    (20, ("Detected title", ""), "extracted"),
-    (20, ("Detected title", RuntimeError("boom")), "partial"),
-    (20, (RuntimeError("boom"), RuntimeError("boom")), "failed"),
+    (None, "", False, "unconfigured"),
+    (20, "", False, "no_visible_text"),
+    (20, "Detected title", False, "extracted"),
+    (20, "Detected title", True, "partial"),
+    (20, "", True, "failed"),
   ],
 )
 async def test_prepare_for_interpretation_reports_sampling_and_ocr_status(
-  scene, monkeypatch, text_model, ocr_outputs, expected_status
+  scene, text_model, text, fail_first, expected_status
 ):
   scene.config = VideoResolverConfig(text_model=text_model)
-  scene.frames = tuple(
-    VideoKeyframe(timestamp_ms=index * 2000, data=b"jpeg", mime_type="image/jpeg")
-    for index in range(8)
-  )
-  outputs = iter(ocr_outputs)
-
-  async def fake_ocr(_cls, _model, _image):
-    value = next(outputs, "")
-    if isinstance(value, Exception):
-      raise value
-    return OCRResult(text=value)
-
-  monkeypatch.setattr(AIManager, "ocr", classmethod(fake_ocr))
+  scene.ocr_text_override = text
+  if fail_first:
+    scene.fail_ocr.add(scene.frames[0].data)
 
   prepared = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
-  assert prepared.sampled_keyframe_count == 8
+  assert prepared.sampled_keyframe_count == len(scene.frames)
   assert len(prepared.keyframes) == 6
   assert prepared.ocr_status == expected_status
   if expected_status == "extracted":
     reused = await scene.resolver.prepare_for_interpretation(include_keyframes=True)
-    assert reused.sampled_keyframe_count == 8
+    assert reused.sampled_keyframe_count == len(scene.frames)
     assert reused.ocr_status == "reused"
 
 
