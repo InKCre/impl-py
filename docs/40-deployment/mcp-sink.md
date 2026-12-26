@@ -19,6 +19,14 @@
 
 自动维护若只剩上一轮已报告 HTTP 403、404 或 410 且未改动的块，下一轮最多延后至上次完成后六小时。出现其他待处理块或编辑时仍按常规调度，届时可能一起重试。手动维护不受此延迟影响。
 
+### 连接失败时查什么
+
+在 `http.server` 上按请求 ID 查 `inkcre.mcp.client`。个人隧道为启动探测和发现请求标记 `tunnel_discovery`，转发请求标记 `tunnel`，部署验证脚本标记 `deployment_check`，其余为 `unmarked`。这些标记仅帮助定位调用方，任何客户端都可伪造，不能用于授权。
+
+`inkcre.mcp.stage` 区分认证、HTTP 传输和 JSON-RPC 协议错误。POST 400 可按 `inkcre.mcp.error_code` 区分请求媒体类型、JSON 解析、参数和协议版本等问题。406 的 `accept_json` 或 `accept_sse` 表示需要接受 JSON 或事件流。HTTP 200 也可能携带 JSON-RPC 错误。优先看探测之后同一时间段的工具调用和就绪状态。
+
+仅记录已知方法和协议版本的分类。请求和 JSON 响应分别最多检查 8 KiB，超过上限时跳过对应的 JSON 解析，保留 HTTP 层信息。没有方法名时也可能是鉴权或协商提前结束。对照 [邮件搜索诊断](../30-unit-tdd/mail-extension.md#实时搜索) 可继续定位外部调用。
+
 [对话客户端用户指南](https://inkcre.dev/guide/sinks/chatgpt)
 
 ## 开放扩展程序

@@ -57,6 +57,7 @@ def sink_ready(base, config):
       "Authorization": "Bearer " + config["INKCRE_MCP_PAT"],
       "Content-Type": "application/json",
       "Accept": "application/json, text/event-stream",
+      "X-InKCre-MCP-Client": "deployment_check",
     },
   )
   with urllib.request.urlopen(request, timeout=15) as response:
