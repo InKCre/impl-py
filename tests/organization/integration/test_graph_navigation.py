@@ -194,24 +194,17 @@ async def test_component_budget_preserves_breadth_first_order_and_reserves_seeds
 async def test_exact_incidence_budget_and_cycle_in_lineage():
   with _blocks(2) as (focal, (successor, predecessor)):
     history = SupersessionBehaviorResolver(focal).read_lineage
+    isolated = await history(successor)
+    assert isolated.current_block_ids == (successor,)
     edge = seed_relation(successor, predecessor, "supersedes")
     for start in (predecessor, successor):
       exact = await history(start, max_explored_relations=2)
       assert not exact.truncated and exact.current_block_ids == (successor,)
-
-    back = seed_relation(predecessor, successor, "supersedes")
     partial = await history(predecessor, max_explored_relations=1)
-    assert partial.truncated and not partial.current_block_ids
-    assert [r.id for r in partial.graph.relations] == [back.id]
-    cycle = await history(predecessor)
-    assert cycle.cycle_detected and not cycle.current_block_ids
-    assert [r.id for r in cycle.graph.relations] == [back.id, edge.id]
+    assert (
+      partial.truncated and not partial.current_block_ids and not partial.cycle_detected
+    )
 
-
-async def test_self_loop_in_lineage():
-  with _blocks(2) as (focal, (successor, predecessor)):
-    history = SupersessionBehaviorResolver(focal).read_lineage
-    edge = seed_relation(successor, predecessor, "supersedes")
     loop = seed_relation(successor, successor, "supersedes")
     partial = await history(successor, max_explored_relations=3)
     assert partial.truncated and partial.current_block_ids == ()

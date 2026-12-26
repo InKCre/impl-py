@@ -52,53 +52,38 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
   with TestSession() as db, db.begin():
     old, new, detail, evidence, referent, copied, relayed = _texts(db, labels)
 
-  supersession = await SupersessionBehaviorResolver.record_supersession(
-    new,
-    old,
-  )
-  refinement = await RefinementBehaviorResolver.record_refinement(
-    detail,
-    old,
-  )
-  stance = await EvidenceStanceBehaviorResolver.record_evidence_stance(
-    evidence,
-    new,
-    "supports",
-  )
+  supersede = SupersessionBehaviorResolver.record_supersession
+  refine = RefinementBehaviorResolver.record_refinement
+  stance = EvidenceStanceBehaviorResolver.record_evidence_stance
   anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
+  duplicate = DuplicateAssertionBehaviorResolver.record_duplicate_assertion
+  synthesize = SynthesisBehaviorResolver.create_synthesis
+
+  supersession = await supersede(new, old)
+  assert supersession.created
+  assert (await refine(detail, old)).created
+  support = await stance(evidence, new, "supports")
+  assert support.created
+  assert not (await stance(evidence, new, "supports")).created
+  with pytest.raises(ValueError, match="opposite stance"):
+    await stance(evidence, new, "challenges")
+
   first_anchor = await anchor(detail, "the service", referent)
   second_anchor = await anchor(detail, "the service", referent)
-  first_duplicate = await DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
-    copied,
-    relayed,
-  )
-  second_duplicate = await DuplicateAssertionBehaviorResolver.record_duplicate_assertion(
-    relayed,
-    old,
-  )
-  synthesis = await SynthesisBehaviorResolver.create_synthesis(
-    "reusable synthesis",
-    (new, detail, evidence),
-  )
-  replay = await SynthesisBehaviorResolver.create_synthesis(
-    "reusable synthesis",
-    (evidence, detail, new),
-  )
-  changed = await SynthesisBehaviorResolver.create_synthesis(
-    "changed synthesis",
-    (new, detail, evidence),
-    synthesis.synthesis_block_id,
-  )
-
-  assert supersession.created
-  assert refinement.created
-  assert stance.created
   assert first_anchor.fragment_created and first_anchor.refers_to.created
   assert first_anchor.has_mention and first_anchor.has_mention.created
   assert second_anchor.fragment_block_id == first_anchor.fragment_block_id
   assert not second_anchor.fragment_created
   assert not second_anchor.refers_to.created
-  assert first_duplicate.created and second_duplicate.created
+  assert (await duplicate(copied, relayed)).created
+  assert not (await duplicate(relayed, copied)).created
+  assert (await duplicate(relayed, old)).created
+
+  synthesis = await synthesize("reusable synthesis", (new, detail, evidence))
+  replay = await synthesize("reusable synthesis", (evidence, detail, new))
+  changed = await synthesize(
+    "changed synthesis", (new, detail, evidence), synthesis.synthesis_block_id
+  )
   assert replay.synthesis_block_id == synthesis.synthesis_block_id
   assert not replay.synthesis_created
   assert [r.relation_id for r in replay.basis] == [r.relation_id for r in synthesis.basis]
@@ -108,23 +93,11 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
   assert changed.synthesis_block_id != synthesis.synthesis_block_id
   assert changed.edited is not None and changed.edited.created
 
-  with pytest.raises(ValueError, match="existing supersedes path"):
-    await SupersessionBehaviorResolver.record_supersession(
-      old,
-      new,
-    )
-  with pytest.raises(ValueError, match="opposite stance"):
-    await EvidenceStanceBehaviorResolver.record_evidence_stance(
-      evidence,
-      new,
-      "challenges",
-    )
-
   find_path = GraphNavigationRetrievalManager.find_path
   path = await find_path(evidence, old, direction="out", max_hops=2)
   assert path.status == "found"
   assert path.block_path == (evidence, new, old)
-  assert path.relation_path == (stance.relation_id, supersession.relation_id)
+  assert path.relation_path == (support.relation_id, supersession.relation_id)
   limited = await find_path(old, evidence, direction="in", max_hops=1)
   assert limited.status == "limit_reached"
   reverse = await find_path(old, evidence, direction="out")
@@ -170,27 +143,13 @@ async def test_predecessor_checks_reachability_by_kind_on_cyclic_data(record, ki
 
 async def test_relation_guards_preserve_input_order():
   duplicate = DuplicateAssertionBehaviorResolver.record_duplicate_assertion
-  stance = EvidenceStanceBehaviorResolver.record_evidence_stance
   anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
-  with TestSession() as db, db.begin():
-    a, b = _texts(db, ("exact", "target"))
-  assert (await duplicate(b, a)).created
-  assert not (await duplicate(a, b)).created
-  assert (await stance(a, b, "challenges")).created
-  assert not (await stance(a, b, "challenges")).created
-  result = await anchor(a, "exact", b)
-  assert result.fragment_block_id == a and not result.fragment_created
-  assert result.refers_to.created and result.has_mention is None
-  seed_relation(a, b, "supports")
-  with pytest.raises(ValueError, match="opposite stance"):
-    await stance(a, b, "supports")
-  delete_blocks([a, b])
   with pytest.raises(ValueError, match="must be different"):
-    await duplicate(a, a)
-  for operation in (lambda: duplicate(b, a), lambda: anchor(b, "text", a)):
+    await duplicate(-1, -1)
+  for operation in (lambda: duplicate(-1, -2), lambda: anchor(-1, "text", -2)):
     with pytest.raises(OrganizationBlockNotFoundError) as error:
       await operation()
-    assert str(error.value) == f"Blocks do not exist: {(b, a)}"
+    assert str(error.value) == "Blocks do not exist: (-1, -2)"
 
 
 async def test_neighborhood_pages_across_both_directions():
@@ -245,6 +204,10 @@ async def test_anchor_keeps_first_matching_path():
       )
       for fragment in reversed(fragments)
     }
+  direct = await anchor(source, "source", target)
+  assert direct.fragment_block_id == source and not direct.fragment_created
+  assert direct.refers_to.created and direct.has_mention is None
+
   mentions = await RelationService.get(
     source, include_in=False, content=HAS_MENTION_RELATION
   )

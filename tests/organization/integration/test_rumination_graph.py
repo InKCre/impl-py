@@ -37,11 +37,12 @@ async def test_neighborhood_limits_and_self_loops():
   register_core_resolvers()
   focal = seed_block(BlockForm(resolver="core.text.v1", content="seed"))
   other = seed_block(BlockForm(resolver="core.text.v1", content="neighbor"))
-  assert focal.id is not None and other.id is not None
+  outgoing = seed_block(BlockForm(resolver="core.text.v1", content="value"))
+  assert focal.id and other.id and outgoing.id
   with TestSession() as db, db.begin():
-    seed_relation(other.id, focal.id, "reply", db)
+    reply = seed_relation(other.id, focal.id, "reply", db)
     for i in range(24):
-      seed_relation(focal.id, other.id, str(i), db)
+      seed_relation(focal.id, outgoing.id, str(i), db)
     seed_relation(focal.id, focal.id, "loop", db)
 
   message = await build_seed_message("test", (), focal.id)
@@ -65,52 +66,25 @@ async def test_neighborhood_limits_and_self_loops():
   message = await RuminationBehaviorResolver._build_initial_message(focal.id)
   assert message is not None
   assert isinstance(message.content[0], TextContentPart)
-  rows = json.loads(message.content[0].text)["direct_relations"]
-  assert len(rows) == 26 and rows[-1]["direction"] == "self"
-  assert [r["property"] for r in rows[:-1]] == ["reply", *map(str, range(24))]
-
-
-async def test_context_preserves_relation_direction():
-  register_core_resolvers()
-  focal = seed_block(BlockForm(resolver="core.text.v1", content="A long focal document"))
-  incoming = seed_block(BlockForm(resolver="core.text.v1", content="Incoming reference"))
-  outgoing = seed_block(BlockForm(resolver="core.text.v1", content="Outgoing value"))
-  assert focal.id is not None and incoming.id is not None and outgoing.id is not None
-  outgoing_relation = seed_relation(focal.id, outgoing.id, "highlight")
-  incoming_relation = seed_relation(incoming.id, focal.id, "reference")
-
-  message = await RuminationBehaviorResolver._build_initial_message(focal.id)
-  assert message is not None
-  text_part = message.content[0]
-  assert isinstance(text_part, TextContentPart)
-  context = json.loads(text_part.text)
+  context = json.loads(message.content[0].text)
   assert context["focal_block"] == {
     "id": focal.id,
     "resolver": "core.text.v1",
-    "text": "A long focal document",
+    "text": "seed",
   }
-  assert context["direct_relations"] == [
-    {
-      "id": outgoing_relation.id,
-      "direction": "outgoing",
-      "property": "highlight",
-      "other_block": {
-        "id": outgoing.id,
-        "resolver": "core.text.v1",
-        "label": "text <Outgoing value>",
-      },
-    },
-    {
-      "id": incoming_relation.id,
-      "direction": "incoming",
-      "property": "reference",
-      "other_block": {
-        "id": incoming.id,
-        "resolver": "core.text.v1",
-        "label": "text <Incoming reference>",
-      },
-    },
-  ]
+  incoming, *sent, loop = context["direct_relations"]
+  assert incoming == {
+    "id": reply.id,
+    "direction": "incoming",
+    "property": "reply",
+    "other_block": {"id": other.id, "resolver": "core.text.v1", "label": "text <neighbor>"},
+  }
+  assert loop["direction"] == "self"
+  assert [row["property"] for row in sent] == list(map(str, range(24)))
+  assert all(
+    row["direction"] == "outgoing" and row["other_block"]["id"] == outgoing.id
+    for row in sent
+  )
 
 
 async def test_rumination_drafts_submits_and_retains_both_interpretations(

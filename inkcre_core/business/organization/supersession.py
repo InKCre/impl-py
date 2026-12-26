@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import typing
 from graphlib import CycleError, TopologicalSorter
 
 from inkcre_core.business.graph_retrieval.traversal import ComponentTraversal
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
   RelationWriteResult,
   SupersessionLineage,
@@ -85,35 +83,26 @@ class SupersessionBehaviorResolver(
       visited, relations = await traversal.walk(
         focal_block_id, uow, contents=(SUPERSEDES_RELATION,), include_non_tree_edges=True
       )
-      cycle_detected = self._cycle_detected(visited, relations)
-      incoming = {relation.to_block_id for relation in relations}
-      current_block_ids = (
-        ()
-        if traversal.truncated or cycle_detected
-        else tuple(sorted(block_id for block_id in visited if block_id not in incoming))
-      )
       blocks = await uow.blocks.get_many(visited)
+
+    # A successor points to the version it supersedes. Only nodes with no
+    # incoming edge can be current, including an isolated focal block.
+    lineage: TopologicalSorter[BlockID] = TopologicalSorter()
+    lineage.add(focal_block_id)
+    for edge in relations:
+      lineage.add(edge.to_block_id, edge.from_block_id)
+    cycle_detected = False
+    try:
+      lineage.prepare()
+    except CycleError:
+      cycle_detected = True
     return SupersessionLineage(
       graph=GraphModel(blocks=blocks, relations=relations),
-      current_block_ids=current_block_ids,
+      current_block_ids=(
+        () if traversal.truncated or cycle_detected else tuple(sorted(lineage.get_ready()))
+      ),
       truncated=traversal.truncated,
       cycle_detected=cycle_detected,
     )
-
-  @staticmethod
-  def _cycle_detected(
-    blocks: typing.Collection[BlockID],
-    relations: typing.Collection[RelationModel],
-  ) -> bool:
-    sorter: TopologicalSorter[BlockID] = TopologicalSorter()
-    for block_id in blocks:
-      sorter.add(block_id)
-    for relation in relations:
-      sorter.add(relation.to_block_id, relation.from_block_id)
-    try:
-      sorter.prepare()
-    except CycleError:
-      return True
-    return False
 
   _signals = staticmethod(recent_edit_endpoints)

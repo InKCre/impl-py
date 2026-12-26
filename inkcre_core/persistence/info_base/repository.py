@@ -1200,17 +1200,12 @@ class RelationRepository(Repository):
     if not ids:
       return set()
     candidates = sqlalchemy.literal(list(ids), type_=ARRAY(sqlalchemy.Integer()))
-    statement = (
-      sqlmodel.select(RelationModel.from_block_id)
-      .join(BlockModel, sqlmodel.col(BlockModel.id) == RelationModel.from_block_id)
-      .where(
-        sqlmodel.col(RelationModel.from_block_id) == sqlalchemy.any_(candidates),
-        RelationModel.to_block_id == target,
-        RelationModel.content == relation,
-        _matches_content(resolver, content),
-      )
+    statement = sqlalchemy.select(sqlmodel.col(BlockModel.id)).where(
+      sqlmodel.col(BlockModel.id) == sqlalchemy.any_(candidates),
+      _matches_content(resolver, content),
+      _has_outgoing(relation, target=target),
     )
-    return set(await self._session.scalars(statement))
+    return {key for key in await self._session.scalars(statement) if key is not None}
 
   async def get_outgoing_blocks(
     self,
