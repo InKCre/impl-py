@@ -1,7 +1,5 @@
-from collections import deque
 from itertools import batched
 import typing
-
 
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import (
@@ -26,8 +24,7 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
 
-
-FRONTIER_QUERY_SIZE = 200
+from .traversal import FRONTIER_QUERY_SIZE, ComponentTraversal
 
 
 type Endpoint = typing.Literal["from", "to"]
@@ -49,14 +46,21 @@ class _Frontier:
     self.parents: dict[BlockID, tuple[BlockID, RelationModel]] = {}
 
   async def expand(
-    self, other: "_Frontier", contents: typing.Collection[str], uow: GraphUnitOfWork
-  ) -> BlockID | None:
+    self,
+    other: "_Frontier",
+    contents: typing.Collection[str],
+    uow: GraphUnitOfWork,
+    max_explored_blocks: int,
+  ) -> BlockID | PathLimitReached | None:
     following: set[BlockID] = set()
     meeting: BlockID | None = None
+    explored = self.depth.keys() | other.depth.keys()
     for chunk in batched(self.pending, FRONTIER_QUERY_SIZE):
       for endpoint in self.endpoints:
-        relations = await uow.relations.get_endpoint_page(
-          chunk, endpoint=endpoint, contents=contents, limit=MAX_MAX_EXPLORED_BLOCKS
+        # A batch may include already explored neighbors. Only a full budget
+        # plus one distinct neighbor guarantees overflow regardless of overlap.
+        relations = await uow.relations.get_path_neighbors(
+          chunk, endpoint=endpoint, contents=contents, limit=max_explored_blocks + 1
         )
         for relation in relations:
           current, neighbor = relation.from_, relation.to_
@@ -64,6 +68,9 @@ class _Frontier:
             current, neighbor = neighbor, current
           if neighbor in self.depth or relation.id is None:
             continue
+          explored.add(neighbor)
+          if len(explored) > max_explored_blocks:
+            return PathLimitReached()
           self.parents[neighbor] = (current, relation)
           self.depth[neighbor] = self.depth[current] + 1
           following.add(neighbor)
@@ -176,61 +183,25 @@ class GraphNavigationRetrievalManager:
       raise ValueError("exploration bounds must be positive")
     if len(seeds) > max_explored_blocks:
       raise ValueError("seed blocks exceed max_explored_blocks")
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       existing_blocks = await uow.blocks.get_many(seeds)
       existing_seed_ids = {block.id for block in existing_blocks if block.id is not None}
       missing = tuple(seed for seed in seeds if seed not in existing_seed_ids)
       assigned_seeds: set[BlockID] = set()
-      explored_blocks = set(existing_seed_ids)
-      remaining = max_explored_relations
+      traversal = ComponentTraversal(
+        explored_blocks=set(existing_seed_ids),
+        max_explored_blocks=max_explored_blocks,
+        remaining_relations=max_explored_relations,
+      )
       proof_relations: list[RelationModel] = []
       components: list[ConnectedSeedComponent] = []
-      truncated = False
 
       for seed in seeds:
         if seed not in existing_seed_ids or seed in assigned_seeds:
           continue
 
-        members = {seed}
-        frontier = deque((seed,))
-        while frontier and not truncated:
-          current = frontier.popleft()
-          for endpoint in _ENDPOINTS["both"]:
-            cursor: RelationID | None = None
-            while not truncated:
-              if remaining == 0:
-                truncated = True
-                break
-              requested = min(FRONTIER_QUERY_SIZE, remaining + 1)
-              page = await uow.relations.get_endpoint_page(
-                (current,),
-                endpoint=endpoint,
-                contents=relation_contents,
-                cursor=cursor,
-                limit=requested,
-              )
-              if len(page) > remaining:
-                page = page[:remaining]
-                truncated = True
-              remaining -= len(page)
-              for relation in page:
-                neighbor = relation.to_ if endpoint == "from" else relation.from_
-                if relation.id is None or neighbor in members:
-                  continue
-                if (
-                  neighbor not in explored_blocks
-                  and len(explored_blocks) >= max_explored_blocks
-                ):
-                  truncated = True
-                  break
-                members.add(neighbor)
-                explored_blocks.add(neighbor)
-                frontier.append(neighbor)
-                proof_relations.append(relation)
-              if truncated or len(page) < requested:
-                break
-              cursor = typing.cast(RelationID, page[-1].id)
-
+        members, tree = await traversal.walk(seed, uow, contents=relation_contents)
+        proof_relations.extend(tree)
         component_seeds = tuple(seed_id for seed_id in seeds if seed_id in members)
         assigned_seeds.update(component_seeds)
         components.append(
@@ -240,7 +211,7 @@ class GraphNavigationRetrievalManager:
           )
         )
 
-      proof_blocks = await uow.blocks.get_many(explored_blocks)
+      proof_blocks = await uow.blocks.get_many(traversal.explored_blocks)
       return ConnectedComponentsResult(
         components=tuple(components),
         proof_graph=GraphModel(
@@ -248,7 +219,7 @@ class GraphNavigationRetrievalManager:
           relations=tuple(proof_relations),
         ),
         missing_seed_block_ids=missing,
-        truncated=truncated,
+        truncated=traversal.truncated,
       )
 
   @classmethod
@@ -268,7 +239,7 @@ class GraphNavigationRetrievalManager:
       raise ValueError(
         f"max_explored_blocks must be between 1 and {MAX_MAX_EXPLORED_BLOCKS}"
       )
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       endpoints = await uow.blocks.get_many((from_block, to_block))
       if {block.id for block in endpoints} != {from_block, to_block}:
         return PathNotFound()
@@ -279,14 +250,16 @@ class GraphNavigationRetrievalManager:
           relation_path=(),
         )
 
+      if max_explored_blocks < 2:
+        return PathLimitReached()
       forward = _Frontier(from_block, direction)
       backward = _Frontier(to_block, _REVERSE[direction])
       # Each expansion increases the combined depth by exactly one hop.
       for _ in range(max_hops):
         side, other = sorted((forward, backward), key=lambda side: len(side.pending))
-        meeting = await side.expand(other, contents, uow)
-        if len(forward.depth.keys() | backward.depth.keys()) > max_explored_blocks:
-          return PathLimitReached()
+        meeting = await side.expand(other, contents, uow, max_explored_blocks)
+        if isinstance(meeting, PathLimitReached):
+          return meeting
         if meeting is not None:
           before, incoming = forward.trace(meeting)
           after, outgoing = backward.trace(meeting)

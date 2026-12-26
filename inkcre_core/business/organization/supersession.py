@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import typing
-from collections import deque
 from graphlib import CycleError, TopologicalSorter
 
 from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.business.graph_retrieval.traversal import ComponentTraversal
 from inkcre_core.business.info_base.resolver import Resolver
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
   RelationWriteResult,
@@ -94,82 +94,29 @@ class SupersessionBehaviorResolver(
     """Read supersedes history; incomplete or cyclic graphs have no current frontier."""
     if max_explored_blocks < 1 or max_explored_relations < 1:
       raise ValueError("exploration bounds must be positive")
-    return await self._read_lineage(
-      focal_block_id,
-      max_explored_blocks=max_explored_blocks,
-      max_explored_relations=max_explored_relations,
-    )
-
-  async def _read_lineage(
-    self,
-    focal_block_id: BlockID,
-    *,
-    max_explored_blocks: int,
-    max_explored_relations: int,
-  ) -> SupersessionLineage:
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       if (await uow.blocks.get(focal_block_id)) is None:
         raise ValueError("Focal Block does not exist")
-      visited = {focal_block_id}
-      frontier = deque((focal_block_id,))
-      relations: dict[RelationID, RelationModel] = {}
-      scanned = 0
-      truncated = False
-      while frontier and not truncated:
-        current = frontier.popleft()
-        for endpoint in ("from", "to"):
-          cursor: RelationID | None = None
-          while not truncated:
-            remaining = max_explored_relations - scanned
-            if remaining == 0:
-              truncated = True
-              break
-            requested = min(200, remaining + 1)
-            page = await uow.relations.get_endpoint_page(
-              (current,),
-              endpoint=typing.cast(typing.Literal["from", "to"], endpoint),
-              contents=(SUPERSEDES_RELATION,),
-              cursor=cursor,
-              limit=requested,
-            )
-            if len(page) > remaining:
-              page = page[:remaining]
-              truncated = True
-            scanned += len(page)
-            for relation in page:
-              if relation.id is None:
-                continue
-              relations[relation.id] = relation
-              neighbor = relation.to_ if relation.from_ == current else relation.from_
-              if neighbor in visited:
-                continue
-              if len(visited) >= max_explored_blocks:
-                truncated = True
-                break
-              visited.add(neighbor)
-              frontier.append(neighbor)
-            if truncated or len(page) < requested:
-              break
-            cursor = typing.cast(RelationID, page[-1].id)
-
-      cycle_detected = self._cycle_detected(visited, tuple(relations.values()))
-      incoming = {relation.to_ for relation in relations.values()}
+      traversal = ComponentTraversal(
+        explored_blocks={focal_block_id},
+        max_explored_blocks=max_explored_blocks,
+        remaining_relations=max_explored_relations,
+      )
+      visited, relations = await traversal.walk(
+        focal_block_id, uow, contents=(SUPERSEDES_RELATION,), include_non_tree_edges=True
+      )
+      cycle_detected = self._cycle_detected(visited, relations)
+      incoming = {relation.to_ for relation in relations}
       current_block_ids = (
         ()
-        if truncated or cycle_detected
+        if traversal.truncated or cycle_detected
         else tuple(sorted(block_id for block_id in visited if block_id not in incoming))
       )
       blocks = await uow.blocks.get_many(visited)
-      existing = {block.id for block in blocks}
-      closed_relations = tuple(
-        relation
-        for relation in relations.values()
-        if relation.from_ in existing and relation.to_ in existing
-      )
     return SupersessionLineage(
-      graph=GraphModel(blocks=blocks, relations=closed_relations),
+      graph=GraphModel(blocks=blocks, relations=relations),
       current_block_ids=current_block_ids,
-      truncated=truncated,
+      truncated=traversal.truncated,
       cycle_detected=cycle_detected,
     )
 

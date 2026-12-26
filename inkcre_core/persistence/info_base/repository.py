@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 import random
 import typing
 from typing import Optional as Opt
@@ -8,6 +9,7 @@ import sqlalchemy
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Executable
 import sqlmodel
 
@@ -793,6 +795,68 @@ class BlockRepository(Repository):
     return tuple(await self._session.scalars(statement))
 
 
+@cache
+def _path_neighbors_query(endpoint: typing.Literal["from", "to"], filtered: bool):
+  """Keep the newest matching proof per neighbor across an equal-depth frontier."""
+  current = sqlmodel.col(RelationModel.from_)
+  neighbor = sqlmodel.col(RelationModel.to_)
+  if endpoint == "to":
+    current, neighbor = neighbor, current
+  identity = sqlmodel.col(RelationModel.id)
+  proofs = sqlalchemy.select(RelationModel).where(
+    current.in_(sqlalchemy.bindparam("block_ids", expanding=True)),
+    neighbor.is_not(None),
+  )
+  if filtered:
+    contents = sqlalchemy.bindparam("contents", expanding=True)
+    proofs = proofs.where(sqlmodel.col(RelationModel.content).in_(contents))
+  # DISTINCT ON applies the Block limit after collapsing parallel Relations.
+  # Restore newest-first discovery order across neighbors for shortest-path ties.
+  neighbors = (
+    proofs.distinct(neighbor)
+    .order_by(neighbor, identity.desc())
+    .limit(sqlalchemy.bindparam("neighbor_limit"))
+    .subquery()
+  )
+  return sqlalchemy.select(aliased(RelationModel, neighbors)).order_by(
+    neighbors.c.id.desc()
+  )
+
+
+@cache
+def _component_edges_query():
+  """Build the ordered adjacency query once, including for single-Block layers."""
+  block_ids = sqlalchemy.bindparam("block_ids", type_=ARRAY(sqlalchemy.Integer))
+  contents = sqlalchemy.bindparam("contents", expanding=True)
+  limit = sqlalchemy.bindparam("edge_limit", type_=sqlalchemy.BigInteger)
+  frontier = (
+    sqlalchemy.func.unnest(block_ids)
+    .table_valued("block_id", with_ordinality="position")
+    .render_derived()
+  )
+  identity = sqlmodel.col(RelationModel.id)
+  content = sqlmodel.col(RelationModel.content)
+  directions = []
+  origin = sqlmodel.col(RelationModel.from_)
+  target = sqlmodel.col(RelationModel.to_)
+  for side, (current, neighbor) in enumerate(((origin, target), (target, origin))):
+    directions.append(
+      sqlalchemy.select(RelationModel, sqlalchemy.literal(side).label("side"))
+      .where(current == frontier.c.block_id, neighbor.is_not(None), content.in_(contents))
+      .order_by(identity.desc())
+      .limit(limit)
+    )
+  # UNION ALL preserves both incidences of a self-loop in the scan budget.
+  incident = sqlalchemy.union_all(*directions).lateral("incident")
+  relation = aliased(RelationModel, incident)
+  return (
+    sqlalchemy.select(frontier.c.block_id, relation)
+    .select_from(frontier.join(incident, sqlalchemy.true()))
+    .order_by(frontier.c.position, incident.c.side, incident.c.id.desc())
+    .limit(limit)
+  )
+
+
 class RelationRepository(Repository):
   def __init__(
     self,
@@ -1372,6 +1436,36 @@ class RelationRepository(Repository):
       statement = statement.where(relation_id_column < cursor)
     statement = statement.order_by(sqlmodel.desc(relation_id_column)).limit(limit)
     return tuple((await self._session.scalars(statement)).all())
+
+  async def get_path_neighbors(
+    self,
+    block_ids: typing.Sequence[BlockID],
+    *,
+    endpoint: typing.Literal["from", "to"],
+    contents: typing.Collection[str],
+    limit: int,
+  ) -> tuple[RelationModel, ...]:
+    statement = _path_neighbors_query(endpoint, bool(contents))
+    parameters = {
+      "block_ids": block_ids,
+      "contents": tuple(contents),
+      "neighbor_limit": limit,
+    }
+    return tuple(await self._session.scalars(statement, parameters))
+
+  async def get_component_edges(
+    self,
+    block_ids: typing.Sequence[BlockID],
+    *,
+    contents: tuple[str, ...],
+    limit: int,
+  ) -> list[tuple[BlockID, RelationModel]]:
+    """Visit each Block's outgoing then incoming Relations, newest first per side."""
+    rows = await self._session.execute(
+      _component_edges_query(),
+      {"block_ids": list(block_ids), "contents": contents, "edge_limit": limit},
+    )
+    return [(block, row) for block, row in rows]
 
   async def fetchsert(self, relation: RelationModel) -> RelationModel:
     """Create if not exists, else return the existing one.
