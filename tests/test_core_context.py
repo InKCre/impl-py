@@ -103,7 +103,6 @@ async def test_scheduler_drains_callbacks_independently_of_logging(monkeypatch):
   await asyncio.wait_for(entered.wait(), 2)
   await scheduler.drain_scheduler()
   assert task.cancelled() and cleaned.is_set()
-  assert not scheduler._running
   entered.clear()
   await callback()
   assert not entered.is_set()

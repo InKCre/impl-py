@@ -59,6 +59,15 @@ def _check_schedule(schedule: str) -> None:
     )
 
 
+async def _require_cron(
+  uow: CronUnitOfWork, cron_id: CronID, *, lock: bool = False
+) -> CronModel:
+  cron = await uow.crons.get(cron_id, lock=lock)
+  if cron is None:
+    raise CronNotFoundError(f"Cron {cron_id} does not exist")
+  return cron
+
+
 async def _save_template(
   uow: CronUnitOfWork, cron: CronModel, form: CronForm | CronUpdateForm
 ) -> CronModel:
@@ -85,46 +94,31 @@ class CronManager:
   """Evaluate only the current minute and atomically create typed Jobs."""
 
   @classmethod
-  async def _timezone(cls) -> ZoneInfo:
-    config = await _CONFIG.get() or CronDeploymentConfig()
-    return ZoneInfo(config.timezone)
-
-  @classmethod
-  def _matches(cls, schedule: str, now: datetime.datetime) -> bool:
-    return croniter.croniter.match(schedule, now)
-
-  @classmethod
   async def check(cls) -> int:
     """Materialize each matching occurrence in one independent transaction."""
     async with cron_uow() as uow:
       cron_ids = await uow.crons.enabled_ids()
-    timezone = await cls._timezone()
+    config = await _CONFIG.get() or CronDeploymentConfig()
+    timezone = ZoneInfo(config.timezone)
     created = 0
     for cron_id in cron_ids:
-      if cron_id is None:
-        continue
       try:
-        created += await cls._materialize(cron_id, timezone)
+        with operation("cron.materialize", attributes={"inkcre.cron.id": cron_id}):
+          created += await cls._materialize_occurrence(cron_id, timezone)
       except InvalidCronTemplateError:
         LOGGER.exception("Cron Job template is invalid", extra={"cron_id": cron_id})
     return created
 
-  @classmethod
-  async def _materialize(cls, cron_id: CronID, timezone: ZoneInfo) -> int:
-    with operation("cron.materialize", attributes={"inkcre.cron.id": cron_id}):
-      return await cls._materialize_occurrence(cron_id, timezone)
-
-  @classmethod
-  async def _materialize_occurrence(cls, cron_id: CronID, timezone: ZoneInfo) -> int:
+  @staticmethod
+  async def _materialize_occurrence(cron_id: CronID, timezone: ZoneInfo) -> int:
     async with cron_uow() as uow:
       cron = await uow.crons.get(cron_id, lock=True, skip_locked=True)
       if cron is None or not cron.enabled:
         return 0
-      database_now = await uow.crons.database_now()
-      occurrence = database_now.astimezone(datetime.UTC).replace(second=0, microsecond=0)
-      local_minute = database_now.astimezone(timezone).replace(second=0, microsecond=0)
+      now = await uow.crons.database_now()
+      occurrence = now.astimezone(datetime.UTC).replace(second=0, microsecond=0)
       try:
-        matches = cls._matches(cron.schedule, local_minute)
+        matches = croniter.croniter.match(cron.schedule, occurrence.astimezone(timezone))
       except (ValueError, KeyError):
         LOGGER.exception("Invalid persisted Cron schedule", extra={"cron_id": cron.id})
         return 0
@@ -153,9 +147,7 @@ class CronManager:
   async def run_now(cls, cron_id: CronID) -> JobModel:
     """Create a Job from one Cron template without changing Cron progress."""
     async with cron_uow() as uow:
-      cron = await uow.crons.get(cron_id)
-      if cron is None:
-        raise CronNotFoundError(f"Cron {cron_id} does not exist")
+      cron = await _require_cron(uow, cron_id)
       job = await JobManager.create_in_uow(
         cron.job_type,
         cron.job_parameters,
@@ -175,9 +167,7 @@ class CronManager:
   async def update(cls, cron_id: CronID, form: CronForm) -> CronModel:
     """Validate and replace the editable fields of one Cron template."""
     async with cron_uow() as uow:
-      cron = await uow.crons.get(cron_id)
-      if cron is None:
-        raise CronNotFoundError(f"Cron {cron_id} does not exist")
+      cron = await _require_cron(uow, cron_id, lock=True)
       return await _save_template(uow, cron, form)
 
   @classmethod
@@ -195,9 +185,7 @@ class CronManager:
   @classmethod
   async def patch(cls, cron_id: CronID, form: CronUpdateForm) -> CronModel:
     async with cron_uow() as uow:
-      cron = await uow.crons.get(cron_id, lock=True)
-      if cron is None:
-        raise CronNotFoundError(f"Cron {cron_id} does not exist")
+      cron = await _require_cron(uow, cron_id, lock=True)
       return await _save_template(uow, cron, form)
 
   @classmethod

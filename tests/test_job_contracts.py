@@ -109,7 +109,7 @@ async def test_submission_with_only_a_persisted_catalog(double, override, expect
 @pytest.mark.parametrize("scheduled", [True, False])
 async def test_shutdown_waits_for_the_job_only(double, monkeypatch, scheduled):
   from inkcre_core import Core, current_core
-  from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+  from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID, logging_scope
 
   started, release = asyncio.Event(), asyncio.Event()
 
@@ -131,7 +131,9 @@ async def test_shutdown_waits_for_the_job_only(double, monkeypatch, scheduled):
   task = None
   try:
     if scheduled:
-      await JobManager.check()
+      with logging_scope("poll", enable_backend=False):
+        await JobManager.check()
+        assert not ENABLE_LOG_BACKEND.get() and TRACE_ID.get() == "poll"
     else:
       task = asyncio.create_task(caller())
     await asyncio.wait_for(started.wait(), 2)
