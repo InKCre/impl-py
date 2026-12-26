@@ -33,13 +33,14 @@ async def store_media(
 
 
 async def execute_job(job_type: str, parameters: dict) -> JobModel:
-  job = await JobManager.create(job_type, parameters)
+  return await run_job(await JobManager.create(job_type, parameters))
+
+
+async def run_job(job: JobModel) -> JobModel:
   assert job.id is not None
   assert await JobManager.run(job.id)
-  with TestSession() as db:
-    persisted = db.get(JobModel, job.id)
-    assert persisted is not None
-    assert persisted.status == JobStatus.FINISHED, persisted
+  persisted = await JobManager.get(job.id)
+  assert persisted is not None and persisted.status == JobStatus.FINISHED, persisted
   return persisted
 
 

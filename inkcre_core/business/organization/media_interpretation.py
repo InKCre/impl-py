@@ -1,5 +1,4 @@
 import datetime
-import json
 import typing
 
 import aiohttp
@@ -41,8 +40,6 @@ from inkcre_core.schemas.organization import (
   MediaInterpretationRequest,
   SubmitGraphInput,
 )
-
-
 from inkcre_core.schemas.organization_behavior import CandidateWriteResult
 from inkcre_core.schemas.peer import PeerRef
 
@@ -75,7 +72,6 @@ MEDIA_INTERPRETATION_CONFIG_KEY = "core.organization.media_interpretation"
 MEDIA_INTERPRETATION_CONFIG_SCHEMA = "core.organization.media_interpretation.config.v1"
 MEDIA_INTERPRETATION_JOB_TYPE = contracts.MEDIA_INTERPRETATION.id
 _CANDIDATE_LIMIT = 20
-_DIAGNOSTIC_LIMIT = 20
 _INTERPRETATION = "interpretation"
 _PERMANENT_HTTP_STATUSES = frozenset({403, 404, 410})
 _NO_INTERPRETATION_PREFIX = "NO_INTERPRETATION:"
@@ -169,16 +165,6 @@ def _agent(
   }[modality]
 
 
-def _deferred_content(outcome: str, reason: str) -> str:
-  payload = json.dumps(
-    {"outcome": outcome, "reason": reason},
-    ensure_ascii=False,
-    sort_keys=True,
-    separators=(",", ":"),
-  )
-  return f"{DEFERRED_RELATION_PREFIX}{payload}"
-
-
 async def _finish_if_interpreted(block_id: BlockID) -> bool:
   """A persisted interpretation ends deferral even if a different Peer wrote it."""
   async with graph_uow() as uow:
@@ -193,8 +179,7 @@ async def _finish_if_interpreted(block_id: BlockID) -> bool:
 
 async def _record_deferred(
   block: BlockModel,
-  outcome: str,
-  reason: str,
+  diagnostic: MediaInterpretationDiagnostic,
   *,
   attempt_started_at: datetime.datetime,
 ) -> None:
@@ -218,7 +203,8 @@ async def _record_deferred(
     await uow.relations.delete_outgoing_prefix(
       block_id, descriptor_id, DEFERRED_RELATION_PREFIX
     )
-    await uow.relations.create(block_id, descriptor_id, _deferred_content(outcome, reason))
+    payload = diagnostic.model_dump_json(include={"outcome", "reason"})
+    await uow.relations.create(block_id, descriptor_id, DEFERRED_RELATION_PREFIX + payload)
 
 
 async def _candidates(
@@ -280,7 +266,8 @@ async def _message(
 ) -> UserMessage | None:
   block_id = _block_id(block)
   resolver = ResolverManager.get(block)
-  video_channels: list[dict[str, typing.Any]] | None = None
+  video_channels: list[dict[str, object]] | None = None
+  video_steps: tuple[str, ...] = ()
   parts: tuple[UserContentPart, ...]
   if isinstance(resolver, VideoResolver):
     prepared = await resolver.prepare_for_interpretation(
@@ -310,11 +297,6 @@ async def _message(
       if channels.channels and has_resolver
       else (_VIDEO_ATTRIBUTION_GUIDANCE,)
     )
-    guidance = (
-      *video_steps,
-      _graph_guidance(block_id, previous if recompute else None),
-      _SOURCE_GUIDANCE,
-    )
     parts = tuple(
       ImageContentPart(data=frame.data, mime_type=frame.mime_type)
       for frame in prepared.keyframes
@@ -324,16 +306,17 @@ async def _message(
     if raw is None:
       return None
     facts, media = raw
-    guidance = (
-      _graph_guidance(block_id, previous if recompute else None),
-      _SOURCE_GUIDANCE,
-    )
     parts = (media,)
 
   neighborhood = await Neighborhood.load(block, "media")
   context: dict[str, object] = {
     "request": "Interpret this media and submit a useful additive information graph.",
-    "guidance": (*guidance, _ABSTENTION_GUIDANCE),
+    "guidance": (
+      *video_steps,
+      _graph_guidance(block_id, previous),
+      _SOURCE_GUIDANCE,
+      _ABSTENTION_GUIDANCE,
+    ),
     "focal_block": {"id": block_id, "resolver": block.resolver, "facts": facts},
     "direct_relations": await neighborhood.describe(),
   }
@@ -373,7 +356,6 @@ async def _run_agent(
     return "unavailable"
   block_id = _block_id(block)
   thread = await AgentManager.create_thread(agent)
-  revised_block = previous if recompute else None
   has_submit = any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
   submitted = nudged = False
   abstained_reason: str | None = None
@@ -386,7 +368,7 @@ async def _run_agent(
       submitted = any(
         item.call.tool == SUBMIT_GRAPH_TOOL
         and isinstance(item.successful_input, SubmitGraphInput)
-        and _submitted_interpretation(item.successful_input.graph, block_id, revised_block)
+        and _submitted_interpretation(item.successful_input.graph, block_id, previous)
         for item in executions
       )
     else:
@@ -503,90 +485,72 @@ class MediaInterpretationBehaviorResolver(
   async def interpret_missing_media(
     cls, *, after_block: BlockID | None = None, retry_deferred: bool = False
   ) -> MediaInterpretationReport:
-    return await _interpret_missing_media(after_block, retry_deferred=retry_deferred)
+    config = await _CONFIG.get()
+    if config is None:
+      return MediaInterpretationReport()
+    candidates = await _candidates(after_block, retry_deferred=retry_deferred)
+    batch = candidates[:_CANDIDATE_LIMIT]
+    diagnostics: list[MediaInterpretationDiagnostic] = []
+    for block in batch:
+      if issue := await _interpret_candidate(block, config):
+        diagnostics.append(issue)
+
+    outcomes = [issue.outcome for issue in diagnostics]
+    return MediaInterpretationReport(
+      selected=len(batch),
+      interpreted=len(batch) - len(diagnostics),
+      unavailable=outcomes.count("unavailable"),
+      failed=outcomes.count("failed"),
+      no_output=outcomes.count("no_output"),
+      diagnostics=tuple(diagnostics),
+      next_after_block=_block_id(batch[-1]) if len(candidates) > len(batch) else None,
+    )
 
 
-async def _interpret_missing_media(
-  after_block: BlockID | None, *, retry_deferred: bool = False
-) -> MediaInterpretationReport:
-  config = await _CONFIG.get()
-  if config is None:
-    return MediaInterpretationReport()
-  interpreted = unavailable = failed = no_output = 0
-  diagnostics: list[MediaInterpretationDiagnostic] = []
+async def _interpret_candidate(
+  block: BlockModel, config: MediaInterpretationConfig
+) -> MediaInterpretationDiagnostic | None:
+  """Return one diagnostic unless a saved interpretation is visible."""
+  block_id = _block_id(block)
+  modality = _RESOLVER_MODALITIES[block.resolver]
+  agent = _agent(config, modality)
 
   def diagnostic(
-    block: int,
-    modality: _Modality,
-    outcome: typing.Literal["unavailable", "failed", "no_output"],
-    reason: str,
-  ) -> None:
-    if len(diagnostics) < _DIAGNOSTIC_LIMIT:
-      diagnostics.append(
-        MediaInterpretationDiagnostic(
-          block=block, modality=modality, outcome=outcome, reason=reason
-        )
-      )
-
-  candidates = await _candidates(after_block, retry_deferred=retry_deferred)
-  batch = candidates[:_CANDIDATE_LIMIT]
-  for block in batch:
-    block_id = _block_id(block)
-    modality = _RESOLVER_MODALITIES[block.resolver]
-    agent = _agent(config, modality)
-    attempt_started_at = datetime.datetime.now(datetime.timezone.utc)
-    try:
-      if await _finish_if_interpreted(block_id):
-        interpreted += 1
-        continue
-      if not await _can_execute(agent, modality):
-        unavailable += 1
-        diagnostic(block_id, modality, "unavailable", "agent_not_locally_executable")
-        continue
-      outcome = await _run_agent(block, agent)
-      if outcome == "unavailable":
-        unavailable += 1
-        diagnostic(block_id, modality, "unavailable", "media_input_unavailable")
-        continue
-      if await _finish_if_interpreted(block_id):
-        interpreted += 1
-        continue
-    except Exception as error:
-      failed += 1
-      reason = type(error).__name__
-      permanent = isinstance(error, ResolverContentError)
-      if isinstance(error, aiohttp.ClientResponseError):
-        # aiohttp's exception text can include a signed media URL.
-        if error.status:
-          reason = f"http_{error.status}"
-          permanent = error.status in _PERMANENT_HTTP_STATUSES
-        logger.warning("Media interpretation failed: %s", reason, extra={"block": block_id})
-      else:
-        logger.exception("Media interpretation failed", extra={"block": block_id})
-      diagnostic(block_id, modality, "failed", reason)
-      if permanent:
-        await _record_deferred(
-          block, "failed", reason, attempt_started_at=attempt_started_at
-        )
-      continue
-    no_output += 1
-    reason = (
-      "insufficient_evidence"
-      if outcome == "abstained"
-      else "missing_interpretation_relation"
+    outcome: typing.Literal["unavailable", "failed", "no_output"], reason: str
+  ) -> MediaInterpretationDiagnostic:
+    return MediaInterpretationDiagnostic(
+      block=block_id, modality=modality, outcome=outcome, reason=reason
     )
-    diagnostic(block_id, modality, "no_output", reason)
-    if outcome == "abstained":
-      await _record_deferred(
-        block, "no_output", reason, attempt_started_at=attempt_started_at
-      )
 
-  return MediaInterpretationReport(
-    selected=len(batch),
-    interpreted=interpreted,
-    unavailable=unavailable,
-    failed=failed,
-    no_output=no_output,
-    diagnostics=tuple(diagnostics),
-    next_after_block=_block_id(batch[-1]) if len(candidates) > len(batch) else None,
-  )
+  started = datetime.datetime.now(datetime.timezone.utc)
+  try:
+    if await _finish_if_interpreted(block_id):
+      return None
+    if not await _can_execute(agent, modality):
+      return diagnostic("unavailable", "agent_not_locally_executable")
+    result = await _run_agent(block, agent)
+    if result == "unavailable":
+      return diagnostic("unavailable", "media_input_unavailable")
+    if await _finish_if_interpreted(block_id):
+      return None
+  except Exception as error:
+    reason = type(error).__name__
+    permanent = isinstance(error, ResolverContentError)
+    if isinstance(error, aiohttp.ClientResponseError):
+      # aiohttp's exception text can include a signed media URL.
+      if error.status:
+        reason = f"http_{error.status}"
+      permanent = error.status in _PERMANENT_HTTP_STATUSES
+      logger.warning("Media interpretation failed: %s", reason, extra={"block": block_id})
+    else:
+      logger.exception("Media interpretation failed", extra={"block": block_id})
+    issue = diagnostic("failed", reason)
+    if not permanent:
+      return issue
+  else:
+    if result != "abstained":
+      return diagnostic("no_output", "missing_interpretation_relation")
+    issue = diagnostic("no_output", "insufficient_evidence")
+
+  await _record_deferred(block, issue, attempt_started_at=started)
+  return issue

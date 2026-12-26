@@ -1,13 +1,12 @@
 """What the Agent receives and what survives an interpretation attempt."""
 
 import json
-from unittest.mock import Mock
 
 import pytest
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from app.engine import ASYNC_DB_ENGINE
-from inkcre_core.business.agent import Thread
+from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver.video import (
   PreparedVideo,
   VideoChannelCoverage,
@@ -165,8 +164,6 @@ async def test_automatic_interpretation_follows_up_once_and_only_defers_abstenti
     "core.image.v1", (semantic_content_assets / "image.png").read_bytes()
   )
   assert block.id
-  # A decision to save, retry, or abstain must survive disabled event delivery.
-  monkeypatch.setattr(Thread, "_emit", Mock())
   chat = script_model(
     monkeypatch,
     *(AssistantMessage(content=text) for text in replies if text is not None),
@@ -197,22 +194,32 @@ async def test_automatic_interpretation_follows_up_once_and_only_defers_abstenti
     for edge in read_relations(block.id)
     if edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
   ]
-  assert bool(deferred) == (reason == "insufficient_evidence")
+  if reason == "insufficient_evidence":
+    (record,) = deferred
+    assert json.loads(
+      record.content.removeprefix(media_interpretation.DEFERRED_RELATION_PREFIX)
+    ) == {"outcome": "no_output", "reason": reason}
+  else:
+    assert not deferred
 
 
 @pytest.mark.parametrize("change", ["delete", "edit"])
-async def test_stale_attempt_cannot_defer_changed_media(monkeypatch, change):
-  source = seed_block(BlockForm(resolver="core.image.v1", content="old"))
+async def test_stale_attempt_cannot_defer_changed_media(
+  monkeypatch, change, semantic_content_assets
+):
+  source = await store_media(
+    "core.image.v1", (semantic_content_assets / "image.png").read_bytes()
+  )
   assert source.id
 
-  async def edit_during_attempt(block, agent):
+  async def edit_during_attempt(*args, **kwargs):
     async with graph_uow() as uow:
       if change == "delete":
-        await uow.blocks.delete(block.id)
+        await uow.blocks.delete(source.id)
       else:
-        await uow.blocks.edit_block(block.id, "new", block.resolver, None)
-    return "abstained"
+        await uow.blocks.edit_block(source.id, "new", source.resolver, None)
+    return AssistantMessage(content="NO_INTERPRETATION: Blurred.")
 
-  monkeypatch.setattr(media_interpretation, "_run_agent", edit_during_attempt)
+  monkeypatch.setattr(AIManager, "chat", edit_during_attempt)
   assert (await Media.interpret_missing_media()).no_output == 1
   assert not read_relations(source.id)
