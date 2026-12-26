@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 _BYTES_RECEIVED_OFFSET = 128
 _TCP_COUNTER = struct.Struct("=Q")
 _TCP_INFO_SIZE = _BYTES_RECEIVED_OFFSET + _TCP_COUNTER.size
-_TCP_INFO_OPTION = getattr(socket, "TCP_INFO", None)
+_TCP_INFO_OPTION = getattr(socket, "TCP_INFO", None) if sys.platform == "linux" else None
 _POOL = ("runtime", "database_pool")
 _SCOPE = ContextVar("database_traffic_scope", default=("runtime", "background"))
 _BASELINE = "inkcre.database_traffic.baseline"
@@ -64,7 +64,7 @@ def _add(counter: "Counter", delta: int, scope: tuple[str, str]) -> None:
 def install_pool_traffic_metrics(engine: "Engine") -> None:
   runtime = _current_runtime()
   counter = runtime.database_received if runtime else None
-  if sys.platform != "linux" or counter is None or engine.dialect.driver != "psycopg":
+  if _TCP_INFO_OPTION is None or counter is None or engine.dialect.driver != "psycopg":
     return
   add = partial(_add, counter)
 
@@ -101,15 +101,13 @@ def observe_direct_connection(
   """Measure connection traffic while its socket is still open."""
   runtime = _current_runtime()
   counter = runtime.database_received if runtime else None
-  baseline = (
-    record_safely(_bytes_received, connection)
-    if reuse and sys.platform == "linux" and counter
-    else 0
-  )
+  if _TCP_INFO_OPTION is None or counter is None:
+    yield
+    return
+  baseline = record_safely(_bytes_received, connection) if reuse else 0
   try:
     yield
   finally:
-    if sys.platform == "linux" and counter is not None:
-      total = record_safely(_bytes_received, connection)
-      if baseline is not None and total is not None:
-        _add(counter, max(0, total - baseline), _SCOPE.get())
+    total = record_safely(_bytes_received, connection)
+    if baseline is not None and total is not None:
+      _add(counter, total - baseline, _SCOPE.get())

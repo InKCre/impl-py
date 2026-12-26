@@ -50,14 +50,6 @@ async def test_borrowed_engine_is_not_disposed_and_options_are_explicit():
   assert replace(options, peer_name="another") != core.options
 
 
-async def test_owned_engine_is_disposed_once():
-  core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
-  with patch.object(type(core.engine), "dispose", new_callable=AsyncMock) as dispose:
-    await core.aclose()
-    await core.aclose()
-    dispose.assert_awaited_once()
-
-
 def test_legacy_imports_share_model_and_service_identity():
   from app.schemas.info_base.block import BlockModel as LegacyBlock
   from inkcre_core.schemas.info_base.block import BlockModel

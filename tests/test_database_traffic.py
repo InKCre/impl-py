@@ -9,7 +9,7 @@ from psycopg import OperationalError
 from sqlalchemy import text
 
 from app.settings import settings
-from inkcre_core import Core
+from inkcre_core import Core, current_core
 from inkcre_core.libs.obsrv import database_traffic
 from inkcre_core.libs.obsrv.database_traffic import (
   _bytes_received,
@@ -20,15 +20,6 @@ from inkcre_core.libs.obsrv.telemetry import _Runtime
 
 
 requires_tcp_info = pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP_INFO")
-
-
-def test_already_closed_driver_socket_reports_no_sample(monkeypatch):
-  class ClosedConnection:
-    def fileno(self) -> int:
-      raise OperationalError("the connection is closed")
-
-  monkeypatch.setattr(database_traffic, "_TCP_INFO_OPTION", 11)
-  assert _bytes_received(ClosedConnection()) is None
 
 
 @requires_tcp_info
@@ -91,16 +82,14 @@ async def test_postgres_lease_bytes_are_attributed_on_a_reused_connection():
     await core.aclose()
 
 
-def test_diagnostic_socket_failure_does_not_replace_the_query_error(monkeypatch):
+@pytest.mark.parametrize("failure", [OperationalError("closed"), RuntimeError("driver")])
+def test_diagnostic_socket_failure_does_not_replace_the_query_error(monkeypatch, failure):
   from unittest.mock import MagicMock
 
   counter = MagicMock()
-  monkeypatch.setattr(database_traffic, "sys", MagicMock(platform="linux"))
-  monkeypatch.setattr(
-    database_traffic, "_current_runtime", lambda: _Runtime(database_received=counter)
-  )
+  monkeypatch.setattr(current_core(), "telemetry", _Runtime(database_received=counter))
   socket_owner = MagicMock()
-  socket_owner.fileno.side_effect = RuntimeError("driver measurement failed")
+  socket_owner.fileno.side_effect = failure
   monkeypatch.setattr(database_traffic, "_TCP_INFO_OPTION", 11)
   with pytest.raises(ValueError, match="query failed"):
     with database_traffic.observe_direct_connection(socket_owner):

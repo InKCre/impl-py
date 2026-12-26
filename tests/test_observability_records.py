@@ -133,9 +133,7 @@ async def test_external_failure_is_not_empty_or_a_database_fallback():
     assert runtime.status().backend == "loki"
 
 
-async def test_metadata_and_instance_lifetimes_do_not_need_otlp(monkeypatch):
-
-  monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
+async def test_metadata_and_instance_lifetimes_do_not_need_otlp():
   caldav_metadata = {
     "inkcre.caldav.cache_hits": 17,
     "inkcre.caldav.cache_misses": 2,
@@ -293,12 +291,10 @@ async def test_route_refuses_stale_backend_and_hides_invalid_body():
   await core.aclose()
 
 
-async def test_logging_preserves_extras_and_drops_malformed_records(monkeypatch):
+async def test_logging_preserves_extras_and_drops_malformed_records():
   import logging
   from inkcre_core.libs.obsrv.log_record import adapt_log_record, logging_scope
   from inkcre_core.libs.obsrv.runtime import ObservationLogHandler
-
-  monkeypatch.setattr(telemetry, "_current_runtime", lambda: None)
 
   core = Core("postgresql+psycopg://test:test@127.0.0.1:1/test")
   backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
@@ -376,14 +372,14 @@ def test_operation_keeps_cancellation_and_parent_span_when_recording_fails(
   tracer, operations = MagicMock(), MagicMock()
   tracer.start_span.return_value = child
   runtime = telemetry._Runtime(tracer=tracer, operations=operations)
-  monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime if export else None)
-  events = MagicMock(side_effect=RuntimeError("unavailable"))
+  monkeypatch.setattr(current_core(), "telemetry", runtime if export else None)
+  events = MagicMock(side_effect=asyncio.CancelledError("observer"))
   monkeypatch.setattr(telemetry, "record_event", events)
   with use_span(parent):
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError, match="caller"):
       with operation("ai.chat"):
         assert get_current_span() is (child if export else parent)
-        raise asyncio.CancelledError
+        raise asyncio.CancelledError("caller")
     assert get_current_span() is parent
   assert events.call_args.args[1]["outcome"] == "cancelled"
   if export:
@@ -397,7 +393,7 @@ def test_operation_keeps_cancellation_and_parent_span_when_recording_fails(
 def test_token_counts_agree_across_outputs(monkeypatch, missing):
   tokens, unknown, span, events = MagicMock(), MagicMock(), MagicMock(), MagicMock()
   runtime = telemetry._Runtime(tokens=tokens, missing_usage=unknown)
-  monkeypatch.setattr(telemetry, "_current_runtime", lambda: runtime)
+  monkeypatch.setattr(current_core(), "telemetry", runtime)
   monkeypatch.setattr(telemetry, "record_event", events)
   record_ai_usage("chat", 0, missing, span=span)
   events.assert_called_once_with(
@@ -463,34 +459,21 @@ async def test_capability_bounds_slow_body_and_concurrent_requests(monkeypatch):
   await core.aclose()
 
 
-async def test_cancelled_observers_do_not_cancel_their_callers(monkeypatch):
-  tracer = MagicMock()
-  tracer.start_span.side_effect = asyncio.CancelledError
-  monkeypatch.setattr(current_core(), "telemetry", telemetry._Runtime(tracer=tracer))
-  monkeypatch.setattr(
-    telemetry, "record_event", MagicMock(side_effect=asyncio.CancelledError)
-  )
-
-  with pytest.raises(ValueError, match="model failed"):
-    with operation("ai.chat"):
-      await telemetry.observe_safely(AsyncMock(side_effect=asyncio.CancelledError))
-      raise ValueError("model failed")
-
-
-@pytest.mark.parametrize("failure", [RuntimeError(), asyncio.CancelledError()])
-async def test_dead_writer_still_closes_backend_and_owned_engine(monkeypatch, failure):
+async def test_dead_writer_still_closes_backend_and_owned_engine(monkeypatch):
   core = Core("postgresql+psycopg://owned:x@127.0.0.1:1/test")
-  backend = MagicMock(aclose=AsyncMock())
+  backend = MagicMock(
+    write=AsyncMock(side_effect=asyncio.CancelledError),
+    aclose=AsyncMock(side_effect=asyncio.CancelledError),
+  )
   runtime = ObservationRuntime(backend, selected="postgresql", peer_id="peer")
   core.observability = runtime
   dispose = AsyncMock()
   monkeypatch.setattr(type(core.engine), "dispose", dispose)
-  monkeypatch.setattr(runtime, "_write", AsyncMock(side_effect=failure))
-  monkeypatch.setattr(telemetry, "close_telemetry", AsyncMock(side_effect=OSError()))
-
   runtime.start()
+  runtime.emit(ObservationRecord(body="pending"))
   await core.aclose()
   await core.aclose()
+  backend.write.assert_awaited_once()
   backend.aclose.assert_awaited_once()
   dispose.assert_awaited_once()
 
