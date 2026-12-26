@@ -31,6 +31,7 @@ from inkcre_core.business.agent import (
 from inkcre_core.business.agent.compaction import (
   CompactionPlan,
   estimate_messages_tokens,
+  select_compaction_cut,
   summarize_branch,
   summarize_for_compaction,
 )
@@ -260,6 +261,39 @@ def test_tool_output_truncation_head_opt_out_and_unknown_id(monkeypatch, async_r
     assert await thread.start_turn(_user("check")) == TurnTermination.COMPLETED
 
   async_runner.run(scenario())
+
+
+@pytest.mark.parametrize("marker", ["note", "branch"])
+def test_saved_marker_for_replay_and_next_compaction(marker):
+  note = CustomEntry(id="note", custom_type="annotation")
+  branch = BranchSummaryEntry(
+    id="branch", parent_id=note.id, from_entry_id="fork", summary="kept"
+  )
+  (user,) = entries_from_messages([_user("before")], start_parent_id=branch.id)
+  summary = CompactionEntry(
+    id="summary",
+    parent_id=user.id,
+    first_kept_entry_id=marker,
+    summary="prior",
+    tokens_before=20,
+    compacted_count=1,
+  )
+  (tail,) = entries_from_messages([_user("after")], start_parent_id=summary.id)
+  entries = (note, branch, user, summary, tail)
+  assert build_llm_messages(entries, None) == (
+    _user("[Context Compaction Summary]\n\nprior"),
+    _user("[Branch Summary from fork]\n\nkept"),
+    user.message,
+    tail.message,
+  )
+  plan = select_compaction_cut(
+    entries, None, keep_recent_tokens=1, min_messages_to_compact=2
+  )
+  if marker == "note":
+    assert plan is None
+  else:
+    assert plan is not None and plan.entries_to_summarize == (branch, user)
+    assert plan.first_kept_entry_id == tail.id
 
 
 @pytest.mark.parametrize("context_window_tokens", [2_048, None])

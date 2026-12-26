@@ -277,7 +277,7 @@ def read_output_page(
 
 def build_read_tool_output_bound_tool(
   read_tool_output: Callable[[ReadToolOutputInput], JSONValue],
-) -> BoundAgentTool:
+) -> BoundAgentTool[ReadToolOutputInput]:
   from inkcre_core.schemas.ai import FunctionTool
 
   definition = FunctionTool(
@@ -291,6 +291,6 @@ def build_read_tool_output_bound_tool(
   return BoundAgentTool(
     definition=definition,
     input_model=ReadToolOutputInput,
-    handler=typing.cast(typing.Any, read_tool_output),
+    handler=read_tool_output,
     truncate_output=False,
   )

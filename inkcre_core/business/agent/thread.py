@@ -822,10 +822,10 @@ class Thread:
       return self._output_reader_tool
     return None
 
-  async def _invoke_tool_call(
+  async def _invoke_tool_call[Input: pydantic.BaseModel](
     self,
     call: ToolCall,
-    tool: BoundAgentTool | None,
+    tool: BoundAgentTool[Input] | None,
     allocate_output_id: Callable[[], str],
   ) -> tuple[ToolExecution, StoredToolOutput | None]:
     if tool is None:

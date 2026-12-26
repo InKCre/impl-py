@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
 import math
 import typing
@@ -82,7 +82,6 @@ class _ProjectionUnavailable(Exception):
 class _Candidate:
   entity_type: SemanticEntityType
   entity_id: int
-  entity: BlockModel | RelationModel
   text: str
 
 
@@ -100,10 +99,7 @@ class _ReportBuilder:
   embedded: int = 0
   unavailable: int = 0
   failed: int = 0
-  diagnostics: list[EmbeddingMaintenanceDiagnostic] | None = None
-
-  def __post_init__(self) -> None:
-    self.diagnostics = []
+  diagnostics: list[EmbeddingMaintenanceDiagnostic] = field(default_factory=list)
 
   def record(
     self,
@@ -116,9 +112,8 @@ class _ReportBuilder:
       self.unavailable += 1
     else:
       self.failed += 1
-    diagnostics = typing.cast(list[EmbeddingMaintenanceDiagnostic], self.diagnostics)
-    if len(diagnostics) < self.diagnostic_limit:
-      diagnostics.append(
+    if len(self.diagnostics) < self.diagnostic_limit:
+      self.diagnostics.append(
         EmbeddingMaintenanceDiagnostic(
           entity_type=entity_type,
           entity=entity,
@@ -133,7 +128,7 @@ class _ReportBuilder:
       embedded=self.embedded,
       unavailable=self.unavailable,
       failed=self.failed,
-      diagnostics=tuple(self.diagnostics or ()),
+      diagnostics=tuple(self.diagnostics),
     )
 
 
@@ -265,7 +260,7 @@ class SemanticRetrievalManager:
       key=lambda match: (
         -match.score,
         match.type,
-        typing.cast(int, match.entity.id),
+        match.entity.id,
       )
     )
     return SemanticRetrievalResult(
@@ -357,12 +352,15 @@ class SemanticRetrievalManager:
     report = _ReportBuilder(profile_id, options.diagnostic_limit)
     batch: list[_Candidate] = []
 
-    async def offer(entity_type: SemanticEntityType, entity) -> bool:
-      entity_id = typing.cast(int | None, entity.id)
+    async def offer(entity: BlockModel | RelationModel) -> bool:
+      entity_id = entity.id
+      entity_type: SemanticEntityType = (
+        "block" if isinstance(entity, BlockModel) else "relation"
+      )
       if entity_id is None:
         raise RuntimeError("Persisted semantic candidate is missing its ID")
       try:
-        text = await cls._project(entity_type, entity)
+        text = await cls._project(entity)
       except _ProjectionUnavailable as error:
         report.record(entity_type, entity_id, "unavailable", str(error))
         return True
@@ -373,7 +371,7 @@ class SemanticRetrievalManager:
         )
         report.record(entity_type, entity_id, "failed", type(error).__name__)
         return True
-      batch.append(_Candidate(entity_type, entity_id, entity, text))
+      batch.append(_Candidate(entity_type, entity_id, text))
       if (
         len(batch) >= options.batch_size
         or report.embedded + len(batch) >= options.max_embeddings
@@ -404,7 +402,7 @@ class SemanticRetrievalManager:
       report.embedded += len(current)
       return report.embedded < options.max_embeddings
 
-    for entity_type in typing.cast(tuple[SemanticEntityType, ...], ("block", "relation")):
+    for entity_type in ("block", "relation"):
       cursor = 0
       while report.embedded + len(batch) < options.max_embeddings:
         page = await cls._candidate_page(
@@ -416,7 +414,7 @@ class SemanticRetrievalManager:
         )
         cursor = page.next_cursor
         for entity in page.entities:
-          if not await offer(entity_type, entity):
+          if not await offer(entity):
             return report.build()
           if report.embedded >= options.max_embeddings:
             return report.build()
@@ -425,21 +423,17 @@ class SemanticRetrievalManager:
     await flush()
     return report.build()
 
-  @classmethod
-  async def _project(
-    cls,
-    entity_type: SemanticEntityType,
-    entity: BlockModel | RelationModel,
-  ) -> str:
+  @staticmethod
+  async def _project(entity: BlockModel | RelationModel) -> str:
     try:
-      if entity_type == "block":
-        resolver = ResolverManager.get(typing.cast(BlockModel, entity))
+      if isinstance(entity, BlockModel):
+        resolver = ResolverManager.get(entity)
         if not resolver.vector_index:
           raise _ProjectionUnavailable("vector_index_disabled")
         text = await resolver.get_text()
       else:
         text = await RelationService.get_text(
-          typing.cast(RelationModel, entity),
+          entity,
           excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
         )
     except UnknownResolverError as error:

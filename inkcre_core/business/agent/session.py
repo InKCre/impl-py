@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 import typing
 import uuid
 
@@ -190,13 +190,29 @@ def _format_branch_summary_message(entry: BranchSummaryEntry) -> UserMessage:
   return UserMessage(content=(TextContentPart(text=text),))
 
 
+def retained_history(
+  branch: tuple[SessionEntry, ...],
+  *,
+  can_start: Callable[[SessionEntry], bool] = lambda _: True,
+) -> tuple[CompactionEntry | None, tuple[SessionEntry, ...]]:
+  """The latest summary replaces the prefix before its first retained entry."""
+  latest = next((e for e in reversed(branch) if isinstance(e, CompactionEntry)), None)
+  if latest is None:
+    return None, branch
+  # Replay accepts any saved marker. A new summary can only resume at an
+  # entry it can summarize. Missing markers fall back to the latest summary.
+  start = next(
+    i
+    for i, entry in enumerate(branch)
+    if entry is latest or (entry.id == latest.first_kept_entry_id and can_start(entry))
+  )
+  return latest, branch[start:]
+
+
 def build_llm_messages(
   entries: Sequence[SessionEntry], leaf_id: str | None
 ) -> tuple[Message, ...]:
   branch = get_branch(entries, leaf_id)
-  if not branch:
-    return ()
-
   system_entry_id: str | None = None
   result: list[Message] = []
   for entry in branch:
@@ -206,45 +222,12 @@ def build_llm_messages(
         result.append(entry.message)
       break
 
-  last_compaction_index: int | None = None
-  for index, entry in enumerate(branch):
-    if isinstance(entry, CompactionEntry):
-      last_compaction_index = index
-
-  if last_compaction_index is None:
-    for entry in branch:
-      if entry.id == system_entry_id:
-        continue
-      if isinstance(entry, MessageEntry):
-        result.append(entry.message)
-      elif isinstance(entry, BranchSummaryEntry):
-        result.append(_format_branch_summary_message(entry))
-    return validate_message_history(result)
-
-  compaction = typing.cast(CompactionEntry, branch[last_compaction_index])
-  result.append(_format_compaction_message(compaction))
-
-  if compaction.first_kept_entry_id is not None:
-    kept_start: int | None = None
-    for index in range(last_compaction_index):
-      if branch[index].id == compaction.first_kept_entry_id:
-        kept_start = index
-        break
-    if kept_start is not None:
-      for entry in branch[kept_start:last_compaction_index]:
-        if entry.id == system_entry_id:
-          continue
-        if isinstance(entry, MessageEntry):
-          result.append(entry.message)
-        elif isinstance(entry, BranchSummaryEntry):
-          result.append(_format_branch_summary_message(entry))
-
-  for entry in branch[last_compaction_index + 1 :]:
-    if entry.id == system_entry_id:
-      continue
-    if isinstance(entry, MessageEntry):
+  compaction, retained = retained_history(branch)
+  if compaction is not None:
+    result.append(_format_compaction_message(compaction))
+  for entry in retained:
+    if isinstance(entry, MessageEntry) and entry.id != system_entry_id:
       result.append(entry.message)
     elif isinstance(entry, BranchSummaryEntry):
       result.append(_format_branch_summary_message(entry))
-
   return validate_message_history(result)
