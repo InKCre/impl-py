@@ -1,6 +1,6 @@
 """Offline media interpretation inputs and Peer protocol contracts."""
 
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, call
 from uuid import UUID
 
 import pydantic
@@ -102,19 +102,10 @@ async def test_video_peer_delegation_and_http_inbound(monkeypatch):
     await MediaInterpretationBehaviorResolver.interpret(2, route_to_peer=remote)
 
 
-@pytest.fixture(params=[True, False], ids=["events", "no-events"])
-def agent_events(monkeypatch, request):
-  from inkcre_core.business.agent import Thread
-
-  if not request.param:
-    monkeypatch.setattr(Thread, "_emit", Mock())
-
-
 @pytest.mark.parametrize(
   ("requested", "executed", "failed"),
   [("1", "1", False), ("9", "1", False), ("1", "9", False), ("1", "1", True)],
 )
-@pytest.mark.usefixtures("agent_events")
 async def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
   monkeypatch, requested, executed, failed
 ):

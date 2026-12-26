@@ -38,7 +38,12 @@ from .compaction import (
   summarize_branch,
   summarize_for_compaction,
 )
-from .contracts import AgentTurnActiveError, BoundAgentTool, ToolExecutionError
+from .contracts import (
+  AgentTurnActiveError,
+  BoundAgentTool,
+  ToolExecution,
+  ToolExecutionError,
+)
 from .debug import trace
 from .events import (
   AgentEndEvent,
@@ -51,7 +56,6 @@ from .events import (
   MessageEndEvent,
   MessageStartEvent,
   SteeringAppliedEvent,
-  ToolExecution,
   ToolExecutionEndEvent,
   ToolExecutionStartEvent,
   TurnEndEvent,
@@ -685,7 +689,6 @@ class Thread:
       turn_index=self._turn_index,
       step=self._model_calls,
       tool_call_count=len(executions),
-      tool_executions=executions,
     )
 
   def _tool_output_id_allocator(self) -> Callable[[], str]:

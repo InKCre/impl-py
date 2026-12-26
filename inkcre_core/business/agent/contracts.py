@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import pydantic
 
-from inkcre_core.schemas.ai import FunctionTool, JSONValue
+from inkcre_core.schemas.ai import FunctionTool, JSONValue, ToolCall, ToolResult
 
 
 type AgentToolHandler[Input: pydantic.BaseModel] = Callable[
@@ -55,3 +55,13 @@ class BoundAgentTool[Input: pydantic.BaseModel]:
   input_model: type[Input]
   handler: AgentToolHandler[Input]
   truncate_output: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecution:
+  """One effective call and its model-facing result, in declaration order."""
+
+  call: ToolCall
+  result: ToolResult
+  # Only a successful handler can attest to execution. Hooks may rewrite the result.
+  successful_input: pydantic.BaseModel | None = None

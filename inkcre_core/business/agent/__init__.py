@@ -15,6 +15,7 @@ from .contracts import (
   BoundAgentTool,
   DuplicateAgentToolRegistrationError,
   MissingAgentToolError,
+  ToolExecution,
   ToolExecutionError,
 )
 from .events import (
@@ -28,7 +29,6 @@ from .events import (
   MessageEndEvent,
   MessageStartEvent,
   SteeringAppliedEvent,
-  ToolExecution,
   ToolExecutionEndEvent,
   ToolExecutionStartEvent,
   TurnEndEvent,

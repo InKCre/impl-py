@@ -2,9 +2,9 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import replace
 import json
 import logging
+import uuid
 from unittest.mock import AsyncMock
 
 import pydantic
@@ -29,8 +29,8 @@ from tests.agent.runtime import make_thread
 
 
 @asynccontextmanager
-async def debug_trace():
-  core = Core(current_core().engine, options=CoreOptions(agent_debug=True))
+async def debug_trace(*, enabled: bool = True):
+  core = Core(current_core().engine, options=CoreOptions(agent_debug=enabled))
   with core.bind():
     try:
       yield
@@ -117,10 +117,10 @@ async def test_trace_records_cancellation_without_turn_recovery(monkeypatch, cap
   async with debug_trace():
     thread = await make_thread((), tool_choice=None, budget=2)
     task = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
-    await entered.wait()
-    task.cancel()
+    await asyncio.wait_for(entered.wait(), 2)
+    assert thread.abort()
     with pytest.raises(asyncio.CancelledError):
-      await task
+      await asyncio.wait_for(task, 2)
   events = [
     json.loads(r.getMessage()) for r in caplog.records if r.name == "inkcre.agent.debug"
   ]
@@ -128,51 +128,35 @@ async def test_trace_records_cancellation_without_turn_recovery(monkeypatch, cap
   assert events[-1]["model_calls"] == 1
 
 
-async def test_debug_disabled_and_broken_destination_do_not_raise(monkeypatch):
-  import uuid
-  from inkcre_core.business.agent.debug import trace
-  from inkcre_core.libs.obsrv.main import get_logger
-
-  core = current_core()
-  monkeypatch.setattr(core, "debug_writer", None)
-  monkeypatch.setattr(core, "options", replace(core.options, agent_debug=False))
-
-  def broken_destination(*args, **kwargs):
-    raise OSError("destination unavailable")
-
-  trace("example", uuid.uuid4(), unsupported=object())
-  assert core.debug_writer is None
-  monkeypatch.setattr(core, "options", replace(core.options, agent_debug=True))
-  trace("example", uuid.uuid4(), unsupported=object())
-  monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", broken_destination)
-  trace("example", uuid.uuid4(), value="valid payload")
-  writer = current_core().debug_writer
-  assert writer is not None
-  await writer.flush()
-
-
 async def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
   import threading
-  from inkcre_core.business.agent import debug
+  from inkcre_core.business.agent.debug import trace
+  from inkcre_core.libs.obsrv.main import get_logger
 
   entered = threading.Event()
   release = threading.Event()
   delivered = []
 
-  def blocked(event, thread_id, payload):
-    entered.set()
-    release.wait(timeout=5)
+  def send(message, **kwargs):
+    event = json.loads(message)["event"]
+    if event == "agent.turn.started":
+      entered.set()
+      release.wait(timeout=5)
+      raise OSError("destination unavailable")
     delivered.append(event)
 
   async def chat(cls, *args):
     assert await asyncio.to_thread(entered.wait, 2)
     return AssistantMessage(content="done")
 
-  monkeypatch.setattr(debug, "_emit", blocked)
+  monkeypatch.setattr(get_logger().getChild("agent.debug"), "info", send)
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
+  async with debug_trace(enabled=False):
+    trace("disabled", uuid.uuid4(), text="private")
+  assert not delivered
   async with debug_trace():
     thread = await make_thread((), tool_choice=None, budget=1)
+    trace("malformed", thread.id, unsupported=object())
     try:
       turn = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
       assert await asyncio.wait_for(turn, 2) == TurnTermination.COMPLETED

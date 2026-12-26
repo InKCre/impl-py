@@ -13,7 +13,7 @@ from app.business.sink.agent_query import (
   AgentQueryResultMissingError,
   AgentQuerySink,
 )
-from inkcre_core.business.agent import AgentExtension, Thread
+from inkcre_core.business.agent import AgentExtension
 from inkcre_core.schemas.ai import AssistantMessage, ToolCall, ToolResult
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.sink import SinkModel
@@ -57,7 +57,6 @@ async def test_query_uses_last_success_in_declaration_order(monkeypatch, query):
   install_agent(
     monkeypatch, chat, tools=(SUBMIT_QUERY_RESULT_TOOL,), budget=1, extensions=(Reverse(),)
   )
-  monkeypatch.setattr(Thread, "_emit", Mock())
   monkeypatch.setattr(agent_query, "emit_event", Mock(side_effect=RuntimeError("offline")))
   await sink.execute(job, "question")
   assert job.state == {

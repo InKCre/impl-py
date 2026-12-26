@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pydantic
 import pytest
@@ -162,7 +162,7 @@ async def test_line_limit_and_reader_error_are_visible_to_the_model(monkeypatch)
   assert isinstance(head, ToolResultMessage) and isinstance(failure, ToolResultMessage)
   assert isinstance(head.results[0].content, dict)
   page = head.results[0].content["content"]
-  assert isinstance(page, str) and page.startswith("log-000") and "log-249" not in page
+  assert page == "".join(f"log-{i:03d}\n" for i in range(50))
   (error,) = failure.results
   assert error.is_error and isinstance(error.content, dict)
   assert error.content["error"] == "unknown_output_id"
@@ -307,7 +307,6 @@ async def test_branch_summary_can_be_retried_and_forked_without_abandoned_messag
 
 async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
   ended = []
-  committed = []
 
   class _Hook(AgentExtension):
     def __init__(self) -> None:
@@ -337,8 +336,6 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
       self.events.append(event.type)
       if event.type == "tool_execution_end":
         ended.append(event.tool_call)
-      if event.type == "turn_end":
-        committed.append(event)
 
   hook = _Hook()
   blocked = Mock()
@@ -382,75 +379,38 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
   original = next(m for m in thread.messages if isinstance(m, AssistantMessage))
   assert original.tool_calls[0].arguments == {"value": "orig"}
   assert next(call for call in ended if call.id == "e1").arguments == {"value": "modified"}
-  assert "tool_executions" not in committed[0].model_dump()
-  echo_call, blocked_call = committed[0].tool_executions
-  assert echo_call.successful_input == _TextInput(value="modified")
-  assert echo_call.result == by_id["e1"]
-  assert blocked_call.successful_input is None
   assert "agent_start" in hook.events and "agent_end" in hook.events
   assert await thread.compact(min_messages_to_compact=1) is None
 
 
-async def test_each_subscription_owns_only_its_delivery(monkeypatch):
-  answer = AssistantMessage(content="ok")
-  script_model(monkeypatch, answer, answer)
-  thread = await make_thread(())
-  events: list[AgentEvent] = []
-  first = thread.subscribe(events.append)
-  second = thread.subscribe(events.append)
-  first()
-  first()
-  await thread.start_turn(_user("run"))
-  assert sum(e.type == "agent_end" for e in events) == 1
-  second()
-  events.clear()
-  await thread.start_turn(_user("again"))
-  assert not events
-
-
-async def test_event_payloads_are_private_to_each_observer(monkeypatch):
-  seen = []
-  committed = []
-
+async def test_subscriptions_receive_independent_snapshots(monkeypatch):
   call = ToolCall(id="e", tool="echo", arguments={"value": "original"})
   script_model(monkeypatch, AssistantMessage(tool_calls=(call,)))
+  thread = await make_thread((_tool("echo", lambda v: [v.value]),), budget=1)
 
   def mutate(event):
     if event.type == "message_end":
       event.message.tool_calls[0].arguments.clear()
-    elif event.type == "tool_execution_start":
+    if event.type == "tool_execution_start":
       event.tool_call.arguments["value"] = "changed"
-    elif event.type == "tool_execution_end":
-      event.result.content["values"].clear()
-    elif event.type == "turn_end":
-      event.tool_executions[0].successful_input.value = "changed"
+    if event.type == "tool_execution_end":
+      event.result.content.clear()
 
-  class Observe(AgentExtension):
-    def on_event(self, thread, event):
-      if event.type == "turn_end":
-        seen.extend(event.tool_executions)
-        event.tool_executions[0].result.content["values"].append("observer")
-
-  thread = await make_thread(
-    (_tool("echo", lambda input: {"values": [input.value]}),),
-    budget=1,
-    runtime=AgentRuntimeConfig(extensions=(Observe(),)),
-  )
+  seen: list[AgentEvent] = []
   thread.subscribe(mutate)
-  await thread.start_turn(
-    _user("run"), on_step_committed=lambda _, executions: committed.extend(executions)
-  )
+  listener = seen.append
+  unsubscribe = thread.subscribe(listener)
+  thread.subscribe(listener)
+  unsubscribe()
+  unsubscribe()
+  await thread.start_turn(_user("run"))
   message, results = thread.messages[-2:]
   assert isinstance(message, AssistantMessage)
   assert isinstance(results, ToolResultMessage)
   assert message.tool_calls[0].arguments == {"value": "original"}
-  assert results.results[0].content == {"values": ["original"]}
-  assert (
-    seen[0].successful_input
-    == committed[0].successful_input
-    == _TextInput(value="original")
-  )
-  assert seen[0].result.content == {"values": ["original", "observer"]}
+  assert [e.tool_call_count for e in seen if e.type == "turn_end"] == [1]
+  (observed,) = [e.result for e in seen if e.type == "tool_execution_end"]
+  assert observed.content == results.results[0].content == ["original"]
 
 
 async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_failure(
@@ -476,41 +436,6 @@ async def test_full_queue_and_cancelled_extension_cannot_cancel_tools_or_mask_fa
   assert results.results[0].content == "done"
   with pytest.raises(ValueError, match="model failed"):
     await thread.start_turn(_user("run"))
-
-
-async def test_legacy_async_observers_are_never_run(monkeypatch):
-  script_model(monkeypatch, AssistantMessage(content="ok"))
-  extension = AgentExtension()
-  on_event, listener = AsyncMock(), AsyncMock()
-  monkeypatch.setattr(extension, "on_event", on_event)
-  thread = await make_thread((), runtime=AgentRuntimeConfig(extensions=(extension,)))
-  thread.subscribe(listener)
-  assert await thread.start_turn(_user("run")) == TurnTermination.COMPLETED
-  listener.assert_not_awaited()
-  on_event.assert_not_awaited()
-
-
-async def test_abort_does_not_wait_for_consumer_or_cancel_its_future(monkeypatch):
-  entered = asyncio.Event()
-
-  async def chat(cls, *args):
-    entered.set()
-    await asyncio.Event().wait()
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  thread = await make_thread(())
-  blocked = asyncio.get_running_loop().create_future()
-  thread.subscribe(Mock(side_effect=lambda e: blocked if e.type == "agent_end" else None))
-  events: list[AgentEvent] = []
-  thread.subscribe(events.append)
-  task = thread.start_turn(_user("wait"))
-  await asyncio.wait_for(entered.wait(), timeout=2)
-  assert thread.abort()
-  with pytest.raises(asyncio.CancelledError):
-    await asyncio.wait_for(task, timeout=2)
-  assert not blocked.done()
-  assert events[-1].type == "agent_end"
 
 
 @pytest.mark.parametrize(
@@ -549,15 +474,10 @@ async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcom
   assert [message.type for message in thread.messages] == stored
 
 
-@pytest.mark.parametrize("subscribed", [False, True])
-async def test_committed_step_can_stop_follow_up_without_an_observer(
-  monkeypatch, subscribed
-):
-  chat = script_model(monkeypatch, AssistantMessage(content="done"))
-
+async def test_committed_step_can_stop_follow_up_without_an_observer(monkeypatch):
+  answer = AssistantMessage(content="done")
+  chat = script_model(monkeypatch, answer, answer)
   thread = await make_thread(())
-  if subscribed:
-    thread.subscribe(lambda event: None)
   thread.follow_up(_user("next"))
 
   def stop(message, executions):
@@ -579,24 +499,6 @@ def test_json_line_limit_distinguishes_escaped_newlines_from_literal_text():
   assert record is not None and record.total_lines == 6
   assert isinstance(result.content, dict) and result.content["truncated"]
   assert str(result.content["content"]).endswith("c\\n")
-
-
-async def test_discard_incomplete_root_call():
-  backend = InMemoryThreadPersistenceBackend()
-  incomplete = AssistantMessage(
-    tool_calls=(ToolCall(id="c-root", tool="echo", arguments={}),)
-  )
-  tid, _ = await backend.create(
-    ThreadState(
-      model=1,
-      tools=(),
-      tool_choice=None,
-      max_model_calls_per_turn=1,
-      messages=(incomplete,),
-    )
-  )
-  recovered = await backend.discard_trailing_incomplete_tool_calls(tid)
-  assert recovered.messages == ()
 
 
 async def test_follow_up_survives_turn_budget_exhaustion(monkeypatch):

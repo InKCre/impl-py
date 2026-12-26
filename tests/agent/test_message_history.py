@@ -1,11 +1,11 @@
 import pydantic
 import pytest
 
-from inkcre_core.business.agent import ThreadState
+from inkcre_core.business.agent import InMemoryThreadPersistenceBackend, ThreadState
 from inkcre_core.schemas.ai import validate_message_history
 
 
-def test_only_thread_snapshots_can_end_with_a_pending_call():
+async def test_only_thread_snapshots_can_end_with_a_pending_call():
   def snapshot(*messages):
     return ThreadState.model_validate(
       {
@@ -20,8 +20,12 @@ def test_only_thread_snapshots_can_end_with_a_pending_call():
   call = {"id": "a", "tool": "read", "arguments": {}}
   pending = {"type": "assistant", "tool_calls": [call]}
   result = {"type": "tool_result", "results": [{"tool_call_id": "a", "content": 0}]}
+  backend = InMemoryThreadPersistenceBackend()
+  tid, state = await backend.create(snapshot(pending))
   with pytest.raises(ValueError, match="adjacent ToolResultMessage"):
-    validate_message_history(snapshot(pending).messages)
+    validate_message_history(state.messages)
+  assert not (await backend.discard_trailing_incomplete_tool_calls(tid)).messages
+
   assert snapshot(pending, result).messages == validate_message_history([pending, result])
 
   with pytest.raises(pydantic.ValidationError, match="must be unique"):
