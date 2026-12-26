@@ -23,7 +23,7 @@ from inkcre_core.business.source import SourceSearchError, SourceSearchHit, Sour
 from inkcre_core.libs.obsrv.telemetry import operation
 from libs.obsrv.main import get_logger
 
-from .live_search import LiteralSearchAbort, LiveSearchSession, search_probe
+from .live_search import LiteralSearchAbort, LiveSearchSession
 from .schema import (
   BodyFact,
   CanonicalEmail,
@@ -504,12 +504,25 @@ class IMAPAdapter:
     return tuple(discovered)
 
   async def search_mailbox(
-    self, mailbox: str, query: str, limit: int, exclusions: MailboxExclusionPolicy
+    self,
+    session: LiveSearchSession,
+    mailbox: str,
+    query: str,
+    limit: int,
+    exclusions: MailboxExclusionPolicy,
   ) -> SourceSearchPage:
-    session = LiveSearchSession(self.parameters)
     try:
       with operation("mail.search", attributes=session.metrics):
-        return await self._search_mailbox(session, mailbox, query, limit, exclusions)
+        reused = session.client is not None
+        try:
+          return await self._search_mailbox(session, mailbox, query, limit, exclusions)
+        except (IMAPClientAbortError, OSError) as error:
+          # A server may have closed an idle socket. Only replay a read once,
+          # inside the original deadline. Never retry a timed-out worker.
+          if not reused or isinstance(error, TimeoutError):
+            raise
+          session.close()
+          return await self._search_mailbox(session, mailbox, query, limit, exclusions)
     except Exception as error:
       if isinstance(error, SourceSearchError):
         LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
@@ -533,16 +546,11 @@ class IMAPAdapter:
         )
       LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, code)
       raise SourceSearchError(code, message) from None
-    finally:
-      session.close()
 
   async def _open_search_mailbox(
     self, session: LiveSearchSession, mailbox: str, exclusions: MailboxExclusionPolicy
-  ) -> tuple[IMAPClient, str, int]:
-    client = await session.run("connect", session.connect)
-    if self.parameters.security == "starttls":
-      await session.run("connect", client.starttls)
-    await session.run("login", lambda: session.login(client))
+  ) -> tuple[IMAPClient, str, int, int]:
+    client = await session.authenticated_client()
     folders = await session.run("folders", client.list_folders)
     match = next(_visible_mailboxes(folders, exclusions, mailbox), None)
     if match is None:
@@ -560,7 +568,7 @@ class IMAPAdapter:
       raise SourceSearchError(
         "not_found", "Mailbox no longer exists. Check its name."
       ) from None
-    return client, name, _number(selected[b"UIDVALIDITY"])
+    return client, name, _number(selected[b"UIDVALIDITY"]), _number(selected[b"EXISTS"])
 
   async def _search_mailbox(
     self,
@@ -570,26 +578,17 @@ class IMAPAdapter:
     limit: int,
     exclusions: MailboxExclusionPolicy,
   ) -> SourceSearchPage:
-    client, name, uid_validity = await self._open_search_mailbox(
+    client, name, uid_validity, exists = await self._open_search_mailbox(
       session, mailbox, exclusions
     )
 
     try:
-      candidates = await session.run("text", lambda: session.search(client, "TEXT", query))
-      session.metrics["inkcre.mail.text_count"] = len(candidates)
-      if candidates:
-        probe = await session.run(
-          "probe", lambda: session.search(client, "TEXT", search_probe(query))
-        )
-        session.metrics["inkcre.mail.probe_count"] = len(probe)
-        if probe:
-          session.metrics["inkcre.mail.fallback"] = "probe_matched"
-          candidates = None
+      candidates = await session.text_candidates(client, name, uid_validity, query, exists)
     except LiteralSearchAbort as error:
       session.metrics["inkcre.mail.fallback"] = "literal_abort"
       LOGGER.info("IMAP TEXT literal failed: %s", type(error).__qualname__)
       session.close()
-      client, name, uid_validity = await self._open_search_mailbox(
+      client, name, uid_validity, _ = await self._open_search_mailbox(
         session, mailbox, exclusions
       )
       candidates = None

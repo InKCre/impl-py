@@ -1,9 +1,9 @@
-"""The short-lived IMAP session used for interactive searches."""
+"""Exclusive IMAP sessions for read-only, interactive searches."""
 
 import asyncio
-from collections.abc import Callable
-from contextlib import suppress
-from contextvars import ContextVar
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
+from contextvars import Context, ContextVar
 import imaplib
 import logging
 import re
@@ -21,6 +21,10 @@ from .schema import IMAPParameters
 
 IMAP_OPERATION_TIMEOUT = 4
 MAIL_SEARCH_TIMEOUT = 10
+IDLE_SECONDS = 60
+SESSION_LIFETIME = 300
+MAX_IDLE_SESSIONS = 8
+MAX_PROBE_SHAPES = 8
 _PRIVATE_IMAP_OPERATION = ContextVar("private_imap_operation", default=False)
 
 # The library's diagnostics can include the host and protocol contents.
@@ -64,6 +68,9 @@ type SearchPhase = Literal[
 class LiveSearchSession:
   def __init__(self, parameters: IMAPParameters):
     self.parameters = parameters
+    self.expires_at = asyncio.get_running_loop().time() + SESSION_LIFETIME
+    self._mailbox: tuple[str, int] | None = None
+    self._text_supported: dict[bytes, bool] = {}
     self.metrics: dict[str, str | int] = {}
     self.client: IMAPClient | None = None
     self._pending: asyncio.Task | None = None
@@ -78,13 +85,24 @@ class LiveSearchSession:
         return await asyncio.shield(pending)
     finally:
       _PRIVATE_IMAP_OPERATION.reset(token)
+      if self._pending is not None and self._pending.done():
+        self._pending = None
       # Retries, both header searches and multiple FETCH batches add up.
       key = f"inkcre.mail.{phase}_ms"
       self.metrics[key] = int(self.metrics.get(key, 0)) + round(
         (time.perf_counter() - started) * 1000
       )
 
-  def connect(self) -> IMAPClient:
+  async def authenticated_client(self) -> IMAPClient:
+    if self.client is not None:
+      return self.client
+    client = await self.run("connect", self._connect)
+    if self.parameters.security == "starttls":
+      await self.run("connect", client.starttls)
+    await self.run("login", lambda: self._login(client))
+    return client
+
+  def _connect(self) -> IMAPClient:
     client = IMAPClient(
       self.parameters.host,
       port=self.parameters.port,
@@ -97,7 +115,7 @@ class LiveSearchSession:
     client._imap.debug = 0
     return client
 
-  def login(self, client: IMAPClient) -> None:
+  def _login(self, client: IMAPClient) -> None:
     username = _quoted(self.parameters.username).decode()
     _quoted(self.parameters.password)
     try:
@@ -108,6 +126,7 @@ class LiveSearchSession:
       raise LoginError("IMAP login rejected") from error
 
   def close(self) -> None:
+    self._text_supported.clear()
     pending = self._pending
     if pending is not None and not pending.done():
       # Interrupt an in-flight read without closing its buffered file from this thread.
@@ -128,6 +147,43 @@ class LiveSearchSession:
     if client is not None:
       with suppress(OSError):
         client.shutdown()
+
+  async def text_candidates(
+    self, client: IMAPClient, mailbox: str, uid_validity: int, query: str, exists: int
+  ) -> set[int] | None:
+    """None selects header verification. Never cache a search result or a query."""
+    if self._mailbox != (mailbox, uid_validity):
+      self._mailbox = (mailbox, uid_validity)
+      self._text_supported.clear()
+
+    # Mirror search_probe: some servers ignore only particular UTF-8/space shapes.
+    shape = bytes(0 if char.isspace() else len(char.encode()) for char in query)
+    supported = self._text_supported.get(shape)
+    if supported is False:
+      self.metrics["inkcre.mail.fallback"] = "cached_probe_match"
+      return None
+
+    candidates = await self.run("text", lambda: self.search(client, "TEXT", query))
+    self.metrics["inkcre.mail.text_count"] = len(candidates)
+    if not candidates or (supported and len(candidates) < exists):
+      return candidates
+
+    probe = await self.run(
+      "probe", lambda: self.search(client, "TEXT", search_probe(query))
+    )
+    self.metrics["inkcre.mail.probe_count"] = len(probe)
+    # A random word can genuinely match. Only remember a failure when both
+    # searches returned the entire mailbox. Recheck a sudden all-mail match.
+    if not probe or (probe == candidates and len(probe) == exists):
+      self._text_supported[shape] = not probe
+      if len(self._text_supported) > MAX_PROBE_SHAPES:
+        self._text_supported.pop(next(iter(self._text_supported)))
+    else:
+      self._text_supported.pop(shape, None)
+    if probe:
+      self.metrics["inkcre.mail.fallback"] = "probe_matched"
+      return None
+    return candidates
 
   def search(self, client: IMAPClient, field: str, query: str) -> set[int]:
     quoted = _quoted(query)
@@ -169,3 +225,69 @@ def _search_uids(
     return {int(uid) for uid in data[0].split()}
   except ValueError as error:
     raise ProtocolError("Invalid IMAP SEARCH result") from error
+
+
+class SearchSessions:
+  """One idle connection per Source. A checkout removes it before any await."""
+
+  def __init__(self) -> None:
+    self._idle: dict[int, tuple[LiveSearchSession, asyncio.TimerHandle]] = {}
+    self._closed = False
+
+  def _discard(self, source_id: int) -> None:
+    session, timer = self._idle.pop(source_id)
+    timer.cancel()
+    session.close()
+
+  def close(self) -> None:
+    self._closed = True
+    for source_id in list(self._idle):
+      self._discard(source_id)
+
+  def take(self, source_id: int, parameters: IMAPParameters) -> LiveSearchSession:
+    idle = self._idle.pop(source_id, None)
+    if idle is not None:
+      session, timer = idle
+      timer.cancel()
+      if (
+        session.parameters == parameters
+        and asyncio.get_running_loop().time() < timer.when()
+      ):
+        session.metrics = {}
+        return session
+      session.close()
+    return LiveSearchSession(parameters)
+
+  def put(self, source_id: int, session: LiveSearchSession) -> None:
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    if self._closed or source_id in self._idle or session.expires_at <= now:
+      session.close()
+      return
+    if len(self._idle) >= MAX_IDLE_SESSIONS:
+      self._discard(next(iter(self._idle)))
+    # Do not retain the calling request's ContextVars until the timer fires.
+    timer = loop.call_at(
+      min(now + IDLE_SECONDS, session.expires_at),
+      self._discard,
+      source_id,
+      context=Context(),
+    )
+    self._idle[source_id] = session, timer
+
+
+@contextmanager
+def search_session(
+  pool: SearchSessions | None, source_id: int, parameters: IMAPParameters
+) -> Generator[LiveSearchSession, None, None]:
+  # Only an active Extension can own a session beyond this request.
+  session = pool.take(source_id, parameters) if pool else LiveSearchSession(parameters)
+  try:
+    yield session
+  except BaseException:
+    session.close()
+    raise
+  if pool is None:
+    session.close()
+  else:
+    pool.put(source_id, session)
