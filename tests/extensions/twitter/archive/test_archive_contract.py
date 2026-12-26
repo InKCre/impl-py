@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
 from typing import Any
 
 import pydantic
@@ -27,12 +26,6 @@ from extensions.twitter.x_monkey import (
   encode_submission,
   export_record,
 )
-
-
-@pytest.fixture
-def full_archive() -> dict[str, Any]:
-  fixture_path = Path(__file__).parent / "fixtures" / "native_archive.json"
-  return json.loads(fixture_path.read_text(encoding="utf-8"))
 
 
 def test_native_batch_preserves_complete_source_and_field_presence(full_archive):

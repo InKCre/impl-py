@@ -10,10 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 from unittest import mock
-import uuid
 
 import pytest
-import sqlalchemy
 import sqlmodel
 
 from extensions.twitter import bookmark
@@ -39,13 +37,12 @@ from tests.database import TestSession, seed_block, seed_relation
 pytestmark = pytest.mark.database
 
 
+SOURCE_TYPE = f"{bookmark.Source.__module__}.{bookmark.Source.__qualname__}"
+
+
 @pytest.fixture
-async def journey():
-  source_type = f"{bookmark.Source.__module__}.{bookmark.Source.__qualname__}"
-  await SourceManager.sync_source_types_async({source_type: bookmark.Source})
-  base = int(uuid.uuid4().hex[:15], 16) + 10**20
-  sources: list[int] = []
-  extra_blocks: set[int] = set()
+async def provider(empty_graph):
+  await SourceManager.sync_source_types_async({SOURCE_TYPE: bookmark.Source})
   provider = mock.Mock(
     get_bookmarks=mock.AsyncMock(),
     get_authenticated_user_id=mock.AsyncMock(
@@ -54,72 +51,56 @@ async def journey():
   )
   provider.user_id = "999"
 
-  def native(number):
-    return str(base + number)
+  with mock.patch.object(bookmark.TwitterAPI, "new", mock.AsyncMock(return_value=provider)):
+    yield provider
 
-  def post(number, **fields):
-    return {
-      "id": native(number),
-      "authorId": native(20),
-      "createdAt": "2026-11-01T00:00:00Z",
-      **fields,
-    }
 
-  def page(primary, posts, *, actor=40, **records):
-    return TwitterAPIResult(
-      bookmark_user_id=native(actor) if actor is not None else None,
-      primary_post_ids=tuple(native(number) for number in primary),
-      batch=TwitterBatch.model_validate({"posts": posts, **records}),
-    )
-
-  async def create():
-    source = await SourceManager.create(source_type, nickname="Bookmark test")
-    assert source.id is not None
-    sources.append(source.id)
-    return source.id
-
+@pytest.fixture
+def collect(provider):
   async def collect(source_id, response, *, full=False):
     provider.get_bookmarks.return_value = response
     await bookmark.Source(source_id).collect(
       JobModel(type="core.source.collect.v1"), bookmark.CollectConfig(full=full)
     )
 
-  with mock.patch.object(bookmark.TwitterAPI, "new", mock.AsyncMock(return_value=provider)):
-    yield native, post, page, create, collect, provider, extra_blocks
+  return collect
 
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.delete(SourceModel).where(sqlmodel.col(SourceModel.id).in_(sources))
-    )
-    for block in db.exec(sqlmodel.select(BlockModel)).all():
-      try:
-        content = json.loads(block.content)
-      except ValueError:
-        continue
-      if isinstance(content, dict) and (
-        str(content.get("id")) in {native(number) for number in range(100)}
-        or (block.resolver == "core.source.v1" and content.get("id") in sources)
-      ):
-        assert block.id is not None
-        extra_blocks.add(block.id)
-    db.connection().execute(
-      sqlalchemy.delete(BlockModel).where(sqlmodel.col(BlockModel.id).in_(extra_blocks))
-    )
-    db.commit()
+
+def native(number: int) -> str:
+  return str(10**20 + number)
+
+
+def post(number, **fields):
+  return {
+    "id": native(number),
+    "authorId": native(20),
+    "createdAt": "2026-11-01T00:00:00Z",
+    **fields,
+  }
+
+
+def page(primary, posts, *, actor=40, **records):
+  return TwitterAPIResult(
+    bookmark_user_id=native(actor) if actor is not None else None,
+    primary_post_ids=tuple(native(number) for number in primary),
+    batch=TwitterBatch.model_validate({"posts": posts, **records}),
+  )
+
+
+async def create() -> int:
+  source = await SourceManager.create(SOURCE_TYPE, nickname="Bookmark test")
+  assert source.id is not None
+  return source.id
 
 
 def source_row(source_id):
   with TestSession() as db:
-    source = db.get(SourceModel, source_id)
-    assert source is not None
-    return source
+    return db.get_one(SourceModel, source_id)
 
 
 def block_row(block_id):
   with TestSession() as db:
-    block = db.get(BlockModel, block_id)
-    assert block is not None
-    return block
+    return db.get_one(BlockModel, block_id)
 
 
 def roots(*resolvers):
@@ -169,8 +150,7 @@ def assert_no_source_provenance(*source_ids):
       )
 
 
-async def test_sources_share_account_bookmarks_without_source_provenance(journey):
-  native, post, page, create, collect, _, _ = journey
+async def test_sources_share_account_bookmarks_without_source_provenance(collect):
   first, second = (await create()), (await create())
   response = page(
     [1],
@@ -220,8 +200,9 @@ async def test_sources_share_account_bookmarks_without_source_provenance(journey
   assert_no_source_provenance(second)
 
 
-async def test_distinct_accounts_share_post_and_keep_historical_bookmarks(journey):
-  native, post, page, create, collect, provider, _ = journey
+async def test_distinct_accounts_share_post_and_keep_historical_bookmarks(
+  collect, provider
+):
   result = await write_twitter(
     TwitterBatch.model_validate(
       {"users": [{"id": native(40), "handle": "known", "name": "Known account"}]}
@@ -246,8 +227,7 @@ async def test_distinct_accounts_share_post_and_keep_historical_bookmarks(journe
   assert set(evidence(actor_a)) == set(evidence(actor_b.id)) == {(target, "bookmarks")}
 
 
-async def test_concurrent_sources_converge_on_one_account_bookmark(journey):
-  native, post, page, create, _, provider, _ = journey
+async def test_concurrent_sources_converge_on_one_account_bookmark(provider):
   first, second = (await create()), (await create())
   provider.get_bookmarks.return_value = page([1], [post(1)])
   original = BlockRepository.acquire_transaction_lock
@@ -283,8 +263,9 @@ async def test_concurrent_sources_converge_on_one_account_bookmark(journey):
   assert_no_source_provenance(first, second)
 
 
-async def test_history_requires_selected_reobservation_and_preserves_marker(journey):
-  native, post, page, create, collect, provider, extra = journey
+async def test_history_requires_selected_reobservation_and_preserves_marker(
+  collect, provider
+):
   legacy = seed_block(
     BlockForm(
       resolver=LEGACY_POST_RESOLVER,
@@ -293,7 +274,6 @@ async def test_history_requires_selected_reobservation_and_preserves_marker(jour
   )
   citation = seed_block(BlockForm(resolver="core.text.v1", content="old bookmark note"))
   assert citation.id is not None and legacy.id is not None
-  extra.add(citation.id)
   await write_twitter(
     TwitterBatch.model_validate({"posts": [post(2, mediaIds=[native(31)]), post(7)]})
   )
@@ -335,9 +315,8 @@ async def test_history_requires_selected_reobservation_and_preserves_marker(jour
 
 @pytest.mark.parametrize("command", ["collect", "backfill"])
 async def test_bookmark_commands_do_not_refresh_or_rewrite_historical_source_graph(
-  journey, command
+  collect, provider, command
 ):
-  native, post, page, create, collect, provider, _ = journey
   await write_twitter(
     TwitterBatch.model_validate(
       {"users": [{"id": native(20), "handle": "author", "name": "Author"}]}
@@ -393,9 +372,8 @@ async def test_bookmark_commands_do_not_refresh_or_rewrite_historical_source_gra
 
 @pytest.mark.parametrize("failure", ["relations", "marker"])
 async def test_failed_collection_rolls_back_actor_archive_evidence_and_cursor(
-  journey, failure
+  collect, failure
 ):
-  native, post, page, create, collect, _, _ = journey
   source_id = await create()
   response = page([1], [post(1, quote={"postId": native(2)})])
   original_relations = RelationRepository.create_many
@@ -433,8 +411,9 @@ async def test_failed_collection_rolls_back_actor_archive_evidence_and_cursor(
   assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
 
 
-async def test_backfill_page_commits_and_replay_after_failure_without_source_graph(journey):
-  native, post, page, create, _, provider, _ = journey
+async def test_backfill_page_commits_and_replay_after_failure_without_source_graph(
+  provider,
+):
   source_id = await create()
   first = page([1], [post(1)])
   first.next_page = "second"
@@ -484,8 +463,7 @@ async def test_backfill_page_commits_and_replay_after_failure_without_source_gra
     ("backfill", bookmark.BackfillConfig(skip=1, limit=1), [1]),
   ],
 )
-async def test_noop_pages_do_not_resolve_actor(journey, command, config, primary):
-  native, post, page, create, _, provider, _ = journey
+async def test_noop_pages_do_not_resolve_actor(provider, command, config, primary):
   source_id = await create()
   marker = {"latest_tweet_id": native(1)}
   await bookmark.Source(source_id).set_state(marker)
@@ -504,8 +482,7 @@ async def test_noop_pages_do_not_resolve_actor(journey, command, config, primary
 
 
 @pytest.mark.parametrize("command", ["collect", "backfill"])
-async def test_selected_page_resolves_fetch_account_before_atomic_write(journey, command):
-  native, post, page, create, _, provider, _ = journey
+async def test_selected_page_resolves_fetch_account_before_atomic_write(provider, command):
   source_id = await create()
   provider.get_bookmarks.return_value = page([1], [post(1)], actor=None)
   config = (
@@ -536,9 +513,8 @@ async def test_selected_page_resolves_fetch_account_before_atomic_write(journey,
 
 @pytest.mark.parametrize("marker", [1, 2])
 async def test_collect_reselects_after_identity_lookup_releases_source_lock(
-  journey, marker
+  provider, marker
 ):
-  native, post, page, create, _, provider, _ = journey
   source_id = await create()
   provider.get_bookmarks.return_value = page([1, 2], [post(1), post(2)], actor=None)
 
