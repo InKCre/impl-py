@@ -36,6 +36,12 @@ class Extension(
   """Collect and solve Mail without introducing a Mail-specific browsing surface."""
 
   @classmethod
+  def python_program(cls):
+    from .correspondence import PROGRAM
+
+    return PROGRAM
+
+  @classmethod
   def _init_resolvers(cls) -> None:
     from . import resolver as resolver_module  # noqa: F401
 
