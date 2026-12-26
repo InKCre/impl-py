@@ -2,6 +2,8 @@
 
 [接入邮箱](https://inkcre.dev/guide/sources/mail) · [邮件与刊物边界](../../../../docs/30-unit-tdd/mail-extension.md)
 
+[查询已收录邮件的往来记录](correspondence.md)
+
 ## 邮箱已读状态
 
 新建邮件来源默认保留远端邮箱的已读和未读状态。普通采集采用 `ordinary_mark_as_seen`，历史回填采用 `backfill_mark_as_seen`，两项默认均为 `false`。如果希望采集后将未读邮件标记为已读，可以在来源配置中将对应项设为 `true`。
