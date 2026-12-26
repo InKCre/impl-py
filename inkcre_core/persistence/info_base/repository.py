@@ -641,6 +641,32 @@ class BlockRepository(Repository):
       )
     return tuple(await self._session.scalars(statement))
 
+  async def get_incoming_block_page(
+    self,
+    to_ids: typing.Collection[BlockID],
+    *,
+    resolvers: typing.Collection[str],
+    limit: int,
+    before: BlockID | None = None,
+  ) -> tuple[BlockModel, ...]:
+    """Page distinct incoming source Blocks by descending Block ID and resolver."""
+    if not to_ids or not resolvers:
+      return ()
+    related = sqlmodel.select(sqlmodel.col(RelationModel.from_).label("block_id")).where(
+      sqlmodel.col(RelationModel.to_).in_(tuple(to_ids))
+    )
+    if before is not None:
+      related = related.where(RelationModel.from_ < before)
+    members = related.distinct().subquery()
+    statement = (
+      sqlmodel.select(BlockModel)
+      .join(members, sqlmodel.col(BlockModel.id) == members.c.block_id)
+      .where(sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)))
+      .order_by(sqlmodel.col(BlockModel.id).desc())
+      .limit(limit)
+    )
+    return tuple(await self._session.scalars(statement))
+
   async def get_with_outgoing(
     self,
     block_ids: typing.Collection[BlockID],
