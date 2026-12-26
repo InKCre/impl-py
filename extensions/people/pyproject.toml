@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=80,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkcre-ext-people"
+version = "0.0.0"
+description = "Organize confirmed links between people and source identities"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+dependencies = ["pydantic>=2.11.7,<3"]
+
+[project.entry-points."inkcre.core.extensions"]
+people = "extensions.people:Extension"
+
+[tool.inkcre-extension]
+name = "inkcre/people"
+nickname = "People"
+host-sdk = "core-py"
+host-sdk-version = ">=0.3.21 <0.4.0"
+
+[tool.setuptools]
+packages = ["extensions.people"]
+
+[tool.setuptools.package-dir]
+"extensions.people" = "."
