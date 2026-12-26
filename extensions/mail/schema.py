@@ -40,7 +40,7 @@ class MailSourceConfig(pydantic.BaseModel):
   protocol: MailProtocol = "imap"
   parameters: IMAPParameters
   excluded_mailboxes: MailboxExclusionPolicy | None = None
-  ordinary_mark_as_seen: bool = True
+  ordinary_mark_as_seen: bool = False
   backfill_mark_as_seen: bool = False
   synchronize_deletions: bool = False
 
