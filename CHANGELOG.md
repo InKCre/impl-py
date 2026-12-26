@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.33.1 - 2026-12-26
+
+### Changed
+
+- 启用数据库流量指标后，MCP 诊断可按请求、工具和已注册扩展函数查看 PostgreSQL 接收字节数与重复调用次数。 (#mcp-traffic)
+
+
 ## 0.33.0 - 2026-12-26
 
 ### Added
