@@ -206,14 +206,11 @@ class MailboxFact(pydantic.BaseModel):
   uid_validity: int = pydantic.Field(gt=0)
 
 
-class MessageFact(pydantic.BaseModel):
-  """Protocol-neutral accepted input for one exact remote occurrence."""
+class MessageContentFact(pydantic.BaseModel):
+  """Intrinsic message facts shared by live and archived mail."""
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  uid: int = pydantic.Field(gt=0)
-  uid_validity: int = pydantic.Field(gt=0)
-  internal_date: datetime.datetime | None = None
   root: CanonicalEmail
   mailing_list: CanonicalMailingList | None = None
   participants: tuple[ParticipantFact, ...] = ()
@@ -222,7 +219,21 @@ class MessageFact(pydantic.BaseModel):
   in_reply_to: tuple[str, ...] = ()
   references: tuple[str, ...] = ()
   flags: tuple[str, ...] = ()
+
+
+class MessageFact(MessageContentFact):
+  """Accepted input for one exact IMAP occurrence."""
+
+  uid: int = pydantic.Field(gt=0)
+  uid_validity: int = pydantic.Field(gt=0)
+  internal_date: datetime.datetime | None = None
   modseq: int | None = pydantic.Field(default=None, ge=1)
+
+
+class ArchiveMessageFact(MessageContentFact):
+  """One locally supplied RFC822 message, without a live locator."""
+
+  archive_sha256: str = pydantic.Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class FlagChangeFact(pydantic.BaseModel):
@@ -253,6 +264,14 @@ class ContainsRelation(pydantic.BaseModel):
   type: typing.Literal["contains"] = "contains"
   uid_validity: int = pydantic.Field(gt=0)
   uid: int = pydantic.Field(gt=0)
+  flags: tuple[CanonicalMailFlag, ...] = ()
+
+
+class ArchiveContainsRelation(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid")
+
+  type: typing.Literal["contains"] = "contains"
+  archive_sha256: str = pydantic.Field(pattern=r"^[0-9a-f]{64}$")
   flags: tuple[CanonicalMailFlag, ...] = ()
 
 
