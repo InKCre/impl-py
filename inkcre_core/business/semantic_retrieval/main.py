@@ -243,9 +243,8 @@ class SemanticRetrievalManager:
     if not query.strip():
       raise ValueError("query must not be empty")
     retrieval_options = options or VectorRetrievalOptions()
-    selected, model, provider = await cls._load_profile_execution(profile)
+    selected, query_vector = await cls._embed_query(query, profile)
     profile_id = cls._profile_id(selected)
-    query_vector = await cls._embed_query(selected, query, records=(model, provider))
 
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.retrieve_matches(selected, query_vector, retrieval_options)
@@ -270,25 +269,20 @@ class SemanticRetrievalManager:
 
   @classmethod
   async def _embed_query(
-    cls,
-    profile: EmbeddingProfileModel,
-    query: str,
-    *,
-    records: tuple[AIModelModel | None, AIProviderModel | None],
-  ) -> Vector:
-    vector = (
-      await AIManager.embed(profile.ai_model, (query,), profile.dimensions, records=records)
-    )[0]
-    cls._require_non_zero_vector(vector)
-    return vector
+    cls, query: str, profile: EmbeddingProfileID | None
+  ) -> tuple[EmbeddingProfileModel, Vector]:
+    selected, model, provider = await cls._load_profile_execution(profile)
+    (vector,) = await AIManager.embed(
+      selected.ai_model, (query,), selected.dimensions, records=(model, provider)
+    )
+    return selected, vector
 
   @classmethod
   async def relation_similarity_reader(
     cls, query: str, profile: EmbeddingProfileID | None
   ) -> typing.Callable[[tuple[int, ...]], typing.Awaitable[dict[int, float]]]:
     """Embed once and compare only requested, current Relation projections."""
-    selected, model, provider = await cls._load_profile_execution(profile)
-    vector = await cls._embed_query(selected, query, records=(model, provider))
+    selected, vector = await cls._embed_query(query, profile)
 
     async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
       async with semantic_retrieval_uow(
@@ -455,8 +449,6 @@ class SemanticRetrievalManager:
       tuple(candidate.text for candidate in candidates),
       profile.dimensions,
     )
-    for vector in vectors:
-      cls._require_non_zero_vector(vector)
 
     profile_id = cls._profile_id(profile)
     blocks = []
@@ -545,11 +537,6 @@ class SemanticRetrievalManager:
     if profile.id is None:
       raise RuntimeError("Persisted Embedding Profile is missing its ID")
     return profile.id
-
-  @staticmethod
-  def _require_non_zero_vector(vector) -> None:
-    if not any(value != 0 for value in vector):
-      raise InvalidSemanticVectorError("Semantic vectors must be non-zero")
 
   @staticmethod
   def _score(distance: float) -> float:

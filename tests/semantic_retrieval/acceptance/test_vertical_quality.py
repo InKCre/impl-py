@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 import pytest
 import sqlmodel
 
-from inkcre_core.business.ai import AIManager
+from inkcre_core.business.ai import OpenAICompatibleDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.commands import submit_stars
 from inkcre_core.business.info_base.resolver import register_core_resolvers
@@ -629,13 +629,13 @@ def _deterministic_vector(text: str) -> tuple[float, float, float, float, float]
 
 @pytest.mark.database
 async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
-  async def embed(_cls, _model, inputs, dimensions, *, records=None):
+  async def embed(_self, _config, _model, inputs, dimensions):
     assert dimensions == 5
     return tuple(_deterministic_vector(text) for text in inputs)
 
   model_calls = 0
 
-  async def chat(_cls, _model, messages, tools, tool_choice):
+  async def chat(_self, _config, _model, messages, tools, tool_choice):
     nonlocal model_calls
     model_calls += 1
     assert tool_choice == "auto"
@@ -703,12 +703,12 @@ async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
     assert last.results[0].tool_call_id == "submit"
     return AssistantMessage(content="complete")
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
+  monkeypatch.setattr(OpenAICompatibleDialect, "chat", chat)
 
   await _exercise_quality(
     api_key="deterministic-test-key",
-    base_url="https://provider.invalid/v1",
+    base_url="http://127.0.0.1:1/v1",
     embedding_model_name="deterministic-embedding",
     chat_model_name="deterministic-chat",
     dimensions=5,

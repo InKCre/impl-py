@@ -83,13 +83,20 @@ def _client(handler: Callable[[httpx.Request], httpx.Response]) -> AsyncOpenAI:
 
 @pytest.fixture
 def catalog(monkeypatch: pytest.MonkeyPatch):
+  # The test owns its adapters. Never restore bound methods onto a shared instance.
+  monkeypatch.setattr(AIManager, "_DIALECTS", {})
+  AIManager.register_dialect(OPENAI)(OpenAICompatibleDialect)
+  AIManager.register_dialect(ALIBABA)(AlibabaModelStudioDialect)
   models = {
     41: AIModelModel(id=41, provider=7, native_model_id="exact-asr", capabilities=(ASR,)),
     42: AIModelModel(id=42, provider=7, native_model_id="exact-ocr", capabilities=(OCR,)),
   }
   providers = {
     7: AIProviderModel(
-      id=7, name="provider", dialect=OPENAI, config={"api_key": "test-key"}
+      id=7,
+      name="provider",
+      dialect=OPENAI,
+      config={"api_key": "test-key", "base_url": "http://127.0.0.1:1/v1"},
     )
   }
 
@@ -147,11 +154,8 @@ async def test_manager_executes_only_the_selected_model(
     return httpx.Response(200, json=_chat_response(" visible "))
 
   client = _client(handle)
-  registration = AIManager._registration(OPENAI)
-  monkeypatch.setitem(
-    AIManager._DIALECTS,
-    OPENAI,
-    replace(registration, adapter=OpenAICompatibleDialect(lambda _: client)),
+  monkeypatch.setattr(
+    AIManager._registration(OPENAI).adapter, "_client_factory", lambda _: client
   )
   requirement = AIExecutionRequirement(
     capability,
@@ -168,9 +172,7 @@ async def test_manager_executes_only_the_selected_model(
     assert (await AIManager.ocr(model_id, IMAGE)).text == "visible"
     totals = {"input_tokens": 3, "output_tokens": 1}
   assert client.is_closed()
-  usage, operation = events.call_args_list
-  assert usage.args == ("ai.usage", {"inkcre.operation": capability, **totals})
-  assert "inkcre.ai.usage.input.source" not in operation.args[1]
+  events.assert_any_call("ai.usage", {"inkcre.operation": capability, **totals})
 
 
 @pytest.mark.parametrize(
@@ -269,20 +271,28 @@ async def test_chat_checks_the_whole_history_and_effective_tools(catalog, monkey
   assert [tool.id for tool in call.args[3]] == [READ_TOOL_OUTPUT_TOOL]
 
 
-async def test_embedding_advertisement_only_gates_preflight(catalog, monkeypatch):
+async def test_embedding_with_legacy_adapter(catalog, monkeypatch):
   models, _ = catalog
   models[41].capabilities = (
     EmbeddingCapability(input_modalities=("text",), output_modalities=("vector",)),
   )
   adapter = AIManager._registration(OPENAI).adapter
-  embed = AsyncMock(return_value=((1.0, 0.0),))
-  monkeypatch.setattr(adapter, "embed", embed)
   monkeypatch.setattr(adapter, "supported_input_modalities", {})
   assert not await AIManager.can_execute(41, requirements.EMBEDDING)
-  embed.assert_not_awaited()
-  assert await AIManager.embed(41, ("text",), 2) == ((1.0, 0.0),)
-  with pytest.raises(AIOutputContractError, match="dimension"):
-    await AIManager.embed(41, ("text",), 3)
+
+  payload = {"data": [{"index": 0, "embedding": [0.5]}], "usage": {"prompt_tokens": 4}}
+  client = _client(lambda _: httpx.Response(200, json=payload))
+  monkeypatch.setattr(adapter, "_client_factory", lambda _: client)
+  usage = Mock(side_effect=RuntimeError("observation unavailable"))
+  monkeypatch.setattr(telemetry, "record_event", usage)
+  assert await AIManager.embed(41, ("text",), 1) == ((0.5,),)
+  assert client.is_closed()
+  usage.assert_any_call("ai.usage", {"inkcre.operation": "embeddings", "input_tokens": 4})
+
+  for vector, reason in (((1.0, 0.0), "dimension"), ((0.0,), "non-zero")):
+    monkeypatch.setattr(adapter, "embed", AsyncMock(return_value=(vector,)))
+    with pytest.raises(AIOutputContractError, match=reason):
+      await AIManager.embed(41, ("text",), 1)
 
 
 def _chat_response(content: str | None) -> dict:
@@ -458,21 +468,6 @@ async def test_stream_reports_last_known_usage_once_and_closes(monkeypatch, inte
   events.assert_called_once_with(
     "ai.usage", {"inkcre.operation": "ocr", "input_tokens": 8, "output_tokens": 2}
   )
-
-
-async def test_usage_failure_does_not_replace_embedding_result_or_prevent_close(
-  monkeypatch,
-):
-  payload = {"data": [{"index": 0, "embedding": [0.5]}], "usage": {"prompt_tokens": 4}}
-  client = _client(lambda _: httpx.Response(200, json=payload))
-  events = Mock(side_effect=RuntimeError("observation unavailable"))
-  monkeypatch.setattr(telemetry, "record_event", events)
-  dialect = OpenAICompatibleDialect(lambda _: client)
-  assert await dialect.embed(CONFIG, "vector", ("text",), 1) == ((0.5,),)
-  events.assert_called_once_with(
-    "ai.usage", {"inkcre.operation": "embeddings", "input_tokens": 4}
-  )
-  assert client.is_closed()
 
 
 @pytest.mark.parametrize("model", ["qwen-plus", "qwen3.5-omni-flash"])

@@ -259,7 +259,7 @@ class AIManager:
           raise AIOutputContractError(
             f"Embedding dimension {len(vector)} does not match requested {dimensions}"
           )
-        if not vector or not all(math.isfinite(value) for value in vector):
+        if not all(math.isfinite(value) for value in vector):
           raise AIOutputContractError("Embedding vectors must be finite and non-empty")
         if not any(value != 0 for value in vector):
           raise AIOutputContractError("Embedding vectors must be non-zero")

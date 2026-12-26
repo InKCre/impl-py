@@ -38,7 +38,12 @@ async def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(
       features=("tool_calling",),
     ),
     native_model_id="integration-model",
-    config={"api_key": "test-key", "base_url": "https://provider.example/v1"},
+    dialect="core.openai-responses.v1",
+    config={
+      "api_key": "test-key",
+      "reasoning_effort": "xhigh",
+      "base_url": "http://127.0.0.1:1/v1",
+    },
   )
   profile_id = seed_record(EmbeddingProfileModel(ai_model=created.id, dimensions=2)).id
   with TestSession() as db:
@@ -63,17 +68,16 @@ async def test_ai_facts_round_trip_typed_capabilities_and_database_invariants(
     loaded = await AIManager.get_model(model.id)
     assert loaded is not None
     assert loaded.native_model_id == "integration-model"
-    target = await AIManager._load_target_async(model.id)
-    assert (target.model.id, target.provider.id) == (model.id, created.provider)
+    assert await AIManager.can_execute(model.id, requirements.chat())
 
     provider.enabled = False
     db.commit()
     with pytest.raises(AIProviderDisabledError):
-      await AIManager._load_target_async(model.id)
+      await AIManager.chat(model.id, ())
     model.enabled = False
     db.commit()
     with pytest.raises(AIModelDisabledError):
-      await AIManager._load_target_async(model.id)
+      await AIManager.chat(model.id, ())
 
     model.native_model_id = "forbidden-change"
     db.add(model)

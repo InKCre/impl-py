@@ -128,7 +128,9 @@ def create_model(seed_record):
       AIProviderModel(
         name="Test provider",
         dialect=dialect,
-        config={"api_key": "unused"} if config is None else config,
+        config={"api_key": "unused", "base_url": "http://127.0.0.1:1/v1"}
+        if config is None
+        else config,
       )
     )
     assert provider.id is not None

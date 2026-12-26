@@ -5,7 +5,7 @@ import sys
 import pytest
 import sqlalchemy
 
-from inkcre_core.business.ai import AIManager
+from inkcre_core.business.ai import OpenAICompatibleDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.graph_retrieval import SemanticPropagation, propagate
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
@@ -71,11 +71,11 @@ async def test_real_maintenance_freshness_and_global_retrieval(
     relation_id = relation.id
     assert relation_id is not None
 
-  async def embed(_cls, model, inputs, dimensions, *, records=None):
+  async def embed(_self, _config, _model, inputs, dimensions):
     assert dimensions == 3
     return tuple(_vector(text) for text in inputs)
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
   maintenance = await SemanticRetrievalManager.maintain(
     options=EmbeddingMaintenanceOptions(
       max_embeddings=10_000,
@@ -205,10 +205,10 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   ).id
   assert failure_block_id is not None
 
-  async def provider_failure(_cls, model, inputs, dimensions):
+  async def provider_failure(_self, _config, _model, inputs, dimensions):
     raise RuntimeError("provider unavailable")
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(provider_failure))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", provider_failure)
   failed = await SemanticRetrievalManager.maintain(
     profile_id,
     EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
@@ -222,21 +222,27 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   ).id
   assert second_failure_block_id is not None
 
-  async def wrong_cardinality(_cls, model, inputs, dimensions):
+  async def wrong_cardinality(_self, _config, _model, inputs, dimensions):
     assert len(inputs) == 2
     return ((0.0, 0.0, 1.0),)
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(wrong_cardinality))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", wrong_cardinality)
   invalid_batch = await SemanticRetrievalManager.maintain(
     profile_id,
     EmbeddingMaintenanceOptions(max_embeddings=2, batch_size=2),
   )
   assert invalid_batch.failed == 2
+  assert {
+    d.entity: d.reason for d in invalid_batch.diagnostics if d.outcome == "failed"
+  } == {
+    failure_block_id: "AIOutputContractError",
+    second_failure_block_id: "AIOutputContractError",
+  }
   with TestSession() as db:
     assert db.get(BlockEmbeddingModel, (profile_id, failure_block_id)) is None
     assert db.get(BlockEmbeddingModel, (profile_id, second_failure_block_id)) is None
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
   first_resumed_batch = await SemanticRetrievalManager.maintain(
     profile_id,
     EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
@@ -269,11 +275,11 @@ async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch, embedding
   sentinel = "lexicalonlysentinel"
   batches = []
 
-  async def embed(_cls, model, inputs, dimensions, *, records=None):
+  async def embed(_self, _config, _model, inputs, dimensions):
     batches.extend(inputs)
     return tuple((1.0, 0.0, 0.0) for _ in inputs)
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
   profile_id = embedding_profile.id
   with TestSession() as db, db.begin():
     private, public = seed_blocks(

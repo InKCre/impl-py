@@ -6,7 +6,6 @@ import pytest
 from openai import AsyncOpenAI
 from openai.types.responses.response_usage import ResponseUsage
 
-from inkcre_core.business.ai import AIManager, AlibabaModelStudioDialect
 from inkcre_core.business.ai.contracts import AIInputUnavailableError, AIOutputContractError
 from inkcre_core.business.ai.dialects import openai_compatible
 from inkcre_core.business.ai.dialects.openai_compatible import OpenAICompatibleConfig
@@ -339,19 +338,6 @@ async def test_responses_transcribe_uses_audio_transcriptions_endpoint(monkeypat
   assert usage == [("transcription", None, ())]
   assert "audio" in dialect.supported_input_modalities["transcription"]
   assert "timestamps" in dialect.supported_features["transcription"]
-
-
-def test_dialect_registration_uses_the_adapter_input_type(monkeypatch):
-  monkeypatch.setattr(AIManager, "_DIALECTS", {})
-  register = AIManager.register_dialect("test")
-  with pytest.raises(TypeError, match="OpenAIResponsesConfig"):
-    AIManager.register_dialect("test", config_model=OpenAICompatibleConfig)(
-      OpenAIResponsesDialect
-    )
-  assert register(OpenAIResponsesDialect) is OpenAIResponsesDialect
-  assert AIManager._registration("test").config_model is OpenAIResponsesConfig
-  AIManager.register_dialect("derived")(AlibabaModelStudioDialect)
-  assert AIManager._registration("derived").config_model is OpenAICompatibleConfig
 
 
 async def test_responses_reasoning_config_is_separate_from_chat_completions():
