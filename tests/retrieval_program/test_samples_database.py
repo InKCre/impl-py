@@ -189,7 +189,7 @@ def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monke
   monkeypatch.setattr(
     "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
   )
-  source, dest, memo, _ = graph_fixture
+  source, dest, memo, cites = graph_fixture
   app = fastapi.FastAPI()
   app.include_router(ROUTER)
   owner_engine = create_engine(os.environ["MIGRATION_DATABASE_URL"])
@@ -240,6 +240,22 @@ def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monke
         await close_retrieval_pool()
         continued = await turn(7, 2, session=selected["session"])
         assert continued["items"] == selected["items"]
+
+        incoming = await turn(8)
+        assert [item["entity"] for item in incoming["items"]] == [f"block:{dest}"]
+        assert incoming["items"][0]["reasons"][0]["direction"] == "in"
+        await close_retrieval_pool()
+        neighbors = await turn(8, 2, session=incoming["session"])
+        assert [item["entity"] for item in neighbors["items"]] == [
+          f"block:{source}",
+          f"block:{memo}",
+        ]
+        assert [
+          (reason["from"], reason["direction"])
+          for item in neighbors["items"]
+          for reason in item["reasons"]
+        ] == [(f"block:{dest}", "in"), (f"block:{dest}", "out")]
+        assert neighbors["items"][0]["reasons"][0]["relation"] == f"relation:{cites}"
 
         limits.clear()
         probe = await client.post(

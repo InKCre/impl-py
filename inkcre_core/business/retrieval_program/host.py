@@ -6,7 +6,7 @@ import math
 import re
 from struct import Struct
 from uuid import uuid4
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -33,6 +33,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.retrieval import (
@@ -320,7 +321,7 @@ class RetrievalHost:
     ]
 
   async def edges(
-    self, ref: str, direction: Literal["in", "out", "both"], via: Condition | None
+    self, ref: str, direction: GraphDirection, via: Condition | None
   ) -> list[EdgeRow]:
     budget = self._edge_limit()
     kind, identity = split_ref(ref)
@@ -358,9 +359,11 @@ class RetrievalHost:
       raise ValueError("Graph propagation failed")
     return await self._pack(result.items)
 
-  async def expand(self, rows: list[HitRow], via: Condition | None) -> list[HitRow]:
+  async def expand(
+    self, rows: list[HitRow], via: Condition | None, direction: GraphDirection = "out"
+  ) -> list[HitRow]:
     options = ExpansionOptions(
-      direction="out", limit=MAX_RESULTS, max_edges=self._edge_limit()
+      direction=direction, limit=MAX_RESULTS, max_edges=self._edge_limit()
     )
     options = options.model_copy(update={"relation_contents": _contents(via)})
     result = await expand(

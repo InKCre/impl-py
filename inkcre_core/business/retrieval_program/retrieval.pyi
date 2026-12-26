@@ -54,9 +54,10 @@ class Query:
     at most 200 node expansions and 2,000 edge reads shared per turn.
     """
     ...
-  def expand(self, via: Condition | None=None) -> Query:
-    """Expand one hop along outgoing edges. Defaults: 100 results and up to
-    2,000 edge reads shared per turn.
+  def expand(self, via: Condition | None=None, direction: Literal['out', 'in', 'both']='out') -> Query:
+    """Expand one hop from up to 50 distinct seed blocks, outgoing by default.
+    Each step ranks up to 100 results and explains its own hop only.
+    All graph operations share 2,000 edge reads per turn.
     """
     ...
 

@@ -118,11 +118,14 @@ class Query:
     """
     return Query("propagate", (self, depth, decay, via, conduct))
 
-  def expand(self, via: Condition | None = None) -> Query:
-    """Expand one hop along outgoing edges. Defaults: 100 results and up to
-    2,000 edge reads shared per turn.
+  def expand(
+    self, via: Condition | None = None, direction: Literal["out", "in", "both"] = "out"
+  ) -> Query:
+    """Expand one hop from up to 50 distinct seed blocks, outgoing by default.
+    Each step ranks up to 100 results and explains its own hop only.
+    All graph operations share 2,000 edge reads per turn.
     """
-    return Query("expand", (self, via))
+    return Query("expand", (self, via, direction))
 
 
 class Index:
@@ -210,8 +213,8 @@ def _execute(op, args):
       return _host_fuse(left_rows, right_rows)
     return _host_fuse([hit._row() for hit in fetch(left)], [hit._row() for hit in fetch(right)])
   if op == "expand":
-    query, via = args
-    return _host_expand([hit._row() for hit in fetch(query)], _tree(via))
+    query, via, direction = args
+    return _host_expand([hit._row() for hit in fetch(query)], _tree(via), direction)
   if op == "propagate":
     query, depth, decay, via, conduct = args
     refs = [hit._row() for hit in fetch(query)]

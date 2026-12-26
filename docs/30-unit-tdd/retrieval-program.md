@@ -38,8 +38,21 @@ RRF 默认 `k=60`，每一路第 i 名贡献 `1/(60+i)`。脚本的二元 `|`
 ## 图传导与结构导航
 
 基础图 API 提供结构扩展、邻域、路径和传导。脚本的 `expand` 和
-`propagate` 从命中沿出边执行，最多返回 100 项。 `expand` 扩展一跳，
-`propagate` 默认深度 1、衰减系数 0.8。 `Hit.edges` 也支持入边和双向查询。
+`propagate` 每次最多返回 100 项。`expand` 扩展一跳，方向与 `Hit.edges`
+相同，可选 `"out"`（默认）、`"in"` 或 `"both"`。`propagate` 沿出边执行，
+默认深度 1、衰减系数 0.8。
+
+例如，从一组笔记找到它们引用的资料，再查找替代这些资料的候选条目。
+
+```python
+sources = notes.expand(Relation.content == "cites")
+sources.expand(Relation.content == "supersedes", direction="in")
+```
+
+每次 `expand` 都重新选取前 50 个去重种子并排序，结果只解释当前一跳。
+如果唯一匹配经过第 51 个中间节点，这段脚本会返回空结果。需要穷尽匹配
+或保留整条路径时，不能据此断定无匹配。已有会话沿用创建时的脚本 API，
+升级后新建的会话可以指定 `direction`。
 
 1. 按命中顺序取种子，Relation 依次展开为起点和终点。去重后的第 i 个种子
    初始激活为 `1/i`。脚本最多使用 50 个种子。

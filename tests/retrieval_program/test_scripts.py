@@ -13,6 +13,7 @@ from inkcre_core.schemas.retrieval_program import ProgramError, RetrievalProgram
   [
     ("fetch(lexical('q'))\nfor hit in lexical('q'):\n  pass", "preflight", None),
     ("lexical(123)", "preflight", None),
+    ("lexical('q').expand(direction='back')", "preflight", None),
     ("lexical(", "preflight", None),
     ("import requests", "runtime", None),
     ("import no_such_retrieval_module", "runtime", None),
