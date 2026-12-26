@@ -1167,12 +1167,6 @@ class RelationRepository(Repository):
     )
     return tuple((key, block) for key, block in await self._session.execute(statement))
 
-  async def outgoing_targets(
-    self, source: BlockID, content: str
-  ) -> tuple[BlockModel | None, ...]:
-    """Keep one target per edge, including duplicates and null endpoints."""
-    return tuple(block for _, block in await self.related_blocks(source, content))
-
   async def incoming_source_digests(
     self, target: BlockID, content: str
   ) -> tuple[tuple[RelationID, BlockID | None, ResolverType | None, str | None], ...]:

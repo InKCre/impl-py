@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import mimetypes
-from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 
 import telegram
@@ -277,12 +275,7 @@ async def _materialize_content(
       raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
     storage = await resolve_writable_storage_async(live_source, uow)
 
-  write = (
-    storage.prepare_write(body)
-    if hasattr(storage, "prepare_write")
-    else nullcontext(partial(storage.create_content, body))
-  )
-  async with write as write_pointer, source_uow() as uow:
+  async with storage.prepare_write(body) as write_pointer, source_uow() as uow:
     root = await uow.graph.blocks.get(block_id, lock=True)
     if root is None or root.resolver != root_resolver:
       raise TelegramMaterializationUnavailable("Telegram media block no longer exists")

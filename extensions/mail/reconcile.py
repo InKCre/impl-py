@@ -103,20 +103,12 @@ class MailGraphReconciler:
   async def for_source(cls, uow: SourceUnitOfWork, source: SourceModel):
     return cls(uow, await SourceManager.ensure_block_async(source, uow))
 
-  async def _targets(self, source: int, content: str) -> tuple[BlockModel | None, ...]:
-    graph = self.uow.graph
-    if hasattr(graph.relations, "outgoing_targets"):
-      return await graph.relations.outgoing_targets(source, content)
-    # Older hosts expose edges and blocks separately. Keep repeated edges.
-    edges = await graph.relations.get_outgoing_many((source,), content=content)
-    blocks = await graph.blocks.get_many({edge.to_block_id for edge in edges})
-    by_id = {b.id: b for b in blocks}
-    return tuple(by_id.get(edge.to_block_id) for edge in edges)
-
   async def ensure_mailbox(self, fact: MailboxFact) -> BlockModel:
     source_block_id = _persisted_id(self.source_block)
     matches: list[BlockModel] = []
-    for block in await self._targets(source_block_id, "manages"):
+    for _, block in await self.uow.graph.relations.related_blocks(
+      source_block_id, "manages"
+    ):
       if block is None or block.resolver != MAILBOX_RESOLVER:
         continue
       stored = _json(block.content) or {}
@@ -279,7 +271,7 @@ class MailGraphReconciler:
     relations = self.uow.graph.relations
     owned = {
       _persisted_id(block)
-      for block in await self._targets(mailbox_id, "has")
+      for _, block in await relations.related_blocks(mailbox_id, "has")
       if block is not None and block.resolver == MAIL_FLAG_RESOLVER
     }
     owners = await relations.get_for_endpoints(owned, contents=("has",))
@@ -388,14 +380,9 @@ class MailGraphReconciler:
     uid: int,
   ) -> list[RelationModel]:
     repo = self.uow.graph.relations
-    relations = (
-      await repo.outgoing_integer_candidates(mailbox_id, "uid", uid)
-      if hasattr(repo, "outgoing_integer_candidates")
-      else await repo.get(mailbox_id, include_in=False)
-    )
     return [
       relation
-      for relation in relations
+      for relation in await repo.outgoing_integer_candidates(mailbox_id, "uid", uid)
       if (value := _json(relation.content))
       and value.get("type") == "contains"
       and value.get("uid_validity") == uid_validity

@@ -151,11 +151,7 @@ class GitHubGraphReconciler:
       for item in data.lists:
         stage(GitHubListResolver, item.list)
       # A complete snapshot also validates unrelated identities before any writes.
-      if hasattr(blocks, "scan_by_resolvers"):
-        await blocks.scan_by_resolvers(tuple(_RESOLVERS), observe)
-      else:
-        for block in await blocks.get_by_resolvers(tuple(_RESOLVERS)):
-          observe(block)
+      await blocks.scan_by_resolvers(tuple(_RESOLVERS), observe)
 
     for batch in batched(changed, _WRITE_BATCH_SIZE):
       for block, content in batch:
@@ -254,11 +250,7 @@ class GitHubGraphReconciler:
 
     endpoints = {source, account} | managed_lists | current_repos
     contents = ("collects", "stars", "owns", "contains")
-    if hasattr(relations, "scan_for_endpoints"):
-      await relations.scan_for_endpoints(endpoints, contents=contents, visit=observe)
-    else:
-      for edge in await relations.get_for_endpoints(endpoints, contents=contents):
-        observe(edge)
+    await relations.scan_for_endpoints(endpoints, contents=contents, visit=observe)
     await relations.delete_many(removed)
     for batch in batched(missing, _WRITE_BATCH_SIZE):
       await relations.create_many(

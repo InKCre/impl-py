@@ -20,6 +20,8 @@ class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ex
 
 先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.22`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
 
+扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.22 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
+
 ## 声明输入和能力
 
 同一版本的 SDK 也支持在执行器上声明各自的输入。以 [Mail](../../extensions/mail/source.py) 为例。

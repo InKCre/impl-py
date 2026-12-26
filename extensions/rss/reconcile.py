@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Sequence
 import dataclasses
 from hashlib import sha256
 from typing import Literal
@@ -42,12 +41,7 @@ def persisted_id(block: BlockModel) -> int:
 
 
 async def lock_root(uow: GraphUnitOfWork, block_id: int, expected: str) -> None:
-  if hasattr(uow.blocks, "lock_resolver"):
-    resolver = await uow.blocks.lock_resolver(block_id)
-  else:
-    block = await uow.blocks.get(block_id, lock=True)
-    resolver = block.resolver if block else None
-  if resolver != expected:
+  if await uow.blocks.lock_resolver(block_id) != expected:
     if expected == FEED_RESOLVER_ID:
       raise FeedGraphIntegrityError(f"feed {block_id} does not exist")
     raise FeedGraphIntegrityError(f"block {block_id} no longer has its expected resolver")
@@ -65,30 +59,6 @@ def _replace_content(block: BlockModel, content: str) -> Literal["updated", "unc
 class ItemMetadata:
   identity: tuple[str, str] | None
   alternate_url: str | None
-
-
-type RelatedBlocks = tuple[tuple[int | None, BlockModel | None], ...]
-
-
-async def related_blocks(
-  uow: GraphUnitOfWork, block_id: int, content: str, *, outgoing: bool = True
-) -> RelatedBlocks:
-  if hasattr(uow.relations, "related_blocks"):
-    return await uow.relations.related_blocks(block_id, content, outgoing=outgoing)
-  edges = await uow.relations.get(
-    block_id, include_in=not outgoing, include_out=outgoing, content=content
-  )
-  return await _endpoints(
-    uow, [(edge.id, edge.to_block_id if outgoing else edge.from_block_id) for edge in edges]
-  )
-
-
-async def _endpoints(
-  uow: GraphUnitOfWork, pairs: Sequence[tuple[int | None, int | None]]
-) -> RelatedBlocks:
-  ids = {key for _, key in pairs if key is not None}
-  blocks = {b.id: b for b in await uow.blocks.get_many(ids)}
-  return tuple((link, blocks.get(key)) for link, key in pairs)
 
 
 class FeedGraphReconciler:
@@ -135,7 +105,7 @@ class FeedGraphReconciler:
       return None
 
     # Membership can change between item commits. Skip only validated non-matches.
-    if by_digest and hasattr(uow.relations, "incoming_source_digests"):
+    if by_digest:
       revisions = await uow.relations.incoming_source_digests(feed_block_id, FEED_RELATION)
       pairs = [
         (link, source)
@@ -145,9 +115,13 @@ class FeedGraphReconciler:
         or digest not in by_digest
         or by_digest[digest].identity == identity
       ]
-      candidates = await _endpoints(uow, pairs)
+      ids = {source for _, source in pairs if source is not None}
+      blocks = {b.id: b for b in await uow.blocks.get_many(ids)}
+      candidates = tuple((link, blocks.get(source)) for link, source in pairs)
     else:
-      candidates = await related_blocks(uow, feed_block_id, FEED_RELATION, outgoing=False)
+      candidates = await uow.relations.related_blocks(
+        feed_block_id, FEED_RELATION, outgoing=False
+      )
     matches: list[tuple[BlockModel, ItemMetadata]] = []
     for link, block in candidates:
       if block is None or block.resolver != FEED_ITEM_RESOLVER_ID:
@@ -175,11 +149,11 @@ class FeedGraphReconciler:
   @staticmethod
   async def _reconcile_enclosures(
     item_block_id: int,
-    existing: RelatedBlocks,
+    existing: tuple[tuple[int, BlockModel | None], ...],
     canonical_enclosures: tuple[CanonicalEnclosure, ...],
     uow: GraphUnitOfWork,
   ) -> None:
-    by_url: defaultdict[str, deque[tuple[int | None, BlockModel]]] = defaultdict(deque)
+    by_url: defaultdict[str, deque[tuple[int, BlockModel]]] = defaultdict(deque)
     for link, block in existing:
       if block is None or block.resolver != ENCLOSURE_RESOLVER_ID:
         raise FeedGraphIntegrityError(
@@ -212,7 +186,7 @@ class FeedGraphReconciler:
       for block in created
     )
     await uow.relations.delete_many(
-      [link for remaining in by_url.values() for link, _ in remaining if link is not None]
+      [link for remaining in by_url.values() for link, _ in remaining]
     )
 
   @classmethod
@@ -244,7 +218,7 @@ class FeedGraphReconciler:
         item, previous = match
         item_id = persisted_id(item)
         action = _replace_content(item, content)
-        existing = await related_blocks(uow, item_id, ENCLOSURE_RELATION)
+        existing = await uow.relations.related_blocks(item_id, ENCLOSURE_RELATION)
         alternate_url_changed = previous.alternate_url != canonical.alternate_url
 
       if by_digest is not None and action != "unchanged":

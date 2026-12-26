@@ -24,7 +24,6 @@ from .reconcile import (
   FeedGraphIntegrityError,
   lock_root,
   persisted_id,
-  related_blocks,
 )
 from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem, FeedSourceConfig
 
@@ -48,7 +47,7 @@ class FullTextResult:
 async def _outgoing_block(
   block_id: int, content: str, uow: SourceUnitOfWork, *, missing: str
 ) -> BlockModel | None:
-  rows = await related_blocks(uow.graph, block_id, content)
+  rows = await uow.graph.relations.related_blocks(block_id, content)
   if len(rows) > 1:
     raise FeedGraphIntegrityError(
       f"block {block_id} has more than one {content!r} relation"
@@ -127,15 +126,6 @@ class FullTextEnrichmentService:
   ) -> tuple[str, str, tuple[int | None, ...]] | None:
     blocks = uow.graph.blocks
     item_id, _ = self.items[index]
-    if not hasattr(blocks, "content_with_outgoing_ids"):
-      block = await blocks.get(item_id)
-      if block is None:
-        return None
-      links = await uow.graph.relations.get(
-        item_id, include_in=False, content=FULL_TEXT_RELATION
-      )
-      return block.resolver, block.content, tuple(edge.to_block_id for edge in links)
-
     if item_id not in self._rows:
       if self._gaps is None:
         ids = [key for key, refresh in self.items if not refresh]
