@@ -184,20 +184,34 @@ async def test_email_id_stays_within_source_and_never_absorbs_a_second_uid():
   async with source_uow() as uow:
     mail, inbox = await _mailbox(uow)
     other, unrelated = await _mailbox(uow)
-    archive = await mail.ensure_mailbox(
-      MailboxFact(mailbox=CanonicalMailbox(name="Archive"), uid_validity=4)
-    )
-    message = MessageFact(
-      uid=1, uid_validity=4, root=CanonicalEmail(email_id="same-provider-id")
-    )
+    archive, sent = [
+      await mail.ensure_mailbox(
+        MailboxFact(mailbox=CanonicalMailbox(name=name), uid_validity=4)
+      )
+      for name in ("Archive", "Sent")
+    ]
+
+    def observed(uid: int, message_id: str | None = None) -> MessageFact:
+      root = CanonicalEmail(email_id="same-provider-id", message_id=message_id)
+      return MessageFact(uid=uid, uid_validity=4, root=root)
+
+    message = observed(1)
     first = await mail.reconcile_message(inbox, message)
     assert unrelated.id and first.id
     await uow.graph.relations.create(unrelated.id, first.id, "user link")
     foreign = await other.reconcile_message(unrelated, message)
     assert first.id != foreign.id
     assert (await mail.reconcile_message(archive, message)).id == first.id
-    second = await mail.reconcile_message(inbox, message.model_copy(update={"uid": 2}))
+
+    second = await mail.reconcile_message(inbox, observed(2, "second@example.org"))
     assert second.id not in {first.id, foreign.id}
+    with pytest.raises(ValueError, match="identity changed"):
+      await mail.reconcile_message(inbox, observed(2, "other@example.org"))
+
+    # Both INBOX messages have this EMAILID. A weaker header cannot break the tie.
+    third = await mail.reconcile_message(sent, observed(3, "third@example.org"))
+    assert third.id not in {first.id, second.id, foreign.id}
+    assert CanonicalEmail.model_validate_json(first.content).message_id is None
 
 
 async def test_mime_reuse_checks_membership_beyond_first_page():
@@ -228,3 +242,7 @@ async def test_mime_reuse_checks_membership_beyond_first_page():
     assert ComponentRelation.model_validate_json(attachment.content) == ComponentRelation(
       role="attachment", part_id="2"
     )
+    # A later header-only observation cannot become a download source for this part.
+    other, archive = await _mailbox(uow)
+    plain = MessageFact(uid=1, uid_validity=4, root=root)
+    assert (await other.reconcile_message(archive, plain)).id == used.id
