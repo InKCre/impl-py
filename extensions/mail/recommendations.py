@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cache
 from html import unescape
 from unicodedata import normalize
 from urllib.parse import unquote, unquote_plus, urlsplit
@@ -98,12 +99,12 @@ def _key(value: str) -> str:
   return _space(normalize("NFKC", value)).casefold()
 
 
+def _promotional(label: str) -> bool:
+  return bool(_PROMOTIONAL.fullmatch(label) or _PROMOTIONAL_PREFIX.match(label))
+
+
 def _excluded_label(label: str) -> bool:
-  return bool(
-    _CONTROL_LABEL.fullmatch(label.rstrip("!。."))
-    or _PROMOTIONAL.fullmatch(label)
-    or _PROMOTIONAL_PREFIX.match(label)
-  )
+  return bool(_CONTROL_LABEL.fullmatch(label.rstrip("!。."))) or _promotional(label)
 
 
 def _direct_url(value: str) -> str | None:
@@ -149,13 +150,15 @@ def _direct_url(value: str) -> str | None:
       "destination",
       "redirect",
       "redirect_uri",
-    }:
-      if unquote_plus(raw_value).lower().startswith(("/", "http:", "https:")):
-        return None
+    } and unquote_plus(raw_value).lower().startswith(("/", "http:", "https:")):
+      return None
   return clean_link(value)
 
 
-def _url_identity(value: str) -> tuple[str, str, str, str, str]:
+type _Destination = tuple[str, str, str, str, str]
+
+
+def _url_identity(value: str) -> _Destination:
   url = urlsplit(value)
   return url.scheme, url.netloc.lower(), url.path or "/", url.query, url.fragment
 
@@ -169,20 +172,17 @@ def _html_control(element: Tag) -> bool:
 
 
 def _html_promotion(element: Tag) -> bool:
-  for tag in (element, *element.parents):
-    labels = [*tag.get_attribute_list("class"), tag.get("id")]
-    if any(
-      _PROMOTIONAL.fullmatch(word)
-      for label in labels
-      if isinstance(label, str)
-      for word in re.split(r"[-_]", label)
-    ):
-      return True
-  return False
+  return any(
+    _PROMOTIONAL.fullmatch(word)
+    for tag in (element, *element.parents)
+    for label in (*tag.get_attribute_list("class"), tag.get("id"))
+    if isinstance(label, str)
+    for word in re.split(r"[-_]", label)
+  )
 
 
 def _note(value: str) -> str | None:
-  value = _space(_PLAIN_URL.sub("", value)).strip()
+  value = _space(_PLAIN_URL.sub("", value))
   return value if value and not _excluded_label(value) else None
 
 
@@ -390,13 +390,14 @@ def _destination_kind(url: str, label: str) -> str:
   return "site" if not parts.path.strip("/") and not parts.query else "web"
 
 
+_DESTINATION_ROLES = {"profile": "credit", "event": "action", "survey": "action"}
+
+
 def _role(entry: _Entry) -> str | None:
   if entry.excluded or _CONTROL_LABEL.fullmatch(entry.title.rstrip("!。.")):
     return None
   if entry.role == "promotion" or any(
-    _PROMOTIONAL.fullmatch(text)
-    or _PROMOTIONAL_PREFIX.match(text)
-    or _PROMOTION_TEXT.search(text)
+    _promotional(text) or _PROMOTION_TEXT.search(text)
     for text in (entry.title, entry.section or "", entry.note or "")
   ):
     return "promotion"
@@ -407,56 +408,49 @@ def discover_references(*, html: str | None, text: str | None) -> list[Reference
   """Read the archive offline and merge appearances of the same direct URL."""
   entries = [*_text_entries(text or ""), *_html_entries(html or "")]
   titled: dict[str, list[_Entry]] = defaultdict(list)
-  found: dict[tuple[str, str, str, str, str], Reference] = {}
   for entry in entries:
     if entry.title:
       titled[_key(entry.title)].append(entry)
 
+  @cache
+  def context(title: str, structured: bool) -> tuple[bool, str | None, str | None] | None:
+    """Resolve shared context once per title in this message, never across mail."""
+    matches = titled.get(title, [])
+    promoted = any(_role(other) == "promotion" for other in matches)
+    if structured:
+      matches = [other for other in matches if other.role == "recommendation"]
+      targets = {_url_identity(u) for other in matches if (u := _direct_url(other.url))}
+      if len(targets) > 1:
+        return None
+    return (
+      promoted,
+      next((m.section for m in matches if m.section), None),
+      next((m.note for m in matches if m.note), None),
+    )
+
+  found: dict[_Destination, Reference] = {}
   for entry in entries:
     role = _role(entry)
     if role is None or (url := _direct_url(entry.url)) is None:
       continue
+    shared = context(_key(entry.title), role == "recommendation")
+    if shared is None:
+      continue
+    promoted, section, note = shared
     identity = _url_identity(url)
-    matches = titled.get(_key(entry.title), [])
     kind = _destination_kind(url, entry.title or entry.note or "")
-    promoted = role == "promotion" or any(_role(other) == "promotion" for other in matches)
-    if role == "recommendation":
-      if any(
-        other.role == "recommendation"
-        and (alternate := _direct_url(other.url)) is not None
-        and _url_identity(alternate) != identity
-        for other in matches
-      ):
-        continue
-      matches = [other for other in matches if other.role == "recommendation"]
-    if promoted:
+    if promoted or role == "promotion":
       role = "promotion"
-    elif kind == "profile":
-      role = "credit"
-    elif kind in {"event", "survey"}:
-      role = "action"
-    old = found.get(identity)
-    if old is not None:
-      if old.role == "promotion" or role == "inline":
-        role = old.role
-      if kind == "web":
-        kind = old.kind
-    section = (
-      (old.section if old else None)
-      or entry.section
-      or next((other.section for other in matches if other.section), None)
-    )
-    note = (
-      (old.note if old else None)
-      or entry.note
-      or next((other.note for other in matches if other.note), None)
-    )
+    else:
+      role = _DESTINATION_ROLES.get(kind, role)
+    old = found.get(identity) or Reference(url, url, None, None, role)
+    note = old.note or entry.note or note
     found[identity] = Reference(
-      (old.title if old and old.title != old.url else entry.title) or url,
-      old.url if old else url,
-      section,
+      (old.title if old.title != old.url else entry.title) or url,
+      old.url,
+      old.section or entry.section or section,
       note[:800] if note else None,
-      role,
-      kind,
+      old.role if old.role == "promotion" or role == "inline" else role,
+      old.kind if kind == "web" else kind,
     )
   return list(found.values())

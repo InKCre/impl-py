@@ -47,12 +47,11 @@ def clean_link(value: str) -> str:
     return value
   if url.scheme.lower() not in {"http", "https"} or not url.netloc:
     return value
-  keys = {unquote_plus(item.partition("=")[0]).lower() for item in url.query.split("&")}
-  if keys & _SIGNATURE_PARAMETERS:
-    return value
   kept = []
   for item in url.query.split("&"):
     key = unquote_plus(item.partition("=")[0]).lower()
+    if key in _SIGNATURE_PARAMETERS:
+      return value
     if not key.startswith("utm_") and key not in _TRACKING_PARAMETERS:
       kept.append(item)
   query = "&".join(kept)
