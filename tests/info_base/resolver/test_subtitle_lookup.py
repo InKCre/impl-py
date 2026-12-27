@@ -1,7 +1,7 @@
 """OpenSubtitles requests and confidence gates using an offline transport."""
 
-from collections.abc import Callable
 import json
+from unittest.mock import Mock
 
 import httpx
 from pydantic import SecretStr
@@ -11,7 +11,6 @@ from inkcre_core.business.info_base.resolver.subtitle_lookup import (
   OpenSubtitlesLookupConfig,
   OpenSubtitlesLookupProvider,
   SubtitleLookupMatch,
-  SubtitleLookupProvider,
   compute_opensubtitles_hash,
 )
 from inkcre_core.business.info_base.resolver.video_media import SubtitleCue
@@ -24,17 +23,34 @@ SHORT_CAPTION = "1\n00:00:04,000 --> 00:00:07,000\n<i>Text</i>\n"
 LONG_CAPTION = "WEBVTT\n\n00:01:40.000 --> 00:02:00.000\nText\n"
 
 
-def _provider(
-  handle: Callable[[httpx.Request], httpx.Response], *, authenticated: bool = False
-) -> SubtitleLookupProvider:
-  return OpenSubtitlesLookupProvider(
+async def _lookup(
+  video: bytes,
+  *responses: httpx.Response | httpx.HTTPError,
+  authenticated: bool = False,
+  query: str | None = None,
+  duration: int | None = None,
+) -> SubtitleLookupMatch | None:
+  serve = Mock(side_effect=responses)
+  provider = OpenSubtitlesLookupProvider(
     OpenSubtitlesLookupConfig(
       api_key=SecretStr("test-key"),
       username="movie-user" if authenticated else None,
       password=SecretStr("test-pass") if authenticated else None,
     ),
-    transport=httpx.MockTransport(handle),
+    transport=httpx.MockTransport(serve),
   )
+  match = await provider.lookup(video, query=query, video_duration_ms=duration)
+  assert serve.call_count == len(responses)
+  for call in serve.call_args_list:
+    request: httpx.Request = call.args[0]
+    assert request.headers["user-agent"] == "InKCre v0.15.0"
+    assert request.extensions["timeout"]["connect"] == 5
+    if request.url.path.startswith(f"{API}/"):
+      assert request.url.host in ("api.opensubtitles.com", "vip-api.opensubtitles.com")
+      assert request.headers["api-key"] == "test-key"
+    else:
+      assert "api-key" not in request.headers and "authorization" not in request.headers
+  return match
 
 
 def _hits(*file_ids: int, **attributes: bool | str | dict[str, str]) -> httpx.Response:
@@ -64,89 +80,91 @@ def test_movie_hash_windows_endianness_and_uint64_overflow():
   assert compute_opensubtitles_hash(bytes(data)) == "0102030405080910"
 
 
-@pytest.mark.parametrize("authenticated", [True, False])
-async def test_hash_match_is_downloaded_without_duration_or_query(authenticated):
-  paths = []
-
-  def handle(request: httpx.Request) -> httpx.Response:
-    path = request.url.path
-    paths.append(path)
-    assert request.headers["user-agent"] == "InKCre v0.15.0"
-    assert request.extensions["timeout"]["connect"] == 5
-    if request.url.host == "files.example":
-      assert "api-key" not in request.headers
-      assert "authorization" not in request.headers
-      assert path == "/7"
-      return httpx.Response(200, text=SHORT_CAPTION)
-    assert request.headers["api-key"] == "test-key"
-    if path == f"{API}/subtitles":
-      assert request.method == "GET"
-      assert dict(request.url.params) == {
-        "moviehash": MOVIE_HASH,
-        "languages": "zh-cn,zh-tw,en",
-      }
-      return (
-        _hits(7, moviehash_match=True) if authenticated else _hits(7, moviehash=MOVIE_HASH)
-      )
-    if path == f"{API}/login":
-      assert authenticated and request.method == "POST"
-      assert json.loads(request.content) == {
-        "username": "movie-user",
-        "password": "test-pass",
-      }
-      return httpx.Response(200, json={"token": "jwt-from-provider"})
-    assert path == f"{API}/download" and request.method == "POST"
-    assert json.loads(request.content) == {"file_id": 7}
-    assert request.headers.get("authorization") == (
-      "Bearer jwt-from-provider" if authenticated else None
-    )
-    return _link(7)
-
-  result = await _provider(handle, authenticated=authenticated).lookup(VIDEO)
+@pytest.mark.parametrize(
+  ("authenticated", "duration", "attributes"),
+  [
+    (True, None, {"moviehash_match": True}),
+    (False, None, {"moviehash": MOVIE_HASH}),
+    (False, 900_000, {"moviehash_match": True, "language": "en"}),
+  ],
+)
+async def test_hash_match_needs_neither_title_nor_matching_duration(
+  authenticated, duration, attributes
+):
+  search = _hits(7, **attributes)
+  login = httpx.Response(200, json={"token": "jwt-from-provider"})
+  download = _link(7)
+  file = httpx.Response(200, text=SHORT_CAPTION)
+  result = await _lookup(
+    VIDEO,
+    search,
+    *([login] if authenticated else []),
+    download,
+    file,
+    authenticated=authenticated,
+    duration=duration,
+  )
+  assert search.request.method == "GET" and search.request.url.path == f"{API}/subtitles"
+  assert dict(search.request.url.params) == {
+    "moviehash": MOVIE_HASH,
+    "languages": "zh-cn,zh-tw,en",
+  }
+  if authenticated:
+    assert login.request.method == "POST" and login.request.url.path == f"{API}/login"
+    assert json.loads(login.request.content) == {
+      "username": "movie-user",
+      "password": "test-pass",
+    }
+  assert (
+    download.request.method == "POST" and download.request.url.path == f"{API}/download"
+  )
+  assert json.loads(download.request.content) == {"file_id": 7}
+  assert download.request.headers.get("authorization") == (
+    "Bearer jwt-from-provider" if authenticated else None
+  )
+  assert str(file.request.url) == "https://files.example/7"
   assert result == SubtitleLookupMatch(
     cues=(SubtitleCue(4000, 7000, "Text"),),
     match_method="moviehash",
     external_file_id=7,
     moviehash=MOVIE_HASH,
     subtitle_end_ms=7000,
+    language=attributes.get("language"),
+    video_duration_ms=duration,
   )
-  assert paths == [
-    f"{API}/subtitles",
-    *([f"{API}/login"] if authenticated else []),
-    f"{API}/download",
-    "/7",
-  ]
 
 
 @pytest.mark.parametrize("matching_duration", [True, False])
 async def test_title_search_follows_hash_miss_and_checks_parsed_duration(matching_duration):
-  requests = []
-
-  def handle(request: httpx.Request) -> httpx.Response:
-    path = request.url.path
-    requests.append((path, dict(request.url.params)))
-    if path == f"{API}/subtitles":
-      if "moviehash" in request.url.params:
-        return _hits(99, moviehash_match=False)
-      assert request.url.params["query"] == "Example Film"
-      return _hits(
-        8,
-        9,
-        language="en",
-        release="Festival cut",
-        feature_details={"title": "Example Film", "feature_type": "Movie"},
-      )
-    if path == f"{API}/download":
-      file_id = json.loads(request.content)["file_id"]
-      assert file_id in {8, 9}
-      return _link(file_id)
-    return httpx.Response(
-      200, text=LONG_CAPTION if matching_duration and path == "/9" else SHORT_CAPTION
-    )
-
-  result = await _provider(handle).lookup(
-    VIDEO, query=" /videos/Example Film.mkv ", video_duration_ms=120_000
+  title = _hits(
+    8,
+    9,
+    language="en",
+    release="Festival cut",
+    feature_details={"title": "Example Film", "feature_type": "Movie"},
   )
+  first, second = _link(8), _link(9)
+  miss = _hits(99, moviehash_match=False)
+  short = httpx.Response(200, text=SHORT_CAPTION)
+  last = httpx.Response(200, text=LONG_CAPTION if matching_duration else SHORT_CAPTION)
+  result = await _lookup(
+    VIDEO,
+    miss,
+    title,
+    first,
+    short,
+    second,
+    last,
+    query=" /videos/Example Film.mkv ",
+    duration=120_000,
+  )
+  assert miss.request.url.params["moviehash"] == MOVIE_HASH
+  assert title.request.url.params["query"] == "Example Film"
+  assert [r.request.url.path for r in (miss, title)] == [f"{API}/subtitles"] * 2
+  for download, file, expected in [(first, short, 8), (second, last, 9)]:
+    assert download.request.url.path == f"{API}/download"
+    assert json.loads(download.request.content) == {"file_id": expected}
+    assert file.request.url.path == f"/{expected}"
   if matching_duration:
     assert result == SubtitleLookupMatch(
       cues=(SubtitleCue(100_000, 120_000, "Text"),),
@@ -162,33 +180,18 @@ async def test_title_search_follows_hash_miss_and_checks_parsed_duration(matchin
     )
   else:
     assert result is None
-  assert [path for path, _ in requests] == [
-    f"{API}/subtitles",
-    f"{API}/subtitles",
-    f"{API}/download",
-    "/8",
-    f"{API}/download",
-    "/9",
-  ]
 
 
 @pytest.mark.parametrize("off_site", [False, True])
 async def test_search_only_replays_canonical_redirect_on_original_endpoint(off_site):
-  requests = []
-
-  def handle(request: httpx.Request) -> httpx.Response:
-    requests.append(request)
-    assert request.url.host == "api.opensubtitles.com"
-    assert request.headers["api-key"] == "test-key"
-    if len(requests) == 1:
-      host = "other.example" if off_site else request.url.host
-      location = f"https://{host}{API}/subtitles?languages=en&moviehash={MOVIE_HASH}"
-      return httpx.Response(301, headers={"Location": location})
-    assert request.url.params["moviehash"] == MOVIE_HASH
-    return _hits()
-
-  assert await _provider(handle).lookup(VIDEO) is None
-  assert len(requests) == (1 if off_site else 2)
+  host = "other.example" if off_site else "api.opensubtitles.com"
+  location = f"https://{host}{API}/subtitles?languages=en&moviehash={MOVIE_HASH}"
+  redirect = httpx.Response(301, headers={"Location": location})
+  responses = [redirect] if off_site else [redirect, _hits()]
+  assert await _lookup(VIDEO, *responses) is None
+  for response in responses:
+    assert response.request.url.host == "api.opensubtitles.com"
+    assert response.request.url.params["moviehash"] == MOVIE_HASH
 
 
 @pytest.mark.parametrize(
@@ -201,54 +204,48 @@ async def test_search_only_replays_canonical_redirect_on_original_endpoint(off_s
 async def test_login_stays_on_official_api_and_download_redirect_has_no_credentials(
   advertised_host, download_host
 ):
-  def handle(request: httpx.Request) -> httpx.Response:
-    route = request.url.path
-    if route == f"{API}/subtitles":
-      return _hits(7, moviehash_match=True)
-    if route == f"{API}/login":
-      return httpx.Response(200, json={"token": "user-token", "base_url": advertised_host})
-    if route == f"{API}/download":
-      assert request.url.host == download_host
-      assert request.headers["api-key"] == "test-key"
-      assert request.headers["authorization"] == "Bearer user-token"
-      return _link(7)
-    assert "api-key" not in request.headers and "authorization" not in request.headers
-    if request.url.host == "files.example":
-      return httpx.Response(302, headers={"Location": "https://cdn.example/subtitle.srt"})
-    assert request.url.host == "cdn.example"
-    return httpx.Response(200, text=SHORT_CAPTION)
-
-  match = await _provider(handle, authenticated=True).lookup(VIDEO)
+  login = httpx.Response(200, json={"token": "user-token", "base_url": advertised_host})
+  download = _link(7)
+  redirect = httpx.Response(302, headers={"Location": "https://cdn.example/subtitle.srt"})
+  file = httpx.Response(200, text=SHORT_CAPTION)
+  match = await _lookup(
+    VIDEO,
+    _hits(7, moviehash_match=True),
+    login,
+    download,
+    redirect,
+    file,
+    authenticated=True,
+  )
+  assert str(login.request.url) == f"https://api.opensubtitles.com{API}/login"
+  assert str(download.request.url) == f"https://{download_host}{API}/download"
+  assert download.request.headers["authorization"] == "Bearer user-token"
+  assert redirect.request.url.host == "files.example"
+  assert file.request.url.host == "cdn.example"
   assert match is not None and match.cues == (SubtitleCue(4000, 7000, "Text"),)
 
 
 @pytest.mark.parametrize(
-  ("title", "forced", "first_cue", "matched"),
+  ("title", "forced", "first_cue"),
   [
-    ("Sintel", False, SHORT_CAPTION, True),
-    ("Other title", False, SHORT_CAPTION, True),
-    ("Sintel", True, SHORT_CAPTION, True),
-    ("Sintel", False, "", True),
+    ("Sintel", False, SHORT_CAPTION),
+    ("Other title", False, SHORT_CAPTION),
+    ("Sintel", True, SHORT_CAPTION),
+    ("Sintel", False, ""),
   ],
 )
 async def test_duration_window_allows_credits_without_assuming_attribution(
-  title, forced, first_cue, matched
+  title, forced, first_cue
 ):
-  def handle(request: httpx.Request) -> httpx.Response:
-    if request.url.path == f"{API}/subtitles":
-      return _hits(
-        7,
-        feature_details={"title": title, "feature_type": "Movie"},
-        foreign_parts_only=forced,
-      )
-    if request.url.path == f"{API}/download":
-      return _link(7)
-    late = "00:10:28,000 --> 00:10:29,800\nLast line\n"
-    text = first_cue + "\n2\n" + late if first_cue else "1\n" + late
-    return httpx.Response(200, text=text)
-
-  cues = await _provider(handle).lookup(b"", query="Sintel", video_duration_ms=888_000)
-  assert bool(cues) is matched
+  hits = _hits(
+    7, feature_details={"title": title, "feature_type": "Movie"}, foreign_parts_only=forced
+  )
+  late = "00:10:28,000 --> 00:10:29,800\nLast line\n"
+  text = first_cue + "\n2\n" + late if first_cue else "1\n" + late
+  match = await _lookup(
+    b"", hits, _link(7), httpx.Response(200, text=text), query="Sintel", duration=888_000
+  )
+  assert match is not None
 
 
 @pytest.mark.parametrize(
@@ -263,13 +260,7 @@ async def test_duration_window_allows_credits_without_assuming_attribution(
   ],
 )
 async def test_fuzzy_lookup_requires_meaningful_title_and_known_duration(query, duration):
-  def handle(_: httpx.Request) -> httpx.Response:
-    pytest.fail("lookup should never query external titles for this input")
-
-  assert (
-    await _provider(handle).lookup(b"short bytes", query=query, video_duration_ms=duration)
-    is None
-  )
+  assert await _lookup(b"short bytes", query=query, duration=duration) is None
 
 
 @pytest.mark.parametrize(
@@ -285,40 +276,16 @@ async def test_fuzzy_lookup_requires_meaningful_title_and_known_duration(query, 
   ],
 )
 async def test_unavailable_http_or_auth_never_breaks_lookup(stage, status):
-  def handle(request: httpx.Request) -> httpx.Response:
-    path = request.url.path.rsplit("/", 1)[-1]
-    if path == stage:
-      return httpx.Response(status)
-    if path == "subtitles":
-      return _hits(7, moviehash_match=True)
-    if path == "download":
-      return httpx.Response(200, json={"link": "https://files.example/file"})
-    pytest.fail(f"unexpected request {request.url}")
-
-  lookup = _provider(handle, authenticated=stage == "login")
-  assert await lookup.lookup(VIDEO) is None
-
-
-async def test_moviehash_match_is_not_rejected_by_duration_mismatch():
-  def handle(request: httpx.Request) -> httpx.Response:
-    if request.url.path == f"{API}/subtitles":
-      return _hits(7, moviehash_match=True, language="en")
-    if request.url.path == f"{API}/download":
-      return _link(7)
-    return httpx.Response(200, text=SHORT_CAPTION)
-
-  match = await _provider(handle).lookup(VIDEO, video_duration_ms=900_000)
-  assert match is not None
-  assert match.match_method == "moviehash"
-  assert match.subtitle_end_ms == 7_000
-  assert match.video_duration_ms == 900_000
+  failure = httpx.Response(status)
+  responses = []
+  if stage != "subtitles":
+    responses.append(_hits(7, moviehash_match=True))
+  if stage == "file":
+    responses.append(httpx.Response(200, json={"link": "https://files.example/file"}))
+  assert await _lookup(VIDEO, *responses, failure, authenticated=stage == "login") is None
+  assert failure.request.url.path.endswith(f"/{stage}")
 
 
 async def test_network_timeout_and_unparseable_api_response():
-  def timeout(request: httpx.Request) -> httpx.Response:
-    raise httpx.ReadTimeout("timeout", request=request)
-
-  assert await _provider(timeout).lookup(VIDEO) is None
-  assert (
-    await _provider(lambda _: httpx.Response(200, text="unexpected")).lookup(VIDEO) is None
-  )
+  assert await _lookup(VIDEO, httpx.ReadTimeout("timeout")) is None
+  assert await _lookup(VIDEO, httpx.Response(200, text="unexpected")) is None
