@@ -618,7 +618,21 @@ def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks(async_runner
       changed = await client.post(path, json={**params, "query": "other"})
       assert changed.status_code == 422
 
+  from inkcre_core.business.info_base.main import InfoBaseManager
+  from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
+
   all_ids = [part.id for part in parts]
+  first = async_runner.run(InfoBaseManager.retrieve("manymatches", "lexical", 100))[
+    "lexical"
+  ].result
+  assert isinstance(first, LexicalRetrievalResult) and first.next_cursor
+  tail = async_runner.run(
+    InfoBaseManager.retrieve(
+      "manymatches", "lexical", 100, cursors={"lexical": first.next_cursor}
+    )
+  )["lexical"].result
+  assert isinstance(tail, LexicalRetrievalResult) and not tail.next_cursor
+  assert [m.block.id for m in (*first.matches, *tail.matches)] == all_ids
   async_runner.run(check("/lexical-retrieval", {}, all_ids))
   targets = "/lexical-retrieval/targets"
   async_runner.run(check(targets, {}, [owner.id, *all_ids[70:]]))

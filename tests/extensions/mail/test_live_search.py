@@ -326,6 +326,7 @@ def test_mail_byte_budget_splits_pages_without_losing_hits(async_runner):
       page = search(async_runner, server, "账单", limit=100, cursor=cursor)
       assert len(page.model_dump_json().encode()) <= SOURCE_SEARCH_INLINE_BYTES
       assert page.hits and len(page.hits) < 52
+      assert page.coverage == "complete"
       uids.extend(hit.locator["uid"] for hit in page.hits)
       assert len(uids) <= 52
       if not page.next_cursor:
@@ -348,7 +349,7 @@ def test_compliant_body_search_and_limit(async_runner, mode):
     assert page.coverage == "complete"
     assert [hit.locator["uid"] for hit in page.hits] == [5, 4, 3, 2, 1]
     page = search(async_runner, server, "账单", limit=1)
-    assert page.coverage == "partial"
+    assert page.coverage == "complete" and page.next_cursor
     assert page.scope == "INBOX"
     assert [hit.locator["uid"] for hit in page.hits] == [3]
     assert ("账单" in server.literals) == (mode == "strict")
@@ -447,10 +448,11 @@ def test_search_diagnostics_distinguish_scope_and_result_limit(async_runner, mon
       assert event[f"inkcre.mail.{stage}_ms"] >= 0
   with imap_server("normal") as server:
     page = search(async_runner, server, "账单", limit=1)
-    assert page.coverage == "partial"
+    assert page.coverage == "complete" and page.next_cursor
     event = events[-1]
     assert event["inkcre.mail.mode"] == "text"
     assert event["inkcre.mail.candidate_count"] == 2
+    assert event["inkcre.mail.has_more"] == 1
     assert event["inkcre.mail.checked_count"] == event["inkcre.mail.limit"] == 1
     assert "inkcre.mail.fallback" not in event
     assert "inkcre.mail.headers_ms" not in event

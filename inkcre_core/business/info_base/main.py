@@ -39,17 +39,25 @@ class InfoBaseManager:
     query: str,
     mode: typing.Literal["lexical", "semantic", "hybrid"] = "hybrid",
     limit: int = 20,
+    *,
+    cursors: typing.Mapping[RetrievalMode, str] | None = None,
   ) -> dict[str, RetrievalBranch]:
     """Run selected retrieval owners independently without merging their ranking."""
     from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 
     available: tuple[RetrievalMode, ...] = ("lexical", "semantic")
-    modes = (key for key in available if mode in ("hybrid", key))
+    modes = tuple(key for key in available if mode in ("hybrid", key))
+    positions = cursors or {}
+    if positions.keys() - set(modes):
+      raise ValueError("Cursor keys must match the selected retrieval modes")
     results = await cls.retrieve_modes(
       query,
       modes,
       limit,
-      lexical=lambda: LexicalRetrievalManager.retrieve_local(query, limit),
+      lexical=lambda: LexicalRetrievalManager.retrieve_local(
+        query, limit, cursor=positions.get("lexical")
+      ),
+      semantic_cursor=positions.get("semantic"),
     )
     return {
       name: RetrievalBranch(error=value)
@@ -59,13 +67,14 @@ class InfoBaseManager:
     }
 
   @staticmethod
-  async def retrieve_modes[L](
+  async def retrieve_modes[L](  # noqa: PLR0913
     query: str,
     modes: typing.Iterable[RetrievalMode],
     limit: int,
     *,
     lexical: typing.Callable[[], typing.Awaitable[L]],
     filters: BlockQueryFilters | None = None,
+    semantic_cursor: str | None = None,
   ) -> dict[RetrievalMode, L | SemanticRetrievalResult | BaseException]:
     """Run each local ranking once, preserving request order and partial failures."""
     from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
@@ -73,8 +82,10 @@ class InfoBaseManager:
     async def run(mode: RetrievalMode) -> L | SemanticRetrievalResult:
       if mode == "lexical":
         return await lexical()
-      return await SemanticRetrievalManager.retrieve_local(
-        query, options=VectorRetrievalOptions(limit=limit, filters=filters)
+      return await SemanticRetrievalManager.retrieve(
+        query,
+        options=VectorRetrievalOptions(limit=limit, filters=filters),
+        cursor=semantic_cursor,
       )
 
     ordered = tuple(dict.fromkeys(modes))

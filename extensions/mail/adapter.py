@@ -673,7 +673,7 @@ class IMAPAdapter:
     scope = name[: 512 - len(suffix)] + suffix
     buffer = SourceHitBuffer(scope, cursor_reserve=cursor.encode(1))
     batch_size = 20
-    budget = 3 * batch_size if fields else limit
+    budget = max(limit, 3 * batch_size) if fields else limit
     window = nlargest(budget, candidates)
     client.normalise_times = False
     needle = query.casefold()
@@ -710,9 +710,9 @@ class IMAPAdapter:
     session.metrics["inkcre.mail.has_more"] = int(more)
     return SourceSearchPage(
       hits=tuple(buffer.hits),
-      coverage="partial"
-      if mode != "text" or len(buffer.hits) < len(candidates)
-      else "complete",
+      # Paging is independent of provider coverage. Only lost candidates in
+      # the examined prefix count against an otherwise complete TEXT search.
+      coverage="partial" if mode != "text" or len(buffer.hits) < scanned else "complete",
       scope=scope,
       next_cursor=cursor.encode(window[scanned - 1]) if more else None,
     )
