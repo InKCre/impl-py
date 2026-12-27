@@ -419,18 +419,22 @@ def _serialized[T, **P](
   return run
 
 
+def access_binding(parameters: IMAPParameters) -> MailAccessBinding:
+  return MailAccessBinding(
+    protocol="imap",
+    host=parameters.host.strip().lower(),
+    port=parameters.port,
+    security=parameters.security,
+    username=parameters.username,
+  )
+
+
 class IMAPAdapter:
   """One short-lived, serialized async facade over IMAPClient."""
 
   def __init__(self, parameters: IMAPParameters, *, timeout_seconds: int | None = None):
     self.parameters = parameters
-    self.binding = MailAccessBinding(
-      protocol="imap",
-      host=parameters.host.strip().lower(),
-      port=parameters.port,
-      security=parameters.security,
-      username=parameters.username,
-    )
+    self.binding = access_binding(parameters)
     self._client: IMAPClient | None = None
     self._qresync_enabled = False
     self._lock = asyncio.Lock()

@@ -20,7 +20,7 @@ from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
 from . import Extension
-from .adapter import IMAPAdapter, create_mail_adapter
+from .adapter import IMAPAdapter, access_binding, create_mail_adapter
 from .live_search import MAIL_SEARCH_TIMEOUT, search_session
 from .reconcile import MailGraphReconciler
 from .schema import (
@@ -42,6 +42,19 @@ LOGGER = get_logger().getChild(__name__)
 
 class MailSourceBindingError(RuntimeError):
   """A configured Source no longer points at its accepted access context."""
+
+
+def _access(
+  source: SourceModel, opened: MailAccessBinding | None = None
+) -> tuple[MailSourceConfig, MailSourceState]:
+  config = MailSourceConfig.model_validate(source.config)
+  state = MailSourceState.model_validate(source.state or {})
+  current = access_binding(config.parameters)
+  if state.binding not in (None, current) or opened not in (None, current):
+    raise MailSourceBindingError(
+      "Mail Source access binding changed; create a new Source for a different context"
+    )
+  return config, state
 
 
 class _Expunge(typing.NamedTuple):
@@ -82,20 +95,19 @@ class Source(
   ) -> SourceSearchPage:
     try:
       async with asyncio.timeout(MAIL_SEARCH_TIMEOUT):
-        setup = MailSourceConfig.model_validate(source.config)
-        state = MailSourceState.model_validate(source.state or {})
+        setup, _ = _access(source)
         exclusions = setup.excluded_mailboxes
         if exclusions is None:
           exclusions = await _mail_extension_default_exclusions()
         adapter = create_mail_adapter(setup.protocol, setup.parameters)
-        if state.binding is not None and state.binding != adapter.binding:
-          raise SourceSearchError("unavailable", "Mail Source access binding changed")
         with search_session(
           Extension.search_sessions, self._id, setup.parameters
         ) as session:
           return await adapter.search_mailbox(
             session, arguments.mailbox, arguments.query, arguments.limit, exclusions
           )
+    except MailSourceBindingError:
+      raise SourceSearchError("unavailable", "Mail Source access binding changed") from None
     except TimeoutError as error:
       LOGGER.warning("Mail search failed: %s (timeout)", type(error).__qualname__)
       raise SourceSearchError(
@@ -178,13 +190,13 @@ class Source(
   async def _load_effective_source(self) -> tuple[SourceModel, MailSourceConfig]:
     async with source_uow() as uow:
       source = await self._require_source(uow, lock=False)
-      config = MailSourceConfig.model_validate(source.config)
+      config, _ = _access(source)
     if config.excluded_mailboxes is not None:
       return source, config
     defaults = await _mail_extension_default_exclusions()
     async with source_uow() as uow:
       source = await self._require_source(uow, lock=True)
-      config = MailSourceConfig.model_validate(source.config)
+      config, _ = _access(source)
       if config.excluded_mailboxes is None:
         config = config.model_copy(update={"excluded_mailboxes": defaults})
         source.config = config.model_dump(mode="json")
@@ -195,11 +207,7 @@ class Source(
     # A checkpoint may have advanced while opening the IMAP connection.
     async with source_uow() as uow:
       source = await self._require_source(uow, lock=True)
-      state = MailSourceState.model_validate(source.state or {})
-      if state.binding is not None and state.binding != binding:
-        raise MailSourceBindingError(
-          "Mail Source access binding changed; create a new Source for a different context"
-        )
+      _, state = _access(source, binding)
       if state.binding is None:
         state.binding = binding
         source.state = state.model_dump(mode="json")

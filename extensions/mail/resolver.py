@@ -500,10 +500,10 @@ class MailMimePartResolver(
     setup = MailSourceConfig.model_validate(source.config)
     state = MailSourceState.model_validate(source.state or {})
     adapter = create_mail_adapter(setup.protocol, setup.parameters)
+    if state.binding != adapter.binding:
+      raise MailMaterializationUnavailable("Mail Source access binding is unavailable")
     try:
       async with adapter:
-        if state.binding is None or state.binding != adapter.binding:
-          raise MailMaterializationUnavailable("Mail Source access binding is unavailable")
         raw = await adapter.fetch_part(mailbox_name, uid, part_id)
     except MailAdapterError as error:
       raise MailMaterializationUnavailable(str(error)) from error

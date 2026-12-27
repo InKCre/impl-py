@@ -174,6 +174,10 @@ async def test_source_lock_preserves_progress_and_detects_deletion():
   binding = MailAccessBinding(
     protocol="imap", host="mail.invalid", port=993, security="tls", username="reader"
   )
+  # A login that began under a different configuration cannot claim a fresh Source.
+  other = binding.model_copy(update={"username": "someone-else"})
+  with pytest.raises(MailSourceBindingError):
+    await reader._bind(other)
   state = await reader._bind(binding)
   fact = MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=4)
   mailbox_id = await reader._ensure_mailbox(source, fact, state)
@@ -181,7 +185,7 @@ async def test_source_lock_preserves_progress_and_detects_deletion():
   await reader._merge_checkpoint(mailbox_id, None, cursor)
   assert (await reader._bind(binding)).checkpoints[str(mailbox_id)] == cursor
   with pytest.raises(MailSourceBindingError):
-    await reader._bind(binding.model_copy(update={"username": "someone-else"}))
+    await reader._bind(other)
 
   change = FlagChangeFact(uid=7, uid_validity=4, flags=())
   assert not await reader._apply(source, mailbox_id, change)
