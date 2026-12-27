@@ -23,6 +23,9 @@ class ByteContentFacts:
   byte_size: int
   detected_media_type: str | None
 
+  def lexical_facts(self, kind: str, *facts: tuple[str, str | float | None]) -> str:
+    return format_lexical_facts(kind, (("media type", self.detected_media_type), *facts))
+
   def media_type(
     self, family: Literal["audio", "image", "video"], subtype: str | None
   ) -> str | None:

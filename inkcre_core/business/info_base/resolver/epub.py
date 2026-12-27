@@ -6,7 +6,7 @@ import zipfile
 from lxml import etree
 
 from .contracts import ResolverContentError
-from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes, lexical_text
+from .inspection import ByteContentFacts, inspect_bytes, lexical_text
 from .label import format_label
 from .main import Resolver
 
@@ -33,17 +33,14 @@ class EPUBSolvedContent(ByteContentFacts):
   has_navigation: bool
 
   def lexical_text(self) -> str:
-    return format_lexical_facts(
+    return self.lexical_facts(
       "EPUB",
-      (
-        ("media type", self.detected_media_type),
-        ("title", self.title),
-        ("creators", ", ".join(self.creators) or None),
-        ("languages", ", ".join(self.languages) or None),
-        ("EPUB version", self.epub_version),
-        ("manifest items", self.manifest_count),
-        ("spine items", self.spine_count),
-      ),
+      ("title", self.title),
+      ("creators", ", ".join(self.creators) or None),
+      ("languages", ", ".join(self.languages) or None),
+      ("EPUB version", self.epub_version),
+      ("manifest items", self.manifest_count),
+      ("spine items", self.spine_count),
     )
 
 

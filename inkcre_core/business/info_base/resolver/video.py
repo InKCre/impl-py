@@ -1,9 +1,7 @@
 from dataclasses import dataclass
-from fractions import Fraction
-from io import BytesIO
 from typing import Literal, NamedTuple, cast
 
-import av
+from av.video.stream import VideoStream
 import pydantic
 
 from inkcre_core.business.deployment_config import DeploymentConfig
@@ -13,16 +11,14 @@ from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
 from inkcre_core.schemas.info_base.main import StarsGraphForm
 
 from . import video_faithful
-from .audio import _container_name, _duration_ms, _primary_stream
+from .audio import _container_name, _duration_ms, inspect_stream
 from .contracts import (
-  ResolverContentError,
   TextProjectionContext,
   UnsupportedResolverCapability,
 )
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
 )
 from .main import Resolver, ResolverManager
@@ -138,37 +134,24 @@ class _Channel(NamedTuple):
 _RELATION_LIMIT = 20
 
 
-def _frame_rate(rate: Fraction | None) -> float | None:
-  return float(rate) if rate is not None else None
-
-
 def _inspect_video(content: bytes) -> VideoSolvedContent:
-  try:
-    with av.open(BytesIO(content), mode="r") as container:
-      stream = _primary_stream(container.streams.video)
-      if stream is None:
-        raise ResolverContentError("core.video.v1", "no video stream")
-      codec = stream.codec_context
-      subtitle_cues = extract_embedded_subtitle_cues(container)
-      facts = VideoSolvedContent(
-        content=content,
-        byte_size=len(content),
-        detected_media_type=detect_media_type(content),
-        container=_container_name(container.format.name),
-        video_codec=codec.name,
-        duration_ms=_duration_ms(container, stream),
-        width=codec.width,
-        height=codec.height,
-        frame_rate=_frame_rate(stream.average_rate),
-        subtitles=tuple(cue.text for cue in subtitle_cues),
-        subtitle_cues=subtitle_cues,
-        has_audio=bool(container.streams.audio),
-      )
-  except ResolverContentError:
-    raise
-  except (av.FFmpegError, OSError, ValueError) as error:
-    raise ResolverContentError("core.video.v1", "invalid video") from error
-  return facts
+  with inspect_stream(content, VideoStream) as (container, stream):
+    codec = stream.codec_context
+    subtitle_cues = extract_embedded_subtitle_cues(container)
+    return VideoSolvedContent(
+      content=content,
+      byte_size=len(content),
+      detected_media_type=detect_media_type(content),
+      container=_container_name(container.format.name),
+      video_codec=codec.name,
+      duration_ms=_duration_ms(container, stream),
+      width=codec.width,
+      height=codec.height,
+      frame_rate=float(rate) if (rate := stream.average_rate) is not None else None,
+      subtitles=tuple(cue.text for cue in subtitle_cues),
+      subtitle_cues=subtitle_cues,
+      has_audio=bool(container.streams.audio),
+    )
 
 
 class VideoResolver(
@@ -471,18 +454,15 @@ class VideoResolver(
     solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
     if materialize_missing:
       await self._materialize_faithful_text(refresh=refresh, solved=solved)
-    return format_lexical_facts(
+    return solved.lexical_facts(
       "video",
-      (
-        ("media type", solved.detected_media_type),
-        ("container", solved.container),
-        ("codec", solved.video_codec),
-        ("duration ms", solved.duration_ms),
-        ("width", solved.width),
-        ("height", solved.height),
-        ("frame rate", solved.frame_rate),
-        ("subtitle cues", len(solved.subtitles) or None),
-      ),
+      ("container", solved.container),
+      ("codec", solved.video_codec),
+      ("duration ms", solved.duration_ms),
+      ("width", solved.width),
+      ("height", solved.height),
+      ("frame rate", solved.frame_rate),
+      ("subtitle cues", len(solved.subtitles) or None),
     )
 
   async def get_label(self, *, refresh: bool = False) -> str:

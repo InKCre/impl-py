@@ -3,7 +3,7 @@ from io import BytesIO
 import zipfile
 
 from .contracts import ResolverContentError
-from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes, lexical_text
+from .inspection import ByteContentFacts, inspect_bytes, lexical_text
 from .main import Resolver
 
 
@@ -16,15 +16,12 @@ class ZIPSolvedContent(ByteContentFacts):
   encrypted_member_count: int
 
   def lexical_text(self) -> str:
-    return format_lexical_facts(
+    return self.lexical_facts(
       "ZIP",
-      (
-        ("media type", self.detected_media_type),
-        ("members", self.member_count),
-        ("compressed bytes", self.total_compressed_bytes),
-        ("uncompressed bytes", self.total_uncompressed_bytes),
-        ("encrypted members", self.encrypted_member_count),
-      ),
+      ("members", self.member_count),
+      ("compressed bytes", self.total_compressed_bytes),
+      ("uncompressed bytes", self.total_uncompressed_bytes),
+      ("encrypted members", self.encrypted_member_count),
     )
 
 

@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
   lexical_text,
 )
@@ -13,10 +12,7 @@ from .main import Resolver
 @dataclass(frozen=True, slots=True)
 class FileSolvedContent(ByteContentFacts):
   def lexical_text(self) -> str:
-    return format_lexical_facts(
-      "file",
-      (("media type", self.detected_media_type), ("bytes", self.byte_size)),
-    )
+    return self.lexical_facts("file", ("bytes", self.byte_size))
 
 
 def _inspect_file(content: bytes) -> FileSolvedContent:

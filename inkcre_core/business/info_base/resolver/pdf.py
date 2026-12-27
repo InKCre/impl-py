@@ -9,7 +9,6 @@ from .contracts import ResolverContentError, TextProjectionContext
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
   require_bytes,
 )
@@ -100,16 +99,13 @@ class PDFResolver(
     if solved is None:
       return body
     self.set_solved_content(solved)
-    metadata = format_lexical_facts(
+    metadata = solved.lexical_facts(
       "PDF",
-      (
-        ("media type", solved.detected_media_type),
-        ("title", solved.title),
-        ("author", solved.author),
-        ("pages", solved.page_count),
-        ("PDF version", solved.pdf_version),
-        ("encrypted", solved.is_encrypted),
-      ),
+      ("title", solved.title),
+      ("author", solved.author),
+      ("pages", solved.page_count),
+      ("PDF version", solved.pdf_version),
+      ("encrypted", solved.is_encrypted),
     )
     return f"{metadata}\n\n{body}" if body else metadata
 

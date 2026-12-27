@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from typing import Literal, Protocol
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.services import RelationService
@@ -6,6 +7,8 @@ from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+
+from .main import Resolver
 
 logger = DiagnosticLogger(__name__)
 _EMPTY_OCR_SENTINELS = frozenset(
@@ -76,6 +79,29 @@ async def materialize_text_child(  # noqa: PLR0913
     assert child.id is not None
     await uow.relations.create(block_id, child.id, content)
     return True
+
+
+class _Media(Protocol):
+  async def content_part(
+    self, resolver: Resolver
+  ) -> ImageContentPart | AudioContentPart | None: ...
+
+
+async def materialize_media_text[T: _Media](
+  resolver: Resolver[T, bytes],
+  role: Literal["text", "transcript"],
+  model: int,
+  *,
+  refresh: bool,
+) -> None:
+  """Avoid fetching media for existing text, and avoid billing for a concurrent result."""
+  block_id = resolver.block_id
+  if not refresh and not await RelationService.missing_targets(block_id, {role}):
+    return
+  solved = await resolver.get_solved_content(materialize_missing=False)
+  part = await solved.content_part(resolver)
+  if part is not None:
+    await try_materialize_text(resolver._block, model, part, refresh=refresh)
 
 
 async def try_materialize_text(

@@ -5,7 +5,6 @@ from PIL import Image, UnidentifiedImageError
 import pydantic
 
 from inkcre_core.business.deployment_config import DeploymentConfig
-from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import ImageContentPart
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.main import OutArcForm, StarsGraphForm
@@ -15,12 +14,11 @@ from .contracts import ResolverContentError
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
   lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_text
+from .materialization import materialize_media_text
 
 
 IMAGE_RESOLVER_CONFIG_KEY = "core.resolver.image"
@@ -52,15 +50,12 @@ class ImageSolvedContent(ByteContentFacts):
     )
 
   def lexical_text(self) -> str:
-    return format_lexical_facts(
+    return self.lexical_facts(
       "image",
-      (
-        ("media type", self.detected_media_type),
-        ("format", self.format),
-        ("width", self.width),
-        ("height", self.height),
-        ("frames", self.frame_count),
-      ),
+      ("format", self.format),
+      ("width", self.width),
+      ("height", self.height),
+      ("frames", self.frame_count),
     )
 
 
@@ -110,14 +105,8 @@ class ImageResolver(
   get_text = lexical_text
 
   async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    config = await _CONFIG.get()
-    if config is None or (
-      not refresh and not await RelationService.missing_targets(self.block_id, {"text"})
-    ):
-      return
-    solved = await self.get_solved_content(materialize_missing=False)
-    if part := await solved.content_part(self):
-      await try_materialize_text(self._block, config.text_model, part, refresh=refresh)
+    if config := await _CONFIG.get():
+      await materialize_media_text(self, "text", config.text_model, refresh=refresh)
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

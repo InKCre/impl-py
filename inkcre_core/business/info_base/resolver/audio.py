@@ -1,24 +1,27 @@
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 
 import av
-from av.stream import Disposition
+from av.audio.stream import AudioStream
+from av.container import InputContainer
+from av.stream import Disposition, Stream
+from av.video.stream import VideoStream
 import pydantic
 
 from inkcre_core.business.deployment_config import DeploymentConfig
-from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.ai import AudioContentPart
 
 from .contracts import ResolverContentError
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
   lexical_text,
 )
 from .main import Resolver
-from .materialization import try_materialize_text
+from .materialization import materialize_media_text
 
 
 AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
@@ -52,17 +55,14 @@ class AudioSolvedContent(ByteContentFacts):
     )
 
   def lexical_text(self) -> str:
-    return format_lexical_facts(
+    return self.lexical_facts(
       "audio",
-      (
-        ("media type", self.detected_media_type),
-        ("container", self.container),
-        ("codec", self.codec),
-        ("duration ms", self.duration_ms),
-        ("channels", self.channels),
-        ("sample rate Hz", self.sample_rate_hz),
-        ("bitrate bps", self.bitrate_bps),
-      ),
+      ("container", self.container),
+      ("codec", self.codec),
+      ("duration ms", self.duration_ms),
+      ("channels", self.channels),
+      ("sample rate Hz", self.sample_rate_hz),
+      ("bitrate bps", self.bitrate_bps),
     )
 
 
@@ -73,7 +73,7 @@ def _container_name(format_name: str | None) -> str | None:
   return "mp4" if "mp4" in names else names[0]
 
 
-def _duration_ms(container, stream) -> int | None:
+def _duration_ms(container: InputContainer, stream: Stream) -> int | None:
   if stream.duration is not None and stream.time_base is not None:
     return round(float(stream.duration * stream.time_base) * 1000)
   if container.duration is not None:
@@ -81,38 +81,47 @@ def _duration_ms(container, stream) -> int | None:
   return None
 
 
-def _primary_stream(streams):
-  default = [stream for stream in streams if bool(stream.disposition & Disposition.default)]
-  ordinary = [
-    stream for stream in streams if not bool(stream.disposition & Disposition.attached_pic)
-  ]
-  candidates = default or ordinary or list(streams)
-  return candidates[0] if candidates else None
+def _primary_stream[T: Stream](streams: Iterable[T]) -> T | None:
+  def priority(stream: T) -> int:
+    if stream.disposition & Disposition.default:
+      return 2
+    return 0 if stream.disposition & Disposition.attached_pic else 1
+
+  return max(streams, key=priority, default=None)
 
 
-def _inspect_audio(content: bytes) -> AudioSolvedContent:
+@contextmanager
+def inspect_stream[T: (AudioStream, VideoStream)](
+  content: bytes, kind: type[T]
+) -> Generator[tuple[InputContainer, T], None, None]:
+  family = "audio" if kind is AudioStream else "video"
+  resolver = f"core.{family}.v1"
   try:
     with av.open(BytesIO(content), mode="r") as container:
-      stream = _primary_stream(container.streams.audio)
+      stream = _primary_stream(s for s in container.streams if isinstance(s, kind))
       if stream is None:
-        raise ResolverContentError("core.audio.v1", "no audio stream")
-      codec = stream.codec_context
-      facts = AudioSolvedContent(
-        content=content,
-        byte_size=len(content),
-        detected_media_type=detect_media_type(content),
-        container=_container_name(container.format.name),
-        codec=codec.name,
-        duration_ms=_duration_ms(container, stream),
-        channels=codec.channels,
-        sample_rate_hz=codec.sample_rate,
-        bitrate_bps=stream.bit_rate or container.bit_rate,
-      )
+        raise ResolverContentError(resolver, f"no {family} stream")
+      yield container, stream
   except ResolverContentError:
     raise
   except (av.FFmpegError, OSError, ValueError) as error:
-    raise ResolverContentError("core.audio.v1", "invalid audio") from error
-  return facts
+    raise ResolverContentError(resolver, f"invalid {family}") from error
+
+
+def _inspect_audio(content: bytes) -> AudioSolvedContent:
+  with inspect_stream(content, AudioStream) as (container, stream):
+    codec = stream.codec_context
+    return AudioSolvedContent(
+      content=content,
+      byte_size=len(content),
+      detected_media_type=detect_media_type(content),
+      container=_container_name(container.format.name),
+      codec=codec.name,
+      duration_ms=_duration_ms(container, stream),
+      channels=codec.channels,
+      sample_rate_hz=codec.sample_rate,
+      bitrate_bps=stream.bit_rate or container.bit_rate,
+    )
 
 
 class AudioResolver(
@@ -125,16 +134,9 @@ class AudioResolver(
   get_text = lexical_text
 
   async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    config = await _CONFIG.get()
-    if config is None or (
-      not refresh
-      and not await RelationService.missing_targets(self.block_id, {"transcript"})
-    ):
-      return
-    solved = await self.get_solved_content(materialize_missing=False)
-    if part := await solved.content_part(self):
-      await try_materialize_text(
-        self._block, config.transcript_model, part, refresh=refresh
+    if config := await _CONFIG.get():
+      await materialize_media_text(
+        self, "transcript", config.transcript_model, refresh=refresh
       )
 
   async def get_label(self, *, refresh: bool = False) -> str:
