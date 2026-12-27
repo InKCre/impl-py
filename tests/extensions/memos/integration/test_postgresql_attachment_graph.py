@@ -42,13 +42,7 @@ from tests.extensions.runtime_support import publish_extension
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
-SEMANTIC_ASSETS = Path(__file__).parents[3] / "assets" / "semantic-content"
 PAT = "memos_pat_" + "A" * 32
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _generated_semantic_content_assets(semantic_content_assets: Path) -> None:
-  assert semantic_content_assets == SEMANTIC_ASSETS
 
 
 async def _png(name: str, memo_id: int | None = None) -> SolvedAttachment:
@@ -68,7 +62,7 @@ def _seed_legacy_attachment(filename: str, data: bytes) -> tuple[int, int, UUID]
     filename=filename,
     media_type="image/png",
     size=len(data),
-    created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
+    created_at=datetime.datetime(2026, 8, 1, 8, microsecond=913000, tzinfo=datetime.UTC),
   )
   with TestSession() as session, session.begin():
     blob = StorageBlobModel(data=data)
@@ -90,7 +84,7 @@ def _seed_legacy_attachment(filename: str, data: bytes) -> tuple[int, int, UUID]
 
 
 @pytest.fixture
-def memo_client():
+def public_client():
   from app.engine import ASYNC_DB_ENGINE
 
   published = publish_extension(
@@ -108,6 +102,14 @@ def memo_client():
       published.unpublish()
 
 
+@pytest.fixture
+def client(public_client):
+  assert public_client.portal is not None
+  public_client.portal.call(StorageManager.setup_builtin_storages_async)
+  public_client.headers["Authorization"] = f"Bearer {PAT}"
+  return public_client
+
+
 def _save_memos_config(**config):
   with TestSession() as session:
     installed = session.get(ExtensionModel, "inkcre/memos")
@@ -117,24 +119,33 @@ def _save_memos_config(**config):
     session.commit()
 
 
-def test_moememos_update_mask_without_location_data(memo_client):
-  headers = {"Authorization": f"Bearer {PAT}"}
-  created = memo_client.post(
-    "/memos/api/v1/memos", headers=headers, json={"content": "draft"}
+def test_moememos_update_mask_without_location_data(client):
+  created = client.post(
+    "/memos/api/v1/memos",
+    json={"content": "draft", "createTime": "2026-08-01T16:00:00.913+08:00"},
   )
   assert created.status_code == 200, created.text
+  assert created.json()["createTime"] == "2026-08-01T08:00:00Z"
+  block = read_block(int(created.json()["name"].removeprefix("memos/")))
+  assert block is not None
+  memo = CanonicalMemo.from_block_content(block.content)
+  assert (
+    memo.created_at
+    == memo.updated_at
+    == datetime.datetime(2026, 8, 1, 8, microsecond=913000, tzinfo=datetime.UTC)
+  )
+
   path = f"/memos/api/v1/{created.json()['name']}"
   mask = "content,visibility,state,pinned,update_time,attachments,location"
-  response = memo_client.patch(
+  response = client.patch(
     path,
-    headers=headers,
     params={"updateMask": mask},
     json={
       "content": "edited",
       "visibility": "PRIVATE",
       "state": "NORMAL",
       "pinned": True,
-      "updateTime": "2026-12-16T08:52:44Z",
+      "updateTime": "2026-12-16T08:52:44.913Z",
       "attachments": [],
     },
   )
@@ -148,26 +159,24 @@ def test_moememos_update_mask_without_location_data(memo_client):
     ("content,unknown", {"content": "unexpected"}),
     (mask, {"content": "lost", "location": {"latitude": 1, "longitude": 2}}),
   ):
-    rejected = memo_client.patch(
-      path, headers=headers, params={"updateMask": invalid_mask}, json=payload
-    )
+    rejected = client.patch(path, params={"updateMask": invalid_mask}, json=payload)
     assert rejected.status_code == 400, rejected.text
-  listed = memo_client.get(
-    "/memos/api/v1/memos", headers=headers, params={"filter": 'creator == "users/inkcre"'}
-  )
+  listed = client.get("/memos/api/v1/memos", params={"filter": 'creator == "users/inkcre"'})
   saved = next(
     item for item in listed.json()["memos"] if item["name"] == created.json()["name"]
   )
   assert saved["content"] == "edited"
+  assert saved["createTime"] == "2026-08-01T08:00:00Z"
+  assert saved["updateTime"] == "2026-12-16T08:52:44Z"
 
 
-def test_saved_pat_replacement_and_revocation_apply_without_restart(memo_client):
+def test_saved_pat_replacement_and_revocation_apply_without_restart(public_client):
   """An admitted Peer can edit config without invoking the running Host."""
   old_token = PAT
   new_token = "memos_pat_" + "B" * 32
 
   def authenticate(token: str):
-    return memo_client.get(
+    return public_client.get(
       "/memos/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}
     )
 
@@ -177,14 +186,13 @@ def test_saved_pat_replacement_and_revocation_apply_without_restart(memo_client)
   assert authenticate(new_token).status_code == 200
   _save_memos_config(personal_access_token=None)
   assert authenticate(new_token).status_code == 401
-  assert memo_client.get("/memos/api/v1/instance/profile").status_code == 200
+  assert public_client.get("/memos/api/v1/instance/profile").status_code == 200
 
 
 @pytest.fixture
-def webdav_attachment_storage(memo_client, create_storage):
+def webdav_attachment_storage(client, create_storage):
   """Use the real WebDAV driver against a disposable loopback collection."""
-  assert memo_client.portal is not None
-  memo_client.portal.call(StorageManager.setup_builtin_storages_async)
+  assert client.portal is not None
   objects: dict[str, bytes] = {}
   failures: set[str] = set()
 
@@ -205,7 +213,7 @@ def webdav_attachment_storage(memo_client, create_storage):
 
   app = web.Application()
   app.router.add_route("*", "/objects/{key}", handle)
-  with memo_client.portal.wrap_async_context_manager(TestServer(app)) as server:
+  with client.portal.wrap_async_context_manager(TestServer(app)) as server:
     storage_id = create_storage(
       "webdav",
       endpoint=str(server.make_url("/objects")),
@@ -225,7 +233,6 @@ def _upload(client, filename, content, *, memo=None):
     payload["memo"] = memo
   return client.post(
     "/memos/api/v1/attachments",
-    headers={"Authorization": f"Bearer {PAT}"},
     json=payload,
   )
 
@@ -243,11 +250,10 @@ def _attachment_content(name):
 
 
 def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
-  memo_client, webdav_attachment_storage
+  client, webdav_attachment_storage, semantic_content_assets: Path
 ):
   storage_id, objects, _ = webdav_attachment_storage
-  headers = {"Authorization": f"Bearer {PAT}"}
-  previous = _upload(memo_client, "previous.png", b"PostgreSQL")
+  previous = _upload(client, "previous.png", b"PostgreSQL")
   assert previous.status_code == 200
   previous_name = previous.json()["name"]
   previous_block = _attachment_content(previous_name)
@@ -255,14 +261,14 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
 
   for unavailable_id in (-1, 2**31 - 1):
     _save_memos_config(personal_access_token=PAT, attachment_storage_id=unavailable_id)
-    assert _upload(memo_client, "rejected.png", b"reject").status_code == 409
-  listed = memo_client.get("/memos/api/v1/attachments", headers=headers)
+    assert _upload(client, "rejected.png", b"reject").status_code == 409
+  listed = client.get("/memos/api/v1/attachments")
   assert listed.status_code == 200
   assert all(item["filename"] != "rejected.png" for item in listed.json()["attachments"])
 
   _save_memos_config(personal_access_token=PAT, attachment_storage_id=storage_id)
-  image_bytes = (SEMANTIC_ASSETS / "image.png").read_bytes()
-  upload = _upload(memo_client, "external.png", image_bytes)
+  image_bytes = (semantic_content_assets / "image.png").read_bytes()
+  upload = _upload(client, "external.png", image_bytes)
   assert upload.status_code == 200, upload.text
   attachment = upload.json()
   assert "memo" not in attachment
@@ -270,18 +276,16 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
   assert content_block.storage == storage_id
   assert objects == {content_block.storage_pointer: image_bytes}
 
-  response = memo_client.post(
+  response = client.post(
     "/memos/api/v1/memos",
-    headers=headers,
     json={"content": "External attachment", "attachments": [attachment]},
   )
   assert response.status_code == 200, response.text
   memo = response.json()
   memo_name = memo["name"]
   assert [item["name"] for item in memo["attachments"]] == [attachment["name"]]
-  repeated = memo_client.patch(
+  repeated = client.patch(
     f"/memos/api/v1/{memo_name}",
-    headers=headers,
     json={"attachments": [attachment]},
   )
   assert repeated.status_code == 200
@@ -290,43 +294,33 @@ def test_new_storage_applies_to_upload_only_and_survives_memo_lifecycle(
 
   new_pat = "memos_pat_" + "B" * 32
   _save_memos_config(personal_access_token=new_pat, attachment_storage_id=None)
-  headers = {"Authorization": f"Bearer {new_pat}"}
-  assert memo_client.get("/memos/api/v1/auth/me", headers=headers).status_code == 200
-  reread = memo_client.get(
+  client.headers["Authorization"] = f"Bearer {new_pat}"
+  assert client.get("/memos/api/v1/auth/me").status_code == 200
+  reread = client.get(
     "/memos/api/v1/memos",
-    headers=headers,
     params={"filter": 'creator == "users/inkcre"'},
   )
   assert reread.status_code == 200
   reread_memo = next(item for item in reread.json()["memos"] if item["name"] == memo_name)
   assert [item["name"] for item in reread_memo["attachments"]] == [attachment["name"]]
   external_url = f"/memos/file/{attachment['name']}/external.png"
-  external = memo_client.get(external_url, headers=headers)
+  external = client.get(external_url)
   assert external.status_code == 200
   assert external.content == image_bytes
   assert external.headers["Content-Type"] == "image/png"
-  previous_download = memo_client.get(
-    f"/memos/file/{previous_name}/previous.png", headers=headers
-  )
+  previous_download = client.get(f"/memos/file/{previous_name}/previous.png")
   assert previous_download.status_code == 200
   assert previous_download.content == b"PostgreSQL"
 
-  assert (
-    memo_client.delete(f"/memos/api/v1/{memo_name}", headers=headers).status_code == 200
-  )
-  assert memo_client.get(external_url, headers=headers).status_code == 404
+  assert client.delete(f"/memos/api/v1/{memo_name}").status_code == 200
+  assert client.get(external_url).status_code == 404
   assert objects == {}
 
 
-def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_origins(
-  memo_client,
-):
-  assert memo_client.portal is not None
-  memo_client.portal.call(StorageManager.setup_builtin_storages_async)
-  headers = {"Authorization": f"Bearer {PAT}"}
+def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_origins(client):
   legacy_id, target_id, _ = _seed_legacy_attachment("legacy.png", b"legacy")
   legacy_name = f"attachments/{legacy_id}"
-  direct = _upload(memo_client, "direct.png", b"direct")
+  direct = _upload(client, "direct.png", b"direct")
   assert direct.status_code == 200, direct.text
   direct_name = direct.json()["name"]
   _attachment_content(direct_name)
@@ -347,21 +341,19 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
     assert foreign.id is not None
   foreign_name = f"attachments/{foreign.id}"
 
-  listed = memo_client.get("/memos/api/v1/attachments", headers=headers)
+  listed = client.get("/memos/api/v1/attachments")
   assert listed.status_code == 200, listed.text
   attachments = {item["name"]: item for item in listed.json()["attachments"]}
   assert {legacy_name, direct_name} <= attachments.keys()
   assert foreign_name not in attachments
 
-  created = memo_client.post(
+  created = client.post(
     "/memos/api/v1/memos",
-    headers=headers,
     json={"content": "Mixed attachments", "attachments": [{"name": foreign_name}]},
   )
   assert created.status_code == 404
-  created = memo_client.post(
+  created = client.post(
     "/memos/api/v1/memos",
-    headers=headers,
     json={
       "content": "Mixed attachments",
       "attachments": [{"name": legacy_name}, {"name": direct_name}],
@@ -369,30 +361,22 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
   )
   assert created.status_code == 200, created.text
   memo_name = created.json()["name"]
-  reread = memo_client.get(
-    "/memos/api/v1/memos", headers=headers, params={"filter": 'creator == "users/inkcre"'}
-  )
+  reread = client.get("/memos/api/v1/memos", params={"filter": 'creator == "users/inkcre"'})
   assert reread.status_code == 200, reread.text
   memo = next(item for item in reread.json()["memos"] if item["name"] == memo_name)
   assert [item["name"] for item in memo["attachments"]] == [legacy_name, direct_name]
+  assert memo["attachments"][0]["createTime"] == "2026-08-01T08:00:00Z"
   for name, filename, data in (
     (legacy_name, "legacy.png", b"legacy"),
     (direct_name, "direct.png", b"direct"),
   ):
-    download = memo_client.get(f"/memos/file/{name}/{filename}", headers=headers)
+    download = client.get(f"/memos/file/{name}/{filename}")
     assert (download.status_code, download.content) == (200, data)
-    assert memo_client.delete(f"/memos/api/v1/{name}", headers=headers).status_code == 200
-    assert (
-      memo_client.get(f"/memos/file/{name}/{filename}", headers=headers).status_code == 404
-    )
+    assert client.delete(f"/memos/api/v1/{name}").status_code == 200
+    assert client.get(f"/memos/file/{name}/{filename}").status_code == 404
 
-  assert (
-    memo_client.get(f"/memos/file/{foreign_name}/foreign.png", headers=headers).status_code
-    == 404
-  )
-  assert (
-    memo_client.delete(f"/memos/api/v1/{foreign_name}", headers=headers).status_code == 404
-  )
+  assert client.get(f"/memos/file/{foreign_name}/foreign.png").status_code == 404
+  assert client.delete(f"/memos/api/v1/{foreign_name}").status_code == 404
   with TestSession() as session:
     assert read_block(target_id, session) is None
     assert read_block(foreign.id, session) is not None
@@ -401,71 +385,64 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
 
 @pytest.mark.parametrize("removal", ("direct", "detach"))
 def test_external_attachment_failures_allow_upload_and_delete_retry(
-  memo_client, webdav_attachment_storage, removal
+  client, webdav_attachment_storage, removal
 ):
   storage_id, objects, failures = webdav_attachment_storage
-  headers = {"Authorization": f"Bearer {PAT}"}
   _save_memos_config(personal_access_token=PAT, attachment_storage_id=storage_id)
   failures.add("PUT")
-  assert _upload(memo_client, "retry.png", b"retry").status_code == 500
-  unknown_memo = _upload(memo_client, "retry.png", b"retry", memo="memos/2147483647")
+  assert _upload(client, "retry.png", b"retry").status_code == 500
+  unknown_memo = _upload(client, "retry.png", b"retry", memo="memos/2147483647")
   assert unknown_memo.status_code == 404
   assert objects == {}
 
-  upload = _upload(memo_client, "retry.png", b"retry")
+  upload = _upload(client, "retry.png", b"retry")
   assert upload.status_code == 200, upload.text
   name = upload.json()["name"]
   content_block = _attachment_content(name)
   assert objects == {content_block.storage_pointer: b"retry"}
   assert [
     item["name"]
-    for item in memo_client.get("/memos/api/v1/attachments", headers=headers).json()[
-      "attachments"
-    ]
+    for item in client.get("/memos/api/v1/attachments").json()["attachments"]
     if item["filename"] == "retry.png"
   ] == [name]
 
   url = f"/memos/api/v1/{name}"
   if removal == "direct":
     failures.add("DELETE")
-    assert memo_client.delete(url, headers=headers).status_code == 500
+    assert client.delete(url).status_code == 500
   else:
-    created = memo_client.post(
+    created = client.post(
       "/memos/api/v1/memos",
-      headers=headers,
       json={"content": "Detach before cleanup", "attachments": [upload.json()]},
     )
     assert created.status_code == 200, created.text
     memo_name = created.json()["name"]
     failures.add("DELETE")
-    detached = memo_client.patch(
-      f"/memos/api/v1/{memo_name}", headers=headers, json={"attachments": []}
-    )
+    detached = client.patch(f"/memos/api/v1/{memo_name}", json={"attachments": []})
     assert detached.status_code == 200, detached.text
     assert detached.json()["attachments"] == []
-  downloaded = memo_client.get(f"/memos/file/{name}/retry.png", headers=headers)
+  downloaded = client.get(f"/memos/file/{name}/retry.png")
   assert downloaded.status_code == 200
   assert downloaded.content == b"retry"
-  assert memo_client.delete(url, headers=headers).status_code == 200
-  assert memo_client.delete(url, headers=headers).status_code == 404
+  assert client.delete(url).status_code == 200
+  assert client.delete(url).status_code == 404
   assert objects == {}
 
 
 def test_attachment_pool_persists_members_and_reads_after_membership_changes(
-  memo_client, webdav_attachment_storage, monkeypatch, create_storage
+  client, webdav_attachment_storage, monkeypatch, create_storage
 ):
   webdav_id, objects, _ = webdav_attachment_storage
   pool_id = create_storage("writable_pool", storage_ids=[-4, webdav_id])
   members = iter((-4, webdav_id, webdav_id))
   monkeypatch.setattr(storage_manager, "choice", lambda _: next(members))
   _save_memos_config(personal_access_token=PAT, attachment_storage_id=pool_id)
-  headers = {"Authorization": f"Bearer {PAT}"}
   attachments = []
   for member_id, filename, data in (
     (-4, "database.png", b"stored in PostgreSQL"),
     (webdav_id, "remote.png", b"stored in WebDAV"),
   ):
-    upload = _upload(memo_client, filename, data)
+    upload = _upload(client, filename, data)
     assert upload.status_code == 200, upload.text
     name = upload.json()["name"]
     attachments.append((name, filename, data))
@@ -474,7 +451,7 @@ def test_attachment_pool_persists_members_and_reads_after_membership_changes(
     if member_id == webdav_id:
       assert objects == {content.storage_pointer: data}
   remaining_objects = dict(objects)
-  rejected = _upload(memo_client, "missing.png", b"temporary", memo="memos/2147483647")
+  rejected = _upload(client, "missing.png", b"temporary", memo="memos/2147483647")
   assert rejected.status_code == 404
   assert objects == remaining_objects
 
@@ -483,20 +460,20 @@ def test_attachment_pool_persists_members_and_reads_after_membership_changes(
     pool.config = {"storage_ids": [-4]}
     session.commit()
   for name, filename, data in attachments:
-    download = memo_client.get(f"/memos/file/{name}/{filename}", headers=headers)
+    download = client.get(f"/memos/file/{name}/{filename}")
     assert download.status_code == 200
     assert download.content == data
-    assert memo_client.delete(f"/memos/api/v1/{name}", headers=headers).status_code == 200
+    assert client.delete(f"/memos/api/v1/{name}").status_code == 200
   assert objects == {}
 
 
-def test_connection_address_preserves_public_prefix_and_requires_peer_auth(memo_client):
+def test_connection_address_preserves_public_prefix_and_requires_peer_auth(public_client):
   from inkcre_core.business.peer import PeerManager
   from app.middleware import create_peer_jwt
   from inkcre_core.schemas.peer import PeerModel
   from app.settings import settings
 
-  client = memo_client
+  client = public_client
   assert client.portal is not None
   client.portal.call(PeerManager.register_self)
   with TestSession() as session:
@@ -541,17 +518,16 @@ def test_connection_address_preserves_public_prefix_and_requires_peer_auth(memo_
   ),
 )
 async def test_memos_declared_media_type_selects_exact_semantic_content(
-  filename,
-  media_type,
-  resolver_id,
+  filename, media_type, resolver_id, semantic_content_assets: Path
 ):
   Extension._init_resolvers()
   await StorageManager.setup_builtin_storages_async()
 
+  data = (semantic_content_assets / filename).read_bytes()
   solved = await AttachmentApplicationService.create(
     filename=filename,
     media_type=media_type,
-    content=(SEMANTIC_ASSETS / filename).read_bytes(),
+    content=data,
   )
   with TestSession() as db_session:
     assert solved.block_id == solved.content_block_id
@@ -562,14 +538,14 @@ async def test_memos_declared_media_type_selects_exact_semantic_content(
     assert semantic.file_metadata == FileMetadata(
       filename=filename,
       media_type=media_type,
-      size=len((SEMANTIC_ASSETS / filename).read_bytes()),
+      size=len(data),
       created_at=solved.canonical.created_at,
       origin="inkcre/memos",
     )
     assert not read_relations(solved.block_id, db_session=db_session)
   assert await AttachmentApplicationService.download(solved.block_id, filename) == (
     media_type,
-    (SEMANTIC_ASSETS / filename).read_bytes(),
+    data,
   )
 
 
@@ -818,18 +794,9 @@ async def test_generic_reference_preserves_direct_attachment_when_detached():
     ] == [attachment.block_id]
 
 
-def test_comment_http_round_trip_reads_committed_resolver_graph(
-  memo_client,
-):
-  Extension._init_resolvers()
-  client = memo_client
-  assert client.portal is not None
-  client.portal.call(StorageManager.setup_builtin_storages_async)
-  headers = {"Authorization": f"Bearer {PAT}"}
-
+def test_comment_http_round_trip_reads_committed_resolver_graph(client):
   parent_response = client.post(
     "/memos/api/v1/memos",
-    headers=headers,
     json={
       "content": "HTTP parent",
       "visibility": "PROTECTED",
@@ -839,9 +806,9 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(
   assert parent_response.status_code == 200
   parent_id = int(parent_response.json()["name"].removeprefix("memos/"))
 
+  comments = f"/memos/api/v1/memos/{parent_id}/comments"
   comment_response = client.post(
-    f"/memos/api/v1/memos/{parent_id}/comments",
-    headers=headers,
+    comments,
     json={
       "content": "HTTP comment",
       "visibility": "PUBLIC",
@@ -853,16 +820,13 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(
   assert comment_response.json()["parent"] == f"memos/{parent_id}"
   comment_id = int(comment_response.json()["name"].removeprefix("memos/"))
 
-  listed = client.get(
-    f"/memos/api/v1/memos/{parent_id}/comments",
-    headers=headers,
-  )
+  listed = client.get(comments)
   assert listed.status_code == 200
   assert [item["name"] for item in listed.json()["memos"]] == [f"memos/{comment_id}"]
 
+  comment = f"/memos/api/v1/memos/{comment_id}"
   patched = client.patch(
-    f"/memos/api/v1/memos/{comment_id}",
-    headers=headers,
+    comment,
     json={"content": "HTTP comment updated", "visibility": "PUBLIC"},
   )
   assert patched.status_code == 200
@@ -870,18 +834,8 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(
   assert patched.json()["visibility"] == "PROTECTED"
   assert patched.json()["parent"] == f"memos/{parent_id}"
 
-  removed = client.delete(
-    f"/memos/api/v1/memos/{comment_id}",
-    headers=headers,
-  )
-  assert removed.status_code == 200
-  assert (
-    client.get(
-      f"/memos/api/v1/memos/{parent_id}/comments",
-      headers=headers,
-    ).json()["memos"]
-    == []
-  )
+  assert client.delete(comment).status_code == 200
+  assert client.get(comments).json()["memos"] == []
   with TestSession() as db_session:
     assert read_block(comment_id, db_session) is None
     assert read_block(parent_id, db_session) is not None
@@ -920,24 +874,8 @@ async def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails
     assert db_session.get(StorageBlobModel, blob_id) is not None
 
 
-def test_missing_raw_bytes_are_404_without_fabricating_attachment_success(
-  memo_client,
-):
-  Extension._init_resolvers()
-  client = memo_client
-  assert client.portal is not None
-  client.portal.call(StorageManager.setup_builtin_storages_async)
-  headers = {"Authorization": f"Bearer {PAT}"}
-
-  created = client.post(
-    "/memos/api/v1/attachments",
-    headers=headers,
-    json={
-      "filename": "missing.png",
-      "type": "image/png",
-      "content": "cmF3",
-    },
-  )
+def test_missing_raw_bytes_are_404_without_fabricating_attachment_success(client):
+  created = _upload(client, "missing.png", b"raw")
   assert created.status_code == 200
   attachment_id = int(created.json()["name"].removeprefix("attachments/"))
 
@@ -950,24 +888,13 @@ def test_missing_raw_bytes_are_404_without_fabricating_attachment_success(
     db_session.delete(blob)
     db_session.commit()
 
-  missing = client.get(
-    f"/memos/file/attachments/{attachment_id}/missing.png",
-    headers=headers,
-  )
+  missing = client.get(f"/memos/file/attachments/{attachment_id}/missing.png")
   assert missing.status_code == 404
   with TestSession() as db_session:
     assert read_block(attachment_id, db_session) is not None
 
 
-def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(
-  memo_client,
-):
-  Extension._init_resolvers()
-  client = memo_client
-  assert client.portal is not None
-  client.portal.call(StorageManager.setup_builtin_storages_async)
-  headers = {"Authorization": f"Bearer {PAT}"}
-
+def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(client):
   assert client.portal is not None
   memo = client.portal.call(
     MemoApplicationService.create,
@@ -996,7 +923,6 @@ def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(
 
   response = client.get(
     "/memos/api/v1/memos",
-    headers=headers,
     params={"filter": 'creator == "users/inkcre"'},
   )
   assert response.status_code == 500
