@@ -50,20 +50,24 @@ def _plain_text(value: str | None, media_type: str | None = None) -> str | None:
   return normalized
 
 
-class FeedResolver(JSONResolver[CanonicalFeed], rso_type=FEED_RESOLVER_ID):
-  """Resolve canonical feed metadata."""
+class _FeedDocument[Content: CanonicalFeed | CanonicalFeedItem | CanonicalEnclosure]:
+  __rsotype__: str
 
   @classmethod
-  def create_block(cls, content: CanonicalFeed, storage=None) -> BlockForm:
+  def create_block(cls, content: Content, storage: int | None = None) -> BlockForm:
     return BlockForm(
-      resolver=cls.__rsotype__,
-      content=content.model_dump_json(),
-      storage=storage,
+      resolver=cls.__rsotype__, content=content.model_dump_json(), storage=storage
     )
 
   @classmethod
-  def create_graph(cls, content: CanonicalFeed) -> StarsGraphForm:
+  def create_graph(cls, content: Content) -> StarsGraphForm:
     return StarsGraphForm(block=cls.create_block(content))
+
+
+class FeedResolver(
+  _FeedDocument[CanonicalFeed], JSONResolver[CanonicalFeed], rso_type=FEED_RESOLVER_ID
+):
+  """Resolve canonical feed metadata."""
 
   async def get_text(
     self,
@@ -89,6 +93,7 @@ class FeedResolver(JSONResolver[CanonicalFeed], rso_type=FEED_RESOLVER_ID):
 
 
 class FeedItemResolver(
+  _FeedDocument[CanonicalFeedItem],
   Resolver[SolvedFeedItem, str],
   rso_type=FEED_ITEM_RESOLVER_ID,
 ):
@@ -130,18 +135,6 @@ class FeedItemResolver(
       enclosure_block_ids=tuple(enclosure_ids),
       full_text_block_id=full_text_block_id,
     )
-
-  @classmethod
-  def create_block(cls, content: CanonicalFeedItem, storage=None) -> BlockForm:
-    return BlockForm(
-      resolver=cls.__rsotype__,
-      content=content.model_dump_json(),
-      storage=storage,
-    )
-
-  @classmethod
-  def create_graph(cls, content: CanonicalFeedItem) -> StarsGraphForm:
-    return StarsGraphForm(block=cls.create_block(content))
 
   async def _full_text(
     self,
@@ -203,10 +196,16 @@ class FeedItemResolver(
 
 
 class EnclosureResolver(
+  _FeedDocument[CanonicalEnclosure],
   Resolver[SolvedEnclosure, str],
   rso_type=ENCLOSURE_RESOLVER_ID,
 ):
   """Resolve protocol metadata and an optional materialized semantic child."""
+
+  async def _metadata(self, refresh: bool) -> CanonicalEnclosure:
+    return CanonicalEnclosure.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
 
   async def _get_solved_content(
     self,
@@ -215,9 +214,7 @@ class EnclosureResolver(
     materialize_missing: bool = True,
   ) -> SolvedEnclosure:
     del materialize_missing
-    root = CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._metadata(refresh)
     relations = await self.get_relations(
       include_in=False,
       include_out=True,
@@ -235,18 +232,6 @@ class EnclosureResolver(
       content_block_id=content_ids[0] if content_ids else None,
     )
 
-  @classmethod
-  def create_block(cls, content: CanonicalEnclosure, storage=None) -> BlockForm:
-    return BlockForm(
-      resolver=cls.__rsotype__,
-      content=content.model_dump_json(),
-      storage=storage,
-    )
-
-  @classmethod
-  def create_graph(cls, content: CanonicalEnclosure) -> StarsGraphForm:
-    return StarsGraphForm(block=cls.create_block(content))
-
   async def get_text(
     self,
     *,
@@ -255,15 +240,11 @@ class EnclosureResolver(
     materialize_missing: bool = True,
   ) -> str | None:
     del context, materialize_missing
-    root = CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._metadata(refresh)
     return root.title
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    root = CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._metadata(refresh)
     return format_label("feed enclosure", root.title or root.url)
 
   async def materialize_content(self, *, target_storage_id: int) -> MaterializationResult:

@@ -180,11 +180,7 @@ class FullTextEnrichmentService:
       return FullTextResult(item_block_id, None, "unavailable")
     response = await fetch_http_bytes(
       item.alternate_url,
-      options=HTTPFetchOptions(
-        timeout_seconds=source_config.request_timeout_seconds,
-        max_response_bytes=source_config.max_article_bytes,
-        user_agent=source_config.user_agent,
-      ),
+      options=HTTPFetchOptions.for_source(source_config, source_config.max_article_bytes),
     )
     text = await asyncio.to_thread(_extract_main_text, response.body, item.alternate_url)
     if text is None:
@@ -279,11 +275,7 @@ class EnclosureMaterializationService:
 
     response = await fetch_http_bytes(
       enclosure.url,
-      options=HTTPFetchOptions(
-        timeout_seconds=source_config.request_timeout_seconds,
-        max_response_bytes=source_config.max_enclosure_bytes,
-        user_agent=source_config.user_agent,
-      ),
+      options=HTTPFetchOptions.for_source(source_config, source_config.max_enclosure_bytes),
     )
     resolver_id = select_enclosure_resolver(
       enclosure,

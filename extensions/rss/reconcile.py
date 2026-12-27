@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 import dataclasses
-from hashlib import sha256
 from typing import Literal
 
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
@@ -105,30 +104,20 @@ class FeedGraphReconciler:
       return None
 
     # Membership can change between item commits. Skip only validated non-matches.
-    if by_digest:
-      revisions = await uow.relations.incoming_source_digests(feed_block_id, FEED_RELATION)
-      pairs = [
-        (link, source)
-        for link, source, resolver, digest in revisions
-        if resolver != FEED_ITEM_RESOLVER_ID
-        or digest is None
-        or digest not in by_digest
-        or by_digest[digest].identity == identity
-      ]
-      ids = {source for _, source in pairs if source is not None}
-      blocks = {b.id: b for b in await uow.blocks.get_many(ids)}
-      candidates = tuple((link, blocks.get(source)) for link, source in pairs)
-    else:
-      candidates = await uow.relations.related_blocks(
-        feed_block_id, FEED_RELATION, outgoing=False
-      )
+    other = [key for key, item in by_digest.items() if item.identity != identity]
+    candidates = await uow.relations.related_blocks(
+      feed_block_id,
+      FEED_RELATION,
+      outgoing=False,
+      exclude_revisions=(FEED_ITEM_RESOLVER_ID, other),
+    )
     matches: list[tuple[BlockModel, ItemMetadata]] = []
     for link, block in candidates:
       if block is None or block.resolver != FEED_ITEM_RESOLVER_ID:
         raise FeedGraphIntegrityError(
           f"feed relation {link} does not originate at an exact item root"
         )
-      digest = sha256(block.content.encode()).hexdigest()
+      digest = uow.relations.content_revision(block.content)
       if digest not in by_digest:
         try:
           item = CanonicalFeedItem.model_validate_json(block.content)
@@ -222,7 +211,7 @@ class FeedGraphReconciler:
         alternate_url_changed = previous.alternate_url != canonical.alternate_url
 
       if by_digest is not None and action != "unchanged":
-        by_digest[sha256(content.encode()).hexdigest()] = ItemMetadata(
+        by_digest[uow.relations.content_revision(content)] = ItemMetadata(
           canonical.identity(), canonical.alternate_url
         )
       if enclosures or existing:

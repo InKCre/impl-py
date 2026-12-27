@@ -1,3 +1,5 @@
+from base64 import b64encode
+from hashlib import sha256
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -145,8 +147,8 @@ def _inline_json_text(resolvers: typing.Collection[str], field: str):
   )
 
 
-def _sha256_text(value):
-  return sa.func.encode(sa.func.sha256(sa.func.convert_to(value, "UTF8")), "hex")
+def _sha256_text(value, encoding: typing.Literal["hex", "base64"] = "hex"):
+  return sa.func.encode(sa.func.sha256(sa.func.convert_to(value, "UTF8")), encoding)
 
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
@@ -1086,14 +1088,20 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
     return await self._rows(statement)
 
+  @staticmethod
+  def content_revision(content: str) -> str:
+    """Opaque version of the stored text, for use with related_blocks."""
+    return b64encode(sha256(content.encode()).digest()).decode("ascii")
+
   async def related_blocks(
     self,
     block_id: BlockID,
     content: str,
     *,
     outgoing: bool = True,
+    exclude_revisions: tuple[ResolverType, typing.Collection[str]] | None = None,
   ) -> tuple[tuple[RelationID, BlockModel | None], ...]:
-    """Return one related block per edge, preserving duplicates and missing endpoints."""
+    """Preserve duplicates and missing endpoints, skipping known revisions by resolver."""
     endpoint, other = endpoints(outgoing=outgoing)
     statement = (
       sqlmodel.select(RelationModel.id, BlockModel)
@@ -1101,26 +1109,15 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       .outerjoin(BlockModel, BLOCK_ID == other)
       .where(endpoint == block_id, RELATION_CONTENT == content)
     )
-    return tuple((key, block) for key, block in await self._session.execute(statement))
-
-  async def incoming_source_digests(
-    self, target: BlockID, content: str
-  ) -> tuple[tuple[RelationID, BlockID | None, ResolverType | None, str | None], ...]:
-    """Return one source revision per edge, including repeated links."""
-    statement = (
-      sqlmodel.select(
-        RelationModel.id,
-        RelationModel.from_block_id,
-        BlockModel.resolver,
-        _sha256_text(sqlmodel.col(BlockModel.content)),
+    if exclude_revisions is not None and exclude_revisions[1]:
+      resolver, digests = exclude_revisions
+      known = sa.select(sa.func.unnest(sa.literal(list(digests), type_=ARRAY(sa.Text()))))
+      # A missing endpoint or a changed resolver still needs the caller's attention.
+      revision = _sha256_text(sqlmodel.col(BlockModel.content), "base64")
+      statement = statement.where(
+        ((BLOCK_RESOLVER == resolver) & revision.in_(known)).is_not(True)
       )
-      .outerjoin(BlockModel, BLOCK_ID == FROM_BLOCK)
-      .where(TO_BLOCK == target, RELATION_CONTENT == content)
-    )
-    return tuple(
-      (link, source, resolver, digest)
-      for link, source, resolver, digest in await self._session.execute(statement)
-    )
+    return tuple((key, block) for key, block in await self._session.execute(statement))
 
   async def matching_source_ids(
     self,

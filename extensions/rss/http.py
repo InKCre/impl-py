@@ -6,6 +6,8 @@ import aiohttp
 
 from utils.base import AIOHTTP_CONNECTOR_GETTER
 
+from .schema import FeedSourceConfig
+
 
 READ_CHUNK_BYTES = 64 * 1024
 
@@ -30,6 +32,10 @@ class HTTPFetchOptions:
   timeout_seconds: int
   max_response_bytes: int
   user_agent: str
+
+  @classmethod
+  def for_source(cls, source: FeedSourceConfig, max_bytes: int) -> HTTPFetchOptions:
+    return cls(source.request_timeout_seconds, max_bytes, source.user_agent)
 
 
 async def fetch_http_bytes(

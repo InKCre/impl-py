@@ -131,6 +131,15 @@ class FeedCollectionService:
       else FeedSourceState()
     )
     diagnostics: list[dict[str, object]] = []
+
+    def diagnose(
+      scope: Literal["item", "full_text", "enclosure"],
+      code: str,
+      index: int,
+      **details: object,
+    ) -> None:
+      diagnostics.append({"scope": scope, "code": code, "item_index": index, **details})
+
     job.state = {
       "family": self._expected_family,
       "feed_url": source_config.feed_url,
@@ -139,11 +148,7 @@ class FeedCollectionService:
 
     response = await fetch_http_bytes(
       source_config.feed_url,
-      options=HTTPFetchOptions(
-        timeout_seconds=source_config.request_timeout_seconds,
-        max_response_bytes=source_config.max_feed_bytes,
-        user_agent=source_config.user_agent,
-      ),
+      options=HTTPFetchOptions.for_source(source_config, source_config.max_feed_bytes),
       etag=request_state.etag,
       last_modified=request_state.last_modified,
     )
@@ -184,7 +189,7 @@ class FeedCollectionService:
     for index, parsed_item in enumerate(snapshot.items):
       if reason := self._skip_reason(parsed_item, source_config, admission_state):
         counts["skipped"] += 1
-        diagnostics.append({"scope": "item", "code": reason, "item_index": index})
+        diagnose("item", reason, index)
         continue
       try:
         result = await FeedGraphReconciler.reconcile_item(
@@ -194,14 +199,7 @@ class FeedCollectionService:
           by_digest=by_digest,
         )
       except Exception as error:
-        diagnostics.append(
-          {
-            "scope": "item",
-            "code": "primary_persistence_failed",
-            "item_index": index,
-            "message": str(error),
-          }
-        )
+        diagnose("item", "primary_persistence_failed", index, message=str(error))
         job.state.update(summary)
         raise
       counts[result.action] += 1
@@ -219,6 +217,7 @@ class FeedCollectionService:
       "enclosure_existing": 0,
       "failed": 0,
     }
+
     if effective.fetch_full_text:
       from .enrichment import FullTextEnrichmentService
 
@@ -231,14 +230,7 @@ class FeedCollectionService:
           enrichment_counts[f"full_text_{enriched.status}"] += 1
         except Exception as error:
           enrichment_counts["failed"] += 1
-          diagnostics.append(
-            {
-              "scope": "full_text",
-              "code": "enrichment_failed",
-              "item_index": index,
-              "message": str(error),
-            }
-          )
+          diagnose("full_text", "enrichment_failed", index, message=str(error))
 
     item_ids = [item.block_id for item in reconciled_items]
     if effective.download_enclosures:
@@ -253,14 +245,12 @@ class FeedCollectionService:
           enrichment_counts[f"enclosure_{materialized.status}"] += 1
         except Exception as error:
           enrichment_counts["failed"] += 1
-          diagnostics.append(
-            {
-              "scope": "enclosure",
-              "code": "materialization_failed",
-              "item_index": index,
-              "enclosure_block_id": enclosure_block_id,
-              "message": str(error),
-            }
+          diagnose(
+            "enclosure",
+            "materialization_failed",
+            index,
+            enclosure_block_id=enclosure_block_id,
+            message=str(error),
           )
 
     job.state.update(
