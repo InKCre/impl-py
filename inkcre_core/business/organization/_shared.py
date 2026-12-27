@@ -423,10 +423,11 @@ def require_endpoints(
 
 @asynccontextmanager
 async def relation_write(
-  left: BlockID, right: BlockID
+  left: BlockID, right: BlockID, scope: str
 ) -> typing.AsyncGenerator[GraphUnitOfWork, None]:
   require_distinct(left, right)
   async with graph_uow() as uow:
+    await uow.blocks.acquire_transaction_lock(f"organization.{scope}")
     require_endpoints(left, right, await uow.blocks.existing_ids((left, right)))
     yield uow
 
@@ -437,7 +438,8 @@ async def record_predecessor(
   content: typing.Literal["refines", "supersedes"],
   conflict: str,
 ) -> RelationWriteResult:
-  async with relation_write(source, predecessor) as uow:
+  # Even disjoint edges can close one cycle. Serialize reachability checks by kind.
+  async with relation_write(source, predecessor, content) as uow:
     if await uow.relations.has_directed_path(predecessor, source, content):
       raise ValueError(conflict)
     return await fetchsert_relation(source, predecessor, content, uow)

@@ -1,5 +1,6 @@
 """Real PostgreSQL journey across exact Organization graph effects."""
 
+import asyncio
 from collections.abc import Iterable
 
 import pytest
@@ -68,19 +69,27 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
   with pytest.raises(ValueError, match="opposite stance"):
     await stance(evidence, new, "challenges")
 
-  first_anchor = await anchor(detail, "the service", referent)
-  second_anchor = await anchor(detail, "the service", referent)
+  first_anchor, second_anchor = sorted(
+    await asyncio.gather(*(anchor(detail, "the service", referent) for _ in range(2))),
+    key=lambda row: not row.fragment_created,
+  )
   assert first_anchor.fragment_created and first_anchor.refers_to.created
   assert first_anchor.has_mention and first_anchor.has_mention.created
   assert second_anchor.fragment_block_id == first_anchor.fragment_block_id
   assert not second_anchor.fragment_created
   assert not second_anchor.refers_to.created
-  assert (await duplicate(copied, relayed)).created
-  assert not (await duplicate(relayed, copied)).created
+  copies = await asyncio.gather(duplicate(copied, relayed), duplicate(relayed, copied))
+  assert sorted(row.created for row in copies) == [False, True]
+  assert copies[0].relation_id == copies[1].relation_id
   assert (await duplicate(relayed, old)).created
 
-  synthesis = await synthesize("reusable synthesis", (new, detail, evidence))
-  replay = await synthesize("reusable synthesis", (evidence, detail, new))
+  synthesis, replay = sorted(
+    await asyncio.gather(
+      synthesize("reusable synthesis", (new, detail, evidence)),
+      synthesize("reusable synthesis", (evidence, detail, new)),
+    ),
+    key=lambda row: not row.synthesis_created,
+  )
   changed = await synthesize(
     "changed synthesis", (new, detail, evidence), synthesis.synthesis_block_id
   )
@@ -133,12 +142,21 @@ async def test_predecessor_checks_reachability_by_kind_on_cyclic_data(record, ki
     seed_relation(ids[2], ids[1], kind, db)
     seed_relation(ids[0], ids[1], kind, db)
     seed_relation(ids[-2], ids[-1], "other", db)
+    a, b = _texts(db, ("another source", "another target"))
+    seed_relation(a, b, kind, db)
   with pytest.raises(ValueError, match=f"existing {kind} path"):
     await record(ids[-2], ids[0])
   written = await record(ids[-1], ids[0])
   assert written.created
   replay = await record(ids[-1], ids[0])
   assert not replay.created and replay.relation_id == written.relation_id
+
+  # Joining the two chains from both ends at once may admit only one bridge.
+  bridges = await asyncio.gather(
+    record(ids[-2], a), record(b, ids[-1]), return_exceptions=True
+  )
+  assert sum(isinstance(edge, ValueError) for edge in bridges) == 1
+  assert any(not isinstance(edge, BaseException) and edge.created for edge in bridges)
 
 
 async def test_relation_guards_preserve_input_order():

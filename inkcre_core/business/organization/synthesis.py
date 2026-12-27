@@ -61,8 +61,10 @@ class SynthesisBehaviorResolver(
       source_block_ids=tuple(source_block_ids),
       previous_synthesis_block_id=previous_synthesis_block_id,
     )
+    sources = set(proposal.source_block_ids)
+    ordered = sorted(sources)
     async with graph_uow() as uow:
-      sources = set(proposal.source_block_ids)
+      await uow.blocks.acquire_transaction_lock(f"organization.synthesis:{ordered}")
       previous = proposal.previous_synthesis_block_id
       required = sources if previous is None else sources | {previous}
       found = await uow.blocks.existing_ids(required)
@@ -97,12 +99,12 @@ class SynthesisBehaviorResolver(
           RelationCreateForm(
             from_block_id=source, to_block_id=synthesis_id, content=SYNTHESIS_RELATION
           )
-          for source in sorted(sources)
+          for source in ordered
         )
         basis = [relation_result(row, True) for row in rows]
       else:
         basis = []
-        for source in sorted(sources):
+        for source in ordered:
           matches = origins[synthesis_id][source]
           if len(matches) == 1:
             basis.append(relation_result(matches[0], False))

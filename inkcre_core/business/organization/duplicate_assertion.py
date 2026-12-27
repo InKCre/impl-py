@@ -41,6 +41,7 @@ class DuplicateAssertionBehaviorResolver(
     left_block_id: BlockID,
     right_block_id: BlockID,
   ) -> RelationWriteResult:
-    async with relation_write(left_block_id, right_block_id) as uow:
-      source, target = sorted((left_block_id, right_block_id))
+    source, target = sorted((left_block_id, right_block_id))
+    scope = f"duplicate:{source}:{target}"
+    async with relation_write(left_block_id, right_block_id, scope) as uow:
       return await fetchsert_relation(source, target, DUPLICATES_ASSERTION_RELATION, uow)

@@ -61,6 +61,9 @@ class ExistingReferentAnchoringBehaviorResolver(
     source_id, target_id = proposal.source_block_id, proposal.referent_block_id
     require_distinct(source_id, target_id)
     async with graph_uow() as uow:
+      await uow.blocks.acquire_transaction_lock(
+        f"organization.mention:{source_id}:{target_id}"
+      )
       matches = await uow.blocks.content_match_flags(
         (source_id, target_id), "core.text.v1", proposal.selected_text
       )

@@ -51,7 +51,8 @@ class EvidenceStanceBehaviorResolver(
     assertion_block_id: BlockID,
     stance: typing.Literal["supports", "challenges"],
   ) -> RelationWriteResult:
-    async with relation_write(evidence_block_id, assertion_block_id) as uow:
+    scope = f"stance:{evidence_block_id}:{assertion_block_id}"
+    async with relation_write(evidence_block_id, assertion_block_id, scope) as uow:
       opposite = CHALLENGES_RELATION if stance == SUPPORTS_RELATION else SUPPORTS_RELATION
       if await uow.relations.exists(evidence_block_id, assertion_block_id, opposite):
         raise ValueError("The evidence/assertion pair already has the opposite stance")
