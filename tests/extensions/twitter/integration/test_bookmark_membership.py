@@ -79,10 +79,11 @@ def post(number, **fields):
   }
 
 
-def page(primary, posts, *, actor=40, **records):
+def page(primary, posts, *, actor=40, cursor=None, **records):
   return TwitterAPIResult(
     bookmark_user_id=native(actor) if actor is not None else None,
     primary_post_ids=tuple(native(number) for number in primary),
+    next_page=cursor,
     batch=TwitterBatch.model_validate({"posts": posts, **records}),
   )
 
@@ -411,12 +412,72 @@ async def test_failed_collection_rolls_back_actor_archive_evidence_and_cursor(
   assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
 
 
+def bookmark_page(ids, cursor):
+  return page(ids, [post(i) for i in ids], cursor=cursor)
+
+
+async def test_backfill_range_crosses_pages_and_stops_at_limit(provider):
+  source_id = await create()
+  marker = {"latest_tweet_id": native(42)}
+  await bookmark.Source(source_id).set_state(marker)
+  provider.get_bookmarks.side_effect = [
+    bookmark_page(range(1, 6), "a"),
+    bookmark_page(range(6, 11), "b"),
+    bookmark_page(range(11, 13), "c"),
+  ]
+  job = JobModel(type="core.source.backfill.v1")
+  await bookmark.Source(source_id).backfill(
+    job, bookmark.BackfillConfig(skip=7, limit=5, page_size=5)
+  )
+  assert provider.get_bookmarks.await_args_list == [
+    mock.call(page=None, max_results=5),
+    mock.call(page="a", max_results=5),
+    mock.call(page="b", max_results=2),
+  ]
+  assert job.state == {
+    "scanned": 12,
+    "saved": 5,
+    "pages": 3,
+    "exhausted": False,
+    "next_page": "c",
+  }
+  ids = roots()
+  assert set(ids) == {native(i) for i in range(8, 13)}
+  actor = roots(USER_RESOLVER)[native(40)]
+  assert set(evidence(actor)) == {(i, "bookmarks") for i in ids.values()}
+  assert source_row(source_id).state == marker
+
+
+@pytest.mark.parametrize(
+  "second,cursor,error",
+  [
+    ([3], "a", "repeated"),
+    ([2], "b", "ordering changed"),
+    ([], "b", "empty bookmark page"),
+  ],
+)
+async def test_backfill_stops_on_ambiguous_provider_continuation(
+  provider, second, cursor, error
+):
+  source_id = await create()
+  provider.get_bookmarks.side_effect = [
+    bookmark_page([1, 2], "a"),
+    bookmark_page(second, cursor),
+  ]
+  job = JobModel(type="core.source.backfill.v1")
+  with pytest.raises(ValueError, match=error):
+    await bookmark.Source(source_id).backfill(job, bookmark.BackfillConfig(limit=5))
+  assert set(roots()) == {native(1), native(2)}
+  assert job.state["saved"] == 2 and job.state["next_page"] == "a"
+
+
 async def test_backfill_page_commits_and_replay_after_failure_without_source_graph(
   provider,
 ):
   source_id = await create()
-  first = page([1], [post(1)])
-  first.next_page = "second"
+  marker = {"latest_tweet_id": native(42)}
+  await bookmark.Source(source_id).set_state(marker)
+  first = bookmark_page([1], "second")
   provider.get_bookmarks.side_effect = [first, page([2], [post(2)], actor=41)]
   original = RelationRepository.create_many
   calls = 0
@@ -436,7 +497,7 @@ async def test_backfill_page_commits_and_replay_after_failure_without_source_gra
       await bookmark.Source(source_id).backfill(job, bookmark.BackfillConfig(limit=2))
   stored = source_row(source_id)
   assert_no_source_provenance(source_id)
-  assert not stored.state
+  assert stored.state == marker
   actor = roots(USER_RESOLVER)[native(40)]
   assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
   assert native(2) not in roots() and native(41) not in roots(USER_RESOLVER)
@@ -446,7 +507,7 @@ async def test_backfill_page_commits_and_replay_after_failure_without_source_gra
   retry = JobModel(type="core.source.backfill.v1")
   await bookmark.Source(source_id).backfill(retry, bookmark.BackfillConfig(limit=2))
   assert_no_source_provenance(source_id)
-  assert not source_row(source_id).state
+  assert source_row(source_id).state == marker
   assert evidence(actor) == before
   second_actor = roots(USER_RESOLVER)[native(41)]
   assert set(evidence(second_actor)) == {(roots()[native(2)], "bookmarks")}
@@ -461,15 +522,22 @@ async def test_backfill_page_commits_and_replay_after_failure_without_source_gra
     ("collect", bookmark.CollectConfig(), [1]),
     ("backfill", bookmark.BackfillConfig(limit=1), []),
     ("backfill", bookmark.BackfillConfig(skip=1, limit=1), [1]),
+    ("backfill", bookmark.BackfillConfig(skip=200), [1, 2]),
   ],
 )
 async def test_noop_pages_do_not_resolve_actor(provider, command, config, primary):
   source_id = await create()
   marker = {"latest_tweet_id": native(1)}
   await bookmark.Source(source_id).set_state(marker)
-  provider.get_bookmarks.return_value = page(
-    primary, [post(number) for number in primary], actor=None
-  )
+  provider.get_bookmarks.side_effect = [
+    page(
+      primary,
+      [post(i) for i in primary],
+      actor=None,
+      cursor="" if command == "backfill" and not primary else None,
+    ),
+    AssertionError("exhausted pages must not be fetched again"),
+  ]
   job = JobModel(type=f"core.source.{command}.v1")
   await getattr(bookmark.Source(source_id), command)(job, config)
   provider.get_authenticated_user_id.assert_not_awaited()
@@ -477,8 +545,15 @@ async def test_noop_pages_do_not_resolve_actor(provider, command, config, primar
   assert_no_source_provenance(source_id)
   assert native(1) not in roots() and native(40) not in roots(USER_RESOLVER)
   if command == "backfill":
-    assert job.state["scanned"] == len(primary)
-    assert job.state["saved"] == 0 and job.state["exhausted"] is True
+    provider.get_bookmarks.assert_awaited_once()
+    assert job.state == {
+      "scanned": len(primary),
+      "saved": 0,
+      "pages": 1,
+      "exhausted": True,
+      "next_page": None,
+    }
+    assert not roots()
 
 
 @pytest.mark.parametrize("command", ["collect", "backfill"])
