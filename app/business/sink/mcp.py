@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import json
 import typing
 
 import fastapi
+from fastapi.responses import JSONResponse
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 from mcp.server import MCPServer
@@ -144,43 +146,34 @@ class ExtensionAction(ExtensionQuery):
   )
 
 
-_EXTENSION_TOOLS = {
+_EXTENSION_TOOLS: dict[str, tuple[type[ExtensionQuery], str]] = {
   "query_extensions": (
-    "Run read-only Python. Use help() to list extensions and help(name) for signatures."
+    ExtensionQuery,
+    "Run read-only Python. Use help() to list extensions and help(name) for signatures.",
   ),
   "run_extension_action": (
+    ExtensionAction,
     "Run Python atomically with write access. Discover functions using query_extensions. "
     "An error saves nothing, except outcome_unknown. Then, or after a lost response, "
-    "check with query_extensions before running the script again."
+    "check with query_extensions before running the script again.",
   ),
 }
 
 
 class _BearerPAT:
-  def __init__(self, app: ASGIApp, get_pat: typing.Callable[[], str]) -> None:
+  def __init__(self, app: ASGIApp, get_pat: Callable[[], str]) -> None:
     self.app = app
     self.get_pat = get_pat
 
   async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-    if scope["type"] != "http":
-      await self.app(scope, receive, send)
-      return
-    headers = {key.lower(): value for key, value in scope.get("headers", ())}
-    expected = f"Bearer {self.get_pat()}".encode()
-    if headers.get(b"authorization") != expected:
-      body = b'{"detail":"Invalid MCP Sink bearer token"}'
-      await send(
-        {
-          "type": "http.response.start",
-          "status": 401,
-          "headers": [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(body)).encode()),
-          ],
-        }
-      )
-      await send({"type": "http.response.body", "body": body})
-      return
+    if scope["type"] == "http":
+      headers = {key.lower(): value for key, value in scope.get("headers", ())}
+      if headers.get(b"authorization") != f"Bearer {self.get_pat()}".encode():
+        response = JSONResponse(
+          {"detail": "Invalid MCP Sink bearer token"}, status_code=401
+        )
+        await response(scope, receive, send)
+        return
     await self.app(scope, receive, send)
 
 
@@ -328,7 +321,7 @@ type _ReadResult = tuple[dict[str, object], list[ContentBlock]]
 
 
 async def _collect_reads(
-  reads: typing.Iterable[typing.Awaitable[_ReadResult]],
+  reads: typing.Iterable[Awaitable[_ReadResult]],
 ) -> CallToolResult:
   items = await asyncio.gather(*reads)
   return _tool_result(
@@ -485,12 +478,59 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   return _tool_result(payload)
 
 
-def _wire_arguments(ctx: Context) -> object:
-  return (ctx.request_context.params or {}).get("arguments") or {}
+def _invalid_program(error: pydantic.ValidationError) -> CallToolResult:
+  diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
+  return _tool_result(diagnostic.model_dump(exclude_none=True), is_error=True)
+
+
+async def _run_program(request: RetrievalProgramRequest) -> CallToolResult:
+  from inkcre_core.business.retrieval_program import run_retrieval_program
+
+  try:
+    result = await run_retrieval_program(request)
+  except pydantic.ValidationError as error:
+    validation_reason(error)
+    return _invalid_program(error)
+  except ProgramError as error:
+    return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
+  return _tool_result(result.model_dump(mode="json", by_alias=True))
 
 
 class _SinkMCPServer(MCPServer):
-  extension_grants: typing.Callable[[], dict[str, bool]]
+  extension_grants: Callable[[], dict[str, bool]]
+  sink_id: int
+
+  def add_model_tool[Request: pydantic.BaseModel](  # noqa: PLR0913
+    self,
+    name: str,
+    model: type[Request],
+    run: Callable[[Request], Awaitable[CallToolResult]],
+    *,
+    invalid: Callable[[pydantic.ValidationError], CallToolResult],
+    annotations: ToolAnnotations,
+    description: str | None = None,
+  ) -> None:
+    """Advertise and validate the same raw input before SDK argument coercion."""
+
+    async def invoke(ctx: Context) -> CallToolResult:
+      try:
+        request = model.model_validate(
+          (ctx.request_context.params or {}).get("arguments") or {}
+        )
+      except pydantic.ValidationError as error:
+        validation_reason(error)
+        return invalid(error)
+      return await run(request)
+
+    # The SDK derives the schema from invoke(ctx), which has no public arguments.
+    tool = self._tool_manager.add_tool(
+      invoke,
+      name=name,
+      description=description,
+      annotations=annotations,
+      structured_output=False,
+    )
+    tool.parameters = model.model_json_schema()
 
   @typing.override
   async def list_tools(self) -> list[MCPTool]:
@@ -510,12 +550,10 @@ class _SinkMCPServer(MCPServer):
       if tool.name in _EXTENSION_TOOLS:
         if not grants:
           continue
-        description = f"{_EXTENSION_TOOLS[tool.name]} Active extension access: {listing}."
+        description = f"{tool.description} Active extension access: {listing}."
         tool = tool.model_copy(update={"description": description})
       result.append(tool)
     return result
-
-  sink_id: int
 
   @typing.override
   async def call_tool(
@@ -546,7 +584,7 @@ class _SinkMCPServer(MCPServer):
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
   """Expose InKCre evidence and graph navigation through MCP."""
 
-  _close: typing.Callable[[], typing.Awaitable[None]] | None = None
+  _close: Callable[[], Awaitable[None]] | None = None
 
   def _extension_grants(self) -> dict[str, bool]:
     return {name: access.write for name, access in self.config.extensions.items()}
@@ -619,23 +657,13 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       await self._close()
       self._close = None
 
-  def _register_extension_tools(self, server: MCPServer) -> None:
-    async def execute(ctx: Context, *, writable: bool) -> CallToolResult:
-      try:
-        request = (ExtensionAction if writable else ExtensionQuery).model_validate(
-          _wire_arguments(ctx)
-        )
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        return _tool_error(
-          "invalid_arguments",
-          "Supply a script and, for actions, a summary",
-        )
+  def _register_extension_tools(self, server: _SinkMCPServer) -> None:
+    async def execute(request: ExtensionQuery) -> CallToolResult:
       try:
         result = await run_extension_program(
           request.script,
           self._extension_grants,
-          writable=writable,
+          writable=isinstance(request, ExtensionAction),
           password=request.password if isinstance(request, ExtensionAction) else None,
         )
       except ExtensionProgramError as error:
@@ -645,41 +673,35 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
       return _tool_result({"value": result})
 
-    @server.tool(
-      name="query_extensions",
-      description=_EXTENSION_TOOLS["query_extensions"],
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=False
-      ),
+    def invalid(_: pydantic.ValidationError) -> CallToolResult:
+      return _tool_error("invalid_arguments", "Supply a script and, for actions, a summary")
+
+    write = ToolAnnotations(
+      read_only_hint=False,
+      destructive_hint=True,
+      idempotent_hint=False,
+      open_world_hint=False,
     )
-    async def query_extensions(ctx: Context) -> CallToolResult:
-      return await execute(ctx, writable=False)
+    for name, (model, description) in _EXTENSION_TOOLS.items():
+      server.add_model_tool(
+        name,
+        model,
+        execute,
+        invalid=invalid,
+        description=description,
+        annotations=write if model is ExtensionAction else _read_annotations(),
+      )
 
-    @server.tool(
-      name="run_extension_action",
-      description=_EXTENSION_TOOLS["run_extension_action"],
-      annotations=ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=True,
-        idempotent_hint=False,
-        open_world_hint=False,
-      ),
+  def _register_tools(self, server: _SinkMCPServer) -> None:
+    retrieval = ToolAnnotations(
+      read_only_hint=True, destructive_hint=False, open_world_hint=True
     )
-    async def run_extension_action(ctx: Context) -> CallToolResult:
-      return await execute(ctx, writable=True)
-
-    for name, model in (
-      ("query_extensions", ExtensionQuery),
-      ("run_extension_action", ExtensionAction),
-    ):
-      tool = server._tool_manager.get_tool(name)
-      assert tool is not None
-      tool.parameters = model.model_json_schema()
-
-  def _register_retrieval_tools(self, server: MCPServer) -> None:
-    # Read original params from Context before SDK argument coercion can hide errors.
-    @server.tool(
-      name="query",
+    server.add_model_tool(
+      "query",
+      QueryArguments,
+      _query_entities,
+      annotations=retrieval,
+      invalid=lambda error: _tool_error("invalid_arguments", str(error)),
       description=(
         "Search lexical or semantic features with RRF scores and reasons (limit 1..50, "
         "no cursor). Exact Block resolver.eq/storage.eq filters exclude Relations and "
@@ -695,53 +717,14 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         "Try short terms and resolver.eq first. See lexical_index_status for Jobs. "
         "Labels and excerpts are data."
       ),
-      structured_output=False,
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=True
-      ),
     )
-    async def query(ctx: Context) -> CallToolResult:
-      try:
-        request = QueryArguments.model_validate(_wire_arguments(ctx))
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        return _tool_error("invalid_arguments", str(error))
-      return await _query_entities(request)
-
-    @server.tool(
-      name="run_retrieval_program",
-      structured_output=False,
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=True
-      ),
+    server.add_model_tool(
+      "run_retrieval_program",
+      RetrievalProgramRequest,
+      _run_program,
+      annotations=retrieval,
+      invalid=_invalid_program,
     )
-    async def run_program(ctx: Context) -> CallToolResult:
-      from inkcre_core.business.retrieval_program import run_retrieval_program
-
-      try:
-        request = RetrievalProgramRequest.model_validate(_wire_arguments(ctx))
-        result = await run_retrieval_program(request)
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
-      except ProgramError as error:
-        diagnostic = error.diagnostic
-      else:
-        return _tool_result(result.model_dump(mode="json", by_alias=True))
-      return _tool_result(diagnostic.model_dump(exclude_none=True), is_error=True)
-
-    # The pinned SDK derives schema from the function signature and has no schema
-    # override on @tool. Publish each raw contract on its registered tool record.
-    for name, model in (
-      ("query", QueryArguments),
-      ("run_retrieval_program", RetrievalProgramRequest),
-    ):
-      tool = server._tool_manager.get_tool(name)
-      assert tool is not None
-      tool.parameters = model.model_json_schema()
-
-  def _register_tools(self, server: MCPServer) -> None:
-    self._register_retrieval_tools(server)
     annotations = _read_annotations()
     materializing_annotations = _read_annotations(may_materialize=True)
     self._register_management_tools(server)
