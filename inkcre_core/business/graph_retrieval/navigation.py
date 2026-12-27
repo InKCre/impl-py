@@ -274,8 +274,9 @@ class GraphNavigationRetrievalManager:
     contents: typing.Collection[str],
     max_explored_blocks: int = DEFAULT_MAX_EXPLORED_BLOCKS,
     max_explored_relations: int = DEFAULT_MAX_EXPLORED_RELATIONS,
+    include_non_tree_edges: bool = False,
   ) -> ConnectedComponentsResult:
-    """Partition existing seeds by bounded undirected exact-content reachability."""
+    """Partition seeds by reachability. Lineage also needs cycles and parallel edges."""
     seeds = tuple(dict.fromkeys(seed_block_ids))
     relation_contents = tuple(dict.fromkeys(contents))
     if not relation_contents:
@@ -285,30 +286,37 @@ class GraphNavigationRetrievalManager:
     if len(seeds) > max_explored_blocks:
       raise ValueError("seed blocks exceed max_explored_blocks")
     async with graph_uow(repeatable_read=True) as uow:
-      pending = await uow.blocks.existing_ids(seeds)
-      missing = tuple(seed for seed in seeds if seed not in pending)
+      reserved = await uow.blocks.existing_ids(seeds)
+      missing = tuple(seed for seed in seeds if seed not in reserved)
+      order = {seed: i for i, seed in enumerate(seeds)}
+      pending = reserved.copy()
       traversal = ComponentTraversal(
-        explored_blocks=pending.copy(),
+        explored_blocks=reserved,
         max_explored_blocks=max_explored_blocks,
         remaining_relations=max_explored_relations,
       )
       proof_relations: list[RelationModel] = []
       components: list[ConnectedSeedComponent] = []
 
-      for seed in seeds:
-        if seed not in pending:
-          continue
-
-        members, tree = await traversal.walk(seed, uow, contents=relation_contents)
-        proof_relations.extend(tree)
-        pending.difference_update(members)
-        component_seeds = tuple(seed_id for seed_id in seeds if seed_id in members)
-        components.append(
-          ConnectedSeedComponent(
-            seed_block_ids=component_seeds,
-            member_block_ids=tuple(sorted(members)),
+      for roots in batched((s for s in seeds if s in pending), FRONTIER_QUERY_SIZE):
+        await traversal.prefetch(roots, uow, relation_contents)
+        for seed in roots:
+          if seed not in pending:
+            continue
+          members, tree = await traversal.walk(
+            seed,
+            uow,
+            contents=relation_contents,
+            include_non_tree_edges=include_non_tree_edges,
           )
-        )
+          proof_relations.extend(tree)
+          components.append(
+            ConnectedSeedComponent(
+              seed_block_ids=tuple(sorted(members & pending, key=order.__getitem__)),
+              member_block_ids=tuple(sorted(members)),
+            )
+          )
+          pending.difference_update(members)
 
       proof_blocks = await uow.blocks.get_many(traversal.explored_blocks)
       return ConnectedComponentsResult(

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from graphlib import CycleError, TopologicalSorter
 
-from inkcre_core.business.graph_retrieval.traversal import ComponentTraversal
-from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
+from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
+from inkcre_core.schemas.graph_navigation_retrieval import (
+  DEFAULT_MAX_EXPLORED_BLOCKS,
+  DEFAULT_MAX_EXPLORED_RELATIONS,
+)
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization_behavior import (
   RelationWriteResult,
@@ -66,30 +68,25 @@ class SupersessionBehaviorResolver(
     self,
     focal_block_id: BlockID,
     *,
-    max_explored_blocks: int = 1000,
-    max_explored_relations: int = 10000,
+    max_explored_blocks: int = DEFAULT_MAX_EXPLORED_BLOCKS,
+    max_explored_relations: int = DEFAULT_MAX_EXPLORED_RELATIONS,
   ) -> SupersessionLineage:
     """Read supersedes history; incomplete or cyclic graphs have no current frontier."""
-    if max_explored_blocks < 1 or max_explored_relations < 1:
-      raise ValueError("exploration bounds must be positive")
-    async with graph_uow(repeatable_read=True) as uow:
-      if not await uow.blocks.existing_ids((focal_block_id,)):
-        raise ValueError("Focal Block does not exist")
-      traversal = ComponentTraversal(
-        explored_blocks={focal_block_id},
-        max_explored_blocks=max_explored_blocks,
-        remaining_relations=max_explored_relations,
-      )
-      visited, relations = await traversal.walk(
-        focal_block_id, uow, contents=(SUPERSEDES_RELATION,), include_non_tree_edges=True
-      )
-      blocks = await uow.blocks.get_many(visited)
+    result = await GraphNavigationRetrievalManager.get_connected_components(
+      (focal_block_id,),
+      contents=(SUPERSEDES_RELATION,),
+      max_explored_blocks=max_explored_blocks,
+      max_explored_relations=max_explored_relations,
+      include_non_tree_edges=True,
+    )
+    if result.missing_seed_block_ids:
+      raise ValueError("Focal Block does not exist")
 
     # A successor points to the version it supersedes. Only nodes with no
     # incoming edge can be current, including an isolated focal block.
     lineage: TopologicalSorter[BlockID] = TopologicalSorter()
     lineage.add(focal_block_id)
-    for edge in relations:
+    for edge in result.proof_graph.relations:
       lineage.add(edge.to_block_id, edge.from_block_id)
     cycle_detected = False
     try:
@@ -97,11 +94,11 @@ class SupersessionBehaviorResolver(
     except CycleError:
       cycle_detected = True
     return SupersessionLineage(
-      graph=GraphModel(blocks=blocks, relations=relations),
+      graph=result.proof_graph,
       current_block_ids=(
-        () if traversal.truncated or cycle_detected else tuple(sorted(lineage.get_ready()))
+        () if result.truncated or cycle_detected else tuple(sorted(lineage.get_ready()))
       ),
-      truncated=traversal.truncated,
+      truncated=result.truncated,
       cycle_detected=cycle_detected,
     )
 

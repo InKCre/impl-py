@@ -177,10 +177,14 @@ async def test_component_budget_preserves_breadth_first_order_and_reserves_seeds
 
     components = GraphNavigationRetrievalManager.get_connected_components
     seeds = (root, isolated, -1, right)
-    result = await components(seeds, contents=("supersedes",), max_explored_relations=3)
+    # Left is last in the request but first to expand after root. Its edge
+    # to child wins the final incidence, even when the seed scan ends at right.
+    result = await components(
+      (*seeds, left), contents=("supersedes",), max_explored_relations=3
+    )
     assert result.truncated and result.missing_seed_block_ids == (-1,)
     main, singleton = result.components
-    assert main.seed_block_ids == (root, right)
+    assert main.seed_block_ids == (root, right, left)
     assert set(main.member_block_ids) == {root, left, right, child}
     assert singleton.member_block_ids == (isolated,)
     assert [r.id for r in result.proof_graph.relations] == [first.id, second.id, third.id]
