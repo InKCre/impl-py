@@ -1,14 +1,15 @@
 """Validate the complete export before any bill rows are written."""
 
 import csv
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import hashlib
 from io import StringIO
 import re
 from struct import error as StructError, unpack_from
+from typing import Literal
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook  # pyrefly: ignore[untyped-import]
@@ -19,11 +20,15 @@ from xlrd.biffh import XLRDError  # pyrefly: ignore[untyped-import]
 
 from inkcre_core.business.info_base.files import FileError, workbook_zip
 
-from .graph import encoded
+from .graph import fingerprint
 
 CHINA = timezone(timedelta(hours=8))
 ZERO = Decimal("0.00")
 MAX_ROWS = 5000
+MAX_PREFACE = 128
+MAX_HEIGHT = MAX_ROWS + MAX_PREFACE
+Platform = Literal["wechat", "alipay", "meituan"]
+BillSource = Literal[Platform, "ccb"]
 WECHAT = (
   "交易时间|交易类型|交易对方|商品|收/支|金额(元)|支付方式|当前状态|交易单号|商户单号|备注"
 )
@@ -72,9 +77,9 @@ class BillError(ValueError):
   pass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BillRow:
-  source: str
+  source: BillSource
   number: str
   at: str
   kind: str
@@ -108,7 +113,7 @@ class BillRow:
 
 @dataclass(frozen=True)
 class Statement:
-  source: str
+  source: BillSource
   rows: list[BillRow]
   bank_account: str = ""
   start: str = ""
@@ -141,7 +146,7 @@ def _time(value: str, *, bank: bool = False) -> str:
   return parsed.replace(tzinfo=CHINA).isoformat()
 
 
-def _known(field: str, value: str, allowed) -> None:
+def _known(field: str, value: str, allowed: Container[str]) -> None:
   if value not in allowed:
     raise BillError(f"未知{field}：{value!r}")
 
@@ -167,20 +172,16 @@ def _expect(field: str, declared: int | Decimal, calculated: int | Decimal) -> N
     raise BillError(f"{field}不符：账单写明 {declared}，根据明细得到 {calculated}")
 
 
-def _total_rows(header: str, count: int) -> None:
-  (declared,) = _match(r"共\s*[:：]?\s*([0-9]+)\s*笔记录", header)
-  _expect("总笔数", int(declared), count)
-
-
 def _summary(
-  header: str, label: str, count: int, *amounts: Decimal, optional: bool = False
+  header: str, label: str, rows: list[BillRow], *amounts: Decimal, optional: bool = False
 ) -> None:
-  if optional and label not in header and count == 0:
+  if optional and label not in header and not rows:
     return
   declared_count, declared_amount = _match(
     rf"{label}\s*[:：]\s*([0-9]+)\s*笔\s*([¥￥0-9,.+-]+)\s*元", header
   )
-  _expect(f"{label}笔数", int(declared_count), count)
+  _expect(f"{label}笔数", int(declared_count), len(rows))
+  amounts = amounts or (sum((r.value for r in rows), ZERO),)
   reported = _money(declared_amount)
   if reported not in amounts:
     expected = " 或 ".join(map(str, amounts))
@@ -191,26 +192,27 @@ def _table(
   rows: Iterable[Iterable[object]], header: str
 ) -> tuple[str, list[tuple[int, list[str]]]]:
   names = header.split("|")
+  trailing_empty = not names[-1]
   preface = []
   data = []
   found = False
   for number, raw in enumerate(rows, 1):
-    if number > MAX_ROWS + 128:
+    if number > MAX_HEIGHT:
       raise BillError("账单表格超出支持的行数")
     row = [_text(cell) for cell in raw]
     if not any(row):
       continue
+    if trailing_empty and len(row) == len(names) - 1:
+      row.append("")
     if not found:
-      if row == names or (not names[-1] and row == names[:-1]):
+      if row == names:
         found = True
+      elif len(preface) == MAX_PREFACE:
+        break
       else:
         preface.append(" ".join(filter(None, row)))
-        if len(preface) > 128:
-          break
       continue
-    if not names[-1] and len(row) == len(names) - 1:
-      row.append("")
-    if len(row) != len(names) or (not names[-1] and row[-1]):
+    if len(row) != len(names) or (trailing_empty and row[-1]):
       raise BillError(f"第 {number} 行列数或空白列不符")
     data.append((number, row))
     if len(data) > MAX_ROWS:
@@ -328,67 +330,56 @@ def _meituan(row: list[str]) -> BillRow:
   )
 
 
-def _platform(source: str, preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
+def _platform(
+  source: Platform, preface: str, rows: list[tuple[int, list[str]]]
+) -> Statement:
   parse = {"wechat": _wechat, "alipay": _alipay, "meituan": _meituan}[source]
-  parsed = []
-  seen = set()
-  groups: dict[str, list[BillRow]] = {"收入": [], "支出": [], "/": [], "不计收支": []}
+  rows_by_number: dict[str, BillRow] = {}
   for line, fields in rows:
     try:
       row = parse(fields)
-      if not row.number or row.number == "/" or row.number in seen:
+      if row.number in ("", "/") or row.number in rows_by_number:
         raise BillError("缺少交易编号或编号重复")
       if row.value < 0:
         raise BillError("平台金额不能为负数")
-      seen.add(row.number)
-      parsed.append(row)
-      groups[row.direction].append(row)
+      rows_by_number[row.number] = row
     except ValueError as error:
       raise BillError(f"第 {line} 行：{error}") from None
-  _total_rows(preface, len(parsed))
-  spent = sum((row.value for row in groups["支出"]), ZERO)
+  (declared,) = _match(r"共\s*[:：]?\s*([0-9]+)\s*笔记录", preface)
+  _expect("总笔数", int(declared), len(rows_by_number))
+  parsed = list(rows_by_number.values())
+  expenses = [r for r in parsed if r.direction == "支出"]
+  neutral = [r for r in parsed if r.direction in ("/", "不计收支")]
+  income = [r for r in parsed if r.direction == "收入"]
+
+  # Alipay counts closed orders but excludes their value. A refund only
+  # reduces spending when its original charge was included in this export.
+  spent = sum((r.value for r in expenses if r.status != "交易关闭"), ZERO)
   if source == "alipay":
-    originals = {row.number: row for row in groups["支出"]}
-    spent -= sum(
-      (row.value for row in originals.values() if row.status == "交易关闭"), ZERO
-    )
-    for row in groups["不计收支"]:
+    for row in neutral:
       if row.status in {"退款成功", "赔付成功"}:
-        original = originals.get(re.split(r"[_*]", row.number, maxsplit=1)[0])
-        if original and original.status != "交易关闭":
+        charge = rows_by_number.get(re.split(r"[_*]", row.number, maxsplit=1)[0])
+        if charge and charge.direction == "支出" and charge.status != "交易关闭":
           spent -= row.value
-  expenses = (spent,)
+  totals = [spent]
   if source == "meituan":
-    without_repayment = spent - sum(
-      (row.value for row in groups["支出"] if row.kind == "还款"), ZERO
-    )
-    if without_repayment != spent:
-      expenses += (without_repayment,)
-  _summary(preface, "支出", len(groups["支出"]), *expenses)
-  neutral = "/" if source == "wechat" else "不计收支"
-  for label, key in (
-    ("收入", "收入"),
-    ("中性交易" if neutral == "/" else neutral, neutral),
-  ):
-    group = groups[key]
-    _summary(
-      preface,
-      label,
-      len(group),
-      sum((row.value for row in group), ZERO),
-      optional=source == "meituan" and key == neutral,
-    )
+    repayments = sum((r.value for r in expenses if r.kind == "还款"), ZERO)
+    if repayments:
+      totals.append(spent - repayments)
+  _summary(preface, "支出", expenses, *totals)
+  _summary(preface, "收入", income)
+  label = "中性交易" if source == "wechat" else "不计收支"
+  _summary(preface, label, neutral, optional=source == "meituan")
 
   def timestamp(label: str) -> str:
     match = re.search(label + r"[:：]\s*\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", preface)
     return _time(match[1]) if match else ""
 
-  days = [row.day for row in parsed]
   return Statement(
     source,
     parsed,
-    start=timestamp("起始时间")[:10] or min(days, default=""),
-    end=timestamp("终止时间")[:10] or max(days, default=""),
+    start=timestamp("起始时间")[:10] or min((row.day for row in parsed), default=""),
+    end=timestamp("终止时间")[:10] or max((row.day for row in parsed), default=""),
     exported_at=timestamp("导出时间"),
   )
 
@@ -420,19 +411,17 @@ def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
       if previous_balance is not None:
         _expect("余额链", after, previous_balance + value)
       previous_balance, previous_date = after, at[:10]
-      number = hashlib.sha256(
-        encoded(
-          {
-            "account": account,
-            "date": at,
-            "amount": str(value),
-            "balance": str(after),
-            "kind": kind,
-            "note": note,
-            "counterparty": counterparty,
-          }
-        ).encode()
-      ).hexdigest()
+      number = fingerprint(
+        {
+          "account": account,
+          "date": at,
+          "amount": str(value),
+          "balance": str(after),
+          "kind": kind,
+          "note": note,
+          "counterparty": counterparty,
+        }
+      )
       peer, _, party = counterparty.partition("/")
       parsed.append(
         BillRow(
@@ -453,16 +442,9 @@ def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
       )
     except ValueError as error:
       raise BillError(f"第 {line} 行：{error}") from None
-  _expect(
-    "支出金额",
-    _money(expenses),
-    sum((r.value for r in parsed if r.direction == "支出"), ZERO),
-  )
-  _expect(
-    "收入金额",
-    _money(income),
-    sum((r.value for r in parsed if r.direction == "收入"), ZERO),
-  )
+  for label, total in (("支出", expenses), ("收入", income)):
+    actual = sum((r.value for r in parsed if r.direction == label), ZERO)
+    _expect(f"{label}金额", _money(total), actual)
   if len({r.key for r in parsed}) != len(parsed):
     raise BillError("建行文件内出现无法区分的流水")
   return Statement("ccb", parsed, account, start, end)
@@ -475,7 +457,8 @@ def _csv(raw: bytes) -> Statement:
     except UnicodeDecodeError:
       continue
     first = {
-      line.lstrip().partition(",")[0].strip('"') for line in text.split("\n", 129)[:129]
+      line.lstrip().partition(",")[0].strip('"')
+      for line in text.split("\n", MAX_PREFACE + 1)[: MAX_PREFACE + 1]
     }
     for source, header in (("alipay", ALIPAY), ("meituan", MEITUAN)):
       if header.partition("|")[0] in first:
@@ -485,25 +468,24 @@ def _csv(raw: bytes) -> Statement:
   raise BillError("无法识别账单，支持微信 XLSX、支付宝或美团 CSV、建行全部明细 XLS")
 
 
-def _read_wechat(package) -> Statement:
-  workbook = load_workbook(package, read_only=True, data_only=True, keep_links=False)
-  try:
+def _read_wechat(raw: bytes) -> Statement:
+  with (
+    workbook_zip(raw) as package,
+    closing(
+      load_workbook(package, read_only=True, data_only=True, keep_links=False)
+    ) as workbook,
+  ):
     if len(workbook.worksheets) != 1:
       raise BillError("微信账单应只有一个工作表")
     sheet = workbook.worksheets[0]
     sheet.reset_dimensions()
-    return _platform(
-      "wechat", *_table(sheet.iter_rows(max_col=11, values_only=True), WECHAT)
-    )
-  finally:
-    workbook.close()
+    rows = sheet.iter_rows(max_col=len(WECHAT.split("|")), values_only=True)
+    return _platform("wechat", *_table(rows, WECHAT))
 
 
 def _read_ccb(raw: bytes) -> Statement:
-  book = xlrd.open_workbook(
-    file_contents=raw, logfile=StringIO(), on_demand=True, ragged_rows=True
-  )
-  try:
+  width = len(CCB.split("|"))
+  with xlrd.open_workbook(file_contents=raw, logfile=StringIO(), on_demand=True) as book:
     if book.nsheets != 1:
       raise BillError("建行账单应只有一个工作表")
     # xlrd 2.x reads worksheet records through this per-book method.
@@ -518,30 +500,22 @@ def _read_ccb(raw: bytes) -> Statement:
         row, first = unpack_from("<HH", data)
         last = unpack_from("<H", data, size - 2)[0] if opcode == biffh.XL_MULRK else first
         cells += max(1, last - first + 1)
-        if row >= MAX_ROWS + 128 or not first <= last < 9 or cells > (MAX_ROWS + 128) * 9:
+        if row >= MAX_HEIGHT or not first <= last < width or cells > MAX_HEIGHT * width:
           raise BillError("建行账单超过支持的工作表行列范围")
       return opcode, size, data
 
     book.get_record_parts = bounded_record
     sheet = book.sheet_by_index(0)
-    if sheet.nrows > MAX_ROWS + 128 or sheet.ncols > 9:
+    if sheet.nrows > MAX_HEIGHT or sheet.ncols > width:
       raise BillError("建行账单超过支持的工作表行列范围")
 
-    def padded_rows():
-      for index in range(sheet.nrows):
-        values = sheet.row_values(index)
-        yield [*values, *([None] * (9 - len(values)))]
-
-    return _ccb(*_table(padded_rows(), CCB))
-  finally:
-    book.release_resources()
+    return _ccb(*_table(map(sheet.row_values, range(sheet.nrows)), CCB))
 
 
 def parse_statement(raw: bytes) -> Statement:
   try:
     if raw.startswith(b"PK\x03\x04"):
-      with workbook_zip(raw) as package:
-        return _read_wechat(package)
+      return _read_wechat(raw)
 
     if raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
       return _read_ccb(raw)

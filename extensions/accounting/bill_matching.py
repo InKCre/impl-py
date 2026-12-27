@@ -13,7 +13,7 @@ BANK_ACCOUNT_TRANSFERS = {"转账支取", "转账存入", "跨行转出"}
 BANK_TRANSFERS = BANK_ACCOUNT_TRANSFERS | {"基金赎回", "支付机构提现", "还款", "充值"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Item:
   id: int
   row: BillRow
@@ -25,7 +25,7 @@ class Item:
     return self.row.at, self.row.key
 
 
-@dataclass
+@dataclass(slots=True)
 class Group:
   primary: list[Item]
   bank: list[Item] = field(default_factory=list)

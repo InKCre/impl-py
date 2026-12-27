@@ -17,7 +17,7 @@ from inkcre_core.business.info_base.files import FileError, read_file, resolve_f
 from inkcre_core.schemas.info_base.block import BlockModel
 
 from . import catalog, journal
-from .bill_formats import BillError, BillRow, CARD, ZERO, parse_statement
+from .bill_formats import BillError, BillRow, BillSource, CARD, ZERO, parse_statement
 from .bill_matching import (
   Group,
   Item,
@@ -84,7 +84,7 @@ class PaymentMethods(BillBook, PaymentMethodsBody):
 
 
 class Condition(Input):
-  source: Literal["wechat", "alipay", "meituan", "ccb"] | None = None
+  source: BillSource | None = None
   kind: Name | None = None
   party_contains: Name | None = None
   title_contains: Name | None = None
