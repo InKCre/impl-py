@@ -27,17 +27,12 @@ class LexicalMaintenanceOptions(pydantic.BaseModel, extra="forbid", frozen=True)
   max_records: int = pydantic.Field(default=100, ge=1)
   scan_page_size: int = pydantic.Field(default=100, ge=1)
   diagnostic_limit: int = pydantic.Field(default=20, ge=0)
-  after_block: int = pydantic.Field(default=0, ge=0, le=2147483647)
-  rebuild_cutoff: pydantic.AwareDatetime | None = None
-
-  @pydantic.model_serializer(mode="wrap")
-  def serialize_options(self, handler: pydantic.SerializerFunctionWrapHandler):
-    data = handler(self)
-    if self.after_block == 0:
-      data.pop("after_block", None)
-    if self.rebuild_cutoff is None:
-      data.pop("rebuild_cutoff", None)
-    return data
+  after_block: int = pydantic.Field(
+    default=0, ge=0, le=2147483647, exclude_if=lambda value: value == 0
+  )
+  rebuild_cutoff: pydantic.AwareDatetime | None = pydantic.Field(
+    default=None, exclude_if=lambda value: value is None
+  )
 
 
 class LexicalMaintenanceJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
@@ -145,6 +140,17 @@ class JobDefinition[P: pydantic.BaseModel]:
   default_timeout_seconds: int
 
 
+def _automatic(
+  behavior: str, description: str
+) -> JobDefinition[AutomaticOrganizationJobParameters]:
+  return JobDefinition(
+    f"core.organization.{behavior}.automatic.v1",
+    description,
+    AutomaticOrganizationJobParameters,
+    1800,
+  )
+
+
 SOURCE_COLLECT = JobDefinition(
   "core.source.collect.v1",
   "Run one ordinary collection command for a configured Source.",
@@ -199,47 +205,28 @@ EXPLICIT_RUMINATION = JobDefinition(
   RuminationRequest,
   1800,
 )
-RUMINATION = JobDefinition(
-  "core.organization.rumination.automatic.v1",
-  "Automatically reconsider bounded information seeds through rumination.",
-  AutomaticOrganizationJobParameters,
-  1800,
+RUMINATION = _automatic(
+  "rumination", "Automatically reconsider bounded information seeds through rumination."
 )
-SUPERSESSION = JobDefinition(
-  "core.organization.supersession.automatic.v1",
-  "Automatically judge bounded scoped-supersession candidates.",
-  AutomaticOrganizationJobParameters,
-  1800,
+SUPERSESSION = _automatic(
+  "supersession", "Automatically judge bounded scoped-supersession candidates."
 )
-REFINEMENT = JobDefinition(
-  "core.organization.refinement.automatic.v1",
-  "Automatically judge bounded non-dominating refinement candidates.",
-  AutomaticOrganizationJobParameters,
-  1800,
+REFINEMENT = _automatic(
+  "refinement", "Automatically judge bounded non-dominating refinement candidates."
 )
-EVIDENCE_STANCE = JobDefinition(
-  "core.organization.evidence-stance.automatic.v1",
-  "Automatically judge bounded attributable evidence stances.",
-  AutomaticOrganizationJobParameters,
-  1800,
+EVIDENCE_STANCE = _automatic(
+  "evidence-stance", "Automatically judge bounded attributable evidence stances."
 )
-SYNTHESIS = JobDefinition(
-  "core.organization.synthesis.automatic.v1",
-  "Automatically create bounded provenance-preserving syntheses.",
-  AutomaticOrganizationJobParameters,
-  1800,
+SYNTHESIS = _automatic(
+  "synthesis", "Automatically create bounded provenance-preserving syntheses."
 )
-REFERENT_ANCHORING = JobDefinition(
-  "core.organization.existing-referent-anchoring.automatic.v1",
+REFERENT_ANCHORING = _automatic(
+  "existing-referent-anchoring",
   "Automatically anchor bounded mentions to existing referents.",
-  AutomaticOrganizationJobParameters,
-  1800,
 )
-DUPLICATE_ASSERTION = JobDefinition(
-  "core.organization.duplicate-assertion.automatic.v1",
+DUPLICATE_ASSERTION = _automatic(
+  "duplicate-assertion",
   "Automatically judge bounded provenance-aware duplicate assertions.",
-  AutomaticOrganizationJobParameters,
-  1800,
 )
 REFERENCE_EXPANSION = JobDefinition(
   "core.organization.expand-references.v1",

@@ -5,6 +5,7 @@ behavior must be exercised through the production async services, not these help
 """
 
 from contextlib import contextmanager
+from itertools import batched
 from collections.abc import Iterable, Generator
 
 import sqlalchemy
@@ -15,6 +16,9 @@ from app.settings import settings
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.info_base.storage import StorageBlobModel
+from inkcre_core.schemas.job import JobModel
+from inkcre_core.schemas.source import SourceModel
 
 
 TEST_ENGINE = sqlmodel.create_engine(settings.database_url, poolclass=NullPool)
@@ -96,6 +100,28 @@ def read_relations(
     statement = statement.where(RelationModel.content == content)
   with _fixture_transaction(db_session) as db:
     return tuple(db.exec(statement).all())
+
+
+def required_id(value: int | None) -> int:
+  assert value is not None
+  return value
+
+
+@contextmanager
+def isolated_corpus(*models: type[JobModel | SourceModel | BlockModel | StorageBlobModel]):
+  """A single writer owns this test database. Never follow links to earlier rows."""
+  with TestSession() as db:
+    initial = {model: set(db.exec(sqlmodel.select(model.id))) for model in models}
+  try:
+    yield initial
+  finally:
+    with TestSession() as db, db.begin():
+      for model, existing in initial.items():
+        created = set(db.exec(sqlmodel.select(model.id))) - existing
+        for ids in batched(created, 10_000):
+          db.connection().execute(
+            sqlmodel.delete(model).where(sqlmodel.col(model.id).in_(ids))
+          )
 
 
 @contextmanager

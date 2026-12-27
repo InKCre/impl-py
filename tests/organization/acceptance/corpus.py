@@ -8,41 +8,29 @@ import pydantic
 CORPUS_DIRECTORY = Path(__file__).parent / "corpus"
 
 
-class Artifact(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class Artifact(pydantic.BaseModel, extra="forbid", frozen=True):
   alias: str
   path: str
 
 
-class InitialRelation(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class InitialRelation(pydantic.BaseModel, extra="forbid", frozen=True):
   from_: str = pydantic.Field(alias="from")
   content: str
   to: str
 
 
-class InformationWorld(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class InformationWorld(pydantic.BaseModel, extra="forbid", frozen=True):
   id: str
   artifacts: tuple[Artifact, ...]
   relations: tuple[InitialRelation, ...] = ()
 
 
-class UpstreamChange(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  alias: str
-  path: str
+class UpstreamChange(Artifact):
   predecessor: str
   relation: str
 
 
-class CorpusManifest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CorpusManifest(pydantic.BaseModel, extra="forbid", frozen=True):
   worlds: tuple[InformationWorld, ...]
   upstream_change: UpstreamChange
 

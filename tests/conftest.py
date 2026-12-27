@@ -83,9 +83,16 @@ def seed_record(request: pytest.FixtureRequest, application_core_scope):
   from sqlmodel import SQLModel
   from tests.database import TestSession
 
-  # application_core_scope checks both disposable database URLs for marked tests.
-  if request.node.get_closest_marker("database") is None:
-    pytest.fail("database fixtures require the database marker")
+  # Database tests require both URLs via application_core_scope. The opt-in
+  # provider suites use only the explicitly selected disposable runtime database.
+  if not (
+    request.node.get_closest_marker("database")
+    or (
+      request.node.get_closest_marker("acceptance")
+      and os.getenv("INKCRE_TEST_DATABASE_URL")
+    )
+  ):
+    pytest.fail("database fixtures require an explicitly selected test database")
   created: list[SQLModel] = []
 
   def insert[T: SQLModel](record: T) -> T:
@@ -122,11 +129,12 @@ def create_model(seed_record):
     *capabilities: AIModelCapability,
     dialect: str = "core.openai-compatible.v1",
     native_model_id: str = "offline-model",
+    provider_name: str = "Test provider",
     config: dict[str, object] | None = None,
   ) -> AIModelModel:
     provider = seed_record(
       AIProviderModel(
-        name="Test provider",
+        name=provider_name,
         dialect=dialect,
         config={"api_key": "unused", "base_url": "http://127.0.0.1:1/v1"}
         if config is None

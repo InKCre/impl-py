@@ -35,7 +35,14 @@ from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
-from tests.database import TestSession, isolated_config, read_block, read_relations
+from tests.database import (
+  TestSession,
+  isolated_config,
+  isolated_corpus,
+  required_id,
+  read_block,
+  read_relations,
+)
 from inkcre_core.schemas import AgentDefinitionModel
 from tests.extensions.runtime_support import publish_extension
 from inkcre_core.schemas.ai import (
@@ -181,12 +188,6 @@ class CorpusHTTPDouble(TestServer):
     )
 
 
-def _required_id(value: int | None) -> int:
-  if value is None:
-    raise AssertionError("persisted acceptance entity has no ID")
-  return value
-
-
 def _resource_id(name: str) -> int:
   return int(name.rpartition("/")[2])
 
@@ -265,7 +266,7 @@ def _create_source(source_type: str, config: FeedSourceConfig) -> int:
     )
     db.add(source)
     db.commit()
-    return _required_id(source.id)
+    return required_id(source.id)
 
 
 async def _collect_source(source_id: int) -> None:
@@ -273,7 +274,7 @@ async def _collect_source(source_id: int) -> None:
     SOURCE_COLLECT_JOB_TYPE,
     {"source": source_id, "config": {}},
   )
-  job_id = _required_id(job.id)
+  job_id = required_id(job.id)
   assert await JobManager.run(job_id)
   with TestSession() as db:
     closed = db.get(JobModel, job_id)
@@ -290,7 +291,7 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
       ).all()
       if CanonicalFeed.model_validate_json(block.content).source_instance_id == source_id
     )
-    feed_id = _required_id(feed.id)
+    feed_id = required_id(feed.id)
     items = db.exec(
       sqlmodel.select(BlockModel)
       .join(RelationModel, sqlmodel.col(RelationModel.from_block_id) == BlockModel.id)
@@ -301,25 +302,17 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
       for block in items
       if CanonicalFeedItem.model_validate_json(block.content).title == item_title
     )
-    return feed_id, _required_id(item.id)
+    return feed_id, required_id(item.id)
 
 
 @pytest.fixture
 def corpus_rows(request: pytest.FixtureRequest):
-  # One writer owns this disposable database. Previously committed rows may
-  # have identical URLs or be linked to the new graph. Never follow those links.
-  models = (JobModel, SourceModel, BlockModel, StorageBlobModel)
-  with TestSession() as db:
-    initial = {model: set(db.exec(sqlmodel.select(model.id))) for model in models}
-  if request.node.get_closest_marker("acceptance") and initial[BlockModel]:
-    pytest.fail("Real-provider embedding scans all blocks. Use an empty disposable graph.")
-  yield
-  with TestSession() as db, db.begin():
-    for model, existing in initial.items():
-      created = set(db.exec(sqlmodel.select(model.id))) - existing
-      db.connection().execute(
-        sqlmodel.delete(model).where(sqlmodel.col(model.id).in_(created))
+  with isolated_corpus(JobModel, SourceModel, BlockModel, StorageBlobModel) as initial:
+    if request.node.get_closest_marker("acceptance") and initial[BlockModel]:
+      pytest.fail(
+        "Real-provider embedding scans all blocks. Use an empty disposable graph."
       )
+    yield
 
 
 @asynccontextmanager
@@ -369,7 +362,7 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
 
     sqlite_url = f"{server.base_url}/sqlite-architecture.html"
     root = await submit_stars(HTMLResolver.create_graph(sqlite_url))
-    sqlite_id = _required_id(root.id)
+    sqlite_id = required_id(root.id)
     run.roots.add(sqlite_id)
     run.aliases["sqlite.architecture-source"] = sqlite_id
     yield run
@@ -384,7 +377,7 @@ def _assert_ingested_graph(run: CorpusRun) -> None:
     assert rss_item.resolver == atom_item.resolver == FEED_ITEM_RESOLVER_ID
     enclosure = db.exec(
       sqlmodel.select(RelationModel).where(
-        RelationModel.from_block_id == _required_id(rss_item.id),
+        RelationModel.from_block_id == required_id(rss_item.id),
         RelationModel.content == ENCLOSURE_RELATION,
       )
     ).one()
@@ -457,7 +450,7 @@ async def _exercise_quality(
       )
       db.add(provider)
       db.flush()
-      provider_id = _required_id(provider.id)
+      provider_id = required_id(provider.id)
       embedding_model = AIModelModel(
         provider=provider_id,
         native_model_id=embedding_model_name,
@@ -480,7 +473,7 @@ async def _exercise_quality(
       db.flush()
       profile = EmbeddingProfileModel(
         name="Semantic retrieval acceptance profile",
-        ai_model=_required_id(embedding_model.id),
+        ai_model=required_id(embedding_model.id),
         dimensions=dimensions,
       )
       agent = AgentDefinitionModel(
@@ -496,13 +489,13 @@ async def _exercise_quality(
         ),
         tools=(GET_DRAFT_GRAPH_SCHEMA_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL),
         tool_choice="auto",
-        model=_required_id(chat_model.id),
+        model=required_id(chat_model.id),
         max_model_calls_per_turn=5,
       )
       db.add_all((profile, agent))
       db.flush()
-      profile_id = _required_id(profile.id)
-      agent_id = _required_id(agent.id)
+      profile_id = required_id(profile.id)
+      agent_id = required_id(agent.id)
 
     try:
       with isolated_config(RUMINATION_CONFIG_KEY):
@@ -545,12 +538,12 @@ async def _assert_quality(run: CorpusRun, profile_id: int, agent_id: int) -> Non
       )
       if relation.id not in previous_relations
     ),
-    key=lambda relation: _required_id(relation.id),
+    key=lambda relation: required_id(relation.id),
   )
   pager = read_block(interpretation.to_block_id)
   assert pager is not None
   assert "pager" in pager.content.casefold()
-  run.aliases["sqlite.pager"] = _required_id(pager.id)
+  run.aliases["sqlite.pager"] = required_id(pager.id)
 
   report = await SemanticRetrievalManager.maintain(
     profile_id,
@@ -570,7 +563,7 @@ async def _assert_quality(run: CorpusRun, profile_id: int, agent_id: int) -> Non
     )
     ranked: list[tuple[str, int]] = []
     for match in result.matches:
-      ranked.append((match.type, _required_id(match.entity.id)))
+      ranked.append((match.type, required_id(match.entity.id)))
     assert_quality_judgment(judgment, run.aliases, tuple(ranked))
 
 

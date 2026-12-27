@@ -2,98 +2,46 @@
 
 from __future__ import annotations
 
-from inkcre_core.business.deployment_config import DeploymentConfigService
-from tests.database import seed_block, seed_relation
-
-
 import json
 import os
-import typing
+from collections.abc import Container
 from pathlib import Path
 
 import pytest
-import sqlalchemy
 import sqlmodel
 
+from inkcre_core.business.agent import register_core_agent_tools
+from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
-from inkcre_core.business.graph_navigation_retrieval.tools import (
-  FIND_PATH_TOOL,
-  GET_CONNECTED_COMPONENTS_TOOL,
-  GET_ENTITY_NEIGHBORHOOD_TOOL,
-)
-from inkcre_core.business.info_base.tools import GET_ENTITIES_TOOL, RETRIEVE_TOOL
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
-from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
-  ANCHOR_EXISTING_REFERENT_TOOL,
-  CREATE_SYNTHESIS_TOOL,
-  DRAFT_GRAPH_TOOL,
-  GET_DRAFT_GRAPH_SCHEMA_TOOL,
-  RECORD_DUPLICATE_ASSERTION_TOOL,
-  RECORD_EVIDENCE_STANCE_TOOL,
-  RECORD_REFINEMENT_TOOL,
-  RECORD_SUPERSESSION_TOOL,
-  SUBMIT_GRAPH_TOOL,
+  DUPLICATES_ASSERTION_RELATION,
+  HAS_MENTION_RELATION,
+  REFERS_TO_RELATION,
+  SUPERSEDES_RELATION,
+  SYNTHESIS_RELATION,
+  SupersessionBehaviorResolver,
+  jobs,
   register_core_organization_behaviors,
 )
-from inkcre_core.business.organization.duplicate_assertion import (
-  DUPLICATE_ASSERTION_CONFIG_KEY,
-  DUPLICATE_ASSERTION_CONFIG_SCHEMA,
-  DUPLICATES_ASSERTION_RELATION,
-)
-from inkcre_core.business.organization.evidence_stance import (
-  EVIDENCE_STANCE_CONFIG_KEY,
-  EVIDENCE_STANCE_CONFIG_SCHEMA,
-)
-from inkcre_core.business.organization.jobs import (
-  DUPLICATE_ASSERTION_JOB_TYPE,
-  EVIDENCE_STANCE_JOB_TYPE,
-  REFERENT_ANCHORING_JOB_TYPE,
-  REFINEMENT_JOB_TYPE,
-  RUMINATION_JOB_TYPE,
-  SUPERSESSION_JOB_TYPE,
-  SYNTHESIS_JOB_TYPE,
-)
-from inkcre_core.business.organization.referent_anchoring import (
-  HAS_MENTION_RELATION,
-  REFERENT_ANCHORING_CONFIG_KEY,
-  REFERENT_ANCHORING_CONFIG_SCHEMA,
-  REFERS_TO_RELATION,
-)
-from inkcre_core.business.organization.refinement import (
-  REFINEMENT_CONFIG_KEY,
-  REFINEMENT_CONFIG_SCHEMA,
-)
-from inkcre_core.business.organization.rumination import (
-  RUMINATION_CONFIG_KEY,
-  RUMINATION_CONFIG_SCHEMA,
-)
-from inkcre_core.business.organization.supersession import (
-  SUPERSESSION_CONFIG_KEY,
-  SUPERSESSION_CONFIG_SCHEMA,
-  SUPERSESSION_BEHAVIOR,
-  SUPERSEDES_RELATION,
-)
-from inkcre_core.business.organization.synthesis import (
-  SYNTHESIS_CONFIG_KEY,
-  SYNTHESIS_CONFIG_SCHEMA,
-  SYNTHESIS_RELATION,
-)
-from tests.database import TestSession
 from inkcre_core.schemas import AgentDefinitionModel
-from inkcre_core.schemas.ai import AIModelModel, AIProviderModel, ChatCapability
-from inkcre_core.schemas.deployment_config import (
-  DeploymentConfigModel,
-  DeploymentConfigView,
-)
+from inkcre_core.schemas.ai import ChatCapability
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
+from tests.database import (
+  TestSession,
+  isolated_config,
+  isolated_corpus,
+  required_id,
+  seed_block,
+  seed_relation,
+)
 
-from .corpus import CorpusManifest, load_manifest, read_artifact
+from .corpus import Artifact, CorpusManifest, load_manifest, read_artifact
 
 
 pytestmark = [pytest.mark.acceptance, pytest.mark.usefixtures("job_execution")]
@@ -103,104 +51,30 @@ _REQUIRED_ENVIRONMENT = (
   "INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY",
   "INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL",
 )
-_READ_TOOLS = (
-  RETRIEVE_TOOL,
-  RESOLVER_TOOL,
-  GET_ENTITIES_TOOL,
-  GET_ENTITY_NEIGHBORHOOD_TOOL,
-  FIND_PATH_TOOL,
-  GET_CONNECTED_COMPONENTS_TOOL,
-)
+_BEHAVIORS = {
+  "rumination": jobs.RuminationJobHandler,
+  "supersession": jobs.SupersessionJobHandler,
+  "refinement": jobs.RefinementJobHandler,
+  "evidence stance": jobs.EvidenceStanceJobHandler,
+  "synthesis": jobs.SynthesisJobHandler,
+  "existing referent anchoring": jobs.ExistingReferentAnchoringJobHandler,
+  "duplicate assertion": jobs.DuplicateAssertionJobHandler,
+}
 
 
-class _Behavior(typing.NamedTuple):
-  name: str
-  config_key: str
-  config_schema: str
-  job_type: str
-  mutation_tools: tuple[str, ...]
-
-
-_BEHAVIORS = (
-  _Behavior(
-    "rumination",
-    RUMINATION_CONFIG_KEY,
-    RUMINATION_CONFIG_SCHEMA,
-    RUMINATION_JOB_TYPE,
-    (GET_DRAFT_GRAPH_SCHEMA_TOOL, DRAFT_GRAPH_TOOL, SUBMIT_GRAPH_TOOL),
-  ),
-  _Behavior(
-    "supersession",
-    SUPERSESSION_CONFIG_KEY,
-    SUPERSESSION_CONFIG_SCHEMA,
-    SUPERSESSION_JOB_TYPE,
-    (RECORD_SUPERSESSION_TOOL,),
-  ),
-  _Behavior(
-    "refinement",
-    REFINEMENT_CONFIG_KEY,
-    REFINEMENT_CONFIG_SCHEMA,
-    REFINEMENT_JOB_TYPE,
-    (RECORD_REFINEMENT_TOOL,),
-  ),
-  _Behavior(
-    "evidence stance",
-    EVIDENCE_STANCE_CONFIG_KEY,
-    EVIDENCE_STANCE_CONFIG_SCHEMA,
-    EVIDENCE_STANCE_JOB_TYPE,
-    (RECORD_EVIDENCE_STANCE_TOOL,),
-  ),
-  _Behavior(
-    "synthesis",
-    SYNTHESIS_CONFIG_KEY,
-    SYNTHESIS_CONFIG_SCHEMA,
-    SYNTHESIS_JOB_TYPE,
-    (CREATE_SYNTHESIS_TOOL,),
-  ),
-  _Behavior(
-    "existing referent anchoring",
-    REFERENT_ANCHORING_CONFIG_KEY,
-    REFERENT_ANCHORING_CONFIG_SCHEMA,
-    REFERENT_ANCHORING_JOB_TYPE,
-    (ANCHOR_EXISTING_REFERENT_TOOL,),
-  ),
-  _Behavior(
-    "duplicate assertion",
-    DUPLICATE_ASSERTION_CONFIG_KEY,
-    DUPLICATE_ASSERTION_CONFIG_SCHEMA,
-    DUPLICATE_ASSERTION_JOB_TYPE,
-    (RECORD_DUPLICATE_ASSERTION_TOOL,),
-  ),
-)
-
-
-def _available() -> bool:
-  return all(os.getenv(name) for name in _REQUIRED_ENVIRONMENT)
-
-
-def _required_id(value: int | None) -> int:
-  assert value is not None
-  return value
+def _add_text(db: sqlmodel.Session, artifact: Artifact) -> int:
+  form = BlockForm(resolver="core.text.v1", content=read_artifact(artifact.path))
+  return required_id(seed_block(form, db).id)
 
 
 def _ingest(manifest: CorpusManifest) -> dict[str, int]:
   aliases: dict[str, int] = {}
-  with TestSession() as db_session:
+  with TestSession() as db, db.begin():
     for world in manifest.worlds:
-      for artifact in world.artifacts:
-        block = seed_block(
-          BlockForm(resolver="core.text.v1", content=read_artifact(artifact.path)),
-          db_session,
-        )
-        aliases[artifact.alias] = _required_id(block.id)
-      for relation in world.relations:
-        seed_relation(
-          aliases[relation.from_],
-          aliases[relation.to],
-          relation.content,
-          db_session,
-        )
-    db_session.commit()
+      for item in world.artifacts:
+        aliases[item.alias] = _add_text(db, item)
+      for link in world.relations:
+        seed_relation(aliases[link.from_], aliases[link.to], link.content, db)
   return aliases
 
 
@@ -211,71 +85,45 @@ async def _maintain_lexical_projection() -> None:
   assert report.failed == 0, report.diagnostics
 
 
-async def _create_provider_and_model() -> tuple[int, int]:
+async def _configure_agents(create_model, seed_record) -> None:
   config = {"api_key": os.environ["INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY"]}
   if base_url := os.getenv("INKCRE_ORGANIZATION_ACCEPTANCE_AI_BASE_URL"):
     config["base_url"] = base_url
-  with TestSession() as db_session:
-    provider = AIProviderModel(
-      name="Organization acceptance provider",
-      dialect="core.openai-compatible.v1",
-      config=config,
-    )
-    db_session.add(provider)
-    db_session.flush()
-    model = AIModelModel(
-      provider=_required_id(provider.id),
-      native_model_id=os.environ["INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL"],
-      capabilities=(
-        ChatCapability(
-          input_modalities=["text"],
-          output_modalities=["text"],
-          features=["tool_calling"],
-        ),
-      ),
-    )
-    db_session.add(model)
-    db_session.commit()
-    return _required_id(provider.id), _required_id(model.id)
-
-
-def _create_agents(model_id: int) -> dict[str, int]:
+  model = create_model(
+    ChatCapability(
+      input_modalities=("text",), output_modalities=("text",), features=("tool_calling",)
+    ),
+    provider_name="Organization acceptance provider",
+    native_model_id=os.environ["INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL"],
+    config=config,
+  )
   definitions = json.loads(Path(__file__).with_name("agent_definitions.json").read_text())
-  result: dict[str, int] = {}
-  with TestSession() as db_session:
-    for behavior in _BEHAVIORS:
-      definition = definitions["agents"][behavior.name]
-      agent = AgentDefinitionModel(
-        name=f"Organization acceptance: {behavior.name}",
-        system_prompt=(
-          definition["system_prompt"]
-          if behavior.name == "rumination"
-          else definitions["common_system_prompt"] + "\n\n" + definition["system_prompt"]
-        ),
+  for name, handler in _BEHAVIORS.items():
+    definition = definitions["agents"][name]
+    prompt = definition["system_prompt"]
+    if name != "rumination":
+      prompt = definitions["common_system_prompt"] + "\n\n" + prompt
+    agent = seed_record(
+      AgentDefinitionModel(
+        name=f"Organization acceptance: {name}",
+        system_prompt=prompt,
         tools=tuple(definition["tools"]),
         tool_choice="auto",
-        model=model_id,
+        model=required_id(model.id),
         max_model_calls_per_turn=12,
       )
-      db_session.add(agent)
-      db_session.flush()
-      result[behavior.name] = _required_id(agent.id)
-    db_session.commit()
-  return result
-
-
-async def _configure_agents(agent_ids: dict[str, int]) -> None:
-  for behavior in _BEHAVIORS:
+    )
+    setting = handler.behavior.agent_config
     await DeploymentConfigService.replace(
-      behavior.config_key, behavior.config_schema, {"agent": agent_ids[behavior.name]}
+      setting.key, setting.schema_id, {"agent": required_id(agent.id)}
     )
 
 
-async def _run_round(round_number: int) -> list[dict[str, typing.Any]]:
-  results: list[dict[str, typing.Any]] = []
-  for behavior in _BEHAVIORS:
-    job = await JobManager.create(behavior.job_type, {"max_seeds": 100})
-    job_id = _required_id(job.id)
+async def _run_round(round_number: int) -> list[dict[str, object]]:
+  results: list[dict[str, object]] = []
+  for name, handler in _BEHAVIORS.items():
+    job = await JobManager.create(handler.contract().id, {"max_seeds": 100})
+    job_id = required_id(job.id)
     claimed = await JobManager.run(job_id)
     with TestSession() as db_session:
       closed = db_session.get(JobModel, job_id)
@@ -284,7 +132,7 @@ async def _run_round(round_number: int) -> list[dict[str, typing.Any]]:
     results.append(
       {
         "round": round_number,
-        "behavior": behavior.name,
+        "behavior": name,
         "job": job_id,
         "status": closed.status.value,
         "state": closed.state,
@@ -293,78 +141,49 @@ async def _run_round(round_number: int) -> list[dict[str, typing.Any]]:
   return results
 
 
-def _apply_upstream_change(
-  manifest: CorpusManifest,
-  aliases: dict[str, int],
-) -> None:
+def _apply_upstream_change(manifest: CorpusManifest, aliases: dict[str, int]) -> None:
   change = manifest.upstream_change
-  with TestSession() as db_session:
-    block = seed_block(
-      BlockForm(resolver="core.text.v1", content=read_artifact(change.path)),
-      db_session,
-    )
-    block_id = _required_id(block.id)
-    seed_relation(
-      aliases[change.predecessor],
-      block_id,
-      change.relation,
-      db_session,
-    )
-    db_session.commit()
+  with TestSession() as db, db.begin():
+    block_id = _add_text(db, change)
+    seed_relation(aliases[change.predecessor], block_id, change.relation, db)
   aliases[change.alias] = block_id
 
 
-def _snapshot_graph(block_ids_before: set[int]) -> dict[str, typing.Any]:
-  with TestSession() as db_session:
-    blocks = db_session.exec(sqlmodel.select(BlockModel)).all()
-    relations = db_session.exec(sqlmodel.select(RelationModel)).all()
-  new_blocks = [block for block in blocks if _required_id(block.id) not in block_ids_before]
-  visible_ids = {_required_id(block.id) for block in new_blocks}
-  visible_relations = [
-    relation
-    for relation in relations
-    if relation.from_block_id in visible_ids or relation.to_block_id in visible_ids
-  ]
-  return {
+async def _use_readback(previous: Container[int]) -> dict[str, object]:
+  with TestSession() as db:
+    blocks = db.exec(sqlmodel.select(BlockModel)).all()
+    relations = db.exec(sqlmodel.select(RelationModel)).all()
+  added = {key: block for block in blocks if (key := required_id(block.id)) not in previous}
+  graph = {
     "blocks": [
-      {"id": block.id, "resolver": block.resolver, "content": block.content}
-      for block in new_blocks
+      {"id": key, "resolver": block.resolver, "content": block.content}
+      for key, block in added.items()
     ],
     "relations": [
       {
-        "id": relation.id,
-        "from": relation.from_block_id,
-        "content": relation.content,
-        "to": relation.to_block_id,
+        "id": link.id,
+        "from": link.from_block_id,
+        "content": link.content,
+        "to": link.to_block_id,
       }
-      for relation in visible_relations
+      for link in relations
+      if link.from_block_id in added or link.to_block_id in added
     ],
   }
 
+  def edges(*labels: str) -> list[RelationModel]:
+    return [link for link in relations if link.content in labels]
 
-async def _use_readback() -> dict[str, typing.Any]:
-  with TestSession() as db_session:
-    relations = db_session.exec(sqlmodel.select(RelationModel)).all()
-    duplicate_edges = [
-      relation
-      for relation in relations
-      if relation.content == DUPLICATES_ASSERTION_RELATION
-    ]
-    supersession_edges = [
-      relation for relation in relations if relation.content == SUPERSEDES_RELATION
-    ]
-    synthesis_edges = [
-      relation for relation in relations if relation.content == SYNTHESIS_RELATION
-    ]
-    mention_edges = [
-      relation
-      for relation in relations
-      if relation.content in {HAS_MENTION_RELATION, REFERS_TO_RELATION}
-    ]
-    descriptor = db_session.exec(
-      sqlmodel.select(BlockModel).where(BlockModel.resolver == SUPERSESSION_BEHAVIOR)
-    ).first()
-
+  duplicate_edges = edges(DUPLICATES_ASSERTION_RELATION)
+  supersession_edges = edges(SUPERSEDES_RELATION)
+  descriptor = next(
+    (
+      block
+      for block in blocks
+      if block.resolver == SupersessionBehaviorResolver.__rsotype__
+    ),
+    None,
+  )
   duplicate_components = None
   if duplicate_edges:
     duplicate_seeds = tuple(
@@ -391,123 +210,45 @@ async def _use_readback() -> dict[str, typing.Any]:
     lineage = lineage.model_dump(mode="json")
 
   return {
-    "duplicate_components": duplicate_components,
-    "supersession_lineage": lineage,
-    "synthesis_basis": [relation.model_dump(mode="json") for relation in synthesis_edges],
-    "referent_paths": [relation.model_dump(mode="json") for relation in mention_edges],
+    "graph": graph,
+    "later_use": {
+      "duplicate_components": duplicate_components,
+      "supersession_lineage": lineage,
+      "synthesis_basis": [r.model_dump(mode="json") for r in edges(SYNTHESIS_RELATION)],
+      "referent_paths": [
+        r.model_dump(mode="json") for r in edges(HAS_MENTION_RELATION, REFERS_TO_RELATION)
+      ],
+    },
   }
 
 
-async def _restore_config(key: str, backup: DeploymentConfigView | None) -> None:
-  with TestSession() as db_session:
-    record = db_session.get(DeploymentConfigModel, key)
-    if record is not None:
-      db_session.delete(record)
-      db_session.commit()
-  if backup is not None:
-    await DeploymentConfigService.replace(key, backup.schema_id, backup.value)
-
-
-async def _cleanup(  # noqa: PLR0913
-  *,
-  block_ids_before: set[int],
-  job_ids_before: set[int],
-  config_backups: dict[str, DeploymentConfigView | None],
-  agent_ids: typing.Collection[int],
-  model_id: int | None,
-  provider_id: int | None,
-) -> None:
-  for key, backup in config_backups.items():
-    await _restore_config(key, backup)
-  with TestSession() as db_session:
-    new_block_ids = (
-      set(db_session.exec(sqlmodel.select(BlockModel.id)).all()) - block_ids_before
-    )
-    if new_block_ids:
-      db_session.connection().execute(
-        sqlalchemy.text(
-          "DELETE FROM inkcre.relations WHERE from_ = ANY(:ids) OR to_ = ANY(:ids)"
-        ),
-        {"ids": list(new_block_ids)},
-      )
-      db_session.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"),
-        {"ids": list(new_block_ids)},
-      )
-    new_job_ids = set(db_session.exec(sqlmodel.select(JobModel.id)).all()) - job_ids_before
-    for job_id in new_job_ids:
-      job = db_session.get(JobModel, job_id)
-      if job is not None:
-        db_session.delete(job)
-    for agent_id in agent_ids:
-      agent = db_session.get(AgentDefinitionModel, agent_id)
-      if agent is not None:
-        db_session.delete(agent)
-    if model_id is not None:
-      model = db_session.get(AIModelModel, model_id)
-      if model is not None:
-        db_session.delete(model)
-    if provider_id is not None:
-      provider = db_session.get(AIProviderModel, provider_id)
-      if provider is not None:
-        db_session.delete(provider)
-    db_session.commit()
-
-
 @pytest.mark.skipif(
-  not _available(),
+  not all(os.getenv(name) for name in _REQUIRED_ENVIRONMENT),
   reason=(
     "requires a migrated PostgreSQL database and Organization acceptance chat provider"
   ),
 )
-async def test_two_information_worlds_are_organized_for_human_review() -> None:
+async def test_two_information_worlds_are_organized_for_human_review(
+  create_model, seed_record
+) -> None:
   manifest = load_manifest()
+  register_core_agent_tools()
   register_core_resolvers()
   register_core_organization_behaviors()
   await JobManager.sync_job_types()
-  with TestSession() as db_session:
-    block_ids_before = {
-      _required_id(block_id)
-      for block_id in db_session.exec(sqlmodel.select(BlockModel.id)).all()
-    }
-    job_ids_before = {
-      _required_id(job_id) for job_id in db_session.exec(sqlmodel.select(JobModel.id)).all()
-    }
-
-  provider_id: int | None = None
-  model_id: int | None = None
-  agent_ids: dict[str, int] = {}
-  config_backups: dict[str, DeploymentConfigView | None] = {}
-  aliases: dict[str, int] = {}
-  job_results: list[dict[str, typing.Any]] = []
-  try:
+  keys = [handler.behavior.agent_config.key for handler in _BEHAVIORS.values()]
+  with isolated_corpus(JobModel, BlockModel) as initial, isolated_config(*keys):
     aliases = _ingest(manifest)
     await _maintain_lexical_projection()
-    provider_id, model_id = await _create_provider_and_model()
-    agent_ids = _create_agents(model_id)
-    config_backups = {
-      behavior.config_key: (await DeploymentConfigService.read(behavior.config_key))
-      for behavior in _BEHAVIORS
-    }
-    await _configure_agents(agent_ids)
-    job_results.extend((await _run_round(1)))
+    await _configure_agents(create_model, seed_record)
+    job_results = await _run_round(1)
     _apply_upstream_change(manifest, aliases)
     await _maintain_lexical_projection()
-    job_results.extend((await _run_round(2)))
+    job_results.extend(await _run_round(2))
 
     evidence = {
       "aliases": aliases,
       "jobs": job_results,
-      "graph": _snapshot_graph(block_ids_before),
-      "later_use": (await _use_readback()),
+      **await _use_readback(initial[BlockModel]),
     }
     print("ORGANIZATION_ACCEPTANCE_EVIDENCE=" + json.dumps(evidence, ensure_ascii=False))
-  finally:
-    await _cleanup(
-      block_ids_before=block_ids_before,
-      job_ids_before=job_ids_before,
-      config_backups=config_backups,
-      agent_ids=agent_ids.values(),
-      model_id=model_id,
-      provider_id=provider_id,
-    )
