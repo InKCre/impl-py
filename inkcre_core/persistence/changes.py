@@ -6,7 +6,8 @@ from itertools import chain
 from typing import Literal
 
 from sqlalchemy import event
-from sqlalchemy.orm import ORMExecuteState, Session, sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import ORMExecuteState
 
 from inkcre_core.context import Core
 from inkcre_core.schemas.cron import CronModel
@@ -24,60 +25,51 @@ _MODELS: dict[type, Work] = {
   CronModel: "cron",
   DeploymentConfigModel: "cron",
 }
-_HINTS = "inkcre.scheduler.changes"
-
-
-def _mark(session: Session, model: type) -> None:
-  reason = _MODELS.get(model)
-  if reason is None:
-    return
-  tx = session.get_nested_transaction() or session.get_transaction()
-  session.info.setdefault(_HINTS, {}).setdefault(tx, set()).add(reason)
-
-
-def _flushed(session: Session, _context) -> None:
-  for row in chain(session.new, session.dirty, session.deleted):
-    _mark(session, type(row))
-
-
-def _bulk(state: ORMExecuteState) -> None:
-  if (state.is_insert or state.is_update or state.is_delete) and state.bind_mapper:
-    _mark(state.session, state.bind_mapper.class_)
 
 
 @contextmanager
 def watch_changes(
   core: Core, notify: Callable[[Work], None]
 ) -> Generator[None, None, None]:
-  """Scope listeners to this Core. A released savepoint only informs its parent."""
-  maker = sessionmaker()
-
-  def committed(session: Session) -> None:
-    pending = session.info.get(_HINTS)
-    if not pending:
-      return
-    nested = session.get_nested_transaction()
-    if nested is not None:
-      pending.setdefault(nested.parent, set()).update(pending.pop(nested, ()))
-      return
-    for work in pending.pop(session.get_transaction(), ()):
-      notify(work)
-    session.info.pop(_HINTS, None)
-
-  def rolled_back(session: Session) -> None:
-    nested = session.get_nested_transaction()
-    if nested is None:
-      session.info.pop(_HINTS, None)
-    else:
-      session.info.get(_HINTS, {}).pop(nested, None)
-
-  event.listen(maker, "after_flush", _flushed)
-  event.listen(maker, "do_orm_execute", _bulk)
-  event.listen(maker, "after_commit", committed)
-  event.listen(maker, "after_rollback", rolled_back)
-  previous = core.sessions.kw.get("sync_session_class")
-  core.sessions.configure(sync_session_class=maker)
+  """Observe only this Core's transactional units, leaving autocommit reads alone."""
+  previous = core.on_transaction
+  core.on_transaction = lambda session: _observe(session, notify)
   try:
     yield
   finally:
-    core.sessions.configure(sync_session_class=previous)
+    core.on_transaction = previous
+
+
+def _observe(session: AsyncSession, notify: Callable[[Work], None]) -> None:
+  # SQLAlchemy dispatches async session events on the bound sync_session adapter.
+  pending = {}
+
+  def mark(connection, model: type) -> None:
+    reason = _MODELS.get(model)
+    if reason is not None:
+      tx = connection.get_nested_transaction() or connection.get_transaction()
+      pending.setdefault(tx, set()).add(reason)
+
+  @event.listens_for(session.sync_session, "after_flush")
+  def flushed(target, _context) -> None:
+    for row in chain(target.new, target.dirty, target.deleted):
+      mark(target, type(row))
+
+  @event.listens_for(session.sync_session, "do_orm_execute")
+  def bulk(state: ORMExecuteState) -> None:
+    if (state.is_insert or state.is_update or state.is_delete) and state.bind_mapper:
+      mark(state.session, state.bind_mapper.class_)
+
+  @event.listens_for(session.sync_session, "after_commit")
+  def committed(target) -> None:
+    # A released savepoint only informs its parent. Publish at the outer commit.
+    nested = target.get_nested_transaction()
+    if nested is not None:
+      pending.setdefault(nested.parent, set()).update(pending.pop(nested, ()))
+    else:
+      for work in pending.pop(target.get_transaction(), ()):
+        notify(work)
+
+  @event.listens_for(session.sync_session, "after_rollback")
+  def rolled_back(target) -> None:
+    pending.pop(target.get_nested_transaction() or target.get_transaction(), None)

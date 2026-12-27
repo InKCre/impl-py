@@ -15,6 +15,7 @@ from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.persistence.changes import watch_changes
+from inkcre_core.persistence.uow import transaction
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm
 
@@ -35,7 +36,7 @@ def test_only_committed_graph_mutations_signal_work(async_runner):
           await graph.blocks.edit_block(block.id, content="rollback")
           raise ValueError
       assert not changes
-      async with CORE.sessions.begin() as session:
+      async with transaction() as session:
         with pytest.raises(ValueError):
           async with session.begin_nested():
             await session.execute(
@@ -46,6 +47,16 @@ def test_only_committed_graph_mutations_signal_work(async_runner):
             raise ValueError
         await session.execute(sqlalchemy.text("select 1"))
       assert not changes
+      async with transaction() as session:
+        async with session.begin_nested():
+          await session.execute(
+            sqlalchemy.update(type(block))
+            .where(sqlmodel.col(type(block).id) == block.id)
+            .values(content="accepted")
+          )
+        assert not changes
+      assert changes == ["lexical"]
+      changes.clear()
       async with graph_uow() as graph:
         await graph.blocks.delete(block.id)
       assert changes == ["lexical"]

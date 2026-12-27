@@ -5,15 +5,15 @@ from contextlib import asynccontextmanager
 
 from sqlalchemy import text
 
-from inkcre_core.context import current_core
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
+from inkcre_core.persistence.uow import transaction
 
 LOCK_TIMEOUT_MS = 10_000
 
 
 @asynccontextmanager
 async def program_transaction(*, writable: bool) -> AsyncGenerator[GraphUnitOfWork, None]:
-  async with current_core().sessions.begin() as session:
+  async with transaction() as session:
     if writable:
       # Outlast one action over a slow database link before reporting it as busy.
       await session.execute(text(f"SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))

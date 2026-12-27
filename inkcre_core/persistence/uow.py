@@ -6,6 +6,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from inkcre_core.context import current_core
 
 
+@asynccontextmanager
+async def transaction() -> AsyncGenerator[AsyncSession, None]:
+  """Open one Core-owned transaction and attach its optional commit observer."""
+  core = current_core()
+  async with core.sessions.begin() as session:
+    if core.on_transaction is not None:
+      core.on_transaction(session)
+    yield session
+
+
 def statement_unit_of_work[R](
   factory: Callable[[AsyncSession], R],
 ) -> Callable[[], AbstractAsyncContextManager[R]]:
@@ -32,7 +42,7 @@ def unit_of_work[R](
 
   @asynccontextmanager
   async def open_unit() -> AsyncGenerator[R, None]:
-    async with current_core().sessions.begin() as session:
+    async with transaction() as session:
       yield factory(session)
 
   return open_unit
