@@ -6,9 +6,12 @@ from collections.abc import Iterator
 from datetime import date
 import json
 import sys
+from typing import Literal
 
 
-Row = tuple[str, int, str, dict] | tuple[str, int, int, str]
+type Block = tuple[Literal["block"], int, str, dict[str, object]]
+type Edge = tuple[Literal["relation"], int, int, str]
+type Row = Block | Edge
 
 
 def ledger(postings: int, accounts: int, dimensions: int) -> Iterator[Row]:
@@ -108,6 +111,13 @@ def ledger(postings: int, accounts: int, dimensions: int) -> Iterator[Row]:
         yield "relation", posting, first_party + index % dimensions, "dimension"
 
 
+def lines(postings: int, accounts: int, dimensions: int) -> Iterator[str]:
+  for row in ledger(postings, accounts, dimensions):
+    if row[0] == "block":
+      row = (*row[:2], f"extensions.accounting.{row[2]}.v1", row[3])
+    yield json.dumps(row, separators=(",", ":")) + "\n"
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--postings", type=int, default=100_000)
@@ -115,10 +125,7 @@ def main() -> None:
   parser.add_argument("--dimensions", type=int, default=20)
   args = parser.parse_args()
   try:
-    for row in ledger(args.postings, args.accounts, args.dimensions):
-      if row[0] == "block":
-        row = (*row[:2], f"extensions.accounting.{row[2]}.v1", row[3])
-      sys.stdout.write(json.dumps(row, separators=(",", ":")) + "\n")
+    sys.stdout.writelines(lines(args.postings, args.accounts, args.dimensions))
   except ValueError as error:
     parser.error(str(error))
 

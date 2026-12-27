@@ -15,7 +15,7 @@ pdm run test:database
 只列出用例可加 --collect-only，无需启动数据库。
 """
 
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
 import os
 from pathlib import Path
 import secrets
@@ -37,7 +37,7 @@ from scripts.dev_database_provider import (
 )
 
 
-def start_isolated(cleanup: ExitStack, database: str) -> None:
+def start_isolated(cleanup: ExitStack | AsyncExitStack, database: str) -> None:
   """Own the entire cluster. Initializing roles in a shared cluster can rotate passwords."""
   provider, _ = resolve_database_provider()
   name = f"inkcre-test-{secrets.token_hex(8)}"
@@ -58,7 +58,7 @@ def start_isolated(cleanup: ExitStack, database: str) -> None:
       "COMPOSE_PROFILES": "isolated-tests",
     }
   )
-  print(f"Starting {name} ({provider.kind})", flush=True)
+  print(f"Starting {name} ({provider.kind})", file=sys.stderr, flush=True)
   cleanup.callback(project.run, "down", "--volumes")
   project.run("up", "--no-build", "--wait", "postgres-test")
   published = project.port("postgres-test", 5432)
@@ -78,6 +78,7 @@ def start_isolated(cleanup: ExitStack, database: str) -> None:
   subprocess.run(
     [sys.executable, "scripts/database.py", "init", "--profile", "development"],
     check=True,
+    stdout=sys.stderr,
     env={
       **os.environ,
       "CORE_DATABASE_PASSWORD": runtime,

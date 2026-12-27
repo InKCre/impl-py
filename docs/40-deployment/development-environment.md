@@ -64,6 +64,22 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 这项验收单独运行。它从 [GnuCash 仓库](https://github.com/Gnucash/gnucash)下载三份固定版本的公开样本，先核对文件摘要，再检查 300 组余额和[全年账例](../../scripts/accounting/annual-example.md)。离线时，设置 `INKCRE_TEST_GNUCASH_DIR` 指向含[这三份原文件](../../tests/extensions/accounting/annual.py)的目录。脚本只读取指定文件，校验失败会在上传前停止。
 
+## 隔离性能基准
+
+在 Python 工作树根目录运行，使用与[数据库回归](#独占-postgresql-回归)相同的 Docker 配置。每次创建独占库，结束后回收。启动和迁移日志写入标准错误，标准输出只有一份 JSON。加 `--help` 查看参数，不启动容器。
+
+```bash
+pdm run bench:graph --nodes 100 --iterations 30 --concurrency 4
+pdm run bench:accounting --postings 2000 --accounts 100
+pdm run bench:aggregate --postings 2000 --repetitions 5
+```
+
+- **图读写**测每次提交一条链和批量回读所有块的耗时。预热一次后记录中位数、P95 和错误率，不含 HTTP。可用 `--output graph.json` 另存结果。
+- **账务导入**生成临时 GnuCash 文件，测量暂存、预览、提交、试算平衡和其余三张报表。分录数与科目数均为正偶数。位置参数是**要新建的样本文件**，不能指向已有账本。
+- **图聚合**用精确分数独立计算预期余额，核对全科目和单科目聚合。默认在 `.runtime/benchmarks/aggregate/` 更新两份执行计划，保留对照时每次指定不同的 `--plan-dir`。也可用 [synthetic_ledger.py](../../scripts/accounting/synthetic_ledger.py) 生成 JSONL，作为位置参数代替 `--postings`。
+
+两项账务基准固定使用一个连接，禁用并行查询。比较改动前后时固定数据库主机、输入和参数，记录是否经过 SSH 隧道。隔离库有 1 GiB 临时盘上限。大样本可直接运行对应脚本并手动指定已迁移的本机专用库，执行后自行回收。图读写用 `DATABASE_URL` 和 `inkcre_bench_*` 库，账务导入用 `DATABASE_URL` 和 `inkcre_stage2_bench*` 或 `inkcre_stage3_bench*` 库，图聚合用 `STAGE1_BENCH_DATABASE_URL` 和空的 `inkcre_stage1_*` 库。直连的主机、端口和库名写在 URL 主体中。
+
 ## 账单批量测量
 
 运行 `pdm run test:bill-scale`，在独占库导入两份合成账单，预览后分批生成并过账 3,500 笔凭证。无需下载 GnuCash 样本。要把这项测量纳入整套数据库回归，可用 `INKCRE_MEASURE_BILLS=1 pdm run test:database --isolated`。
