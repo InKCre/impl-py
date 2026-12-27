@@ -29,6 +29,11 @@ async def _solve_memo(block: BlockModel, page: graph.MemoRead | None = None) -> 
   return solved
 
 
+def _inherit_visibility(memo: CanonicalMemo, parent: BlockModel) -> CanonicalMemo:
+  visibility = CanonicalMemo.from_block_content(parent.content).visibility
+  return memo.model_copy(update={"visibility": visibility})
+
+
 class MemoApplicationService:
   """Coordinate memo commands while leaving protocol mapping to product adapters."""
 
@@ -38,13 +43,18 @@ class MemoApplicationService:
     canonical: CanonicalMemo,
     *,
     attachment_ids: tuple[int, ...] = (),
+    parent_id: int | None = None,
   ) -> SolvedMemo:
     async with graph_uow() as uow:
+      if parent_id is not None:
+        parent = await graph.require_root(parent_id, uow, lock=True)
+        canonical = _inherit_visibility(canonical, parent)
       block = await graph.create_root(canonical, uow)
       if block.id is None:
         raise RuntimeError("Persisted memo root has no ID")
+      if parent_id is not None:
+        await uow.relations.create(block.id, parent_id, graph.PARENT_RELATION)
       await set_memo_attachments(block.id, attachment_ids, uow, current=())
-
     return await _solve_memo(block)
 
   @classmethod
@@ -55,19 +65,7 @@ class MemoApplicationService:
     *,
     attachment_ids: tuple[int, ...] = (),
   ) -> SolvedMemo:
-    async with graph_uow() as uow:
-      parent = await graph.require_root(parent_id, uow, lock=True)
-      parent_canonical = CanonicalMemo.from_block_content(parent.content)
-      comment_canonical = canonical.model_copy(
-        update={"visibility": parent_canonical.visibility}
-      )
-      block = await graph.create_root(comment_canonical, uow)
-      if block.id is None:
-        raise RuntimeError("Persisted memo comment has no ID")
-      await uow.relations.create(block.id, parent_id, graph.PARENT_RELATION)
-      await set_memo_attachments(block.id, attachment_ids, uow, current=())
-
-    return await _solve_memo(block)
+    return await cls.create(canonical, parent_id=parent_id, attachment_ids=attachment_ids)
 
   @classmethod
   async def update(
@@ -94,8 +92,7 @@ class MemoApplicationService:
           parent = await graph.find_root(parents[0].to_block_id, uow)
           if parent is None:
             raise ValueError(f"Memo memos/{block_id} has a missing parent")
-          parent_canonical = CanonicalMemo.from_block_content(parent.content)
-          updated = updated.model_copy(update={"visibility": parent_canonical.visibility})
+          updated = _inherit_visibility(updated, parent)
         block.content = updated.to_block_content()
       if attachment_ids is not None:
         cleanup = await set_memo_attachments(

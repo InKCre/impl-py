@@ -1,5 +1,6 @@
 import base64
-import binascii
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Annotated
 
 import fastapi
@@ -12,6 +13,7 @@ from extensions.memos.family import (
   AttachmentNotFoundError,
   AttachmentOwnershipError,
   AttachmentStorageUnavailableError,
+  CanonicalMemo,
   MemoApplicationService,
   MemoNotFoundError,
 )
@@ -49,10 +51,7 @@ MAX_ATTACHMENT_REQUEST_BYTES = 45 * 1024 * 1024
 
 
 def _bad_request(detail: object) -> fastapi.HTTPException:
-  return fastapi.HTTPException(
-    status_code=fastapi.status.HTTP_400_BAD_REQUEST,
-    detail=detail,
-  )
+  return fastapi.HTTPException(400, detail)
 
 
 async def _parse_memo[T: pydantic.BaseModel](
@@ -103,8 +102,8 @@ async def _parse_attachment_upload(
   raw = await request.body()
   if len(raw) > MAX_ATTACHMENT_REQUEST_BYTES:
     raise fastapi.HTTPException(
-      status_code=fastapi.status.HTTP_413_CONTENT_TOO_LARGE,
-      detail="Attachment request exceeds the 32 MiB decoded limit",
+      413,
+      "Attachment request exceeds the 32 MiB decoded limit",
     )
   try:
     body = CreateAttachmentRequest.model_validate_json(raw)
@@ -112,88 +111,69 @@ async def _parse_attachment_upload(
     content = base64.b64decode(body.content, validate=True)
   except pydantic.ValidationError as error:
     raise _bad_request(error.errors(include_context=False)) from error
-  except (ValueError, binascii.Error) as error:
+  except ValueError as error:
     raise _bad_request(str(error)) from error
   if len(content) > MAX_ATTACHMENT_BYTES:
     raise fastapi.HTTPException(
-      status_code=fastapi.status.HTTP_413_CONTENT_TOO_LARGE,
-      detail="Attachment exceeds the 32 MiB decoded limit",
+      413,
+      "Attachment exceeds the 32 MiB decoded limit",
     )
   return body, content
 
 
-def _not_found(error: LookupError) -> fastapi.HTTPException:
-  return fastapi.HTTPException(
-    status_code=fastapi.status.HTTP_404_NOT_FOUND,
-    detail=str(error),
-  )
+@contextmanager
+def _request_errors(*expected: type[ValueError | LookupError]) -> Generator[None]:
+  """Translate only errors the operation attributes to this request."""
+  try:
+    yield
+  except expected as error:
+    if isinstance(error, AttachmentStorageUnavailableError):
+      raise fastapi.HTTPException(
+        409, "The configured Memos attachment storage is unavailable or read-only."
+      ) from error
+    raise fastapi.HTTPException(
+      400 if isinstance(error, ValueError) else 404, str(error)
+    ) from error
+
+
+async def _new_memo(request: fastapi.Request) -> tuple[CanonicalMemo, tuple[int, ...]]:
+  body, _ = await _parse_memo(request, CreateMemoRequest)
+  with _request_errors(ValueError):
+    return canonical_from_create(body), attachment_ids(body.attachments)
 
 
 def register_backend(root: fastapi.APIRouter) -> None:
   """Attach the public probe and PAT-protected 0.29.1 route groups."""
   public = fastapi.APIRouter(prefix="/api/v1")
-  protected = fastapi.APIRouter(
-    prefix="/api/v1",
-    dependencies=[fastapi.Depends(require_memos_pat)],
-  )
-  protected_files = fastapi.APIRouter(
-    prefix="/file",
-    dependencies=[fastapi.Depends(require_memos_pat)],
-  )
+  pat = [fastapi.Depends(require_memos_pat)]
+  protected = fastapi.APIRouter(prefix="/api/v1", dependencies=pat)
+  protected_files = fastapi.APIRouter(prefix="/file", dependencies=pat)
 
-  @public.get("/instance/profile", response_model=InstanceProfile)
+  @public.get("/instance/profile")
   def get_instance_profile() -> InstanceProfile:
     return InstanceProfile()
 
-  @protected.get("/auth/me", response_model=GetCurrentUserResponse)
+  @protected.get("/auth/me")
   def get_current_user() -> GetCurrentUserResponse:
     return GetCurrentUserResponse()
 
-  @protected.get(
-    "/users/{user_id}/settings/GENERAL",
-    response_model=UserSetting,
-  )
+  @protected.get("/users/{user_id}/settings/GENERAL")
   def get_general_settings(user_id: str) -> UserSetting:
     if user_id != "inkcre":
-      raise fastapi.HTTPException(
-        status_code=fastapi.status.HTTP_404_NOT_FOUND,
-        detail=f"User users/{user_id} not found",
-      )
+      raise fastapi.HTTPException(404, f"User users/{user_id} not found")
     return UserSetting()
 
-  @protected.post(
-    "/memos",
-    response_model=Memo,
-    response_model_exclude_none=True,
-  )
+  @protected.post("/memos", response_model_exclude_none=True)
   async def create_memo(request: fastapi.Request) -> Memo:
-    body, _ = await _parse_memo(request, CreateMemoRequest)
-    try:
-      canonical = canonical_from_create(body)
-      requested_attachments = attachment_ids(body.attachments)
-    except ValueError as error:
-      raise _bad_request(str(error)) from error
-    try:
-      solved = await MemoApplicationService.create(
-        canonical,
-        attachment_ids=requested_attachments,
-      )
-    except AttachmentNotFoundError as error:
-      raise _not_found(error) from error
-    except AttachmentOwnershipError as error:
-      raise _bad_request(str(error)) from error
-    return memo_from_solved(solved)
+    canonical, attachments = await _new_memo(request)
+    with _request_errors(AttachmentNotFoundError, AttachmentOwnershipError):
+      saved = await MemoApplicationService.create(canonical, attachment_ids=attachments)
+    return memo_from_solved(saved)
 
-  @protected.get(
-    "/memos",
-    response_model=ListMemosResponse,
-    response_model_exclude_none=True,
-  )
+  @protected.get("/memos", response_model_exclude_none=True)
   async def list_memos(request: fastapi.Request) -> ListMemosResponse:
-    try:
+    with _request_errors(ValueError):
       page_size, state, cursor = parse_list_query(dict(request.query_params))
-    except ValueError as error:
-      raise _bad_request(str(error)) from error
     page = await MemoApplicationService.list_top_level(
       archived=state == "ARCHIVED",
       limit=page_size,
@@ -208,71 +188,43 @@ def register_backend(root: fastapi.APIRouter) -> None:
       ),
     )
 
-  @protected.patch(
-    "/memos/{raw_memo_id}",
-    response_model=Memo,
-    response_model_exclude_none=True,
-  )
+  @protected.patch("/memos/{raw_memo_id}", response_model_exclude_none=True)
   async def update_memo(raw_memo_id: str, request: fastapi.Request) -> Memo:
     block_id = _memo_id(raw_memo_id)
     body, raw_keys = await _parse_memo(request, UpdateMemoRequest)
-    try:
+    with _request_errors(ValueError):
       plan = update_plan(
         body, raw_keys=raw_keys, update_mask=request.query_params.get("updateMask")
       )
-    except ValueError as error:
-      raise _bad_request(str(error)) from error
-    try:
+    with _request_errors(
+      MemoNotFoundError, AttachmentNotFoundError, AttachmentOwnershipError
+    ):
       solved = await MemoApplicationService.update(
         block_id,
         plan.root_patch,
         attachment_ids=plan.attachment_ids,
       )
-    except (MemoNotFoundError, AttachmentNotFoundError) as error:
-      raise _not_found(error) from error
-    except AttachmentOwnershipError as error:
-      raise _bad_request(str(error)) from error
     return memo_from_solved(solved)
 
-  @protected.post(
-    "/memos/{raw_parent_id}/comments",
-    response_model=Memo,
-    response_model_exclude_none=True,
-  )
-  async def create_memo_comment(
-    raw_parent_id: str,
-    request: fastapi.Request,
-  ) -> Memo:
-    parent_id = _memo_id(raw_parent_id)
-    body, _ = await _parse_memo(request, CreateMemoRequest)
-    try:
-      canonical = canonical_from_create(body)
-      requested_attachments = attachment_ids(body.attachments)
-    except ValueError as error:
-      raise _bad_request(str(error)) from error
-    try:
-      solved = await MemoApplicationService.create_comment(
-        parent_id,
-        canonical,
-        attachment_ids=requested_attachments,
+  @protected.post("/memos/{raw_parent_id}/comments", response_model_exclude_none=True)
+  async def create_memo_comment(raw_parent_id: str, request: fastapi.Request) -> Memo:
+    parent = _memo_id(raw_parent_id)
+    canonical, attachments = await _new_memo(request)
+    with _request_errors(
+      MemoNotFoundError, AttachmentNotFoundError, AttachmentOwnershipError
+    ):
+      saved = await MemoApplicationService.create_comment(
+        parent, canonical, attachment_ids=attachments
       )
-    except (MemoNotFoundError, AttachmentNotFoundError) as error:
-      raise _not_found(error) from error
-    except AttachmentOwnershipError as error:
-      raise _bad_request(str(error)) from error
-    return memo_from_solved(solved)
+    return memo_from_solved(saved)
 
-  @protected.get(
-    "/memos/{raw_parent_id}/comments",
-    response_model=ListMemoCommentsResponse,
-    response_model_exclude_none=True,
-  )
+  @protected.get("/memos/{raw_parent_id}/comments", response_model_exclude_none=True)
   async def list_memo_comments(
     raw_parent_id: str,
     request: fastapi.Request,
   ) -> ListMemoCommentsResponse:
     parent_id = _memo_id(raw_parent_id)
-    try:
+    with _request_errors(ValueError, MemoNotFoundError):
       limit, after_block_id = parse_comment_list_query(
         dict(request.query_params),
         parent_id=parent_id,
@@ -282,10 +234,6 @@ def register_backend(root: fastapi.APIRouter) -> None:
         limit=limit,
         after_block_id=after_block_id,
       )
-    except ValueError as error:
-      raise _bad_request(str(error)) from error
-    except MemoNotFoundError as error:
-      raise _not_found(error) from error
     return ListMemoCommentsResponse(
       memos=[memo_from_solved(comment) for comment in page.comments],
       next_page_token=(
@@ -301,23 +249,19 @@ def register_backend(root: fastapi.APIRouter) -> None:
     if request.query_params:
       raise _bad_request("Delete memo query parameters are not supported")
     block_id = _memo_id(raw_memo_id)
-    try:
+    with _request_errors(MemoNotFoundError):
       await MemoApplicationService.delete(block_id)
-    except MemoNotFoundError as error:
-      raise _not_found(error) from error
     return {}
 
-  @protected.post(
-    "/attachments",
-    response_model=Attachment,
-    response_model_exclude_none=True,
-  )
+  @protected.post("/attachments", response_model_exclude_none=True)
   async def create_attachment(
     request: fastapi.Request,
     config: Annotated[MemosConfig, fastapi.Depends(require_memos_pat)],
   ) -> Attachment:
     body, content = await _parse_attachment_upload(request)
-    try:
+    with _request_errors(
+      AttachmentNotFoundError, AttachmentStorageUnavailableError, ValueError
+    ):
       memo_id = _memo_id(body.memo.removeprefix("memos/")) if body.memo else None
       if body.memo is not None and body.memo != f"memos/{memo_id}":
         raise ValueError(f"Invalid memo resource name: {body.memo}")
@@ -328,22 +272,9 @@ def register_backend(root: fastapi.APIRouter) -> None:
         memo_id=memo_id,
         storage_id=config.attachment_storage_id,
       )
-    except AttachmentNotFoundError as error:
-      raise _not_found(error) from error
-    except AttachmentStorageUnavailableError as error:
-      raise fastapi.HTTPException(
-        status_code=409,
-        detail="The configured Memos attachment storage is unavailable or read-only.",
-      ) from error
-    except ValueError as error:
-      raise _bad_request(str(error)) from error
     return attachment_from_solved(solved)
 
-  @protected.get(
-    "/attachments",
-    response_model=ListAttachmentsResponse,
-    response_model_exclude_none=True,
-  )
+  @protected.get("/attachments", response_model_exclude_none=True)
   async def list_attachments() -> ListAttachmentsResponse:
     attachments = await AttachmentApplicationService.list()
     return ListAttachmentsResponse(
@@ -353,12 +284,8 @@ def register_backend(root: fastapi.APIRouter) -> None:
   @protected.delete("/attachments/{raw_attachment_id}")
   async def delete_attachment(raw_attachment_id: str) -> dict:
     attachment_id_value = _memo_id(raw_attachment_id)
-    try:
+    with _request_errors(AttachmentOwnershipError, AttachmentNotFoundError):
       await AttachmentApplicationService.delete(attachment_id_value)
-    except AttachmentOwnershipError as error:
-      raise _bad_request(str(error)) from error
-    except AttachmentNotFoundError as error:
-      raise _not_found(error) from error
     return {}
 
   @protected_files.get("/attachments/{raw_attachment_id}/{filename}")
@@ -367,13 +294,11 @@ def register_backend(root: fastapi.APIRouter) -> None:
     filename: str,
   ) -> fastapi.Response:
     attachment_id_value = _memo_id(raw_attachment_id)
-    try:
+    with _request_errors(AttachmentNotFoundError):
       media_type, content = await AttachmentApplicationService.download(
         attachment_id_value,
         filename,
       )
-    except AttachmentNotFoundError as error:
-      raise _not_found(error) from error
     return fastapi.Response(content=content, media_type=media_type)
 
   root.include_router(public)
