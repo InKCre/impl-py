@@ -6,10 +6,11 @@ from typing import Annotated, Literal
 
 import pydantic
 
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
 from inkcre_core.schemas.source import SourceModel
 
 
-MAX_SOURCE_SEARCH_RESULTS = 20
+MAX_SOURCE_SEARCH_RESULTS = SEARCH_PAGE_SIZE
 SOURCE_SEARCH_TIMEOUT = 15
 SOURCE_SEARCH_INLINE_BYTES = 12 * 1024
 
@@ -44,6 +45,7 @@ class SourceSearchPage(pydantic.BaseModel):
   hits: tuple[SourceSearchHit, ...] = pydantic.Field(max_length=MAX_SOURCE_SEARCH_RESULTS)
   coverage: Literal["complete", "partial"] = "complete"
   scope: str | None = pydantic.Field(default=None, max_length=512)
+  next_cursor: SearchCursor | None = None
 
 
 class SourceSearchError(RuntimeError):
@@ -52,6 +54,25 @@ class SourceSearchError(RuntimeError):
   def __init__(self, code: str, message: str) -> None:
     self.code = code
     super().__init__(message)
+
+
+class SourceHitBuffer:
+  """Stop before a hit would overflow the inline page. The Source owns resumption."""
+
+  def __init__(self, scope: str, *, cursor_reserve: str) -> None:
+    self.hits: list[SourceSearchHit] = []
+    envelope = SourceSearchPage(hits=(), scope=scope, next_cursor=cursor_reserve)
+    self._remaining = SOURCE_SEARCH_INLINE_BYTES - len(envelope.model_dump_json().encode())
+
+  def append(self, hit: SourceSearchHit) -> bool:
+    size = len(hit.model_dump_json().encode()) + int(bool(self.hits))
+    if size > self._remaining:
+      if not self.hits:
+        raise SourceSearchError("invalid_result", "A single hit exceeds the inline budget")
+      return False
+    self._remaining -= size
+    self.hits.append(hit)
+    return True
 
 
 class SearchableSource(abc.ABC):

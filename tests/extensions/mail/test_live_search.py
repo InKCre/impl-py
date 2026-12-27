@@ -288,6 +288,52 @@ def test_header_candidates_are_verified_in_bounded_batches(
     assert (
       sum(line.startswith(b"UID FETCH ") for line in server.commands) == expected_fetches
     )
+    if count == 62:
+      assert not page.hits and page.next_cursor
+      page = search(async_runner, server, "账单", cursor=page.next_cursor, limit=1)
+      assert [hit.locator["uid"] for hit in page.hits] == [1]
+    assert page.next_cursor is None
+
+
+def test_mail_search_continues_after_last_scanned_uid(async_runner):
+  with imap_server("normal") as server:
+    server.messages = {i: MESSAGES[3] for i in range(1, 46)}
+    first = search(async_runner, server, "账单", limit=21)
+    assert [h.locator["uid"] for h in first.hits] == list(range(45, 24, -1))
+    assert first.next_cursor and "账单" not in first.next_cursor
+    server.messages[46] = MESSAGES[1]
+    del server.messages[24]
+    second = search(async_runner, server, "账单", limit=50, cursor=first.next_cursor)
+    assert [h.locator["uid"] for h in second.hits] == list(range(23, 0, -1))
+    assert second.next_cursor is None
+    for term, source_id in [("不同", 1), ("账单", 2)]:
+      with pytest.raises(SourceSearchError, match="cursor"):
+        search(async_runner, server, term, cursor=first.next_cursor, source_id=source_id)
+    server.validity += 1
+    with pytest.raises(SourceSearchError, match="cursor"):
+      search(async_runner, server, "账单", cursor=first.next_cursor)
+
+
+def test_mail_byte_budget_splits_pages_without_losing_hits(async_runner):
+  from inkcre_core.business.source.search import SOURCE_SEARCH_INLINE_BYTES
+
+  with imap_server("normal") as server:
+    subject = "账单" + "长" * 400
+    server.messages = {i: (subject, "Bank", "") for i in range(1, 53)}
+    uids = []
+    cursor = None
+    while True:
+      page = search(async_runner, server, "账单", limit=100, cursor=cursor)
+      assert len(page.model_dump_json().encode()) <= SOURCE_SEARCH_INLINE_BYTES
+      assert page.hits and len(page.hits) < 52
+      assert page.coverage == "complete"
+      uids.extend(hit.locator["uid"] for hit in page.hits)
+      assert len(uids) <= 52
+      if not page.next_cursor:
+        break
+      assert cursor != page.next_cursor
+      cursor = page.next_cursor
+    assert uids == list(range(52, 0, -1))
 
 
 @pytest.mark.parametrize("mode", ["normal", "strict"])
@@ -303,7 +349,7 @@ def test_compliant_body_search_and_limit(async_runner, mode):
     assert page.coverage == "complete"
     assert [hit.locator["uid"] for hit in page.hits] == [5, 4, 3, 2, 1]
     page = search(async_runner, server, "账单", limit=1)
-    assert page.coverage == "partial"
+    assert page.coverage == "complete" and page.next_cursor
     assert page.scope == "INBOX"
     assert [hit.locator["uid"] for hit in page.hits] == [3]
     assert ("账单" in server.literals) == (mode == "strict")
@@ -402,10 +448,11 @@ def test_search_diagnostics_distinguish_scope_and_result_limit(async_runner, mon
       assert event[f"inkcre.mail.{stage}_ms"] >= 0
   with imap_server("normal") as server:
     page = search(async_runner, server, "账单", limit=1)
-    assert page.coverage == "partial"
+    assert page.coverage == "complete" and page.next_cursor
     event = events[-1]
     assert event["inkcre.mail.mode"] == "text"
     assert event["inkcre.mail.candidate_count"] == 2
+    assert event["inkcre.mail.has_more"] == 1
     assert event["inkcre.mail.checked_count"] == event["inkcre.mail.limit"] == 1
     assert "inkcre.mail.fallback" not in event
     assert "inkcre.mail.headers_ms" not in event
@@ -452,6 +499,7 @@ def test_qq_combines_body_and_headers_without_trusting_coverage(
     assert [hit.locator["uid"] for hit in page.hits] == [3, 1]
     assert page.scope == "INBOX (server search: body, subject, sender)"
     assert page.coverage == "partial"
+    assert page.next_cursor is None
     assert events[-1]["inkcre.mail.mode"] == "qq_body_subject_sender"
     assert events[-1]["inkcre.mail.probe_count"] == 0
     assert sum(b"OR BODY " in cmd for cmd in server.commands) == 2

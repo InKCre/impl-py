@@ -9,12 +9,16 @@ import logging
 import re
 import socket
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from secrets import choice, token_hex
 from string import ascii_letters, digits
 
 from imapclient import IMAPClient
 from imapclient.exceptions import LoginError, ProtocolError
+import pydantic
+
+from inkcre_core.business.source import SourceTextSearchInput
+from inkcre_core.schemas.pagination import SearchCursor
 
 from .schema import IMAPParameters
 
@@ -35,6 +39,17 @@ logging.getLogger("imapclient.imapclient").addFilter(
 
 class LiteralSearchAbort(imaplib.IMAP4.abort):
   """The UTF-8 literal retry lost its connection or continuation."""
+
+
+class MailSearchInput(SourceTextSearchInput):
+  query: Annotated[
+    str,
+    pydantic.StringConstraints(
+      strip_whitespace=True, min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$"
+    ),
+  ]
+  mailbox: str = pydantic.Field(default="INBOX", min_length=1, max_length=512)
+  cursor: SearchCursor | None = None
 
 
 def search_probe(query: str) -> str:

@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import timezone
 import json
 import re
 from typing import Protocol
@@ -19,16 +19,18 @@ from .records import (
   ObservationPage,
   ObservationQuery,
   ObservationRecord,
+  PostgreSQLPosition,
+  LokiPosition,
+  nanoseconds,
 )
-
-
-def _nanoseconds(value: datetime) -> int:
-  delta = value - datetime(1970, 1, 1, tzinfo=timezone.utc)
-  return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
 
 
 class ObservabilityUnavailable(RuntimeError):
   """Selected backend failed; callers must not reinterpret this as empty results."""
+
+
+class _PageTooLarge(ObservabilityUnavailable):
+  pass
 
 
 class ObservationBackend(Protocol):
@@ -72,6 +74,13 @@ class PostgreSQLBackend:
       col(LogModel.timestamp) >= query.since,
       col(LogModel.timestamp) < query.until,
     )
+    if query.cursor is not None:
+      if not isinstance(query.cursor, PostgreSQLPosition):
+        raise ValueError("Expected a PostgreSQL cursor")
+      statement = statement.where(
+        sa.tuple_(col(LogModel.timestamp), col(LogModel.id))
+        < (query.cursor.timestamp, query.cursor.id)
+      )
     attrs = col(LogModel.attributes)
     if query.kind is not None:
       statement = statement.where(
@@ -120,9 +129,15 @@ class PostgreSQLBackend:
       )
       for row in rows[: query.limit]
     ]
+    next_cursor = None
+    if len(rows) > query.limit:
+      last = rows[query.limit - 1]
+      assert last.id is not None
+      next_cursor = PostgreSQLPosition(timestamp=last.timestamp, id=last.id)
     return ObservationPage(
       records=records,
-      truncated=len(rows) > query.limit,
+      truncated=next_cursor is not None,
+      next_cursor=next_cursor,
       since=query.since,
       until=query.until,
       backend=self.name,
@@ -190,7 +205,7 @@ class LokiBackend:
         "operation": record.attributes.get("inkcre.operation", ""),
         "body": record.body,
       }
-      values.append([str(_nanoseconds(record.timestamp)), json.dumps(projected)])
+      values.append([str(nanoseconds(record.timestamp)), json.dumps(projected)])
     response = await self.client.post(
       self.url + "/loki/api/v1/push",
       json={
@@ -226,15 +241,66 @@ class LokiBackend:
       selector += f" | severity >= {query.severity_min}"
     if query.text:
       selector += " | body =~ " + json.dumps("(?is).*" + re.escape(query.text) + ".*")
+    start, end = nanoseconds(query.since), nanoseconds(query.until)
+    consumed = 0
+    if query.cursor is not None:
+      if not isinstance(query.cursor, LokiPosition):
+        raise ValueError("Expected a Loki cursor")
+      consumed = query.cursor.consumed
+      end = int(query.cursor.timestamp_ns) + int(consumed > 0)
+
+    # Loki supplies no secondary sort. Resolve a timestamp shared across a page
+    # boundary before using record IDs to order its members. Normal pages need
+    # just one bounded read, independent of how deep the user has paged.
+    size = query.limit
+    count = size + 1
+    while True:
+      try:
+        batch = await self._range(selector, start, end, count)
+      except _PageTooLarge:
+        if size == 1 or count > size + 1:
+          # Never guess the ordering of a timestamp group too large to read.
+          raise
+        size //= 2
+        count = size + 1
+        continue
+      skipped = min(consumed, sum(stamp == end - 1 for stamp, _ in batch))
+      rows = batch[skipped:]
+      if len(batch) < count or (len(rows) > size and rows[size - 1][0] != rows[-1][0]):
+        break
+      count *= 2
+
+    page = rows[:size]
+    next_cursor = None
+    if len(rows) > size:
+      boundary = page[-1][0]
+      seen = 0
+      if rows[size][0] == boundary:
+        seen = sum(stamp == boundary for stamp, _ in page)
+        if boundary == end - 1:
+          seen += skipped
+      next_cursor = LokiPosition(timestamp_ns=str(boundary), consumed=seen)
+    return ObservationPage(
+      records=[record for _, record in page],
+      truncated=next_cursor is not None,
+      next_cursor=next_cursor,
+      since=query.since,
+      until=query.until,
+      backend=self.name,
+    )
+
+  async def _range(
+    self, selector: str, start: int, end: int, limit: int
+  ) -> list[tuple[int, ObservationRecord]]:
     async with self.client.stream(
       "GET",
       self.url + "/loki/api/v1/query_range",
       params={
         "query": selector,
-        "start": str(_nanoseconds(query.since)),
-        "end": str(_nanoseconds(query.until) - 1),
+        "start": str(start),
+        "end": str(end),
         "direction": "backward",
-        "limit": query.limit + 1,
+        "limit": limit,
       },
     ) as response:
       if response.status_code != 200:
@@ -243,27 +309,18 @@ class LokiBackend:
       async for chunk in response.aiter_bytes():
         body.extend(chunk)
         if len(body) > 8 * 1024 * 1024:
-          raise ObservabilityUnavailable(
-            "Selected observability backend response exceeded limit"
-          )
+          raise _PageTooLarge("Selected observability backend response exceeded limit")
     result = _LokiResponse.model_validate_json(body)
     if result.status != "success" or result.data.resultType != "streams":
       raise ObservabilityUnavailable(
         "Selected observability backend returned an invalid result"
       )
-    records = [
-      ObservationRecord.model_validate(json.loads(line)["record"])
+    entries = [
+      (int(stamp), ObservationRecord.model_validate(json.loads(line)["record"]))
       for stream in result.data.result
-      for _, line in stream.values
+      for stamp, line in stream.values
     ]
-    records.sort(key=lambda record: (record.timestamp, record.id), reverse=True)
-    return ObservationPage(
-      records=records[: query.limit],
-      truncated=len(records) > query.limit,
-      since=query.since,
-      until=query.until,
-      backend=self.name,
-    )
+    return sorted(entries, key=lambda row: (row[0], row[1].id), reverse=True)
 
   async def aclose(self) -> None:
     if self._owns_client:

@@ -852,7 +852,7 @@ class RelationRepository(Repository):
       statement = statement.where(sqlmodel.col(RelationModel.content).in_(tuple(contents)))
     return tuple(await self._session.scalars(statement))
 
-  async def read_incident_edges(
+  async def read_incident_edges(  # noqa: PLR0913
     self,
     blocks: typing.Sequence[BlockID],
     *,
@@ -860,11 +860,15 @@ class RelationRepository(Repository):
     contents: tuple[str, ...] | None,
     disabled_contents: tuple[str, ...],
     limit: int,
+    after: RelationID | None = None,
   ) -> list[tuple[BlockID, RelationID, BlockID, BlockID, str]]:
     if not blocks:
       return []
     query = incident_edges_query(
-      direction, filtered=contents is not None, excluding=bool(disabled_contents)
+      direction,
+      filtered=contents is not None,
+      excluding=bool(disabled_contents),
+      resume=after is not None,
     )
     rows = await self._session.execute(
       query,
@@ -872,6 +876,7 @@ class RelationRepository(Repository):
         "block_ids": list(blocks),
         "contents": contents,
         "disabled_contents": disabled_contents,
+        "after_edge": after,
         "edge_limit": limit,
       },
     )

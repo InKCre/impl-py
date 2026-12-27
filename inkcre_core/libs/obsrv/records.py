@@ -4,6 +4,7 @@ import math
 import uuid
 
 from pydantic import (
+  AwareDatetime,
   BaseModel,
   ConfigDict,
   Field,
@@ -58,6 +59,29 @@ class ObservationRecord(BaseModel):
     return value
 
 
+def nanoseconds(value: datetime) -> int:
+  delta = value - datetime(1970, 1, 1, tzinfo=timezone.utc)
+  return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
+
+
+class PostgreSQLPosition(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  backend: Literal["postgresql"] = "postgresql"
+  timestamp: AwareDatetime
+  id: int = Field(strict=True, gt=0, lt=2**63)
+
+
+class LokiPosition(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  backend: Literal["loki"] = "loki"
+  # Preserve nanoseconds across JavaScript clients.
+  timestamp_ns: str = Field(pattern=r"^-?[0-9]{1,19}$")
+  consumed: int = Field(strict=True, ge=0)
+
+
+type ObservationPosition = PostgreSQLPosition | LokiPosition
+
+
 class ObservationQuery(BaseModel):
   model_config = ConfigDict(extra="forbid")
   since: datetime
@@ -70,6 +94,7 @@ class ObservationQuery(BaseModel):
   peer_id: uuid.UUID | None = None
   operation: str | None = Field(default=None, max_length=128)
   text: str | None = Field(default=None, max_length=256)
+  cursor: ObservationPosition | None = None
 
   @field_validator("since", "until")
   @classmethod
@@ -84,12 +109,21 @@ class ObservationQuery(BaseModel):
       raise ValueError("since must precede until")
     if (self.until - self.since).total_seconds() > 31 * 86400:
       raise ValueError("query window cannot exceed 31 days")
+    if self.cursor is not None:
+      position = (
+        nanoseconds(self.cursor.timestamp)
+        if isinstance(self.cursor, PostgreSQLPosition)
+        else int(self.cursor.timestamp_ns)
+      )
+      if not nanoseconds(self.since) <= position < nanoseconds(self.until):
+        raise ValueError("Observation cursor is outside the requested window")
     return self
 
 
 class ObservationPage(BaseModel):
   records: list[ObservationRecord]
   truncated: bool
+  next_cursor: ObservationPosition | None = None
   since: datetime
   until: datetime
   backend: BackendName

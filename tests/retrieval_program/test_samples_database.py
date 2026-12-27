@@ -52,6 +52,7 @@ from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.retrieval_program import ProgramError
 from inkcre_core.schemas.retrieval_session import RetrievalSession
 from inkcre_core.schemas.sink import SinkModel
@@ -230,13 +231,13 @@ def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monke
     return models
 
   limits = []
-  retrieve_local = SemanticRetrievalManager.retrieve_local
+  retrieve_vector = SemanticRetrievalManager.retrieve_vector
 
-  async def record_candidates(query, profile, options):
+  async def record_candidates(profile, vector, options, window):
     limits.append(options.limit)
-    return await retrieve_local(query, profile, options)
+    return await retrieve_vector(profile, vector, options, window)
 
-  monkeypatch.setattr(SemanticRetrievalManager, "retrieve_local", record_candidates)
+  monkeypatch.setattr(SemanticRetrievalManager, "retrieve_vector", record_candidates)
 
   monkeypatch.setattr(
     "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
@@ -330,6 +331,20 @@ def test_scripts_and_restore_via_http(async_runner, graph_fixture, models, monke
         resumed = await turn(9, 2, session=page["session"])
         assert resumed["value"] == proof
 
+        paged = await client.post(
+          "/retrieval/programs",
+          json={
+            "script": (
+              'all_hits = fetch(hybrid("回滚"))\n'
+              "assert len(all_hits) == 2\n"
+              'assert fetch(hybrid("回滚", limit=1, offset=1)) == all_hits[1:]\n'
+              'assert not fetch(semantic("回滚", offset=1))\n'
+              "all_hits"
+            )
+          },
+        )
+        assert paged.status_code == 200, paged.text
+        sessions.add(UUID(paged.json()["session"]))
         limits.clear()
         probe = await client.post(
           "/retrieval/programs",
@@ -699,3 +714,111 @@ def program_independent_journey(async_runner, graph_fixture, models, monkeypatch
         assert hit["reasons"][0]["feature"] == feature
 
   async_runner.run(run())
+
+
+def test_program_pages_across_seed_evidence_and_scan_boundaries(async_runner, monkeypatch):
+  from inkcre_core.business.retrieval_program import (
+    close_retrieval_pool,
+    run_retrieval_program,
+  )
+  from inkcre_core.schemas.retrieval_program import RetrievalProgramRequest
+
+  resolver = "test.paged.v1"
+  monkeypatch.setitem(ResolverManager.RESOLVER_CLS, resolver, TextResolver)
+  with TestSession() as db, db.begin():
+    blocks = seed_blocks(
+      (
+        BlockForm(resolver=resolver, content="pageable" if i else "一" * 12000 + "尾页")
+        for i in range(503)
+      ),
+      db,
+    )
+    ids = [block.id or 0 for block in blocks]
+    assert all(ids)
+    for target in ids[1:104]:
+      seed_relation(ids[0], target, "fan", db)
+    seed_relation(ids[50], ids[-1], "unique", db)
+    seed_relation(ids[0], ids[-1], "end", db)
+
+  sessions = set()
+
+  async def run():
+    report = await LexicalRetrievalManager.rebuild(
+      LexicalMaintenanceOptions(
+        max_records=len(ids),
+        after_block=ids[0] - 1,
+        rebuild_cutoff=datetime.now(timezone.utc),
+      )
+    )
+    assert report.indexed == len(ids)
+
+    async def check(script):
+      result = await run_retrieval_program(RetrievalProgramRequest(script=script))
+      sessions.add(result.session)
+      return result
+
+    source = f'scan(Block.resolver == "{resolver}", limit=1)'
+    partial = await check(
+      'seeds = fetch(hybrid("pageable", limit=51))\n'
+      'hits(seeds).expand(Relation.content == "unique")'
+    )
+    assert [item.entity for item in partial.items or ()] == [f"block:{ids[-1]}"]
+    (diagnostic,) = partial.diagnostics
+    assert diagnostic.feature_error and diagnostic.feature_error.feature == "semantic"
+    assert diagnostic.feature_error.code == "unavailable"
+    # The only applicable edge belongs to seed 51.
+    seeds = f'scan(Block.resolver == "{resolver}", limit=51)'
+    unique = await check(f'{seeds}.expand(Relation.content == "unique")')
+    assert [item.entity for item in unique.items or ()] == [f"block:{ids[-1]}"]
+    # Graph pages are selected after ranking, also with a custom conduct function.
+    for operation in (
+      'expand(via=Relation.content == "fan", offset=100)',
+      'propagate(via=Relation.content == "fan", offset=100)',
+      'propagate(via=Relation.content == "fan", offset=100, conduct=lambda e: 0.5)',
+    ):
+      last = await check(f"{source}.{operation}")
+      assert [item.entity for item in last.items or ()] == [
+        f"block:{key}" for key in ids[101:104]
+      ]
+    tail = await check(f'scan(Block.resolver == "{resolver}", limit=5, offset=500)')
+    assert [item.entity for item in tail.items or ()] == [
+      f"block:{key}" for key in ids[500:]
+    ]
+    text = await check(f"fetch({source})[0].text(offset=12000, length=20)")
+    assert text.value == "尾页"
+    # A post-filtered page can be empty and still carry a usable position.
+    edges = await check(
+      f"h = fetch({source})[0]\n"
+      'via = (Relation.content == "end") | (Relation.content == "missing")\n'
+      "a = h.edge_page(via=via, limit=100)\n"
+      "assert not a.edges and a.next_cursor\n"
+      "h.edge_page(via=via, limit=100, cursor=a.next_cursor)"
+    )
+    assert edges.value == {
+      "edges": [
+        {"source": f"block:{ids[0]}", "target": f"block:{ids[-1]}", "content": "end"}
+      ],
+      "next_cursor": None,
+    }
+    lexical = await check('lexical("pageable", limit=100, offset=500)')
+    assert [item.entity for item in lexical.items or ()] == [
+      f"block:{key}" for key in ids[-2:]
+    ]
+    evidence = await check(f'lexical("pageable", evidence_for={ids[-1]})')
+    assert [item.entity for item in evidence.items or ()] == [f"block:{ids[-1]}"]
+    projection = await check(
+      f"docs = fetch({seeds})\n"
+      'index = project(docs, lambda hit: "token", kind="lexical")\n'
+      'index.search("token", offset=50)'
+    )
+    assert [item.entity for item in projection.items or ()] == [f"block:{ids[50]}"]
+
+  try:
+    async_runner.run(run())
+  finally:
+    async_runner.run(close_retrieval_pool())
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        delete(RetrievalSession).where(col(RetrievalSession.id).in_(sessions))
+      )
+      db.connection().execute(delete(BlockModel).where(col(BlockModel.id).in_(ids)))

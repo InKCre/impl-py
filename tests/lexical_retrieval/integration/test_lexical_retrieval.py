@@ -572,6 +572,73 @@ def test_lexical_target_evidence_is_bounded_in_sql(async_runner, monkeypatch, cu
   assert all("join lateral" in sql and "count(" in sql for sql, _ in reads)
 
 
+def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks(async_runner):
+  import fastapi
+  import httpx
+
+  from app.routes.lexical_retrieval import ROUTER
+  from tests.database import seed_relation
+
+  _reset()
+  register_core_resolvers()
+  with TestSession() as db, db.begin():
+    owner, *parts = seed_blocks(
+      [BlockForm(resolver="core.text.v1", content="Owner")]
+      + [BlockForm(resolver="core.text.v1", content="manymatches")] * 127,
+      db,
+    )
+    for part in parts[:70]:
+      assert owner.id is not None and part.id is not None
+      seed_relation(owner.id, part.id, "core.representation.original", db)
+  assert (
+    async_runner.run(
+      LexicalRetrievalManager.rebuild(LexicalMaintenanceOptions(max_records=150))
+    ).indexed
+    == 128
+  )
+  app = fastapi.FastAPI()
+  app.include_router(ROUTER)
+
+  async def check(path, options, expected):
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+      params = {"query": "manymatches", "limit": 51, **options}
+      ids = []
+      while True:
+        response = await client.post(path, json=params)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        ids.extend(row["block"]["id"] for row in page.get("groups", page.get("matches")))
+        assert len(ids) <= len(expected)
+        if not page["next_cursor"]:
+          break
+        params.update(cursor=page["next_cursor"], limit=23)
+      assert ids == expected
+      changed = await client.post(path, json={**params, "query": "other"})
+      assert changed.status_code == 422
+
+  from inkcre_core.business.info_base.main import InfoBaseManager
+  from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
+
+  all_ids = [part.id for part in parts]
+  first = async_runner.run(InfoBaseManager.retrieve("manymatches", "lexical", 100))[
+    "lexical"
+  ].result
+  assert isinstance(first, LexicalRetrievalResult) and first.next_cursor
+  tail = async_runner.run(
+    InfoBaseManager.retrieve(
+      "manymatches", "lexical", 100, cursors={"lexical": first.next_cursor}
+    )
+  )["lexical"].result
+  assert isinstance(tail, LexicalRetrievalResult) and not tail.next_cursor
+  assert [m.block.id for m in (*first.matches, *tail.matches)] == all_ids
+  async_runner.run(check("/lexical-retrieval", {}, all_ids))
+  targets = "/lexical-retrieval/targets"
+  async_runner.run(check(targets, {}, [owner.id, *all_ids[70:]]))
+  async_runner.run(check(targets, {"evidence_for": owner.id}, all_ids[:70]))
+
+
 def test_compact_targets_only_replace_evidence_blocks_with_references(async_runner):
   import fastapi
   import httpx

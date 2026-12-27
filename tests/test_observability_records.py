@@ -79,7 +79,7 @@ def test_loki_roundtrip_encodes_filters_and_does_not_leak_auth(async_runner):
         "data": {
           "resultType": "streams",
           "result": [
-            {"values": [["1793754123123456000", line], ["1793754123123456000", line]]}
+            {"values": [["1793754123123456000", line], ["1793754123123455999", line]]}
           ],
         },
       },
@@ -461,5 +461,132 @@ def test_caldav_conflict_content_exception_is_scoped_to_the_selected_event(
     assert (field in conflict.attributes) is not privacy
     assert field not in exchange.attributes
     assert "private" not in repr([conflict, exchange])
+
+  async_runner.run(scenario())
+
+
+def test_loki_pages_resolve_timestamp_ties_across_unordered_streams(async_runner):
+  from inkcre_core.libs.obsrv.records import nanoseconds
+
+  now = nanoseconds(NOW)
+  values = [
+    (
+      stamp,
+      json.dumps(
+        {
+          "record": ObservationRecord(timestamp=NOW, id=str(id_), body="x").model_dump(
+            mode="json"
+          )
+        }
+      ),
+    )
+    for id_, stamp in enumerate([now + 1, *([now] * 7), now - 1, now - 2])
+  ]
+  requests = []
+
+  def handle(request):
+    params = request.url.params
+    end = int(params["end"])
+    limit = int(params["limit"])
+    rows = [row for row in values if row[0] < end][:limit]
+    requests.append((end, limit))
+    streams = [{"values": [[str(stamp), line]]} for stamp, line in rows]
+    if len(requests) % 2 == 1:
+      streams.reverse()
+    return httpx.Response(
+      200, json={"status": "success", "data": {"resultType": "streams", "result": streams}}
+    )
+
+  async def scenario():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+      backend = LokiBackend(
+        url="https://logs.example", deployment_id="deployment", client=client
+      )
+      position = None
+      ids = []
+      while True:
+        result = await backend.query(
+          ObservationQuery(
+            since=NOW - timedelta(seconds=1),
+            until=NOW + timedelta(microseconds=1),
+            limit=3,
+            cursor=position,
+          )
+        )
+        ids.extend(row.id for row in result.records)
+        assert len(ids) <= len(values)
+        assert result.truncated == bool(result.next_cursor)
+        position = result.next_cursor
+        if position is None:
+          break
+      assert ids == ["0", "7", "6", "5", "4", "3", "2", "1", "8", "9"]
+      assert requests[0] == (now + 1000, 4)
+      assert requests[-1][0] == now - 1
+
+  async_runner.run(scenario())
+
+
+@pytest.mark.database
+def test_postgresql_observation_cursor_uses_both_sort_keys(async_runner):
+  from sqlmodel import col
+
+  marker = uuid.uuid4().hex
+
+  async def scenario():
+    sessions = current_core().sessions
+    backend = PostgreSQLBackend(sessions)
+
+    def event(index):
+      return ObservationRecord(timestamp=NOW, trace_id=marker, body=str(index))
+
+    try:
+      await backend.write([event(i) for i in range(9)])
+      args = {
+        "since": NOW - timedelta(seconds=1),
+        "until": NOW + timedelta(seconds=1),
+        "trace_id": marker,
+        "limit": 3,
+      }
+      first = await backend.query(ObservationQuery(**args))
+      await backend.write([event(9)])
+      assert first.next_cursor
+      second = await backend.query(ObservationQuery(**args, cursor=first.next_cursor))
+      assert second.next_cursor
+      last = await backend.query(ObservationQuery(**args, cursor=second.next_cursor))
+      assert not last.next_cursor and not last.truncated
+      assert [row.body for page in (first, second, last) for row in page.records] == list(
+        "876543210"
+      )
+    finally:
+      async with sessions.begin() as session:
+        await session.execute(delete(LogModel).where(col(LogModel.trace_id) == marker))
+
+  async_runner.run(scenario())
+
+
+def test_large_loki_responses_retry_a_smaller_resumable_page(async_runner, monkeypatch):
+  from inkcre_core.libs.obsrv.backends import _PageTooLarge
+  from inkcre_core.libs.obsrv.records import nanoseconds
+
+  async def scenario():
+    async with httpx.AsyncClient() as client:
+      backend = LokiBackend(
+        url="https://logs.example", deployment_id="deployment", client=client
+      )
+
+      async def fetch(selector, start, end, limit):
+        if limit > 3:
+          raise _PageTooLarge()
+        return [
+          (end - i, ObservationRecord(timestamp=NOW, body="x")) for i in range(1, limit + 1)
+        ]
+
+      monkeypatch.setattr(backend, "_range", fetch)
+      page = await backend.query(
+        ObservationQuery(since=NOW - timedelta(seconds=1), until=NOW, limit=4)
+      )
+      assert page.truncated and len(page.records) == 2
+      assert page.next_cursor and page.next_cursor.backend == "loki"
+      assert page.next_cursor.timestamp_ns == str(nanoseconds(NOW) - 2)
 
   async_runner.run(scenario())

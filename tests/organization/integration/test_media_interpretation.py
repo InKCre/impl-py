@@ -882,3 +882,34 @@ def test_late_sweep_cannot_reopen_a_cancelled_attempt(
   assert calls == 1
   found = async_runner.run(LexicalRetrievalManager.retrieve_local("image"))
   assert [m.block.id for m in found.matches] == [image_for_extraction.id]
+
+
+def test_other_candidate_relations_cannot_hide_a_new_media_request(async_runner):
+  from tests.database import seed_relation
+
+  _reset_runtime_rows()
+  register_core_resolvers()
+  try:
+    with TestSession() as db, db.begin():
+      media, *others = seed_blocks(
+        [BlockForm(resolver="core.image.v1", content="image")]
+        + [BlockForm(resolver="core.text.v1", content=f"other {i}") for i in range(6)],
+        db,
+      )
+    assert media.id is not None and media.updated_at is not None
+    async_runner.run(MediaInterpretationBehaviorResolver.record_candidate(media.id))
+    with TestSession() as db, db.begin():
+      for other in others:
+        assert other.id is not None
+        seed_relation(media.id, other.id, media_interpretation.CANDIDATE_RELATION, db)
+    async_runner.run(
+      media_interpretation._record_deferred(
+        media, "failed", "http_404", attempt_started_at=media.updated_at
+      )
+    )
+    assert not any(
+      edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
+      for edge in read_relations(media.id, include_in=False)
+    )
+  finally:
+    _reset_runtime_rows()

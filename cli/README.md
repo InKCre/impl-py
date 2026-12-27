@@ -2,6 +2,8 @@
 
 使用已获准的部署连接。从命令行自身的帮助获取当前版本的操作。先确认选中的环境再发出写入。
 
+用 `inkcre-cli recall 关键词 --mode lexical --limit 50 --json` 读取一页。把结果中的 `next_cursor` 用作下一次的 `--cursor`，保持检索词、模式、执行 Peer 和筛选条件一致。首次查询可以同时选两种模式，后续按各自的游标分别查询。老版 Core 可能只返回首批结果且不提供游标。
+
 用 `inkcre-cli extension upgrade <namespace/name> --version <版本>` 升级已选择的 Extension。版本与来源已一致时直接返回。原来启用的 Extension 会短暂停用，命令会等到新版本运行。原来未启用时只更新选择。
 
 省略 `--source-repository <URL>` 和 `--registry` 时沿用当前来源。`--peer <Peer ID>` 指定目标 Peer，需要接入的 Core 支持转发 Extension 状态查询。`--timeout-seconds` 调整总等待上限（默认 300 秒）。中途失败时，可按报错中的状态和命令继续处理。

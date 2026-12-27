@@ -677,6 +677,12 @@ def test_automatic_media_interpretation_terminal_outcomes(
       )
     return ()
 
+  async def requests(ids, *, to_ids, content):
+    assert (
+      ids == (1,) and to_ids == (9,) and content == media_interpretation.CANDIDATE_RELATION
+    )
+    return ()
+
   deferred: list[str] = []
 
   async def delete_prefix(from_, to_, prefix):
@@ -694,6 +700,7 @@ def test_automatic_media_interpretation_terminal_outcomes(
     yield SimpleNamespace(
       blocks=SimpleNamespace(get=get_block),
       relations=SimpleNamespace(
+        get_outgoing_many=requests,
         get_endpoint_page=get_page,
         delete_outgoing_prefix=delete_prefix,
         create=create_rel,

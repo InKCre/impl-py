@@ -158,3 +158,13 @@ def test_hits_captures_scores_and_reasons_without_rerunning_features(
     assert error.value.diagnostic.limit == "result_count"
 
   async_runner.run(run())
+
+
+def test_fusion_keeps_every_distinct_input_before_explicit_top(async_runner, monkeypatch):
+  async def loaded(self, ids):
+    return None
+
+  monkeypatch.setattr(RetrievalHost, "_load", loaded)
+  rows = [(f"block:{i}", "brief", "pdf", "", 1.0, []) for i in range(1, 601)]
+  result = async_runner.run(RetrievalHost().fuse(rows[:300], rows[300:]))
+  assert len(result) == 600 and result[-1][0] == "block:600"

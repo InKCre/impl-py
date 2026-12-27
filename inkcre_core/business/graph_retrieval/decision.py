@@ -73,7 +73,7 @@ class _Weight(BaseModel):
 
 class DecisionOutput(BaseModel):
   model_config = ConfigDict(extra="forbid", strict=True)
-  weights: list[_Weight] = Field(max_length=16)
+  weights: list[_Weight]
   stop: StrictBool
 
 

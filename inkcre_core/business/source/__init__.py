@@ -12,6 +12,7 @@ from .job import (
 )
 from .search import (
   SearchableSource,
+  SourceHitBuffer,
   SourceSearchError,
   SourceSearchHit,
   SourceSearchInput,
@@ -23,6 +24,7 @@ __all__ = [
   "SourceBase",
   "SourceManager",
   "SearchableSource",
+  "SourceHitBuffer",
   "SourceSearchError",
   "SourceSearchHit",
   "SourceSearchInput",

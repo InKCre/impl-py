@@ -5,7 +5,11 @@ from pydantic import ValidationError
 
 from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.libs.obsrv.backends import ObservabilityUnavailable
-from inkcre_core.libs.obsrv.records import ObservationRequest
+from inkcre_core.libs.obsrv.records import (
+  ObservationPage,
+  ObservationRequest,
+  ObservationStatus,
+)
 from inkcre_core.libs.obsrv.runtime import current_observability
 
 ROUTER = fastapi.APIRouter(tags=["observability"])
@@ -16,7 +20,9 @@ _MAX_BYTES = 256 * 1024
 
 
 @ROUTER.post("/observability")
-async def observability(request: fastapi.Request):
+async def observability(
+  request: fastapi.Request,
+) -> ObservationPage | ObservationStatus | dict[str, int]:
   runtime = current_observability()
   if runtime is None:
     raise fastapi.HTTPException(503, "Observability is not initialized")
@@ -40,6 +46,9 @@ async def observability(request: fastapi.Request):
         return runtime.status()
       if body.action == "query":
         assert body.query is not None
+        cursor = body.query.cursor
+        if cursor is not None and cursor.backend != runtime.selected:
+          raise fastapi.HTTPException(409, "Observability backend selection changed")
         try:
           return await runtime.query(body.query)
         except ObservabilityUnavailable as error:

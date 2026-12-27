@@ -4,9 +4,10 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from inkcre_core.schemas.retrieval import RetrievalItem
+from inkcre_core.schemas.retrieval import FeatureError, RetrievalItem
 
 RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v2"
+PAGED_RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v3"
 
 
 class RetrievalProgramRequest(BaseModel):
@@ -25,6 +26,9 @@ class ProgramDiagnostic(BaseModel):
   line: int | None = None
   column: int | None = None
   limit: str | None = None
+  feature_error: FeatureError | None = Field(
+    default=None, exclude_if=lambda value: value is None
+  )
 
 
 class RetrievalProgramResult(BaseModel):

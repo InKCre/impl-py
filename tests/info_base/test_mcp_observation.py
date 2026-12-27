@@ -84,10 +84,43 @@ def test_zero_hits_vs_degraded_and_failed_query(events):
   assert events[-1]["outcome"] == "error"
 
 
+def test_next_pages_are_counted_without_recording_cursors(events):
+  paged = {"next_cursor": SENTINEL}
+  _call(
+    "query",
+    {"query": SENTINEL, "features": ["lexical"]},
+    {**paged, "results": [], "source_results": [paged, {"coverage": "partial"}]},
+  )
+  assert events[-1]["inkcre.mcp.next_page_count"] == 2
+  assert events[-1]["inkcre.mcp.partial_count"] == 1
+  _call("expand_entities", {}, {"results": [paged, {"next_cursor": None}]})
+  assert events[-1]["inkcre.mcp.next_page_count"] == 1
+
+
 def test_programs_do_not_expose_values_or_messages(events):
   args = {"script": SENTINEL}
   _call("query_extensions", args, {"value": {"error": SENTINEL, "results": [SENTINEL]}})
   assert events[-1]["outcome"] == "success"
+  _call(
+    "run_retrieval_program",
+    args,
+    {
+      "diagnostics": [
+        {
+          "message": SENTINEL,
+          "feature_error": {
+            "feature": "semantic",
+            "code": "unavailable",
+            "message": SENTINEL,
+          },
+        }
+      ],
+      "value": SENTINEL,
+    },
+  )
+  assert events[-1]["outcome"] == "partial"
+  assert events[-1]["inkcre.mcp.stage"] == "semantic"
+  assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
   diagnostic = {"kind": "function_error", "message": SENTINEL}
   for reason in ("password_required", SENTINEL):
     _call("run_extension_action", args, diagnostic, failed=True, reason=reason)

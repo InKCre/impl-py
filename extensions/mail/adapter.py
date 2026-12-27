@@ -19,11 +19,17 @@ from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 from imapclient.imapclient import SocketTimeout
 
-from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
+from inkcre_core.business.source import (
+  SourceHitBuffer,
+  SourceSearchError,
+  SourceSearchHit,
+  SourceSearchPage,
+)
+from inkcre_core.schemas.pagination import CursorScope, InvalidCursor
 from inkcre_core.libs.obsrv.telemetry import operation
 from libs.obsrv.main import get_logger
 
-from .live_search import LiteralSearchAbort, LiveSearchSession
+from .live_search import LiteralSearchAbort, LiveSearchSession, MailSearchInput
 from .schema import (
   BodyFact,
   CanonicalEmail,
@@ -375,6 +381,27 @@ def _visible_mailboxes(
     yield normalized_name, rendered_attributes
 
 
+_PREVIEW_FIELDS = "HEADER.FIELDS (SUBJECT FROM)"
+
+
+def _preview_hit(
+  row: dict, locator: dict[str, str | int], fields: list[tuple[str, str]], needle: str
+) -> SourceSearchHit | None:
+  raw = row.get(f"BODY[{_PREVIEW_FIELDS}]<0>".encode(), b"")
+  message = email.message_from_bytes(raw or b"", policy=email.policy.default)
+  if fields and not any(
+    needle in str(message.get(field) or "").casefold() for field, _ in fields
+  ):
+    return None
+  internal_date = row.get(b"INTERNALDATE")
+  return SourceSearchHit(
+    locator=locator,
+    label=str(message.get("Subject") or "")[:512] or None,
+    excerpt=str(message.get("From") or "")[:512] or None,
+    timestamp=_normalized_internal_date(internal_date) if internal_date else None,
+  )
+
+
 class IMAPAdapter:
   """One short-lived, serialized async facade over IMAPClient."""
 
@@ -506,23 +533,22 @@ class IMAPAdapter:
   async def search_mailbox(
     self,
     session: LiveSearchSession,
-    mailbox: str,
-    query: str,
-    limit: int,
+    source_id: int,
+    options: MailSearchInput,
     exclusions: MailboxExclusionPolicy,
   ) -> SourceSearchPage:
     try:
       with operation("mail.search", attributes=session.metrics):
         reused = session.client is not None
         try:
-          return await self._search_mailbox(session, mailbox, query, limit, exclusions)
+          return await self._search_mailbox(session, source_id, options, exclusions)
         except (IMAPClientAbortError, OSError) as error:
           # A server may have closed an idle socket. Only replay a read once,
           # inside the original deadline. Never retry a timed-out worker.
           if not reused or isinstance(error, TimeoutError):
             raise
           session.close()
-          return await self._search_mailbox(session, mailbox, query, limit, exclusions)
+          return await self._search_mailbox(session, source_id, options, exclusions)
     except Exception as error:
       if isinstance(error, SourceSearchError):
         LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
@@ -573,11 +599,11 @@ class IMAPAdapter:
   async def _search_mailbox(
     self,
     session: LiveSearchSession,
-    mailbox: str,
-    query: str,
-    limit: int,
+    source_id: int,
+    options: MailSearchInput,
     exclusions: MailboxExclusionPolicy,
   ) -> SourceSearchPage:
+    mailbox, query, limit = options.mailbox, options.query, options.limit
     client, name, uid_validity, exists = await self._open_search_mailbox(
       session, mailbox, exclusions
     )
@@ -630,57 +656,65 @@ class IMAPAdapter:
       suffix = " (server search: body, subject, sender)"
     else:
       mode, suffix = "text", ""
+    cursor = CursorScope(
+      "imap", source_id, self.binding.model_dump(), name, uid_validity, query, mode
+    )
+    try:
+      before = cursor.decode(options.cursor)
+    except InvalidCursor as error:
+      raise SourceSearchError("invalid_arguments", str(error)) from error
+    # The exclusive UID boundary survives deletions and skips new arrivals.
+    if before is not None:
+      candidates = {uid for uid in candidates if uid < before}
     session.metrics["inkcre.mail.mode"] = mode
     session.metrics["inkcre.mail.candidate_count"] = len(candidates)
     session.metrics["inkcre.mail.limit"] = limit
-    checked = 0
+    session.metrics["inkcre.mail.continuation"] = int(before is not None)
+    scope = name[: 512 - len(suffix)] + suffix
+    buffer = SourceHitBuffer(scope, cursor_reserve=cursor.encode(1))
     batch_size = 20
-    budget = 3 * batch_size if fields else limit
-    hits = []
+    budget = max(limit, 3 * batch_size) if fields else limit
+    window = nlargest(budget, candidates)
     client.normalise_times = False
-    headers = "HEADER.FIELDS (SUBJECT FROM)"
     needle = query.casefold()
-    for batch in batched(nlargest(budget, candidates), batch_size):
+    scanned = 0
+    checked = 0
+    for batch in batched(window, batch_size):
       rows = await session.run(
         "fetch",
-        lambda: client.fetch(batch, [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"]),
+        lambda: client.fetch(
+          batch, [f"BODY.PEEK[{_PREVIEW_FIELDS}]<0.4096>", "INTERNALDATE"]
+        ),
       )
       for uid in batch:
         row = rows.get(uid)
-        if row is None:
-          continue
-        checked += 1
-        raw = row.get(f"BODY[{headers}]<0>".encode(), b"")
-        message = email.message_from_bytes(raw or b"", policy=email.policy.default)
-        subject = str(message.get("Subject") or "")
-        sender = str(message.get("From") or "")
-        if fields and not any(
-          needle in str(message.get(field) or "").casefold() for field, _ in fields
-        ):
-          continue
-        internal_date = row.get(b"INTERNALDATE")
-        hits.append(
-          SourceSearchHit(
-            locator={
-              "mailbox": name,
-              "uid_validity": uid_validity,
-              "uid": uid,
-            },
-            label=subject[:512] or None,
-            excerpt=sender[:512] or None,
-            timestamp=_normalized_internal_date(internal_date) if internal_date else None,
+        if row is not None:
+          checked += 1
+          hit = _preview_hit(
+            row, {"mailbox": name, "uid_validity": uid_validity, "uid": uid}, fields, needle
           )
-        )
-        if len(hits) == limit:
+          if hit is not None and not buffer.append(hit):
+            # This hit belongs to the next page, even though it was fetched.
+            break
+        scanned += 1
+        if len(buffer.hits) == limit:
           break
-      if len(hits) == limit:
-        break
+      else:
+        continue
+      break
+
+    # A header scan may use up its budget without a single verified match.
+    more = scanned < len(candidates)
     session.metrics["inkcre.mail.checked_count"] = checked
-    session.metrics["inkcre.mail.hit_count"] = len(hits)
+    session.metrics["inkcre.mail.hit_count"] = len(buffer.hits)
+    session.metrics["inkcre.mail.has_more"] = int(more)
     return SourceSearchPage(
-      hits=tuple(hits),
-      coverage="partial" if mode != "text" or len(hits) < len(candidates) else "complete",
-      scope=name[: 512 - len(suffix)] + suffix,
+      hits=tuple(buffer.hits),
+      # Paging is independent of provider coverage. Only lost candidates in
+      # the examined prefix count against an otherwise complete TEXT search.
+      coverage="partial" if mode != "text" or len(buffer.hits) < scanned else "complete",
+      scope=scope,
+      next_cursor=cursor.encode(window[scanned - 1]) if more else None,
     )
 
   async def read_ordinary_changes(
