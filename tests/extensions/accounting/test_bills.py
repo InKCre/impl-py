@@ -559,7 +559,8 @@ async def test_late_bank_file_adds_evidence_to_posted_voucher(mcp):
 
 @pytest.mark.database
 @pytest.mark.skipif(
-  os.getenv("INKCRE_MEASURE_BILLS") != "1", reason="opt-in 3500-row measurement"
+  os.getenv("INKCRE_MEASURE_BILLS") != "1",
+  reason="run pdm run test:bill-scale for 3500 rows",
 )
 async def test_bill_scale_measurement(mcp):
   """One functional run at the stated size. Count statements at the DB boundary."""

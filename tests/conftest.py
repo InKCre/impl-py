@@ -62,7 +62,7 @@ def disposable_database() -> str:
   from tests.database import TEST_ENGINE
 
   if not os.getenv("INKCRE_TEST_DATABASE_URL"):
-    pytest.skip("requires an explicitly selected disposable database")
+    pytest.skip("select a disposable database or use pdm run test:database --isolated")
   with TEST_ENGINE.connect() as runtime:
     name = runtime.execute(text("SELECT current_database()")).scalar_one()
     if owner_url := os.getenv("MIGRATION_DATABASE_URL"):
@@ -80,7 +80,7 @@ def disposable_database() -> str:
 def application_core_scope(request: pytest.FixtureRequest):
   if request.node.get_closest_marker("database"):
     if not os.getenv("MIGRATION_DATABASE_URL"):
-      pytest.skip("requires explicit runtime and owner URLs for disposable PostgreSQL")
+      pytest.skip("run pdm run test:database --isolated for disposable PostgreSQL")
     request.getfixturevalue("disposable_database")
   from app.core import CORE
 

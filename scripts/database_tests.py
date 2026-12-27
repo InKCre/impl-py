@@ -1,12 +1,18 @@
-"""Run PostgreSQL tests in the current worktree.
+"""在当前工作树运行 PostgreSQL 回归。以下命令均可追加 pytest 参数。
 
-pdm run test:database --isolated [pytest arguments]
-  Create a disposable PostgreSQL cluster with Docker Compose, then remove it.
-pdm run test:mail [pytest arguments]
-  Run Mail with a fresh mail_acceptance database and a disposable Dovecot.
-pdm run test:database [pytest arguments]
-  Use INKCRE_TEST_DATABASE_URL and MIGRATION_DATABASE_URL for one disposable database.
-  Tests can truncate all application data. Never use a shared development database.
+pdm run test:database --isolated
+  用 Docker Compose 启动并回收独占数据库。可追加测试路径和 -k 表达式。
+pdm run test:mail
+  验收邮件采集、回填和附件。需要 Dovecot 2.4。
+pdm run test:accounting
+  验收会计全年流程和 GnuCash 导入。
+pdm run test:bill-scale
+  在独占库测量 3500 条模拟流水的导入、复核和过账。
+pdm run test:database
+  手工选库。INKCRE_TEST_DATABASE_URL 和 MIGRATION_DATABASE_URL 须指向同一个
+  可丢弃的独占库。回归会清空数据，禁止使用共享联调库。
+
+只列出用例可加 --collect-only，无需启动数据库。
 """
 
 from contextlib import ExitStack
@@ -108,15 +114,18 @@ def main(args: list[str]) -> int:
   isolated = mail or args[:1] == ["--isolated"]
   selection = ["tests/extensions/mail"] if mail else ["-m", "database"]
   filters = args[1:] if isolated else args
-  if filters in (["-h"], ["--help"]):
+  if {"-h", "--help"}.intersection(filters):
     print(__doc__)
     return 0
+  tests = [*selection, *filters]
+  if {"--co", "--collect-only"}.intersection(filters):
+    return pytest.main(["-q", *tests])
   if not isolated:
-    return run_tests([*selection, *filters])
+    return run_tests(tests)
   try:
     with ExitStack() as cleanup:
       start_isolated(cleanup, "inkcre_mail_acceptance" if mail else "inkcre")
-      return run_tests([*selection, *filters])
+      return run_tests(tests)
   except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
     raise SystemExit(f"Isolated database failed: {error}") from None
 

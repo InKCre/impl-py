@@ -5,7 +5,7 @@
 <a id="shared-runtime-boundary-diagnostics"></a>
 ## 独占 PostgreSQL 回归
 
-在 Python 工作树根目录执行。可在 `--isolated` 后加 pytest 路径、`-k` 或 `-x`。
+在 Python 工作树根目录执行。可在 `--isolated` 后加 pytest 路径、`-k` 或 `-x`。只想找用例时，用 `pdm run test:database --collect-only`。数据库、邮件和会计命令加 `--help` 或 `--collect-only` 都不会启动数据库。
 
 ```bash
 pdm run test:database --isolated
@@ -59,6 +59,12 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 在 Python 工作树根目录运行 `pdm run test:accounting`。命令每次启动新的隔离库，在本机临时端口加载当前会计扩展源码。无需手工安装扩展或指定 Peer 凭据。加 `-s` 可看分步结果与请求日志。
 
 这项验收单独运行。它从 [GnuCash 仓库](https://github.com/Gnucash/gnucash)下载三份固定版本的公开样本，先核对文件摘要，再检查 300 组余额和[全年账例](../../scripts/accounting/annual-example.md)。离线时，设置 `INKCRE_TEST_GNUCASH_DIR` 指向含[这三份原文件](../../tests/extensions/accounting/annual.py)的目录。脚本只读取指定文件，校验失败会在上传前停止。
+
+## 账单批量测量
+
+运行 `pdm run test:bill-scale`，在独占库导入两份合成账单，预览后分批生成并过账 3,500 笔凭证。无需下载 GnuCash 样本。要把这项测量纳入整套数据库回归，可用 `INKCRE_MEASURE_BILLS=1 pdm run test:database --isolated`。
+
+在输出中查找 `BILL_MEASURE`。`SQL` 是驱动执行次数，`local` 是实测耗时，`projected` 是在实测基础上按每次执行另加 200 毫秒的估算。验收要求每个操作或批次的估算低于 15 秒，复核和生成回执的 JSON 合计小于 300,000 字节，并核对连续的凭证编号。详见[批量用例](../../tests/extensions/accounting/test_bills.py)。
 
 ## 真实服务验收
 

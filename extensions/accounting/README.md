@@ -4,13 +4,15 @@
 
 ## 安装和启用
 
-将扩展 wheel 安装到 Peer 使用的 Python 环境。Peer 需要从配置的扩展 Registry 解析同一个版本的 Python 分发元数据。选定版本后，扩展保持停用，直至执行启用操作。
+**开发验收**可以直接运行源码。在仓库根目录用 `pdm run test:accounting` 核对[全年账例与 GnuCash 迁入](../../docs/40-deployment/development-environment.md#会计全年验收)，或用 `pdm run test:bill-scale` 测量[批量入账](../../docs/40-deployment/development-environment.md#账单批量测量)。检查扩展打包用 `pdm run check:extension-wheels`。
 
-1. 在 Peer 使用的 Python 环境安装带分发元数据的 `inkcre-ext-accounting` wheel。
-2. 使用 Peer JWT 请求 `POST /extensions/inkcre/accounting/selection`，请求体为 `{"version":"0.1.0","distribution":"python"}`。使用 Registry 中实际可用的版本。
-3. 请求 `POST /extensions/inkcre/accounting/enable`。状态返回 `running: true` 后，请求 `GET /accounting/templates` 验证。
+**首次在 Python Peer 上启用**时，先从该 Peer 的 Registry 确认要安装的准确发行版本，使用该 Peer 的 JWT 发出请求。
 
-当前分支提供 wheel 源码和仓库构建检查。开发构建可执行 `pdm run check:extension-wheels`，安装验收使用本地 Registry 夹具。
+1. 向 `POST /extensions/inkcre/accounting/selection` 提交 `distribution` 为 `python`、`version` 为所选版本的 JSON 对象。宿主核对已有安装包。缺少对应版本时，支持暂停和重启的宿主会下载并应用 wheel，否则需要先在该 Peer 的 Python 环境中安装匹配的 wheel。
+2. 用 `GET /extensions/inkcre/accounting/status` 查看 `extensions` 中的会计扩展条目。若宿主正在重启，等它恢复后确认 `version` 正确、`restart_required` 为 `false` 且没有错误。
+3. 用 `POST /extensions/inkcre/accounting/enable` 启用。确认该条目的 `running` 为 `true`，再用 `GET /accounting/templates` 核对模板。
+
+升级已有安装可用 [CLI 的扩展升级命令](../../cli/README.md)。来源选择、重启和旧数据读取见[扩展分发说明](../../docs/40-deployment/first-party-extension-distribution.md)。
 
 ## 通过 MCP 使用
 

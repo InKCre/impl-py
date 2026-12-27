@@ -63,10 +63,9 @@ case "${1:-}" in
     fi
     ;;
   check-scope)
-    echo "Offline Core checks: toolchain, format, lint, types, Core wheel and offline tests."
-    echo "Additional checks: pdm run check:cli (independent CLI distribution), pdm run check:extension-wheels,"
-    echo "pdm run test:database --isolated, pdm run test:mail, pdm run test:accounting and explicit acceptance scenarios."
-    echo "See docs/40-deployment/development-environment.md for prerequisites and optional services."
+    echo "Core 离线检查覆盖工具链、格式、静态检查、类型、独立 wheel 和离线测试。"
+    echo "CLI、扩展、数据库和真实服务另行验证。用 pdm run -l 查看可用命令。"
+    echo "数据库回归可用 pdm run test:database --isolated。依赖与数据范围见 docs/40-deployment/development-environment.md。"
     ;;
   database-tests)
     shift
