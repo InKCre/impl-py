@@ -16,6 +16,7 @@ from inkcre_core.schemas import fields
 from inkcre_core.schemas.info_base.main import BlockRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest, SearchCursor
+from inkcre_core.schemas.retrieval import ProjectionOutcome
 
 
 LexicalEvidence: typing.TypeAlias = typing.Literal[
@@ -157,7 +158,7 @@ DEFERRED_HTTP_REASONS = ("http_403", "http_404", "http_410")
 
 class LexicalMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
-  outcome: typing.Literal["unavailable", "failed"]
+  outcome: ProjectionOutcome
   reason: str
 
 

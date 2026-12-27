@@ -11,6 +11,7 @@ from inkcre_core.schemas.ai import EmbeddingProfileID
 from inkcre_core.schemas.info_base.main import BlockRow, RelationRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest, SearchCursor
+from inkcre_core.schemas.retrieval import ProjectionOutcome
 
 
 SemanticEntityType: typing.TypeAlias = typing.Literal["block", "relation"]
@@ -92,7 +93,7 @@ class SemanticRetrievalResult(pydantic.BaseModel, extra="forbid", frozen=True):
 class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   entity_type: SemanticEntityType
   entity: int
-  outcome: typing.Literal["unavailable", "failed"]
+  outcome: ProjectionOutcome
   reason: str
 
 

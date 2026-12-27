@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 import datetime
 import typing
 
@@ -16,6 +15,7 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
+from inkcre_core.business.retrieval import ProjectionIssues, ProjectionUnavailable
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -52,48 +52,6 @@ class LexicalRetrievalError(RuntimeError):
 
 class LexicalRetrievalDelegationError(LexicalRetrievalError):
   pass
-
-
-class _ProjectionUnavailable(Exception):
-  pass
-
-
-@dataclass
-class _ReportBuilder:
-  diagnostic_limit: int
-  indexed: int = 0
-  unavailable: int = 0
-  failed: int = 0
-  deferred: int = 0
-  diagnostics: list[LexicalMaintenanceDiagnostic] = field(default_factory=list, init=False)
-
-  def record(
-    self,
-    block: int,
-    outcome: typing.Literal["unavailable", "failed"],
-    reason: str,
-  ) -> None:
-    if outcome == "unavailable":
-      self.unavailable += 1
-    else:
-      self.failed += 1
-    if len(self.diagnostics) < self.diagnostic_limit:
-      self.diagnostics.append(
-        LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason)
-      )
-
-  def build(
-    self, next_after_block: int | None, rebuild_cutoff: datetime.datetime | None
-  ) -> LexicalMaintenanceReport:
-    return LexicalMaintenanceReport(
-      indexed=self.indexed,
-      unavailable=self.unavailable,
-      failed=self.failed,
-      deferred=self.deferred,
-      diagnostics=tuple(self.diagnostics),
-      next_after_block=next_after_block,
-      rebuild_cutoff=rebuild_cutoff,
-    )
 
 
 class LexicalRetrievalManager:
@@ -322,7 +280,8 @@ class LexicalRetrievalManager:
     rebuild_cutoff: datetime.datetime | None,
     materialize_missing: bool,
   ) -> LexicalMaintenanceReport:
-    report = _ReportBuilder(options.diagnostic_limit)
+    issues = ProjectionIssues[int](options.diagnostic_limit)
+    indexed = deferred = 0
     cursor = options.after_block
     processed = 0
     # Hold only identities across pages, never media bytes or database transactions.
@@ -349,18 +308,18 @@ class LexicalRetrievalManager:
             projections.append(
               await cls._project(block, materialize_missing=materialize_missing)
             )
-        except _ProjectionUnavailable as error:
-          report.record(block_id, "unavailable", str(error))
+        except ProjectionUnavailable as error:
+          issues.record(block_id, "unavailable", str(error))
         except ClientResponseError as error:
           # HTTP exceptions include the original (potentially signed) URL.
-          report.record(block_id, "failed", f"http_{error.status}")
+          issues.record(block_id, "failed", f"http_{error.status}")
         except Exception as error:
           logger.exception("Lexical projection failed", extra={"block": block_id})
-          report.record(block_id, "failed", type(error).__name__)
+          issues.record(block_id, "failed", type(error).__name__)
       if projections:
         try:
           async with lexical_uow() as repository:
-            indexed = await repository.upsert(
+            written = await repository.upsert(
               projections,
               replace_current=materialize_missing,
               rebuild_cutoff=rebuild_cutoff,
@@ -371,10 +330,10 @@ class LexicalRetrievalManager:
             extra={"batch_size": len(projections)},
           )
           for projection in projections:
-            report.record(projection.block, "failed", type(error).__name__)
+            issues.record(projection.block, "failed", type(error).__name__)
         else:
-          report.indexed += indexed
-          report.deferred += len(projections) - indexed
+          indexed += written
+          deferred += len(projections) - written
           if materialize_missing:
             pending.extend((p.block, p.block_updated_at) for p in projections if p.shallow)
       if pending and (exhausted or processed == options.max_records):
@@ -387,20 +346,32 @@ class LexicalRetrievalManager:
           async with lexical_uow() as repository:
             exhausted = not await repository.has_missing_or_stale_projection(cursor)
       if exhausted:
-        return report.build(None, rebuild_cutoff)
-    return report.build(cursor, rebuild_cutoff)
+        cursor = None
+        break
+    return LexicalMaintenanceReport(
+      indexed=indexed,
+      deferred=deferred,
+      unavailable=issues.unavailable,
+      failed=issues.failed,
+      diagnostics=tuple(
+        LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason)
+        for block, outcome, reason in issues.samples
+      ),
+      next_after_block=cursor,
+      rebuild_cutoff=rebuild_cutoff,
+    )
 
   @staticmethod
   async def _require_extraction_source(block: BlockModel) -> None:
     """Check local handlers for another Peer's projection without reading media."""
     resolver = ResolverManager.RESOLVER_CLS.get(block.resolver)
     if resolver is None or not resolver.materializes_lexical_children:
-      raise _ProjectionUnavailable("unsupported_lexical_text")
+      raise ProjectionUnavailable("unsupported_lexical_text")
     if block.storage is not None:
       try:
         await StorageManager.get_storage_async(block.storage)
       except LookupError as error:
-        raise _ProjectionUnavailable("storage_unavailable") from error
+        raise ProjectionUnavailable("storage_unavailable") from error
 
   @staticmethod
   async def _materialize(pending: list[tuple[int, datetime.datetime]]) -> None:
@@ -433,13 +404,13 @@ class LexicalRetrievalManager:
       )
       label = (filename or "").strip() or await resolver.get_label()
     except UnknownResolverError as error:
-      raise _ProjectionUnavailable("unknown_resolver") from error
+      raise ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:
-      raise _ProjectionUnavailable("unsupported_lexical_text") from error
+      raise ProjectionUnavailable("unsupported_lexical_text") from error
     normalized_label = label.strip()
     normalized_text = text.strip() if text is not None and text.strip() else None
     if not normalized_label:
-      raise _ProjectionUnavailable("empty_label")
+      raise ProjectionUnavailable("empty_label")
     return LexicalProjection(
       block_id,
       block.updated_at,

@@ -1,12 +1,36 @@
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 
 from inkcre_core.schemas.retrieval import (
   EntityType,
+  ProjectionOutcome,
   PropagationReason,
   Reason,
   RetrievalItem,
   RetrievalResult,
 )
+
+
+class ProjectionUnavailable(Exception):
+  """This entity cannot be indexed with the currently available resolver or data."""
+
+
+@dataclass
+class ProjectionIssues[Key]:
+  """Count every skipped projection, retaining only the first diagnostics in scan order."""
+
+  limit: int
+  unavailable: int = 0
+  failed: int = 0
+  samples: list[tuple[Key, ProjectionOutcome, str]] = field(default_factory=list)
+
+  def record(self, key: Key, outcome: ProjectionOutcome, reason: str) -> None:
+    if outcome == "unavailable":
+      self.unavailable += 1
+    else:
+      self.failed += 1
+    if len(self.samples) < self.limit:
+      self.samples.append((key, outcome, reason))
 
 
 def split_ref(ref: str) -> tuple[EntityType, int]:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import datetime
 import math
 import typing
@@ -16,6 +16,7 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
+from inkcre_core.business.retrieval import ProjectionIssues, ProjectionUnavailable
 from inkcre_core.persistence.semantic_retrieval.uow import (
   semantic_read_uow,
   semantic_retrieval_uow,
@@ -73,55 +74,11 @@ class SemanticRetrievalDelegationError(SemanticRetrievalError):
   pass
 
 
-class _ProjectionUnavailable(Exception):
-  pass
-
-
 @dataclass(frozen=True)
 class _Candidate:
   entity_type: SemanticEntityType
   entity_id: int
   text: str
-
-
-@dataclass
-class _ReportBuilder:
-  profile: EmbeddingProfileID
-  diagnostic_limit: int
-  embedded: int = 0
-  unavailable: int = 0
-  failed: int = 0
-  diagnostics: list[EmbeddingMaintenanceDiagnostic] = field(default_factory=list)
-
-  def record(
-    self,
-    entity_type: SemanticEntityType,
-    entity: int,
-    outcome: typing.Literal["unavailable", "failed"],
-    reason: str,
-  ) -> None:
-    if outcome == "unavailable":
-      self.unavailable += 1
-    else:
-      self.failed += 1
-    if len(self.diagnostics) < self.diagnostic_limit:
-      self.diagnostics.append(
-        EmbeddingMaintenanceDiagnostic(
-          entity_type=entity_type,
-          entity=entity,
-          outcome=outcome,
-          reason=reason,
-        )
-      )
-
-  def build(self) -> EmbeddingMaintenanceReport:
-    return EmbeddingMaintenanceReport(
-      profile=self.profile,
-      embedded=self.embedded,
-      unavailable=self.unavailable,
-      failed=self.failed,
-      diagnostics=tuple(self.diagnostics),
-    )
 
 
 _CONFIG = DeploymentConfig(
@@ -360,8 +317,9 @@ class SemanticRetrievalManager:
     rebuild_cutoff: datetime.datetime | None,
   ) -> EmbeddingMaintenanceReport:
     profile_id = cls._profile_id(profile)
-    report = _ReportBuilder(profile_id, options.diagnostic_limit)
-    async for batch in cls._batches(profile, options, report, rebuild_cutoff):
+    issues = ProjectionIssues[tuple[SemanticEntityType, int]](options.diagnostic_limit)
+    embedded = 0
+    async for batch in cls._batches(profile, options, issues, rebuild_cutoff):
       try:
         await cls._embed_and_upsert(profile, batch)
       except Exception as error:
@@ -370,19 +328,30 @@ class SemanticRetrievalManager:
           extra={"profile": profile_id, "batch_size": len(batch)},
         )
         for candidate in batch:
-          report.record(
-            candidate.entity_type, candidate.entity_id, "failed", type(error).__name__
+          issues.record(
+            (candidate.entity_type, candidate.entity_id), "failed", type(error).__name__
           )
         break
-      report.embedded += len(batch)
-    return report.build()
+      embedded += len(batch)
+    return EmbeddingMaintenanceReport(
+      profile=profile_id,
+      embedded=embedded,
+      unavailable=issues.unavailable,
+      failed=issues.failed,
+      diagnostics=tuple(
+        EmbeddingMaintenanceDiagnostic(
+          entity_type=kind, entity=entity, outcome=outcome, reason=reason
+        )
+        for (kind, entity), outcome, reason in issues.samples
+      ),
+    )
 
   @classmethod
   async def _batches(
     cls,
     profile: EmbeddingProfileModel,
     options: EmbeddingMaintenanceOptions,
-    report: _ReportBuilder,
+    issues: ProjectionIssues[tuple[SemanticEntityType, int]],
     cutoff: datetime.datetime | None,
   ) -> typing.AsyncIterator[tuple[_Candidate, ...]]:
     """Read one page at a time. Never hold a transaction over projection or inference."""
@@ -403,14 +372,14 @@ class SemanticRetrievalManager:
           cursor = entity.id
           try:
             text = await cls._project(entity)
-          except _ProjectionUnavailable as error:
-            report.record(kind, cursor, "unavailable", str(error))
+          except ProjectionUnavailable as error:
+            issues.record((kind, cursor), "unavailable", str(error))
             continue
           except Exception as error:
             logger.exception(
               "Semantic projection failed", extra={"entity_type": kind, "entity": cursor}
             )
-            report.record(kind, cursor, "failed", type(error).__name__)
+            issues.record((kind, cursor), "failed", type(error).__name__)
             continue
           batch.append(_Candidate(kind, cursor, text))
           remaining -= 1
@@ -431,7 +400,7 @@ class SemanticRetrievalManager:
       if isinstance(entity, BlockModel):
         resolver = ResolverManager.get(entity)
         if not resolver.vector_index:
-          raise _ProjectionUnavailable("vector_index_disabled")
+          raise ProjectionUnavailable("vector_index_disabled")
         text = await resolver.get_text()
       else:
         text = await RelationService.get_text(
@@ -439,11 +408,11 @@ class SemanticRetrievalManager:
           excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
         )
     except UnknownResolverError as error:
-      raise _ProjectionUnavailable("unknown_resolver") from error
+      raise ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:
-      raise _ProjectionUnavailable("unsupported_text") from error
+      raise ProjectionUnavailable("unsupported_text") from error
     if text is None or not text.strip():
-      raise _ProjectionUnavailable("empty_projection")
+      raise ProjectionUnavailable("empty_projection")
     return text
 
   @classmethod
