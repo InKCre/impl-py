@@ -10,6 +10,7 @@ from scripts import dev_database_provider as provider
 
 def _clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
   for key in (
+    "SVC_SERVICE_NAME",
     "INKCRE_DATABASE_PROVIDER",
     "INKCRE_DATABASE_SSH_TARGET",
     "INKCRE_DATABASE_SSH_DOCKER_BIN",
@@ -71,7 +72,7 @@ def test_provider_selection_reads_local_env_and_inherits_main_worktree(
     "INKCRE_UNUSED=sensitive\n"
   )
   worktree_env = worktree_root / ".svc.env.local"
-  worktree_env.write_text("INKCRE_DATABASE_SSH_TARGET=worktree-ssh # override\n")
+  worktree_env.write_text('export INKCRE_DATABASE_SSH_TARGET="worktree-ssh" # override\n')
 
   monkeypatch.setattr(provider, "BASE_CONFIG", base)
   monkeypatch.setattr(provider, "LOCAL_ENV_FILE", worktree_env)
@@ -91,6 +92,10 @@ def test_provider_selection_reads_local_env_and_inherits_main_worktree(
     "INKCRE_DATABASE_SSH_FORWARD_HOST": "default",
   }
 
+  # Clearing this setting must not silently reconnect to the other worktree's host.
+  worktree_env.write_text("INKCRE_DATABASE_SSH_TARGET= # choose a different target\n")
+  with pytest.raises(ValueError, match="INKCRE_DATABASE_SSH_TARGET"):
+    provider.resolve_database_provider()
   monkeypatch.setenv("INKCRE_DATABASE_PROVIDER", "local")
   selection, sources = provider.resolve_database_provider()
   assert selection == provider.DatabaseProvider(kind="local")

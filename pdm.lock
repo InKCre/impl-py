@@ -5,7 +5,7 @@
 groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:4ec6051aae5f8ea04d90f49c2d1728983e2a04dad87c0db7d56bca862e452575"
+content_hash = "sha256:0d3f2205927900657a6528e0b48632ea1febe5b05cf17d9e14ba40948932abed"
 
 [[metadata.targets]]
 requires_python = ">=3.12,<3.13"
@@ -2163,13 +2163,13 @@ files = [
 
 [[package]]
 name = "python-dotenv"
-version = "1.2.3"
+version = "1.2.5"
 requires_python = ">=3.10"
 summary = "Read key-value pairs from a .env file and set them as environment variables"
 groups = ["default", "dev"]
 files = [
-    {file = "python_dotenv-1.2.3-py3-none-any.whl", hash = "sha256:904552145e8bfed22162c09dab1c2b9b54fefa7b23ba780f4f26ca0316b0f0d9"},
-    {file = "python_dotenv-1.2.3.tar.gz", hash = "sha256:a20a594dabeaa385725aa239d5244871c143ecb356add8a20fcf23773a6c3a35"},
+    {file = "python_dotenv-1.2.5-py3-none-any.whl", hash = "sha256:073c49d7fb901a4825ab4a42bb8c4b18e1a13b7b920344888a6f40dc1f9ae300"},
+    {file = "python_dotenv-1.2.5.tar.gz", hash = "sha256:1167a9181eac99aaee333b23145ef2c9c4f616bb079738aa7f4ccd2bbcaac245"},
 ]
 
 [[package]]

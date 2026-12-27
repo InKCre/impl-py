@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
@@ -80,18 +80,14 @@ def _optional_json(path: Path) -> dict:
 
 def _main_worktree_root(worktree_root: Path) -> Path | None:
   try:
-    result = subprocess.run(
+    raw = subprocess.check_output(
       ("git", "rev-parse", "--git-common-dir"),
       cwd=worktree_root,
-      check=True,
-      capture_output=True,
+      stderr=subprocess.DEVNULL,
       text=True,
       timeout=5,
-    )
+    ).strip()
   except (OSError, subprocess.SubprocessError):
-    return None
-  raw = result.stdout.strip()
-  if not raw:
     return None
   common_dir = (worktree_root / raw).resolve()
   if common_dir.name == ".git" and common_dir.parent != worktree_root.resolve():
@@ -99,54 +95,31 @@ def _main_worktree_root(worktree_root: Path) -> Path | None:
   return None
 
 
-def _parse_env_value(raw: str, path: Path, line_number: int) -> str:
-  value = raw.strip()
-  if not value:
-    return ""
-  if value[0] in ("'", '"'):
-    quote = value[0]
-    if len(value) < 2 or value[-1] != quote:
-      raise ValueError(f"{path.name}:{line_number}: unterminated quoted value")
-    inner = value[1:-1]
-    if quote == '"':
-      inner = (
-        inner.replace(r"\n", "\n")
-        .replace(r"\r", "\r")
-        .replace(r"\t", "\t")
-        .replace(r"\"", '"')
-        .replace(r"\\", "\\")
-      )
-    return inner
-  if " #" in value:
-    value = value.split(" #", 1)[0].rstrip()
-  return value
-
-
 def _optional_env_file(path: Path) -> dict[str, str]:
   if path.is_symlink() or (path.exists() and not path.is_file()):
     raise ValueError(f"{path.name} must be a regular, non-symlink file")
   if not path.is_file():
     return {}
-  environment: dict[str, str] = {}
-  for line_number, raw_line in enumerate(
-    path.read_text(encoding="utf-8").splitlines(), start=1
-  ):
-    line = raw_line.strip()
-    if not line or line.startswith("#"):
-      continue
-    if line.startswith("export ") and "=" in line[7:]:
-      line = line[7:].strip()
-    if "=" not in line:
-      raise ValueError(f"{path.name}:{line_number}: expected NAME=value")
-    name, raw_value = line.split("=", 1)
-    name = name.strip()
-    if not ENV_NAME_PATTERN.fullmatch(name):
-      raise ValueError(f"{path.name}:{line_number}: invalid variable name {name!r}")
-    value = _parse_env_value(raw_value, path, line_number)
-    if "\0" in value or "\n" in value or "\r" in value:
-      raise ValueError(f"{path.name}:{line_number}: value for {name!r} must be single-line")
-    environment[name] = value
-  return environment
+  # SVC uses parse_stream without shell expansion. Keep diagnostics free of input.
+  try:
+    from dotenv.parser import parse_stream
+  except ModuleNotFoundError as error:
+    raise RuntimeError("Read .svc.env.local through pdm run dev:database") from error
+
+  values: dict[str, str] = {}
+  with path.open(encoding="utf-8") as stream:
+    for item in parse_stream(stream):
+      if item.key is None and not item.error:
+        continue
+      if (
+        not item.key
+        or not ENV_NAME_PATTERN.fullmatch(item.key)
+        or item.value is None
+        or "\0" in item.value
+      ):
+        raise ValueError(f"{path}:{item.original.line}: expected NAME=value")
+      values[item.key] = item.value
+  return values
 
 
 def _provider_environment(config: dict, path: Path) -> dict[str, str]:
@@ -192,30 +165,30 @@ def quote_environment_value(value: str) -> str:
 def resolve_database_provider() -> tuple[DatabaseProvider, dict[str, str]]:
   """Resolve the database provider and report where its selected settings came from."""
   base = _optional_json(BASE_CONFIG)
-  local_env = _optional_env_file(LOCAL_ENV_FILE)
-  main_root = _main_worktree_root(LOCAL_ENV_FILE.parent)
-  main_local_env = (
-    _optional_env_file(main_root / LOCAL_ENV_FILE.name) if main_root is not None else {}
-  )
+  # SVC already resolves both worktrees for service commands and readiness probes.
+  # In particular the probe runs in system Python and needs no installed packages.
+  layers: list[tuple[str, Mapping[str, str]]] = [("process environment", os.environ)]
+  if not (
+    os.getenv("SVC_SERVICE_NAME") == "database"
+    and os.getenv("SVC_WORKSPACE") == str(PROJECT_ROOT)
+  ):
+    name = LOCAL_ENV_FILE.name
+    layers.append((name, _optional_env_file(LOCAL_ENV_FILE)))
+    if main := _main_worktree_root(LOCAL_ENV_FILE.parent):
+      layers.append((f"main worktree {name}", _optional_env_file(main / name)))
   local = _optional_json(LOCAL_CONFIG)
   if local and local.get("schema_version", 5) != 5:
     raise ValueError(
       f"{LOCAL_CONFIG.name} must use SVC schema 5 or migrate to {LOCAL_ENV_FILE.name}"
     )
-  base_environment = _provider_environment(base, BASE_CONFIG)
-  local_environment = _provider_environment(local, LOCAL_CONFIG)
+  layers.append((LOCAL_CONFIG.name, _provider_environment(local, LOCAL_CONFIG)))
+  layers.append((BASE_CONFIG.name, _provider_environment(base, BASE_CONFIG)))
   sources: dict[str, str] = {}
 
   def configured_value(name: str, default: str = "") -> str:
-    for source, environment in (
-      ("process environment", os.environ),
-      (LOCAL_ENV_FILE.name, local_env),
-      (f"main worktree {LOCAL_ENV_FILE.name}", main_local_env),
-      (LOCAL_CONFIG.name, local_environment),
-      (BASE_CONFIG.name, base_environment),
-    ):
+    for source, environment in layers:
       value = environment.get(name)
-      if value:
+      if value is not None:
         sources[name] = source
         return value
     sources[name] = "default"

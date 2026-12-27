@@ -88,7 +88,7 @@ dev = [
     "filelock>=3.24.2,<4",
     "pytest>=9.0.2",
     "pytest-random-order>=1.2,<2",
-    "python-dotenv>=1.2.2",
+    "python-dotenv>=1.2.4,<2",
     "pre-commit>=4.4.0",
     "ruff>=0.14.10",
     "pyrefly==1.1.1",

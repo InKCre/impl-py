@@ -57,7 +57,7 @@ def main() -> int:
     if result is None or result.returncode != 0:
       errors.append(f"required project tool is unavailable: {tool}")
 
-  for package in ("build", "wheel", "filelock", "inkcre_extension_toolkit"):
+  for package in ("build", "wheel", "filelock", "dotenv", "inkcre_extension_toolkit"):
     if find_spec(package) is None:
       errors.append(f"missing development dependency: {package}")
 

@@ -55,7 +55,7 @@ case "${1:-}" in
   dev|dev-database)
     command="$1"
     shift
-    check_tools core fastapi alembic
+    check_tools core fastapi alembic dotenv
     if [ "$command" = dev ]; then
       pdm run python run.py "$@"
     else

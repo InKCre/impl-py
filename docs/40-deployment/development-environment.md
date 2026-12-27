@@ -60,6 +60,8 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 直接运行 PDM 命令时，优先读取进程环境，再依次查当前工作树、主工作树的 `.svc.env.local` 和当前工作树的旧版 `svc.local.json`。SVC 启动服务时会先把配置文件里的值写入进程环境，当前工作树优先。用 `pdm run dev:database status` 核对配置来源和运行实例。
 
+配置按变量逐项覆盖。引号后的注释可以保留，例如 `INKCRE_DATABASE_SSH_TARGET="dev-box" # 本机 SSH 别名`。留空会阻止继承该值，缺少必需的别名时命令会报错。希望沿用主工作树设置时，删除当前工作树里对应的那一行。更新工作树后若缺少 `dotenv`，按[准备步骤](../../CONTRIBUTING.md#development-setup)同步依赖。
+
 若直接探测成功而 `svc dev status database` 显示 `ready=false`，先比对 `selection.configuration_sources` 与 `runtime.provider`。SVC 后续探测可能读不到启动终端临时导出的变量。将服务依赖的设置写入同一工作树的 `.svc.env.local`，包括非默认的 Docker 路径，再查看状态。外部服务的 `state=unknown` 表示进程由 Docker 管理，是否可用看 `ready`。
 
 ## 跨仓消费者
