@@ -7,34 +7,26 @@ The private schema lives exclusively in the explicitly selected disposable datab
 
 import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
+from unittest.mock import patch
 import datetime
 import json
 import logging
-import os
-import socket
 import uuid
 
 import fastapi
 import httpx
-import httpx2
-from mcp.client import Client
-from mcp.client.streamable_http import streamable_http_client
 import pydantic
 import pytest
 import sqlalchemy
 import sqlmodel
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 import uvicorn
 
 from app.business.sink import SinkManager
 from app.business.sink.mcp import MCPSink
 from app.business.sink.skill import SKILL_URI
 from app.core import CoreMiddleware
-from app.database_contract import INTERNAL_SCHEMA
-from app.database_contract.connection import normalized_database_url
 from app.routes import retrieval
-from inkcre_core import Core
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.ai.contracts import AIDialectAdapter
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -58,7 +50,6 @@ from inkcre_core.business.source import (
 )
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.persistence.source.uow import source_uow
-from inkcre_core.schemas import Base
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
@@ -76,7 +67,9 @@ from inkcre_core.schemas.semantic_retrieval import (
   VectorRetrievalOptions,
 )
 from inkcre_core.schemas.source import SourceModel, SourceTypesModel
-from tests.database import TEST_ENGINE
+from tests.database import required_id
+from tests.loopback import serve
+from tests.mcp_support import connect_mcp, mcp_database
 
 pytestmark = pytest.mark.database
 
@@ -98,48 +91,388 @@ NEEDLE = "quartzneedle"
 UNINDEXED_NEEDLE = "mcpmaintenanceonly"
 
 
-@pytest.fixture
-def journey_database():
-  schema = f"mcp_journey_{uuid.uuid4().hex}"
-  translation = {"inkcre": schema}
-  with TEST_ENGINE.connect() as connection:
-    runtime_role = connection.scalar(sqlalchemy.text("SELECT current_user"))
-  owner = sqlalchemy.create_engine(
-    normalized_database_url(os.environ["MIGRATION_DATABASE_URL"]),
-    poolclass=NullPool,
-    execution_options={"schema_translate_map": translation},
-  )
-  try:
-    with owner.begin() as connection:
-      connection.execute(sqlalchemy.schema.CreateSchema(schema))
-      Base.metadata.create_all(connection)
-      connection.execute(
-        sqlalchemy.text(
-          f'CREATE TRIGGER set_jobs_lifecycle_timestamps BEFORE UPDATE ON "{schema}".jobs '
-          f'FOR EACH ROW EXECUTE FUNCTION "{INTERNAL_SCHEMA}".'
-          "set_job_lifecycle_timestamps()"
-        )
+def _seed_peer(
+  owner: sqlalchemy.Engine, peer_id: uuid.UUID, source_secret: str
+) -> tuple[int, int, list[int]]:
+  with sqlmodel.Session(owner) as db, db.begin():
+
+    def insert(
+      row: AIProviderModel | AIModelModel | EmbeddingProfileModel | SourceModel | JobModel,
+    ) -> int:
+      db.add(row)
+      db.flush()
+      return required_id(row.id)
+
+    provider = insert(
+      AIProviderModel(name="MCP journey", dialect="test.mcp-journey.v1", config={})
+    )
+    model = insert(
+      AIModelModel(
+        provider=provider,
+        native_model_id="deterministic",
+        capabilities=(
+          EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
+        ),
       )
-      quote = connection.dialect.identifier_preparer.quote_identifier
-      for grant in (
-        f"USAGE ON SCHEMA {quote(schema)}",
-        f"ALL ON ALL TABLES IN SCHEMA {quote(schema)}",
-        f"USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {quote(schema)}",
-      ):
-        connection.execute(sqlalchemy.text(f"GRANT {grant} TO {quote(runtime_role)}"))
-    yield owner, translation
+    )
+    profile = insert(
+      EmbeddingProfileModel(name="MCP journey", ai_model=model, dimensions=3)
+    )
+    db.add(
+      ExtensionModel(
+        name="test/telegram",
+        nickname="Telegram fixture",
+        config={"token": source_secret},
+        state={"private": source_secret},
+        installations={
+          str(peer_id): {
+            "distribution": "python",
+            "version": "1.0.0",
+            "enabled": True,
+            "config_schema": {"private": source_secret},
+            "source_repository": None,
+          },
+        },
+      )
+    )
+    db.add(ExtensionModel(name="test/unselected"))
+    telegram_type = "extensions.telegram.source.Source"
+    db.add(
+      SourceTypesModel(
+        id=telegram_type,
+        description="Telegram Source",
+      )
+    )
+    db.flush()
+    source = SourceModel(
+      type=telegram_type,
+      config={"bot_token": source_secret, "bound_user_id": 17},
+      state={"bot_id": 91, "last_update_id": 200, "private": source_secret},
+    )
+    source_id = insert(source)
+    now = datetime.datetime.now(datetime.UTC)
+    collection_ids = []
+    for _ in range(2):
+      job = JobModel(
+        type="core.source.collect.v1",
+        parameters={"source": source_id, "config": {"token": source_secret}},
+        status=JobStatus.FINISHED,
+        timeout_seconds=30,
+        started_at=now,
+        closed_at=now,
+        state={
+          "counts": {"saved": 0, "failed": 0},
+          "diagnostics": [
+            {"update_id": 200, "scope": "acknowledgement", "message": source_secret}
+          ],
+        },
+      )
+      collection_ids.append(insert(job))
+    return profile, source_id, collection_ids
+
+
+async def _call(client, tool, **arguments):
+  response = await client.call_tool(tool, arguments)
+  assert not response.is_error, response
+  assert response.structured_content is not None
+  if tool == "query":
+    assert (
+      json.loads(response.content[0].model_dump()["text"]) == response.structured_content
+    )
+  return response.structured_content
+
+
+async def _check_maintenance(client, owner, events, unavailable_label, unindexed):
+  call = partial(_call, client)
+
+  async def read_job(job_id):
+    (job,) = (await call("system_resources", collection="jobs", id=str(job_id)))["results"]
+    return job
+
+  async def wait_for_terminal(job_id):
+    async with asyncio.timeout(5):
+      while True:
+        job = await read_job(job_id)
+        if job["status"] not in ("pending", "running"):
+          return job
+        await asyncio.sleep(0.02)
+
+  with owner.begin() as connection:
+    connection.execute(
+      sqlalchemy.delete(JobTypeModel).where(
+        sqlmodel.col(JobTypeModel.id) == LEXICAL_REBUILD_JOB_TYPE
+      )
+    )
+  status = await call("lexical_index_status")
+  assert status["rebuild"]["job_type_installed"] is False
+  unavailable = await client.call_tool(
+    "submit_lexical_maintenance", {"operation": "rebuild"}
+  )
+  assert unavailable.is_error
+  assert events[-1]["reason"] == "missing_job_type"
+  assert unavailable.structured_content["error"]["code"] == "unavailable"
+  await JobManager.sync_job_types()
+
+  with owner.begin() as connection:
+    connection.execute(
+      sqlalchemy.update(BlockModel)
+      .where(sqlmodel.col(BlockModel.id) == unavailable_label)
+      .values(content="updated distractor", updated_at=sqlalchemy.func.now())
+    )
+  response = await call("submit_lexical_maintenance", operation="maintain")
+  created = response["job"]
+  assert created["status"] == "pending"
+  assert (await read_job(created["id"]))["status"] == "pending"
+  assert (await call("lexical_index_status"))["maintain"]["pending"] == created
+  JobManager.start()
+  try:
+    assert await JobManager.run(created["id"])
+    executed = await wait_for_terminal(created["id"])
+    assert executed["status"] == "finished"
+    assert executed["state"]["indexed"] >= 1
+    assert executed["state"]["unavailable"] >= 1
+    assert executed["state"]["failed"] == 1
+    assert {
+      "block": unavailable_label,
+      "outcome": "failed",
+      "reason": "projection_failed",
+    } in executed["state"]["diagnostics"]
+
+    recovered = await call("query", query=UNINDEXED_NEEDLE, features=["lexical"])
+    assert [row["entity"] for row in recovered["results"]] == [f"block:{unindexed}"]
+
+    previous = await JobManager.create(
+      LEXICAL_REBUILD_JOB_TYPE, {"options": {"max_records": 1}}
+    )
+    assert previous.id is not None
+    assert await JobManager.run(previous.id)
+    response = await call(
+      "submit_lexical_maintenance",
+      operation="rebuild",
+      continue_from_job=previous.id,
+    )
+    created = response["job"]
+    assert created["status"] == "pending"
+    executed = await wait_for_terminal(created["id"])
+    assert executed["status"] == "finished"
+    assert executed["state"]["indexed"] > 0
+    assert executed["parameters"]["options"]["after_block"] > 0
   finally:
-    try:
-      with owner.begin() as connection:
-        connection.execute(
-          sqlalchemy.schema.DropSchema(schema, cascade=True, if_exists=True)
-        )
-    finally:
-      owner.dispose()
+    await JobManager.shutdown()
+
+  await submit_graph(
+    GraphForm(blocks=(GraphBlockForm(id=-1, resolver="test.mcp-slow.v1", content="slow"),))
+  )
+  invalid_parameter = uuid.uuid4().hex
+  timed_job = (await call("submit_lexical_maintenance", operation="maintain"))["job"]
+  invalid_job = (await call("submit_lexical_maintenance", operation="maintain"))["job"]
+  with owner.begin() as connection:
+    connection.execute(
+      sqlalchemy.update(JobModel)
+      .where(sqlmodel.col(JobModel.id) == timed_job["id"])
+      .values(timeout_seconds=1)
+    )
+    connection.execute(
+      sqlalchemy.update(JobModel)
+      .where(sqlmodel.col(JobModel.id) == invalid_job["id"])
+      .values(parameters={"options": {"max_records": invalid_parameter}})
+    )
+  JobManager.start()
+  try:
+    await JobManager.check()
+    failed = await wait_for_terminal(invalid_job["id"])
+    assert failed["status"] == "failed"
+    assert failed["failure"]["code"] == "invalid_parameters"
+    assert failed["failure_details_recorded"] is True
+    assert invalid_parameter not in json.dumps(failed)
+    timed_out = await wait_for_terminal(timed_job["id"])
+    assert timed_out["status"] == "timed_out"
+    assert timed_out["failure"]["code"] == "timed_out"
+    assert timed_out["timeout_seconds"] == 1
+    status = await call("lexical_index_status")
+    assert status["maintain"]["latest"]["id"] == invalid_job["id"]
+    assert status["maintain"]["latest"]["failure"]["code"] == "invalid_parameters"
+    assert status["coverage"]["missing"] is True
+    assert status["maintain"]["pending"] is None
+    assert status["maintain"]["running"] is None
+  finally:
+    await JobManager.shutdown()
 
 
-def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
-  journey_database, monkeypatch, caplog
+async def _check_source_search(call, events, anchor, mapping, target_ids):
+  anchor_page = await call("query", filters={"resolver": {"eq": "core.source.v1"}})
+  assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
+  methods = await call(
+    "resolver_methods", blocks=[mapping[-8], anchor.id, mapping[-1], anchor.id]
+  )
+  assert methods["errors"][0]["resolver"] == "legacy/unloaded"
+  (external,) = methods["external_reads"]
+  assert external["block"] == anchor.id
+  (method,) = external["methods"]
+  assert method["accepts_text_query"]
+  assert "organization" in method["input_schema"]["required"]
+  options = {"organization": "example"}
+  direct = await call(
+    "invoke_resolver_methods",
+    calls=[
+      {
+        "block": anchor.id,
+        "method": method["name"],
+        "arguments": {**options, "query": NEEDLE},
+      }
+    ],
+  )
+  (native,) = direct["results"]
+  assert "resource" not in native
+  assert native["result"]["hits"][0]["locator"] == {"repository": 42}
+  scope = {"block": anchor.id, "options": options}
+  remote = await call(
+    "query",
+    query=f"  {NEEDLE}  ",
+    features=["lexical"],
+    source_scopes=[scope],
+    include_info_base=False,
+  )
+  assert remote["results"] == []
+  assert events[-1]["outcome"] == "success"
+  assert events[-1]["inkcre.mcp.source_hit_count"] == 1
+  assert "lexical_index_coverage" not in remote
+  assert remote["source_results"] == [native["result"]]
+  failed_sources = await call(
+    "query",
+    query=NEEDLE,
+    features=["lexical"],
+    source_scopes=[
+      {"block": min(target_ids)},
+      {"block": anchor.id, "options": {"organization": "unavailable"}},
+    ],
+    include_info_base=False,
+  )
+  assert events[-1]["outcome"] == "error"
+  assert events[-1]["inkcre.mcp.stage"] == "source"
+  assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
+  assert events[-1]["inkcre.mcp.error_count"] == 2
+  assert [row["error"]["code"] for row in failed_sources["source_results"]] == [
+    "unavailable",
+    "unavailable",
+  ]
+  combined = await call(
+    "query",
+    query=NEEDLE,
+    features=["lexical"],
+    source_scopes=[scope, {"block": -1}],
+  )
+  assert combined["results"]
+  assert events[-1]["outcome"] == "partial"
+  assert events[-1]["inkcre.mcp.source_count"] == 2
+  assert events[-1]["inkcre.mcp.error_code"] == "not_found"
+  assert combined["source_results"][0] == native["result"]
+  assert combined["source_results"][1]["error"]["code"] == "not_found"
+  local = await call("query", query=NEEDLE, features=["lexical"])
+  assert "source_results" not in local
+  return scope
+
+
+async def _check_programs(client, call, base, tools):
+  script = "21 * 2"
+  executed = await call("run_retrieval_program", script=script)
+  assert executed["value"] == 42
+  continued = await call(
+    "run_retrieval_program", script="6 * 7", session=executed["session"]
+  )
+  assert continued["session"] == executed["session"]
+  assert continued["value"] == 42
+  async with httpx.AsyncClient(trust_env=False) as http:
+    response = await http.post(f"{base}/retrieval/programs", json={"script": script})
+    assert response.status_code == 200
+    assert response.json()["value"] == executed["value"]
+    help_response = await http.get(f"{base}/retrieval/programs/help")
+    assert help_response.status_code == 200
+    assert help_response.text in (tools["run_retrieval_program"].description or "")
+    invalid = "for item in lexical('q'):\n  pass"
+    response = await http.post(f"{base}/retrieval/programs", json={"script": invalid})
+    assert response.status_code == 422
+    assert response.json()["kind"] == "preflight"
+    assert response.json()["line"] == 1
+    bad_script = await client.call_tool("run_retrieval_program", {"script": invalid})
+    assert bad_script.is_error
+    assert bad_script.structured_content == response.json()
+
+
+async def _check_invalid_queries(client, events, and_filter, scope, labels):
+  for arguments in (
+    {},
+    {"filters": {}},
+    {"filters": and_filter, "features": []},
+    {"query": NEEDLE},
+    {"query": NEEDLE, "features": []},
+    {"query": NEEDLE, "features": ["lexical"], "limit": 51},
+    {"query": NEEDLE, "features": '["lexical"]'},
+    {"query": NEEDLE, "features": ["lexical"], "modes": ["lexical"]},
+    {"query": NEEDLE, "features": ["lexical"], "source_scopes": [scope] * 5},
+    {
+      "query": NEEDLE,
+      "features": ["lexical"],
+      "source_scopes": [{**scope, "extra": True}],
+    },
+    {"query": NEEDLE, "features": ["lexical"], "include_info_base": "false"},
+    {"query": "   ", "filters": and_filter},
+    {"query": NEEDLE, "features": ["lexical"], "labels_only": True},
+    {"filters": and_filter, "cursor": labels["next_cursor"]},
+    {"filters": and_filter, "cursor": None},
+    {"filters": {"storage": {"eq": True}}},
+    {"filters": {"storage": {"eq": "-1"}}},
+    {"filters": {"storage": {"eq": None}}},
+    {"filters": {"storage": {"eq": 2**31}}},
+    {"filters": {"resolver": {"ne": "core.text.v1"}}},
+    {"filters": {"content": {"eq": "secret"}}},
+  ):
+    response = await client.call_tool("query", arguments)
+    assert response.is_error and response.structured_content is not None
+    assert response.structured_content["error"]["code"] == "invalid_arguments"
+    assert events[-1]["outcome"] == "error"
+    assert events[-1]["inkcre.mcp.stage"] == "validation"
+    assert events[-1]["inkcre.mcp.error_code"] == "invalid_arguments"
+    assert NEEDLE not in str(events[-1])
+    if arguments == {"query": NEEDLE}:
+      assert events[-1]["reason"] == "missing_features"
+    if "modes" in arguments:
+      assert events[-1]["reason"] == "invalid_modes"
+
+  with patch(
+    "app.business.sink.mcp.BlockService.query_blocks",
+    side_effect=ValueError("database failure details"),
+  ):
+    response = await client.call_tool("query", {"filters": and_filter})
+  assert response.is_error
+  assert response.structured_content is None
+  assert events[-1]["inkcre.mcp.error_code"] == "unexpected"
+  assert "database failure details" not in str(events[-1])
+  assert response.content[0].model_dump()["text"] == "Error executing tool query"
+  for collection in ("sources", "blocks"):
+    assert (await client.call_tool("meta_discover", {"collection": collection})).is_error
+
+
+async def _check_http_routes(base, filters_to_check, target_ids):
+  async with httpx.AsyncClient(base_url=base, trust_env=False) as http:
+    for filters in filters_to_check:
+      typed = BlockQueryFilters.model_validate(filters)
+      lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
+      semantic_request = SemanticRetrievalRequest(
+        query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
+      )
+      for mode, request, key in (
+        ("lexical", lexical_request, "block"),
+        ("semantic", semantic_request, "entity"),
+      ):
+        for path in (f"/retrieval/{mode}", f"/{mode}-retrieval"):
+          response = await http.post(path, json=request.model_dump(mode="json"))
+          assert response.status_code == 200, response.text
+          assert {row[key]["id"] for row in response.json()["matches"]} == target_ids
+
+
+async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
+  monkeypatch, caplog
 ):
   from app.middleware import LoggingMiddleware
   from inkcre_core.libs.obsrv.log_record import TRACE_ID
@@ -164,7 +497,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   monkeypatch.setattr("app.middleware.is_enabled", lambda: True)
   monkeypatch.setattr("inkcre_core.libs.obsrv.telemetry.record_event", record)
-  owner, translation = journey_database
   monkeypatch.setattr(SinkManager, "_running", {})
   monkeypatch.setattr(SinkManager, "_locks", {})
   monkeypatch.setattr(SinkManager, "_app", None)
@@ -238,25 +570,9 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     async def chat(self, *args, **kwargs):
       raise AssertionError("No chat in discovery/query")
 
-  async def scenario():
-    nonlocal unavailable_label
-    engine = create_async_engine(
-      TEST_ENGINE.url.render_as_string(hide_password=False),
-      execution_options={"schema_translate_map": translation},
-    )
-    core = Core(engine)
-    pat = uuid.uuid4().hex
-    source_secret = uuid.uuid4().hex
-    server_task = None
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-    ready = asyncio.Event()
-
-    class ReadyServer(uvicorn.Server):
-      async def startup(self, sockets=None):
-        await super().startup(sockets)
-        ready.set()
+  pat = uuid.uuid4().hex
+  source_secret = uuid.uuid4().hex
+  async with mcp_database(read_only=False) as (owner, core):
 
     @asynccontextmanager
     async def lifespan(app):
@@ -271,189 +587,86 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     app.add_middleware(LoggingMiddleware)
     app.add_middleware(CoreMiddleware, core=core)
     app.include_router(retrieval.ROUTER)
-    server = ReadyServer(uvicorn.Config(app, log_level="error", lifespan="on"))
+    config = uvicorn.Config(app, log_level="error", lifespan="on")
     transport_logger = logging.getLogger("uvicorn.error")
     transport_logger.addHandler(caplog.handler)
     try:
-      with core.bind():
-        await StorageManager.setup_builtin_storages_async()
-        await SourceManager.sync_source_types_async()
-        await JobManager.sync_job_types()
-        with owner.begin() as connection:
-          provider = connection.execute(
-            sqlalchemy.insert(AIProviderModel)
-            .values(name="MCP journey", dialect="test.mcp-journey.v1", config={})
-            .returning(sqlmodel.col(AIProviderModel.id))
-          ).scalar_one()
-          model = connection.execute(
-            sqlalchemy.insert(AIModelModel)
-            .values(
-              provider=provider,
-              native_model_id="deterministic",
-              capabilities=(
-                EmbeddingCapability(
-                  input_modalities=["text"], output_modalities=["vector"]
-                ),
-              ),
-            )
-            .returning(sqlmodel.col(AIModelModel.id))
-          ).scalar_one()
-          profile = connection.execute(
-            sqlalchemy.insert(EmbeddingProfileModel)
-            .values(name="MCP journey", ai_model=model, dimensions=3)
-            .returning(sqlmodel.col(EmbeddingProfileModel.id))
-          ).scalar_one()
-        with sqlmodel.Session(owner) as db:
-          db.add(
-            ExtensionModel(
-              name="test/telegram",
-              nickname="Telegram fixture",
-              config={"token": source_secret},
-              state={"private": source_secret},
-              installations={
-                str(core.options.peer_id): {
-                  "distribution": "python",
-                  "version": "1.0.0",
-                  "enabled": True,
-                  "config_schema": {"private": source_secret},
-                  "source_repository": None,
-                },
-              },
-            )
-          )
-          db.add(ExtensionModel(name="test/unselected"))
-          telegram_type = "extensions.telegram.source.Source"
-          db.add(
-            SourceTypesModel(
-              id=telegram_type,
-              description="Telegram Source",
-            )
-          )
-          db.flush()
-          source = SourceModel(
-            type=telegram_type,
-            config={"bot_token": source_secret, "bound_user_id": 17},
-            state={"bot_id": 91, "last_update_id": 200, "private": source_secret},
-          )
-          db.add(source)
-          db.flush()
-          assert source.id is not None
-          source_id = source.id
-          now = datetime.datetime.now(datetime.UTC)
-          collection_ids = []
-          for _ in range(2):
-            job = JobModel(
-              type="core.source.collect.v1",
-              parameters={"source": source_id, "config": {"token": source_secret}},
-              status=JobStatus.FINISHED,
-              timeout_seconds=30,
-              started_at=now,
-              closed_at=now,
-              state={
-                "counts": {"saved": 0, "failed": 0},
-                "diagnostics": [
-                  {"update_id": 200, "scope": "acknowledgement", "message": source_secret}
-                ],
-              },
-            )
-            db.add(job)
-            db.flush()
-            collection_ids.append(job.id)
-          db.commit()
-        await DeploymentConfigService.replace(
-          "semantic_retrieval",
-          "core.semantic_retrieval.config.v1",
-          {"default_profile": profile},
+      await StorageManager.setup_builtin_storages_async()
+      await SourceManager.sync_source_types_async()
+      await JobManager.sync_job_types()
+      profile, source_id, collection_ids = _seed_peer(
+        owner, core.options.peer_id, source_secret
+      )
+      await DeploymentConfigService.replace(
+        "semantic_retrieval",
+        "core.semantic_retrieval.config.v1",
+        {"default_profile": profile},
+      )
+      storages = await StorageManager.discover_instances(limit=100)
+      storage_id = next(row["id"] for row in storages if row["type"] == "postgresql_binary")
+      assert storage_id < 0
+      storage = await StorageManager.get_storage_async(storage_id)
+      assert isinstance(storage, WritableStorage)
+      contents = [f"Target evidence {i} " + "context " * 40 + NEEDLE for i in range(2)]
+      async with graph_uow() as uow:
+        pointers = [
+          await storage.create_content(text.encode(), uow.storage) for text in contents
+        ]
+      targets = [
+        GraphBlockForm(
+          id=-(i + 1), resolver="core.text.v1", storage=storage_id, content=ptr
         )
-        storages = await StorageManager.discover_instances(limit=100)
-        storage_id = next(
-          row["id"] for row in storages if row["type"] == "postgresql_binary"
+        for i, ptr in enumerate(pointers)
+      ]
+      distractors = [
+        GraphBlockForm(
+          id=-(i + 3), resolver="test.distractor.v1", content=f"{NEEDLE} distractor {i}"
         )
-        assert storage_id < 0
-        storage = await StorageManager.get_storage_async(storage_id)
-        assert isinstance(storage, WritableStorage)
-        contents = [f"Target evidence {i} " + "context " * 40 + NEEDLE for i in range(2)]
-        async with graph_uow() as uow:
-          pointers = [
-            await storage.create_content(text.encode(), uow.storage) for text in contents
-          ]
-        graph = GraphForm(
-          blocks=tuple(
-            [
-              GraphBlockForm(
-                id=-(i + 1), resolver="core.text.v1", storage=storage_id, content=pointer
-              )
-              for i, pointer in enumerate(pointers)
-            ]
-            + [
-              GraphBlockForm(
-                id=-(i + 3),
-                resolver="test.distractor.v1",
-                content=f"{NEEDLE} distractor {i}",
-              )
-              for i in range(5)
-            ]
-            + [
-              GraphBlockForm(
-                id=-8, resolver="legacy/unloaded", content="historical evidence"
-              ),
-              GraphBlockForm(id=-9, resolver="core.text.v1", content="Other storage"),
-              GraphBlockForm(
-                id=-10,
-                resolver="test.distractor.v1",
-                storage=storage_id,
-                content=pointers[0],
-              ),
-            ]
+        for i in range(5)
+      ]
+      graph = GraphForm(
+        blocks=(
+          *targets,
+          *distractors,
+          GraphBlockForm(id=-8, resolver="legacy/unloaded", content="historical evidence"),
+          GraphBlockForm(id=-9, resolver="core.text.v1", content="Other storage"),
+          GraphBlockForm(
+            id=-10, resolver="test.distractor.v1", storage=storage_id, content=pointers[0]
           ),
-          relations=(
-            GraphRelationForm(from_block_id=-3, to_block_id=-4, content="supports"),
-          ),
+        ),
+        relations=(
+          GraphRelationForm(from_block_id=-3, to_block_id=-4, content="supports"),
+        ),
+      )
+      mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
+      target_ids = {mapping[-1], mapping[-2]}
+      distractor_ids = {mapping[-i] for i in range(3, 8)}
+      lexical = await LexicalRetrievalManager.maintain()
+      semantic = await SemanticRetrievalManager.maintain()
+      assert lexical.indexed == 9 and semantic.embedded == 10
+      unavailable_label = mapping[-3]
+      async with graph_uow() as uow:
+        unindexed_pointer = await storage.create_content(
+          UNINDEXED_NEEDLE.encode(), uow.storage
         )
-        mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
-        target_ids = {mapping[-1], mapping[-2]}
-        distractor_ids = {mapping[-i] for i in range(3, 8)}
-        lexical = await LexicalRetrievalManager.maintain()
-        semantic = await SemanticRetrievalManager.maintain()
-        assert lexical.indexed == 9 and semantic.embedded == 10
-        unavailable_label = mapping[-3]
-        async with graph_uow() as uow:
-          unindexed_pointer = await storage.create_content(
-            UNINDEXED_NEEDLE.encode(), uow.storage
-          )
-        unindexed = (
-          (
-            await submit_graph(
-              GraphForm(
-                blocks=(
-                  GraphBlockForm(
-                    id=-1,
-                    resolver="core.text.v1",
-                    storage=storage_id,
-                    content=unindexed_pointer,
-                  ),
-                )
-              )
-            )
-          )
-          .blocks[0]
-          .id
-        )
-        expected_condition_ids = target_ids | {unindexed}
-        test_source = await SourceManager.create(
-          f"{TestSource.__module__}.{TestSource.__qualname__}", nickname="Test repositories"
-        )
-        async with source_uow() as uow:
-          anchor = await SourceManager.ensure_block_async(test_source, uow)
+      pending = GraphBlockForm(
+        id=-1, resolver="core.text.v1", storage=storage_id, content=unindexed_pointer
+      )
+      created = await submit_graph(GraphForm(blocks=(pending,)))
+      unindexed = created.blocks[0].id
+      expected_condition_ids = target_ids | {unindexed}
+      test_source = await SourceManager.create(
+        f"{TestSource.__module__}.{TestSource.__qualname__}", nickname="Test repositories"
+      )
+      async with source_uow() as uow:
+        anchor = await SourceManager.ensure_block_async(test_source, uow)
 
-        server_task = asyncio.create_task(server.serve(sockets=[listener]))
-        await asyncio.wait_for(ready.wait(), timeout=10)
+      async with serve(config) as base:
         sink = await SinkManager.create("core.mcp.v1", config={"pat": pat})
         assert sink.id is not None
         sink_id = sink.id
-        base = f"http://127.0.0.1:{port}"
         url = f"{base}/sinks/{sink_id}/mcp"
-        async with httpx.AsyncClient() as http:
+        async with httpx.AsyncClient(trust_env=False) as http:
           assert (
             await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
           ).status_code == 404
@@ -467,670 +680,333 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             "arguments": {"operation": "maintain"},
           },
         }
-        async with httpx.AsyncClient() as http:
+        async with httpx.AsyncClient(trust_env=False) as http:
           for headers in ({}, {"Authorization": "Bearer wrong"}):
             response = await http.post(url, headers=headers, json=maintenance_request)
             assert response.status_code == 401
-        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as http:
-          async with Client(
-            streamable_http_client(url, http_client=http), mode="legacy"
-          ) as client:
-            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert set(tools) == TOOLS
-            assert "features" in tools["query"].input_schema["properties"]
-            assert "modes" not in tools["query"].input_schema["properties"]
-            assert "class Query:" in (tools["run_retrieval_program"].description or "")
-            for name in ("query", "run_retrieval_program"):
-              assert tools[name].input_schema["additionalProperties"] is False
-              annotations = tools[name].annotations
-              assert annotations is not None and annotations.read_only_hint is True
-              assert annotations.open_world_hint is True
-              assert annotations.destructive_hint is False
-            assert discoveries[-1]["inkcre.mcp.result_count"] == len(tools)
-            rejected = await client.call_tool("read_blocks", {"blocks": "sensitive-string"})
-            assert rejected.is_error
-            assert events[-1]["reason"] == "invalid_blocks"
-            assert "sensitive-string" not in str(events[-1])
-            skill = await client.read_resource(SKILL_URI)
-            assert resources[-1]["outcome"] == "success"
-            assert SKILL_URI not in str(resources)
-            (resource,) = skill.contents
-            content = resource.model_dump()["text"]
-            assert all(
-              token in content
-              for token in ("run_retrieval_program", "features", "retrieval.pyi")
-            )
+        async with connect_mcp(url, pat) as client:
+          tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+          assert set(tools) == TOOLS
+          assert "features" in tools["query"].input_schema["properties"]
+          assert "modes" not in tools["query"].input_schema["properties"]
+          assert "class Query:" in (tools["run_retrieval_program"].description or "")
+          for name in ("query", "run_retrieval_program"):
+            assert tools[name].input_schema["additionalProperties"] is False
+            annotations = tools[name].annotations
+            assert annotations is not None and annotations.read_only_hint is True
+            assert annotations.open_world_hint is True
+            assert annotations.destructive_hint is False
+          assert discoveries[-1]["inkcre.mcp.result_count"] == len(tools)
+          rejected = await client.call_tool("read_blocks", {"blocks": "sensitive-string"})
+          assert rejected.is_error
+          assert events[-1]["reason"] == "invalid_blocks"
+          assert "sensitive-string" not in str(events[-1])
+          skill = await client.read_resource(SKILL_URI)
+          assert resources[-1]["outcome"] == "success"
+          assert SKILL_URI not in str(resources)
+          (resource,) = skill.contents
+          content = resource.model_dump()["text"]
+          assert all(
+            token in content
+            for token in ("run_retrieval_program", "features", "retrieval.pyi")
+          )
 
-            async def call(tool, **arguments):
-              response = await client.call_tool(tool, arguments)
-              assert not response.is_error, response
-              assert response.structured_content is not None
-              if tool == "query":
-                assert (
-                  json.loads(response.content[0].model_dump()["text"])
-                  == response.structured_content
-                )
-              return response.structured_content
-
-            sources = await call("system_resources", collection="sources")
-            assert [row["id"] for row in sources["results"]] == [source_id, test_source.id]
-            (telegram,) = (
-              await call("system_resources", collection="sources", id=str(source_id))
-            )["results"]
-            assert telegram["config"] == {"bound_user_id": 17}
-            assert telegram["state"] == {"bot_id": 91, "last_update_id": 200}
-            assert telegram["registered_locally"] is False
-            for field in ("id", "cursor"):
-              invalid = await client.call_tool(
-                "system_resources", {"collection": "sources", field: str(2**31)}
-              )
-              assert invalid.is_error and events[-1]["reason"] == "invalid_selector"
-            filters = {"source": source_id, "status": "finished"}
-            first_page = await call(
-              "system_resources", collection="jobs", limit=1, job_filters=filters
+          call = partial(_call, client)
+          sources = await call("system_resources", collection="sources")
+          assert [row["id"] for row in sources["results"]] == [source_id, test_source.id]
+          (telegram,) = (
+            await call("system_resources", collection="sources", id=str(source_id))
+          )["results"]
+          assert telegram["config"] == {"bound_user_id": 17}
+          assert telegram["state"] == {"bot_id": 91, "last_update_id": 200}
+          assert telegram["registered_locally"] is False
+          for field in ("id", "cursor"):
+            invalid = await client.call_tool(
+              "system_resources", {"collection": "sources", field: str(2**31)}
             )
-            (first_job,) = first_page["results"]
-            assert first_job["id"] == collection_ids[1]
-            assert first_job["state"] == {
-              "counts": {"saved": 0, "failed": 0},
-              "diagnostics": [{"update_id": 200, "scope": "acknowledgement"}],
-            }
-            second_page = await call(
-              "system_resources",
-              collection="jobs",
-              limit=1,
-              job_filters=filters,
-              cursor=first_page["next_cursor"],
-            )
-            assert [row["id"] for row in second_page["results"]] == [collection_ids[0]]
-            assert second_page["next_cursor"] is None
-            sinks = await call("system_resources", collection="sinks", id=str(sink_id))
-            assert sinks["results"][0]["running_locally"]
-            extensions = await call("system_resources", collection="extensions", limit=1)
-            assert extensions["results"] == [
-              {
-                "id": "test/telegram",
-                "nickname": "Telegram fixture",
-                "local_selection": {
-                  "peer_id": str(core.options.peer_id),
-                  "distribution": "python",
-                  "version": "1.0.0",
-                  "enabled": True,
-                },
-                "running_version_locally": None,
-              }
-            ]
-            assert extensions["next_cursor"] == "test/telegram"
-            page = await call(
-              "system_resources", collection="extensions", cursor=extensions["next_cursor"]
-            )
-            assert page["next_cursor"] is None
-            (unselected,) = page["results"]
-            assert unselected["id"] == "test/unselected"
-            assert unselected["local_selection"] is None
-            assert page == await call(
-              "system_resources", collection="extensions", id="test/unselected"
-            )
-            for value in (sources, telegram, first_page, second_page, sinks, extensions):
-              serialized = json.dumps(value)
-              assert all(secret not in serialized for secret in (source_secret, pat))
-            for collection in (
-              "crons",
-              "peers",
-              "extensions",
-              "agents",
-              "ai_models",
-              "embedding_profiles",
-            ):
-              assert "results" in await call("system_resources", collection=collection)
-            status = await call("lexical_index_status")
-            assert status["has_missing_or_stale_projection"] is True
-            assert status["coverage"]["missing"] and not status["coverage"]["stale"]
-            assert 0 < status["coverage"]["missing_count"] < status["coverage"]["total"]
-            assert status["maintain"]["job_type_installed"] is True
-            assert status["maintain"]["latest"] is None
-
-            catalogs = {}
-            for collection in ("resolvers", "source_types", "storage_types", "storages"):
-              rows, cursor = [], None
-              while True:
-                page = await call(
-                  "meta_discover", collection=collection, limit=1, cursor=cursor
-                )
-                rows.extend(page["results"])
-                cursor = page["next_cursor"]
-                if cursor is None:
-                  break
-              catalogs[collection] = rows
-            assert "core.text.v1" in {row["id"] for row in catalogs["resolvers"]}
-            assert "legacy/unloaded" not in {row["id"] for row in catalogs["resolvers"]}
-            assert catalogs["source_types"] and catalogs["storage_types"]
-            anchor_page = await call(
-              "query", filters={"resolver": {"eq": "core.source.v1"}}
-            )
-            assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
-            methods = await call(
-              "resolver_methods", blocks=[mapping[-8], anchor.id, mapping[-1], anchor.id]
-            )
-            assert methods["errors"][0]["resolver"] == "legacy/unloaded"
-            (external,) = methods["external_reads"]
-            assert external["block"] == anchor.id
-            (method,) = external["methods"]
-            assert method["accepts_text_query"]
-            assert "organization" in method["input_schema"]["required"]
-            options = {"organization": "example"}
-            direct = await call(
-              "invoke_resolver_methods",
-              calls=[
-                {
-                  "block": anchor.id,
-                  "method": method["name"],
-                  "arguments": {**options, "query": NEEDLE},
-                }
-              ],
-            )
-            (native,) = direct["results"]
-            assert "resource" not in native
-            assert native["result"]["hits"][0]["locator"] == {"repository": 42}
-            scope = {"block": anchor.id, "options": options}
-            remote = await call(
-              "query",
-              query=f"  {NEEDLE}  ",
-              features=["lexical"],
-              source_scopes=[scope],
-              include_info_base=False,
-            )
-            assert remote["results"] == []
-            assert events[-1]["outcome"] == "success"
-            assert events[-1]["inkcre.mcp.source_hit_count"] == 1
-            assert "lexical_index_coverage" not in remote
-            assert remote["source_results"] == [native["result"]]
-            failed_sources = await call(
-              "query",
-              query=NEEDLE,
-              features=["lexical"],
-              source_scopes=[
-                {"block": min(target_ids)},
-                {"block": anchor.id, "options": {"organization": "unavailable"}},
-              ],
-              include_info_base=False,
-            )
-            assert events[-1]["outcome"] == "error"
-            assert events[-1]["inkcre.mcp.stage"] == "source"
-            assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
-            assert events[-1]["inkcre.mcp.error_count"] == 2
-            assert [row["error"]["code"] for row in failed_sources["source_results"]] == [
-              "unavailable",
-              "unavailable",
-            ]
-            combined = await call(
-              "query",
-              query=NEEDLE,
-              features=["lexical"],
-              source_scopes=[scope, {"block": -1}],
-            )
-            assert combined["results"]
-            assert events[-1]["outcome"] == "partial"
-            assert events[-1]["inkcre.mcp.source_count"] == 2
-            assert events[-1]["inkcre.mcp.error_code"] == "not_found"
-            assert combined["source_results"][0] == native["result"]
-            assert combined["source_results"][1]["error"]["code"] == "not_found"
-            local = await call("query", query=NEEDLE, features=["lexical"])
-            assert "source_results" not in local
-            discovered_storage = next(
-              row["id"]
-              for row in catalogs["storages"]
-              if row["type"] == "postgresql_binary"
-            )
-            assert discovered_storage == storage_id
-            storage_filter = {"storage": {"eq": discovered_storage}}
-            resolver_filter = {"resolver": {"eq": "core.text.v1"}}
-            and_filter = {**storage_filter, **resolver_filter}
-            missing = await call(
-              "query", query=UNINDEXED_NEEDLE, features=["lexical"], filters=and_filter
-            )
-            event = events[-1]
-            assert event.keys() <= _METADATA
-            assert event["inkcre.tool.id"] == "query"
-            assert trace_ids[-1] is not None
-            query_trace = trace_ids[-1]
-            assert event["inkcre.request.id"] == query_trace
-            query_duration = event["duration_ms"]
-            assert event["inkcre.sink.id"] == sink_id
-            assert event["inkcre.retrieval.method"] == "lexical"
-            assert event["inkcre.mcp.total"] == 3
-            assert event["inkcre.mcp.missing_count"] == 1
-            assert event["inkcre.mcp.stale_count"] == event["inkcre.mcp.result_count"] == 0
-            assert event["duration_ms"] >= 0 and event["outcome"] == "success"
-            assert UNINDEXED_NEEDLE not in str(event) and pat not in str(event)
-            assert missing == {
-              "results": [],
-              "errors": [],
-              "lexical_index_coverage": {
-                "missing": True,
-                "stale": False,
-                "total": 3,
-                "missing_count": 1,
-                "stale_count": 0,
+            assert invalid.is_error and events[-1]["reason"] == "invalid_selector"
+          filters = {"source": source_id, "status": "finished"}
+          first_page = await call(
+            "system_resources", collection="jobs", limit=1, job_filters=filters
+          )
+          (first_job,) = first_page["results"]
+          assert first_job["id"] == collection_ids[1]
+          assert first_job["state"] == {
+            "counts": {"saved": 0, "failed": 0},
+            "diagnostics": [{"update_id": 200, "scope": "acknowledgement"}],
+          }
+          second_page = await call(
+            "system_resources",
+            collection="jobs",
+            limit=1,
+            job_filters=filters,
+            cursor=first_page["next_cursor"],
+          )
+          assert [row["id"] for row in second_page["results"]] == [collection_ids[0]]
+          assert second_page["next_cursor"] is None
+          sinks = await call("system_resources", collection="sinks", id=str(sink_id))
+          assert sinks["results"][0]["running_locally"]
+          extensions = await call("system_resources", collection="extensions", limit=1)
+          assert extensions["results"] == [
+            {
+              "id": "test/telegram",
+              "nickname": "Telegram fixture",
+              "local_selection": {
+                "peer_id": str(core.options.peer_id),
+                "distribution": "python",
+                "version": "1.0.0",
+                "enabled": True,
               },
+              "running_version_locally": None,
             }
-            covered = await call(
-              "query",
-              query=UNINDEXED_NEEDLE,
-              features=["lexical"],
-              filters={"resolver": {"eq": "test.distractor.v1"}},
-            )
-            assert covered["results"] == []
-            assert covered["lexical_index_coverage"] == {
-              "missing": False,
+          ]
+          assert extensions["next_cursor"] == "test/telegram"
+          page = await call(
+            "system_resources", collection="extensions", cursor=extensions["next_cursor"]
+          )
+          assert page["next_cursor"] is None
+          (unselected,) = page["results"]
+          assert unselected["id"] == "test/unselected"
+          assert unselected["local_selection"] is None
+          assert page == await call(
+            "system_resources", collection="extensions", id="test/unselected"
+          )
+          for value in (sources, telegram, first_page, second_page, sinks, extensions):
+            serialized = json.dumps(value)
+            assert all(secret not in serialized for secret in (source_secret, pat))
+          for collection in (
+            "crons",
+            "peers",
+            "extensions",
+            "agents",
+            "ai_models",
+            "embedding_profiles",
+          ):
+            assert "results" in await call("system_resources", collection=collection)
+          status = await call("lexical_index_status")
+          assert status["has_missing_or_stale_projection"] is True
+          assert status["coverage"]["missing"] and not status["coverage"]["stale"]
+          assert 0 < status["coverage"]["missing_count"] < status["coverage"]["total"]
+          assert status["maintain"]["job_type_installed"] is True
+          assert status["maintain"]["latest"] is None
+
+          catalogs = {}
+          for collection in ("resolvers", "source_types", "storage_types", "storages"):
+            rows, cursor = [], None
+            while True:
+              page = await call(
+                "meta_discover", collection=collection, limit=1, cursor=cursor
+              )
+              rows.extend(page["results"])
+              cursor = page["next_cursor"]
+              if cursor is None:
+                break
+            catalogs[collection] = rows
+          assert "core.text.v1" in {row["id"] for row in catalogs["resolvers"]}
+          assert "legacy/unloaded" not in {row["id"] for row in catalogs["resolvers"]}
+          assert catalogs["source_types"] and catalogs["storage_types"]
+          scope = await _check_source_search(call, events, anchor, mapping, target_ids)
+
+          discovered_storage = next(
+            row["id"] for row in catalogs["storages"] if row["type"] == "postgresql_binary"
+          )
+          assert discovered_storage == storage_id
+          storage_filter = {"storage": {"eq": discovered_storage}}
+          resolver_filter = {"resolver": {"eq": "core.text.v1"}}
+          and_filter = {**storage_filter, **resolver_filter}
+          missing = await call(
+            "query", query=UNINDEXED_NEEDLE, features=["lexical"], filters=and_filter
+          )
+          event = events[-1]
+          assert event.keys() <= _METADATA
+          assert event["inkcre.tool.id"] == "query"
+          assert trace_ids[-1] is not None
+          query_trace = trace_ids[-1]
+          assert event["inkcre.request.id"] == query_trace
+          query_duration = event["duration_ms"]
+          assert event["inkcre.sink.id"] == sink_id
+          assert event["inkcre.retrieval.method"] == "lexical"
+          assert event["inkcre.mcp.total"] == 3
+          assert event["inkcre.mcp.missing_count"] == 1
+          assert event["inkcre.mcp.stale_count"] == event["inkcre.mcp.result_count"] == 0
+          assert event["duration_ms"] >= 0 and event["outcome"] == "success"
+          assert UNINDEXED_NEEDLE not in str(event) and pat not in str(event)
+          assert missing == {
+            "results": [],
+            "errors": [],
+            "lexical_index_coverage": {
+              "missing": True,
               "stale": False,
-              "total": 6,
-              "missing_count": 0,
+              "total": 3,
+              "missing_count": 1,
               "stale_count": 0,
-            }
-            labels = await call("query", filters=and_filter, labels_only=True, limit=2)
-            tail = await call(
-              "query",
-              filters=and_filter,
-              labels_only=True,
-              limit=2,
-              cursor=labels["next_cursor"],
-            )
-            assert events[-1]["inkcre.retrieval.method"] == "labels"
-            assert tail["next_cursor"] is None
-            page_rows = labels["results"] + tail["results"]
-            assert [row["id"] for row in page_rows] == sorted(expected_condition_ids)
-            assert all(set(row) == {"id", "label"} for row in page_rows)
-            assert {row["id"] for row in page_rows if row["label"]} == target_ids
-            batch = await call(
-              "invoke_resolver_methods",
-              calls=[{"block": mapping[-9], "method": "get_label"} for _ in range(38)],
-            )
-            assert len(batch["results"]) == 38
-            event = events[-1]
-            assert event.keys() <= _METADATA
-            assert event["inkcre.tool.id"] == "invoke_resolver_methods"
-            assert event["inkcre.mcp.batch_size"] == event["inkcre.mcp.label_count"] == 38
-            assert event["inkcre.mcp.result_count"] == 38
-            assert event["inkcre.mcp.error_count"] == 0
-            assert batch["results"][0]["result"] not in str(event)
-            assert (await call("lexical_index_status"))["maintain"]["latest"] is None
-            provider_calls = len(calls)
-            for filters, expected_ids in (
-              (storage_filter, expected_condition_ids | {mapping[-10]}),
-              (resolver_filter, expected_condition_ids | {mapping[-9]}),
-              (and_filter, expected_condition_ids),
-            ):
-              rows, cursor = [], None
-              while True:
-                after = {} if cursor is None else {"cursor": cursor}
-                page = await call("query", filters=filters, limit=1, **after)
-                assert all(
-                  "score" not in row and "evidence" not in row for row in page["results"]
-                )
-                rows.extend(page["results"])
-                cursor = page["next_cursor"]
-                if cursor is None:
-                  break
-              assert [row["id"] for row in rows] == sorted(expected_ids)
-              assert len({row["id"] for row in rows}) == len(rows)
-            assert len(calls) == provider_calls
-            historical = await call(
-              "query", filters={"resolver": {"eq": "legacy/unloaded"}}
-            )
-            assert [row["id"] for row in historical["results"]] == [mapping[-8]]
-            refs = [f"block:{identity}" for identity in sorted(target_ids)]
-            script = "21 * 2"
-            executed = await call("run_retrieval_program", script=script)
-            assert executed["value"] == 42
-            continued = await call(
-              "run_retrieval_program", script="6 * 7", session=executed["session"]
-            )
-            assert continued["session"] == executed["session"]
-            assert continued["value"] == 42
-            async with httpx.AsyncClient() as http:
-              response = await http.post(
-                f"{base}/retrieval/programs", json={"script": script}
+            },
+          }
+          covered = await call(
+            "query",
+            query=UNINDEXED_NEEDLE,
+            features=["lexical"],
+            filters={"resolver": {"eq": "test.distractor.v1"}},
+          )
+          assert covered["results"] == []
+          assert covered["lexical_index_coverage"] == {
+            "missing": False,
+            "stale": False,
+            "total": 6,
+            "missing_count": 0,
+            "stale_count": 0,
+          }
+          labels = await call("query", filters=and_filter, labels_only=True, limit=2)
+          tail = await call(
+            "query",
+            filters=and_filter,
+            labels_only=True,
+            limit=2,
+            cursor=labels["next_cursor"],
+          )
+          assert events[-1]["inkcre.retrieval.method"] == "labels"
+          assert tail["next_cursor"] is None
+          page_rows = labels["results"] + tail["results"]
+          assert [row["id"] for row in page_rows] == sorted(expected_condition_ids)
+          assert all(set(row) == {"id", "label"} for row in page_rows)
+          assert {row["id"] for row in page_rows if row["label"]} == target_ids
+          batch = await call(
+            "invoke_resolver_methods",
+            calls=[{"block": mapping[-9], "method": "get_label"} for _ in range(38)],
+          )
+          assert len(batch["results"]) == 38
+          event = events[-1]
+          assert event.keys() <= _METADATA
+          assert event["inkcre.tool.id"] == "invoke_resolver_methods"
+          assert event["inkcre.mcp.batch_size"] == event["inkcre.mcp.label_count"] == 38
+          assert event["inkcre.mcp.result_count"] == 38
+          assert event["inkcre.mcp.error_count"] == 0
+          assert batch["results"][0]["result"] not in str(event)
+          assert (await call("lexical_index_status"))["maintain"]["latest"] is None
+          provider_calls = len(calls)
+          for filters, expected_ids in (
+            (storage_filter, expected_condition_ids | {mapping[-10]}),
+            (resolver_filter, expected_condition_ids | {mapping[-9]}),
+            (and_filter, expected_condition_ids),
+          ):
+            rows, cursor = [], None
+            while True:
+              after = {} if cursor is None else {"cursor": cursor}
+              page = await call("query", filters=filters, limit=1, **after)
+              assert all(
+                "score" not in row and "evidence" not in row for row in page["results"]
               )
-              assert response.status_code == 200
-              assert response.json()["value"] == executed["value"]
-              help_response = await http.get(f"{base}/retrieval/programs/help")
-              assert help_response.status_code == 200
-              assert help_response.text in (
-                tools["run_retrieval_program"].description or ""
-              )
-              invalid = "for item in lexical('q'):\n  pass"
-              response = await http.post(
-                f"{base}/retrieval/programs", json={"script": invalid}
-              )
-              assert response.status_code == 422
-              assert response.json()["kind"] == "preflight"
-              assert response.json()["line"] == 1
-              bad_script = await client.call_tool(
-                "run_retrieval_program", {"script": invalid}
-              )
-              assert bad_script.is_error
-              assert bad_script.structured_content == response.json()
+              rows.extend(page["results"])
+              cursor = page["next_cursor"]
+              if cursor is None:
+                break
+            assert [row["id"] for row in rows] == sorted(expected_ids)
+            assert len({row["id"] for row in rows}) == len(rows)
+          assert len(calls) == provider_calls
+          historical = await call("query", filters={"resolver": {"eq": "legacy/unloaded"}})
+          assert [row["id"] for row in historical["results"]] == [mapping[-8]]
+          refs = [f"block:{identity}" for identity in sorted(target_ids)]
+          await _check_programs(client, call, base, tools)
 
-            opened = await call("open_entities", entities=refs)
-            assert [row["entity"] for row in opened["results"]] == refs
-            read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
-            assert {row["content"] for row in read["results"]} == set(contents)
-            for mode in ("lexical", "semantic"):
-              unfiltered = await call("query", query=NEEDLE, features=[mode], limit=2)
-              assert unfiltered["errors"] == []
-              assert not set(refs).intersection(
-                row["entity"] for row in unfiltered["results"]
-              )
-              wide = await call("query", query=NEEDLE, features=[mode], limit=6)
-              higher_ranked = {row["entity"] for row in wide["results"][:5]}
-              assert {f"block:{identity}" for identity in distractor_ids}.issubset(
-                {row["entity"] for row in wide["results"]}
-              )
-              assert not set(refs).intersection(higher_ranked)
-              if mode == "lexical":
-                assert all(
-                  int(row["entity"].split(":")[1]) in distractor_ids
-                  for row in unfiltered["results"]
-                )
-              else:
-                alternatives = {row["entity"]: row for row in wide["results"]}
-                relation = next(
-                  row for ref, row in alternatives.items() if ref.startswith("relation:")
-                )
-                assert (
-                  relation["label"]
-                  == f"block:{mapping[-3]} → supports → block:{mapping[-4]}"
-                )
-                missing = alternatives[f"block:{unavailable_label}"]
-                assert missing["label"] == f"block:{unavailable_label}"
-                assert missing["reasons"][0]["feature"] == "semantic"
-                assert "score" in missing["reasons"][0]
-                assert "distractor" in alternatives[f"block:{mapping[-4]}"]["label"]
-              for filters in (storage_filter, resolver_filter, and_filter):
-                result = await call(
-                  "query", query=NEEDLE, features=[mode], filters=filters, limit=2
-                )
-                assert result["errors"] == []
-                assert {row["entity"] for row in result["results"]} == set(refs)
-                assert len(result["results"]) == 2
-
-            combined = await call(
-              "query",
-              query=f"  {NEEDLE}\n",
-              features=["lexical", "semantic"],
-              filters=and_filter,
-              limit=2,
+          opened = await call("open_entities", entities=refs)
+          assert [row["entity"] for row in opened["results"]] == refs
+          read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
+          assert {row["content"] for row in read["results"]} == set(contents)
+          for mode in ("lexical", "semantic"):
+            unfiltered = await call("query", query=NEEDLE, features=[mode], limit=2)
+            assert unfiltered["errors"] == []
+            assert not set(refs).intersection(
+              row["entity"] for row in unfiltered["results"]
             )
-            assert calls[-1] == NEEDLE
-            assert combined["errors"] == []
-            assert {row["entity"] for row in combined["results"]} == set(refs)
-            assert len(combined["results"]) == len(refs)
-            for row in combined["results"]:
-              assert "Target evidence" in row["label"]
-              assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
-
-            for arguments in (
-              {},
-              {"filters": {}},
-              {"filters": and_filter, "features": []},
-              {"query": NEEDLE},
-              {"query": NEEDLE, "features": []},
-              {"query": NEEDLE, "features": ["lexical"], "limit": 51},
-              {"query": NEEDLE, "features": '["lexical"]'},
-              {"query": NEEDLE, "features": ["lexical"], "modes": ["lexical"]},
-              {"query": NEEDLE, "features": ["lexical"], "source_scopes": [scope] * 5},
-              {
-                "query": NEEDLE,
-                "features": ["lexical"],
-                "source_scopes": [{**scope, "extra": True}],
-              },
-              {"query": NEEDLE, "features": ["lexical"], "include_info_base": "false"},
-              {"query": "   ", "filters": and_filter},
-              {"query": NEEDLE, "features": ["lexical"], "labels_only": True},
-              {"filters": and_filter, "cursor": labels["next_cursor"]},
-              {"filters": and_filter, "cursor": None},
-              {"filters": {"storage": {"eq": True}}},
-              {"filters": {"storage": {"eq": "-1"}}},
-              {"filters": {"storage": {"eq": None}}},
-              {"filters": {"storage": {"eq": 2**31}}},
-              {"filters": {"resolver": {"ne": "core.text.v1"}}},
-              {"filters": {"content": {"eq": "secret"}}},
-            ):
-              response = await client.call_tool("query", arguments)
-              assert response.is_error and response.structured_content is not None
-              assert response.structured_content["error"]["code"] == "invalid_arguments"
-              assert events[-1]["outcome"] == "error"
-              assert events[-1]["inkcre.mcp.stage"] == "validation"
-              assert events[-1]["inkcre.mcp.error_code"] == "invalid_arguments"
-              assert NEEDLE not in str(events[-1])
-              if arguments == {"query": NEEDLE}:
-                assert events[-1]["reason"] == "missing_features"
-              if "modes" in arguments:
-                assert events[-1]["reason"] == "invalid_modes"
-
-            async def broken_metadata(*_args, **_kwargs):
-              raise ValueError("database failure details")
-
-            with monkeypatch.context() as patch:
-              patch.setattr(
-                "app.business.sink.mcp.BlockService.query_blocks", broken_metadata
+            wide = await call("query", query=NEEDLE, features=[mode], limit=6)
+            higher_ranked = {row["entity"] for row in wide["results"][:5]}
+            assert {f"block:{identity}" for identity in distractor_ids}.issubset(
+              {row["entity"] for row in wide["results"]}
+            )
+            assert not set(refs).intersection(higher_ranked)
+            if mode == "lexical":
+              assert all(
+                int(row["entity"].split(":")[1]) in distractor_ids
+                for row in unfiltered["results"]
               )
-              response = await client.call_tool("query", {"filters": and_filter})
-            assert response.is_error
-            assert response.structured_content is None
-            assert events[-1]["inkcre.mcp.error_code"] == "unexpected"
-            assert "database failure details" not in str(events[-1])
-            assert response.content[0].model_dump()["text"] == "Error executing tool query"
-            for collection in ("sources", "blocks"):
+            else:
+              alternatives = {row["entity"]: row for row in wide["results"]}
+              relation = next(
+                row for ref, row in alternatives.items() if ref.startswith("relation:")
+              )
               assert (
-                await client.call_tool("meta_discover", {"collection": collection})
-              ).is_error
-
-        async with httpx.AsyncClient(base_url=base) as http:
-          for filters in (storage_filter, resolver_filter, and_filter):
-            typed = BlockQueryFilters.model_validate(filters)
-            lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
-            semantic_request = SemanticRetrievalRequest(
-              query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
-            )
-            for path in ("/retrieval/lexical", "/lexical-retrieval"):
-              response = await http.post(path, json=lexical_request.model_dump(mode="json"))
-              assert response.status_code == 200, response.text
-              assert {
-                row["block"]["id"] for row in response.json()["matches"]
-              } == target_ids
-            for path in ("/retrieval/semantic", "/semantic-retrieval"):
-              response = await http.post(
-                path, json=semantic_request.model_dump(mode="json")
+                relation["label"] == f"block:{mapping[-3]} → supports → block:{mapping[-4]}"
               )
-              assert response.status_code == 200, response.text
-              assert {
-                row["entity"]["id"] for row in response.json()["matches"]
-              } == target_ids
-        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as http:
-          async with Client(
-            streamable_http_client(url, http_client=http), mode="legacy"
-          ) as client:
-
-            async def call(tool, **arguments):
-              response = await client.call_tool(tool, arguments)
-              assert not response.is_error, response
-              assert response.structured_content is not None
-              return response.structured_content
-
-            async def read_job(job_id):
-              (job,) = (await call("system_resources", collection="jobs", id=str(job_id)))[
-                "results"
-              ]
-              return job
-
-            async def wait_for_terminal(job_id):
-              async with asyncio.timeout(5):
-                while True:
-                  job = await read_job(job_id)
-                  if job["status"] not in ("pending", "running"):
-                    return job
-                  await asyncio.sleep(0.02)
-
-            with owner.begin() as connection:
-              connection.execute(
-                sqlalchemy.delete(JobTypeModel).where(
-                  sqlmodel.col(JobTypeModel.id) == LEXICAL_REBUILD_JOB_TYPE
-                )
+              missing = alternatives[f"block:{unavailable_label}"]
+              assert missing["label"] == f"block:{unavailable_label}"
+              assert missing["reasons"][0]["feature"] == "semantic"
+              assert "score" in missing["reasons"][0]
+              assert "distractor" in alternatives[f"block:{mapping[-4]}"]["label"]
+            for filters in (storage_filter, resolver_filter, and_filter):
+              result = await call(
+                "query", query=NEEDLE, features=[mode], filters=filters, limit=2
               )
-            status = await call("lexical_index_status")
-            assert status["rebuild"]["job_type_installed"] is False
-            unavailable = await client.call_tool(
-              "submit_lexical_maintenance", {"operation": "rebuild"}
-            )
-            assert unavailable.is_error
-            assert events[-1]["reason"] == "missing_job_type"
-            assert unavailable.structured_content["error"]["code"] == "unavailable"
-            await JobManager.sync_job_types()
+              assert result["errors"] == []
+              assert {row["entity"] for row in result["results"]} == set(refs)
+              assert len(result["results"]) == 2
 
-            with owner.begin() as connection:
-              connection.execute(
-                sqlalchemy.update(BlockModel)
-                .where(sqlmodel.col(BlockModel.id) == unavailable_label)
-                .values(content="updated distractor", updated_at=sqlalchemy.func.now())
-              )
-            response = await call("submit_lexical_maintenance", operation="maintain")
-            created = response["job"]
-            assert created["status"] == "pending"
-            assert (await read_job(created["id"]))["status"] == "pending"
-            assert (await call("lexical_index_status"))["maintain"]["pending"] == created
-            JobManager.start()
-            try:
-              assert await JobManager.run(created["id"])
-              executed = await wait_for_terminal(created["id"])
-              assert executed["status"] == "finished"
-              assert executed["state"]["indexed"] >= 1
-              assert executed["state"]["unavailable"] >= 1
-              assert executed["state"]["failed"] == 1
-              assert {
-                "block": unavailable_label,
-                "outcome": "failed",
-                "reason": "projection_failed",
-              } in executed["state"]["diagnostics"]
+          combined = await call(
+            "query",
+            query=f"  {NEEDLE}\n",
+            features=["lexical", "semantic"],
+            filters=and_filter,
+            limit=2,
+          )
+          assert calls[-1] == NEEDLE
+          assert combined["errors"] == []
+          assert {row["entity"] for row in combined["results"]} == set(refs)
+          assert len(combined["results"]) == len(refs)
+          for row in combined["results"]:
+            assert "Target evidence" in row["label"]
+            assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
 
-              recovered = await call("query", query=UNINDEXED_NEEDLE, features=["lexical"])
-              assert [row["entity"] for row in recovered["results"]] == [
-                f"block:{unindexed}"
-              ]
+          await _check_invalid_queries(client, events, and_filter, scope, labels)
 
-              previous = await JobManager.create(
-                LEXICAL_REBUILD_JOB_TYPE, {"options": {"max_records": 1}}
-              )
-              assert previous.id is not None
-              assert await JobManager.run(previous.id)
-              response = await call(
-                "submit_lexical_maintenance",
-                operation="rebuild",
-                continue_from_job=previous.id,
-              )
-              created = response["job"]
-              assert created["status"] == "pending"
-              executed = await wait_for_terminal(created["id"])
-              assert executed["status"] == "finished"
-              assert executed["state"]["indexed"] > 0
-              assert executed["parameters"]["options"]["after_block"] > 0
-            finally:
-              await JobManager.shutdown()
+        await _check_http_routes(
+          base, (storage_filter, resolver_filter, and_filter), target_ids
+        )
 
-            await submit_graph(
-              GraphForm(
-                blocks=(GraphBlockForm(id=-1, resolver="test.mcp-slow.v1", content="slow"),)
-              )
-            )
-            timed_job = (await call("submit_lexical_maintenance", operation="maintain"))[
-              "job"
-            ]
-            invalid_job = (await call("submit_lexical_maintenance", operation="maintain"))[
-              "job"
-            ]
-            with owner.begin() as connection:
-              connection.execute(
-                sqlalchemy.update(JobModel)
-                .where(sqlmodel.col(JobModel.id) == timed_job["id"])
-                .values(timeout_seconds=1)
-              )
-              connection.execute(
-                sqlalchemy.update(JobModel)
-                .where(sqlmodel.col(JobModel.id) == invalid_job["id"])
-                .values(parameters={"options": {"max_records": source_secret}})
-              )
-            JobManager.start()
-            try:
-              await JobManager.check()
-              failed = await wait_for_terminal(invalid_job["id"])
-              assert failed["status"] == "failed"
-              assert failed["failure"]["code"] == "invalid_parameters"
-              assert failed["failure_details_recorded"] is True
-              assert source_secret not in json.dumps(failed)
-              timed_out = await wait_for_terminal(timed_job["id"])
-              assert timed_out["status"] == "timed_out"
-              assert timed_out["failure"]["code"] == "timed_out"
-              assert timed_out["timeout_seconds"] == 1
-              status = await call("lexical_index_status")
-              assert status["maintain"]["latest"]["id"] == invalid_job["id"]
-              assert status["maintain"]["latest"]["failure"]["code"] == "invalid_parameters"
-              assert status["coverage"]["missing"] is True
-              assert status["maintain"]["pending"] is None
-              assert status["maintain"]["running"] is None
-            finally:
-              await JobManager.shutdown()
+        async with connect_mcp(url, pat) as client:
+          await _check_maintenance(client, owner, events, unavailable_label, unindexed)
 
         await SinkManager.disable(sink_id, core.options.peer_id)
-        async with httpx.AsyncClient() as http:
+        async with httpx.AsyncClient(trust_env=False) as http:
           assert (
             await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
           ).status_code == 404
           healthy = await http.get(f"{base}/embedding-profiles/{profile}")
           assert healthy.status_code == 200 and healthy.json()["id"] == profile
         await SinkManager.enable(sink_id, core.options.peer_id)
-        async with httpx2.AsyncClient(
-          headers={"Authorization": f"Bearer {pat}"}, trust_env=False
-        ) as http:
-          async with Client(
-            streamable_http_client(url, http_client=http), mode="legacy"
-          ) as reconnected:
-            assert {tool.name for tool in (await reconnected.list_tools()).tools} == TOOLS
+        async with connect_mcp(url, pat) as reconnected:
+          assert {tool.name for tool in (await reconnected.list_tools()).tools} == TOOLS
 
         shutdown_start = len(caplog.records)
-        server.should_exit = True
-        await asyncio.wait_for(server_task, timeout=10)
-        request = http_events[query_trace]
-        assert request["inkcre.request.id"] == query_trace
-        assert len({event["inkcre.request.id"] for event in events}) == len(events)
-        assert all(event.keys() <= _METADATA for event in events)
-        assert all(
-          event["inkcre.request.id"] in http_events
-          for event in events + resources + discoveries
-        )
-        assert request["http.route"] == "/sinks/{sink_id}/mcp"
-        assert request["http.response.status_code"] == 200
-        assert request["duration_ms"] >= query_duration
-        async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
-          with pytest.raises(httpx.ConnectError):
-            await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
-        shutdown_errors = [
-          record.getMessage()
-          for record in caplog.records[shutdown_start:]
-          if record.levelno >= logging.ERROR
-        ]
-        assert not shutdown_errors, shutdown_errors
-    finally:
-      server.should_exit = True
-      try:
-        if server_task is not None:
-          await asyncio.wait_for(server_task, timeout=10)
-      finally:
-        transport_logger.removeHandler(caplog.handler)
-        listener.close()
-        with core.bind():
-          await SinkManager.shutdown()
-        await core.aclose()
-        await engine.dispose()
 
-  asyncio.run(scenario())
+      request = http_events[query_trace]
+      assert request["inkcre.request.id"] == query_trace
+      assert len({event["inkcre.request.id"] for event in events}) == len(events)
+      assert all(event.keys() <= _METADATA for event in events)
+      assert all(
+        event["inkcre.request.id"] in http_events
+        for event in events + resources + discoveries
+      )
+      assert request["http.route"] == "/sinks/{sink_id}/mcp"
+      assert request["http.response.status_code"] == 200
+      assert request["duration_ms"] >= query_duration
+      async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
+        with pytest.raises(httpx.ConnectError):
+          await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
+      shutdown_errors = [
+        record.getMessage()
+        for record in caplog.records[shutdown_start:]
+        if record.levelno >= logging.ERROR
+      ]
+      assert not shutdown_errors, shutdown_errors
+    finally:
+      transport_logger.removeHandler(caplog.handler)
+      await SinkManager.shutdown()
