@@ -227,14 +227,12 @@ async def _record_deferred(
       return
     descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
     descriptor_id = _block_id(descriptor)
-    recent_candidates = await uow.relations.get_endpoint_page(
-      (block_id,), endpoint="from", contents=(CANDIDATE_RELATION,), limit=5
+    requests = await uow.relations.get_outgoing_many(
+      (block_id,), to_ids=(descriptor_id,), content=CANDIDATE_RELATION
     )
     if any(
-      edge.to_ == descriptor_id
-      and edge.updated_at is not None
-      and edge.updated_at >= attempt_started_at
-      for edge in recent_candidates
+      edge.updated_at is not None and edge.updated_at >= attempt_started_at
+      for edge in requests
     ):
       return
     await uow.relations.delete_outgoing_prefix(
