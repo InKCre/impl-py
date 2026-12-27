@@ -78,6 +78,12 @@ def test_formats_validate_before_reconciling():
   ]
   assert transfer.primary[0].row.value == transfer.bank[0].row.value == Decimal("100")
   assert transfer.primary[0].row.bank_peer == transfer.bank[0].row.bank_account
+  # Two debits and two credits do not prove which transfer belongs to which pair.
+  copies = [
+    Item(len(rows) + i.id, replace(i.row, number=f"another-{i.id}")) for i in transfer.items
+  ]
+  repeated = reconcile(transfer.items + copies, {}, coverage)
+  assert len(repeated) == 4 and all(group.pending for group in repeated)
   assert len([group for group in groups if group.details]) == 6
   assert len([group for group in groups if group.pending == "无资金变动"]) == 1
   (refund,) = [group for group in groups if group.primary[0].row.status == "退款成功"]
