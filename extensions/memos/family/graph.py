@@ -77,16 +77,6 @@ def is_attachment(block: BlockModel) -> bool:
   return block.resolver == ATTACHMENT_RESOLVER
 
 
-async def attachment_blocks(
-  uow: GraphUnitOfWork, ids: set[int], *, lock: bool = False
-) -> dict[int, BlockModel]:
-  return {
-    block.id: block
-    for block in await uow.blocks.get_many(ids, lock=lock)
-    if block.id is not None
-  }
-
-
 async def attachment_owners(
   uow: GraphUnitOfWork, ids: set[int]
 ) -> defaultdict[int, list[RelationModel]]:
@@ -135,7 +125,7 @@ class MemoRead:
     return rows
 
   async def load_attachments(self, uow: GraphUnitOfWork, ids: set[int]) -> None:
-    await self.load_attachment_blocks(uow, (await attachment_blocks(uow, ids)).values())
+    await self.load_attachment_blocks(uow, await uow.blocks.get_many(ids))
 
   async def load_attachment_blocks(
     self, uow: GraphUnitOfWork, blocks: Iterable[BlockModel]
@@ -203,7 +193,7 @@ async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeleti
   tree, candidates = await uow.relations.exclusive_tree(
     root_id, MEMO_RESOLVER, PARENT_RELATION, ATTACHMENT_RELATION_PREFIX
   )
-  blocks = await attachment_blocks(uow, candidates)
+  blocks = await uow.blocks.get_many_indexed(candidates)
   return OwnedDeletionPlan(
     comment_ids=tree[:0:-1],
     attachment_ids=tuple(key for key, block in blocks.items() if is_attachment(block)),

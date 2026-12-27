@@ -53,7 +53,7 @@ async def _next_enclosures(page: list[int]) -> tuple[int, tuple[int, ...]]:
 
   outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
   async with graph_uow() as graph:
-    blocks = {b.id: b for b in await graph.blocks.get_many(page)}
+    blocks = await graph.blocks.get_many_indexed(page)
     for edge in await graph.relations.get_outgoing_many(page):
       outgoing[edge.from_block_id].append(edge)
 

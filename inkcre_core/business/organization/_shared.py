@@ -18,8 +18,9 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import TextContentPart, UserMessage
+from inkcre_core.schemas.info_base import row_id
 from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel, ResolverType
-from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization import RuminationConfig
 from inkcre_core.schemas.organization_behavior import (
   BehaviorAgentConfig,
@@ -111,7 +112,7 @@ class BehaviorResolver(Resolver[str, str], rso_type=None):
     if await uow.blocks.lock_resolver(block_id) is None:
       raise OrganizationBlockNotFoundError(f"Block {block_id} does not exist")
     descriptor = await get_or_create_descriptor(cls.__rsotype__, uow)
-    descriptor_id = _block_id(descriptor)
+    descriptor_id = row_id(descriptor)
     if block_id == descriptor_id:
       raise ValueError("An Organization behavior cannot be its own candidate")
     link = await fetchsert_relation(block_id, descriptor_id, CANDIDATE_RELATION, uow)
@@ -133,7 +134,7 @@ async def candidate_seed_ids(
     if descriptor is None:
       return ()
     return await uow.relations.random_incoming_sources(
-      _block_id(descriptor), CANDIDATE_RELATION, limit
+      row_id(descriptor), CANDIDATE_RELATION, limit
     )
 
 
@@ -286,7 +287,7 @@ class Neighborhood:
         key = focal
         neighbors: dict[BlockID, BlockModel] = {}
       else:
-        key = _block_id(focal)
+        key = row_id(focal)
         neighbors = {key: focal}
       if view == "seed":
         latest = await uow.relations.get_endpoint_page(
@@ -307,14 +308,13 @@ class Neighborhood:
           if not edge.content.startswith(DEFERRED_RELATION_PREFIX)
         )
       else:
-        relations = tuple(sorted(await uow.relations.get(key), key=_relation_id))
+        relations = tuple(sorted(await uow.relations.get(key), key=row_id))
       ids = {key}
       ids.update(
         edge.to_block_id if edge.from_block_id == key else edge.from_block_id
         for edge in relations
       )
-      for block in await uow.blocks.get_many(ids - neighbors.keys()):
-        neighbors[_block_id(block)] = block
+      neighbors.update(await uow.blocks.get_many_indexed(ids - neighbors.keys()))
       if key not in neighbors:
         raise OrganizationBlockNotFoundError(f"Block {key} does not exist")
       return cls(neighbors[key], view, relations, neighbors)
@@ -323,7 +323,7 @@ class Neighborhood:
     context: list[dict[str, object]] = []
     labels: dict[int, str | None] = {}
     if focal_label is not None:
-      labels[_block_id(self.block)] = focal_label
+      labels[row_id(self.block)] = focal_label
     for edge in self.relations:
       outgoing = edge.from_block_id == self.block.id
       key = edge.to_block_id if outgoing else edge.from_block_id
@@ -405,7 +405,7 @@ async def fetchsert_relation(
 
 
 def relation_result(relation: RelationModel, created: bool) -> RelationWriteResult:
-  return RelationWriteResult(relation_id=_relation_id(relation), created=created)
+  return RelationWriteResult(relation_id=row_id(relation), created=created)
 
 
 def require_distinct(left: BlockID, right: BlockID) -> None:
@@ -441,18 +441,6 @@ async def record_predecessor(
     if await uow.relations.has_directed_path(predecessor, source, content):
       raise ValueError(conflict)
     return await fetchsert_relation(source, predecessor, content, uow)
-
-
-def _block_id(block: BlockModel) -> BlockID:
-  if block.id is None:  # pragma: no cover - persisted Block invariant
-    raise RuntimeError("Persisted Block has no ID")
-  return block.id
-
-
-def _relation_id(relation: RelationModel) -> RelationID:
-  if relation.id is None:  # pragma: no cover - persisted Relation invariant
-    raise RuntimeError("Persisted Relation has no ID")
-  return relation.id
 
 
 class Exploration(BehaviorResolver, rso_type=None):

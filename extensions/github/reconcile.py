@@ -5,7 +5,7 @@ from itertools import batched
 import pydantic
 
 from app.business.source import SourceManager
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base import BlockForm, BlockModel, row_id
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from app.persistence.source.uow import SourceUnitOfWork
 
@@ -47,12 +47,6 @@ class GitHubReconcileReport(pydantic.BaseModel, extra="forbid"):
   relations_deleted: int = 0
 
 
-def _id(block: BlockModel) -> int:
-  if block.id is None:  # pragma: no cover - database persistence invariant
-    raise RuntimeError("Persisted GitHub Block has no ID")
-  return block.id
-
-
 type _NodeIDs = dict[str, dict[str, int]]
 
 _WRITE_BATCH_SIZE = 512
@@ -85,7 +79,7 @@ class GitHubGraphReconciler:
         "GitHub Source token resolves to a different Account; create another Source"
       )
 
-    source_block_id = _id(await SourceManager.ensure_block_async(source, self.uow))
+    source_block_id = row_id(await SourceManager.ensure_block_async(source, self.uow))
     nodes, created, updated = await self._upsert_blocks(snapshot)
     added, removed = await self._reconcile_relations(source_block_id, snapshot, nodes)
 
@@ -122,13 +116,13 @@ class GitHubGraphReconciler:
         node_id = _RESOLVERS[resolver].decode_json(block.content).node_id
       except (pydantic.ValidationError, TypeError, KeyError) as error:
         raise GitHubGraphIntegrityError(
-          f"GitHub Block {_id(block)} has malformed canonical content"
+          f"GitHub Block {row_id(block)} has malformed canonical content"
         ) from error
       if node_id in nodes[resolver]:
         raise GitHubGraphIntegrityError(
           f"GitHub node {node_id!r} resolves to multiple Blocks"
         )
-      nodes[resolver][node_id] = _id(block)
+      nodes[resolver][node_id] = row_id(block)
       if target := pending[resolver].pop(node_id, None):
         content = target.model_dump_json()
         if block.content != content or block.storage is not None:
@@ -161,7 +155,7 @@ class GitHubGraphReconciler:
           BlockForm(resolver=resolver, content=node.model_dump_json()) for _, node in items
         )
         for (node_id, _), block in zip(items, created, strict=True):
-          nodes[resolver][node_id] = _id(block)
+          nodes[resolver][node_id] = row_id(block)
     return nodes, sum(map(len, pending.values())), len(changed)
 
   async def _reconcile_relations(
@@ -224,8 +218,7 @@ class GitHubGraphReconciler:
         edge.from_block_id in starts and edge.to_block_id in ends
         for starts, ends in scope[edge.content]
       ):
-        assert edge.id is not None
-        removed.append(edge.id)
+        removed.append(row_id(edge))
 
     endpoints = {source, account} | managed_lists | current_repos
     await relations.scan_for_endpoints(endpoints, contents=tuple(scope), visit=observe)

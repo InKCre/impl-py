@@ -16,7 +16,7 @@ from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.resolver.label import format_label
 from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
-from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
+from app.schemas.info_base import BlockForm, BlockModel, FileMetadata, row_id
 from app.schemas.info_base.main import StarsGraphForm
 from app.schemas.source import SourceModel
 
@@ -38,12 +38,6 @@ SOURCE_RELATION = "collects"
 
 class TelegramMaterializationUnavailable(RuntimeError):
   """The attachment's exact live Telegram access context is unavailable."""
-
-
-def _id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("persisted Block has no ID")
-  return block.id
 
 
 class TelegramMessageResolver(
@@ -291,5 +285,5 @@ async def _materialize_content(
         content=file_metadata.wrap(pointer),
       )
     )
-    await uow.graph.relations.create(_id(root), _id(child), CONTENT_RELATION)
+    await uow.graph.relations.create(row_id(root), row_id(child), CONTENT_RELATION)
     return child

@@ -205,8 +205,7 @@ async def resolver(input: ResolverMetaToolInput) -> JSONValue:
       },
     )
 
-  found = await BlockService.get_many({call.block_id for call in request.calls})
-  blocks = {block.id: block for block in found}
+  blocks = await BlockService.get_many_indexed({call.block_id for call in request.calls})
   return {
     "results": [
       {

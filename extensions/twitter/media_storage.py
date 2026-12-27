@@ -21,12 +21,12 @@ from inkcre_core.business.info_base.storage.http import (
   read_response_bytes,
 )
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base import BlockForm, row_id
 from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from .archive_session import SESSION_USE_CLAIM
 from .model import TwitterMedia
-from .reconcile import MEDIA_RESOLVER, _block_id
+from .reconcile import MEDIA_RESOLVER
 
 
 _CONTENT_RELATION = "content"
@@ -182,7 +182,7 @@ async def save_captured_media(
     child = await uow.blocks.create(
       BlockForm(storage=storage.storage_id, resolver=resolver, content=pointer)
     )
-    child_id = _block_id(child)
+    child_id = row_id(child)
     await uow.relations.create(block_id, child_id, _CONTENT_RELATION)
     return MaterializeMediaResult(
       content_block_id=child_id, storage_id=storage.storage_id, status="created"

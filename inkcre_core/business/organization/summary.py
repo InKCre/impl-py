@@ -7,7 +7,7 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import SystemMessage, TextContentPart, UserMessage
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base import BlockForm, BlockModel, row_id
 
 from ._shared import BehaviorResolver
 from .contracts import OrganizationBlockNotFoundError, OrganizationExecutionError
@@ -134,10 +134,10 @@ async def summarize_material(block_id: int, *, model: int) -> int:
       return existing
 
     result = await uow.blocks.create(BlockForm(resolver="core.text.v1", content=summary))
-    assert result.id is not None
+    summary_id = row_id(result)
     relation = f'{version_prefix}"model":{json.dumps(model)}}}'
-    await uow.relations.create(block_id, result.id, relation)
-    return result.id
+    await uow.relations.create(block_id, summary_id, relation)
+    return summary_id
 
 
 class MaterialSummaryBehaviorResolver(BehaviorResolver, rso_type=MATERIAL_SUMMARY_BEHAVIOR):

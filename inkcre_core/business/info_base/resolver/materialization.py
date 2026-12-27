@@ -6,7 +6,7 @@ from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base import BlockForm, BlockModel, row_id
 
 from .main import Resolver
 
@@ -76,8 +76,7 @@ async def materialize_text_child(  # noqa: PLR0913
         if (child.id, child.storage, child.content) == (old.id, old.storage, old.content):
           return True
     child = await uow.blocks.create(BlockForm(resolver="core.text.v1", content=text))
-    assert child.id is not None
-    await uow.relations.create(block_id, child.id, content)
+    await uow.relations.create(block_id, row_id(child), content)
     return True
 
 

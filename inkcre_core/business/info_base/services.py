@@ -70,6 +70,13 @@ class BlockService:
       return await uow.blocks.get_many(block_ids)
 
   @staticmethod
+  async def get_many_indexed(
+    block_ids: typing.Collection[BlockID],
+  ) -> dict[int, BlockModel]:
+    async with graph_read_uow() as uow:
+      return await uow.blocks.get_many_indexed(block_ids)
+
+  @staticmethod
   async def get(block_id: BlockID) -> typing.Optional[BlockModel]:
     async with graph_uow() as uow:
       return await uow.blocks.get(block_id)
@@ -101,12 +108,9 @@ class RelationService:
     if not relation.content.strip():
       return None
     async with graph_uow() as uow:
-      endpoints = {
-        block.id: block
-        for block in await uow.blocks.get_many(
-          (relation.from_block_id, relation.to_block_id)
-        )
-      }
+      endpoints = await uow.blocks.get_many_indexed(
+        (relation.from_block_id, relation.to_block_id)
+      )
     from_block = endpoints.get(relation.from_block_id)
     to_block = endpoints.get(relation.to_block_id)
     if from_block is None or to_block is None:
@@ -128,14 +132,10 @@ async def get_entity_records(
   block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
 ) -> tuple[dict[BlockID, BlockModel], dict[RelationID, RelationModel]]:
   """Read both entity kinds before any content hydration."""
+  blocks = await BlockService.get_many_indexed(block_ids)
   async with graph_read_uow() as uow:
-    blocks = await uow.blocks.get_many(block_ids)
-  async with graph_read_uow() as uow:
-    relations = await uow.relations.get_many(relation_ids)
-  return (
-    {typing.cast(BlockID, block.id): block for block in blocks},
-    {typing.cast(RelationID, row.id): row for row in relations},
-  )
+    relations = await uow.relations.get_many_indexed(relation_ids)
+  return blocks, relations
 
 
 async def get_entity_metadata(

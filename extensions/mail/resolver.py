@@ -21,8 +21,7 @@ from app.business.info_base.resolver.text import TextResolver
 from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import source_uow
 from app.persistence.info_base.uow import graph_uow
-from app.schemas.info_base.block import BlockForm, BlockModel
-from app.schemas.info_base.relation import RelationModel
+from app.schemas.info_base import BlockForm, BlockModel, RelationModel, row_id
 from app.schemas.source import SourceModel
 
 from inkcre_core.business.info_base.resolver.references import MaterialReference
@@ -37,7 +36,6 @@ from .reconcile import (
   MIME_PART_RESOLVER,
   TEXT_RESOLVER,
   _json,
-  _persisted_id,
 )
 from .schema import (
   CanonicalEmail,
@@ -172,7 +170,7 @@ class MailingListResolver(
         MAILING_LIST_RESOLVER, "list_id", root.list_id
       )
       relations = await uow.relations.get_outgoing_many(
-        tuple(_persisted_id(block) for block in publications)
+        tuple(row_id(block) for block in publications)
       )
       ids = {
         relation.to_block_id for relation in relations if relation.content == "publishes"
@@ -257,7 +255,7 @@ class EmailResolver(
     blocks = thread.blocks if thread is not None else {}
     if missing := {other for _, other, _ in links} - blocks.keys():
       for block in await BlockService.get_many(missing):
-        blocks[_persisted_id(block)] = block
+        blocks[row_id(block)] = block
 
     bodies: list[_Body] = []
     details: list[_Link] = []
@@ -547,8 +545,8 @@ class MailMimePartResolver(
       )
 
       await uow.graph.relations.create(
-        _persisted_id(metadata),
-        _persisted_id(child),
+        row_id(metadata),
+        row_id(child),
         "content",
       )
       return child
@@ -560,7 +558,7 @@ class MailMimePartResolver(
       for content, email in await incoming(self.block_id, resolver=EMAIL_RESOLVER):
         match _json(content):
           case {"role": "attachment" | "inline", "part_id": str(part_id)}:
-            owners.append((_persisted_id(email), part_id))
+            owners.append((row_id(email), part_id))
       if len(owners) != 1:
         raise MailMaterializationUnavailable("MIME part has no unique owning Email")
       email_id, part_id = owners[0]
@@ -569,9 +567,7 @@ class MailMimePartResolver(
           case {"type": "contains", "uid": int(uid), "uid_validity": int(epoch)} if (
             type(uid) is int and type(epoch) is int and uid > 0 and epoch > 0
           ):
-            sources = await uow.sources.linked_sources(
-              _persisted_id(mailbox), content="manages"
-            )
+            sources = await uow.sources.linked_sources(row_id(mailbox), content="manages")
             for source in sources:
               if source.type == "extensions.mail.source.Source":
                 fact = MailboxFact(

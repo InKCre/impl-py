@@ -16,6 +16,7 @@ import sqlmodel
 from inkcre_core.database_contract import INTERNAL_SCHEMA, PROTOCOL_SCHEMA
 from inkcre_core.persistence.repository import Repository, any_id, in_ids
 from inkcre_core.utils.types_ import Undefined, _undefined
+from inkcre_core.schemas.info_base import row_id
 from inkcre_core.schemas.info_base.aggregation import (
   RelationAggregate,
   RelationAggregateQuery,
@@ -390,6 +391,12 @@ class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel
       return ()
     statement = sqlmodel.select(self.model).where(in_ids(sqlmodel.col(self.model.id), ids))
     return await self._rows(statement, lock=lock)
+
+  async def get_many_indexed(
+    self, ids: typing.Collection[int], *, lock: bool = False
+  ) -> dict[int, Row]:
+    """Return only saved rows, keyed by ID. Lock order is the same as get_many."""
+    return {row_id(row): row for row in await self._by_ids(ids, lock=lock)}
 
   async def _patch(
     self,

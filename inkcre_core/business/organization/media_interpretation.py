@@ -31,7 +31,7 @@ from inkcre_core.schemas.ai import (
   UserContentPart,
   UserMessage,
 )
-from inkcre_core.schemas.info_base.block import BlockID, BlockModel
+from inkcre_core.schemas.info_base import BlockID, BlockModel, row_id
 from inkcre_core.schemas.info_base.main import GraphForm, GraphRelationForm
 from inkcre_core.schemas.organization import (
   MediaInterpretationConfig,
@@ -47,7 +47,6 @@ from ._shared import (
   CANDIDATE_RELATION,
   DEFERRED_RELATION_PREFIX,
   Neighborhood,
-  _block_id,
   context_part,
   find_descriptor,
   get_or_create_descriptor,
@@ -172,7 +171,7 @@ async def _finish_if_interpreted(block_id: BlockID) -> bool:
       return False
     if descriptor := await find_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow):
       await uow.relations.delete_outgoing_prefix(
-        block_id, _block_id(descriptor), DEFERRED_RELATION_PREFIX
+        block_id, row_id(descriptor), DEFERRED_RELATION_PREFIX
       )
     return True
 
@@ -183,7 +182,7 @@ async def _record_deferred(
   *,
   attempt_started_at: datetime.datetime,
 ) -> None:
-  block_id = _block_id(block)
+  block_id = row_id(block)
   async with graph_uow() as uow:
     current = await uow.blocks.get(block_id, lock=True)
     if current is None or current.updated_at != block.updated_at:
@@ -191,7 +190,7 @@ async def _record_deferred(
     if await _latest_interpretation(block_id, uow) is not None:
       return
     descriptor = await get_or_create_descriptor(MEDIA_INTERPRETATION_BEHAVIOR, uow)
-    descriptor_id = _block_id(descriptor)
+    descriptor_id = row_id(descriptor)
     candidates = await uow.relations.get_outgoing_many(
       (block_id,), to_ids=(descriptor_id,), content=CANDIDATE_RELATION
     )
@@ -264,7 +263,7 @@ async def _raw_media(
 async def _message(
   block: BlockModel, agent: int, *, recompute: bool, previous: BlockID | None
 ) -> UserMessage | None:
-  block_id = _block_id(block)
+  block_id = row_id(block)
   resolver = ResolverManager.get(block)
   video_channels: list[dict[str, object]] | None = None
   video_steps: tuple[str, ...] = ()
@@ -354,7 +353,7 @@ async def _run_agent(
   if message is None:
     logger.info("Media interpretation input unavailable", extra={"block": block.id})
     return "unavailable"
-  block_id = _block_id(block)
+  block_id = row_id(block)
   thread = await AgentManager.create_thread(agent)
   has_submit = any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
   submitted = nudged = False
@@ -503,7 +502,7 @@ class MediaInterpretationBehaviorResolver(
       failed=outcomes.count("failed"),
       no_output=outcomes.count("no_output"),
       diagnostics=tuple(diagnostics),
-      next_after_block=_block_id(batch[-1]) if len(candidates) > len(batch) else None,
+      next_after_block=row_id(batch[-1]) if len(candidates) > len(batch) else None,
     )
 
 
@@ -511,7 +510,7 @@ async def _interpret_candidate(
   block: BlockModel, config: MediaInterpretationConfig
 ) -> MediaInterpretationDiagnostic | None:
   """Return one diagnostic unless a saved interpretation is visible."""
-  block_id = _block_id(block)
+  block_id = row_id(block)
   modality = _RESOLVER_MODALITIES[block.resolver]
   agent = _agent(config, modality)
 

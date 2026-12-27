@@ -92,7 +92,7 @@ class RecordResolver(Resolver[Data, str], rso_type=resolver("record")):
       and (name := link.content.removeprefix(PREFIX)) in followed
     ]
     found = sorted(item for item in found if item[0] != skip)
-    blocks = await named_blocks(graph, {identity for _, _, identity in found})
+    blocks = await graph.uow.blocks.get_many_indexed({identity for _, _, identity in found})
     return [
       reference(name, direction, blocks[identity])
       for name, direction, identity in found
@@ -121,10 +121,6 @@ class RecordResolver(Resolver[Data, str], rso_type=resolver("record")):
     return " ".join(pieces) or None
 
 
-async def named_blocks(graph: Graph, ids: set[int]) -> dict[int, BlockModel]:
-  return {row_id(block): block for block in await graph.uow.blocks.get_many(ids)}
-
-
 class PostingResolver(RecordResolver, rso_type=resolver("posting")):
   incoming = (
     ("posting", "transaction"),
@@ -140,8 +136,7 @@ class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
     # Postings have no meaning outside their voucher, so they are read as part of it.
     voucher = await read_voucher(graph, nodes[self.block_id])
     lines = voucher["lines"]
-    blocks = await named_blocks(
-      graph,
+    blocks = await graph.uow.blocks.get_many_indexed(
       {line["account_id"] for line in lines}
       | {target for line in lines for target in line["dimensions"].values()},
     )

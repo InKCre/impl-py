@@ -12,10 +12,10 @@ from app.settings import settings
 from extensions.twitter import media_storage
 from extensions.twitter.archive_session import _issue_session_token
 from extensions.twitter.model import TwitterBatch
-from extensions.twitter.reconcile import _block_id, write_twitter
+from extensions.twitter.reconcile import write_twitter
 from inkcre_core.database_contract.profile import WRITE_POOL_STORAGE_TYPE
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base import BlockForm, row_id
 
 pytestmark = pytest.mark.database
 SAVE = "/twitter/media/materialize"
@@ -98,7 +98,7 @@ async def test_media_save_writes_one_copy_and_reuses_it_after_reingest(
     legacy = await uow.blocks.create(
       BlockForm(resolver="core.image.v1", storage=-1, content=PHOTO_URL)
     )
-    await uow.relations.create(photo_root, _block_id(legacy), "content")
+    await uow.relations.create(photo_root, row_id(legacy), "content")
 
   request = {"media_block_id": photo_root, "target_storage_id": pool_id}
   session_token, _ = _issue_session_token()
@@ -139,7 +139,7 @@ async def test_media_save_writes_one_copy_and_reuses_it_after_reingest(
     relations = await uow.relations.get(photo_root, include_in=False, content="content")
     assert {relation.to_block_id for relation in relations} == {
       photo_child,
-      _block_id(legacy),
+      row_id(legacy),
     }
     for block_id, resolver, data in (
       (photo_child, "core.image.v1", photo),

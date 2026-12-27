@@ -1,4 +1,5 @@
 from inkcre_core.schemas.info_base.main import (
+  row_id,
   GraphBlockIDMapping,
   GraphForm,
   SubmitGraphResult,
@@ -14,11 +15,10 @@ from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 async def persist_graph(graph: GraphForm, uow: GraphUnitOfWork) -> SubmitGraphResult:
   """Add a flat graph to the supplied unit of work without ending its transaction."""
   blocks = await uow.blocks.create_many(graph.blocks)
-  mappings: list[GraphBlockIDMapping] = []
-  for form, block in zip(graph.blocks, blocks, strict=True):
-    if block.id is None:
-      raise RuntimeError("Inserted Block is missing its database ID")
-    mappings.append(GraphBlockIDMapping(local_id=form.id, id=block.id))
+  mappings = tuple(
+    GraphBlockIDMapping(local_id=form.id, id=row_id(block))
+    for form, block in zip(graph.blocks, blocks, strict=True)
+  )
   persisted_ids = {mapping.local_id: mapping.id for mapping in mappings}
   await uow.relations.create_many(
     RelationCreateForm(
@@ -28,14 +28,13 @@ async def persist_graph(graph: GraphForm, uow: GraphUnitOfWork) -> SubmitGraphRe
     )
     for form in graph.relations
   )
-  return SubmitGraphResult(blocks=tuple(mappings))
+  return SubmitGraphResult(blocks=mappings)
 
 
 async def submit_graph(graph: GraphForm) -> SubmitGraphResult:
   """Commit one complete flat graph before returning its Block identity mapping."""
   async with graph_uow() as uow:
-    result = await persist_graph(graph, uow)
-  return result
+    return await persist_graph(graph, uow)
 
 
 async def get_related_block(
@@ -59,23 +58,22 @@ async def persist_stars(graph: StarsGraphForm, uow: GraphUnitOfWork) -> BlockMod
 
   async def visit(star: StarsGraphForm) -> tuple[BlockModel, BlockID]:
     block = await reconcile_block(star.block, uow.blocks)
-    if block.id is None:
-      raise RuntimeError("Persisted star Block is missing its database ID")
+    identity = row_id(block)
     for arc in star.out_arcs:
       _, target = await visit(arc.to_graph)
       await uow.relations.fetchsert(
         RelationModel(
-          from_block_id=block.id, to_block_id=target, content=arc.relation.content
+          from_block_id=identity, to_block_id=target, content=arc.relation.content
         )
       )
     for arc in star.in_arcs:
       _, source = await visit(arc.from_graph)
       await uow.relations.fetchsert(
         RelationModel(
-          from_block_id=source, to_block_id=block.id, content=arc.relation.content
+          from_block_id=source, to_block_id=identity, content=arc.relation.content
         )
       )
-    return block, block.id
+    return block, identity
 
   root, _ = await visit(graph)
   return root
@@ -83,5 +81,4 @@ async def persist_stars(graph: StarsGraphForm, uow: GraphUnitOfWork) -> BlockMod
 
 async def submit_stars(graph: StarsGraphForm) -> BlockModel:
   async with graph_uow() as uow:
-    result = await persist_stars(graph, uow)
-  return result
+    return await persist_stars(graph, uow)

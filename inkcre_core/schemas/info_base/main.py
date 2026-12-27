@@ -1,4 +1,5 @@
 __all__ = [
+  "row_id",
   "Vector",
   "BlockRow",
   "RelationRow",
@@ -23,6 +24,13 @@ from inkcre_core.schemas.info_base.relation import (
   RelationForm,
   RelationModel,
 )
+
+
+def row_id(row: BlockModel | RelationModel) -> int:
+  """Require the database identity where a graph operation needs a saved row."""
+  if row.id is None:
+    raise RuntimeError(f"{type(row).__name__} has no database ID")
+  return row.id
 
 
 def _nested_row[T: sqlmodel.SQLModel](model: type[T]) -> pydantic.BeforeValidator:

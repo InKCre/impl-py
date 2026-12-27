@@ -7,7 +7,7 @@ import pydantic
 from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import JSONValue
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID, BlockModel
+from inkcre_core.schemas.info_base import BlockForm, BlockID, BlockModel, row_id
 from inkcre_core.schemas.info_base.main import StarsGraphForm
 
 from . import video_faithful
@@ -119,10 +119,9 @@ class _Channel(NamedTuple):
   text: str
 
   def describe(self) -> VideoTextChannel:
-    assert self.child.id is not None
     return VideoTextChannel(
       role=self.relation.role,
-      block_id=self.child.id,
+      block_id=row_id(self.child),
       total_chars=len(self.text),
       source=self.relation.source,
       complete=self.relation.complete,
@@ -239,7 +238,7 @@ class VideoResolver(
           if edge.to_block_id != self.block_id
           and edge.content.casefold() in {"title", "filename", "file name"}
         )
-        titles = {item.id: item for item in await uow.blocks.get_many(title_ids)}
+        titles = await uow.blocks.get_many_indexed(title_ids)
       for title_id in title_ids:
         if title_id in titles and (
           hint := await video_faithful.linked_title_hint(self.block_id, titles[title_id])

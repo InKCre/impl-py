@@ -8,7 +8,7 @@ import json
 from typing import Any
 
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base import BlockForm, BlockModel, row_id as row_id
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 
 from .domain import fail
@@ -44,11 +44,6 @@ def edge(label: str) -> str:
 
 def content(block: BlockModel) -> Data:
   return json.loads(block.content)
-
-
-def row_id(row: BlockModel | RelationModel) -> int:
-  assert row.id is not None
-  return row.id
 
 
 def view(block: BlockModel) -> Data:

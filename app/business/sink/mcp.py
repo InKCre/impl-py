@@ -308,11 +308,6 @@ def _content_delivery(
   return projected, [root, *parts], uri
 
 
-async def _load_blocks(ids: typing.Iterable[int]) -> dict[int | None, BlockModel]:
-  rows = await BlockService.get_many(set(ids))
-  return {row.id: row for row in rows}
-
-
 async def _external_read(
   block: BlockModel, call: ResolverMethodCall, batch_size: int
 ) -> dict[str, object]:
@@ -352,7 +347,7 @@ async def _query_sources(
   # Preserve per-scope errors for IDs outside the database range without querying them.
   ids = {scope.block for scope in scopes if -(2**31) <= scope.block < 2**31}
   try:
-    anchors = await _load_blocks(ids)
+    anchors = await BlockService.get_many_indexed(ids)
   except Exception:
     logger.exception("MCP Source anchors unavailable")
     anchors = None
@@ -825,7 +820,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         ids[kind].add(key)
       async with graph_uow() as uow:
         blocks = await uow.blocks.metadata(ids["block"])
-        relations = {row.id: row for row in await uow.relations.get_many(ids["relation"])}
+        relations = await uow.relations.get_many_indexed(ids["relation"])
       results = []
       for entity in entities:
         match parsed.get(entity):
@@ -853,7 +848,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       blocks: tuple[int, ...],
       content: ContentMode = "solved",
     ) -> CallToolResult:
-      rows = await _load_blocks(blocks)
+      rows = await BlockService.get_many_indexed(set(blocks))
 
       async def read(key: int) -> _ReadResult:
         block = rows.get(key)
@@ -1009,7 +1004,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
             owner = ResolverManager.RESOLVER_CLS.get(row.resolver)
             if owner is not None and owner.has_external_methods:
               ids.append(key)
-          instances = {row.id: row for row in await uow.blocks.get_many(ids)}
+          instances = await uow.blocks.get_many_indexed(ids)
         for key in ids:
           methods = await ResolverManager.get_external_methods(instances[key])
           if methods:
@@ -1056,7 +1051,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     async def invoke_resolver_methods(
       calls: tuple[ResolverMethodCall, ...],
     ) -> CallToolResult:
-      rows = await _load_blocks(call.block for call in calls)
+      rows = await BlockService.get_many_indexed({call.block for call in calls})
 
       async def invoke(index: int, call: ResolverMethodCall) -> _ReadResult:
         ref = {"index": index, "block": call.block, "method": call.method}

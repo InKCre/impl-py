@@ -6,7 +6,7 @@ from typing import Literal
 
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.persistence.source.uow import source_uow
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base import BlockForm, BlockModel, row_id as persisted_id
 from app.schemas.info_base.relation import RelationCreateForm
 
 from .schema import CanonicalEnclosure, CanonicalFeed, CanonicalFeedItem
@@ -31,12 +31,6 @@ class ReconcileResult:
   block_id: int
   action: Literal["created", "updated", "unchanged"]
   alternate_url_changed: bool = False
-
-
-def persisted_id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("Persisted block is missing its database ID")
-  return block.id
 
 
 async def lock_root(uow: GraphUnitOfWork, block_id: int, expected: str) -> None:

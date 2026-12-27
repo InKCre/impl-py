@@ -7,10 +7,11 @@ import pydantic
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.job import JobHandler
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from inkcre_core.schemas.info_base import row_id
 from inkcre_core.schemas.job import JobModel
 
 from .newsletter import BODY_RESOLVERS, MAILING_LIST_RESOLVER
-from .reconcile import EMAIL_RESOLVER, _json, _persisted_id
+from .reconcile import EMAIL_RESOLVER, _json
 from .schema import CanonicalMailingList
 
 
@@ -33,7 +34,7 @@ async def _change_reading_mode(
   edges = await graph.relations.get_outgoing_many(list_ids, content="publishes")
   emails = await graph.blocks.get_many({edge.to_block_id for edge in edges})
   components = await graph.relations.get_outgoing_many(
-    {_persisted_id(email) for email in emails if email.resolver == EMAIL_RESOLVER}
+    {row_id(email) for email in emails if email.resolver == EMAIL_RESOLVER}
   )
   body_ids = {
     edge.to_block_id
@@ -84,6 +85,6 @@ class ManageMailingList(
       changed = 0
       if mode_changed:
         changed = await _change_reading_mode(
-          graph, {_persisted_id(block) for block in lists}, parameters.as_newsletter
+          graph, {row_id(block) for block in lists}, parameters.as_newsletter
         )
     job.state = {"lists": len(lists), "bodies_changed": changed}

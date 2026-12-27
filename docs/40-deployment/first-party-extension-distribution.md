@@ -30,6 +30,8 @@ class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ex
 
 扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.23 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
 
+处理图记录时，`inkcre_core.schemas.info_base.row_id(row)` 返回块或关系的整数 ID。新建对象在写入前可能还没有 ID，此时调用会报错。按 ID 查多条记录可用 `await uow.blocks.get_many_indexed(ids)` 或 `await uow.relations.get_many_indexed(ids)`，不存在的 ID 不出现在结果中。需要加锁时在同一个工作单元内传 `lock=True`，完成读写后再退出。
+
 ## 声明输入和能力
 
 同一版本的 SDK 也支持在执行器上声明各自的输入。以 [Mail](../../extensions/mail/source.py) 为例。

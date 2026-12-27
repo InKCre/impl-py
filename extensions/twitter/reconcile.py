@@ -8,8 +8,7 @@ import typing
 import pydantic
 
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.info_base.relation import RelationCreateForm
+from inkcre_core.schemas.info_base import BlockForm, BlockModel, RelationCreateForm, row_id
 
 from .archive_merge import merge_archive_record
 from .model import (
@@ -44,12 +43,6 @@ class TwitterWriteResult:
 
 def _json(value: object) -> str:
   return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-
-
-def _block_id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("Twitter Block has no persisted identity")
-  return block.id
 
 
 type PostLink = typing.Literal["reply", "quote", "repost"]
@@ -150,7 +143,7 @@ async def _load_roots(
     candidates = await uow.blocks.find_json_field_many(resolvers, "id", ids)
     for block in sorted(
       candidates,
-      key=lambda block: (block.resolver == LEGACY_POST_RESOLVER, _block_id(block)),
+      key=lambda block: (block.resolver == LEGACY_POST_RESOLVER, row_id(block)),
     ):
       native_id = str(json.loads(block.content)["id"])
       result.setdefault((kind, native_id), block)
@@ -252,12 +245,12 @@ async def persist_twitter(
   post_ids: set[int] = set()
   author_edge = _reference_content("author", None)
   for key, author in authors.items():
-    root_id = _block_id(roots[key])
+    root_id = row_id(roots[key])
     post_ids.add(root_id)
     if author in roots:
-      desired.add((root_id, _block_id(roots[author]), author_edge))
+      desired.add((root_id, row_id(roots[author]), author_edge))
     desired.update(
-      (root_id, _block_id(roots[target]), _reference_content(kind, position))
+      (root_id, row_id(roots[target]), _reference_content(kind, position))
       for kind, target, position in references[key]
     )
   # Explicitly saving a profile after its posts makes those posts navigable.
@@ -269,8 +262,8 @@ async def persist_twitter(
       (POST_RESOLVER,), "authorId", profile_ids
     ):
       uid = str(json.loads(post.content)["authorId"])
-      linked_posts.add(_block_id(post))
-      desired.add((_block_id(post), _block_id(roots["users", uid]), author_edge))
+      linked_posts.add(row_id(post))
+      desired.add((row_id(post), row_id(roots["users", uid]), author_edge))
   stale: list[int] = []
   for relation in await uow.relations.get_outgoing_many(post_ids | linked_posts):
     if not _is_reference(
@@ -289,7 +282,7 @@ async def persist_twitter(
   )
   block_ids: dict[str, dict[str, int]] = {kind: {} for kind in KINDS}
   for (kind, identity), root in roots.items():
-    block_ids[kind][identity] = _block_id(root)
+    block_ids[kind][identity] = row_id(root)
   if media and uow.job_admission is not None:
     from .media_collection import enqueue_media_collection
 

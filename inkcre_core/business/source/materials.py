@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from inkcre_core.context import execution_scope
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm
+from inkcre_core.schemas.info_base import BlockForm, row_id
 
 from .linked import ReferenceSource
 from .main import SourceManager
@@ -44,5 +44,4 @@ async def collect_reference(url: str, *, source_id: int | None) -> tuple[int, st
       if matches
       else await uow.blocks.create(BlockForm(resolver="core.text.v1", content=content))
     )
-    assert block.id is not None
-    return block.id, page.url
+    return row_id(block), page.url

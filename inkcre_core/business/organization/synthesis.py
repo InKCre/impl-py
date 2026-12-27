@@ -4,7 +4,7 @@ from collections import defaultdict
 import typing
 
 from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID
+from inkcre_core.schemas.info_base import BlockForm, BlockID, row_id
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.schemas.organization_behavior import (
   SynthesisProposal,
@@ -14,7 +14,6 @@ from inkcre_core.schemas.organization_behavior import (
 from ._shared import (
   Exploration,
   exploration_config,
-  _block_id,
   fetchsert_relation,
   recent_relation_endpoint_ids,
   relation_result,
@@ -93,7 +92,7 @@ class SynthesisBehaviorResolver(
         synthesis = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.text)
         )
-        synthesis_id = _block_id(synthesis)
+        synthesis_id = row_id(synthesis)
         rows = await uow.relations.create_many(
           RelationCreateForm(
             from_block_id=source, to_block_id=synthesis_id, content=SYNTHESIS_RELATION

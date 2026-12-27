@@ -17,7 +17,6 @@ from .graph import (
   ATTACHMENT_RESOLVER,
   CONTENT_RELATION,
   MemoRead,
-  attachment_blocks,
   attachment_owners,
   attachment_positions,
   find_root,
@@ -101,7 +100,7 @@ async def _check_claims(
   if len(requested) != len(ids):
     raise AttachmentOwnershipError("Attachment list contains duplicate identities")
   affected = requested | {edge.to_block_id for edge in current}
-  blocks = await attachment_blocks(uow, affected, lock=True)
+  blocks = await uow.blocks.get_many_indexed(affected, lock=True)
   valid = {key for key, block in blocks.items() if is_attachment(block)}
   owners = await attachment_owners(uow, valid)
   for key in sorted(requested):

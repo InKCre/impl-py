@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID
-from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.info_base import BlockForm, BlockID, RelationModel, row_id
 from inkcre_core.schemas.organization_behavior import (
   ExistingReferentAnchorProposal,
   ExistingReferentAnchorResult,
@@ -80,8 +79,7 @@ class ExistingReferentAnchoringBehaviorResolver(
         fragment = await uow.blocks.create(
           BlockForm(resolver="core.text.v1", content=proposal.selected_text)
         )
-        assert fragment.id is not None
-        fragment_id = fragment.id
+        fragment_id = row_id(fragment)
         mention = await uow.relations.create(source_id, fragment_id, HAS_MENTION_RELATION)
         reference = await uow.relations.create(fragment_id, target_id, REFERS_TO_RELATION)
         link = relation_result(reference, True)

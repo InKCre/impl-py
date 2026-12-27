@@ -12,7 +12,7 @@ import telegram
 from app.business.info_base.services import BlockService
 from app.business.source import SourceBase, SourceManager
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base import BlockForm, row_id
 from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
@@ -63,12 +63,6 @@ def _polling_cursor(state: TelegramSourceState, cutoff: int) -> int | None:
   if state.polling_updated_at is not None and state.polling_updated_at < cutoff:
     return None
   return state.last_update_id
-
-
-def _block_id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("persisted Block has no ID")
-  return block.id
 
 
 def _duration(value: typing.Any) -> int | None:
@@ -173,14 +167,14 @@ class Source(SourceBase[TelegramSourceConfig]):
         message_block = await uow.graph.blocks.create(
           TelegramMessageResolver.create_block(content.media_message)
         )
-        media_message_id = _block_id(message_block)
+        media_message_id = row_id(message_block)
         await uow.graph.relations.create(
-          _block_id(source_anchor), media_message_id, SOURCE_RELATION
+          row_id(source_anchor), media_message_id, SOURCE_RELATION
         )
         if content.caption is not None:
           caption_block = await uow.graph.blocks.create(content.caption)
           await uow.graph.relations.create(
-            media_message_id, _block_id(caption_block), "caption"
+            media_message_id, row_id(caption_block), "caption"
           )
 
       recent[update_id] = now

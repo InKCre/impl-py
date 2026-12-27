@@ -13,6 +13,7 @@ from inkcre_core.business.source import (
 from inkcre_core.business.source.main import SourceNotFoundError
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.job import JobModel
+from app.schemas.info_base import row_id
 from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
@@ -205,13 +206,11 @@ class Source(
         reconciler = await MailGraphReconciler.for_source(uow, source)
       except SourceNotFoundError as error:
         raise ValueError("Mail Source no longer exists") from error
-      mailbox = await reconciler.ensure_mailbox(fact)
-      if mailbox.id is None:
-        raise RuntimeError("Persisted Mailbox has no ID")
-      previous = state.checkpoints.get(str(mailbox.id))
+      mailbox_id = row_id(await reconciler.ensure_mailbox(fact))
+      previous = state.checkpoints.get(str(mailbox_id))
       if previous is not None and previous.uid_validity != fact.uid_validity:
-        await reconciler.clear_stale_epoch(mailbox.id, fact.uid_validity)
-      return mailbox.id
+        await reconciler.clear_stale_epoch(mailbox_id, fact.uid_validity)
+      return mailbox_id
 
   @staticmethod
   async def _mark_seen(

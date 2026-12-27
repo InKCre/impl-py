@@ -8,7 +8,7 @@ import typing
 import pydantic
 
 from app.business.source import SourceManager
-from app.schemas.info_base.block import BlockForm, BlockModel
+from app.schemas.info_base import BlockForm, BlockModel, row_id
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from app.schemas.source import SourceModel
 from app.persistence.source.uow import SourceUnitOfWork
@@ -76,12 +76,6 @@ def compact_json(value: pydantic.BaseModel | dict[str, typing.Any]) -> str:
   return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def _persisted_id(block: BlockModel) -> int:
-  if block.id is None:  # pragma: no cover - database invariant
-    raise RuntimeError("Persisted Block has no ID")
-  return block.id
-
-
 def _json(content: str) -> dict[str, typing.Any] | None:
   try:
     value = json.loads(content)
@@ -134,7 +128,7 @@ class MailGraphReconciler:
     return cls(uow, await SourceManager.ensure_block_async(source, uow))
 
   async def ensure_mailbox(self, fact: MailboxFact) -> BlockModel:
-    source_block_id = _persisted_id(self.source_block)
+    source_block_id = row_id(self.source_block)
     matches: list[BlockModel] = []
     for _, block in await self.uow.graph.relations.related_blocks(
       source_block_id, "manages"
@@ -158,9 +152,7 @@ class MailGraphReconciler:
     mailbox = await self.uow.graph.blocks.create(
       BlockForm(resolver=MAILBOX_RESOLVER, content=canonical)
     )
-    await self.uow.graph.relations.create(
-      source_block_id, _persisted_id(mailbox), "manages"
-    )
+    await self.uow.graph.relations.create(source_block_id, row_id(mailbox), "manages")
     return mailbox
 
   async def clear_stale_epoch(self, mailbox_id: int, uid_validity: int) -> None:
@@ -179,7 +171,7 @@ class MailGraphReconciler:
   async def reconcile_message(
     self, mailbox: BlockModel, fact: MessageFact, *, organize: bool = False
   ) -> BlockModel:
-    mailbox_id = _persisted_id(mailbox)
+    mailbox_id = row_id(mailbox)
     matches = await self._occurrences(mailbox_id, fact.uid_validity, fact.uid)
     if matches:
       targets = {edge.to_block_id for edge in matches}
@@ -202,7 +194,7 @@ class MailGraphReconciler:
     else:
       await self._complete_email(email, fact.root)
 
-    email_id = _persisted_id(email)
+    email_id = row_id(email)
     if not matches:
       contains = ContainsRelation(
         uid_validity=fact.uid_validity, uid=fact.uid, flags=_flag_snapshot(fact.flags)
@@ -234,7 +226,7 @@ class MailGraphReconciler:
       MAILING_LIST_RESOLVER, "list_id", fact.mailing_list.list_id
     )
     publication = (
-      min(matches, key=_persisted_id)
+      min(matches, key=row_id)
       if matches
       else await self.uow.graph.blocks.create(
         BlockForm(
@@ -245,13 +237,13 @@ class MailGraphReconciler:
     )
     await self.uow.graph.relations.fetchsert(
       RelationModel(
-        from_block_id=_persisted_id(publication),
-        to_block_id=_persisted_id(email_block),
+        from_block_id=row_id(publication),
+        to_block_id=row_id(email_block),
         content="publishes",
       )
     )
     if CanonicalMailingList.model_validate_json(publication.content).as_newsletter:
-      return _persisted_id(publication)
+      return row_id(publication)
     return None
 
   async def reconcile_flag_change(
@@ -261,7 +253,7 @@ class MailGraphReconciler:
     uid: int,
     flags: tuple[str, ...],
   ) -> bool:
-    matches = await self._occurrences(_persisted_id(mailbox), uid_validity, uid)
+    matches = await self._occurrences(row_id(mailbox), uid_validity, uid)
     if len(matches) != 1:
       return False
     [target] = matches
@@ -277,7 +269,7 @@ class MailGraphReconciler:
     uid_validity: int,
     uid: int,
   ) -> bool:
-    mailbox_id = _persisted_id(mailbox)
+    mailbox_id = row_id(mailbox)
     matches = await self._occurrences(mailbox_id, uid_validity, uid)
     if len(matches) != 1:
       return False
@@ -301,7 +293,7 @@ class MailGraphReconciler:
     """Retire only Mail-owned applications. Keep Flag Blocks and user references."""
     relations = self.uow.graph.relations
     owned = {
-      _persisted_id(block)
+      row_id(block)
       for _, block in await relations.related_blocks(mailbox_id, "has")
       if block is not None and block.resolver == MAIL_FLAG_RESOLVER
     }
@@ -324,7 +316,7 @@ class MailGraphReconciler:
       rows = await graph.blocks.find_json_field_many((EMAIL_RESOLVER,), field, (token,))
       if not rows:
         continue
-      candidates = {_persisted_id(row): row for row in rows}
+      candidates = {row_id(row): row for row in rows}
       owners, parts = await self._email_links(candidates)
       # A second UID in this mailbox always needs its own flag snapshot.
       eligible = {key for key in candidates if mailbox_id not in owners[key]}
@@ -347,7 +339,7 @@ class MailGraphReconciler:
 
   async def _managed_mailboxes(self) -> set[int]:
     managed = await self.uow.graph.relations.get(
-      _persisted_id(self.source_block), include_in=False, content="manages"
+      row_id(self.source_block), include_in=False, content="manages"
     )
     return {edge.to_block_id for edge in managed}
 
@@ -378,7 +370,7 @@ class MailGraphReconciler:
       return False
     # A shared Message-ID does not give different accounts a shared EMAILID namespace.
     if mailboxes is None:
-      key = _persisted_id(block)
+      key = row_id(block)
       owners, _ = await self._email_links((key,))
       mailboxes = owners[key]
     return bool(mailboxes) and mailboxes <= await self._managed_mailboxes()
@@ -433,7 +425,7 @@ class MailGraphReconciler:
     targets = {
       edge.to_block_id for part in components if (edge := by_part_id.get(part.part_id))
     }
-    blocks = {b.id: b for b in await graph.blocks.get_many(targets)}
+    blocks = await graph.blocks.get_many_indexed(targets)
 
     def previous(part_id: str) -> BlockModel | None:
       edge = by_part_id.get(part_id)
@@ -441,7 +433,7 @@ class MailGraphReconciler:
 
     async def attach(resolver: str, content: str, relation: str) -> BlockModel:
       block = await graph.blocks.create(BlockForm(resolver=resolver, content=content))
-      await graph.relations.create(email_id, _persisted_id(block), relation)
+      await graph.relations.create(email_id, row_id(block), relation)
       return block
 
     html: list[tuple[int, str]] = []
@@ -471,7 +463,7 @@ class MailGraphReconciler:
         edge.content = component
         await graph.relations.save(edge)
       if body.media_type == "text/html":
-        html.append((_persisted_id(block), body.content))
+        html.append((row_id(block), body.content))
 
     parts: dict[str, tuple[int, CanonicalMimePart]] = {}
     for part in fact.mime_parts:
@@ -483,7 +475,7 @@ class MailGraphReconciler:
       elif block.content != content:
         block.content = content
         await graph.blocks.save(block)
-      parts[part.part_id] = (_persisted_id(block), part.metadata)
+      parts[part.part_id] = (row_id(block), part.metadata)
 
     return _embedded_links(html, parts.values())
 
@@ -518,7 +510,7 @@ class MailGraphReconciler:
         linked[edge.content].setdefault(edge.to_block_id, edge.id)
 
     target_ids = {target for ids in linked.values() for target in ids}
-    targets = {b.id: b for b in await graph.blocks.get_many(target_ids)}
+    targets = await graph.blocks.get_many_indexed(target_ids)
     additions: list[RelationCreateForm] = []
     for resolver, field, desired in (
       (EMAIL_ADDRESS_RESOLVER, "address", participants),
@@ -551,7 +543,7 @@ class MailGraphReconciler:
     for block in await blocks.find_json_field_many((resolver,), field, pending):
       key = (_json(block.content) or {}).get(field)
       if isinstance(key, str):
-        candidates[key].append(_persisted_id(block))
+        candidates[key].append(row_id(block))
 
     resolved: list[tuple[int, list[str]]] = []
     new: list[tuple[str, list[str]]] = []
@@ -577,8 +569,7 @@ class MailGraphReconciler:
       for key, _ in new
     )
     resolved.extend(
-      (_persisted_id(block), contents)
-      for block, (_, contents) in zip(created, new, strict=True)
+      (row_id(block), contents) for block, (_, contents) in zip(created, new, strict=True)
     )
     return [
       RelationCreateForm(from_block_id=email_id, to_block_id=target, content=content)

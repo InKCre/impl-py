@@ -103,7 +103,7 @@ class Neighborhood[T](typing.NamedTuple):
 
 
 async def _blocks(uow: GraphUnitOfWork, ids: set[int]) -> dict[int, BlockModel]:
-  return {row.id: row for row in await uow.blocks.get_many(ids) if row.id is not None}
+  return await uow.blocks.get_many_indexed(ids)
 
 
 async def neighborhoods[T](
@@ -129,9 +129,8 @@ async def neighborhoods[T](
       ("block", key, after): keyset_page(rows, limit, lambda r: r.id)
       for (key, after), rows in pages.items()
     }
-    for row in await uow.relations.get_many(requested):
-      if row.id is not None:
-        edges["relation", row.id, None] = [row], None
+    for identity, row in (await uow.relations.get_many_indexed(requested)).items():
+      edges["relation", identity, None] = [row], None
     ids = {key for key, _ in pages}
     for rows, _ in edges.values():
       ids.update(i for r in rows for i in (r.from_block_id, r.to_block_id))
