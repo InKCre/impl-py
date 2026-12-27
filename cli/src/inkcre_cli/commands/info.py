@@ -62,21 +62,26 @@ def delete(inv: Invocation, reference):
 @click.command(cls=Command)
 @click.argument("query")
 @click.option("--mode", multiple=True, required=True, type=click.Choice(["lexical", "semantic"]))
-@click.option("--limit", type=click.IntRange(min=1))
+@click.option("--limit", type=click.IntRange(1, 100), help="每个模式的单页条数")
+@click.option("--cursor", help="单个模式上次返回的 next_cursor，保留原查询与筛选")
 @click.option("--profile", type=int, help="Semantic embedding profile ID")
 @click.option("--min-score", type=float)
 @click.option("--entity-type", multiple=True, type=click.Choice(["block", "relation"]))
 @click.option("--peer", help="明确的检索执行 Peer；不改变本机接入连接")
 @common
 @click.pass_obj
-def recall(inv: Invocation, query, mode, limit, profile, min_score, entity_type, peer):
+def recall(inv: Invocation, query, mode, limit, cursor, profile, min_score, entity_type, peer):
     """显式选择检索模式；每个模式独立返回，不合并排名或自动重试。"""
+    if cursor is not None and len(set(mode)) != 1:
+        raise click.UsageError("使用 --cursor 时只指定对应的一个 --mode")
     if "semantic" not in mode and (profile is not None or min_score is not None or entity_type):
         raise click.UsageError("--profile / --min-score / --entity-type 需要 --mode semantic")
     _ = inv.client
     results = []
     for selected in dict.fromkeys(mode):
         body = {"query": query}
+        if cursor is not None:
+            body["cursor"] = cursor
         if selected == "semantic":
             options = {
                 key: value
