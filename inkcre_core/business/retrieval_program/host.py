@@ -47,7 +47,7 @@ from inkcre_core.schemas.retrieval import (
   SeedReason,
 )
 
-from inkcre_core.schemas.retrieval_program import limit_error
+from inkcre_core.schemas.retrieval_program import ProgramDiagnostic, limit_error
 
 MAX_ROWS = 500
 MAX_RESULTS = 100
@@ -170,6 +170,7 @@ class RetrievalHost:
     self.conduct: dict[int, ConductTurn] = {}
     self.next_handle = 0
     self.remaining_edges = MAX_EDGES
+    self.diagnostics: list[ProgramDiagnostic] = []
 
   def bindings(self) -> dict[str, Callable]:
     return {
@@ -247,8 +248,16 @@ class RetrievalHost:
         {**query.model_dump(exclude_none=True), "cursor": query.window.scope.encode(offset)}
       )
     result = await retrieve_features(query, blocks=self.blocks)
-    if result.errors:
+    if result.status == "failed" and result.errors:
       raise ValueError(result.errors[0].message)
+    for error in result.errors or ():
+      diagnostic = ProgramDiagnostic(
+        kind="runtime",
+        message=f"Partial search results. {error.feature} retrieval {error.code}.",
+        feature_error=error,
+      )
+      if diagnostic not in self.diagnostics:
+        self.diagnostics.append(diagnostic)
     return await self._pack(result.items)
 
   async def feature_pair(

@@ -101,6 +101,26 @@ def test_programs_do_not_expose_values_or_messages(events):
   args = {"script": SENTINEL}
   _call("query_extensions", args, {"value": {"error": SENTINEL, "results": [SENTINEL]}})
   assert events[-1]["outcome"] == "success"
+  _call(
+    "run_retrieval_program",
+    args,
+    {
+      "diagnostics": [
+        {
+          "message": SENTINEL,
+          "feature_error": {
+            "feature": "semantic",
+            "code": "unavailable",
+            "message": SENTINEL,
+          },
+        }
+      ],
+      "value": SENTINEL,
+    },
+  )
+  assert events[-1]["outcome"] == "partial"
+  assert events[-1]["inkcre.mcp.stage"] == "semantic"
+  assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
   diagnostic = {"kind": "function_error", "message": SENTINEL}
   for reason in ("password_required", SENTINEL):
     _call("run_extension_action", args, diagnostic, failed=True, reason=reason)

@@ -5753,6 +5753,32 @@
         ],
         "title": "ExtensionPeerStatusRow"
       },
+      "FeatureError": {
+        "properties": {
+          "feature": {
+            "$ref": "#/components/schemas/FeatureName"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "unavailable",
+              "failed"
+            ],
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "feature",
+          "code",
+          "message"
+        ],
+        "title": "FeatureError"
+      },
       "FeatureName": {
         "type": "string",
         "enum": [
@@ -7019,6 +7045,16 @@
               }
             ],
             "title": "Limit"
+          },
+          "feature_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FeatureError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

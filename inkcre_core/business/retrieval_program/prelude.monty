@@ -241,8 +241,9 @@ def semantic(text: str, limit: int = 20, offset: int = 0) -> Query:
 
 
 def hybrid(text: str, limit: int = 20, offset: int = 0, matches_limit: int = 8) -> Query:
-  """Fuse full lexical and semantic rankings before paging (1–100). Use |
-  instead to combine only the particular candidates of two query expressions.
+  """Fuse full lexical and semantic rankings before paging (1–100). If one
+  feature fails, check diagnostics for its error and use the remaining ranking.
+  Use | to combine the selected candidates of two query expressions.
   """
   return Query("feature", ("hybrid", text, limit, matches_limit, offset, None))
 

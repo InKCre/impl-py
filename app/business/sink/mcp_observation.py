@@ -153,6 +153,23 @@ class ToolSummary:
       observation.outcome = "error"
       return
 
+    if self.name == "run_retrieval_program":
+      errors = [
+        entry["feature_error"]
+        for entry in payload.get("diagnostics", [])
+        if isinstance(entry, dict) and isinstance(entry.get("feature_error"), dict)
+      ]
+      if errors:
+        stage = errors[0].get("feature")
+        _failure(
+          self.attrs,
+          stage if stage in ("lexical", "semantic") else "retrieval",
+          _code(errors[0]),
+          len(errors),
+        )
+        observation.outcome = "partial"
+      return
+
     rows = payload.get("results")
     if isinstance(rows, list):
       self.attrs["inkcre.mcp.result_count"] = len(rows)
@@ -198,6 +215,7 @@ class ToolSummary:
         "feed_time",
         "memory",
         "graph_edges",
+        "graph_expansions",
         "graph_depth",
         "projection_size",
         "snapshot_size",

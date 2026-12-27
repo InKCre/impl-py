@@ -758,6 +758,14 @@ def test_program_pages_across_seed_evidence_and_scan_boundaries(async_runner, mo
       return result
 
     source = f'scan(Block.resolver == "{resolver}", limit=1)'
+    partial = await check(
+      'seeds = fetch(hybrid("pageable", limit=51))\n'
+      'hits(seeds).expand(Relation.content == "unique")'
+    )
+    assert [item.entity for item in partial.items or ()] == [f"block:{ids[-1]}"]
+    (diagnostic,) = partial.diagnostics
+    assert diagnostic.feature_error and diagnostic.feature_error.feature == "semantic"
+    assert diagnostic.feature_error.code == "unavailable"
     # The only applicable edge belongs to seed 51.
     seeds = f'scan(Block.resolver == "{resolver}", limit=51)'
     unique = await check(f'{seeds}.expand(Relation.content == "unique")')
