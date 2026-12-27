@@ -137,7 +137,7 @@ class Source(
             await self._apply(source, mailbox_id, message, organize=interval is None)
             counts["messages"] += 1
             if mark_seen:
-              seen = await self._mark_seen(adapter, name, message, diagnostics)
+              seen = await self._mark_seen(adapter, fact, message, diagnostics)
               if seen is not None:
                 await self._apply(source, mailbox_id, seen)
           if changes is None:
@@ -216,15 +216,16 @@ class Source(
   @staticmethod
   async def _mark_seen(
     adapter: IMAPAdapter,
-    name: str,
+    mailbox: MailboxFact,
     message: MessageFact,
     diagnostics: list[dict[str, typing.Any]],
   ) -> FlagChangeFact | None:
     if any(flag.casefold() == "\\seen" for flag in message.flags):
       return None
     try:
-      await adapter.mark_seen(name, message.uid)
+      await adapter.mark_seen(mailbox, message.uid)
     except Exception as error:
+      name = mailbox.mailbox.name
       diagnostics.append(
         {"scope": "seen", "mailbox": name, "uid": message.uid, "message": str(error)}
       )

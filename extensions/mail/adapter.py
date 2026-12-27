@@ -529,25 +529,21 @@ class IMAPAdapter:
     first_horizon: datetime.datetime,
   ) -> MailboxChanges:
     client = self._connected()
-    name = mailbox.mailbox.name
-    selected = client.select_folder(name, readonly=False)
-    uid_validity = _number(selected[b"UIDVALIDITY"])
-    highest_modseq = _highest_modseq(selected)
-    removed_uids: tuple[int, ...] = ()
-    if checkpoint is None or checkpoint.uid_validity != uid_validity:
-      # A new UID namespace starts at the selected frontier, even for an empty search.
+    if checkpoint and checkpoint.uid_validity != mailbox.uid_validity:
       checkpoint = None
+    selected, removed_uids = self._select(mailbox, checkpoint=checkpoint)
+    highest_modseq = _highest_modseq(selected)
+    if checkpoint is None:
+      # A new UID namespace starts at the selected frontier, even for an empty search.
       frontier = max(0, _number(selected.get(b"UIDNEXT", 1)) - 1)
       new_uids = client.search(["SINCE", first_horizon.date()])
     else:
-      if self._qresync_enabled and checkpoint.highest_modseq is not None:
-        selected, removed_uids = self._select_qresync(name, checkpoint)
-        highest_modseq = _highest_modseq(selected)
       frontier = checkpoint.last_uid
       new_uids = [
         uid for uid in client.search(["UID", f"{frontier + 1}:*"]) if uid > frontier
       ]
 
+    uid_validity = mailbox.uid_validity
     messages = self._fetch_messages(
       uid_validity, new_uids, since=first_horizon if checkpoint is None else None
     )
@@ -581,6 +577,23 @@ class IMAPAdapter:
         highest_modseq=highest_modseq,
       ),
     )
+
+  def _select(
+    self,
+    mailbox: MailboxFact,
+    *,
+    checkpoint: IMAPCheckpoint | None = None,
+    readonly: bool = False,
+  ) -> tuple[dict[bytes, typing.Any], tuple[int, ...]]:
+    name = mailbox.mailbox.name
+    if self._qresync_enabled and checkpoint and checkpoint.highest_modseq is not None:
+      selected, vanished = self._select_qresync(name, checkpoint)
+    else:
+      selected = self._connected().select_folder(name, readonly=readonly)
+      vanished = ()
+    if _number(selected[b"UIDVALIDITY"]) != mailbox.uid_validity:
+      raise MailAdapterError("Mailbox UIDVALIDITY changed. Collect the mailbox again.")
+    return selected, vanished
 
   def _select_qresync(
     self,
@@ -618,15 +631,13 @@ class IMAPAdapter:
     mailbox: MailboxFact,
     interval: MailBackfillConfig,
   ) -> tuple[MessageFact, ...]:
-    client = self._connected()
-    selected = client.select_folder(mailbox.mailbox.name, readonly=False)
-    uid_validity = _number(selected[b"UIDVALIDITY"])
+    self._select(mailbox)
     criteria: list[typing.Any] = ["SINCE", interval.since]
     if interval.before is not None:
       criteria.extend(["BEFORE", interval.before])
     return self._fetch_messages(
-      uid_validity,
-      client.search(criteria),
+      mailbox.uid_validity,
+      self._connected().search(criteria),
       since=interval.since,
       before=interval.before,
     )
@@ -706,16 +717,14 @@ class IMAPAdapter:
     return tuple(result)
 
   @_serialized
-  def mark_seen(self, mailbox_name: str, uid: int) -> None:
-    client = self._connected()
-    client.select_folder(mailbox_name, readonly=False)
-    client.add_flags([uid], [b"\\Seen"], silent=True)
+  def mark_seen(self, mailbox: MailboxFact, uid: int) -> None:
+    self._select(mailbox)
+    self._connected().add_flags([uid], [b"\\Seen"], silent=True)
 
   @_serialized
-  def fetch_part(self, mailbox_name: str, uid: int, part_id: str) -> bytes:
-    client = self._connected()
-    client.select_folder(mailbox_name, readonly=True)
-    response = client.fetch([uid], [f"BODY.PEEK[{part_id}]"]).get(uid, {})
+  def fetch_part(self, mailbox: MailboxFact, uid: int, part_id: str) -> bytes:
+    self._select(mailbox, readonly=True)
+    response = self._connected().fetch([uid], [f"BODY.PEEK[{part_id}]"]).get(uid, {})
     payload = _response_value(response, f"BODY[{part_id}]".encode())
     if not isinstance(payload, bytes):
       raise MailAdapterError(f"MIME part {part_id!r} is unavailable")

@@ -22,7 +22,7 @@ from inkcre_core.business.source import (
   SourceManager,
 )
 from tests.jobs import run_source_job
-from tests.database import TestSession
+from tests.database import TestSession, read_block, read_relations
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -30,6 +30,7 @@ from inkcre_core.schemas.info_base.storage import StorageBlobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.mail import Extension
+from extensions.mail.adapter import IMAPAdapter, MailAdapterError
 from extensions.mail.reconcile import (
   EMAIL_ADDRESS_RESOLVER,
   EMAIL_RESOLVER,
@@ -42,6 +43,7 @@ from extensions.mail.schema import (
   CanonicalMailbox,
   ContainsRelation,
   CanonicalMimePart,
+  MailboxFact,
   MailSourceConfig,
   MailSourceState,
   SolvedEmail,
@@ -59,7 +61,7 @@ MAIL_SOURCE_TYPE = f"{Source.__module__}.{Source.__qualname__}"
 UTC = datetime.timezone.utc
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def dovecot() -> collections.abc.Iterator[DovecotHarness]:
   distribution = os.getenv("INKCRE_DOVECOT_ACCEPTANCE_ROOT")
   work_root = os.getenv("INKCRE_ACCEPTANCE_WORK_ROOT")
@@ -137,38 +139,34 @@ def _mailbox(name: str) -> BlockModel | None:
   return matches[0] if matches else None
 
 
+def _outgoing(block_id: int) -> collections.abc.Iterator[tuple[RelationModel, dict]]:
+  for relation in read_relations(block_id, include_in=False):
+    try:
+      value = json.loads(relation.content)
+    except json.JSONDecodeError:
+      continue
+    if isinstance(value, dict):
+      yield relation, value
+
+
 def _locator(mailbox_id: int, uid: int) -> RelationModel | None:
-  with TestSession() as db:
-    matches = []
-    for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == mailbox_id)
-    ).all():
-      try:
-        content = json.loads(relation.content)
-      except json.JSONDecodeError:
-        continue
-      if content.get("type") == "contains" and content.get("uid") == uid:
-        matches.append(relation)
+  matches = [
+    link
+    for link, value in _outgoing(mailbox_id)
+    if value.get("type") == "contains" and value.get("uid") == uid
+  ]
   assert len(matches) <= 1
   return matches[0] if matches else None
 
 
-def _components(email_id: int) -> list[tuple[RelationModel, BlockModel, dict]]:
-  with TestSession() as db:
-    result = []
-    for relation in db.exec(
-      sqlmodel.select(RelationModel).where(RelationModel.from_block_id == email_id)
-    ).all():
-      try:
-        content = json.loads(relation.content)
-      except json.JSONDecodeError:
-        continue
-      if content.get("role") not in {"body", "attachment", "inline"}:
-        continue
-      block = db.get(BlockModel, relation.to_block_id)
+def _components(email_id: int) -> list[tuple[BlockModel, str]]:
+  result = []
+  for link, value in _outgoing(email_id):
+    if value.get("role") in {"body", "attachment", "inline"}:
+      block = read_block(link.to_block_id)
       assert block is not None
-      result.append((relation, block, content))
-    return result
+      result.append((block, value["role"]))
+  return result
 
 
 def _flag_names(mailbox_id: int, uid: int) -> set[str]:
@@ -210,19 +208,11 @@ def _set_extension_exclusion(name: str) -> None:
     db.commit()
 
 
-async def test_mail_collection_backfill_and_materialization(
-  dovecot: DovecotHarness,
-) -> None:
+@pytest.fixture
+async def source(dovecot: DovecotHarness) -> SourceModel:
   _reset_acceptance_database()
   await _bootstrap_runtime_catalogs()
-  dovecot.create_mailbox("Excluded")
-
-  historical_uid = dovecot.append(
-    "INBOX",
-    CORPUS / "historical-parent.eml",
-    internal_date=datetime.datetime(2026, 8, 1, 9, tzinfo=UTC),
-  )
-  source = await SourceManager.create(
+  return await SourceManager.create(
     MAIL_SOURCE_TYPE,
     nickname="Real Dovecot acceptance",
     config={
@@ -239,6 +229,55 @@ async def test_mail_collection_backfill_and_materialization(
       "backfill_mark_as_seen": False,
       "synchronize_deletions": False,
     },
+  )
+
+
+async def test_same_uid_in_recreated_mailbox_cannot_supply_bytes_or_receive_flags(
+  dovecot: DovecotHarness, source: SourceModel
+):
+  assert source.id is not None
+  name = "Rotating"
+  when = source.created_at + datetime.timedelta(seconds=5)
+  message = CORPUS / "current-reply.eml"
+  dovecot.create_mailbox(name)
+  uid = dovecot.append(name, message, internal_date=when)
+  await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  reply = _email("deep-module-reply@inkcre.acceptance")
+  mailbox = _mailbox(name)
+  assert reply and reply.id and mailbox and mailbox.id
+  part = next(block for block, role in _components(reply.id) if role == "attachment")
+  edge = _locator(mailbox.id, uid)
+  assert edge is not None
+  fact = MailboxFact(
+    mailbox=CanonicalMailbox.model_validate_json(mailbox.content),
+    uid_validity=ContainsRelation.model_validate_json(edge.content).uid_validity,
+  )
+
+  with dovecot.connect() as client:
+    assert client.rename(name, "Original")[0] == "OK"
+  dovecot.create_mailbox(name)
+  assert dovecot.append(name, message, internal_date=when) == uid
+  resolver = ResolverManager.get(part)
+  assert isinstance(resolver, MailMimePartResolver)
+  with pytest.raises(MailMaterializationUnavailable, match="UIDVALIDITY"):
+    await resolver.materialize_content()
+  assert part.id and not read_relations(part.id, include_in=False, content="content")
+  async with IMAPAdapter(
+    MailSourceConfig.model_validate(source.config).parameters
+  ) as adapter:
+    with pytest.raises(MailAdapterError, match="UIDVALIDITY"):
+      await adapter.mark_seen(fact, uid)
+  assert "\\Seen" not in dovecot.flags(name, uid)
+
+
+async def test_mail_collection_backfill_and_materialization(
+  dovecot: DovecotHarness, source: SourceModel
+) -> None:
+  dovecot.create_mailbox("Excluded")
+  historical_uid = dovecot.append(
+    "INBOX",
+    CORPUS / "historical-parent.eml",
+    internal_date=datetime.datetime(2026, 8, 1, 9, tzinfo=UTC),
   )
   assert source.id is not None
   current_date = source.created_at + datetime.timedelta(seconds=5)
@@ -280,24 +319,18 @@ async def test_mail_collection_backfill_and_materialization(
   assert {"\\Flagged", "\\Seen"} <= _flag_names(inbox.id, reply_uid)
 
   components = _components(reply.id)
-  assert {value["role"] for _, _, value in components} == {
+  assert {role for _, role in components} == {
     "body",
     "inline",
     "attachment",
   }
-  mime_components = [item for item in components if item[1].resolver == MIME_PART_RESOLVER]
-  assert len(mime_components) == 2
-  with TestSession() as db:
-    participant_roles = {
-      json.loads(relation.content)["role"]
-      for relation in db.exec(
-        sqlmodel.select(RelationModel).where(RelationModel.from_block_id == reply.id)
-      ).all()
-      if (
-        (target := db.get(BlockModel, relation.to_block_id)) is not None
-        and target.resolver == EMAIL_ADDRESS_RESOLVER
-      )
-    }
+  assert sum(block.resolver == MIME_PART_RESOLVER for block, _ in components) == 2
+  participant_roles = {
+    value["role"]
+    for link, value in _outgoing(reply.id)
+    if (target := read_block(link.to_block_id)) is not None
+    and target.resolver == EMAIL_ADDRESS_RESOLVER
+  }
   assert participant_roles == {"from", "to", "cc"}
 
   before_repeat = _graph_counts()
@@ -329,10 +362,8 @@ async def test_mail_collection_backfill_and_materialization(
   with TestSession() as db:
     assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
 
-  inline = next(block for _, block, value in components if value["role"] == "inline")
-  attachment = next(
-    block for _, block, value in components if value["role"] == "attachment"
-  )
+  inline = next(block for block, role in components if role == "inline")
+  attachment = next(block for block, role in components if role == "attachment")
   lexical = await LexicalRetrievalManager.maintain(
     LexicalMaintenanceOptions(max_records=500)
   )
@@ -343,12 +374,9 @@ async def test_mail_collection_backfill_and_materialization(
   assert attachment_match.matches[0].block.id == attachment.id
   with TestSession() as db:
     assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
-    assert not db.exec(
-      sqlmodel.select(RelationModel).where(
-        RelationModel.from_block_id == attachment.id,
-        RelationModel.content == "content",
-      )
-    ).all()
+  assert attachment.id and not read_relations(
+    attachment.id, include_in=False, content="content"
+  )
 
   inline_root = CanonicalMimePart.model_validate_json(inline.content)
   assert inline_root.content_id == "architecture-map@inkcre.acceptance"

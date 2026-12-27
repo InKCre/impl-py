@@ -43,6 +43,7 @@ from .schema import (
   CanonicalEmail,
   CanonicalEmailAddress,
   CanonicalMailbox,
+  MailboxFact,
   CanonicalMailFlag,
   CanonicalMailingList,
   CanonicalMimePart,
@@ -495,8 +496,7 @@ class MailMimePartResolver(
     )
 
   async def _materialize(self, root: CanonicalMimePart) -> BlockModel:
-    context = await self._resolve_remote_context()
-    source, mailbox_name, uid, part_id = context
+    source, mailbox, uid, part_id = await self._resolve_remote_context()
     setup = MailSourceConfig.model_validate(source.config)
     state = MailSourceState.model_validate(source.state or {})
     adapter = create_mail_adapter(setup.protocol, setup.parameters)
@@ -504,7 +504,7 @@ class MailMimePartResolver(
       raise MailMaterializationUnavailable("Mail Source access binding is unavailable")
     try:
       async with adapter:
-        raw = await adapter.fetch_part(mailbox_name, uid, part_id)
+        raw = await adapter.fetch_part(mailbox, uid, part_id)
     except MailAdapterError as error:
       raise MailMaterializationUnavailable(str(error)) from error
     content = decode_transfer(raw, root.transfer_encoding)
@@ -553,7 +553,7 @@ class MailMimePartResolver(
       )
       return child
 
-  async def _resolve_remote_context(self) -> tuple[SourceModel, str, int, str]:
+  async def _resolve_remote_context(self) -> tuple[SourceModel, MailboxFact, int, str]:
     async with source_uow(repeatable_read=True) as uow:
       incoming = uow.graph.relations.incoming_links
       owners: list[tuple[int, str]] = []
@@ -566,14 +566,19 @@ class MailMimePartResolver(
       email_id, part_id = owners[0]
       for content, mailbox in await incoming(email_id, resolver=MAILBOX_RESOLVER):
         match _json(content):
-          case {"type": "contains", "uid": int(uid)}:
+          case {"type": "contains", "uid": int(uid), "uid_validity": int(epoch)} if (
+            type(uid) is int and type(epoch) is int and uid > 0 and epoch > 0
+          ):
             sources = await uow.sources.linked_sources(
               _persisted_id(mailbox), content="manages"
             )
             for source in sources:
               if source.type == "extensions.mail.source.Source":
-                name = CanonicalMailbox.model_validate_json(mailbox.content).name
-                return source, name, uid, part_id
+                fact = MailboxFact(
+                  mailbox=CanonicalMailbox.model_validate_json(mailbox.content),
+                  uid_validity=epoch,
+                )
+                return source, fact, uid, part_id
     raise MailMaterializationUnavailable("No live exact Mail occurrence is available")
 
   async def get_text(
