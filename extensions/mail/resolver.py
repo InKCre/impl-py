@@ -554,56 +554,26 @@ class MailMimePartResolver(
       return child
 
   async def _resolve_remote_context(self) -> tuple[SourceModel, str, int, str]:
-    async with source_uow() as uow:
-      owner_relations = await uow.graph.relations.get(self.block_id, include_out=False)
-      owner_blocks = {
-        b.id: b
-        for b in await uow.graph.blocks.get_many(
-          tuple(r.from_block_id for r in owner_relations)
-        )
-      }
+    async with source_uow(repeatable_read=True) as uow:
+      incoming = uow.graph.relations.incoming_links
       owners: list[tuple[int, str]] = []
-      for relation in owner_relations:
-        value = _json(relation.content)
-        owner = owner_blocks.get(relation.from_block_id)
-        if (
-          value
-          and value.get("role") in {"attachment", "inline"}
-          and isinstance(value.get("part_id"), str)
-          and owner is not None
-          and owner.resolver == EMAIL_RESOLVER
-        ):
-          owners.append((_persisted_id(owner), value["part_id"]))
+      for content, email in await incoming(self.block_id, resolver=EMAIL_RESOLVER):
+        match _json(content):
+          case {"role": "attachment" | "inline", "part_id": str(part_id)}:
+            owners.append((_persisted_id(email), part_id))
       if len(owners) != 1:
         raise MailMaterializationUnavailable("MIME part has no unique owning Email")
       email_id, part_id = owners[0]
-      occurrences = await uow.graph.relations.get(email_id, include_out=False)
-      mailboxes = {
-        b.id: b
-        for b in await uow.graph.blocks.get_many(
-          tuple(r.from_block_id for r in occurrences)
-        )
-      }
-      for occurrence in occurrences:
-        locator = _json(occurrence.content)
-        mailbox = mailboxes.get(occurrence.from_block_id)
-        if (
-          not locator
-          or locator.get("type") != "contains"
-          or not isinstance(locator.get("uid"), int)
-          or mailbox is None
-          or mailbox.resolver != MAILBOX_RESOLVER
-        ):
-          continue
-        manages = await uow.graph.relations.get(
-          _persisted_id(mailbox), include_out=False, content="manages"
-        )
-        for manages_relation in manages:
-          source = await uow.sources.get_by_block(manages_relation.from_block_id)
-          if source is None or source.type != "extensions.mail.source.Source":
-            continue
-          mailbox_content = CanonicalMailbox.model_validate_json(mailbox.content)
-          return source, mailbox_content.name, locator["uid"], part_id
+      for content, mailbox in await incoming(email_id, resolver=MAILBOX_RESOLVER):
+        match _json(content):
+          case {"type": "contains", "uid": int(uid)}:
+            sources = await uow.sources.linked_sources(
+              _persisted_id(mailbox), content="manages"
+            )
+            for source in sources:
+              if source.type == "extensions.mail.source.Source":
+                name = CanonicalMailbox.model_validate_json(mailbox.content).name
+                return source, name, uid, part_id
     raise MailMaterializationUnavailable("No live exact Mail occurrence is available")
 
   async def get_text(

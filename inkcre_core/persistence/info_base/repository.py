@@ -1138,6 +1138,21 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
     return {key for key in await self._session.scalars(statement) if key is not None}
 
+  async def incoming_links(
+    self, target: BlockID, *, resolver: ResolverType
+  ) -> tuple[tuple[str, BlockModel], ...]:
+    """Return each incoming relation's content with its matching source Block."""
+    statement = (
+      sqlmodel.select(RelationModel.content, BlockModel)
+      .select_from(RelationModel)
+      .join(BlockModel, BLOCK_ID == FROM_BLOCK)
+      .where(TO_BLOCK == target, BLOCK_RESOLVER == resolver)
+      .order_by(RELATION_ID)
+    )
+    return tuple(
+      (content, block) for content, block in await self._session.execute(statement)
+    )
+
   async def get_outgoing_blocks(
     self,
     from_ids: typing.Collection[BlockID],

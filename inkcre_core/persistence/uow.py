@@ -25,14 +25,22 @@ def statement_unit_of_work[R](
   return open_unit
 
 
-def unit_of_work[R](
-  factory: Callable[[AsyncSession], R],
-) -> Callable[[], AbstractAsyncContextManager[R]]:
+@asynccontextmanager
+async def transaction(
+  *, repeatable_read: bool = False
+) -> AsyncGenerator[AsyncSession, None]:
+  async with current_core().sessions.begin() as session:
+    if repeatable_read:
+      await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    yield session
+
+
+def unit_of_work[R](factory: Callable[[AsyncSession], R]):
   """Resolve the active Core on entry, even for a factory shared between Peers."""
 
   @asynccontextmanager
-  async def open_unit() -> AsyncGenerator[R, None]:
-    async with current_core().sessions.begin() as session:
+  async def open_unit(*, repeatable_read: bool = False) -> AsyncGenerator[R, None]:
+    async with transaction(repeatable_read=repeatable_read) as session:
       yield factory(session)
 
   return open_unit

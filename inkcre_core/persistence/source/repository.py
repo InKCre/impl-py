@@ -2,6 +2,13 @@ from collections.abc import Mapping, Sequence
 
 import sqlmodel
 
+from inkcre_core.persistence.info_base.graph import (
+  FROM_BLOCK,
+  TO_BLOCK,
+  RELATION_CONTENT,
+  RELATION_ID,
+)
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.source import SourceModel, SourceTypesModel
 from inkcre_core.persistence.discovery import metadata_page
@@ -45,6 +52,16 @@ class SourceRepository(Repository):
         sqlmodel.select(SourceModel).where(SourceModel.block == block_id)
       )
     ).one_or_none()
+
+  async def linked_sources(self, target: int, *, content: str) -> tuple[SourceModel, ...]:
+    """Preserve multiple claims, including repeated links from the same Source."""
+    statement = (
+      sqlmodel.select(SourceModel)
+      .join(RelationModel, FROM_BLOCK == sqlmodel.col(SourceModel.block))
+      .where(TO_BLOCK == target, RELATION_CONTENT == content)
+      .order_by(RELATION_ID)
+    )
+    return tuple(await self._session.scalars(statement))
 
   async def save(self, source: SourceModel) -> None:
     await self._save_and_refresh(source)

@@ -6,12 +6,11 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Executable
 
-from inkcre_core.context import current_core
 from inkcre_core.persistence.job.repository import JobRepository
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.persistence.source.repository import SourceRepository
 
-from inkcre_core.persistence.uow import statement_unit_of_work
+from inkcre_core.persistence.uow import statement_unit_of_work, transaction
 
 from .repository import BlockRepository, RelationRepository
 from .storage import StorageRepository
@@ -58,9 +57,7 @@ async def graph_uow(
   *, repeatable_read: bool = False, admit_jobs: bool = False
 ) -> AsyncGenerator[GraphUnitOfWork, None]:
   """Commit on success; roll back on failure and always close the session."""
-  async with current_core().sessions.begin() as session:
-    if repeatable_read:
-      await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+  async with transaction(repeatable_read=repeatable_read) as session:
     yield GraphUnitOfWork.from_session(
       session,
       JobUnitOfWork(JobRepository(session), SourceRepository(session))

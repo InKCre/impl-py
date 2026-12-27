@@ -174,14 +174,7 @@ class TelegramAttachmentResolver(
 
 
 async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceModel:
-  relations = await uow.graph.relations.get(
-    block_id, include_out=False, content=SOURCE_RELATION
-  )
-  sources = [
-    source
-    for relation in relations
-    if (source := await uow.sources.get_by_block(relation.from_block_id)) is not None
-  ]
+  sources = await uow.sources.linked_sources(block_id, content=SOURCE_RELATION)
   if len(sources) != 1:
     raise TelegramMaterializationUnavailable(
       "Telegram media has no unique live owning Source"
@@ -192,14 +185,12 @@ async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceMode
 async def _get_materialized_content(
   block_id: int, uow: SourceUnitOfWork
 ) -> BlockModel | None:
-  relations = await uow.graph.relations.get(
-    block_id, include_in=False, content=CONTENT_RELATION
-  )
-  if len(relations) > 1:
+  children = await uow.graph.relations.related_blocks(block_id, CONTENT_RELATION)
+  if len(children) > 1:
     raise RuntimeError("Telegram media has multiple content children")
-  if not relations:
+  if not children:
     return None
-  content = await uow.graph.blocks.get(relations[0].to_block_id)
+  _, content = children[0]
   if content is None:
     raise RuntimeError("Telegram media content child is missing")
   return content
@@ -212,7 +203,7 @@ async def _materialize_content(
   kind: str | None,
   pending: TelegramPendingFile | None,
 ) -> BlockModel:
-  async with source_uow() as uow:
+  async with source_uow(repeatable_read=True) as uow:
     existing = await _get_materialized_content(block_id, uow)
     if existing is not None:
       return existing
