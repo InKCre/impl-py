@@ -1,7 +1,6 @@
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
-import datetime
 from functools import partial
 from math import ceil
 import os
@@ -15,6 +14,8 @@ from psycopg.pq import TransactionStatus
 
 from inkcre_core.libs.obsrv.database_traffic import observe_direct_connection
 
+from .catalog import BUILTIN_CATALOGS, DEVELOPMENT_PEER_CREATED, DEVELOPMENT_PEER_LABELS
+from .roles import INTERNAL_FUNCTIONS, ROLES, query_roles, read_roles
 from .connection import database_connection, psycopg_database_url
 from .constants import (
   ANONYMOUS_ROLE,
@@ -28,11 +29,6 @@ from .constants import (
   DEVELOPMENT_PEER_NAME,
   INTERNAL_SCHEMA,
   PROTOCOL_SCHEMA,
-)
-from .profile import (
-  BUILTIN_JOB_TYPES,
-  BUILTIN_STORAGES,
-  BUILTIN_STORAGE_TYPES,
 )
 from .migration import get_repository_heads
 from .protocol import PROTOCOL_FUNCTIONS, protocol_database_function_signatures
@@ -63,19 +59,14 @@ class ContractReadiness:
 
   @property
   def ready(self) -> bool:
-    return all(
-      component.get("status") in {"ok", "not_required"}
-      for component in self.components.values()
-    )
+    return self.reason == "ready"
 
   @property
   def reason(self) -> str:
-    if self.ready:
-      return "ready"
     for name, component in self.components.items():
       if component.get("status") not in {"ok", "not_required"}:
         return f"{name}_mismatch"
-    return "database_contract_mismatch"
+    return "ready"
 
   def as_dict(self) -> dict[str, Any]:
     return {
@@ -89,169 +80,75 @@ class ContractReadiness:
     }
 
 
+def _component(problems: list[str]) -> dict[str, object]:
+  return {"status": "error" if problems else "ok", "problems": sorted(set(problems))}
+
+
 def _queue_role_check(connection: Connection) -> Callable[[], dict[str, Any]]:
-  expected = {
-    AUTHENTICATED_ROLE: (False, False),
-    ANONYMOUS_ROLE: (False, False),
-    AUTHENTICATOR_ROLE: (True, False),
-    CORE_RUNTIME_ROLE: (True, True),
-  }
-  roles = connection.execute(
-    """
-    SELECT
-      rolname,
-      rolcanlogin,
-      rolinherit,
-      rolsuper,
-      rolcreatedb,
-      rolcreaterole,
-      rolreplication,
-      rolbypassrls
-    FROM pg_roles
-    WHERE rolname = ANY(%s)
-    """,
-    (list(expected),),
-  )
-  parents_by_role = connection.execute(
-    """
-    SELECT member.rolname, array_agg(parent.rolname ORDER BY parent.rolname)
-    FROM pg_auth_members AS membership
-    JOIN pg_roles AS parent ON parent.oid = membership.roleid
-    JOIN pg_roles AS member ON member.oid = membership.member
-    WHERE member.rolname = ANY(%s)
-    GROUP BY member.rolname
-    """,
-    (list(expected),),
-  )
+  pending = query_roles(connection)
 
   def evaluate() -> dict[str, Any]:
-    actual = {row[0]: row[1:] for row in roles.fetchall()}
-    problems: list[str] = []
-    for role_name, (login, inherit) in expected.items():
-      attributes = actual.get(role_name)
-      if attributes is None:
-        problems.append(f"missing:{role_name}")
-        continue
-      if attributes != (login, inherit, False, False, False, False, False):
-        problems.append(f"attributes:{role_name}")
-
-    memberships = {role: tuple(parents) for role, parents in parents_by_role.fetchall()}
-    required_memberships = {
-      AUTHENTICATED_ROLE: (),
-      ANONYMOUS_ROLE: (),
-      AUTHENTICATOR_ROLE: (AUTHENTICATED_ROLE,),
-      CORE_RUNTIME_ROLE: (AUTHENTICATED_ROLE,),
-    }
-    for role_name, parents in required_memberships.items():
-      if memberships.get(role_name, ()) != parents:
-        problems.append(f"membership:{role_name}")
-
-    return {
-      "status": "ok" if not problems else "error",
-      "problems": sorted(problems),
-    }
+    actual = read_roles(pending)
+    problems = []
+    for name, expected in ROLES.items():
+      role = actual.get(name)
+      if role is None:
+        problems.append(f"missing:{name}")
+      elif role.attributes != expected.attributes:
+        problems.append(f"attributes:{name}")
+      if (role.parents if role else ()) != expected.parents:
+        problems.append(f"membership:{name}")
+    return _component(problems)
 
   return evaluate
 
 
-def _acl_rows(cursor) -> dict[tuple[str, str], set[str]]:
-  rows: dict[tuple[str, str], set[str]] = {}
-  for target, grantee, privilege in cursor.fetchall():
-    rows.setdefault((target, grantee), set()).add(privilege)
-  return rows
-
-
-def _query_relation_acl(
-  connection: Connection, relation_kind: str, schema: str = PROTOCOL_SCHEMA
-):
-  return connection.execute(
-    """
-    SELECT
-      class.relname,
-      CASE
-        WHEN access.grantee = 0 THEN 'PUBLIC'
-        ELSE grantee.rolname
-      END,
-      access.privilege_type
-    FROM pg_class AS class
-    JOIN pg_namespace AS namespace ON namespace.oid = class.relnamespace
-    CROSS JOIN LATERAL aclexplode(
-      COALESCE(
-        class.relacl,
-        acldefault(
-          CASE WHEN class.relkind = 'S' THEN 'S'::"char" ELSE 'r'::"char" END,
-          class.relowner
-        )
-      )
-    ) AS access
-    LEFT JOIN pg_roles AS grantee ON grantee.oid = access.grantee
-    WHERE namespace.nspname = %s
-      AND class.relkind = %s
-    """,
-    (schema, relation_kind),
-  )
-
-
-def _query_function_acl(connection: Connection, schema_name: str):
-  return connection.execute(
-    """
-    SELECT
-      procedure.proname,
-      CASE
-        WHEN access.grantee = 0 THEN 'PUBLIC'
-        ELSE grantee.rolname
-      END,
-      access.privilege_type
-    FROM pg_proc AS procedure
-    JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace
-    CROSS JOIN LATERAL aclexplode(
-      COALESCE(procedure.proacl, acldefault('f', procedure.proowner))
-    ) AS access
-    LEFT JOIN pg_roles AS grantee ON grantee.oid = access.grantee
-    WHERE namespace.nspname = %s
-    """,
-    (schema_name,),
-  )
-
-
-def _query_extension_update_columns(connection: Connection, role: str):
-  return connection.execute(
-    """
-    SELECT column_name
-    FROM information_schema.column_privileges
-    WHERE table_schema = %s
-      AND table_name = 'extensions'
-      AND grantee = %s
-      AND privilege_type = 'UPDATE'
-    """,
-    (PROTOCOL_SCHEMA, role),
-  )
-
-
-def _query_default_acl(connection: Connection):
-  return connection.execute(
-    """
-    SELECT
-      defaults.defaclobjtype::text,
-      CASE
-        WHEN access.grantee = 0 THEN 'PUBLIC'
-        ELSE grantee.rolname
-      END,
-      access.privilege_type
-    FROM pg_default_acl AS defaults
-    JOIN pg_roles AS owner ON owner.oid = defaults.defaclrole
-    JOIN pg_namespace AS namespace ON namespace.oid = defaults.defaclnamespace
-    CROSS JOIN LATERAL aclexplode(defaults.defaclacl) AS access
-    LEFT JOIN pg_roles AS grantee ON grantee.oid = access.grantee
-    JOIN inkcre_internal.contract_state AS contract
-      ON contract.singleton AND contract.owner_role = owner.rolname
-    WHERE namespace.nspname = %s
-    """,
-    (PROTOCOL_SCHEMA,),
-  )
-
-
 def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any]]:
+  # Each object contributes an ACL, even a sequence with every grant revoked.
+  # Preserve the difference between a NULL ACL (server defaults) and an empty ACL.
+  access = connection.execute(
+    """
+    WITH objects(kind, target, acl) AS (
+      SELECT CASE WHEN n.nspname = %(internal)s THEN 'internal_table'
+                  WHEN c.relkind = 'S' THEN 'sequence' ELSE 'table' END,
+             c.relname::text, COALESCE(c.relacl, acldefault(c.relkind, c.relowner))
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE (n.nspname = %(protocol)s AND c.relkind IN ('r', 'S'))
+         OR (n.nspname = %(internal)s AND c.relkind = 'r')
+      UNION ALL
+      SELECT CASE WHEN n.nspname = %(internal)s THEN 'internal_function'
+                  ELSE 'function' END,
+             p.proname::text, COALESCE(p.proacl, acldefault('f', p.proowner))
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname IN (%(protocol)s, %(internal)s)
+      UNION ALL
+      SELECT 'default', d.defaclobjtype::text, d.defaclacl
+      FROM pg_default_acl d
+      JOIN pg_roles owner ON owner.oid = d.defaclrole
+      JOIN pg_namespace n ON n.oid = d.defaclnamespace
+      JOIN inkcre_internal.contract_state contract
+        ON contract.singleton AND contract.owner_role = owner.rolname
+      WHERE n.nspname = %(protocol)s
+    )
+    SELECT kind, target, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE g.rolname END,
+           array_agg(a.privilege_type)
+    FROM objects
+    LEFT JOIN LATERAL aclexplode(acl) a ON true
+    LEFT JOIN pg_roles g ON g.oid = a.grantee
+    GROUP BY 1, 2, 3
+    """,
+    {"protocol": PROTOCOL_SCHEMA, "internal": INTERNAL_SCHEMA},
+  )
+  columns = connection.execute(
+    """
+    SELECT grantee, array_agg(column_name::text)
+    FROM information_schema.column_privileges
+    WHERE table_schema = %s AND table_name = 'extensions'
+      AND privilege_type = 'UPDATE' AND grantee IN (%s, %s)
+    GROUP BY grantee
+    """,
+    (PROTOCOL_SCHEMA, AUTHENTICATED_ROLE, CORE_RUNTIME_ROLE),
+  )
   table_rows = connection.execute(
     """
     SELECT table_name
@@ -259,17 +156,6 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
     WHERE table_schema = %s
       AND table_type = 'BASE TABLE'
     ORDER BY table_name
-    """,
-    (PROTOCOL_SCHEMA,),
-  )
-  sequence_rows = connection.execute(
-    """
-    SELECT class.relname
-    FROM pg_class AS class
-    JOIN pg_namespace AS namespace ON namespace.oid = class.relnamespace
-    WHERE namespace.nspname = %s
-      AND class.relkind = 'S'
-    ORDER BY class.relname
     """,
     (PROTOCOL_SCHEMA,),
   )
@@ -306,202 +192,113 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
   )
   schema_privileges = connection.execute(
     """
-    SELECT
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_schema_privilege(%s, %s, 'USAGE'),
-      has_table_privilege(%s, %s, 'SELECT'),
-      has_table_privilege(%s, 'public.alembic_version', 'SELECT')
+    SELECT has_schema_privilege(%(auth)s, %(protocol)s, 'USAGE')
+       AND NOT has_schema_privilege(%(anonymous)s, %(protocol)s, 'USAGE')
+       AND NOT has_schema_privilege(%(authenticator)s, %(protocol)s, 'USAGE')
+       AND has_schema_privilege(%(auth)s, %(internal)s, 'USAGE')
+       AND has_table_privilege(%(auth)s, %(contract)s, 'SELECT')
+       AND has_table_privilege(%(auth)s, 'public.alembic_version', 'SELECT')
     """,
-    (
-      AUTHENTICATED_ROLE,
-      PROTOCOL_SCHEMA,
-      ANONYMOUS_ROLE,
-      PROTOCOL_SCHEMA,
-      AUTHENTICATOR_ROLE,
-      PROTOCOL_SCHEMA,
-      AUTHENTICATED_ROLE,
-      INTERNAL_SCHEMA,
-      AUTHENTICATED_ROLE,
-      f"{INTERNAL_SCHEMA}.contract_state",
-      AUTHENTICATED_ROLE,
-    ),
+    {
+      "auth": AUTHENTICATED_ROLE,
+      "anonymous": ANONYMOUS_ROLE,
+      "authenticator": AUTHENTICATOR_ROLE,
+      "protocol": PROTOCOL_SCHEMA,
+      "internal": INTERNAL_SCHEMA,
+      "contract": f"{INTERNAL_SCHEMA}.contract_state",
+    },
   )
-
-  table_acl_rows = _query_relation_acl(connection, "r")
-  authenticated_columns = _query_extension_update_columns(connection, AUTHENTICATED_ROLE)
-  runtime_columns = _query_extension_update_columns(connection, CORE_RUNTIME_ROLE)
-  sequence_acl_rows = _query_relation_acl(connection, "S")
-  protocol_function_acl_rows = _query_function_acl(connection, PROTOCOL_SCHEMA)
-  internal_function_acl_rows = _query_function_acl(connection, INTERNAL_SCHEMA)
-  internal_table_acl_rows = _query_relation_acl(connection, "r", INTERNAL_SCHEMA)
-  default_acl_rows = _query_default_acl(connection)
 
   def evaluate() -> dict[str, Any]:
     problems: list[str] = []
+    grants = {
+      (kind, name, role): set(rights) for kind, name, role, rights in access.fetchall()
+    }
 
-    tables = tuple(row[0] for row in table_rows.fetchall())
-    if tables != tuple(sorted(APPLICATION_TABLES)):
-      problems.append("protocol_tables")
-
-    def check_acl(
-      kind: str, grants: dict[tuple[str, str], set[str]], name: str, expected: set[str]
-    ) -> None:
-      if grants.get((name, AUTHENTICATED_ROLE)) != expected:
+    def check(kind: str, name: str, expected: set[str]) -> None:
+      if grants.get((kind, name, AUTHENTICATED_ROLE)) != expected:
         problems.append(f"{kind}_acl:{name}")
       for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-        if grants.get((name, denied)):
+        if grants.get((kind, name, denied)):
           problems.append(f"{kind}_acl:{name}:{denied}")
 
-    table_acls = _acl_rows(table_acl_rows)
-    for table_name in APPLICATION_TABLES:
-      expected_privileges = (
-        EXTENSIONS_TABLE_PRIVILEGES if table_name == "extensions" else TABLE_PRIVILEGES
+    if [row[0] for row in table_rows.fetchall()] != sorted(APPLICATION_TABLES):
+      problems.append("protocol_tables")
+    for table in APPLICATION_TABLES:
+      check(
+        "table",
+        table,
+        EXTENSIONS_TABLE_PRIVILEGES if table == "extensions" else TABLE_PRIVILEGES,
       )
-      check_acl("table", table_acls, table_name, expected_privileges)
-    if {row[0] for row in authenticated_columns.fetchall()} != EXTENSIONS_UPDATE_COLUMNS:
+    allowed = {role: set(names) for role, names in columns.fetchall()}
+    if allowed.get(AUTHENTICATED_ROLE) != EXTENSIONS_UPDATE_COLUMNS:
       problems.append("column_acl:extensions:update")
-    if {row[0] for row in runtime_columns.fetchall()} != CORE_EXTENSIONS_UPDATE_COLUMNS:
+    if allowed.get(CORE_RUNTIME_ROLE) != CORE_EXTENSIONS_UPDATE_COLUMNS:
       problems.append("column_acl:extensions:core_runtime_update")
+    for sequence in {name for kind, name, _ in grants if kind == "sequence"}:
+      check("sequence", sequence, SEQUENCE_PRIVILEGES)
 
-    sequence_acls = _acl_rows(sequence_acl_rows)
-    sequence_names = [row[0] for row in sequence_rows.fetchall()]
-    for sequence_name in sequence_names:
-      check_acl("sequence", sequence_acls, sequence_name, SEQUENCE_PRIVILEGES)
-
-    protocol_functions = _acl_rows(protocol_function_acl_rows)
-    protocol_function_rows = function_rows.fetchall()
-    protocol_function_names = [row[0] for row in protocol_function_rows]
-    expected_function_signatures = protocol_database_function_signatures()
-    actual_function_signatures = {
-      function_name: (
-        tuple(argument_names or ()),
-        tuple(argument_types),
-        return_type,
-        returns_set,
-        volatility,
-      )
-      for (
-        function_name,
-        argument_names,
-        argument_types,
-        return_type,
-        returns_set,
-        volatility,
-      ) in protocol_function_rows
+    functions = function_rows.fetchall()
+    names = [row[0] for row in functions]
+    signatures = {
+      name: (tuple(args or ()), tuple(types), returns, many, volatility)
+      for name, args, types, returns, many, volatility in functions
     }
-    if protocol_function_names != sorted(PROTOCOL_FUNCTIONS):
+    if names != sorted(PROTOCOL_FUNCTIONS):
       problems.append("protocol_functions")
-    elif actual_function_signatures != expected_function_signatures:
+    elif signatures != protocol_database_function_signatures():
       problems.append("protocol_function_signatures")
-    for function_name in protocol_function_names:
-      check_acl("function", protocol_functions, function_name, {"EXECUTE"})
-
+    for name in names:
+      check("function", name, {"EXECUTE"})
     if extension_authority.fetchone() != (False, True):
       problems.append("extension_state_authority_signature")
+    for signature in INTERNAL_FUNCTIONS:
+      check("internal_function", signature.partition("(")[0], {"EXECUTE"})
 
-    internal_functions = _acl_rows(internal_function_acl_rows)
-    for function_name in ("check_jwt", "update_updated_at_column", "memo_v1_key"):
-      check_acl("internal_function", internal_functions, function_name, {"EXECUTE"})
-
-    internal_tables = _acl_rows(internal_table_acl_rows)
-    history_table = "publication_snapshots"
-    if internal_tables.get((history_table, CORE_RUNTIME_ROLE)) != {
+    history = "publication_snapshots"
+    if grants.get(("internal_table", history, CORE_RUNTIME_ROLE)) != {
       "SELECT",
       "INSERT",
       "DELETE",
       "TRUNCATE",
     }:
-      problems.append(f"internal_table_acl:{history_table}:{CORE_RUNTIME_ROLE}")
+      problems.append(f"internal_table_acl:{history}:{CORE_RUNTIME_ROLE}")
     for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if internal_tables.get((history_table, denied)):
-        problems.append(f"internal_table_acl:{history_table}:{denied}")
+      if grants.get(("internal_table", history, denied)):
+        problems.append(f"internal_table_acl:{history}:{denied}")
 
-    (schema_privilege_row,) = schema_privileges.fetchall()
-    (
-      authenticated_usage,
-      anonymous_usage,
-      authenticator_usage,
-      internal_usage,
-      internal_table_read,
-      lineage_table_read,
-    ) = schema_privilege_row
-    if (
-      not authenticated_usage
-      or anonymous_usage
-      or authenticator_usage
-      or not internal_usage
-      or not internal_table_read
-      or not lineage_table_read
-    ):
+    if schema_privileges.fetchone() != (True,):
       problems.append("schema_acl")
-
-    defaults = _acl_rows(default_acl_rows)
-    for object_type, required in (
-      ("r", TABLE_PRIVILEGES),
-      ("S", SEQUENCE_PRIVILEGES),
-      ("f", {"EXECUTE"}),
-    ):
-      check_acl("default", defaults, object_type, required)
-
-    return {
-      "status": "ok" if not problems else "error",
-      "problems": sorted(set(problems)),
-    }
+    check("default", "r", TABLE_PRIVILEGES)
+    check("default", "S", SEQUENCE_PRIVILEGES)
+    check("default", "f", {"EXECUTE"})
+    return _component(problems)
 
   return evaluate
 
 
 def _queue_catalog_check(connection: Connection) -> Callable[[], dict[str, Any]]:
-  expected_rows = {
-    "storage_types": (
-      ("description", "config_schema", "writable"),
-      {
-        kind.id: (kind.description, kind.config_schema, kind.writable)
-        for kind in BUILTIN_STORAGE_TYPES
-      },
-    ),
-    "job_types": (
-      ("description", "parameters_schema", "default_timeout_seconds"),
-      {
-        job.id: (job.description, job.parameters_schema, job.default_timeout_seconds)
-        for job in BUILTIN_JOB_TYPES
-      },
-    ),
-    "storages": (
-      ("type", "nickname", "config"),
-      {
-        storage.id: (storage.type, storage.nickname, storage.config)
-        for storage in BUILTIN_STORAGES
-      },
-    ),
-  }
-  results = {
-    table: connection.execute(
-      sql.SQL("SELECT id, {} FROM {}.{} WHERE id = ANY(%s)").format(
-        sql.SQL(", ").join(map(sql.Identifier, columns)),
-        sql.Identifier(PROTOCOL_SCHEMA),
-        sql.Identifier(table),
+  results = [
+    (
+      catalog,
+      connection.execute(
+        catalog.select + sql.SQL(" WHERE id = ANY(%s)"), (list(catalog.rows),)
       ),
-      (list(rows),),
     )
-    for table, (columns, rows) in expected_rows.items()
-  }
+    for catalog in BUILTIN_CATALOGS
+  ]
 
   def evaluate() -> dict[str, Any]:
-    problems: list[str] = []
-    for table, (_, rows) in expected_rows.items():
-      actual = {row[0]: row[1:] for row in results[table].fetchall()}
-      label = "storage" if table == "storages" else table
-      for identity, expected in rows.items():
-        if actual.get(identity) != expected:
-          problems.append(f"{label}:{identity}")
-
-    return {
-      "status": "ok" if not problems else "error",
-      "problems": sorted(problems),
-    }
+    problems = []
+    for catalog, cursor in results:
+      actual = {row[0]: row[1:] for row in cursor.fetchall()}
+      label = "storage" if catalog.table == "storages" else catalog.table
+      problems.extend(
+        f"{label}:{identity}"
+        for identity, row in catalog.rows.items()
+        if actual.get(identity) != row
+      )
+    return _component(problems)
 
   return evaluate
 
@@ -526,21 +323,15 @@ def _seed_component(cursor) -> dict[str, Any]:
   expected = (
     DEVELOPMENT_PEER_NAME,
     None,
-    ["development", "canonical-seed"],
+    DEVELOPMENT_PEER_LABELS,
     {},
     {},
     [],
     None,
-    datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC),
+    DEVELOPMENT_PEER_CREATED,
   )
-  stable_row = row[:-1] if row is not None else None
-  updated_at = row[-1] if row is not None else None
-  return {
-    "status": "ok" if stable_row == expected and updated_at is not None else "error",
-    "problems": (
-      [] if stable_row == expected and updated_at is not None else ["development_peer"]
-    ),
-  }
+  valid = row is not None and row[:-1] == expected and row[-1] is not None
+  return _component([] if valid else ["development_peer"])
 
 
 def check_database_contract(
@@ -562,10 +353,10 @@ def check_database_contract(
       "current": [],
       "expected": list(expected_heads),
     },
-    "roles": {"status": "error", "problems": ["not_checked"]},
-    "privileges": {"status": "error", "problems": ["not_checked"]},
-    "catalog": {"status": "error", "problems": ["not_checked"]},
-    "seed": {"status": "error", "problems": ["not_checked"]},
+    **{
+      name: _component(["not_checked"])
+      for name in ("roles", "privileges", "catalog", "seed")
+    },
   }
 
   try:

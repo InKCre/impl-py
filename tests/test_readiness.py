@@ -70,7 +70,7 @@ def test_readyz_detects_committed_database_contract_drift(readyz_app):
 
 
 @pytest.mark.database
-def test_readyz_detects_missing_builtin_storage(readyz_app, monkeypatch):
+def test_readyz_detects_missing_builtin_storage(readyz_app, monkeypatch, empty_graph):
   client = TestClient(readyz_app)
   assert client.get("/readyz").status_code == 200
 
