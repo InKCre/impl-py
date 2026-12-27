@@ -28,9 +28,10 @@ from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
-from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.graph_retrieval.navigation import (
+  FoundPath,
   Neighborhood,
+  shortest_path,
   NeighborhoodKey,
   neighborhoods,
 )
@@ -47,17 +48,17 @@ from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_featu
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.repository import BlockRepository
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope, SearchCursor
 from inkcre_core.schemas.graph_navigation_retrieval import (
   DEFAULT_MAX_EXPLORED_BLOCKS,
   DEFAULT_MAX_HOPS,
   DEFAULT_NEIGHBORHOOD_LIMIT,
-  MAX_MAX_EXPLORED_BLOCKS,
-  MAX_MAX_HOPS,
-  MAX_NEIGHBORHOOD_LIMIT,
+  NeighborhoodLimit,
+  PathHops,
+  PathBlockLimit,
   GraphDirection,
-  GraphModel,
-  PathFound,
+  GraphPathForm,
 )
 from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
 from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
@@ -224,7 +225,9 @@ def _parse_entity(value: str) -> EntityRef:
   return kind, key
 
 
-def _graph_preview(graph: GraphModel | Neighborhood[BlockMetadata]) -> dict[str, object]:
+def _graph_preview(
+  graph: FoundPath[BlockMetadata] | Neighborhood[BlockMetadata],
+) -> dict[str, object]:
   return {
     "blocks": [block_preview(row) for row in graph.blocks],
     "relations": [relation_preview(row) for row in graph.relations],
@@ -884,9 +887,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     )
     async def expand_entities(
       entities: tuple[str, ...],
-      context_limit: typing.Annotated[
-        int, pydantic.Field(ge=1, le=MAX_NEIGHBORHOOD_LIMIT)
-      ] = DEFAULT_NEIGHBORHOOD_LIMIT,
+      context_limit: NeighborhoodLimit = DEFAULT_NEIGHBORHOOD_LIMIT,
       direction: GraphDirection = "both",
       contents: tuple[str, ...] = (),
       cursors: dict[str, SearchCursor] | None = None,
@@ -914,7 +915,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       try:
         pages = await neighborhoods(
           keys.values(),
-          lambda uow, ids: uow.blocks.metadata(ids),
+          BlockRepository.metadata,
           direction=direction,
           contents=filters,
           limit=context_limit,
@@ -951,27 +952,30 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     async def find_path(  # noqa: PLR0913
       from_block: int,
       to_block: int,
-      max_hops: typing.Annotated[
-        int, pydantic.Field(ge=0, le=MAX_MAX_HOPS)
-      ] = DEFAULT_MAX_HOPS,
-      max_explored_blocks: typing.Annotated[
-        int, pydantic.Field(ge=1, le=MAX_MAX_EXPLORED_BLOCKS)
-      ] = DEFAULT_MAX_EXPLORED_BLOCKS,
+      max_hops: PathHops = DEFAULT_MAX_HOPS,
+      max_explored_blocks: PathBlockLimit = DEFAULT_MAX_EXPLORED_BLOCKS,
       contents: tuple[str, ...] = (),
       direction: GraphDirection = "both",
     ) -> CallToolResult:
-      result = await GraphNavigationRetrievalManager.find_path(
-        from_block,
-        to_block,
+      request = GraphPathForm(
+        from_block_id=from_block,
+        to_block_id=to_block,
+        direction=direction,
+        contents=contents,
         max_hops=max_hops,
         max_explored_blocks=max_explored_blocks,
-        contents=contents,
-        direction=direction,
       )
-      payload = result.model_dump(mode="json")
-      if isinstance(result, PathFound):
-        payload["graph"] = _graph_preview(result.graph)
-      return _tool_result(payload)
+      path = await shortest_path(request, BlockRepository.metadata)
+      if not isinstance(path, FoundPath):
+        return _tool_result(path.model_dump(mode="json"))
+      return _tool_result(
+        {
+          "status": "found",
+          "graph": _graph_preview(path),
+          "block_path": list(path.block_path),
+          "relation_path": list(path.relation_path),
+        }
+      )
 
     @server.tool(
       name="resolver_methods",

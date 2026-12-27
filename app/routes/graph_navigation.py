@@ -1,16 +1,17 @@
 import fastapi
 
-from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
+from inkcre_core.business.graph_retrieval.navigation import (
+  GraphNavigationRetrievalManager,
+  graph_path,
+  graph_components,
+)
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphDirection,
   BlockNeighborhood,
   RelationNeighborhood,
-  PathResult,
-  ConnectedComponentsResult,
   DEFAULT_NEIGHBORHOOD_LIMIT,
-  MAX_NEIGHBORHOOD_LIMIT,
+  NeighborhoodLimit,
 )
-from inkcre_core.schemas.info_base.rest import GraphPathForm, GraphComponentsForm
 
 from .validation import found
 
@@ -23,7 +24,7 @@ async def block_neighborhood(
   block_id: int,
   direction: GraphDirection = "both",
   contents: list[str] = fastapi.Query(default_factory=list),
-  limit: int = fastapi.Query(DEFAULT_NEIGHBORHOOD_LIMIT, ge=1, le=MAX_NEIGHBORHOOD_LIMIT),
+  limit: NeighborhoodLimit = DEFAULT_NEIGHBORHOOD_LIMIT,
   cursor: int | None = None,
 ) -> BlockNeighborhood:
   result = await GraphNavigationRetrievalManager.get_block_neighborhood(
@@ -40,23 +41,5 @@ async def relation_neighborhood(relation_id: int) -> RelationNeighborhood:
   )
 
 
-@ROUTER.post("/graph/path")
-async def graph_path(body: GraphPathForm) -> PathResult:
-  return await GraphNavigationRetrievalManager.find_path(
-    body.from_block_id,
-    body.to_block_id,
-    direction=body.direction,
-    contents=body.contents,
-    max_hops=body.max_hops,
-    max_explored_blocks=body.max_explored_blocks,
-  )
-
-
-@ROUTER.post("/graph/components")
-async def graph_components(body: GraphComponentsForm) -> ConnectedComponentsResult:
-  return await GraphNavigationRetrievalManager.get_connected_components(
-    body.seed_block_ids,
-    contents=body.contents,
-    max_explored_blocks=body.max_explored_blocks,
-    max_explored_relations=body.max_explored_relations,
-  )
+ROUTER.post("/graph/path")(graph_path)
+ROUTER.post("/graph/components")(graph_components)

@@ -17,6 +17,26 @@ DEFAULT_MAX_EXPLORED_BLOCKS = 1000
 MAX_MAX_EXPLORED_BLOCKS = 10000
 DEFAULT_MAX_EXPLORED_RELATIONS = 10000
 
+NeighborhoodLimit = typing.Annotated[int, pydantic.Field(ge=1, le=MAX_NEIGHBORHOOD_LIMIT)]
+PathHops = typing.Annotated[int, pydantic.Field(ge=0, le=MAX_MAX_HOPS)]
+PathBlockLimit = typing.Annotated[int, pydantic.Field(ge=1, le=MAX_MAX_EXPLORED_BLOCKS)]
+
+
+class GraphPathForm(pydantic.BaseModel, extra="forbid"):
+  from_block_id: BlockID
+  to_block_id: BlockID
+  direction: GraphDirection = "both"
+  contents: tuple[str, ...] = ()
+  max_hops: PathHops = DEFAULT_MAX_HOPS
+  max_explored_blocks: PathBlockLimit = DEFAULT_MAX_EXPLORED_BLOCKS
+
+
+class GraphComponentsForm(pydantic.BaseModel, extra="forbid"):
+  seed_block_ids: tuple[BlockID, ...]
+  contents: tuple[str, ...] = pydantic.Field(min_length=1)
+  max_explored_blocks: int = pydantic.Field(DEFAULT_MAX_EXPLORED_BLOCKS, ge=1)
+  max_explored_relations: int = pydantic.Field(DEFAULT_MAX_EXPLORED_RELATIONS, ge=1)
+
 
 class GraphModel(pydantic.BaseModel, extra="forbid", frozen=True):
   """Endpoint-closed persisted graph read model."""

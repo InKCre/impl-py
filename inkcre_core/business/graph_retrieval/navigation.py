@@ -3,25 +3,27 @@ import typing
 
 from inkcre_core.utils.pagination import keyset_page
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from inkcre_core.persistence.info_base.repository import BlockRepository
 from inkcre_core.schemas.graph_navigation_retrieval import (
   DEFAULT_NEIGHBORHOOD_LIMIT,
   MAX_NEIGHBORHOOD_LIMIT,
   DEFAULT_MAX_HOPS,
-  MAX_MAX_HOPS,
   DEFAULT_MAX_EXPLORED_BLOCKS,
-  MAX_MAX_EXPLORED_BLOCKS,
   DEFAULT_MAX_EXPLORED_RELATIONS,
   BlockNeighborhood,
   ConnectedComponentsResult,
   ConnectedSeedComponent,
   GraphDirection,
   GraphModel,
+  GraphPathForm,
+  GraphComponentsForm,
   PathFound,
   PathLimitReached,
   PathNotFound,
   PathResult,
   RelationNeighborhood,
 )
+from inkcre_core.schemas.info_base import row_id
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
 
@@ -43,8 +45,7 @@ class _Frontier:
   def __init__(self, root: BlockID, direction: GraphDirection) -> None:
     self.endpoints = _ENDPOINTS[direction]
     self.pending = {root}
-    self.depth = {root: 0}
-    self.parents: dict[BlockID, tuple[BlockID, RelationModel]] = {}
+    self.parents: dict[BlockID, tuple[BlockID, RelationModel] | None] = {root: None}
 
   async def expand(
     self,
@@ -55,7 +56,7 @@ class _Frontier:
   ) -> BlockID | PathLimitReached | None:
     following: set[BlockID] = set()
     meeting: BlockID | None = None
-    explored = self.depth.keys() | other.depth.keys()
+    explored = self.parents.keys() | other.parents.keys()
     for chunk in batched(self.pending, FRONTIER_QUERY_SIZE):
       for endpoint in self.endpoints:
         # A batch may include already explored neighbors. Only a full budget
@@ -67,18 +68,16 @@ class _Frontier:
           current, neighbor = relation.from_block_id, relation.to_block_id
           if endpoint == "to":
             current, neighbor = neighbor, current
-          if neighbor in self.depth or relation.id is None:
+          if neighbor in self.parents:
             continue
           explored.add(neighbor)
           if len(explored) > max_explored_blocks:
             return PathLimitReached()
           self.parents[neighbor] = (current, relation)
-          self.depth[neighbor] = self.depth[current] + 1
           following.add(neighbor)
-          # All new nodes have equal depth on this side. Keep the first shortest tie.
-          if neighbor in other.depth and (
-            meeting is None or other.depth[neighbor] < other.depth[meeting]
-          ):
+          # A previously expanded node on the other side would have reached
+          # current already. All first contacts have equal combined depth.
+          if meeting is None and neighbor in other.pending:
             meeting = neighbor
     self.pending = following
     return meeting
@@ -86,8 +85,8 @@ class _Frontier:
   def trace(self, current: BlockID) -> tuple[list[BlockID], list[RelationModel]]:
     blocks: list[BlockID] = []
     relations: list[RelationModel] = []
-    while current in self.parents:
-      current, relation = self.parents[current]
+    while parent := self.parents[current]:
+      current, relation = parent
       blocks.append(current)
       relations.append(relation)
     return blocks, relations
@@ -102,13 +101,14 @@ class Neighborhood[T](typing.NamedTuple):
   next_cursor: RelationID | None
 
 
-async def _blocks(uow: GraphUnitOfWork, ids: set[int]) -> dict[int, BlockModel]:
-  return await uow.blocks.get_many_indexed(ids)
+type ReadBlocks[T] = typing.Callable[
+  [BlockRepository, typing.Collection[int]], typing.Awaitable[dict[int, T]]
+]
 
 
 async def neighborhoods[T](
   keys: typing.Collection[NeighborhoodKey],
-  read_blocks: typing.Callable[[GraphUnitOfWork, set[int]], typing.Awaitable[dict[int, T]]],
+  read_blocks: ReadBlocks[T],
   *,
   direction: GraphDirection = "both",
   contents: typing.Collection[str] = (),
@@ -134,7 +134,7 @@ async def neighborhoods[T](
     ids = {key for key, _ in pages}
     for rows, _ in edges.values():
       ids.update(i for r in rows for i in (r.from_block_id, r.to_block_id))
-    blocks = await read_blocks(uow, ids)
+    blocks = await read_blocks(uow.blocks, ids)
 
   result: dict[NeighborhoodKey, Neighborhood[T]] = {}
   for key, (rows, cursor) in edges.items():
@@ -149,6 +149,73 @@ async def neighborhoods[T](
       continue
     result[key] = Neighborhood(tuple(blocks[i] for i in members), closed, cursor)
   return result
+
+
+class FoundPath[T](typing.NamedTuple):
+  blocks: tuple[T, ...]
+  relations: tuple[RelationModel, ...]
+  block_path: tuple[BlockID, ...]
+
+  @property
+  def relation_path(self) -> tuple[RelationID, ...]:
+    return tuple(map(row_id, self.relations))
+
+
+async def shortest_path[T](
+  query: GraphPathForm, read_blocks: ReadBlocks[T]
+) -> FoundPath[T] | PathNotFound | PathLimitReached:
+  from_block, to_block = query.from_block_id, query.to_block_id
+  async with graph_uow(repeatable_read=True) as uow:
+    if from_block == to_block:
+      blocks = await read_blocks(uow.blocks, (from_block,))
+      if not blocks:
+        return PathNotFound()
+      return FoundPath(tuple(blocks.values()), (), (from_block,))
+
+    if len(await uow.blocks.existing_ids((from_block, to_block))) != 2:
+      return PathNotFound()
+    if query.max_explored_blocks < 2:
+      return PathLimitReached()
+    forward = _Frontier(from_block, query.direction)
+    backward = _Frontier(to_block, _REVERSE[query.direction])
+    # Each expansion increases the combined depth by exactly one hop.
+    for _ in range(query.max_hops):
+      side, other = sorted((forward, backward), key=lambda side: len(side.pending))
+      meeting = await side.expand(other, query.contents, uow, query.max_explored_blocks)
+      if isinstance(meeting, PathLimitReached):
+        return meeting
+      if meeting is not None:
+        before, incoming = forward.trace(meeting)
+        after, outgoing = backward.trace(meeting)
+        block_path = (*reversed(before), meeting, *after)
+        relations = (*reversed(incoming), *outgoing)
+        blocks = await read_blocks(uow.blocks, block_path)
+        if len(blocks) != len(block_path):
+          return PathNotFound()
+        return FoundPath(tuple(blocks.values()), relations, block_path)
+      if not side.pending:
+        return PathNotFound()
+    return PathLimitReached()
+
+
+async def graph_path(body: GraphPathForm) -> PathResult:
+  path = await shortest_path(body, BlockRepository.get_many_indexed)
+  if not isinstance(path, FoundPath):
+    return path
+  return PathFound(
+    graph=GraphModel(blocks=path.blocks, relations=path.relations),
+    block_path=path.block_path,
+    relation_path=path.relation_path,
+  )
+
+
+async def graph_components(body: GraphComponentsForm) -> ConnectedComponentsResult:
+  return await GraphNavigationRetrievalManager.get_connected_components(
+    body.seed_block_ids,
+    contents=body.contents,
+    max_explored_blocks=body.max_explored_blocks,
+    max_explored_relations=body.max_explored_relations,
+  )
 
 
 class GraphNavigationRetrievalManager:
@@ -173,7 +240,11 @@ class GraphNavigationRetrievalManager:
   ) -> BlockNeighborhood | None:
     key: NeighborhoodKey = ("block", focal_block, cursor)
     pages = await neighborhoods(
-      [key], _blocks, direction=direction, contents=contents, limit=limit
+      [key],
+      BlockRepository.get_many_indexed,
+      direction=direction,
+      contents=contents,
+      limit=limit,
     )
     if page := pages.get(key):
       return BlockNeighborhood(
@@ -188,7 +259,7 @@ class GraphNavigationRetrievalManager:
     focal_relation: RelationID,
   ) -> RelationNeighborhood | None:
     key: NeighborhoodKey = ("relation", focal_relation, None)
-    pages = await neighborhoods([key], _blocks)
+    pages = await neighborhoods([key], BlockRepository.get_many_indexed)
     if page := pages.get(key):
       return RelationNeighborhood(
         focal_relation=focal_relation,
@@ -261,48 +332,12 @@ class GraphNavigationRetrievalManager:
     max_hops: int = DEFAULT_MAX_HOPS,
     max_explored_blocks: int = DEFAULT_MAX_EXPLORED_BLOCKS,
   ) -> PathResult:
-    if not 0 <= max_hops <= MAX_MAX_HOPS:
-      raise ValueError(f"max_hops must be between 0 and {MAX_MAX_HOPS}")
-    if not 1 <= max_explored_blocks <= MAX_MAX_EXPLORED_BLOCKS:
-      raise ValueError(
-        f"max_explored_blocks must be between 1 and {MAX_MAX_EXPLORED_BLOCKS}"
-      )
-    async with graph_uow(repeatable_read=True) as uow:
-      if from_block == to_block:
-        endpoints = await uow.blocks.get_many((from_block,))
-        if not endpoints:
-          return PathNotFound()
-        return PathFound(
-          graph=GraphModel(blocks=endpoints, relations=()),
-          block_path=(from_block,),
-          relation_path=(),
-        )
-
-      if len(await uow.blocks.existing_ids((from_block, to_block))) != 2:
-        return PathNotFound()
-      if max_explored_blocks < 2:
-        return PathLimitReached()
-      forward = _Frontier(from_block, direction)
-      backward = _Frontier(to_block, _REVERSE[direction])
-      # Each expansion increases the combined depth by exactly one hop.
-      for _ in range(max_hops):
-        side, other = sorted((forward, backward), key=lambda side: len(side.pending))
-        meeting = await side.expand(other, contents, uow, max_explored_blocks)
-        if isinstance(meeting, PathLimitReached):
-          return meeting
-        if meeting is not None:
-          before, incoming = forward.trace(meeting)
-          after, outgoing = backward.trace(meeting)
-          block_path = (*reversed(before), meeting, *after)
-          relations = (*reversed(incoming), *outgoing)
-          blocks = await uow.blocks.get_many(block_path)
-          if {block.id for block in blocks} != set(block_path):
-            return PathNotFound()
-          return PathFound(
-            graph=GraphModel(blocks=blocks, relations=relations),
-            block_path=block_path,
-            relation_path=tuple(typing.cast(RelationID, row.id) for row in relations),
-          )
-        if not side.pending:
-          return PathNotFound()
-      return PathLimitReached()
+    request = GraphPathForm(
+      from_block_id=from_block,
+      to_block_id=to_block,
+      direction=direction,
+      contents=tuple(contents),
+      max_hops=max_hops,
+      max_explored_blocks=max_explored_blocks,
+    )
+    return await graph_path(request)

@@ -6,19 +6,16 @@ from inkcre_core.business.agent import AgentManager, ToolExecutionError
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.graph_navigation_retrieval import (
-  DEFAULT_MAX_EXPLORED_BLOCKS,
-  DEFAULT_MAX_EXPLORED_RELATIONS,
-  DEFAULT_MAX_HOPS,
   DEFAULT_NEIGHBORHOOD_LIMIT,
-  MAX_MAX_EXPLORED_BLOCKS,
-  MAX_MAX_HOPS,
-  MAX_NEIGHBORHOOD_LIMIT,
+  NeighborhoodLimit,
   GraphDirection,
+  GraphComponentsForm,
+  GraphPathForm,
 )
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.info_base.relation import RelationID
 
-from .main import GraphNavigationRetrievalManager
+from .main import GraphNavigationRetrievalManager, graph_components, graph_path
 
 
 GET_ENTITY_NEIGHBORHOOD_TOOL = "get_entity_neighborhood"
@@ -31,9 +28,7 @@ class BlockNeighborhoodInput(pydantic.BaseModel, extra="forbid", frozen=True):
   entity_id: BlockID
   direction: GraphDirection = "both"
   contents: tuple[str, ...] = ()
-  limit: int = pydantic.Field(
-    default=DEFAULT_NEIGHBORHOOD_LIMIT, ge=1, le=MAX_NEIGHBORHOOD_LIMIT
-  )
+  limit: NeighborhoodLimit = DEFAULT_NEIGHBORHOOD_LIMIT
   cursor: RelationID | None = None
 
 
@@ -61,22 +56,12 @@ class EntityNeighborhoodInput(
     return schema
 
 
-class FindPathInput(pydantic.BaseModel, extra="forbid", frozen=True):
-  from_block_id: BlockID
-  to_block_id: BlockID
-  direction: GraphDirection = "both"
-  contents: tuple[str, ...] = ()
-  max_hops: int = pydantic.Field(default=DEFAULT_MAX_HOPS, ge=0, le=MAX_MAX_HOPS)
-  max_explored_blocks: int = pydantic.Field(
-    default=DEFAULT_MAX_EXPLORED_BLOCKS, ge=1, le=MAX_MAX_EXPLORED_BLOCKS
-  )
+class FindPathInput(GraphPathForm, frozen=True):
+  pass
 
 
-class ConnectedComponentsInput(pydantic.BaseModel, extra="forbid", frozen=True):
-  seed_block_ids: tuple[BlockID, ...]
-  contents: tuple[str, ...] = pydantic.Field(min_length=1)
-  max_explored_blocks: int = pydantic.Field(default=DEFAULT_MAX_EXPLORED_BLOCKS, ge=1)
-  max_explored_relations: int = pydantic.Field(default=DEFAULT_MAX_EXPLORED_RELATIONS, ge=1)
+class ConnectedComponentsInput(GraphComponentsForm, frozen=True):
+  pass
 
 
 @AgentManager.tool(
@@ -108,16 +93,7 @@ async def get_entity_neighborhood(input: EntityNeighborhoodInput) -> JSONValue:
   description="Find a bounded graph path; an exploration limit is not proof of absence.",
 )
 async def find_path(input: FindPathInput) -> JSONValue:
-  return project_json(
-    await GraphNavigationRetrievalManager.find_path(
-      input.from_block_id,
-      input.to_block_id,
-      direction=input.direction,
-      contents=input.contents,
-      max_hops=input.max_hops,
-      max_explored_blocks=input.max_explored_blocks,
-    )
-  )
+  return project_json(await graph_path(input))
 
 
 @AgentManager.tool(
@@ -128,9 +104,7 @@ async def find_path(input: FindPathInput) -> JSONValue:
 )
 async def get_connected_components(input: ConnectedComponentsInput) -> JSONValue:
   try:
-    result = await GraphNavigationRetrievalManager.get_connected_components(
-      **input.model_dump()
-    )
+    result = await graph_components(input)
   except ValueError as error:
     raise ToolExecutionError(
       {"error": type(error).__name__, "message": str(error)}
