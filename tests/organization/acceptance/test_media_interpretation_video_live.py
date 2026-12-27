@@ -1,7 +1,7 @@
 """Opt-in L3 media interpretation of video through real storage, Jobs and providers."""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 import json
 import os
@@ -32,8 +32,9 @@ from inkcre_core.business.info_base.resolver.video_media import (
   extract_audio_chunks,
   format_timestamped_subtitles,
   parse_subtitles,
+  SubtitleCue,
 )
-from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
+from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.graph_navigation_retrieval.tools import (
@@ -54,7 +55,7 @@ from inkcre_core.business.organization.jobs import (
   EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE,
   MEDIA_INTERPRETATION_JOB_TYPE,
 )
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import graph_read_uow, graph_uow
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -67,19 +68,21 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
-from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
+from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.job import JobModel
 from tests.jobs import execute_job
+from tests.media import add_media
 from tests.database import TestSession, isolated_config, required_id
 
-from .video_assets import CAPTURE_TOPICS, nasa_assets, render_slides, sintel_asset
+from .video_assets import (
+  CAPTURE_TOPICS,
+  nasa_assets,
+  render_slides,
+  sintel_asset,
+  srt_bytes,
+)
 
 
-MODEL_DEFAULTS = {
-  "chat": "qwen3.5-omni-flash",
-  "asr": "qwen3.5-omni-flash",
-  "ocr": "qwen3.5-omni-flash",
-}
 ROLES = ("subtitle", "transcript", "text", "interpretation")
 TIMESTAMP = re.compile(r"^\[\d{2,}:[0-5]\d\] ", re.MULTILINE)
 GPM_CONCEPTS = ("flight software", "spacecraft", "gpm", "goddard", "tanegashima")
@@ -152,24 +155,38 @@ def model_studio_slot():
 def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
   calls = ProviderCalls()
 
-  def observe(operation, channel):
-    async def measured(model, part, **options):
-      for attempt in range(4):
+  async def request[T](
+    send: Callable[[], Awaitable[T]], event: dict[str, Any] | None = None
+  ) -> T:
+    studio = event is None or not os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY")
+    for attempt in range(4):
+      if studio:
         await model_studio_slot()
-        try:
-          result = await operation(model, part, **options)
-        except openai.RateLimitError:
-          if attempt == 3:
-            calls.ai[channel].append("RateLimitError")
-            raise
-          await asyncio.sleep(15 * (attempt + 1))
-          continue
-        except Exception as error:
-          calls.ai[channel].append(type(error).__name__)
+      try:
+        return await send()
+      except Exception as error:
+        limited = isinstance(error, openai.RateLimitError)
+        invalid = event is not None and isinstance(error, AIOutputContractError)
+        if attempt == 3 or not (limited or invalid):
+          if event is not None:
+            event["error"] = type(error).__name__
           raise
-        calls.ai[channel].append("text" if result.text else "empty")
-        return result
-      raise AssertionError("unreachable")
+        if event is not None:
+          key = "rate_limit_retries" if limited else "invalid_json_retries"
+          event[key] = event.get(key, 0) + 1
+        if limited:
+          await asyncio.sleep(15 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+  def observe(operation, channel):
+    async def measured(*args, **kwargs):
+      try:
+        result = await request(lambda: operation(*args, **kwargs))
+      except Exception as error:
+        calls.ai[channel].append(type(error).__name__)
+        raise
+      calls.ai[channel].append("text" if result.text else "empty")
+      return result
 
     return measured
 
@@ -192,32 +209,10 @@ def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
         event["video"] = video["id"]
         event["keyframes_ms"] = video["facts"]["keyframe_timestamps_ms"]
         event["channels"] = payload["faithful_text_channels"]
-    result = None
-    for attempt in range(4):
-      if not os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
-        await model_studio_slot()
-      try:
-        result = await chat(model, messages, *args, **kwargs)
-        break
-      except openai.RateLimitError:
-        if attempt == 3:
-          event["error"] = "RateLimitError"
-          raise
-        event["rate_limit_retries"] = attempt + 1
-        await asyncio.sleep(15 * (attempt + 1))
-      except AIOutputContractError:
-        if attempt == 3:
-          event["error"] = "AIOutputContractError"
-          raise
-        event["invalid_json_retries"] = event.get("invalid_json_retries", 0) + 1
-      except Exception as error:
-        event["error"] = type(error).__name__
-        raise
-    assert result is not None
-    event["tool_calls"] = [call.tool for call in result.tool_calls]
-    event["submit_graph_calls"] = sum(
-      call.tool == SUBMIT_GRAPH_TOOL for call in result.tool_calls
-    )
+    result = await request(lambda: chat(model, messages, *args, **kwargs), event)
+    tools = [call.tool for call in result.tool_calls]
+    event["tool_calls"] = tools
+    event["submit_graph_calls"] = tools.count(SUBMIT_GRAPH_TOOL)
     submitted_edges = [
       rel
       for call in result.tool_calls
@@ -243,8 +238,8 @@ def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
 @pytest.fixture(scope="module")
 def models() -> dict[str, str]:
   models = {
-    role: os.getenv(f"INKCRE_ACCEPTANCE_VIDEO_{role.upper()}_MODEL", default)
-    for role, default in MODEL_DEFAULTS.items()
+    role: os.getenv(f"INKCRE_ACCEPTANCE_VIDEO_{role.upper()}_MODEL", "qwen3.5-omni-flash")
+    for role in ("chat", "asr", "ocr")
   }
   if os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
     models["chat"] = os.getenv("INKCRE_ACCEPTANCE_OPENAI_MODEL", "gpt-6-luna")
@@ -286,10 +281,7 @@ async def video_agent(models, empty_graph, seed_record):
   register_core_organization_behaviors()
   await StorageManager.setup_builtin_storages_async()
   await JobManager.sync_job_types()
-  keys = (
-    VIDEO_RESOLVER_CONFIG_KEY,
-    MEDIA_INTERPRETATION_CONFIG_KEY,
-  )
+  keys = (VIDEO_RESOLVER_CONFIG_KEY, MEDIA_INTERPRETATION_CONFIG_KEY)
   with TestSession() as db:
     assert all(db.get(DeploymentConfigModel, key) is None for key in keys)
 
@@ -390,11 +382,7 @@ async def video_agent(models, empty_graph, seed_record):
     await DeploymentConfigService.replace(
       MEDIA_INTERPRETATION_CONFIG_KEY,
       MEDIA_INTERPRETATION_CONFIG_SCHEMA,
-      {
-        "image_agent": agent_id,
-        "audio_agent": agent_id,
-        "video_agent": agent_id,
-      },
+      dict.fromkeys(("image_agent", "audio_agent", "video_agent"), agent_id),
     )
     await DeploymentConfigService.replace(
       VIDEO_RESOLVER_CONFIG_KEY,
@@ -435,55 +423,34 @@ async def _store(
   path: Path, *, title: str | None = None, srt: bytes | None = None
 ) -> tuple[int, list[dict[str, Any]]]:
   async with graph_uow() as uow:
-    storage = StorageManager.from_record(await uow.storage.get(-4))
-    assert isinstance(storage, WritableStorage)
-    pointer = await storage.create_content(path.read_bytes(), uow.storage)
-    content = FileMetadata(filename=title).wrap(pointer) if title else pointer
-    video = await uow.blocks.create(
-      BlockForm(resolver="core.video.v1", storage=-4, content=content)
+    video = await add_media(uow, "core.video.v1", path.read_bytes(), filename=title)
+    video_id = required_id(video.id)
+    if srt is None:
+      return video_id, []
+    parent = await uow.blocks.create(
+      BlockForm(resolver="core.text.v1", content="Shared attachment collection")
     )
-    edges: list[dict[str, Any]] = []
-    if srt is not None:
-      parent = await uow.blocks.create(
-        BlockForm(resolver="core.text.v1", content="Shared attachment collection")
+    parent_id = required_id(parent.id)
+    edge = await uow.relations.create(parent_id, video_id, "attachment")
+    links = [{"id": edge.id, "from": parent_id, "to": video_id, "role": "attachment"}]
+    sibling = b"1\n00:00:00,000 --> 00:00:01,000\nUnlinked sibling caption.\n"
+    for source, role, name, data in (
+      (video_id, "subtitle", "Captions.srt", srt),
+      (parent_id, "Unlinked.srt", "Unlinked.srt", sibling),
+    ):
+      file = await add_media(uow, "core.file.v1", data, filename=name)
+      edge = await uow.relations.create(source, required_id(file.id), role)
+      links.append(
+        {
+          "id": edge.id,
+          "from": source,
+          "to": edge.to_block_id,
+          "role": role,
+          "resolver": file.resolver,
+          "storage": file.storage,
+        }
       )
-      parent_edge = await uow.relations.create(
-        required_id(parent.id), required_id(video.id), "attachment"
-      )
-      edges.append(
-        {"id": parent_edge.id, "from": parent.id, "to": video.id, "role": "attachment"}
-      )
-      for filename, data, source, role in (
-        ("Captions.srt", srt, video, "subtitle"),
-        (
-          "Unlinked.srt",
-          b"1\n00:00:00,000 --> 00:00:01,000\nUnlinked sibling caption.\n",
-          parent,
-          "Unlinked.srt",
-        ),
-      ):
-        pointer = await storage.create_content(data, uow.storage)
-        attachment = await uow.blocks.create(
-          BlockForm(
-            resolver="core.file.v1",
-            storage=-4,
-            content=FileMetadata(filename=filename).wrap(pointer),
-          )
-        )
-        relation = await uow.relations.create(
-          required_id(source.id), required_id(attachment.id), role
-        )
-        edges.append(
-          {
-            "id": relation.id,
-            "from": source.id,
-            "to": attachment.id,
-            "role": role,
-            "resolver": attachment.resolver,
-            "storage": attachment.storage,
-          }
-        )
-    return required_id(video.id), edges
+    return video_id, links
 
 
 def _job_report(job: JobModel) -> dict[str, Any]:
@@ -491,23 +458,23 @@ def _job_report(job: JobModel) -> dict[str, Any]:
 
 
 async def _graph(video: int) -> dict[str, list[dict[str, Any]]]:
-  graph: dict[str, list[dict[str, Any]]] = {}
-  async with graph_uow() as uow:
-    for role in ROLES:
-      rows = await uow.relations.get_outgoing_blocks(
-        (video,), role, include_prefixed=role in {"subtitle", "transcript", "text"}
-      )
-      graph[role] = [
-        {
-          "edge": edge.id,
-          "relation_content": edge.content,
-          "from": video,
-          "id": child.id,
-          "resolver": child.resolver,
-          "content": child.content,
-        }
-        for edge, child in sorted(rows, key=lambda row: required_id(row[0].id))
-      ]
+  async with graph_read_uow() as uow:
+    rows = await uow.relations.get_outgoing_blocks((video,), *ROLES, include_prefixed=True)
+  graph: dict[str, list[dict[str, Any]]] = {role: [] for role in ROLES}
+  for edge, child in sorted(rows, key=lambda row: required_id(row[0].id)):
+    role, suffix, _ = edge.content.partition(":")
+    if role == "interpretation" and suffix:
+      continue
+    graph[role].append(
+      {
+        "edge": edge.id,
+        "relation_content": edge.content,
+        "from": video,
+        "id": child.id,
+        "resolver": child.resolver,
+        "content": child.content,
+      }
+    )
   return graph
 
 
@@ -526,24 +493,31 @@ def _markdown(child, concepts: tuple[str, ...], *, minimum: int = 2) -> str:
   return text
 
 
-def _successful_recognition(calls: list[str]) -> None:
-  assert calls and set(calls) <= {"text", "empty"}, calls
+async def _explicit(
+  path: Path, media: dict[str, Any], calls: ProviderCalls
+) -> dict[str, Any]:
+  video, _ = await _store(path)
+  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
+  return {
+    "input": media,
+    "job": _job_report(job),
+    "graph": await _graph(video),
+    "recognition": calls.ai,
+    "chat": calls.chat,
+  }
 
 
 async def test_embedded_subtitle_is_organized_and_recalled(nasa, calls, run_report):
-
   video_path = nasa[0]
   media = _inspect(video_path)
   assert {"video", "audio", "subtitle"} <= set(media["streams"])
-  video, _ = await _store(video_path)
-  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
-  graph = await _graph(video)
+  result = await _explicit(video_path, media, calls)
+  graph = result["graph"]
   assert "flight software" in _faithful(graph, "subtitle").casefold()
   assert not graph["transcript"] and not calls.ai["asr"]
-  _successful_recognition(calls.ai["ocr"])
+  assert calls.ai["ocr"] and set(calls.ai["ocr"]) <= {"text", "empty"}
   if graph["text"]:
     _faithful(graph, "text")
-  assert len(graph["interpretation"]) == 1, calls.chat
   (interpretation,) = graph["interpretation"]
   _markdown(interpretation, GPM_CONCEPTS)
   maintained = await LexicalRetrievalManager.maintain(materialize_missing=False)
@@ -551,52 +525,36 @@ async def test_embedded_subtitle_is_organized_and_recalled(nasa, calls, run_repo
   recalled = await LexicalRetrievalManager.retrieve_local("flight software")
   match_ids = [match.block.id for match in recalled.matches]
   assert {graph["subtitle"][0]["id"], interpretation["id"]} <= set(match_ids)
-  run_report["embedded_subtitle"] = {
-    "input": media,
-    "job": _job_report(job),
-    "graph": graph,
-    "lexical_recall": {"query": "flight software", "block_ids": match_ids},
-    "recognition": calls.ai,
-    "chat": calls.chat,
-  }
+  result["lexical_recall"] = {"query": "flight software", "block_ids": match_ids}
+  run_report["embedded_subtitle"] = result
 
 
 async def test_spoken_video_uses_real_asr_chunks(nasa, calls, run_report):
-
   video_path = nasa[1]
   media = _inspect(video_path)
   assert sorted(media["streams"]) == ["audio", "video"]
   chunks = extract_audio_chunks(video_path.read_bytes())
   assert len(chunks) >= 2
-  video, _ = await _store(video_path)
-  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
-  graph = await _graph(video)
+  result = await _explicit(video_path, media, calls)
+  graph = result["graph"]
   assert not graph["subtitle"]
   transcript = _faithful(graph, "transcript")
   assert sum(concept in transcript.casefold() for concept in GPM_CONCEPTS) >= 2
   assert len(TIMESTAMP.findall(transcript)) >= 2
   assert calls.ai["asr"] == ["text"] * len(chunks)
   _markdown(graph["interpretation"][0], GPM_CONCEPTS)
-  run_report["spoken_asr"] = {
-    "input": media,
-    "job": _job_report(job),
-    "graph": graph,
-    "audio_chunks": [
-      {"start_ms": c.start_ms, "end_ms": c.end_ms, "mime_type": c.mime_type} for c in chunks
-    ],
-    "recognition": calls.ai,
-    "chat": calls.chat,
-  }
+  result["audio_chunks"] = [
+    {"start_ms": c.start_ms, "end_ms": c.end_ms, "mime_type": c.mime_type} for c in chunks
+  ]
+  run_report["spoken_asr"] = result
 
 
 async def test_silent_slides_run_deduplicated_ocr(tmp_path, calls, run_report):
-
   video_path = render_slides(tmp_path / "briefing.mp4")
   media = _inspect(video_path)
   assert media["streams"] == ["video"]
-  video, _ = await _store(video_path)
-  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
-  graph = await _graph(video)
+  result = await _explicit(video_path, media, calls)
+  graph = result["graph"]
   assert not graph["subtitle"] and not graph["transcript"] and not calls.ai["asr"]
   text = _faithful(graph, "text").casefold()
   assert all(concept in text for concept in ("telemetry", "checksum", "handoff"))
@@ -605,19 +563,12 @@ async def test_silent_slides_run_deduplicated_ocr(tmp_path, calls, run_report):
   _markdown(
     graph["interpretation"][0], ("telemetry", "validation", "handoff", "ground station")
   )
-  run_report["silent_slides"] = {
-    "input": media,
-    "job": _job_report(job),
-    "graph": graph,
-    "recognition": calls.ai,
-    "chat": calls.chat,
-  }
+  run_report["silent_slides"] = result
 
 
 async def test_large_video_automatic_linked_srt_and_revision(
   nasa, tmp_path, calls, run_report
 ):
-
   video_path, srt = nasa[2:]
   media = _inspect(video_path)
   assert media["bytes"] > 7.5 * 1024**2 > INLINE_MEDIA_MAX_BYTES
@@ -627,10 +578,9 @@ async def test_large_video_automatic_linked_srt_and_revision(
   candidate = await MediaInterpretationBehaviorResolver.record_candidate(video)
   first = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   initial = await _graph(video)
-  assert "flight software" in _faithful(initial, "subtitle").casefold()
-  assert _faithful(initial, "subtitle") == format_timestamped_subtitles(
-    parse_subtitles(srt)
-  )
+  subtitle = _faithful(initial, "subtitle")
+  assert "flight software" in subtitle.casefold()
+  assert subtitle == format_timestamped_subtitles(parse_subtitles(srt))
   raw, normalized = initial["subtitle"]
   assert raw["relation_content"] == "subtitle" and raw["resolver"] == "core.file.v1"
   linked_prefix = "subtitle:linked:v1:"
@@ -684,7 +634,6 @@ async def test_large_video_automatic_linked_srt_and_revision(
 async def test_opensubtitles_real_download_and_personal_capture_rejection(
   tmp_path, calls, run_report
 ):
-
   movie_path = sintel_asset()
   movie_media = _inspect(movie_path)
   assert "subtitle" not in movie_media["streams"]
@@ -715,22 +664,14 @@ async def test_opensubtitles_real_download_and_personal_capture_rejection(
   assert "text" in calls.ai["asr"], calls.ai["asr"]
   assert _faithful(movie_graph, "transcript")
   positive_requests = list(calls.subtitles)
-  assert any(
-    event.get("mode") == "moviehash" and event["status"] == 200
+  succeeded = {
+    event.get("mode", event["endpoint"])
     for event in positive_requests
-  )
+    if event.get("status") == 200
+  }
+  assert {"moviehash", "download", "subtitle_file"} <= succeeded
   if provenance["match_method"] == "title_query":
-    assert any(
-      event.get("mode") == "query" and event["status"] == 200 for event in positive_requests
-    )
-  assert any(
-    event["endpoint"] == "download" and event["status"] == 200
-    for event in positive_requests
-  )
-  assert any(
-    event["endpoint"] == "subtitle_file" and event["status"] == 200
-    for event in positive_requests
-  )
+    assert "query" in succeeded
 
   capture_path = render_slides(tmp_path / "Screen Recording 2026-12-05.mp4", CAPTURE_TOPICS)
   capture_media = _inspect(capture_path)
@@ -768,7 +709,7 @@ async def test_opensubtitles_real_download_and_personal_capture_rejection(
   }
 
 
-async def test_long_subtitle_paginated_reading(tmp_path, calls, run_report, monkeypatch):
+async def test_long_subtitle_paginated_reading(tmp_path, calls, run_report):
   opening = "tidal pressure calibration"
   decision = "QUARTZ-LANTERN"
   chapters = (
@@ -789,18 +730,11 @@ async def test_long_subtitle_paginated_reading(tmp_path, calls, run_report, monk
     "codeword is QUARTZ-LANTERN."
   )
 
-  def srt_timestamp(total_seconds: int) -> str:
-    hours, rem = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(rem, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},000"
-
   # 97 cues x 18 s (~29 min) match lecture pacing inside the 30-minute video.
-  cue_seconds = 18
-  srt = "\n\n".join(
-    f"{index + 1}\n{srt_timestamp(index * cue_seconds)} --> "
-    f"{srt_timestamp((index + 1) * cue_seconds)}\n{caption}"
-    for index, caption in enumerate(captions)
-  ).encode()
+  cue_ms = 18_000
+  srt = srt_bytes(
+    SubtitleCue(i * cue_ms, (i + 1) * cue_ms, text) for i, text in enumerate(captions)
+  )
   faithful = format_timestamped_subtitles(parse_subtitles(srt))
   assert len(faithful) > 24_000 and faithful.index(decision) > 18_000
 
@@ -816,7 +750,7 @@ async def test_long_subtitle_paginated_reading(tmp_path, calls, run_report, monk
     gop_size=60,
   )
   media = _inspect(path)
-  assert media["duration_ms"] >= len(captions) * cue_seconds * 1000
+  assert media["duration_ms"] >= len(captions) * cue_ms
   video, _ = await _store(path, title="Tidal pressure calibration lecture", srt=srt)
   await MediaInterpretationBehaviorResolver.interpret_local(video)
   initial = next(event for event in calls.chat if event.get("video") == video)
@@ -832,7 +766,7 @@ async def test_long_subtitle_paginated_reading(tmp_path, calls, run_report, monk
   assert interpretation["resolver"] == "core.markdown.v1"
   content = interpretation["content"].casefold()
   assert opening in content and decision.casefold() in content
-  assert sum(event.get("submit_graph_calls", 0) for event in calls.chat) >= 1
+  assert SUBMIT_GRAPH_TOOL in tool_sequence
   run_report["long_subtitle_paginated_reading"] = {
     "channel": channel,
     "tool_sequence": tool_sequence,

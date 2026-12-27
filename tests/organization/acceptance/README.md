@@ -26,7 +26,7 @@ pdm run test:video-acceptance --isolated
 | `INKCRE_ACCEPTANCE_VIDEO_ASR_MODEL`、`INKCRE_ACCEPTANCE_VIDEO_OCR_MODEL` | ASR、OCR 模型，默认均为 `qwen3.5-omni-flash`。账号具备权限时也可指定 `qwen3-asr-flash` 和 `qwen-vl-ocr` |
 | `INKCRE_ACCEPTANCE_VIDEO_EVIDENCE_PATH` | 可选 JSON 输出路径，记录已通过场景的图谱正文、字幕及提取边的 `relation_content`、完整 Markdown。序列化时检查凭据泄漏 |
 
-验收将 Model Studio 请求间隔设为至少两秒。只验证单个场景可在命令末尾加 `-k long_subtitle` 等筛选条件。临时库随命令退出回收。自行指定的测试库由运行者回收。
+验收将 Model Studio 请求间隔设为至少两秒。每次调用最多尝试四次。聊天记录中，`rate_limit_retries` 只统计限流后的重试，`invalid_json_retries` 统计输出不符合约定后的重试。只验证单个场景可在命令末尾加 `-k long_subtitle` 等筛选条件。临时库随命令退出回收。自行指定的测试库由运行者回收。
 
 ## 覆盖
 

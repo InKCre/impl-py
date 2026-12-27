@@ -2,6 +2,7 @@
 
 from fractions import Fraction
 import hashlib
+from collections.abc import Iterable
 from pathlib import Path
 
 import av
@@ -9,7 +10,7 @@ from av.stream import Stream
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 
-from inkcre_core.business.info_base.resolver.video_media import parse_subtitles
+from inkcre_core.business.info_base.resolver.video_media import SubtitleCue, parse_subtitles
 from tests.lexical_retrieval.acceptance.prepare_media_assets import prepare_assets
 
 
@@ -60,20 +61,23 @@ def nasa_assets(directory: Path) -> tuple[Path, Path, Path, bytes]:
   _nasa_without_subtitles(embedded, large, audio=False, copies=3)
   cues = parse_subtitles((assets / "nasa-gpm.vtt").read_bytes())
 
+  return embedded, spoken, large, srt_bytes(cues) + b"\n"
+
+
+def srt_bytes(cues: Iterable[SubtitleCue]) -> bytes:
   def srt_time(milliseconds: int) -> str:
     seconds, millis = divmod(milliseconds, 1000)
     minutes, second = divmod(seconds, 60)
     hour, minute = divmod(minutes, 60)
     return f"{hour:02}:{minute:02}:{second:02},{millis:03}"
 
-  # The attached file uses the original caption words and times, encoded as SRT.
   subtitles = []
   for index, cue in enumerate(cues, start=1):
     assert cue.start_ms is not None and cue.end_ms is not None
     subtitles.append(
-      f"{index}\n{srt_time(cue.start_ms)} --> {srt_time(cue.end_ms)}\n{cue.text}\n"
+      f"{index}\n{srt_time(cue.start_ms)} --> {srt_time(cue.end_ms)}\n{cue.text}"
     )
-  return embedded, spoken, large, "\n".join(subtitles).encode()
+  return "\n\n".join(subtitles).encode()
 
 
 def render_slides(
