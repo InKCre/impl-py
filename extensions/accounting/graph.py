@@ -161,8 +161,13 @@ class Graph:
       await self.links([(row_id(block), book, "book")])
     return block
 
-  async def add_many(self, kind: str, items: Sequence[Data]) -> list[BlockModel]:
-    return await self.add_blocks([(kind, item) for item in items])
+  async def add_many(
+    self, kind: str, items: Sequence[Data], book: int | None = None
+  ) -> list[BlockModel]:
+    rows = await self.add_blocks([(kind, item) for item in items])
+    if book is not None:
+      await self.links([(row_id(row), book, "book") for row in rows])
+    return rows
 
   async def add_blocks(self, items: Sequence[tuple[str, Data]]) -> list[BlockModel]:
     result = []

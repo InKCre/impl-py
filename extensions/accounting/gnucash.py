@@ -1,8 +1,10 @@
 """Preview and apply an XML import, using the original file as an import receipt."""
 
+import asyncio
 from collections import Counter
+from functools import cache
 from fractions import Fraction
-from typing import Annotated, cast
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import Field
@@ -25,6 +27,7 @@ from .domain import (
   ID,
   Input,
   Name,
+  Issues,
   Problem,
   exact,
   fail,
@@ -34,7 +37,7 @@ from .domain import (
 from .gnucash_xml import MAX_UPLOAD, Parsed, parse
 from .graph import row_id, Data, Graph, batches, content, encoded, fingerprint, resolver
 from .journal import PostingBatch, amount_issues, write_vouchers
-from .monthly import accepts_postings, period_documents
+from .monthly import accepts_postings
 
 
 class ImportOptions(Input):
@@ -78,75 +81,67 @@ def base_unit(parsed: Parsed, options: ImportOptions) -> tuple[str, str] | None:
 
 
 async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
-  problems = list(parsed.issues)
+  problems = Issues(parsed.issues)
   book = options.book_id or (
     await imported_book(graph, parsed.guid) if parsed.guid else None
   )
   existing = {}
   periods = {}
   accounts = {}
+  booked = {}
   base = base_unit(parsed, options)
   if book is not None:
-    settings = await get_book(graph, book)
-    member = content(await graph.block(book, "book"))
-    if member.get("gnucash_guid") not in (None, parsed.guid):
-      problems.append(issue("book_id", "book belongs to a different GnuCash source"))
-    currency = content(await graph.block(settings["base_currency_id"], "commodity", book))
-    established = currency["namespace"], currency["code"]
+    context = await load_book(graph, book)
+    if context.settings.get("gnucash_guid") not in (None, parsed.guid):
+      problems.add("book_id", "book belongs to a different GnuCash source")
+
+    @cache
+    def unit(identity: int) -> tuple[str, str]:
+      currency = content(context.commodity(identity))
+      return currency["namespace"], currency["code"]
+
+    established = unit(context.settings["base_currency_id"])
     if options.base_currency and base != established:
-      problems.append(
-        issue("base_currency", "requested base currency differs from the book")
-      )
+      problems.add("base_currency", "requested base currency differs from the book")
     base = established
-    periods = await period_documents(graph, book)
+    periods = context.periods
     accounts = {
-      row.get("external_guid"): row
-      for row in await list_accounts(graph, book)
+      row["external_guid"]: row
+      for row in context.accounts.values()
       if row.get("external_guid")
     }
+    booked = {guid: unit(row["commodity_id"]) for guid, row in accounts.items()}
     existing = {
       tx["external_guid"]: tx
       for row in await graph.children(book, "transaction")
       if (tx := content(row)).get("external_guid")
     }
   if base is None and not parsed.issues:
-    problems.append(
-      issue(
-        "base_currency",
-        "specify the base currency for a book without a single transaction currency",
-      )
+    problems.add(
+      "base_currency",
+      "specify the base currency for a book without a single transaction currency",
     )
   by_period = Counter()
   counts = Counter()
   posting_ids = set()
   for item in parsed.accounts.values():
     if item["parent"] and item["parent"] not in parsed.accounts:
-      problems.append(
-        issue("parent", "unknown parent account", guid=item["guid"], parent=item["parent"])
+      problems.add(
+        "parent", "unknown parent account", guid=item["guid"], parent=item["parent"]
       )
-    if item["scu"] <= 0 or item["scu"] > 10**12:
-      problems.append(
-        issue("commodity", "account minimum unit is out of range", guid=item["guid"])
-      )
+    if not 0 < item["scu"] <= 10**12:
+      problems.add("commodity", "account minimum unit is out of range", guid=item["guid"])
   seen = set()
   for guid in parsed.accounts:
     parents = set()
     cursor = guid
     while cursor in parsed.accounts and cursor not in seen:
       if cursor in parents:
-        problems.append(issue("parent", "account parent cycle", guid=guid))
+        problems.add("parent", "account parent cycle", guid=guid)
         break
       parents.add(cursor)
       cursor = parsed.accounts[cursor]["parent"]
     seen.update(parents)
-  booked = {}
-  if accounts:
-    units = {
-      row_id(row): (data["namespace"], data["code"])
-      for row in await graph.children(cast(int, book), "commodity")
-      if (data := content(row))
-    }
-    booked = {guid: units[row["commodity_id"]] for guid, row in accounts.items()}
   # An account that states no commodity keeps the book's, or takes the base currency.
   account_units = {
     guid: item["unit"] or booked.get(guid, base) for guid, item in parsed.accounts.items()
@@ -168,17 +163,16 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
         if guid in options.rates and Fraction(options.rates[guid]) != Fraction(
           previous.get("exchange_rate") or "1"
         ):
-          problems.append(
-            issue("rates", "posted voucher has a different exchange rate", guid=guid)
-          )
+          problems.add("rates", "posted voucher has a different exchange rate", guid=guid)
         counts["unchanged"] += 1
       else:
-        problems.append(issue("transactions", "posted source GUID has changed", guid=guid))
+        problems.add("transactions", "posted source GUID has changed", guid=guid)
       continue
     counts["new"] += 1
-    if doc["state"] == "posted" and not accepts_postings(periods, month):
-      problems.append(issue("date", "accounting period is closed", guid=guid, period=month))
-    if doc["state"] == "posted":
+    posted = doc["state"] == "posted"
+    if posted:
+      if not accepts_postings(periods, month):
+        problems.add("date", "accounting period is closed", guid=guid, period=month)
       commodities = [account_units.get(line["account_guid"]) for line in doc["lines"]]
       problems.extend(
         {**problem, "guid": guid}
@@ -187,22 +181,18 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
     for index, line in enumerate(doc["lines"], 1):
       split = line["external_guid"]
       if split in posting_ids:
-        problems.append(
-          issue("lines", "duplicate split GUID", guid=guid, line=index, split=split)
-        )
+        problems.add("lines", "duplicate split GUID", guid=guid, line=index, split=split)
       posting_ids.add(split)
       account = parsed.accounts.get(line["account_guid"])
       if account is None:
-        problems.append(
-          issue(
-            "account_id",
-            "unknown account GUID",
-            guid=guid,
-            line=index,
-            account_guid=line["account_guid"],
-          )
+        problems.add(
+          "account_id",
+          "unknown account GUID",
+          guid=guid,
+          line=index,
+          account_guid=line["account_guid"],
         )
-      elif doc["state"] == "posted" and (
+      elif posted and (
         not account["postable"] or accounts.get(account["guid"], {}).get("inactive")
       ):
         # GnuCash permits posts on an account made a placeholder later. Preserve
@@ -215,31 +205,27 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
           account["postable"] = True
           parsed.unsupported["historically_posted_placeholder"] += 1
         else:
-          problems.append(
-            issue(
-              "account_id",
-              "historical posting uses a disabled account",
-              guid=guid,
-              line=index,
-            )
-          )
-    if base is not None and doc["unit"] != base and doc["state"] == "posted":
-      rate = Fraction(options.rates[guid]) if guid in options.rates else None
-      if rate is None or rate <= 0:
-        problems.append(
-          issue(
-            "exchange_rate",
-            "positive rate to the base currency is required",
+          problems.add(
+            "account_id",
+            "historical posting uses a disabled account",
             guid=guid,
-            currency=list(doc["unit"]),
+            line=index,
           )
+    if posted and base is not None and doc["unit"] != base:
+      rate = Fraction(options.rates.get(guid, "0"))
+      if rate <= 0:
+        problems.add(
+          "exchange_rate",
+          "positive rate to the base currency is required",
+          guid=guid,
+          currency=list(doc["unit"]),
         )
       else:
         rates[guid] = rate
     elif guid in options.rates and Fraction(options.rates[guid]) != 1:
-      problems.append(issue("rates", "base currency rate must be one", guid=guid))
+      problems.add("rates", "base currency rate must be one", guid=guid)
   for guid in sorted(options.rates.keys() - parsed.transactions.keys()):
-    problems.append(issue("rates", "rate references an unknown transaction", guid=guid))
+    problems.add("rates", "rate references an unknown transaction", guid=guid)
   overview = {
     "source_guid": parsed.guid,
     "book_id": book,
@@ -275,8 +261,6 @@ async def stage_source(graph: Graph, raw: bytes, options: ImportOptions) -> int:
 
 
 async def inspect_preview(graph: Graph, identity: int) -> Data:
-  import asyncio
-
   receipt = await graph.block(identity, "import")
   state = content(receipt)
   source = await source_block(graph, identity)
@@ -336,10 +320,14 @@ async def import_commodities(
   rows = await graph.add_many(
     "commodity",
     [{"namespace": space, "code": code, "unit": count} for (space, code), count in missing],
+    book,
   )
-  await graph.links([(row_id(row), book, "book") for row in rows])
   current.update({unit: row_id(row) for (unit, _), row in zip(missing, rows, strict=True)})
   return current
+
+
+def _fields(data: Data, *keys: str) -> Data:
+  return {key: data[key] for key in keys}
 
 
 async def import_accounts(
@@ -359,23 +347,21 @@ async def import_accounts(
     codes.add(code)
     values.append(
       {
-        **{
-          key: data[key]
-          for key in (
-            "name",
-            "category",
-            "postable",
-            "cash",
-            "open_items",
-            "inactive",
-            "cash_flow",
-            "scu",
-            "lots",
-          )
-        },
+        **_fields(
+          data,
+          "name",
+          "category",
+          "postable",
+          "cash",
+          "open_items",
+          "inactive",
+          "cash_flow",
+          "scu",
+          "lots",
+          "source_code",
+        ),
         "code": code,
         "external_guid": data["guid"],
-        "source_code": data["source_code"],
         "source_type": data["kind"],
       }
     )
@@ -404,8 +390,7 @@ async def import_parties(graph: Graph, book: int, parsed: Parsed) -> dict[str, i
     if "guid" in (data := content(row))
   }
   pending = [item for key, item in parsed.parties.items() if key not in parties]
-  rows = await graph.add_many("party", pending)
-  await graph.links([(row_id(row), book, "book") for row in rows])
+  rows = await graph.add_many("party", pending, book)
   parties.update(
     {item["guid"]: row_id(row) for item, row in zip(pending, rows, strict=True)}
   )
@@ -413,23 +398,20 @@ async def import_parties(graph: Graph, book: int, parsed: Parsed) -> dict[str, i
 
 
 async def import_prices(graph: Graph, parsed: Parsed, units: dict) -> None:
-  by_pair: dict[tuple[int, int], dict[str, str]] = {}
+  origins = (units[price["commodity"]] for price in parsed.prices)
+  seen = {
+    (link.from_block_id, link.to_block_id, link.content.split(":", 2)[1])
+    for link in await graph.outgoing(origins, "price", prefixed=True)
+  }
   links = []
   for price in parsed.prices:
     source, target = units[price["commodity"]], units[price["currency"]]
-    pair = source, target
-    if pair not in by_pair:
-      by_pair[pair] = {
-        link.content.split(":", 2)[1]: link.content
-        for link in await graph.outgoing((source,), "price", prefixed=True)
-        if link.to_block_id == target
-      }
-    label = f"price:{price['guid']}:" + encoded(
-      {k: price[k] for k in ("value", "at", "source", "type")}
-    )
-    if price["guid"] not in by_pair[pair]:
-      links.append((source, target, label))
-      by_pair[pair][price["guid"]] = label
+    key = source, target, price["guid"]
+    if key in seen:
+      continue
+    seen.add(key)
+    data = encoded(_fields(price, "value", "at", "source", "type"))
+    links.append((source, target, f"price:{price['guid']}:{data}"))
   await graph.links(links)
 
 
@@ -478,18 +460,9 @@ async def import_transactions(  # noqa: PLR0913
           }
         )
       voucher = {
-        **{
-          key: doc[key]
-          for key in (
-            "date",
-            "memo",
-            "kind",
-            "state",
-            "original_number",
-            "void_reason",
-            "slots",
-          )
-        },
+        **_fields(
+          doc, "date", "memo", "kind", "state", "original_number", "void_reason", "slots"
+        ),
         "external_guid": doc["guid"],
         "source_fingerprint": fingerprint(doc),
         "series": "导",
@@ -509,8 +482,6 @@ async def import_transactions(  # noqa: PLR0913
 
 
 async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
-  import asyncio
-
   receipt = await graph.block(job, "import")
   state = content(receipt)
   if state["result"] is not None:
@@ -547,7 +518,9 @@ async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
       ),
     )
     book = settings["id"]
-    await install_template(graph, book, "general")
+    await install_template(
+      graph, book, "general", new_book_base=settings["base_currency_id"]
+    )
   else:
     settings = await get_book(graph, book)
   book_row = await graph.block(book, "book")

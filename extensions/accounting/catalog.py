@@ -6,6 +6,8 @@ import json
 
 from pydantic import ValidationError
 
+from inkcre_core.schemas.info_base.block import BlockModel
+
 from .domain import (
   Account,
   AccountPatch,
@@ -107,6 +109,9 @@ class BookContext:
   accounts: dict[int, Data]
   periods: dict[str, Data]
   nodes: dict[int, Node]
+
+  def commodity(self, identity: int) -> BlockModel:
+    return require_node(self.nodes, identity, "commodity", self.settings["id"]).block
 
 
 async def load_book(

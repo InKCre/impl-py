@@ -281,6 +281,19 @@ def issue(field: str, message: str, *, line: int | None = None, **details) -> di
   return {"field": field, "message": message, **details}
 
 
+class Issues(list[dict[str, object]]):
+  """Collect all the reasons a posting or import cannot proceed, in reporting order."""
+
+  def add(
+    self, field: str, message: str, *, line: int | None = None, **details: object
+  ) -> None:
+    self.append(issue(field, message, line=line, **details))
+
+  def require_valid(self) -> None:
+    if self:
+      raise Problem(422, *self)
+
+
 def fail(field: str, message: str, status: int = 422, **details) -> Never:
   raise Problem(status, issue(field, message, **details))
 
