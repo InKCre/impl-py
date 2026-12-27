@@ -1,6 +1,8 @@
 """Upgrade a personal Heroku/Neon deployment to the current stable Core release."""
 
 import argparse
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import fcntl
 import json
@@ -22,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 INTEGRATION = Path(__file__).resolve().parent
 CORE = "ghcr.io/inkcre/impl-py"
 DIGEST = r"sha256:[0-9a-f]{64}"
+MANIFEST_INSPECT = ("docker", "buildx", "imagetools", "inspect", "--format")
 REVISION_LABEL = "org.opencontainers.image.revision"
 BASE_LABEL = "io.inkcre.chatgpt.core-image"
 LAUNCHER = ["python", "/opt/inkcre-chatgpt/launcher.py"]
@@ -208,12 +211,15 @@ class Upgrade:
     self.previous = None
     self.failure_log = None
 
-  def start(self, stage):
+  def start(self, stage: str) -> None:
     self.stage = stage
     print(f"Running {stage}", flush=True)
 
-  def complete(self):
-    self.completed = self.stage
+  @contextmanager
+  def step(self, stage: str) -> Generator[None, None, None]:
+    self.start(stage)
+    yield
+    self.completed = stage
 
   def run(
     self, *command, cwd=ROOT, database_url=None, allow_failure=False, timeout=90, step=None
@@ -306,15 +312,7 @@ class Upgrade:
     return self.output("heroku", *command, "--app", self.args.app, **kwargs)
 
   def digest(self, image, *, pulling=False):
-    command = (
-      "docker",
-      "buildx",
-      "imagetools",
-      "inspect",
-      "--format",
-      "{{.Manifest.Digest}}",
-      image,
-    )
+    command = (*MANIFEST_INSPECT, "{{.Manifest.Digest}}", image)
     result = (
       self.run_transfer("pull manifest", *command, timeout=90)
       if pulling
@@ -332,13 +330,7 @@ class Upgrade:
     digest = self.digest(version_ref)
     base = f"{CORE}@{digest}"
     revision = self.output(
-      "docker",
-      "buildx",
-      "imagetools",
-      "inspect",
-      "--format",
-      '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}',
-      base,
+      *MANIFEST_INSPECT, '{{index .Image.Config.Labels "' + REVISION_LABEL + '"}}', base
     )
     require(
       re.fullmatch(r"[0-9a-f]{40}", revision), "Core image has no valid source revision."
@@ -410,6 +402,19 @@ class Upgrade:
     print(f"Heroku composition {digest}", flush=True)
     return digest
 
+  def database(
+    self, checkout: Path, url: str, *command: str, allow_failure: bool = False
+  ) -> subprocess.CompletedProcess[str]:
+    return self.run(
+      "pdm",
+      "run",
+      "python",
+      *command,
+      cwd=checkout,
+      database_url=url,
+      allow_failure=allow_failure,
+    )
+
   def database_parent(self, checkout):
     app_url = self.heroku("config:get", "DATABASE_URL")
     identity = database_identity(self.owner_url)
@@ -423,16 +428,7 @@ class Upgrade:
       len(parents) == 1,
       "The target database endpoint is not uniquely in this Neon project.",
     )
-    probe = self.run(
-      "pdm",
-      "run",
-      "python",
-      "-c",
-      RUNTIME_LOGIN,
-      cwd=checkout,
-      database_url=app_url,
-      allow_failure=True,
-    )
+    probe = self.database(checkout, app_url, "-c", RUNTIME_LOGIN, allow_failure=True)
     require(
       probe.returncode == 0 and probe.stdout.strip() == "ok",
       "Heroku runtime database login or current_user verification failed.",
@@ -440,18 +436,15 @@ class Upgrade:
     return parents.pop()
 
   def readiness(self, checkout):
-    result = self.run(
-      "pdm",
-      "run",
-      "python",
+    result = self.database(
+      checkout,
+      self.owner_url,
       "scripts/container.py",
       "db",
       "ready",
       "--profile",
       "runtime",
       "--json",
-      cwd=checkout,
-      database_url=self.owner_url,
       allow_failure=True,
     )
     report = json.loads(result.stdout)
@@ -476,29 +469,15 @@ class Upgrade:
     )
     return False
 
-  def gate(self, checkout):
-    require(
-      self.output(
-        "pdm", "run", "python", "-c", ACTIVE_JOBS, cwd=checkout, database_url=self.owner_url
-      )
-      == "idle",
-      "Target database has pending or running Jobs.",
-    )
+  def gate(self, checkout: Path) -> None:
+    jobs = self.database(checkout, self.owner_url, "-c", ACTIVE_JOBS)
+    require(jobs.stdout.strip() == "idle", "Target database has pending or running Jobs.")
     current = now()
-    nearest = min(
-      abs(
-        (
-          current
-          - (
-            current.replace(hour=0, minute=0, second=0, microsecond=0)
-            + timedelta(hours=hour)
-          )
-        ).total_seconds()
-      )
-      for hour in (0, 12, 24)
-    )
+    midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    interval = timedelta(hours=12)
+    elapsed = (current - midnight) % interval
     require(
-      nearest > self.args.block_minutes * 60,
+      min(elapsed, interval - elapsed) > timedelta(minutes=self.args.block_minutes),
       "Inside the protected window around 00:00 or 12:00 UTC.",
     )
 
@@ -565,27 +544,35 @@ class Upgrade:
     )
     return latest["version"], latest["status"], current[0]["version"]
 
-  def verify(self, version):
+  def chatgpt(self, action: str, *options: str, timeout: int = 90) -> None:
     self.run(
       sys.executable,
       "-m",
       "deploy.integrations.chatgpt.heroku",
-      "verify",
+      action,
       "--app",
       self.args.app,
-      "--total-wait-seconds",
-      str(self.args.total_wait_seconds),
-      "--release",
-      str(version),
-      timeout=self.args.total_wait_seconds + 90,
+      *options,
+      timeout=timeout,
     )
-    require(
-      self.release_state()[2] == version, "Heroku release changed during verification."
-    )
-    print(
-      f"ChatGPT and enabled Extensions verified on {self.args.app}, release v{version}.",
-      flush=True,
-    )
+
+  def verify(self, version: int) -> None:
+    with self.step("ChatGPT verification"):
+      self.chatgpt(
+        "verify",
+        "--total-wait-seconds",
+        str(self.args.total_wait_seconds),
+        "--release",
+        str(version),
+        timeout=self.args.total_wait_seconds + 90,
+      )
+      require(
+        self.release_state()[2] == version, "Heroku release changed during verification."
+      )
+      print(
+        f"ChatGPT and enabled Extensions verified on {self.args.app}, release v{version}.",
+        flush=True,
+      )
 
   def deploy(self, receipt_path):
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
@@ -615,122 +602,94 @@ class Upgrade:
           source = self.output("git", "show", f"{receipt['revision']}:pyproject.toml")
           version = tomllib.loads(source)["project"]["version"]
         if version == self.args.version and receipt["project"] == self.args.neon_project:
-          self.start("ChatGPT verification")
           self.verify(active)
-          self.complete()
           return
       self.recovery = self.previous = None
       self.release_status = self.catalog_status = "unchanged"
 
-    self.start("Core image identity")
-    revision, base = self.revision()
-    self.complete()
+    with self.step("Core image identity"):
+      revision, base = self.revision()
     require(self.owner_url, f"Set {OWNER_URL} in the local process environment.")
     with tempfile.TemporaryDirectory(prefix="inkcre-chatgpt-") as scratch:
-      self.start("candidate source and ChatGPT image transfer")
-      checkout = self.source(revision, Path(scratch))
-      registry_digest = self.transfer(checkout, revision, base)
-      self.complete()
+      with self.step("candidate source and ChatGPT image transfer"):
+        checkout = self.source(revision, Path(scratch))
+        registry_digest = self.transfer(checkout, revision, base)
 
-      self.start("local database contract")
-      self.run(
-        sys.executable,
-        "-m",
-        "deploy.integrations.chatgpt.heroku",
-        "preflight",
-        "--app",
-        self.args.app,
-      )
-      self.run(
-        "pdm",
-        "install",
-        "-G",
-        "app",
-        "--prod",
-        "--frozen-lockfile",
-        cwd=checkout,
-        timeout=900,
-      )
-      parent = self.database_parent(checkout)
-      if not self.readiness(checkout):
-        require(
-          self.args.reconcile_builtins,
-          "Built-in catalog differs. Opt in with --reconcile-builtins.",
-        )
-        self.gate(checkout)
-        self.catalog_status = "reconciliation attempted"
+      with self.step("local database contract"):
+        self.chatgpt("preflight")
         self.run(
           "pdm",
-          "run",
-          "python",
-          "scripts/container.py",
-          "db",
-          "reconcile-builtins",
+          "install",
+          "-G",
+          "app",
+          "--prod",
+          "--frozen-lockfile",
           cwd=checkout,
-          database_url=self.owner_url,
+          timeout=900,
         )
-        self.catalog_status = "reconciled"
-        require(self.readiness(checkout), "Catalog still differs after reconciliation.")
-      self.complete()
+        parent = self.database_parent(checkout)
+        if not self.readiness(checkout):
+          require(
+            self.args.reconcile_builtins,
+            "Built-in catalog differs. Opt in with --reconcile-builtins.",
+          )
+          self.gate(checkout)
+          self.catalog_status = "reconciliation attempted"
+          self.database(
+            checkout, self.owner_url, "scripts/container.py", "db", "reconcile-builtins"
+          )
+          self.catalog_status = "reconciled"
+          require(self.readiness(checkout), "Catalog still differs after reconciliation.")
 
-      self.start("release gate")
-      state = self.release_state()
-      latest, _, previous = state
-      require(self.digest(self.registry) == registry_digest, "Heroku registry tag changed.")
-      require(
-        self.database_parent(checkout) == parent,
-        "The target database changed during preflight.",
-      )
-      self.gate(checkout)
-      self.complete()
+      with self.step("release gate"):
+        state = self.release_state()
+        latest, _, previous = state
+        require(
+          self.digest(self.registry) == registry_digest, "Heroku registry tag changed."
+        )
+        require(
+          self.database_parent(checkout) == parent,
+          "The target database changed during preflight.",
+        )
+        self.gate(checkout)
 
-      self.start("Neon recovery branch")
-      self.backup(parent)
-      self.complete()
+      with self.step("Neon recovery branch"):
+        self.backup(parent)
 
-      self.start("Heroku release")
-      # Recheck after the Neon API round trips, which can enter the protected window.
-      require(self.release_state() == state, "Heroku release changed before switching.")
-      require(self.digest(self.registry) == registry_digest, "Heroku registry tag changed.")
-      self.gate(checkout)
-      self.previous = previous
-      receipt = {
-        "revision": revision,
-        "version": self.args.version,
-        "project": self.args.neon_project,
-        "expected": latest + 1,
-        "before": previous,
-        "after": None,
-        "recovery": self.recovery,
-        "catalog": self.catalog_status,
-      }
-      write_receipt(receipt_path, receipt)
-      self.release_status = "unknown"
-      self.run(
-        "heroku",
-        "container:release",
-        "web",
-        "--app",
-        self.args.app,
-        timeout=300,
-        allow_failure=True,
-      )
-      newest, status, current = self.release_state()
-      require(
-        newest == receipt["expected"], "Could not confirm a single new Heroku release."
-      )
-      if status != "succeeded":
-        receipt_path.unlink()
-        self.release_status = f"unchanged (v{current}); release v{newest} {status}"
-        raise UpgradeError(f"Heroku release {status}.")
-      require(current == newest, "The new Heroku release is not active.")
-      self.release_status = f"released v{current}"
-      write_receipt(receipt_path, {**receipt, "after": current})
-      self.complete()
+      with self.step("Heroku release"):
+        # Recheck after the Neon API round trips, which can enter the protected window.
+        require(self.release_state() == state, "Heroku release changed before switching.")
+        require(
+          self.digest(self.registry) == registry_digest, "Heroku registry tag changed."
+        )
+        self.gate(checkout)
+        self.previous = previous
+        receipt = {
+          "revision": revision,
+          "version": self.args.version,
+          "project": self.args.neon_project,
+          "expected": latest + 1,
+          "before": previous,
+          "after": None,
+          "recovery": self.recovery,
+          "catalog": self.catalog_status,
+        }
+        write_receipt(receipt_path, receipt)
+        self.release_status = "unknown"
+        self.heroku("container:release", "web", timeout=300, allow_failure=True)
+        newest, status, current = self.release_state()
+        require(
+          newest == receipt["expected"], "Could not confirm a single new Heroku release."
+        )
+        if status != "succeeded":
+          receipt_path.unlink()
+          self.release_status = f"unchanged (v{current}); release v{newest} {status}"
+          raise UpgradeError(f"Heroku release {status}.")
+        require(current == newest, "The new Heroku release is not active.")
+        self.release_status = f"released v{current}"
+        write_receipt(receipt_path, {**receipt, "after": current})
 
-      self.start("ChatGPT verification")
       self.verify(current)
-      self.complete()
 
   def report(self):
     print(
