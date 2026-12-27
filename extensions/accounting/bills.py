@@ -1167,6 +1167,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
   if result.token != body.token:
     fail("token", "预览内容已变，请重新预览", 409)
   recorded = []
+  batch = journal.PostingBatch(context)
   links = []
   saved = result.saved
   included = result.reviewed_ids
@@ -1230,21 +1231,13 @@ async def generate(graph: Graph, body: Generate) -> Data:
       if issues:
         fail("voucher", "账单生成的分录无效", issues=issues)
       remember_entries(doc)
+      if body.post:
+        batch.record(doc)
       recorded.append(doc)
-  blocks = await graph.add_many(
-    "transaction", [journal.voucher_header(doc) for doc in recorded]
-  )
-  new = []
-  entries = []
-  for block, doc in zip(blocks, recorded, strict=True):
-    identity = row_id(block)
-    links.extend([(identity, body.book, "book"), *journal.voucher_links(doc, identity)])
-    entries.append((identity, doc["lines"]))
-    new.append({"id": identity, "evidence": doc["evidence"]})
   if replaced:
     await graph.uow.relations.delete_many(replaced)
-  await graph.links(list(dict.fromkeys(links)))
-  await graph.append_postings(entries)
+  await journal.write_vouchers(graph, body.book, recorded, links=links)
+  new = [{"id": doc["id"], "evidence": doc["evidence"]} for doc in recorded]
   updated = []
   for identity, header in headers.items():
     block = result.existing.blocks[identity]
@@ -1252,12 +1245,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
     if updated_content != block.content:
       block.content = updated_content
       updated.append(block)
-  if updated:
-    await graph.uow.blocks.save_many(updated)
-  if body.post and new:
-    await journal.post_many(
-      graph, body.book, [item["id"] for item in new], None, bill_reviewed=True
-    )
+  await batch.save(graph, updated)
   if body.detail:
     return {"drafts": new, "linked": sorted(headers)} | (
       {"posted": len(new)} if body.post else {}

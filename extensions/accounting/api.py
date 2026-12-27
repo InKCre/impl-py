@@ -331,11 +331,7 @@ async def delete_transaction(book: ID, tx: ID, key: Key = None):
 
 @api.get("/books/{book}/transactions/{tx}/validation")
 async def validation(book: ID, tx: ID):
-  async def validate(graph):
-    doc, _, problems = await journal.validate_draft(graph, book, tx)
-    return {"valid": not problems, "issues": problems, "adjustment": doc.get("adjustment")}
-
-  return await read(validate, book=book)
+  return await read(lambda graph: journal.validate_draft(graph, book, tx), book=book)
 
 
 @api.post("/books/{book}/transactions/{tx}/post", response_model=VoucherRecord)

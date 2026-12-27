@@ -226,19 +226,6 @@ class Graph:
       lines.sort(key=lambda line: line["position"])
     return result
 
-  async def append_postings(self, documents: Sequence[tuple[int, list[Data]]]) -> None:
-    refs = [(tx, line) for tx, lines in documents for line in lines]
-    blocks = await self.add_many(
-      "posting", [row for _, lines in documents for row in posting_rows(lines)]
-    )
-    await self.links(
-      [
-        link
-        for block, (tx, line) in zip(blocks, refs, strict=True)
-        for link in posting_links(tx, row_id(block), line)
-      ]
-    )
-
 
 def posting_rows(lines: list[Data]) -> list[Data]:
   return [

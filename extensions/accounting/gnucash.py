@@ -16,7 +16,7 @@ from inkcre_core.business.info_base.files import (
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.schemas.info_base.block import BlockModel
 
-from .catalog import create_book, get_book, install_template, list_accounts
+from .catalog import create_book, get_book, install_template, list_accounts, load_book
 from .domain import (
   Amount,
   Book,
@@ -33,8 +33,8 @@ from .domain import (
 )
 from .gnucash_xml import MAX_UPLOAD, Parsed, parse
 from .graph import row_id, Data, Graph, batches, content, encoded, fingerprint, resolver
-from .journal import amount_issues, assign_number, new_period, save_period
-from .monthly import SUMMARY, Monthly, accepts_postings, period_documents
+from .journal import PostingBatch, amount_issues, write_vouchers
+from .monthly import accepts_postings, period_documents
 
 
 class ImportOptions(Input):
@@ -444,10 +444,7 @@ async def import_transactions(  # noqa: PLR0913
   parties: dict,
   source: int | None,
 ):
-  periods = await period_documents(graph, book)
-  cash = {account["id"] for account in await list_accounts(graph, book) if account["cash"]}
-  dirty_periods = set()
-  summaries: dict[str, Monthly] = {}
+  posting = PostingBatch(await load_book(graph, book))
   lot_owners = {}
   for account in parsed.accounts.values():
     for lot in account["lots"]:
@@ -464,50 +461,9 @@ async def import_transactions(  # noqa: PLR0913
     key=lambda doc: (doc["date"], doc["guid"]),
   )
   for batch in batches(pending):
-    values = []
+    vouchers = []
     for doc in batch:
-      period = period_for(doc["date"])
-      sequence = None
-      if doc["state"] == "posted":
-        if period not in periods:
-          periods[period] = new_period(period)
-        dirty_periods.add(period)
-        sequence = assign_number(periods[period], "导")
-        if period not in summaries and SUMMARY in periods[period]:
-          summaries[period] = Monthly(periods[period][SUMMARY])
       rate = rates.get(doc["guid"])
-      values.append(
-        {
-          **{
-            key: doc[key]
-            for key in (
-              "date",
-              "memo",
-              "kind",
-              "state",
-              "original_number",
-              "void_reason",
-              "slots",
-            )
-          },
-          "external_guid": doc["guid"],
-          "source_fingerprint": fingerprint(doc),
-          "series": "导",
-          "number": sequence,
-          "exchange_rate": exact(rate) if rate else None,
-          "adjustment": None,
-        }
-      )
-    blocks = await graph.add_many("transaction", values)
-    links = []
-    posting_docs = []
-    for block, doc in zip(blocks, batch, strict=True):
-      links.extend(
-        [(row_id(block), book, "book"), (row_id(block), units[doc["unit"]], "currency")]
-      )
-      if source is not None:
-        links.append((row_id(block), source, "evidence"))
-      rate = rates.get(doc["guid"], Fraction(1))
       lines = []
       for line in doc["lines"]:
         party = lot_owners.get(line["lot"])
@@ -516,20 +472,40 @@ async def import_transactions(  # noqa: PLR0913
             **{key: value for key, value in line.items() if key != "account_guid"},
             "account_id": accounts[line["account_guid"]],
             "dimensions": {"party": party} if party else {},
-            "base_value": exact(Fraction(line["value"]) * rate)
+            "base_value": exact(Fraction(line["value"]) * (rate or 1))
             if doc["state"] == "posted"
             else None,
           }
         )
-      if doc["state"] == "posted" and (month := period_for(doc["date"])) in summaries:
-        summaries[month].add(doc, lines, cash)
-      posting_docs.append((row_id(block), lines))
-    await graph.links(links)
-    await graph.append_postings(posting_docs)
-  for period in sorted(dirty_periods):
-    if period in summaries:
-      periods[period][SUMMARY] = summaries[period].dump()
-    await save_period(graph, book, periods[period])
+      voucher = {
+        **{
+          key: doc[key]
+          for key in (
+            "date",
+            "memo",
+            "kind",
+            "state",
+            "original_number",
+            "void_reason",
+            "slots",
+          )
+        },
+        "external_guid": doc["guid"],
+        "source_fingerprint": fingerprint(doc),
+        "series": "导",
+        "number": None,
+        "exchange_rate": exact(rate) if rate else None,
+        "adjustment": None,
+        "currency_id": units[doc["unit"]],
+        "reverses_id": None,
+        "evidence": [source] if source is not None else [],
+        "lines": lines,
+      }
+      if doc["state"] == "posted":
+        posting.record(voucher)
+      vouchers.append(voucher)
+    await write_vouchers(graph, book, vouchers)
+  await posting.save(graph, [])
 
 
 async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
