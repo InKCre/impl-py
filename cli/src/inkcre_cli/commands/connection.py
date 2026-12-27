@@ -4,7 +4,7 @@ import click
 import httpx
 
 from .. import connection as store
-from ..command import Group, Invocation, common, input_options, load_input
+from ..command import Group, Invocation, common, input_options
 from ..errors import CommandError
 
 
@@ -40,11 +40,11 @@ def get(inv: Invocation, name):
 @connection.command("set")
 @click.argument("name")
 @input_options
-def set_connection(inv: Invocation, name, schema, input_file, input_json):
+def set_connection(inv: Invocation, name: str) -> None:
     """创建或完整替换命名连接；输入 base_url 与 jwt_secret。"""
-    if schema:
+    if inv.schema:
         return inv.show(store.Connection.model_json_schema())
-    value = store.Connection.model_validate(load_input(input_file, input_json))
+    value = store.Connection.model_validate(inv.body())
     data = store.load(inv.local_file)
     data.connections[name] = value.model_dump(mode="json")
     if data.default is None:

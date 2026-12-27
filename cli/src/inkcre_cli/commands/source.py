@@ -1,16 +1,8 @@
-from pathlib import Path
 from typing import Literal
 
 import click
 
-from ..command import (
-    Group,
-    Invocation,
-    create_command,
-    input_options,
-    load_input,
-    segment,
-)
+from ..command import Group, Invocation, create_command, input_options, segment
 from ..errors import CommandError
 from ..schema import nested, request_schema
 
@@ -46,9 +38,9 @@ def source_type(inv: Invocation, source_id: int) -> dict:
 @source.command()
 @click.argument("source_id", type=int)
 @input_options
-def update(inv: Invocation, source_id, schema, input_file, input_json):
+def update(inv: Invocation, source_id: int) -> None:
     """只改提交的字段；提供 config 时完整替换该 config。"""
-    if schema:
+    if inv.schema:
         return inv.show(
             nested(
                 request_schema(inv.client, "/sources/{source_id}", "PATCH"),
@@ -56,7 +48,7 @@ def update(inv: Invocation, source_id, schema, input_file, input_json):
                 source_type(inv, source_id)["config_schema"],
             )
         )
-    inv.show(inv.send("PATCH", f"/sources/{source_id}", body=load_input(input_file, input_json)))
+    inv.show(inv.send("PATCH", f"/sources/{source_id}", body=inv.body()))
 
 
 delete = source.item_command(
@@ -69,15 +61,8 @@ def _collection(name: Literal["collect", "backfill"], help_text: str) -> click.C
     @click.argument("source_id", type=int)
     @click.option("--timeout-seconds", type=click.IntRange(min=1))
     @input_options
-    def submit(
-        inv: Invocation,
-        source_id: int,
-        timeout_seconds: int | None,
-        schema: bool,
-        input_file: Path | None,
-        input_json: str | None,
-    ) -> None:
-        if schema:
+    def submit(inv: Invocation, source_id: int, timeout_seconds: int | None) -> None:
+        if inv.schema:
             contract = source_type(inv, source_id)[f"{name}_config_schema"]
             if name == "backfill" and contract is None:
                 raise CommandError("此 Source type 不支持 backfill")
@@ -87,7 +72,7 @@ def _collection(name: Literal["collect", "backfill"], help_text: str) -> click.C
                 "POST",
                 f"/sources/{source_id}/{name}",
                 params={"timeout_seconds": timeout_seconds},
-                body=load_input(input_file, input_json),
+                body=inv.body(),
             )
         )
 

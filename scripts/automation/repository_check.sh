@@ -50,7 +50,7 @@ case "${1:-}" in
     pdm run "$3"
     ;;
   cli-tools)
-    check_tools cli ruff pyrefly
+    check_tools cli ruff pyrefly click httpx jsonpointer jwt pydantic
     ;;
   dev|dev-database)
     command="$1"

@@ -111,6 +111,9 @@ class Invocation:
         self.connection_name: str | None = None
         self.connections_file: Path | None = None
         self.output = Output()
+        self.schema = False
+        self.input_file: Path | None = None
+        self.input_json: str | None = None
         self._client: CoreRESTClient | None = None
 
     @property
@@ -146,18 +149,45 @@ class Invocation:
             return self.client.request(method, path, params=params, body=body, timeout=timeout)
         except CommandError as error:
             if error.status == 422 and isinstance(error.detail, list):
-                detail = []
-                for item in error.detail:
-                    loc = list(item.get("loc", ()))
-                    if loc[:1] == ["body"]:
-                        loc = loc[1:]
-                        if loc[: len(strip)] == list(strip):
-                            loc = loc[len(strip) :]
-                        if loc and selectors and loc[0] in selectors:
-                            loc[0] = selectors[loc[0]]
-                    detail.append({**item, "loc": loc})
-                raise CommandError(detail, status=error.status) from error
+                for issue in error.detail:
+                    match issue:
+                        case {"loc": ["body", *loc]}:
+                            if loc[: len(strip)] == list(strip):
+                                loc = loc[len(strip) :]
+                            if selectors and loc and isinstance(loc[0], str):
+                                loc[0] = selectors.get(loc[0], loc[0])
+                            issue["loc"] = loc
             raise
+
+    def body(self) -> dict[str, object]:
+        """Read only on execution; --schema must leave files and stdin untouched."""
+        text: str | bytes | None = self.input_json
+        if path := self.input_file:
+            if text is not None:
+                raise click.UsageError("--input 与 --input-json 不能同时使用")
+            text = sys.stdin.read() if str(path) == "-" else path.read_bytes()
+        return {} if text is None else TypeAdapter(dict[str, object]).validate_json(text)
+
+    def submit(
+        self,
+        method: Literal["POST", "PATCH"],
+        route: str,
+        *,
+        ids: dict[str, int] | None = None,
+        owner: Callable[[], tuple[str, dict]] | None = None,
+        **fixed: tuple[str, object],
+    ) -> None:
+        """One REST input. CLI selectors own their fields in both schema and request."""
+        if self.schema:
+            field = owner() if owner else None
+            schema = request_schema(self.client, route, method, omit=tuple(fixed))
+            return self.show(nested(schema, *field) if field else schema)
+        body = self.body()
+        selectors = {}
+        for key, (label, value) in fixed.items():
+            selectors[key] = label
+            body[key] = value
+        self.show(self.send(method, route.format(**(ids or {})), body=body, selectors=selectors))
 
     def page(
         self, path: str, limit: int | None, cursor: str | None, identity: str | int | None = None
@@ -184,19 +214,23 @@ def _option(ctx: click.Context, parameter: click.Parameter, value: Any) -> Any:
     return value
 
 
+_invocation_option = partial(click.option, callback=_option, expose_value=False)
+
+
 def common[**P, R](
     callback: Callable[Concatenate[Invocation, P], R],
 ) -> Callable[P, R]:
     function = click.pass_obj(callback)
-    option = partial(click.option, callback=_option, expose_value=False)
-    function = option("--connection", "connection_name", help="本次使用的本机连接名")(function)
-    function = option(
+    function = _invocation_option("--connection", "connection_name", help="本次使用的本机连接名")(
+        function
+    )
+    function = _invocation_option(
         "--connections-file", type=click.Path(path_type=Path), help="替换连接配置文件"
     )(function)
-    function = option(
+    function = _invocation_option(
         "--output-dir", type=click.Path(path_type=Path), help="保存完整结果，返回入口文件"
     )(function)
-    return option(
+    return _invocation_option(
         "--json", "json_mode", is_flag=True, default=None, is_eager=True, help="完整紧凑 JSON"
     )(function)
 
@@ -204,12 +238,11 @@ def common[**P, R](
 def input_options[**P, R](
     callback: Callable[Concatenate[Invocation, P], R],
 ) -> Callable[P, R]:
-    function = common(callback)
-    function = click.option("--schema", is_flag=True, help="只查询输入 JSON Schema，不执行操作")(
-        function
-    )
-    function = click.option("--input-json", help="直接提供 JSON 对象")(function)
-    return click.option(
+    function = _invocation_option(
+        "--schema", is_flag=True, help="只查询输入 JSON Schema，不执行操作"
+    )(common(callback))
+    function = _invocation_option("--input-json", help="直接提供 JSON 对象")(function)
+    return _invocation_option(
         "--input", "input_file", type=click.Path(path_type=Path), help="JSON 文件，- 表示 stdin"
     )(function)
 
@@ -224,20 +257,6 @@ def paging[**P, R](
     )(function)
 
 
-def load_input(input_file: Path | None, input_json: str | None) -> dict[str, Any]:
-    if input_file is not None and input_json is not None:
-        raise click.UsageError("--input 与 --input-json 不能同时使用")
-    if input_file is not None:
-        text = (
-            sys.stdin.read() if str(input_file) == "-" else input_file.read_text(encoding="utf-8")
-        )
-    elif input_json is not None:
-        text = input_json
-    else:
-        return {}
-    return TypeAdapter(dict[str, Any]).validate_json(text)
-
-
 def create_command(kind: Literal["job", "source", "sink"], help_text: str) -> Command:
     path = f"/{kind}s"
     field = "parameters" if kind == "job" else "config"
@@ -245,15 +264,11 @@ def create_command(kind: Literal["job", "source", "sink"], help_text: str) -> Co
     @click.command("create", cls=Command, help=help_text)
     @click.option("--type", "type_id", required=True)
     @input_options
-    def create(
-        inv: Invocation, type_id: str, schema: bool, input_file: Path | None, input_json: str | None
-    ) -> None:
-        if schema:
+    def create(inv: Invocation, type_id: str) -> None:
+        def contract() -> tuple[str, dict]:
             owner = inv.send("GET", f"/{kind}-types/{segment(type_id)}")
-            body_schema = request_schema(inv.client, path, "POST", omit=("type",))
-            inv.show(nested(body_schema, field, owner[f"{field}_schema"]))
-            return
-        body = {**load_input(input_file, input_json), "type": type_id}
-        inv.show(inv.send("POST", path, body=body, selectors={"type": "--type"}))
+            return field, owner[f"{field}_schema"]
+
+        inv.submit("POST", path, owner=contract, type=("--type", type_id))
 
     return create

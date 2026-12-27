@@ -1,89 +1,92 @@
 import json
 import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from itertools import chain, count, islice
 from pathlib import Path
-from typing import Any
 
 import click
 
 from .errors import CommandError
 
 
-def compact(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+def compact(value: object, *, default: Callable[[bytes], object] | None = None) -> str:
+    return json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=default
+    )
 
 
-def has_bytes(value: Any) -> bool:
-    if isinstance(value, bytes):
-        return True
-    if isinstance(value, dict):
-        return any(has_bytes(item) for item in value.values())
-    if isinstance(value, list):
-        return any(has_bytes(item) for item in value)
-    return False
+def _preview(value: object) -> tuple[str, bool]:
+    """Stop at the first character past the terminal limit, before writing any blobs."""
+    if isinstance(value, str):
+        return value, False
+    binary = False
+
+    def placeholder(data: bytes) -> str:
+        nonlocal binary
+        binary = True
+        return f"<{len(data)} bytes; 完整内容见导出文件>"
+
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, default=placeholder)
+    text = chain.from_iterable(encoder.iterencode(value))
+    preview = "".join(islice(text, 8001))
+    return preview, binary
 
 
-def preview_binary(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return f"<{len(value)} bytes; 完整内容见导出文件>"
-    raise TypeError(f"Cannot present {type(value).__name__}")
-
-
+@dataclass
 class Output:
-    def __init__(self, json_mode: bool = False, directory: Path | None = None):
-        self.json_mode = json_mode
-        self.directory = directory
+    json_mode: bool = False
+    directory: Path | None = None
 
-    def _save(self, value: Any, *, entry: bool) -> Any:
-        if self.directory:
-            self.directory.mkdir(parents=True, exist_ok=True)
-        directory = Path(tempfile.mkdtemp(prefix="inkcre-", dir=self.directory)).resolve()
-        number = 0
+    def emit(self, value: object, *, no_content: bool = False) -> None:
+        preview = ""
+        entry = self.directory is not None
+        if not entry and not self.json_mode:
+            preview, binary = _preview(value)
+            entry = len(preview) > 8000
+            if not entry and not binary:
+                if not no_content:
+                    click.echo(preview)
+                return
+        folder: Path | None = None
+        numbers = count(1)
 
-        def convert(item: Any) -> Any:
-            nonlocal number
-            if isinstance(item, bytes):
-                number += 1
-                path = directory / f"{number:03}.bin"
-                path.write_bytes(item)
-                return {"file": path.name if entry else str(path)}
-            if isinstance(item, dict):
-                return {key: convert(child) for key, child in item.items()}
-            if isinstance(item, list):
-                return [convert(child) for child in item]
-            return item
+        def target(name: str) -> Path:
+            nonlocal folder
+            if folder is None:
+                if self.directory:
+                    self.directory.mkdir(parents=True, exist_ok=True)
+                folder = Path(tempfile.mkdtemp(prefix="inkcre-", dir=self.directory)).resolve()
+            return folder / name
+
+        def attachment(data: bytes) -> dict[str, str]:
+            path = target(f"{next(numbers):03}.bin")
+            path.write_bytes(data)
+            return {"file": path.name if entry else str(path)}
 
         try:
-            if not entry:
-                return convert(value)
-            if isinstance(value, bytes):
-                path = directory / "result.bin"
-                path.write_bytes(value)
-            elif isinstance(value, str):
-                path = directory / "result.txt"
-                path.write_text(value, encoding="utf-8")
-            else:
-                path = directory / "result.json"
-                path.write_text(compact(convert(value)), encoding="utf-8")
-            return {"file": str(path)}
-        except OSError as error:
-            raise CommandError({"message": str(error), "directory": str(directory)}) from error
-
-    def emit(self, value: Any, *, no_content: bool = False) -> None:
-        if self.directory:
-            value = self._save(value, entry=True)
-        elif not self.json_mode:
-            preview = value if isinstance(value, str) else None
-            if preview is None:
-                preview = json.dumps(value, ensure_ascii=False, indent=2, default=preview_binary)
-            if preview is not None and len(preview) > 8000:
-                receipt = self._save(value, entry=True)
-                click.echo(preview[:2000] + "\n…\n完整结果: " + receipt["file"])
-                return
-        if has_bytes(value):
-            value = self._save(value, entry=False)
-        if self.json_mode:
-            click.echo(compact(value))
-        elif not no_content:
-            click.echo(
-                value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+            if entry:
+                if isinstance(value, bytes):
+                    path = target("result.bin")
+                    path.write_bytes(value)
+                elif isinstance(value, str):
+                    path = target("result.txt")
+                    path.write_text(value, encoding="utf-8")
+                else:
+                    path = target("result.json")
+                    path.write_text(compact(value, default=attachment), encoding="utf-8")
+                if preview:
+                    click.echo(preview[:2000] + "\n…\n完整结果: " + str(path))
+                    return
+                value = {"file": str(path)}
+            rendered = (
+                compact(value, default=attachment)
+                if self.json_mode
+                else json.dumps(value, ensure_ascii=False, indent=2, default=attachment)
             )
+        except OSError as error:
+            if folder is None:
+                raise
+            raise CommandError({"message": str(error), "directory": str(folder)}) from error
+        if self.json_mode or not no_content:
+            click.echo(rendered)

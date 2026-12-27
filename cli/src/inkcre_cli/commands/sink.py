@@ -1,6 +1,6 @@
 import click
 
-from ..command import Group, Invocation, common, create_command, input_options, load_input, segment
+from ..command import Command, Group, Invocation, common, create_command, input_options, segment
 from ..schema import request_schema
 
 
@@ -46,9 +46,9 @@ def get_config(inv: Invocation, sink_id):
 @config.command("replace")
 @click.argument("sink_id", type=int)
 @input_options
-def replace_config(inv: Invocation, sink_id, schema, input_file, input_json):
+def replace_config(inv: Invocation, sink_id: int) -> None:
     """按 Sink type 合同完整替换 config。"""
-    if schema:
+    if inv.schema:
         record = inv.send("GET", f"/sinks/{sink_id}")
         owner = inv.send("GET", "/sink-types/" + segment(record["type"]))
         return inv.show(owner["config_schema"])
@@ -56,7 +56,7 @@ def replace_config(inv: Invocation, sink_id, schema, input_file, input_json):
         inv.send(
             "PUT",
             f"/sinks/{sink_id}/config",
-            body=load_input(input_file, input_json),
+            body=inv.body(),
         )
     )
 
@@ -83,7 +83,7 @@ def disable(inv: Invocation, sink_id):
 delete = sink.item_command("DELETE", "/sinks", "sink_id", "删除已禁用的 Sink 实例。")
 
 
-@click.command()
+@click.command(cls=Command)
 @click.argument("question", required=False)
 @click.option("--sink", "sink_id", required=True, type=int)
 @click.option("--timeout-seconds", type=click.IntRange(min=1))

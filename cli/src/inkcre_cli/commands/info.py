@@ -8,12 +8,10 @@ from ..command import (
     common,
     entity,
     input_options,
-    load_input,
     paging,
     segment,
 )
 from ..errors import CommandError
-from ..schema import request_schema
 
 
 @click.command("get", cls=Command)
@@ -38,12 +36,10 @@ def get(inv: Invocation, references, content):
 @click.command("update", cls=Command)
 @click.argument("reference")
 @input_options
-def update(inv: Invocation, reference, schema, input_file, input_json):
+def update(inv: Invocation, reference: str) -> None:
     """原地修改一个 info-base 实体；省略字段保持不变。"""
     ref = entity(reference)
-    if schema:
-        return inv.show(request_schema(inv.client, f"/{ref.type}s/{{{ref.type}_id}}", "PATCH"))
-    inv.show(inv.send("PATCH", f"/{ref.type}s/{ref.id}", body=load_input(input_file, input_json)))
+    inv.submit("PATCH", f"/{ref.type}s/{{{ref.type}_id}}", ids={f"{ref.type}_id": ref.id})
 
 
 @click.command("delete", cls=Command)
@@ -135,55 +131,26 @@ def neighborhood(inv: Invocation, reference, direction, contents, limit, cursor)
 @click.option("--from", "from_id", required=True, type=int)
 @click.option("--to", "to_id", required=True, type=int)
 @input_options
-def path(inv: Invocation, from_id, to_id, schema, input_file, input_json):
+def path(inv: Invocation, from_id: int, to_id: int) -> None:
     """在边界内查找路径；JSON 可填写 direction、contents 和探索预算。"""
-    if schema:
-        return inv.show(
-            request_schema(inv.client, "/graph/path", "POST", omit=("from_block_id", "to_block_id"))
-        )
-    inv.show(
-        inv.send(
-            "POST",
-            "/graph/path",
-            body={
-                **load_input(input_file, input_json),
-                "from_block_id": from_id,
-                "to_block_id": to_id,
-            },
-            selectors={"from_block_id": "--from", "to_block_id": "--to"},
-        )
+    inv.submit(
+        "POST", "/graph/path", from_block_id=("--from", from_id), to_block_id=("--to", to_id)
     )
 
 
 @graph.command()
 @click.argument("seeds", nargs=-1, type=int)
 @input_options
-def components(inv: Invocation, seeds, schema, input_file, input_json):
+def components(inv: Invocation, seeds: tuple[int, ...]) -> None:
     """按 JSON 中明确的关系 contents 查询种子 Block 的连通分量。"""
-    if schema:
-        return inv.show(
-            request_schema(inv.client, "/graph/components", "POST", omit=("seed_block_ids",))
-        )
-    inv.show(
-        inv.send(
-            "POST",
-            "/graph/components",
-            body={
-                **load_input(input_file, input_json),
-                "seed_block_ids": seeds,
-            },
-            selectors={"seed_block_ids": "seeds"},
-        )
-    )
+    inv.submit("POST", "/graph/components", seed_block_ids=("seeds", seeds))
 
 
 @graph.command()
 @input_options
-def submit(inv: Invocation, schema, input_file, input_json):
+def submit(inv: Invocation) -> None:
     """追加 GraphForm；负数 ID 表达本次新实体之间的引用。"""
-    if schema:
-        return inv.show(request_schema(inv.client, "/graph", "POST"))
-    inv.show(inv.send("POST", "/graph", body=load_input(input_file, input_json)))
+    inv.submit("POST", "/graph")
 
 
 @click.group(cls=Group)
@@ -213,15 +180,13 @@ def methods(inv: Invocation, target, limit, cursor):
 @click.argument("reference")
 @click.option("--method", required=True, help="准确的方法名，例如 get_solved_content")
 @input_options
-def invoke(inv: Invocation, reference, method, schema, input_file, input_json):
+def invoke(inv: Invocation, reference: str, method: str) -> None:
     """在指定 Block 的 Resolver 上调用一个方法；读取可能触发 materialization。"""
     route = f"/blocks/{entity(reference, block_only=True).id}/resolver/methods"
-    if schema:
+    if inv.schema:
         contract = inv.send("GET", route)
         selected = next((item for item in contract["methods"] if item["name"] == method), None)
         if selected is None:
             raise CommandError(f"未发现 Resolver method {method!r}")
         return inv.show(selected["input_schema"])
-    inv.show(
-        inv.send("POST", route + "/" + segment(method), body=load_input(input_file, input_json))
-    )
+    inv.show(inv.send("POST", route + "/" + segment(method), body=inv.body()))

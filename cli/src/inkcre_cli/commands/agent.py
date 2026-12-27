@@ -1,7 +1,6 @@
 import click
 
-from ..command import Group, Invocation, input_options, load_input
-from ..schema import request_schema
+from ..command import Group, Invocation, input_options
 
 
 @click.group(cls=Group)
@@ -16,21 +15,17 @@ get = agent.item_command("GET", "/agents", "agent_id", "读取一个 Agent defin
 
 @agent.command()
 @input_options
-def create(inv: Invocation, schema, input_file, input_json):
+def create(inv: Invocation) -> None:
     """创建 Agent definition；模型用 ai models、工具用 agent tools 发现。"""
-    if schema:
-        return inv.show(request_schema(inv.client, "/agents", "POST"))
-    inv.show(inv.send("POST", "/agents", body=load_input(input_file, input_json)))
+    inv.submit("POST", "/agents")
 
 
 @agent.command()
 @click.argument("agent_id", type=int)
 @input_options
-def update(inv: Invocation, agent_id, schema, input_file, input_json):
+def update(inv: Invocation, agent_id: int) -> None:
     """修改提交的 Agent definition 字段。"""
-    if schema:
-        return inv.show(request_schema(inv.client, "/agents/{agent_id}", "PATCH"))
-    inv.show(inv.send("PATCH", f"/agents/{agent_id}", body=load_input(input_file, input_json)))
+    inv.submit("PATCH", "/agents/{agent_id}", ids={"agent_id": agent_id})
 
 
 delete = agent.item_command("DELETE", "/agents", "agent_id", "删除 Agent definition。")

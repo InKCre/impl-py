@@ -5,7 +5,7 @@
 groups = ["default", "dev"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:765fbd29e6790b429825d10d23dc72abc680c6b9f89b554aab9c4cacbe9c79b7"
+content_hash = "sha256:47eef13160aa2b60654d1999a5855cfa75a0e2e858487a683c01831e58dcd268"
 
 [[metadata.targets]]
 requires_python = ">=3.12"
@@ -111,6 +111,17 @@ groups = ["default"]
 files = [
     {file = "idna-3.19-py3-none-any.whl", hash = "sha256:815e7be7a7806d54abb586dc943addc79e8b2ee16915059658cbeff4b1b43bf4"},
     {file = "idna-3.19.tar.gz", hash = "sha256:5e0811a4383b21dc5838069f801c4fb62113b7447663d2530d2bd6e77b49bf15"},
+]
+
+[[package]]
+name = "jsonpointer"
+version = "3.13"
+requires_python = ">=3.10"
+summary = "Identify specific nodes in a JSON document (RFC 6901) "
+groups = ["default"]
+files = [
+    {file = "jsonpointer-3.13-py3-none-any.whl", hash = "sha256:692647a7b826f64d834c113338178b1f30517ca186f1bc784dbdb69c81d0ad52"},
+    {file = "jsonpointer-3.13.tar.gz", hash = "sha256:55582f38c602adab3fb6866643d5aa60c5744c716f1aec98f943f3d5bccebf20"},
 ]
 
 [[package]]

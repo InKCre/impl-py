@@ -1,6 +1,6 @@
 import click
 
-from ..command import Group, Invocation, input_options, load_input, segment
+from ..command import Group, Invocation, input_options, segment
 from ..schema import partial
 
 
@@ -27,9 +27,9 @@ schemas = config.list_command(
 @click.argument("key")
 @click.option("--schema-id", required=True)
 @input_options
-def replace(inv: Invocation, key, schema_id, schema, input_file, input_json):
+def replace(inv: Invocation, key: str, schema_id: str) -> None:
     """创建或完整替换；JSON 是 value 本身，不再包装 value。"""
-    if schema:
+    if inv.schema:
         return inv.show(inv.send("GET", "/config-schemas/" + segment(schema_id))["input_schema"])
     inv.show(
         inv.send(
@@ -37,7 +37,7 @@ def replace(inv: Invocation, key, schema_id, schema, input_file, input_json):
             "/configs/" + segment(key),
             body={
                 "schema": schema_id,
-                "value": load_input(input_file, input_json),
+                "value": inv.body(),
             },
             strip=("value",),
             selectors={"schema": "--schema-id"},
@@ -48,16 +48,16 @@ def replace(inv: Invocation, key, schema_id, schema, input_file, input_json):
 @config.command()
 @click.argument("key")
 @input_options
-def update(inv: Invocation, key, schema, input_file, input_json):
+def update(inv: Invocation, key: str) -> None:
     """更新 value 的提交字段；嵌套值按 owner 合同处理。"""
-    if schema:
+    if inv.schema:
         existing = inv.send("GET", "/configs/" + segment(key))
         return inv.show(
             partial(
                 inv.send("GET", "/config-schemas/" + segment(existing["schema"]))["input_schema"]
             )
         )
-    inv.show(inv.send("PATCH", "/configs/" + segment(key), body=load_input(input_file, input_json)))
+    inv.show(inv.send("PATCH", "/configs/" + segment(key), body=inv.body()))
 
 
 delete = config.item_command("DELETE", "/configs", "key", "删除保存的配置值。", key_type=str)

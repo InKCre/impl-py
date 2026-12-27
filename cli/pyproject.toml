@@ -11,6 +11,7 @@ dependencies = [
   "httpx>=0.28.1,<0.29",
   "certifi>=2026.10.19",
   "PyJWT>=2.10,<3",
+  "jsonpointer>=3.13,<4",
 ]
 
 [project.scripts]
