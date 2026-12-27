@@ -44,7 +44,13 @@ class ExtensionParticipation(pydantic.BaseModel, frozen=True):
 
   @property
   def identity(self) -> tuple[str | None, str, str | None]:
-    return self.distribution, self.version, self.source_repository
+    return self.distribution, *self.artifact
+
+  def check_replacement(self, current: ExtensionParticipation | None) -> None:
+    if current and current.enabled and current.identity != self.identity:
+      raise ExtensionStateConflictError(
+        f"Cannot change {self.name} selection while it is enabled on this Peer"
+      )
 
 
 class PeerExtension(typing.NamedTuple):
@@ -82,12 +88,7 @@ class ExtensionStateService:
 
   @staticmethod
   def _extension(model: ExtensionModel) -> InstalledExtension:
-    return InstalledExtension(
-      name=model.name,
-      nickname=model.nickname,
-      config=dict(model.config),
-      state=dict(model.state),
-    )
+    return InstalledExtension.model_validate(model, from_attributes=True)
 
   @staticmethod
   def _participation(
@@ -96,7 +97,7 @@ class ExtensionStateService:
     return ExtensionParticipation(name=name, peer_id=peer_id, **installation)
 
   async def list(self) -> tuple[InstalledExtension, ...]:
-    async with extension_uow() as repository:
+    async with extension_read() as repository:
       return tuple(self._extension(row) for row in await repository.list())
 
   async def peer_extensions(
@@ -107,7 +108,7 @@ class ExtensionStateService:
     limit: int | None = None,
     cursor: str | None = None,
   ) -> tuple[typing.Sequence[PeerExtension], str | None]:
-    async with extension_uow() as repository:
+    async with extension_read() as repository:
       rows, next_cursor = await repository.peer_extensions(
         peer_id, name=name, limit=limit, cursor=cursor
       )
@@ -123,7 +124,7 @@ class ExtensionStateService:
     ], next_cursor
 
   async def get(self, name: str) -> InstalledExtension | None:
-    async with extension_uow() as repository:
+    async with extension_read() as repository:
       row = await repository.get(name)
       return self._extension(row) if row is not None else None
 
@@ -192,10 +193,11 @@ class ExtensionStateService:
       return self._extension(row)
 
   async def read_state(self, name: str) -> dict[str, typing.Any]:
-    state = await self.get(name)
+    async with extension_read() as repository:
+      state = await repository.get_state(name)
     if state is None:
       raise ExtensionNotInstalledError(f"{name} is not installed")
-    return dict(state.state)
+    return state
 
   async def mutate_state(
     self, name: str, transform: StateMutation
@@ -222,7 +224,7 @@ class ExtensionStateService:
   async def list_participations(
     self, peer_id: uuid.UUID
   ) -> tuple[ExtensionParticipation, ...]:
-    async with extension_uow() as repository:
+    async with extension_read() as repository:
       rows = await repository.list_participations(peer_id)
       return tuple(
         self._participation(name, peer_id, installation) for name, installation in rows
@@ -250,10 +252,7 @@ class ExtensionStateService:
         previous = self._participation(name, peer_id, current)
         if previous.identity == pin.identity:
           return previous
-        if previous.enabled:
-          raise ExtensionStateConflictError(
-            f"Cannot change {name} selection while it is enabled on this Peer"
-          )
+        pin.check_replacement(previous)
       installation = await repository.patch_participation(
         name,
         peer_id,

@@ -50,6 +50,13 @@ class ExtensionRepository(Repository):
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
     return await self._one_or_none(statement, lock=lock)
 
+  async def get_state(self, name: str) -> dict[str, typing.Any] | None:
+    return await self._session.scalar(
+      sqlalchemy.select(sqlmodel.col(ExtensionModel.state)).where(
+        sqlmodel.col(ExtensionModel.name) == name
+      )
+    )
+
   async def install_identity(
     self, name: str, nickname: str, peer_id: uuid.UUID
   ) -> ExtensionInstallation | None:

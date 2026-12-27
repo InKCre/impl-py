@@ -518,15 +518,6 @@ class ExtensionHost:
       current = await self.store.get_participation(peer_id, name)
       if isinstance(source_repository, EllipsisType):
         source_repository = current.source_repository if current is not None else None
-      if (
-        current
-        and current.enabled
-        and current.identity != (distribution, version, source_repository)
-      ):
-        raise ExtensionStateConflictError(
-          f"Cannot change {name} selection while it is enabled on this Peer"
-        )
-      restart_required = self._loaded.get(name) not in (None, (version, source_repository))
       pin = ExtensionParticipation(
         name=name,
         peer_id=peer_id,
@@ -535,6 +526,8 @@ class ExtensionHost:
         enabled=False,
         source_repository=source_repository,
       )
+      pin.check_replacement(current)
+      restart_required = self._loaded.get(name) not in (None, pin.artifact)
       applied = False
       try:
         with tempfile.TemporaryDirectory(prefix="inkcre-extension-wheel-") as directory:
@@ -593,7 +586,7 @@ class ExtensionHost:
     cls,
     before: dict[str, str],
     *allowed_projects: str,
-  ) -> None:
+  ) -> dict[str, str]:
     after = cls._environment_package_versions()
     allowed = {canonicalize_name(project) for project in allowed_projects}
     changed = sorted(
@@ -606,6 +599,7 @@ class ExtensionHost:
         "Applying an Extension changed existing Peer environment distributions: "
         + ", ".join(changed)
       )
+    return after
 
   @staticmethod
   def _validate_installed_association(
@@ -877,15 +871,17 @@ class ExtensionHost:
   ) -> tuple[set[str], bool]:
     applied: set[str] = set()
     write_failed = False
-    failed_batch_plans = 0
-    # Bound the extra resolutions when many wheels are broken.
-    batch_plan_budget = max(1, len(staged) // 2)
+    # Split rejected plans in order, then try each wheel once the budget runs out.
+    budget = max(1, len(staged) // 2)
     constraints = directory / "startup-constraints.txt"
-
-    def attempt(batch: tuple[tuple[ExtensionParticipation, Staged], ...]) -> None:
-      nonlocal failed_batch_plans, write_failed
-      projects = tuple(canonicalize_name(item.association.project) for _, item in batch)
-      before = self._environment_package_versions()
+    before = self._environment_package_versions()
+    pending = [staged]
+    while pending:
+      batch = pending.pop()
+      if len(batch) > 1 and not budget:
+        pending.extend((item,) for item in reversed(batch))
+        continue
+      projects = {canonicalize_name(item.association.project) for _, item in batch}
       protected = {
         name: version for name, version in before.items() if name not in projects
       }
@@ -893,48 +889,36 @@ class ExtensionHost:
         "".join(f"{name}==={version}\n" for name, version in sorted(protected.items())),
         encoding="utf-8",
       )
+      failure = None
       try:
         apply_startup_wheels(
           tuple(item.wheel for _, item in batch), constraints, set(protected)
         )
       except (StartupWheelPlanError, StartupWheelInstallError) as error:
-        install_failed = isinstance(error, StartupWheelInstallError)
-        if install_failed:
-          write_failed = True
-          importlib.invalidate_caches()
-          self._assert_environment_packages_preserved(before, *projects)
-        if len(batch) == 1:
-          selection, _ = batch[0]
-          self.startup_install_failures[selection.name] = (selection.version, str(error))
-          LOGGER.warning(
-            "Could not install enabled Extension %s@%s: %s",
-            selection.name,
-            selection.version,
-            error,
-          )
-          on_progress()
-        elif install_failed:
-          for item in batch:
-            attempt((item,))
-        else:
-          failed_batch_plans += 1
-          split = len(batch) // 2
-          resolve(batch[:split])
-          resolve(batch[split:])
-      else:
+        failure = error
+      if not isinstance(failure, StartupWheelPlanError):
+        # Even a failed install may have written files. Protect the resulting
+        # environment on the next attempt without rescanning it twice.
         importlib.invalidate_caches()
-        self._assert_environment_packages_preserved(before, *projects)
-        applied.update(selection.name for selection, _ in batch)
-        on_progress()
-
-    def resolve(batch: tuple[tuple[ExtensionParticipation, Staged], ...]) -> None:
-      if failed_batch_plans >= batch_plan_budget:
-        for item in batch:
-          attempt((item,))
+        before = self._assert_environment_packages_preserved(before, *projects)
+        write_failed |= failure is not None
+      if failure is None:
+        applied.update(pin.name for pin, _ in batch)
+      elif len(batch) == 1:
+        pin, _ = batch[0]
+        self.startup_install_failures[pin.name] = (pin.version, str(failure))
+        LOGGER.warning(
+          "Could not install enabled Extension %s@%s: %s", pin.name, pin.version, failure
+        )
+      elif isinstance(failure, StartupWheelInstallError):
+        pending.extend((item,) for item in reversed(batch))
+        continue
       else:
-        attempt(batch)
-
-    resolve(staged)
+        budget -= 1
+        split = len(batch) // 2
+        pending.extend((batch[split:], batch[:split]))
+        continue
+      on_progress()
     return applied, write_failed
 
   async def _require_startup_selections(
