@@ -30,6 +30,7 @@ from scripts.dev_database_provider import (
   open_database_access,
   resolve_database_provider,
   ComposeProject,
+  write_runtime_file,
 )
 
 
@@ -112,14 +113,19 @@ def _provider_from_state(state: Mapping[str, Any]) -> DatabaseProvider:
   )
 
 
-def _write_runtime_files(
-  state: dict[str, Any],
-  credentials: dict[str, str | int],
-) -> None:
-  directory = _runtime_directory(str(state["identity"]))
-  directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _provenance(state: Mapping[str, Any]) -> dict[str, str]:
+  return {
+    "instance": state["identity"],
+    "owner_repository": OWNER_REPOSITORY,
+    "compose_project": state["project"],
+    "docker_daemon_id": state["docker"]["daemon_id"],
+    "source_revision": state["source_revision"],
+    "source_fingerprint": state["source_fingerprint"],
+  }
 
-  profile = {
+
+def _profile(state: Mapping[str, Any]) -> dict[str, Any]:
+  return {
     "format": PROFILE_FORMAT,
     "environment": "development",
     "database_contract": {
@@ -127,14 +133,7 @@ def _write_runtime_files(
       "migration_head": state["migration_head"],
       "protocol_schema": "inkcre",
     },
-    "runtime": {
-      "instance": state["identity"],
-      "owner_repository": OWNER_REPOSITORY,
-      "compose_project": state["project"],
-      "docker_daemon_id": state.get("docker", {}).get("daemon_id"),
-      "source_revision": state["source_revision"],
-      "source_fingerprint": state["source_fingerprint"],
-    },
+    "runtime": _provenance(state),
     "core": {
       "peer_id": DEVELOPMENT_PEER_ID,
       "url": state["urls"]["core"],
@@ -152,6 +151,11 @@ def _write_runtime_files(
       "required_claims": ["role", "iss", "aud", "iat", "exp"],
     },
   }
+
+
+def _configure_compose(
+  state: Mapping[str, Any], credentials: Mapping[str, Any]
+) -> ComposeProject:
   published_ports = (
     state["local_ports"]
     if state["provider"]["kind"] == "local"
@@ -169,12 +173,9 @@ def _write_runtime_files(
     **{name: str(value) for name, value in credentials.items() if name != "format"},
   }
 
-  (directory / "runtime.json").write_text(_stable_json(state))
-  (directory / "profile.json").write_text(_stable_json(profile))
-  credential_path = directory / "credential.json"
-  credential_path.write_text(_stable_json(credentials))
-  credential_path.chmod(0o600)
-  _project(state).configure(environment)
+  project = _project(state)
+  project.configure(environment)
+  return project
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -186,9 +187,14 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def _read_state(instance: str) -> dict[str, Any]:
   state = _read_json(_runtime_directory(instance) / "runtime.json")
-  if state.get("format") != STATE_FORMAT or state.get("identity") != instance:
+  if (
+    state.get("format") != STATE_FORMAT
+    or state.get("identity") != instance
+    or state.get("project") != _project_name(instance)
+    or state.get("profile") != "development"
+  ):
     raise ValueError(
-      f"database runtime {instance} uses obsolete or mismatched state; stop it first"
+      f"Check the runtime identity and Compose project in {_runtime_directory(instance)}"
     )
   if state.get("owner_repository") != OWNER_REPOSITORY:
     raise ValueError(f"database runtime {instance} belongs to another repository")
@@ -374,17 +380,7 @@ def _readiness(state: Mapping[str, Any]) -> dict[str, Any]:
   )
   if not isinstance(result, dict):
     raise RuntimeError("database readiness returned an invalid payload")
-  return {
-    **result,
-    "runtime": {
-      "instance": state["identity"],
-      "owner_repository": OWNER_REPOSITORY,
-      "compose_project": state["project"],
-      "docker_daemon_id": state["docker"]["daemon_id"],
-      "source_revision": state["source_revision"],
-      "source_fingerprint": state["source_fingerprint"],
-    },
-  }
+  return {**result, "runtime": _provenance(state)}
 
 
 def _describe_instance(instance: str) -> dict[str, Any]:
@@ -430,11 +426,14 @@ def ensure(instance: str) -> dict[str, Any]:
   else:
     diagnostics = _diagnose_provider(configured_provider, sources)
     state, credentials = _new_state(instance, configured_provider, diagnostics)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_runtime_file(directory / "credential.json", _stable_json(credentials))
 
   state["converging"] = True
-  _write_runtime_files(state, credentials)
+  runtime_file = directory / "runtime.json"
+  write_runtime_file(runtime_file, _stable_json(state))
   previous_remote_ports = state.get("remote_ports")
-  project = _project(state)
+  project = _configure_compose(state, credentials)
   print(
     f"Building and starting {project.name} ({configured_provider.kind})", file=sys.stderr
   )
@@ -474,16 +473,17 @@ def ensure(instance: str) -> dict[str, Any]:
     remote_ports,
     state["tunnel"].get("control_socket"),
   )
-  _write_runtime_files(state, credentials)
+  write_runtime_file(runtime_file, _stable_json(state))
   print("Verifying Core, PostgREST and Peer capabilities", file=sys.stderr)
   _wait_for_runtime(state)
   _configure_peer_advertisement(state, credentials)
   readiness = _readiness(state)
   if readiness.get("status") != "ok":
     raise RuntimeError("development database contract readiness failed")
+  write_runtime_file(directory / "readiness.json", _stable_json(readiness))
+  write_runtime_file(directory / "profile.json", _stable_json(_profile(state)))
   state["converging"] = False
-  _write_runtime_files(state, credentials)
-  (directory / "readiness.json").write_text(_stable_json(readiness))
+  write_runtime_file(runtime_file, _stable_json(state))
   return {
     "status": "ok",
     "runtime": state,
@@ -537,7 +537,9 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
         "Core source changed. Run pdm run dev:database ensure to update it in place."
       )
     elif not converged:
-      result["reason"] = "runtime setup has not finished"
+      result["reason"] = (
+        "Runtime setup has not finished. If interrupted, retry pdm run dev:database ensure."
+      )
     elif not ready:
       result["reason"] = "Core or PostgREST is not reachable on the runtime endpoints"
   except FileNotFoundError:
@@ -566,7 +568,9 @@ def reset(instance: str, confirmed: bool) -> dict[str, Any]:
     timeout=120,
   )
   readiness = _readiness(state)
-  (_runtime_directory(instance) / "readiness.json").write_text(_stable_json(readiness))
+  write_runtime_file(
+    _runtime_directory(instance) / "readiness.json", _stable_json(readiness)
+  )
   return readiness
 
 
@@ -644,6 +648,27 @@ def _single_runtime_instance() -> str | None:
   return candidates[0] if len(candidates) == 1 else None
 
 
+def _change(command: str, instance: str, confirmed: bool) -> dict[str, Any]:
+  # SVC runs the read-only probe with system Python, outside the dev environment.
+  from filelock import FileLock, Timeout
+
+  # Keep the lock outside the directory removed by stop.
+  lock = _runtime_directory(instance).with_suffix(".lock")
+  try:
+    with FileLock(lock, timeout=0):
+      if command == "ensure":
+        return ensure(instance)
+      if command == "stop":
+        return stop(instance)
+      if command == "reset":
+        return reset(instance, confirmed)
+      raise ValueError(f"Unknown database operation: {command}")
+  except Timeout as error:
+    raise RuntimeError(
+      f"An operation is in progress for {instance}. Check pdm run dev:database status."
+    ) from error
+
+
 def main(argv: list[str] | None = None) -> int:
   """Execute the development runtime owner command surface."""
   arguments = _parser().parse_args(argv)
@@ -652,22 +677,15 @@ def main(argv: list[str] | None = None) -> int:
     if raw_instance is None and arguments.command == "probe":
       raw_instance = _single_runtime_instance()
     instance = _validate_instance(raw_instance or _svc_instance())
-    if arguments.command == "ensure":
-      result = ensure(instance)
-      exit_code = 0
-    elif arguments.command == "probe":
-      exit_code, result = status(instance, probe=True)
-    elif arguments.command == "ready":
-      result = _readiness(_read_state(instance))
-      exit_code = 0 if result.get("status") == "ok" else 1
-    elif arguments.command == "reset":
-      result = reset(instance, arguments.yes)
-      exit_code = 0 if result.get("status") == "ok" else 1
-    elif arguments.command == "status":
-      exit_code, result = status(instance)
+    if arguments.command in ("probe", "status"):
+      exit_code, result = status(instance, probe=arguments.command == "probe")
     else:
-      result = stop(instance)
-      exit_code = 0
+      result = (
+        _readiness(_read_state(instance))
+        if arguments.command == "ready"
+        else _change(arguments.command, instance, arguments.yes)
+      )
+      exit_code = 0 if result.get("status") == "ok" else 1
   except (
     FileNotFoundError,
     OSError,

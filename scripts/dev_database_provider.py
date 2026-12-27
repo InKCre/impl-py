@@ -372,6 +372,14 @@ def _ssh(provider: DatabaseProvider, command: str, payload: bytes, timeout: int)
   )
 
 
+def write_runtime_file(path: Path, text: str) -> None:
+  """Single writer per instance. Probes must never read a partial descriptor."""
+  pending = path.with_name(f".{path.name}.tmp")
+  pending.touch(mode=0o600)
+  pending.write_text(text, encoding="utf-8")
+  pending.replace(path)
+
+
 @dataclass(frozen=True)
 class ComposeProject:
   provider: DatabaseProvider
@@ -384,10 +392,10 @@ class ComposeProject:
       "INKCRE_REMOTE_DOCKER_BIN": self.provider.docker_bin or "docker",
       **values,
     }
-    self.env_file.write_text(
-      "".join(f"{name}={quote_environment_value(value)}\n" for name, value in env.items())
+    data = "".join(
+      f"{name}={quote_environment_value(value)}\n" for name, value in env.items()
     )
-    self.env_file.chmod(0o600)
+    write_runtime_file(self.env_file, data)
 
   def port(self, service: str, target: int) -> int:
     output = self.run("port", service, str(target), timeout=20).strip()

@@ -27,7 +27,15 @@ pdm run dev:database status
 
 初次启动会构建镜像，需能访问基础镜像和依赖源。后续只改 `inkcre_core/` 源码时复用第三方依赖层。扩展独立分发，单改 `extensions/` 不会重建 Core。SSH 目标需要 Docker Compose、tar 和 gzip。
 
-修改源码后，若状态报告显示 `source_matches=false`，在原 Python 工作树执行 `pdm run dev:database ensure`，重新构建并沿用现有卷。`svc dev up` 会复用已启动的服务，单独再运行它可能一直等到超时。
+确认能否使用当前源码时，查看 `status` 是否为 `ok`。`ready` 只表示端点可达，更新时旧服务可能仍在响应。
+
+| 状态报告 | 下一步 |
+| --- | --- |
+| `source_matches=false` | 在这个 Python 工作树执行 `pdm run dev:database ensure`，更新源码并保留卷。 |
+| `converged=false` | 更新仍在进行时查看启动日志。若上次已中断，重新执行 `pdm run dev:database ensure`。 |
+| `provider_matches=false` 且已有实例 | 对照下文的配置来源，先恢复原有 Docker 主机与转发设置。 |
+
+`svc dev up` 会复用已完成的启动任务。直接重跑它可能一直等到超时。同一实例一次只接受一次启动、重置或停止操作。发生冲突时，先查状态再决定是否重试。其他实例和只读探测不受影响。
 
 **`svc dev down database --workspace .` 会删除该工作树的开发数据库卷。** 需要保留数据时，只停止消费者。
 
