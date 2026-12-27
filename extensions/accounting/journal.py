@@ -118,24 +118,18 @@ def amount_issues(lines: list[Data], commodities: list, currency: object) -> lis
   return problems
 
 
-def check_entry(  # noqa: PLR0913
-  header: Data,
-  lines: list[Data],
-  accounts: dict[int, Data],
-  base_currency: int,
-  currency: int,
-  period: str,
-  *,
-  period_open: bool,
-) -> list[Data]:
+def check_entry(context: BookContext, header: Data, period: str) -> list[Data]:
+  lines = header["lines"]
+  currency = header["currency_id"]
+  accounts = context.accounts
   problems = amount_issues(
     lines,
     [accounts.get(line["account_id"], {}).get("commodity_id") for line in lines],
     currency,
   )
-  if not period_open:
+  if not accepts_postings(context.periods, period):
     problems.append(issue("date", "accounting period is closed", period=period))
-  foreign = currency != base_currency
+  foreign = currency != context.settings["base_currency_id"]
   rate = (
     Fraction(header["exchange_rate"]) if header.get("exchange_rate") is not None else None
   )
@@ -401,15 +395,7 @@ async def check_voucher(
 ) -> tuple[Data, list[Data]]:
   key = period_for(doc["date"])
   period = context.periods.get(key) or new_period(key)
-  issues = check_entry(
-    doc,
-    doc["lines"],
-    context.accounts,
-    context.settings["base_currency_id"],
-    doc["currency_id"],
-    key,
-    period_open=accepts_postings(context.periods, key),
-  )
+  issues = check_entry(context, doc, key)
   if doc["kind"] == "profit_transfer" and not issues:
     expected = await transfer_lines(
       graph, context, doc["transfer_period"], doc["transfer_account"]

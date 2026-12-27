@@ -1,6 +1,6 @@
 """Reconcile immutable statement rows by funds movement before assigning accounts."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -15,6 +15,8 @@ BANK_TRANSFERS = BANK_ACCOUNT_TRANSFERS | {"基金赎回", "支付机构提现",
 class Item:
   id: int
   row: BillRow
+  latest_status: str = ""
+  status_file: int | None = None
 
   @property
   def order(self) -> tuple[str, str]:
@@ -220,30 +222,22 @@ def _allocate(
   candidates: dict[int, list[Item]], items: list[Item], used: set[int]
 ) -> list[tuple[Item, Item, bool]]:
   """Assign identical candidate sets only when the counts agree."""
-  groups: defaultdict[int, list[Item]] = defaultdict(list)
+  groups: dict[tuple[int, ...], list[Item]] = {}
+  # Many payments can share one candidate list. Compute its signature only once.
+  by_list: dict[int, list[Item]] = {}
   right = {}
-  signatures = {}
-  populations = {}
   for item in items:
-    choices = candidates.get(item.id)
-    if not choices:
+    if not (choices := candidates.get(item.id)):
       continue
     key = id(choices)
-    if key not in signatures:
+    if key not in by_list:
       available = sorted((x for x in choices if x.id not in used), key=lambda x: x.order)
-      signature = tuple(x.id for x in available)
-      signatures[key] = populations.setdefault(signature, len(populations))
+      by_list[key] = groups.setdefault(tuple(x.id for x in available), [])
       right.update((x.id, x) for x in available)
-    groups[signatures[key]].append(item)
-  populated = {
-    signature: groups[index] for signature, index in populations.items() if signature
-  }
-  owners: defaultdict[int, int] = defaultdict(int)
-  for choices in populated:
-    for identity in choices:
-      owners[identity] += 1
+    by_list[key].append(item)
+  owners = Counter(identity for choices in groups for identity in choices)
   pairs = []
-  for choices, left in populated.items():
+  for choices, left in groups.items():
     if len(choices) == len(left) and all(owners[identity] == 1 for identity in choices):
       pairs.extend(
         (item, right[identity], len(left) > 1)
@@ -268,7 +262,7 @@ def _combined(
     if row.source == "alipay" and row.direction == "支出" and not row.mixed:
       windows[row.day, row.method].append(item)
   options = []
-  uses: defaultdict[int, int] = defaultdict(int)
+  uses: Counter[int] = Counter()
   for rows in windows.values():
     for start, item in enumerate(rows):
       parts = [item]
@@ -286,8 +280,7 @@ def _combined(
         ]
         if banks:
           options.append((parts, banks))
-          for candidate in [*parts, *banks]:
-            uses[candidate.id] += 1
+          uses.update(candidate.id for candidate in [*parts, *banks])
   return [
     Group(parts, banks, inferred={"合并扣款"} | _bank_inference(banks[0]))
     for parts, banks in options
@@ -458,29 +451,29 @@ def reconcile(  # noqa: PLR0913
   by_id = {item.id: item for item in items}
   for bank_id, provider_id in (matches or {}).items():
     bank, provider = by_id[bank_id], by_id[provider_id]
-    groups.append(
-      Group([provider], [bank], inferred={"用户指定流水"} | _bank_inference(bank))
-    )
     if provider.row.source == "ccb" and flow(provider.row) > ZERO:
-      groups[-1] = Group([bank], [provider], inferred={"用户指定流水"})
+      groups.append(Group([bank], [provider], inferred={"用户指定流水"}))
+    else:
+      groups.append(
+        Group([provider], [bank], inferred={"用户指定流水"} | _bank_inference(bank))
+      )
     fixed.update((bank.id, provider.id))
 
+  banks, providers, monthly, merchants, inactive = [], [], [], [], []
   for item in items:
-    if item.id in omitted and item.id not in fixed:
+    if item.id in fixed:
+      continue
+    row = item.row
+    if item.id in omitted:
       groups.append(Group([item], pending="用户选择忽略"))
-  fixed.update(omitted)
-  banks = [
-    item
-    for item in items
-    if item.id not in fixed and item.row.source == "ccb" and not ignored(item.row)
-  ]
-  providers = [
-    item
-    for item in items
-    if item.id not in fixed
-    and item.row.source in {"wechat", "alipay"}
-    and not ignored(item.row)
-  ]
+    elif ignored(row):
+      inactive.append(item)
+    elif row.source == "ccb":
+      banks.append(item)
+    elif row.source == "meituan":
+      (monthly if row.method == "美团月付" else merchants).append(item)
+    elif row.source in {"wechat", "alipay"}:
+      providers.append(item)
   accounts = bank_accounts(coverage, methods)
   counterparts = {bank.id: bank_counterparts(bank.row, accounts, methods) for bank in banks}
   groups.extend(_bank_transfers(banks))
@@ -513,12 +506,15 @@ def reconcile(  # noqa: PLR0913
       ),
     ]
 
+  def candidate_key(row: BillRow) -> tuple[str, Decimal, str, str, str, str]:
+    return row.day, flow(row), row.source, row.kind, row.method, row.transfer
+
   candidates = {}
   explicit = {}
   choice_cache = {}
   for item in providers:
     row = item.row
-    key = (row.day, flow(row), row.source, row.kind, row.method, row.transfer)
+    key = candidate_key(row)
     if key not in choice_cache:
       choices = [bank for bank in same_funds(item) if _bank_match(row, bank.row, methods)]
       choice_cache[key] = (
@@ -583,25 +579,11 @@ def reconcile(  # noqa: PLR0913
         if bank.id not in used and _could_be_banked(first, bank.row, methods)
       )
   uncertain = {}
-  for item in items:
-    row = item.row
-    if (
-      row.source not in {"wechat", "alipay"}
-      or ignored(row)
-      or item.id in linked
-      or item.id in fixed
-    ):
+  for item in providers:
+    if item.id in linked:
       continue
-    key = (
-      row.day,
-      flow(row),
-      row.source,
-      row.kind,
-      row.method,
-      row.transfer,
-      row.mixed,
-      item.id if item.id in distinct else None,
-    )
+    row = item.row
+    key = (candidate_key(row), row.mixed, item.id if item.id in distinct else None)
     if key not in uncertain:
       possible = {
         bank.id
@@ -647,33 +629,7 @@ def reconcile(  # noqa: PLR0913
       ):
         conflicts.add(bank.id)
       groups.append(_bank_standalone(bank, counterparts[bank.id], conflicts))
-  groups.extend(
-    Group([item])
-    for item in items
-    if item.id not in fixed
-    and item.row.source == "meituan"
-    and item.row.method == "美团月付"
-    and not ignored(item.row)
-  )
-  groups.extend(
-    _merchants(
-      groups,
-      [
-        item
-        for item in items
-        if item.id not in fixed
-        and item.row.source == "meituan"
-        and item.row.method != "美团月付"
-        and not ignored(item.row)
-      ],
-      methods,
-      together,
-      independent,
-    )
-  )
-  groups.extend(
-    Group([item], pending="无资金变动")
-    for item in items
-    if item.id not in fixed and ignored(item.row)
-  )
+  groups.extend(Group([item]) for item in monthly)
+  groups.extend(_merchants(groups, merchants, methods, together, independent))
+  groups.extend(Group([item], pending="无资金变动") for item in inactive)
   return sorted(groups, key=lambda group: group.primary[0].order)

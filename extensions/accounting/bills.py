@@ -8,7 +8,7 @@ from fractions import Fraction
 from decimal import Decimal
 import hashlib
 import re
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
@@ -121,27 +121,19 @@ class PreviewBody(Input):
   status: PageStatus = "unposted"
   detail: bool = False
   group_by: Literal["party", "name", "kind", "source"] = "party"
-  rows: Annotated[list[ID], Field(max_length=200)] = Field(default_factory=list)
+  rows: list[ID] = Field(default_factory=list, max_length=200)
   offset: Annotated[int, Field(ge=0)] = 0
   limit: Annotated[int, Field(ge=1, le=60)] = 30
-  rules: Annotated[list[Rule], Field(max_length=100)] = Field(default_factory=list)
-  overrides: Annotated[dict[int, ID], Field(max_length=200)] = Field(default_factory=dict)
-  matches: Annotated[dict[int, ID], Field(max_length=200)] = Field(default_factory=dict)
-  separate_from: Annotated[dict[int, list[ID]], Field(max_length=200)] = Field(
-    default_factory=dict
-  )
-  independent: Annotated[list[ID], Field(max_length=200)] = Field(default_factory=list)
-  ignore: Annotated[list[ID], Field(max_length=200)] = Field(default_factory=list)
-  restore: Annotated[list[ID], Field(max_length=200)] = Field(default_factory=list)
-  funding_accounts: Annotated[dict[int, ID], Field(max_length=200)] = Field(
-    default_factory=dict
-  )
-  resolutions: Annotated[list[ResolutionRule], Field(max_length=50)] = Field(
-    default_factory=list
-  )
-  transfer_accounts: Annotated[dict[int, ID], Field(max_length=200)] = Field(
-    default_factory=dict
-  )
+  rules: list[Rule] = Field(default_factory=list, max_length=100)
+  overrides: dict[int, ID] = Field(default_factory=dict, max_length=200)
+  matches: dict[int, ID] = Field(default_factory=dict, max_length=200)
+  separate_from: dict[int, list[ID]] = Field(default_factory=dict, max_length=200)
+  independent: list[ID] = Field(default_factory=list, max_length=200)
+  ignore: list[ID] = Field(default_factory=list, max_length=200)
+  restore: list[ID] = Field(default_factory=list, max_length=200)
+  funding_accounts: dict[int, ID] = Field(default_factory=dict, max_length=200)
+  resolutions: list[ResolutionRule] = Field(default_factory=list, max_length=50)
+  transfer_accounts: dict[int, ID] = Field(default_factory=dict, max_length=200)
   default_expense: ID | None = None
   default_income: ID | None = None
   fee_account: ID | None = None
@@ -164,7 +156,7 @@ class Generate(Preview, GenerateBody):
 class PostBillsBody(Input):
   start: date | None = None
   end: date | None = None
-  vouchers: Annotated[list[ID], Field(max_length=500)] = Field(default_factory=list)
+  vouchers: list[ID] = Field(default_factory=list, max_length=500)
   limit: Annotated[int, Field(ge=1, le=500)] = 300
 
 
@@ -688,7 +680,6 @@ def _plan_row(  # noqa: PLR0913
   mappings: dict[str, int],
   existing: Existing,
   postings: dict[int, dict[int, Decimal]],
-  display: dict[int, tuple[str, int | None]],
   funding_accounts: dict[int, int],
   omitted: set[int],
   independent: set[int],
@@ -696,14 +687,9 @@ def _plan_row(  # noqa: PLR0913
 ) -> Data:
   items = group.items
   ids = {item.id for item in items}
-  owners = set().union(*(existing.owners.get(item.id, set()) for item in items))
+  owners = {owner for identity in ids for owner in existing.owners.get(identity, ())}
   first = group.primary[0]
-  unclear_transfer = (
-    first.row.source == "ccb"
-    and not group.bank
-    and len(group.primary) == 1
-    and group.unclear_transfer
-  )
+  unclear_transfer = group.unclear_transfer
   explicit_transfer = args.transfer_accounts.get(first.id) if unclear_transfer else None
   move, missing = movement(group, mappings, explicit_transfer, funding_accounts)
   reason = _pending_reason(group, missing)
@@ -723,12 +709,7 @@ def _plan_row(  # noqa: PLR0913
       funding_accounts.get(item.id, bank_account) != bank_account for item in group.primary
     ):
       reason = "逐笔资金科目与对应银行流水的科目不一致，请核对映射"
-  if (
-    unclear_transfer
-    and not group.counterpart
-    and not missing
-    and (explicit_transfer or first.id in args.overrides)
-  ):
+  if unclear_transfer and not missing and (explicit_transfer or first.id in args.overrides):
     reason = ""
   tx = next(iter(owners)) if len(owners) == 1 else None
   proposal = None
@@ -815,7 +796,7 @@ def _plan_row(  # noqa: PLR0913
       "或用 ignore 忽略"
     )
   return {
-    "date": group.primary[0].row.day,
+    "date": first.row.day,
     "status": status,
     "reason": reason,
     "voucher": tx,
@@ -849,8 +830,8 @@ def _plan_row(  # noqa: PLR0913
         "amount": item.row.amount,
         "direction": item.row.direction,
         "method": item.row.method,
-        "status": display[item.id][0],
-        "status_file": display[item.id][1],
+        "status": item.latest_status,
+        "status_file": item.status_file,
       }
       for item in items
     ],
@@ -900,20 +881,16 @@ async def plan(
     ]
   ):
     fail("transfer_accounts", "转账对方必须是本账簿可记账的人民币资金科目")
-  records = {
-    row_id(block): content(block) for block in await graph.children(body.book, "bill_row")
-  }
-  by_id = {
-    identity: Item(identity, BillRow(**{key: row[key] for key in BILL_FIELDS}))
-    for identity, row in records.items()
-  }
-  display: dict[int, tuple[str, int | None]] = {
-    identity: (
+  by_id = {}
+  for block in await graph.children(body.book, "bill_row"):
+    row = content(block)
+    identity = row_id(block)
+    by_id[identity] = Item(
+      identity,
+      BillRow(**{key: row[key] for key in BILL_FIELDS}),
       str(row.get("latest_status", row["status"])),
-      cast(int | None, row.get("status_file")),
+      row.get("status_file"),
     )
-    for identity, row in records.items()
-  }
   receipts = [content(block) for block in await graph.children(body.book, "bill_import")]
   coverage = [
     (row["bank_account"], row["start"], row["end"])
@@ -927,7 +904,7 @@ async def plan(
   matches = {
     bank: other
     for bank, other in saved_matches.items()
-    if bank not in restore and other not in restore
+    if restore.isdisjoint((bank, other))
   } | body.matches
   separate = {frozenset((a, b)) for a, b, _ in saved.separate if restore.isdisjoint((a, b))}
   independent = (saved.independent - restore) | set(body.independent)
@@ -974,18 +951,15 @@ async def plan(
   )
   if named - by_id.keys() or set(body.ignore) & existing.owners.keys():
     fail("rows", "只可处置本账簿的行，忽略前须删除草稿或冲销已有凭证")
-  manual_ids = [*matches, *matches.values()]
-  if set(manual_ids) - by_id.keys():
+  manual_ids = matches.keys() | set(matches.values())
+  if manual_ids - by_id.keys():
     fail("matches", "指定账单行不属于本账簿")
-  if (
-    len(set(manual_ids)) != len(manual_ids)
-    or set(manual_ids) & omitted
-    or omitted & independent
-  ):
+  if len(manual_ids) != 2 * len(matches) or manual_ids & omitted or omitted & independent:
     fail("matches", "指定的证据重复或已被忽略")
+  accounts = bank_accounts(coverage, mappings)
   for bank, provider in body.matches.items():
     if by_id[provider].row.source != "ccb" and bank_counterparts(
-      by_id[bank].row, bank_accounts(coverage, mappings), mappings
+      by_id[bank].row, accounts, mappings
     ):
       fail("matches", "此银行行是自有账户转账，请指定另一侧银行流水")
     if not manual_match(
@@ -995,17 +969,35 @@ async def plan(
   for identity in body.transfer_accounts:
     if identity not in by_id or by_id[identity].row.source != "ccb":
       fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
-  signatures = _duplicate_keys(by_id, mappings, funding_accounts)
+  # Match by card or mapped account. Except for credit, merchant details can
+  # duplicate a same-day payment even when the funding account is unknown.
+  signatures = {}
+  by_key = defaultdict(list)
   amounts = {}
   merchants = set()
-  for identity in signatures:
-    row = by_id[identity].row
+  by_amount = defaultdict(list)
+  for identity, item in by_id.items():
+    row = item.row
+    if ignored(row):
+      continue
+    amount = (row.day, flow(row))
+    aliases: set[str | int] = set()
+    if row.bank_account:
+      aliases.add(f"建设银行/{row.bank_account[-4:]}")
+    elif (card := CARD.fullmatch(row.method)) and card[3]:
+      aliases.add(f"{card[1]}/{card[3]}")
+    if account := funding_accounts.get(identity) or mappings.get(row.method):
+      aliases.add(account)
+    signatures[identity] = {(amount, alias) for alias in aliases}
+    for key in signatures[identity]:
+      by_key[key].append(identity)
     if row.source == "meituan":
-      # A credit purchase already identifies the funding liability.
       if row.method == "美团月付":
         continue
       merchants.add(identity)
-    amounts[identity] = (row.day, flow(row))
+    elif identity not in omitted:
+      by_amount[amount].append(identity)
+    amounts[identity] = amount
 
   def can_be_duplicate(identity: int, peer: int) -> bool:
     return identity != peer and (
@@ -1042,10 +1034,6 @@ async def plan(
     for item in group.items
     for owner in existing.owners.get(item.id, ())
   }
-  by_key = defaultdict(list)
-  for identity, keys in signatures.items():
-    for key in keys:
-      by_key[key].append(identity)
   duplicates: defaultdict[int, set[int]] = defaultdict(set)
   standalone_requests = standalone | set(body.independent)
   for identity in independent - omitted:
@@ -1059,9 +1047,6 @@ async def plan(
           duplicates[peer].add(identity)
 
   # Review merchant details whose funding account is unproven across accounts.
-  by_amount = defaultdict(list)
-  for peer in amounts.keys() - merchants - omitted:
-    by_amount[amounts[peer]].append(peer)
   for identity in merchants & (standalone | independent) - omitted:
     for peer in by_amount[amounts[identity]]:
       if (
@@ -1093,7 +1078,6 @@ async def plan(
       mappings,
       existing,
       postings,
-      display,
       funding_accounts,
       omitted,
       independent,
@@ -1142,27 +1126,6 @@ async def plan(
     {item["id"] for row in (page if body.detail else rows) for item in row["items"]},
     saved,
   ), context
-
-
-def _duplicate_keys(
-  rows: dict[int, Item],
-  mappings: dict[str, int],
-  funding: dict[int, int],
-) -> dict[int, set]:
-  keys = {}
-  for identity, item in rows.items():
-    row = item.row
-    if ignored(row):
-      continue
-    card = CARD.fullmatch(row.method)
-    bank = "建设银行" if row.bank_account else card[1] if card else ""
-    tail = row.bank_account[-4:] if row.bank_account else card[3] if card else ""
-    account = funding.get(identity) or mappings.get(row.method)
-    aliases = [("card", f"{bank}/{tail}")] if tail else []
-    if account:
-      aliases.append(("account", str(account)))
-    keys[identity] = {(row.day, flow(row), alias) for alias in aliases}
-  return keys
 
 
 def _summarize(rows: list[Data], by: str, offset: int) -> Data:
@@ -1290,22 +1253,13 @@ async def generate(graph: Graph, body: Generate) -> Data:
           links.append((body.book, target, f"{FUNDING}{identity}"))
       voucher = Voucher.model_validate(row["proposal"])
       doc = journal.prepare_voucher(context, voucher, "normal", set(), None)
-      period = period_for(doc["date"])
-      issues = journal.check_entry(
-        doc,
-        doc["lines"],
-        context.accounts,
-        context.settings["base_currency_id"],
-        doc["currency_id"],
-        period,
-        period_open=True,
-      )
+      issues = journal.check_entry(context, doc, period_for(doc["date"]))
       if issues:
         fail("voucher", "账单生成的分录无效", issues=issues)
       remember_entries(doc)
       recorded.append(doc)
-  blocks = await graph.add_blocks(
-    [("transaction", journal.voucher_header(doc)) for doc in recorded]
+  blocks = await graph.add_many(
+    "transaction", [journal.voucher_header(doc) for doc in recorded]
   )
   new = []
   entries = []
