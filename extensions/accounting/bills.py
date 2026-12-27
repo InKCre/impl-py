@@ -947,43 +947,43 @@ async def _review(
       fail("matches", "指定流水的日期、金额、方向、账户或渠道不一致")
   if any(i not in by_id or by_id[i].row.source != "ccb" for i in body.transfer_accounts):
     fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
-  # Match by card or mapped account. Except for credit, merchant details can
-  # duplicate a same-day payment even when the funding account is unknown.
-  signatures = {}
-  by_key = defaultdict(list)
-  amounts = {}
-  merchants = set()
-  by_amount = defaultdict(list)
-  for identity, item in by_id.items():
-    row = item.row
-    if ignored(row):
-      continue
-    amount = (row.day, flow(row))
-    aliases: set[str | int] = set()
-    if row.bank_account:
-      aliases.add(f"建设银行/{row.bank_account[-4:]}")
-    elif (card := CARD.fullmatch(row.method)) and card[3]:
-      aliases.add(f"{card[1]}/{card[3]}")
-    if account := funding_accounts.get(identity) or mappings.get(row.method):
-      aliases.add(account)
-    signatures[identity] = {(amount, alias) for alias in aliases}
-    for key in signatures[identity]:
-      by_key[key].append(identity)
-    if row.source == "meituan":
-      if row.method == "美团月付":
+  # Non-credit orders may duplicate a payment made on any account. Only requests
+  # to separate rows or book them independently need the card and account index.
+  payments: defaultdict[tuple[str, Decimal], set[int]] = defaultdict(set)
+  orders = {
+    item.id: payments[item.row.day, flow(item.row)]
+    for item in by_id.values()
+    if item.row.source == "meituan"
+    and item.row.method != "美团月付"
+    and not ignored(item.row)
+  }
+  by_fund: defaultdict[tuple[str, Decimal, str | int], set[int]] = defaultdict(set)
+  funds: defaultdict[int, list[set[int]]] = defaultdict(list)
+  checking = independent | body.separate_from.keys()
+  if checking or orders:
+    for identity, item in by_id.items():
+      row = item.row
+      if ignored(row):
         continue
-      merchants.add(identity)
-    elif identity not in omitted:
-      by_amount[amount].append(identity)
-    amounts[identity] = amount
+      amount = row.day, flow(row)
+      if row.source != "meituan" and amount in payments:
+        payments[amount].add(identity)
+      if not checking:
+        continue
+      if row.bank_account:
+        funds[identity].append(by_fund[*amount, f"建设银行/{row.bank_account[-4:]}"])
+      elif (card := CARD.fullmatch(row.method)) and card[3]:
+        funds[identity].append(by_fund[*amount, f"{card[1]}/{card[3]}"])
+      if account := funding_accounts.get(identity) or mappings.get(row.method):
+        funds[identity].append(by_fund[*amount, account])
+      for members in funds.get(identity, ()):
+        members.add(identity)
 
   def can_be_duplicate(identity: int, peer: int) -> bool:
     return identity != peer and (
-      bool(signatures.get(identity, set()) & signatures.get(peer, set()))
-      or (
-        (identity in merchants) != (peer in merchants)
-        and amounts.get(identity) == amounts.get(peer)
-      )
+      peer in orders.get(identity, ())
+      or identity in orders.get(peer, ())
+      or any(peer in group for group in funds[identity])
     )
 
   for identity, peers in body.separate_from.items():
@@ -1007,26 +1007,21 @@ async def _review(
   ]
   duplicates: defaultdict[int, set[int]] = defaultdict(set)
   standalone_requests = standalone | set(body.independent)
-  for identity in independent - omitted:
-    for key in signatures.get(identity, ()):
-      for peer in by_key[key]:
-        if peer == identity or peer in omitted or frozenset((peer, identity)) in separate:
-          continue
-        if identity in standalone_requests:
-          duplicates[identity].add(peer)
-        if peer in standalone_requests and existing.owners.get(identity):
-          duplicates[peer].add(identity)
-
-  # Review merchant details whose funding account is unproven across accounts.
-  for identity in merchants & (standalone | independent) - omitted:
-    for peer in by_amount[amounts[identity]]:
-      if (
-        group_ids.get(peer) == group_ids.get(identity)
-        or frozenset((peer, identity)) in separate
-      ):
+  for identity in (independent | (orders.keys() & standalone)) - omitted:
+    order_payments = {
+      peer
+      for peer in orders.get(identity, ())
+      if group_ids.get(peer) != group_ids.get(identity)
+    }
+    same_funds = set[int]().union(*funds[identity]) if identity in independent else set()
+    for peer in (same_funds | order_payments) - omitted - {identity}:
+      if frozenset((peer, identity)) in separate:
         continue
-      duplicates[identity].add(peer)
-      if existing.owners.get(identity):
+      if peer in order_payments or identity in standalone_requests:
+        duplicates[identity].add(peer)
+      if existing.owners.get(identity) and (
+        peer in order_payments or peer in standalone_requests
+      ):
         duplicates[peer].add(identity)
   return _Review(
     accounts,
