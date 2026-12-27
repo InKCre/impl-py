@@ -44,19 +44,9 @@ def selected(rule: Data, account: Data) -> bool:
   return (rule["open_items"] is None or account["open_items"] == rule["open_items"]) and (
     account["category"] in rule["categories"]
     or code in rule["accounts"]
-    or any(code.startswith(prefix) for prefix in rule["prefixes"])
+    or code.startswith(tuple(rule["prefixes"]))
     or any(first <= code <= last for first, last in rule["ranges"])
   )
-
-
-def cash_contributions(lines: list[Data], accounts: dict[int, Data], *, transfer: bool):
-  cash_ids = {account for account, value in accounts.items() if value["cash"]}
-  for line, value, account, code in cash_legs(lines, cash_ids, transfer=transfer):
-    yield (
-      code or (accounts[account]["cash_flow"] if account is not None else None),
-      line,
-      value,
-    )
 
 
 def party_counts(metric: str, balance: Fraction) -> bool:
@@ -81,22 +71,6 @@ def metric_value(
   if kind == "income-statement":
     metric = {"closing": "income_movement"}.get(metric, f"income_{metric}")
   return getattr(data, metric)
-
-
-def relevant_accounts(kind: str, accounts: dict[int, Data], summaries: dict[int, Balance]):
-  if kind == "balance-sheet":
-    return {
-      key
-      for key, a in accounts.items()
-      if a["category"] not in {"income", "expense"} and summaries[key].closing
-    }
-  if kind == "income-statement":
-    return {
-      key
-      for key, a in accounts.items()
-      if a["category"] in {"income", "expense"} and summaries[key].income_movement
-    }
-  return set()
 
 
 def party_accounts(definition: Data, accounts: dict[int, Data]) -> set[int]:
@@ -127,6 +101,11 @@ class ReportDetails:
   flow_trace: list[FlowDetail] = field(default_factory=list)
   unclassified_count: int = 0
 
+  def add_flow(self, code: str | None, value: Fraction, count: int = 1) -> None:
+    self.flows[code] += value
+    if code is None:
+      self.unclassified_count += count
+
 
 async def collect_details(
   graph: Graph,
@@ -140,6 +119,11 @@ async def collect_details(
   party_ids = party_accounts(definition, accounts)
   cash_ids = {identity for identity, account in accounts.items() if account["cash"]}
   codes = {code for row in definition["rows"] for code in row["cash_flows"]}
+
+  def flow_code(account: int | None, override: str | None) -> str | None:
+    code = override or (accounts[account]["cash_flow"] if account is not None else None)
+    return code if code in codes else None
+
   details = {span: ReportDetails() for span in spans}
   history: list[Entry] = []
   cash_fallback: dict[DateRange, list[DateRange]] = {}
@@ -154,14 +138,8 @@ async def collect_details(
         cash_fallback[span] = raw
       for period in periods:
         for identity, override, value, count in period[SUMMARY].get("flows", []):
-          code = override or (
-            accounts[identity]["cash_flow"] if identity is not None else None
-          )
-          if code not in codes:
-            code = None
-          data.flows[code] += Fraction(value)
-          if code is None:
-            data.unclassified_count += count
+          code = flow_code(identity, override)
+          data.add_flow(code, Fraction(value), count)
 
   needs_opening = trace or bool(party_ids)
   if not needs_opening and not cash_fallback:
@@ -186,13 +164,11 @@ async def collect_details(
       if party_ids:
         add_party_totals(data.parties, lines, party_ids)
       if any(first <= day <= last for first, last in cash_fallback.get((start, end), ())):
-        for code, line, value in cash_contributions(
-          lines, accounts, transfer=is_transfer(doc)
+        for line, value, account, override in cash_legs(
+          lines, cash_ids, transfer=is_transfer(doc)
         ):
-          if code not in codes:
-            code = None
-          data.flows[code] += value
-          data.unclassified_count += code is None
+          code = flow_code(account, override)
+          data.add_flow(code, value)
           if trace:
             data.flow_trace.append((doc, line, evidence, code, value))
   return details, history
@@ -215,51 +191,36 @@ async def build_report(  # noqa: PLR0913
   book = settings["id"]
   accounts = context.accounts
   summary = await balances(graph, book, start, end, periods=context.periods)
-  for identity in accounts:
-    summary[identity]
-  assets = sum(
-    (summary[k].closing for k, a in accounts.items() if a["category"] in {"asset", "cost"}),
-    Fraction(),
-  )
-  liabilities = -sum(
-    (summary[k].closing for k, a in accounts.items() if a["category"] == "liability"),
-    Fraction(),
-  )
-  equity = -sum(
-    (summary[k].closing for k, a in accounts.items() if a["category"] == "equity"),
-    Fraction(),
-  )
-  unclosed_profit = -sum(
-    (
-      summary[k].closing
-      for k, a in accounts.items()
-      if a["category"] in {"income", "expense"}
-    ),
-    Fraction(),
-  )
-  profit = -sum(
-    (
-      summary[k].income_movement
-      for k, a in accounts.items()
-      if a["category"] in {"income", "expense"}
-    ),
-    Fraction(),
-  )
-  equity_change = -sum(
-    (
-      summary[k].closing - summary[k].opening
-      for k, a in accounts.items()
-      if a["category"] in {"equity", "income", "expense"}
-    ),
-    Fraction(),
-  )
-  other_equity_change = -sum(
-    (summary[k].income_movement for k, a in accounts.items() if a["category"] == "equity"),
-    Fraction(),
-  )
-  cash_ids = {k for k, a in accounts.items() if a["cash"]}
-  cash_open = sum((summary[k].opening for k in cash_ids), Fraction())
-  cash_close = sum((summary[k].closing for k in cash_ids), Fraction())
+  # One account contributes to both its category and, independently, cash.
+  closing = defaultdict(Fraction)
+  movement = defaultdict(Fraction)
+  earned = defaultdict(Fraction)
+  relevant: set[int] = set()
+  cash_open = cash_close = Fraction()
+  for identity, account in accounts.items():
+    balance = summary[identity]
+    category = account["category"]
+    end_balance = balance.closing
+    activity = balance.income_movement
+    closing[category] += end_balance
+    movement[category] += end_balance - balance.opening
+    earned[category] += activity
+    if account["cash"]:
+      cash_open += balance.opening
+      cash_close += end_balance
+    if category in {"income", "expense"}:
+      if kind == "income-statement" and activity:
+        relevant.add(identity)
+    elif kind == "balance-sheet" and end_balance:
+      relevant.add(identity)
+
+  assets = closing["asset"] + closing["cost"]
+  liabilities = -closing["liability"]
+  equity = -closing["equity"]
+  unclosed_profit = -closing["income"] - closing["expense"]
+  profit = -earned["income"] - earned["expense"]
+  equity_change = -movement["equity"] - movement["income"] - movement["expense"]
+  other_equity_change = -earned["equity"]
   parties = details.parties
   flow_by_code = details.flows
   unclassified_count = details.unclassified_count
@@ -268,6 +229,7 @@ async def build_report(  # noqa: PLR0913
   known: dict[str, Fraction] = {}
   rows = []
   coverage = defaultdict(Counter)
+  traced_rules: defaultdict[int, list[tuple[str, Data]]] = defaultdict(list)
   builtins = {
     "earnings": unclosed_profit,
     "unclassified": flow_by_code[None],
@@ -299,6 +261,8 @@ async def build_report(  # noqa: PLR0913
             ((balance, balance) for balance in parties[identity].values()),
           )
           used.add(identity)
+          if trace:
+            traced_rules[identity].append((spec["key"], rule))
           if not spec["supplemental"]:
             coverage[identity][metric if metric.startswith("party_") else "normal"] += 1
     for reference, sign in spec["terms"].items():
@@ -317,12 +281,8 @@ async def build_report(  # noqa: PLR0913
       }
     )
 
-  relevant = relevant_accounts(kind, accounts, summary)
-  relevant |= {
-    identity
-    for identity in parties
-    if kind == "balance-sheet" and any(parties[identity].values())
-  }
+  if kind == "balance-sheet":
+    relevant.update(key for key, amounts in parties.items() if any(amounts.values()))
   mapping_issues = []
   for identity in sorted(relevant):
     counts = coverage[identity]
@@ -417,7 +377,7 @@ async def build_report(  # noqa: PLR0913
   }
   if trace:
     report["trace"] = trace_rows(
-      definition, report, accounts, parties, details.flow_trace, history
+      definition, report, accounts, traced_rules, details, history
     )
   return report
 
@@ -438,19 +398,13 @@ def trace_rows(  # noqa: PLR0913
   definition: Data,
   report: Data,
   accounts: dict[int, Data],
-  parties: dict,
-  flows: list,
+  traced_rules: dict[int, list[tuple[str, Data]]],
+  details: ReportDetails,
   history: list[Entry],
 ) -> dict:
   kind = definition["kind"]
   start, end = report["start"], report["end"]
   base_rows = defaultdict(dict)
-  prepared = defaultdict(list)
-  for spec in definition["rows"]:
-    for rule in spec["rules"]:
-      for identity, account in accounts.items():
-        if selected(rule, account):
-          prepared[identity].append((spec["key"], rule))
   cash = {i for i, account in accounts.items() if account["cash"]}
   earnings = {
     i for i, account in accounts.items() if account["category"] in {"income", "expense"}
@@ -478,7 +432,7 @@ def trace_rows(  # noqa: PLR0913
       identity = line["account_id"]
       if kind == "trial-balance":
         record(f"account-{identity}", doc, line, evidence, signed(line))
-      if rules := prepared[identity]:
+      if rules := traced_rules.get(identity):
         share = Balance()
         share.add(
           line["side"],
@@ -486,7 +440,7 @@ def trace_rows(  # noqa: PLR0913
           opening=doc["date"] < start,
           transfer=is_transfer(doc),
         )
-        party = (parties[identity][line["dimensions"].get("party")], signed(line))
+        party = (details.parties[identity][line["dimensions"].get("party")], signed(line))
         for key, rule in rules:
           value = metric_value(rule["metric"], kind, share, (party,))
           record(key, doc, line, evidence, rule["sign"] * value)
@@ -498,7 +452,7 @@ def trace_rows(  # noqa: PLR0913
           builtin == "closing_cash" or (builtin == "opening_cash" and doc["date"] < start)
         ):
           record(spec["key"], doc, line, evidence, signed(line))
-  for doc, line, evidence, code, value in flows:
+  for doc, line, evidence, code, value in details.flow_trace:
     if code is None:
       record("__unclassified__", doc, line, evidence, value)
     for spec in definition["rows"]:
@@ -558,9 +512,20 @@ async def preview(
     spans.append(compared[1:])
 
   details, history = await collect_details(graph, context, definition, spans, trace=trace)
-  report = await build_report(
-    graph, context, definition, period, span, history, details[span], trace=trace
-  )
+
+  async def render(period_span: DateRange) -> Data:
+    return await build_report(
+      graph,
+      context,
+      definition,
+      period,
+      period_span,
+      history,
+      details[period_span],
+      trace=trace,
+    )
+
+  report = await render(span)
   if chained := await chained_reversals(graph, book, span[1]):
     repair = "rebuild the monthly summary of each period listed"
     report["checks"].append(check("chained_reversals", 0, problems=chained, message=repair))
@@ -573,20 +538,7 @@ async def preview(
   if compared is None:
     return report
   label, first, last = compared
-  other = (
-    report
-    if (first, last) == span
-    else await build_report(
-      graph,
-      context,
-      definition,
-      period,
-      (first, last),
-      history,
-      details[first, last],
-      trace=trace,
-    )
-  )
+  other = report if (first, last) == span else await render((first, last))
   totals = {row["key"]: row["value"] for row in other["rows"]}
   for row in report["rows"]:
     row["comparison"] = totals[row["key"]]

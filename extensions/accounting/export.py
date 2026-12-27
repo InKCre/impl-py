@@ -37,36 +37,22 @@ def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
       fail("transactions", item["message"], 409, problems=item["problems"])
   name = f"accounting-report.{format_}"
   definition = report["definition"]
-  columns = ["book", "period", "definition", "version", "line", "label", "value"]
-  include_balances = definition["kind"] == "trial-balance"
-  if include_balances:
-    columns.extend(("opening", "debit", "credit", "closing"))
-  comparison = report.get("comparison")
-  if comparison:
-    columns.append(comparison["label"])
-  if label := report.get("value_label"):
-    columns[6] = label
+  amounts = {"value": report.get("value_label") or "value"}
+  if definition["kind"] == "trial-balance":
+    amounts.update((key, key) for key in ("opening", "debit", "credit", "closing"))
+  if comparison := report.get("comparison"):
+    amounts["comparison"] = comparison["label"]
+  columns = ["book", "period", "definition", "version", "line", "label", *amounts.values()]
   metadata = [
     report["book"]["name"],
     report["period"],
     definition["key"],
     definition["version"],
   ]
-  values = [
-    [
-      *metadata,
-      row["key"],
-      row["label"],
-      row["value"],
-      *(
-        [row[field] for field in ("opening", "debit", "credit", "closing")]
-        if include_balances
-        else []
-      ),
-      *([row["comparison"]] if comparison else []),
-    ]
+  values = (
+    [*metadata, row["key"], row["label"], *(row[field] for field in amounts)]
     for row in report["rows"]
-  ]
+  )
   if format_ == "csv":
     stream = StringIO(newline="")
     writer = csv.writer(stream)
