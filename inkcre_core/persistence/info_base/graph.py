@@ -9,12 +9,16 @@ from sqlalchemy.orm import aliased
 from sqlmodel import col
 
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
-_ID = col(RelationModel.id)
-_FROM = col(RelationModel.from_block_id)
-_TO = col(RelationModel.to_block_id)
-_CONTENT = col(RelationModel.content)
+BLOCK_ID = col(BlockModel.id)
+BLOCK_RESOLVER = col(BlockModel.resolver)
+BLOCK_STORAGE = col(BlockModel.storage)
+RELATION_ID = col(RelationModel.id)
+FROM_BLOCK = col(RelationModel.from_block_id)
+TO_BLOCK = col(RelationModel.to_block_id)
+RELATION_CONTENT = col(RelationModel.content)
 _CONTENTS = sa.bindparam("contents", expanding=True)
 _EDGE_LIMIT = sa.bindparam("edge_limit", type_=sa.BigInteger)
 
@@ -26,20 +30,25 @@ _FRONTIER = (
 )
 
 
+def endpoints(*, outgoing: bool):
+  """Return the anchor and neighbor columns for one edge direction."""
+  return (FROM_BLOCK, TO_BLOCK) if outgoing else (TO_BLOCK, FROM_BLOCK)
+
+
 @cache
 def path_neighbors_query(endpoint: Literal["from", "to"], filtered: bool):
   """Keep the newest matching proof per neighbor across an equal-depth frontier."""
-  current, neighbor = (_FROM, _TO) if endpoint == "from" else (_TO, _FROM)
+  current, neighbor = endpoints(outgoing=endpoint == "from")
   proofs = sa.select(RelationModel).where(
     current.in_(sa.bindparam("block_ids", expanding=True)),
     neighbor.is_not(None),
   )
   if filtered:
-    proofs = proofs.where(_CONTENT.in_(_CONTENTS))
+    proofs = proofs.where(RELATION_CONTENT.in_(_CONTENTS))
   # Collapse parallel edges before limiting, then restore discovery order for ties.
   neighbors = (
     proofs.distinct(neighbor)
-    .order_by(neighbor, _ID.desc())
+    .order_by(neighbor, RELATION_ID.desc())
     .limit(sa.bindparam("neighbor_limit"))
     .subquery()
   )
@@ -50,13 +59,17 @@ def path_neighbors_query(endpoint: Literal["from", "to"], filtered: bool):
 def component_edges_query():
   """Visit outgoing then incoming edges, newest first on each side."""
   sides = []
-  for side, (current, neighbor) in enumerate(((_FROM, _TO), (_TO, _FROM))):
+  for side, (current, neighbor) in enumerate(
+    ((FROM_BLOCK, TO_BLOCK), (TO_BLOCK, FROM_BLOCK))
+  ):
     sides.append(
       sa.select(RelationModel, sa.literal(side).label("side"))
       .where(
-        current == _FRONTIER.c.block_id, neighbor.is_not(None), _CONTENT.in_(_CONTENTS)
+        current == _FRONTIER.c.block_id,
+        neighbor.is_not(None),
+        RELATION_CONTENT.in_(_CONTENTS),
       )
-      .order_by(_ID.desc())
+      .order_by(RELATION_ID.desc())
       .limit(_EDGE_LIMIT)
     )
   # UNION ALL preserves both incidences of a self-loop in the scan budget.
@@ -75,16 +88,18 @@ def incident_edges_query(direction: GraphDirection, *, filtered: bool, excluding
   block = _FRONTIER.c.block_id
   endpoints = []
   if direction != "in":
-    endpoints.append(_FROM == block)
+    endpoints.append(FROM_BLOCK == block)
   if direction != "out":
-    endpoints.append(_TO == block)
-  edges = sa.select(_ID, _FROM, _TO, _CONTENT).where(sa.or_(*endpoints), _FROM != _TO)
+    endpoints.append(TO_BLOCK == block)
+  edges = sa.select(RELATION_ID, FROM_BLOCK, TO_BLOCK, RELATION_CONTENT).where(
+    sa.or_(*endpoints), FROM_BLOCK != TO_BLOCK
+  )
   if filtered:
-    edges = edges.where(_CONTENT.in_(_CONTENTS))
+    edges = edges.where(RELATION_CONTENT.in_(_CONTENTS))
   if excluding:
     disabled = sa.bindparam("disabled_contents", expanding=True)
-    edges = edges.where(_CONTENT.not_in(disabled))
-  incident = edges.order_by(_ID).limit(_EDGE_LIMIT).lateral("incident")
+    edges = edges.where(RELATION_CONTENT.not_in(disabled))
+  incident = edges.order_by(RELATION_ID).limit(_EDGE_LIMIT).lateral("incident")
   return (
     sa.select(block, incident)
     .select_from(_FRONTIER.join(incident, sa.true()))
