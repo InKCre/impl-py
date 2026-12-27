@@ -163,7 +163,7 @@ async def add_account(graph: Graph, book: int, body: Account) -> Data:
   return {**view(account), "parent_id": body.parent_id, "commodity_id": commodity_id}
 
 
-async def patch_account(graph: Graph, book: int, identity: int, body: AccountPatch) -> Data:
+async def patch_account(graph: Graph, book: int, body: AccountPatch, identity: int) -> Data:
   from .ledger import account_activity
 
   block = await graph.block(identity, "account", book)

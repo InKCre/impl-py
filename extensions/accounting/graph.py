@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+import hashlib
 import json
 from typing import Any
 
@@ -56,6 +57,10 @@ def view(block: BlockModel) -> Data:
 
 def encoded(data: Data) -> str:
   return json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def fingerprint(payload: Data) -> str:
+  return hashlib.sha256(encoded(payload).encode()).hexdigest()
 
 
 def batches[T](values: Sequence[T]):

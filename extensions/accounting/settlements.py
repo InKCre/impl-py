@@ -200,7 +200,7 @@ async def add_settlement(graph: Graph, book: int, body: Settlement) -> dict:
   return {**view(created), "source_id": body.source_id, "target_id": body.target_id}
 
 
-async def revoke(graph: Graph, book: int, identity: int, body: Action) -> dict:
+async def revoke(graph: Graph, book: int, body: Action, identity: int) -> dict:
   row = await graph.block(identity, "settlement", book)
   data = content(row)
   if data["revoked"] is not None:

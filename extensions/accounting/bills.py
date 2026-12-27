@@ -28,7 +28,18 @@ from .bill_matching import (
   reconcile,
 )
 from .domain import ID, Input, Name, Voucher, fail, period_for
-from .graph import Data, Graph, Node, batches, content, edge, encoded, resolver, row_id
+from .graph import (
+  Data,
+  Graph,
+  Node,
+  batches,
+  content,
+  edge,
+  encoded,
+  fingerprint,
+  resolver,
+  row_id,
+)
 from .monthly import accepts_postings
 
 METHOD = "bill_method:"
@@ -1106,7 +1117,7 @@ async def plan(
     limit = body.batch_size if isinstance(body, Generate) else 300
     page = actionable[:limit]
     remaining = max(0, len(actionable) - limit)
-  payload = encoded(
+  token = fingerprint(
     {
       "args": body.model_dump(mode="json", exclude={"token", "batch_size", "post"}),
       "rows": rows,
@@ -1114,7 +1125,7 @@ async def plan(
   )
   return Plan(
     page,
-    hashlib.sha256(payload.encode()).hexdigest(),
+    token,
     len(filtered),
     mappings,
     _summarize(filtered, body.group_by, body.offset)

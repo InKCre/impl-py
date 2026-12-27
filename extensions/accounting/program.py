@@ -317,7 +317,7 @@ async def post(call: AccountingCall, args: PostVoucher):
   writes=True,
 )
 async def reverse(call: AccountingCall, args: ReverseVoucher):
-  return await journal.reverse(call.graph, args.book, args.tx, args.body)
+  return await journal.reverse(call.graph, args.book, args.body, args.tx)
 
 
 @expose(
@@ -332,7 +332,7 @@ async def settle(call: AccountingCall, args: Settle):
 
 @expose(RevokeSettlement, SettlementRecord, writes=True)
 async def revoke_settlement(call: AccountingCall, args: RevokeSettlement):
-  return await settlements.revoke(call.graph, args.book, args.settlement, args.body)
+  return await settlements.revoke(call.graph, args.book, args.body, args.settlement)
 
 
 class NewPersonalBook(Input):

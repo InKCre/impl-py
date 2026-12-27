@@ -2,7 +2,6 @@
 
 from collections import Counter
 from fractions import Fraction
-import hashlib
 from typing import Annotated, cast
 from uuid import UUID
 
@@ -33,7 +32,7 @@ from .domain import (
   period_for,
 )
 from .gnucash_xml import MAX_UPLOAD, Parsed, parse
-from .graph import row_id, Data, Graph, batches, content, encoded, resolver
+from .graph import row_id, Data, Graph, batches, content, encoded, fingerprint, resolver
 from .journal import amount_issues, assign_number, new_period, save_period
 from .monthly import SUMMARY, Monthly, accepts_postings, period_documents
 
@@ -46,10 +45,6 @@ class ImportOptions(Input):
     default_factory=dict
   )
   retain_source: bool = True
-
-
-def fingerprint(payload: Data) -> str:
-  return hashlib.sha256(encoded(payload).encode()).hexdigest()
 
 
 async def imported_book(graph: Graph, source: str) -> int | None:

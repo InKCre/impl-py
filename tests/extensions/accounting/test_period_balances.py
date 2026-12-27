@@ -120,17 +120,17 @@ async def seed_vouchers():
     ordinary = next(doc for doc in docs if doc["date"] == "2025-12-26")
     docs.append(
       await journal.reverse(
-        graph, book, ordinary["id"], Reverse(date=date(2026, 1, 15), reason="跨月红字冲销")
+        graph, book, Reverse(date=date(2026, 1, 15), reason="跨月红字冲销"), ordinary["id"]
       )
     )
     transfer = await journal.profit_transfer(
-      graph, book, "2025-12", Transfer(account_id=retained)
+      graph, book, Transfer(account_id=retained), "2025-12"
     )
     assert transfer["lines"]
     docs.append(await journal.post(graph, book, transfer["id"], None))
     docs.append(
       await journal.reverse(
-        graph, book, transfer["id"], Reverse(date=date(2026, 1, 16), reason="冲销损益结转")
+        graph, book, Reverse(date=date(2026, 1, 16), reason="冲销损益结转"), transfer["id"]
       )
     )
   return book, {cash, income, expense, retained}, docs

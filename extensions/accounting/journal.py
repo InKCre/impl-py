@@ -486,7 +486,7 @@ async def post(graph: Graph, book: int, tx: int, actor: str | None) -> Data:
   return doc
 
 
-async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
+async def reverse(graph: Graph, book: int, body: Reverse, tx: int) -> Data:
   from .settlements import settlement_views
 
   context = await load_book(
@@ -555,7 +555,7 @@ async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
 
 
 async def reconcile(
-  graph: Graph, book: int, tx: int, posting: int, record: Reconciliation
+  graph: Graph, book: int, record: Reconciliation, tx: int, posting: int
 ) -> Data:
   doc = await transaction(graph, book, tx)
   if doc["state"] != "posted":
@@ -586,7 +586,7 @@ async def reconcile(
 
 
 async def classify_cash(
-  graph: Graph, book: int, tx: int, posting: int, record: CashClassification
+  graph: Graph, book: int, record: CashClassification, tx: int, posting: int
 ) -> Data:
   doc = await transaction(graph, book, tx)
   if doc["state"] != "posted":
@@ -661,7 +661,7 @@ async def transfer_lines(
   return amounts
 
 
-async def profit_transfer(graph: Graph, book: int, key: str, body: Transfer) -> Data:
+async def profit_transfer(graph: Graph, book: int, body: Transfer, key: str) -> Data:
   _, last = period_bounds(key)
   context = await load_book(graph, book, ids=(body.account_id,))
   account = content(require_node(context.nodes, body.account_id, "account", book).block)
@@ -708,7 +708,7 @@ async def profit_transfer(graph: Graph, book: int, key: str, body: Transfer) -> 
 
 
 async def change_period(
-  graph: Graph, book: int, key: str, action: Action, *, close: bool
+  graph: Graph, book: int, action: Action, key: str, *, close: bool
 ) -> Data:
   from .ledger import balances
 
