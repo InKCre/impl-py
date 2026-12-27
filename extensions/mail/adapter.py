@@ -539,15 +539,15 @@ class IMAPAdapter:
   ) -> SourceSearchPage:
     try:
       with operation("mail.search", attributes=session.metrics):
-        reused = session.client is not None
         try:
           return await self._search_mailbox(session, source_id, options, exclusions)
         except (IMAPClientAbortError, OSError) as error:
-          # A server may have closed an idle socket. Only replay a read once,
-          # inside the original deadline. Never retry a timed-out worker.
-          if not reused or isinstance(error, TimeoutError):
+          # A disconnect can follow a successful login as well as an idle
+          # interval. Replay only an authenticated read, once, in the same budget.
+          if not session.authenticated or isinstance(error, TimeoutError):
             raise
           session.close()
+          session.metrics["reason"] = "read_reconnect"
           return await self._search_mailbox(session, source_id, options, exclusions)
     except Exception as error:
       if isinstance(error, SourceSearchError):
@@ -680,12 +680,14 @@ class IMAPAdapter:
     scanned = 0
     checked = 0
     for batch in batched(window, batch_size):
-      rows = await session.run(
-        "fetch",
+      rows = await session.fetch_batch(
         lambda: client.fetch(
           batch, [f"BODY.PEEK[{_PREVIEW_FIELDS}]<0.4096>", "INTERNALDATE"]
         ),
+        can_resume=scanned > 0,
       )
+      if rows is None:
+        break
       for uid in batch:
         row = rows.get(uid)
         if row is not None:

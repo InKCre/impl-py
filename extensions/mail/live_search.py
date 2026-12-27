@@ -14,7 +14,7 @@ from secrets import choice, token_hex
 from string import ascii_letters, digits
 
 from imapclient import IMAPClient
-from imapclient.exceptions import LoginError, ProtocolError
+from imapclient.exceptions import IMAPClientAbortError, LoginError, ProtocolError
 import pydantic
 
 from inkcre_core.business.source import SourceTextSearchInput
@@ -89,6 +89,8 @@ class LiveSearchSession:
     self._text_supported: dict[bytes, bool] = {}
     self.metrics: dict[str, str | int] = {}
     self.client: IMAPClient | None = None
+    self.authenticated = False
+    self.deadline: float | None = None
     self._pending: asyncio.Task | None = None
     self._utf8_literal = False
 
@@ -109,6 +111,28 @@ class LiveSearchSession:
         (time.perf_counter() - started) * 1000
       )
 
+  async def fetch_batch[T](
+    self, operation: Callable[[], T], *, can_resume: bool
+  ) -> T | None:
+    """Return None to end a resumable page before an unfinished batch."""
+    if (
+      can_resume
+      and self.deadline is not None
+      and asyncio.get_running_loop().time() + IMAP_OPERATION_TIMEOUT >= self.deadline
+    ):
+      self.metrics["reason"] = "fetch_budget"
+      return None
+    try:
+      return await self.run("fetch", operation)
+    except (IMAPClientAbortError, OSError) as error:
+      if not can_resume:
+        raise
+      self.close()
+      self.metrics["reason"] = (
+        "fetch_timeout" if isinstance(error, TimeoutError) else "fetch_disconnect"
+      )
+      return None
+
   async def authenticated_client(self) -> IMAPClient:
     if self.client is not None:
       return self.client
@@ -116,6 +140,7 @@ class LiveSearchSession:
     if self.parameters.security == "starttls":
       await self.run("connect", client.starttls)
     await self.run("login", lambda: self._login(client))
+    self.authenticated = True
     return client
 
   def _connect(self) -> IMAPClient:
@@ -142,6 +167,7 @@ class LiveSearchSession:
       raise LoginError("IMAP login rejected") from error
 
   def close(self) -> None:
+    self.authenticated = False
     self._text_supported.clear()
     pending = self._pending
     if pending is not None and not pending.done():
@@ -306,15 +332,23 @@ class SearchSessions:
 
 @contextmanager
 def search_session(
-  pool: SearchSessions | None, source_id: int, parameters: IMAPParameters
+  pool: SearchSessions | None,
+  source_id: int,
+  parameters: IMAPParameters,
+  *,
+  deadline: float | None,
 ) -> Generator[LiveSearchSession, None, None]:
   # Only an active Extension can own a session beyond this request.
   session = pool.take(source_id, parameters) if pool else LiveSearchSession(parameters)
+  session.deadline = deadline
   try:
     yield session
   except BaseException:
     session.close()
     raise
+  if not session.authenticated:
+    # A page can still be returned after discarding an interrupted connection.
+    return
   if pool is None:
     session.close()
   else:

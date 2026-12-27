@@ -65,7 +65,7 @@ class Source(
     self, source: SourceModel, arguments: SourceSearchInput
   ) -> SourceSearchPage:
     try:
-      async with asyncio.timeout(MAIL_SEARCH_TIMEOUT):
+      async with asyncio.timeout(MAIL_SEARCH_TIMEOUT) as timeout:
         options = typing.cast(MailSearchInput, arguments)
         setup = MailSourceConfig.model_validate(source.config)
         state = MailSourceState.model_validate(source.state or {})
@@ -76,7 +76,7 @@ class Source(
         if state.binding is not None and state.binding != adapter.binding:
           raise SourceSearchError("unavailable", "Mail Source access binding changed")
         with search_session(
-          Extension.search_sessions, self._id, setup.parameters
+          Extension.search_sessions, self._id, setup.parameters, deadline=timeout.when()
         ) as session:
           return await adapter.search_mailbox(session, self._id, options, exclusions)
     except TimeoutError as error:

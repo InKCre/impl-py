@@ -336,6 +336,83 @@ def test_mail_byte_budget_splits_pages_without_losing_hits(async_runner):
     assert uids == list(range(52, 0, -1))
 
 
+@pytest.mark.parametrize("mode", ["normal", "broad-headers"])
+def test_page_ends_before_another_fetch_would_exceed_deadline(
+  async_runner, monkeypatch, mode
+):
+  from inkcre_core.libs.obsrv import telemetry
+
+  events = []
+
+  def record(name, attributes, **_):
+    if name == "mail.search":
+      events.append(attributes)
+
+  monkeypatch.setattr(telemetry, "record_event", record)
+  with pooled_server(monkeypatch, mode) as server:
+    server.messages = {1: MESSAGES[1], **{i: MESSAGES[3] for i in range(2, 44)}}
+    with monkeypatch.context() as patch:
+      # Enough for a fast first batch, less than one full IMAP operation timeout.
+      patch.setattr(mail_source, "MAIL_SEARCH_TIMEOUT", 2)
+      first = search(async_runner, server, "账单", limit=100)
+    assert first.next_cursor
+    assert len(first.hits) == (20 if mode == "normal" else 0)
+    assert events[-1]["reason"] == "fetch_budget"
+    assert events[-1]["inkcre.mail.checked_count"] == 20
+    assert sum(cmd.startswith(b"UID FETCH ") for cmd in server.commands) == 1
+    second = search(async_runner, server, "账单", limit=100, cursor=first.next_cursor)
+    assert second.next_cursor is None and "reason" not in events[-1]
+    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 1
+    expected = list(range(43, 0, -1)) if mode == "normal" else [1]
+    assert [h.locator["uid"] for h in first.hits + second.hits] == expected
+
+
+@pytest.mark.parametrize("failure", ["worker_timeout", "socket_timeout", "disconnect"])
+def test_interrupted_later_fetch_preserves_progress_and_discards_socket(
+  async_runner, monkeypatch, failure
+):
+  original = IMAPClient.fetch
+  calls = 0
+
+  def interrupt_second(client, *args, **kwargs):
+    nonlocal calls
+    calls += 1
+    if calls == 2:
+      if failure == "worker_timeout":
+        time.sleep(0.45)
+      elif failure == "socket_timeout":
+        raise TimeoutError
+      else:
+        raise BrokenPipeError
+    return original(client, *args, **kwargs)
+
+  monkeypatch.setattr(IMAPClient, "fetch", interrupt_second)
+  monkeypatch.setattr(live_search, "IMAP_OPERATION_TIMEOUT", 0.25)
+  with pooled_server(monkeypatch, "normal") as server:
+    server.messages = {i: MESSAGES[3] for i in range(1, 38)}
+    first = search(async_runner, server, "账单", limit=100)
+    assert first.next_cursor and len(first.hits) == 20
+    assert calls == 2
+    second = search(async_runner, server, "账单", limit=100, cursor=first.next_cursor)
+    assert second.next_cursor is None
+    assert [h.locator["uid"] for h in first.hits + second.hits] == list(range(37, 0, -1))
+    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 2
+
+
+def test_failed_first_fetch_reports_timeout_instead_of_an_empty_page(
+  async_runner, monkeypatch
+):
+  def fail(*args, **kwargs):
+    raise TimeoutError
+
+  monkeypatch.setattr(IMAPClient, "fetch", fail)
+  with pooled_server(monkeypatch, "normal") as server:
+    with pytest.raises(SourceSearchError) as error:
+      search(async_runner, server, "账单", limit=100)
+    assert error.value.code == "timeout"
+    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 1
+
+
 @pytest.mark.parametrize("mode", ["normal", "strict"])
 def test_compliant_body_search_and_limit(async_runner, mode):
   with imap_server(mode) as server:
@@ -634,6 +711,18 @@ def test_disconnected_idle_session_retries_just_once(async_runner, monkeypatch):
     with pytest.raises(SourceSearchError):
       search(async_runner, server, "账单")
     assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 3
+
+
+@pytest.mark.parametrize("disconnects", [1, 2])
+def test_disconnect_after_fresh_login_retries_once(async_runner, monkeypatch, disconnects):
+  with pooled_server(monkeypatch) as server:
+    server.drop_lists = disconnects
+    if disconnects == 1:
+      assert search(async_runner, server, "账单").hits
+    else:
+      with pytest.raises(SourceSearchError):
+        search(async_runner, server, "账单")
+    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 2
 
 
 def test_concurrent_searches_do_not_share_an_inflight_connection(async_runner, monkeypatch):
