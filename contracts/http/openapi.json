@@ -4291,7 +4291,7 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "maximum": 50,
+              "maximum": 100,
               "minimum": 1,
               "default": 8,
               "title": "Matches Limit"
@@ -4303,7 +4303,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+                "$ref": "#/components/schemas/LexicalTargetsRequest"
               }
             }
           }
@@ -6406,13 +6406,26 @@
       },
       "LexicalRetrievalRequest": {
         "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
           "query": {
             "type": "string",
             "title": "Query"
           },
           "limit": {
             "type": "integer",
-            "maximum": 20.0,
+            "maximum": 100.0,
             "minimum": 1.0,
             "title": "Limit",
             "default": 20
@@ -6443,6 +6456,19 @@
             },
             "type": "array",
             "title": "Matches"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "additionalProperties": false,
@@ -6499,6 +6525,19 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "type": "object",
@@ -6506,6 +6545,63 @@
           "groups"
         ],
         "title": "LexicalTargets"
+      },
+      "LexicalTargetsRequest": {
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
+          "query": {
+            "type": "string",
+            "title": "Query"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          },
+          "filters": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BlockQueryFilters"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence_for": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMaximum": 2147483648.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence For"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "title": "LexicalTargetsRequest"
       },
       "MediaInterpretationRequest": {
         "properties": {
@@ -7036,6 +7132,19 @@
       },
       "SemanticRetrievalRequest": {
         "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
           "query": {
             "type": "string",
             "title": "Query"
@@ -7094,6 +7203,19 @@
             },
             "type": "array",
             "title": "Matches"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "additionalProperties": false,

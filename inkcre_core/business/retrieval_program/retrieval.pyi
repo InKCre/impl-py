@@ -29,11 +29,18 @@ class Hit:
   created_at: str
   score: float
   reasons: list[dict[str, object]]
-  def text(self) -> str:
-    """Read the current text for this entity on each call."""
+  def text(self, offset: int=0, length: int | None=None) -> str:
+    """Read current text by character range. For long texts, read 8192 characters
+    at a time, advancing offset until a short page. Each read must fit 32 KiB.
+    """
     ...
   def edges(self, direction: Literal['out', 'in', 'both']='out', via: Condition | None=None) -> list[Edge]:
-    """Read the current relations for this entity on each call."""
+    """Read all current relations in one turn. For large neighborhoods use edge_page."""
+    ...
+  def edge_page(self, direction: Literal['out', 'in', 'both']='out', via: Condition | None=None, limit: int=100, cursor: str | None=None) -> EdgePage:
+    """Inspect 1–100 edges at a time. Pass next_cursor with the same direction
+    and condition, even after an empty page. A new turn resets the edge budget.
+    """
     ...
   def paths(self, steps: list[tuple[Literal['out', 'in', 'both'], str]], limit: int=3, offset: int=0) -> PathPage:
     """Follow 1–8 (direction, exact content) steps from this Block in a fresh snapshot.
@@ -71,6 +78,10 @@ class Edge:
   target: Hit
   weight: float
 
+class EdgePage:
+  edges: list[Edge]
+  next_cursor: str | None
+
 class Query:
   """Immutable retrieval description. A final Query expression is executed once."""
   def where(self, cond: Condition) -> Query: ...
@@ -78,35 +89,41 @@ class Query:
     """Take the top count by score from the results. Candidate limits stay unchanged."""
     ...
   def __or__(self, other: Query) -> Query: ...
-  def propagate(self, depth: int=1, decay: float=0.8, via: Condition | None=None, conduct: Callable[[Edge], float] | None=None) -> Query:
-    """Propagate along outgoing edges. Defaults: 1 hop, decay 0.8, 100 results,
-    at most 200 node expansions and 2,000 edge reads shared per turn.
+  def propagate(self, depth: int=1, decay: float=0.8, via: Condition | None=None, conduct: Callable[[Edge], float] | None=None, limit: int=100, offset: int=0, max_expansions: int=200) -> Query:
+    """Propagate along outgoing edges. Page the ranking with limit (1–100) and
+    offset. Allow 1–1000 node expansions. Graph reads share 2,000 edges per turn.
     """
     ...
-  def expand(self, via: Condition | None=None, direction: Literal['out', 'in', 'both']='out') -> Query:
-    """Expand one hop from up to 50 distinct seed blocks, outgoing by default.
-    Each step ranks up to 100 results and explains its own hop only.
-    All graph operations share 2,000 edge reads per turn.
+  def expand(self, via: Condition | None=None, direction: Literal['out', 'in', 'both']='out', limit: int=100, offset: int=0) -> Query:
+    """Expand one hop from all input seeds. Page ranked neighbors with limit
+    (1–100) and offset. Each step explains only its own hop.
     """
     ...
 
 class Index:
-  def search(self, text: str, limit: int=20) -> Query:
-    """Retrieve from this projection. Candidate limit defaults to 20 (1–500)."""
+  def search(self, text: str, limit: int=20, offset: int=0) -> Query:
+    """Page ranked projection matches (1–500 per page)."""
     ...
 
-def lexical(text: str, limit: int=20, matches_limit: int=8) -> Query:
-  """Retrieve lexical candidates (default 20, range 1–50) and matches per
-  candidate (default 8, range 1–50).
+def lexical(text: str, limit: int=20, matches_limit: int=8, offset: int=0, evidence_for: int | None=None) -> Query:
+  """Page lexical targets (1–100) with 1–100 evidence previews per target.
+  To page all matching Blocks of one target, start at offset 0 with its
+  numeric ID in evidence_for. Advance offset until a short page.
   """
   ...
 
-def semantic(text: str, limit: int=20) -> Query:
-  """Retrieve semantic candidates. Limit defaults to 20 (1–50)."""
+def semantic(text: str, limit: int=20, offset: int=0) -> Query:
+  """Page semantic candidates (1–100). Advance offset until a short page."""
   ...
 
-def scan(cond: Condition, limit: int=100) -> Query:
-  """Scan Blocks by condition. Candidate limit defaults to 100 (1–500)."""
+def hybrid(text: str, limit: int=20, offset: int=0, matches_limit: int=8) -> Query:
+  """Fuse full lexical and semantic rankings before paging (1–100). Use |
+  instead to combine only the particular candidates of two query expressions.
+  """
+  ...
+
+def scan(cond: Condition, limit: int=100, offset: int=0) -> Query:
+  """Page Blocks in ID order (1–500). Advance offset until a short page."""
   ...
 
 def hits(items: list[Hit]) -> Query:
@@ -122,7 +139,9 @@ def fetch(query: Query) -> list[Hit]:
   """
   ...
 
-def judge(question: str, hits: list[Hit], choices: list[str]) -> list[str]: ...
+def judge(question: str, hits: list[Hit], choices: list[str], offset: int=0) -> list[str]:
+  """Judge the 4000-character excerpt starting at offset for each candidate."""
+  ...
 
 def project(hits: list[Hit], text: Callable[[Hit], str], kind: Literal['lexical', 'semantic']) -> Index: ...
 

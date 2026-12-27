@@ -44,11 +44,12 @@ def block_predicate(tree: tuple, depth: int = 0) -> ColumnElement[bool]:
 
 
 class ScanRepository(Repository):
-  async def scan(self, tree: tuple, limit: int) -> list[BlockModel]:
+  async def scan(self, tree: tuple, limit: int, offset: int = 0) -> list[BlockModel]:
     query = (
       select(BlockModel)
       .where(block_predicate(tree))
       .order_by(col(BlockModel.id))
+      .offset(offset)
       .limit(limit)
     )
     return list(await self._session.scalars(query))

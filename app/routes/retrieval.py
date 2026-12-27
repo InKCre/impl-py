@@ -20,6 +20,7 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 from inkcre_core.schemas.retrieval_program import (
   RETRIEVAL_PROGRAM_CAPABILITY,
+  PAGED_RETRIEVAL_PROGRAM_CAPABILITY,
   RetrievalProgramRequest,
   RetrievalProgramResult,
   ProgramDiagnostic,
@@ -33,8 +34,9 @@ from .entities import relation_record
 
 ROUTER = fastapi.APIRouter(tags=["retrieval"])
 
-PROGRAMS_INBOUND = PeerHTTPInbound(
-  capability=RETRIEVAL_PROGRAM_CAPABILITY, method="POST", path="/retrieval/programs"
+PROGRAMS_INBOUNDS = tuple(
+  PeerHTTPInbound(capability=capability, method="POST", path="/retrieval/programs")
+  for capability in (RETRIEVAL_PROGRAM_CAPABILITY, PAGED_RETRIEVAL_PROGRAM_CAPABILITY)
 )
 
 

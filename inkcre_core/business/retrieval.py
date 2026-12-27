@@ -8,8 +8,6 @@ from inkcre_core.schemas.retrieval import (
   RetrievalResult,
 )
 
-MAX_GRAPH_REASONS = 8
-
 
 def split_ref(ref: str) -> tuple[EntityType, int]:
   kind, _, identity = ref.partition(":")
@@ -20,8 +18,9 @@ def ranked(items: Iterable[RetrievalItem]) -> list[RetrievalItem]:
   return sorted(items, key=lambda item: (-item.score, *split_ref(item.entity)))
 
 
-def completed(items: list[RetrievalItem], limit: int | None = None) -> RetrievalResult:
-  return RetrievalResult(status="found" if items else "not_found", items=items[:limit])
+def completed(items: list[RetrievalItem], limit: int, offset: int = 0) -> RetrievalResult:
+  page = items[offset : offset + limit]
+  return RetrievalResult(status="found" if page else "not_found", items=page)
 
 
 def fuse(
@@ -57,7 +56,7 @@ def ordered_reasons(reasons: list[Reason]) -> list[Reason]:
   )
   structure = [reason for reason in reasons if reason.kind == "structure"]
   scripted = [reason for reason in reasons if reason.kind == "script"]
-  return [*seeds, *features, *scripted, *[*propagation, *structure][:MAX_GRAPH_REASONS]]
+  return [*seeds, *features, *scripted, *propagation, *structure]
 
 
 def _propagation_order(reason: PropagationReason) -> tuple[float, int, tuple[int, ...]]:

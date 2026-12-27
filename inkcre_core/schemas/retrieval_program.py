@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from inkcre_core.schemas.retrieval import RetrievalItem
 
 RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v2"
+PAGED_RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v3"
 
 
 class RetrievalProgramRequest(BaseModel):

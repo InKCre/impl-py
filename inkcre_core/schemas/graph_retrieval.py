@@ -19,6 +19,7 @@ class ExpansionOptions(RetrievalContract):
   direction: GraphDirection = "both"
   relation_contents: tuple[str, ...] | SkipJsonSchema[None] = None
   limit: TopK = 20
+  offset: int = Field(default=0, strict=True, ge=0)
   max_edges: int = Field(default=2000, strict=True, ge=1, le=10000)
 
   _require_contents = field_validator("relation_contents", mode="before")(

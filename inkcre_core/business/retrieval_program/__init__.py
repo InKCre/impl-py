@@ -46,7 +46,7 @@ SCRIPT_NAME = "retrieval.py"
 PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8")
 FINALIZER = "inkcre_finish__"
 STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
-SESSION_VERSION = f"{MONTY_VERSION}:3"
+SESSION_VERSION = f"{MONTY_VERSION}:4"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
 JSON_VALUE = TypeAdapter(JsonValue)

@@ -6,7 +6,7 @@ import math
 import re
 from struct import Struct
 from uuid import uuid4
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -33,7 +33,8 @@ from inkcre_core.schemas.ai import (
   FunctionTool,
   UserMessage,
 )
-from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope
 from inkcre_core.schemas.graph_navigation_retrieval import MAX_MAX_HOPS, GraphDirection
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -57,7 +58,9 @@ MAX_PROJECTION_VECTOR_BYTES = 12 * 1024 * 1024
 PROJECTION_HANDLE = b"\0InKCre projection\0"
 PROJECTION_KEYS = re.compile(PROJECTION_HANDLE + rb"([0-9a-f]{32})")
 
-type FeatureArguments = tuple[FeatureName, str, int, int]
+type SearchKind = FeatureName | Literal["hybrid"]
+type FeatureArguments = tuple[SearchKind, str, int, int, int, int | None]
+type PropagationSettings = tuple[int, float, int, int, int]
 type HitRow = tuple[str, str, str, str, float, list[dict[str, Any]]]
 type EdgeRow = tuple[str, HitRow, HitRow, float]
 type Condition = tuple[str, Any, Any]
@@ -74,6 +77,12 @@ def _count(value: int, cap: int) -> int:
   return value
 
 
+def _offset(value: int) -> int:
+  if type(value) is not int or not 0 <= value < 2**63:
+    raise ValueError("Expected a nonnegative offset within database range")
+  return value
+
+
 def _bounded_text(text: str, cap: int = MAX_TEXT) -> str:
   if not isinstance(text, str):
     raise ValueError("Expected text")
@@ -83,8 +92,6 @@ def _bounded_text(text: str, cap: int = MAX_TEXT) -> str:
 
 
 def _rows(rows: list[HitRow]) -> list[RetrievalItem]:
-  if rows:
-    _count(len(rows), MAX_ROWS)
   return [
     RetrievalItem(entity=ref, label=title, score=score, reasons=reasons)
     for ref, title, _, _, score, reasons in rows
@@ -219,18 +226,27 @@ class RetrievalHost:
       )
     return packed
 
-  async def feature(
-    self, kind: FeatureName, text: str, limit: int, matches_limit: int
+  async def feature(  # noqa: PLR0913
+    self,
+    kind: SearchKind,
+    text: str,
+    limit: int,
+    matches_limit: int,
+    offset: int,
+    evidence_for: int | None,
   ) -> list[HitRow]:
-    result = await retrieve_features(
-      FeatureQuery(
-        query=_bounded_text(text, 4096),
-        features=(kind,),
-        limit=_count(limit, 50),
-        matches_limit=_count(matches_limit, 50),
-      ),
-      blocks=self.blocks,
+    query = FeatureQuery(
+      query=_bounded_text(text, 4096),
+      features=("lexical", "semantic") if kind == "hybrid" else (kind,),
+      limit=_count(limit, SEARCH_PAGE_SIZE),
+      matches_limit=_count(matches_limit, SEARCH_PAGE_SIZE),
+      evidence_for=evidence_for,
     )
+    if _offset(offset):
+      query = FeatureQuery.model_validate(
+        {**query.model_dump(exclude_none=True), "cursor": query.window.scope.encode(offset)}
+      )
+    result = await retrieve_features(query, blocks=self.blocks)
     if result.errors:
       raise ValueError(result.errors[0].message)
     return await self._pack(result.items)
@@ -247,16 +263,16 @@ class RetrievalHost:
       raise second
     return first, second
 
-  async def scan(self, tree: Condition, limit: int) -> list[HitRow]:
+  async def scan(self, tree: Condition, limit: int, offset: int = 0) -> list[HitRow]:
     async with scan_uow() as repository:
-      blocks = await repository.scan(tree, _count(limit, MAX_ROWS))
+      blocks = await repository.scan(tree, _count(limit, MAX_ROWS), _offset(offset))
     self.blocks.update({block.id: block for block in blocks if block.id is not None})
     return await self._pack(
       [
         RetrievalItem(
           entity=f"block:{block.id}", score=1 / rank, reasons=[SeedReason(rank=rank)]
         )
-        for rank, block in enumerate(blocks, 1)
+        for rank, block in enumerate(blocks, offset + 1)
       ]
     )
 
@@ -290,9 +306,13 @@ class RetrievalHost:
     return sorted(rows, key=lambda row: row[4], reverse=True)[: _count(count, MAX_ROWS)]
 
   async def fuse(self, left: list[HitRow], right: list[HitRow]) -> list[HitRow]:
-    return await self._pack(fuse([_rows(left), _rows(right)], 60, [1, 1])[:MAX_ROWS])
+    return await self._pack(fuse([_rows(left), _rows(right)], RRF_K, [1, 1]))
 
-  async def text(self, ref: str) -> str:
+  async def text(self, ref: str, offset: int = 0, length: int | None = None) -> str:
+    start = _offset(offset)
+    if length is not None and (type(length) is not int or length <= 0):
+      raise ValueError("Expected a positive character count")
+    end = start + length if length is not None else None
     kind, identity = split_ref(ref)
     if kind == "block":
       blocks, _ = await get_entity_records({identity}, ())
@@ -306,7 +326,7 @@ class RetrievalHost:
       if relation is None:
         raise ValueError("Relation no longer exists")
       value = await RelationService.get_text(relation)
-    return _bounded_text(value or "")
+    return _bounded_text((value or "")[start:end])
 
   def _edge_limit(self) -> int:
     if self.remaining_edges <= 0:
@@ -326,31 +346,46 @@ class RetrievalHost:
     ]
 
   async def edges(
-    self, ref: str, direction: GraphDirection, via: Condition | None
-  ) -> list[EdgeRow]:
+    self,
+    ref: str,
+    direction: GraphDirection,
+    via: Condition | None,
+    limit: int | None = None,
+    cursor: str | None = None,
+  ) -> tuple[list[EdgeRow], str | None]:
     budget = self._edge_limit()
+    size = min(_count(limit, MAX_RESULTS), budget) if limit is not None else budget
     kind, identity = split_ref(ref)
     options = ExpansionOptions(direction=direction)
+    scope = CursorScope("incident_edges", ref, direction, via)
+    after = scope.decode(cursor)
     if kind != "block":
-      return []
+      return [], None
     async with graph_read_uow() as uow:
       rows = await uow.relations.read_incident_edges(
         [identity],
         direction=options.direction,
         contents=_contents(via),
         disabled_contents=(),
-        limit=budget + 1,
+        limit=size + 1,
+        after=after,
       )
-    if len(rows) > budget:
-      raise limit_error("graph_edges", "Graph edge budget reached")
+    next_cursor = None
+    if len(rows) > size:
+      if limit is None:
+        raise limit_error("graph_edges", "Graph edge budget reached. Use edge_page().")
+      rows = rows[:size]
+      # Resume after the last examined relation, including post-filtered rows.
+      next_cursor = scope.encode(rows[-1][1])
     self.remaining_edges -= len(rows)
-    return await self._edge_rows(
+    edges = await self._edge_rows(
       [
         (content, source, target)
         for _, _, source, target, content in rows
         if _allows(content, via)
       ]
     )
+    return edges, next_cursor
 
   async def paths(
     self, ref: str, steps: list[tuple[GraphDirection, str]], limit: int, offset: int
@@ -377,7 +412,7 @@ class RetrievalHost:
     ]
 
   async def _seeds(self, rows: list[HitRow]) -> dict[int, float]:
-    return await seed_blocks(_rows(rows), 50)
+    return await seed_blocks(_rows(rows))
 
   async def _graph_result(self, result: RetrievalResult) -> list[HitRow]:
     if result.status == "limit_reached":
@@ -389,10 +424,18 @@ class RetrievalHost:
     return await self._pack(result.items)
 
   async def expand(
-    self, rows: list[HitRow], via: Condition | None, direction: GraphDirection = "out"
+    self,
+    rows: list[HitRow],
+    via: Condition | None,
+    direction: GraphDirection,
+    limit: int,
+    offset: int,
   ) -> list[HitRow]:
     options = ExpansionOptions(
-      direction=direction, limit=MAX_RESULTS, max_edges=self._edge_limit()
+      direction=direction,
+      limit=_count(limit, MAX_RESULTS),
+      offset=_offset(offset),
+      max_edges=self._edge_limit(),
     )
     options = options.model_copy(update={"relation_contents": _contents(via)})
     result = await expand(
@@ -402,14 +445,19 @@ class RetrievalHost:
     )
     return await self._graph_result(result)
 
-  def _options(self, depth: int, decay: float, via: Condition | None) -> PropagationOptions:
+  def _options(
+    self, via: Condition | None, settings: PropagationSettings
+  ) -> PropagationOptions:
+    depth, decay, limit, offset, max_expansions = settings
     if type(depth) is int and depth > 3:
       raise limit_error("graph_depth", "Propagation depth exceeds 3")
     options = PropagationOptions(
       depth=depth,
       decay=decay,
       direction="out",
-      limit=MAX_RESULTS,
+      limit=_count(limit, MAX_RESULTS),
+      offset=_offset(offset),
+      max_expansions=max_expansions,
       max_edges=self._edge_limit(),
     )
     return options.model_copy(update={"relation_contents": _contents(via)})
@@ -424,20 +472,20 @@ class RetrievalHost:
     ]
 
   async def propagate(
-    self, rows: list[HitRow], depth: int, decay: float, via: Condition | None
+    self, rows: list[HitRow], via: Condition | None, settings: PropagationSettings
   ) -> list[HitRow]:
     async def strategy(batch: EdgeBatch) -> list[WeightedEdges]:
       return [(node, edges, {}) for node, edges in self._filter(batch, via)]
 
-    options = self._options(depth, decay, via)
+    options = self._options(via, settings)
     return await self._graph_result(
       await propagate(options, await self._seeds(rows), strategy=strategy)
     )
 
   async def conduct_start(
-    self, rows: list[HitRow], depth: int, decay: float, via: Condition | None
+    self, rows: list[HitRow], via: Condition | None, settings: PropagationSettings
   ):
-    options = self._options(depth, decay, via)
+    options = self._options(via, settings)
     handle = self.next_handle
     self.next_handle += 1
     state = ConductTurn(propagation_turns(options, await self._seeds(rows)), via, [])
@@ -472,33 +520,40 @@ class RetrievalHost:
     return await self._edge_rows(edges), None
 
   async def rank(
-    self, scores: list[tuple[str, float]], reason: str, *, limit: int | None = None
+    self,
+    scores: list[tuple[str, float]],
+    reason: str,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
   ) -> list[HitRow]:
     if len(scores) > MAX_ROWS:
       raise limit_error("result_count", f"Ranking exceeds {MAX_ROWS} rows")
     _bounded_text(reason, 1024)
+    end = offset + limit if limit is not None else None
     if any(not math.isfinite(score) for _, score in scores):
       raise ValueError("Ranking scores must be finite")
     return await self._pack(
       ranked(
         RetrievalItem(entity=ref, score=score, reasons=[ScriptReason(summary=reason)])
         for ref, score in scores
-      )[:limit]
+      )[offset:end]
     )
 
-  async def judge(self, question: str, refs: list[str], choices: list[str]) -> list[str]:
+  async def judge(
+    self, question: str, refs: list[str], choices: list[str], offset: int = 0
+  ) -> list[str]:
     _bounded_text(question, 4096)
     if not refs:
       return []
     _count(len(refs), MAX_RESULTS)
-    if not 1 <= len(choices) <= 20 or len(set(choices)) != len(choices):
-      raise ValueError("Provide between 1 and 20 distinct judge choices")
-    for choice in choices:
-      _bounded_text(choice, 256)
+    if not choices or len(set(choices)) != len(choices):
+      raise ValueError("Provide distinct judge choices")
+    _bounded_text(json.dumps(choices, ensure_ascii=False))
     model = await configured_decision_model()
     if model is None:
       raise ValueError("No retrieval decision model configured")
-    texts = [(ref, (await self.text(ref))[:4000]) for ref in refs]
+    texts = [(ref, await self.text(ref, offset, 4000)) for ref in refs]
     tool = FunctionTool(
       id="verdicts",
       description="Return one choice per input, in order",
@@ -627,10 +682,11 @@ class RetrievalHost:
     return PROJECTIONS.dump_json(live)
 
   async def search_projection(
-    self, handle: bytes | None, text: str, limit: int
+    self, handle: bytes | None, text: str, limit: int, offset: int = 0
   ) -> list[HitRow]:
     _bounded_text(text, 4096)
     limit = _count(limit, MAX_ROWS)
+    _offset(offset)
     if handle is None:
       return []
     match = PROJECTION_KEYS.fullmatch(handle)
@@ -659,5 +715,8 @@ class RetrievalHost:
           score = sum(left * right for left, right in zip(query, vector, strict=True))
           scores.append((ref, score / (query_norm * norm)))
     return await self.rank(
-      [(ref, score) for ref, score in scores if score > 0], f"{kind} 投影", limit=limit
+      [(ref, score) for ref, score in scores if score > 0],
+      f"{kind} 投影",
+      limit=limit,
+      offset=offset,
     )
