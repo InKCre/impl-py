@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.36.0 - 2026-12-27
+
+### Added
+
+- 支持指定向量配置进行多语言检索，按批准的资料分批建索引。可选本地 E5 模型，受管计费试验在发出请求前预占预算。 (#multilingual-search)
+
+
 ## 0.35.2 - 2026-12-27
 
 ### Fixed
