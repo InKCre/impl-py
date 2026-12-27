@@ -881,7 +881,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
 def _accept_legacy_endpoints[**P](
   write: Callable[P, Awaitable[RelationModel]],
 ) -> Callable[P, typing.Coroutine[object, object, RelationModel]]:
-  """Keep the typed SDK signature while accepting pre-0.3.22 extension calls."""
+  """Keep the typed SDK signature while accepting legacy extension calls."""
 
   @wraps(write)
   async def invoke(*args: P.args, **kwargs: P.kwargs) -> RelationModel:

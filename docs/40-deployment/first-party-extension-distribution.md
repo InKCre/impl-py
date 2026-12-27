@@ -4,9 +4,17 @@
 
 按[共享扩展发布纪律](../_shared/20-product-tdd/extension-release-and-installation.md)及[文档发布规则](../_shared/20-product-tdd/extension-documentation-hosting.md)处理可交付制品。
 
+## 核对宿主兼容范围
+
+在仓库根目录运行 `pdm run check:extension-sdk origin/main`。也可将 `origin/main` 换成本地已有的提交或标签。PR 检查会自动使用目标分支的基准提交。
+
+命令读取该提交的 [Python Host SDK 版本](../../app/version.py)，只对各自 `pyproject.toml` 中 `host-sdk-version` 包含此版本的扩展做类型检查。Pyrefly 优先读取旧宿主的接口，扩展使用当前工作树的源码，忽略上次打包留下的 `build/`。无需切换分支或启动数据库。
+
+如果扩展引用了旧接口中不存在的方法，先核对是否需要这个依赖。确实需要时，给新增能力分配未被主线占用的 SDK 版本，并同步调整依赖它的扩展下限和变更说明。调整后分别用旧宿主提交和已提交的新宿主运行检查。静态检查只覆盖指定版本，仍需验证实际 wheel 的加载、启停和旧数据读取。
+
 ## 声明配置和状态
 
-从 Python Host SDK 0.3.22 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。
+从 Python Host SDK 0.3.23 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。
 
 ```python
 class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
@@ -18,9 +26,9 @@ class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ex
 
 省略第二个类型时使用 SDK 的空状态。直接继承未带参数的 `ExtensionBase` 默认使用空配置和空状态。`SourceBase[Config]` 和 `SinkBase[Config]` 同样读取各自的配置模型。
 
-先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.22`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
+先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.23`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
 
-扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.22 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
+扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.23 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
 
 ## 声明输入和能力
 

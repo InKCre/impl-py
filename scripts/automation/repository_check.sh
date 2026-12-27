@@ -76,6 +76,7 @@ case "${1:-}" in
     if [[ "${BASE_REVISION:-}" =~ ^[0-9a-f]{40}$ ]] &&
       [ "$BASE_REVISION" != 0000000000000000000000000000000000000000 ]; then
       arguments+=(--base "$BASE_REVISION")
+      pdm run check:extension-sdk "$BASE_REVISION"
     fi
     if [ "${RELEASE_PR:-false}" = true ]; then arguments+=(--release-pr); fi
     if [ "${MERGED_CHANGE:-false}" = true ]; then arguments+=(--merged); fi

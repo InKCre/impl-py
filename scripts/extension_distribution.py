@@ -4,9 +4,12 @@ import argparse
 import ast
 import configparser
 from email.parser import BytesParser
+from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
+import tempfile
 import tomllib
 import typing
 import zipfile
@@ -14,7 +17,7 @@ import zipfile
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
-from semantic_version import NpmSpec
+from semantic_version import NpmSpec, Version as SDKVersion
 
 
 ENTRY_POINT_GROUP = "inkcre.core.extensions"
@@ -186,6 +189,51 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
     raise ValueError("wheel entry point differs from producer metadata")
 
 
+def check_sdk(revision: str) -> int:
+  """Type-check today's extensions against the host they say can load them."""
+  root = Path(__file__).resolve().parents[1]
+  with tempfile.TemporaryDirectory(prefix="inkcre-host-") as directory:
+    host = Path(directory)
+    packages = ("app", "inkcre_core", "libs", "utils")
+    archive = subprocess.check_output(  # noqa: S603 - read a local Git tree.
+      ["git", "archive", "--format=zip", "--", revision, *packages], cwd=root
+    )
+    with zipfile.ZipFile(BytesIO(archive)) as source:
+      source.extractall(host)
+    # Read the SDK version without importing any code from the other revision.
+    for statement in ast.parse((host / "app/version.py").read_bytes()).body:
+      match statement:
+        case ast.Assign(
+          targets=[ast.Name(id="CORE_VERSION")], value=ast.Constant(value=str(version))
+        ):
+          sdk = SDKVersion(version)
+          break
+    else:
+      raise ValueError(f"Cannot read CORE_VERSION at {revision}")
+    targets = [
+      file.parent.relative_to(root)
+      for file in sorted((root / "extensions").glob("*/pyproject.toml"))
+      if NpmSpec(read_project(file.parent).host_sdk_version).match(sdk)
+    ]
+    print(f"Python Host SDK {sdk} ({revision}) · {len(targets)} 个扩展", flush=True)
+    if not targets:
+      return 0
+    checker = [
+      "pyrefly",
+      "check",
+      "--config=pyproject.toml",
+      "--output-format=min-text",
+      "--disable-search-path-heuristics",
+      "--enable-fallback-search-path=false",
+      "--project-excludes=**/build/**",
+    ]
+    paths = ["--search-path", host, "--search-path", root]
+    result = subprocess.run([*checker, *paths, *targets], cwd=root, check=False)  # noqa: S603
+    if result.returncode:
+      print(f"核对扩展是否依赖 {revision} 未提供的接口，并检查 host-sdk-version。")
+    return result.returncode
+
+
 def main() -> int:
   parser = argparse.ArgumentParser()
   subparsers = parser.add_subparsers(dest="command", required=True)
@@ -197,7 +245,12 @@ def main() -> int:
   verify_parser = subparsers.add_parser("verify-wheel")
   verify_parser.add_argument("--project", type=Path, required=True)
   verify_parser.add_argument("--wheel", type=Path, required=True)
+  subparsers.add_parser("check-sdk", help="核对扩展声明兼容的宿主接口").add_argument(
+    "revision", help="本地可读的宿主提交，如 origin/main"
+  )
   args = parser.parse_args()
+  if args.command == "check-sdk":
+    return check_sdk(args.revision)
 
   project = read_project(args.project)
   if args.command == "metadata":

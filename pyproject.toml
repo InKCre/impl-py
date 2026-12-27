@@ -133,6 +133,7 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "build:extension-preview" = { cmd = "python scripts/build_extension_preview.py {args}", help = "构建扩展预览 wheel" }
 "release:prepare" = { cmd = "python scripts/release.py prepare {args}", help = "写入待发布版本和变更日志" }
 "check:core-package" = { cmd = "python scripts/check_core_package.py", help = "构建并验证独立 Core wheel" }
+"check:extension-sdk" = { cmd = "python scripts/extension_distribution.py check-sdk {args}", help = "给定宿主提交，检查声明兼容的扩展（如 origin/main）" }
 "check:extension-wheels" = { cmd = "bash scripts/automation/repository_check.sh extension-wheels", help = "构建并验证第一方扩展 wheel" }
 "check:cli" = { cmd = "bash scripts/automation/cli_publication.sh check-build", help = "检查并打包独立 CLI" }
 "check:scope" = { cmd = "bash scripts/automation/repository_check.sh check-scope", help = "显示默认检查范围与验收入口" }
