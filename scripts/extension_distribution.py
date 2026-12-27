@@ -6,62 +6,67 @@ import configparser
 from email.parser import BytesParser
 from io import BytesIO
 import json
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import Path
 import subprocess
 import tempfile
 import tomllib
-import typing
+from typing import Annotated, Literal
 import zipfile
 
+from inkcre_extension_toolkit.contracts import (
+  CanonicalExtensionName,
+  ContractModel,
+  NativePrepareReleaseRequest,
+  StrictSemVer,
+  validate_host_sdk_range,
+)
+from inkcre_extension_toolkit.python_distribution import inspect_wheel
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-from packaging.version import Version
+from pydantic import AfterValidator, BaseModel, Field
 from semantic_version import NpmSpec, Version as SDKVersion
 
 
 ENTRY_POINT_GROUP = "inkcre.core.extensions"
-_NAME_PATTERN = re.compile(
-  r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?/"
-  r"[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
-)
 
 
-class ProducerProject(typing.NamedTuple):
-  coordinate: str
-  nickname: str
-  version: str
-  project: str
-  host_sdk: str
-  host_sdk_version: str
-  entry_name: str
-  entry_object: str
+NonEmpty = Annotated[str, Field(min_length=1)]
+
+
+class EntryPoint(BaseModel):
+  group: str = ENTRY_POINT_GROUP
+  name: NonEmpty
+  object: NonEmpty
+
+
+class ProducerProject(ContractModel):
+  coordinate: CanonicalExtensionName
+  nickname: Annotated[str, Field(min_length=1, max_length=128)]
+  version: StrictSemVer
+  project: NonEmpty
+  host_sdk: Literal["core-py"]
+  host_sdk_version: Annotated[
+    str, Field(min_length=1), AfterValidator(validate_host_sdk_range)
+  ]
+  entry_point: EntryPoint
   dependencies: tuple[str, ...]
 
   def prepare_document(
-    self,
-    *,
-    source_repository: str,
-    source_revision: str,
-    build_id: str,
+    self, *, source_repository: str, source_revision: str, build_id: str
   ) -> dict[str, object]:
-    return {
-      "nickname": self.nickname,
-      "version": self.version,
-      "python": {
-        "project": self.project,
-        "host_sdk": self.host_sdk,
-        "host_sdk_version": self.host_sdk_version,
-        "entry_point": {
-          "group": ENTRY_POINT_GROUP,
-          "name": self.entry_name,
-          "object": self.entry_object,
+    return NativePrepareReleaseRequest.model_validate(
+      {
+        "nickname": self.nickname,
+        "version": self.version,
+        "python": {
+          **self.model_dump(
+            include={"project", "host_sdk", "host_sdk_version", "entry_point"}
+          ),
+          "source_repository": source_repository,
+          "source_revision": source_revision,
+          "build_id": build_id,
         },
-        "source_repository": source_repository,
-        "source_revision": source_revision,
-        "build_id": build_id,
-      },
-    }
+      }
+    ).model_dump(mode="json", exclude_none=True)
 
 
 class CaseSensitiveConfigParser(configparser.ConfigParser):
@@ -72,88 +77,67 @@ class CaseSensitiveConfigParser(configparser.ConfigParser):
 def read_project(project_directory: Path) -> ProducerProject:
   pyproject = project_directory / "pyproject.toml"
   value = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-  project = value.get("project")
-  producer = value.get("tool", {}).get("inkcre-extension")
-  if not isinstance(project, dict) or not isinstance(producer, dict):
-    raise ValueError(f"{pyproject} omits project or tool.inkcre-extension")
-  entry_groups = project.get("entry-points")
-  entries = entry_groups.get(ENTRY_POINT_GROUP) if isinstance(entry_groups, dict) else None
-  if not isinstance(entries, dict) or len(entries) != 1:
-    raise ValueError(f"{pyproject} must declare exactly one Core Extension entry point")
-  entry_name, entry_object = next(iter(entries.items()))
-  required_strings = {
-    "coordinate": producer.get("name"),
-    "nickname": producer.get("nickname"),
-    "version": project.get("version"),
-    "project": project.get("name"),
-    "host_sdk": producer.get("host-sdk"),
-    "host_sdk_version": producer.get("host-sdk-version"),
-    "entry_name": entry_name,
-    "entry_object": entry_object,
-  }
-  if any(not isinstance(item, str) or not item for item in required_strings.values()):
-    raise ValueError(f"{pyproject} contains incomplete producer metadata")
-  if _NAME_PATTERN.fullmatch(typing.cast(str, required_strings["coordinate"])) is None:
-    raise ValueError(f"{pyproject} contains a noncanonical Extension Name")
-  if required_strings["host_sdk"] != "core-py":
-    raise ValueError(f"{pyproject} targets another Host SDK")
   try:
-    NpmSpec(typing.cast(str, required_strings["host_sdk_version"]))
-  except ValueError as error:
-    raise ValueError(f"{pyproject} contains an invalid Host SDK SemVer range") from error
-  Version(typing.cast(str, required_strings["version"]))
-  dependencies = project.get("dependencies", [])
-  if not isinstance(dependencies, list) or any(
-    not isinstance(dependency, str) for dependency in dependencies
-  ):
-    raise ValueError(f"{pyproject} dependencies must be strings")
-  return ProducerProject(
-    **typing.cast(dict[str, str], required_strings),
-    dependencies=tuple(dependencies),
-  )
+    project = value["project"]
+    producer = value["tool"]["inkcre-extension"]
+    entries = project["entry-points"][ENTRY_POINT_GROUP]
+    if not isinstance(entries, dict) or len(entries) != 1:
+      raise ValueError("expected exactly one Core Extension entry point")
+    name, target = next(iter(entries.items()))
+    return ProducerProject(
+      coordinate=producer["name"],
+      nickname=producer["nickname"],
+      version=project["version"],
+      project=project["name"],
+      host_sdk=producer["host-sdk"],
+      host_sdk_version=producer["host-sdk-version"],
+      entry_point=EntryPoint(name=name, object=target),
+      dependencies=project.get("dependencies", ()),
+    )
+  except (KeyError, TypeError, ValueError) as error:
+    raise ValueError(f"Invalid Extension metadata in {pyproject}: {error}") from error
 
 
 def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
-  with zipfile.ZipFile(wheel_path) as archive:
+  content = wheel_path.read_bytes()
+  entry = project.entry_point
+  wheel = inspect_wheel(
+    wheel_path.name,
+    content,
+    expected_project=project.project,
+    expected_release_version=project.version,
+    expected_entry_point=entry,
+  )
+  # The Registry checks the declared entry. A first-party package must have
+  # only that entry, in the shared namespace, with the matching runtime ID.
+  with zipfile.ZipFile(BytesIO(content)) as archive:
     names = archive.namelist()
-    if len(names) != len(set(names)):
-      raise ValueError("wheel contains duplicate members")
-    for name in names:
-      path = PurePosixPath(name)
-      if path.is_absolute() or "\\" in name or ".." in path.parts:
-        raise ValueError("wheel contains an unsafe member")
     if "extensions/__init__.py" in names:
       raise ValueError("wheel must contribute to the PEP 420 extensions namespace")
-    dist_info = {
-      name.split("/", 1)[0] for name in names if name.endswith(".dist-info/METADATA")
-    }
-    if len(dist_info) != 1:
-      raise ValueError("wheel must contain exactly one METADATA record")
-    dist_info_directory = dist_info.pop()
-    metadata = BytesParser().parsebytes(archive.read(f"{dist_info_directory}/METADATA"))
+    (entry_file,) = (n for n in names if n.endswith(".dist-info/entry_points.txt"))
     entry_points = CaseSensitiveConfigParser(interpolation=None)
-    entry_points.read_string(
-      archive.read(f"{dist_info_directory}/entry_points.txt").decode("utf-8")
-    )
-    module, _, class_name = project.entry_object.partition(":")
+    entry_points.read_string(archive.read(entry_file).decode("utf-8"))
+    if dict(entry_points[ENTRY_POINT_GROUP]) != {entry.name: entry.object}:
+      raise ValueError("wheel entry point differs from producer metadata")
+    module, _, class_name = entry.object.partition(":")
     runtime_id = project.coordinate.partition("/")[2]
-    if project.entry_name.replace("_", "-") != runtime_id:
+    if entry.name.replace("_", "-") != runtime_id:
       raise ValueError(
-        f"wheel entry point {project.entry_name!r} does not represent "
+        f"wheel entry point {entry.name!r} does not represent "
         f"the runtime identity {runtime_id!r}"
       )
     module_parts = module.split(".")
-    if module_parts[:2] != ["extensions", project.entry_name]:
+    if module_parts[:2] != ["extensions", entry.name]:
       raise ValueError(
-        f"wheel entry point {project.entry_name!r} must live in "
-        f"extensions.{project.entry_name}, got {module!r}"
+        f"wheel entry point {entry.name!r} must live in "
+        f"extensions.{entry.name}, got {module!r}"
       )
     module_path = "/".join(module_parts)
     sources = [
       path for path in (f"{module_path}.py", f"{module_path}/__init__.py") if path in names
     ]
     if len(sources) != 1:
-      raise ValueError(f"expected one wheel module for {project.entry_object}")
+      raise ValueError(f"expected one wheel module for {entry.object}")
     tree = ast.parse(archive.read(sources[0]), filename=sources[0])
     declarations = [
       keyword.value
@@ -164,29 +148,20 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
     ]
     declared_id = declarations[0] if len(declarations) == 1 else None
     if not isinstance(declared_id, ast.Constant) or not isinstance(declared_id.value, str):
-      raise ValueError(
-        f"{project.entry_object} must declare its literal ExtensionBase ext_id"
-      )
+      raise ValueError(f"{entry.object} must declare its literal ExtensionBase ext_id")
     if declared_id.value != runtime_id:
       raise ValueError(
-        f"{project.entry_object} declares ext_id {declared_id.value!r}, "
+        f"{entry.object} declares ext_id {declared_id.value!r}, "
         f"but {project.coordinate!r} requires {runtime_id!r}"
       )
 
-  if canonicalize_name(metadata["Name"]) != canonicalize_name(project.project):
-    raise ValueError("wheel Project Name differs from pyproject")
-  if Version(metadata["Version"]) != Version(project.version):
-    raise ValueError("wheel version differs from Extension Release")
+  metadata = BytesParser().parsebytes(wheel.metadata, headersonly=True)
   wheel_dependencies = {
     str(Requirement(value)) for value in metadata.get_all("Requires-Dist", [])
   }
   source_dependencies = {str(Requirement(value)) for value in project.dependencies}
   if wheel_dependencies != source_dependencies:
     raise ValueError("wheel dependencies differ from pyproject")
-  if not entry_points.has_section(ENTRY_POINT_GROUP):
-    raise ValueError("wheel omits the Core Extension entry-point group")
-  if dict(entry_points[ENTRY_POINT_GROUP]) != {project.entry_name: project.entry_object}:
-    raise ValueError("wheel entry point differs from producer metadata")
 
 
 def check_sdk(revision: str) -> int:

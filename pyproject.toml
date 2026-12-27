@@ -69,25 +69,27 @@ app = [
 ]
 
 [dependency-groups]
-extension-preview = [
+extension-build = [
     "build>=1.4.0,<2.0.0",
-    "inkcre-extension-toolkit[cli] @ https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl",
+    "inkcre-extension-toolkit @ https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl",
     "setuptools>=80.0.0,<81.0.0",
+    "wheel>=0.46,<0.48",
+]
+extension-preview = [
+    {include-group = "extension-build"},
+    "inkcre-extension-toolkit[cli]",
 ]
 extension-publisher = [
-    "build>=1.3.0,<2.0.0",
-    "inkcre-extension-toolkit[cli] @ https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl",
-    "setuptools>=80.0.0,<81.0.0",
+    {include-group = "extension-preview"},
     "uv>=0.8.0,<1.0.0",
 ]
 dev = [
-    "build>=1.3.0,<2.0.0",
+    {include-group = "extension-build"},
     "pytest>=9.0.2",
     "python-dotenv>=1.2.2",
     "pre-commit>=4.4.0",
     "ruff>=0.14.10",
     "pyrefly==1.1.1",
-    "setuptools>=80.0.0,<81.0.0",
     "towncrier==25.8.0",
 ]
 

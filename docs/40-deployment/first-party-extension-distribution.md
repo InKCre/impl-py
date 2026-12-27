@@ -12,6 +12,15 @@
 
 如果扩展引用了旧接口中不存在的方法，先核对是否需要这个依赖。确实需要时，给新增能力分配未被主线占用的 SDK 版本，并同步调整依赖它的扩展下限和变更说明。调整后分别用旧宿主提交和已提交的新宿主运行检查。静态检查只覆盖指定版本，仍需验证实际 wheel 的加载、启停和旧数据读取。
 
+## 本地构建和检查
+
+先按[开发环境准备](../../CONTRIBUTING.md#development-setup)安装。已有工作树提示缺少 `inkcre_extension_toolkit` 或 `wheel` 时，重新运行 `bash scripts/automation/repository_check.sh prepare core`。
+
+- 运行 `pdm run check:extension-wheels` 构建全部第一方扩展，检查完成后清理临时产物。
+- 需要拿到包时，运行 `pdm run build:extension-preview --extension rss --output .runtime/rss-preview`。按扩展目录名选择，省略 `--extension rss` 会构建全部扩展。指定一个不存在的输出目录，成功后按其中 `extensions.json` 的 `artifact` 找到可安装的 wheel。
+
+两条命令和交付流程都从当前源码的临时副本构建，包含本地源码修改，忽略旧的 `build/`、`dist/` 和 `*.egg-info/`。交付使用 `wheels/` 下已写入扩展身份且核验通过的包。`raw/` 下的是写入前的中间产物。构建失败不会留下半套输出，可以用原命令重试。
+
 ## 声明配置和状态
 
 从 Python Host SDK 0.3.23 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。

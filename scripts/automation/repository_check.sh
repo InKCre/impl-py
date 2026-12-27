@@ -83,21 +83,10 @@ case "${1:-}" in
     pdm run check:releases "${arguments[@]}"
     ;;
   extension-wheels)
-    projects="$(pdm run python scripts/release.py projects --extensions-only)"
-    test -n "$projects"
     build_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/inkcre-extension-wheels.XXXXXXXX")"
     trap 'rm -rf -- "$build_root"' EXIT
-    while IFS= read -r extension; do
-      output="$build_root/$extension"
-      mkdir -p "$output"
-      pdm run python -m build --wheel --no-isolation --outdir "$output" \
-        "extensions/$extension"
-      wheels=("$output"/*.whl)
-      test "${#wheels[@]}" = 1
-      test -f "${wheels[0]}"
-      pdm run python scripts/extension_distribution.py verify-wheel \
-        --project "extensions/$extension" --wheel "${wheels[0]}"
-    done <<< "$projects"
+    pdm run build:extension-preview --output "$build_root/verified" >/dev/null
+    echo "已构建并核验全部第一方扩展 wheel。"
     ;;
   *) echo "usage: $0 prepare|hook|cli-tools|dev|dev-database|check-scope|database-tests|release-intent|extension-wheels" >&2; exit 2 ;;
 esac

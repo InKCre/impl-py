@@ -42,22 +42,13 @@ case "${1:-}" in
       require_env "$name"
     done
     output="$(mktemp -d "${RUNNER_TEMP:-/tmp}/$EXTENSION.XXXXXX")"
-    mkdir --parents "$output/raw" "$output/finalized"
-    pdm run python -m build --wheel --no-isolation --outdir "$output/raw" \
-      "extensions/$EXTENSION"
-    wheel="$(find "$output/raw" -maxdepth 1 -type f -name '*.whl')"
-    test -n "$wheel"
-    test "$(find "$output/raw" -maxdepth 1 -type f -name '*.whl' | wc -l)" = 1
-    pdm run inkcre-ext python wheel finalize \
-      --project "extensions/$EXTENSION/pyproject.toml" --wheel "$wheel" \
-      --output-dir "$output/finalized"
-    wheel="$(find "$output/finalized" -maxdepth 1 -type f -name '*.whl')"
-    test "$(find "$output/finalized" -maxdepth 1 -type f -name '*.whl' | wc -l)" = 1
+    bundle="$output/verified"
+    pdm run build:extension-preview --output "$bundle" --extension "$EXTENSION"
+    wheel="$bundle/$(jq -er '.distributions[0].artifact' "$bundle/extensions.json")"
+    test -f "$wheel"
     metadata="${RUNNER_TEMP:-/tmp}/$EXTENSION-metadata.json"
-    pdm run python scripts/extension_distribution.py verify-wheel \
-      --project "extensions/$EXTENSION" --wheel "$wheel"
     pdm run python scripts/extension_distribution.py metadata \
-      --project "extensions/$EXTENSION" \
+      --project "$(dirname "$wheel")" \
       --source-repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
       --source-revision "$(git rev-parse HEAD)" --build-id "$GITHUB_RUN_ID" > "$metadata"
     emit_output metadata "$metadata"

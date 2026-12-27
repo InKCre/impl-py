@@ -2,10 +2,10 @@
 # It is not intended for manual editing.
 
 [metadata]
-groups = ["default", "app", "dev", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:c99367149643cde831b0f2e28c460edddd01d18679a1c84a604d113efc1de5e1"
+content_hash = "sha256:3c9d526fd9ed7cef88fdee1c29ac350c76923430a6a37254e9c3760f91bd01c4"
 
 [[metadata.targets]]
 requires_python = ">=3.12,<3.13"
@@ -157,7 +157,7 @@ name = "annotated-types"
 version = "0.8.0"
 requires_python = ">=3.10"
 summary = "Reusable constraint types to use with typing.Annotated"
-groups = ["default", "app", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 files = [
     {file = "annotated_types-0.8.0-py3-none-any.whl", hash = "sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0"},
     {file = "annotated_types-0.8.0.tar.gz", hash = "sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7"},
@@ -360,7 +360,7 @@ name = "build"
 version = "1.5.0"
 requires_python = ">= 3.10"
 summary = "A simple, correct Python build frontend"
-groups = ["dev", "extension-preview", "extension-publisher"]
+groups = ["dev", "extension-build", "extension-preview", "extension-publisher"]
 dependencies = [
     "colorama; os_name == \"nt\"",
     "importlib-metadata>=4.6; python_full_version < \"3.10.2\"",
@@ -494,7 +494,7 @@ name = "colorama"
 version = "0.4.6"
 requires_python = "!=3.0.*,!=3.1.*,!=3.2.*,!=3.3.*,!=3.4.*,!=3.5.*,!=3.6.*,>=2.7"
 summary = "Cross-platform colored terminal text."
-groups = ["default", "app", "dev", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 marker = "os_name == \"nt\" or sys_platform == \"win32\" or platform_system == \"Windows\""
 files = [
     {file = "colorama-0.4.6-py2.py3-none-any.whl", hash = "sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"},
@@ -1000,7 +1000,7 @@ version = "0.5.0"
 requires_python = "<3.14,>=3.12"
 url = "https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl"
 summary = "Developer and delivery tooling for InKCre Extensions"
-groups = ["extension-preview", "extension-publisher"]
+groups = ["dev", "extension-build", "extension-preview", "extension-publisher"]
 dependencies = [
     "packaging<27,>=25",
     "pydantic<3,>=2.10.6",
@@ -1596,7 +1596,7 @@ name = "packaging"
 version = "25.0"
 requires_python = ">=3.8"
 summary = "Core utilities for Python packages"
-groups = ["app", "dev", "extension-preview", "extension-publisher"]
+groups = ["app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 files = [
     {file = "packaging-25.0-py3-none-any.whl", hash = "sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484"},
     {file = "packaging-25.0.tar.gz", hash = "sha256:d443872c98d677bf60f6a1f2f8c1cb748e8fe762d2bf9d3148b5599295b0fc4f"},
@@ -1874,7 +1874,7 @@ name = "pydantic"
 version = "2.13.4"
 requires_python = ">=3.9"
 summary = "Data validation using Python type hints"
-groups = ["default", "app", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 dependencies = [
     "annotated-types>=0.6.0",
     "pydantic-core==2.46.4",
@@ -1891,7 +1891,7 @@ name = "pydantic-core"
 version = "2.46.4"
 requires_python = ">=3.9"
 summary = "Core functionality for Pydantic validation and serialization"
-groups = ["default", "app", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 dependencies = [
     "typing-extensions>=4.14.1",
 ]
@@ -2072,7 +2072,7 @@ name = "pyproject-hooks"
 version = "1.2.0"
 requires_python = ">=3.7"
 summary = "Wrappers to call pyproject.toml-based build backend hooks."
-groups = ["dev", "extension-preview", "extension-publisher"]
+groups = ["dev", "extension-build", "extension-preview", "extension-publisher"]
 files = [
     {file = "pyproject_hooks-1.2.0-py3-none-any.whl", hash = "sha256:9e5c6bfa8dcc30091c74b0cf803c81fdd29d94f01992a7707bc97babb1141913"},
     {file = "pyproject_hooks-1.2.0.tar.gz", hash = "sha256:1e859bd5c40fae9448642dd871adf459e5e2084186e8d2c2a79a824c970da1f8"},
@@ -2406,7 +2406,7 @@ name = "semantic-version"
 version = "2.10.0"
 requires_python = ">=2.7"
 summary = "A library implementing the 'SemVer' scheme."
-groups = ["app", "extension-preview", "extension-publisher"]
+groups = ["app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 files = [
     {file = "semantic_version-2.10.0-py2.py3-none-any.whl", hash = "sha256:de78a3b8e0feda74cabc54aab2da702113e33ac9d9eb9d2389bcf1f58b7d9177"},
     {file = "semantic_version-2.10.0.tar.gz", hash = "sha256:bdabb6d336998cbb378d4b9db3a4b56a1e3235701dc05ea2690d9a997ed5041c"},
@@ -2417,7 +2417,7 @@ name = "setuptools"
 version = "80.10.2"
 requires_python = ">=3.9"
 summary = "Easily download, build, install, upgrade, and uninstall Python packages"
-groups = ["dev", "extension-preview", "extension-publisher"]
+groups = ["dev", "extension-build", "extension-preview", "extension-publisher"]
 files = [
     {file = "setuptools-80.10.2-py3-none-any.whl", hash = "sha256:95b30ddfb717250edb492926c92b5221f7ef3fbcc2b07579bcd4a27da21d0173"},
     {file = "setuptools-80.10.2.tar.gz", hash = "sha256:8b0e9d10c784bf7d262c4e5ec5d4ec94127ce206e8738f29a437945fbc219b70"},
@@ -2687,7 +2687,7 @@ name = "typing-extensions"
 version = "4.16.0"
 requires_python = ">=3.9"
 summary = "Backported and Experimental Type Hints for Python 3.9+"
-groups = ["default", "app", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 files = [
     {file = "typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"},
     {file = "typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5"},
@@ -2698,7 +2698,7 @@ name = "typing-inspection"
 version = "0.4.4"
 requires_python = ">=3.10"
 summary = "Runtime typing introspection tools"
-groups = ["default", "app", "extension-preview", "extension-publisher"]
+groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 dependencies = [
     "typing-extensions>=4.15.0",
 ]
@@ -2839,7 +2839,7 @@ name = "wheel"
 version = "0.47.0"
 requires_python = ">=3.9"
 summary = "Command line tool for manipulating wheel files"
-groups = ["extension-preview", "extension-publisher"]
+groups = ["dev", "extension-build", "extension-preview", "extension-publisher"]
 dependencies = [
     "packaging>=24.0",
 ]
