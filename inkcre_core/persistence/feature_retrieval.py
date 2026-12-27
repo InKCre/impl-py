@@ -52,6 +52,7 @@ class FeatureRepository(Repository):
       return sa.func.coalesce(sa.literal(1.0, type_=sa.Float) / (RRF_K + rank), 0.0)
 
     score = weight(text.c.text_rank) + weight(vectors.c.vector_rank)
+    window = request.window
     page = (
       sa.select(
         target.label("target"),
@@ -65,8 +66,8 @@ class FeatureRepository(Repository):
       .select_from(text)
       .join(vectors, text.c.target == vectors.c.block_id, full=True)
       .order_by(score.desc(), target.nulls_last(), vectors.c.relation_id)
-      .offset(request.window.offset)
-      .limit(request.window.fetch_size)
+      .offset(window.offset)
+      .limit(window.fetch_size)
       .subquery()
     )
     query, evidence_order = lexical.target_details(

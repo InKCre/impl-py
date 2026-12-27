@@ -4,7 +4,6 @@ import hashlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cached_property
 from itertools import groupby
 from typing import Annotated
 
@@ -86,9 +85,13 @@ class RankedRequest(BaseModel):
     limit = conditions.pop("limit")
     return limit, conditions
 
-  @cached_property
+  @property
   def window(self) -> RankWindow:
-    """Decode only when executing locally. A remote Peer may use its own encoding."""
+    """Decode locally, using this request's current cursor and page size.
+
+    Pydantic copies cached properties along with the original fields when
+    model_copy updates the request for the next page.
+    """
     limit, conditions = self._ranking()
     scope = CursorScope(type(self).__name__, conditions)
     return RankWindow(scope, scope.decode(self.cursor) or 0, limit)

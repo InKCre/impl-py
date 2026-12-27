@@ -97,6 +97,7 @@ async def _vector_item(
 async def _lexical(
   request: FeatureQuery, blocks: dict[int, BlockModel] | None
 ) -> FeatureResult:
+  window = request.window
   result = await LexicalRetrievalManager.retrieve_targets(
     request.query,
     request.limit,
@@ -105,18 +106,17 @@ async def _lexical(
     matches_limit=request.matches_limit,
     rank_evidence=True,
     evidence_for=request.evidence_for,
-    window=request.window,
+    window=window,
   )
   if blocks is not None:
     for group in result.groups:
       if group.block.id is not None:
         blocks[group.block.id] = group.block
   items = [
-    _text_item(group, rank)
-    for rank, group in enumerate(result.groups, request.window.offset + 1)
+    _text_item(group, rank) for rank, group in enumerate(result.groups, window.offset + 1)
   ]
   return FeatureResult.page(
-    items, result.next_cursor, empty_lexical=not items and not request.window.offset
+    items, result.next_cursor, empty_lexical=not items and not window.offset
   )
 
 
@@ -125,6 +125,7 @@ async def _semantic(
   blocks: dict[int, BlockModel] | None,
   prepared: tuple[EmbeddingProfileModel, Vector] | None = None,
 ) -> FeatureResult:
+  window = request.window
   profile, vector = prepared or await SemanticRetrievalManager.prepare_query(
     request.query, request.profile
   )
@@ -132,10 +133,10 @@ async def _semantic(
     profile,
     vector,
     VectorRetrievalOptions(limit=request.limit, filters=request.filters),
-    request.window,
+    window,
   )
   items = []
-  for rank, match in enumerate(result.matches, request.window.offset + 1):
+  for rank, match in enumerate(result.matches, window.offset + 1):
     if blocks is not None and match.type == "block" and match.entity.id is not None:
       blocks[match.entity.id] = match.entity
     reason = FeatureReason(
@@ -150,6 +151,7 @@ async def _combined(
   blocks: dict[int, BlockModel] | None,
   prepared: tuple[EmbeddingProfileModel, Vector],
 ) -> FeatureResult:
+  window = request.window
   profile, vector = prepared
   async with feature_read_uow() as repository:
     rows = await repository.fused_page(
@@ -159,9 +161,7 @@ async def _combined(
       rules=LexicalRetrievalManager.target_rules(),
       excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
     )
-  groups, cursor = request.window.grouped_page(
-    rows, key=lambda row: row.owner or row.RelationModel
-  )
+  groups, cursor = window.grouped_page(rows, key=lambda row: row.owner or row.RelationModel)
   items = []
   for matches in groups:
     first = matches[0]
@@ -191,7 +191,7 @@ async def _combined(
   return FeatureResult.page(
     items,
     cursor,
-    empty_lexical=not request.window.offset and (not rows or not rows[0].has_text),
+    empty_lexical=not window.offset and (not rows or not rows[0].has_text),
   )
 
 

@@ -6,6 +6,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
+from inkcre_core.utils.pagination import keyset_page
+
 
 class Repository:
   """Queries share the session owned by the calling unit of work."""
@@ -46,9 +48,7 @@ class Repository:
     if limit is not None:
       statement = statement.limit(limit + 1)
     rows = list(await self._session.scalars(statement))
-    if limit is None or len(rows) <= limit:
-      return rows, None
-    return rows[:limit], key(rows[limit - 1])
+    return keyset_page(rows, limit, key)
 
   async def _sync_catalog(
     self,

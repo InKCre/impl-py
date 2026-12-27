@@ -34,6 +34,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
+from inkcre_core.utils.pagination import keyset_page
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope
 from inkcre_core.schemas.graph_navigation_retrieval import MAX_MAX_HOPS, GraphDirection
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
@@ -244,9 +245,7 @@ class RetrievalHost:
       evidence_for=evidence_for,
     )
     if _offset(offset):
-      query = FeatureQuery.model_validate(
-        {**query.model_dump(exclude_none=True), "cursor": query.window.scope.encode(offset)}
-      )
+      query = query.model_copy(update={"cursor": query.window.cursor_after(offset)})
     result = await retrieve_features(query, blocks=self.blocks)
     if result.status == "failed" and result.errors:
       raise ValueError(result.errors[0].message)
@@ -379,13 +378,11 @@ class RetrievalHost:
         limit=size + 1,
         after=after,
       )
-    next_cursor = None
-    if len(rows) > size:
-      if limit is None:
-        raise limit_error("graph_edges", "Graph edge budget reached. Use edge_page().")
-      rows = rows[:size]
-      # Resume after the last examined relation, including post-filtered rows.
-      next_cursor = scope.encode(rows[-1][1])
+    # Resume after the last examined relation, including post-filtered rows.
+    rows, boundary = keyset_page(rows, size, lambda row: row[1])
+    if boundary is not None and limit is None:
+      raise limit_error("graph_edges", "Graph edge budget reached. Use edge_page().")
+    next_cursor = scope.encode(boundary) if boundary is not None else None
     self.remaining_edges -= len(rows)
     edges = await self._edge_rows(
       [
