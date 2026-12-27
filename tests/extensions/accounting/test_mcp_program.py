@@ -6,8 +6,7 @@ from uuid import uuid4
 from openpyxl import load_workbook  # pyrefly: ignore[untyped-import]
 import pytest
 
-from app.middleware import create_peer_jwt
-from app.settings import settings
+from tests.asgi import peer_headers
 from extensions.accounting.catalog import add_commodity, create_book, list_accounts
 from extensions.accounting.domain import Book, Commodity
 from extensions.accounting.graph import Graph
@@ -15,24 +14,17 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
-from tests.extension_program.harness import serve_extension
 
 
 @pytest.mark.database
-async def test_accounting_mcp_program(monkeypatch):
-
-  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-    await exercise(mcp)
-
-
-async def exercise(mcp):
-  query, action = mcp.query, mcp.action
+async def test_accounting_mcp_program(accounting):
+  query, action = accounting.query, accounting.action
 
   # REST owns setup outside of MCP's allowlist.
-  token = create_peer_jwt(settings.jwt_secret)
-  response = await mcp.browser.post(
-    f"{mcp.origin}/accounting/books",
-    headers={"Authorization": f"Bearer {token}"},
+  headers = peer_headers()
+  response = await accounting.browser.post(
+    f"{accounting.origin}/accounting/books",
+    headers=headers,
     json={
       "name": "MCP 验收",
       "entity": "MCP 验收",
@@ -43,7 +35,7 @@ async def exercise(mcp):
   assert response.status_code == 200, response.text
   book = response.json()["id"]
   args = {"book": book}
-  mcp.grant(write=False)
+  accounting.grant(write=False)
   guide = await query('help("accounting")')
   assert "def accounting_accounts(" in guide
   assert "def accounting_post(" not in guide and "```python" not in guide
@@ -77,7 +69,7 @@ async def exercise(mcp):
   draft = f"accounting_create_draft({voucher!r})"
   script = f"draft = {draft}\naccounting_post({{'book': {book}, 'tx': draft['id']}})"
   assert (await query(draft, error=True))["line"] == 1
-  mcp.grant(write=True)
+  accounting.grant(write=True)
   guide = await query('help("accounting")')
   assert "def accounting_bill_post(" in guide and len(guide) < 14500
   assert "def accounting_post(" in guide
@@ -139,14 +131,14 @@ async def exercise(mcp):
   ] == "balance-sheet"
   xlsx = f"accounting_export({{**{report!r}, 'format': 'xlsx'}})"
   link = (await query(xlsx))["url"]
-  file = await mcp.browser.get(link)
+  file = await accounting.browser.get(link)
   assert file.status_code == 200
   assert file.headers["content-disposition"].endswith("accounting-report.xlsx")
   workbook = load_workbook(BytesIO(file.content), read_only=True)
   assert "精度说明" in workbook.sheetnames
   workbook.close()
   csv = (await query(f"accounting_export({{**{report!r}, 'format': 'csv'}})"))["url"]
-  assert (await mcp.browser.get(csv)).headers["content-type"].startswith("text/csv")
+  assert (await accounting.browser.get(csv)).headers["content-type"].startswith("text/csv")
 
   reversed_ = await action(
     f"accounting_reverse({{'book': {book}, 'tx': {posted['id']}, "
@@ -154,14 +146,14 @@ async def exercise(mcp):
   )
   assert reversed_["reverses_id"] == posted["id"]
   # The file keeps the figures it was exported with.
-  assert (await mcp.browser.get(link)).content == file.content
+  assert (await accounting.browser.get(link)).content == file.content
 
   # Check the other write operations and discover the posting IDs to settle.
   new_party = {"book": book, "party": {"name": "MCP 往来单位"}}
   party = (await action(f"accounting_create_party({new_party!r})"))["id"]
-  response = await mcp.browser.post(
-    f"{mcp.origin}/accounting/books/{book}/parties",
-    headers={"Authorization": f"Bearer {token}"},
+  response = await accounting.browser.post(
+    f"{accounting.origin}/accounting/books/{book}/parties",
+    headers=headers,
     json=new_party["party"],
   )
   assert response.status_code == 200 and response.json()["id"] == party
@@ -217,7 +209,7 @@ async def exercise(mcp):
   settled = await action(f"accounting_settle({settle!r})")
   assert (await query(open_query))["rows"] == []
   # Both sides of a settlement lead back to it.
-  sides = await mcp.client.call_tool(
+  sides = await accounting.client.call_tool(
     "read_blocks", {"blocks": [item["id"] for item in items]}
   )
   for side in sides.structured_content["results"]:
@@ -232,15 +224,9 @@ async def exercise(mcp):
 
 
 @pytest.mark.database
-async def test_native_tools_trace_a_voucher_to_its_source(monkeypatch):
-
-  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-    await trace(mcp)
-
-
-async def trace(mcp):
+async def test_native_tools_trace_a_voucher_to_its_source(accounting):
   async def native(tool, **arguments):
-    result = await mcp.client.call_tool(tool, arguments)
+    result = await accounting.client.call_tool(tool, arguments)
     assert not result.is_error, result
     return result.structured_content
 
@@ -254,7 +240,7 @@ async def trace(mcp):
       if (item["relation"], item["direction"]) == (relation, direction)
     ]
 
-  mcp.grant(write=True)
+  accounting.grant(write=True)
   async with graph_uow() as uow:
     graph = Graph(uow)
     created = await create_book(
@@ -275,7 +261,7 @@ async def trace(mcp):
       BlockForm(resolver="core.text.v1", content="微信支付账单原件")
     )
   number = uuid4().int
-  party = await mcp.action(
+  party = await accounting.action(
     f"accounting_create_party({{'book': {book}, 'party': {{'name': '星河贸易'}}}})"
   )
   entry = {
@@ -296,7 +282,7 @@ async def trace(mcp):
       ],
     },
   }
-  posted = await mcp.action(
+  posted = await accounting.action(
     f"v = accounting_create_draft({entry!r})\n"
     f"accounting_post({{'book': {book}, 'tx': v['id']}})"
   )
@@ -320,7 +306,7 @@ async def trace(mcp):
   assert related(voucher, "evidence") == [(source.id, None)]
   assert await read(source.id) == "微信支付账单原件"
 
-  reversal = await mcp.action(
+  reversal = await accounting.action(
     f"accounting_reverse({{'book': {book}, 'tx': {posted['id']}, "
     "'body': {'date': '2026-12-11', 'reason': '验收冲销'}})"
   )
@@ -368,7 +354,7 @@ async def trace(mcp):
       },
     ],
   }
-  converted = await mcp.action(
+  converted = await accounting.action(
     f"v = accounting_create_draft({{'book': {book}, 'voucher': {foreign!r}}})\n"
     f"accounting_post({{'book': {book}, 'tx': v['id']}})"
   )

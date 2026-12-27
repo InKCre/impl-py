@@ -4,18 +4,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 import json
-import os
 import subprocess
 import sys
 
-import fastapi
 import httpx
 from mcp.client import Client
 import pytest
-from sqlalchemy import create_engine, delete
+from sqlalchemy import delete
 from sqlalchemy.pool import AsyncAdaptedQueuePool
-from sqlmodel import Session, col
+from sqlmodel import col
 
+from tests.asgi import router_client
 from app.business.sink.mcp import MCPSink
 from app.routes.retrieval import ROUTER
 from inkcre_core.auth import create_peer_jwt
@@ -155,7 +154,22 @@ def models(monkeypatch, graph_fixture, embedding_profile):
   return model_id
 
 
-async def test_scripts_and_restore_via_http(graph_fixture, models, monkeypatch):
+@pytest.fixture
+async def post_program(program_sessions):
+  async with router_client(ROUTER) as client:
+
+    async def post(body: dict[str, object]) -> httpx.Response:
+      response = await client.post("/retrieval/programs", json=body)
+      if response.status_code == 200 and "session" not in body:
+        program_sessions.add(UUID(response.json()["session"]))
+      return response
+
+    yield post
+
+
+async def test_scripts_and_restore_via_http(
+  graph_fixture, models, monkeypatch, post_program
+):
   from app.engine import ASYNC_DB_ENGINE
   from inkcre_core.business.retrieval_program import close_retrieval_pool
 
@@ -177,309 +191,246 @@ async def test_scripts_and_restore_via_http(graph_fixture, models, monkeypatch):
     "inkcre_core.business.retrieval_program.host.configured_decision_model", decision_model
   )
   source, dest, memo, cites = graph_fixture
-  app = fastapi.FastAPI()
-  app.include_router(ROUTER)
-  owner_engine = create_engine(os.environ["MIGRATION_DATABASE_URL"])
 
-  sessions = set()
-  try:
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
+  async def turn(number, index=1, **kwargs):
+    script = (SAMPLES / f"{number}-{index}.monty").read_text()
+    response = await post_program({"script": script, **kwargs})
+    assert response.status_code == 200, (number, response.text)
+    result = response.json()
+    assert result["diagnostics"] == []
+    return result
 
-      async def turn(number, index=1, **kwargs):
-        script = (SAMPLES / f"{number}-{index}.monty").read_text()
-        response = await client.post(
-          "/retrieval/programs", json={"script": script, **kwargs}
-        )
-        assert response.status_code == 200, (number, response.text)
-        result = response.json()
-        assert result["diagnostics"] == []
-        sessions.add(UUID(result["session"]))
-        return result
+  one = await turn(1)
+  assert {item["entity"] for item in one["items"]} >= {
+    f"block:{source}",
+    f"block:{dest}",
+  }
+  two = await turn(2)
+  assert two["items"][0]["entity"] == f"block:{dest}"
+  assert two["items"][0]["reasons"][0]["kind"] == "propagation"
+  three = await turn(3)
+  assert three["items"][0]["reasons"] == [{"kind": "script", "summary": "决策链加权"}]
+  assert three["items"][0]["entity"] == f"block:{dest}"
+  four = await turn(4)
+  assert f"block:{source}" in {item["entity"] for item in four["items"]}
+  five = await turn(5)
+  assert five["items"][0]["entity"] == f"block:{memo}"
+  first = await turn(6)
+  assert first["items"] is None and first["value"][0][1] == "pdf"
+  await close_retrieval_pool()
+  second = await turn(6, 2, session=first["session"])
+  assert second["items"][0]["entity"] == f"block:{source}"
+  assert second["session"] == first["session"]
+  assert limits[-1] == 30
 
-      one = await turn(1)
-      assert {item["entity"] for item in one["items"]} >= {
-        f"block:{source}",
-        f"block:{dest}",
-      }
-      two = await turn(2)
-      assert two["items"][0]["entity"] == f"block:{dest}"
-      assert two["items"][0]["reasons"][0]["kind"] == "propagation"
-      three = await turn(3)
-      assert three["items"][0]["reasons"] == [{"kind": "script", "summary": "决策链加权"}]
-      assert three["items"][0]["entity"] == f"block:{dest}"
-      four = await turn(4)
-      assert f"block:{source}" in {item["entity"] for item in four["items"]}
-      five = await turn(5)
-      assert five["items"][0]["entity"] == f"block:{memo}"
-      first = await turn(6)
-      assert first["items"] is None and first["value"][0][1] == "pdf"
-      await close_retrieval_pool()
-      second = await turn(6, 2, session=first["session"])
-      assert second["items"][0]["entity"] == f"block:{source}"
-      assert second["session"] == first["session"]
-      assert limits[-1] == 30
+  selected = await turn(7)
+  assert [item["entity"] for item in selected["items"]] == [f"block:{dest}"]
+  await close_retrieval_pool()
+  continued = await turn(7, 2, session=selected["session"])
+  assert continued["items"] == selected["items"]
 
-      selected = await turn(7)
-      assert [item["entity"] for item in selected["items"]] == [f"block:{dest}"]
-      await close_retrieval_pool()
-      continued = await turn(7, 2, session=selected["session"])
-      assert continued["items"] == selected["items"]
+  incoming = await turn(8)
+  assert [item["entity"] for item in incoming["items"]] == [f"block:{dest}"]
+  assert incoming["items"][0]["reasons"][0]["direction"] == "in"
+  await close_retrieval_pool()
+  neighbors = await turn(8, 2, session=incoming["session"])
+  assert [item["entity"] for item in neighbors["items"]] == [
+    f"block:{source}",
+    f"block:{memo}",
+  ]
+  assert [
+    (reason["from"], reason["direction"])
+    for item in neighbors["items"]
+    for reason in item["reasons"]
+  ] == [(f"block:{dest}", "in"), (f"block:{dest}", "out")]
+  assert neighbors["items"][0]["reasons"][0]["relation"] == f"relation:{cites}"
 
-      incoming = await turn(8)
-      assert [item["entity"] for item in incoming["items"]] == [f"block:{dest}"]
-      assert incoming["items"][0]["reasons"][0]["direction"] == "in"
-      await close_retrieval_pool()
-      neighbors = await turn(8, 2, session=incoming["session"])
-      assert [item["entity"] for item in neighbors["items"]] == [
-        f"block:{source}",
-        f"block:{memo}",
-      ]
-      assert [
-        (reason["from"], reason["direction"])
-        for item in neighbors["items"]
-        for reason in item["reasons"]
-      ] == [(f"block:{dest}", "in"), (f"block:{dest}", "out")]
-      assert neighbors["items"][0]["reasons"][0]["relation"] == f"relation:{cites}"
+  page = await turn(9)
+  assert page["items"] is None
+  assert page["value"]["total_endpoints"] == 1
+  assert page["value"]["has_more"] is False
+  proof = page["value"]["paths"][0]
+  assert proof["start"] == f"block:{memo}"
+  assert proof["walk_count"] == "1"
+  assert proof["steps"][0]["relation"].startswith("relation:")
+  assert proof["steps"][0]["block"] == f"block:{dest}"
+  assert proof["steps"][0]["content"] == "derived_from"
+  assert proof["steps"][0]["direction"] == "in"
+  assert proof["steps"][1] == {
+    "relation": f"relation:{cites}",
+    "block": f"block:{source}",
+    "content": "cites",
+    "direction": "in",
+  }
+  await close_retrieval_pool()
+  resumed = await turn(9, 2, session=page["session"])
+  assert resumed["value"] == proof
 
-      page = await turn(9)
-      assert page["items"] is None
-      assert page["value"]["total_endpoints"] == 1
-      assert page["value"]["has_more"] is False
-      proof = page["value"]["paths"][0]
-      assert proof["start"] == f"block:{memo}"
-      assert proof["walk_count"] == "1"
-      assert proof["steps"][0]["relation"].startswith("relation:")
-      assert proof["steps"][0]["block"] == f"block:{dest}"
-      assert proof["steps"][0]["content"] == "derived_from"
-      assert proof["steps"][0]["direction"] == "in"
-      assert proof["steps"][1] == {
-        "relation": f"relation:{cites}",
-        "block": f"block:{source}",
-        "content": "cites",
-        "direction": "in",
-      }
-      await close_retrieval_pool()
-      resumed = await turn(9, 2, session=page["session"])
-      assert resumed["value"] == proof
-
-      limits.clear()
-      probe = await client.post(
-        "/retrieval/programs",
-        json={
-          "script": (
-            'q = semantic("迁移", limit=3)\n'
-            "saved = fetch(q)\n"
-            "fetch(q)\n"
-            'semantic("迁移").top(3)'
-          )
-        },
+  limits.clear()
+  probe = await post_program(
+    {
+      "script": (
+        'q = semantic("迁移", limit=3)\nsaved = fetch(q)\nfetch(q)\nsemantic("迁移").top(3)'
       )
-      assert probe.status_code == 200, probe.text
-      sessions.add(UUID(probe.json()["session"]))
-      assert limits == [3, 3, 20]
-      preserved = await client.post(
-        "/retrieval/programs",
-        json={"script": "saved", "session": probe.json()["session"]},
-      )
-      assert preserved.status_code == 200, preserved.text
-      assert preserved.json()["session"] == probe.json()["session"]
-      assert limits == [3, 3, 20]
+    },
+  )
+  assert probe.status_code == 200, probe.text
+  assert limits == [3, 3, 20]
+  preserved = await post_program(
+    {"script": "saved", "session": probe.json()["session"]},
+  )
+  assert preserved.status_code == 200, preserved.text
+  assert preserved.json()["session"] == probe.json()["session"]
+  assert limits == [3, 3, 20]
 
-      projection = await client.post(
-        "/retrieval/programs",
-        json={
-          "script": (
-            'candidates = fetch(lexical("迁移"))\n'
-            'idx = project(candidates, lambda hit: hit.title, "semantic")\n1'
-          )
-        },
+  projection = await post_program(
+    {
+      "script": (
+        'candidates = fetch(lexical("迁移"))\n'
+        'idx = project(candidates, lambda hit: hit.title, "semantic")\n1'
       )
-      assert projection.status_code == 200, projection.text
-      projection_session = projection.json()["session"]
-      sessions.add(UUID(projection_session))
-      with Session(owner_engine) as db:
-        stored = db.get(RetrievalSession, UUID(projection_session))
-        assert stored is not None
-        assert len(stored.projection_data) > 2
-        assert len(stored.snapshot) < 2 * 1024 * 1024
-      await close_retrieval_pool()
-      resumed = await client.post(
-        "/retrieval/programs",
-        json={"script": 'idx.search("迁移").top(1)', "session": projection_session},
-      )
-      assert resumed.status_code == 200, resumed.text
-      assert resumed.json()["items"][0]["entity"] == f"block:{source}"
-      assert resumed.json()["session"] == projection_session
+    },
+  )
+  assert projection.status_code == 200, projection.text
+  projection_session = projection.json()["session"]
+  with TestSession() as db:
+    stored = db.get(RetrievalSession, UUID(projection_session))
+    assert stored is not None
+    assert len(stored.projection_data) > 2
+    assert len(stored.snapshot) < 2 * 1024 * 1024
+  await close_retrieval_pool()
+  resumed = await post_program(
+    {"script": 'idx.search("迁移").top(1)', "session": projection_session},
+  )
+  assert resumed.status_code == 200, resumed.text
+  assert resumed.json()["items"][0]["entity"] == f"block:{source}"
+  assert resumed.json()["session"] == projection_session
 
-      for field, value in [
-        ("version", "incompatible"),
-        ("expires_at", datetime(2000, 1, 1, tzinfo=timezone.utc)),
-      ]:
-        with Session(owner_engine) as db, db.begin():
-          row = db.get(RetrievalSession, UUID(second["session"]))
-          original = getattr(row, field)
-          setattr(row, field, value)
-        expired = await client.post(
-          "/retrieval/programs", json={"script": "1", "session": second["session"]}
-        )
-        assert expired.status_code == 410
-        assert expired.json() == {
-          "kind": "session_expired",
-          "message": "会话已过期，请重新开始",
-        }
-        with Session(owner_engine) as db, db.begin():
-          row = db.get(RetrievalSession, UUID(second["session"]))
-          setattr(row, field, original)
-  finally:
-    await close_retrieval_pool()
-    owner_engine.dispose()
+  for field, value in [
+    ("version", "incompatible"),
+    ("expires_at", datetime(2000, 1, 1, tzinfo=timezone.utc)),
+  ]:
     with TestSession() as db, db.begin():
-      db.connection().execute(
-        delete(RetrievalSession).where(col(RetrievalSession.id).in_(sessions))
-      )
+      row = db.get(RetrievalSession, UUID(second["session"]))
+      original = getattr(row, field)
+      setattr(row, field, value)
+    expired = await post_program({"script": "1", "session": second["session"]})
+    assert expired.status_code == 410
+    assert expired.json() == {
+      "kind": "session_expired",
+      "message": "会话已过期，请重新开始",
+    }
+    with TestSession() as db, db.begin():
+      row = db.get(RetrievalSession, UUID(second["session"]))
+      setattr(row, field, original)
 
 
-async def test_projection_lifetime_across_turns(graph_fixture, monkeypatch):
+async def test_projection_lifetime_across_turns(graph_fixture, monkeypatch, post_program):
   from inkcre_core.business.retrieval_program import close_retrieval_pool
 
   source, _, _, _ = graph_fixture
   monkeypatch.setattr(
     "inkcre_core.business.retrieval_program.host.MAX_PROJECTION_LEXICAL_BYTES", 96
   )
-  app = fastapi.FastAPI()
-  app.include_router(ROUTER)
-  owner_engine = create_engine(os.environ["MIGRATION_DATABASE_URL"])
 
   identity = None
-  try:
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
 
-      async def turn(script, status=200):
-        nonlocal identity
-        body = {"script": script}
-        if identity:
-          body["session"] = str(identity)
-        response = await client.post("/retrieval/programs", json=body)
-        assert response.status_code == status, response.text
-        result = response.json()
-        if status == 200:
-          saved = UUID(result["session"])
-          assert identity is None or saved == identity
-          identity = saved
-        return result
-
-      def projections():
-        with Session(owner_engine) as db:
-          stored = db.get(RetrievalSession, identity)
-          assert stored is not None
-          return set(json.loads(stored.projection_data))
-
-      create = 'idx = project(candidates, lambda hit: "迁移" * 8, "lexical")\n'
-      await turn(
-        'candidates = fetch(lexical("迁移", limit=1))\n'
-        + create
-        + 'def retain(index):\n  return lambda: index.search("迁移")\n'
-        + 'saved_search = retain(idx)\nquery = idx.search("迁移")\n1'
-      )
-      (original,) = projections()
-      await close_retrieval_pool()
-      await turn(create + "saved_search()")
-      retained = projections()
-      assert len(retained) == 2 and original in retained
-
-      # Replacements at the storage quota keep the old Index rooted by a
-      # closure and a Query, while releasing the previous value of idx.
-      for _ in range(4):
-        replaced = await turn(create + "query.top(1)")
-        assert replaced["items"][0]["entity"] == f"block:{source}"
-        current = projections()
-        assert len(current) == 2 and current & retained == {original}
-        retained = current
-
-      failure = await turn(
-        'extra = project(candidates, lambda hit: "迁移" * 8, "lexical")\n1', status=429
-      )
-      assert failure["kind"] == "limit" and failure["limit"] == "projection_size"
-      assert projections() == retained
-
-      # Dropping the last reference must also collect a cycle that owns it.
-      await turn(
-        "cycle = [query]\ncycle.append(cycle)\n"
-        "saved_search = None\nquery = None\ncycle = None\n1"
-      )
-      assert projections() == retained - {original}
-      await turn("idx = None\n1")
-      assert projections() == set()
-  finally:
-    await close_retrieval_pool()
+  async def turn(script, status=200):
+    nonlocal identity
+    body = {"script": script}
     if identity:
-      with owner_engine.begin() as db:
-        db.execute(delete(RetrievalSession).where(col(RetrievalSession.id) == identity))
-    owner_engine.dispose()
+      body["session"] = str(identity)
+    response = await post_program(body)
+    assert response.status_code == status, response.text
+    result = response.json()
+    if status == 200:
+      saved = UUID(result["session"])
+      assert identity is None or saved == identity
+      identity = saved
+    return result
+
+  def projections():
+    with TestSession() as db:
+      stored = db.get(RetrievalSession, identity)
+      assert stored is not None
+      return set(json.loads(stored.projection_data))
+
+  create = 'idx = project(candidates, lambda hit: "迁移" * 8, "lexical")\n'
+  await turn(
+    'candidates = fetch(lexical("迁移", limit=1))\n'
+    + create
+    + 'def retain(index):\n  return lambda: index.search("迁移")\n'
+    + 'saved_search = retain(idx)\nquery = idx.search("迁移")\n1'
+  )
+  (original,) = projections()
+  await close_retrieval_pool()
+  await turn(create + "saved_search()")
+  retained = projections()
+  assert len(retained) == 2 and original in retained
+
+  # Replacements at the storage quota keep the old Index rooted by a
+  # closure and a Query, while releasing the previous value of idx.
+  for _ in range(4):
+    replaced = await turn(create + "query.top(1)")
+    assert replaced["items"][0]["entity"] == f"block:{source}"
+    current = projections()
+    assert len(current) == 2 and current & retained == {original}
+    retained = current
+
+  failure = await turn(
+    'extra = project(candidates, lambda hit: "迁移" * 8, "lexical")\n1', status=429
+  )
+  assert failure["kind"] == "limit" and failure["limit"] == "projection_size"
+  assert projections() == retained
+
+  # Dropping the last reference must also collect a cycle that owns it.
+  await turn(
+    "cycle = [query]\ncycle.append(cycle)\n"
+    "saved_search = None\nquery = None\ncycle = None\n1"
+  )
+  assert projections() == retained - {original}
+  await turn("idx = None\n1")
+  assert projections() == set()
 
 
-async def test_concurrent_turns_and_failed_turn_leave_one_latest_state(monkeypatch):
-  from inkcre_core.business.retrieval_program import close_retrieval_pool
+async def test_concurrent_turns_and_failed_turn_leave_one_latest_state(
+  monkeypatch, post_program
+):
 
-  app = fastapi.FastAPI()
-  app.include_router(ROUTER)
+  opened = await post_program({"script": "marker = 0\nmarker"})
+  assert opened.status_code == 200, opened.text
+  identity = opened.json()["session"]
+  with TestSession() as db:
+    before = db.get(RetrievalSession, UUID(identity))
+    assert before is not None and before.turn == 1
+  barrier = asyncio.Barrier(2)
+  save = SessionRepository.save
 
-  identity = None
-  try:
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-      opened = await client.post(
-        "/retrieval/programs", json={"script": "marker = 0\nmarker"}
-      )
-      assert opened.status_code == 200, opened.text
-      identity = opened.json()["session"]
-      with TestSession() as db:
-        before = db.get(RetrievalSession, UUID(identity))
-        assert before is not None and before.turn == 1
-      barrier = asyncio.Barrier(2)
-      save = SessionRepository.save
+  async def synchronized_save(self, *args):
+    await barrier.wait()
+    return await save(self, *args)
 
-      async def synchronized_save(self, *args):
-        await barrier.wait()
-        return await save(self, *args)
+  async def turn(script):
+    return await post_program({"script": script, "session": identity})
 
-      async def turn(script):
-        return await client.post(
-          "/retrieval/programs", json={"script": script, "session": identity}
-        )
-
-      with monkeypatch.context() as patch:
-        patch.setattr(SessionRepository, "save", synchronized_save)
-        results = await asyncio.gather(
-          turn("marker = 1\nmarker"), turn("marker = 2\nmarker")
-        )
-      success, rejected = sorted(results, key=lambda result: result.status_code)
-      assert success.status_code == 200, success.text
-      assert success.json()["session"] == identity
-      assert rejected.status_code == 409, rejected.text
-      assert rejected.json()["kind"] == "session_conflict"
-      failed = await turn("marker = 99\n1 / 0")
-      assert failed.status_code == 422, failed.text
-      with TestSession() as db:
-        current = db.get(RetrievalSession, UUID(identity))
-        assert current is not None and current.turn == 2
-        assert current.expires_at > before.expires_at
-      continued = await turn("marker")
-      assert continued.status_code == 200, continued.text
-      assert continued.json()["session"] == identity
-      assert continued.json()["value"] == success.json()["value"]
-  finally:
-    await close_retrieval_pool()
-    if identity:
-      with TestSession() as db, db.begin():
-        db.connection().execute(
-          delete(RetrievalSession).where(col(RetrievalSession.id) == UUID(identity))
-        )
+  with monkeypatch.context() as patch:
+    patch.setattr(SessionRepository, "save", synchronized_save)
+    results = await asyncio.gather(turn("marker = 1\nmarker"), turn("marker = 2\nmarker"))
+  success, rejected = sorted(results, key=lambda result: result.status_code)
+  assert success.status_code == 200, success.text
+  assert success.json()["session"] == identity
+  assert rejected.status_code == 409, rejected.text
+  assert rejected.json()["kind"] == "session_conflict"
+  failed = await turn("marker = 99\n1 / 0")
+  assert failed.status_code == 422, failed.text
+  with TestSession() as db:
+    current = db.get(RetrievalSession, UUID(identity))
+    assert current is not None and current.turn == 2
+    assert current.expires_at > before.expires_at
+  continued = await turn("marker")
+  assert continued.status_code == 200, continued.text
+  assert continued.json()["session"] == identity
+  assert continued.json()["value"] == success.json()["value"]
 
 
 def test_foundations_with_program_import_disabled():

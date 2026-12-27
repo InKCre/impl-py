@@ -12,6 +12,7 @@ import sqlalchemy.exc
 import psycopg.errors
 import sqlmodel
 
+from tests.asgi import router_client
 from inkcre_core.business.info_base import InfoBaseManager
 from inkcre_core.business.info_base.commands import (
   persist_graph,
@@ -308,8 +309,6 @@ async def test_github_stars_retain_node_identity_and_reject_ambiguity():
 async def test_async_entity_routes_preserve_crud_and_hydrated_projection(
   application_core_scope,
 ):
-  import fastapi
-  import httpx
   from app.routes.block import ROUTER as blocks
   from app.routes.entities import ROUTER as entities
   from app.routes.graph_navigation import ROUTER as navigation
@@ -318,13 +317,9 @@ async def test_async_entity_routes_preserve_crud_and_hydrated_projection(
   from app.routes.resolver import ROUTER as resolvers
   from inkcre_core.business.info_base.resolver.tools import ResolverMetaToolInput, resolver
 
-  app = fastapi.FastAPI()
-  for router in (blocks, entities, relations, resolvers, navigation, graphs):
-    app.include_router(router)
-
   ids = []
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=app), base_url="http://test"
+  async with router_client(
+    blocks, entities, relations, resolvers, navigation, graphs
   ) as client:
     for content in ("first", "second", "third"):
       response = await client.post(

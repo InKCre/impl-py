@@ -9,13 +9,10 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 
-import httpx
 import pytest
-from fastapi import FastAPI
 from pyzipper import WZ_AES, AESZipFile
 
-from app.middleware import create_peer_jwt
-from app.settings import settings
+from tests.asgi import peer_headers, router_client
 from extensions.accounting.bill_formats import BillError, parse_statement
 from extensions.accounting.bill_matching import Item, flow, reconcile
 from extensions.mail.resolver import MailMimePartResolver
@@ -39,10 +36,9 @@ def _fixture(name: str) -> bytes:
 
 
 @pytest.fixture
-async def mcp(monkeypatch):
-  async with serve_extension(monkeypatch, "inkcre/accounting") as client:
-    client.grant(write=True)
-    yield client
+def mcp(accounting: ProgramClient) -> ProgramClient:
+  accounting.grant(write=True)
+  return accounting
 
 
 async def _chart(mcp: ProgramClient, book: int) -> dict[str, int]:
@@ -234,15 +230,10 @@ async def test_large_attachment_read_keeps_file_metadata(monkeypatch):
 async def _upload_alipay():
   from run import core_router
 
-  api_app = FastAPI()
-  api_app.include_router(core_router)
-
   raw = _fixture(ALIPAY)
   name = "虚构支付宝账单.csv"
-  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=api_app), base_url="http://test"
-  ) as rest:
+  headers = peer_headers()
+  async with router_client(core_router) as rest:
     params = {"filename": name}
     denied = await rest.post("/files", params=params, content=raw)
     assert denied.status_code == 401

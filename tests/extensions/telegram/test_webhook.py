@@ -12,6 +12,7 @@ import pytest
 import sqlmodel
 import telegram
 
+from tests.asgi import peer_headers, router_client
 from extensions.telegram import Extension
 from extensions.telegram.resolver import (
   MESSAGE_RESOLVER,
@@ -23,8 +24,6 @@ from extensions.telegram.schema import (
   TelegramSourceConfig,
 )
 from extensions.telegram.source import Source
-from app.middleware import create_peer_jwt
-from app.settings import settings
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.persistence.source.repository import SourceRepository
@@ -136,14 +135,9 @@ async def _new_source(setup: dict = WEBHOOK_SETUP) -> int:
 
 
 def _client() -> httpx.AsyncClient:
-  app = fastapi.FastAPI()
   router = fastapi.APIRouter(prefix="/telegram")
   Extension._register_apis(router)
-  app.include_router(router)
-  return httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
-    base_url="http://test",
-  )
+  return router_client(router, raise_app_exceptions=False)
 
 
 def _copies(content: str) -> int:
@@ -242,7 +236,7 @@ async def test_webhook_authentication_replay_order_and_attachment(bot):
     assert pool_id is not None
   await SourceManager.update(source_id, SourceUpdateForm(storage=pool_id))
   try:
-    auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+    auth = peer_headers()
     async with _client() as client:
       response = await client.post(
         SAVE, json={"block": message_link.to_block_id}, headers=auth
@@ -326,7 +320,7 @@ async def test_download_on_receive_and_retry_legacy_attachment(bot, migrated):
   )
   assert legacy.id is not None
   seed_relation(source.block, legacy.id, SOURCE_RELATION)
-  auth = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  auth = peer_headers()
   async with _client() as client:
     bot.file_available = False
     failed = await client.post(SAVE, json={"block": legacy.id}, headers=auth)

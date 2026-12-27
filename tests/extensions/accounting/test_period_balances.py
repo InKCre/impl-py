@@ -1,17 +1,12 @@
 from collections import defaultdict
-from contextlib import contextmanager
 from datetime import date
 from fractions import Fraction
 from random import Random
 
-from fastapi import FastAPI
-import httpx
 import pytest
-from sqlalchemy import event
 
-from app.engine import ASYNC_DB_ENGINE
+from tests.extensions.accounting.measure import record_sql
 from extensions.accounting import catalog, journal, ledger, reports
-from extensions.accounting.api import api
 from extensions.accounting.domain import (
   Account,
   Book,
@@ -23,35 +18,6 @@ from extensions.accounting.domain import (
 from extensions.accounting.graph import Graph, content
 from extensions.accounting.monthly import SUMMARY
 from inkcre_core.persistence.info_base.uow import graph_uow
-
-
-@contextmanager
-def record_sql():
-  statements = []
-  engine = ASYNC_DB_ENGINE.sync_engine
-
-  def execute(conn, cursor, sql, parameters, context, executemany):  # noqa: PLR0913
-    dates = {
-      value
-      for value in parameters.values()
-      if isinstance(value, str) and len(value) == 10 and value[4] == value[7] == "-"
-    }
-    statements.append((sql, dates))
-
-  def begin(conn):
-    statements.append(("BEGIN", set()))
-
-  def commit(conn):
-    statements.append(("COMMIT", set()))
-
-  listeners = {"before_cursor_execute": execute, "begin": begin, "commit": commit}
-  for name, listener in listeners.items():
-    event.listen(engine, name, listener)
-  try:
-    yield statements
-  finally:
-    for name, listener in listeners.items():
-      event.remove(engine, name, listener)
 
 
 async def seed_vouchers():
@@ -234,47 +200,38 @@ async def check_cash(book, docs):
   assert details[start, end].unclassified_count == 0
 
 
-async def exercise_boundaries():
-  book, accounts, docs = await seed_vouchers()
-  app = FastAPI()
-  app.include_router(api)
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=app), base_url="http://accounting.test"
-  ) as client:
-    for start, end, raw_dates in (
-      (None, None, set()),
-      ("2025-12-01", "2026-02-28", set()),
-      (None, "2026-06-15", {"2026-06-01", "2026-06-15"}),
-      ("2026-01-15", None, {"2026-01-01", "2026-01-31"}),
-      (
-        "2025-12-16",
-        "2026-02-15",
-        {"2025-12-01", "2025-12-31", "2026-02-01", "2026-02-15"},
-      ),
-      ("2026-01-05", "2026-01-16", {"2026-01-01", "2026-01-16"}),
-      ("2026-01-15", "2026-01-15", {"2026-01-01", "2026-01-15"}),
-      (
-        "2026-03-05",
-        "2026-04-15",
-        {"2026-03-01", "2026-03-31", "2026-04-01", "2026-04-15"},
-      ),
-    ):
-      await check_balances(client, book, accounts, docs, start, end, raw_dates)
-    with record_sql() as statements:
-      response = await client.get(
-        f"/books/{book}/ledgers/trial-balance", params={"end": "2026-06-15"}
-      )
-    assert response.status_code == 200, response.text
-    assert len(statements) <= 5
-    print(f"end=2026-06-15, base currency only: {len(statements)} database calls")
-
-    await simulate_legacy_summaries(book)
-    await check_balances(
-      client, book, accounts, docs, None, "2026-01-31", {"2025-12-01", "2025-12-31"}
-    )
-    await check_cash(book, docs)
-
-
 @pytest.mark.database
-async def test_midmonth_balances_against_postings():
-  await exercise_boundaries()
+async def test_midmonth_balances_against_postings(accounting_api):
+  book, accounts, docs = await seed_vouchers()
+  for start, end, raw_dates in (
+    (None, None, set()),
+    ("2025-12-01", "2026-02-28", set()),
+    (None, "2026-06-15", {"2026-06-01", "2026-06-15"}),
+    ("2026-01-15", None, {"2026-01-01", "2026-01-31"}),
+    (
+      "2025-12-16",
+      "2026-02-15",
+      {"2025-12-01", "2025-12-31", "2026-02-01", "2026-02-15"},
+    ),
+    ("2026-01-05", "2026-01-16", {"2026-01-01", "2026-01-16"}),
+    ("2026-01-15", "2026-01-15", {"2026-01-01", "2026-01-15"}),
+    (
+      "2026-03-05",
+      "2026-04-15",
+      {"2026-03-01", "2026-03-31", "2026-04-01", "2026-04-15"},
+    ),
+  ):
+    await check_balances(accounting_api, book, accounts, docs, start, end, raw_dates)
+  with record_sql() as statements:
+    response = await accounting_api.get(
+      f"/books/{book}/ledgers/trial-balance", params={"end": "2026-06-15"}
+    )
+  assert response.status_code == 200, response.text
+  assert len(statements) <= 5
+  print(f"end=2026-06-15, base currency only: {len(statements)} database calls")
+
+  await simulate_legacy_summaries(book)
+  await check_balances(
+    accounting_api, book, accounts, docs, None, "2026-01-31", {"2025-12-01", "2025-12-31"}
+  )
+  await check_cash(book, docs)

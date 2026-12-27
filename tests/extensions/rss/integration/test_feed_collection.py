@@ -10,11 +10,11 @@ from unittest import mock
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 import fastapi
-import httpx
 import pytest
 import pydantic
 import sqlmodel
 
+from tests.asgi import router_client
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.job import JobManager
@@ -271,13 +271,9 @@ def _feed_items(feed_block_id: int) -> list[tuple[BlockModel, CanonicalFeedItem]
 
 @pytest.fixture
 async def materialize():
-  api = fastapi.FastAPI()
   router = fastapi.APIRouter(prefix="/rss")
   register_api(router)
-  api.include_router(router)
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=api), base_url="http://test"
-  ) as client:
+  async with router_client(router) as client:
 
     async def post(ids: list[int], **options):
       response = await client.post(

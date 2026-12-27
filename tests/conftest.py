@@ -110,6 +110,26 @@ def seed_record(request: pytest.FixtureRequest, application_core_scope):
 
 
 @pytest.fixture
+async def program_sessions(seed_record):
+  """Only remove sessions opened by this test, including after a failed assertion."""
+  from uuid import UUID
+  from sqlmodel import col, delete
+  from inkcre_core.business.retrieval_program import close_retrieval_pool
+  from inkcre_core.schemas.retrieval_session import RetrievalSession
+  from tests.database import TestSession
+
+  sessions: set[UUID] = set()
+  yield sessions
+  try:
+    await close_retrieval_pool()
+  finally:
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        delete(RetrievalSession).where(col(RetrievalSession.id).in_(sessions))
+      )
+
+
+@pytest.fixture
 def create_storage(seed_record):
   from inkcre_core.schemas.info_base.storage import StorageModel
 

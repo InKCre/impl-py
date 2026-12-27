@@ -5,6 +5,7 @@ import datetime
 import inspect
 from typing import cast
 
+from tests.asgi import router_client
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
 from inkcre_core.persistence.info_base.uow import graph_uow
@@ -404,13 +405,13 @@ async def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_gr
 @pytest.mark.parametrize(
   "custom_parts", [False, True], ids=["common", "registered-resolver"]
 )
-async def test_lexical_target_evidence_is_bounded_in_sql(monkeypatch, custom_parts):
-  import fastapi
-  import httpx
+async def test_lexical_target_evidence_is_bounded_in_sql(
+  monkeypatch, custom_parts, program_sessions
+):
 
   from app.engine import ASYNC_DB_ENGINE
   from app.routes.retrieval import ROUTER
-  from inkcre_core.business.retrieval_program import RetrievalPool, run_retrieval_program
+  from inkcre_core.business.retrieval_program import run_retrieval_program
   from inkcre_core.schemas.retrieval_program import RetrievalProgramRequest
   from inkcre_core.business.agent import AgentManager, register_core_agent_tools
   from inkcre_core.business.info_base.resolver import ResolverManager
@@ -452,11 +453,7 @@ async def test_lexical_target_evidence_is_bounded_in_sql(monkeypatch, custom_par
 
   event.listen(engine, "after_cursor_execute", capture)
   try:
-    app = fastapi.FastAPI()
-    app.include_router(ROUTER)
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
+    async with router_client(ROUTER) as client:
       response = await client.post(
         "/lexical-retrieval/targets", json={"query": "groupedneedle"}
       )
@@ -479,14 +476,10 @@ async def test_lexical_target_evidence_is_bounded_in_sql(monkeypatch, custom_par
     ]
     assert {reason["summary"] for reason in item["reasons"]} == {"共 24 条，显示 8 条"}
 
-    pool = RetrievalPool()
-    try:
-      result = await run_retrieval_program(
-        RetrievalProgramRequest(script='lexical("groupedneedle", matches_limit=3)'),
-        pool=pool,
-      )
-    finally:
-      await pool.close()
+    result = await run_retrieval_program(
+      RetrievalProgramRequest(script='lexical("groupedneedle", matches_limit=3)')
+    )
+    program_sessions.add(result.session)
     assert result.items is not None
     (item,) = result.items
     assert item.entity == f"block:{owner.id}"
@@ -501,8 +494,6 @@ async def test_lexical_target_evidence_is_bounded_in_sql(monkeypatch, custom_par
 
 
 async def test_compact_targets_only_replace_evidence_blocks_with_references():
-  import fastapi
-  import httpx
 
   from app.routes.retrieval import ROUTER
   from tests.database import seed_relation
@@ -515,12 +506,7 @@ async def test_compact_targets_only_replace_evidence_blocks_with_references():
   seed_relation(target, original.id, "core.representation.original")
   assert (await LexicalRetrievalManager.rebuild()).indexed == 2
 
-  app = fastapi.FastAPI()
-  app.include_router(ROUTER)
-
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=app), base_url="http://test"
-  ) as client:
+  async with router_client(ROUTER) as client:
     for filters in (None, {"resolver": {"eq": "core.html.v1"}}):
       body = {"query": "needle", "limit": 1, "filters": filters}
       full = await client.post("/lexical-retrieval/targets", json=body)

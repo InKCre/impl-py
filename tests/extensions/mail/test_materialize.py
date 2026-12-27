@@ -3,9 +3,9 @@
 from contextlib import nullcontext
 
 import fastapi
-import httpx
 import pytest
 
+from tests.asgi import router_client
 from extensions.mail import Extension
 from extensions.mail.reconcile import MIME_PART_RESOLVER
 from extensions.mail.resolver import MailMimePartResolver
@@ -40,12 +40,8 @@ async def test_materialization_during_drain_serves_only_saved_blocks(
   monkeypatch.setattr(application_core_scope, "admit", lambda owner: nullcontext(False))
   router = fastapi.APIRouter(prefix="/mail")
   Extension._register_apis(router)
-  app = fastapi.FastAPI()
-  app.include_router(router)
   url = "/mail/mime-parts/materialize"
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=app), base_url="http://test"
-  ) as client:
+  async with router_client(router) as client:
     assert (await client.post(url, json={"block": -1})).status_code == 404
     assert (await client.post(url, json={"block": child.id})).status_code == 422
     assert (await client.post(url, json={"block": root.id})).status_code == 409

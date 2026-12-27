@@ -4,13 +4,9 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI
-import httpx
 import pytest
 
-from app.middleware import create_peer_jwt
-from app.settings import settings
-from tests.extension_program.harness import serve_extension
+from tests.asgi import peer_headers, router_client
 
 SAMPLES = Path(__file__).parent / "fixtures" / "bills"
 ALIPAY = "alipay_sample.csv"
@@ -23,12 +19,8 @@ def _fixture(name: str) -> bytes:
 async def _upload_file(name: str, raw: bytes) -> int:
   from run import core_router
 
-  application = FastAPI()
-  application.include_router(core_router)
-  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=application), base_url="http://core.test"
-  ) as client:
+  headers = peer_headers()
+  async with router_client(core_router, base_url="http://core.test") as client:
     response = await client.post(
       "/files", params={"filename": name}, content=raw, headers=headers
     )
@@ -37,30 +29,24 @@ async def _upload_file(name: str, raw: bytes) -> int:
 
 
 @pytest.mark.database
-async def test_bill_rest_full_flow_and_contract(monkeypatch):
-
-  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-    await exercise(mcp)
-
-
-async def exercise(mcp):
-  mcp.grant(write=True)
-  token = create_peer_jwt(settings.jwt_secret)
+async def test_bill_rest_full_flow_and_contract(accounting):
+  accounting.grant(write=True)
+  auth = peer_headers()
 
   async def rest(method, path, body=None, *, status=200, key=None):
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = auth.copy()
     if key:
       headers["Idempotency-Key"] = key
-    response = await mcp.browser.request(
+    response = await accounting.browser.request(
       method,
-      f"{mcp.origin}/accounting{path}",
+      f"{accounting.origin}/accounting{path}",
       json=body,
       headers=headers,
     )
     assert response.status_code == status, response.text
     return response.json()
 
-  schema_response = await mcp.browser.get(f"{mcp.origin}/openapi.json")
+  schema_response = await accounting.browser.get(f"{accounting.origin}/openapi.json")
   assert schema_response.status_code == 200
   schema = schema_response.json()
   operations = {
@@ -109,8 +95,8 @@ async def exercise(mcp):
     f"虚构建行账单-{uuid4().hex}.xls", _fixture("ccb_account_a_sample.xls")
   )
 
-  unauthenticated = await mcp.browser.post(
-    f"{mcp.origin}/accounting{base}/bills/import", json={"file": file_id}
+  unauthenticated = await accounting.browser.post(
+    f"{accounting.origin}/accounting{base}/bills/import", json={"file": file_id}
   )
   assert unauthenticated.status_code == 401
   missing = await rest("POST", "/books/2147483647/bills/preview", {}, status=404)
@@ -234,7 +220,7 @@ async def exercise(mcp):
   }
   rest_complex = await rest("POST", base + "/bills/preview", complex_args)
   mcp_args = {"book": book, **complex_args}
-  mcp_complex = await mcp.query(f"accounting_bill_preview({mcp_args!r})")
+  mcp_complex = await accounting.query(f"accounting_bill_preview({mcp_args!r})")
   assert json.loads(json.dumps(mcp_complex)) == rest_complex
 
   review_args = {
