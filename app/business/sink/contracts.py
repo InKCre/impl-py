@@ -6,6 +6,7 @@ from pydantic.json_schema import SkipJsonSchema
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.feature_retrieval import QueryText
 from inkcre_core.schemas.retrieval import FeatureName, require_supplied_value
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -19,6 +20,7 @@ class ResolverMethodCall(pydantic.BaseModel, extra="forbid", frozen=True):
 
 class LexicalSourceScope(pydantic.BaseModel, extra="forbid", frozen=True):
   block: pydantic.StrictInt
+  cursor: SearchCursor | None = None
   options: dict[str, object] = pydantic.Field(default_factory=dict)
 
 
@@ -29,7 +31,16 @@ class QueryArguments(pydantic.BaseModel, extra="forbid", frozen=True):
     | SkipJsonSchema[None]
   ) = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
-  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=100)] = 20
+  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)] = (
+    20
+  )
+  matches_limit: typing.Annotated[
+    pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)
+  ] = 8
+  evidence_for: (
+    typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, lt=2**31)]
+    | SkipJsonSchema[None]
+  ) = None
   cursor: typing.Annotated[str, pydantic.Field(max_length=16384)] | SkipJsonSchema[None] = (
     None
   )
@@ -38,5 +49,5 @@ class QueryArguments(pydantic.BaseModel, extra="forbid", frozen=True):
   labels_only: pydantic.StrictBool = False
 
   _require_values = pydantic.field_validator(
-    "query", "features", "filters", "cursor", mode="before"
+    "query", "features", "filters", "cursor", "evidence_for", mode="before"
   )(require_supplied_value)

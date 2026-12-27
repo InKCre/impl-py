@@ -5,6 +5,27 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.1 - 2026-12-27
+
+### Fixed
+
+- 实时检索会在超时前交付已检查的邮件，后续批次超时或断线时仍可从原位置继续。登录后立即断线时，允许在原有期限内重新连接并重试一次只读查询。 (#partial-fetch)
+
+
+## 0.9.0 - 2026-12-27
+
+### Added
+
+- 实时邮件搜索可以按 UID 继续翻页。长邮件头、连续核验未命中及 QQ 组合检索均保留后续候选。需要 Python Host SDK 0.3.22。 (#live-search-pages)
+
+
+## 0.8.5 - 2026-12-27
+
+### Fixed
+
+- 个人 QQ 邮箱实时搜索同时查询正文、主题和发件人，明确提示可能漏检。组合查询不可用时仍核验主题和发件人。 (#qq-search)
+
+
 ## 0.8.4 - 2026-12-26
 
 ### Fixed

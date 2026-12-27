@@ -7,7 +7,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+  AsyncEngine,
+  AsyncSession,
+  async_sessionmaker,
+  create_async_engine,
+)
 
 if TYPE_CHECKING:
   from .libs.obsrv.runtime import ObservationRuntime
@@ -80,6 +85,7 @@ class Core:
       else database
     )
     self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+    self.on_transaction: Callable[[AsyncSession], None] | None = None
     self.statement_sessions = (
       async_sessionmaker(
         self.engine.execution_options(isolation_level="AUTOCOMMIT"),

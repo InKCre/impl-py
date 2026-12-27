@@ -6,7 +6,11 @@
 
 `query` 用 `features` 选择 `lexical` 和 `semantic`，文本查询返回带 `score` 和 `reasons` 的 `results`，各特征错误在 `errors` 中报告。可继续查询指定 Source，并用空词法结果的覆盖信息判断索引是否齐备。只用精确 Block 条件时省略 `features`，继续按 ID 分页。
 
-`expand_entities` 与 `find_path` 读取图结构。`run_retrieval_program` 提供复合检索和图传导，`use-inkcre` Skill 指向工具帮助中的生成类型存根，用它编写脚本并读取命中理由。[Python 检索程序](retrieval-program.md)
+`limit` 是每页期望的结果数，范围为 `1..100`。本地文本结果按 64 KiB 的预览体积分批，至少保留首条完整命中，是否读完以游标为准。保持文本、特征和条件，将本地 `next_cursor` 传给 `cursor`。混合检索在两路完整排名上计算倒数排名融合（RRF）后分页，分数和名次跨页连续。数据或可用索引变化时排名可能变动，需要一致比较时从头重查。首屏默认展示每个词法目标的 8 条匹配，`matches_limit` 可调整预览数。要枚举某个目标的全部证据，用同样的词、仅 `lexical`、无筛选、`evidence_for` 设为目标 Block ID 发起新查询。每个命中 Block 单列，沿自己的游标继续。
+
+词法查询可带 `source_scopes`。各来源单独按条数和字节预算分页。仅续查本地时省略来源。仅续查来源时传 `include_info_base=false`，保持原词、来源 Block 和选项，将每个 `source_results` 条目的 `next_cursor` 放入相应的 `source_scopes[].cursor`。检查每项的 `error`、`coverage` 和 `scope`，空页有游标时继续，读完也保留服务商可能漏检的 `partial` 声明。
+
+`expand_entities` 按每个 Block 返回 `next_cursor`，续查时保持方向和关系内容条件，传入以实体引用为键的 `cursors`。`find_path` 可指定 `contents` 和 `max_explored_blocks`，命中探索预算时明确返回 `limit_reached`。`run_retrieval_program` 提供复合检索和图传导，`use-inkcre` Skill 指向工具帮助中的生成类型存根，用它编写脚本并读取命中理由。[Python 检索程序](retrieval-program.md)
 
 ## 扩展程序
 

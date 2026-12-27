@@ -5,6 +5,8 @@ from mcp.server.context import HandlerResult, ServerRequestContext
 from mcp.server.extension import Extension, MethodBinding
 from mcp_types import RequestParams
 
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE
+
 
 SKILL_URI = "skill://inkcre/use-inkcre/SKILL.md"
 SKILL_FRONTMATTER = {
@@ -26,11 +28,19 @@ description: {SKILL_FRONTMATTER["description"]}
 
 - **特征检索**：用 `query` 的 `features` 选择 `lexical`、`semantic` 或两者。
   保存命中实体、融合分数和各特征理由。搜索指定 Source 时可用其外部读取方法，或在词法查询中
-  提供 `source_scopes`。保留 Source locator。空结果时查看当前筛选范围内的总数、缺失数和
+  提供 `source_scopes`。每页最多 {SEARCH_PAGE_SIZE} 条。保持查询、特征和筛选条件，传回
+  本地的 next_cursor 到 cursor，省略不必重复读取的来源。要看某个目标的全部匹配，单开一次
+  仅词法、无筛选的同词查询，将目标 Block ID 传给 evidence_for，再逐页读取。
+  逐个检查 `source_results` 的 error、coverage 和 scope，保留 Source locator。
+  设置 include_info_base=false 单独续查来源，保留原词、Block 和选项，将各自的 next_cursor
+  放入对应的 source_scopes[].cursor。空页也可能有下一页。读完仍应注明 partial 的范围。
+  空结果时查看当前筛选范围内的总数、缺失数和
   过期数。个别块缺索引不代表检索不可用。先用精确的 Resolver 筛选和较短的关键词重试。
   如需浏览名称，省略 query 和 features，按 filters 设置 labels_only=true 和 limit=100，
   沿 next_cursor 翻页。仅对缺少标签或需要完整内容的候选单独读取。
-- **图检索**：用 `expand_entities` 查邻域，用 `find_path` 查路径。需要从种子沿关系
+- **图检索**：用 `expand_entities` 查邻域。按实体引用将各自的 next_cursor 放入 cursors，
+  保留方向和关系筛选。用 `find_path` 查路径，遇到 limit_reached 可增大 max_explored_blocks。
+  需要从种子沿关系
   传递相关性时，在检索程序中用 `propagate`，并保留种子、经过的关系和路径贡献。
 - **检索程序**：用 `run_retrieval_program` 提交 Python 脚本，按工具帮助中的
   `retrieval.pyi` 编写。HTTP 的 `GET /retrieval/programs/help` 也提供同一份存根。

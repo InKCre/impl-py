@@ -92,12 +92,44 @@ class CronManager:
   """Evaluate only the current minute and atomically create typed Jobs."""
 
   @classmethod
+  async def _timezone(cls) -> ZoneInfo:
+    config = await _CONFIG.get() or CronDeploymentConfig()
+    return ZoneInfo(config.timezone)
+
+  @classmethod
+  async def check_and_plan(cls) -> float | None:
+    """Revalidate due rules under their existing row locks, using database time."""
+    timezone = await cls._timezone()
+    async with cron_uow() as uow:
+      rules = await uow.crons.schedules()
+      now = await uow.crons.database_now()
+    local = now.astimezone(timezone)
+    delay = None
+    matching = False
+    for rule in rules:
+      try:
+        if croniter.croniter.match(rule, local):
+          matching = True
+        following = croniter.croniter(rule, local).get_next(datetime.datetime)
+        seconds = (
+          following.astimezone(datetime.UTC) - now.astimezone(datetime.UTC)
+        ).total_seconds()
+        delay = seconds if delay is None else min(delay, seconds)
+      except (ValueError, KeyError):
+        LOGGER.warning("Invalid persisted Cron schedule")
+    if matching:
+      await cls.check()
+      # Preserve a second opportunity in the current minute after SKIP LOCKED.
+      if local.second < 30:
+        delay = 30.0 if delay is None else min(30.0, delay)
+    return delay
+
+  @classmethod
   async def check(cls) -> int:
     """Materialize each matching occurrence in one independent transaction."""
     async with cron_uow() as uow:
       cron_ids = await uow.crons.enabled_ids()
-    config = await _CONFIG.get() or CronDeploymentConfig()
-    timezone = ZoneInfo(config.timezone)
+    timezone = await cls._timezone()
     created = 0
     for cron_id in cron_ids:
       try:

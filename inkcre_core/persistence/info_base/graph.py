@@ -83,7 +83,9 @@ def component_edges_query():
 
 
 @cache
-def incident_edges_query(direction: GraphDirection, *, filtered: bool, excluding: bool):
+def incident_edges_query(
+  direction: GraphDirection, *, filtered: bool, excluding: bool, resume: bool = False
+):
   """Preserve parallel edges in ascending ID order, without self-loops."""
   block = _FRONTIER.c.block_id
   endpoints = []
@@ -94,6 +96,8 @@ def incident_edges_query(direction: GraphDirection, *, filtered: bool, excluding
   edges = sa.select(RELATION_ID, FROM_BLOCK, TO_BLOCK, RELATION_CONTENT).where(
     sa.or_(*endpoints), FROM_BLOCK != TO_BLOCK
   )
+  if resume:
+    edges = edges.where(RELATION_ID > sa.bindparam("after_edge"))
   if filtered:
     edges = edges.where(RELATION_CONTENT.in_(_CONTENTS))
   if excluding:

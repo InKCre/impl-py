@@ -19,11 +19,11 @@ ROUTER = fastapi.APIRouter(tags=["observability"])
 _MAX_BYTES = 256 * 1024
 
 
-@ROUTER.post("/observability", response_model=None)
+@ROUTER.post("/observability")
 @peer_capability("core.observability.v1")
 async def observability(
   request: fastapi.Request,
-) -> ObservationStatus | ObservationPage | dict[str, int]:
+) -> ObservationPage | ObservationStatus | dict[str, int]:
   runtime = current_observability()
   if runtime is None:
     raise fastapi.HTTPException(503, "Observability is not initialized")
@@ -43,6 +43,9 @@ async def observability(
         return runtime.status()
       if body.action == "query":
         assert body.query is not None
+        cursor = body.query.cursor
+        if cursor is not None and cursor.backend != runtime.selected:
+          raise fastapi.HTTPException(409, "Observability backend selection changed")
         with http_error(
           503,
           ObservabilityUnavailable,

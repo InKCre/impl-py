@@ -6,6 +6,7 @@ from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.libs.obsrv.telemetry import emit_event
 from inkcre_core.schemas.ai import JSONValue
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.business.feature_retrieval import retrieve_features
@@ -25,8 +26,10 @@ class EntityReference(pydantic.BaseModel, extra="forbid", frozen=True):
 
 
 class GetEntitiesInput(pydantic.BaseModel, extra="forbid", frozen=True):
-  entities: tuple[EntityReference, ...] = pydantic.Field(default=(), max_length=20)
-  random_count: int = pydantic.Field(default=1, ge=1, le=20)
+  entities: tuple[EntityReference, ...] = pydantic.Field(
+    default=(), max_length=SEARCH_PAGE_SIZE
+  )
+  random_count: int = pydantic.Field(default=1, ge=1, le=SEARCH_PAGE_SIZE)
 
   @pydantic.model_validator(mode="after")
   def validate_selection(self) -> typing.Self:
@@ -38,7 +41,9 @@ class GetEntitiesInput(pydantic.BaseModel, extra="forbid", frozen=True):
 @AgentManager.tool(
   RETRIEVE_TOOL,
   description=(
-    "Find entities by explicit lexical or semantic features, with fused scores and reasons."
+    "Search lexical or semantic features with fused scores and reasons. "
+    "Pass next_cursor as cursor to continue. For all matches of a grouped target "
+    "use its Block ID as evidence_for in a separate unfiltered lexical query."
   ),
 )
 async def retrieve(input: FeatureQuery) -> JSONValue:

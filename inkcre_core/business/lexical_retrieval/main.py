@@ -33,7 +33,9 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalResult,
   LexicalTarget,
   LexicalTargets,
+  LexicalTargetsRequest,
 )
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankWindow
 from inkcre_core.schemas.peer import PeerRef
 
 
@@ -108,11 +110,16 @@ class LexicalRetrievalManager:
     *,
     filters: BlockQueryFilters | None = None,
     route_to_peer: PeerRef | None = None,
+    cursor: str | None = None,
   ) -> LexicalRetrievalResult:
+    request = LexicalRetrievalRequest(
+      query=query, limit=limit, filters=filters, cursor=cursor
+    )
     if route_to_peer is None or route_to_peer == PeerManager.get_current_peer_ref():
-      return await cls.retrieve_local(query, limit, filters=filters)
+      return await cls._search(
+        request.query, request.limit, request.filters, request.window
+      )
 
-    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
     return await cls.peer_call.result(
       route_to_peer,
       request.model_dump(mode="json", exclude_none=True),
@@ -121,21 +128,29 @@ class LexicalRetrievalManager:
 
   @classmethod
   async def retrieve_local(
-    cls, query: str, limit: int = 20, *, filters: BlockQueryFilters | None = None
+    cls,
+    query: str,
+    limit: int = 20,
+    *,
+    filters: BlockQueryFilters | None = None,
+    cursor: str | None = None,
   ) -> LexicalRetrievalResult:
-    request = LexicalRetrievalRequest(query=query, limit=limit, filters=filters)
-    return await cls._search(request.query, request.limit, request.filters)
+    request = LexicalRetrievalRequest(
+      query=query, limit=limit, filters=filters, cursor=cursor
+    )
+    return await cls._search(request.query, request.limit, request.filters, request.window)
 
   @classmethod
   async def _search(
-    cls, query: str, limit: int, filters: BlockQueryFilters | None
+    cls, query: str, limit: int, filters: BlockQueryFilters | None, window: RankWindow
   ) -> LexicalRetrievalResult:
     normalized = query.strip()
     async with lexical_read_uow() as repository:
-      rows = await repository.search(normalized, limit, filters)
+      rows = await repository.search(normalized, limit + 1, filters, offset=window.offset)
 
     return LexicalRetrievalResult(
-      matches=tuple(cls._match(normalized, row) for row in rows)
+      matches=tuple(cls._match(normalized, row) for row in rows[:limit]),
+      next_cursor=window.next_cursor(limit, len(rows) > limit),
     )
 
   @classmethod
@@ -154,6 +169,14 @@ class LexicalRetrievalManager:
       rank=float(row.rank),
     )
 
+  @staticmethod
+  def target_rules():
+    return {
+      name: reader.lexical_parts
+      for name, reader in ResolverManager.RESOLVER_CLS.items()
+      if reader.lexical_parts
+    }
+
   @classmethod
   async def retrieve_targets(  # noqa: PLR0913
     cls,
@@ -164,17 +187,20 @@ class LexicalRetrievalManager:
     compact: bool = False,
     matches_limit: int = 8,
     rank_evidence: bool = False,
+    evidence_for: int | None = None,
+    window: RankWindow | None = None,
   ) -> LexicalTargets:
-    if not query.strip() or not 1 <= limit <= 50:
-      raise ValueError(
-        "Lexical target retrieval requires text and a limit between 1 and 50"
-      )
-    if not 1 <= matches_limit <= 50:
-      raise ValueError("matches_limit must be between 1 and 50")
+    request = LexicalTargetsRequest(
+      query=query, limit=limit, filters=filters, evidence_for=evidence_for
+    )
+    window = window or request.window
+    if not 1 <= matches_limit <= SEARCH_PAGE_SIZE:
+      raise ValueError(f"matches_limit must be between 1 and {SEARCH_PAGE_SIZE}")
     if filters and filters.has_conditions:
       # Filtered search returns Blocks directly, each with at most one lexical record.
-      raw = await cls._search(query, limit, filters)
+      raw = await cls._search(query, limit, filters, window)
       return LexicalTargets(
+        next_cursor=raw.next_cursor,
         groups=tuple(
           LexicalTarget(
             block=m.block,
@@ -185,23 +211,26 @@ class LexicalRetrievalManager:
             ),
           )
           for m in raw.matches
-        )
+        ),
       )
-    rules = {
-      name: reader.lexical_parts
-      for name, reader in ResolverManager.RESOLVER_CLS.items()
-      if reader.lexical_parts
-    }
-    normalized = query.strip()
     async with lexical_read_uow() as repository:
       rows = await repository.targets(
-        normalized,
-        limit,
-        rules,
+        request.query,
+        limit + 1,
+        cls.target_rules(),
+        offset=window.offset,
         compact=compact,
         matches_limit=matches_limit,
         rank_evidence=rank_evidence,
+        evidence_for=evidence_for,
       )
+    groups = cls.group_rows(request.query, rows, compact=compact)
+    return LexicalTargets(
+      groups=groups[:limit], next_cursor=window.next_cursor(limit, len(groups) > limit)
+    )
+
+  @classmethod
+  def group_rows(cls, normalized: str, rows, *, compact: bool) -> tuple[LexicalTarget, ...]:
     groups: dict[
       int, tuple[BlockModel, str, int, list[LexicalRetrievalMatch | LexicalMatchSummary]]
     ] = {}
@@ -210,13 +239,9 @@ class LexicalRetrievalManager:
         row.owner.id, (row.owner, row.owner_label or row.label, row.matches_total, [])
       )
       group[3].append(cls._match(normalized, row, compact=compact))
-    return LexicalTargets(
-      groups=tuple(
-        LexicalTarget(
-          block=target, label=title, matches_total=total, matches=tuple(matches)
-        )
-        for target, title, total, matches in groups.values()
-      )
+    return tuple(
+      LexicalTarget(block=target, label=title, matches_total=total, matches=tuple(matches))
+      for target, title, total, matches in groups.values()
     )
 
   @classmethod

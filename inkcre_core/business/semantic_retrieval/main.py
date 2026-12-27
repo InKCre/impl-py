@@ -30,6 +30,7 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.info_base.main import Vector
+from inkcre_core.schemas.pagination import RankWindow
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
   EmbeddingMaintenanceDiagnostic,
@@ -203,11 +204,13 @@ class SemanticRetrievalManager:
     options: VectorRetrievalOptions | None = None,
     *,
     route_to_peer: PeerRef | None = None,
+    cursor: str | None = None,
   ) -> SemanticRetrievalResult:
     """Execute locally unless the caller explicitly selects another Peer."""
     request = SemanticRetrievalRequest(
       query=query,
       profile=profile,
+      cursor=cursor,
       options=options or VectorRetrievalOptions(),
     )
     if route_to_peer is None or route_to_peer == PeerManager.get_current_peer_ref():
@@ -215,6 +218,7 @@ class SemanticRetrievalManager:
         request.query,
         request.profile,
         request.options,
+        window=request.window,
       )
 
     return await cls.peer_call.result(
@@ -229,37 +233,53 @@ class SemanticRetrievalManager:
     query: str,
     profile: EmbeddingProfileID | None = None,
     options: VectorRetrievalOptions | None = None,
+    *,
+    window: RankWindow | None = None,
   ) -> SemanticRetrievalResult:
     """Execute exact local retrieval without entering Peer delegation."""
     if not query.strip():
       raise ValueError("query must not be empty")
     retrieval_options = options or VectorRetrievalOptions()
-    selected, query_vector = await cls._embed_query(query, profile)
+    if window is None:
+      window = SemanticRetrievalRequest(
+        query=query, profile=profile, options=retrieval_options
+      ).window
+    selected, query_vector = await cls.prepare_query(query, profile)
+    return await cls.retrieve_vector(selected, query_vector, retrieval_options, window)
+
+  @classmethod
+  async def retrieve_vector(
+    cls,
+    selected: EmbeddingProfileModel,
+    query_vector: Vector,
+    options: VectorRetrievalOptions,
+    window: RankWindow,
+  ) -> SemanticRetrievalResult:
     profile_id = cls._profile_id(selected)
-
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
-      rows = await repository.retrieve_matches(selected, query_vector, retrieval_options)
-    matches: list[SemanticRetrievalMatch] = [
-      BlockSemanticRetrievalMatch(entity=entity, score=cls._score(distance))
-      if isinstance(entity, BlockModel)
-      else RelationSemanticRetrievalMatch(entity=entity, score=cls._score(distance))
-      for entity, distance in rows
-    ]
-
-    matches.sort(
-      key=lambda match: (
-        -match.score,
-        match.type,
-        match.entity.id,
+      rows = await repository.retrieve_matches(
+        selected, query_vector, options, offset=window.offset
       )
-    )
+    return cls.match_page(rows, profile_id, window, options.limit)
+
+  @classmethod
+  def match_page(
+    cls, rows, profile_id: int, window: RankWindow, limit: int
+  ) -> SemanticRetrievalResult:
+    matches: list[SemanticRetrievalMatch] = [
+      BlockSemanticRetrievalMatch(entity=entity, score=cls.score(distance))
+      if isinstance(entity, BlockModel)
+      else RelationSemanticRetrievalMatch(entity=entity, score=cls.score(distance))
+      for entity, distance in rows[:limit]
+    ]
     return SemanticRetrievalResult(
       profile=profile_id,
-      matches=tuple(matches[: retrieval_options.limit]),
+      matches=tuple(matches),
+      next_cursor=window.next_cursor(limit, len(rows) > limit),
     )
 
   @classmethod
-  async def _embed_query(
+  async def prepare_query(
     cls, query: str, profile: EmbeddingProfileID | None
   ) -> tuple[EmbeddingProfileModel, Vector]:
     selected, model, provider = await cls._load_profile_execution(profile)
@@ -273,14 +293,14 @@ class SemanticRetrievalManager:
     cls, query: str, profile: EmbeddingProfileID | None
   ) -> typing.Callable[[tuple[int, ...]], typing.Awaitable[dict[int, float]]]:
     """Embed once and compare only requested, current Relation projections."""
-    selected, vector = await cls._embed_query(query, profile)
+    selected, vector = await cls.prepare_query(query, profile)
 
     async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
       async with semantic_retrieval_uow(
         ResolverManager.vector_excluded_resolvers()
       ) as repository:
         distances = await repository.relation_distances(selected, vector, ids)
-      return {identity: cls._score(distance) for identity, distance in distances.items()}
+      return {identity: cls.score(distance) for identity, distance in distances.items()}
 
     return similarities
 
@@ -452,7 +472,7 @@ class SemanticRetrievalManager:
     return profile.id
 
   @staticmethod
-  def _score(distance: float) -> float:
+  def score(distance: float) -> float:
     score = 1.0 - distance
     if not math.isfinite(score):
       raise InvalidSemanticVectorError("Cosine score must be finite")

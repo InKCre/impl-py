@@ -209,6 +209,13 @@ class PeerManager:
     core._confirmed_peer_publication = observed
 
   @classmethod
+  async def maintain_on_demand(cls, ttl_seconds: int) -> bool:
+    """Retain normal renewal while another live Peer can route work to us."""
+    await cls.maintain_self(ttl_seconds)
+    async with peer_uow() as peers:
+      return await peers.has_other_lease(current_core().options.peer_id)
+
+  @classmethod
   async def clear_self_lease(cls) -> None:
     async with peer_uow() as peers:
       await peers.clear_lease(current_core().options.peer_id)

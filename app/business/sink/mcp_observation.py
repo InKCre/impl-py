@@ -153,9 +153,32 @@ class ToolSummary:
       observation.outcome = "error"
       return
 
+    if self.name == "run_retrieval_program":
+      errors = [
+        entry["feature_error"]
+        for entry in payload.get("diagnostics", [])
+        if isinstance(entry, dict) and isinstance(entry.get("feature_error"), dict)
+      ]
+      if errors:
+        stage = errors[0].get("feature")
+        _failure(
+          self.attrs,
+          stage if stage in ("lexical", "semantic") else "retrieval",
+          _code(errors[0]),
+          len(errors),
+        )
+        observation.outcome = "partial"
+      return
+
     rows = payload.get("results")
     if isinstance(rows, list):
       self.attrs["inkcre.mcp.result_count"] = len(rows)
+      if self.name in ("query", "meta_discover", "system_resources"):
+        self.attrs["inkcre.mcp.next_page_count"] = int(bool(payload.get("next_cursor")))
+      elif self.name == "expand_entities":
+        self.attrs["inkcre.mcp.next_page_count"] = sum(
+          bool(row.get("next_cursor")) for row in rows if isinstance(row, dict)
+        )
       has_success = self._results(rows, payload)
       if not self.failures:
         self.attrs["inkcre.mcp.error_count"] = 0
@@ -192,6 +215,7 @@ class ToolSummary:
         "feed_time",
         "memory",
         "graph_edges",
+        "graph_expansions",
         "graph_depth",
         "projection_size",
         "snapshot_size",
@@ -259,6 +283,7 @@ class ToolSummary:
     for key, count in (
       ("source_count", 1),
       ("source_hit_count", len(hits) if isinstance(hits, list) else 0),
+      ("next_page_count", int(bool(source.get("next_cursor")))),
       ("partial_count", int(source.get("coverage") == "partial")),
     ):
       attr = f"inkcre.mcp.{key}"

@@ -293,16 +293,17 @@ def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatc
 
       snapshot = client.get("/peers/self", headers=headers)
       assert snapshot.status_code == 200
-      assert {
-        "id": "core.retrieval_program.v2",
-        "inbound": {
-          "protocol": PEER_HTTP_PROTOCOL,
-          "parameters": {
-            "method": "POST",
-            "url": "https://peer.example/core/retrieval/programs",
+      for version in ("v2", "v3"):
+        assert {
+          "id": f"core.retrieval_program.{version}",
+          "inbound": {
+            "protocol": PEER_HTTP_PROTOCOL,
+            "parameters": {
+              "method": "POST",
+              "url": "https://peer.example/core/retrieval/programs",
+            },
           },
-        },
-      } in snapshot.json()["capabilities"]
+        } in snapshot.json()["capabilities"]
       result = client.post(
         "/retrieval/programs",
         headers=headers,

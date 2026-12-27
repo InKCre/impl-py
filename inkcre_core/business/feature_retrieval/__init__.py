@@ -1,4 +1,4 @@
-import asyncio
+from itertools import groupby
 import logging
 
 from pydantic import Field
@@ -11,8 +11,14 @@ from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
+from inkcre_core.persistence.feature_retrieval import feature_read_uow
+from inkcre_core.schemas.ai import EmbeddingProfileModel
+from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.lexical_retrieval import LexicalTarget
+from inkcre_core.schemas.pagination import SearchCursor
+from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
 from inkcre_core.schemas.retrieval import (
   FeatureError,
   FeatureName,
@@ -23,7 +29,6 @@ from inkcre_core.schemas.retrieval import (
 )
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 
-from inkcre_core.business.retrieval import fuse
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +41,54 @@ async def read_label(block: BlockModel) -> str | None:
     return None
 
 
+class FeatureResult(RetrievalResult):
+  errors: list[FeatureError] | None = None
+  next_cursor: SearchCursor | None = None
+  empty_lexical: bool = Field(exclude=True)
+
+
+def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
+  return RetrievalItem(
+    entity=f"block:{group.block.id}",
+    label=group.label,
+    score=1 / (RRF_K + rank),
+    reasons=[
+      FeatureReason(
+        feature="lexical",
+        rank=rank,
+        score=match.rank,
+        excerpt=match.excerpt,
+        matches_total=group.matches_total,
+        matches_shown=len(group.matches),
+        summary=f"共 {group.matches_total} 条，显示 {len(group.matches)} 条",
+        evidence=LexicalReasonEvidence(
+          kind=match.evidence, entity=f"block:{match.block.id}"
+        ),
+      )
+      for match in group.matches
+    ],
+  )
+
+
+async def _vector_item(
+  entity: BlockModel | RelationModel, reason: FeatureReason
+) -> RetrievalItem:
+  if isinstance(entity, BlockModel):
+    ref = f"block:{entity.id}"
+    label = await read_label(entity) or ref
+  else:
+    ref = f"relation:{entity.id}"
+    label = (
+      f"block:{entity.from_block_id} → {entity.content[:160]} → block:{entity.to_block_id}"
+    )
+  return RetrievalItem(
+    entity=ref, label=label, score=1 / (RRF_K + reason.rank), reasons=[reason]
+  )
+
+
 async def _lexical(
   request: FeatureQuery, blocks: dict[int, BlockModel] | None
-) -> list[RetrievalItem]:
+) -> FeatureResult:
   result = await LexicalRetrievalManager.retrieve_targets(
     request.query,
     request.limit,
@@ -46,108 +96,157 @@ async def _lexical(
     compact=True,
     matches_limit=request.matches_limit,
     rank_evidence=True,
+    evidence_for=request.evidence_for,
+    window=request.window,
   )
   if blocks is not None:
     for group in result.groups:
       if group.block.id is not None:
         blocks[group.block.id] = group.block
-  return [
-    RetrievalItem(
-      entity=f"block:{group.block.id}",
-      label=group.label,
-      score=0,
-      reasons=[
-        FeatureReason(
-          feature="lexical",
-          rank=rank,
-          score=match.rank,
-          excerpt=match.excerpt,
-          matches_total=group.matches_total,
-          matches_shown=len(group.matches),
-          summary=f"共 {group.matches_total} 条，显示 {len(group.matches)} 条",
-          evidence=LexicalReasonEvidence(
-            kind=match.evidence, entity=f"block:{match.block.id}"
-          ),
-        )
-        for match in group.matches
-      ],
-    )
-    for rank, group in enumerate(result.groups, 1)
+  items = [
+    _text_item(group, rank)
+    for rank, group in enumerate(result.groups, request.window.offset + 1)
   ]
+  return FeatureResult(
+    items=items,
+    status="found" if items else "not_found",
+    next_cursor=result.next_cursor,
+    empty_lexical=not items and not request.window.offset,
+  )
 
 
 async def _semantic(
-  request: FeatureQuery, blocks: dict[int, BlockModel] | None
-) -> list[RetrievalItem]:
-  result = await SemanticRetrievalManager.retrieve_local(
-    request.query,
-    request.profile,
+  request: FeatureQuery,
+  blocks: dict[int, BlockModel] | None,
+  prepared: tuple[EmbeddingProfileModel, Vector] | None = None,
+) -> FeatureResult:
+  profile, vector = prepared or await SemanticRetrievalManager.prepare_query(
+    request.query, request.profile
+  )
+  result = await SemanticRetrievalManager.retrieve_vector(
+    profile,
+    vector,
     VectorRetrievalOptions(limit=request.limit, filters=request.filters),
+    request.window,
   )
   items = []
-  for rank, match in enumerate(result.matches, 1):
-    if match.type == "block":
-      if blocks is not None and match.entity.id is not None:
-        blocks[match.entity.id] = match.entity
-      label = await read_label(match.entity) or f"block:{match.entity.id}"
-    else:
-      relation = match.entity
-      label = (
-        f"block:{relation.from_block_id} → {relation.content[:160]} → "
-        f"block:{relation.to_block_id}"
-      )
-    items.append(
-      RetrievalItem(
-        entity=f"{match.type}:{match.entity.id}",
-        label=label,
-        score=0,
-        reasons=[
-          FeatureReason(
-            feature="semantic", rank=rank, score=match.score, profile=result.profile
-          )
-        ],
-      )
+  for rank, match in enumerate(result.matches, request.window.offset + 1):
+    if blocks is not None and match.type == "block" and match.entity.id is not None:
+      blocks[match.entity.id] = match.entity
+    reason = FeatureReason(
+      feature="semantic", rank=rank, score=match.score, profile=result.profile
     )
-  return items
+    items.append(await _vector_item(match.entity, reason))
+  return FeatureResult(
+    items=items,
+    status="found" if items else "not_found",
+    next_cursor=result.next_cursor,
+    empty_lexical=False,
+  )
 
 
-class FeatureResult(RetrievalResult):
-  errors: list[FeatureError] | None = None
-  empty_lexical: bool = Field(exclude=True)
+async def _combined(
+  request: FeatureQuery,
+  blocks: dict[int, BlockModel] | None,
+  prepared: tuple[EmbeddingProfileModel, Vector],
+) -> FeatureResult:
+  profile, vector = prepared
+  async with feature_read_uow() as repository:
+    rows = await repository.fused_page(
+      request,
+      profile,
+      vector,
+      rules=LexicalRetrievalManager.target_rules(),
+      excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
+    )
+  items = []
+  more = False
+  for entity, evidence in groupby(rows, key=lambda row: row.owner or row.RelationModel):
+    if len(items) == request.limit:
+      more = True
+      break
+    matches = list(evidence)
+    first = matches[0]
+    if blocks is not None and isinstance(entity, BlockModel) and entity.id is not None:
+      blocks[entity.id] = entity
+    item = None
+    if first.text_rank is not None:
+      (group,) = LexicalRetrievalManager.group_rows(request.query, matches, compact=True)
+      item = _text_item(group, first.text_rank)
+    if first.vector_rank is not None:
+      reason = FeatureReason(
+        feature="semantic",
+        rank=first.vector_rank,
+        score=SemanticRetrievalManager.score(first.distance),
+        profile=profile.id,
+      )
+      if item is None:
+        item = await _vector_item(entity, reason)
+      elif request.features[0] == "semantic":
+        item.reasons.insert(0, reason)
+      else:
+        item.reasons.append(reason)
+    assert item is not None
+    item.score = first.rrf
+    items.append(item)
+  return FeatureResult(
+    items=items,
+    status="found" if items else "not_found",
+    next_cursor=request.window.next_cursor(request.limit, more),
+    empty_lexical=not request.window.offset and (not rows or not rows[0].has_text),
+  )
+
+
+def _error(feature: FeatureName, error: Exception) -> FeatureError:
+  if isinstance(
+    error, (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError)
+  ) or (
+    isinstance(error, ProgrammingError)
+    and getattr(error.orig, "sqlstate", None) in {"42P01", "42703"}
+  ):
+    return FeatureError(
+      feature=feature, code="unavailable", message="Feature retrieval unavailable"
+    )
+  logger.error("Retrieval feature %s failed", feature, exc_info=error)
+  return FeatureError(feature=feature, code="failed", message="Feature retrieval failed")
 
 
 async def retrieve_features(
   request: FeatureQuery, *, blocks: dict[int, BlockModel] | None = None
 ) -> FeatureResult:
-  async def run(feature: FeatureName) -> list[RetrievalItem] | FeatureError:
+  errors = []
+  prepared = None
+  if len(request.features) == 2:
     try:
-      retrieve = _lexical if feature == "lexical" else _semantic
-      return await retrieve(request, blocks)
-    except Exception as error:
-      if isinstance(
-        error, (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError)
-      ) or (
-        isinstance(error, ProgrammingError)
-        and getattr(error.orig, "sqlstate", None) in {"42P01", "42703"}
-      ):
-        return FeatureError(
-          feature=feature, code="unavailable", message="Feature retrieval unavailable"
-        )
-      logger.exception("Retrieval feature %s failed", feature)
-      return FeatureError(
-        feature=feature, code="failed", message="Feature retrieval failed"
+      prepared = await SemanticRetrievalManager.prepare_query(
+        request.query, request.profile
       )
-
-  outcomes = await asyncio.gather(*(run(feature) for feature in request.features))
-  errors = [outcome for outcome in outcomes if isinstance(outcome, FeatureError)]
-  rankings = [outcome for outcome in outcomes if isinstance(outcome, list)]
-  items = fuse(rankings, 60, [1] * len(rankings))[: request.limit]
-  return FeatureResult(
-    empty_lexical=any(
-      feature == "lexical" and outcome == []
-      for feature, outcome in zip(request.features, outcomes, strict=True)
-    ),
-    status="found" if items else "not_found" if rankings else "failed",
-    items=items,
-    errors=errors or None,
-  )
+      return await _combined(request, blocks, prepared)
+    except Exception as error:
+      # Isolate a failed index or provider. A missing lexical table must not
+      # hide a working semantic index, or cause a second embedding request.
+      combined_error = error
+    try:
+      page = await _lexical(request, blocks)
+    except Exception as error:
+      errors.append(_error("lexical", error))
+    else:
+      page.errors = [_error("semantic", combined_error)]
+      return page
+    if prepared is None:
+      errors.append(_error("semantic", combined_error))
+    else:
+      try:
+        page = await _semantic(request, blocks, prepared)
+      except Exception as error:
+        errors.append(_error("semantic", error))
+      else:
+        page.errors = errors
+        return page
+  else:
+    feature = request.features[0]
+    try:
+      return await (_lexical if feature == "lexical" else _semantic)(request, blocks)
+    except Exception as error:
+      errors.append(_error(feature, error))
+  return FeatureResult(status="failed", items=[], errors=errors, empty_lexical=False)

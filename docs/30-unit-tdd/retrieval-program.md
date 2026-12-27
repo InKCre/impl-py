@@ -4,7 +4,8 @@
 `{script, session?}`。脚本在 Monty 中使用预加载的 `retrieval` API。以
 [生成的类型存根](../../inkcre_core/business/retrieval_program/retrieval.pyi) 为准，
 HTTP 的 `GET /retrieval/programs/help` 和工具帮助提供同一份文本。Peer 能力公告为
-`core.retrieval_program.v2`。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
+`core.retrieval_program.v3`，同一端点继续公告 v2 供旧客户端使用。依赖分页或
+`hybrid` 的程序应选择 v3，避免在旧运行时执行不支持的脚本。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
 
 Monty 在任何脚本表达式求值前用存根完成类型检查。预检诊断用一基行列号。
 Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行并返回当时的 Hit 列表。
@@ -17,13 +18,19 @@ Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行�
 
 ## 候选与特征融合
 
-`lexical(text, limit=20, matches_limit=8)` 和 `semantic(text, limit=20)` 使用
-Feature API 的候选数量契约，范围 1–50。 `scan(cond, limit=100)` 支持 1–500，
-`Index.search(text, limit=20)` 支持 1–500。 `top(n)` 按分数截取已有结果的前
-n 项，底层仍按基础检索的候选数量执行。
+`lexical`、`semantic` 和 `hybrid` 每页默认 20 项，支持 1–100 项。条件扫描
+`scan` 每页默认 100 项，投影检索 `Index.search` 每页默认 20 项，两者支持 1–500 项。
+使用从零开始的 `offset` 逐页读取，返回条数不足一页时结束。每页按当前数据重新计算。
+一轮最多输出 100 项，更长的候选列表可在脚本内处理或保存后分批输出。
+`top(n)` 按分数截取已有结果的前 n 项，底层仍按查询指定的候选数量执行。
 
-词法先把匹配表示件归到读取目标，再按目标的最佳证据排序。单一查询按目标保留
-前 8 条证据，可设为 1–50。SQL 统计全部匹配，并在 LATERAL 子查询内依证据等级、
+`hybrid("部署", limit=20, offset=20)` 在完整词法和语义排名上融合，再读第 21–40 名。
+某一路不可用时沿用可用排名，并在 `diagnostics[].feature_error` 中给出失败特征和原因。
+使用二元 `|` 可组合两个自选的候选集，组合后保留所有不同的实体。
+
+词法先把匹配表示件归到读取目标，再按目标的最佳证据排序。每个目标默认预览
+8 条证据，`matches_limit` 可设为 1–100。需要读完单个目标时，用
+`lexical("部署", evidence_for=123, offset=0)` 逐页读取该目标的匹配 Block。SQL 统计全部匹配，并在 LATERAL 子查询内依证据等级、
 词项分数和 Block ID 取前若干条，再读取正文和标题。词法目标响应给出
 `matches_total`。词法理由给出 `matches_total`、`matches_shown` 和
 「共 N 条，显示 M 条」。同一个语义 Profile 下，Block 和 Relation 各按
@@ -31,14 +38,14 @@ n 项，底层仍按基础检索的候选数量执行。
 
 RRF 默认 `k=60`，每一路第 i 名贡献 `1/(60+i)`。脚本的二元 `|`
 分别对左右两路排名。融合把相同实体合并，并去掉完全相同的理由。
-种子、特征和脚本理由全部保留。图理由合计最多 8 条，先按贡献降序、路径长度
+种子、特征和脚本理由全部保留。图理由先按贡献降序、路径长度
 升序、关系 ID 序列排序传导理由，再接结构扩展理由。条目按分数降序、实体类型
 及数字 ID 排序。
 
 ## 图传导与结构导航
 
 基础图 API 提供结构扩展、邻域、路径和传导。脚本的 `expand` 和
-`propagate` 每次最多返回 100 项。`expand` 扩展一跳，方向与 `Hit.edges`
+`propagate` 按排名接受 `limit`（1–100）和 `offset`，默认返回前 100 项。`expand` 扩展一跳，方向与 `Hit.edges`
 相同，可选 `"out"`（默认）、`"in"` 或 `"both"`。`propagate` 沿出边执行，
 默认深度 1、衰减系数 0.8。
 
@@ -49,10 +56,12 @@ sources = notes.expand(Relation.content == "cites")
 sources.expand(Relation.content == "supersedes", direction="in")
 ```
 
-每次 `expand` 都重新选取前 50 个去重种子并排序，结果只解释当前一跳。
-如果唯一匹配经过第 51 个中间节点，这段脚本会返回空结果。需要穷尽匹配
-或保留整条路径时，不能据此断定无匹配。已有会话沿用创建时的脚本 API，
-升级后新建的会话可以指定 `direction`。
+每次扩展使用全部输入种子并去重。多跳查询中间步骤也应按需指定分页，或使用
+`paths` 在图中匹配完整路径。若单个 Block 邻域超过本轮预算，用
+`page = hit.edge_page(limit=100)` 并在后续轮次传回 `cursor=page.next_cursor`。
+保留方向和关系条件，空页也要检查游标。以页为末表达式时 `value` 包含
+`edges` 和 `next_cursor`。长文本可用 `hit.text(offset=0, length=8192)` 按字符
+分段读取，返回少于请求长度时结束。单次读取仍受 32 KiB 的 UTF-8 体积约束。
 
 ### 从一个 Block 查找完整路径
 
@@ -83,7 +92,7 @@ saved
 ### 图传导规则
 
 1. 按命中顺序取种子，Relation 依次展开为起点和终点。去重后的第 i 个种子
-   初始激活为 `1/i`。脚本最多使用 50 个种子。
+   初始激活为 `1/i`。
 2. 选择方向与关系条件匹配的边，排除自环和规则权重小于等于零的边。
    平行边单独计数，`n_u` 是节点 u 的可用边数。
 3. 按层同步推进。每层按 Block ID 升序处理上一层增量大于 `min_activation`
@@ -91,6 +100,7 @@ saved
    `delta(u) * decay * w * f / n_u`，`w` 是关系规则权重，缺省为 1。
    总激活为各层增量之和。
 4. 默认最多处理 200 个节点、读取 2,000 条边、推进 3 层。
+   可在 `propagate` 设置 `max_expansions`（1–1,000）。仅有工作尚未完成才报告超限。
    无可用边的已处理节点也计扩展次数。数据库按剩余边预算读取并多取一条探测
    超额。遇到无法完整展开的节点，在该节点之前停止，保留已经完成的结果。
    脚本的显式边读取、扩展和传导共用一轮的边读取预算。相等和 `in_` 条件
@@ -110,14 +120,15 @@ saved
 
 部署配置键 `retrieval` 使用 `core.retrieval.v1`，其中 `decision_model`
 是模型 ID 的十进制字符串。对每个有可用边的扩展节点，可以向模型提交查询、
-当前节点 `{entity, label}`，以及按关系 ID 取前 16 条的候选
+当前节点 `{entity, label}`，以及按关系 ID 排序的全部可用候选
 `{relation, content, direction, neighbor: {entity, label}}`。模型以工具调用
 返回 `{weights: [{relation, weight}], stop}`。权重允许 0、0.5 或 1，
 未列出的边按 1 处理。模型权重乘到语义因子上，分母按全部可用边计算。
 `stop=true` 停止该节点在本层的传导。无模型、配置读取失败、候选准备失败、
 调用失败或非法输出时，该节点按规则传导。策略记录 `rules`、
 `rules_fallback` 或 `model`，采纳过模型判断时 `deterministic=false`。
-脚本的 `judge` 使用同一部署模型，对候选文本按输入顺序给出指定选项之一。
+脚本的 `judge` 使用同一部署模型，按输入顺序对每个候选给出指定选项之一。
+每次从 `offset`（默认 0）开始读取 4,000 个字符，按需调整起点。
 模型调用由总时限约束。
 
 ## 执行生命周期
@@ -142,6 +153,7 @@ saved
 快照里扫描句柄字节，依赖的是所锁定版本（`==1.7.0`）的具体快照格式。
 `tests/retrieval_program/test_monty_snapshot_contract.py` 固定这项假设，升级 Monty 前须重新核对。
 
+本次预加载 API 的参数结构已更新，旧快照会返回 `session_expired`，需开启新会话。
 第一轮成功时生成会话 UUID，随后每轮继续同一 UUID 的最新快照。成功提交按读到的
 轮次号原子更新快照和一小时 TTL，失败轮次保留上一轮。两个请求读到同一轮次时，
 一个请求提交成功，另一个得到 `session_conflict`（HTTP 409），可用同一个 ID

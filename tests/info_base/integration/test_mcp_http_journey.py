@@ -91,6 +91,40 @@ NEEDLE = "quartzneedle"
 UNINDEXED_NEEDLE = "mcpmaintenanceonly"
 
 
+async def _check_ranked_pages(call):
+  rankings = {}
+  for features in (["lexical"], ["semantic"], ["lexical", "semantic"]):
+    args = {"query": NEEDLE, "features": features}
+    full = await call("query", **args, limit=100)
+    assert not full["errors"] and not full["next_cursor"]
+    assert len(full["results"]) > 4
+    first = await call("query", **args, limit=1)
+    cursor = first["next_cursor"]
+    assert cursor and NEEDLE not in cursor
+    rows = list(first["results"])
+    while cursor:
+      page = await call("query", **args, limit=3, cursor=cursor)
+      assert page["results"] and not page["errors"]
+      rows.extend(page["results"])
+      assert len(rows) <= len(full["results"])
+      cursor = page["next_cursor"]
+    assert rows == full["results"]
+    assert len({row["entity"] for row in rows}) == len(rows)
+    rankings[tuple(features)] = rows
+
+  # Independent oracle: compute contributions from the complete single-feature lists.
+  expected: dict[str, float] = {}
+  for feature in ("lexical", "semantic"):
+    for rank, row in enumerate(rankings[(feature,)], 1):
+      assert row["reasons"][0]["rank"] == rank
+      ref = row["entity"]
+      expected[ref] = expected.get(ref, 0) + 1 / (60 + rank)
+  merged = rankings[("lexical", "semantic")]
+  assert {row["entity"]: row["score"] for row in merged} == pytest.approx(expected)
+  assert [row["score"] for row in merged] == sorted(expected.values(), reverse=True)
+  return first["next_cursor"]
+
+
 def _seed_peer(
   owner: sqlalchemy.Engine, peer_id: uuid.UUID, source_secret: str
 ) -> tuple[int, int, list[int]]:
@@ -162,9 +196,8 @@ def _seed_peer(
         closed_at=now,
         state={
           "counts": {"saved": 0, "failed": 0},
-          "diagnostics": [
-            {"update_id": 200, "scope": "acknowledgement", "message": source_secret}
-          ],
+          "diagnostics": [{"scope": "private", "message": source_secret}] * 21
+          + [{"update_id": 200, "scope": "acknowledgement", "message": source_secret}],
         },
       )
       collection_ids.append(insert(job))
@@ -299,7 +332,7 @@ async def _check_maintenance(client, owner, events, unavailable_label, unindexed
     await JobManager.shutdown()
 
 
-async def _check_source_search(call, events, anchor, mapping, target_ids):
+async def _check_source_search(call, events, anchor, mapping, source_limits):
   anchor_page = await call("query", filters={"resolver": {"eq": "core.source.v1"}})
   assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
   methods = await call(
@@ -338,12 +371,46 @@ async def _check_source_search(call, events, anchor, mapping, target_ids):
   assert events[-1]["inkcre.mcp.source_hit_count"] == 1
   assert "lexical_index_coverage" not in remote
   assert remote["source_results"] == [native["result"]]
+  for limit, include_local, expected in (
+    (1, True, 1),
+    (20, True, 20),
+    (21, False, 21),
+    (50, True, 50),
+  ):
+    page = await call(
+      "query",
+      query=NEEDLE,
+      features=["lexical"],
+      limit=limit,
+      source_scopes=[scope],
+      include_info_base=include_local,
+    )
+    assert page["source_results"] == [native["result"]]
+    assert source_limits[-1] == expected
+    assert bool(page["results"]) == include_local
+    assert events[-1]["outcome"] == "success"
+  paged = {"block": anchor.id, "options": {"organization": "paged"}}
+  more = await call(
+    "query", query=NEEDLE, features=["lexical"], source_scopes=[scope, paged]
+  )
+  assert more["source_results"][0]["next_cursor"] is None
+  token = more["source_results"][1]["next_cursor"]
+  assert token and events[-1]["inkcre.mcp.next_page_count"] == 1
+  last = await call(
+    "query",
+    query=NEEDLE,
+    features=["lexical"],
+    source_scopes=[{**paged, "cursor": token}],
+    include_info_base=False,
+  )
+  assert last["source_results"][0]["hits"] == native["result"]["hits"]
+  assert last["source_results"][0]["next_cursor"] is None
   failed_sources = await call(
     "query",
     query=NEEDLE,
     features=["lexical"],
     source_scopes=[
-      {"block": min(target_ids)},
+      {"block": mapping[-1]},
       {"block": anchor.id, "options": {"organization": "unavailable"}},
     ],
     include_info_base=False,
@@ -400,13 +467,41 @@ async def _check_programs(client, call, base, tools):
 
 
 async def _check_invalid_queries(client, events, and_filter, scope, labels):
+  mixed_cursor = await _check_ranked_pages(partial(_call, client))
   for arguments in (
     {},
+    {"query": NEEDLE, "features": ["lexical"], "cursor": mixed_cursor},
+    {
+      "query": "different",
+      "features": ["lexical", "semantic"],
+      "cursor": mixed_cursor,
+    },
+    {
+      "query": NEEDLE,
+      "features": ["lexical", "semantic"],
+      "cursor": mixed_cursor,
+      "filters": and_filter,
+    },
+    {"query": NEEDLE, "features": ["lexical"], "cursor": "bogus"},
+    {
+      "query": NEEDLE,
+      "features": ["lexical"],
+      "evidence_for": 1,
+      "filters": and_filter,
+    },
+    {"query": NEEDLE, "features": ["semantic"], "evidence_for": 1},
+    {
+      "query": NEEDLE,
+      "features": ["lexical"],
+      "cursor": "bad",
+      "include_info_base": False,
+      "source_scopes": [scope],
+    },
     {"filters": {}},
     {"filters": and_filter, "features": []},
     {"query": NEEDLE},
     {"query": NEEDLE, "features": []},
-    {"query": NEEDLE, "features": ["lexical"], "limit": 51},
+    {"query": NEEDLE, "features": ["lexical"], "limit": 101},
     {"query": NEEDLE, "features": '["lexical"]'},
     {"query": NEEDLE, "features": ["lexical"], "modes": ["lexical"]},
     {"query": NEEDLE, "features": ["lexical"], "source_scopes": [scope] * 5},
@@ -453,8 +548,66 @@ async def _check_invalid_queries(client, events, and_filter, scope, labels):
     assert (await client.call_tool("meta_discover", {"collection": collection})).is_error
 
 
+async def _check_expansion(call, events, mapping):
+  await submit_graph(
+    GraphForm(
+      relations=(
+        GraphRelationForm(
+          from_block_id=mapping[-3], to_block_id=mapping[-5], content="also"
+        ),
+      )
+    )
+  )
+  focal = f"block:{mapping[-3]}"
+  expanded = await call("expand_entities", entities=[focal], context_limit=1)
+  first = expanded["results"][0]
+  assert first["graph"]["relations"][0]["content"] == "also"
+  assert events[-1]["inkcre.mcp.next_page_count"] == 1
+  cursors = {focal: first["next_cursor"]}
+  tail = await call("expand_entities", entities=[focal], cursors=cursors)
+  last = tail["results"][0]
+  assert [r["content"] for r in last["graph"]["relations"]] == ["supports"]
+  assert last["next_cursor"] is None
+  mismatch = await call(
+    "expand_entities", entities=[focal], direction="out", cursors=cursors
+  )
+  assert mismatch["results"][0]["error"]["code"] == "invalid_arguments"
+
+  scoped = await call("expand_entities", entities=[focal], contents=["supports"])
+  assert [r["content"] for r in scoped["results"][0]["graph"]["relations"]] == ["supports"]
+  mismatch = await call(
+    "expand_entities", entities=[focal], contents=["also"], cursors=cursors
+  )
+  assert mismatch["results"][0]["error"]["code"] == "invalid_arguments"
+  path = {
+    "from_block": mapping[-3],
+    "to_block": mapping[-5],
+    "contents": ["also"],
+  }
+  assert (await call("find_path", **path, max_explored_blocks=1))[
+    "status"
+  ] == "limit_reached"
+  assert (await call("find_path", **path, max_explored_blocks=2000))["status"] == "found"
+
+
 async def _check_http_routes(base, filters_to_check, target_ids):
   async with httpx.AsyncClient(base_url=base, trust_env=False) as http:
+    for path, limit_options in (
+      ("/lexical-retrieval", {"limit": 2}),
+      ("/retrieval/lexical", {"limit": 2}),
+      ("/semantic-retrieval", {"options": {"limit": 2}}),
+      ("/retrieval/semantic", {"options": {"limit": 2}}),
+    ):
+      args = {"query": NEEDLE, **limit_options}
+      page = await http.post(path, json=args)
+      assert page.status_code == 200
+      token = page.json()["next_cursor"]
+      assert token
+      more = await http.post(path, json={**args, "cursor": token})
+      assert more.status_code == 200
+      assert more.json()["matches"] != page.json()["matches"]
+      bad = await http.post(path, json={**args, "query": "different", "cursor": token})
+      assert bad.status_code == 422
     for filters in filters_to_check:
       typed = BlockQueryFilters.model_validate(filters)
       lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
@@ -526,6 +679,9 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   class RepositorySearch(SourceTextSearchInput):
     organization: str
+    cursor: str | None = None
+
+  source_limits = []
 
   class TestSource(SourceBase, SearchableSource, config_cls=Config):
     """An independent Source with repository-shaped arguments and locators."""
@@ -536,11 +692,17 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
       raise AssertionError("Discovery must not collect")
 
     async def search(self, source, arguments):
+      source_limits.append(arguments.limit)
       scope = arguments.organization
       if scope == "unavailable":
         raise RuntimeError("Source provider failure")
       if arguments.query != NEEDLE:
         return SourceSearchPage(scope=scope, hits=())
+      if scope == "paged":
+        if arguments.cursor is None:
+          return SourceSearchPage(scope=scope, hits=(), next_cursor="remaining")
+        if arguments.cursor != "remaining":
+          raise AssertionError("unexpected cursor")
       return SourceSearchPage(
         scope=scope,
         hits=(SourceSearchHit(label="External repository", locator={"repository": 42}),),
@@ -805,7 +967,7 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           assert "core.text.v1" in {row["id"] for row in catalogs["resolvers"]}
           assert "legacy/unloaded" not in {row["id"] for row in catalogs["resolvers"]}
           assert catalogs["source_types"] and catalogs["storage_types"]
-          scope = await _check_source_search(call, events, anchor, mapping, target_ids)
+          scope = await _check_source_search(call, events, anchor, mapping, source_limits)
 
           discovered_storage = next(
             row["id"] for row in catalogs["storages"] if row["type"] == "postgresql_binary"
@@ -832,6 +994,7 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           assert event["duration_ms"] >= 0 and event["outcome"] == "success"
           assert UNINDEXED_NEEDLE not in str(event) and pat not in str(event)
           assert missing == {
+            "next_cursor": None,
             "results": [],
             "errors": [],
             "lexical_index_coverage": {
@@ -965,7 +1128,47 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert "Target evidence" in row["label"]
             assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
 
+          with monkeypatch.context() as patch:
+            patch.setattr("app.business.sink.mcp.INLINE_BUDGET", 1)
+            args = {
+              "query": NEEDLE,
+              "features": ["lexical", "semantic"],
+              "filters": and_filter,
+            }
+            tiny = await call("query", **args)
+            assert len(tiny["results"]) == 1 and tiny["next_cursor"]
+            rest = await call("query", **args, cursor=tiny["next_cursor"])
+            assert not rest["next_cursor"]
+            assert tiny["results"] + rest["results"] == combined["results"]
+
+          # A failed lexical projection must not mask semantic results, or
+          # charge a second embedding for the same request.
+          from inkcre_core.persistence.lexical_retrieval.repository import (
+            LexicalRepository,
+          )
+
+          def failed_lexical(*args, **kwargs):
+            raise RuntimeError("unavailable lexical projection")
+
+          with monkeypatch.context() as patch:
+            patch.setattr(LexicalRepository, "target_items", failed_lexical)
+            before = len(calls)
+            degraded = await call(
+              "query", query=NEEDLE, features=["lexical", "semantic"], limit=2
+            )
+            assert [error["feature"] for error in degraded["errors"]] == ["lexical"]
+            assert len(degraded["results"]) == 2 and degraded["next_cursor"]
+            assert len(calls) == before + 1
+          with monkeypatch.context() as patch:
+            patch.setattr(SemanticRetrievalManager, "prepare_query", failed_lexical)
+            degraded = await call(
+              "query", query=NEEDLE, features=["lexical", "semantic"], limit=2
+            )
+            assert [error["feature"] for error in degraded["errors"]] == ["semantic"]
+            assert len(degraded["results"]) == 2 and degraded["next_cursor"]
           await _check_invalid_queries(client, events, and_filter, scope, labels)
+
+          await _check_expansion(call, events, mapping)
 
         await _check_http_routes(
           base, (storage_filter, resolver_filter, and_filter), target_ids

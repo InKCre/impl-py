@@ -703,3 +703,31 @@ async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
   assert calls == 1
   found = await LexicalRetrievalManager.retrieve_local("image")
   assert [m.block.id for m in found.matches] == [image_for_extraction.id]
+
+
+async def test_other_candidate_relations_cannot_hide_a_new_media_request():
+  from inkcre_core.schemas.organization import MediaInterpretationDiagnostic
+
+  with TestSession() as db, db.begin():
+    media, *others = seed_blocks(
+      [BlockForm(resolver="core.image.v1", content="image")]
+      + [BlockForm(resolver="core.text.v1", content=f"other {i}") for i in range(6)],
+      db,
+    )
+  assert media.id is not None and media.updated_at is not None
+  await MediaInterpretationBehaviorResolver.record_candidate(media.id)
+  with TestSession() as db, db.begin():
+    for other in others:
+      assert other.id is not None
+      seed_relation(media.id, other.id, media_interpretation.CANDIDATE_RELATION, db)
+  await media_interpretation._record_deferred(
+    media,
+    MediaInterpretationDiagnostic(
+      block=media.id, modality="image", outcome="failed", reason="http_404"
+    ),
+    attempt_started_at=media.updated_at,
+  )
+  assert not any(
+    edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
+    for edge in read_relations(media.id, include_in=False)
+  )

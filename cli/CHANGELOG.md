@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.6.0 - 2026-12-27
+
+### Added
+
+- `recall` 允许按词法或语义模式用 `--cursor` 续取后续结果。 (#recall-paging)
+
+
 ## 0.5.0 - 2026-12-25
 
 ### Added

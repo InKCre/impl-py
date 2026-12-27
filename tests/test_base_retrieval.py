@@ -169,7 +169,7 @@ async def test_successful_model_does_not_remove_unlisted_edges_from_denominator(
   requests = []
   calls = _configure_model(
     monkeypatch,
-    {"weights": [{"relation": "relation:20", "weight": 0.5}], "stop": False},
+    {"weights": [{"relation": "relation:36", "weight": 0.5}], "stop": False},
     requests=requests,
   )
 
@@ -182,14 +182,14 @@ async def test_successful_model_does_not_remove_unlisted_edges_from_denominator(
   result, strategy = await _run_model(depth=1)
   assert calls == ["block:1"]
   assert [row["relation"] for row in requests[0]["candidates"]] == [
-    f"relation:{identity}" for identity in range(20, 36)
+    f"relation:{identity}" for identity in range(20, 37)
   ]
   assert strategy.decision == "model"
   assert not strategy.deterministic
   assert len(result.items) == 17
   scores = {item.entity: item.score for item in result.items}
-  assert scores["block:2"] == 0.25 / 17
-  assert scores["block:18"] == 0.5 / 17
+  assert scores["block:2"] == 0.5 / 17
+  assert scores["block:18"] == 0.25 / 17
 
 
 async def test_model_requested_without_eligible_edges_is_deterministic(monkeypatch):
@@ -308,5 +308,25 @@ def test_fuse_preserves_feature_evidence_and_ranks_graph_reasons():
     SeedReason(rank=1),
     *features,
     *reversed(propagation),
-    *structural[:6],
+    *structural,
   ]
+
+
+@pytest.mark.parametrize(
+  "depth,seeds,expected",
+  [
+    (1, {1: 1.0}, "found"),
+    (2, {1: 1.0}, "limit_reached"),
+    (1, {1: 1.0, 2: 0.5}, "limit_reached"),
+  ],
+)
+async def test_graph_budget_reached_only_when_work_remains(
+  depth, seeds, expected, monkeypatch
+):
+  async def edges(nodes, step, limit, disabled_contents):
+    return [(node, [graph.Edge(20, 3, "links", "out")]) for node in nodes], False
+
+  monkeypatch.setattr(graph, "_edges", edges)
+  result = await graph.propagate(PropagationOptions(depth=depth, max_expansions=1), seeds)
+  assert result.status == expected
+  assert result.budget == ("graph_expansions" if expected == "limit_reached" else None)

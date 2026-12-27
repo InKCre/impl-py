@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from app.core import CORE
+from app.demand import DemandScheduler
+from app.settings import Settings
 
 import apscheduler.schedulers.asyncio
 
@@ -21,6 +23,14 @@ def start_scheduler() -> None:
   _accepting = True
   if not scheduler.running:
     scheduler.start()
+
+
+def start_on_demand(settings: Settings) -> DemandScheduler:
+  worker = DemandScheduler(settings)
+  task = asyncio.create_task(worker.serve(), name="scheduler.demand")
+  _running.add(task)
+  task.add_done_callback(_running.discard)
+  return worker
 
 
 async def drain_scheduler() -> None:

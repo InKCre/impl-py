@@ -82,23 +82,26 @@ class LexicalRepository(Repository):
     return statement, evidence, rank, order
 
   async def search(
-    self, normalized: str, limit: int, filters: BlockQueryFilters | None = None
-  ):
-    statement, _, _, order = self._matching(normalized, filters)
-    return (await self._session.execute(statement.order_by(*order).limit(limit))).all()
-
-  async def targets(  # noqa: PLR0913
     self,
     normalized: str,
     limit: int,
-    rules: dict[str, dict[str, tuple[dict[str, str], int]]],
+    filters: BlockQueryFilters | None = None,
     *,
-    compact: bool,
-    matches_limit: int = 8,
-    rank_evidence: bool = False,
+    offset: int = 0,
+  ):
+    statement, _, _, order = self._matching(normalized, filters)
+    return (
+      await self._session.execute(statement.order_by(*order).offset(offset).limit(limit))
+    ).all()
+
+  def target_items(
+    self,
+    normalized: str,
+    rules: dict[str, dict[str, tuple[dict[str, str], int]]],
+    filters: BlockQueryFilters | None = None,
   ):
     """Rank lightweight ids before hydration. A shared part keeps its own identity."""
-    statement, evidence, rank, order = self._matching(normalized, None)
+    statement, evidence, rank, order = self._matching(normalized, filters)
     hit = statement.with_only_columns(
       col(BlockModel.id).label("id"),
       col(BlockModel.resolver).label("kind"),
@@ -106,6 +109,11 @@ class LexicalRepository(Repository):
       rank,
       sqlalchemy.func.row_number().over(order_by=order).label("pos"),
     ).cte("hit")
+    if filters and filters.has_conditions:
+      # Exact Block filters do not follow representation or body relations.
+      return sqlalchemy.select(
+        hit, hit.c.id.label("target"), sqlalchemy.literal(0).label("priority")
+      ).cte("items")
     owner = aliased(BlockModel, name="owner")
     edge = col(RelationModel.content)
     fields = sqlalchemy.case(
@@ -147,7 +155,7 @@ class LexicalRepository(Repository):
       .having(sqlalchemy.func.min(claims.c.target) == sqlalchemy.func.max(claims.c.target))
       .subquery()
     )
-    items = (
+    return (
       sqlalchemy.select(
         hit,
         sqlalchemy.func.coalesce(unique.c.target, hit.c.id).label("target"),
@@ -156,16 +164,62 @@ class LexicalRepository(Repository):
       .outerjoin(unique, hit.c.id == unique.c.id)
       .cte("items")
     )
-    best = sqlalchemy.func.min(items.c.pos).label("best")
-    selected = (
-      sqlalchemy.select(
-        items.c.target, best, sqlalchemy.func.count().label("matches_total")
+
+  @staticmethod
+  def target_order(items):
+    return sqlalchemy.select(
+      items.c.target,
+      sqlalchemy.func.min(items.c.pos).label("best"),
+      sqlalchemy.func.count().label("matches_total"),
+    ).group_by(items.c.target)
+
+  async def targets(  # noqa: PLR0913
+    self,
+    normalized: str,
+    limit: int,
+    rules: dict[str, dict[str, tuple[dict[str, str], int]]],
+    *,
+    compact: bool,
+    offset: int = 0,
+    matches_limit: int = 8,
+    rank_evidence: bool = False,
+    evidence_for: int | None = None,
+  ):
+    items = self.target_items(normalized, rules)
+    if evidence_for is not None:
+      # Page the matching representations themselves, not another set of owners.
+      items = (
+        sqlalchemy.select(
+          items.c.id,
+          items.c.kind,
+          items.c.evidence,
+          items.c.rank,
+          items.c.pos,
+          items.c.id.label("target"),
+          items.c.priority,
+        )
+        .where(items.c.target == evidence_for)
+        .cte("evidence_hits")
       )
-      .group_by(items.c.target)
-      .order_by(best)
-      .limit(limit)
-      .subquery()
+    targets = self.target_order(items)
+    selected = targets.order_by("best").offset(offset).limit(limit).subquery()
+    query, display_order = self.target_details(
+      items,
+      selected,
+      compact=compact,
+      matches_limit=matches_limit,
+      rank_evidence=rank_evidence,
     )
+
+    query = query.order_by(selected.c.best, *display_order)
+    return (await self._session.execute(query)).all()
+
+  @staticmethod
+  def target_details(
+    items, selected, *, compact: bool, matches_limit: int, rank_evidence: bool
+  ):
+    """Keep non-lexical winners when the selected page is a fused ranking."""
+    owner = aliased(BlockModel, name="owner")
     matches = (
       sqlalchemy.select(items)
       .where(items.c.target == selected.c.target)
@@ -189,8 +243,8 @@ class LexicalRepository(Repository):
         selected.c.matches_total,
       )
       .select_from(selected)
-      .join(matches, matches.c.target == selected.c.target)
-      .join(owner, col(owner.id) == selected.c.target)
+      .outerjoin(matches, matches.c.target == selected.c.target)
+      .outerjoin(owner, col(owner.id) == selected.c.target)
       .outerjoin(
         label,
         sqlalchemy.and_(
@@ -198,8 +252,9 @@ class LexicalRepository(Repository):
           col(label.projected_block_updated_at) == col(owner.updated_at),
         ),
       )
-      .join(BlockLexicalRecordModel, col(BlockLexicalRecordModel.block) == matches.c.id)
-      .order_by(selected.c.best, *display_order)
+      .outerjoin(
+        BlockLexicalRecordModel, col(BlockLexicalRecordModel.block) == matches.c.id
+      )
     )
     # The hit already carries the version-checked identity. Only full evidence
     # needs a second join to the blocks table for the matching body.
@@ -209,7 +264,7 @@ class LexicalRepository(Repository):
       query = query.add_columns(BlockModel).join(
         BlockModel, col(BlockModel.id) == matches.c.id
       )
-    return (await self._session.execute(query)).all()
+    return query, display_order
 
   async def candidate_page(
     self,

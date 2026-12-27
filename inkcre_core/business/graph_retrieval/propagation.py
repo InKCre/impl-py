@@ -7,7 +7,7 @@ import math
 from typing import Literal
 
 from inkcre_core.business.info_base.services import get_entity_records
-from inkcre_core.business.retrieval import MAX_GRAPH_REASONS, completed, ranked, split_ref
+from inkcre_core.business.retrieval import completed, ranked, split_ref
 from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.retrieval import (
@@ -22,7 +22,7 @@ from inkcre_core.schemas.retrieval import (
 PATH_TOLERANCE = 1e-15
 
 
-async def seed_blocks(items: Sequence[RetrievalItem], limit: int) -> dict[int, float]:
+async def seed_blocks(items: Sequence[RetrievalItem]) -> dict[int, float]:
   refs = [split_ref(item.entity) for item in items]
   _, relations = await get_entity_records(
     (), {key for kind, key in refs if kind == "relation"}
@@ -38,8 +38,6 @@ async def seed_blocks(items: Sequence[RetrievalItem], limit: int) -> dict[int, f
     for block in blocks:
       if block not in seeds:
         seeds[block] = 1 / (len(seeds) + 1)
-        if len(seeds) == limit:
-          return seeds
   return seeds
 
 
@@ -105,19 +103,16 @@ async def expand(
       if edge.neighbor in seeds:
         continue
       scores[edge.neighbor] = max(scores.get(edge.neighbor, 0), score)
-      evidence = reasons[edge.neighbor]
-      if len(evidence) < MAX_GRAPH_REASONS:
-        evidence.append(
-          StructureReason(
-            source=f"block:{node}", relation=edge.ref, direction=edge.direction
-          )
-        )
+      reasons[edge.neighbor].append(
+        StructureReason(source=f"block:{node}", relation=edge.ref, direction=edge.direction)
+      )
   result = completed(
     ranked(
       RetrievalItem(entity=f"block:{node}", score=score, reasons=reasons[node])
       for node, score in scores.items()
     ),
     step.limit,
+    step.offset,
   )
   if limit_reached:
     result.status = "limit_reached"
@@ -221,7 +216,7 @@ class _Activation:
       if self.evidence[node]:
         reasons.append(best_path(self.evidence[node]).reason())
       items.append(RetrievalItem(entity=f"block:{node}", score=score, reasons=reasons))
-    return ranked(items)[: step.limit]
+    return ranked(items)
 
 
 type EdgeBatch = list[tuple[int, list[Edge]]]
@@ -259,16 +254,20 @@ async def propagation_turns(
   disabled_contents = tuple(
     key for key, weight in step.relation_weights.items() if weight <= 0
   )
-  limit_reached = False
+  edge_overflow = False
+  node_overflow = False
   failed = False
   for _ in range(step.depth):
     nodes = sorted(
       node for node, delta in state.delta.items() if delta > step.min_activation
     )
-    nodes = nodes[: step.max_expansions - expansions]
-    if not nodes:
+    available = step.max_expansions - expansions
+    node_overflow = len(nodes) > available
+    if not nodes or not available:
       break
-    batch, limit_reached = await _edges(nodes, step, remaining, disabled_contents)
+    batch, edge_overflow = await _edges(
+      nodes[:available], step, remaining, disabled_contents
+    )
     remaining -= sum(len(edges) for _, edges in batch)
     expansions += len(batch)
     transmissions = yield batch
@@ -279,13 +278,13 @@ async def propagation_turns(
     except ArithmeticError:
       failed = True
       break
-    if limit_reached or expansions == step.max_expansions:
+    if edge_overflow or node_overflow:
       break
   items = [] if failed else state.items(seeds, step)
-  result = completed(items)
-  if limit_reached or expansions == step.max_expansions:
+  result = completed(items, step.limit, step.offset)
+  if edge_overflow or node_overflow:
     result.status = "limit_reached"
-    result.budget = "graph_edges" if limit_reached else "graph_expansions"
+    result.budget = "graph_edges" if edge_overflow else "graph_expansions"
   elif failed:
     result.status = "failed"
   yield result

@@ -6,6 +6,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from inkcre_core.context import current_core
 
 
+@asynccontextmanager
+async def transaction(
+  *, repeatable_read: bool = False
+) -> AsyncGenerator[AsyncSession, None]:
+  """Open one Core-owned transaction and attach its optional commit observer."""
+  core = current_core()
+  async with core.sessions.begin() as session:
+    if core.on_transaction is not None:
+      core.on_transaction(session)
+    if repeatable_read:
+      await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    yield session
+
+
 def statement_unit_of_work[R](
   factory: Callable[[AsyncSession], R],
 ) -> Callable[[], AbstractAsyncContextManager[R]]:
@@ -23,16 +37,6 @@ def statement_unit_of_work[R](
       yield factory(session)
 
   return open_unit
-
-
-@asynccontextmanager
-async def transaction(
-  *, repeatable_read: bool = False
-) -> AsyncGenerator[AsyncSession, None]:
-  async with current_core().sessions.begin() as session:
-    if repeatable_read:
-      await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-    yield session
 
 
 def unit_of_work[R](factory: Callable[[AsyncSession], R]):

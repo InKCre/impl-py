@@ -46,7 +46,7 @@ SCRIPT_NAME = "retrieval.py"
 PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8")
 FINALIZER = "inkcre_finish__"
 STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
-SESSION_VERSION = f"{MONTY_VERSION}:3"
+SESSION_VERSION = f"{MONTY_VERSION}:4"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
 JSON_VALUE = TypeAdapter(JsonValue)
@@ -74,7 +74,9 @@ def _is_class(value: object, name: str) -> bool:
   return isinstance(value, MontyClassProxy) and value.name == name
 
 
-def _result(value: Any, identity: UUID) -> RetrievalProgramResult:
+def _result(
+  value: Any, identity: UUID, diagnostics: list[ProgramDiagnostic]
+) -> RetrievalProgramResult:
   if isinstance(value, list) and all(_is_class(item, "Hit") for item in value):
     if len(value) > MAX_RESULTS:
       raise limit_error("result_count", f"More than {MAX_RESULTS} hits")
@@ -98,6 +100,7 @@ def _result(value: Any, identity: UUID) -> RetrievalProgramResult:
     output = RetrievalProgramResult(
       value=JSON_VALUE.validate_python(normalized), session=identity
     )
+  output.diagnostics = diagnostics
   if len(output.model_dump_json(by_alias=True).encode()) > MAX_OUTPUT_BYTES:
     raise limit_error("output_size", "Program output exceeds 256 KiB")
   return output
@@ -165,7 +168,7 @@ async def _run(
           raise _expired() from error
       # Evaluate temporary Query objects before the Monty feed releases them.
       result = await feed(session, script, bindings)
-      output = _result(result, request.session or uuid4())
+      output = _result(result, request.session or uuid4(), host.diagnostics)
       blob = await session.dump()
       if len(blob) > MAX_SNAPSHOT_BYTES:
         raise limit_error("snapshot_size", "Session snapshot exceeds 2 MiB")

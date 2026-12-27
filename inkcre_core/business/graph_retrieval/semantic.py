@@ -83,7 +83,7 @@ class _ModelDecisions:
       self.fallback = True
       return {}
     try:
-      request = await _decision_input(self.query, node, edges[:16])
+      request = await _decision_input(self.query, node, edges)
     except Exception:
       logger.warning(
         "Retrieval decision candidates unavailable, using rules", exc_info=True

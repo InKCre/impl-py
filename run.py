@@ -84,7 +84,13 @@ from app.runtime import (
 )
 
 
-from app.scheduler import drain_scheduler, scheduler, start_scheduler, schedule_interval
+from app.scheduler import (
+  drain_scheduler,
+  scheduler,
+  start_scheduler,
+  start_on_demand,
+  schedule_interval,
+)
 
 
 _REQUESTS_DRAINED = asyncio.Event()
@@ -169,6 +175,15 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
   RUNTIME_STATUS.step = "scheduler"
   start_scheduler()
+  schedule_interval(
+    "jobs.check_abort_requests",
+    "JobManager.check_abort_requests",
+    JobManager.check_abort_requests,
+    2,
+  )
+  if settings.scheduler_on_demand:
+    app.state.demand_scheduler = start_on_demand(settings)
+    return
 
   if settings.peer_lease_renew_interval_seconds > 0:
     schedule_interval(
@@ -178,12 +193,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
       settings.peer_lease_renew_interval_seconds,
     )
   schedule_interval("jobs.check", "JobManager.check", JobManager.check, 30, immediate=True)
-  schedule_interval(
-    "jobs.check_abort_requests",
-    "JobManager.check_abort_requests",
-    JobManager.check_abort_requests,
-    2,
-  )
   schedule_interval("crons.check", "CronManager.check", CronManager.check, 30)
   if settings.lexical_maintenance_interval_seconds:
     schedule_interval(
@@ -271,6 +280,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 async def lifespan(app: fastapi.FastAPI):
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
+  app.state.demand_scheduler = None
   app.state.database_readiness = None
   app.state.database_readiness_probe = ReadinessProbe()
   app.state.database_probe = None

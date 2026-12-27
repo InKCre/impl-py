@@ -15,7 +15,9 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalRetrievalResult,
   LexicalTargets,
+  LexicalTargetsRequest,
 )
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
 from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
@@ -24,6 +26,7 @@ from inkcre_core.schemas.semantic_retrieval import (
 )
 from inkcre_core.schemas.retrieval_program import (
   RETRIEVAL_PROGRAM_CAPABILITY,
+  PAGED_RETRIEVAL_PROGRAM_CAPABILITY,
   RetrievalProgramRequest,
   RetrievalProgramResult,
   ProgramDiagnostic,
@@ -84,7 +87,7 @@ async def retrieval_program_help() -> str:
   response_model=RetrievalProgramResult,
   responses={status: {"model": ProgramDiagnostic} for status in (409, 410, 422, 429, 504)},
 )
-@peer_capability(RETRIEVAL_PROGRAM_CAPABILITY)
+@peer_capability(RETRIEVAL_PROGRAM_CAPABILITY, PAGED_RETRIEVAL_PROGRAM_CAPABILITY)
 async def retrieve_program(
   body: RetrievalProgramRequest,
 ) -> RetrievalProgramResult | JSONResponse:
@@ -115,7 +118,11 @@ async def retrieve_lexical(
 ) -> LexicalRetrievalResult:
   with peer_errors(LexicalRetrievalManager.peer_call, route_to_peer):
     return await LexicalRetrievalManager.retrieve(
-      body.query, body.limit, filters=body.filters, route_to_peer=route_to_peer
+      body.query,
+      body.limit,
+      filters=body.filters,
+      route_to_peer=route_to_peer,
+      cursor=body.cursor,
     )
 
 
@@ -128,9 +135,9 @@ async def lexical_local(body: LexicalRetrievalRequest) -> LexicalRetrievalResult
 @ROUTER.post("/lexical-retrieval/targets", tags=["lexical-retrieval"])
 @peer_capability("core.feature_retrieval.lexical.targets.v1")
 async def retrieve_targets(
-  body: LexicalRetrievalRequest,
+  body: LexicalTargetsRequest,
   compact: bool = False,
-  matches_limit: typing.Annotated[int, fastapi.Query(ge=1, le=50)] = 8,
+  matches_limit: typing.Annotated[int, fastapi.Query(ge=1, le=SEARCH_PAGE_SIZE)] = 8,
 ) -> LexicalTargets:
   """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
   return await LexicalRetrievalManager.retrieve_targets(
@@ -139,6 +146,8 @@ async def retrieve_targets(
     filters=body.filters,
     compact=compact,
     matches_limit=matches_limit,
+    evidence_for=body.evidence_for,
+    window=body.window,
   )
 
 
@@ -148,7 +157,11 @@ async def retrieve_semantic(
 ) -> SemanticRetrievalResult:
   with peer_errors(SemanticRetrievalManager.peer_call, route_to_peer):
     return await SemanticRetrievalManager.retrieve(
-      body.query, body.profile, body.options, route_to_peer=route_to_peer
+      body.query,
+      body.profile,
+      body.options,
+      route_to_peer=route_to_peer,
+      cursor=body.cursor,
     )
 
 
@@ -170,6 +183,7 @@ class PeerRelationMatchV1(pydantic.BaseModel):
 class PeerSemanticResultV1(pydantic.BaseModel):
   profile: int
   metric: typing.Literal["cosine"]
+  next_cursor: SearchCursor | None = None
   matches: tuple[
     typing.Annotated[
       BlockSemanticRetrievalMatch | PeerRelationMatchV1,

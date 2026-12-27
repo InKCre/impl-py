@@ -3462,7 +3462,7 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "maximum": 50,
+              "maximum": 100,
               "minimum": 1,
               "default": 8,
               "title": "Matches Limit"
@@ -3474,7 +3474,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+                "$ref": "#/components/schemas/LexicalTargetsRequest"
               }
             }
           }
@@ -3802,6 +3802,21 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/peers/self/wake": {
+      "post": {
+        "tags": [
+          "peer"
+        ],
+        "summary": "Wake Self",
+        "description": "Hint that an external writer committed. Never accepts SQL, IDs or parameters.",
+        "operationId": "wake_self_peers_self_wake_post",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
           }
         }
       }
@@ -4714,7 +4729,23 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ObservationPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ObservationStatus"
+                    },
+                    {
+                      "additionalProperties": {
+                        "type": "integer"
+                      },
+                      "type": "object"
+                    }
+                  ],
+                  "title": "Response Observability Observability Post"
+                }
               }
             }
           }
@@ -5812,6 +5843,32 @@
         ],
         "title": "ExtensionPeerStatusRow"
       },
+      "FeatureError": {
+        "properties": {
+          "feature": {
+            "$ref": "#/components/schemas/FeatureName"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "unavailable",
+              "failed"
+            ],
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "feature",
+          "code",
+          "message"
+        ],
+        "title": "FeatureError"
+      },
       "FeatureName": {
         "type": "string",
         "enum": [
@@ -6507,13 +6564,26 @@
       },
       "LexicalRetrievalRequest": {
         "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
           "query": {
             "type": "string",
             "title": "Query"
           },
           "limit": {
             "type": "integer",
-            "maximum": 20.0,
+            "maximum": 100.0,
             "minimum": 1.0,
             "title": "Limit",
             "default": 20
@@ -6544,6 +6614,19 @@
             },
             "type": "array",
             "title": "Matches"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "additionalProperties": false,
@@ -6600,6 +6683,19 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "type": "object",
@@ -6607,6 +6703,90 @@
           "groups"
         ],
         "title": "LexicalTargets"
+      },
+      "LexicalTargetsRequest": {
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
+          "query": {
+            "type": "string",
+            "title": "Query"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          },
+          "filters": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BlockQueryFilters"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence_for": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMaximum": 2147483648.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence For"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "title": "LexicalTargetsRequest"
+      },
+      "LokiPosition": {
+        "properties": {
+          "backend": {
+            "type": "string",
+            "const": "loki",
+            "title": "Backend",
+            "default": "loki"
+          },
+          "timestamp_ns": {
+            "type": "string",
+            "pattern": "^-?[0-9]{1,19}$",
+            "title": "Timestamp Ns"
+          },
+          "consumed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Consumed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "timestamp_ns",
+          "consumed"
+        ],
+        "title": "LokiPosition"
       },
       "MediaInterpretationRequest": {
         "properties": {
@@ -6688,6 +6868,221 @@
           "output_modalities"
         ],
         "title": "OCRCapability"
+      },
+      "ObservationPage": {
+        "properties": {
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/ObservationRecord"
+            },
+            "type": "array",
+            "title": "Records"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObservationPosition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Since"
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Until"
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "postgresql",
+              "loki"
+            ],
+            "title": "Backend"
+          }
+        },
+        "type": "object",
+        "required": [
+          "records",
+          "truncated",
+          "since",
+          "until",
+          "backend"
+        ],
+        "title": "ObservationPage"
+      },
+      "ObservationPosition": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/PostgreSQLPosition"
+          },
+          {
+            "$ref": "#/components/schemas/LokiPosition"
+          }
+        ]
+      },
+      "ObservationRecord": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "log",
+              "event",
+              "span"
+            ],
+            "title": "Kind",
+            "default": "log"
+          },
+          "event_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Name"
+          },
+          "severity_number": {
+            "type": "integer",
+            "maximum": 24.0,
+            "minimum": 1.0,
+            "title": "Severity Number",
+            "default": 9
+          },
+          "severity_text": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Severity Text",
+            "default": "INFO"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 8192,
+            "title": "Body"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          },
+          "span_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Span Id"
+          },
+          "attributes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "type": "object",
+            "maxProperties": 64,
+            "title": "Attributes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "body"
+        ],
+        "title": "ObservationRecord"
+      },
+      "ObservationStatus": {
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": [
+              "postgresql",
+              "loki"
+            ],
+            "title": "Backend"
+          },
+          "configured": {
+            "type": "boolean",
+            "title": "Configured"
+          },
+          "recording": {
+            "type": "boolean",
+            "title": "Recording"
+          },
+          "queryable": {
+            "type": "boolean",
+            "title": "Queryable"
+          },
+          "scope": {
+            "type": "string",
+            "const": "selected_backend",
+            "title": "Scope",
+            "default": "selected_backend"
+          },
+          "history": {
+            "type": "string",
+            "title": "History",
+            "default": "Only the selected backend is queried; prior backend data remains there."
+          },
+          "dropped": {
+            "type": "integer",
+            "title": "Dropped"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend",
+          "configured",
+          "recording",
+          "queryable",
+          "dropped",
+          "error"
+        ],
+        "title": "ObservationStatus"
       },
       "PathFound": {
         "properties": {
@@ -6827,6 +7222,19 @@
             "const": "cosine",
             "title": "Metric"
           },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
           "matches": {
             "items": {
               "oneOf": [
@@ -6856,6 +7264,34 @@
           "matches"
         ],
         "title": "PeerSemanticResultV1"
+      },
+      "PostgreSQLPosition": {
+        "properties": {
+          "backend": {
+            "type": "string",
+            "const": "postgresql",
+            "title": "Backend",
+            "default": "postgresql"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          },
+          "id": {
+            "type": "integer",
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "timestamp",
+          "id"
+        ],
+        "title": "PostgreSQLPosition"
       },
       "ProgramDiagnostic": {
         "properties": {
@@ -6906,6 +7342,16 @@
               }
             ],
             "title": "Limit"
+          },
+          "feature_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FeatureError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -7323,6 +7769,19 @@
       },
       "SemanticRetrievalRequest": {
         "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
           "query": {
             "type": "string",
             "title": "Query"
@@ -7381,6 +7840,19 @@
             },
             "type": "array",
             "title": "Matches"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
           }
         },
         "additionalProperties": false,

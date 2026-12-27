@@ -341,6 +341,13 @@ class JobManager:
       return await uow.jobs.expire_overdue()
 
   @classmethod
+  async def check_and_plan(cls) -> float | None:
+    """Recover pending submissions and arm a deadline for abandoned executions."""
+    await cls.check()
+    async with job_uow() as uow:
+      return await uow.jobs.next_timeout_seconds()
+
+  @classmethod
   async def check(cls) -> None:
     """Discovery already read the inputs. Only a successful claim permits execution."""
     if not current_core().accepting_jobs:

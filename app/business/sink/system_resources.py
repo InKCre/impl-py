@@ -129,7 +129,7 @@ def _diagnostics(entries: object, *, lexical: bool) -> list[dict]:
   if not isinstance(entries, (list, tuple)):
     return []
   result = []
-  for entry in entries[:20]:
+  for entry in entries:
     if not isinstance(entry, dict):
       continue
     if lexical and entry.get("outcome") in ("unavailable", "failed"):
