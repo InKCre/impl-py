@@ -6,6 +6,7 @@ import sqlmodel
 
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
+from inkcre_core.utils.pagination import keyset_page
 
 
 _JOBS: sqlalchemy.Table = getattr(JobModel, "__table__")
@@ -64,9 +65,7 @@ class JobRepository(Repository):
       parameters = sqlmodel.col(JobModel.parameters)
       statement = statement.where(parameters.contains({"source": source}))
     rows = list((await self._session.scalars(statement.limit(limit + 1))).all())
-    more = len(rows) > limit
-    rows = rows[:limit]
-    return rows, rows[-1].id if more else None
+    return keyset_page(rows, limit, lambda row: row.id)
 
   async def activity(self, types: Collection[str]) -> dict[str, list[JobModel]]:
     """Installed types and their newest overall, pending and running jobs, newest first."""

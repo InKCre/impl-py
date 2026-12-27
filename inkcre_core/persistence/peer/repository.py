@@ -9,6 +9,7 @@ from inkcre_core.persistence.repository import Repository, publish_by_id
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import PeerModel, PeerRef
+from inkcre_core.utils.pagination import keyset_page
 
 
 def _capabilities_fingerprint() -> sqlalchemy.ColumnElement[bytes]:
@@ -72,11 +73,10 @@ class PeerRepository(Repository):
     if limit is not None:
       statement = statement.limit(limit + 1)
     rows = list((await self._session.execute(statement)).all())
-    more = limit is not None and len(rows) > limit
-    rows = rows[:limit]
+    rows, next_cursor = keyset_page(rows, limit, lambda item: item[0].id)
     return [
       {**row.model_dump(mode="json"), "lease_active": active} for row, active in rows
-    ], rows[-1][0].id if more else None
+    ], next_cursor
 
   async def save(self, peer: PeerModel) -> None:
     await self._save_and_refresh(peer)

@@ -6,6 +6,7 @@ import typing
 import pydantic
 
 from inkcre_core.schemas.info_base.query import PostgresInteger
+from inkcre_core.utils.pagination import keyset_page
 
 
 class _Cursor(pydantic.BaseModel, extra="forbid"):
@@ -34,12 +35,11 @@ def page_after[Key: (int, str)](
 
 
 def page_result(rows: list[dict], *, limit: int, scope: dict) -> dict:
-  more = len(rows) > limit
-  rows = rows[:limit]
+  rows, boundary = keyset_page(rows, limit, lambda row: row["id"])
   cursor = None
-  if more:
+  if boundary is not None:
     cursor = base64.urlsafe_b64encode(
-      _Cursor(version=1, scope=scope, order="id_asc", key=rows[-1]["id"])
+      _Cursor(version=1, scope=scope, order="id_asc", key=boundary)
       .model_dump_json()
       .encode()
     ).decode()

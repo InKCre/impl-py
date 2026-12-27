@@ -24,6 +24,8 @@ def _nonblank(value: str) -> str:
 
 
 Nonblank = Annotated[str, AfterValidator(_nonblank)]
+QueryText = Annotated[Nonblank, AfterValidator(str.strip)]
+EvidenceTarget = Annotated[int, Field(strict=True, gt=0, lt=2**31)]
 EntityRef = Annotated[
   str,
   Field(pattern=r"^(block|relation):[1-9][0-9]{0,9}$"),

@@ -391,7 +391,7 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
     row = hit.model_dump(mode="json", exclude_none=True, by_alias=True)
     remaining -= len(json.dumps(row, ensure_ascii=False).encode()) + 2
     if remaining < 0 and rows:
-      cursor = request.window.next_cursor(len(rows), True)
+      cursor = request.window.cursor_after(len(rows))
       break
     rows.append(row)
   return {
@@ -483,9 +483,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
     )
 
   try:
-    request = FeatureQuery.model_validate(
-      arguments.model_dump(include=set(FeatureQuery.model_fields), exclude_none=True)
-    )
+    request = arguments.feature_query()
   except pydantic.ValidationError as error:
     validation_reason(error)
     return _tool_error("invalid_arguments", str(error))

@@ -10,6 +10,8 @@ import sqlalchemy as sa
 from sqlmodel import col
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from inkcre_core.utils.pagination import keyset_page
+
 from .log_record import LogModel
 from .records import (
   BackendName,
@@ -111,7 +113,13 @@ class PostgreSQLBackend:
       col(LogModel.timestamp).desc(), col(LogModel.id).desc()
     ).limit(query.limit + 1)
     async with self.sessions() as session:
-      rows = (await session.execute(statement)).scalars().all()
+      rows = list((await session.execute(statement)).scalars().all())
+
+    def position(row: LogModel) -> PostgreSQLPosition:
+      assert row.id is not None
+      return PostgreSQLPosition(timestamp=row.timestamp, id=row.id)
+
+    rows, next_cursor = keyset_page(rows, query.limit, position)
     records = [
       ObservationRecord.model_construct(
         id=str(row.attributes.get(ID_KEY) or f"pg.{row.id}"),
@@ -127,13 +135,8 @@ class PostgreSQLBackend:
           k: v for k, v in row.attributes.items() if k not in (ID_KEY, KIND_KEY, EVENT_KEY)
         },
       )
-      for row in rows[: query.limit]
+      for row in rows
     ]
-    next_cursor = None
-    if len(rows) > query.limit:
-      last = rows[query.limit - 1]
-      assert last.id is not None
-      next_cursor = PostgreSQLPosition(timestamp=last.timestamp, id=last.id)
     return ObservationPage(
       records=records,
       truncated=next_cursor is not None,
@@ -267,10 +270,9 @@ class LokiBackend:
         break
       count *= 2
 
-    page = rows[:size]
+    page, boundary = keyset_page(rows, size, lambda row: row[0])
     next_cursor = None
-    if len(rows) > size:
-      boundary = page[-1][0]
+    if boundary is not None:
       seen = 0
       if rows[size][0] == boundary:
         seen = sum(stamp == boundary for stamp, _ in page)

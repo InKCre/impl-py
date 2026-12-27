@@ -4,9 +4,14 @@ import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.feature_retrieval import Features, PageSize, QueryText
-from inkcre_core.schemas.retrieval import require_supplied_value
-from inkcre_core.schemas.pagination import SearchCursor
+from inkcre_core.schemas.feature_retrieval import FeatureQuery, FeatureSelection
+from inkcre_core.schemas.retrieval import EvidenceTarget, QueryText, require_supplied_value
+from inkcre_core.schemas.pagination import (
+  DEFAULT_MATCHES_LIMIT,
+  DEFAULT_SEARCH_LIMIT,
+  SearchCursor,
+  StrictSearchLimit,
+)
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -26,14 +31,11 @@ class LexicalSourceScope(pydantic.BaseModel, extra="forbid", frozen=True):
 
 class QueryArguments(pydantic.BaseModel, extra="forbid", frozen=True):
   query: QueryText | SkipJsonSchema[None] = None
-  features: Features | SkipJsonSchema[None] = None
+  features: FeatureSelection | SkipJsonSchema[None] = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
-  limit: PageSize = 20
-  matches_limit: PageSize = 8
-  evidence_for: (
-    typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, lt=2**31)]
-    | SkipJsonSchema[None]
-  ) = None
+  limit: StrictSearchLimit = DEFAULT_SEARCH_LIMIT
+  matches_limit: StrictSearchLimit = DEFAULT_MATCHES_LIMIT
+  evidence_for: EvidenceTarget | SkipJsonSchema[None] = None
   cursor: typing.Annotated[str, pydantic.Field(max_length=16384)] | SkipJsonSchema[None] = (
     None
   )
@@ -44,3 +46,8 @@ class QueryArguments(pydantic.BaseModel, extra="forbid", frozen=True):
   _require_values = pydantic.field_validator(
     "query", "features", "filters", "cursor", "evidence_for", mode="before"
   )(require_supplied_value)
+
+  def feature_query(self) -> FeatureQuery:
+    return FeatureQuery.model_validate(
+      self.model_dump(include=set(FeatureQuery.model_fields), exclude_none=True)
+    )

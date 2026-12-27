@@ -17,7 +17,7 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalTargets,
   LexicalTargetsRequest,
 )
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
+from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT, SearchCursor, SearchLimit
 from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
@@ -35,7 +35,7 @@ from inkcre_core.schemas.retrieval_program import (
 )
 
 from .peer import peer_errors
-from .validation import PageLimit, found, page
+from .validation import PageLimit, found, page, ranked_retrieval
 
 
 ROUTER = fastapi.APIRouter()
@@ -116,8 +116,8 @@ ROUTER.include_router(_PROGRAM_ROUTER)
 async def retrieve_lexical(
   body: LexicalRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> LexicalRetrievalResult:
-  with peer_errors(LexicalRetrievalManager.peer_call, route_to_peer):
-    return await LexicalRetrievalManager.retrieve_page(body, route_to_peer)
+  with peer_errors(LexicalRetrievalManager.peer_call, route_to_peer), ranked_retrieval():
+    return await LexicalRetrievalManager.retrieve_request(body, route_to_peer=route_to_peer)
 
 
 @ROUTER.post("/lexical-retrieval", name="retrieve", tags=["lexical-retrieval"])
@@ -131,20 +131,23 @@ async def lexical_local(body: LexicalRetrievalRequest) -> LexicalRetrievalResult
 async def retrieve_targets(
   body: LexicalTargetsRequest,
   compact: bool = False,
-  matches_limit: typing.Annotated[int, fastapi.Query(ge=1, le=SEARCH_PAGE_SIZE)] = 8,
+  matches_limit: typing.Annotated[SearchLimit, fastapi.Query()] = DEFAULT_MATCHES_LIMIT,
 ) -> LexicalTargets:
   """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
-  return await LexicalRetrievalManager.target_page(
-    body, compact=compact, matches_limit=matches_limit
-  )
+  with ranked_retrieval():
+    return await LexicalRetrievalManager.target_page(
+      body, compact=compact, matches_limit=matches_limit
+    )
 
 
 @ROUTER.post("/retrieval/semantic", tags=["retrieval"])
 async def retrieve_semantic(
   body: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> SemanticRetrievalResult:
-  with peer_errors(SemanticRetrievalManager.peer_call, route_to_peer):
-    return await SemanticRetrievalManager.retrieve_page(body, route_to_peer)
+  with peer_errors(SemanticRetrievalManager.peer_call, route_to_peer), ranked_retrieval():
+    return await SemanticRetrievalManager.retrieve_request(
+      body, route_to_peer=route_to_peer
+    )
 
 
 # core.semantic_retrieval.v1 consumers require the original endpoint names.

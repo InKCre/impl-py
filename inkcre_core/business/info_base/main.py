@@ -15,6 +15,7 @@ from inkcre_core.schemas.info_base.main import (
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
+from inkcre_core.schemas.pagination import DEFAULT_SEARCH_LIMIT
 from inkcre_core.schemas.semantic_retrieval import (
   SemanticRetrievalResult,
   VectorRetrievalOptions,
@@ -38,7 +39,7 @@ class InfoBaseManager:
     cls,
     query: str,
     mode: typing.Literal["lexical", "semantic", "hybrid"] = "hybrid",
-    limit: int = 20,
+    limit: int = DEFAULT_SEARCH_LIMIT,
     *,
     cursors: typing.Mapping[RetrievalMode, str] | None = None,
   ) -> dict[str, RetrievalBranch]:
