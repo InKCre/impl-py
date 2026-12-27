@@ -40,6 +40,9 @@ async def observability(request: fastapi.Request):
         return runtime.status()
       if body.action == "query":
         assert body.query is not None
+        cursor = body.query.cursor
+        if cursor is not None and cursor.backend != runtime.selected:
+          raise fastapi.HTTPException(409, "Observability backend selection changed")
         try:
           return await runtime.query(body.query)
         except ObservabilityUnavailable as error:
