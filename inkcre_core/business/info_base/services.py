@@ -15,7 +15,12 @@ from inkcre_core.schemas.info_base.relation import (
 )
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.repository import BlockRepository, RelationRepository
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_read_uow, graph_uow
+from inkcre_core.persistence.info_base.uow import (
+  GraphUnitOfWork,
+  entity_read_uow,
+  graph_read_uow,
+  graph_uow,
+)
 
 
 def _graph_method[R, T, **P](
@@ -132,14 +137,15 @@ async def get_entity_records(
   block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
 ) -> tuple[dict[BlockID, BlockModel], dict[RelationID, RelationModel]]:
   """Read both entity kinds before any content hydration."""
-  blocks = await BlockService.get_many_indexed(block_ids)
-  async with graph_read_uow() as uow:
-    relations = await uow.relations.get_many_indexed(relation_ids)
-  return blocks, relations
+  async with entity_read_uow(block_ids, relation_ids) as uow:
+    return (
+      await uow.blocks.get_many_indexed(block_ids),
+      await uow.relations.get_many_indexed(relation_ids),
+    )
 
 
 async def get_entity_metadata(
   block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
 ) -> tuple[dict[BlockID, BlockMetadata], dict[RelationID, RelationMetadata]]:
-  async with graph_uow() as uow:
+  async with entity_read_uow(block_ids, relation_ids) as uow:
     return await uow.blocks.metadata(block_ids), await uow.relations.metadata(relation_ids)

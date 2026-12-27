@@ -1,5 +1,5 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Collection
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 
 from sqlalchemy.exc import DBAPIError
@@ -64,3 +64,10 @@ async def graph_uow(
       if admit_jobs
       else None,
     )
+
+
+def entity_read_uow(
+  blocks: Collection[int], relations: Collection[int]
+) -> AbstractAsyncContextManager[GraphUnitOfWork]:
+  """A mixed selection spans two statements which must see the same snapshot."""
+  return graph_uow(repeatable_read=True) if blocks and relations else graph_read_uow()

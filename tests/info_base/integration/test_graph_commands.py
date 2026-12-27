@@ -434,7 +434,21 @@ async def test_async_entity_routes_preserve_crud_and_hydrated_projection(
     cleared = await client.patch(block_url, json={"content": "plain text"})
     assert cleared.status_code == 200
     assert cleared.json()["content"] == "plain text"
-    for block_id in ids:
+
+    # A concurrent cascade cannot return the old endpoint without its edge.
+    def delete_after_read(_conn, _cursor, sql: str, *_args):
+      if sql.startswith("SELECT"):
+        with TestSession.begin() as db:
+          db.connection().execute(sqlalchemy.delete(BlockModel).filter_by(id=ids[1]))
+
+    sqlalchemy.event.listen(engine, "after_cursor_execute", delete_after_read)
+    try:
+      pair = (("block", ids[1]), ("relation", created.json()["id"]))
+      assert all(await InfoBaseManager.get_entities(pair))
+    finally:
+      sqlalchemy.event.remove(engine, "after_cursor_execute", delete_after_read)
+    assert await InfoBaseManager.get_entities(pair) == (None, None)
+    for block_id in (ids[0], ids[2]):
       url = f"/blocks/{block_id}"
       assert (await client.delete(url)).status_code == 204
       assert (await client.delete(url)).status_code == 404

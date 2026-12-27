@@ -47,7 +47,7 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import entity_read_uow, graph_uow
 from inkcre_core.persistence.info_base.repository import BlockRepository
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope, SearchCursor
 from inkcre_core.schemas.graph_navigation_retrieval import (
@@ -822,7 +822,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
           continue
         parsed[entity] = kind, key
         ids[kind].add(key)
-      async with graph_uow() as uow:
+      async with entity_read_uow(ids["block"], ids["relation"]) as uow:
         blocks = await uow.blocks.metadata(ids["block"])
         relations = await uow.relations.get_many_indexed(ids["relation"])
       results = []
