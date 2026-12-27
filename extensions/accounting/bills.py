@@ -295,8 +295,8 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     for target, label in ((body.book, "book"), (file_id, "bill_file"))
   ]
   await graph.links([*links, *provenance])
-  for batch in batches(refreshed):
-    await graph.uow.blocks.save_many(batch)
+  if refreshed:
+    await graph.uow.blocks.save_many(refreshed)
   return report(receipt, len(rows), len(provenance), status_changes)
 
 
@@ -1266,14 +1266,12 @@ async def require_unclaimed(
     for tx, ids in references.items()
   }
   requested = set().union(*evidence.values())
-  # Process known references in the same order as the batched lookup.
+  # Keep the same first conflict when multiple references are already in use.
   selected = {i for i in sorted(requested) if i in context.nodes}
-  for batch in batches(sorted(requested - context.nodes.keys())):
-    selected.update(
-      row_id(block)
-      for block in await graph.uow.blocks.get_many(batch)
-      if block.resolver == resolver("bill_row")
-    )
+  remaining = await graph.uow.blocks.metadata(sorted(requested - context.nodes.keys()))
+  selected.update(
+    key for key, row in remaining.items() if row.resolver == resolver("bill_row")
+  )
   if not selected:
     return
   review = await _review(graph, context, Preview(book=context.settings["id"]), selected)

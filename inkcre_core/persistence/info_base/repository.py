@@ -426,6 +426,11 @@ class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel
       raise ValueError(f"{self.model.__name__.removesuffix('Model')} not found")
     return row
 
+  async def _delete_many(self, ids: typing.Collection[int]) -> None:
+    if ids:
+      match = _in_ids(sqlmodel.col(self.model.id), ids)
+      await self._session.execute(sa.delete(self.model).where(match))
+
   async def _delete(self, identity: int) -> bool:
     key = sqlmodel.col(self.model.id)
     statement = sa.delete(self.model).where(key == identity).returning(key)
@@ -587,6 +592,9 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       resolver=_undefined if resolver is None else resolver,
       storage=storage,
     )
+
+  async def delete_many(self, block_ids: typing.Collection[BlockID]) -> None:
+    await self._delete_many(block_ids)
 
   async def delete(self, block_id: BlockID) -> bool:
     return await self._delete(block_id)
@@ -757,7 +765,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       sa.select(BLOCK_ID)
       .join(RelationModel, BLOCK_ID == FROM_BLOCK)
       .where(
-        TO_BLOCK.in_(tuple(targets)),
+        _in_ids(TO_BLOCK, targets),
         RELATION_CONTENT == label,
         BLOCK_RESOLVER.in_(tuple(resolvers)),
       )
@@ -996,10 +1004,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     return [(node, edge, source, dest, value) for node, edge, source, dest, value in rows]
 
   async def delete_many(self, relation_ids: typing.Collection[RelationID]) -> None:
-    if relation_ids:
-      await self._session.execute(
-        sa.delete(RelationModel).where(_in_ids(RELATION_ID, relation_ids))
-      )
+    await self._delete_many(relation_ids)
 
   async def has_directed_path(self, start: BlockID, target: BlockID, content: str) -> bool:
     """Check exact-content reachability without loading edges or materializing paths."""

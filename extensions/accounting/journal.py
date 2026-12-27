@@ -82,9 +82,7 @@ async def read_voucher(graph: Graph, node: Node) -> Data:
 
 
 async def transaction(graph: Graph, book: int, tx: int) -> Data:
-  return await read_voucher(
-    graph, require_node(await graph.nodes((tx,)), tx, "transaction", book)
-  )
+  return await read_voucher(graph, await graph.node(tx, "transaction", book))
 
 
 def amount_issues(lines: list[Data], commodities: list, currency: object) -> Issues:
@@ -332,13 +330,18 @@ async def draft(  # noqa: PLR0913
     doc["reference"] = stored.get("reference")
   if doc["kind"] == "profit_transfer":
     fail("transaction", "regenerate the profit transfer draft to change its entries", 409)
-  await remove_draft_parts(graph, tx)
+  await graph.uow.blocks.delete_many(node.targets("posting"))
+  await graph.uow.relations.delete_many(
+    {
+      row_id(link)
+      for link in node.links
+      if link.content in {edge("currency"), edge("evidence")}
+    }
+  )
   await graph.write(node.block, voucher_header(doc))
   doc["id"] = tx
   await write_vouchers(graph, book, [doc])
-  return await read_voucher(
-    graph, require_node(await graph.nodes((tx,)), tx, "transaction", book)
-  )
+  return await transaction(graph, book, tx)
 
 
 def draft_node(nodes: dict[int, Node], book: int, tx: int) -> Node:
@@ -348,24 +351,10 @@ def draft_node(nodes: dict[int, Node], book: int, tx: int) -> Node:
   return node
 
 
-async def require_draft(graph: Graph, book: int, tx: int):
-  return draft_node(await graph.nodes((tx,)), book, tx).block
-
-
-async def remove_draft_parts(graph: Graph, tx: int) -> None:
-  for line in await graph.outgoing((tx,), "posting"):
-    await graph.uow.blocks.delete(line.to_block_id)
-  links = [
-    *await graph.outgoing((tx,), "currency"),
-    *await graph.outgoing((tx,), "evidence"),
-  ]
-  await graph.uow.relations.delete_many({row_id(link) for link in links})
-
-
 async def delete_draft(graph: Graph, book: int, tx: int) -> Data:
-  await require_draft(graph, book, tx)
-  await remove_draft_parts(graph, tx)
-  await graph.uow.blocks.delete(tx)
+  node = draft_node(await graph.nodes((tx,)), book, tx)
+  # Deleting the voucher also removes its links, never the evidence itself.
+  await graph.uow.blocks.delete_many([tx, *node.targets("posting")])
   return {"id": tx, "deleted": True}
 
 
@@ -543,7 +532,9 @@ async def reconcile(
     fail("transaction", "only posted vouchers can be reconciled", 409)
   if posting not in {line["id"] for line in doc["lines"]}:
     fail("posting", "not found in this voucher", 404, id=posting)
-  if record.evidence_id is not None and not await graph.known_ids((record.evidence_id,)):
+  if record.evidence_id is not None and not await graph.uow.blocks.existing_ids(
+    (record.evidence_id,)
+  ):
     fail("evidence_id", "not found", 404)
   row = await graph.block(posting, "posting")
   data = content(row)
@@ -608,11 +599,11 @@ async def attach_evidence(
   graph: Graph, book: int, tx: int, target: int, *, add: bool
 ) -> Data:
   await graph.block(tx, "transaction", book)
-  current = [
-    link for link in await graph.outgoing((tx,), "evidence") if link.to_block_id == target
-  ]
+  current = await graph.uow.relations.get_outgoing_many(
+    (tx,), to_ids=(target,), content=edge("evidence")
+  )
   if add and not current:
-    if target == tx or target not in await graph.known_ids((target,)):
+    if target == tx or target not in await graph.uow.blocks.existing_ids((target,)):
       fail("block_id", "evidence must be a different existing block", 404)
     await graph.links([(tx, target, "evidence")])
   if not add:

@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 import hashlib
+from itertools import batched
 import json
 from typing import Any
 
@@ -30,7 +31,6 @@ TYPES = (
   "bill_import",
   "request",
 )
-BATCH = 2000
 type Data = dict[str, Any]
 
 
@@ -63,9 +63,8 @@ def fingerprint(payload: Data) -> str:
   return hashlib.sha256(encoded(payload).encode()).hexdigest()
 
 
-def batches[T](values: Sequence[T]):
-  for start in range(0, len(values), BATCH):
-    yield values[start : start + BATCH]
+def batches[T](values: Iterable[T]) -> Iterable[tuple[T, ...]]:
+  return batched(values, 2000)
 
 
 @dataclass
@@ -113,15 +112,13 @@ class Graph:
   async def lock_book(self, book: int) -> None:
     await self.lock(f"book:{book}")
 
+  async def node(
+    self, identity: int, kind: str, book: int | None = None, *, prefix: str = ""
+  ) -> Node:
+    return require_node(await self.nodes((identity,), prefix=prefix), identity, kind, book)
+
   async def block(self, block_id: int, kind: str, book: int | None = None) -> BlockModel:
-    block = await self.uow.blocks.get(block_id)
-    if block is None or block.resolver != resolver(kind):
-      fail(kind, "not found", 404, id=block_id)
-    if book is not None and not await self.uow.relations.get_outgoing_many(
-      (block_id,), to_ids=(book,), content=edge("book")
-    ):
-      fail(kind, "not found in this book", 404, id=block_id)
-    return block
+    return (await self.node(block_id, kind, book, prefix="book")).block
 
   async def children(self, book: int, kind: str, *others: str) -> tuple[BlockModel, ...]:
     return await self.uow.blocks.get_incoming_blocks(
@@ -133,15 +130,16 @@ class Graph:
     ids: Iterable[int],
     *,
     members: Sequence[tuple[Sequence[int], str, Sequence[str]]] = (),
+    prefix: str = "",
   ) -> dict[int, Node]:
     found: dict[int, Node] = {}
     for block, link in await self.uow.blocks.get_with_outgoing(
-      tuple(sorted(set(ids))),
+      set(ids),
       members=[
         (targets, edge(label), tuple(map(resolver, kinds)))
         for targets, label, kinds in members
       ],
-      content_prefix=PREFIX,
+      content_prefix=edge(prefix),
     ):
       node = found.setdefault(row_id(block), Node(block))
       if link is not None:
@@ -154,22 +152,17 @@ class Graph:
     return view(block)
 
   async def add(self, kind: str, data: Data, book: int | None = None) -> BlockModel:
-    block = await self.uow.blocks.create(
-      BlockForm(resolver=resolver(kind), content=encoded(data))
-    )
-    if book is not None:
-      await self.links([(row_id(block), book, "book")])
-    return block
+    return (await self.add_many(kind, [data], book))[0]
 
   async def add_many(
     self, kind: str, items: Sequence[Data], book: int | None = None
   ) -> list[BlockModel]:
-    rows = await self.add_blocks([(kind, item) for item in items])
+    rows = await self.add_blocks((kind, item) for item in items)
     if book is not None:
-      await self.links([(row_id(row), book, "book") for row in rows])
+      await self.links((row_id(row), book, "book") for row in rows)
     return rows
 
-  async def add_blocks(self, items: Sequence[tuple[str, Data]]) -> list[BlockModel]:
+  async def add_blocks(self, items: Iterable[tuple[str, Data]]) -> list[BlockModel]:
     result = []
     for batch in batches(items):
       result.extend(
@@ -179,7 +172,7 @@ class Graph:
       )
     return result
 
-  async def links(self, links: Sequence[tuple[int, int, str]]) -> None:
+  async def links(self, links: Iterable[tuple[int, int, str]]) -> None:
     for batch in batches(links):
       await self.uow.relations.create_many(
         RelationCreateForm(from_block_id=origin, to_block_id=target, content=edge(label))
@@ -187,25 +180,11 @@ class Graph:
       )
 
   async def outgoing(self, origins: Iterable[int], label: str, *, prefixed: bool = False):
-    links = []
-    for batch in batches(sorted(set(origins))):
-      links.extend(
-        await self.uow.relations.get_outgoing_many(
-          batch,
-          content=None if prefixed else edge(label),
-          content_prefix=edge(label + ":") if prefixed else None,
-        )
-      )
-    return links
-
-  async def all(self, kind: str) -> list[Data]:
-    return [view(row) for row in await self.uow.blocks.get_by_resolvers((resolver(kind),))]
-
-  async def known_ids(self, ids: Iterable[int]) -> set[int]:
-    result = set()
-    for batch in batches(sorted(set(ids))):
-      result.update(row_id(block) for block in await self.uow.blocks.get_many(batch))
-    return result
+    return await self.uow.relations.get_outgoing_many(
+      set(origins),
+      content=None if prefixed else edge(label),
+      content_prefix=edge(label + ":") if prefixed else None,
+    )
 
   async def postings(
     self,
@@ -215,9 +194,7 @@ class Graph:
     nodes: dict[int, Node] | None = None,
   ) -> dict[int, list[Data]]:
     if nodes is None:
-      nodes = {}
-      for batch in batches(transactions):
-        nodes.update(await self.nodes(batch))
+      nodes = await self.nodes(transactions)
     owners = {
       posting: tx
       for tx in transactions
@@ -225,7 +202,7 @@ class Graph:
       for posting in nodes[tx].targets("posting")
     }
     result: dict[int, list[Data]] = {tx: [] for tx in transactions}
-    for batch in batches(list(owners)):
+    for batch in batches(owners):
       for identity, node in (await self.nodes(batch)).items():
         result[owners[identity]].append(node.posting(dimensions=dimensions))
     for lines in result.values():

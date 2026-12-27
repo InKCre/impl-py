@@ -73,19 +73,22 @@ def book_view(node: Node) -> Data:
 
 
 async def list_books(graph: Graph) -> list[Data]:
-  rows = await graph.all("book")
-  nodes = await graph.nodes(row["id"] for row in rows)
-  return [book_view(require_node(nodes, row["id"], "book")) for row in rows]
+  rows = await graph.uow.blocks.get_by_resolvers((resolver("book"),))
+  ids = [row_id(row) for row in rows]
+  nodes = await graph.nodes(ids, prefix="base_currency")
+  return [book_view(require_node(nodes, identity, "book")) for identity in ids]
 
 
 async def get_book(graph: Graph, book: int) -> Data:
-  return book_view(require_node(await graph.nodes((book,)), book, "book"))
+  return book_view(await graph.node(book, "book", prefix="base_currency"))
 
 
 async def change_book(graph: Graph, book: int, body: BookSettings) -> Data:
-  block = await graph.block(book, "book")
-  await graph.write(block, {**content(block), **body.model_dump(exclude_none=True)})
-  return await get_book(graph, book)
+  node = await graph.node(book, "book", prefix="base_currency")
+  await graph.write(
+    node.block, {**content(node.block), **body.model_dump(exclude_none=True)}
+  )
+  return book_view(node)
 
 
 def account_rows(nodes: dict[int, Node], book: int) -> list[Data]:

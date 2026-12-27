@@ -276,6 +276,9 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     endpoints = [left.id, right.id, *range(-70000, 0)]
     assert (await graph.blocks.metadata(endpoints)).keys() == {left.id, right.id}
     assert await graph.blocks.get_many(endpoints, lock=True) == (left, right)
+    assert await graph.blocks.get_with_outgoing(
+      (), members=[(endpoints, "stars", (left.resolver,))], content_prefix="stars"
+    ) == ((left, edge),)
     assert await graph.relations.get_outgoing_many(endpoints, to_ids=endpoints) == (edge,)
     assert await graph.relations.get_endpoint_page(endpoints, endpoint="both") == (edge,)
     found: list[RelationModel] = []
@@ -285,6 +288,8 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     assert [row.id for row in found] == [edge.id]
     await graph.relations.delete_many([edge.id, *range(-70000, 0)])
     assert not await graph.relations.get_for_endpoints(endpoints, contents=("stars",))
+    await graph.blocks.delete_many(endpoints)
+    assert not await graph.blocks.existing_ids(endpoints)
 
 
 async def test_github_stars_retain_node_identity_and_reject_ambiguity():
