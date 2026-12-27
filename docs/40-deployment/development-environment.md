@@ -16,6 +16,16 @@ pdm run test:database --isolated tests/test_readiness.py
 
 数据量较大或 Docker 主机不支持 tmpfs 时，准备独占的临时测试库。将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示连接目标。数据库用例开始前会核对两个角色实际连接同一个库。**别把联调库或日常库交给测试。**
 
+### 单跑通过，整套失败
+
+用固定种子混排离线和数据库用例，检查上一个用例是否留下日志配置、全局注册或已提交的数据。默认顺序不变。
+
+```bash
+pdm run test:database --isolated -m 'not acceptance' --random-order-bucket=global --random-order-seed=9 -xv
+```
+
+复现时保留同一提交、筛选条件和种子。把 `--isolated` 换成 `--collect-only` 并去掉 `-xv`，可直接查看执行顺序。缩小范围时，把可疑前置用例和失败用例的完整 ID 按先后传给同一命令，去掉两个 `--random-order-*` 参数。
+
 ## 启动与识别 Core
 
 在声明 schema 6 的工作树使用 SVC。等 `up` 返回后，用状态报告核对实例、源码指纹、实际构建的提交、Core 和 PostgREST 地址。若未就绪，查看 `svc dev logs database`。

@@ -25,7 +25,8 @@ def historical_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Confi
     .render_as_string(hide_password=False)
   )
   project = Path(__file__).resolve().parents[2]
-  config = Config(project / "alembic.ini")
+  # Loading CLI logging here disables existing loggers throughout the test process.
+  config = Config()
   config.set_main_option("script_location", str(project / "migrations"))
 
   with psycopg.connect(psycopg_database_url(owner_url), autocommit=True) as owner:

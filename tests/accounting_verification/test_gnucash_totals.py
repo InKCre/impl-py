@@ -88,6 +88,7 @@ def test_exact_snapshots_for_plain_and_gzip(tmp_path, monkeypatch, capsys):
     (_book().replace(b"<act:id>b", b"<act:id>c"), 65536, "unknown account GUIDs"),
     (_book().replace(b"<split:value>-3/7", b"<split:value>-2/7"), 65536, "unbalanced"),
   ],
+  ids=["dtd", "size-limit", "unknown-account", "unbalanced"],
 )
 def test_refuses_incomplete_or_unsafe_totals(xml, size, message):
   with pytest.raises(ValueError, match=message):

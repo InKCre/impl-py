@@ -24,7 +24,7 @@ from inkcre_core.schemas.retrieval_program import ProgramError, RetrievalProgram
     ("list(range(5000000))", "limit", "memory"),
     ("list(range(101))", "limit", "result_count"),
     ("['一' * 2000] * 50", "limit", "output_size"),
-    ("'一' * 2\n" + "#一" * 10000, "limit", "script_size"),
+    pytest.param("'一' * 2\n" + "#一" * 10000, "limit", "script_size", id="script-size"),
   ],
 )
 async def test_invalid_scripts_and_limits(monkeypatch, script, kind, limit):
