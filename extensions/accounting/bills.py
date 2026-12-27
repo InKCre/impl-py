@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import date
 from fractions import Fraction
@@ -36,7 +37,6 @@ from .graph import (
   content,
   edge,
   encoded,
-  fingerprint,
   resolver,
   row_id,
 )
@@ -636,17 +636,10 @@ def _slice(group: Group, primary: set[int]) -> Group:
 class _Claim:
   """How an existing voucher owns its part of a payment, before account assignment."""
 
-  def __init__(
-    self,
-    group: Group,
-    existing: Existing,
-    omitted: set[int],
-    duplicates: dict[int, set[int]],
-  ):
+  def __init__(self, group: Group, existing: Existing, omitted: set[int]):
     self.group = group
     self.ids = {item.id for item in group.items}
     self.owners = existing.owners_of(self.ids)
-    self.suspect = {peer for identity in self.ids for peer in duplicates.get(identity, ())}
     self.shared_bank = group.bank[0].id if len(group.primary) > 1 and group.bank else None
     first = group.primary[0]
     self.omitted = first.id in omitted and not self.owners
@@ -670,7 +663,6 @@ class _Claim:
     self.complete = not (
       self.overlap or self.unclaimed or any(self.additions.values())
     ) and all(existing.documents[owner]["state"] == "posted" for owner in self.owners)
-    self.pending_duplicate = bool(self.suspect) and not (self.ignored or self.complete)
 
 
 @dataclass
@@ -682,6 +674,7 @@ class _Review:
   existing: Existing
   saved: _SavedDecisions
   claims: list[_Claim]
+  suspects: Callable[[set[int]], set[int]]
 
 
 def _plan_row(
@@ -691,6 +684,7 @@ def _plan_row(
   postings: dict[int, dict[int, Decimal]],
 ) -> Data:
   group, owners = claim.group, claim.owners
+  suspects = review.suspects(claim.ids)
   existing, accounts = review.existing, review.accounts
   items = group.items
   first = group.primary[0]
@@ -749,7 +743,7 @@ def _plan_row(
     status = "ignored"
   elif claim.complete:
     status, reason = "posted", ""
-  elif claim.pending_duplicate:
+  elif suspects:
     status, reason = (
       "pending",
       (
@@ -783,11 +777,11 @@ def _plan_row(
   if status not in {"link", "ready"} and not (
     category_only
     and not (
-      missing_share or claim.overlap or claim.suspect or claim.unclaimed or source_problem
+      missing_share or claim.overlap or suspects or claim.unclaimed or source_problem
     )
   ):
     additions = {}
-  if status == "pending" and not claim.suspect and first.row.source == "meituan":
+  if status == "pending" and not suspects and first.row.source == "meituan":
     reason += (
       "。可补导资金流水，用 independent 和 funding_accounts 请求单独入账并复核疑似重复，"
       "或用 ignore 忽略"
@@ -808,7 +802,7 @@ def _plan_row(
     "differences": differences,
     "duplicates": [
       {"row": peer, "vouchers": sorted(existing.owners.get(peer, ()))}
-      for peer in sorted(claim.suspect)
+      for peer in sorted(suspects)
     ],
     "vouchers": sorted(owners),
     "confirmed_independent": first.id in review.independent and len(items) == 1,
@@ -836,14 +830,19 @@ def _plan_row(
   }
 
 
+def _window(body: PreviewBody | PostBillsBody) -> tuple[str, str]:
+  if body.start and body.end and body.start > body.end:
+    fail("start", "起始日期晚于结束日期")
+  return body.start.isoformat() if body.start else "", (body.end or date.max).isoformat()
+
+
 async def _review(
   graph: Graph, context: catalog.BookContext, body: Preview, selected: set[int]
 ) -> _Review:
   base = context.nodes[context.settings["base_currency_id"]].block
   if content(base)["code"] != "CNY":
     fail("book", "个人账单要求人民币本位币账簿")
-  if body.start and body.end and body.start > body.end:
-    fail("start", "起始日期晚于结束日期")
+  start, end = _window(body)
   accounts = _BillAccounts(context)
   classifications = {
     *body.overrides.values(),
@@ -894,7 +893,11 @@ async def _review(
     for bank, other in saved_matches.items()
     if restore.isdisjoint((bank, other))
   } | body.matches
-  separate = {frozenset((a, b)) for a, b, _ in saved.separate if restore.isdisjoint((a, b))}
+  distinct: defaultdict[int, set[int]] = defaultdict(set)
+  for a, b, _ in saved.separate:
+    if restore.isdisjoint((a, b)):
+      distinct[a].add(b)
+      distinct[b].add(a)
   independent = (saved.independent - restore) | set(body.independent)
   omitted = (saved.ignored - restore) | set(body.ignore)
   funding_accounts = {
@@ -911,7 +914,7 @@ async def _review(
       independent=independent,
       omitted=omitted,
       matches=matches,
-      separate=separate,
+      distinct=distinct,
     )
 
   named = {*body.independent, *body.ignore, *restore, *body.funding_accounts}
@@ -947,27 +950,29 @@ async def _review(
       fail("matches", "指定流水的日期、金额、方向、账户或渠道不一致")
   if any(i not in by_id or by_id[i].row.source != "ccb" for i in body.transfer_accounts):
     fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
-  # Non-credit orders may duplicate a payment made on any account. Only requests
-  # to separate rows or book them independently need the card and account index.
-  payments: defaultdict[tuple[str, Decimal], set[int]] = defaultdict(set)
+  # Keep one set per day, amount and funding source, even if every row matches.
   orders = {
-    item.id: payments[item.row.day, flow(item.row)]
+    item.id
     for item in by_id.values()
     if item.row.source == "meituan"
     and item.row.method != "美团月付"
     and not ignored(item.row)
   }
+  checking = independent | body.separate_from.keys()
+  sides: defaultdict[tuple[str, Decimal, bool], set[int]] = defaultdict(set)
+  opposite: defaultdict[int, set[int]] = defaultdict(set)
   by_fund: defaultdict[tuple[str, Decimal, str | int], set[int]] = defaultdict(set)
   funds: defaultdict[int, list[set[int]]] = defaultdict(list)
-  checking = independent | body.separate_from.keys()
   if checking or orders:
     for identity, item in by_id.items():
       row = item.row
       if ignored(row):
         continue
       amount = row.day, flow(row)
-      if row.source != "meituan" and amount in payments:
-        payments[amount].add(identity)
+      if orders and (row.source != "meituan" or identity in orders):
+        merchant = identity in orders
+        sides[*amount, merchant].add(identity)
+        opposite[identity] = sides[*amount, not merchant]
       if not checking:
         continue
       if row.bank_account:
@@ -979,58 +984,46 @@ async def _review(
       for members in funds.get(identity, ()):
         members.add(identity)
 
-  def can_be_duplicate(identity: int, peer: int) -> bool:
-    return identity != peer and (
-      peer in orders.get(identity, ())
-      or identity in orders.get(peer, ())
-      or any(peer in group for group in funds[identity])
-    )
-
   for identity, peers in body.separate_from.items():
-    if not peers or any(not can_be_duplicate(identity, peer) for peer in peers):
+    possible = opposite[identity].union(*funds[identity])
+    if not peers or identity in peers or not possible.issuperset(peers):
       fail(
         "separate_from", "指定行必须是同日同额的美团与资金流水，或同资金账户的疑似重复行"
       )
-    separate.update(frozenset((identity, peer)) for peer in peers)
-  if any(frozenset(pair) in separate for pair in matches.items()):
+    distinct[identity].update(peers)
+    for peer in peers:
+      distinct[peer].add(identity)
+  if any(peer in distinct.get(identity, ()) for identity, peer in matches.items()):
     fail("separate_from", "同一对行不能同时指定为同一交易和不同交易")
-  start = body.start.isoformat() if body.start else ""
-  end = body.end.isoformat() if body.end else "9999-12-31"
   reconciled = groups_for_review()
   standalone = {group.primary[0].id for group in reconciled if len(group.items) == 1}
-  group_ids = {item.id: group.primary[0].id for group in reconciled for item in group.items}
-  groups = [
-    group
+  checked_orders = orders & (standalone | independent)
+  standalone.update(body.independent)
+  owned_orders = existing.owners.keys() & checked_orders
+  owned_funds = existing.owners.keys() & independent
+
+  def suspects(ids: set[int]) -> set[int]:
+    # A standalone choice needs review. Its counterpart only needs a warning
+    # once the choice has claimed a voucher. A grouped order is already matched.
+    result = set[int]()
+    for identity in ids - omitted:
+      peers = opposite.get(identity, set())
+      possible = (peers if identity in checked_orders else peers & owned_orders) - ids
+      if identity in standalone:
+        for members in funds.get(identity, ()):
+          possible.update(members if identity in independent else members & owned_funds)
+        possible.discard(identity)
+      result.update(possible - distinct.get(identity, set()))
+    return result - omitted
+
+  claims = [
+    _Claim(group, existing, omitted)
     for group in reconciled
     if start <= group.primary[0].row.day <= end
     and (not selected or any(item.id in selected for item in group.items))
   ]
-  duplicates: defaultdict[int, set[int]] = defaultdict(set)
-  standalone_requests = standalone | set(body.independent)
-  for identity in (independent | (orders.keys() & standalone)) - omitted:
-    order_payments = {
-      peer
-      for peer in orders.get(identity, ())
-      if group_ids.get(peer) != group_ids.get(identity)
-    }
-    same_funds = set[int]().union(*funds[identity]) if identity in independent else set()
-    for peer in (same_funds | order_payments) - omitted - {identity}:
-      if frozenset((peer, identity)) in separate:
-        continue
-      if peer in order_payments or identity in standalone_requests:
-        duplicates[identity].add(peer)
-      if existing.owners.get(identity) and (
-        peer in order_payments or peer in standalone_requests
-      ):
-        duplicates[peer].add(identity)
   return _Review(
-    accounts,
-    mappings,
-    funding_accounts,
-    independent,
-    existing,
-    saved,
-    [_Claim(group, existing, omitted, duplicates) for group in groups],
+    accounts, mappings, funding_accounts, independent, existing, saved, claims, suspects
   )
 
 
@@ -1062,16 +1055,25 @@ async def plan(graph: Graph, body: Preview) -> Plan:
       }
     )
 
-  rows = [_plan_row(claim, body, review, postings) for claim in review.claims]
-  filtered = [row for row in rows if _counts_as(row, body.status)]
-  token = fingerprint(
-    {
-      "args": body.model_dump(mode="json", exclude={"token", "batch_size", "post"}),
-      "rows": rows,
-    }
-  )
-  page = filtered[body.offset : body.offset + body.limit] if body.detail else filtered
-  return Plan(review, page, len(filtered), token)
+  # Preserve the canonical {"args":...,"rows":[...]} review token. Hash every
+  # row before filtering, retaining duplicate evidence only on a requested page.
+  args = body.model_dump(mode="json", exclude={"token", "batch_size", "post"})
+  digest = hashlib.sha256(b'{"args":' + encoded(args).encode() + b',"rows":[')
+  page = []
+  total = 0
+  for index, claim in enumerate(review.claims):
+    row = _plan_row(claim, body, review, postings)
+    if index:
+      digest.update(b",")
+    digest.update(encoded(row).encode())
+    if _counts_as(row, body.status):
+      if not body.detail:
+        del row["duplicates"]
+      if not body.detail or body.offset <= total < body.offset + body.limit:
+        page.append(row)
+      total += 1
+  digest.update(b"]}")
+  return Plan(review, page, total, digest.hexdigest())
 
 
 def _summarize(rows: list[Data], by: str, offset: int) -> Data:
@@ -1289,11 +1291,13 @@ async def require_unclaimed(
         )
   for claim in review.claims:
     owners, ids = claim.owners, claim.ids
+    suspects = review.suspects(ids)
     if (
       claim.overlap
-      or ((owners or proposing) and existing.owners_of(claim.suspect) - owners)
+      or ((owners or proposing) and existing.owners_of(suspects) - owners)
       or (
-        claim.pending_duplicate
+        suspects
+        and not (claim.ignored or claim.complete)
         and len(ids) == 1
         and claim.group.primary[0].row.source == "meituan"
       )
@@ -1317,10 +1321,7 @@ async def require_unclaimed(
 async def post_bills(graph: Graph, body: PostBills) -> Data:
   if not (body.vouchers or body.start or body.end):
     fail("start", "请指定账单日期范围或已复核的凭证 ID")
-  if body.start and body.end and body.start > body.end:
-    fail("start", "起始日期晚于结束日期")
-  start = body.start.isoformat() if body.start else ""
-  end = body.end.isoformat() if body.end else "9999-12-31"
+  start, end = _window(body)
   candidates = {
     row_id(block): row["date"]
     for block in await graph.children(body.book, "transaction")

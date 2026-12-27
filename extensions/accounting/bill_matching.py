@@ -444,7 +444,7 @@ def reconcile(  # noqa: PLR0913
   *,
   matches: dict[int, int] | None = None,
   independent: set[int] | None = None,
-  separate: set[frozenset[int]] | None = None,
+  distinct: dict[int, set[int]] | None = None,
   omitted: set[int] | None = None,
 ) -> list[Group]:
   items = sorted(items, key=lambda item: item.order)
@@ -452,10 +452,7 @@ def reconcile(  # noqa: PLR0913
   groups = []
   fixed = set()
   omitted = omitted or set()
-  distinct: defaultdict[int, set[int]] = defaultdict(set)
-  for first, second in separate or ():
-    distinct[first].add(second)
-    distinct[second].add(first)
+  distinct = distinct or {}
 
   def together(left: Item, right: Item) -> bool:
     return right.id not in distinct.get(left.id, ())
