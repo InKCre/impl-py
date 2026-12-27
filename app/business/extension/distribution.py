@@ -1,3 +1,5 @@
+from functools import cache, cached_property
+import importlib.metadata as metadata
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,24 @@ from inkcre_extension_runtime_core_py.modules import DistributionModules
 
 from .errors import ExtensionAcquisitionError
 from .release import ExtensionReleaseDescriptor, PythonReleaseDescriptor
+
+
+class InstalledPackage(metadata.Distribution):
+  """Memoize metadata for one environment inspection, including missing records."""
+
+  def __init__(self, package: metadata.Distribution) -> None:
+    self._source = package
+    self._read = cache(package.read_text)
+
+  def read_text(self, filename: str) -> str | None:
+    return self._read(filename)
+
+  def locate_file(self, path: str | os.PathLike[str]) -> metadata.SimplePath:
+    return self._source.locate_file(path)
+
+  @cached_property
+  def metadata(self) -> metadata.PackageMetadata:
+    return self._source.metadata
 
 
 class DistributionConsumer(typing.Protocol):

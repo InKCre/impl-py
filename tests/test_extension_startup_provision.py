@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -21,7 +20,7 @@ from app.business.extension.state import (
   InstalledExtension,
   require_enabled_selection,
 )
-from tests.extension_releases import ReleaseReader, acquired_distribution, release
+from tests.extension_releases import ReleaseReader, install_release, release
 
 PEER_ID = uuid.UUID("00000000-0000-4000-8000-000000000118")
 
@@ -46,11 +45,11 @@ class SelectionStore(ExtensionStore):
 
 
 class DistributionConsumer:
-  def __init__(self) -> None:
+  def __init__(self, site: Path) -> None:
+    self.site = site
     self.downloads: list[tuple[str, str]] = []
     self.download_dirs: list[Path] = []
     self.applications: list[tuple[str, str]] = []
-    self.installed: dict[tuple[str, str], extension_main.AcquiredDistribution] = {}
     self.on_download: typing.Callable[[NativeReleaseRecord], object] | None = None
     self.on_apply: typing.Callable[[NativeReleaseRecord], object] | None = None
 
@@ -76,22 +75,15 @@ class DistributionConsumer:
   ) -> extension_main.AcquiredDistribution:
     key = (release.name, release.version)
     self.applications.append(key)
-    acquired = acquired_distribution(release)
-    self.installed[key] = acquired
+    acquired = install_release(self.site, release)
     if self.on_apply is not None:
       self.on_apply(release)
     return acquired
 
 
 @pytest.fixture
-def wheels(monkeypatch):
-  consumer = DistributionConsumer()
-  monkeypatch.setattr(
-    extension_main.AcquiredDistribution,
-    "discover",
-    lambda name, version, _host: consumer.installed.get((name, version)),
-  )
-  return consumer
+def wheels(extension_site: Path) -> DistributionConsumer:
+  return DistributionConsumer(extension_site)
 
 
 def participation(
@@ -144,14 +136,14 @@ async def test_startup_provisions_only_enabled_exact_python_selections(
 
 @pytest.mark.parametrize("installed_by_selected_repository", [True, False])
 async def test_installed_github_pin_requires_repository_proof_before_offline_reuse(
-  monkeypatch: pytest.MonkeyPatch, installed_by_selected_repository: bool
+  monkeypatch: pytest.MonkeyPatch,
+  extension_site: Path,
+  installed_by_selected_repository: bool,
 ) -> None:
   selected = participation("inkcre/mail", "0.4.0", enabled=True).model_copy(
     update={"source_repository": "https://github.com/InKCre/impl-py"}
   )
   descriptor = release(selected.name, selected.version)
-  acquired = acquired_distribution(descriptor)
-  record = acquired.record
   owner = "InKCre" if installed_by_selected_repository else "other"
   direct_url = {
     "url": (
@@ -160,8 +152,7 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
     ),
     "archive_info": {"hashes": {"sha256": "0" * 64}},
   }
-  monkeypatch.setattr(acquired.distribution, "read_text", lambda _: json.dumps(direct_url))
-  monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", lambda *_: acquired)
+  record = install_release(extension_site, descriptor, direct_url).record
 
   async def unexpected_registry():
     raise AssertionError("a repository-backed pin must not consult the Registry")
@@ -170,7 +161,7 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
 
   def verify_github(repository, name, version, _directory, *, installed):
     github_lookups.append((repository, name, version))
-    assert installed is acquired
+    assert installed.record == record
     return extension_main.release_from_record(record), None
 
   monkeypatch.setattr(extension_main, "stage_github_distribution", verify_github)
@@ -181,7 +172,7 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
   assert await host.provision_enabled_distributions() is False
   result = await host._acquire(selected)
   assert result.association.project == "inkcre-ext-mail"
-  assert result.acquired is acquired
+  assert result.acquired.record == record
   expected = (selected.source_repository, selected.name, selected.version)
   assert github_lookups == (
     [] if installed_by_selected_repository else [expected, expected]
@@ -252,14 +243,17 @@ async def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
 
 async def test_cold_start_prepares_concurrently_and_rechecks_intent_before_ordered_hooks(
   monkeypatch,
+  extension_site,
   started,
 ) -> None:
   first = participation("inkcre/accounting", "0.2.1", enabled=True)
   changed = participation("inkcre/caldav", "0.7.0", enabled=True)
   last = participation("inkcre/mail", "0.8.2", enabled=True)
   store = SelectionStore(first, changed, last)
-  ready = asyncio.Event()
+  ready = threading.Event()
   resolver = ReleaseReader(*(release(pin.name, pin.version) for pin in store.selections))
+  for descriptor in resolver.releases.values():
+    install_release(extension_site, descriptor)
   registry_origin = AsyncMock(return_value="https://registry.example")
 
   host = ExtensionHost(
@@ -268,16 +262,18 @@ async def test_cold_start_prepares_concurrently_and_rechecks_intent_before_order
     registry_origin_resolver=registry_origin,
   )
 
-  async def discover(pin):
-    if pin == first:
-      # The last pin must be able to prepare while the first is still waiting.
-      await asyncio.wait_for(ready.wait(), 2)
-    if pin == last:
+  get = resolver.get
+
+  def lookup(name, version):
+    if name == first.name:
+      # A second lookup must be able to finish before this one.
+      assert ready.wait(3)
+    if name == last.name:
       store.selections[1] = changed.model_copy(update={"enabled": False})
       ready.set()
-    return acquired_distribution(resolver.releases[pin.name, pin.version])
+    return get(name, version)
 
-  monkeypatch.setattr(host, "_discover", discover)
+  monkeypatch.setattr(resolver, "get", lookup)
   await host.start_enabled(extension_main.fastapi.FastAPI())
 
   registry_origin.assert_awaited_once()
@@ -312,9 +308,8 @@ async def test_default_startup_applies_or_isolates_staged_wheels(
   )
   resolver = ReleaseReader(*(release(pin.name, pin.version) for pin in selections))
   existing = selections[-1]
-  wheels.installed[existing.name, existing.version] = acquired_distribution(
-    resolver.releases[existing.name, existing.version]
-  )
+  install_release(wheels.site, resolver.releases[existing.name, existing.version])
+  install_release(wheels.site, release("inkcre/mail", "0.3.2"))
   host = ExtensionHost(
     store=SelectionStore(*selections),
     release_client=resolver,
@@ -324,35 +319,32 @@ async def test_default_startup_applies_or_isolates_staged_wheels(
     return resolver, wheels
 
   monkeypatch.setattr(host, "_operation_consumers", registry)
-  monkeypatch.setattr(
-    ExtensionHost,
-    "_environment_package_versions",
-    staticmethod(lambda: {"requests": "2.34.0", "inkcre-ext-mail": "0.3.2"}),
-  )
   calls = []
   reason = "pip exited with status 1"
   successful_writes = []
 
   def install(paths, constraints, protected):
     calls.append(tuple(path.name for path in paths))
-    assert "requests===2.34.0\n" in constraints.read_text()
-    assert "requests" in protected
+    assert "inkcre-ext-caldav===0.3.0\n" in constraints.read_text()
+    assert "inkcre-ext-caldav" in protected
     pins = [
       pin
       for pin in selections
       if f"{pin.name.split('/')[-1]}-{pin.version}.whl" in calls[-1]
     ]
-    fails = rejected in {pin.name for pin in pins}
+    selected = {pin.name for pin in pins}
+    assert ("inkcre-ext-mail" in protected) == ("inkcre/mail" not in selected)
+    fails = rejected in selected
     if fails and not partial_write:
       raise extension_main.StartupWheelPlanError(reason)
     for pin in pins:
       if pin.name == rejected:
         raise extension_main.StartupWheelInstallError(reason)
-      if (pin.name, pin.version) not in wheels.installed:
+      if pin.name not in successful_writes:
+        if pin.name == "inkcre/mail":
+          (wheels.site / "inkcre_ext_mail-0.3.2.dist-info").rename(wheels.site / "replaced")
         successful_writes.append(pin.name)
-        wheels.installed[pin.name, pin.version] = acquired_distribution(
-          resolver.releases[pin.name, pin.version]
-        )
+        install_release(wheels.site, resolver.releases[pin.name, pin.version])
 
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
   milestones = []
@@ -517,6 +509,7 @@ async def test_disabled_reader_requires_saved_data_exact_selection_and_local_own
   )
   store = SelectionStore(pin)
   host = ExtensionHost(store=store)
+  packages = extension_main._Packages()
   block_query = AsyncMock(return_value=False)
   graph = MagicMock()
   graph.return_value.__aenter__.return_value.blocks.has_resolver_prefix = block_query
@@ -528,38 +521,37 @@ async def test_disabled_reader_requires_saved_data_exact_selection_and_local_own
   )
   installed.distribution.locate_file.return_value = tmp_path / "owned.py"
   discover = AsyncMock(return_value=installed)
-  monkeypatch.setattr(host, "_discover", discover)
+  monkeypatch.setattr(extension_main._Packages, "find", discover)
   modules = MagicMock(spec=extension_main.DistributionModules)
   modules.package_name = "extensions.github"
   monkeypatch.setattr(extension_main, "DistributionModules", lambda _: modules)
   spec = SimpleNamespace(origin=tmp_path / "shadow.py")
   monkeypatch.setattr(extension_main.importlib.util, "find_spec", lambda _: spec)
 
-  await host._restore_reader(pin)
+  await host._restore_reader(pin, packages)
   block_query.assert_awaited_once_with("extensions.github.")
   block_query.return_value = True
-  await host._restore_reader(pin.model_copy(update={"version": "9.9.9"}))
+  await host._restore_reader(pin.model_copy(update={"version": "9.9.9"}), packages)
   await host._restore_reader(
-    pin.model_copy(update={"source_repository": "https://github.com/other/repo"})
+    pin.model_copy(update={"source_repository": "https://github.com/other/repo"}), packages
   )
   discover.assert_not_awaited()
   with pytest.raises(ExtensionCompatibilityError, match="shadowed"):
-    await host._restore_reader(pin)
+    await host._restore_reader(pin, packages)
   modules.load.assert_not_called()
   spec.origin = tmp_path / "owned.py"
-  await host._restore_reader(pin)
+  await host._restore_reader(pin, packages)
   extension = modules.load.return_value
   extension.load_decoders.assert_called_once_with()
   extension.on_start_async.assert_not_called()
   assert not host.running and host._loaded[pin.name] == pin.artifact
 
 
-def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path):
+def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path, wheels):
   selections = tuple(
     participation(f"inkcre/broken-{index}", "1.0.0", enabled=True) for index in range(8)
   )
   host = ExtensionHost(store=SelectionStore(*selections))
-  consumer = DistributionConsumer()
   staged = []
   for index, pin in enumerate(selections):
     descriptor = release(pin.name, pin.version)
@@ -567,7 +559,7 @@ def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path
     staged.append(
       (
         pin,
-        extension_main.Staged(descriptor, association, consumer, tmp_path / f"{index}.whl"),
+        extension_main.Staged(descriptor, association, wheels, tmp_path / f"{index}.whl"),
       )
     )
   calls = []
@@ -576,7 +568,6 @@ def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path
     calls.append(len(wheels))
     raise extension_main.StartupWheelPlanError("dependency conflict")
 
-  monkeypatch.setattr(host, "_environment_package_versions", lambda: {})
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
   assert host._apply_startup_batch(tuple(staged), tmp_path, lambda: None) == (set(), False)
   assert calls.count(1) == len(staged)

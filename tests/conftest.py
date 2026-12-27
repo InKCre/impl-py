@@ -39,6 +39,18 @@ def semantic_content_assets() -> Path:
 
 
 @pytest.fixture
+def extension_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+  """Discover only the distributions installed by this test."""
+  from functools import partial
+  from importlib import metadata
+
+  monkeypatch.setattr(
+    metadata, "distributions", partial(metadata.distributions, path=[str(tmp_path)])
+  )
+  return tmp_path
+
+
+@pytest.fixture
 def anyio_backend():
   return "asyncio"
 

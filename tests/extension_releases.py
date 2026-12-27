@@ -1,7 +1,8 @@
 """Registry records and their exact local wheel metadata for host tests."""
 
-from importlib.metadata import EntryPoint
-from unittest.mock import Mock
+from collections.abc import Mapping
+import json
+from pathlib import Path
 
 from inkcre_extension_runtime_core_py.generated.registry import (
   Distribution,
@@ -12,6 +13,7 @@ from inkcre_extension_runtime_core_py.contracts import InstalledExtensionRecord
 
 from app.business.extension.distribution import AcquiredDistribution
 from app.business.extension.errors import ExtensionRegistryError
+from app.version import CORE_VERSION
 
 
 def release(name: str, version: str) -> NativeReleaseRecord:
@@ -50,9 +52,9 @@ class ReleaseReader:
     return self.releases[name, version]
 
 
-def acquired_distribution(descriptor: NativeReleaseRecord) -> AcquiredDistribution:
+def installed_record(descriptor: NativeReleaseRecord) -> InstalledExtensionRecord:
   assert descriptor.python is not None
-  record = InstalledExtensionRecord.model_validate(
+  return InstalledExtensionRecord.model_validate(
     {
       "schema_version": 1,
       "name": descriptor.name,
@@ -65,7 +67,25 @@ def acquired_distribution(descriptor: NativeReleaseRecord) -> AcquiredDistributi
       },
     }
   )
-  entry = descriptor.python.entry_point
-  return AcquiredDistribution(
-    Mock(), record, EntryPoint(entry.name, entry.object, entry.group)
+
+
+def install_release(
+  site: Path,
+  descriptor: NativeReleaseRecord,
+  direct_url: Mapping[str, object] | None = None,
+) -> AcquiredDistribution:
+  record = installed_record(descriptor)
+  project, entry = record.python.project, record.python.entry_point
+  folder = site / f"{project.replace('-', '_')}-{record.version}.dist-info"
+  folder.mkdir()
+  (folder / "inkcre-extension.json").write_text(record.model_dump_json())
+  (folder / "METADATA").write_text(f"Name: {project}\nVersion: {record.version}\n")
+  (folder / "entry_points.txt").write_text(
+    f"[{entry.group}]\n{entry.name} = {entry.object}\n"
   )
+  (folder / "RECORD").write_text(f"{folder.name}/METADATA,,\n")
+  if direct_url is not None:
+    (folder / "direct_url.json").write_text(json.dumps(dict(direct_url)))
+  acquired = AcquiredDistribution.discover(record.name, record.version, CORE_VERSION)
+  assert acquired is not None
+  return acquired

@@ -24,20 +24,15 @@ from inkcre_core.business.peer import PeerHTTPInbound, PeerManager
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
 from tests.database import TestSession
-from tests.extension_releases import (
-  acquired_distribution,
-  release,
-  ReleaseReader,
-)
+from tests.extension_releases import ReleaseReader, install_release, release
 
 
 @pytest.mark.database
-async def test_failed_first_selection_does_not_publish_a_shared_extension(monkeypatch):
+async def test_failed_first_selection_does_not_publish_a_shared_extension(extension_site):
   missing_peer = uuid.uuid4()
   name, version = f"inkcre/missing-{missing_peer.hex}", "1.2.3"
   candidate = release(name, version)
-  acquired = acquired_distribution(candidate)
-  monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", lambda *_: acquired)
+  install_release(extension_site, candidate)
   host = ExtensionHost(
     release_client=ReleaseReader(candidate),
     distribution_consumer=PipDistributionConsumer("https://registry.example"),
@@ -133,7 +128,7 @@ async def test_concurrent_peer_selections_preserve_each_others_installation():
 @pytest.mark.database
 @pytest.mark.parametrize("startup_restore", [False, True], ids=["enable", "restore"])
 async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
-  monkeypatch, startup_restore: bool
+  monkeypatch, extension_site, startup_restore: bool
 ):
   peer = uuid.uuid4()
   extension_id = f"race{peer.hex}"
@@ -141,7 +136,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
   probe = f"/{extension_id}/probe"
   version = "1.2.3"
   candidate_release = release(name, version)
-  acquired = acquired_distribution(candidate_release)
+  acquired = install_release(extension_site, candidate_release)
   host = ExtensionHost(
     release_client=ReleaseReader(candidate_release),
     distribution_consumer=PipDistributionConsumer("https://registry.example"),
@@ -192,7 +187,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
 
     class LocalDistributionModules:
       def __init__(self, installed) -> None:
-        assert installed is acquired
+        assert installed.record == acquired.record
 
       def load(self, _base):
         return Candidate
@@ -200,9 +195,6 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       def assert_origins(self) -> None:
         pass
 
-    monkeypatch.setattr(
-      extension_main.AcquiredDistribution, "discover", lambda *_: acquired
-    )
     monkeypatch.setattr(extension_main, "DistributionModules", LocalDistributionModules)
 
     with core.bind():
@@ -296,6 +288,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
 @pytest.mark.database
 async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer(
   monkeypatch,
+  extension_site,
 ):
   from unittest.mock import AsyncMock, Mock, patch
 
@@ -324,8 +317,7 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
     )
     for _ in peers
   ]
-  acquired = acquired_distribution(descriptor)
-  monkeypatch.setattr(extension_main.AcquiredDistribution, "discover", lambda *_: acquired)
+  install_release(extension_site, descriptor)
   modules = Mock(spec=extension_main.DistributionModules)
   modules.load.return_value = Extension
   monkeypatch.setattr(extension_main, "DistributionModules", lambda _: modules)
