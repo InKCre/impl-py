@@ -181,7 +181,7 @@ def models(monkeypatch, graph_fixture):
     config.schema_id = SEMANTIC_RETRIEVAL_CONFIG_SCHEMA
     config.value = {"default_profile": profile_id}
 
-  async def embed(_cls, model, inputs, dimensions, *, records=None):
+  async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
     assert model == model_id and dimensions == 3
     return tuple((1.0, 0.0, 0.0) for _ in inputs)
 

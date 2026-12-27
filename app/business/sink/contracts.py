@@ -5,7 +5,12 @@ from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.feature_retrieval import FeatureQuery, FeatureSelection
-from inkcre_core.schemas.retrieval import EvidenceTarget, QueryText, require_supplied_value
+from inkcre_core.schemas.retrieval import (
+  EvidenceTarget,
+  ProfileID,
+  QueryText,
+  require_supplied_value,
+)
 from inkcre_core.schemas.pagination import (
   DEFAULT_MATCHES_LIMIT,
   DEFAULT_SEARCH_LIMIT,
@@ -37,6 +42,7 @@ class QueryArguments(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   query: QueryText | SkipJsonSchema[None] = None
+  profile: ProfileID | SkipJsonSchema[None] = None
   features: FeatureSelection | SkipJsonSchema[None] = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
   limit: StrictSearchLimit = DEFAULT_SEARCH_LIMIT
@@ -50,7 +56,7 @@ class QueryArguments(pydantic.BaseModel):
   labels_only: pydantic.StrictBool = False
 
   _require_values = pydantic.field_validator(
-    "query", "features", "filters", "cursor", "evidence_for", mode="before"
+    "query", "features", "profile", "filters", "cursor", "evidence_for", mode="before"
   )(require_supplied_value)
 
   def feature_query(self) -> FeatureQuery:

@@ -96,7 +96,14 @@ class SemanticRetrievalRepository(Repository):
   ) -> tuple[list[EmbeddingProfileModel], int | None]:
     return await self._page(EmbeddingProfileModel, lambda row: row.id, limit, cursor)
 
-  async def candidate_blocks(self, profile_id: int, cursor: int, page_size: int):
+  async def candidate_blocks(
+    self,
+    profile_id: int,
+    cursor: int,
+    page_size: int,
+    *,
+    selected: tuple[int, ...] | None = None,
+  ):
     statement = (
       sqlmodel.select(BlockModel, BlockEmbeddingModel)
       .outerjoin(
@@ -110,7 +117,28 @@ class SemanticRetrievalRepository(Repository):
       .order_by(col(BlockModel.id))
       .limit(page_size)
     )
+    if selected is not None:
+      statement = statement.where(col(BlockModel.id).in_(selected))
     return (await self._session.execute(statement)).all()
+
+  async def lock_selected(
+    self, profile: EmbeddingProfileModel, blocks: list[BlockModel]
+  ) -> bool:
+    # A late provider response must not make an older projection look current.
+    version = await self._session.scalar(
+      sqlalchemy.select(col(EmbeddingProfileModel.updated_at))
+      .where(col(EmbeddingProfileModel.id) == profile.id)
+      .with_for_update(read=True)
+    )
+    expected = {block.id: block.updated_at for block in blocks}
+    statement = (
+      sqlalchemy.select(col(BlockModel.id), col(BlockModel.updated_at))
+      .where(col(BlockModel.id).in_(expected.keys()))
+      .order_by(col(BlockModel.id))
+      .with_for_update(read=True)
+    )
+    actual = {key: value for key, value in await self._session.execute(statement)}
+    return version == profile.updated_at and actual == expected
 
   async def candidate_relations(self, profile_id: int, cursor: int, page_size: int):
     from_block = sqlalchemy.orm.aliased(BlockModel)

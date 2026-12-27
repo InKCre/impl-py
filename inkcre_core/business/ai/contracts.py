@@ -1,6 +1,6 @@
-import abc
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import pydantic
 
@@ -15,6 +15,7 @@ from inkcre_core.schemas.ai import (
   ToolChoice,
   TranscriptionResult,
 )
+from inkcre_core.schemas.ai.cost import TokenTariff
 from inkcre_core.schemas.info_base.main import Vector
 
 
@@ -73,22 +74,47 @@ class AIOutputContractError(RuntimeError):
   """A provider response violated the canonical capability result contract."""
 
 
-class AIDialectAdapter(abc.ABC):
+type EmbeddingPurpose = Literal["document", "query"]
+
+
+@dataclass(frozen=True)
+class EmbeddingRequest:
+  """Prepare without I/O. Only AIManager dispatches the priced operation."""
+
+  send: Callable[[], Awaitable[tuple[tuple[Vector, ...], int | None]]]
+  tariff: TokenTariff | None = None
+
+
+class AIDialectAdapter:
   """Graph-blind provider config/client construction and wire translation."""
 
   supported_features: dict[AICapabilityType, frozenset[str]] = {}
   supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {}
 
-  @abc.abstractmethod
+  manual_embeddings_only = False
+
+  def prepare_embedding(
+    self,
+    config: pydantic.BaseModel,
+    model: str,
+    inputs: tuple[str, ...],
+    dimensions: int,
+    purpose: EmbeddingPurpose,
+  ) -> EmbeddingRequest:
+    async def send():
+      return await self.embed(config, model, inputs, dimensions), None
+
+    return EmbeddingRequest(send)
+
   async def embed(
     self,
     config: pydantic.BaseModel,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
-  ) -> tuple[Vector, ...]: ...
+  ) -> tuple[Vector, ...]:
+    raise AICapabilityUnavailableError("AI dialect does not implement direct embedding")
 
-  @abc.abstractmethod
   async def chat(
     self,
     config: pydantic.BaseModel,
@@ -96,7 +122,8 @@ class AIDialectAdapter(abc.ABC):
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
     tool_choice: ToolChoice | None,
-  ) -> AssistantMessage: ...
+  ) -> AssistantMessage:
+    raise AICapabilityUnavailableError("AI dialect does not implement chat")
 
   async def transcribe(
     self,

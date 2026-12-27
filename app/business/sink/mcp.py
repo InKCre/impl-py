@@ -447,6 +447,17 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
 
 async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   query, features, filters = arguments.query, arguments.features, arguments.filters
+  if arguments.profile is not None and (
+    query is None
+    or not features
+    or "semantic" not in features
+    or not arguments.include_info_base
+  ):
+    return _tool_error(
+      "invalid_arguments",
+      "An explicit profile requires local semantic retrieval",
+      reason="incompatible_scope",
+    )
   limit, cursor = arguments.limit, arguments.cursor
   source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
   if {"matches_limit", "evidence_for"} & arguments.model_fields_set and (
@@ -751,8 +762,9 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="query",
       description=(
         "Search lexical or semantic features with RRF scores and reasons. "
+        "For semantic search, profile selects an embedding profile. "
         f"Pages hold 1..{SEARCH_PAGE_SIZE} hits subject to preview size. "
-        "For local pages pass next_cursor as cursor, keeping query, features and filters. "
+        "Pass next_cursor as cursor with the same query, features, profile and filters. "
         "Exact resolver.eq/storage.eq filters exclude Relations before ranking. For names "
         "use filters and labels_only=true without query or features. Indexed labels are "
         "previews, null if missing or stale. Empty lexical hits include index coverage. "

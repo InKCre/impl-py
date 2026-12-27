@@ -1,7 +1,10 @@
-from sqlalchemy import select
+from uuid import UUID
+
+from sqlalchemy import select, text
 from sqlmodel import col
 
 from inkcre_core.persistence.repository import Repository
+from inkcre_core.schemas.ai.cost import Reservation
 from inkcre_core.schemas.ai import AIModelModel, AIProviderModel
 
 
@@ -27,3 +30,63 @@ class AIRepository(Repository):
     self, *, limit: int | None, cursor: int | None
   ) -> tuple[list[AIModelModel], int | None]:
     return await self._page(AIModelModel, lambda row: row.id, limit, cursor)
+
+  async def reserve_cost(self, reservation: Reservation, purpose: str) -> bool:
+    tariff = reservation.tariff
+    # Acquire in its own statement: READ COMMITTED must take a new snapshot
+    # after a concurrent reservation commits. Never hold the lock over I/O.
+    await self._session.execute(
+      text("SELECT pg_advisory_xact_lock(189721, hashtext(:account))"),
+      {"account": tariff.account},
+    )
+    statement = text("""
+      WITH clock AS (
+        SELECT date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')::date AS month
+      ), usage AS (
+        SELECT coalesce(sum(coalesce(settled_nusd, reserved_nusd)) FILTER (
+                 WHERE period = clock.month OR settled_nusd IS NULL
+               ), 0) AS monthly_cost,
+               coalesce(sum(coalesce(settled_nusd, reserved_nusd)), 0) AS trial_cost,
+               bool_or(settled_nusd > reserved_nusd) AS breached
+        FROM inkcre_internal.ai_cost_reservations CROSS JOIN clock
+        WHERE account = :account
+      )
+      INSERT INTO inkcre_internal.ai_cost_reservations
+        (attempt, account, period, tariff, purpose, reserved_nusd)
+      SELECT :attempt, :account, clock.month, :tariff, :purpose, :ceiling
+      FROM usage CROSS JOIN clock
+      WHERE breached IS NOT TRUE
+        AND monthly_cost + :ceiling <= :monthly
+        AND trial_cost + :ceiling <= :trial
+      RETURNING attempt
+    """)
+    result = await self._session.execute(
+      statement,
+      {
+        "attempt": reservation.attempt,
+        "account": tariff.account,
+        "tariff": tariff.version,
+        "purpose": purpose,
+        "ceiling": reservation.ceiling,
+        "monthly": tariff.monthly_nusd,
+        "trial": tariff.trial_nusd,
+      },
+    )
+    return result.scalar_one_or_none() is not None
+
+  async def settle_cost(self, attempt: UUID, tokens: int, amount: int) -> bool:
+    # Pending amounts carry forward. A call settling after midnight UTC
+    # still counts against the new month, with created_at retaining its start.
+    result = await self._session.execute(
+      text("""
+      UPDATE inkcre_internal.ai_cost_reservations
+      SET input_tokens = :tokens, settled_nusd = :amount,
+          period = greatest(
+            period, date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')::date
+          )
+      WHERE attempt = :attempt AND settled_nusd IS NULL
+      RETURNING attempt
+    """),
+      {"attempt": attempt, "tokens": tokens, "amount": amount},
+    )
+    return result.scalar_one_or_none() is not None

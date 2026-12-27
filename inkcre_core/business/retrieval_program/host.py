@@ -709,7 +709,9 @@ class RetrievalHost:
     else:
       kind = "semantic"
       excluded = await self._vector_exclusions(projection.refs)
-      (query,) = await AIManager.embed(projection.model, (text,), projection.dimensions)
+      (query,) = await AIManager.embed(
+        projection.model, (text,), projection.dimensions, purpose="query"
+      )
       query_norm = math.hypot(*query)
       if not query_norm:
         return []

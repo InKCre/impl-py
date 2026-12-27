@@ -3,6 +3,8 @@ import logging
 from pydantic import Field
 from sqlalchemy.exc import ProgrammingError
 
+from inkcre_core.business.ai import AIInputUnavailableError
+from inkcre_core.business.ai.budget import AIQuotaExceeded
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import (
@@ -196,8 +198,17 @@ async def _combined(
 
 
 def _error(feature: FeatureName, error: Exception) -> FeatureError:
+  if isinstance(error, AIQuotaExceeded):
+    return FeatureError(
+      feature=feature, code="unavailable", message="AI budget unavailable"
+    )
   if isinstance(
-    error, (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError)
+    error,
+    (
+      SemanticRetrievalNotConfiguredError,
+      EmbeddingProfileNotFoundError,
+      AIInputUnavailableError,
+    ),
   ) or (
     isinstance(error, ProgrammingError)
     and getattr(error.orig, "sqlstate", None) in {"42P01", "42703"}

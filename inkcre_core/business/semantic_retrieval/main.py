@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import datetime
 import logging
@@ -176,6 +177,7 @@ class SemanticRetrievalManager:
   async def _load_profile_execution(
     cls, profile: EmbeddingProfileID | None
   ) -> tuple[EmbeddingProfileModel, AIModelModel | None, AIProviderModel | None]:
+    implicit = profile is None
     if profile is None:
       async with semantic_read_uow() as repository:
         record, records = await repository.configured_profile(SEMANTIC_RETRIEVAL_CONFIG_KEY)
@@ -198,13 +200,17 @@ class SemanticRetrievalManager:
     result, model, provider = records
     if result is None:
       raise EmbeddingProfileNotFoundError(f"Embedding Profile {profile} does not exist")
+    if implicit and AIManager.manual_embeddings_only(provider):
+      raise SemanticRetrievalNotConfiguredError(
+        "Manual embedding profiles cannot be defaults"
+      )
     return result, model, provider
 
   @classmethod
   async def can_maintain(cls, profile: EmbeddingProfileID | None = None) -> bool:
     """Return static local Job eligibility without probing the provider."""
     try:
-      selected = await cls._load_profile(profile)
+      selected = await cls._maintenance_profile(profile)
     except (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError):
       return False
     return await AIManager.can_execute(
@@ -316,7 +322,9 @@ class SemanticRetrievalManager:
     records: tuple[AIModelModel | None, AIProviderModel | None],
   ) -> Vector:
     vector = (
-      await AIManager.embed(profile.ai_model, (query,), profile.dimensions, records=records)
+      await AIManager.embed(
+        profile.ai_model, (query,), profile.dimensions, purpose="query", records=records
+      )
     )[0]
     cls._require_non_zero_vector(vector)
     return vector
@@ -339,13 +347,52 @@ class SemanticRetrievalManager:
     return similarities
 
   @classmethod
+  async def index_selected_blocks(
+    cls,
+    profile: EmbeddingProfileID,
+    approved: Mapping[int, str],
+    *,
+    eligible: Callable[[BlockModel], bool],
+  ) -> int:
+    """Embed one operator-approved batch. Never enumerate relations or other blocks."""
+    if not approved:
+      return 0
+    selected, model, provider = await cls._load_profile_execution(profile)
+    async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
+      rows = await repository.candidate_blocks(
+        profile, 0, len(approved), selected=tuple(approved)
+      )
+    if len(rows) != len(approved) or any(not eligible(block) for block, _ in rows):
+      raise SemanticRetrievalError("Selected blocks no longer eligible")
+    candidates = []
+    for block, record in rows:
+      if block.id is None:
+        raise SemanticRetrievalError("Missing selected block identity")
+      if not cls._block_requires_embedding(selected, block, record, None):
+        continue
+      text = await cls._project("block", block)
+      if text != approved[block.id]:
+        raise SemanticRetrievalError("Approved projection changed")
+      candidates.append(_Candidate("block", block.id, block, text))
+    if candidates:
+      await cls._embed_and_upsert(selected, tuple(candidates), records=(model, provider))
+    return len(candidates)
+
+  @classmethod
+  async def _maintenance_profile(cls, profile: EmbeddingProfileID | None):
+    selected, _, provider = await cls._load_profile_execution(profile)
+    if AIManager.manual_embeddings_only(provider):
+      raise SemanticRetrievalNotConfiguredError("Profile requires selected blocks")
+    return selected
+
+  @classmethod
   async def maintain(
     cls,
     profile: EmbeddingProfileID | None = None,
     options: EmbeddingMaintenanceOptions | None = None,
   ) -> EmbeddingMaintenanceReport:
     """Embed only missing/stale records and resume through durable successes."""
-    selected = await cls._load_profile(profile)
+    selected = await cls._maintenance_profile(profile)
     return await cls._maintain(
       selected,
       options or EmbeddingMaintenanceOptions(),
@@ -359,7 +406,7 @@ class SemanticRetrievalManager:
     options: EmbeddingMaintenanceOptions | None = None,
   ) -> EmbeddingMaintenanceReport:
     """Re-embed records that were present before this invocation began."""
-    selected = await cls._load_profile(profile)
+    selected = await cls._maintenance_profile(profile)
     async with semantic_retrieval_uow() as repository:
       cutoff = await repository.database_now()
     return await cls._maintain(
@@ -489,11 +536,14 @@ class SemanticRetrievalManager:
     cls,
     profile: EmbeddingProfileModel,
     candidates: tuple[_Candidate, ...],
+    *,
+    records: tuple[AIModelModel | None, AIProviderModel | None] | None = None,
   ) -> None:
     vectors = await AIManager.embed(
       profile.ai_model,
       tuple(candidate.text for candidate in candidates),
       profile.dimensions,
+      records=records,
     )
     for vector in vectors:
       cls._require_non_zero_vector(vector)
@@ -509,6 +559,10 @@ class SemanticRetrievalManager:
       }
       (blocks if candidate.entity_type == "block" else relations).append(row)
     async with semantic_retrieval_uow() as repository:
+      if records is not None and not await repository.lock_selected(
+        profile, [typing.cast(BlockModel, candidate.entity) for candidate in candidates]
+      ):
+        raise SemanticRetrievalError("Selected blocks changed during embedding")
       await repository.upsert(blocks, relations)
 
   @classmethod

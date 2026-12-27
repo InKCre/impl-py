@@ -213,6 +213,11 @@ def _reconcile_object_privileges(cursor) -> None:
   cursor.execute(
     sql.SQL("GRANT SELECT ON TABLE {}.contract_state TO {}").format(internal, authenticated)
   )
+  for statement in (
+    "REVOKE ALL ON TABLE {}.ai_cost_reservations FROM {}",
+    "GRANT SELECT, INSERT, UPDATE ON TABLE {}.ai_cost_reservations TO {}",
+  ):
+    cursor.execute(sql.SQL(statement).format(internal, sql.Identifier(CORE_RUNTIME_ROLE)))
   cursor.execute(
     sql.SQL("REVOKE ALL ON TABLE {}.publication_snapshots FROM {}").format(
       internal, sql.Identifier(CORE_RUNTIME_ROLE)

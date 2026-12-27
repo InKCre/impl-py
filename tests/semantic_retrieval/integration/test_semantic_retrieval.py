@@ -182,7 +182,7 @@ def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypat
       )
     )
 
-    async def embed(_cls, model, inputs, dimensions, *, records=None):
+    async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
       assert dimensions == 3
       return tuple(_vector(text) for text in inputs)
 
@@ -435,7 +435,7 @@ def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
   sentinel = "lexicalonlysentinel"
   batches = []
 
-  async def embed(_cls, model, inputs, dimensions, *, records=None):
+  async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
     batches.extend(inputs)
     return tuple((1.0, 0.0, 0.0) for _ in inputs)
 
@@ -531,3 +531,91 @@ def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
     assert all(sentinel not in text for text in batches)
   finally:
     async_runner.run(_cleanup(provider_id, profile_id, block_ids, previous_config))
+
+
+def test_selected_batches_revalidate_before_dispatch_and_on_write(
+  async_runner, monkeypatch
+):
+  from inkcre_core.business.semantic_retrieval import SemanticRetrievalError
+
+  register_core_resolvers()
+  previous = async_runner.run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  with TestSession() as db:
+    provider, profile = _profile(db)
+    rows = [BlockModel(resolver="core.text.v1", content=value) for value in (ALPHA, BETA)]
+    db.add_all(rows)
+    db.commit()
+    first, second = [row.id for row in rows]
+  sent = []
+
+  async def embed(_cls, model, inputs, dimensions, *, records=None):
+    sent.append(inputs)
+    if inputs == (BETA,):
+      with TestSession() as db:
+        db.connection().execute(
+          sqlalchemy.text("UPDATE inkcre.blocks SET content='new version' WHERE id=:id"),
+          {"id": second},
+        )
+        db.commit()
+    return tuple(_vector(value) for value in inputs)
+
+  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+
+  def index(batch, allowed=True):
+    return async_runner.run(
+      SemanticRetrievalManager.index_selected_blocks(
+        profile,
+        batch,
+        eligible=lambda row: allowed,
+      )
+    )
+
+  try:
+    with pytest.raises(SemanticRetrievalError):
+      index({first: ALPHA}, False)
+    with pytest.raises(SemanticRetrievalError):
+      index({first: ALPHA, second: "outdated"})
+    assert not sent
+    assert index({first: ALPHA}) == 1
+    assert index({first: ALPHA}) == 0
+    with pytest.raises(SemanticRetrievalError, match="during embedding"):
+      index({second: BETA})
+    assert sent == [(ALPHA,), (BETA,)]
+    with TestSession() as db:
+      assert db.connection().execute(
+        sqlalchemy.text("SELECT block FROM inkcre.block_embeddings WHERE profile=:id"),
+        {"id": profile},
+      ).scalars().all() == [first]
+  finally:
+    async_runner.run(_cleanup(provider, profile, (first, second), previous))
+
+
+def test_manual_trial_never_schedules_an_unscoped_projection(async_runner):
+  from inkcre_core.business.semantic_retrieval import SemanticRetrievalNotConfiguredError
+
+  previous = async_runner.run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  with TestSession() as db:
+    provider_id, profile_id = _profile(db)
+    provider = db.get(AIProviderModel, provider_id)
+    assert provider is not None
+    provider.dialect = "core.heroku-inference.v1"
+    provider.config = {}
+    db.commit()
+  try:
+    async_runner.run(
+      DeploymentConfigService.replace(
+        SEMANTIC_RETRIEVAL_CONFIG_KEY,
+        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+        {"default_profile": profile_id},
+      )
+    )
+    for selection in (None, profile_id):
+      assert not async_runner.run(SemanticRetrievalManager.can_maintain(selection))
+      with pytest.raises(SemanticRetrievalNotConfiguredError):
+        async_runner.run(SemanticRetrievalManager.maintain(selection))
+      with pytest.raises(SemanticRetrievalNotConfiguredError):
+        async_runner.run(SemanticRetrievalManager.rebuild(selection))
+    with pytest.raises(SemanticRetrievalNotConfiguredError):
+      async_runner.run(SemanticRetrievalManager.prepare_query("private", None))
+  finally:
+    async_runner.run(_cleanup(provider_id, profile_id, (), previous))
