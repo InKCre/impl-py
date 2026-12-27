@@ -3,12 +3,19 @@
 import base64
 import datetime
 from pathlib import Path
-from uuid import UUID
+from dataclasses import replace
+from uuid import UUID, uuid4
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tests.database import read_block, read_relations, seed_block, seed_relation
+from tests.database import (
+  TestSession,
+  read_block,
+  read_relations,
+  seed_block,
+  seed_relation,
+)
 
 
 import pytest
@@ -16,7 +23,6 @@ from sqlalchemy import event
 
 from inkcre_core.business.info_base.storage import StorageManager, main as storage_manager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
-from tests.database import TestSession
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageModel
@@ -85,8 +91,6 @@ def _seed_legacy_attachment(filename: str, data: bytes) -> tuple[int, int, UUID]
 
 @pytest.fixture
 def public_client():
-  from app.engine import ASYNC_DB_ENGINE
-
   published = publish_extension(
     Extension,
     {"personal_access_token": PAT},
@@ -94,12 +98,7 @@ def public_client():
     persist_config=True,
   )
   with published.client as client:
-    try:
-      yield client
-    finally:
-      assert client.portal is not None
-      client.portal.call(ASYNC_DB_ENGINE.dispose)
-      published.unpublish()
+    yield client
 
 
 @pytest.fixture
@@ -111,12 +110,8 @@ def client(public_client):
 
 
 def _save_memos_config(**config):
-  with TestSession() as session:
-    installed = session.get(ExtensionModel, "inkcre/memos")
-    assert installed is not None
-    installed.config = config
-    session.add(installed)
-    session.commit()
+  with TestSession.begin() as session:
+    session.get_one(ExtensionModel, "inkcre/memos").config = config
 
 
 def test_moememos_update_mask_without_location_data(client):
@@ -467,22 +462,23 @@ def test_attachment_pool_persists_members_and_reads_after_membership_changes(
   assert objects == {}
 
 
-def test_connection_address_preserves_public_prefix_and_requires_peer_auth(public_client):
-  from inkcre_core.business.peer import PeerManager
+def test_connection_address_preserves_public_prefix_and_requires_peer_auth(
+  public_client, seed_record, application_core_scope, monkeypatch
+):
   from app.middleware import create_peer_jwt
   from inkcre_core.schemas.peer import PeerModel
   from app.settings import settings
 
   client = public_client
-  assert client.portal is not None
-  client.portal.call(PeerManager.register_self)
-  with TestSession() as session:
-    peer = session.get(PeerModel, settings.peer_id)
-    assert peer is not None
-    peer.config = {"http_public_base_url": "https://example.test/inkcre/"}
-    session.add(peer)
-    session.commit()
-
+  peer = seed_record(
+    PeerModel(
+      id=uuid4(),
+      name="memos",
+      config={"http_public_base_url": "https://example.test/inkcre/"},
+    )
+  )
+  options = replace(application_core_scope.options, peer_id=peer.id)
+  monkeypatch.setattr(application_core_scope, "options", options)
   assert client.get("/memos/connection").status_code == 401
   assert (
     client.get(
@@ -496,12 +492,8 @@ def test_connection_address_preserves_public_prefix_and_requires_peer_auth(publi
   assert response.status_code == 200
   assert response.json() == {"server_url": "https://example.test/inkcre/memos"}
 
-  with TestSession() as session:
-    peer = session.get(PeerModel, settings.peer_id)
-    assert peer is not None
-    peer.config = {}
-    session.add(peer)
-    session.commit()
+  with TestSession.begin() as session:
+    session.get_one(PeerModel, peer.id).config = {}
   assert client.get("/memos/connection", headers=headers).status_code == 409
 
 

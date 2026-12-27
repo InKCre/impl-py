@@ -33,6 +33,7 @@ from inkcre_core.business.organization import jobs as organization_jobs  # noqa:
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.source import SourceManager
 from tests.jobs import execute_job, run_job
+from tests.database import isolated_config
 from inkcre_core.business.job import JobManager
 from inkcre_core.database_contract.jobs import (
   MATERIAL_SUMMARY,
@@ -66,7 +67,7 @@ def test_ordinary_collection_never_expands_or_implicitly_pays_for_summaries():
     MailCollectConfig.model_validate({"newsletter": {"issue": 1, "summary_model": 3}})
 
 
-@pytest.mark.acceptance
+@pytest.mark.database
 @pytest.mark.usefixtures("job_execution")
 async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   fetches = []
@@ -247,7 +248,7 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   assert len(fetches) == 3
 
 
-@pytest.mark.acceptance
+@pytest.mark.database
 @pytest.mark.usefixtures("job_execution")
 async def test_archive_automatically_processes_only_the_configured_publication(
   monkeypatch, source
@@ -305,8 +306,6 @@ https://github.com/contributor).
       bodies=(BodyFact(part_id="1", media_type="text/plain", content=markdown),),
     )
 
-  await DeploymentConfigService.delete(CONFIG_KEY)
-
   async def archive(*messages):
     adapter.read_ordinary_changes.return_value = MailboxChanges(
       messages=messages,
@@ -318,20 +317,20 @@ https://github.com/contributor).
   async def expansion_jobs():
     return (await JobManager.list_jobs(type_=REFERENCE_EXPANSION.id))[0]
 
-  await archive(message(1, publication))
-  assert not await expansion_jobs()
-  async with source_uow() as uow:
-    (collection,) = await uow.graph.blocks.find_json_field(
-      MAILING_LIST_RESOLVER, "list_id", publication
+  with isolated_config(CONFIG_KEY):
+    await archive(message(1, publication))
+    assert not await expansion_jobs()
+    async with source_uow() as uow:
+      (collection,) = await uow.graph.blocks.find_json_field(
+        MAILING_LIST_RESOLVER, "list_id", publication
+      )
+    assert collection.id is not None
+    await DeploymentConfigService.replace(
+      CONFIG_KEY,
+      CONFIG_SCHEMA,
+      {"collections": {str(collection.id): {"max_references": 2, "summary_model": 3}}},
     )
-  assert collection.id is not None
-  await DeploymentConfigService.replace(
-    CONFIG_KEY,
-    CONFIG_SCHEMA,
-    {"collections": {str(collection.id): {"max_references": 2, "summary_model": 3}}},
-  )
 
-  try:
     await archive(message(2, publication), message(3, "other.example.org"))
     await archive(message(2, publication), message(3, "other.example.org"))
     (queued,) = await expansion_jobs()
@@ -376,5 +375,3 @@ https://github.com/contributor).
         [collection.id], content="publishes"
       )
     assert len(archived) == 4
-  finally:
-    await DeploymentConfigService.delete(CONFIG_KEY)

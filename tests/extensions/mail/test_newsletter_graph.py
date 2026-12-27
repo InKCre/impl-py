@@ -8,6 +8,7 @@ from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.persistence.source.uow import source_uow
 from extensions.mail.newsletter import MAILING_LIST_RESOLVER, NEWSLETTER_HTML_RESOLVER
+from extensions.mail.management import ManageMailingList
 from extensions.mail.reconcile import MailGraphReconciler
 from extensions.mail.schema import (
   BodyFact,
@@ -20,7 +21,7 @@ from extensions.mail.schema import (
 from tests.extensions.mail.test_newsletter import HTML
 
 
-pytestmark = pytest.mark.acceptance
+pytestmark = pytest.mark.database
 
 
 async def test_publication_grouping_replay_and_historical_body_upgrade(source):
@@ -136,7 +137,6 @@ async def test_manage_existing_list_round_trip(monkeypatch, source):
   from tests.jobs import execute_job
   from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
   from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
-  from extensions.mail.management import ManageMailingList
   from extensions.mail.newsletter import NEWSLETTER_TEXT_RESOLVER
 
   monkeypatch.setitem(EXTENSION_HOST.running, "inkcre/mail", object())

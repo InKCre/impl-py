@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections.abc
+from contextlib import ExitStack
 import datetime
 import json
 import os
@@ -20,7 +21,7 @@ from inkcre_core.business.source import (
   SourceManager,
 )
 from tests.jobs import run_source_job
-from tests.database import TestSession, read_block, read_relations
+from tests.database import TestSession, extension_config, read_block, read_relations
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
@@ -55,8 +56,24 @@ CORPUS = Path(__file__).parent / "corpus"
 UTC = datetime.timezone.utc
 
 
+@pytest.fixture(autouse=True)
+def exclude_mailbox(disposable_database: str):
+  # Verify the actual database before the source fixture can clear any records.
+  if "mail_acceptance" not in disposable_database:
+    pytest.skip("run pdm run test:mail for an isolated mail_acceptance database")
+
+  with ExitStack() as changes:
+
+    def exclude(name: str) -> None:
+      config = {"default_excluded_mailboxes": {"names": [name], "special_uses": []}}
+      changes.enter_context(extension_config("inkcre/mail", config))
+
+    exclude("Excluded")
+    yield exclude
+
+
 @pytest.fixture
-def dovecot(tmp_path, exclude_mailbox) -> collections.abc.Iterator[DovecotHarness]:
+def dovecot(tmp_path) -> collections.abc.Iterator[DovecotHarness]:
   root = os.getenv("INKCRE_DOVECOT_ACCEPTANCE_ROOT")
   binary = Path(root) / "install/sbin/dovecot" if root else shutil.which("dovecot")
   if not binary or not Path(binary).is_file():

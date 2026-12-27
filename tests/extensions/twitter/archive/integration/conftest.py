@@ -19,11 +19,8 @@ def peer(monkeypatch, empty_graph):
   monkeypatch.setattr(
     PeerManager, "get_current_config_async", AsyncMock(return_value=config)
   )
-  published = publish_extension(Extension)
-  try:
-    yield published.app
-  finally:
-    published.unpublish()
+  with publish_extension(Extension).client as client:
+    yield client.app
 
 
 @pytest.fixture

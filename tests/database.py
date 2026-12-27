@@ -6,6 +6,7 @@ behavior must be exercised through the production async services, not these help
 
 from contextlib import contextmanager, nullcontext
 from itertools import batched
+import os
 from collections.abc import Iterable
 
 import sqlalchemy
@@ -130,6 +131,29 @@ def isolated_extension(name: str, *peers: PeerModel):
         db.delete(peer)
       db.flush()
       db.connection().execute(sqlmodel.delete(ExtensionModel).filter_by(name=name))
+
+
+@contextmanager
+def extension_config(name: str, config: dict):
+  """Expose a committed test config; preserve other columns and any previous config."""
+  if not os.getenv("INKCRE_TEST_DATABASE_URL"):
+    raise RuntimeError("Persisted Extension setup requires an explicit test database")
+  with TestSession.begin() as db:
+    row = db.get(ExtensionModel, name)
+    previous = row.config if row else None
+    if row is None:
+      db.add(ExtensionModel(name=name, config=config))
+    else:
+      row.config = config
+  try:
+    yield
+  finally:
+    with TestSession.begin() as db:
+      row = db.get_one(ExtensionModel, name)
+      if previous is None:
+        db.delete(row)
+      else:
+        row.config = previous
 
 
 @contextmanager
