@@ -1,39 +1,16 @@
 import json
 import unittest
-from unittest.mock import patch
 
-import httpx
-from click.testing import CliRunner
-
-from inkcre_cli.command import Invocation
-from inkcre_cli.connection import Connection
-from inkcre_cli.main import cli
+from cli_harness import exchange
 
 
 class ExtensionSelectionTests(unittest.TestCase):
-    def invoke(self, arguments, handler):
-        invocation = Invocation()
-        connection = Connection(
-            base_url="http://core.test", jwt_secret="test-only-secret-at-least-32-bytes"
-        )
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with (
-            patch.object(invocation, "selected_connection", return_value=connection),
-            patch("inkcre_cli.control.httpx.AsyncClient", return_value=client),
-        ):
-            return CliRunner().invoke(cli, ["--json", "extension", *arguments], obj=invocation)
-
     def test_select_uses_v2_body_and_optional_target_peer(self):
-        for distribution, peer in (("python", None), ("module_federation", "web-peer")):
+        for distribution, options, params in (
+            ("python", [], {}),
+            ("module_federation", ["--peer", "web-peer"], {"route_to_peer": "web-peer"}),
+        ):
             with self.subTest(distribution=distribution):
-                requests = []
-
-                def handle(request, requests=requests, distribution=distribution):
-                    requests.append(request)
-                    return httpx.Response(
-                        200, json={"distribution": distribution, "enabled": False}
-                    )
-
                 arguments = [
                     "select",
                     "inkcre/rss",
@@ -42,19 +19,17 @@ class ExtensionSelectionTests(unittest.TestCase):
                     "--version",
                     "1.2.3",
                 ]
-                if peer:
-                    arguments += ["--peer", peer]
-                result = self.invoke(arguments, handle)
-                self.assertEqual(result.exit_code, 0, result.output)
-                self.assertEqual(len(requests), 1)
-                request = requests[0]
+                request, output = exchange(
+                    ["extension", *arguments, *options],
+                    {"distribution": distribution, "enabled": False},
+                )
                 self.assertEqual(request.method, "POST")
                 self.assertEqual(request.url.path, "/extensions/inkcre/rss/selection")
-                self.assertEqual(dict(request.url.params), {"route_to_peer": peer} if peer else {})
+                self.assertEqual(dict(request.url.params), params)
                 self.assertEqual(
                     json.loads(request.content), {"distribution": distribution, "version": "1.2.3"}
                 )
-                self.assertEqual(json.loads(result.output)["enabled"], False)
+                self.assertIs(output["enabled"], False)
 
     def test_select_preserves_explicit_repository_and_registry_sources(self):
         repository = "https://github.com/InKCre/impl-py"
@@ -64,33 +39,22 @@ class ExtensionSelectionTests(unittest.TestCase):
             (["--registry"], None),
         ):
             with self.subTest(options=options):
-
-                def handle(request, expected=expected):
-                    self.assertEqual(
-                        json.loads(request.content),
-                        {
-                            "distribution": "python",
-                            "version": "1.2.3",
-                            "source_repository": expected,
-                        },
-                    )
-                    return httpx.Response(200, json={})
-
-                result = self.invoke([*arguments, *options], handle)
-                self.assertEqual(result.exit_code, 0, result.output)
+                request, _ = exchange(["extension", *arguments, *options], {})
+                self.assertEqual(
+                    json.loads(request.content),
+                    {"distribution": "python", "version": "1.2.3", "source_repository": expected},
+                )
 
     def test_unselect_preserves_status_receipt(self):
         receipt = {"peer_id": "web-peer", "extensions": [{"distribution": None, "enabled": False}]}
 
-        def handle(request):
-            self.assertEqual(request.method, "DELETE")
-            self.assertEqual(request.url.path, "/extensions/inkcre/rss/selection")
-            self.assertEqual(dict(request.url.params), {"route_to_peer": "web-peer"})
-            return httpx.Response(200, json=receipt)
-
-        result = self.invoke(["unselect", "inkcre/rss", "--peer", "web-peer"], handle)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(json.loads(result.output), receipt)
+        request, output = exchange(
+            ["extension", "unselect", "inkcre/rss", "--peer", "web-peer"], receipt
+        )
+        self.assertEqual(request.method, "DELETE")
+        self.assertEqual(request.url.path, "/extensions/inkcre/rss/selection")
+        self.assertEqual(dict(request.url.params), {"route_to_peer": "web-peer"})
+        self.assertEqual(output, receipt)
 
     def test_config_schema_comes_from_current_peer_not_shared_identity(self):
         schema = {"type": "object", "properties": {"token": {"type": "string"}}}
@@ -99,20 +63,18 @@ class ExtensionSelectionTests(unittest.TestCase):
             "extensions": [{"name": "inkcre/rss", "config_schema": schema}],
         }
 
-        def handle(request):
-            self.assertEqual(request.method, "POST")
-            self.assertEqual(request.url.path, "/extension-management/v2")
-            self.assertEqual(
-                json.loads(request.content), {"action": "status", "extension": "inkcre/rss"}
-            )
-            return httpx.Response(200, json=status)
-
-        result = self.invoke(["config", "replace", "inkcre/rss", "--schema"], handle)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(json.loads(result.output), schema)
-        result = self.invoke(["status", "inkcre/rss"], handle)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(json.loads(result.output), status)
+        for args, expected in (
+            (["config", "replace", "inkcre/rss", "--schema"], schema),
+            (["status", "inkcre/rss"], status),
+        ):
+            with self.subTest(args=args):
+                request, output = exchange(["extension", *args], status)
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(request.url.path, "/extension-management/v2")
+                self.assertEqual(
+                    json.loads(request.content), {"action": "status", "extension": "inkcre/rss"}
+                )
+                self.assertEqual(output, expected)
 
 
 if __name__ == "__main__":
