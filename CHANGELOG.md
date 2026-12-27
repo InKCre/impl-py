@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.34.1 - 2026-12-27
+
+### Fixed
+
+- MCP 词法查询可同时请求最多 50 条本地结果和每个外部来源最多 20 条结果，较大的本地上限不再导致来源参数校验失败。 (#mcp-source-limit)
+
+
 ## 0.34.0 - 2026-12-27
 
 ### Added

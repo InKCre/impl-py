@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.5 - 2026-12-27
+
+### Fixed
+
+- 个人 QQ 邮箱实时搜索同时查询正文、主题和发件人，明确提示可能漏检。组合查询不可用时仍核验主题和发件人。 (#qq-search)
+
+
 ## 0.8.4 - 2026-12-26
 
 ### Fixed
