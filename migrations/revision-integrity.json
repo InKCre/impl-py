@@ -9,6 +9,7 @@
     "108d9c7ef632_add_block_file_metadata.py": "22d127326c9c346c89b4d0325f9397c0cc8a33b5995ec7844e8aa13bfa3faf81",
     "143c4f4adc85_add_sink_catalog_and_instances.py": "dc5151df7c73ec84077f7698cfb1e7fdd5596978270055de2812da539d02043d",
     "1b7ce2f8145a_merge_source_anchors_and_extension_installations.py": "fdc3cbfdf8a0c2b0698c02ba87b5c155e102c2a3857088f674d847b19beda2e6",
+    "1ba642a7980c_ai_budget.py": "389ccbde4a62b47bc8d1b7c275b0b08ca17e330d2fb2400ce8e16d653ace101d",
     "1e4c7a9b2d5f_add_block_lexical_records.py": "20cd7c361b0f822811d52beb692a255078e3842fd64d74287ee0c13d0bc8df26",
     "3d9593b0c855_add_job_submission_trace_context.py": "60d61b798da850ea24d301db3f97cb07e0d8d9695a6c5a9763b9ef4f990d0845",
     "3f7a9c2d5e1b_merge_extension_registry_feature_retrieval.py": "a12ebb2f37a00dcc13b6dea6b7f9be0f6870d57530e8d234eb934c080d027c07",

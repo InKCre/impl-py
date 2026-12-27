@@ -406,17 +406,15 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
       check_acl("internal_function", internal_functions, function_name, {"EXECUTE"})
 
     internal_tables = _acl_rows(internal_table_acl_rows)
-    history_table = "publication_snapshots"
-    if internal_tables.get((history_table, CORE_RUNTIME_ROLE)) != {
-      "SELECT",
-      "INSERT",
-      "DELETE",
-      "TRUNCATE",
-    }:
-      problems.append(f"internal_table_acl:{history_table}:{CORE_RUNTIME_ROLE}")
-    for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if internal_tables.get((history_table, denied)):
-        problems.append(f"internal_table_acl:{history_table}:{denied}")
+    for table, required in (
+      ("publication_snapshots", {"SELECT", "INSERT", "DELETE", "TRUNCATE"}),
+      ("ai_cost_reservations", {"SELECT", "INSERT", "UPDATE"}),
+    ):
+      if internal_tables.get((table, CORE_RUNTIME_ROLE)) != required:
+        problems.append(f"internal_table_acl:{table}:{CORE_RUNTIME_ROLE}")
+      for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
+        if internal_tables.get((table, denied)):
+          problems.append(f"internal_table_acl:{table}:{denied}")
 
     (schema_privilege_row,) = schema_privileges.fetchall()
     (

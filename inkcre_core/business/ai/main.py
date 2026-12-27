@@ -27,7 +27,9 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.main import Vector
 
+from .budget import reserve, settle
 from .contracts import (
+  EmbeddingPurpose,
   AICapabilityUnavailableError,
   AIDialectAdapter,
   AIExecutionRequirement,
@@ -188,6 +190,13 @@ class AIManager:
       )
 
   @classmethod
+  def embedding_mode(
+    cls, provider: AIProviderModel | None
+  ) -> typing.Literal["standard", "manual", "query"]:
+    registration = cls._DIALECTS.get(provider.dialect) if provider else None
+    return registration.adapter.embedding_mode if registration else "standard"
+
+  @classmethod
   async def can_execute(
     cls,
     model: AIModelID,
@@ -206,6 +215,8 @@ class AIManager:
       InvalidAIProviderConfigError,
       AICapabilityUnavailableError,
     ):
+      return False
+    if requirement.capability == "embedding" and target.adapter.embedding_mode == "manual":
       return False
     requested_inputs = requirement.input_modalities
     requested_outputs = requirement.output_modalities
@@ -237,6 +248,7 @@ class AIManager:
     inputs: Sequence[str],
     dimensions: int,
     *,
+    purpose: EmbeddingPurpose = "document",
     records: tuple[AIModelModel | None, AIProviderModel | None] | None = None,
   ) -> tuple[Vector, ...]:
     """Embed one ordered non-empty text batch through the selected model."""
@@ -272,12 +284,27 @@ class AIManager:
         input_="text",
         output="vector",
       )
-      vectors = await target.adapter.embed(
+      if target.adapter.embedding_mode == "query" and purpose != "query":
+        raise AIInputUnavailableError("This Peer can embed queries only")
+      batch = tuple(inputs)
+      request = target.adapter.prepare_embedding(
         target.config,
         target.model.native_model_id,
-        tuple(inputs),
+        batch,
         dimensions,
+        purpose,
       )
+      reservation = None
+      if request.tariff is not None:
+        reservation = await reserve(request.tariff, purpose, len(batch))
+        span.set_attribute("inkcre.ai.reserved_nusd", reservation.ceiling)
+      # No retries or refunds on ambiguous outcomes (including cancellation).
+      vectors, tokens = await request.send()
+      if reservation is not None:
+        if tokens is None:
+          raise AIOutputContractError("Missing metered embedding receipt")
+        await settle(reservation, tokens)
+        span.set_attribute("inkcre.ai.settled_nusd", tokens * reservation.tariff.token_nusd)
       if len(vectors) != len(inputs):
         raise AIOutputContractError(
           f"Embedding result count {len(vectors)} does not match input count {len(inputs)}"

@@ -4,7 +4,7 @@
 
 面向对话模型的运行时技能以真实客户端加载后可用为验收目标。针对具体咨询的其他交付流程不与 MCP 共享承诺。
 
-`query` 用 `features` 选择 `lexical` 和 `semantic`，文本查询返回带 `score` 和 `reasons` 的 `results`，各特征错误在 `errors` 中报告。可继续查询指定 Source，并用空词法结果的覆盖信息判断索引是否齐备。只用精确 Block 条件时省略 `features`，继续按 ID 分页。
+`query` 用 `features` 选择 `lexical` 和 `semantic`，本地语义检索可用 `profile` 指定[向量配置](multilingual-search.md)，续页时保持相同选择。文本查询返回带 `score` 和 `reasons` 的 `results`，各特征错误在 `errors` 中报告。可继续查询指定 Source，并用空词法结果的覆盖信息判断索引是否齐备。只用精确 Block 条件时省略 `features`，继续按 ID 分页。
 
 `limit` 是每页期望的结果数，范围为 `1..100`。本地文本结果按 64 KiB 的预览体积分批，至少保留首条完整命中，是否读完以游标为准。保持文本、特征和条件，将本地 `next_cursor` 传给 `cursor`。混合检索在两路完整排名上计算倒数排名融合（RRF）后分页，分数和名次跨页连续。数据或可用索引变化时排名可能变动，需要一致比较时从头重查。首屏默认展示每个词法目标的 8 条匹配，`matches_limit` 可调整预览数。要枚举某个目标的全部证据，用同样的词、仅 `lexical`、无筛选、`evidence_for` 设为目标 Block ID 发起新查询。每个命中 Block 单列，沿自己的游标继续。
 
