@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import time
 import re
 
@@ -12,7 +12,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from inkcre_core.auth import decode_peer_jwt, create_peer_jwt as sign_peer_jwt
 from app.mcp_transport import MCPTransportObservation
 from app.settings import settings
-from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
+from inkcre_core.libs.obsrv.database_traffic import (
+  database_traffic_scope,
+  observe_database_bytes,
+)
 from inkcre_core.libs.obsrv.runtime import current_observability
 from inkcre_core.libs.obsrv.propagation import extract_context
 from inkcre_core.libs.obsrv.telemetry import (
@@ -129,6 +132,7 @@ def _http_operation(
       context=extract_context(carrier),
       kind=SpanKind.SERVER,
     ) as observation,
+    observe_database_bytes(attributes) if transport is not None else nullcontext(),
   ):
     yield observation, transport
 

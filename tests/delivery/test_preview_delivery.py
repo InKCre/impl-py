@@ -173,6 +173,8 @@ def test_preview_skips_only_a_complete_stable_tests_only_diff(
   "scenario,expected",
   [
     ("current", "deploy"),
+    ("full", "deploy"),
+    ("no-label", None),
     ("superseded", None),
     ("fork", None),
     ("without-artifact", None),
@@ -204,6 +206,9 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
       [
         {
           "number": 123,
+          "labels": []
+          if scenario == "no-label"
+          else [{"name": "preview-postgrest" if scenario == "full" else "preview"}],
           "state": "closed" if scenario == "closed" else "open",
           "head": {
             "sha": "b" * 40 if scenario == "superseded" else head,
@@ -257,7 +262,11 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   resolved = dict(line.split("=", 1) for line in output.read_text().splitlines())
   expected_values = {"operation": expected, "pull_number": "123"}
   if expected == "deploy":
-    expected_values.update(head_sha=head, artifact_name=name)
+    expected_values.update(
+      head_sha=head,
+      artifact_name=name,
+      preview_mode="full" if scenario == "full" else "core",
+    )
   assert resolved == expected_values
 
 
@@ -266,6 +275,8 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   [
     ("current", 0, "true"),
     ("closed", 0, "false"),
+    ("removed", 0, "false"),
+    ("downgraded", 0, "false"),
     ("superseded", 0, "false"),
     ("wrong-repository", 5, None),
     ("wrong-base", 5, None),
@@ -277,6 +288,7 @@ def test_recheck_skips_only_a_confirmed_obsolete_preview(
 ):
   repository = {"full_name": "InKCre/impl-py"}
   fixture = {
+    "labels": [] if scenario == "removed" else [{"name": "preview"}],
     "state": "closed" if scenario == "closed" else "open",
     "head": {
       "sha": ("b" if scenario == "superseded" else "a") * 40,
@@ -304,6 +316,7 @@ def test_recheck_skips_only_a_confirmed_obsolete_preview(
       **os.environ,
       "PATH": f"{tmp_path}:{os.environ['PATH']}",
       "PREVIEW_CASE": scenario,
+      "PREVIEW_MODE": "full" if scenario == "downgraded" else "core",
       "PREVIEW_PULL": str(pull),
       "GH_TOKEN": "fixture-only",
       "GITHUB_REPOSITORY": repository["full_name"],
@@ -330,6 +343,7 @@ def preview_checks(tmp_path):
     json.dumps(
       {
         "state": "open",
+        "labels": [{"name": "preview"}],
         "base": {"ref": "main", "repo": repository},
         "head": {"sha": head, "repo": repository},
       }
@@ -364,6 +378,7 @@ def preview_checks(tmp_path):
     **os.environ,
     "PATH": f"{tmp_path}:{os.environ['PATH']}",
     "PREVIEW_FIXTURES": str(tmp_path),
+    "PREVIEW_MODE": "core",
     "GH_TOKEN": "fixture-only",
     "GITHUB_REPOSITORY": repository["full_name"],
     "GITHUB_OUTPUT": str(tmp_path / "output"),
@@ -471,3 +486,56 @@ def test_preview_reports_check_api_permission_errors(tmp_path, preview_checks):
   assert "gh: HTTP 403" in outcome.stderr
   assert not (tmp_path / "waited").exists()
   assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("mode", ["core", "full"])
+def test_heroku_preview_only_contacts_requested_apps(tmp_path, mode):
+  commands = tmp_path / "calls"
+  provider = tmp_path / "provider"
+  provider.write_text("""#!/bin/bash
+echo "${0##*/} $*" >> "$CALLS"
+case "$1" in
+  apps:info) echo '{"app":{"stack":{"name":"container"},
+                       "region":{"name":"us"},"web_url":"https://fixture.invalid/"}}' ;;
+  pipelines:info) echo '{"apps":[]}' ;;
+  releases) echo '[{"version":1,"status":"succeeded","description":"Deployed web"}]' ;;
+  login) cat >/dev/null ;;
+esac
+exit 0
+""")
+  provider.chmod(0o700)
+  for binary in ("heroku", "docker", "curl", "pdm"):
+    (tmp_path / binary).symlink_to(provider)
+  output = tmp_path / "output"
+  env = {
+    **os.environ,
+    "PATH": f"{tmp_path}:{os.environ['PATH']}",
+    "CALLS": str(commands),
+    "GITHUB_OUTPUT": str(output),
+    "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    "PREVIEW_MODE": mode,
+    "PR_NUMBER": "123",
+    "HEAD_SHA": "a" * 40,
+    "HEROKU_API_KEY": "fixture",
+    "JWT_SECRET": "fixture",
+    "DATABASE_URL": "fixture",
+    "EXTENSION_REGISTRY_URL": "fixture",
+    "POSTGREST_DATABASE_URL": "fixture",
+  }
+  result = _run("preview_delivery.sh", "resolve-apps", env)
+  assert result.returncode == 0, result.stderr
+  env.update(
+    {
+      key.upper(): v
+      for key, v in (line.split("=", 1) for line in output.read_text().splitlines())
+    }
+  )
+  for stage in ("release", "probe", "summarize"):
+    result = _run("preview_delivery.sh", stage, env)
+    assert result.returncode == 0, result.stderr
+  calls = commands.read_text()
+  assert "ps:scale web=1:eco --app inkcre-core-py-pr-123" in calls
+  assert "https://fixture.invalid/readyz" in calls
+  assert ("inkcre-postgrest-pr-123" in calls) == (mode == "full")
+  assert ("verify_postgrest_contract.py" in calls) == (mode == "full")
+  assert ("PostgREST JWT" in (tmp_path / "summary").read_text()) == (mode == "full")

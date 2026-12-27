@@ -29,6 +29,7 @@ from inkcre_core.business.python_program import (
   UnavailableFunction,
   feed,
 )
+from inkcre_core.libs.obsrv.database_traffic import database_function
 from inkcre_core.persistence.extension_program.uow import program_transaction
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
@@ -130,12 +131,13 @@ class Bindings:
     )
     return "\n\n".join(sections)
 
-  def bind(self, function: Function, context: ProgramContext) -> Callable:
+  def bind(self, name: str, function: Function, context: ProgramContext) -> Callable:
     async def call(*positional: object, **named: object) -> Any:
       if len(positional) > 1 or (positional and named) or named.keys() - {"args"}:
         raise FunctionError("Pass at most one arguments object")
       args = positional[0] if positional else named.get("args", {})
-      return await function.call(context, args)
+      with database_function(name):
+        return await function.call(context, args)
 
     return call
 
@@ -149,9 +151,8 @@ class Bindings:
       )
       for function in grant.program.functions:
         if not function.writes or (self.writable and grant.write):
-          functions[f"{name.replace('-', '_')}_{function.name}"] = self.bind(
-            function, context
-          )
+          key = f"{name.replace('-', '_')}_{function.name}"
+          functions[key] = self.bind(key, function, context)
     return functions
 
 

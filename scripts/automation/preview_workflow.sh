@@ -61,6 +61,11 @@ case "${1:-}" in
       emit_output pull_number "$pull_number"
       exit 0
     fi
+    mode="$(preview_mode <<<"$pull")"
+    if [ "$mode" = none ]; then
+      echo "No cloud preview requested."
+      exit 0
+    fi
     artifact="python-preview-$head-$RUN_ATTEMPT"
     artifacts="$(gh api "$run_endpoint/artifacts?name=$artifact")"
     if ! jq -e --arg artifact "$artifact" '
@@ -70,6 +75,7 @@ case "${1:-}" in
       exit 0
     fi
     emit_output operation deploy
+    emit_output preview_mode "$mode"
     emit_output pull_number "$pull_number"
     emit_output head_sha "$head"
     emit_output artifact_name "$artifact"
@@ -165,7 +171,7 @@ case "${1:-}" in
 | --- | --- | --- |
 | 源码 | 精确 PR head | \`$HEAD_SHA\` |
 | wheel Registry | \`${REGISTRY_RESULT:-未执行}\` | ${REGISTRY_SNAPSHOT:-未取得快照 URL} |
-| Core／数据库／PostgREST 交付 | \`${DELIVERY_RESULT:-未执行}\` | 见下方分阶段结果或对应失败步骤 |
+| 预览交付（\`${PREVIEW_MODE:-core}\`） | \`${DELIVERY_RESULT:-未执行}\` | 见下方分阶段结果或对应失败步骤 |
 
 Registry 与运行时不是原子交付。Registry 成功而运行时失败时，不能将新的 Registry 当作整个候选已就绪；
 旧 Core 或数据库可能仍存在，本流程没有自动回滚。基础探测也不代表 Web 已连接、扩展已启用或业务旅程通过。

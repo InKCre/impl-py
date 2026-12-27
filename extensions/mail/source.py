@@ -19,8 +19,9 @@ from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
+from . import Extension
 from .adapter import IMAPAdapter, create_mail_adapter
-from .live_search import MAIL_SEARCH_TIMEOUT
+from .live_search import MAIL_SEARCH_TIMEOUT, search_session
 from .reconcile import MailGraphReconciler
 from .schema import (
   FlagChangeFact,
@@ -60,7 +61,6 @@ class MailSearchInput(SourceTextSearchInput):
 
 async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
   from app.business.extension import EXTENSION_HOST
-  from . import Extension
 
   running = EXTENSION_HOST.running.get("inkcre/mail")
   if running is not None:
@@ -90,9 +90,12 @@ class Source(
         adapter = create_mail_adapter(setup.protocol, setup.parameters)
         if state.binding is not None and state.binding != adapter.binding:
           raise SourceSearchError("unavailable", "Mail Source access binding changed")
-        return await adapter.search_mailbox(
-          arguments.mailbox, arguments.query, arguments.limit, exclusions
-        )
+        with search_session(
+          Extension.search_sessions, self._id, setup.parameters
+        ) as session:
+          return await adapter.search_mailbox(
+            session, arguments.mailbox, arguments.query, arguments.limit, exclusions
+          )
     except TimeoutError as error:
       LOGGER.warning("Mail search failed: %s (timeout)", type(error).__qualname__)
       raise SourceSearchError(

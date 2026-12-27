@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.8.4 - 2026-12-26
+
+### Fixed
+
+- 连续实时搜索可复用已登录的只读连接和同类查询的探测结论。每次重新读取邮箱，访问参数变化、连接失效或邮箱重置时重新核验。 (#live-search-reuse)
+
+
 ## 0.8.3 - 2026-12-26
 
 ### Fixed

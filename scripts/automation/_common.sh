@@ -31,3 +31,12 @@ append_summary() {
     cat
   fi
 }
+
+# Both the initial selection and the pre-publish checks use GitHub's live PR labels.
+preview_mode() {
+  jq -er '
+    [.labels[]?.name | ascii_downcase] |
+    if index("preview-postgrest") then "full"
+    elif index("preview") then "core"
+    else "none" end'
+}

@@ -175,46 +175,48 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
   resolve-apps)
     require_env HEROKU_API_KEY
     require_env PR_NUMBER
-    app_name="inkcre-core-py-pr-$PR_NUMBER"
-    postgrest_app_name="inkcre-postgrest-pr-$PR_NUMBER"
-    if ! app_json="$(heroku apps:info --app "$app_name" --json 2>/dev/null)"; then
-      heroku apps:create "$app_name" --region us --stack container
-      app_json="$(heroku apps:info --app "$app_name" --json)"
-    fi
-    test "$(jq -r '.app.stack.name' <<<"$app_json")" = container
-    test "$(jq -r '.app.region.name' <<<"$app_json")" = us
-    if ! postgrest_json="$(heroku apps:info --app "$postgrest_app_name" --json 2>/dev/null)"; then
-      heroku apps:create "$postgrest_app_name" --region us --stack container
-      postgrest_json="$(heroku apps:info --app "$postgrest_app_name" --json)"
-    fi
-    test "$(jq -r '.app.stack.name' <<<"$postgrest_json")" = container
-    test "$(jq -r '.app.region.name' <<<"$postgrest_json")" = us
+    [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+    apps=("inkcre-core-py-pr-$PR_NUMBER")
+    case "$PREVIEW_MODE" in
+      full) apps+=("inkcre-postgrest-pr-$PR_NUMBER") ;;
+      core) ;;
+      *) exit 1 ;;
+    esac
     pipeline_json="$(heroku pipelines:info inkcre-core --json)"
-    for preview_app in "$app_name" "$postgrest_app_name"; do
-      stage="$(jq -r --arg app "$preview_app" \
-        '.apps[] | select(.name == $app) | .pipelineCoupling.stage // empty' \
-        <<<"$pipeline_json")"
+    for app in "${apps[@]}"; do
+      if ! info="$(heroku apps:info --app "$app" --json 2>/dev/null)"; then
+        heroku apps:create "$app" --region us --stack container
+        info="$(heroku apps:info --app "$app" --json)"
+      fi
+      test "$(jq -r '.app.stack.name' <<<"$info")" = container
+      test "$(jq -r '.app.region.name' <<<"$info")" = us
+      stage="$(jq -r --arg app "$app" '.apps[] | select(.name == $app) | .pipelineCoupling.stage // empty' <<<"$pipeline_json")"
       if [ -z "$stage" ]; then
-        heroku pipelines:add inkcre-core --app "$preview_app" --stage review
+        heroku pipelines:add inkcre-core --app "$app" --stage review
       else
         test "$stage" = review
       fi
+      if [ "$app" = "${apps[0]}" ]; then
+        emit_output app_name "$app"
+        emit_output web_url "$(jq -r '.app.web_url' <<<"$info")"
+      else
+        has_release="$(heroku releases --app "$app" --json | jq -r           'any(.[]; .status == "succeeded" and (.description | startswith("Deployed web")))')"
+        emit_output has_postgrest_release "$has_release"
+        emit_output postgrest_app_name "$app"
+        emit_output postgrest_url "$(jq -r '.app.web_url' <<<"$info")"
+      fi
     done
-    postgrest_release="$(heroku releases --app "$postgrest_app_name" --json | jq -r \
-      '[.[] | select(.status == "succeeded" and (.description | startswith("Deployed web")))] | first | .version // empty')"
-    emit_output app_name "$app_name"
-    emit_output has_postgrest_release "$([ -n "$postgrest_release" ] && echo true || echo false)"
-    emit_output postgrest_app_name "$postgrest_app_name"
-    emit_output postgrest_url "$(jq -r '.app.web_url' <<<"$postgrest_json")"
-    emit_output web_url "$(jq -r '.app.web_url' <<<"$app_json")"
     ;;
   release)
-    for name in APP_NAME DATABASE_URL EXTENSION_REGISTRY_URL HAS_POSTGREST_RELEASE \
-      HEAD_SHA HEROKU_API_KEY JWT_SECRET PR_NUMBER POSTGREST_APP_NAME \
-      POSTGREST_DATABASE_URL; do require_env "$name"; done
+    for name in APP_NAME DATABASE_URL EXTENSION_REGISTRY_URL HEAD_SHA HEROKU_API_KEY JWT_SECRET PR_NUMBER; do
+      require_env "$name"
+    done
+    if [ "$PREVIEW_MODE" = full ]; then
+      for name in HAS_POSTGREST_RELEASE POSTGREST_APP_NAME POSTGREST_DATABASE_URL; do require_env "$name"; done
+    fi
     mask_value "$JWT_SECRET"
     configure_core
-    if [ "$HAS_POSTGREST_RELEASE" = false ]; then configure_postgrest; fi
+    if [ "$PREVIEW_MODE" = full ] && [ "$HAS_POSTGREST_RELEASE" = false ]; then configure_postgrest; fi
     for attempt in $(seq 1 5); do
       if printf '%s' "$HEROKU_API_KEY" |
         docker login --username=_ --password-stdin registry.heroku.com; then break; fi
@@ -223,16 +225,22 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
     done
     docker tag "inkcre-preview-web:$HEAD_SHA" "registry.heroku.com/$APP_NAME/web"
     docker tag "inkcre-preview-release:$HEAD_SHA" "registry.heroku.com/$APP_NAME/release"
-    docker tag "inkcre-preview-postgrest:$HEAD_SHA" "registry.heroku.com/$POSTGREST_APP_NAME/web"
     retry_command 5 docker push "registry.heroku.com/$APP_NAME/web"
     retry_command 5 docker push "registry.heroku.com/$APP_NAME/release"
-    retry_command 5 docker push "registry.heroku.com/$POSTGREST_APP_NAME/web"
+    if [ "$PREVIEW_MODE" = full ]; then
+      docker tag "inkcre-preview-postgrest:$HEAD_SHA" "registry.heroku.com/$POSTGREST_APP_NAME/web"
+      retry_command 5 docker push "registry.heroku.com/$POSTGREST_APP_NAME/web"
+    fi
     before="$(latest_release "$APP_NAME")"; heroku container:release release --app "$APP_NAME"; wait_if_changed "$APP_NAME" "$before"
     before="$(latest_release "$APP_NAME")"; heroku container:release web --app "$APP_NAME"; wait_if_changed "$APP_NAME" "$before"
-    before="$(latest_release "$POSTGREST_APP_NAME")"; heroku container:release web --app "$POSTGREST_APP_NAME"; wait_if_changed "$POSTGREST_APP_NAME" "$before"
-    if [ "$HAS_POSTGREST_RELEASE" = true ]; then configure_postgrest; fi
+    if [ "$PREVIEW_MODE" = full ]; then
+      before="$(latest_release "$POSTGREST_APP_NAME")"
+      heroku container:release web --app "$POSTGREST_APP_NAME"
+      wait_if_changed "$POSTGREST_APP_NAME" "$before"
+      if [ "$HAS_POSTGREST_RELEASE" = true ]; then configure_postgrest; fi
+      heroku ps:scale web=1:eco --app "$POSTGREST_APP_NAME"
+    fi
     heroku ps:scale web=1:eco --app "$APP_NAME"
-    heroku ps:scale web=1:eco --app "$POSTGREST_APP_NAME"
     ;;
   advertise)
     for name in DATABASE_URL PR_NUMBER WEB_URL; do require_env "$name"; done
@@ -241,31 +249,37 @@ print(hmac.new(seed, message.encode(), hashlib.sha256).hexdigest())
       --http-public-base-url "$WEB_URL"
     ;;
   probe)
-    for name in APP_NAME HEROKU_API_KEY JWT_SECRET POSTGREST_APP_NAME POSTGREST_URL WEB_URL; do
-      require_env "$name"
-    done
+    for name in APP_NAME HEROKU_API_KEY JWT_SECRET WEB_URL; do require_env "$name"; done
+    if [ "$PREVIEW_MODE" = full ]; then
+      require_env POSTGREST_APP_NAME
+      require_env POSTGREST_URL
+    fi
     for _ in $(seq 1 60); do
       if curl --fail --silent "${WEB_URL}livez" >/dev/null &&
         curl --fail --silent "${WEB_URL}readyz" >/dev/null &&
-        controller_python verify_postgrest_contract.py --base-url "$POSTGREST_URL" \
-          --jwt-secret "$JWT_SECRET" --wrong-jwt-secret "wrong-$JWT_SECRET"; then
+        { [ "$PREVIEW_MODE" = core ] ||
+          controller_python verify_postgrest_contract.py --base-url "$POSTGREST_URL"             --jwt-secret "$JWT_SECRET" --wrong-jwt-secret "wrong-$JWT_SECRET"; }; then
         append_summary <<EOF
 ### Heroku preview
 
 - App: \`$APP_NAME\`
 - URL: $WEB_URL
-- PostgREST app: $POSTGREST_APP_NAME
-- PostgREST URL: $POSTGREST_URL
 - Liveness: ready
 - Readiness: ready
+EOF
+        if [ "$PREVIEW_MODE" = full ]; then
+          append_summary <<EOF
+- PostgREST app: $POSTGREST_APP_NAME
+- PostgREST URL: $POSTGREST_URL
 - PostgREST JWT read/write/deny contract: ready
 EOF
+        fi
         exit 0
       fi
       sleep 5
     done
     heroku logs --num 200 --app "$APP_NAME"
-    heroku logs --num 200 --app "$POSTGREST_APP_NAME"
+    if [ "$PREVIEW_MODE" = full ]; then heroku logs --num 200 --app "$POSTGREST_APP_NAME"; fi
     exit 1
     ;;
   summarize)
@@ -295,7 +309,9 @@ ${DATABASE_BEFORE:-null}
 ${DATABASE_AFTER:-null}
 \`\`\`
 EOF
-    for app_name in "inkcre-core-py-pr-$PR_NUMBER" "inkcre-postgrest-pr-$PR_NUMBER"; do
+    apps=("inkcre-core-py-pr-$PR_NUMBER")
+    if [ "${PREVIEW_MODE:-core}" = full ]; then apps+=("inkcre-postgrest-pr-$PR_NUMBER"); fi
+    for app_name in "${apps[@]}"; do
       if releases="$(heroku releases --app "$app_name" --json 2>/dev/null)"; then
         observed="$(jq -c '.[0] | {version,status,description}' <<<"$releases")"
         printf -- '- 当前 Heroku release `%s`：`%s`（不单独证明源码或探测通过）\n' "$app_name" "$observed" | append_summary

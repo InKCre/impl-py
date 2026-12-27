@@ -3,6 +3,13 @@
 <a id="pull-request-previews"></a>
 ## PR Preview
 
+普通 PR 由 CI 自带的 PostgreSQL 跑隔离测试，仍构建并验证 PostgREST 和 Core。默认跳过 Neon 分支和云应用预览。同仓库、面向 main 的 PR 需要公网联调时，给 PR 加以下任一标签。
+
+- `preview` 请求独立 Neon 分支、扩展包站点和 Heroku Core。
+- `preview-postgrest` 还会部署 PostgREST 并验证其 JWT 读写权限。两个标签同时存在时按此模式交付。
+
+添加标签会触发预览，后续推送沿用标签。纯 tests/ 差异仍跳过应用部署。移除标签后不再按该模式更新，已经部署的资源留到 PR 关闭时统一清理。已有地址不一定对应最新提交，请核对交付摘要。
+
 候选必须绑定当前获准的 PR 和准确源制品，只能访问本次预览资源。现场观察须核对运行版本、数据库分支和目标能力。关闭 PR 后由预览所有者收回对应资源。不要把 Preview 的凭据和现场带入正式发布。
 
 ## 正式服务
