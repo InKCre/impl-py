@@ -2,6 +2,8 @@
 
 pdm run test:database --isolated [pytest arguments]
   Create a disposable PostgreSQL cluster with Docker Compose, then remove it.
+pdm run test:mail [pytest arguments]
+  Run Mail with a fresh mail_acceptance database and a disposable Dovecot.
 pdm run test:database [pytest arguments]
   Use INKCRE_TEST_DATABASE_URL and MIGRATION_DATABASE_URL for one disposable database.
   Tests can truncate all application data. Never use a shared development database.
@@ -29,7 +31,7 @@ from scripts.dev_database_provider import (
 )
 
 
-def start_isolated(cleanup: ExitStack) -> None:
+def start_isolated(cleanup: ExitStack, database: str) -> None:
   """Own the entire cluster. Initializing roles in a shared cluster can rotate passwords."""
   provider, _ = resolve_database_provider()
   name = f"inkcre-test-{secrets.token_hex(8)}"
@@ -46,7 +48,7 @@ def start_isolated(cleanup: ExitStack) -> None:
     {
       "POSTGRES_USER": owner,
       "POSTGRES_PASSWORD": password,
-      "POSTGRES_DB": "inkcre",
+      "POSTGRES_DB": database,
       "COMPOSE_PROFILES": "isolated-tests",
     }
   )
@@ -59,7 +61,7 @@ def start_isolated(cleanup: ExitStack) -> None:
     provider, name, {"postgres": port}, {"postgres": published}, None
   )
   cleanup.callback(close_database_access, provider, tunnel)
-  target = f"127.0.0.1:{port}/inkcre"
+  target = f"127.0.0.1:{port}/{database}"
   runtime_url = f"postgresql+psycopg://{CORE_RUNTIME_ROLE}:{runtime}@{target}"
   os.environ.update(
     INKCRE_ENV_FILE="",
@@ -94,22 +96,27 @@ def run_tests(args: list[str]) -> int:
       raise SystemExit(f"{variable} must be a valid database URL") from None
     print(
       f"{label} database selected by {variable}: "
-      f"host={url.host!r}, port={url.port}, database={url.database!r}",
+      f"host={url.host!r}, port={url.port}, "
+      f"database={url.query.get('dbname', url.database)!r}",
       flush=True,
     )
-  return pytest.main(["-q", "-rs", "-m", "database", *args])
+  return pytest.main(["-q", "-rs", *args])
 
 
 def main(args: list[str]) -> int:
-  if args in (["-h"], ["--help"]):
+  mail = args[:1] == ["--mail"]
+  isolated = mail or args[:1] == ["--isolated"]
+  selection = ["tests/extensions/mail"] if mail else ["-m", "database"]
+  filters = args[1:] if isolated else args
+  if filters in (["-h"], ["--help"]):
     print(__doc__)
     return 0
-  if args[:1] != ["--isolated"]:
-    return run_tests(args)
+  if not isolated:
+    return run_tests([*selection, *filters])
   try:
     with ExitStack() as cleanup:
-      start_isolated(cleanup)
-      return run_tests(args[1:])
+      start_isolated(cleanup, "inkcre_mail_acceptance" if mail else "inkcre")
+      return run_tests([*selection, *filters])
   except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
     raise SystemExit(f"Isolated database failed: {error}") from None
 

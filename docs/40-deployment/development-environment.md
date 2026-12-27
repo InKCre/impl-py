@@ -14,7 +14,7 @@ pdm run test:database --isolated tests/test_readiness.py
 
 命令用 Docker Compose 启动独立的 PostgreSQL 和 pgvector，完成迁移及角色初始化，再运行标记为 `database` 的测试。每次使用新端口和凭据，数据目录挂在 Linux 容器的临时内存盘上（上限 1 GiB）。停止容器后数据即丢弃。正常退出、测试失败或 Ctrl+C 时回收本次实例及卷。若进程被强制终止，按首行的 `inkcre-test-…` 项目名在对应 Docker 主机核对残留。
 
-数据量较大或 Docker 主机不支持 tmpfs 时，准备独占的临时测试库。将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示目标主机、端口和库名。**别把联调库或日常库交给测试。**
+数据量较大或 Docker 主机不支持 tmpfs 时，准备独占的临时测试库。将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示连接目标。数据库用例开始前会核对两个角色实际连接同一个库。**别把联调库或日常库交给测试。**
 
 ## 启动与识别 Core
 
@@ -47,6 +47,12 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 ## 编写数据库测试
 
 需要跨事务核对写入的用例可同时标记 `pytest.mark.database` 和 `pytest.mark.usefixtures("empty_graph")`。[empty_graph](../../tests/conftest.py) 在每个用例前后清空块、存储内容和任务，连带清空关系、来源、定时任务及相关索引。此类用例独占数据库，同一库内串行运行。用 `seed_record` 插入的前置记录和 `create_storage`、`create_model` 创建的目标只回收本次新增的行。清空图后，按插入顺序的逆序逐条删除，避免留下外键引用。验证删除、回滚或共享引用时，在测试正文中执行操作并读回结果，避免依赖清理顺序。
+
+## 邮件与存储验收
+
+- 运行 `pdm run test:mail` 需要支持 IMAP 的 Dovecot 2.4（已用 2.4.5 验证）。将 `dovecot` 加入 `PATH`，或让 `INKCRE_DOVECOT_ACCEPTANCE_ROOT` 指向含 `install/sbin/dovecot` 的目录。命令启动临时实例和独占的 `inkcre_mail_acceptance` 库，只向回环地址发送测试邮件。可用 `INKCRE_ACCEPTANCE_WORK_ROOT` 指定已有的临时目录。手工选库时，邮件验收会核对实际库名含有 `mail_acceptance`，再允许清空图。
+- `pdm run test:s3` 启动本机的内存对象存储。首次运行需要 Go 1.24 以上。已有 gofakes3 时可将 `INKCRE_TEST_GOFAKES3` 设为可执行文件路径。
+- 验证 IPFS 时将 `INKCRE_TEST_KUBO` 设为 Kubo 的 `ipfs` 可执行文件路径，运行 `pdm run test tests/info_base/integration/test_ipfs_storage.py`。测试使用独立的临时仓库和离线守护进程。
 
 ## 会计全年验收
 

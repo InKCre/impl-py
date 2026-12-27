@@ -51,12 +51,37 @@ async def _database_pool():
   await CORE.engine.dispose()
 
 
+@pytest.fixture(scope="session")
+def disposable_database() -> str:
+  """Check the effective target before any test can clear committed application data."""
+  from secrets import randbits
+
+  from sqlalchemy import text
+
+  from app.database_contract.connection import database_connection
+  from tests.database import TEST_ENGINE
+
+  if not os.getenv("INKCRE_TEST_DATABASE_URL"):
+    pytest.skip("requires an explicitly selected disposable database")
+  with TEST_ENGINE.connect() as runtime:
+    name = runtime.execute(text("SELECT current_database()")).scalar_one()
+    if owner_url := os.getenv("MIGRATION_DATABASE_URL"):
+      # A transaction-scoped lock identifies one database even through separate tunnels.
+      key = randbits(63)
+      runtime.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+      with database_connection(owner_url) as owner:
+        probe = owner.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,))
+        if probe.fetchone() != (False,):
+          pytest.fail("Runtime and migration roles must use the same disposable database")
+  return name
+
+
 @pytest.fixture(autouse=True)
 def application_core_scope(request: pytest.FixtureRequest):
-  if request.node.get_closest_marker("database") and not (
-    os.getenv("INKCRE_TEST_DATABASE_URL") and os.getenv("MIGRATION_DATABASE_URL")
-  ):
-    pytest.skip("requires explicit runtime and owner URLs for disposable PostgreSQL")
+  if request.node.get_closest_marker("database"):
+    if not os.getenv("MIGRATION_DATABASE_URL"):
+      pytest.skip("requires explicit runtime and owner URLs for disposable PostgreSQL")
+    request.getfixturevalue("disposable_database")
   from app.core import CORE
 
   with CORE.bind():

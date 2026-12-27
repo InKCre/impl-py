@@ -65,7 +65,8 @@ case "${1:-}" in
   check-scope)
     echo "Offline Core checks: toolchain, format, lint, types, Core wheel and offline tests."
     echo "Additional checks: pdm run check:cli (independent CLI distribution), pdm run check:extension-wheels,"
-    echo "pdm run test:database --isolated (disposable PostgreSQL) and explicit acceptance scenarios."
+    echo "pdm run test:database --isolated, pdm run test:mail, pdm run test:accounting and explicit acceptance scenarios."
+    echo "See docs/40-deployment/development-environment.md for prerequisites and optional services."
     ;;
   database-tests)
     shift

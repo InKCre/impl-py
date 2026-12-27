@@ -110,13 +110,15 @@ test = "python -m pytest -q {args}"
 set -eu
 version=v1.3.0
 directory="$PWD/.runtime/gofakes3/$version"
-if [ ! -x "$directory/gofakes3" ]; then
+binary="${INKCRE_TEST_GOFAKES3:-$directory/gofakes3}"
+if [ -z "${INKCRE_TEST_GOFAKES3:-}" ] && [ ! -x "$binary" ]; then
   command -v go >/dev/null || { printf '%s\\n' 'Go 1.24+ is required to build gofakes3 on the first run.' >&2; exit 1; }
   GOBIN="$directory" go install "github.com/johannesboyne/gofakes3/cmd/gofakes3@$version"
 fi
-INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
+INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
 """ }
 "test:database" = "python -m scripts.database_tests {args}"
+"test:mail" = "python -m scripts.database_tests --mail {args}"
 "test:accounting" = { composite = ["test:database --isolated tests/extensions/accounting/annual.py {args}"] }
 "test:acceptance" = "python -m pytest -q -rs -m acceptance tests/semantic_retrieval/acceptance"
 "test:organization-acceptance" = "python -m pytest -q -rs -s tests/organization/acceptance/test_black_box.py"

@@ -6,15 +6,13 @@ import collections.abc
 import datetime
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
-import sqlalchemy
 import sqlmodel
 
-from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
-from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.business.job import JobManager
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.source import (
   SOURCE_BACKFILL_JOB_TYPE,
@@ -23,13 +21,11 @@ from inkcre_core.business.source import (
 )
 from tests.jobs import run_source_job
 from tests.database import TestSession, read_block, read_relations
-from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
-from extensions.mail import Extension
 from extensions.mail.adapter import IMAPAdapter, MailAdapterError
 from extensions.mail.reconcile import (
   EMAIL_ADDRESS_RESOLVER,
@@ -49,7 +45,6 @@ from extensions.mail.schema import (
   SolvedEmail,
   SolvedMimePart,
 )
-from extensions.mail.source import Source
 
 from .imap_harness import DovecotHarness
 
@@ -57,60 +52,22 @@ from .imap_harness import DovecotHarness
 pytestmark = [pytest.mark.acceptance, pytest.mark.usefixtures("job_execution")]
 
 CORPUS = Path(__file__).parent / "corpus"
-MAIL_SOURCE_TYPE = f"{Source.__module__}.{Source.__qualname__}"
 UTC = datetime.timezone.utc
 
 
 @pytest.fixture
-def dovecot() -> collections.abc.Iterator[DovecotHarness]:
-  distribution = os.getenv("INKCRE_DOVECOT_ACCEPTANCE_ROOT")
-  work_root = os.getenv("INKCRE_ACCEPTANCE_WORK_ROOT")
-  if not distribution or not work_root:
-    pytest.skip("requires INKCRE_DOVECOT_ACCEPTANCE_ROOT and INKCRE_ACCEPTANCE_WORK_ROOT")
-  harness = DovecotHarness(Path(distribution), Path(work_root))
-  harness.start()
-  assert {"UIDPLUS", "CONDSTORE", "QRESYNC"} <= harness.capabilities()
-  try:
-    yield harness
-  finally:
-    harness.stop()
-
-
-def _reset_acceptance_database() -> None:
-  database_url = os.getenv("INKCRE_TEST_DATABASE_URL", "")
-  if "mail_acceptance" not in database_url:
-    raise RuntimeError("Mail acceptance requires an explicitly named disposable database")
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text(
-        "TRUNCATE TABLE "
-        "inkcre.crons, inkcre.jobs, inkcre.relation_embeddings, "
-        "inkcre.block_embeddings, inkcre.relations, inkcre.sources, "
-        "inkcre.storage_blobs, inkcre.blocks CASCADE"
-      )
+def dovecot(tmp_path, exclude_mailbox) -> collections.abc.Iterator[DovecotHarness]:
+  root = os.getenv("INKCRE_DOVECOT_ACCEPTANCE_ROOT")
+  binary = Path(root) / "install/sbin/dovecot" if root else shutil.which("dovecot")
+  if not binary or not Path(binary).is_file():
+    pytest.fail(
+      "Install Dovecot 2.4 on PATH or set INKCRE_DOVECOT_ACCEPTANCE_ROOT "
+      "to the directory containing install/sbin/dovecot"
     )
-    extension = db.get(ExtensionModel, "inkcre/mail")
-    if extension is None:
-      extension = ExtensionModel(
-        name="inkcre/mail",
-        config={},
-      )
-    extension.config = {
-      "default_excluded_mailboxes": {
-        "names": ["Excluded"],
-        "special_uses": [],
-      }
-    }
-    db.add(extension)
-    db.commit()
-
-
-async def _bootstrap_runtime_catalogs() -> None:
-  register_core_resolvers()
-  Extension.load_decoders()
-  await StorageManager.setup_builtin_storages_async()
-  await SourceManager.sync_source_types_async()
-  await JobManager.sync_job_types()
+  work_root = Path(os.getenv("INKCRE_ACCEPTANCE_WORK_ROOT", str(tmp_path)))
+  with DovecotHarness(Path(binary), work_root).running() as harness:
+    assert {"UIDPLUS", "CONDSTORE", "QRESYNC"} <= harness.capabilities()
+    yield harness
 
 
 def _email(message_id: str) -> BlockModel | None:
@@ -185,35 +142,18 @@ def _graph_counts() -> tuple[int, int]:
 
 def _source(source_id: int) -> SourceModel:
   with TestSession() as db:
-    source = db.get(SourceModel, source_id)
-    assert source is not None
-    return source
+    return db.get_one(SourceModel, source_id)
 
 
 def _set_source_config(source_id: int, config: MailSourceConfig) -> None:
-  with TestSession() as db:
-    source = db.get(SourceModel, source_id)
-    assert source is not None
-    source.config = config.model_dump(mode="json")
-    db.add(source)
-    db.commit()
-
-
-def _set_extension_exclusion(name: str) -> None:
-  with TestSession() as db:
-    extension = db.get(ExtensionModel, "inkcre/mail")
-    assert extension is not None
-    extension.config = {"default_excluded_mailboxes": {"names": [name], "special_uses": []}}
-    db.add(extension)
-    db.commit()
+  with TestSession.begin() as db:
+    db.get_one(SourceModel, source_id).config = config.model_dump(mode="json")
 
 
 @pytest.fixture
-async def source(dovecot: DovecotHarness) -> SourceModel:
-  _reset_acceptance_database()
-  await _bootstrap_runtime_catalogs()
+async def source(dovecot: DovecotHarness, mail_source_type: str) -> SourceModel:
   return await SourceManager.create(
-    MAIL_SOURCE_TYPE,
+    mail_source_type,
     nickname="Real Dovecot acceptance",
     config={
       "protocol": "imap",
@@ -271,7 +211,7 @@ async def test_same_uid_in_recreated_mailbox_cannot_supply_bytes_or_receive_flag
 
 
 async def test_mail_collection_backfill_and_materialization(
-  dovecot: DovecotHarness, source: SourceModel
+  dovecot: DovecotHarness, source: SourceModel, exclude_mailbox
 ) -> None:
   dovecot.create_mailbox("Excluded")
   historical_uid = dovecot.append(
@@ -440,7 +380,7 @@ async def test_mail_collection_backfill_and_materialization(
   inherited = MailSourceConfig.model_validate(_source(source.id).config)
   assert inherited.excluded_mailboxes is not None
   assert inherited.excluded_mailboxes.names == ["Excluded"]
-  _set_extension_exclusion("Archive")
+  exclude_mailbox("Archive")
   await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   unchanged = MailSourceConfig.model_validate(_source(source.id).config)
   assert unchanged.excluded_mailboxes is not None

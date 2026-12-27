@@ -2,7 +2,6 @@
 
 import inspect
 import json
-import os
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -46,11 +45,6 @@ from inkcre_core.business.source.webpage import Webpage, WebpageError
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.ai import AssistantMessage
 from inkcre_core.schemas.job import JobStatus
-from tests.extensions.mail.acceptance.test_mail_vertical import (
-  MAIL_SOURCE_TYPE,
-  _bootstrap_runtime_catalogs,
-  _reset_acceptance_database,
-)
 
 FIRST = "https://author.example/first"
 SECOND = "https://author.example/second"
@@ -77,12 +71,7 @@ def test_ordinary_collection_never_expands_or_implicitly_pays_for_summaries():
 
 @pytest.mark.acceptance
 @pytest.mark.usefixtures("job_execution")
-@pytest.mark.skipif(
-  "mail_acceptance" not in os.getenv("INKCRE_TEST_DATABASE_URL", ""),
-  reason="requires a disposable mail_acceptance database",
-)
-async def test_expand_one_issue_and_resume_missing_work(monkeypatch):
-  _reset_acceptance_database()
+async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   fetches = []
   prompts = []
 
@@ -104,11 +93,6 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch):
   monkeypatch.setattr(AIManager, "can_execute", eligible)
   monkeypatch.setattr(AIManager, "chat", chat)
 
-  await _bootstrap_runtime_catalogs()
-  source = await SourceManager.create(
-    MAIL_SOURCE_TYPE,
-    config={"parameters": {"host": "mail.invalid", "username": "me", "password": "test"}},
-  )
   async with source_uow() as uow:
     reconciler = await MailGraphReconciler.for_source(uow, source)
     box = await reconciler.ensure_mailbox(
@@ -266,12 +250,9 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch):
 
 @pytest.mark.acceptance
 @pytest.mark.usefixtures("job_execution")
-@pytest.mark.skipif(
-  "mail_acceptance" not in os.getenv("INKCRE_TEST_DATABASE_URL", ""),
-  reason="requires a disposable mail_acceptance database",
-)
-async def test_archive_automatically_processes_only_the_configured_publication(monkeypatch):
-  _reset_acceptance_database()
+async def test_archive_automatically_processes_only_the_configured_publication(
+  monkeypatch, source
+):
   publication = "studies.example.org"
   box = MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
   markdown = (
@@ -325,12 +306,7 @@ https://github.com/contributor).
       bodies=(BodyFact(part_id="1", media_type="text/plain", content=markdown),),
     )
 
-  await _bootstrap_runtime_catalogs()
   await DeploymentConfigService.delete(CONFIG_KEY)
-  source = await SourceManager.create(
-    MAIL_SOURCE_TYPE,
-    config={"parameters": {"host": "mail.invalid", "username": "me", "password": "test"}},
-  )
 
   async def archive(*messages):
     adapter.read_ordinary_changes.return_value = MailboxChanges(

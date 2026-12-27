@@ -1,12 +1,10 @@
 """Real persistence checks for publication grouping and lossless body upgrades."""
 
 import datetime
-import os
 
 import pytest
 
 from inkcre_core.business.info_base.resolver import ResolverManager
-from inkcre_core.business.source import SourceManager
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.persistence.source.uow import source_uow
 from extensions.mail.newsletter import MAILING_LIST_RESOLVER, NEWSLETTER_HTML_RESOLVER
@@ -19,33 +17,13 @@ from extensions.mail.schema import (
   MailboxFact,
   MessageFact,
 )
-from tests.extensions.mail.acceptance.test_mail_vertical import (
-  MAIL_SOURCE_TYPE,
-  _bootstrap_runtime_catalogs,
-  _reset_acceptance_database,
-)
 from tests.extensions.mail.test_newsletter import HTML
 
 
-pytestmark = [
-  pytest.mark.acceptance,
-  pytest.mark.skipif(
-    "mail_acceptance" not in os.getenv("INKCRE_TEST_DATABASE_URL", ""),
-    reason="requires a disposable mail_acceptance database",
-  ),
-]
+pytestmark = pytest.mark.acceptance
 
 
-async def test_publication_grouping_replay_and_historical_body_upgrade():
-  _reset_acceptance_database()
-
-  await _bootstrap_runtime_catalogs()
-  source = await SourceManager.create(
-    MAIL_SOURCE_TYPE,
-    config={
-      "parameters": {"host": "mail.invalid", "username": "reader", "password": "test"}
-    },
-  )
+async def test_publication_grouping_replay_and_historical_body_upgrade(source):
   publication = CanonicalMailingList(list_id="weekly.example.org", name="Research Weekly")
   message = MessageFact(
     uid=1,
@@ -153,7 +131,7 @@ async def test_publication_grouping_replay_and_historical_body_upgrade():
 
 
 @pytest.mark.usefixtures("job_execution")
-async def test_manage_existing_list_round_trip(monkeypatch):
+async def test_manage_existing_list_round_trip(monkeypatch, source):
   from app.business.extension import EXTENSION_HOST
   from tests.jobs import execute_job
   from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
@@ -161,16 +139,8 @@ async def test_manage_existing_list_round_trip(monkeypatch):
   from extensions.mail.management import ManageMailingList
   from extensions.mail.newsletter import NEWSLETTER_TEXT_RESOLVER
 
-  _reset_acceptance_database()
   monkeypatch.setitem(EXTENSION_HOST.running, "inkcre/mail", object())
 
-  await _bootstrap_runtime_catalogs()
-  source = await SourceManager.create(
-    MAIL_SOURCE_TYPE,
-    config={
-      "parameters": {"host": "mail.invalid", "username": "reader", "password": "test"}
-    },
-  )
   declared = CanonicalMailingList(list_id="news.example.org", name="Publisher Ltd")
   plain = "Article\nUnsubscribe: https://example.org/remove"
 
