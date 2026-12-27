@@ -1,4 +1,3 @@
-import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +9,7 @@ import typing
 from urllib.parse import unquote, urlsplit
 
 from packaging.utils import canonicalize_name, parse_wheel_filename
+from pydantic import AliasPath, BaseModel, Field
 
 from inkcre_extension_runtime_core_py.distribution import (
   AcquiredDistribution,
@@ -89,6 +89,7 @@ def _pip_startup_install(*args: str) -> subprocess.CompletedProcess[bytes]:
       "PIP_DISABLE_PIP_VERSION_CHECK": "1",
       "PIP_NO_INPUT": "1",
       "PYTHONNOUSERSITE": "1",
+      "PYTHONIOENCODING": "utf-8",
     },
     capture_output=True,
     check=False,
@@ -111,16 +112,29 @@ def _safe_pip_failure(result: subprocess.CompletedProcess[bytes]) -> str:
   return f"pip exited with status {result.returncode}"
 
 
+class _Wheel(BaseModel):
+  project: str = Field(validation_alias=AliasPath("metadata", "name"))
+  url: str = Field(validation_alias=AliasPath("download_info", "url"))
+  digest: object = Field(
+    default=None,
+    validation_alias=AliasPath("download_info", "archive_info", "hashes", "sha256"),
+  )
+
+
+class _InstallPlan(BaseModel):
+  version: typing.Literal["1"]
+  install: list[_Wheel]
+
+
 def apply_startup_wheels(
   wheels: tuple[Path, ...], constraints: Path, protected: set[str]
 ) -> None:
   """Resolve once, then install only the validated wheel artifacts."""
-  report = constraints.with_name("startup-install-report.json")
-  report.unlink(missing_ok=True)
   plan = _pip_startup_install(
     "--dry-run",
+    "--quiet",
     "--report",
-    str(report),
+    "-",
     "--constraint",
     str(constraints),
     *(str(wheel) for wheel in wheels),
@@ -129,29 +143,19 @@ def apply_startup_wheels(
     raise StartupWheelPlanError(_safe_pip_failure(plan))
 
   try:
-    payload = json.loads(report.read_text(encoding="utf-8"))
-    entries = payload["install"]
-    if payload["version"] != "1" or not isinstance(entries, list):
-      raise ValueError
     requirements = []
     projects: set[str] = set()
-    for entry in entries:
-      project = canonicalize_name(entry["metadata"]["name"], validate=True)
+    for wheel in _InstallPlan.model_validate_json(plan.stdout).install:
+      project = canonicalize_name(wheel.project, validate=True)
       if project in protected:
         raise StartupWheelPlanError(f"pip planned to replace protected package {project}")
-      download = entry["download_info"]
-      url = download["url"]
-      if (
-        not isinstance(url, str)
-        or "\\" in url
-        or any(character.isspace() or ord(character) < 32 for character in url)
-      ):
+      if re.search(r"[\\\s\x00-\x1f]", wheel.url):
         raise ValueError
-      parsed = urlsplit(url)
+      parsed = urlsplit(wheel.url)
       wheel_project, _, _, _ = parse_wheel_filename(unquote(parsed.path.rsplit("/", 1)[-1]))
       if parsed.scheme not in {"file", "http", "https"} or wheel_project != project:
         raise ValueError
-      digest = download.get("archive_info", {}).get("hashes", {}).get("sha256")
+      digest = wheel.digest
       if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
         raise StartupWheelPlanError(
           f"pip plan is missing a valid wheel SHA-256 for {project}"
@@ -159,7 +163,7 @@ def apply_startup_wheels(
       url = parsed._replace(fragment="").geturl()
       requirements.append(f"{project} @ {url} --hash=sha256:{digest}\n")
       projects.add(project)
-  except (KeyError, TypeError, ValueError, OSError):
+  except ValueError:
     raise StartupWheelPlanError(
       "pip did not produce a usable wheel installation plan"
     ) from None
