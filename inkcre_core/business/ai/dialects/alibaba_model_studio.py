@@ -130,7 +130,6 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       ) or INVALID_SPAN
       record_safely(span.set_attribute, "gen_ai.request.stream", True)
       started = time.monotonic()
-      first_chunk = True
       stream = await client.chat.completions.create(
         model=native_model_id,
         messages=self._message_params(messages),
@@ -140,15 +139,16 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       )
       text_parts: list[str] = []
       calls: dict[int, _StreamCall] = {}
-      active_slots: dict[int, int] = {}
+      active: dict[int, _StreamCall] = {}
+      next_slot = 0
       async for chunk in stream:
-        if first_chunk:
+        if started is not None:
           record_safely(
             span.set_attribute,
             "gen_ai.response.time_to_first_chunk",
             time.monotonic() - started,
           )
-          first_chunk = False
+          started = None
         if chunk.usage is not None:
           observation.usage = chunk.usage
         if not chunk.choices:
@@ -159,12 +159,14 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
         if isinstance(delta.content, str):
           text_parts.append(delta.content)
         for call in delta.tool_calls or ():
-          raw_index = call.index
-          slot = active_slots.get(raw_index, raw_index)
-          if call.id and slot in calls and calls[slot].id and calls[slot].id != call.id:
-            slot = max(calls) + 1
-          active_slots[raw_index] = slot
-          current = calls.setdefault(slot, _StreamCall())
+          current = active.get(call.index)
+          if current is None or (call.id and current.id and current.id != call.id):
+            # Only the provider's index identifies a continuation. Reused indices
+            # append to the result without claiming a new index in the stream.
+            slot = call.index if call.index not in calls else next_slot
+            next_slot = max(next_slot, slot + 1)
+            current = _StreamCall()
+            active[call.index] = calls[slot] = current
           current.id = call.id or current.id
           if call.function is not None:
             current.name += call.function.name or ""

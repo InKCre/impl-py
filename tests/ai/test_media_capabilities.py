@@ -1,7 +1,7 @@
 """Offline canonical routing and wire-level ASR/OCR tests."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
@@ -57,6 +57,7 @@ from inkcre_core.schemas.ai import (
   OCRCapability,
   OCRResult,
   TextContentPart,
+  ToolCall,
   TranscriptionCapability,
   TranscriptionResult,
   TranscriptionSegment,
@@ -463,31 +464,34 @@ async def test_openai_ocr_vision_wire_and_empty_result(prompt, response):
   assert client.is_closed()
 
 
-def _event_stream(chunks: Iterable[object]) -> str:
-  return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+def _data(*chunks: object) -> str:
+  return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
 
 
-def _sse(*contents: str) -> str:
-  chunks: list[dict[str, pydantic.JsonValue]] = [
-    {"choices": [{"index": 0, "delta": {"content": content}}]} for content in contents
-  ]
-  chunks.extend(
-    [
-      {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-      {
-        "choices": [],
-        "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
-      },
-    ]
+def _events(*chunks: object) -> httpx.Response:
+  return httpx.Response(
+    200,
+    text=_data(*chunks) + "data: [DONE]\n\n",
+    headers={"content-type": "text/event-stream"},
   )
-  return _event_stream(chunks)
+
+
+def _text(content: str) -> tuple[dict[str, pydantic.JsonValue], ...]:
+  return (
+    {"choices": [{"index": 0, "delta": {"content": content}}]},
+    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    {
+      "choices": [],
+      "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+    },
+  )
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
 async def test_stream_reports_last_known_usage_once_and_closes(monkeypatch, interrupted):
   async def stream():
     yield b'data: {"choices": [], "usage": {"prompt_tokens": 3}}\n\n'
-    yield _sse("text").removesuffix("data: [DONE]\n\n").encode()
+    yield _data(*_text("text")).encode()
     if interrupted:
       raise asyncio.CancelledError
     yield b"data: [DONE]\n\n"
@@ -511,6 +515,16 @@ async def test_stream_reports_last_known_usage_once_and_closes(monkeypatch, inte
   )
 
 
+def _tool_delta(index: int, call_id: str | None, name: str | None, arguments: str):
+  call = {
+    "index": index,
+    "type": "function",
+    "id": call_id,
+    "function": {"name": name, "arguments": arguments},
+  }
+  return {"choices": [{"index": 0, "delta": {"tool_calls": [call]}}]}
+
+
 @pytest.mark.parametrize("model", ["qwen-plus", "qwen3.5-omni-flash"])
 async def test_alibaba_chat_requests_text_modalities(model):
   tool = FunctionTool(id="record_video_organization", description="Record", input_schema={})
@@ -519,34 +533,41 @@ async def test_alibaba_chat_requests_text_modalities(model):
     body = json.loads(request.content)
     assert body["modalities"] == ["text"]
     assert body["tools"][0]["function"]["name"] == tool.id
-    delta = {
-      "choices": [
-        {
-          "index": 0,
-          "delta": {
-            "tool_calls": [
-              {
-                "index": 0,
-                "id": "live-tool",
-                "function": {"name": tool.id, "arguments": '{"video_block_id": 42}'},
-              }
-            ]
-          },
-          "finish_reason": "tool_calls",
-        }
-      ]
-    }
-    return httpx.Response(
-      200,
-      text=f"data: {json.dumps(delta)}\n\ndata: [DONE]\n\n",
-      headers={"content-type": "text/event-stream"},
+    return _events(
+      _tool_delta(0, "first", tool.id, '{"video_block_id":'),
+      _tool_delta(0, None, None, "42}"),
+      _tool_delta(0, "second", "submit_graph", "{}"),
+      # A reused index must not reserve the next real index, even if its ID arrives late.
+      _tool_delta(1, None, "review", '{"item":'),
+      _tool_delta(1, "third", None, "31}"),
+      {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
     )
 
-  dialect = AlibabaModelStudioDialect(lambda _: _client(handle))
+  client = _client(handle)
+  dialect = AlibabaModelStudioDialect(lambda _: client)
   message = UserMessage(content=(TextContentPart(text="Record video 42."),))
   result = await dialect.chat(CONFIG, model, (message,), (tool,), None)
-  (call,) = result.tool_calls
-  assert call.tool == tool.id and call.arguments == {"video_block_id": 42}
+  assert result.tool_calls == (
+    ToolCall(id="first", tool=tool.id, arguments={"video_block_id": 42}),
+    ToolCall(id="second", tool="submit_graph", arguments={}),
+    ToolCall(id="third", tool="review", arguments={"item": 31}),
+  )
+  assert client.is_closed()
+
+
+async def test_alibaba_unidentified_fragment_cannot_complete_another_tool_call():
+  stream = _events(
+    _tool_delta(0, "first", "resolver", "{}"),
+    _tool_delta(0, "second", "record", '{"item":'),
+    _tool_delta(1, None, None, "31}"),
+  )
+  client = _client(lambda _: stream)
+  message = UserMessage(content=(TextContentPart(text="hi"),))
+  with pytest.raises(AIOutputContractError):
+    await AlibabaModelStudioDialect(lambda _: client).chat(
+      CONFIG, "qwen3.5-omni-flash", (message,), (), None
+    )
+  assert client.is_closed()
 
 
 @pytest.mark.parametrize(
@@ -604,11 +625,7 @@ async def test_alibaba_recognition_streams_with_usage(monkeypatch, model, is_asr
         assert "visible text verbatim" in messages[0]["content"]
         (image,) = messages[1]["content"]
       assert image["image_url"]["url"] == ("data:image/jpeg;base64,cGl4ZWxz")
-    return httpx.Response(
-      200,
-      text=_sse(" [NO_VISIBLE_TEXT] " if is_omni and not is_asr else " one two "),
-      headers={"content-type": "text/event-stream"},
-    )
+    return _events(*_text(" [NO_VISIBLE_TEXT] " if is_omni and not is_asr else " one two "))
 
   record = Mock()
   monkeypatch.setattr(openai_compatible, "record_response_usage", record)
@@ -633,59 +650,7 @@ async def test_alibaba_recognition_streams_with_usage(monkeypatch, model, is_asr
   "raw", ["NO_VISIBLE_TEXT", "[NO_VISIBLE_TEXT]", "`NO_VISIBLE_TEXT`."]
 )
 async def test_alibaba_omni_ocr_strips_bracketless_no_visible_text_sentinel(raw):
-  client = _client(
-    lambda _request: httpx.Response(
-      200, text=_sse(raw), headers={"content-type": "text/event-stream"}
-    )
-  )
+  client = _client(lambda _: _events(*_text(raw)))
   dialect = AlibabaModelStudioDialect(lambda _: client)
   assert await dialect.ocr(CONFIG, "qwen3.5-omni-flash", IMAGE) == OCRResult(text="")
-  assert client.is_closed()
-
-
-async def test_alibaba_stream_chat_separates_distinct_tool_call_ids_reusing_index():
-  from inkcre_core.schemas.ai import TextContentPart, ToolCall, UserMessage
-
-  def chunk(
-    function: dict[str, str], *, call_id: str | None = None, finish: str | None = None
-  ):
-    call: dict[str, object] = {"index": 0, "function": function}
-    if call_id:
-      call.update(id=call_id, type="function")
-    choice = {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": finish}
-    return {
-      "id": "c1",
-      "object": "chat.completion.chunk",
-      "created": 1,
-      "model": "qwen3.5-omni-flash",
-      "choices": [choice],
-    }
-
-  events = [
-    chunk({"name": "resolver", "arguments": '{"a":'}, call_id="call_1"),
-    chunk({"arguments": "1}"}),
-    chunk(
-      {"name": "submit_graph", "arguments": '{"b":2}'},
-      call_id="call_2",
-      finish="tool_calls",
-    ),
-  ]
-  sse = _event_stream(events)
-  client = _client(
-    lambda _request: httpx.Response(
-      200, text=sse, headers={"content-type": "text/event-stream"}
-    )
-  )
-  dialect = AlibabaModelStudioDialect(lambda _: client)
-  result = await dialect.chat(
-    CONFIG,
-    "qwen3.5-omni-flash",
-    (UserMessage(content=(TextContentPart(text="hi"),)),),
-    (),
-    None,
-  )
-  assert result.tool_calls == (
-    ToolCall(id="call_1", tool="resolver", arguments={"a": 1}),
-    ToolCall(id="call_2", tool="submit_graph", arguments={"b": 2}),
-  )
   assert client.is_closed()
