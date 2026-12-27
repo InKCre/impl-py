@@ -168,7 +168,12 @@ def start_telemetry(
   )
   runtime = _Runtime()
   no_metrics = NoOpMeterProvider()
-  for signal in ("metrics", "traces", "logs"):
+  # Set up metrics first so that logs and traces can report through this Core.
+  for signal, exporter_type in (
+    ("metrics", OTLPMetricExporter),
+    ("traces", OTLPSpanExporter),
+    ("logs", OTLPLogExporter),
+  ):
     endpoint = getattr(config, f"otel_exporter_otlp_{signal}_endpoint") or (
       endpoints or {}
     ).get(signal, "")
@@ -195,15 +200,15 @@ def start_telemetry(
       for header in headers.items():
         check_header_validity(header)
 
-      if signal == "traces":
-        exporter = OTLPSpanExporter(
-          endpoint=endpoint,
-          headers=headers,
-          timeout=timeout,
-          compression=Compression.NoCompression,
-          meter_provider=internal_metrics,
-        )
-        cleanup = exporter.shutdown
+      exporter = exporter_type(
+        endpoint=endpoint,
+        headers=headers,
+        timeout=timeout,
+        compression=Compression.NoCompression,
+        meter_provider=internal_metrics,
+      )
+      cleanup = exporter.shutdown
+      if isinstance(exporter, OTLPSpanExporter):
         traces = TracerProvider(
           resource=resource,
           sampler=ALWAYS_ON,
@@ -233,15 +238,7 @@ def start_telemetry(
         cleanup = traces.shutdown
         tracer = traces.get_tracer("inkcre.metadata")
         runtime.traces, runtime.tracer = traces, tracer
-      elif signal == "logs":
-        log_exporter = OTLPLogExporter(
-          endpoint=endpoint,
-          headers=headers,
-          timeout=timeout,
-          compression=Compression.NoCompression,
-          meter_provider=internal_metrics,
-        )
-        cleanup = log_exporter.shutdown
+      elif isinstance(exporter, OTLPLogExporter):
         logs = LoggerProvider(
           resource=resource,
           shutdown_on_exit=False,
@@ -249,7 +246,7 @@ def start_telemetry(
           log_record_limits=LogRecordLimits(max_attributes=64, max_attribute_length=256),
         )
         log_processor = BatchLogRecordProcessor(
-          log_exporter,
+          exporter,
           max_queue_size=256,
           max_export_batch_size=256,
           schedule_delay_millis=5000,
@@ -262,16 +259,8 @@ def start_telemetry(
         logger = logs.get_logger("inkcre.metadata")
         runtime.logs, runtime.logger = logs, logger
       else:
-        metric_exporter = OTLPMetricExporter(
-          endpoint=endpoint,
-          headers=headers,
-          timeout=timeout,
-          compression=Compression.NoCompression,
-          meter_provider=no_metrics,
-        )
-        cleanup = metric_exporter.shutdown
         reader = PeriodicExportingMetricReader(
-          metric_exporter,
+          exporter,
           export_interval_millis=30000,
           export_timeout_millis=timeout * 1000,
         )
