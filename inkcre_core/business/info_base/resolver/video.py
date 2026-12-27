@@ -84,9 +84,7 @@ class VideoFaithfulText(pydantic.BaseModel):
   text: str | None = None
 
 
-class VideoTextChannel(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class VideoTextChannel(pydantic.BaseModel, extra="forbid", frozen=True):
   role: VideoTextRole
   block_id: BlockID
   total_chars: int
@@ -96,9 +94,7 @@ class VideoTextChannel(pydantic.BaseModel):
   provenance: dict[str, JSONValue] | None = None
 
 
-class VideoFaithfulTextIndex(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class VideoFaithfulTextIndex(pydantic.BaseModel, extra="forbid", frozen=True):
   channels: tuple[VideoTextChannel, ...]
 
 

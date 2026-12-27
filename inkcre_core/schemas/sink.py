@@ -72,9 +72,7 @@ class SinkModel(sqlmodel.SQLModel, table=True):
   )
 
 
-class SinkCreateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SinkCreateForm(pydantic.BaseModel, extra="forbid", frozen=True):
   type: SinkTypeID
   nickname: str | None = None
   config: dict[str, typing.Any] = pydantic.Field(default_factory=dict)

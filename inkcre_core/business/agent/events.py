@@ -15,18 +15,14 @@ def _utc_now() -> datetime.datetime:
   return datetime.datetime.now(datetime.timezone.utc)
 
 
-class AgentStartEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentStartEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["agent_start"] = "agent_start"
   thread_id: ThreadID
   turn_index: int
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class AgentEndEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentEndEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["agent_end"] = "agent_end"
   thread_id: ThreadID
   turn_index: int
@@ -35,9 +31,7 @@ class AgentEndEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class TurnStartEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class TurnStartEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["turn_start"] = "turn_start"
   thread_id: ThreadID
   turn_index: int
@@ -45,9 +39,7 @@ class TurnStartEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class TurnEndEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class TurnEndEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["turn_end"] = "turn_end"
   thread_id: ThreadID
   turn_index: int
@@ -56,9 +48,7 @@ class TurnEndEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class MessageStartEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MessageStartEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["message_start"] = "message_start"
   thread_id: ThreadID
   role: str
@@ -66,9 +56,7 @@ class MessageStartEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class MessageEndEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MessageEndEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["message_end"] = "message_end"
   thread_id: ThreadID
   message: Message
@@ -76,18 +64,14 @@ class MessageEndEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class ToolExecutionStartEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ToolExecutionStartEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["tool_execution_start"] = "tool_execution_start"
   thread_id: ThreadID
   tool_call: ToolCall
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class ToolExecutionEndEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ToolExecutionEndEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["tool_execution_end"] = "tool_execution_end"
   thread_id: ThreadID
   tool_call: ToolCall
@@ -97,9 +81,7 @@ class ToolExecutionEndEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class CompactionStartEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CompactionStartEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["compaction_start"] = "compaction_start"
   thread_id: ThreadID
   reason: typing.Literal["auto", "manual"]
@@ -107,9 +89,7 @@ class CompactionStartEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class CompactionEndEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CompactionEndEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["compaction_end"] = "compaction_end"
   thread_id: ThreadID
   reason: typing.Literal["auto", "manual"]
@@ -120,9 +100,7 @@ class CompactionEndEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class SteeringAppliedEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SteeringAppliedEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["steering_applied"] = "steering_applied"
   thread_id: ThreadID
   message_count: int
@@ -130,9 +108,7 @@ class SteeringAppliedEvent(pydantic.BaseModel):
   timestamp: datetime.datetime = pydantic.Field(default_factory=_utc_now)
 
 
-class FollowUpAppliedEvent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class FollowUpAppliedEvent(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["followup_applied"] = "followup_applied"
   thread_id: ThreadID
   message_count: int

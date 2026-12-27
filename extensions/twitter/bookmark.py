@@ -14,17 +14,13 @@ class SourceConfig(sqlmodel.SQLModel):
   ...
 
 
-class CollectConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class CollectConfig(pydantic.BaseModel, extra="forbid"):
   full: bool = False
   result_limit: int = pydantic.Field(default=40, ge=5, le=100)
 
 
-class BackfillConfig(pydantic.BaseModel):
+class BackfillConfig(pydantic.BaseModel, extra="forbid"):
   """Bound one explicit traversal of the current bookmark ordering."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   skip: int = pydantic.Field(default=0, ge=0, le=10000)
   limit: int = pydantic.Field(default=200, ge=1, le=1000)

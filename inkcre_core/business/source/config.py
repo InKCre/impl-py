@@ -12,9 +12,7 @@ SOURCE_CONFIG_SCHEMA_ID = "core.source.config.v1"
 POSTGRESQL_BINARY_STORAGE_ID = -4
 
 
-class SourceDeploymentConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class SourceDeploymentConfig(pydantic.BaseModel, extra="forbid"):
   default_storage: StorageID = POSTGRESQL_BINARY_STORAGE_ID
 
 

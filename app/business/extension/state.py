@@ -18,10 +18,8 @@ from .errors import (
 )
 
 
-class InstalledExtension(pydantic.BaseModel):
+class InstalledExtension(pydantic.BaseModel, frozen=True):
   """Shared Extension identity, configuration, and producer-owned state."""
-
-  model_config = pydantic.ConfigDict(frozen=True)
 
   name: str
   nickname: str | None = None
@@ -29,10 +27,8 @@ class InstalledExtension(pydantic.BaseModel):
   state: dict[str, typing.Any] = pydantic.Field(default_factory=dict, exclude=True)
 
 
-class ExtensionParticipation(pydantic.BaseModel):
+class ExtensionParticipation(pydantic.BaseModel, frozen=True):
   """One Peer’s exact native selection and independent enabled intent."""
-
-  model_config = pydantic.ConfigDict(frozen=True)
 
   name: str
   peer_id: uuid.UUID

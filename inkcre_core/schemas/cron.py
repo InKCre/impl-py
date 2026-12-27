@@ -95,9 +95,7 @@ class CronModel(sqlmodel.SQLModel, table=True):
   )
 
 
-class CronForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class CronForm(pydantic.BaseModel, extra="forbid"):
   schedule: str = pydantic.Field(min_length=1)
   enabled: bool = True
   job_type: JobTypeID
@@ -105,10 +103,8 @@ class CronForm(pydantic.BaseModel):
   job_timeout_seconds: pydantic.PositiveInt | None = None
 
 
-class CronUpdateForm(pydantic.BaseModel):
+class CronUpdateForm(pydantic.BaseModel, extra="forbid"):
   """Optional submitted fields; null only clears the timeout override."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   schedule: Omittable[str] = pydantic.Field(default=MISSING, min_length=1)
   enabled: Omittable[bool] = MISSING

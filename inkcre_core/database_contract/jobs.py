@@ -9,10 +9,8 @@ import pydantic
 type SourceCommand = Literal["collect", "backfill"]
 
 
-class SourceCollectParameters(pydantic.BaseModel):
+class SourceCollectParameters(pydantic.BaseModel, extra="forbid"):
   """Parameters of the exact ordinary Source Job type."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   command: ClassVar[SourceCommand] = "collect"
   source: int
@@ -25,9 +23,7 @@ class SourceBackfillParameters(SourceCollectParameters):
   command = "backfill"
 
 
-class LexicalMaintenanceOptions(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceOptions(pydantic.BaseModel, extra="forbid", frozen=True):
   max_records: int = pydantic.Field(default=100, ge=1)
   scan_page_size: int = pydantic.Field(default=100, ge=1)
   diagnostic_limit: int = pydantic.Field(default=20, ge=0)
@@ -44,18 +40,14 @@ class LexicalMaintenanceOptions(pydantic.BaseModel):
     return data
 
 
-class LexicalMaintenanceJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   options: LexicalMaintenanceOptions = pydantic.Field(
     default_factory=LexicalMaintenanceOptions
   )
 
 
-class EmbeddingMaintenanceOptions(pydantic.BaseModel):
+class EmbeddingMaintenanceOptions(pydantic.BaseModel, extra="forbid", frozen=True):
   """Peer-local bounds for one resumable maintenance invocation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   max_embeddings: int = pydantic.Field(default=100, ge=1)
   batch_size: int = pydantic.Field(default=20, ge=1)
@@ -63,18 +55,14 @@ class EmbeddingMaintenanceOptions(pydantic.BaseModel):
   diagnostic_limit: int = pydantic.Field(default=20, ge=0)
 
 
-class EmbeddingMaintenanceJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   profile: int | None = None
   options: EmbeddingMaintenanceOptions = pydantic.Field(
     default_factory=EmbeddingMaintenanceOptions
   )
 
 
-class MediaInterpretationJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MediaInterpretationJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   after_block: int | None = pydantic.Field(
     default=None,
     ge=0,
@@ -92,33 +80,25 @@ class MediaInterpretationJobParameters(pydantic.BaseModel):
   )
 
 
-class RuminationRequest(pydantic.BaseModel):
+class RuminationRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   """Explicit request to reconsider one focal Block."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: int
 
 
-class MediaInterpretationRequest(pydantic.BaseModel):
+class MediaInterpretationRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   """Interpret one media Block, optionally revising an existing interpretation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: int
   recompute: bool = False
 
 
-class AutomaticOrganizationJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AutomaticOrganizationJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   max_seeds: int = pydantic.Field(default=10, ge=3, le=100)
 
 
-class ReferenceExpansionParameters(pydantic.BaseModel):
+class ReferenceExpansionParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   """Discover direct references or collect a selection of them."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: pydantic.PositiveInt
   action: Literal["discover", "collect"] = "discover"
@@ -137,16 +117,12 @@ class ReferenceExpansionParameters(pydantic.BaseModel):
     return self
 
 
-class SummarizeBlock(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SummarizeBlock(pydantic.BaseModel, extra="forbid", frozen=True):
   block: pydantic.PositiveInt
   model: pydantic.PositiveInt
 
 
-class SummarizeReferences(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SummarizeReferences(pydantic.BaseModel, extra="forbid", frozen=True):
   references_of: pydantic.PositiveInt
   model: pydantic.PositiveInt
   urls: list[str] | None = pydantic.Field(default=None, min_length=1)
@@ -156,9 +132,7 @@ class MaterialSummaryParameters(pydantic.RootModel[SummarizeBlock | SummarizeRef
   """Summarize a Block or the distinct originals already linked from a Block."""
 
 
-class AgentQueryJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentQueryJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   sink: int
   query: str = pydantic.Field(min_length=1)
 

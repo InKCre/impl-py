@@ -25,9 +25,7 @@ class IPFSStorageConfig(RemoteStorageConfig):
   bearer_token: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
 
 
-class _ObjectPointer(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
+class _ObjectPointer(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
   root_cid: str = pydantic.Field(pattern=r"^bafybei[a-h][a-z2-7]{50}[aeimquy4]$")
   object_id: str
 

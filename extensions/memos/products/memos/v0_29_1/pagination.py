@@ -10,8 +10,7 @@ from .wire import MemosState
 CREATOR_FILTER: Final = 'creator == "users/inkcre"'
 
 
-class _Token(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+class _Token(pydantic.BaseModel, extra="forbid", frozen=True):
   version: Literal[1] = 1
 
   def encode(self) -> str:

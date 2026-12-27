@@ -8,9 +8,7 @@ PostgresInteger = typing.Annotated[
 ]
 
 
-class ResolverEquality(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ResolverEquality(pydantic.BaseModel, extra="forbid", frozen=True):
   eq: pydantic.StrictStr
 
   @pydantic.field_validator("eq")
@@ -21,16 +19,12 @@ class ResolverEquality(pydantic.BaseModel):
     return value
 
 
-class StorageEquality(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class StorageEquality(pydantic.BaseModel, extra="forbid", frozen=True):
   eq: PostgresInteger
 
 
-class BlockQueryFilters(pydantic.BaseModel):
+class BlockQueryFilters(pydantic.BaseModel, extra="forbid", frozen=True):
   """Block-only exact AND predicates; omission differs from a null equality."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   resolver: ResolverEquality | SkipJsonSchema[None] = None
   storage: StorageEquality | SkipJsonSchema[None] = None

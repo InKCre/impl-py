@@ -26,10 +26,8 @@ def normalize_registry_origin(value: str) -> str:
   return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
-class ExtensionRegistryDeploymentConfig(pydantic.BaseModel):
+class ExtensionRegistryDeploymentConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment default overridden only by an executing Host Peer."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   extension_registry_url: str | None = None
 

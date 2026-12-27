@@ -14,10 +14,8 @@ class PostgreSQLBinaryStorageConfig(sqlmodel.SQLModel):
   pass
 
 
-class PostgreSQLBlobPointer(pydantic.BaseModel):
+class PostgreSQLBlobPointer(pydantic.BaseModel, extra="ignore"):
   """Minimum pointer fields accepted from storage-backed block content."""
-
-  model_config = pydantic.ConfigDict(extra="ignore")
 
   blob_id: uuid.UUID
 

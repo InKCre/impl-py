@@ -41,9 +41,7 @@ class TelegramMessage(pydantic.BaseModel):
   __resolver__: typing.ClassVar[typing.Any] = None
 
 
-class TelegramSourceConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class TelegramSourceConfig(pydantic.BaseModel, extra="forbid"):
   bot_token: str = pydantic.Field(
     min_length=1, title="Bot token", json_schema_extra={"format": "password"}
   )
@@ -66,9 +64,7 @@ class TelegramSourceConfig(pydantic.BaseModel):
     return self
 
 
-class TelegramSourceState(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="allow")
-
+class TelegramSourceState(pydantic.BaseModel, extra="allow"):
   bot_id: int | None = pydantic.Field(default=None, gt=0)
   last_update_id: int | None = pydantic.Field(default=None, ge=0)
   polling_updated_at: int | None = None
@@ -93,10 +89,8 @@ AttachmentKind = typing.Literal[
 ]
 
 
-class TelegramAttachment(pydantic.BaseModel):
+class TelegramAttachment(pydantic.BaseModel, extra="forbid"):
   """Retrieval and later-materialization facts for one Telegram file."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   kind: AttachmentKind
   file_id: str = pydantic.Field(min_length=1)
@@ -119,7 +113,5 @@ class SolvedTelegramAttachment(pydantic.BaseModel):
   content: BlockModel | None = None
 
 
-class TelegramAttachmentMaterializeRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class TelegramAttachmentMaterializeRequest(pydantic.BaseModel, extra="forbid"):
   block: int

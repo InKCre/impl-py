@@ -101,9 +101,7 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
   )
 
 
-class LexicalRetrievalRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalRetrievalRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   query: str
   limit: int = pydantic.Field(default=20, ge=1, le=20)
   filters: BlockQueryFilters | None = None
@@ -116,9 +114,7 @@ class LexicalRetrievalRequest(pydantic.BaseModel):
     return value
 
 
-class _LexicalMatch[T](pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class _LexicalMatch[T](pydantic.BaseModel, extra="forbid", frozen=True):
   block: T
   label: str
   excerpt: str
@@ -137,9 +133,7 @@ class LexicalRetrievalMatch(_LexicalMatch[BlockRow]):
   pass
 
 
-class LexicalBlockRef(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalBlockRef(pydantic.BaseModel, extra="forbid", frozen=True):
   id: int
   resolver: str
 
@@ -148,9 +142,7 @@ class LexicalMatchSummary(_LexicalMatch[LexicalBlockRef]):
   """A matching block can be opened by ID without sending its body with the target."""
 
 
-class LexicalRetrievalResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalRetrievalResult(pydantic.BaseModel, extra="forbid", frozen=True):
   matches: tuple[LexicalRetrievalMatch, ...]
 
 
@@ -172,17 +164,13 @@ class LexicalTargets(pydantic.BaseModel):
 DEFERRED_HTTP_REASONS = ("http_403", "http_404", "http_410")
 
 
-class LexicalMaintenanceDiagnostic(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
   outcome: typing.Literal["unavailable", "failed"]
   reason: str
 
 
-class LexicalMaintenanceReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceReport(pydantic.BaseModel, extra="forbid", frozen=True):
   indexed: int = 0
   unavailable: int = 0
   failed: int = 0

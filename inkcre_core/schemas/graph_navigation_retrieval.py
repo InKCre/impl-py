@@ -18,43 +18,33 @@ MAX_MAX_EXPLORED_BLOCKS = 10000
 DEFAULT_MAX_EXPLORED_RELATIONS = 10000
 
 
-class GraphModel(pydantic.BaseModel):
+class GraphModel(pydantic.BaseModel, extra="forbid", frozen=True):
   """Endpoint-closed persisted graph read model."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   blocks: tuple[BlockRow, ...]
   relations: tuple[RelationRow, ...]
 
 
-class BlockNeighborhood(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class BlockNeighborhood(pydantic.BaseModel, extra="forbid", frozen=True):
   focal_block: BlockID
   graph: GraphModel
   next_cursor: RelationID | None = None
 
 
-class RelationNeighborhood(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RelationNeighborhood(pydantic.BaseModel, extra="forbid", frozen=True):
   focal_relation: RelationID
   graph: GraphModel
 
 
-class ConnectedSeedComponent(pydantic.BaseModel):
+class ConnectedSeedComponent(pydantic.BaseModel, extra="forbid", frozen=True):
   """One observed undirected component containing one or more input seeds."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   seed_block_ids: tuple[BlockID, ...]
   member_block_ids: tuple[BlockID, ...]
 
 
-class ConnectedComponentsResult(pydantic.BaseModel):
+class ConnectedComponentsResult(pydantic.BaseModel, extra="forbid", frozen=True):
   """Bounded seed partition plus an endpoint-closed spanning proof."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   components: tuple[ConnectedSeedComponent, ...]
   proof_graph: GraphModel
@@ -62,24 +52,18 @@ class ConnectedComponentsResult(pydantic.BaseModel):
   truncated: bool
 
 
-class PathFound(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class PathFound(pydantic.BaseModel, extra="forbid", frozen=True):
   status: typing.Literal["found"] = "found"
   graph: GraphModel
   block_path: tuple[BlockID, ...]
   relation_path: tuple[RelationID, ...]
 
 
-class PathNotFound(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class PathNotFound(pydantic.BaseModel, extra="forbid", frozen=True):
   status: typing.Literal["not_found"] = "not_found"
 
 
-class PathLimitReached(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class PathLimitReached(pydantic.BaseModel, extra="forbid", frozen=True):
   status: typing.Literal["limit_reached"] = "limit_reached"
 
 

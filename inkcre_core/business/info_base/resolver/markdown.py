@@ -8,10 +8,8 @@ from .label import format_label
 from .main import Draftable, Resolver, TextProjectionContext
 
 
-class MarkdownDraftInput(pydantic.BaseModel):
+class MarkdownDraftInput(pydantic.BaseModel, extra="forbid", frozen=True):
   """Resolver-native input for drafting one Markdown Block."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   text: str
 

@@ -10,10 +10,8 @@ class MemoVisibility(enum.StrEnum):
   PUBLIC = "public"
 
 
-class CanonicalMemo(pydantic.BaseModel):
+class CanonicalMemo(pydantic.BaseModel, extra="forbid", frozen=True):
   """Exact v1 root content; graph-owned links are intentionally absent."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   body: str
   created_at: datetime.datetime | None
@@ -40,10 +38,8 @@ class CanonicalMemo(pydantic.BaseModel):
     return cls.model_validate_json(content)
 
 
-class CanonicalAttachment(pydantic.BaseModel):
+class CanonicalAttachment(pydantic.BaseModel, extra="forbid", frozen=True):
   """Memos-authored attachment metadata; actual content remains graph-owned."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   filename: str
   media_type: str
@@ -66,19 +62,15 @@ class CanonicalAttachment(pydantic.BaseModel):
     return cls.model_validate_json(content)
 
 
-class SolvedAttachment(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(frozen=True)
-
+class SolvedAttachment(pydantic.BaseModel, frozen=True):
   block_id: int
   content_block_id: int
   canonical: CanonicalAttachment
   owner_memo_id: int | None = None
 
 
-class SolvedMemo(pydantic.BaseModel):
+class SolvedMemo(pydantic.BaseModel, frozen=True):
   """Resolver projection of one memo root and its graph-owned links."""
-
-  model_config = pydantic.ConfigDict(frozen=True)
 
   block_id: int
   canonical: CanonicalMemo
@@ -91,10 +83,8 @@ class SolvedMemo(pydantic.BaseModel):
     return tuple(attachment.block_id for attachment in self.attachments)
 
 
-class CanonicalMemoPatch(pydantic.BaseModel):
+class CanonicalMemoPatch(pydantic.BaseModel, extra="forbid", frozen=True):
   """Selected CanonicalMemo root changes; field presence is authoritative."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   body: str | None = None
   updated_at: datetime.datetime | None = None
@@ -121,9 +111,7 @@ class CanonicalMemoPatch(pydantic.BaseModel):
     return canonical.model_copy(update=changes)
 
 
-class MemoCursor(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(frozen=True)
-
+class MemoCursor(pydantic.BaseModel, frozen=True):
   created_at: datetime.datetime | None
   block_id: int = pydantic.Field(gt=0)
 
@@ -133,16 +121,12 @@ class MemoCursor(pydantic.BaseModel):
     return CanonicalMemo.require_utc(value)
 
 
-class MemoPage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(frozen=True)
-
+class MemoPage(pydantic.BaseModel, frozen=True):
   memos: tuple[SolvedMemo, ...]
   next_cursor: MemoCursor | None
 
 
-class CommentPage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(frozen=True)
-
+class CommentPage(pydantic.BaseModel, frozen=True):
   comments: tuple[SolvedMemo, ...]
   next_block_id: int | None
   total_size: int = pydantic.Field(ge=0)

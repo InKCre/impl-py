@@ -19,16 +19,12 @@ RETRIEVE_TOOL = "retrieve"
 GET_ENTITIES_TOOL = "get_entities"
 
 
-class EntityReference(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EntityReference(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["block", "relation"]
   id: int
 
 
-class GetEntitiesInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class GetEntitiesInput(pydantic.BaseModel, extra="forbid", frozen=True):
   entities: tuple[EntityReference, ...] = pydantic.Field(default=(), max_length=20)
   random_count: int = pydantic.Field(default=1, ge=1, le=20)
 

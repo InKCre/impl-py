@@ -36,9 +36,7 @@ _IMAGE_FORMATS = {"jpg", "jpeg", "png", "webp", "gif"}
 _IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 
 
-class MaterializeMediaRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class MaterializeMediaRequest(pydantic.BaseModel, extra="forbid"):
   media_block_id: int = pydantic.Field(strict=True, gt=0, lt=2**31)
   target_storage_id: int = pydantic.Field(strict=True, ge=-(2**31), lt=2**31)
 

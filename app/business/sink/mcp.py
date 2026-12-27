@@ -105,15 +105,11 @@ from .system_resources import (
 logger = DiagnosticLogger(__name__)
 
 
-class ExtensionAccess(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionAccess(pydantic.BaseModel, extra="forbid", frozen=True):
   write: pydantic.StrictBool = False
 
 
-class MCPSinkConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MCPSinkConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   pat: str = pydantic.Field(min_length=1)
   extensions: dict[
     typing.Annotated[str, pydantic.StringConstraints(pattern=EXTENSION_NAME_PATTERN)],
@@ -121,9 +117,7 @@ class MCPSinkConfig(pydantic.BaseModel):
   ] = pydantic.Field(default_factory=dict)
 
 
-class ExtensionQuery(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
+class ExtensionQuery(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
   script: str = pydantic.Field(
     min_length=1,
     max_length=32768,

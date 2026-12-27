@@ -34,10 +34,9 @@ class GitHubSourceBindingError(RuntimeError):
   """A Source token resolved to another GitHub Account."""
 
 
-class GitHubReconcileReport(pydantic.BaseModel):
+class GitHubReconcileReport(pydantic.BaseModel, extra="forbid"):
   """Bounded observable effect summary for one complete snapshot."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
   account: str
   stars: int
   lists: int

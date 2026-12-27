@@ -18,26 +18,20 @@ from .main import ResolverManager, ResolverMethodContract
 RESOLVER_TOOL = "resolver"
 
 
-class ResolverMethodCall(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ResolverMethodCall(pydantic.BaseModel, extra="forbid", frozen=True):
   block_id: BlockID
   method: str
   arguments: dict[str, JSONValue] = pydantic.Field(default_factory=dict)
 
 
-class ResolverDescribeInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ResolverDescribeInput(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["describe"]
   resolver_types: tuple[ResolverType, ...] = ()
   block_ids: tuple[BlockID, ...] = ()
   calls: tuple[ResolverMethodCall, ...] = pydantic.Field(default=(), max_length=0)
 
 
-class ResolverInvokeInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ResolverInvokeInput(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["invoke"]
   resolver_types: tuple[ResolverType, ...] = pydantic.Field(default=(), max_length=0)
   block_ids: tuple[BlockID, ...] = pydantic.Field(default=(), max_length=0)

@@ -88,10 +88,8 @@ def parse_tool_call(call_id: str, name: str, arguments: str) -> ToolCall:
   return ToolCall(id=call_id, tool=name, arguments=parsed)
 
 
-class OpenAICompatibleConfig(pydantic.BaseModel):
+class OpenAICompatibleConfig(pydantic.BaseModel, extra="forbid"):
   """Connection values for one OpenAI-compatible provider instance."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   api_key: pydantic.SecretStr = pydantic.Field(min_length=1)
   base_url: str | None = pydantic.Field(default=None, min_length=1)
@@ -100,17 +98,13 @@ class OpenAICompatibleConfig(pydantic.BaseModel):
 OpenAIClientFactory: typing.TypeAlias = Callable[[OpenAICompatibleConfig], AsyncOpenAI]
 
 
-class _TranscriptionSegment(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(from_attributes=True)
-
+class _TranscriptionSegment(pydantic.BaseModel, from_attributes=True):
   start: pydantic.FiniteFloat = pydantic.Field(ge=0)
   end: pydantic.FiniteFloat = pydantic.Field(ge=0)
   text: str
 
 
-class _TranscriptionResponse(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(from_attributes=True)
-
+class _TranscriptionResponse(pydantic.BaseModel, from_attributes=True):
   text: str
   language: str | None = None
   segments: list[_TranscriptionSegment] | None = None

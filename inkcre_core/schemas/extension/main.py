@@ -23,17 +23,13 @@ ExtensionSourceRepository = typing.Annotated[
 ]
 
 
-class InstallExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class InstallExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["install"]
   extension: ExtensionName
   version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
 
 
-class SelectExtensionInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SelectExtensionInput(pydantic.BaseModel, extra="forbid", frozen=True):
   distribution: NativeDistribution
   version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
   source_repository: ExtensionSourceRepository | None = None
@@ -44,45 +40,33 @@ class SelectExtensionCommand(SelectExtensionInput):
   extension: ExtensionName
 
 
-class ExtensionStatusCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionStatusCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["status"]
   extension: ExtensionName | None = None
 
 
-class UnselectExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class UnselectExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["unselect"]
   extension: ExtensionName
 
 
-class EnableExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EnableExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["enable"]
   extension: ExtensionName
 
 
-class DisableExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class DisableExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["disable"]
   extension: ExtensionName
 
 
-class PatchExtensionConfigCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class PatchExtensionConfigCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["patch_config"]
   extension: ExtensionName
   patch: dict[str, typing.Any]
 
 
-class ExtensionPeerStatusRow(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionPeerStatusRow(pydantic.BaseModel, extra="forbid", frozen=True):
   name: ExtensionName
   peer_id: uuid.UUID
   distribution: NativeDistribution | None
@@ -100,9 +84,7 @@ class ExtensionPeerStatusRow(pydantic.BaseModel):
   error: str | None
 
 
-class ExtensionPeerStatus(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionPeerStatus(pydantic.BaseModel, extra="forbid", frozen=True):
   peer_id: uuid.UUID
   supported_distributions: tuple[NativeDistribution, ...]
   extensions: tuple[ExtensionPeerStatusRow, ...]

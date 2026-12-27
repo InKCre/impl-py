@@ -7,40 +7,32 @@ import pydantic
 JSONValue: typing.TypeAlias = pydantic.JsonValue
 
 
-class FunctionTool(pydantic.BaseModel):
+class FunctionTool(pydantic.BaseModel, extra="forbid", frozen=True):
   """One caller-owned function Tool exposed to an AI model."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   id: str = pydantic.Field(min_length=1)
   description: str
   input_schema: dict[str, JSONValue]
 
 
-class ToolCall(pydantic.BaseModel):
+class ToolCall(pydantic.BaseModel, extra="forbid", frozen=True):
   """One model-authored request to invoke a caller-owned Tool."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   id: str = pydantic.Field(min_length=1)
   tool: str = pydantic.Field(min_length=1)
   arguments: dict[str, JSONValue]
 
 
-class ToolResult(pydantic.BaseModel):
+class ToolResult(pydantic.BaseModel, extra="forbid", frozen=True):
   """One caller-side result correlated to a ToolCall."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   tool_call_id: str = pydantic.Field(min_length=1)
   content: JSONValue
   is_error: bool = False
 
 
-class NamedToolChoice(pydantic.BaseModel):
+class NamedToolChoice(pydantic.BaseModel, extra="forbid", frozen=True):
   """Require one exact caller-owned Tool."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: typing.Literal["function"] = "function"
   tool: str = pydantic.Field(min_length=1)
@@ -49,17 +41,13 @@ class NamedToolChoice(pydantic.BaseModel):
 ToolChoice: typing.TypeAlias = typing.Literal["none", "auto", "required"] | NamedToolChoice
 
 
-class SystemMessage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SystemMessage(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["system"] = "system"
   content: str
 
 
-class TextContentPart(pydantic.BaseModel):
+class TextContentPart(pydantic.BaseModel, extra="forbid", frozen=True):
   """One authored text item in an ordered multimodal User message."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: typing.Literal["text"] = "text"
   text: str = pydantic.Field(min_length=1)
@@ -151,18 +139,14 @@ class UserMessage(pydantic.BaseModel):
   content: tuple[UserContentPart, ...] = pydantic.Field(min_length=1)
 
 
-class AssistantContinuation(pydantic.BaseModel):
+class AssistantContinuation(pydantic.BaseModel, extra="forbid", frozen=True):
   """Opaque provider items retained in history for stateless continuation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   dialect: str
   items: tuple[dict[str, JSONValue], ...] = pydantic.Field(min_length=1, repr=False)
 
 
-class AssistantMessage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AssistantMessage(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["assistant"] = "assistant"
   content: str | None = None
   tool_calls: tuple[ToolCall, ...] = ()
@@ -177,9 +161,7 @@ class AssistantMessage(pydantic.BaseModel):
     return self
 
 
-class ToolResultMessage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ToolResultMessage(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["tool_result"] = "tool_result"
   results: tuple[ToolResult, ...] = pydantic.Field(min_length=1)
 

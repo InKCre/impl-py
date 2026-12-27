@@ -19,18 +19,14 @@ def _default_entity_types() -> frozenset[SemanticEntityType]:
   return frozenset(("block", "relation"))
 
 
-class SemanticRetrievalConfig(pydantic.BaseModel):
+class SemanticRetrievalConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment-owned selection of the default vector space."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   default_profile: EmbeddingProfileID | None = None
 
 
-class VectorRetrievalOptions(pydantic.BaseModel):
+class VectorRetrievalOptions(pydantic.BaseModel, extra="forbid", frozen=True):
   """Query-scoped controls over one already compatible vector space."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   limit: int = pydantic.Field(default=20, ge=1, le=100)
   min_score: float | None = pydantic.Field(default=None, ge=-1, le=1)
@@ -48,9 +44,7 @@ class VectorRetrievalOptions(pydantic.BaseModel):
     return value
 
 
-class SemanticRetrievalRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SemanticRetrievalRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   query: str
   profile: EmbeddingProfileID | None = None
   options: VectorRetrievalOptions = pydantic.Field(default_factory=VectorRetrievalOptions)
@@ -63,17 +57,13 @@ class SemanticRetrievalRequest(pydantic.BaseModel):
     return value
 
 
-class BlockSemanticRetrievalMatch(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class BlockSemanticRetrievalMatch(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["block"] = "block"
   entity: BlockRow
   score: float = pydantic.Field(ge=-1, le=1)
 
 
-class RelationSemanticRetrievalMatch(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RelationSemanticRetrievalMatch(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["relation"] = "relation"
   entity: RelationRow
   score: float = pydantic.Field(ge=-1, le=1)
@@ -85,26 +75,20 @@ SemanticRetrievalMatch: typing.TypeAlias = typing.Annotated[
 ]
 
 
-class SemanticRetrievalResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SemanticRetrievalResult(pydantic.BaseModel, extra="forbid", frozen=True):
   profile: EmbeddingProfileID
   metric: typing.Literal["cosine"] = "cosine"
   matches: tuple[SemanticRetrievalMatch, ...]
 
 
-class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   entity_type: SemanticEntityType
   entity: int
   outcome: typing.Literal["unavailable", "failed"]
   reason: str
 
 
-class EmbeddingMaintenanceReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceReport(pydantic.BaseModel, extra="forbid", frozen=True):
   profile: EmbeddingProfileID
   embedded: int = 0
   unavailable: int = 0

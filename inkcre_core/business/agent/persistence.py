@@ -34,10 +34,8 @@ def validate_thread_message_history(value: typing.Iterable[Message]) -> tuple[Me
   return validate_tool_pairs(tuple(value), allow_pending=True)
 
 
-class ThreadState(pydantic.BaseModel):
+class ThreadState(pydantic.BaseModel, extra="forbid", frozen=True):
   """Serializable Thread snapshot owned by a persistence backend."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   model: AIModelID
   tools: tuple[FunctionTool, ...]

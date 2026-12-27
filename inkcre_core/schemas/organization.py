@@ -12,36 +12,28 @@ from inkcre_core.schemas.info_base.block import BlockID as BlockID
 from inkcre_core.schemas.info_base.main import GraphForm, NegativeBlockID
 
 
-class RuminationConfig(pydantic.BaseModel):
+class RuminationConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment selection of one reusable Agent definition."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   agent: int
 
 
-class MediaInterpretationConfig(pydantic.BaseModel):
+class MediaInterpretationConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment selection of independent modality-oriented Agents."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   image_agent: int
   audio_agent: int
   video_agent: int
 
 
-class MediaInterpretationDiagnostic(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MediaInterpretationDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
   modality: typing.Literal["image", "audio", "video"]
   outcome: typing.Literal["unavailable", "failed", "no_output"]
   reason: str
 
 
-class MediaInterpretationReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MediaInterpretationReport(pydantic.BaseModel, extra="forbid", frozen=True):
   selected: int = 0
   interpreted: int = 0
   unavailable: int = 0
@@ -53,18 +45,14 @@ class MediaInterpretationReport(pydantic.BaseModel):
   )
 
 
-class GetDraftGraphSchemaInput(pydantic.BaseModel):
+class GetDraftGraphSchemaInput(pydantic.BaseModel, extra="forbid", frozen=True):
   """Generic schema-discovery input narrowed when an Agent run binds Tools."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   resolver_types: tuple[str, ...]
 
 
-class DraftGraphInput(pydantic.BaseModel):
+class DraftGraphInput(pydantic.BaseModel, extra="forbid"):
   """Generic draft request; Resolver input is validated by its bound run model."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   _resolver_input: pydantic.BaseModel = pydantic.PrivateAttr()
   resolver_type: str
@@ -76,9 +64,7 @@ class DraftGraphInput(pydantic.BaseModel):
   )
 
 
-class SubmitGraphInput(pydantic.BaseModel):
+class SubmitGraphInput(pydantic.BaseModel, extra="forbid", frozen=True):
   """The sole rumination Tool input that can mutate the info-base graph."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   graph: GraphForm

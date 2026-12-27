@@ -11,10 +11,8 @@ from .live_search import SearchSessions
 from .schema import MailboxExclusionPolicy, MimePartMaterializeRequest
 
 
-class MailExtensionConfig(pydantic.BaseModel):
+class MailExtensionConfig(pydantic.BaseModel, extra="forbid"):
   """Deployment defaults inherited once by newly used Mail Sources."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   default_excluded_mailboxes: MailboxExclusionPolicy = pydantic.Field(
     default_factory=MailboxExclusionPolicy

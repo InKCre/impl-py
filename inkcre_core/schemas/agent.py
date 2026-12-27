@@ -66,10 +66,8 @@ AgentTools = typing.Annotated[
 ]
 
 
-class AgentForm(pydantic.BaseModel):
+class AgentForm(pydantic.BaseModel, extra="forbid"):
   """Editable Agent definition, without execution or database-managed fields."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   name: str
   system_prompt: str
@@ -79,10 +77,8 @@ class AgentForm(pydantic.BaseModel):
   max_model_calls_per_turn: pydantic.PositiveInt
 
 
-class AgentUpdateForm(pydantic.BaseModel):
+class AgentUpdateForm(pydantic.BaseModel, extra="forbid"):
   """PATCH omission preserves a field; only tool_choice accepts explicit null."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   name: Omittable[str] = MISSING
   system_prompt: Omittable[str] = MISSING

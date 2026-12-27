@@ -25,9 +25,7 @@ AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
 AUDIO_RESOLVER_CONFIG_SCHEMA = "core.resolver.audio.config.v1"
 
 
-class AudioResolverConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AudioResolverConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   transcript_model: int
 
 

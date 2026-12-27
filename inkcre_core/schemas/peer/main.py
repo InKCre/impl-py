@@ -16,19 +16,15 @@ CapabilityID: typing.TypeAlias = str
 PeerProtocolID: typing.TypeAlias = str
 
 
-class PeerInboundInterface(pydantic.BaseModel):
+class PeerInboundInterface(pydantic.BaseModel, extra="forbid", frozen=True):
   """One protocol-discriminated construction descriptor for a caller outbound."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   protocol: PeerProtocolID = pydantic.Field(min_length=1)
   parameters: dict[str, JSONValue]
 
 
-class PeerCapabilityAdvertisement(pydantic.BaseModel):
+class PeerCapabilityAdvertisement(pydantic.BaseModel, extra="forbid", frozen=True):
   """One exact capability and its provider-owned inbound interface."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   id: CapabilityID = pydantic.Field(min_length=1)
   inbound: PeerInboundInterface
@@ -48,10 +44,8 @@ def normalize_capability_snapshot(
   return tuple(sorted(capabilities, key=lambda capability: capability.id))
 
 
-class CorePeerConfig(pydantic.BaseModel):
+class CorePeerConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """impl-py-owned values stored in this Peer row's config object."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   http_public_base_url: str | None = pydantic.Field(default=None, title="Public HTTP URL")
   extension_registry_url: str | None = pydantic.Field(

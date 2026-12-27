@@ -8,9 +8,7 @@ import pydantic
 from .resolver import EnclosureResolver, load_enclosure, materialize_loaded
 
 
-class MaterializeEnclosuresRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class MaterializeEnclosuresRequest(pydantic.BaseModel, extra="forbid"):
   enclosure_block_ids: tuple[int, ...] = pydantic.Field(min_length=1)
   target_storage_id: int = -4
 

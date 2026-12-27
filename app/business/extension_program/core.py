@@ -4,7 +4,7 @@ import asyncio
 from collections import defaultdict
 from typing import Annotated, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from inkcre_core.business.info_base.files import (
   FILE_RESOLVER,
@@ -25,8 +25,7 @@ ZIP_MANIFEST = "core.zip.manifest:"
 ZIP_POSITION = "core.zip.position:"
 
 
-class UnzipInput(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class UnzipInput(BaseModel, extra="forbid"):
   file: Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 
 

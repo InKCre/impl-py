@@ -339,9 +339,7 @@ async def record_organization_candidate(
   return await _exact_result(behavior.record_candidate(input.block_id))
 
 
-class LinkedMaterialsInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
+class LinkedMaterialsInput(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
   block_id: pydantic.PositiveInt
   url: str | None = pydantic.Field(default=None, min_length=1)
 

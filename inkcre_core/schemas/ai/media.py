@@ -5,10 +5,8 @@ from typing import Self
 import pydantic
 
 
-class TranscriptionSegment(pydantic.BaseModel):
+class TranscriptionSegment(pydantic.BaseModel, extra="forbid", frozen=True):
   """One spoken passage timed relative to the supplied audio."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   start_ms: int = pydantic.Field(ge=0)
   end_ms: int = pydantic.Field(ge=0)
@@ -21,15 +19,11 @@ class TranscriptionSegment(pydantic.BaseModel):
     return self
 
 
-class TranscriptionResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class TranscriptionResult(pydantic.BaseModel, extra="forbid", frozen=True):
   text: str
   segments: tuple[TranscriptionSegment, ...] = ()
   language: str | None = None
 
 
-class OCRResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class OCRResult(pydantic.BaseModel, extra="forbid", frozen=True):
   text: str

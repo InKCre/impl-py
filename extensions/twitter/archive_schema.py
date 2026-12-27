@@ -75,9 +75,7 @@ class SubmitResponse(TwitterFieldsV1):
   media: list[SubmitResult]
 
 
-class SessionResponse(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", strict=True)
-
+class SessionResponse(pydantic.BaseModel, extra="forbid", strict=True):
   authenticated: bool
   registered: bool
   username: str | None

@@ -30,9 +30,7 @@ class InvalidCronScheduleError(ValueError):
   """A submitted schedule is not a five-field UNIX Cron expression."""
 
 
-class CronDeploymentConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class CronDeploymentConfig(pydantic.BaseModel, extra="forbid"):
   timezone: str = "UTC"
 
   @pydantic.field_validator("timezone")

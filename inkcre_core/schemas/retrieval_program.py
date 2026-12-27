@@ -2,16 +2,14 @@ from functools import cache
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue
 
 from inkcre_core.schemas.retrieval import RetrievalItem
 
 RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v2"
 
 
-class RetrievalProgramRequest(BaseModel):
-  model_config = ConfigDict(extra="forbid")
-
+class RetrievalProgramRequest(BaseModel, extra="forbid"):
   script: str = Field(min_length=1, max_length=32768)
   session: UUID | None = Field(
     default=None,

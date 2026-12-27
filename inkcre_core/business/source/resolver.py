@@ -24,9 +24,7 @@ SOURCE_RESOLVER_ID = "core.source.v1"
 SOURCE_SEARCH_METHOD = "search"
 
 
-class SourceContent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class SourceContent(pydantic.BaseModel, extra="forbid"):
   id: int
   type: str
   nickname: str | None = None

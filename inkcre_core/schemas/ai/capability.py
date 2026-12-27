@@ -21,10 +21,8 @@ def _canonical_string_set(value: object) -> tuple[str, ...]:
   return tuple(sorted(items))
 
 
-class AICapability(pydantic.BaseModel):
+class AICapability(pydantic.BaseModel, extra="forbid", frozen=True):
   """Fields shared by every typed capability declaration."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: AICapabilityType
   input_modalities: tuple[AIModality, ...]

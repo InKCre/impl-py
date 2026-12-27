@@ -5,7 +5,6 @@ import uuid
 
 from pydantic import (
   BaseModel,
-  ConfigDict,
   Field,
   JsonValue,
   field_validator,
@@ -19,8 +18,7 @@ EVENT_KEY = "inkcre.event.name"
 ID_KEY = "inkcre.record.id"
 
 
-class ObservationRecord(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class ObservationRecord(BaseModel, extra="forbid"):
   id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=1, max_length=128)
   timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
   kind: RecordKind = "log"
@@ -58,8 +56,7 @@ class ObservationRecord(BaseModel):
     return value
 
 
-class ObservationQuery(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class ObservationQuery(BaseModel, extra="forbid"):
   since: datetime
   until: datetime
   limit: int = Field(default=100, ge=1, le=500)
@@ -106,8 +103,7 @@ class ObservationStatus(BaseModel):
   error: str | None
 
 
-class ObservationRequest(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class ObservationRequest(BaseModel, extra="forbid"):
   action: Literal["status", "query", "ingest"]
   expected_backend: BackendName | None = None
   query: ObservationQuery | None = None

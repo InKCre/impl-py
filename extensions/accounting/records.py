@@ -2,12 +2,10 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 
-class Record(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class Record(BaseModel, extra="allow"):
   id: int
 
 
@@ -28,9 +26,7 @@ class AccountRecord(NamedRecord):
   parent_id: int | None
 
 
-class BalanceValues(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BalanceValues(BaseModel, extra="allow"):
   opening: str
   debit: str
   credit: str
@@ -81,25 +77,19 @@ class ReportDefinition(NamedRecord):
   version: int
 
 
-class ReportLine(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class ReportLine(BaseModel, extra="allow"):
   key: str
   label: str
   value: str
 
 
-class ReportCheck(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class ReportCheck(BaseModel, extra="allow"):
   key: str
   ok: bool
   difference: str
 
 
-class Report(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class Report(BaseModel, extra="allow"):
   definition: ReportDefinition
   period: str
   rows: list[ReportLine]
@@ -107,9 +97,7 @@ class Report(BaseModel):
   can_issue: bool
 
 
-class PeriodStatus(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class PeriodStatus(BaseModel, extra="allow"):
   key: str
   closed: bool
   accepts_postings: bool
@@ -192,9 +180,7 @@ class BillPreviewSummary(BaseModel):
   token: str
 
 
-class BillReviewItem(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillReviewItem(BaseModel, extra="allow"):
   id: int
   source: str
   at: str
@@ -208,18 +194,14 @@ class BillReviewItem(BaseModel):
   status_file: int | None
 
 
-class BillProposalLine(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillProposalLine(BaseModel, extra="allow"):
   account_id: int
   side: Literal["debit", "credit"]
   value: str
   memo: str
 
 
-class BillProposal(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillProposal(BaseModel, extra="allow"):
   date: str
   memo: str
   reference: str
@@ -232,9 +214,7 @@ class BillDuplicate(BaseModel):
   vouchers: list[int]
 
 
-class BillReviewRow(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillReviewRow(BaseModel, extra="allow"):
   date: str
   status: Literal["pending", "ready", "draft", "posted", "ignored", "link"]
   reason: str

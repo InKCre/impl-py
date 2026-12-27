@@ -15,10 +15,8 @@ SOURCE_SEARCH_TIMEOUT = 15
 SOURCE_SEARCH_INLINE_BYTES = 12 * 1024
 
 
-class SourceSearchInput(pydantic.BaseModel):
+class SourceSearchInput(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
   """Common result bound plus the Source's own typed search arguments."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
 
   limit: Annotated[int, pydantic.Field(strict=True, ge=1, le=MAX_SOURCE_SEARCH_RESULTS)] = (
     10

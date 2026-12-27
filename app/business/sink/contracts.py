@@ -11,24 +11,18 @@ from inkcre_core.schemas.retrieval import FeatureName, require_supplied_value
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
 
 
-class ResolverMethodCall(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ResolverMethodCall(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
   method: str
   arguments: dict[str, object] = pydantic.Field(default_factory=dict)
 
 
-class LexicalSourceScope(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalSourceScope(pydantic.BaseModel, extra="forbid", frozen=True):
   block: pydantic.StrictInt
   options: dict[str, object] = pydantic.Field(default_factory=dict)
 
 
-class QueryArguments(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class QueryArguments(pydantic.BaseModel, extra="forbid", frozen=True):
   query: QueryText | SkipJsonSchema[None] = None
   features: (
     typing.Annotated[tuple[FeatureName, ...], pydantic.Field(min_length=1, max_length=2)]

@@ -15,17 +15,13 @@ if typing.TYPE_CHECKING:
   from .thread import Thread
 
 
-class BeforeToolCallDecision(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class BeforeToolCallDecision(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["allow", "modify", "block"] = "allow"
   arguments: dict[str, JSONValue] | None = None
   error: JSONValue | None = None
 
 
-class CompactionOverride(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CompactionOverride(pydantic.BaseModel, extra="forbid", frozen=True):
   cancel: bool = False
   summary: str | None = None
   details: dict[str, JSONValue] | None = None

@@ -56,9 +56,7 @@ _SOURCE_JOB_TYPES = {SOURCE_COLLECT_JOB_TYPE, SOURCE_BACKFILL_JOB_TYPE}
 _TELEGRAM_SOURCE = "extensions.telegram.source.Source"
 
 
-class JobFilters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class JobFilters(pydantic.BaseModel, extra="forbid"):
   type: typing.Annotated[str, pydantic.Field(min_length=1, max_length=256)] | None = None
   status: JobStatus | None = None
   source: BigIntID | None = None

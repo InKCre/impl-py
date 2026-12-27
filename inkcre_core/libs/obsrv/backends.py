@@ -5,7 +5,7 @@ import re
 from typing import Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 import sqlalchemy as sa
 from sqlmodel import col
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -132,19 +132,16 @@ class PostgreSQLBackend:
     pass
 
 
-class _LokiStream(BaseModel):
-  model_config = ConfigDict(extra="ignore")
+class _LokiStream(BaseModel, extra="ignore"):
   values: list[tuple[str, str]]
 
 
-class _LokiData(BaseModel):
-  model_config = ConfigDict(extra="ignore")
+class _LokiData(BaseModel, extra="ignore"):
   resultType: str
   result: list[_LokiStream]
 
 
-class _LokiResponse(BaseModel):
-  model_config = ConfigDict(extra="ignore")
+class _LokiResponse(BaseModel, extra="ignore"):
   status: str
   data: _LokiData
 

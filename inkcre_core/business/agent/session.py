@@ -16,18 +16,14 @@ from inkcre_core.schemas.ai import (
 )
 
 
-class MessageEntry(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MessageEntry(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["message"] = "message"
   id: str = pydantic.Field(min_length=1)
   parent_id: str | None = None
   message: Message
 
 
-class CompactionEntry(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CompactionEntry(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["compaction"] = "compaction"
   id: str = pydantic.Field(min_length=1)
   parent_id: str | None = None
@@ -38,9 +34,7 @@ class CompactionEntry(pydantic.BaseModel):
   details: dict[str, JSONValue] = pydantic.Field(default_factory=dict)
 
 
-class BranchSummaryEntry(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class BranchSummaryEntry(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["branch_summary"] = "branch_summary"
   id: str = pydantic.Field(min_length=1)
   parent_id: str | None = None
@@ -49,9 +43,7 @@ class BranchSummaryEntry(pydantic.BaseModel):
   details: dict[str, JSONValue] = pydantic.Field(default_factory=dict)
 
 
-class CustomEntry(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CustomEntry(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["custom"] = "custom"
   id: str = pydantic.Field(min_length=1)
   parent_id: str | None = None

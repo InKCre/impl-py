@@ -26,9 +26,7 @@ FIND_PATH_TOOL = "find_path"
 GET_CONNECTED_COMPONENTS_TOOL = "get_connected_components"
 
 
-class BlockNeighborhoodInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class BlockNeighborhoodInput(pydantic.BaseModel, extra="forbid", frozen=True):
   entity_type: typing.Literal["block"]
   entity_id: BlockID
   direction: GraphDirection = "both"
@@ -39,9 +37,7 @@ class BlockNeighborhoodInput(pydantic.BaseModel):
   cursor: RelationID | None = None
 
 
-class RelationNeighborhoodInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RelationNeighborhoodInput(pydantic.BaseModel, extra="forbid", frozen=True):
   entity_type: typing.Literal["relation"]
   entity_id: RelationID
 
@@ -65,9 +61,7 @@ class EntityNeighborhoodInput(
     return schema
 
 
-class FindPathInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class FindPathInput(pydantic.BaseModel, extra="forbid", frozen=True):
   from_block_id: BlockID
   to_block_id: BlockID
   direction: GraphDirection = "both"
@@ -78,9 +72,7 @@ class FindPathInput(pydantic.BaseModel):
   )
 
 
-class ConnectedComponentsInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ConnectedComponentsInput(pydantic.BaseModel, extra="forbid", frozen=True):
   seed_block_ids: tuple[BlockID, ...]
   contents: tuple[str, ...] = pydantic.Field(min_length=1)
   max_explored_blocks: int = pydantic.Field(default=DEFAULT_MAX_EXPLORED_BLOCKS, ge=1)

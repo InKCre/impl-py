@@ -18,10 +18,8 @@ ResolverTV = typing.TypeVar("ResolverTV", bound="ResolverType")
 """Resolver type variable"""
 
 
-class FileMetadata(pydantic.BaseModel):
+class FileMetadata(pydantic.BaseModel, extra="forbid", frozen=True, strict=True):
   """Optional file attributes for a block's own content."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, strict=True)
 
   filename: str | None = None
   media_type: str | None = None
@@ -49,9 +47,7 @@ class FileMetadata(pydantic.BaseModel):
     ).model_dump_json()
 
 
-class _FileContent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", strict=True)
-
+class _FileContent(pydantic.BaseModel, extra="forbid", strict=True):
   pointer: str
   file_metadata: dict[str, typing.Any]
 

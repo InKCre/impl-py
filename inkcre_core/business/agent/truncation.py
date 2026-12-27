@@ -15,9 +15,7 @@ from .contracts import BoundAgentTool, ToolExecutionError
 READ_TOOL_OUTPUT_TOOL = "read_tool_output"
 
 
-class ToolOutputTruncationConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ToolOutputTruncationConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   enabled: bool = True
   max_chars: int = pydantic.Field(default=8_000, ge=100, le=200_000)
   max_lines: int = pydantic.Field(default=200, ge=1, le=20_000)
@@ -25,17 +23,13 @@ class ToolOutputTruncationConfig(pydantic.BaseModel):
   expose_reader: typing.Literal["on_truncation", "always", "never"] = "on_truncation"
 
 
-class ReadToolOutputInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ReadToolOutputInput(pydantic.BaseModel, extra="forbid", frozen=True):
   output_id: str = pydantic.Field(min_length=1)
   offset: int = pydantic.Field(default=0, ge=0)
   limit: int = pydantic.Field(default=8_000, ge=1, le=16_000)
 
 
-class StoredToolOutput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class StoredToolOutput(pydantic.BaseModel, extra="forbid", frozen=True):
   output_id: str
   tool: str
   tool_call_id: str

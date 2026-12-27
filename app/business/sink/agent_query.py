@@ -32,29 +32,21 @@ AGENT_QUERY_JOB_TYPE = contracts.AGENT_QUERY.id
 SUBMIT_QUERY_RESULT_TOOL = "submit_query_result"
 
 
-class AgentQueryConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentQueryConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   agent: int
 
 
-class AgentQueryReference(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentQueryReference(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["block", "relation"]
   id: int
 
 
-class AgentQueryResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentQueryResult(pydantic.BaseModel, extra="forbid", frozen=True):
   answer: str = pydantic.Field(min_length=1)
   references: tuple[AgentQueryReference, ...] = ()
 
 
-class AgentQueryRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentQueryRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   query: str = pydantic.Field(min_length=1)
   timeout_seconds: int | None = pydantic.Field(default=None, gt=0)
 

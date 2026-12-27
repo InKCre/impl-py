@@ -31,9 +31,7 @@ from .session import (
 from .truncation import truncated_output_id
 
 
-class CompactionConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CompactionConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   enabled: bool = True
   reserve_tokens: int = pydantic.Field(default=16_384, ge=256)
   keep_recent_tokens: int = pydantic.Field(default=20_000, ge=256)

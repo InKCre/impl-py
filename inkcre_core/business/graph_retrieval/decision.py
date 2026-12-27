@@ -2,7 +2,7 @@ import json
 import logging
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.deployment_config import DeploymentConfig
@@ -55,8 +55,7 @@ class DecisionInput(BaseModel):
   candidates: list[DecisionCandidate]
 
 
-class _Weight(BaseModel):
-  model_config = ConfigDict(extra="forbid", strict=True)
+class _Weight(BaseModel, extra="forbid", strict=True):
   relation: EntityRef
   weight: float = Field(json_schema_extra={"enum": [0, 0.5, 1]})
 
@@ -68,8 +67,7 @@ class _Weight(BaseModel):
     return value
 
 
-class DecisionOutput(BaseModel):
-  model_config = ConfigDict(extra="forbid", strict=True)
+class DecisionOutput(BaseModel, extra="forbid", strict=True):
   weights: list[_Weight] = Field(max_length=16)
   stop: StrictBool
 

@@ -25,19 +25,15 @@ from inkcre_core.schemas.info_base.storage import StorageID
 SourceID: typing.TypeAlias = int
 
 
-class SourceCreateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class SourceCreateForm(pydantic.BaseModel, extra="forbid"):
   type: str
   nickname: str | None = None
   config: dict = pydantic.Field(default_factory=dict)
   storage: StorageID | None = None
 
 
-class SourceUpdateForm(pydantic.BaseModel):
+class SourceUpdateForm(pydantic.BaseModel, extra="forbid"):
   """Only submitted fields are written; config is replaced, not deep-merged."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   nickname: str | None = None
   config: dict = pydantic.Field(default_factory=dict)

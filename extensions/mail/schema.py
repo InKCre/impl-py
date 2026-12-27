@@ -9,10 +9,8 @@ import pydantic
 MailProtocol = typing.Literal["imap"]
 
 
-class IMAPParameters(pydantic.BaseModel):
+class IMAPParameters(pydantic.BaseModel, extra="forbid"):
   """Typed access parameters for one IMAP context."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   host: str = pydantic.Field(min_length=1)
   port: int = pydantic.Field(default=993, ge=1, le=65535)
@@ -21,10 +19,8 @@ class IMAPParameters(pydantic.BaseModel):
   password: str = pydantic.Field(min_length=1, json_schema_extra={"format": "password"})
 
 
-class MailboxExclusionPolicy(pydantic.BaseModel):
+class MailboxExclusionPolicy(pydantic.BaseModel, extra="forbid"):
   """Exact-name and special-use exclusions; no glob/provider DSL."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   names: list[str] = pydantic.Field(default_factory=list)
   special_uses: list[str] = pydantic.Field(
@@ -32,10 +28,8 @@ class MailboxExclusionPolicy(pydantic.BaseModel):
   )
 
 
-class MailSourceConfig(pydantic.BaseModel):
+class MailSourceConfig(pydantic.BaseModel, extra="forbid"):
   """Persistent setup policy for one Mail access context."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   protocol: MailProtocol = "imap"
   parameters: IMAPParameters
@@ -45,16 +39,12 @@ class MailSourceConfig(pydantic.BaseModel):
   synchronize_deletions: bool = False
 
 
-class MailCollectConfig(pydantic.BaseModel):
+class MailCollectConfig(pydantic.BaseModel, extra="forbid"):
   """Ordinary Mail collection currently needs no per-command policy."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
 
-
-class MailBackfillConfig(pydantic.BaseModel):
+class MailBackfillConfig(pydantic.BaseModel, extra="forbid"):
   """Exact historical collection interval, interpreted as ``[since, before)``."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   since: datetime.date
   before: datetime.date | None = None
@@ -67,10 +57,8 @@ class MailBackfillConfig(pydantic.BaseModel):
     return self
 
 
-class MailAccessBinding(pydantic.BaseModel):
+class MailAccessBinding(pydantic.BaseModel, extra="forbid", frozen=True):
   """Non-secret continuity evidence for one configured access context."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   protocol: MailProtocol
   host: str
@@ -79,29 +67,23 @@ class MailAccessBinding(pydantic.BaseModel):
   username: str
 
 
-class IMAPCheckpoint(pydantic.BaseModel):
+class IMAPCheckpoint(pydantic.BaseModel, extra="forbid"):
   """Adapter-interpreted progress for one stable local Mailbox anchor."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   uid_validity: int = pydantic.Field(gt=0)
   last_uid: int = pydantic.Field(default=0, ge=0)
   highest_modseq: int | None = pydantic.Field(default=None, ge=1)
 
 
-class MailSourceState(pydantic.BaseModel):
+class MailSourceState(pydantic.BaseModel, extra="forbid"):
   """Source-owned binding and per-Mailbox protocol checkpoints."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   binding: MailAccessBinding | None = None
   checkpoints: dict[str, IMAPCheckpoint] = pydantic.Field(default_factory=dict)
 
 
-class CanonicalEmail(pydantic.BaseModel):
+class CanonicalEmail(pydantic.BaseModel, extra="forbid"):
   """Intrinsic scalar and identity facts of one best-effort canonical Email."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   message_id: str | None = None
   email_id: str | None = None
@@ -109,20 +91,16 @@ class CanonicalEmail(pydantic.BaseModel):
   authored_at: datetime.datetime | None = None
 
 
-class CanonicalMailbox(pydantic.BaseModel):
+class CanonicalMailbox(pydantic.BaseModel, extra="forbid"):
   """Source-scoped Mailbox projection retained for use and rename continuity."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   name: str
   special_uses: tuple[str, ...] = ()
   mailbox_id: str | None = None
 
 
-class CanonicalMailingList(pydantic.BaseModel):
+class CanonicalMailingList(pydantic.BaseModel, extra="forbid"):
   """Publisher-declared list identity; not proof of sender authenticity."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   list_id: str
   name: str | None = None
@@ -130,27 +108,21 @@ class CanonicalMailingList(pydantic.BaseModel):
   as_newsletter: bool = True
 
 
-class CanonicalEmailAddress(pydantic.BaseModel):
+class CanonicalEmailAddress(pydantic.BaseModel, extra="forbid"):
   """Shared canonical addr-spec without occurrence-local display name."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   address: str
 
 
-class CanonicalMailFlag(pydantic.BaseModel):
+class CanonicalMailFlag(pydantic.BaseModel, extra="forbid"):
   """A durable IMAP flag or keyword, also used by legacy Flag Blocks."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   name: str
   description: str | None = None
 
 
-class CanonicalMimePart(pydantic.BaseModel):
+class CanonicalMimePart(pydantic.BaseModel, extra="forbid"):
   """Semantic metadata known before a MIME part's bytes are materialized."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   media_type: str
   charset: str | None = None
@@ -166,10 +138,8 @@ ParticipantRole = typing.Literal["from", "sender", "reply_to", "to", "cc", "bcc"
 PARTICIPANT_ROLES: tuple[ParticipantRole, ...] = typing.get_args(ParticipantRole)
 
 
-class ParticipantFact(pydantic.BaseModel):
+class ParticipantFact(pydantic.BaseModel, extra="forbid", frozen=True):
   """One decoded address occurrence from a message header."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   role: ParticipantRole
   order: int = pydantic.Field(ge=0)
@@ -177,10 +147,8 @@ class ParticipantFact(pydantic.BaseModel):
   display_name: str | None = None
 
 
-class BodyFact(pydantic.BaseModel):
+class BodyFact(pydantic.BaseModel, extra="forbid", frozen=True):
   """One decoded text body representation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   part_id: str
   media_type: typing.Literal["text/plain", "text/html"]
@@ -188,29 +156,23 @@ class BodyFact(pydantic.BaseModel):
   alternative_groups: tuple[str, ...] = ()
 
 
-class MimePartFact(pydantic.BaseModel):
+class MimePartFact(pydantic.BaseModel, extra="forbid", frozen=True):
   """One non-body MIME component and its Email-relative role/path."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   part_id: str
   role: typing.Literal["attachment", "inline"]
   metadata: CanonicalMimePart
 
 
-class MailboxFact(pydantic.BaseModel):
+class MailboxFact(pydantic.BaseModel, extra="forbid", frozen=True):
   """Adapter observation needed to reconcile one source-scoped Mailbox."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   mailbox: CanonicalMailbox
   uid_validity: int = pydantic.Field(gt=0)
 
 
-class MessageFact(pydantic.BaseModel):
+class MessageFact(pydantic.BaseModel, extra="forbid", frozen=True):
   """Protocol-neutral accepted input for one exact remote occurrence."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   uid: int = pydantic.Field(gt=0)
   uid_validity: int = pydantic.Field(gt=0)
@@ -226,10 +188,8 @@ class MessageFact(pydantic.BaseModel):
   modseq: int | None = pydantic.Field(default=None, ge=1)
 
 
-class FlagChangeFact(pydantic.BaseModel):
+class FlagChangeFact(pydantic.BaseModel, extra="forbid", frozen=True):
   """Flag snapshot for an already known exact occurrence."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   uid: int = pydantic.Field(gt=0)
   uid_validity: int = pydantic.Field(gt=0)
@@ -237,10 +197,8 @@ class FlagChangeFact(pydantic.BaseModel):
   modseq: int | None = pydantic.Field(default=None, ge=1)
 
 
-class MailboxChanges(pydantic.BaseModel):
+class MailboxChanges(pydantic.BaseModel, extra="forbid", frozen=True):
   """One adapter batch plus its proposed checkpoint."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   messages: tuple[MessageFact, ...] = ()
   flag_changes: tuple[FlagChangeFact, ...] = ()
@@ -248,34 +206,26 @@ class MailboxChanges(pydantic.BaseModel):
   next_checkpoint: IMAPCheckpoint
 
 
-class ContainsRelation(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class ContainsRelation(pydantic.BaseModel, extra="forbid"):
   type: typing.Literal["contains"] = "contains"
   uid_validity: int = pydantic.Field(gt=0)
   uid: int = pydantic.Field(gt=0)
   flags: tuple[CanonicalMailFlag, ...] = ()
 
 
-class ComponentRelation(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class ComponentRelation(pydantic.BaseModel, extra="forbid"):
   role: typing.Literal["body", "attachment", "inline"]
   part_id: str
   alternative_groups: tuple[str, ...] | None = None
 
 
-class ParticipantRelation(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class ParticipantRelation(pydantic.BaseModel, extra="forbid"):
   role: ParticipantRole
   order: int = pydantic.Field(ge=0)
   display_name: str | None = None
 
 
-class EmbeddedReferenceRelation(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class EmbeddedReferenceRelation(pydantic.BaseModel, extra="forbid"):
   type: typing.Literal["embeds"] = "embeds"
   reference: str
 
@@ -321,9 +271,7 @@ class SolvedEmail(pydantic.BaseModel):
   references: tuple[SolvedBlock, ...] = ()
 
 
-class MimePartMaterializeRequest(pydantic.BaseModel):
+class MimePartMaterializeRequest(pydantic.BaseModel, extra="forbid"):
   """Exact Peer command input; provenance and routing remain graph-derived."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   block: int

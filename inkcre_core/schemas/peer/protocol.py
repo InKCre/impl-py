@@ -39,30 +39,24 @@ _Multimap = typing.Annotated[
 ]
 
 
-class PeerProtocolRequest(pydantic.BaseModel):
+class PeerProtocolRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   """One protocol payload; query, headers, and JSON body may coexist."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   query: _Multimap = pydantic.Field(default_factory=dict)
   headers: _Multimap = pydantic.Field(default_factory=dict)
   body: JSONValue = None
 
 
-class PeerProtocolResponse(pydantic.BaseModel):
+class PeerProtocolResponse(pydantic.BaseModel, extra="forbid", frozen=True):
   """One executed HTTP response projected back into the normalized protocol."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   status: int = pydantic.Field(ge=100, le=599)
   headers: _Multimap = pydantic.Field(default_factory=dict)
   body: JSONValue = None
 
 
-class PeerHTTPInboundParameters(pydantic.BaseModel):
+class PeerHTTPInboundParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   """Static parameters published by one HTTP business inbound."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   method: str
   url: str

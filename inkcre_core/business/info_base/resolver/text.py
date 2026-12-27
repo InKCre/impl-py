@@ -7,10 +7,8 @@ from .label import format_label
 from .main import Draftable, Resolver, TextProjectionContext
 
 
-class TextDraftInput(pydantic.BaseModel):
+class TextDraftInput(pydantic.BaseModel, extra="forbid", frozen=True):
   """Resolver-native input for drafting one plain-text Block."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   text: str
 

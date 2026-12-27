@@ -163,9 +163,7 @@ class JobModel(sqlmodel.SQLModel, table=True):
   )
 
 
-class JobCreateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class JobCreateForm(pydantic.BaseModel, extra="forbid"):
   type: JobTypeID
   parameters: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
   timeout_seconds: int | None = pydantic.Field(default=None, gt=0)

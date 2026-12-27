@@ -13,34 +13,29 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
 from inkcre_core.schemas.patch import MISSING, Omittable
 
 
-class EntityReference(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class EntityReference(pydantic.BaseModel, extra="forbid"):
   type: typing.Literal["block", "relation"]
   id: int
 
 
-class EntitiesGetForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class EntitiesGetForm(pydantic.BaseModel, extra="forbid"):
   entities: list[EntityReference]
   content: typing.Literal["none", "raw", "hydrated"] = "raw"
 
 
-class BlockUpdateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class BlockUpdateForm(pydantic.BaseModel, extra="forbid"):
   content: Omittable[str] = MISSING
   resolver: Omittable[str] = MISSING
   storage: Omittable[int | None] = MISSING
 
 
-class RelationUpdateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class RelationUpdateForm(pydantic.BaseModel, extra="forbid"):
   from_block_id: Omittable[int] = MISSING
   to_block_id: Omittable[int] = MISSING
   content: Omittable[str] = MISSING
 
 
-class GraphPathForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class GraphPathForm(pydantic.BaseModel, extra="forbid"):
   from_block_id: int
   to_block_id: int
   direction: GraphDirection = "both"
@@ -51,8 +46,7 @@ class GraphPathForm(pydantic.BaseModel):
   )
 
 
-class GraphComponentsForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class GraphComponentsForm(pydantic.BaseModel, extra="forbid"):
   seed_block_ids: tuple[int, ...]
   contents: tuple[str, ...] = pydantic.Field(min_length=1)
   max_explored_blocks: int = pydantic.Field(DEFAULT_MAX_EXPLORED_BLOCKS, ge=1)

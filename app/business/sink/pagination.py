@@ -8,9 +8,7 @@ import pydantic
 from inkcre_core.schemas.info_base.query import PostgresInteger
 
 
-class _Cursor(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class _Cursor(pydantic.BaseModel, extra="forbid"):
   version: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=1)]
   scope: dict[str, pydantic.JsonValue]
   order: typing.Literal["id_asc"]

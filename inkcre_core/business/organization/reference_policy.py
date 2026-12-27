@@ -25,9 +25,7 @@ Hostname = Annotated[
 ]
 
 
-class CollectionRule(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CollectionRule(pydantic.BaseModel, extra="forbid", frozen=True):
   max_references: int = pydantic.Field(default=10, ge=1, le=30)
   roles: frozenset[str] = frozenset({"recommendation"})
   kinds: frozenset[str] = frozenset({"web", "repository", "post"})
@@ -43,10 +41,8 @@ class CollectionRule(pydantic.BaseModel):
     )
 
 
-class ReferencePolicy(pydantic.BaseModel):
+class ReferencePolicy(pydantic.BaseModel, extra="forbid", frozen=True):
   """Rules keyed by the archived collection's Block ID."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   collections: dict[pydantic.PositiveInt, CollectionRule]
 

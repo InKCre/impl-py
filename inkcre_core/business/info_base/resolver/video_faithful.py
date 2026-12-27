@@ -60,9 +60,7 @@ ROLE_SOURCES: dict[VideoTextRole, VideoChannelSource] = {
 }
 
 
-class VideoChannelCoverage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, strict=True)
-
+class VideoChannelCoverage(pydantic.BaseModel, extra="forbid", frozen=True, strict=True):
   completed_units: int = pydantic.Field(gt=0)
   failed_units: int = pydantic.Field(gt=0)
   total_units: int

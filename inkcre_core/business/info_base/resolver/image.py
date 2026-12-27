@@ -27,9 +27,7 @@ IMAGE_RESOLVER_CONFIG_KEY = "core.resolver.image"
 IMAGE_RESOLVER_CONFIG_SCHEMA = "core.resolver.image.config.v1"
 
 
-class ImageResolverConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ImageResolverConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   text_model: int
 
 
