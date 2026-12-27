@@ -149,7 +149,7 @@ async def test_transcript_uses_segments_and_preserves_history_on_refresh(
 
 async def test_first_concurrent_candidates_share_one_descriptor():
   media = MediaInterpretationBehaviorResolver
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     records = seed_blocks(
       (BlockForm(resolver="core.image.v1", content=str(i)) for i in range(3)), db
     )
@@ -364,7 +364,7 @@ async def test_media_job_scan_advances_past_failed_first_batch(
 ):
   url = URL("https://media.invalid/image?signature=secret-value")
   request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     *images, video = seed_blocks(
       [
         *(BlockForm(resolver="core.image.v1", content=f"image {i}") for i in range(20)),
@@ -427,7 +427,7 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
 ):
   url = URL("https://media.invalid/item")
   request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     dead_404, transient_503, abstained_video, _, interp_ok, interp_retried = seed_blocks(
       [
         BlockForm(resolver="core.image.v1", content="dead"),
@@ -624,7 +624,7 @@ async def test_legacy_writer_invalidates_shallow_projection(
   image = image_for_extraction
   await LexicalRetrievalManager.maintain(materialize_missing=False)
   # A pre-marker Peer replaces the projection without knowing about shallow_projection_at.
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.connection().execute(
       sqlalchemy.text(
         "UPDATE inkcre.block_lexical_records SET label='legacy image', "
@@ -708,7 +708,7 @@ async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
 async def test_other_candidate_relations_cannot_hide_a_new_media_request():
   from inkcre_core.schemas.organization import MediaInterpretationDiagnostic
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     media, *others = seed_blocks(
       [BlockForm(resolver="core.image.v1", content="image")]
       + [BlockForm(resolver="core.text.v1", content=f"other {i}") for i in range(6)],
@@ -716,7 +716,7 @@ async def test_other_candidate_relations_cannot_hide_a_new_media_request():
     )
   assert media.id is not None and media.updated_at is not None
   await MediaInterpretationBehaviorResolver.record_candidate(media.id)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     for other in others:
       assert other.id is not None
       seed_relation(media.id, other.id, media_interpretation.CANDIDATE_RELATION, db)

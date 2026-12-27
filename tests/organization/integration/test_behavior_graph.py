@@ -49,7 +49,7 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
     "copied report",
     "relayed copy",
   )
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     old, new, detail, evidence, referent, copied, relayed = _texts(db, labels)
 
   supersede = SupersessionBehaviorResolver.record_supersession
@@ -126,7 +126,7 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
   ],
 )
 async def test_predecessor_checks_reachability_by_kind_on_cyclic_data(record, kind):
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     ids = _texts(db, map(str, range(12)))
     for left, right in zip(ids[:-2], ids[1:-1], strict=True):
       seed_relation(left, right, kind, db)
@@ -154,7 +154,7 @@ async def test_relation_guards_preserve_input_order():
 
 async def test_neighborhood_pages_across_both_directions():
   read = GraphNavigationRetrievalManager.get_block_neighborhood
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     center, a, b = _texts(db, ("center", "a", "b"))
     older = seed_relation(center, a, "match", db)
     incoming = seed_relation(b, center, "match", db)
@@ -175,7 +175,7 @@ async def test_neighborhood_pages_across_both_directions():
   empty = await read(b, direction="out", contents=("skip",))
   assert empty and not empty.graph.relations and [x.id for x in empty.graph.blocks] == [b]
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     partial = db.connection().scalar(
       sqlalchemy.text(
         "INSERT INTO inkcre.relations(from_, content) VALUES (:id, 'x') RETURNING id"
@@ -190,7 +190,7 @@ async def test_neighborhood_pages_across_both_directions():
 
 async def test_anchor_keeps_first_matching_path():
   anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     source, target, other, *fragments = _texts(
       db, ("source", "target", "other", "name", "name", "name")
     )
@@ -221,7 +221,7 @@ async def test_anchor_keeps_first_matching_path():
 
 async def test_synthesis_reuses_only_the_exact_basis():
   marker = "synthesis"
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     a, b, extra, previous, exact = _texts(db, [marker] * 5)
     seed_relation(a, previous, SYNTHESIS_RELATION, db)
     seed_relation(a, exact, SYNTHESIS_RELATION, db)
@@ -243,7 +243,7 @@ async def test_synthesis_rolls_back_block_and_basis_on_write_failure(monkeypatch
 
   marker = "synthesis"
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     ids = _texts(db, ("first", "second"))
   original = RelationRepository.create_many
 

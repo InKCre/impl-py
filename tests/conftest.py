@@ -96,14 +96,14 @@ def seed_record(request: pytest.FixtureRequest, application_core_scope):
   created: list[SQLModel] = []
 
   def insert[T: SQLModel](record: T) -> T:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       db.add(record)
     created.append(record)
     return record
 
   yield insert
   if created:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       for row in reversed(created):
         db.delete(row)
         db.flush()
@@ -123,7 +123,7 @@ async def program_sessions(seed_record):
   try:
     await close_retrieval_pool()
   finally:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       db.connection().execute(
         delete(RetrievalSession).where(col(RetrievalSession.id).in_(sessions))
       )
@@ -180,7 +180,7 @@ def empty_graph(seed_record):
   from tests.database import TestSession
 
   def clear():
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       # A leaked async transaction cannot finish while this sync fixture is blocked.
       db.connection().execute(text("SET LOCAL lock_timeout = '5s'"))
       db.connection().execute(

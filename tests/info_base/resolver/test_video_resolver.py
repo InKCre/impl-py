@@ -140,7 +140,7 @@ class _Scene:
     return pool.checkedout() > 0
 
   def seed_child(self, role: str, text: str, *, resolver="core.text.v1", storage=None):
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       child = seed_block(BlockForm(resolver=resolver, content=text, storage=storage), db)
       assert self.root.id is not None and child.id is not None
       edge = seed_relation(self.root.id, child.id, role, db)
@@ -582,7 +582,7 @@ async def test_file_metadata_filename_precedes_explicit_title(scene):
   prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint == "Owned name.mp4"
   scene.root.content = "storage pointer"
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     for _ in range(21):
       seed_relation(scene.root.id, title.id, "attachment", db)
   prepared = await scene.resolver.prepare_for_interpretation()

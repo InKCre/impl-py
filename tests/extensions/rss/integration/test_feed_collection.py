@@ -222,13 +222,13 @@ def _create_source(source_type: str, config: FeedSourceConfig) -> int:
   source = SourceModel(
     type=source_type, nickname="rss-integration-test", config=config.model_dump(mode="json")
   )
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.add(source)
   return required_id(source.id)
 
 
 def _set_feed_url(source_id: int, url: str) -> None:
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     source = db.get_one(SourceModel, source_id)
     source.config = {**source.config, "feed_url": url}
 
@@ -455,7 +455,7 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
   failed = await _run_job(discard_source_id, expected=JobStatus.FAILED)
   assert failed.state["items"]["created"] == 1
   assert failed.state["diagnostics"][-1]["code"] == "primary_persistence_failed"
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     assert db.get_one(SourceModel, discard_source_id).state["etag"] == '"rss-v4"'
     db.delete(duplicate)
   retry = await _run_job(discard_source_id)
@@ -521,13 +521,13 @@ async def test_replay_rechecks_membership_and_edits_between_item_commits():
     # The original content digest must not conceal a switch of resolver.
     (second.model_dump_json(), "core.text.v1", "exact item root"),
   ]:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       block = db.get_one(BlockModel, second_id)
       block.content, block.resolver = document, resolver
     with pytest.raises(FeedGraphIntegrityError, match=reason):
       await replay(first)
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.delete(db.get_one(BlockModel, second_id))
   assert (await replay(first)).block_id == first_id
 
@@ -544,7 +544,7 @@ async def test_materialize_preserves_missing_targets_and_per_item_results(materi
 
   batch = [valid.id, broken.id, valid.id]
   seed_relation(valid.id, child.id, CONTENT_RELATION)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.connection().execute(
       sqlmodel.insert(RelationModel).values(
         from_block_id=broken.id, to_block_id=None, content=CONTENT_RELATION
@@ -561,7 +561,7 @@ async def test_materialize_preserves_missing_targets_and_per_item_results(materi
 
   retained = ResolverManager.get(valid)
   assert isinstance(retained, EnclosureResolver)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.get_one(BlockModel, valid.id).content = "{}"
   with pytest.raises(pydantic.ValidationError):
     await retained.materialize_content(target_storage_id=-4)
@@ -605,11 +605,11 @@ async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtim
 
   async def delayed_response(request_url, *, options, etag, last_modified):
     assert request_url == url and etag == observed["etag"]
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       db.get_one(SourceModel, source_id).state = advanced
     return HTTPBytesResponse(304, b"", url, etag, last_modified, None, {})
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.get_one(SourceModel, source_id).state = observed
   with mock.patch("extensions.rss.service.fetch_http_bytes", delayed_response):
     job = await _run_job(source_id)
@@ -674,7 +674,7 @@ async def test_enclosures_moved_during_download_are_rechecked(replay_feed):
     moves = {f"{url}/2": (7, 3), f"{url}/7": (4, 6)}
     if media_url in moves:
       old, new = moves[media_url]
-      with TestSession() as db, db.begin():
+      with TestSession.begin() as db:
         (edge,) = read_relations(ids[old], content=ENCLOSURE_RELATION, db_session=db)
         edge.from_block_id = ids[new]
     raise TimeoutError("simulated download failure")
@@ -690,7 +690,7 @@ async def test_enclosures_moved_during_download_are_rechecked(replay_feed):
 async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
   url, collect = replay_feed
   ids = (await collect(False)).state["primary_item_block_ids"]
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     child = seed_block(BlockForm(resolver="core.text.v1", content="cached"), db)
     assert child.id is not None
     for key in ids:
@@ -706,7 +706,7 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
     # and a second removal must invalidate the batch containing 5.
     requested.append(article_url)
     if len(requested) <= 2:
-      with TestSession() as db, db.begin():
+      with TestSession.begin() as db:
         key = ids[2 * len(requested) + 1]
         (edge,) = read_relations(key, content=FULL_TEXT_RELATION, db_session=db)
         db.delete(edge)
@@ -718,7 +718,7 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
   assert [d["item_index"] for d in job.state["diagnostics"]] == [1, 3, 5]
   assert job.state["enrichment"]["results"]["full_text_existing"] == 5
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     seed_relation(ids[0], child.id, FULL_TEXT_RELATION, db)
     db.connection().execute(
       sqlmodel.insert(RelationModel).values(
@@ -761,7 +761,7 @@ async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
   assert single.keys() < original.keys() and list(single.values()) == ["five"]
   assert await replay() == {}
   (owner,) = read_relations(feed.id, content=FEED_RELATION)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.connection().execute(
       sqlmodel.insert(RelationModel).values(
         from_block_id=owner.from_block_id, to_block_id=None, content=ENCLOSURE_RELATION

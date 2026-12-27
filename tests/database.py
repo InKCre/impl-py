@@ -4,13 +4,13 @@ These helpers insert raw rows, including deliberately invalid domain fixtures. B
 behavior must be exercised through the production async services, not these helpers.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import batched
-from collections.abc import Iterable, Generator
+from collections.abc import Iterable
 
 import sqlalchemy
 import sqlmodel
-from sqlalchemy.pool import NullPool
+from sqlalchemy.orm import sessionmaker
 
 from app.settings import settings
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
@@ -21,23 +21,12 @@ from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.source import SourceModel
 
 
-TEST_ENGINE = sqlmodel.create_engine(settings.database_url, poolclass=NullPool)
+TEST_ENGINE = sqlmodel.create_engine(settings.database_url)
+TestSession = sessionmaker(TEST_ENGINE, class_=sqlmodel.Session, expire_on_commit=False)
 
 
-def TestSession() -> sqlmodel.Session:
-  return sqlmodel.Session(TEST_ENGINE, expire_on_commit=False)
-
-
-@contextmanager
-def _fixture_transaction(
-  session: sqlmodel.Session | None,
-) -> Generator[sqlmodel.Session, None, None]:
-  if session is not None:
-    yield session
-  else:
-    with TestSession() as owned:
-      with owned.begin():
-        yield owned
+def _fixture_transaction(session: sqlmodel.Session | None):
+  return nullcontext(session) if session is not None else TestSession.begin()
 
 
 def seed_blocks(
@@ -55,7 +44,7 @@ def seed_block(form: BlockForm, session: sqlmodel.Session | None = None) -> Bloc
 
 
 def delete_blocks(block_ids: list[int]) -> None:
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.connection().execute(
       sqlmodel.delete(BlockModel).where(sqlmodel.col(BlockModel.id).in_(block_ids))
     )
@@ -115,7 +104,7 @@ def isolated_corpus(*models: type[JobModel | SourceModel | BlockModel | StorageB
   try:
     yield initial
   finally:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       for model, existing in initial.items():
         created = set(db.exec(sqlmodel.select(model.id))) - existing
         for ids in batched(created, 10_000):
@@ -130,7 +119,7 @@ def isolated_config(*keys: str):
   clear = sqlmodel.delete(DeploymentConfigModel).where(
     sqlmodel.col(DeploymentConfigModel.key).in_(keys)
   )
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     backup = [
       row.model_dump() for key in keys if (row := db.get(DeploymentConfigModel, key))
     ]
@@ -138,6 +127,6 @@ def isolated_config(*keys: str):
   try:
     yield
   finally:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       db.connection().execute(clear)
       db.add_all(DeploymentConfigModel.model_validate(value) for value in backup)

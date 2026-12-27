@@ -39,7 +39,7 @@ async def local_peer(application_core_scope):
       yield peer
     finally:
       await core.aclose()
-      with TestSession() as db, db.begin():
+      with TestSession.begin() as db:
         db.delete(peer)
 
 
@@ -57,7 +57,7 @@ async def test_real_snapshot_database_lease_and_candidate_filtering(
   local_peer, seed_record
 ):
   assert local_peer.application_version == APPLICATION_VERSION
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     peer = db.get_one(PeerModel, local_peer.id)
     peer.name = "Human name"
     peer.application_version = "0.0.0"
@@ -120,7 +120,7 @@ async def test_real_snapshot_database_lease_and_candidate_filtering(
 
 async def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(local_peer):
   def edit_peer(**fields):
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       peer = db.get_one(PeerModel, local_peer.id)
       for key, value in fields.items():
         setattr(peer, key, value)

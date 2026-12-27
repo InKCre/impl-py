@@ -159,7 +159,7 @@ async def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file
   from tests.database import TestSession, seed_blocks, seed_relation
 
   old, new = uuid4().hex, uuid4().hex
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     root, body = seed_blocks(
       [local_file, BlockForm(resolver="core.text.v1", content=old)], db
     )

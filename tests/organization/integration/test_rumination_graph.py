@@ -39,7 +39,7 @@ async def test_neighborhood_limits_and_self_loops():
   other = seed_block(BlockForm(resolver="core.text.v1", content="neighbor"))
   outgoing = seed_block(BlockForm(resolver="core.text.v1", content="value"))
   assert focal.id and other.id and outgoing.id
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     reply = seed_relation(other.id, focal.id, "reply", db)
     for i in range(24):
       seed_relation(focal.id, outgoing.id, str(i), db)

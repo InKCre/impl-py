@@ -25,7 +25,7 @@ def save_interpretation(block: int, text: str) -> AssistantMessage:
 
 
 def use_text_only_model(model_id: int) -> None:
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     model = db.get(AIModelModel, model_id)
     assert model is not None
     model.capabilities = (TEXT_CHAT,)

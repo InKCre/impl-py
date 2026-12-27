@@ -55,7 +55,7 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
   register_core_resolvers()
   profile_id = embedding_profile.id
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     _, alpha, beta, _ = seed_blocks(
       [
         BlockForm(resolver="core.image.v1", content="not-read"),
@@ -283,7 +283,7 @@ async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch, embedding
 
   monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
   profile_id = embedding_profile.id
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     private, public = seed_blocks(
       [
         BlockForm(resolver=LocalTextResolver.__rsotype__, content=sentinel),

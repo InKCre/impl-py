@@ -100,7 +100,7 @@ async def test_reply_graph_refreshes_shared_ancestors_and_rejects_cycles():
       resolver=EMAIL_RESOLVER, content=CanonicalEmail(message_id=name).model_dump_json()
     )
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     root, parent, reply = seed_blocks(map(email, ("first", "second", "reply")), db)
     assert root.id and parent.id and reply.id
     seed_relation(reply.id, parent.id, "parent:0", db)
@@ -117,7 +117,7 @@ async def test_reply_graph_refreshes_shared_ancestors_and_rejects_cycles():
     return ancestor.root.message_id
 
   assert await ancestor_id(refresh=False) == "first"
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.get_one(BlockModel, root.id).content = email("edited").content
   assert await ancestor_id(refresh=True) == "edited"
   seed_relation(root.id, reply.id, "parent:0")

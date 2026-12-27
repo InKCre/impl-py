@@ -59,7 +59,7 @@ async def graph_fixture(monkeypatch, empty_graph):
   register_core_resolvers()
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, "pdf", TextResolver)
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, "memos", TextResolver)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     seed, target, memo = seed_blocks(
       [
         BlockForm(resolver="pdf", content="迁移 回滚 步骤 发布事故复盘"),
@@ -81,7 +81,7 @@ async def test_paths_count_parallel_walks_before_paging_and_enforce_budget(graph
   from inkcre_core.business.retrieval_program.host import RetrievalHost
 
   source, dest, note, cites = graph_fixture
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     seed_relation(source, dest, "cites", db)
     seed_relation(dest, note, "derived_from", db)
     seed_relation(dest, source, "derived_from", db)
@@ -117,7 +117,7 @@ async def test_paths_distinguish_absent_edges_from_deleted_start(graph_fixture):
   host = RetrievalHost()
   steps: list[tuple[GraphDirection, str]] = [("out", "absent")]
   assert await host.paths(f"block:{source}", steps, 1, 0) == (0, [])
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.connection().execute(delete(BlockModel).where(col(BlockModel.id) == source))
   with pytest.raises(ValueError, match="Start block"):
     await host.paths(f"block:{source}", steps, 1, 0)
@@ -127,7 +127,7 @@ async def test_paths_distinguish_absent_edges_from_deleted_start(graph_fixture):
 def models(monkeypatch, graph_fixture, embedding_profile):
   source, _, _, _ = graph_fixture
   model_id = embedding_profile.ai_model
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.add(
       BlockEmbeddingModel(
         profile=embedding_profile.id, block=source, embedding=[1.0, 0.0, 0.0]
@@ -324,7 +324,7 @@ async def test_scripts_and_restore_via_http(
     ("version", "incompatible"),
     ("expires_at", datetime(2000, 1, 1, tzinfo=timezone.utc)),
   ]:
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       row = db.get(RetrievalSession, UUID(second["session"]))
       original = getattr(row, field)
       setattr(row, field, value)
@@ -334,7 +334,7 @@ async def test_scripts_and_restore_via_http(
       "kind": "session_expired",
       "message": "会话已过期，请重新开始",
     }
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       row = db.get(RetrievalSession, UUID(second["session"]))
       setattr(row, field, original)
 
@@ -597,7 +597,7 @@ async def test_program_pages_across_seed_evidence_and_scan_boundaries(
 
   resolver = "test.paged.v1"
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, resolver, TextResolver)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     blocks = seed_blocks(
       (
         BlockForm(resolver=resolver, content="pageable" if i else "一" * 12000 + "尾页")

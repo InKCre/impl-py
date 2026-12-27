@@ -70,7 +70,7 @@ def _add_text(db: sqlmodel.Session, artifact: Artifact) -> int:
 
 def _ingest(manifest: CorpusManifest) -> dict[str, int]:
   aliases: dict[str, int] = {}
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     for world in manifest.worlds:
       for item in world.artifacts:
         aliases[item.alias] = _add_text(db, item)
@@ -138,7 +138,7 @@ async def _run_round(round_number: int) -> list[dict[str, object]]:
 
 def _apply_upstream_change(manifest: CorpusManifest, aliases: dict[str, int]) -> None:
   change = manifest.upstream_change
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     block_id = _add_text(db, change)
     seed_relation(aliases[change.predecessor], block_id, change.relation, db)
   aliases[change.alias] = block_id

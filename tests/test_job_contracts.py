@@ -80,7 +80,7 @@ async def double(monkeypatch, job_execution):
 
   await JobManager.sync_job_types()
   yield Double
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     db.connection().execute(delete(JobModel).filter_by(type=kind))
     db.connection().execute(delete(JobTypeModel).filter_by(id=kind))
 

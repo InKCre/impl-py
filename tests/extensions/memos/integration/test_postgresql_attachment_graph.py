@@ -64,7 +64,7 @@ def _seed_legacy_attachment(filename: str, data: bytes) -> tuple[int, int, UUID]
     size=len(data),
     created_at=datetime.datetime(2026, 8, 1, 8, microsecond=913000, tzinfo=datetime.UTC),
   )
-  with TestSession() as session, session.begin():
+  with TestSession.begin() as session:
     blob = StorageBlobModel(data=data)
     session.add(blob)
     content = seed_block(
@@ -325,7 +325,7 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
   direct_name = direct.json()["name"]
   _attachment_content(direct_name)
 
-  with TestSession() as session, session.begin():
+  with TestSession.begin() as session:
     foreign_blob = StorageBlobModel(data=b"foreign")
     session.add(foreign_blob)
     foreign = seed_block(

@@ -430,7 +430,7 @@ async def _exercise_quality(
     config: dict[str, str] = {"api_key": api_key}
     if base_url:
       config["base_url"] = base_url
-    with TestSession() as db, db.begin():
+    with TestSession.begin() as db:
       provider = AIProviderModel(
         name="Semantic retrieval acceptance provider",
         dialect="core.openai-compatible.v1",
@@ -489,7 +489,7 @@ async def _exercise_quality(
       with isolated_config(RUMINATION_CONFIG_KEY):
         await _assert_quality(run, profile_id, agent_id)
     finally:
-      with TestSession() as db, db.begin():
+      with TestSession.begin() as db:
         for model in (BlockEmbeddingModel, RelationEmbeddingModel):
           db.connection().execute(
             sqlmodel.delete(model).where(sqlmodel.col(model.profile) == profile_id)

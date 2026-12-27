@@ -190,7 +190,7 @@ async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   monkeypatch,
 ):
   monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     unavailable = seed_blocks(
       [
         BlockForm(resolver="unknown.lexical.v1", content="not indexable")
@@ -387,7 +387,7 @@ async def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_gr
   # No projection updates are required to remove a claim or resolve ambiguity.
   seed_relation(attachment, original, "core.representation.original")
   assert (await search("asideonly"))[0].block.id == original
-  with TestSession() as session, session.begin():
+  with TestSession.begin() as session:
     session.connection().execute(
       sqlalchemy.delete(RelationModel).where(col(RelationModel.to_block_id) == original)
     )
@@ -428,7 +428,7 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
     owner_kind = "tests.reading-target.v1"
     relation = '{"role":"reading-copy","detail":"extension"}'
     monkeypatch.setitem(ResolverManager.RESOLVER_CLS, owner_kind, CustomReadingTarget)
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     owner, *parts = seed_blocks(
       [BlockForm(resolver=owner_kind, content="Reading target")]
       + [BlockForm(resolver="core.text.v1", content="groupedneedle")] * 24,
@@ -497,7 +497,7 @@ async def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks():
   from app.routes.retrieval import ROUTER
   from tests.database import seed_relation
 
-  with TestSession() as db, db.begin():
+  with TestSession.begin() as db:
     owner, *parts = seed_blocks(
       [BlockForm(resolver="core.text.v1", content="Owner")]
       + [BlockForm(resolver="core.text.v1", content="manymatches")] * 127,
