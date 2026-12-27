@@ -15,6 +15,8 @@ from pydantic_monty import (
   ResourceLimits,
 )
 
+from inkcre_core.schemas.retrieval_program import MAX_SCRIPT_BYTES, limit_error
+
 REQUEST_SECONDS = 15.0
 MAX_OUTPUT_BYTES = 256 * 1024
 LIMITS: ResourceLimits = {
@@ -24,6 +26,18 @@ LIMITS: ResourceLimits = {
   # Collect unreachable cycles before their projection handles enter the dump.
   "gc_interval": 0,
 }
+
+
+def script_bytes(script: str) -> bytes:
+  source = script.encode()
+  if len(source) > MAX_SCRIPT_BYTES:
+    raise limit_error("script_size", "Script exceeds 32 KiB")
+  return source
+
+
+def check_output(payload: str) -> None:
+  if len(payload.encode()) > MAX_OUTPUT_BYTES:
+    raise limit_error("output_size", "Program output exceeds 256 KiB")
 
 
 class ProgramPool:

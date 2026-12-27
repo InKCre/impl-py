@@ -70,6 +70,7 @@ from inkcre_core.schemas.lexical_retrieval import (
 from inkcre_core.schemas.retrieval_program import (
   ProgramDiagnostic,
   ProgramError,
+  ProgramSource,
   RetrievalProgramRequest,
   script_help,
 )
@@ -134,9 +135,7 @@ class MCPSinkConfig(pydantic.BaseModel, extra="forbid", frozen=True):
 
 
 class ExtensionQuery(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
-  script: str = pydantic.Field(
-    min_length=1,
-    max_length=32768,
+  script: ProgramSource = pydantic.Field(
     description="Python source. Return JSON as the final expression.",
   )
 

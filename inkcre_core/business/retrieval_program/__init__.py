@@ -5,11 +5,10 @@ import asyncio
 from importlib.resources import files
 import logging
 import re
-from typing import Any
 from uuid import UUID, uuid4
 import zlib
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import ValidationError
 from pydantic_monty import (
   MontyClassProxy,
   MontyCrashedError,
@@ -22,11 +21,12 @@ from pydantic_monty import (
 
 from inkcre_core.business.python_program import (
   LIMITS,
-  MAX_OUTPUT_BYTES,
   POOL,
   REQUEST_SECONDS,
   ProgramPool as RetrievalPool,
+  check_output,
   feed,
+  script_bytes,
 )
 from inkcre_core.persistence.retrieval_program.repository import SessionState, session_uow
 from inkcre_core.schemas.retrieval import RetrievalItem
@@ -51,7 +51,6 @@ STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
 SESSION_VERSION = f"{MONTY_VERSION}:4"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
-JSON_VALUE = TypeAdapter(JsonValue)
 
 
 async def close_retrieval_pool() -> None:
@@ -72,25 +71,25 @@ async def _load(identity: UUID) -> SessionState:
   return snapshot
 
 
-def _is_class(value: object, name: str) -> bool:
-  return isinstance(value, MontyClassProxy) and value.name == name
+def _hit(item: MontyClassProxy) -> RetrievalItem:
+  fields = item.attributes
+  return RetrievalItem(
+    entity=fields["entity"],
+    score=fields["score"],
+    label=fields["title"],
+    reasons=fields["reasons"],
+  )
 
 
 def _result(
-  value: Any, identity: UUID, diagnostics: list[ProgramDiagnostic]
+  value: object, identity: UUID, diagnostics: list[ProgramDiagnostic]
 ) -> RetrievalProgramResult:
-  if isinstance(value, list) and all(_is_class(item, "Hit") for item in value):
+  if isinstance(value, list) and all(
+    isinstance(item, MontyClassProxy) and item.name == "Hit" for item in value
+  ):
     if len(value) > MAX_RESULTS:
       raise limit_error("result_count", f"More than {MAX_RESULTS} hits")
-    items = [
-      RetrievalItem(
-        entity=item.attributes["entity"],
-        score=item.attributes["score"],
-        label=item.attributes["title"],
-        reasons=item.attributes["reasons"],
-      )
-      for item in value
-    ]
+    items = [_hit(item) for item in value]
     output = RetrievalProgramResult(items=items, session=identity)
   else:
     # JSON mode normalizes tuples while rejecting VM objects and non-finite numbers.
@@ -99,16 +98,14 @@ def _result(
     normalized = json.loads(json.dumps(value, allow_nan=False, ensure_ascii=False))
     if isinstance(normalized, list | dict) and len(normalized) > MAX_RESULTS:
       raise limit_error("result_count", f"More than {MAX_RESULTS} output rows")
-    output = RetrievalProgramResult(
-      value=JSON_VALUE.validate_python(normalized), session=identity
-    )
+    output = RetrievalProgramResult(value=normalized, session=identity)
   output.diagnostics = diagnostics
-  if len(output.model_dump_json(by_alias=True).encode()) > MAX_OUTPUT_BYTES:
-    raise limit_error("output_size", "Program output exceeds 256 KiB")
+  check_output(output.model_dump_json(by_alias=True))
   return output
 
 
 def _finalize_expression(script: str) -> tuple[str, str | None]:
+  encoded = script_bytes(script)
   try:
     body = ast.parse(script).body
   except SyntaxError:
@@ -118,7 +115,7 @@ def _finalize_expression(script: str) -> tuple[str, str | None]:
     return script, None
   assert expression.end_lineno is not None and expression.end_col_offset is not None
   # AST offsets are UTF-8 bytes. Monty reports columns in characters.
-  lines = script.encode().splitlines(keepends=True)
+  lines = encoded.splitlines(keepends=True)
   start, end = expression.lineno - 1, expression.end_lineno - 1
   left, right = expression.col_offset, expression.end_col_offset
   before = lines[start][:left]
@@ -241,8 +238,6 @@ async def run_retrieval_program(
   prefix = None
   try:
     async with asyncio.timeout(REQUEST_SECONDS):
-      if len(request.script.encode()) > 32768:
-        raise limit_error("script_size", "Script exceeds 32 KiB")
       script, prefix = _finalize_expression(request.script)
       return await _run(request, pool, script)
   except ProgramError:
