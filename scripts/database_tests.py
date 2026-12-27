@@ -38,7 +38,7 @@ def start_isolated(cleanup: ExitStack) -> None:
   runtime = secrets.token_hex(32)
   # Do not let ambient libpq overrides or Compose substitutions redirect this run.
   for key in tuple(os.environ):
-    if key.startswith(("PG", "POSTGRES_")):
+    if key == "COMPOSE_PROFILES" or key.startswith(("PG", "POSTGRES_")):
       del os.environ[key]
   directory = cleanup.enter_context(TemporaryDirectory(prefix="inkcre-test-"))
   project = ComposeProject(provider, name, Path(directory) / "compose.env")
@@ -47,13 +47,13 @@ def start_isolated(cleanup: ExitStack) -> None:
       "POSTGRES_USER": owner,
       "POSTGRES_PASSWORD": password,
       "POSTGRES_DB": "inkcre",
-      "POSTGRES_PORT": "0",
+      "COMPOSE_PROFILES": "isolated-tests",
     }
   )
   print(f"Starting {name} ({provider.kind})", flush=True)
   cleanup.callback(project.run, "down", "--volumes")
-  project.run("up", "--no-build", "--wait", "postgres")
-  published = project.port("postgres", 5432)
+  project.run("up", "--no-build", "--wait", "postgres-test")
+  published = project.port("postgres-test", 5432)
   port = available_port() if provider.kind == "ssh" else published
   tunnel = open_database_access(
     provider, name, {"postgres": port}, {"postgres": published}, None

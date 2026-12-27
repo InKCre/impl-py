@@ -12,9 +12,9 @@ pdm run test:database --isolated
 pdm run test:database --isolated tests/test_readiness.py
 ```
 
-命令用 Docker Compose 启动独立的 PostgreSQL 和 pgvector，完成迁移及角色初始化，再运行标记为 `database` 的测试。每次使用新端口和凭据，正常退出、测试失败或 Ctrl+C 时回收本次实例及卷。若进程被强制终止，按首行的 `inkcre-test-…` 项目名在对应 Docker 主机核对残留。
+命令用 Docker Compose 启动独立的 PostgreSQL 和 pgvector，完成迁移及角色初始化，再运行标记为 `database` 的测试。每次使用新端口和凭据，数据目录挂在 Linux 容器的临时内存盘上（上限 1 GiB）。停止容器后数据即丢弃。正常退出、测试失败或 Ctrl+C 时回收本次实例及卷。若进程被强制终止，按首行的 `inkcre-test-…` 项目名在对应 Docker 主机核对残留。
 
-已有一次性测试库时，可将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示目标主机、端口和库名。**别把联调库或日常库交给测试。**
+数据量较大或 Docker 主机不支持 tmpfs 时，准备独占的临时测试库。将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示目标主机、端口和库名。**别把联调库或日常库交给测试。**
 
 ## 启动与识别 Core
 
