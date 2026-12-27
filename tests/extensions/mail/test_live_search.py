@@ -479,6 +479,26 @@ def test_qq_unusable_combination_verifies_headers(async_runner, local_imap, mode
     assert not server.literals
 
 
+def test_qq_short_probe_cannot_hide_body_hits(async_runner, monkeypatch, local_imap):
+  # A real inbox can contain every common two-character probe.
+  monkeypatch.setattr(live_search, "search_probe", lambda _: "校验")
+  with imap_server("normal") as server:
+    server.host = "imap.qq.com"
+    server.messages = {**MESSAGES, 6: ("校验", "Bank", "")}
+    page = search(async_runner, server, "账单")
+    assert [hit.locator["uid"] for hit in page.hits] == [3, 1]
+    commands = [cmd for cmd in server.commands if b"OR BODY " in cmd]
+    assert len(commands) == 2
+    assert all(b"CHARSET UTF-8" in cmd for cmd in commands)
+    assert len(commands[1]) > len(commands[0])
+
+    server.mode = "ignore-combined"
+    server.commands.clear()
+    page = search(async_runner, server, "账单")
+    assert [hit.locator["uid"] for hit in page.hits] == [1]
+    assert any(b"OR BODY " in cmd and "校验".encode() in cmd for cmd in server.commands)
+
+
 def test_qq_host_match_is_exact(async_runner, local_imap):
   with imap_server("normal") as server:
     server.host = "imap.qq.com.example.test"

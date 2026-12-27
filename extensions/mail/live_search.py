@@ -10,7 +10,7 @@ import re
 import socket
 import time
 from typing import Literal
-from secrets import choice
+from secrets import choice, token_hex
 from string import ascii_letters, digits
 
 from imapclient import IMAPClient
@@ -169,9 +169,13 @@ class LiveSearchSession:
     if not candidates or (supported and len(candidates) < exists):
       return candidates
 
-    probe = await self.run(
-      "probe", lambda: self.search(client, "TEXT", search_probe(query))
-    )
+    if self.qq_search and len(candidates) < exists:
+      # Short probes like 校验 occur in real QQ mail. Keep the wire charset
+      # but use a nonce. An all-mail result still needs a same-shape control.
+      control = token_hex(12) if query.isascii() else "测" + token_hex(12)
+    else:
+      control = search_probe(query)
+    probe = await self.run("probe", lambda: self.search(client, "TEXT", control))
     self.metrics["inkcre.mail.probe_count"] = len(probe)
     # A random word can genuinely match. Only remember a failure when both
     # searches returned the entire mailbox. Recheck a sudden all-mail match.
