@@ -602,3 +602,32 @@ class JSONResolver[Content: pydantic.BaseModel](
   ) -> Content:
     del materialize_missing
     return self.decode_json(await self.get_raw_content(refresh=refresh))
+
+
+class DocumentResolver[Content: pydantic.BaseModel, Text: str | None](
+  JSONResolver[Content], rso_type=None
+):
+  """Text and label are pure projections of a single stored document."""
+
+  @abc.abstractmethod
+  def text_from(self, content: Content, /) -> Text: ...
+
+  @abc.abstractmethod
+  def label_from(self, content: Content, /) -> str: ...
+
+  async def get_text(
+    self,
+    *,
+    context: TextProjectionContext = "default",
+    refresh: bool = False,
+    materialize_missing: bool = True,
+  ) -> Text:
+    content = await self.get_solved_content(
+      refresh=refresh, materialize_missing=materialize_missing
+    )
+    return self.text_from(content)
+
+  async def get_label(self, *, refresh: bool = False) -> str:
+    return self.label_from(
+      await self.get_solved_content(refresh=refresh, materialize_missing=False)
+    )

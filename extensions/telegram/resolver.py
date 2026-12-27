@@ -7,7 +7,7 @@ import telegram
 
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import (
-  JSONResolver,
+  DocumentResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -41,7 +41,7 @@ class TelegramMaterializationUnavailable(RuntimeError):
 
 
 class TelegramMessageResolver(
-  JSONResolver[TelegramMessage],
+  DocumentResolver[TelegramMessage, str | None],
   rso_type=MESSAGE_RESOLVER,
 ):
   """Resolve a Telegram media message or a published 0.1.0 message."""
@@ -58,17 +58,7 @@ class TelegramMessageResolver(
   def create_graph(cls, message: TelegramMessage) -> StarsGraphForm:
     return StarsGraphForm(block=cls.create_block(message))
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str | None:
-    del context
-    message = await self.get_solved_content(
-      refresh=refresh, materialize_missing=materialize_missing
-    )
+  def text_from(self, message: TelegramMessage) -> str | None:
     parts = [message.text or message.caption]
     if message.pending_file is not None:
       parts.extend((message.pending_file.filename, message.pending_file.mime_type))
@@ -77,8 +67,7 @@ class TelegramMessageResolver(
       parts.append(f"[{message.media_type}]")
     return "\n".join(part for part in parts if part) or None
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    message = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, message: TelegramMessage) -> str:
     return format_label(
       "telegram message",
       message.text

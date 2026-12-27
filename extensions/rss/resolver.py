@@ -6,7 +6,7 @@ from lxml import html as lxml_html
 
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import (
-  JSONResolver,
+  DocumentResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -65,30 +65,17 @@ class _FeedDocument[Content: CanonicalFeed | CanonicalFeedItem | CanonicalEnclos
 
 
 class FeedResolver(
-  _FeedDocument[CanonicalFeed], JSONResolver[CanonicalFeed], rso_type=FEED_RESOLVER_ID
+  _FeedDocument[CanonicalFeed],
+  DocumentResolver[CanonicalFeed, str | None],
+  rso_type=FEED_RESOLVER_ID,
 ):
   """Resolve canonical feed metadata."""
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str | None:
-    del context
-    feed = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+  def text_from(self, feed: CanonicalFeed) -> str | None:
     parts = [part for part in (feed.title, feed.description) if part]
     return "\n\n".join(parts) or None
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    feed = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=False,
-    )
+  def label_from(self, feed: CanonicalFeed) -> str:
     return format_label("feed", feed.title or feed.configured_url)
 
 

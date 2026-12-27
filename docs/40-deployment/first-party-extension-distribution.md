@@ -56,6 +56,7 @@ class Source(
 - Source 的三个参数依次为实例配置、采集输入和回填输入。只给实例配置时，采集接受空对象并拒绝未知键，默认不支持回填。搜索单独声明。旧 wheel 的 `collect_config_cls`、`backfill_config_cls` 和 `search_input` 仍可用。
 - 自定义 Job 在 `JobHandler[P]` 上声明参数，保留字符串 `job_type`、说明和超时，省去 `parameters_model`。AI 方言用 `AIDialectAdapter[Config]` 声明配置。旧式显式模型应与声明一致或为其子类。Agent 工具的动态输入工厂也须返回处理器能接收的模型类。
 - 一份 JSON 就是全部解析结果时，用 `JSONResolver[Content]`。默认直接解码内联内容，设 `decode_inline = False` 可推迟到首次读取。存储指针始终在取回内容后解码。泛型中间类用 `rso_type=None` 跳过注册，具体类再指定 ID 和模型。需要读取关系或处理多种表示的解析器继续自行实现。
+- 文本和标签都只依赖这份 JSON 时，可直接继承 `DocumentResolver[Content, str]`，实现同步的 `text_from(self, content)` 和 `label_from(self, content)`。允许没有正文时，第二个参数用 `str | None`。[GitHub](../../extensions/github/resolver.py) 和 [RSS](../../extensions/rss/resolver.py) 各有一个例子。标签读取不会触发内容补采。普通阅读和词法检索需要不同文本时，仍自行实现 `get_text`。
 - 支持草拟图的 Resolver 声明 `Draftable[Input]`、`draft_description` 和 `create_graph`，也可继续用旧的 `draft_input_model` 指明输入。基类已移除返回 `None` 的 `create_block`、`create_graph` 占位方法。需要判断能否草拟时，请向 `ResolverManager` 查询当前能力，避免依赖基类属性是否存在。
 
 ## 配置写入和版本选择

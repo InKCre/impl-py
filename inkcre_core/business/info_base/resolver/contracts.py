@@ -1,4 +1,4 @@
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, get_args
 
 import pydantic
 
@@ -19,18 +19,7 @@ CoreResolverID: TypeAlias = Literal[
   "core.file.v1",
 ]
 
-CORE_RESOLVER_IDS: tuple[CoreResolverID, ...] = (
-  "core.text.v1",
-  "core.markdown.v1",
-  "core.html.v1",
-  "core.image.v1",
-  "core.audio.v1",
-  "core.video.v1",
-  "core.pdf.v1",
-  "core.epub.v1",
-  "core.zip.v1",
-  "core.file.v1",
-)
+CORE_RESOLVER_IDS: tuple[CoreResolverID, ...] = get_args(CoreResolverID)
 
 
 class ResolverContractError(RuntimeError):

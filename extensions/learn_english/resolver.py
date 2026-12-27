@@ -1,9 +1,5 @@
 from app.business.info_base.resolver.label import format_label
-from app.business.info_base.resolver.main import (
-  Draftable,
-  JSONResolver,
-  TextProjectionContext,
-)
+from app.business.info_base.resolver import DocumentResolver, Draftable
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 
@@ -11,21 +7,13 @@ from .schema import LexicalItem
 
 
 class LexicalResolver(
-  JSONResolver[LexicalItem],
+  DocumentResolver[LexicalItem, str],
   Draftable[LexicalItem],
   rso_type="extensions.learn_english.lexical.v1",
 ):
-  """Resolver for english lexical like words, phrases, idioms, etc.
+  """An English lexical item with optional parts of speech.
 
-  Raw content is :class:`str` (JSON string).
-  Solved content is :math:`schema.LexicalItem`.
-
-  Relation of the block:
-  - synonyms
-  - antonyms
-  - etymology
-  - deliberate practice
-  - in:<lang>
+  Its language, synonyms, antonyms, etymology and practice links are graph relations.
   """
 
   draft_description = (
@@ -42,24 +30,8 @@ class LexicalResolver(
       )
     )
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context
-    return (
-      await self.get_solved_content(
-        refresh=refresh,
-        materialize_missing=materialize_missing,
-      )
-    ).text
+  def text_from(self, content: LexicalItem) -> str:
+    return content.text
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    content = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=False,
-    )
+  def label_from(self, content: LexicalItem) -> str:
     return format_label("lexical item", content.text)

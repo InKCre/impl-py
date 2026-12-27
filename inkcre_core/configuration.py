@@ -20,10 +20,10 @@ def declared_models(cls: type, base: type) -> tuple[type[pydantic.BaseModel], ..
 def input_model(
   cls: type, base: type, explicit: type[pydantic.BaseModel] | None
 ) -> type[pydantic.BaseModel]:
-  """Resolve a single input, including inherited and pre-generic registrations."""
+  """The first type argument declares the input, followed by any output types."""
   for parent in cls.__mro__:
     if models := declared_models(parent, base):
-      (expected,) = models
+      expected = models[0]
       if explicit is not None and not issubclass(explicit, expected):
         raise TypeError(f"{cls.__qualname__} expects {expected.__name__}")
       return explicit or expected

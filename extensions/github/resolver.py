@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import typing
 
-from app.business.info_base.resolver import JSONResolver, TextProjectionContext
+from app.business.info_base.resolver import DocumentResolver
 from app.persistence.info_base.repository import BlockRepository
 from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm, BlockModel
@@ -24,7 +24,7 @@ class GitHubGraphIntegrityError(RuntimeError):
 type GitHubNode = GitHubAccount | GitHubRepository | GitHubList
 
 
-class GitHubResolver[Node: GitHubNode](JSONResolver[Node], rso_type=None):
+class GitHubResolver[Node: GitHubNode](DocumentResolver[Node, str], rso_type=None):
   @classmethod
   def create_block(cls, content: Node, storage: int | None = None) -> BlockForm:
     canonical = cls.content_model.model_validate(content)
@@ -54,23 +54,22 @@ class GitHubAccountResolver(
 ):
   """Resolve one GitHub user or organization account."""
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context
-    account = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+  def text_from(self, account: GitHubAccount) -> str:
     return f"{account.name} (@{account.login})" if account.name else f"@{account.login}"
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    account = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, account: GitHubAccount) -> str:
     return format_label(f"github {account.kind}", account.login)
+
+
+def _ownership(owner: GitHubAccount | None) -> tuple[InArcForm, ...]:
+  if owner is None:
+    return ()
+  return (
+    InArcForm(
+      relation=RelationForm(content="owns"),
+      from_graph=GitHubAccountResolver.create_graph(owner),
+    ),
+  )
 
 
 class GitHubRepositoryResolver(
@@ -85,30 +84,9 @@ class GitHubRepositoryResolver(
     content: GitHubRepository,
     owner: GitHubAccount | None = None,
   ) -> StarsGraphForm:
-    incoming = (
-      (
-        InArcForm(
-          relation=RelationForm(content="owns"),
-          from_graph=GitHubAccountResolver.create_graph(owner),
-        ),
-      )
-      if owner is not None
-      else ()
-    )
-    return StarsGraphForm(block=cls.create_block(content), in_arcs=incoming)
+    return StarsGraphForm(block=cls.create_block(content), in_arcs=_ownership(owner))
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context
-    repository = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+  def text_from(self, repository: GitHubRepository) -> str:
     parts = [repository.name_with_owner]
     if repository.description:
       parts.append(repository.description)
@@ -118,8 +96,7 @@ class GitHubRepositoryResolver(
       parts.append(f"Topics: {', '.join(repository.topics)}")
     return "\n".join(parts)
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    repository = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, repository: GitHubRepository) -> str:
     return format_label("github repository", repository.name_with_owner)
 
 
@@ -137,16 +114,6 @@ class GitHubListResolver(
     owner: GitHubAccount | None = None,
     repositories: typing.Iterable[GitHubRepository] = (),
   ) -> StarsGraphForm:
-    incoming = (
-      (
-        InArcForm(
-          relation=RelationForm(content="owns"),
-          from_graph=GitHubAccountResolver.create_graph(owner),
-        ),
-      )
-      if owner is not None
-      else ()
-    )
     outgoing = tuple(
       OutArcForm(
         relation=RelationForm(content="contains"),
@@ -156,26 +123,14 @@ class GitHubListResolver(
     )
     return StarsGraphForm(
       block=cls.create_block(content),
-      in_arcs=incoming,
+      in_arcs=_ownership(owner),
       out_arcs=outgoing,
     )
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context
-    list_ = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+  def text_from(self, list_: GitHubList) -> str:
     return "\n".join(part for part in (list_.name, list_.description) if part)
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    list_ = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, list_: GitHubList) -> str:
     return format_label("github list", list_.name)
 
 

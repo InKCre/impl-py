@@ -6,8 +6,7 @@ from inkcre_core.context import execution_scope
 from inkcre_core.business.info_base.resolver.label import format_label
 from inkcre_core.business.info_base.resolver.main import (
   ExternalResolverMethod,
-  JSONResolver,
-  TextProjectionContext,
+  DocumentResolver,
 )
 
 from .search import (
@@ -30,7 +29,7 @@ class SourceContent(pydantic.BaseModel, extra="forbid"):
   nickname: str | None = None
 
 
-class SourceResolver(JSONResolver[SourceContent], rso_type=SOURCE_RESOLVER_ID):
+class SourceResolver(DocumentResolver[SourceContent, str], rso_type=SOURCE_RESOLVER_ID):
   has_external_methods = True
   decode_inline = False
 
@@ -75,21 +74,9 @@ class SourceResolver(JSONResolver[SourceContent], rso_type=SOURCE_RESOLVER_ID):
       ),
     )
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context
-    source = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+  def text_from(self, source: SourceContent) -> str:
     name = f" named {source.nickname}" if source.nickname else ""
     return f"Source {source.id}{name} uses {source.type}."
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    source = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, source: SourceContent) -> str:
     return format_label("source", source.nickname or source.type)
