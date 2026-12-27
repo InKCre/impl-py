@@ -73,3 +73,64 @@ def test_local_e5_prefix_mask_and_query_center(tmp_path, async_runner, monkeypat
   assert query[:3] == pytest.approx((2**-0.5, -(2**-0.5), 0))
   with pytest.raises(AIInputUnavailableError):
     async_runner.run(AIManager.embed(2, ["query"], 1024, records=records))
+
+
+def test_query_peer_lazily_loads_native_model_and_refuses_indexing(
+  tmp_path, async_runner, monkeypatch
+):
+
+  batches = []
+
+  class Options:
+    def add_session_config_entry(self, name, value):
+      assert (name, value) == ("session.disable_prepacking", "1")
+
+  def infer(_outputs, feed):
+    batches.append(feed["input_ids"].tolist())
+    return (np.ones((*feed["input_ids"].shape, 384)),)
+
+  modules = {
+    "sentencepiece": SimpleNamespace(
+      SentencePieceProcessor=lambda **kw: SimpleNamespace(
+        encode=lambda text: [9, 0, 12] if len(text) < 25 else [5] * 800
+      )
+    ),
+    "onnxruntime": SimpleNamespace(
+      SessionOptions=Options,
+      GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0),
+      InferenceSession=lambda *a, **kw: SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="input_ids")], run=infer
+      ),
+    ),
+  }
+  loaded = []
+
+  def module(name):
+    loaded.append(name)
+    return modules[name]
+
+  monkeypatch.setattr(e5, "import_module", module)
+  monkeypatch.setattr(AIManager, "_DIALECTS", AIManager._DIALECTS.copy())
+  e5.register_multilingual_e5(tmp_path, query_only=True)
+  provider = AIProviderModel(id=1, name="test", dialect=e5.DIALECT, config={})
+  model = AIModelModel(
+    id=2,
+    provider=1,
+    native_model_id=e5.MODEL,
+    capabilities=(
+      EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
+    ),
+  )
+  records = (model, provider)
+  assert AIManager.embedding_mode(provider) == "query"
+  with pytest.raises(AIInputUnavailableError):
+    async_runner.run(AIManager.embed(2, ["not for this peer"], 384, records=records))
+  assert not loaded
+  for q in ["中文", "a" * 1000]:
+    result = async_runner.run(
+      AIManager.embed(2, [q], 384, records=records, purpose="query")
+    )
+    assert len(result[0]) == 384
+  assert batches[0] == [[0, 10, 3, 13, 2]]
+  assert batches[1] == [[0] + [6] * 510 + [2]]
+  assert loaded.count("onnxruntime") == 1

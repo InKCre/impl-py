@@ -86,7 +86,7 @@ class _Response(pydantic.BaseModel):
 
 @AIManager.register_dialect("core.heroku-inference.v1", config_model=_Config)
 class HerokuInferenceDialect(AIDialectAdapter):
-  manual_embeddings_only = True
+  embedding_mode = "manual"
   supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {
     "embedding": frozenset({"text"})
   }

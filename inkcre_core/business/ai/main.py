@@ -190,9 +190,11 @@ class AIManager:
       )
 
   @classmethod
-  def manual_embeddings_only(cls, provider: AIProviderModel | None) -> bool:
+  def embedding_mode(
+    cls, provider: AIProviderModel | None
+  ) -> typing.Literal["standard", "manual", "query"]:
     registration = cls._DIALECTS.get(provider.dialect) if provider else None
-    return registration is not None and registration.adapter.manual_embeddings_only
+    return registration.adapter.embedding_mode if registration else "standard"
 
   @classmethod
   async def can_execute(
@@ -214,7 +216,7 @@ class AIManager:
       AICapabilityUnavailableError,
     ):
       return False
-    if requirement.capability == "embedding" and target.adapter.manual_embeddings_only:
+    if requirement.capability == "embedding" and target.adapter.embedding_mode == "manual":
       return False
     requested_inputs = requirement.input_modalities
     requested_outputs = requirement.output_modalities
@@ -282,6 +284,8 @@ class AIManager:
         input_="text",
         output="vector",
       )
+      if target.adapter.embedding_mode == "query" and purpose != "query":
+        raise AIInputUnavailableError("This Peer can embed queries only")
       batch = tuple(inputs)
       request = target.adapter.prepare_embedding(
         target.config,

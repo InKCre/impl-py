@@ -30,3 +30,27 @@ MCP 的 `query` 支持显式选择，例如 `{"query":"给网络摄像头做物�
 按 [Heroku 价格](https://elements.heroku.com/addons/heroku-inference)、[请求契约](https://devcenter.heroku.com/articles/heroku-inference-api-v1-embeddings)和 [Embed v3 输入限制](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html)定价。接通前须再次确认模型版本、价格、实际计费粒度和上限。每项预占 512 token，按每百万输入 token 0.10 美元计算。每批最多 96 项。账本以十亿分之一美元为单位，UTC 月度 5 美元和整个试验累计 0.03 美元同时生效。账本按同一部署的 Heroku 账户汇总，与用户创建的供应商别名无关。此额度只约束通过受管调用发送的请求，无法限制其他程序或独立密钥。
 
 迁移并重新授予角色权限后，Core 在短事务中获取账户锁并写入内部表 `inkcre_internal.ai_cost_reservations`，成功提交后才调用模型。每次发送都有独立编号。回执确认后结算。结算前或用量未知时按全额占用并跨月保留，跨月结算记在较晚月份。超出预占的回执会阻断该账户后续发送。没有自动重试、清账或退款。账本不存问题和正文。恢复数据库前先停用授权，避免旧快照覆盖实际消耗，重新核账后才能恢复付费调用。
+
+## 低内存只查节点
+
+对只承担查询的服务，设置 `LOCAL_E5_QUERY_DIRECTORY` 并额外提供 onnxruntime 1.32.0 和 sentencepiece 0.2.3。未设置路径时不注册本地模型。首次请求才在工作线程上加载。该节点可用作语义查询默认节点，拒绝文档向量、全库维护和重建。另一个安装同一版模型的节点负责按批准范围建索引。注意检索程序的临时文档投影也需要能处理文档的节点。
+
+从上述同一版模型取 `sentencepiece.bpe.model` 和原始 `onnx/model.onnx`。在构建环境中将大张量原样移到相邻文件，保持相对路径，避免重复执行时追加已有文件。下面示例使用 onnx 1.24.0，目标目录必须是新目录。
+
+```python
+from pathlib import Path
+from shutil import copyfile
+import onnx
+
+output = Path("query-e5")
+output.mkdir()
+copyfile("sentencepiece.bpe.model", output / "sentencepiece.bpe.model")
+onnx.save_model(
+    onnx.load("onnx/model.onnx"), output / "model.onnx",
+    save_as_external_data=True, all_tensors_to_one_file=True,
+    location="weights", size_threshold=16384,
+)
+onnx.checker.check_model(str(output / "model.onnx"))
+```
+
+模型、权重、分词器和 Python 依赖需要随**每次**镜像更新交付。路径由服务端决定。不要让应用从请求传入的路径读取模型。切换前对照代表性中英文查询、精确名称及排序，观察首次加载和连续请求的内存。该路径使用 XLM-R 的特殊标记编号。常规文本以外，包含字面特殊标记的输入可能和完整分词器存在差异。

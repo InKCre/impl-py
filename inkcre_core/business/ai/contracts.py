@@ -91,7 +91,7 @@ class AIDialectAdapter:
   supported_features: dict[AICapabilityType, frozenset[str]] = {}
   supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {}
 
-  manual_embeddings_only = False
+  embedding_mode: Literal["standard", "manual", "query"] = "standard"
 
   def prepare_embedding(
     self,

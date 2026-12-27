@@ -5,6 +5,7 @@ import re
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
+from threading import Lock
 from typing import Annotated
 
 import numpy as np
@@ -33,34 +34,71 @@ class _Config(pydantic.BaseModel):
   ] = pydantic.Field(default=(), max_length=64)
 
 
-def register_multilingual_e5(directory: Path) -> None:
-  """Register local weights supplied by the operator, never a database path."""
-  ort = import_module("onnxruntime")
-  tokenizer = import_module("tokenizers").Tokenizer.from_file(
-    str(directory / "tokenizer.json")
-  )
-  tokenizer.enable_truncation(max_length=512)
-  tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
-  options = ort.SessionOptions()
-  options.intra_op_num_threads = 3
-  session = ort.InferenceSession(
-    str(directory / "model.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
-  )
-  fields = {entry.name for entry in session.get_inputs()}
+def _query_tokens(tokenizer, texts: list[str]):
+  # XLM-R reserves 0/1/2/3 for BOS, padding, EOS and unknown respectively.
+  sequences = [
+    [0, *(piece + 1 if piece else 3 for piece in tokenizer.encode(text)[:510]), 2]
+    for text in texts
+  ]
+  ids = np.full((len(texts), max(map(len, sequences))), 1, dtype=np.int64)
+  for index, sequence in enumerate(sequences):
+    ids[index, : len(sequence)] = sequence
+  return ids, (ids != 1).astype(np.int64)
+
+
+def register_multilingual_e5(directory: Path, *, query_only: bool = False) -> None:
+  """Register trusted weights. Load them only on first use, outside the event loop."""
+  lock = Lock()
+
+  @lru_cache(maxsize=1)
+  def runtime():
+    ort = import_module("onnxruntime")
+    options = ort.SessionOptions()
+    if query_only:
+      tokenizer = import_module("sentencepiece").SentencePieceProcessor(
+        model_file=str(directory / "sentencepiece.bpe.model")
+      )
+      # Keep external tensor data file-backed instead of duplicating it on the heap.
+      options.intra_op_num_threads = 1
+      options.enable_cpu_mem_arena = False
+      options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+      options.add_session_config_entry("session.disable_prepacking", "1")
+    else:
+      tokenizer = import_module("tokenizers").Tokenizer.from_file(
+        str(directory / "tokenizer.json")
+      )
+      tokenizer.enable_truncation(max_length=512)
+      tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
+      options.intra_op_num_threads = 3
+    session = ort.InferenceSession(
+      str(directory / "model.onnx"),
+      sess_options=options,
+      providers=["CPUExecutionProvider"],
+    )
+    return tokenizer, session, {entry.name for entry in session.get_inputs()}
 
   def encode(inputs: tuple[str, ...], purpose: EmbeddingPurpose) -> tuple[Vector, ...]:
     prefix = "query: " if purpose == "query" else "passage: "
-    # Bound the padded tensor even when callers request a large maintenance batch.
-    if len(inputs) > 16:
+    # Bound temporary tensors even on a long query or during baseline calculation.
+    size = 1 if query_only else 16
+    if len(inputs) > size:
       return tuple(
-        v for i in range(0, len(inputs), 16) for v in encode(inputs[i : i + 16], purpose)
+        v
+        for i in range(0, len(inputs), size)
+        for v in encode(inputs[i : i + size], purpose)
       )
-    tokens = tokenizer.encode_batch([prefix + item for item in inputs])
-    mask = np.asarray([row.attention_mask for row in tokens], dtype=np.int64)
+    tokenizer, session, fields = runtime()
+    texts = [prefix + item for item in inputs]
+    if query_only:
+      ids, mask = _query_tokens(tokenizer, texts)
+    else:
+      tokens = tokenizer.encode_batch(texts)
+      ids = np.asarray([row.ids for row in tokens], dtype=np.int64)
+      mask = np.asarray([row.attention_mask for row in tokens], dtype=np.int64)
     arrays = {
-      "input_ids": np.asarray([row.ids for row in tokens], dtype=np.int64),
+      "input_ids": ids,
       "attention_mask": mask,
-      "token_type_ids": np.asarray([row.type_ids for row in tokens], dtype=np.int64),
+      "token_type_ids": np.zeros_like(ids),
     }
     states = session.run(None, {key: arrays[key] for key in fields})[0]
     weights = mask[:, :, None].astype(np.float32)
@@ -88,8 +126,13 @@ def register_multilingual_e5(directory: Path) -> None:
       result.append(vector)
     return tuple(result)
 
+  def run(inputs, purpose, baseline):
+    with lock:
+      return project(inputs, purpose, baseline)
+
   @AIManager.register_dialect(DIALECT, config_model=_Config)
   class LocalE5(AIDialectAdapter):
+    embedding_mode = "query" if query_only else "standard"
     supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {
       "embedding": frozenset({"text"})
     }
@@ -109,7 +152,7 @@ def register_multilingual_e5(directory: Path) -> None:
 
       async def send():
         return await asyncio.to_thread(
-          project, inputs, purpose, settings.han_query_baseline
+          run, inputs, purpose, settings.han_query_baseline
         ), None
 
       return EmbeddingRequest(send)

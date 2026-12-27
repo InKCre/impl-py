@@ -200,7 +200,7 @@ class SemanticRetrievalManager:
     result, model, provider = records
     if result is None:
       raise EmbeddingProfileNotFoundError(f"Embedding Profile {profile} does not exist")
-    if implicit and AIManager.manual_embeddings_only(provider):
+    if implicit and AIManager.embedding_mode(provider) == "manual":
       raise SemanticRetrievalNotConfiguredError(
         "Manual embedding profiles cannot be defaults"
       )
@@ -381,8 +381,10 @@ class SemanticRetrievalManager:
   @classmethod
   async def _maintenance_profile(cls, profile: EmbeddingProfileID | None):
     selected, _, provider = await cls._load_profile_execution(profile)
-    if AIManager.manual_embeddings_only(provider):
-      raise SemanticRetrievalNotConfiguredError("Profile requires selected blocks")
+    if AIManager.embedding_mode(provider) != "standard":
+      raise SemanticRetrievalNotConfiguredError(
+        "Profile does not support bulk indexing here"
+      )
     return selected
 
   @classmethod
