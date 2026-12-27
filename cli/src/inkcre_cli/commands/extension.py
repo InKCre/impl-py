@@ -1,3 +1,5 @@
+import time
+
 import click
 
 from .. import upgrade as lifecycle
@@ -52,6 +54,15 @@ async def status(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer)
     )
 
 
+def _target(version: str, source_repository: str | None, registry: bool) -> lifecycle.Target:
+    if registry and source_repository is not None:
+        raise click.UsageError("--registry 与 --source-repository 只能使用其中一项")
+    target = lifecycle.Target(version=version)
+    if registry or source_repository is not None:
+        target["source_repository"] = source_repository
+    return target
+
+
 @extension.command()
 @click.argument("coordinate")
 @click.option("--distribution", required=True, type=click.Choice(["python", "module_federation"]))
@@ -72,18 +83,14 @@ async def select(
     peer,
 ):
     """为目标 Peer 选择准确 Distribution/版本；不隐式启用。"""
-    if registry and source_repository is not None:
-        raise click.UsageError("--registry 与 --source-repository 只能使用其中一项")
-    body = {"distribution": distribution, "version": version}
-    if registry or source_repository is not None:
-        body["source_repository"] = source_repository
+    target = _target(version, source_repository, registry)
     inv.show(
         await control(
             client,
             "POST",
             route(coordinate) + "/selection",
             params={"route_to_peer": peer},
-            body=body,
+            body={"distribution": distribution, **target},
         )
     )
 
@@ -156,19 +163,16 @@ async def upgrade(
     原来启用时依次停用、选择、启用，并等到目标版本运行；原来未启用时只选择。
     版本与来源已一致时不做修改。期间该 Extension 会暂时不可用。
     """
-    if registry and source_repository is not None:
-        raise click.UsageError("--registry 与 --source-repository 只能使用其中一项")
+    target = _target(version, source_repository, registry)
     inv.show(
         await lifecycle.Upgrade(
             inv,
             client,
             route(coordinate),
             coordinate,
-            version,
-            source_repository=source_repository,
-            registry=registry,
+            target,
             peer=peer,
-            budget=timeout_seconds,
+            deadline=time.monotonic() + timeout_seconds,
         ).run()
     )
 
