@@ -4,7 +4,8 @@ import asyncio
 import base64
 import os
 import re
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from io import BytesIO
@@ -16,6 +17,7 @@ from pyzipper import WZ_AES, AESZipFile
 from tests.asgi import peer_headers, router_client
 from extensions.accounting.bill_formats import BillError, BillRow, parse_statement
 from extensions.accounting.bill_matching import Item, flow, reconcile
+from extensions.accounting.graph import Graph, row_id
 from extensions.mail.resolver import MailMimePartResolver
 from extensions.mail.schema import CanonicalMimePart
 from inkcre_core.business.info_base.files import store_file
@@ -749,19 +751,22 @@ def test_masked_bank_matching_and_unknown_wallet_funding():
   )
 
 
-async def _seed_bill_rows(book, rows):
-  from dataclasses import asdict
-
-  from extensions.accounting.graph import Graph, row_id
-
+async def _seed_bill_rows(book: int, rows: list[BillRow]) -> list[int]:
   async with graph_uow() as uow:
-    graph = Graph(uow)
-    blocks = await graph.add_many(
-      "bill_row", [{**asdict(row), "key": row.key} for row in rows]
+    blocks = await Graph(uow).add_many(
+      "bill_row", [{**asdict(row), "key": row.key} for row in rows], book
     )
-    identities = [row_id(block) for block in blocks]
-    await graph.links([(identity, book, "book") for identity in identities])
-    return identities
+    return list(map(row_id, blocks))
+
+
+def _meituan_order(payment: BillRow, delay: int) -> BillRow:
+  return replace(
+    next(row for row in _rows(MEITUAN) if row.method == "微信支付"),
+    at=(datetime.fromisoformat(payment.at) + timedelta(seconds=delay)).isoformat(),
+    amount=payment.amount,
+    direction=payment.direction,
+    name="虚构美团订单",
+  )
 
 
 async def _review_book(mcp, methods):
@@ -932,13 +937,7 @@ async def test_bill_order_preserves_funds_and_classification(mcp):
   masked = next(
     row for row in bank_b if row.day == mapped.day and row.value == mapped.value
   )
-  detail = replace(
-    next(row for row in _rows(MEITUAN) if row.method == "微信支付"),
-    at=mapped.at,
-    amount=mapped.amount,
-    direction=mapped.direction,
-    name="虚构美团订单",
-  )
+  detail = _meituan_order(mapped, 10)
   source_transfer = next(row for row in bank_a if row.kind == "转账支取")
   target_transfer = next(row for row in bank_b if row.kind == "转账存入")
   combined_bank = next(
@@ -1117,7 +1116,6 @@ async def test_compact_bill_summary_and_bulk_decisions(mcp):
 
 def test_alipay_pocket_direction_is_taken_from_the_transfer():
   from extensions.accounting.bill_formats import _alipay
-  from extensions.accounting.bill_matching import flow
 
   row = [
     "2031-06-03 10:00:00",
@@ -1292,21 +1290,20 @@ async def test_summary_token_covers_unseen_rows_and_continues(mcp):
 
 
 @pytest.mark.database
-@pytest.mark.parametrize("first", ["funds", "merchant_draft", "merchant_posted"])
-async def test_merchant_review_finds_same_amount_on_other_accounts(mcp, first):
-  platform = replace(
-    _rows(WECHAT)[7],
-    name="虚构平台流水",
-    party="虚构对方",
-    kind="商户消费",
-  )
+@pytest.mark.parametrize(
+  ("first", "party", "delay"),
+  [
+    ("funds", "虚构对方", 0),
+    ("merchant_draft", "虚构对方", 0),
+    ("merchant_posted", "美团", 11),
+  ],
+)
+async def test_merchant_review_finds_same_amount_on_other_accounts(
+  mcp, first, party, delay
+):
+  platform = replace(_rows(WECHAT)[7], name="虚构平台流水", party=party, kind="商户消费")
   bank = _rows(BANK_A)[8]
-  merchant = replace(
-    next(row for row in _rows(MEITUAN) if row.method == "微信支付"),
-    at=platform.at,
-    amount=platform.amount,
-    direction=platform.direction,
-  )
+  merchant = _meituan_order(platform, delay)
 
   args = await _review_book(mcp, {platform.method: "1002", bank.method: "1002"})
   book = args["book"]
