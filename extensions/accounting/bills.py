@@ -27,7 +27,7 @@ from .bill_matching import (
   manual_match,
   reconcile,
 )
-from .domain import Category, ID, Input, Name, Voucher, fail, period_for
+from .domain import BookKey, Category, ID, Input, Name, Voucher, fail, period_for
 from .graph import (
   Data,
   Graph,
@@ -63,8 +63,8 @@ PageStatus = Literal[
 ]
 
 
-class BillBook(Input):
-  book: ID
+class BillBook(BookKey):
+  pass
 
 
 class ImportBillBody(Input):

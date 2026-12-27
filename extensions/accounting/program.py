@@ -2,9 +2,8 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import date
 import json
-from typing import Annotated, Any, Literal
+from typing import Literal, TypeAliasType
 
 from pydantic import Field, TypeAdapter
 
@@ -19,16 +18,22 @@ from . import bills, catalog, journal, ledger, reports, settlements
 from .domain import (
   ID,
   Action,
+  BalanceQuery,
   Book,
+  BookKey,
   Commodity,
-  Name,
+  DateWindow as DateWindow,
   Input,
+  LedgerQuery,
+  Name,
+  Page,
   Party,
   Post,
   Problem,
   Reverse,
   Settlement,
   Voucher,
+  VoucherQuery,
 )
 from .export import export_report
 from .graph import Data, Graph
@@ -50,37 +55,8 @@ from .records import (
 )
 
 
-class BookKey(Input):
-  book: ID
-
-
 class VoucherKey(BookKey):
   tx: ID
-
-
-class DateWindow(BookKey):
-  start: date | None = None
-  end: date | None = None
-
-  def window(self) -> tuple[str | None, str | None]:
-    return ledger.date_strings(self.start, self.end)
-
-
-class Page(Input):
-  offset: Annotated[int, Field(ge=0)] = 0
-  limit: Annotated[int, Field(ge=1, le=1000)] = 100
-
-
-class VoucherQuery(DateWindow, Page):
-  state: Literal["draft", "posted", "void"] | None = None
-
-
-class BalanceQuery(DateWindow):
-  quantity: bool = False
-
-
-class LedgerQuery(DateWindow, Page):
-  account: ID | None = None
 
 
 class PendingQuery(BookKey, Page):
@@ -148,19 +124,24 @@ class AccountingCall:
       self.books.add(book)
 
 
+type Handler[T: Input] = Callable[[AccountingCall, T], Awaitable[object]]
 _functions: list[Function] = []
 
 
 def expose[T: Input](
-  input_model: type[T], output_model: Any, description: str = "", *, writes: bool = False
-) -> Callable[[Callable[[AccountingCall, T], Awaitable[Any]]], Callable]:
-  def declare(handler: Callable[[AccountingCall, T], Awaitable[Any]]) -> Callable:
-    async def invoke(context: ProgramContext, args: T) -> Any:
-      call = context.state.get("accounting")
+  input_model: type[T],
+  output_model: type[object] | TypeAliasType,
+  description: str = "",
+  *,
+  writes: bool = False,
+) -> Callable[[Handler[T]], Handler[T]]:
+  def declare(handler: Handler[T]) -> Handler[T]:
+    async def invoke(context: ProgramContext, args: T) -> object:
+      call: AccountingCall | None = context.state.get("accounting")
       if call is None:
         call = context.state["accounting"] = AccountingCall(context)
       try:
-        if isinstance(args, (BookKey, bills.BillBook)):
+        if isinstance(args, BookKey):
           await call.prepare_book(args.book, writes=writes)
         return await handler(call, args)
       except Problem as error:
@@ -198,16 +179,7 @@ async def parties(call: AccountingCall, args: BookKey):
 
 @expose(VoucherQuery, Vouchers)
 async def vouchers(call: AccountingCall, args: VoucherQuery):
-  start, end = args.window()
-  return await ledger.search_vouchers(
-    call.graph,
-    args.book,
-    start=start,
-    end=end,
-    state=args.state,
-    offset=args.offset,
-    limit=args.limit,
-  )
+  return await ledger.search_vouchers(call.graph, args)
 
 
 @expose(VoucherKey, VoucherRecord)
@@ -225,17 +197,7 @@ async def balances(call: AccountingCall, args: BalanceQuery):
 
 @expose(LedgerQuery, DetailPage)
 async def detail_ledger(call: AccountingCall, args: LedgerQuery):
-  start, end = args.window()
-  return await ledger.detail(
-    call.graph,
-    args.book,
-    start,
-    end,
-    account=args.account,
-    cash_only=False,
-    offset=args.offset,
-    limit=args.limit,
-  )
+  return await ledger.detail(call.graph, args)
 
 
 @expose(BookKey, list[ReportDefinition])

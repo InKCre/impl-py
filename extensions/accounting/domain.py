@@ -15,7 +15,8 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-ID = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
+PathID = Annotated[int, Field(gt=0, le=2147483647)]
+ID = Annotated[PathID, Field(strict=True)]
 Name = Annotated[
   str,
   StringConstraints(
@@ -59,6 +60,47 @@ PERIOD = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
 
 class Input(BaseModel):
   model_config = ConfigDict(extra="forbid")
+
+
+class BookKey(Input):
+  book: ID
+
+
+class DateWindow(BookKey):
+  start: date | None = None
+  end: date | None = None
+
+  def window(self) -> tuple[str | None, str | None]:
+    if self.start and self.end and self.end < self.start:
+      fail("end", "end date must not precede the start date")
+    return (
+      self.start.isoformat() if self.start else None,
+      self.end.isoformat() if self.end else None,
+    )
+
+
+PageOffset = Annotated[int, Field(ge=0)]
+PageLimit = Annotated[int, Field(ge=1, le=1000)]
+
+
+class Page(Input):
+  offset: PageOffset = 0
+  limit: PageLimit = 100
+
+
+VoucherState = Literal["posted", "draft", "void"]
+
+
+class VoucherQuery(DateWindow, Page):
+  state: VoucherState | None = None
+
+
+class BalanceQuery(DateWindow):
+  quantity: bool = False
+
+
+class LedgerQuery(DateWindow, Page):
+  account: ID | None = None
 
 
 class Commodity(Input):

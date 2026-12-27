@@ -4,8 +4,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Annotated, Concatenate, Literal
 
-from fastapi import APIRouter, Header, Query, Request, Response
-from pydantic import Field
+from fastapi import APIRouter, Header, Request, Response
 from starlette.background import BackgroundTask
 from fastapi.responses import JSONResponse
 
@@ -24,7 +23,11 @@ from .domain import (
   Definition,
   Evidence,
   Input,
+  LedgerQuery,
+  PageLimit,
+  PageOffset,
   Party,
+  PathID as ID,
   Post,
   Problem,
   Reconciliation,
@@ -32,6 +35,8 @@ from .domain import (
   Settlement,
   Transfer,
   Voucher,
+  VoucherQuery,
+  VoucherState,
   fail,
 )
 from .export import export_report
@@ -49,7 +54,6 @@ from .records import (
 
 api = APIRouter()
 Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200, min_length=1)]
-ID = Annotated[int, Field(gt=0, le=2147483647)]
 Format = Literal["json", "csv", "xlsx"]
 type Operation = Callable[[Graph], Awaitable[Data]]
 
@@ -291,17 +295,14 @@ async def transactions(  # noqa: PLR0913
   book: ID,
   start: date | None = None,
   end: date | None = None,
-  state: Literal["posted", "draft", "void"] | None = None,
-  offset: int = Query(0, ge=0),
-  limit: int = Query(100, ge=1, le=1000),
+  state: VoucherState | None = None,
+  offset: PageOffset = 0,
+  limit: PageLimit = 100,
 ):
-  async def list_(graph):
-    first, last = ledger.date_strings(start, end)
-    return await ledger.search_vouchers(
-      graph, book, state=state, start=first, end=last, offset=offset, limit=limit
-    )
-
-  return await read(list_, book=book)
+  query = VoucherQuery(
+    book=book, start=start, end=end, state=state, offset=offset, limit=limit
+  )
+  return await read(lambda graph: ledger.search_vouchers(graph, query), book=book)
 
 
 @api.post("/books/{book}/transactions", response_model=VoucherRecord)
@@ -459,30 +460,25 @@ async def ledgers(  # noqa: PLR0913
   start: date | None = None,
   end: date | None = None,
   account: ID | None = None,
-  offset: int = Query(0, ge=0),
-  limit: int = Query(100, ge=1, le=1000),
+  offset: PageOffset = 0,
+  limit: PageLimit = 100,
   quantity: bool = False,
 ):
+  request = LedgerQuery(
+    book=book, start=start, end=end, account=account, offset=offset, limit=limit
+  )
+
   async def query(graph):
-    first, last = ledger.date_strings(start, end)
+    if kind in ("detail", "journal"):
+      return await ledger.detail(graph, request, cash_only=kind == "journal")
+    first, last = request.window()
     if kind == "open-items":
       result = await ledger.receivables(graph, book, last)
       result["settlements"] = await settlements.active_settlements(graph, book)
       return result
     if kind == "trial-balance":
       return await ledger.trial_balance(graph, book, first, last, quantity=quantity)
-    if kind == "general":
-      return await ledger.general(graph, book, first, last, account)
-    return await ledger.detail(
-      graph,
-      book,
-      first,
-      last,
-      account=account,
-      cash_only=kind == "journal",
-      offset=offset,
-      limit=limit,
-    )
+    return await ledger.general(graph, book, first, last, account)
 
   return await read(query, book=book)
 

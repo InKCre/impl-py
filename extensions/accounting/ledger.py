@@ -1,7 +1,6 @@
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date
 from fractions import Fraction
 
 from inkcre_core.schemas.info_base.aggregation import (
@@ -12,7 +11,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 )
 
 from .catalog import list_accounts, load_book
-from .domain import exact, fail, is_transfer, period_for, signed
+from .domain import LedgerQuery, VoucherQuery, exact, fail, is_transfer, period_for, signed
 from .graph import Data, Graph, batches, edge, resolver, view
 from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
@@ -237,27 +236,10 @@ async def headers(  # noqa: PLR0913
   )
 
 
-def date_strings(start: date | None, end: date | None) -> tuple[str | None, str | None]:
-  if start is not None and end is not None and end < start:
-    fail("end", "end date must not precede the start date")
-  return (
-    start.isoformat() if start is not None else None,
-    end.isoformat() if end is not None else None,
-  )
-
-
-async def search_vouchers(  # noqa: PLR0913
-  graph: Graph,
-  book: int,
-  *,
-  start: str | None,
-  end: str | None,
-  state: str | None,
-  offset: int,
-  limit: int,
-) -> Data:
-  docs = await headers(graph, book, state=state, start=start, end=end)
-  return {"rows": docs[offset : offset + limit], "total": len(docs)}
+async def search_vouchers(graph: Graph, query: VoucherQuery) -> Data:
+  start, end = query.window()
+  docs = await headers(graph, query.book, state=query.state, start=start, end=end)
+  return {"rows": docs[query.offset : query.offset + query.limit], "total": len(docs)}
 
 
 type Entry = tuple[Data, list[Data], list[int]]
@@ -276,28 +258,17 @@ async def entries(
       yield doc, postings[identity], files
 
 
-async def detail(  # noqa: PLR0913
-  graph: Graph,
-  book: int,
-  start: str | None,
-  end: str | None,
-  *,
-  account: int | None,
-  cash_only: bool,
-  offset: int,
-  limit: int,
-) -> Data:
+async def detail(graph: Graph, query: LedgerQuery, *, cash_only: bool = False) -> Data:
+  start, end = query.window()
+  account, book = query.account, query.book
   docs = await headers(graph, book, start=start, end=end)
   accounts = await list_accounts(graph, book)
-  if account is not None and account not in {item["id"] for item in accounts}:
-    fail("account_id", "not found in this book", 404)
-  selected = (
-    {account}
-    if account is not None
-    else {item["id"] for item in accounts if item["cash"]}
-    if cash_only
-    else {item["id"] for item in accounts}
-  )
+  if account is not None:
+    if not any(item["id"] == account for item in accounts):
+      fail("account_id", "not found in this book", 404)
+    selected = {account}
+  else:
+    selected = {item["id"] for item in accounts if not cash_only or item["cash"]}
   items = []
   matched = 0
   opening = await balances(graph, book, start, end) if start is not None else {}
@@ -311,9 +282,9 @@ async def detail(  # noqa: PLR0913
       if identity not in selected:
         continue
       running[identity] += signed(line)
-      if matched >= offset:
-        if len(items) == limit:
-          return {"rows": items, "next_offset": offset + limit}
+      if matched >= query.offset:
+        if len(items) == query.limit:
+          return {"rows": items, "next_offset": matched}
         items.append(
           {
             "transaction": doc,
