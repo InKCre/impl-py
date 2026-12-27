@@ -2,6 +2,7 @@ import sqlmodel
 
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.agent import AgentDefinitionModel, AgentForm
+from inkcre_core.schemas.ai import AIModelCapability, AIModelModel
 
 
 class AgentRepository(Repository):
@@ -12,6 +13,18 @@ class AgentRepository(Repository):
       AgentDefinitionModel.id == agent_id
     )
     return await self._one_or_none(statement, lock=for_update)
+
+  async def thread_inputs(
+    self, agent_id: int
+  ) -> tuple[AgentDefinitionModel, tuple[AIModelCapability, ...]] | None:
+    """Read the prompt, tools and model capabilities from one statement snapshot."""
+    statement = (
+      sqlmodel.select(AgentDefinitionModel, sqlmodel.col(AIModelModel.capabilities))
+      .join(AIModelModel)
+      .where(AgentDefinitionModel.id == agent_id)
+    )
+    row = (await self._session.execute(statement)).one_or_none()
+    return (row[0], row[1]) if row else None
 
   async def list(
     self, *, limit: int | None, cursor: int | None

@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
 from typing import cast
@@ -37,13 +36,15 @@ from inkcre_core.business.ai import (
   OpenAICompatibleDialect,
   UnknownAIDialectError,
 )
-from inkcre_core.business.ai import main as ai, requirements
+from inkcre_core.business.ai import requirements
 from inkcre_core.business.ai.dialects import openai_compatible
 from inkcre_core.business.ai.dialects.openai_responses import (
   OpenAIResponsesConfig,
   OpenAIResponsesDialect,
 )
 from inkcre_core.libs.obsrv import telemetry
+from inkcre_core.persistence.agent.repository import AgentRepository
+from inkcre_core.persistence.ai.repository import AIRepository
 from inkcre_core.schemas.agent import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -105,22 +106,11 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
     )
   }
 
-  class Catalog:
-    async def get_model(self, model_id: int) -> AIModelModel | None:
-      return models.get(model_id)
+  async def records(_repository, model_id: int):
+    model = models.get(model_id)
+    return model, providers.get(model.provider) if model else None
 
-    async def execution_records(
-      self, id_: int
-    ) -> tuple[AIModelModel | None, AIProviderModel | None]:
-      model = models.get(id_)
-      return model, providers.get(model.provider) if model else None
-
-  @asynccontextmanager
-  async def uow():
-    yield Catalog()
-
-  monkeypatch.setattr(ai, "ai_uow", uow)
-  monkeypatch.setattr(ai, "ai_read_uow", uow)
+  monkeypatch.setattr(AIRepository, "execution_records", records)
   return models, providers
 
 
@@ -247,7 +237,12 @@ async def test_chat_checks_the_whole_history_and_effective_tools(catalog, monkey
   agent = AgentDefinitionModel(
     name="reader", system_prompt="sys", model=41, tools=(), max_model_calls_per_turn=1
   )
-  monkeypatch.setattr(AgentManager, "get_definition", AsyncMock(return_value=agent))
+
+  async def inputs(_repository, _agent_id):
+    return agent, models[agent.model].capabilities
+
+  monkeypatch.setattr(AgentRepository, "get", AsyncMock(return_value=agent))
+  monkeypatch.setattr(AgentRepository, "thread_inputs", inputs)
   send = AsyncMock(return_value=AssistantMessage(content="done"))
   monkeypatch.setattr(AIManager._registration(OPENAI).adapter, "chat", send)
   text = UserMessage(content=(TextContentPart(text="question"),))

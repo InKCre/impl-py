@@ -7,7 +7,7 @@ import pydantic
 
 from inkcre_core.configuration import input_model
 from inkcre_core.libs.obsrv.telemetry import Operation
-from inkcre_core.persistence.ai.uow import ai_read_uow, ai_uow
+from inkcre_core.persistence.ai.uow import ai_read_uow
 from inkcre_core.schemas.ai import (
   AIDialectID,
   AIModelCapability,
@@ -130,14 +130,14 @@ class AIManager:
   @classmethod
   async def get_model(cls, model_id: AIModelID) -> AIModelModel | None:
     """Read a model without requiring its provider/dialect to execute here."""
-    async with ai_uow() as models:
+    async with ai_read_uow() as models:
       return await models.get_model(model_id)
 
   @classmethod
   async def list_models(
     cls, *, limit: int | None = None, cursor: int | None = None
   ) -> tuple[list[AIModelModel], int | None]:
-    async with ai_uow() as models:
+    async with ai_read_uow() as models:
       return await models.list_models(limit=limit, cursor=cursor)
 
   @classmethod

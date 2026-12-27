@@ -11,9 +11,9 @@ from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.agent import AgentID, AgentForm, AgentTools, AgentUpdateForm
-from inkcre_core.schemas.ai import ChatCapability, FunctionTool, SystemMessage, UserMessage
+from inkcre_core.schemas.ai import FunctionTool, SystemMessage, UserMessage
 
-from inkcre_core.persistence.agent.uow import agent_uow
+from inkcre_core.persistence.agent.uow import agent_read_uow, agent_uow
 from inkcre_core.validation import input_path
 
 from .contracts import (
@@ -90,14 +90,14 @@ class AgentManager:
 
   @classmethod
   async def get_definition(cls, agent_id: AgentID) -> AgentDefinitionModel | None:
-    async with agent_uow() as agents:
+    async with agent_read_uow() as agents:
       return await agents.get(agent_id)
 
   @classmethod
   async def list_definitions(
     cls, *, limit: int | None = None, cursor: int | None = None
   ) -> tuple[list[AgentDefinitionModel], int | None]:
-    async with agent_uow() as agents:
+    async with agent_read_uow() as agents:
       return await agents.list(limit=limit, cursor=cursor)
 
   @classmethod
@@ -235,24 +235,17 @@ class AgentManager:
     runtime: AgentRuntimeConfig | None = None,
   ) -> Thread:
     """Create one idle Thread from a persisted Agent definition snapshot."""
-    definition = await cls.get_definition(agent_id)
-    if definition is None:
+    async with agent_read_uow() as agents:
+      inputs = await agents.thread_inputs(agent_id)
+    if inputs is None:
       raise AgentNotFoundError(f"Agent {agent_id} does not exist")
-
+    definition, capabilities = inputs
     bound_tools = cls._bind_tools(definition.tools)
-    model = await AIManager.get_model(definition.model)
-    capabilities = model.capabilities if model is not None else ()
-    context_window_tokens = next(
-      (
-        capability.context_window_tokens
-        for capability in capabilities
-        if isinstance(capability, ChatCapability)
-      ),
-      None,
-    )
     state = ThreadState(
       model=definition.model,
-      context_window_tokens=context_window_tokens,
+      context_window_tokens=next(
+        (item.context_window_tokens for item in capabilities if item.type == "chat"), None
+      ),
       tools=tuple(tool.definition for tool in bound_tools),
       tool_choice=definition.tool_choice,
       max_model_calls_per_turn=definition.max_model_calls_per_turn,
