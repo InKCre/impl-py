@@ -505,7 +505,11 @@ def fractional_and_template(peer):
   preview = peer.upload(gzip.compress(xml))
   assert preview["unsupported"]["template-transactions"] == 1
   assert not preview["issues"], preview["issues"]
-  book = peer.commit(preview)["book_id"]
+  book = peer.commit(preview, json={"rates": {"fraction": "1"}})["book_id"]
+  path = f"/imports/gnucash/{preview['id']}/commit"
+  headers = {"Idempotency-Key": "reuse-rates"}
+  assert peer.submit(path, headers=headers)["book_id"] == book
+  peer.post(path, {"rates": {}}, headers=headers, status=409)
   docs = peer.get(f"/books/{book}/transactions")["rows"]
   assert len(docs) == 1 and docs[0]["external_guid"] == "fraction"
   rows = peer.get(

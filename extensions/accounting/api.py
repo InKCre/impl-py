@@ -67,7 +67,8 @@ async def mutate(  # noqa: PLR0913
   *,
   scope: str,
   key: str | None,
-  args=None,
+  args: object = None,
+  supplied: list[str] | None = None,
   book: int | None = None,
   lock: str | None = None,
   admit_jobs: bool = False,
@@ -91,14 +92,20 @@ async def mutate(  # noqa: PLR0913
         )
         if rows:
           receipt = content(rows[0])
-          if receipt["digest"] != digest:
+          # Older commit receipts only stored the normalized values.
+          if receipt["digest"] != digest or receipt.get("supplied", supplied) != supplied:
             fail("Idempotency-Key", "key was already used with different input", 409)
           return receipt["response"]
       response = await operation(graph)
       if identity is not None:
-        await graph.add(
-          "request", {"identity": identity, "digest": digest, "response": response}, book
-        )
+        record: dict[str, object] = {
+          "identity": identity,
+          "digest": digest,
+          "response": response,
+        }
+        if supplied is not None:
+          record["supplied"] = supplied
+        await graph.add("request", record, book)
       return response
   except Problem as error:
     return failure(error)
@@ -628,7 +635,10 @@ async def submit_import_attempt(
       scope=f"imports/gnucash/{identity}/{action}",
       lock=f"import-request:{identity}",
       key=key,
+      # Missing rates reuse a previous attempt. An explicit {} replaces them.
+      # Keep the existing digest readable by older extensions in both cases.
       args=body.model_dump(exclude_unset=retry),
+      supplied=None if retry else sorted(body.model_fields_set),
       admit_jobs=True,
     )
   )
