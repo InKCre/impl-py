@@ -1,7 +1,7 @@
 import json
 import pytest
 
-from tests.delivery.command_stubs import run_script, stub
+from tests.delivery.command_stubs import run_script
 
 HEAD = "a" * 40
 REPO = "example/core"
@@ -26,72 +26,71 @@ def run_data(run_id, workflow, **fields):
 
 @pytest.fixture
 def fake_github(tmp_path):
-  stub(
-    tmp_path / "gh",
-    """#!/bin/sh
-case "$*" in
-  'pr list --base main --head release/next --state open '*)
-    head="$PR_HEAD"
-    if test -f "$APPROVED" && test "$CHANGE_PR" = yes; then
-      head=changed
-    fi
-    jq -n --arg head "$head" '{number: 42, createdAt: "2026-12-25T00:09:00Z",
-        headRefOid: $head, isCrossRepository: false}' ;;
-  'pr list --head release/next --state open --limit 2 '*)
-    other_pr=no
-    if test "$OTHER_PR" = yes ||
-      { test "$OTHER_PR" = after_approval && test -f "$APPROVED"; }; then
-      other_pr=yes
-    fi
-    jq -n --arg head "$PR_HEAD" --arg other_pr "$other_pr" '
-      [{number: 42, baseRefName: "main", headRefOid: $head, isCrossRepository: false}]
-      | if $other_pr == "yes" then . + [.[0] | .number = 43 | .baseRefName = "staging"]
-        else . end' ;;
-  'api graphql --paginate '*)
-    test "$4 $5 $6 $7 $8 $9" = "-f owner=example -f repo=core -f head=$HEAD" || exit 89
-    # An installed app's organization can block this field with an IP allow list.
-    case "${11}" in *'app {'*) echo 'gh: IP allow list enabled' >&2; exit 1 ;; esac
-    if test -f "$POLLS"; then
-      polls="$(cat "$POLLS")"
-    else
-      polls=0
-    fi
-    printf '%s' "$((polls + 1))" > "$POLLS"
-    shift 11
-    test "$1" = --jq || exit 89
-    jq -c --argjson polls "$polls" --arg stagger "$STAGGER" '
-      map(select($stagger != "yes" or .id > 3 or (.id - 1) * 4 <= $polls))
-      | map({workflowRun: {databaseId: .id}})
-      | . + [{workflowRun: null}]
-      | {data: {repository: {object: {checkSuites: {nodes: .}}}}}
-    ' <<EOF | jq -r "$2"
+  (tmp_path / "bash_env").write_text(r"""
+gh() (
+  set +u
+  case "$*" in
+    'pr list --base main --head release/next --state open '*)
+      head="$PR_HEAD"
+      if test -f "$APPROVED" && test "$CHANGE_PR" = yes; then
+        head=changed
+      fi
+      jq -n --arg head "$head" '{number: 42, createdAt: "2026-12-25T00:09:00Z",
+          headRefOid: $head, isCrossRepository: false}' ;;
+    'pr list --head release/next --state open --limit 2 '*)
+      other_pr=no
+      if test "$OTHER_PR" = yes ||
+        { test "$OTHER_PR" = after_approval && test -f "$APPROVED"; }; then
+        other_pr=yes
+      fi
+      jq -n --arg head "$PR_HEAD" --arg other_pr "$other_pr" '
+        [{number: 42, baseRefName: "main", headRefOid: $head, isCrossRepository: false}]
+        | if $other_pr == "yes" then . + [.[0] | .number = 43 | .baseRefName = "staging"]
+          else . end' ;;
+    'api graphql --paginate '*)
+      test "$4 $5 $6 $7 $8 $9" = "-f owner=example -f repo=core -f head=$HEAD" || exit 89
+      # An installed app's organization can block this field with an IP allow list.
+      case "${11}" in *'app {'*) echo 'gh: IP allow list enabled' >&2; exit 1 ;; esac
+      if test -f "$POLLS"; then
+        polls="$(<"$POLLS")"
+      else
+        polls=0
+      fi
+      printf '%s' "$((polls + 1))" > "$POLLS"
+      shift 11
+      test "$1" = --jq || exit 89
+      jq -c --argjson polls "$polls" --arg stagger "$STAGGER" '
+        map(select($stagger != "yes" or .id > 3 or (.id - 1) * 4 <= $polls))
+        | map({workflowRun: {databaseId: .id}})
+        | . + [{workflowRun: null}]
+        | {data: {repository: {object: {checkSuites: {nodes: .}}}}}
+      ' <<EOF | jq -r "$2"
 $RUNS
 EOF
-    ;;
-  'api repos/example/core/actions/runs/'*)
-    id="${2##*/}"
-    ids=""
-    if test -f "$APPROVED" && test "$STICKY" != yes; then
-      ids="$(awk -F/ '{print $(NF-1)}' "$APPROVED")"
-    fi
-    polls="$(cat "$POLLS")"
-    jq -ce --arg id "$id" --arg ids "$ids" --arg flap "$FLAP" --argjson polls "$polls" '
-      .[] | select((.id | tostring) == $id)
-      | if ($ids | split("\n") | index($id)) != null
-        then .status = "queued" | .conclusion = null else . end
-      | if $flap == "yes" and $polls < 20 and $polls % 2 == 0
-        then .status = "requested" else . end' <<EOF
+      ;;
+    'api repos/example/core/actions/runs/'*)
+      id="${2##*/}"
+      ids=""
+      if test -f "$APPROVED" && test "$STICKY" != yes; then
+        ids="$(awk -F/ '{print $(NF-1)}' "$APPROVED")"
+      fi
+      polls="$(<"$POLLS")"
+      jq -ce --arg id "$id" --arg ids "$ids" --arg flap "$FLAP" --argjson polls "$polls" '
+        .[] | select((.id | tostring) == $id)
+        | if ($ids | split("\n") | index($id)) != null
+          then .status = "queued" | .conclusion = null else . end
+        | if $flap == "yes" and $polls < 20 and $polls % 2 == 0
+          then .status = "requested" else . end' <<EOF
 $RUNS
 EOF
-    ;;
-  'api --method POST repos/example/core/actions/runs/'*'/approve')
-    printf '%s\n' "$4" >> "$APPROVED"
-    test "${4#*/runs/}" != "${FAIL_ID:-never}/approve" ;;
-  *) exit 88 ;;
-esac
-""",
-  )
-  (tmp_path / "bash_env").write_text("""sleep() { SECONDS=$((SECONDS + 120)); }
+      ;;
+    'api --method POST repos/example/core/actions/runs/'*'/approve')
+      printf '%s\n' "$4" >> "$APPROVED"
+      test "${4#*/runs/}" != "${FAIL_ID:-never}/approve" ;;
+    *) exit 88 ;;
+  esac
+)
+sleep() { SECONDS=$((SECONDS + 120)); }
 jq() {
   if [[ "${FAIL_WAITING_IDS:-}" == yes &&
         "$2" == '.[] | select(.waiting) | .id | numbers' ]]; then

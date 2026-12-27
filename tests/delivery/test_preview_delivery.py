@@ -28,38 +28,41 @@ def _pull(scenario="current"):
 
 
 def _github(tmp_path):
-  stub(
-    tmp_path / "gh",
+  shell = tmp_path / "bash_env"
+  shell.write_text(
     r"""
-    #!/bin/sh
-    cd "$TMPDIR" || exit 1
-    case "$*" in
-      "api repos/InKCre/impl-py/pulls/123")
-        [ ! -f pull-error ] || exit 17
-        if [ -f updated-pull.json ] && { [ -f waited ] || [ -f listed ]; }; then
-          cat updated-pull.json
-        else
-          cat pull.json
-        fi ;;
-      *"/pulls/123/files?per_page=100")
-        [ ! -f files-error ] || exit 17
-        touch listed
-        cat files.json ;;
-      *"/commits/$HEAD_SHA/check-runs?per_page=100")
-        if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi
-        if [ -f waited ] && [ -f recovered.json ]; then
-          cat recovered.json
-        else
-          cat checks.json
-        fi ;;
-      *"actions/runs/42/artifacts"*) cat artifacts ;;
-      *"actions/runs/42") cat run ;;
-      *"/pulls "*) cat pulls ;;
-      *) exit 89 ;;
-    esac
-    """,
+    sleep() { echo "$1" >> "$TMPDIR/waited"; }
+    gh() (
+      cd "$TMPDIR" || exit 1
+      case "$*" in
+        "api repos/InKCre/impl-py/pulls/123")
+          [ ! -f pull-error ] || exit 17
+          if [ -f updated-pull.json ] && { [ -f waited ] || [ -f listed ]; }; then
+            cat updated-pull.json
+          else
+            cat pull.json
+          fi ;;
+        *"/pulls/123/files?per_page=100")
+          [ ! -f files-error ] || exit 17
+          touch listed
+          cat files.json ;;
+        *"/commits/${HEAD_SHA:-}/check-runs?per_page=100")
+          if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi
+          if [ -f waited ] && [ -f recovered.json ]; then
+            cat recovered.json
+          else
+            cat checks.json
+          fi ;;
+        *"actions/runs/42/artifacts"*) cat artifacts ;;
+        *"actions/runs/42") cat run ;;
+        *"/pulls "*) cat pulls ;;
+        *) exit 89 ;;
+      esac
+    )
+    """
   )
   return {
+    "BASH_ENV": str(shell),
     "GITHUB_REPOSITORY": REPOSITORY["full_name"],
     "GH_TOKEN": "fixture-only",
     "GITHUB_OUTPUT": str(tmp_path / "output"),
@@ -69,7 +72,6 @@ def _github(tmp_path):
 @pytest.fixture
 def preview_checks(tmp_path):
   (tmp_path / "pull.json").write_text(json.dumps(_pull()))
-  stub(tmp_path / "sleep", '#!/bin/sh\necho "$1" >> "$TMPDIR/waited"\n')
   return {
     **_github(tmp_path),
     "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
