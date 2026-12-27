@@ -28,9 +28,29 @@ MEDIA_RESOLVER = "extensions.twitter.media.v1"
 LEGACY_POST_RESOLVER = "extensions.twitter.tweet.v1"
 REFERENCE_SCHEMA = "extensions.twitter.reference.v1"
 TWITTER_WRITE_LOCK = "extensions.twitter.reconcile"
-RESOLVERS = {"users": USER_RESOLVER, "posts": POST_RESOLVER, "media": MEDIA_RESOLVER}
-MODELS = {"users": TwitterUser, "posts": TwitterPost, "media": TwitterMedia}
-KINDS = tuple(MODELS)
+
+
+class ArchiveKind[Entity: TwitterRecord]:
+  """Each graph key names a full entity or a reference containing its ID alone."""
+
+  def __init__(self, resolver: str, model: type[Entity]) -> None:
+    self.resolver = resolver
+    self.model = model
+    self.stored = pydantic.TypeAdapter[Entity | TwitterIdentity](
+      typing.Annotated[model | TwitterIdentity, pydantic.Field(union_mode="left_to_right")]
+    )
+
+  def decode(self, raw: str | bytes) -> Entity | TwitterIdentity:
+    # External storage can supply UTF-16 or UTF-8 with a byte order mark.
+    return self.stored.validate_python(json.loads(raw))
+
+
+USER = ArchiveKind(USER_RESOLVER, TwitterUser)
+POST = ArchiveKind(POST_RESOLVER, TwitterPost)
+MEDIA = ArchiveKind(MEDIA_RESOLVER, TwitterMedia)
+_KINDS = {"users": USER, "posts": POST, "media": MEDIA}
+KINDS = tuple(_KINDS)
+
 Record = dict[str, typing.Any]
 Identity = tuple[str, str]
 
@@ -112,7 +132,7 @@ def _reference_content(kind: str, position: int | None) -> str:
   return _json(content)
 
 
-def _is_reference(content: str, *, author_only: bool = False) -> bool:
+def is_archive_reference(content: str, *, author_only: bool = False) -> bool:
   try:
     value = json.loads(content)
   except ValueError:
@@ -137,7 +157,7 @@ async def _load_roots(
   result: dict[Identity, BlockModel] = {}
   for kind in KINDS:
     ids = {native_id for candidate_kind, native_id in identities if candidate_kind == kind}
-    resolvers = (RESOLVERS[kind],)
+    resolvers = (_KINDS[kind].resolver,)
     if include_legacy and kind == "posts":
       resolvers += (LEGACY_POST_RESOLVER,)
     candidates = await uow.blocks.find_json_field_many(resolvers, "id", ids)
@@ -207,12 +227,12 @@ async def persist_twitter(
       value = {field: item for field, item in value.items() if field != "text"}
     merged = merge_archive_record(existing, value)
     if key in incoming:
-      MODELS[key[0]].model_validate(merged)
+      _KINDS[key[0]].model.model_validate(merged)
     if key[0] == "posts":
       references[key] = tuple(_references(merged))
     if root is not None and key not in incoming:
       continue
-    resolver = RESOLVERS[key[0]]
+    resolver = _KINDS[key[0]].resolver
     content = _json(merged)
     if root is None:
       new.append((key, BlockForm(resolver=resolver, content=content)))
@@ -237,7 +257,8 @@ async def persist_twitter(
     roots.update(await _load_roots(retained, uow, include_legacy=True))
     absent = sorted(retained - roots.keys())
     placeholders = await uow.blocks.create_many(
-      BlockForm(resolver=RESOLVERS[key[0]], content=_json({"id": key[1]})) for key in absent
+      BlockForm(resolver=_KINDS[key[0]].resolver, content=_json({"id": key[1]}))
+      for key in absent
     )
     roots.update(zip(absent, placeholders, strict=True))
 
@@ -266,7 +287,7 @@ async def persist_twitter(
       desired.add((row_id(post), row_id(roots["users", uid]), author_edge))
   stale: list[int] = []
   for relation in await uow.relations.get_outgoing_many(post_ids | linked_posts):
-    if not _is_reference(
+    if not is_archive_reference(
       relation.content, author_only=relation.from_block_id in linked_posts
     ):
       continue
@@ -306,12 +327,12 @@ async def read_twitter(identities: Collection[Identity]) -> TwitterReadResult:
     roots = await _load_roots(identities, uow)
     records: dict[Identity, TwitterRecord] = {}
     invalid: set[Identity] = set()
-    for key in identities:
-      root = roots.get(key)
-      if root is None or json.loads(root.content) == {"id": key[1]}:
-        continue
+    for key, root in roots.items():
       try:
-        records[key] = MODELS[key[0]].model_validate_json(root.content)
+        value = _KINDS[key[0]].stored.validate_json(root.content)
       except pydantic.ValidationError:
         invalid.add(key)
+        continue
+      if not isinstance(value, TwitterIdentity):
+        records[key] = value
   return TwitterReadResult(records=records, invalid=frozenset(invalid))

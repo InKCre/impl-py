@@ -1,18 +1,28 @@
 import json
-import typing
-from typing import Optional as Opt
 
-import pydantic
-
-from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
+from app.business.info_base.resolver import (
+  DocumentResolver,
+  Resolver,
+  ResolverManager,
+  TextProjectionContext,
+)
 from app.business.info_base.resolver.label import format_label
 from app.business.info_base.services import BlockService
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
-from .schema import Tweet
-from .model import TwitterIdentity, TwitterMedia, TwitterPost, TwitterUser, UrlEntity
 from inkcre_core.business.info_base.resolver.references import MaterialReference
-from .reconcile import MEDIA_RESOLVER, POST_RESOLVER, REFERENCE_SCHEMA, USER_RESOLVER
+
+from .model import TwitterIdentity, TwitterMedia, TwitterPost, TwitterUser, UrlEntity
+from .reconcile import (
+  MEDIA,
+  MEDIA_RESOLVER,
+  POST,
+  POST_RESOLVER,
+  USER,
+  USER_RESOLVER,
+  is_archive_reference,
+)
+from .schema import Tweet
 
 
 class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"):
@@ -78,11 +88,9 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
     )
 
   @classmethod
-  def create_block(cls, content: Tweet, storage: Opt[int] = None) -> BlockForm:
+  def create_block(cls, content: Tweet, storage: int | None = None) -> BlockForm:
     """Create a BlockForm from Tweet."""
-    tweet_dict = content.model_dump()
-    tweet_dict.pop("attachments", None)
-    tweet_dict.pop("links", None)
+    tweet_dict = content.model_dump(exclude={"attachments", "links"})
     return BlockForm(
       resolver=cls.__rsotype__,
       content=json.dumps(tweet_dict),
@@ -92,24 +100,7 @@ class TweetResolver(Resolver[Tweet, str], rso_type="extensions.twitter.tweet.v1"
   @classmethod
   def create_graph(cls, content: Tweet) -> StarsGraphForm:
     """Create a StarsGraphForm from Tweet."""
-    block = cls.create_block(content)
-    return StarsGraphForm(
-      block=block,
-      out_arcs=(),
-    )
-
-
-Native = typing.TypeVar("Native", bound=pydantic.BaseModel)
-
-
-async def _native_content(
-  resolver: Resolver, model: type[Native], *, refresh: bool
-) -> Native | TwitterIdentity:
-  raw = await resolver.get_raw_content(refresh=refresh)
-  value = json.loads(raw)
-  if isinstance(value, dict) and set(value) == {"id"}:
-    return TwitterIdentity.model_validate(value)
-  return model.model_validate(value)
+    return StarsGraphForm(block=cls.create_block(content), out_arcs=())
 
 
 class ArchivePostResolver(
@@ -118,8 +109,8 @@ class ArchivePostResolver(
   async def _get_solved_content(
     self, *, refresh: bool = False, materialize_missing: bool = True
   ) -> TwitterPost | TwitterIdentity:
-    del materialize_missing
-    return await _native_content(self, TwitterPost, refresh=refresh)
+    raw = await self.get_raw_content(refresh=refresh)
+    return POST.decode(raw)
 
   async def read_references(self) -> list[MaterialReference]:
     """Read the expanded destinations in the saved post, without querying X."""
@@ -147,19 +138,13 @@ class ArchivePostResolver(
     parts.append(f"author: {post.authorId}")
     if context != "lexical":
       for relation in await self.get_relations(include_in=False, refresh=refresh):
-        try:
-          reference = json.loads(relation.content)
-        except ValueError:
-          continue
-        if reference != {"schema": REFERENCE_SCHEMA, "type": "author"}:
+        if not is_archive_reference(relation.content, author_only=True):
           continue
         author = await BlockService.get(relation.to_block_id)
         if author is not None and author.resolver == USER_RESOLVER:
-          value = json.loads(author.content)
-          if set(value) != {"id"}:
-            user = TwitterUser.model_validate(value)
-            if user.id == post.authorId:
-              parts.append(f"{user.name} @{user.handle}")
+          user = USER.decode(author.content)
+          if isinstance(user, TwitterUser) and user.id == post.authorId:
+            parts.append(f"{user.name} @{user.handle}")
         break
     if post.text is not None:
       parts.append(post.text.text)
@@ -180,23 +165,16 @@ class ArchivePostResolver(
 
 
 class ArchiveUserResolver(
-  Resolver[TwitterUser | TwitterIdentity, str], rso_type=USER_RESOLVER
+  DocumentResolver[TwitterUser | TwitterIdentity, str], rso_type=USER_RESOLVER
 ):
-  async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
-  ) -> TwitterUser | TwitterIdentity:
-    del materialize_missing
-    return await _native_content(self, TwitterUser, refresh=refresh)
+  content_model = USER.model
+  decode_inline = False
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, materialize_missing
-    user = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  @classmethod
+  def decode_json(cls, raw: str | bytes) -> TwitterUser | TwitterIdentity:
+    return USER.decode(raw)
+
+  def text_from(self, user: TwitterUser | TwitterIdentity) -> str:
     if isinstance(user, TwitterIdentity):
       return user.id
     return "\n".join(
@@ -212,31 +190,23 @@ class ArchiveUserResolver(
       if value is not None
     )
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    user = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, user: TwitterUser | TwitterIdentity) -> str:
     return format_label(
       "twitter user", f"@{user.handle}" if isinstance(user, TwitterUser) else user.id
     )
 
 
 class ArchiveMediaResolver(
-  Resolver[TwitterMedia | TwitterIdentity, str], rso_type=MEDIA_RESOLVER
+  DocumentResolver[TwitterMedia | TwitterIdentity, str], rso_type=MEDIA_RESOLVER
 ):
-  async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
-  ) -> TwitterMedia | TwitterIdentity:
-    del materialize_missing
-    return await _native_content(self, TwitterMedia, refresh=refresh)
+  content_model = MEDIA.model
+  decode_inline = False
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context, materialize_missing
-    media = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  @classmethod
+  def decode_json(cls, raw: str | bytes) -> TwitterMedia | TwitterIdentity:
+    return MEDIA.decode(raw)
+
+  def text_from(self, media: TwitterMedia | TwitterIdentity) -> str:
     if isinstance(media, TwitterIdentity):
       return media.id
     return "\n".join(
@@ -245,8 +215,7 @@ class ArchiveMediaResolver(
       if value is not None
     )
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    media = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, media: TwitterMedia | TwitterIdentity) -> str:
     label = (
       media.title or media.alt or media.id if isinstance(media, TwitterMedia) else media.id
     )
