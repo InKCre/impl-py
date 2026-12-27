@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import datetime
+from collections.abc import Mapping, Sequence
 from email.utils import parsedate_to_datetime
 import html
 from pathlib import Path
@@ -59,15 +60,52 @@ def _media_id(media: dict) -> str | None:
   return match[1] if match else None
 
 
-def _provider_counts(raw: dict, names: dict[str, str], observed_at: str) -> dict:
-  values = {
-    name: raw[source] for source, name in names.items() if raw.get(source) is not None
-  }
-  return (
-    {"counts": values, "countsObservedAt": {name: observed_at for name in values}}
-    if values
-    else {}
+_MEDIA_KINDS = {"photo": "photo", "video": "video", "animated_gif": "gif"}
+
+
+def _known(**fields: object) -> dict[str, object]:
+  """A missing provider fact must not clear the previously archived value."""
+  return {key: value for key, value in fields.items() if value is not None}
+
+
+def _provider_counts(
+  raw: Mapping[str, object], observed_at: str, *, likes: object, views: object = None
+) -> dict[str, object]:
+  counts = _known(
+    replies=raw.get("reply_count"),
+    reposts=raw.get("retweet_count"),
+    quotes=raw.get("quote_count"),
+    likes=likes,
+    bookmarks=raw.get("bookmark_count"),
+    views=views,
   )
+  if not counts:
+    return {}
+  return {"counts": counts, "countsObservedAt": dict.fromkeys(counts, observed_at)}
+
+
+def _media_details(
+  dimensions: Mapping[str, object],
+  alt: object,
+  variants: Sequence[Mapping[str, object]] | None,
+  *,
+  bitrate: typing.Literal["bit_rate", "bitrate"],
+  duration: object,
+) -> dict[str, object]:
+  details = _known(width=dimensions.get("width"), height=dimensions.get("height"), alt=alt)
+  if variants:
+    details["video"] = {
+      **_known(durationMs=duration),
+      "variants": [
+        {
+          "url": variant["url"],
+          "type": variant["content_type"],
+          **({"bitrate": variant[bitrate]} if bitrate in variant else {}),
+        }
+        for variant in variants
+      ],
+    }
+  return details
 
 
 def _official_archive(
@@ -80,39 +118,21 @@ def _official_archive(
     if media_id is None:
       continue
     media_ids[raw["media_key"]] = media_id
-    kind = {"photo": "photo", "video": "video", "animated_gif": "gif"}.get(raw["type"])
+    kind = _MEDIA_KINDS.get(raw["type"])
     url = raw.get("url") if kind == "photo" else raw.get("preview_image_url")
     if kind is None or not url:
       continue
-    item = {"id": media_id, "type": kind, "url": url}
-    item.update(
-      {
-        target: raw[source]
-        for source, target in {
-          "width": "width",
-          "height": "height",
-          "alt_text": "alt",
-        }.items()
-        if raw.get(source) is not None
-      }
+    details = _media_details(
+      raw,
+      raw.get("alt_text"),
+      raw.get("variants"),
+      bitrate="bit_rate",
+      duration=raw.get("duration_ms"),
     )
-    if raw.get("variants"):
-      item["video"] = {
-        "variants": [
-          {
-            "url": variant["url"],
-            "type": variant["content_type"],
-            **({"bitrate": variant["bit_rate"]} if "bit_rate" in variant else {}),
-          }
-          for variant in raw["variants"]
-        ]
-      }
-      if raw.get("duration_ms") is not None:
-        item["video"]["durationMs"] = raw["duration_ms"]
-    media.append(item)
+    media.append({"id": media_id, "type": kind, "url": url, **details})
   posts = []
   for raw in [*raw_tweets, *includes.get("tweets", ())]:
-    post = {
+    post: dict[str, object] = {
       "id": raw["id"],
       "authorId": raw["author_id"],
       "createdAt": _instant(raw["created_at"]),
@@ -132,13 +152,7 @@ def _official_archive(
         post["quote"] = {"postId": references["quoted"]}
       if raw.get("conversation_id") and raw["conversation_id"] != raw["id"]:
         post["conversationId"] = raw["conversation_id"]
-      post.update(
-        {
-          target: raw[source]
-          for source, target in {"lang": "lang", "possibly_sensitive": "sensitive"}.items()
-          if raw.get(source) is not None
-        }
-      )
+      post.update(_known(lang=raw.get("lang"), sensitive=raw.get("possibly_sensitive")))
       attached = [
         media_ids[key]
         for key in raw.get("attachments", {}).get("media_keys", ())
@@ -146,18 +160,13 @@ def _official_archive(
       ]
       if attached:
         post["mediaIds"] = attached
+      metrics = raw.get("public_metrics", {})
       post.update(
         _provider_counts(
-          raw.get("public_metrics", {}),
-          {
-            "reply_count": "replies",
-            "retweet_count": "reposts",
-            "quote_count": "quotes",
-            "like_count": "likes",
-            "bookmark_count": "bookmarks",
-            "impression_count": "views",
-          },
+          metrics,
           observed_at,
+          likes=metrics.get("like_count"),
+          views=metrics.get("impression_count"),
         )
       )
     posts.append(post)
@@ -167,13 +176,13 @@ def _official_archive(
 def _twikit_archive(
   tweets: typing.Iterable[twikit.Tweet], observed_at: str
 ) -> TwitterBatch:
-  posts: dict[str, dict] = {}
-  media: dict[str, dict] = {}
+  posts: dict[str, dict[str, object]] = {}
+  media: dict[str, dict[str, object]] = {}
 
   def collect(tweet: twikit.Tweet) -> None:
     if tweet.id in posts:
       return
-    post: dict[str, typing.Any] = {
+    post: dict[str, object] = {
       "id": tweet.id,
       "authorId": tweet.user.id,
       "createdAt": _instant(tweet.created_at_datetime),
@@ -196,48 +205,23 @@ def _twikit_archive(
       post["lang"] = tweet.lang
     post.update(
       _provider_counts(
-        tweet._legacy,
-        {
-          "reply_count": "replies",
-          "retweet_count": "reposts",
-          "quote_count": "quotes",
-          "favorite_count": "likes",
-          "bookmark_count": "bookmarks",
-        },
-        observed_at,
+        tweet._legacy, observed_at, likes=tweet._legacy.get("favorite_count")
       )
     )
     attached = []
     for item in tweet.media:
-      kind = {"photo": "photo", "video": "video", "animated_gif": "gif"}.get(item.type)
+      kind = _MEDIA_KINDS.get(item.type)
       if kind is None or not item.id or not item.media_url:
         continue
-      value: dict[str, typing.Any] = {"id": item.id, "type": kind, "url": item.media_url}
-      original = item._data.get("original_info") or {}
-      value.update(
-        {
-          name: original[name]
-          for name in ("width", "height")
-          if original.get(name) is not None
-        }
-      )
-      if item._data.get("ext_alt_text") is not None:
-        value["alt"] = item._data["ext_alt_text"]
       info = item._data.get("video_info") or {}
-      if info.get("variants"):
-        value["video"] = {
-          "variants": [
-            {
-              "url": variant["url"],
-              "type": variant["content_type"],
-              **({"bitrate": variant["bitrate"]} if "bitrate" in variant else {}),
-            }
-            for variant in info["variants"]
-          ]
-        }
-        if info.get("duration_millis") is not None:
-          value["video"]["durationMs"] = info["duration_millis"]
-      media[item.id] = value
+      details = _media_details(
+        item._data.get("original_info") or {},
+        item._data.get("ext_alt_text"),
+        info.get("variants"),
+        bitrate="bitrate",
+        duration=info.get("duration_millis"),
+      )
+      media[item.id] = {"id": item.id, "type": kind, "url": item.media_url, **details}
       attached.append(item.id)
     if attached:
       post["mediaIds"] = attached
@@ -245,10 +229,7 @@ def _twikit_archive(
   for tweet in tweets:
     collect(tweet)
   return TwitterBatch.model_validate(
-    {
-      "posts": list(posts.values()),
-      "media": list(media.values()),
-    }
+    {"posts": list(posts.values()), "media": list(media.values())}
   )
 
 

@@ -15,11 +15,13 @@ def _merge_content(target: dict[str, JsonValue], incoming: dict[str, JsonValue])
       target[key] = copy.deepcopy(value)
 
 
-def _observation_time_at_millisecond_precision(value: str) -> datetime.datetime:
+def _milliseconds(value: str) -> datetime.datetime:
   parsed = datetime.datetime.fromisoformat(value)
-  microseconds_per_millisecond = 1_000
-  milliseconds = parsed.microsecond // microseconds_per_millisecond
-  return parsed.replace(microsecond=milliseconds * microseconds_per_millisecond)
+  return parsed.replace(microsecond=parsed.microsecond // 1000 * 1000)
+
+
+def _mapping(value: JsonValue) -> dict[str, JsonValue]:
+  return value if isinstance(value, dict) else {}
 
 
 def merge_archive_record(
@@ -38,15 +40,9 @@ def merge_archive_record(
   if not isinstance(counts, dict):
     return result
 
-  current_counts = result.get("counts")
-  if not isinstance(current_counts, dict):
-    current_counts = {}
-  current_times = result.get("countsObservedAt")
-  if not isinstance(current_times, dict):
-    current_times = {}
-  incoming_times = incoming.get("countsObservedAt")
-  if not isinstance(incoming_times, dict):
-    incoming_times = {}
+  current_counts = _mapping(result.get("counts"))
+  current_times = _mapping(result.get("countsObservedAt"))
+  incoming_times = _mapping(incoming.get("countsObservedAt"))
 
   for key, value in counts.items():
     observed_at = incoming_times.get(key)
@@ -54,8 +50,7 @@ def merge_archive_record(
     if (
       isinstance(observed_at, str)
       and isinstance(current_time, str)
-      and _observation_time_at_millisecond_precision(observed_at)
-      < _observation_time_at_millisecond_precision(current_time)
+      and _milliseconds(observed_at) < _milliseconds(current_time)
     ):
       continue
     count_changed = key not in current_counts or current_counts[key] != value

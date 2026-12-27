@@ -29,9 +29,9 @@ MEDIA_RESOLVER = "extensions.twitter.media.v1"
 LEGACY_POST_RESOLVER = "extensions.twitter.tweet.v1"
 REFERENCE_SCHEMA = "extensions.twitter.reference.v1"
 TWITTER_WRITE_LOCK = "extensions.twitter.reconcile"
-KINDS = ("users", "posts", "media")
 RESOLVERS = {"users": USER_RESOLVER, "posts": POST_RESOLVER, "media": MEDIA_RESOLVER}
 MODELS = {"users": TwitterUser, "posts": TwitterPost, "media": TwitterMedia}
+KINDS = tuple(MODELS)
 Record = dict[str, typing.Any]
 Identity = tuple[str, str]
 
@@ -81,23 +81,15 @@ def _is_reference(content: str, *, author_only: bool = False) -> bool:
     value = json.loads(content)
   except ValueError:
     return False
-  if not isinstance(value, dict) or value.get("schema") != REFERENCE_SCHEMA:
+  if not isinstance(value, dict) or value.pop("schema", None) != REFERENCE_SCHEMA:
     return False
+  kind = value.pop("type", None)
   if author_only:
-    return set(value) == {"schema", "type"} and value.get("type") == "author"
-  if value.get("type") == "media":
-    position = value.get("position")
-    return (
-      set(value) == {"schema", "type", "position"}
-      and type(position) is int
-      and position >= 0
-    )
-  return set(value) == {"schema", "type"} and value.get("type") in {
-    "author",
-    "reply",
-    "quote",
-    "repost",
-  }
+    return not value and kind == "author"
+  if kind == "media":
+    position = value.pop("position", None)
+    return not value and type(position) is int and position >= 0
+  return not value and kind in {"author", "reply", "quote", "repost"}
 
 
 async def _load_roots(
@@ -138,10 +130,9 @@ async def persist_twitter(
   """
   await uow.blocks.acquire_transaction_lock(TWITTER_WRITE_LOCK)
   incoming: dict[Identity, Record] = {}
-  for kind in KINDS:
-    if kind == "users" and (batch.posts or batch.media):
-      continue
-    for record in getattr(batch, kind):
+  profiles = () if batch.posts or batch.media else batch.users
+  for kind, group in (("users", profiles), ("posts", batch.posts), ("media", batch.media)):
+    for record in group:
       key = (kind, record.id)
       incoming[key] = merge_archive_record(
         incoming.get(key, {}), record.model_dump(mode="json", exclude_unset=True)
@@ -171,17 +162,20 @@ async def persist_twitter(
     if key in incoming:
       MODELS[key[0]].model_validate(merged)
     records[key] = merged
+    if root is not None and key not in incoming:
+      continue
+    resolver = RESOLVERS[key[0]]
+    content = _json(merged)
     if root is None:
-      new.append((key, BlockForm(resolver=RESOLVERS[key[0]], content=_json(merged))))
-      changed.add(key)
-    elif key in incoming and (
-      _json(merged) != _json(existing) or root.resolver != RESOLVERS[key[0]]
-    ):
-      root.content = _json(merged)
-      root.resolver = RESOLVERS[key[0]]
+      new.append((key, BlockForm(resolver=resolver, content=content)))
+    elif root.resolver == resolver and content == _json(existing):
+      continue
+    else:
+      root.content = content
+      root.resolver = resolver
       root.storage = None
       updated.append(root)
-      changed.add(key)
+    changed.add(key)
   for (key, _), root in zip(
     new, await uow.blocks.create_many(form for _, form in new), strict=True
   ):
@@ -206,9 +200,9 @@ async def persist_twitter(
   post_ids: set[int] = set()
   author_edge = _reference_content("author", None)
   for key in incoming:
-    root_id = _block_id(roots[key])
-    record = records[key]
     if key[0] == "posts":
+      root_id = _block_id(roots[key])
+      record = records[key]
       post_ids.add(root_id)
       author = roots.get(("users", record["authorId"]))
       if author is not None:
