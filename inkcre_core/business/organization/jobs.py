@@ -15,7 +15,7 @@ from inkcre_core.schemas.organization import (
 )
 from inkcre_core.schemas.organization_behavior import AutomaticOrganizationJobParameters
 
-from ._shared import Exploration
+from ._shared import AutomaticBehavior
 from .duplicate_assertion import DuplicateAssertionBehaviorResolver
 from .evidence_stance import EvidenceStanceBehaviorResolver
 from .referent_anchoring import ExistingReferentAnchoringBehaviorResolver
@@ -77,7 +77,7 @@ _AutomaticJob = JobHandler[AutomaticOrganizationJobParameters]
 
 
 class _Automatic:
-  behavior: type[Exploration | RuminationBehaviorResolver]
+  behavior: type[AutomaticBehavior]
 
   @classmethod
   async def can_handle(cls, parameters: AutomaticOrganizationJobParameters) -> bool:

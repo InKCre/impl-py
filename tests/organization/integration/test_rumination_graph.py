@@ -8,6 +8,7 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.organization import (
   DRAFT_GRAPH_TOOL,
+  RefinementBehaviorResolver,
   SUBMIT_GRAPH_TOOL,
   RuminationBehaviorResolver,
 )
@@ -32,7 +33,7 @@ pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
 
 async def test_neighborhood_limits_and_self_loops():
-  from inkcre_core.business.organization._shared import Neighborhood, build_seed_message
+  from inkcre_core.business.organization._shared import Neighborhood
 
   register_core_resolvers()
   focal = seed_block(BlockForm(resolver="core.text.v1", content="seed"))
@@ -45,7 +46,7 @@ async def test_neighborhood_limits_and_self_loops():
       seed_relation(focal.id, outgoing.id, str(i), db)
     seed_relation(focal.id, focal.id, "loop", db)
 
-  message = await build_seed_message("test", (), focal.id)
+  message = await RefinementBehaviorResolver._build_initial_message(focal.id)
   assert message is not None
   assert isinstance(message.content[0], TextContentPart)
   rows = json.loads(message.content[0].text)["direct_relations"]

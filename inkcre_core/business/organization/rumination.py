@@ -8,28 +8,17 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
-from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.schemas.ai import UserMessage
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization import RuminationConfig, RuminationRequest
 from inkcre_core.schemas.peer import PeerRef
 
-from ._shared import (
-  Neighborhood,
-  context_part,
-  configured_agent_available,
-  continue_after_seed_failure,
-  BehaviorResolver,
-  run_configured_agent,
-  select_seeds,
-)
+from ._shared import AutomaticBehavior, Neighborhood, context_part
 from .contracts import (
   ORGANIZATION_ERRORS,
   OrganizationDelegationError,
   OrganizationExecutionError,
 )
-
-LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 RUMINATION_CONFIG_KEY = "core.organization.rumination"
 RUMINATION_CONFIG_SCHEMA = "core.organization.rumination.config.v1"
@@ -38,7 +27,7 @@ RUMINATION_BEHAVIOR = "core.organization.behavior.rumination.v1"
 
 
 class RuminationBehaviorResolver(
-  BehaviorResolver,
+  AutomaticBehavior,
   rso_type=RUMINATION_BEHAVIOR,
 ):
   agent_config = DeploymentConfig(
@@ -58,25 +47,6 @@ class RuminationBehaviorResolver(
   label = "organization behavior: rumination"
 
   @classmethod
-  async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(cls.agent_config)
-
-  @classmethod
-  async def run_automatic(cls, max_seeds: int) -> None:
-    for seed in await select_seeds(cls.__rsotype__, max_seeds, LOGGER):
-      with continue_after_seed_failure(LOGGER, cls.__rsotype__, seed):
-        await cls.ruminate_local(seed)
-        LOGGER.info(
-          "organization.seed.considered",
-          extra={
-            "behavior": cls.__rsotype__,
-            "seed_block_ids": (seed,),
-            "outcome": "considered",
-            "reason": "agent_completed",
-          },
-        )
-
-  @classmethod
   async def ruminate(
     cls,
     block_id: BlockID,
@@ -93,10 +63,7 @@ class RuminationBehaviorResolver(
 
   @classmethod
   async def ruminate_local(cls, block_id: BlockID) -> None:
-    initial_message = await cls._build_initial_message(block_id)
-    if initial_message is None:
-      return
-    await run_configured_agent(cls.agent_config, initial_message)
+    await cls._consider(block_id)
 
   @classmethod
   async def _build_initial_message(cls, block_id: BlockID) -> UserMessage | None:

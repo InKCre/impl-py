@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from abc import abstractmethod
 from dataclasses import dataclass
 from itertools import chain
 import json
 import typing
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 
 from inkcre_core.business.agent import AgentManager, AgentNotFoundError, TurnTermination
 from inkcre_core.business.deployment_config import DeploymentConfig
@@ -209,60 +210,6 @@ def exploration_config(key: str, schema_id: str) -> DeploymentConfig[BehaviorAge
   return DeploymentConfig(key, schema_id, BehaviorAgentConfig)
 
 
-type AgentConfig = (
-  DeploymentConfig[BehaviorAgentConfig] | DeploymentConfig[RuminationConfig]
-)
-
-
-async def configured_agent_available(setting: AgentConfig) -> bool:
-  config = await setting.get()
-  return config is not None and await AgentManager.can_execute(config.agent, "text")
-
-
-@contextmanager
-def continue_after_seed_failure(
-  logger: DiagnosticLogger,
-  behavior: ResolverType,
-  seed_block_id: BlockID,
-) -> typing.Generator[None, None, None]:
-  """Recover only candidate-local failures in an automatic attempt."""
-  try:
-    yield
-  except (OrganizationBlockNotFoundError, OrganizationBudgetExceededError) as error:
-    logger.warning(
-      "organization.seed.considered",
-      extra={
-        "behavior": behavior,
-        "seed_block_ids": (seed_block_id,),
-        "outcome": "recoverable_failure",
-        "reason": (
-          "seed_missing"
-          if isinstance(error, OrganizationBlockNotFoundError)
-          else "model_call_limit"
-        ),
-      },
-    )
-
-
-async def run_configured_agent(setting: AgentConfig, message: UserMessage) -> None:
-  config = await setting.get()
-  if config is None:
-    raise OrganizationNotConfiguredError(
-      f"Organization behavior {setting.key!r} is not configured"
-    )
-  try:
-    thread = await AgentManager.create_thread(config.agent)
-  except AgentNotFoundError as error:
-    raise OrganizationAgentNotFoundError(
-      f"Configured Organization Agent {config.agent} does not exist"
-    ) from error
-  outcome = await thread.start_turn(message)
-  if outcome == TurnTermination.MAX_MODEL_CALLS:
-    raise OrganizationBudgetExceededError(
-      "Organization Agent exceeded its per-Turn model-call budget"
-    )
-
-
 def context_part(context: typing.Mapping[str, object]) -> TextContentPart:
   return TextContentPart(
     text=json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -355,42 +302,6 @@ class Neighborhood:
     return context
 
 
-async def build_seed_message(
-  request: str,
-  judgment_contract: tuple[str, ...],
-  seed_id: BlockID,
-) -> UserMessage | None:
-  """Resolve one bounded seed neighborhood without holding a DB transaction."""
-  neighborhood = await Neighborhood.load(seed_id, "seed")
-  block = neighborhood.block
-  try:
-    resolver = ResolverManager.get(block)
-    text = await resolver.get_text(materialize_missing=False)
-    label = await resolver.get_label()
-  except (UnknownResolverError, UnsupportedResolverCapability):
-    return None
-  if text is None or not text.strip():
-    return None
-
-  context = {
-    "request": request,
-    "judgment_contract": judgment_contract,
-    "seed_block": {
-      "id": seed_id,
-      "resolver": block.resolver,
-      "label": label,
-      "text": text,
-    },
-    "direct_relations": await neighborhood.describe(label),
-    "exploration": (
-      "The seed and its direct relations are only a starting point. Use the declared "
-      "retrieval, Resolver, and graph tools when more evidence is needed. Persist only "
-      "through the exact behavior tool, or cautiously mark a different behavior candidate."
-    ),
-  }
-  return UserMessage(content=(context_part(context),))
-
-
 async def fetchsert_relation(
   from_block_id: BlockID,
   to_block_id: BlockID,
@@ -445,10 +356,74 @@ async def record_predecessor(
     return await fetchsert_relation(source, predecessor, content, uow)
 
 
-class Exploration(BehaviorResolver, rso_type=None):
-  """Shared execution for the six built-in bounded-context judgments."""
+class AutomaticBehavior(BehaviorResolver, rso_type=None):
+  """Decide each selected Block independently using the current Agent assignment."""
 
-  agent_config: DeploymentConfig[BehaviorAgentConfig]
+  agent_config: DeploymentConfig[BehaviorAgentConfig] | DeploymentConfig[RuminationConfig]
+
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...] | None:
+    return None
+
+  @classmethod
+  @abstractmethod
+  async def _build_initial_message(cls, block_id: BlockID) -> UserMessage | None: ...
+
+  @classmethod
+  async def can_run_automatic(cls) -> bool:
+    config = await cls.agent_config.get()
+    return config is not None and await AgentManager.can_execute(config.agent, "text")
+
+  @classmethod
+  async def _consider(cls, block_id: BlockID) -> bool:
+    message = await cls._build_initial_message(block_id)
+    if message is None:
+      return False
+    config = await cls.agent_config.get()
+    if config is None:
+      raise OrganizationNotConfiguredError(
+        f"Organization behavior {cls.agent_config.key!r} is not configured"
+      )
+    try:
+      thread = await AgentManager.create_thread(config.agent)
+    except AgentNotFoundError as error:
+      raise OrganizationAgentNotFoundError(
+        f"Configured Organization Agent {config.agent} does not exist"
+      ) from error
+    if await thread.start_turn(message) == TurnTermination.MAX_MODEL_CALLS:
+      raise OrganizationBudgetExceededError(
+        "Organization Agent exceeded its per-Turn model-call budget"
+      )
+    return True
+
+  @classmethod
+  async def run_automatic(cls, max_seeds: int) -> None:
+    logger = DiagnosticLogger(f"inkcre.{cls.__module__}")
+    for seed in await select_seeds(cls.__rsotype__, max_seeds, logger, cls._signals):
+      log = logger.info
+      try:
+        if await cls._consider(seed):
+          outcome, reason = "considered", "agent_completed"
+        else:
+          outcome, reason = "unresolved", "text_unavailable"
+      except OrganizationBlockNotFoundError:
+        log, outcome, reason = logger.warning, "recoverable_failure", "seed_missing"
+      except OrganizationBudgetExceededError:
+        log, outcome, reason = logger.warning, "recoverable_failure", "model_call_limit"
+      log(
+        "organization.seed.considered",
+        extra={
+          "behavior": cls.__rsotype__,
+          "seed_block_ids": (seed,),
+          "outcome": outcome,
+          "reason": reason,
+        },
+      )
+
+
+class Exploration(AutomaticBehavior, rso_type=None):
+  """The six judgments that start with a bounded neighborhood."""
+
   request: str
   judgment_contract: tuple[str, ...]
 
@@ -467,31 +442,35 @@ class Exploration(BehaviorResolver, rso_type=None):
     """get label"""
     return self.label
 
-  @staticmethod
-  async def _signals(limit: int) -> tuple[BlockID, ...] | None:
-    return None
-
   @classmethod
-  async def can_run_automatic(cls) -> bool:
-    return await configured_agent_available(cls.agent_config)
+  async def _build_initial_message(cls, block_id: BlockID) -> UserMessage | None:
+    """Resolve one bounded seed neighborhood without holding a DB transaction."""
+    neighborhood = await Neighborhood.load(block_id, "seed")
+    block = neighborhood.block
+    try:
+      resolver = ResolverManager.get(block)
+      text = await resolver.get_text(materialize_missing=False)
+      label = await resolver.get_label()
+    except (UnknownResolverError, UnsupportedResolverCapability):
+      return None
+    if text is None or not text.strip():
+      return None
 
-  @classmethod
-  async def run_automatic(cls, max_seeds: int) -> None:
-    logger = DiagnosticLogger(f"inkcre.{cls.__module__}")
-    for seed in await select_seeds(cls.__rsotype__, max_seeds, logger, cls._signals):
-      with continue_after_seed_failure(logger, cls.__rsotype__, seed):
-        message = await build_seed_message(cls.request, cls.judgment_contract, seed)
-        if message is None:
-          outcome, reason = "unresolved", "text_unavailable"
-        else:
-          await run_configured_agent(cls.agent_config, message)
-          outcome, reason = "considered", "agent_completed"
-        logger.info(
-          "organization.seed.considered",
-          extra={
-            "behavior": cls.__rsotype__,
-            "seed_block_ids": (seed,),
-            "outcome": outcome,
-            "reason": reason,
-          },
-        )
+    context = {
+      "request": cls.request,
+      "judgment_contract": cls.judgment_contract,
+      "seed_block": {
+        "id": block_id,
+        "resolver": block.resolver,
+        "label": label,
+        "text": text,
+      },
+      "direct_relations": await neighborhood.describe(label),
+      "exploration": (
+        "The seed and its direct relations are only a starting point. Use the declared "
+        "retrieval, Resolver, and graph tools when more evidence is needed. "
+        "Persist only through the exact behavior tool, or cautiously mark a different "
+        "behavior candidate."
+      ),
+    }
+    return UserMessage(content=(context_part(context),))
