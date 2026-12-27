@@ -3,9 +3,15 @@ import typing
 import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
+POSTGRES_INT_MIN = -(2**31)
+POSTGRES_INT_MAX = 2**31 - 1
 PostgresInteger = typing.Annotated[
-  pydantic.StrictInt, pydantic.Field(ge=-(2**31), le=2**31 - 1)
+  pydantic.StrictInt, pydantic.Field(ge=POSTGRES_INT_MIN, le=POSTGRES_INT_MAX)
 ]
+
+
+def fits_postgres_integer(value: int | None) -> bool:
+  return value is not None and POSTGRES_INT_MIN <= value <= POSTGRES_INT_MAX
 
 
 class ResolverEquality(pydantic.BaseModel, extra="forbid", frozen=True):

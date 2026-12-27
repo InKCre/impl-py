@@ -12,6 +12,7 @@ from sqlmodel import col
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.info_base.query import POSTGRES_INT_MAX
 
 BLOCK_ID = col(BlockModel.id)
 BLOCK_RESOLVER = col(BlockModel.resolver)
@@ -76,7 +77,7 @@ def neighborhood_query(endpoint: RelationEndpoint, filtered: bool):
     lambda col: col == roots.c.block,
     endpoint,
     _CONTENTS if filtered else None,
-    sa.func.coalesce(roots.c.before, 2**31),
+    sa.func.coalesce(roots.c.before, POSTGRES_INT_MAX + 1),
     _EDGE_LIMIT,
   ).lateral()
   return (

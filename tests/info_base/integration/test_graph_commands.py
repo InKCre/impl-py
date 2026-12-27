@@ -274,7 +274,7 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     assert edge.id
     # All reads cover the same graph, even above the driver's parameter limit.
     endpoints = [left.id, right.id, *range(-70000, 0)]
-    assert (await graph.blocks.metadata(endpoints)).keys() == {left.id, right.id}
+    assert (await graph.blocks.metadata([*endpoints, 2**63])).keys() == {left.id, right.id}
     assert await graph.blocks.get_many(endpoints, lock=True) == (left, right)
     assert await graph.blocks.get_with_outgoing(
       (), members=[(endpoints, "stars", (left.resolver,))], content_prefix="stars"
@@ -376,9 +376,14 @@ async def test_async_entity_routes_preserve_crud_and_hydrated_projection(
       {"type": "relation", "id": relation_id},
       {"type": "block", "id": ids[0]},
       {"type": "block", "id": -1},
+      {"type": "block", "id": 2**31},
+      {"type": "relation", "id": -(2**31) - 1},
       {"type": "block", "id": ids[0]},
     ]
     raw = (await client.post("/entities/get", json={"entities": refs})).json()
+    assert [row["id"] for row in raw] == [ref["id"] for ref in refs]
+    assert raw[1] == raw[-1] and raw[1]["content"] == content
+    assert [row["error"]["code"] for row in raw[2:5]] == ["not_found"] * 3
     preview = await client.post("/entities/get", json={"entities": refs, "content": "none"})
     assert preview.json() == [
       {key: value for key, value in row.items() if key != "content"} for row in raw

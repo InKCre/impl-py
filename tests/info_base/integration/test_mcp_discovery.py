@@ -273,8 +273,9 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
         "failed",
         "not_found",
       ]
-      batch = await call("read_blocks", blocks=[1, -1, 3, 1], content="solved")
-      solved, absent, unloaded, repeated = batch["results"]
+      batch = await call("read_blocks", blocks=[1, -1, 3, 2**31, 1], content="solved")
+      solved, absent, unloaded, overflow, repeated = batch["results"]
+      assert overflow["block"] == 2**31 and overflow["error"]["code"] == "not_found"
       assert solved == repeated
       assert solved == {
         "block": 1,

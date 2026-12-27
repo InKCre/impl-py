@@ -51,7 +51,7 @@ from inkcre_core.persistence.info_base.graph import (
   path_neighbors_query,
 )
 from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
-from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.info_base.query import BlockQueryFilters, fits_postgres_integer
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 
 
@@ -360,6 +360,11 @@ def _has_active_outgoing_prefix(prefix: str, *, target: BlockID) -> sa.ColumnEle
   return sa.exists(statement)
 
 
+def _lookup_ids(ids: typing.Collection[int]) -> list[int]:
+  """Unrepresentable IDs cannot match. Never discard inputs to locks or writes."""
+  return list(filter(fits_postgres_integer, ids))
+
+
 class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel](
   Repository
 ):
@@ -387,6 +392,8 @@ class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel
     return tuple(await self._session.scalars(statement))
 
   async def _by_ids(self, ids: typing.Collection[int], *, lock: bool) -> tuple[Row, ...]:
+    if not lock:
+      ids = _lookup_ids(ids)
     if not ids:
       return ()
     statement = sqlmodel.select(self.model).where(in_ids(sqlmodel.col(self.model.id), ids))
@@ -447,6 +454,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
   async def metadata(
     self, block_ids: typing.Collection[BlockID]
   ) -> dict[BlockID, BlockMetadata]:
+    block_ids = _lookup_ids(block_ids)
     if not block_ids:
       return {}
     statement = _BLOCK_METADATA.where(in_ids(BLOCK_ID, block_ids))
@@ -454,6 +462,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
 
   async def existing_ids(self, block_ids: typing.Collection[BlockID]) -> set[BlockID]:
     """Check membership without transferring Block contents."""
+    block_ids = _lookup_ids(block_ids)
     if not block_ids:
       return set()
     statement = sqlmodel.select(BLOCK_ID).where(in_ids(BLOCK_ID, block_ids))
@@ -569,6 +578,8 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     return await self._one_or_none(statement, lock=True)
 
   async def get(self, block_id: BlockID, *, lock: bool = False) -> Opt[BlockModel]:
+    if not lock and not fits_postgres_integer(block_id):
+      return None
     statement = sqlmodel.select(BlockModel).where(BLOCK_ID == block_id)
     return await self._one_or_none(statement, lock=lock)
 
@@ -918,6 +929,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
   async def metadata(
     self, relation_ids: typing.Collection[RelationID]
   ) -> dict[RelationID, RelationMetadata]:
+    relation_ids = _lookup_ids(relation_ids)
     if not relation_ids:
       return {}
     statement = sa.select(
@@ -1571,6 +1583,8 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     await self._session.delete(relation)
 
   async def get_by_id(self, relation_id: RelationID) -> RelationModel | None:
+    if not fits_postgres_integer(relation_id):
+      return None
     return await self._session.get(RelationModel, relation_id)
 
   async def get_endpoint_page(
@@ -1583,6 +1597,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     limit: int = 21,
   ) -> tuple[RelationModel, ...]:
     """Page by descending relation ID, counting each edge once across endpoints."""
+    block_ids = _lookup_ids(block_ids)
     if not block_ids or limit <= 0:
       return ()
     page = endpoint_page(
@@ -1600,8 +1615,8 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
   ) -> dict[BlockPosition, list[RelationModel]]:
     """Separate pages, including empty pages and different cursors on the same block."""
     pages: dict[BlockPosition, list[RelationModel]] = {key: [] for key in positions}
-    if pages:
-      ids, cursors = zip(*pages, strict=True)
+    if selected := [key for key in pages if fits_postgres_integer(key[0])]:
+      ids, cursors = zip(*selected, strict=True)
       query = neighborhood_query(endpoint, bool(contents))
       args = {
         "block_ids": ids,

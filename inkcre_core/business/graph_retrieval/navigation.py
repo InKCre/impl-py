@@ -24,6 +24,7 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
   RelationNeighborhood,
 )
 from inkcre_core.schemas.info_base import row_id
+from inkcre_core.schemas.info_base.query import POSTGRES_INT_MIN, POSTGRES_INT_MAX
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationID, RelationModel
 
@@ -238,6 +239,9 @@ class GraphNavigationRetrievalManager:
     limit: int = DEFAULT_NEIGHBORHOOD_LIMIT,
     cursor: RelationID | None = None,
   ) -> BlockNeighborhood | None:
+    # Only the ordering against a signed relation ID matters, even for large cursors.
+    if cursor is not None:
+      cursor = min(max(cursor, POSTGRES_INT_MIN), POSTGRES_INT_MAX + 1)
     key: NeighborhoodKey = ("block", focal_block, cursor)
     pages = await neighborhoods(
       [key],

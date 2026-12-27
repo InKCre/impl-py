@@ -62,6 +62,7 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
 )
 from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
 from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
+from inkcre_core.schemas.info_base.query import fits_postgres_integer
 from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
@@ -220,7 +221,7 @@ def _parse_entity(value: str) -> EntityRef:
   if separator != ":" or kind not in ("block", "relation"):
     raise ValueError("Entity must use block:<id> or relation:<id>")
   key = int(raw_id)
-  if not -(2**31) <= key < 2**31:
+  if not fits_postgres_integer(key):
     raise ValueError("Entity ID is outside the supported range")
   return kind, key
 
@@ -348,7 +349,7 @@ async def _query_sources(
   if not scopes:
     return []
   # Preserve per-scope errors for IDs outside the database range without querying them.
-  ids = {scope.block for scope in scopes if -(2**31) <= scope.block < 2**31}
+  ids = {scope.block for scope in scopes if fits_postgres_integer(scope.block)}
   try:
     anchors = await BlockService.get_many_indexed(ids)
   except Exception:
