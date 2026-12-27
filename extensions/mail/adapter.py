@@ -595,8 +595,10 @@ class IMAPAdapter:
     except IMAPClientAbortError:
       raise
     except IMAPClientError as error:
-      session.metrics["inkcre.mail.fallback"] = "text_rejected"
-      LOGGER.info("IMAP TEXT search unavailable: %s", type(error).__qualname__)
+      session.metrics["inkcre.mail.fallback"] = (
+        "qq_combination_rejected" if session.qq_search else "text_rejected"
+      )
+      LOGGER.info("IMAP content search unavailable: %s", type(error).__qualname__)
       candidates = None
 
     fields: list[tuple[str, str]] = []
@@ -618,7 +620,17 @@ class IMAPAdapter:
       if not fields and last_error is not None:
         raise last_error
 
-    session.metrics["inkcre.mail.mode"] = "_".join(label for _, label in fields) or "text"
+    if fields:
+      mode = "_".join(label for _, label in fields)
+      labels = " and ".join(label for _, label in fields)
+      suffix = f" ({labels} only)"
+    elif session.qq_search:
+      # QQ can omit known matches even for an untruncated result set.
+      mode = "qq_body_subject_sender"
+      suffix = " (server search: body, subject, sender)"
+    else:
+      mode, suffix = "text", ""
+    session.metrics["inkcre.mail.mode"] = mode
     session.metrics["inkcre.mail.candidate_count"] = len(candidates)
     session.metrics["inkcre.mail.limit"] = limit
     checked = 0
@@ -665,11 +677,9 @@ class IMAPAdapter:
         break
     session.metrics["inkcre.mail.checked_count"] = checked
     session.metrics["inkcre.mail.hit_count"] = len(hits)
-    labels = " and ".join(label for _, label in fields)
-    suffix = f" ({labels} only)" if fields else ""
     return SourceSearchPage(
       hits=tuple(hits),
-      coverage="partial" if fields or len(hits) < len(candidates) else "complete",
+      coverage="partial" if mode != "text" or len(hits) < len(candidates) else "complete",
       scope=name[: 512 - len(suffix)] + suffix,
     )
 

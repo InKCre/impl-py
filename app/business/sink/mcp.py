@@ -39,6 +39,7 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
+from inkcre_core.business.source.search import MAX_SOURCE_SEARCH_RESULTS
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphDirection,
   GraphModel,
@@ -378,6 +379,8 @@ async def _query_sources(
 ) -> list[dict[str, object]]:
   if not scopes:
     return []
+  # Local feature retrieval has its own, larger window.
+  source_limit = min(limit, MAX_SOURCE_SEARCH_RESULTS)
   # Preserve per-scope errors for IDs outside the database range without querying them.
   ids = {scope.block for scope in scopes if -(2**31) <= scope.block < 2**31}
   try:
@@ -399,7 +402,7 @@ async def _query_sources(
       return await ResolverManager.invoke_external_method(
         BlockModel.model_validate(block),
         SOURCE_SEARCH_METHOD,
-        {**scope.options, "query": query, "limit": limit},
+        {**scope.options, "query": query, "limit": source_limit},
         require_text_query=True,
       )
     except UnknownResolverMethodError:
@@ -723,9 +726,10 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "order (limit 1..100). For names use labels_only=true and limit=100 instead of "
         "individual get_label calls. Returns id and current indexed label (first 256 "
         "characters, null if missing or stale). Default pages need no index. "
-        "For lexical text, "
-        "source_scopes selects live Source searches; use include_info_base=false for "
-        "Source-only search. Lexical hits sharing a reading target are grouped, with "
+        "For lexical text, source_scopes selects live searches. Each Source returns "
+        f"up to min(limit, {MAX_SOURCE_SEARCH_RESULTS}) hits. Check each source_results "
+        "entry for error, coverage and scope. Use include_info_base=false for Source-only "
+        "search. Lexical hits sharing a reading target are grouped, with "
         "evidence for the matching representations. An empty local lexical result includes "
         "counts for the filtered scope. A missing projection does not imply an outage. "
         "Try short terms and resolver.eq first. See lexical_index_status for Jobs. "

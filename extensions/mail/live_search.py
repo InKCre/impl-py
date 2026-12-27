@@ -10,7 +10,7 @@ import re
 import socket
 import time
 from typing import Literal
-from secrets import choice
+from secrets import choice, token_hex
 from string import ascii_letters, digits
 
 from imapclient import IMAPClient
@@ -68,6 +68,7 @@ type SearchPhase = Literal[
 class LiveSearchSession:
   def __init__(self, parameters: IMAPParameters):
     self.parameters = parameters
+    self.qq_search = parameters.host.lower().removesuffix(".") == "imap.qq.com"
     self.expires_at = asyncio.get_running_loop().time() + SESSION_LIFETIME
     self._mailbox: tuple[str, int] | None = None
     self._text_supported: dict[bytes, bool] = {}
@@ -168,9 +169,13 @@ class LiveSearchSession:
     if not candidates or (supported and len(candidates) < exists):
       return candidates
 
-    probe = await self.run(
-      "probe", lambda: self.search(client, "TEXT", search_probe(query))
-    )
+    if self.qq_search and len(candidates) < exists:
+      # Short probes like 校验 occur in real QQ mail. Keep the wire charset
+      # but use a nonce. An all-mail result still needs a same-shape control.
+      control = token_hex(12) if query.isascii() else "测" + token_hex(12)
+    else:
+      control = search_probe(query)
+    probe = await self.run("probe", lambda: self.search(client, "TEXT", control))
     self.metrics["inkcre.mail.probe_count"] = len(probe)
     # A random word can genuinely match. Only remember a failure when both
     # searches returned the entire mailbox. Recheck a sudden all-mail match.
@@ -188,9 +193,17 @@ class LiveSearchSession:
   def search(self, client: IMAPClient, field: str, query: str) -> set[int]:
     quoted = _quoted(query)
     charset = () if query.isascii() else ("CHARSET", "UTF-8")
-    criteria = (*charset, field)
     wire = client._imap
 
+    if field == "TEXT" and self.qq_search:
+      # QQ ignores TEXT but supports this union in one round trip. Use it for
+      # both queries and probes. A single trailing literal cannot encode all
+      # three operands, so rejection goes directly to verified header search.
+      return _search_uids(
+        wire, *charset, "OR", "BODY", quoted, "OR", "SUBJECT", quoted, "FROM", quoted
+      )
+
+    criteria = (*charset, field)
     # IMAPClient rewrites 8-bit bytes as literals. Some servers accept quoted UTF-8
     # but finish the command before sending a literal continuation.
     if not charset or not self._utf8_literal:
