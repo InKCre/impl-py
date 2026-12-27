@@ -21,13 +21,15 @@ def _strip_query(value: str) -> str:
 
 
 QueryText = Annotated[str, AfterValidator(_strip_query), AfterValidator(_nonblank)]
+Features = Annotated[tuple[FeatureName, ...], Field(min_length=1, max_length=2)]
+PageSize = Annotated[int, Field(strict=True, ge=1, le=SEARCH_PAGE_SIZE)]
 
 
 class FeatureQuery(RankedRequest):
   query: QueryText
-  features: tuple[FeatureName, ...] = Field(min_length=1, max_length=2)
-  limit: int = Field(default=20, strict=True, ge=1, le=SEARCH_PAGE_SIZE)
-  matches_limit: int = Field(default=8, strict=True, ge=1, le=SEARCH_PAGE_SIZE)
+  features: Features
+  limit: PageSize = 20
+  matches_limit: PageSize = 8
   evidence_for: (
     Annotated[int, Field(strict=True, gt=0, lt=2**31)] | SkipJsonSchema[None]
   ) = None

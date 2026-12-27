@@ -89,15 +89,8 @@ async def _vector_item(
 async def _lexical(
   request: FeatureQuery, blocks: dict[int, BlockModel] | None
 ) -> FeatureResult:
-  result = await LexicalRetrievalManager.retrieve_targets(
-    request.query,
-    request.limit,
-    filters=request.filters,
-    compact=True,
-    matches_limit=request.matches_limit,
-    rank_evidence=True,
-    evidence_for=request.evidence_for,
-    window=request.window,
+  result = await LexicalRetrievalManager.target_page(
+    request, compact=True, matches_limit=request.matches_limit, rank_evidence=True
   )
   if blocks is not None:
     for group in result.groups:

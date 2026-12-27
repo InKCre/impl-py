@@ -117,13 +117,7 @@ async def retrieve_lexical(
   body: LexicalRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> LexicalRetrievalResult:
   with peer_errors(LexicalRetrievalManager.peer_call, route_to_peer):
-    return await LexicalRetrievalManager.retrieve(
-      body.query,
-      body.limit,
-      filters=body.filters,
-      route_to_peer=route_to_peer,
-      cursor=body.cursor,
-    )
+    return await LexicalRetrievalManager.retrieve_page(body, route_to_peer)
 
 
 @ROUTER.post("/lexical-retrieval", name="retrieve", tags=["lexical-retrieval"])
@@ -140,14 +134,8 @@ async def retrieve_targets(
   matches_limit: typing.Annotated[int, fastapi.Query(ge=1, le=SEARCH_PAGE_SIZE)] = 8,
 ) -> LexicalTargets:
   """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
-  return await LexicalRetrievalManager.retrieve_targets(
-    body.query,
-    body.limit,
-    filters=body.filters,
-    compact=compact,
-    matches_limit=matches_limit,
-    evidence_for=body.evidence_for,
-    window=body.window,
+  return await LexicalRetrievalManager.target_page(
+    body, compact=compact, matches_limit=matches_limit
   )
 
 
@@ -156,13 +144,7 @@ async def retrieve_semantic(
   body: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> SemanticRetrievalResult:
   with peer_errors(SemanticRetrievalManager.peer_call, route_to_peer):
-    return await SemanticRetrievalManager.retrieve(
-      body.query,
-      body.profile,
-      body.options,
-      route_to_peer=route_to_peer,
-      cursor=body.cursor,
-    )
+    return await SemanticRetrievalManager.retrieve_page(body, route_to_peer)
 
 
 # core.semantic_retrieval.v1 consumers require the original endpoint names.

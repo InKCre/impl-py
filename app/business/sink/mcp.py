@@ -484,18 +484,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
 
   try:
     request = FeatureQuery.model_validate(
-      arguments.model_dump(
-        include={
-          "query",
-          "features",
-          "limit",
-          "filters",
-          "cursor",
-          "matches_limit",
-          "evidence_for",
-        },
-        exclude_none=True,
-      )
+      arguments.model_dump(include=set(FeatureQuery.model_fields), exclude_none=True)
     )
   except pydantic.ValidationError as error:
     validation_reason(error)

@@ -17,6 +17,7 @@ from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
@@ -115,10 +116,14 @@ class LexicalRetrievalManager:
     request = LexicalRetrievalRequest(
       query=query, limit=limit, filters=filters, cursor=cursor
     )
+    return await cls.retrieve_page(request, route_to_peer)
+
+  @classmethod
+  async def retrieve_page(
+    cls, request: LexicalRetrievalRequest, route_to_peer: PeerRef | None = None
+  ) -> LexicalRetrievalResult:
     if route_to_peer is None or route_to_peer == PeerManager.get_current_peer_ref():
-      return await cls._search(
-        request.query, request.limit, request.filters, request.window
-      )
+      return await cls._search(request, request.window)
 
     return await cls.peer_call.result(
       route_to_peer,
@@ -135,21 +140,19 @@ class LexicalRetrievalManager:
     filters: BlockQueryFilters | None = None,
     cursor: str | None = None,
   ) -> LexicalRetrievalResult:
-    request = LexicalRetrievalRequest(
-      query=query, limit=limit, filters=filters, cursor=cursor
-    )
-    return await cls._search(request.query, request.limit, request.filters, request.window)
+    return await cls.retrieve(query, limit, filters=filters, cursor=cursor)
 
   @classmethod
   async def _search(
-    cls, query: str, limit: int, filters: BlockQueryFilters | None, window: RankWindow
+    cls, request: LexicalRetrievalRequest | FeatureQuery, window: RankWindow
   ) -> LexicalRetrievalResult:
-    normalized = query.strip()
+    limit = request.limit
     async with lexical_read_uow() as repository:
-      rows = await repository.search(normalized, limit + 1, filters, offset=window.offset)
-
+      rows = await repository.search(
+        request.query, limit + 1, request.filters, offset=window.offset
+      )
     return LexicalRetrievalResult(
-      matches=tuple(cls._match(normalized, row) for row in rows[:limit]),
+      matches=tuple(cls._match(request.query, row) for row in rows[:limit]),
       next_cursor=window.next_cursor(limit, len(rows) > limit),
     )
 
@@ -193,12 +196,31 @@ class LexicalRetrievalManager:
     request = LexicalTargetsRequest(
       query=query, limit=limit, filters=filters, evidence_for=evidence_for
     )
+    return await cls.target_page(
+      request,
+      compact=compact,
+      matches_limit=matches_limit,
+      rank_evidence=rank_evidence,
+      window=window,
+    )
+
+  @classmethod
+  async def target_page(
+    cls,
+    request: LexicalTargetsRequest | FeatureQuery,
+    *,
+    compact: bool,
+    matches_limit: int,
+    rank_evidence: bool = False,
+    window: RankWindow | None = None,
+  ) -> LexicalTargets:
     window = window or request.window
+    limit, filters = request.limit, request.filters
     if not 1 <= matches_limit <= SEARCH_PAGE_SIZE:
       raise ValueError(f"matches_limit must be between 1 and {SEARCH_PAGE_SIZE}")
     if filters and filters.has_conditions:
       # Filtered search returns Blocks directly, each with at most one lexical record.
-      raw = await cls._search(query, limit, filters, window)
+      raw = await cls._search(request, window)
       return LexicalTargets(
         next_cursor=raw.next_cursor,
         groups=tuple(
@@ -222,7 +244,7 @@ class LexicalRetrievalManager:
         compact=compact,
         matches_limit=matches_limit,
         rank_evidence=rank_evidence,
-        evidence_for=evidence_for,
+        evidence_for=request.evidence_for,
       )
     groups = cls.group_rows(request.query, rows, compact=compact)
     return LexicalTargets(

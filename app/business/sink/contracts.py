@@ -4,9 +4,9 @@ import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.feature_retrieval import QueryText
-from inkcre_core.schemas.retrieval import FeatureName, require_supplied_value
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
+from inkcre_core.schemas.feature_retrieval import Features, PageSize, QueryText
+from inkcre_core.schemas.retrieval import require_supplied_value
+from inkcre_core.schemas.pagination import SearchCursor
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -26,17 +26,10 @@ class LexicalSourceScope(pydantic.BaseModel, extra="forbid", frozen=True):
 
 class QueryArguments(pydantic.BaseModel, extra="forbid", frozen=True):
   query: QueryText | SkipJsonSchema[None] = None
-  features: (
-    typing.Annotated[tuple[FeatureName, ...], pydantic.Field(min_length=1, max_length=2)]
-    | SkipJsonSchema[None]
-  ) = None
+  features: Features | SkipJsonSchema[None] = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
-  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)] = (
-    20
-  )
-  matches_limit: typing.Annotated[
-    pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)
-  ] = 8
+  limit: PageSize = 20
+  matches_limit: PageSize = 8
   evidence_for: (
     typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, lt=2**31)]
     | SkipJsonSchema[None]

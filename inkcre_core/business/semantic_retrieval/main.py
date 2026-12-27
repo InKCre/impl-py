@@ -213,6 +213,12 @@ class SemanticRetrievalManager:
       cursor=cursor,
       options=options or VectorRetrievalOptions(),
     )
+    return await cls.retrieve_page(request, route_to_peer)
+
+  @classmethod
+  async def retrieve_page(
+    cls, request: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
+  ) -> SemanticRetrievalResult:
     if route_to_peer is None or route_to_peer == PeerManager.get_current_peer_ref():
       return await cls.retrieve_local(
         request.query,
