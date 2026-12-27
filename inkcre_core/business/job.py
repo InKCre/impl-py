@@ -262,6 +262,13 @@ class JobManager:
       )
 
   @classmethod
+  async def activity(
+    cls, types: typing.Collection[JobTypeID]
+  ) -> dict[JobTypeID, list[JobModel]]:
+    async with job_uow() as uow:
+      return await uow.jobs.activity(types)
+
+  @classmethod
   async def notify_worker(cls) -> None:
     """Best-effort post-commit hint; scan failure cannot undo accepted work."""
     try:

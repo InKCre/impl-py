@@ -520,6 +520,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert telegram["config"] == {"bound_user_id": 17}
             assert telegram["state"] == {"bot_id": 91, "last_update_id": 200}
             assert telegram["registered_locally"] is False
+            for field in ("id", "cursor"):
+              invalid = await client.call_tool(
+                "system_resources", {"collection": "sources", field: str(2**31)}
+              )
+              assert invalid.is_error and events[-1]["reason"] == "invalid_selector"
             filters = {"source": source_id, "status": "finished"}
             first_page = await call(
               "system_resources", collection="jobs", limit=1, job_filters=filters

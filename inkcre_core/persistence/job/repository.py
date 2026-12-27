@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import typing
 
 import sqlalchemy
@@ -67,6 +67,36 @@ class JobRepository(Repository):
     more = len(rows) > limit
     rows = rows[:limit]
     return rows, rows[-1].id if more else None
+
+  async def activity(self, types: Collection[str]) -> dict[str, list[JobModel]]:
+    """Installed types and their newest overall, pending and running jobs, newest first."""
+    kind = sqlmodel.col(JobTypeModel.id)
+    key = sqlmodel.col(JobModel.id)
+    status = sqlmodel.col(JobModel.status)
+    latest = (
+      sqlalchemy.select(key)
+      .where(sqlmodel.col(JobModel.type) == kind)
+      .order_by(key.desc())
+      .limit(1)
+      .correlate(JobTypeModel)
+    )
+    heads = (
+      latest.scalar_subquery(),
+      latest.where(status == JobStatus.PENDING).scalar_subquery(),
+      latest.where(status == JobStatus.RUNNING).scalar_subquery(),
+    )
+    statement = (
+      sqlalchemy.select(kind, sqlalchemy.Nullable(JobModel))
+      .outerjoin(JobModel, key.in_(heads))
+      .where(kind.in_(types))
+      .order_by(key.desc())
+    )
+    result: dict[str, list[JobModel]] = {}
+    for name, job in await self._session.execute(statement):
+      jobs = result.setdefault(name, [])
+      if job is not None:
+        jobs.append(job)
+    return result
 
   async def abort(self, job_id: int) -> JobModel | None:
     await self._session.execute(

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 import typing
 import uuid
 
@@ -24,6 +25,7 @@ from inkcre_core.business.source.job import (
   SOURCE_COLLECT_JOB_TYPE,
 )
 from inkcre_core.schemas.cron import CronModel
+from inkcre_core.schemas.info_base.query import PostgresInteger
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import DEFERRED_HTTP_REASONS
 from inkcre_core.schemas.sink import SinkModel
@@ -47,6 +49,10 @@ ResourceCollection = typing.Literal[
 ResourceID = typing.Annotated[str, pydantic.Field(min_length=1, max_length=256)]
 BigIntID = typing.Annotated[int, pydantic.Field(gt=0, le=9223372036854775807)]
 _BIGINT = pydantic.TypeAdapter(BigIntID | None)
+# Resource IDs and cursors arrive as text. Sources still use PostgreSQL integer.
+_SOURCE_ID = pydantic.TypeAdapter(
+  typing.Annotated[PostgresInteger, pydantic.Field(gt=0, strict=False)] | None
+)
 LEXICAL_JOB_TYPES = {
   "maintain": LEXICAL_MAINTAIN_JOB_TYPE,
   "rebuild": LEXICAL_REBUILD_JOB_TYPE,
@@ -54,6 +60,14 @@ LEXICAL_JOB_TYPES = {
 _LEXICAL_JOB_TYPES = {*LEXICAL_JOB_TYPES.values(), LEXICAL_AUTO_MAINTAIN_JOB_TYPE}
 _SOURCE_JOB_TYPES = {SOURCE_COLLECT_JOB_TYPE, SOURCE_BACKFILL_JOB_TYPE}
 _TELEGRAM_SOURCE = "extensions.telegram.source.Source"
+_LEXICAL_FAILURES = {
+  JobStatus.FAILED: ("job_failed", "Inspect the Core worker logs with this Job ID."),
+  JobStatus.TIMED_OUT: (
+    "timed_out",
+    "The Job did not complete within its execution time limit.",
+  ),
+  JobStatus.ABORTED: ("aborted", "Job execution was cancelled."),
+}
 
 
 class JobFilters(pydantic.BaseModel, extra="forbid"):
@@ -62,8 +76,13 @@ class JobFilters(pydantic.BaseModel, extra="forbid"):
   source: BigIntID | None = None
 
 
-def _fields(row: pydantic.BaseModel, *keys: str) -> dict:
-  return row.model_dump(mode="json", include=set(keys))
+def _fields(*keys: str) -> Callable[[pydantic.BaseModel], dict]:
+  include = set(keys)
+  return lambda row: row.model_dump(mode="json", include=include)
+
+
+def _record(*fields: str) -> Callable[[pydantic.BaseModel], dict]:
+  return _fields("id", "created_at", "updated_at", *fields)
 
 
 def _ints(value: object, *keys: str) -> dict:
@@ -72,10 +91,14 @@ def _ints(value: object, *keys: str) -> dict:
   return {key: value[key] for key in keys if type(value.get(key)) is int}
 
 
+_source_record = _record("type", "nickname", "storage", "block")
+_cron_record = _record(
+  "schedule", "enabled", "job_type", "job_timeout_seconds", "last_job", "last_scheduled_for"
+)
+
+
 def _source(row: SourceModel) -> dict:
-  result = _fields(
-    row, "id", "type", "nickname", "storage", "block", "created_at", "updated_at"
-  )
+  result = _source_record(row)
   result["registered_locally"] = SourceManager.has_source_type(row.type)
   if row.type == _TELEGRAM_SOURCE:
     config = _ints(row.config, "bound_user_id")
@@ -134,18 +157,20 @@ def _diagnostics(entries: object, *, lexical: bool) -> list[dict]:
   return result
 
 
+_job_record = _fields(
+  "id",
+  "type",
+  "status",
+  "created_at",
+  "started_at",
+  "closed_at",
+  "timeout_seconds",
+  "abort_requested",
+)
+
+
 def job_view(row: JobModel) -> dict:
-  result = _fields(
-    row,
-    "id",
-    "type",
-    "status",
-    "created_at",
-    "started_at",
-    "closed_at",
-    "timeout_seconds",
-    "abort_requested",
-  )
+  result = _job_record(row)
   result["parameters"] = _parameters(row.type, row.parameters)
   state = row.state
   if row.type in _LEXICAL_JOB_TYPES:
@@ -157,26 +182,14 @@ def job_view(row: JobModel) -> dict:
     if "indexed" in report:
       report["diagnostics"] = _diagnostics(state.get("diagnostics"), lexical=True)
     result["state"] = report
-    if row.status == JobStatus.FAILED:
-      code = state.get("failure_code")
-      if code == "invalid_parameters":
-        failure = {
-          "code": "invalid_parameters",
-          "message": "The worker rejected the stored parameters for this Job.",
-        }
-      else:
-        failure = {
-          "code": "job_failed",
-          "message": "Inspect the Core worker logs with this Job ID.",
-        }
-      result["failure"] = failure
-    elif row.status == JobStatus.TIMED_OUT:
-      result["failure"] = {
-        "code": "timed_out",
-        "message": "The Job did not complete within its execution time limit.",
-      }
-    elif row.status == JobStatus.ABORTED:
-      result["failure"] = {"code": "aborted", "message": "Job execution was cancelled."}
+    if failure := _LEXICAL_FAILURES.get(row.status):
+      code, message = failure
+      if (
+        row.status == JobStatus.FAILED and state.get("failure_code") == "invalid_parameters"
+      ):
+        code = "invalid_parameters"
+        message = "The worker rejected the stored parameters for this Job."
+      result["failure"] = {"code": code, "message": message}
   elif row.type in _SOURCE_JOB_TYPES:
     result["state"] = {
       "counts": _ints(
@@ -199,25 +212,18 @@ def job_view(row: JobModel) -> dict:
 
 def _cron(row: CronModel) -> dict:
   return {
-    **_fields(
-      row,
-      "id",
-      "schedule",
-      "enabled",
-      "job_type",
-      "job_timeout_seconds",
-      "last_job",
-      "last_scheduled_for",
-      "created_at",
-      "updated_at",
-    ),
+    **_cron_record(row),
     "job_parameters": _parameters(row.job_type, row.job_parameters),
   }
 
 
+_sink_record = _fields("id", "type", "nickname", "enabled")
+_selection = _fields("peer_id", "distribution", "version", "enabled")
+
+
 def _sink(row: SinkModel) -> dict:
   return {
-    **_fields(row, "id", "type", "nickname", "enabled"),
+    **_sink_record(row),
     "running_locally": row.id is not None and SinkManager.get_running(row.id) is not None,
   }
 
@@ -228,11 +234,7 @@ def _extension(row: PeerExtension) -> dict:
   return {
     "id": row.name,
     "nickname": row.nickname,
-    "local_selection": (
-      _fields(selected, "peer_id", "distribution", "version", "enabled")
-      if selected is not None
-      else None
-    ),
+    "local_selection": _selection(selected) if selected is not None else None,
     "running_version_locally": running.model.selection.version
     if running is not None
     else None,
@@ -244,49 +246,61 @@ def _peer(row: dict) -> dict:
   return {key: row[key] for key in keys}
 
 
-_NUMERIC_READERS: dict[
-  str,
-  tuple[
-    typing.Callable[[int], typing.Awaitable[typing.Any]],
-    typing.Callable[..., typing.Awaitable[tuple[typing.Sequence[typing.Any], int | None]]],
-    typing.Callable[[typing.Any], dict],
-  ],
-] = {
-  "sources": (SourceManager.get, SourceManager.list_sources, _source),
-  "crons": (CronManager.get, CronManager.list_crons, _cron),
-  "sinks": (SinkManager.get, SinkManager.page, _sink),
-  "agents": (
-    AgentManager.get_definition,
-    AgentManager.list_definitions,
-    lambda row: _fields(row, "id", "name", "model", "tools", "created_at", "updated_at"),
-  ),
-  "ai_models": (
-    AIManager.get_model,
-    AIManager.list_models,
-    lambda row: _fields(
-      row,
-      "id",
-      "name",
-      "provider",
-      "native_model_id",
-      "enabled",
-      "capabilities",
-      "created_at",
-      "updated_at",
-    ),
-  ),
-  "embedding_profiles": (
-    SemanticRetrievalManager.get_profile,
-    SemanticRetrievalManager.list_profiles,
-    lambda row: _fields(
-      row, "id", "name", "ai_model", "dimensions", "created_at", "updated_at"
-    ),
-  ),
-}
-
-
 def _page(rows: list[dict], cursor: int | str | uuid.UUID | None) -> dict:
   return {"results": rows, "next_cursor": str(cursor) if cursor is not None else None}
+
+
+class _ListPage[Key, Row](typing.Protocol):
+  async def __call__(
+    self, *, limit: int, cursor: Key | None
+  ) -> tuple[Sequence[Row], Key | None]: ...
+
+
+type _Reader[Key] = Callable[[Key | None, Key | None, int], Awaitable[dict]]
+
+
+def _reader[Key: (int, uuid.UUID), Row](
+  get: Callable[[Key], Awaitable[Row | None]],
+  page: _ListPage[Key, Row],
+  project: Callable[[Row], dict],
+) -> _Reader[Key]:
+  """Bind both reads to the same row type and public field selection."""
+
+  async def read(key: Key | None, cursor: Key | None, limit: int) -> dict:
+    if key is None:
+      rows, after = await page(limit=limit, cursor=cursor)
+      return _page([project(row) for row in rows], after)
+    try:
+      row = await get(key)
+    except SinkNotFoundError:
+      row = None
+    return _page([project(row)] if row is not None else [], None)
+
+  return read
+
+
+_read_peers = _reader(PeerManager.get_with_lease, PeerManager.list_with_leases, _peer)
+_NUMERIC_READERS: dict[str, _Reader[int]] = {
+  "sources": _reader(SourceManager.get, SourceManager.list_sources, _source),
+  "crons": _reader(CronManager.get, CronManager.list_crons, _cron),
+  "sinks": _reader(SinkManager.get, SinkManager.page, _sink),
+  "jobs": _reader(JobManager.get, JobManager.list_jobs, job_view),
+  "agents": _reader(
+    AgentManager.get_definition,
+    AgentManager.list_definitions,
+    _record("name", "model", "tools"),
+  ),
+  "ai_models": _reader(
+    AIManager.get_model,
+    AIManager.list_models,
+    _record("name", "provider", "native_model_id", "enabled", "capabilities"),
+  ),
+  "embedding_profiles": _reader(
+    SemanticRetrievalManager.get_profile,
+    SemanticRetrievalManager.list_profiles,
+    _record("name", "ai_model", "dimensions"),
+  ),
+}
 
 
 async def read_system_resources(
@@ -309,70 +323,44 @@ async def read_system_resources(
     return _page([_extension(row) for row in extensions], next_cursor)
 
   if collection == "peers":
-    if id_ is not None:
-      peer = await PeerManager.get_with_lease(uuid.UUID(id_))
-      return _page([_peer(peer)] if peer else [], None)
-    peers, next_peer = await PeerManager.list_with_leases(
-      limit=limit, cursor=uuid.UUID(cursor) if cursor is not None else None
+    return await _read_peers(
+      uuid.UUID(id_) if id_ is not None else None,
+      uuid.UUID(cursor) if cursor is not None else None,
+      limit,
     )
-    return _page([_peer(row) for row in peers], next_peer)
 
-  numeric_id = _BIGINT.validate_python(id_)
-  after = _BIGINT.validate_python(cursor)
-  if collection == "jobs":
-    if numeric_id is not None:
-      job = await JobManager.get(numeric_id)
-      return _page([job_view(job)] if job else [], None)
-    filters = job_filters or JobFilters()
+  selector = _SOURCE_ID if collection == "sources" else _BIGINT
+  after = selector.validate_python(cursor)
+  if job_filters is not None:
     jobs, next_job = await JobManager.list_jobs(
       limit=limit,
       cursor=after,
-      type_=filters.type,
-      status=filters.status,
-      source=filters.source,
+      type_=job_filters.type,
+      status=job_filters.status,
+      source=job_filters.source,
     )
     return _page([job_view(row) for row in jobs], next_job)
-
-  get, page, project = _NUMERIC_READERS[collection]
-  if numeric_id is not None:
-    try:
-      row = await get(numeric_id)
-    except SinkNotFoundError:
-      row = None
-    return _page([project(row)] if row is not None else [], None)
-  rows, next_id = await page(limit=limit, cursor=after)
-  return _page([project(row) for row in rows], next_id)
+  return await _NUMERIC_READERS[collection](selector.validate_python(id_), after, limit)
 
 
 async def lexical_job_status() -> dict:
-  async def latest(job_type: str, status: JobStatus | None = None) -> dict | None:
-    rows, _ = await JobManager.list_jobs(type_=job_type, status=status, limit=1)
-    return job_view(rows[0]) if rows else None
+  activity, coverage = await asyncio.gather(
+    JobManager.activity(_LEXICAL_JOB_TYPES), LexicalRetrievalManager.projection_coverage()
+  )
 
-  async def by_operation(job_type: str) -> dict:
-    newest, pending, running, installed = await asyncio.gather(
-      latest(job_type),
-      latest(job_type, JobStatus.PENDING),
-      latest(job_type, JobStatus.RUNNING),
-      JobManager.get_type(job_type),
-    )
+  def by_operation(kind: str) -> dict:
+    jobs = activity.get(kind, ())
+    views = {job.status: job_view(job) for job in jobs}
     return {
-      "latest": newest,
-      "pending": pending,
-      "running": running,
-      "job_type_installed": installed is not None,
+      "latest": views[jobs[0].status] if jobs else None,
+      "pending": views.get(JobStatus.PENDING),
+      "running": views.get(JobStatus.RUNNING),
+      "job_type_installed": kind in activity,
     }
 
-  maintain, rebuild, automatic, coverage = await asyncio.gather(
-    by_operation(LEXICAL_MAINTAIN_JOB_TYPE),
-    by_operation(LEXICAL_REBUILD_JOB_TYPE),
-    by_operation(LEXICAL_AUTO_MAINTAIN_JOB_TYPE),
-    LexicalRetrievalManager.projection_coverage(),
-  )
   return {
-    "maintain": maintain,
-    "rebuild": rebuild,
-    "automatic": automatic,
+    **{operation: by_operation(kind) for operation, kind in LEXICAL_JOB_TYPES.items()},
+    "automatic": by_operation(LEXICAL_AUTO_MAINTAIN_JOB_TYPE),
     "coverage": coverage.model_dump(mode="json"),
     "has_missing_or_stale_projection": coverage.missing or coverage.stale,
   }
