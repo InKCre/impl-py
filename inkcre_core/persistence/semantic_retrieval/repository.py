@@ -1,3 +1,5 @@
+import datetime
+from dataclasses import dataclass
 from typing import Protocol, cast
 
 import sqlalchemy
@@ -14,7 +16,10 @@ from inkcre_core.schemas.info_base.block import BlockModel, ResolverType
 from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
+from inkcre_core.schemas.semantic_retrieval import (
+  SemanticEntityType,
+  VectorRetrievalOptions,
+)
 
 from inkcre_core.schemas.ai import (
   AIModelModel,
@@ -37,6 +42,50 @@ class _VectorColumn(Protocol):
 type ProfileExecutionRecords = tuple[
   EmbeddingProfileModel | None, AIModelModel | None, AIProviderModel | None
 ]
+
+
+@dataclass(frozen=True)
+class _Index[Row: tuple[object, ...]]:
+  """One eligible entity with its optional embedding and update dependencies."""
+
+  entity: type[BlockModel] | type[RelationModel]
+  record: type[BlockEmbeddingModel] | type[RelationEmbeddingModel]
+  statement: sqlalchemy.Select[Row]
+  endpoints: tuple[type[BlockModel], ...] = ()
+
+  def page(self, cursor: int, size: int):
+    key = col(self.entity.id)
+    return self.statement.where(key > cursor).order_by(key).limit(size)
+
+  def current(self, profile: EmbeddingProfileModel) -> sqlalchemy.ColumnElement[bool]:
+    updated = col(self.record.updated_at)
+    return sqlalchemy.and_(
+      sqlalchemy.func.vector_dims(col(self.record.embedding)) == profile.dimensions,
+      updated >= profile.updated_at,
+      updated >= col(self.entity.updated_at),
+      *(updated >= col(block.updated_at) for block in self.endpoints),
+    )
+
+  def distances(
+    self,
+    profile: EmbeddingProfileModel,
+    query_vector: Vector | sqlalchemy.BindParameter,
+    options: VectorRetrievalOptions | None = None,
+  ):
+    vector = col(self.record.embedding)
+    distance = cast(_VectorColumn, vector).cosine_distance(query_vector).label("distance")
+    eligible = self.current(profile)
+    statement = self.statement.with_only_columns(self.entity, distance).where(
+      sqlalchemy.func.vector_norm(vector) > 0
+    )
+    if options is not None:
+      if self.entity is BlockModel:
+        statement = statement.where(*block_predicates(options.filters))
+      if options.min_score is not None:
+        # PostgreSQL may evaluate a WHERE distance before the dimension predicate.
+        eligible = sqlalchemy.case((eligible, distance <= 1 - options.min_score))
+      statement = statement.order_by(distance, col(self.entity.id)).limit(options.limit)
+    return statement.where(eligible), distance
 
 
 class SemanticRetrievalRepository(Repository):
@@ -95,9 +144,11 @@ class SemanticRetrievalRepository(Repository):
   ) -> tuple[list[EmbeddingProfileModel], int | None]:
     return await self._page(EmbeddingProfileModel, lambda row: row.id, limit, cursor)
 
-  async def candidate_blocks(self, profile_id: int, cursor: int, page_size: int):
+  def _blocks(
+    self, profile_id: int | None
+  ) -> _Index[tuple[BlockModel, BlockEmbeddingModel | None]]:
     statement = (
-      sqlmodel.select(BlockModel, BlockEmbeddingModel)
+      sqlalchemy.select(BlockModel, sqlalchemy.Nullable(BlockEmbeddingModel))
       .outerjoin(
         BlockEmbeddingModel,
         sqlalchemy.and_(
@@ -105,21 +156,28 @@ class SemanticRetrievalRepository(Repository):
           col(BlockEmbeddingModel.block) == col(BlockModel.id),
         ),
       )
-      .where(col(BlockModel.id) > cursor, *self._vector_eligible(BlockModel))
-      .order_by(col(BlockModel.id))
-      .limit(page_size)
+      .where(*self._vector_eligible(BlockModel))
     )
-    return (await self._session.execute(statement)).all()
+    return _Index(BlockModel, BlockEmbeddingModel, statement)
 
-  async def candidate_relations(self, profile_id: int, cursor: int, page_size: int):
+  def _relations(
+    self, profile_id: int | None
+  ) -> _Index[
+    tuple[
+      RelationModel,
+      RelationEmbeddingModel | None,
+      datetime.datetime | None,
+      datetime.datetime | None,
+    ]
+  ]:
     from_block = sqlalchemy.orm.aliased(BlockModel)
     to_block = sqlalchemy.orm.aliased(BlockModel)
     statement = (
-      sqlmodel.select(
+      sqlalchemy.select(
         RelationModel,
-        RelationEmbeddingModel,
-        from_block.updated_at,
-        to_block.updated_at,
+        sqlalchemy.Nullable(RelationEmbeddingModel),
+        sqlalchemy.Nullable(col(from_block.updated_at)),
+        sqlalchemy.Nullable(col(to_block.updated_at)),
       )
       .outerjoin(
         RelationEmbeddingModel,
@@ -130,82 +188,38 @@ class SemanticRetrievalRepository(Repository):
       )
       .join(from_block, col(from_block.id) == col(RelationModel.from_block_id))
       .join(to_block, col(to_block.id) == col(RelationModel.to_block_id))
-      .where(col(RelationModel.id) > cursor, *self._vector_eligible(from_block, to_block))
-      .order_by(col(RelationModel.id))
-      .limit(page_size)
+      .where(*self._vector_eligible(from_block, to_block))
     )
-    return (await self._session.execute(statement)).all()
+    return _Index(RelationModel, RelationEmbeddingModel, statement, (from_block, to_block))
 
-  def _block_matches(
+  async def candidate_blocks(self, profile_id: int, cursor: int, page_size: int):
+    return (
+      await self._session.execute(self._blocks(profile_id).page(cursor, page_size))
+    ).all()
+
+  async def candidate_relations(self, profile_id: int, cursor: int, page_size: int):
+    return (
+      await self._session.execute(self._relations(profile_id).page(cursor, page_size))
+    ).all()
+
+  async def pending(
     self,
     profile: EmbeddingProfileModel,
-    query_vector: Vector | sqlalchemy.BindParameter,
-    options: VectorRetrievalOptions,
-  ):
-    embedding = col(BlockEmbeddingModel.embedding)
-    distance = (
-      cast(_VectorColumn, embedding).cosine_distance(query_vector).label("distance")
-    )
+    kind: SemanticEntityType,
+    cursor: int,
+    size: int,
+    cutoff: datetime.datetime | None,
+  ) -> tuple[BlockModel | RelationModel, ...]:
+    index = self._blocks(profile.id) if kind == "block" else self._relations(profile.id)
+    updated = col(index.record.updated_at)
+    # Rebuild freezes its own cutoff; incremental maintenance follows live inputs.
+    stale = updated < cutoff if cutoff is not None else ~index.current(profile)
     statement = (
-      sqlmodel.select(BlockModel, distance)
-      .join(BlockEmbeddingModel, col(BlockEmbeddingModel.block) == col(BlockModel.id))
-      .where(
-        *block_predicates(options.filters),
-        *self._vector_eligible(BlockModel),
-        col(BlockEmbeddingModel.profile) == profile.id,
-        col(BlockEmbeddingModel.updated_at) >= profile.updated_at,
-        col(BlockEmbeddingModel.updated_at) >= col(BlockModel.updated_at),
-        sqlalchemy.func.vector_dims(embedding) == profile.dimensions,
-        sqlalchemy.func.vector_norm(embedding) > 0,
-      )
-      .order_by(distance, col(BlockModel.id))
-      .limit(options.limit)
+      index.page(cursor, size)
+      .with_only_columns(index.entity)
+      .where(sqlalchemy.or_(updated.is_(None), stale))
     )
-    if options.min_score is not None:
-      statement = statement.where(distance <= 1 - options.min_score)
-    return statement, distance
-
-  def _fresh_relation_distances(
-    self, profile: EmbeddingProfileModel, query_vector: Vector | sqlalchemy.BindParameter
-  ):
-    from_block = sqlalchemy.orm.aliased(BlockModel)
-    to_block = sqlalchemy.orm.aliased(BlockModel)
-    embedding = col(RelationEmbeddingModel.embedding)
-    distance = (
-      cast(_VectorColumn, embedding).cosine_distance(query_vector).label("distance")
-    )
-    statement = (
-      sqlmodel.select(RelationModel, distance)
-      .join(
-        RelationEmbeddingModel,
-        col(RelationEmbeddingModel.relation) == col(RelationModel.id),
-      )
-      .join(from_block, col(from_block.id) == col(RelationModel.from_block_id))
-      .join(to_block, col(to_block.id) == col(RelationModel.to_block_id))
-      .where(
-        *self._vector_eligible(from_block, to_block),
-        col(RelationEmbeddingModel.profile) == profile.id,
-        col(RelationEmbeddingModel.updated_at) >= profile.updated_at,
-        col(RelationEmbeddingModel.updated_at) >= col(RelationModel.updated_at),
-        col(RelationEmbeddingModel.updated_at) >= col(from_block.updated_at),
-        col(RelationEmbeddingModel.updated_at) >= col(to_block.updated_at),
-        sqlalchemy.func.vector_dims(embedding) == profile.dimensions,
-        sqlalchemy.func.vector_norm(embedding) > 0,
-      )
-    )
-    return statement, distance
-
-  def _relation_matches(
-    self,
-    profile: EmbeddingProfileModel,
-    query_vector: Vector | sqlalchemy.BindParameter,
-    options: VectorRetrievalOptions,
-  ):
-    statement, distance = self._fresh_relation_distances(profile, query_vector)
-    statement = statement.order_by(distance, col(RelationModel.id)).limit(options.limit)
-    if options.min_score is not None:
-      statement = statement.where(distance <= 1 - options.min_score)
-    return statement, distance
+    return tuple(await self._session.scalars(statement))
 
   async def retrieve_matches(
     self,
@@ -217,24 +231,23 @@ class SemanticRetrievalRepository(Repository):
     relations = "relation" in options.entity_types and not (
       options.filters is not None and options.filters.has_conditions
     )
-    if blocks and not relations:
-      statement, _ = self._block_matches(profile, query_vector, options)
-      return [
-        (block, distance) for block, distance in await self._session.execute(statement)
-      ]
-    if relations and not blocks:
-      statement, _ = self._relation_matches(profile, query_vector, options)
-      return [
-        (relation, distance)
-        for relation, distance in await self._session.execute(statement)
-      ]
     if not (blocks or relations):
       return []
+    if not (blocks and relations):
+      index = self._blocks(profile.id) if blocks else self._relations(profile.id)
+      statement, _ = index.distances(profile, query_vector, options)
+      return [
+        (entity, distance) for entity, distance in await self._session.execute(statement)
+      ]
 
     # Keep the per-type rankings bounded before joining the winning entity rows.
     vector = sqlalchemy.bindparam("query_vector", query_vector, type_=VECTOR())
-    block_matches, block_distance = self._block_matches(profile, vector, options)
-    relation_matches, relation_distance = self._relation_matches(profile, vector, options)
+    block_matches, block_distance = self._blocks(profile.id).distances(
+      profile, vector, options
+    )
+    relation_matches, relation_distance = self._relations(profile.id).distances(
+      profile, vector, options
+    )
     hits = sqlalchemy.union_all(
       block_matches.with_only_columns(
         col(BlockModel.id).label("block_id"),
@@ -261,9 +274,12 @@ class SemanticRetrievalRepository(Repository):
   async def relation_distances(
     self, profile: EmbeddingProfileModel, query_vector: Vector, ids: tuple[int, ...]
   ) -> dict[int, float]:
-    statement, _ = self._fresh_relation_distances(profile, query_vector)
-    result = await self._session.execute(statement.where(col(RelationModel.id).in_(ids)))
-    return {cast(int, relation.id): distance for relation, distance in result}
+    statement, distance = self._relations(profile.id).distances(profile, query_vector)
+    key = col(RelationModel.id)
+    result = await self._session.execute(
+      statement.with_only_columns(key, distance).where(key.in_(ids))
+    )
+    return {cast(int, identity): value for identity, value in result}
 
   async def upsert(self, blocks: list[dict], relations: list[dict]) -> None:
     for model, key, rows in (

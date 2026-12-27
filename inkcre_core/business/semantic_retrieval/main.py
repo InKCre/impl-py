@@ -23,10 +23,8 @@ from inkcre_core.persistence.semantic_retrieval.uow import (
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
-  BlockEmbeddingModel,
   EmbeddingProfileID,
   EmbeddingProfileModel,
-  RelationEmbeddingModel,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -83,13 +81,6 @@ class _Candidate:
   entity_type: SemanticEntityType
   entity_id: int
   text: str
-
-
-@dataclass(frozen=True)
-class _CandidatePage:
-  entities: tuple[BlockModel | RelationModel, ...]
-  next_cursor: int
-  exhausted: bool
 
 
 @dataclass
@@ -344,78 +335,69 @@ class SemanticRetrievalManager:
   ) -> EmbeddingMaintenanceReport:
     profile_id = cls._profile_id(profile)
     report = _ReportBuilder(profile_id, options.diagnostic_limit)
-    batch: list[_Candidate] = []
-
-    async def offer(entity: BlockModel | RelationModel) -> bool:
-      entity_id = entity.id
-      entity_type: SemanticEntityType = (
-        "block" if isinstance(entity, BlockModel) else "relation"
-      )
-      if entity_id is None:
-        raise RuntimeError("Persisted semantic candidate is missing its ID")
+    async for batch in cls._batches(profile, options, report, rebuild_cutoff):
       try:
-        text = await cls._project(entity)
-      except _ProjectionUnavailable as error:
-        report.record(entity_type, entity_id, "unavailable", str(error))
-        return True
-      except Exception as error:
-        logger.exception(
-          "Semantic projection failed",
-          extra={"entity_type": entity_type, "entity": entity_id},
-        )
-        report.record(entity_type, entity_id, "failed", type(error).__name__)
-        return True
-      batch.append(_Candidate(entity_type, entity_id, text))
-      if (
-        len(batch) >= options.batch_size
-        or report.embedded + len(batch) >= options.max_embeddings
-      ):
-        return await flush()
-      return True
-
-    async def flush() -> bool:
-      if not batch:
-        return True
-      current = tuple(batch)
-      batch.clear()
-      try:
-        await cls._embed_and_upsert(profile, current)
+        await cls._embed_and_upsert(profile, batch)
       except Exception as error:
         logger.exception(
           "Semantic embedding batch failed",
-          extra={"profile": profile_id, "batch_size": len(current)},
+          extra={"profile": profile_id, "batch_size": len(batch)},
         )
-        for candidate in current:
+        for candidate in batch:
           report.record(
-            candidate.entity_type,
-            candidate.entity_id,
-            "failed",
-            type(error).__name__,
+            candidate.entity_type, candidate.entity_id, "failed", type(error).__name__
           )
-        return False
-      report.embedded += len(current)
-      return report.embedded < options.max_embeddings
-
-    for entity_type in ("block", "relation"):
-      cursor = 0
-      while report.embedded + len(batch) < options.max_embeddings:
-        page = await cls._candidate_page(
-          profile,
-          entity_type,
-          cursor,
-          options.scan_page_size,
-          rebuild_cutoff,
-        )
-        cursor = page.next_cursor
-        for entity in page.entities:
-          if not await offer(entity):
-            return report.build()
-          if report.embedded >= options.max_embeddings:
-            return report.build()
-        if page.exhausted:
-          break
-    await flush()
+        break
+      report.embedded += len(batch)
     return report.build()
+
+  @classmethod
+  async def _batches(
+    cls,
+    profile: EmbeddingProfileModel,
+    options: EmbeddingMaintenanceOptions,
+    report: _ReportBuilder,
+    cutoff: datetime.datetime | None,
+  ) -> typing.AsyncIterator[tuple[_Candidate, ...]]:
+    """Read one page at a time. Never hold a transaction over projection or inference."""
+    remaining = options.max_embeddings
+    batch: list[_Candidate] = []
+    for kind in ("block", "relation"):
+      cursor = 0
+      while True:
+        async with semantic_retrieval_uow(
+          ResolverManager.vector_excluded_resolvers()
+        ) as repository:
+          page = await repository.pending(
+            profile, kind, cursor, options.scan_page_size, cutoff
+          )
+        for entity in page:
+          if entity.id is None:
+            raise RuntimeError("Persisted semantic candidate is missing its ID")
+          cursor = entity.id
+          try:
+            text = await cls._project(entity)
+          except _ProjectionUnavailable as error:
+            report.record(kind, cursor, "unavailable", str(error))
+            continue
+          except Exception as error:
+            logger.exception(
+              "Semantic projection failed", extra={"entity_type": kind, "entity": cursor}
+            )
+            report.record(kind, cursor, "failed", type(error).__name__)
+            continue
+          batch.append(_Candidate(kind, cursor, text))
+          remaining -= 1
+          if not remaining:
+            yield tuple(batch)
+            return
+          if len(batch) == options.batch_size:
+            yield tuple(batch)
+            batch.clear()
+        if len(page) < options.scan_page_size:
+          break
+    if batch:
+      yield tuple(batch)
 
   @staticmethod
   async def _project(entity: BlockModel | RelationModel) -> str:
@@ -462,75 +444,6 @@ class SemanticRetrievalManager:
       (blocks if candidate.entity_type == "block" else relations).append(row)
     async with semantic_retrieval_uow() as repository:
       await repository.upsert(blocks, relations)
-
-  @classmethod
-  async def _candidate_page(
-    cls,
-    profile: EmbeddingProfileModel,
-    entity_type: SemanticEntityType,
-    cursor: int,
-    page_size: int,
-    rebuild_cutoff: datetime.datetime | None,
-  ) -> _CandidatePage:
-    profile_id = cls._profile_id(profile)
-    async with semantic_retrieval_uow(
-      ResolverManager.vector_excluded_resolvers()
-    ) as repository:
-      if entity_type == "block":
-        rows = await repository.candidate_blocks(profile_id, cursor, page_size)
-        entities = tuple(
-          block
-          for block, record in rows
-          if cls._block_requires_embedding(profile, block, record, rebuild_cutoff)
-        )
-      else:
-        rows = await repository.candidate_relations(profile_id, cursor, page_size)
-        entities = tuple(
-          relation
-          for relation, record, from_updated, to_updated in rows
-          if cls._relation_requires_embedding(
-            profile, relation, record, (from_updated, to_updated), rebuild_cutoff
-          )
-        )
-    next_cursor = typing.cast(int, rows[-1][0].id) if rows else cursor
-    return _CandidatePage(entities, next_cursor, len(rows) < page_size)
-
-  @staticmethod
-  def _block_requires_embedding(
-    profile: EmbeddingProfileModel,
-    block: BlockModel,
-    record: BlockEmbeddingModel | None,
-    rebuild_cutoff: datetime.datetime | None,
-  ) -> bool:
-    if record is None:
-      return True
-    if rebuild_cutoff is not None:
-      return record.updated_at < rebuild_cutoff
-    return (
-      len(record.embedding) != profile.dimensions
-      or record.updated_at < profile.updated_at
-      or record.updated_at < block.updated_at
-    )
-
-  @staticmethod
-  def _relation_requires_embedding(
-    profile: EmbeddingProfileModel,
-    relation: RelationModel,
-    record: RelationEmbeddingModel | None,
-    endpoint_updated_at: tuple[datetime.datetime, datetime.datetime],
-    rebuild_cutoff: datetime.datetime | None,
-  ) -> bool:
-    if record is None:
-      return True
-    if rebuild_cutoff is not None:
-      return record.updated_at < rebuild_cutoff
-    return (
-      len(record.embedding) != profile.dimensions
-      or record.updated_at < profile.updated_at
-      or record.updated_at < relation.updated_at
-      or record.updated_at < endpoint_updated_at[0]
-      or record.updated_at < endpoint_updated_at[1]
-    )
 
   @staticmethod
   def _profile_id(profile: EmbeddingProfileModel) -> EmbeddingProfileID:

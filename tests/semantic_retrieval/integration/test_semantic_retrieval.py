@@ -176,10 +176,12 @@ async def test_real_maintenance_freshness_and_global_retrieval(
       {"profile": profile_id, "block": beta_id},
     )
     db.commit()
-  mixed_dimensions = await SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
-  assert ("block", beta_id) not in {
-    (match.type, match.entity.id) for match in mixed_dimensions.matches
-  }
+  for threshold in (None, 0.5):
+    mixed_dimensions = await SemanticRetrievalManager.retrieve(
+      f"find {ALPHA}", profile_id, VectorRetrievalOptions(min_score=threshold)
+    )
+    matched = {(match.type, match.entity.id) for match in mixed_dimensions.matches}
+    assert ("block", alpha_id) in matched and ("block", beta_id) not in matched
   dimension_repair = await SemanticRetrievalManager.maintain(
     profile_id,
     EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
