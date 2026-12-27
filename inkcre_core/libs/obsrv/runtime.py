@@ -16,6 +16,7 @@ from .records import (
   RecordKind,
   ObservationQuery,
   ObservationRecord,
+  ObservationPage,
   ObservationStatus,
 )
 
@@ -250,7 +251,7 @@ class ObservationRuntime:
         self.dropped += len(batch)
         self.error = "Selected backend write failed; records were dropped"
 
-  async def query(self, query: ObservationQuery):
+  async def query(self, query: ObservationQuery) -> ObservationPage:
     if self._closed or self.backend is None:
       raise ObservabilityUnavailable("Selected observability backend is not configured")
     if self._queries >= 4:
