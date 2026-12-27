@@ -1,4 +1,3 @@
-import json
 import typing
 from collections.abc import Callable, Sequence
 
@@ -15,7 +14,6 @@ from openai.types.shared_params import Reasoning
 
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  AudioContentPart,
   FunctionTool,
   ImageContentPart,
   Message,
@@ -23,7 +21,6 @@ from inkcre_core.schemas.ai import (
   OCRResult,
   ToolCall,
   ToolChoice,
-  TranscriptionResult,
   UserContentPart,
 )
 from inkcre_core.schemas.ai.chat import AssistantContinuation
@@ -38,7 +35,9 @@ from ..contracts import (
 from ..main import AIManager
 from .openai_compatible import (
   OpenAICompatibleConfig,
-  OpenAICompatibleDialect,
+  _OpenAIClient,
+  tool_arguments,
+  tool_output,
   openai_request,
   parse_tool_call,
 )
@@ -61,7 +60,9 @@ OpenAIResponsesClientFactory: typing.TypeAlias = Callable[
 
 
 @AIManager.register_dialect(_DIALECT)
-class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
+class OpenAIResponsesDialect(
+  _OpenAIClient[OpenAIResponsesConfig], AIDialectAdapter[OpenAIResponsesConfig]
+):
   """Translate canonical chat and replay provider items for stateless reasoning."""
 
   supported_features = {
@@ -73,13 +74,6 @@ class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
     "transcription": frozenset({"audio"}),
     "ocr": frozenset({"image"}),
   }
-
-  def __init__(self, client_factory: OpenAIResponsesClientFactory | None = None) -> None:
-    self._client_factory = client_factory or self._create_client
-
-  @staticmethod
-  def _create_client(config: OpenAIResponsesConfig) -> AsyncOpenAI:
-    return AsyncOpenAI(api_key=config.api_key.get_secret_value(), base_url=config.base_url)
 
   async def embed(
     self,
@@ -97,7 +91,7 @@ class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
     if part.type == "image":
       return {
         "type": "input_image",
-        "image_url": OpenAICompatibleDialect._url_or_inline_data(part),
+        "image_url": _OpenAIClient._url_or_inline_data(part),
         "detail": "auto",
       }
     raise AIInputUnavailableError(f"OpenAI Responses cannot convey {part.type!r} input")
@@ -124,7 +118,7 @@ class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
             "type": "function_call",
             "call_id": call.id,
             "name": call.tool,
-            "arguments": json.dumps(call.arguments, separators=(",", ":"), sort_keys=True),
+            "arguments": tool_arguments(call),
           }
           for call in message.tool_calls
         )
@@ -133,24 +127,13 @@ class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
           {
             "type": "function_call_output",
             "call_id": result.tool_call_id,
-            "output": json.dumps(
-              {"content": result.content, "is_error": result.is_error},
-              separators=(",", ":"),
-              sort_keys=True,
-            ),
+            "output": tool_output(result),
           }
           for result in message.results
         )
       else:
         typing.assert_never(message)
     return items
-
-  def supports_tool_choice(self, tool_choice: ToolChoice) -> bool:
-    return isinstance(tool_choice, NamedToolChoice) or tool_choice in {
-      "none",
-      "auto",
-      "required",
-    }
 
   @staticmethod
   def _tool_choice(tool_choice: ToolChoice) -> ResponsesToolChoice:
@@ -218,24 +201,6 @@ class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
     )
     return self._assistant_message(response)
 
-  async def transcribe(
-    self,
-    config: OpenAIResponsesConfig,
-    native_model_id: str,
-    audio: AudioContentPart,
-    *,
-    language: str | None = None,
-    prompt: str | None = None,
-  ) -> TranscriptionResult:
-    client = self._client_factory(config)
-    return await OpenAICompatibleDialect.transcribe_audio(
-      client,
-      native_model_id,
-      audio,
-      language=language,
-      prompt=prompt,
-    )
-
   async def ocr(
     self,
     config: OpenAIResponsesConfig,
@@ -247,7 +212,7 @@ class OpenAIResponsesDialect(AIDialectAdapter[OpenAIResponsesConfig]):
     response = await self._respond(
       config,
       native_model_id,
-      OpenAICompatibleDialect._ocr_messages(image, prompt),
+      self._ocr_messages(image, prompt),
       capability="ocr",
     )
     if response.status != "completed":
