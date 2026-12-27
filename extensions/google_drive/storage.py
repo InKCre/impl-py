@@ -57,7 +57,9 @@ class GoogleDriveStorageConfig(sqlmodel.SQLModel):
     return value
 
 
-class _Pointer(pydantic.BaseModel, extra="forbid", frozen=True):
+class _Pointer(pydantic.BaseModel):
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
   file_id: str = pydantic.Field(pattern=_FILE_ID_PATTERN)
   object_id: str
 
