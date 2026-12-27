@@ -157,6 +157,7 @@ def test_starts_only_waiting_original_pr_runs_for_current_head(fake_github):
     ({"OTHER_PR": "yes"}, "branching-database.yml: not found", []),
     ({"OTHER_PR": "after_approval"}, "preview-build.yml: not found", ["2"]),
     ({"STICKY": "yes"}, "leave approval", ["2", "3"]),
+    ({"FAIL_ID": "2"}, "rejected approval for pull_request run 2", ["2"]),
   ],
   ids=[
     "wrong-head",
@@ -164,6 +165,7 @@ def test_starts_only_waiting_original_pr_runs_for_current_head(fake_github):
     "shared-head",
     "shared-after-approval",
     "still-waiting",
+    "api-rejection",
   ],
 )
 def test_approval_stops_at_the_first_unsafe_run(fake_github, scenario, reason, approved):
@@ -188,12 +190,6 @@ def test_missing_workflow_does_not_leave_a_partially_started_set(fake_github):
   )
   assert "preview-build.yml: not found" in result.stderr
   assert ids == []
-
-
-def test_reports_approval_api_rejection_without_starting_more_runs(fake_github):
-  result, ids = approval(fake_github, selected_runs(), FAIL_ID="2")
-  assert result.returncode != 0
-  assert ids == ["2"]
 
 
 def test_progress_extends_the_wait_beyond_the_initial_window(fake_github):

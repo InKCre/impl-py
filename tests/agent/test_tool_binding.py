@@ -93,8 +93,24 @@ async def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
     draft_description = "Legacy"
     draft_input_model = TextDraftInput
 
+  label_request = {
+    "action": "invoke",
+    "calls": [{"block_id": 1, "method": "get_label", "arguments": {"detail": True}}],
+  }
+
+  def label_schema():
+    return jsonschema.Draft202012Validator(AgentManager.get_tool("resolver").input_schema)
+
+  original = label_schema()
+
   class Plugin(ReadOnly, rso_type="test.draft.v1"):
     create_graph = TextResolver.create_graph
+
+    async def get_label(self, *, refresh: bool = False, detail: bool = False) -> str:
+      return "detailed"
+
+  assert not original.is_valid(label_request)
+  label_schema().validate(label_request)
 
   (schema,) = AgentManager._bind_tools(("get_draft_graph_schema",))
   types = [Plugin.__rsotype__, TextResolver.__rsotype__, Plugin.__rsotype__]
@@ -124,6 +140,8 @@ async def test_binding_keeps_the_thread_snapshot_but_checks_live_drafts(
   assert inspect.isawaitable(result)
   with pytest.raises(UnknownDraftResolverError):
     await result
+  del ResolverManager.RESOLVER_CLS[Plugin.__rsotype__]
+  assert not label_schema().is_valid(label_request)
 
 
 async def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(monkeypatch):
@@ -155,27 +173,6 @@ async def test_draft_reloads_the_same_id_without_passing_the_old_plugins_model(m
   with pytest.raises(ToolExecutionError) as failure:
     await result
   assert failure.value.content == {"error": "resolver_input_changed"}
-
-
-def test_resolver_tool_tracks_new_arguments_without_rebinding_old_threads(monkeypatch):
-  register_core_agent_tools()
-  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", {})
-  original = AgentManager.get_tool("resolver").input_schema
-
-  class Detailed(TextResolver, rso_type="test.label.v1"):
-    async def get_label(self, *, refresh: bool = False, detail: bool = False) -> str:
-      return "detailed"
-
-  request = {
-    "action": "invoke",
-    "calls": [{"block_id": 1, "method": "get_label", "arguments": {"detail": True}}],
-  }
-  current = AgentManager.get_tool("resolver").input_schema
-  assert not jsonschema.Draft202012Validator(original).is_valid(request)
-  jsonschema.Draft202012Validator(current).validate(request)
-  ResolverManager.RESOLVER_CLS.clear()
-  unloaded = AgentManager.get_tool("resolver").input_schema
-  assert not jsonschema.Draft202012Validator(unloaded).is_valid(request)
 
 
 async def test_agent_binds_feature_query_and_read_only_retrieval_program(monkeypatch):

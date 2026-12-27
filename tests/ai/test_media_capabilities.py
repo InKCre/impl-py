@@ -39,6 +39,10 @@ from inkcre_core.business.ai import (
 )
 from inkcre_core.business.ai import main as ai, requirements
 from inkcre_core.business.ai.dialects import openai_compatible
+from inkcre_core.business.ai.dialects.openai_responses import (
+  OpenAIResponsesConfig,
+  OpenAIResponsesDialect,
+)
 from inkcre_core.libs.obsrv import telemetry
 from inkcre_core.schemas.agent import AgentDefinitionModel
 from inkcre_core.schemas.ai import (
@@ -352,6 +356,43 @@ async def test_openai_verbose_transcription_multipart(monkeypatch):
   assert client.is_closed()
   assert record.call_args.args[0] == "transcription"
   assert record.call_args.args[1].seconds == 3
+
+
+async def test_responses_transcription_accepts_wav_without_usage(monkeypatch):
+  def transcribe(request: httpx.Request):
+    assert request.method == "POST" and request.url.path == "/v1/audio/transcriptions"
+    assert b"gpt-4o-transcribe" in request.content
+    assert b'filename="audio.wav"' in request.content
+    assert b"reasoning" not in request.content
+    return httpx.Response(
+      200,
+      json={
+        "text": "hello",
+        "language": "en",
+        "segments": [{"start": 0.5, "end": 2.25, "text": "hello"}],
+      },
+    )
+
+  record = Mock()
+  monkeypatch.setattr(openai_compatible, "record_response_usage", record)
+  client = _client(transcribe)
+  dialect = OpenAIResponsesDialect(lambda _: client)
+  assert "audio" in dialect.supported_input_modalities["transcription"]
+  assert "timestamps" in dialect.supported_features["transcription"]
+  result = await dialect.transcribe(
+    OpenAIResponsesConfig(api_key=CONFIG.api_key, reasoning_effort="high"),
+    "gpt-4o-transcribe",
+    AudioContentPart(data=b"RIFFdata", mime_type="audio/wav"),
+    language="en",
+    prompt="technical terms",
+  )
+  assert result == TranscriptionResult(
+    text="hello",
+    language="en",
+    segments=(TranscriptionSegment(start_ms=500, end_ms=2250, text="hello"),),
+  )
+  assert client.is_closed()
+  record.assert_called_once_with("transcription", None, ())
 
 
 @pytest.mark.parametrize("shape", ["string", "json", "malformed", "http_error"])

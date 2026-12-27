@@ -126,21 +126,20 @@ async def test_startup_provisions_only_enabled_exact_python_selections(
   distribution: typing.Literal["python"] | None,
 ) -> None:
   selected = participation("inkcre/mail", "0.3.3", enabled=True, distribution=distribution)
-  disabled = participation("inkcre/rss", "0.2.2", enabled=False)
-  resolver = ReleaseReader(release(selected.name, selected.version))
-  store = SelectionStore(selected, disabled)
-  host = ExtensionHost(
-    store=store,
-    release_client=resolver,
-    distribution_consumer=wheels,
-  )
-
+  rss = participation("inkcre/rss", "0.2.2", enabled=True)
+  disabled = participation("inkcre/disabled", "0.2.2", enabled=False)
+  pins = [selected, rss]
+  expected = [(pin.name, pin.version) for pin in pins]
+  resolver = ReleaseReader(*(release(*pair) for pair in expected))
+  store = SelectionStore(*pins, disabled)
+  downloads = threading.Barrier(2, timeout=5)
+  wheels.on_download = lambda _release: downloads.wait()
+  host = ExtensionHost(store=store, release_client=resolver, distribution_consumer=wheels)
   assert await host.provision_enabled_distributions() is True
-
-  assert set(resolver.lookups) == {("inkcre/mail", "0.3.3")}
-  assert wheels.downloads == [("inkcre/mail", "0.3.3")]
-  assert wheels.applications == [("inkcre/mail", "0.3.3")]
-  assert store.selections == [selected, disabled]
+  assert sorted(resolver.lookups) == sorted(wheels.downloads) == expected
+  assert len(set(wheels.download_dirs)) == 2
+  assert wheels.applications == expected
+  assert store.selections == [*pins, disabled]
 
 
 @pytest.mark.parametrize("installed_by_selected_repository", [True, False])
@@ -297,28 +296,6 @@ async def test_startup_rejects_enabled_module_federation_without_mutation() -> N
     await host.provision_enabled_distributions()
 
   assert store.selections == [selected]
-
-
-async def test_startup_downloads_multiple_pins_into_isolated_directories(wheels):
-  mail = participation("inkcre/mail", "0.3.3", enabled=True)
-  rss = participation("inkcre/rss", "0.2.2", enabled=True)
-  resolver = ReleaseReader(release(mail.name, mail.version), release(rss.name, rss.version))
-  downloads = threading.Barrier(2, timeout=5)
-  wheels.on_download = lambda _release: downloads.wait()
-  host = ExtensionHost(
-    store=SelectionStore(mail, rss),
-    release_client=resolver,
-    distribution_consumer=wheels,
-  )
-
-  await host.provision_enabled_distributions()
-
-  assert sorted(wheels.downloads) == [
-    ("inkcre/mail", "0.3.3"),
-    ("inkcre/rss", "0.2.2"),
-  ]
-  assert len(set(wheels.download_dirs)) == 2
-  assert wheels.applications == sorted(wheels.downloads)
 
 
 @pytest.mark.parametrize(
