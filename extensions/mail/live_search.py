@@ -4,19 +4,38 @@ import asyncio
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from contextvars import Context, ContextVar
+import email
+import email.policy
+from heapq import nlargest
+from itertools import batched
 import imaplib
 import logging
 import re
 import socket
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from secrets import choice
 from string import ascii_letters, digits
 
 from imapclient import IMAPClient
-from imapclient.exceptions import LoginError, ProtocolError
+from imapclient.exceptions import (
+  IMAPClientAbortError,
+  IMAPClientError,
+  LoginError,
+  ProtocolError,
+)
+import pydantic
 
-from .schema import IMAPParameters
+from inkcre_core.business.source import (
+  SourceSearchError,
+  SourceSearchHit,
+  SourceSearchPage,
+  SourceTextSearchInput,
+)
+from inkcre_core.libs.obsrv.telemetry import operation
+
+from .adapter import LOGGER, _number, _normalized_internal_date, _visible_mailboxes
+from .schema import IMAPParameters, MailboxExclusionPolicy
 
 
 IMAP_OPERATION_TIMEOUT = 4
@@ -25,6 +44,8 @@ IDLE_SECONDS = 60
 SESSION_LIFETIME = 300
 MAX_IDLE_SESSIONS = 8
 MAX_PROBE_SHAPES = 8
+_SEARCH_FIELDS = {"SUBJECT": "subject", "FROM": "sender"}
+_HEADERS = f"HEADER.FIELDS ({' '.join(_SEARCH_FIELDS)})"
 _PRIVATE_IMAP_OPERATION = ContextVar("private_imap_operation", default=False)
 
 # The library's diagnostics can include the host and protocol contents.
@@ -65,6 +86,16 @@ type SearchPhase = Literal[
 ]
 
 
+class MailSearchInput(SourceTextSearchInput):
+  query: Annotated[
+    str,
+    pydantic.StringConstraints(
+      strip_whitespace=True, min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$"
+    ),
+  ]
+  mailbox: str = pydantic.Field(default="INBOX", min_length=1, max_length=512)
+
+
 class LiveSearchSession:
   def __init__(self, parameters: IMAPParameters):
     self.parameters = parameters
@@ -76,11 +107,15 @@ class LiveSearchSession:
     self._pending: asyncio.Task | None = None
     self._utf8_literal = False
 
-  async def run[T](self, phase: SearchPhase, operation: Callable[[], T]) -> T:
+  async def run[T, **P](
+    self, phase: SearchPhase, task: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+  ) -> T:
     started = time.perf_counter()
     token = _PRIVATE_IMAP_OPERATION.set(True)
     try:
-      pending = self._pending = asyncio.create_task(asyncio.to_thread(operation))
+      pending = self._pending = asyncio.create_task(
+        asyncio.to_thread(task, *args, **kwargs)
+      )
       async with asyncio.timeout(IMAP_OPERATION_TIMEOUT):
         return await asyncio.shield(pending)
     finally:
@@ -99,7 +134,7 @@ class LiveSearchSession:
     client = await self.run("connect", self._connect)
     if self.parameters.security == "starttls":
       await self.run("connect", client.starttls)
-    await self.run("login", lambda: self._login(client))
+    await self.run("login", self._login, client)
     return client
 
   def _connect(self) -> IMAPClient:
@@ -148,6 +183,154 @@ class LiveSearchSession:
       with suppress(OSError):
         client.shutdown()
 
+  async def search_mailbox(
+    self, request: MailSearchInput, exclusions: MailboxExclusionPolicy
+  ) -> SourceSearchPage:
+    try:
+      with operation("mail.search", attributes=self.metrics):
+        reused = self.client is not None
+        try:
+          return await self._search_mailbox(request, exclusions)
+        except (IMAPClientAbortError, OSError) as error:
+          # A server may have closed an idle socket. Only replay a read once,
+          # inside the original deadline. Never retry a timed-out worker.
+          if not reused or isinstance(error, TimeoutError):
+            raise
+          self.close()
+          return await self._search_mailbox(request, exclusions)
+    except Exception as error:
+      if isinstance(error, SourceSearchError):
+        LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
+        raise
+      if isinstance(error, TimeoutError):
+        code, message = "timeout", "IMAP search timed out. Retry or check server latency."
+      elif isinstance(error, LoginError):
+        code, message = (
+          "authentication_failed",
+          "IMAP login rejected. Check the account and app password.",
+        )
+      elif isinstance(error, IMAPClientError):
+        code, message = (
+          "unsupported_protocol",
+          "IMAP search command failed. Check the server's IMAP and UTF-8 support.",
+        )
+      else:
+        code, message = (
+          "unavailable",
+          "IMAP search unavailable. Check the connection and Source settings.",
+        )
+      LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, code)
+      raise SourceSearchError(code, message) from None
+
+  async def _open_search_mailbox(
+    self, mailbox: str, exclusions: MailboxExclusionPolicy
+  ) -> tuple[IMAPClient, str, int, int]:
+    client = await self.authenticated_client()
+    folders = await self.run("folders", client.list_folders)
+    match = next(_visible_mailboxes(folders, exclusions, mailbox), None)
+    if match is None:
+      raise SourceSearchError(
+        "not_found", "Mailbox is unavailable. Check its name and Source exclusions."
+      )
+    name, _ = match
+    try:
+      selected = await self.run("select", client.select_folder, name, readonly=True)
+    except IMAPClientError as error:
+      if "[NONEXISTENT]" not in str(error).upper():
+        raise
+      raise SourceSearchError(
+        "not_found", "Mailbox no longer exists. Check its name."
+      ) from None
+    return client, name, _number(selected[b"UIDVALIDITY"]), _number(selected[b"EXISTS"])
+
+  async def _search_mailbox(
+    self, request: MailSearchInput, exclusions: MailboxExclusionPolicy
+  ) -> SourceSearchPage:
+    query, limit = request.query, request.limit
+    client, name, uid_validity, exists = await self._open_search_mailbox(
+      request.mailbox, exclusions
+    )
+
+    try:
+      candidates = await self.text_candidates(client, name, uid_validity, query, exists)
+    except LiteralSearchAbort as error:
+      self.metrics["inkcre.mail.fallback"] = "literal_abort"
+      LOGGER.info("IMAP TEXT literal failed: %s", type(error).__qualname__)
+      self.close()
+      client, name, uid_validity, _ = await self._open_search_mailbox(
+        request.mailbox, exclusions
+      )
+      candidates = None
+    except IMAPClientAbortError:
+      raise
+    except IMAPClientError as error:
+      self.metrics["inkcre.mail.fallback"] = "text_rejected"
+      LOGGER.info("IMAP TEXT search unavailable: %s", type(error).__qualname__)
+      candidates = None
+
+    fields: list[str] = []
+    if candidates is None:
+      candidates = set()
+      last_error = None
+      for field, label in _SEARCH_FIELDS.items():
+        try:
+          candidates.update(await self.run("headers", self.search, client, field, query))
+        except IMAPClientAbortError:
+          raise
+        except IMAPClientError as error:
+          LOGGER.info("IMAP header search unavailable: %s", type(error).__qualname__)
+          last_error = error
+        else:
+          fields.append(label)
+      if not fields and last_error is not None:
+        raise last_error
+
+    self.metrics["inkcre.mail.mode"] = "_".join(fields) or "text"
+    self.metrics["inkcre.mail.candidate_count"] = len(candidates)
+    self.metrics["inkcre.mail.limit"] = limit
+    checked = 0
+    batch_size = 20
+    budget = 3 * batch_size if fields else limit
+    hits = []
+    client.normalise_times = False
+    items = [f"BODY.PEEK[{_HEADERS}]<0.4096>", "INTERNALDATE"]
+    needle = query.casefold()
+    for batch in batched(nlargest(budget, candidates), batch_size):
+      rows = await self.run("fetch", client.fetch, batch, items)
+      for uid in batch:
+        row = rows.get(uid)
+        if row is None:
+          continue
+        checked += 1
+        raw = row.get(f"BODY[{_HEADERS}]<0>".encode())
+        message = email.message_from_bytes(raw or b"", policy=email.policy.default)
+        values = {
+          label: str(message.get(field) or "") for field, label in _SEARCH_FIELDS.items()
+        }
+        if fields and not any(needle in values[field].casefold() for field in fields):
+          continue
+        internal_date = row.get(b"INTERNALDATE")
+        hits.append(
+          SourceSearchHit(
+            locator={"mailbox": name, "uid_validity": uid_validity, "uid": uid},
+            label=values["subject"][:512] or None,
+            excerpt=values["sender"][:512] or None,
+            timestamp=_normalized_internal_date(internal_date) if internal_date else None,
+          )
+        )
+        if len(hits) == limit:
+          break
+      if len(hits) == limit:
+        break
+    self.metrics["inkcre.mail.checked_count"] = checked
+    self.metrics["inkcre.mail.hit_count"] = len(hits)
+    suffix = f" ({' and '.join(fields)} only)" if fields else ""
+    return SourceSearchPage(
+      hits=tuple(hits),
+      coverage="partial" if fields or len(hits) < len(candidates) else "complete",
+      scope=name[: 512 - len(suffix)] + suffix,
+    )
+
   async def text_candidates(
     self, client: IMAPClient, mailbox: str, uid_validity: int, query: str, exists: int
   ) -> set[int] | None:
@@ -163,14 +346,12 @@ class LiveSearchSession:
       self.metrics["inkcre.mail.fallback"] = "cached_probe_match"
       return None
 
-    candidates = await self.run("text", lambda: self.search(client, "TEXT", query))
+    candidates = await self.run("text", self.search, client, "TEXT", query)
     self.metrics["inkcre.mail.text_count"] = len(candidates)
     if not candidates or (supported and len(candidates) < exists):
       return candidates
 
-    probe = await self.run(
-      "probe", lambda: self.search(client, "TEXT", search_probe(query))
-    )
+    probe = await self.run("probe", self.search, client, "TEXT", search_probe(query))
     self.metrics["inkcre.mail.probe_count"] = len(probe)
     # A random word can genuinely match. Only remember a failure when both
     # searches returned the entire mailbox. Recheck a sudden all-mail match.

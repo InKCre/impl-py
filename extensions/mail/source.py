@@ -4,14 +4,11 @@ import asyncio
 from contextlib import suppress
 import typing
 
-import pydantic
-
 from inkcre_core.business.source import (
   SearchableSource,
   SourceBase,
   SourceSearchError,
   SourceSearchPage,
-  SourceTextSearchInput,
 )
 from inkcre_core.business.source.main import SourceNotFoundError
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
@@ -21,7 +18,7 @@ from libs.obsrv.main import get_logger
 
 from . import Extension
 from .adapter import IMAPAdapter, access_binding, create_mail_adapter
-from .live_search import MAIL_SEARCH_TIMEOUT, search_session
+from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_session
 from .reconcile import MailGraphReconciler
 from .schema import (
   FlagChangeFact,
@@ -62,16 +59,6 @@ class _Expunge(typing.NamedTuple):
   uid: int
 
 
-class MailSearchInput(SourceTextSearchInput):
-  query: typing.Annotated[
-    str,
-    pydantic.StringConstraints(
-      strip_whitespace=True, min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$"
-    ),
-  ]
-  mailbox: str = pydantic.Field(default="INBOX", min_length=1, max_length=512)
-
-
 async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
   from app.business.extension import EXTENSION_HOST
 
@@ -96,16 +83,11 @@ class Source(
     try:
       async with asyncio.timeout(MAIL_SEARCH_TIMEOUT):
         setup, _ = _access(source)
-        exclusions = setup.excluded_mailboxes
-        if exclusions is None:
-          exclusions = await _mail_extension_default_exclusions()
-        adapter = create_mail_adapter(setup.protocol, setup.parameters)
+        exclusions = setup.excluded_mailboxes or await _mail_extension_default_exclusions()
         with search_session(
           Extension.search_sessions, self._id, setup.parameters
         ) as session:
-          return await adapter.search_mailbox(
-            session, arguments.mailbox, arguments.query, arguments.limit, exclusions
-          )
+          return await session.search_mailbox(arguments, exclusions)
     except MailSourceBindingError:
       raise SourceSearchError("unavailable", "Mail Source access binding changed") from None
     except TimeoutError as error:

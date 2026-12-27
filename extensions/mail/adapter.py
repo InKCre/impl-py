@@ -9,7 +9,6 @@ import email.header
 import email.policy
 import email.utils
 from functools import wraps
-from heapq import nlargest
 from itertools import batched
 import quopri
 import re
@@ -17,14 +16,11 @@ import typing
 from urllib.parse import urlsplit, urlunsplit
 
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
+from imapclient.exceptions import IMAPClientError
 from imapclient.imapclient import SocketTimeout
 
-from inkcre_core.business.source import SourceSearchError, SourceSearchHit, SourceSearchPage
-from inkcre_core.libs.obsrv.telemetry import operation
 from libs.obsrv.main import get_logger
 
-from .live_search import LiteralSearchAbort, LiveSearchSession
 from .schema import (
   BodyFact,
   CanonicalEmail,
@@ -524,176 +520,6 @@ class IMAPAdapter:
         )
       )
     return tuple(discovered)
-
-  async def search_mailbox(
-    self,
-    session: LiveSearchSession,
-    mailbox: str,
-    query: str,
-    limit: int,
-    exclusions: MailboxExclusionPolicy,
-  ) -> SourceSearchPage:
-    try:
-      with operation("mail.search", attributes=session.metrics):
-        reused = session.client is not None
-        try:
-          return await self._search_mailbox(session, mailbox, query, limit, exclusions)
-        except (IMAPClientAbortError, OSError) as error:
-          # A server may have closed an idle socket. Only replay a read once,
-          # inside the original deadline. Never retry a timed-out worker.
-          if not reused or isinstance(error, TimeoutError):
-            raise
-          session.close()
-          return await self._search_mailbox(session, mailbox, query, limit, exclusions)
-    except Exception as error:
-      if isinstance(error, SourceSearchError):
-        LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
-        raise
-      if isinstance(error, TimeoutError):
-        code, message = "timeout", "IMAP search timed out. Retry or check server latency."
-      elif isinstance(error, LoginError):
-        code, message = (
-          "authentication_failed",
-          "IMAP login rejected. Check the account and app password.",
-        )
-      elif isinstance(error, IMAPClientError):
-        code, message = (
-          "unsupported_protocol",
-          "IMAP search command failed. Check the server's IMAP and UTF-8 support.",
-        )
-      else:
-        code, message = (
-          "unavailable",
-          "IMAP search unavailable. Check the connection and Source settings.",
-        )
-      LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, code)
-      raise SourceSearchError(code, message) from None
-
-  async def _open_search_mailbox(
-    self, session: LiveSearchSession, mailbox: str, exclusions: MailboxExclusionPolicy
-  ) -> tuple[IMAPClient, str, int, int]:
-    client = await session.authenticated_client()
-    folders = await session.run("folders", client.list_folders)
-    match = next(_visible_mailboxes(folders, exclusions, mailbox), None)
-    if match is None:
-      raise SourceSearchError(
-        "not_found", "Mailbox is unavailable. Check its name and Source exclusions."
-      )
-    name, _attributes = match
-    try:
-      selected = await session.run(
-        "select", lambda: client.select_folder(name, readonly=True)
-      )
-    except IMAPClientError as error:
-      if "[NONEXISTENT]" not in str(error).upper():
-        raise
-      raise SourceSearchError(
-        "not_found", "Mailbox no longer exists. Check its name."
-      ) from None
-    return client, name, _number(selected[b"UIDVALIDITY"]), _number(selected[b"EXISTS"])
-
-  async def _search_mailbox(
-    self,
-    session: LiveSearchSession,
-    mailbox: str,
-    query: str,
-    limit: int,
-    exclusions: MailboxExclusionPolicy,
-  ) -> SourceSearchPage:
-    client, name, uid_validity, exists = await self._open_search_mailbox(
-      session, mailbox, exclusions
-    )
-
-    try:
-      candidates = await session.text_candidates(client, name, uid_validity, query, exists)
-    except LiteralSearchAbort as error:
-      session.metrics["inkcre.mail.fallback"] = "literal_abort"
-      LOGGER.info("IMAP TEXT literal failed: %s", type(error).__qualname__)
-      session.close()
-      client, name, uid_validity, _ = await self._open_search_mailbox(
-        session, mailbox, exclusions
-      )
-      candidates = None
-    except IMAPClientAbortError:
-      raise
-    except IMAPClientError as error:
-      session.metrics["inkcre.mail.fallback"] = "text_rejected"
-      LOGGER.info("IMAP TEXT search unavailable: %s", type(error).__qualname__)
-      candidates = None
-
-    fields: list[tuple[str, str]] = []
-    if candidates is None:
-      candidates = set()
-      last_error = None
-      for field, label in (("SUBJECT", "subject"), ("FROM", "sender")):
-        try:
-          candidates.update(
-            await session.run("headers", lambda: session.search(client, field, query))
-          )
-        except IMAPClientAbortError:
-          raise
-        except IMAPClientError as error:
-          LOGGER.info("IMAP header search unavailable: %s", type(error).__qualname__)
-          last_error = error
-        else:
-          fields.append((field, label))
-      if not fields and last_error is not None:
-        raise last_error
-
-    session.metrics["inkcre.mail.mode"] = "_".join(label for _, label in fields) or "text"
-    session.metrics["inkcre.mail.candidate_count"] = len(candidates)
-    session.metrics["inkcre.mail.limit"] = limit
-    checked = 0
-    batch_size = 20
-    budget = 3 * batch_size if fields else limit
-    hits = []
-    client.normalise_times = False
-    headers = "HEADER.FIELDS (SUBJECT FROM)"
-    needle = query.casefold()
-    for batch in batched(nlargest(budget, candidates), batch_size):
-      rows = await session.run(
-        "fetch",
-        lambda: client.fetch(batch, [f"BODY.PEEK[{headers}]<0.4096>", "INTERNALDATE"]),
-      )
-      for uid in batch:
-        row = rows.get(uid)
-        if row is None:
-          continue
-        checked += 1
-        raw = row.get(f"BODY[{headers}]<0>".encode(), b"")
-        message = email.message_from_bytes(raw or b"", policy=email.policy.default)
-        subject = str(message.get("Subject") or "")
-        sender = str(message.get("From") or "")
-        if fields and not any(
-          needle in str(message.get(field) or "").casefold() for field, _ in fields
-        ):
-          continue
-        internal_date = row.get(b"INTERNALDATE")
-        hits.append(
-          SourceSearchHit(
-            locator={
-              "mailbox": name,
-              "uid_validity": uid_validity,
-              "uid": uid,
-            },
-            label=subject[:512] or None,
-            excerpt=sender[:512] or None,
-            timestamp=_normalized_internal_date(internal_date) if internal_date else None,
-          )
-        )
-        if len(hits) == limit:
-          break
-      if len(hits) == limit:
-        break
-    session.metrics["inkcre.mail.checked_count"] = checked
-    session.metrics["inkcre.mail.hit_count"] = len(hits)
-    labels = " and ".join(label for _, label in fields)
-    suffix = f" ({labels} only)" if fields else ""
-    return SourceSearchPage(
-      hits=tuple(hits),
-      coverage="partial" if fields or len(hits) < len(candidates) else "complete",
-      scope=name[: 512 - len(suffix)] + suffix,
-    )
 
   @_serialized
   def read_ordinary_changes(
