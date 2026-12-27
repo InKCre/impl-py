@@ -66,7 +66,7 @@ class FeatureRepository(Repository):
       .join(vectors, text.c.target == vectors.c.block_id, full=True)
       .order_by(score.desc(), target.nulls_last(), vectors.c.relation_id)
       .offset(request.window.offset)
-      .limit(request.limit + 1)
+      .limit(request.window.fetch_size)
       .subquery()
     )
     query, evidence_order = lexical.target_details(

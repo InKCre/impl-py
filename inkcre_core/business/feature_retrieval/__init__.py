@@ -1,4 +1,3 @@
-from itertools import groupby
 import logging
 
 from pydantic import Field
@@ -45,6 +44,17 @@ class FeatureResult(RetrievalResult):
   errors: list[FeatureError] | None = None
   next_cursor: SearchCursor | None = None
   empty_lexical: bool = Field(exclude=True)
+
+  @classmethod
+  def page(
+    cls, items: list[RetrievalItem], cursor: str | None, *, empty_lexical: bool = False
+  ):
+    return cls(
+      items=items,
+      status="found" if items else "not_found",
+      next_cursor=cursor,
+      empty_lexical=empty_lexical,
+    )
 
 
 def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
@@ -105,11 +115,8 @@ async def _lexical(
     _text_item(group, rank)
     for rank, group in enumerate(result.groups, request.window.offset + 1)
   ]
-  return FeatureResult(
-    items=items,
-    status="found" if items else "not_found",
-    next_cursor=result.next_cursor,
-    empty_lexical=not items and not request.window.offset,
+  return FeatureResult.page(
+    items, result.next_cursor, empty_lexical=not items and not request.window.offset
   )
 
 
@@ -135,12 +142,7 @@ async def _semantic(
       feature="semantic", rank=rank, score=match.score, profile=result.profile
     )
     items.append(await _vector_item(match.entity, reason))
-  return FeatureResult(
-    items=items,
-    status="found" if items else "not_found",
-    next_cursor=result.next_cursor,
-    empty_lexical=False,
-  )
+  return FeatureResult.page(items, result.next_cursor)
 
 
 async def _combined(
@@ -157,19 +159,18 @@ async def _combined(
       rules=LexicalRetrievalManager.target_rules(),
       excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
     )
+  groups, cursor = request.window.grouped_page(
+    rows, key=lambda row: row.owner or row.RelationModel
+  )
   items = []
-  more = False
-  for entity, evidence in groupby(rows, key=lambda row: row.owner or row.RelationModel):
-    if len(items) == request.limit:
-      more = True
-      break
-    matches = list(evidence)
+  for matches in groups:
     first = matches[0]
+    entity = first.owner or first.RelationModel
     if blocks is not None and isinstance(entity, BlockModel) and entity.id is not None:
       blocks[entity.id] = entity
     item = None
     if first.text_rank is not None:
-      (group,) = LexicalRetrievalManager.group_rows(request.query, matches, compact=True)
+      group = LexicalRetrievalManager.target(request.query, matches, compact=True)
       item = _text_item(group, first.text_rank)
     if first.vector_rank is not None:
       reason = FeatureReason(
@@ -187,10 +188,9 @@ async def _combined(
     assert item is not None
     item.score = first.rrf
     items.append(item)
-  return FeatureResult(
-    items=items,
-    status="found" if items else "not_found",
-    next_cursor=request.window.next_cursor(request.limit, more),
+  return FeatureResult.page(
+    items,
+    cursor,
     empty_lexical=not request.window.offset and (not rows or not rows[0].has_text),
   )
 

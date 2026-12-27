@@ -2,14 +2,20 @@
 
 import hashlib
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import groupby
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, Strict
 
 
 SEARCH_PAGE_SIZE = 100
+DEFAULT_SEARCH_LIMIT = 20
+DEFAULT_MATCHES_LIMIT = 8
+SearchLimit = Annotated[int, Field(ge=1, le=SEARCH_PAGE_SIZE)]
+StrictSearchLimit = Annotated[SearchLimit, Strict()]
 SearchCursor = Annotated[str, Field(min_length=1, max_length=2048)]
 
 
@@ -45,9 +51,26 @@ class CursorScope:
 class RankWindow:
   scope: CursorScope
   offset: int
+  limit: int
 
-  def next_cursor(self, size: int, more: bool) -> str | None:
-    return self.scope.encode(self.offset + size) if more else None
+  @property
+  def fetch_size(self) -> int:
+    return self.limit + 1
+
+  def cursor_after(self, count: int) -> str:
+    return self.scope.encode(self.offset + count)
+
+  def page[T](self, rows: Sequence[T]) -> tuple[Sequence[T], str | None]:
+    """Remove the lookahead before projecting results or computing their labels."""
+    if len(rows) <= self.limit:
+      return rows, None
+    return rows[: self.limit], self.cursor_after(self.limit)
+
+  def grouped_page[T](
+    self, rows: Sequence[T], key: Callable[[T], object]
+  ) -> tuple[Sequence[list[T]], str | None]:
+    """The query pages ordered targets before joining their evidence rows."""
+    return self.page([list(group) for _, group in groupby(rows, key=key)])
 
 
 class RankedRequest(BaseModel):
@@ -56,18 +79,16 @@ class RankedRequest(BaseModel):
   model_config = ConfigDict(extra="forbid", frozen=True)
   cursor: SearchCursor | None = None
 
-  def _conditions(self) -> dict:
-    return self.model_dump(
-      mode="json", exclude={"cursor", "limit", "matches_limit"}, exclude_none=True
+  def _ranking(self) -> tuple[int, dict]:
+    conditions = self.model_dump(
+      mode="json", exclude={"cursor", "matches_limit"}, exclude_none=True
     )
+    limit = conditions.pop("limit")
+    return limit, conditions
 
   @cached_property
   def window(self) -> RankWindow:
-    scope = CursorScope(type(self).__name__, self._conditions())
-    return RankWindow(scope, scope.decode(self.cursor) or 0)
-
-  @model_validator(mode="after")
-  def _check_cursor(self):
-    if self.cursor is not None:
-      _ = self.window
-    return self
+    """Decode only when executing locally. A remote Peer may use its own encoding."""
+    limit, conditions = self._ranking()
+    scope = CursorScope(type(self).__name__, conditions)
+    return RankWindow(scope, scope.decode(self.cursor) or 0, limit)

@@ -12,6 +12,8 @@ from inkcre_core.schemas.semantic_retrieval import (
   SemanticRetrievalResult,
 )
 
+from .validation import ranked_retrieval
+
 
 ROUTER = fastapi.APIRouter(tags=["semantic-retrieval"])
 PEER_INBOUND = PeerHTTPInbound(
@@ -23,9 +25,5 @@ PEER_INBOUND = PeerHTTPInbound(
 
 @ROUTER.post("/semantic-retrieval")
 async def retrieve(body: SemanticRetrievalRequest) -> SemanticRetrievalResult:
-  return await SemanticRetrievalManager.retrieve_local(
-    body.query,
-    body.profile,
-    body.options,
-    window=body.window,
-  )
+  with ranked_retrieval():
+    return await SemanticRetrievalManager.retrieve_request(body)

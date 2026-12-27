@@ -15,7 +15,9 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalTargets,
   LexicalTargetsRequest,
 )
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE
+from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT, SearchLimit
+
+from .validation import ranked_retrieval
 
 
 ROUTER = fastapi.APIRouter(tags=["lexical-retrieval"])
@@ -28,9 +30,8 @@ PEER_INBOUND = PeerHTTPInbound(
 
 @ROUTER.post("/lexical-retrieval")
 async def retrieve(body: LexicalRetrievalRequest) -> LexicalRetrievalResult:
-  return await LexicalRetrievalManager.retrieve_local(
-    body.query, body.limit, filters=body.filters, cursor=body.cursor
-  )
+  with ranked_retrieval():
+    return await LexicalRetrievalManager.retrieve_request(body)
 
 
 TARGETS_INBOUND = PeerHTTPInbound(
@@ -44,15 +45,16 @@ TARGETS_INBOUND = PeerHTTPInbound(
 async def retrieve_targets(
   body: LexicalTargetsRequest,
   compact: bool = False,
-  matches_limit: Annotated[int, fastapi.Query(ge=1, le=SEARCH_PAGE_SIZE)] = 8,
+  matches_limit: Annotated[SearchLimit, fastapi.Query()] = DEFAULT_MATCHES_LIMIT,
 ) -> LexicalTargets:
   """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
-  return await LexicalRetrievalManager.retrieve_targets(
-    body.query,
-    body.limit,
-    filters=body.filters,
-    compact=compact,
-    matches_limit=matches_limit,
-    evidence_for=body.evidence_for,
-    window=body.window,
-  )
+  with ranked_retrieval():
+    return await LexicalRetrievalManager.retrieve_targets(
+      body.query,
+      body.limit,
+      filters=body.filters,
+      compact=compact,
+      matches_limit=matches_limit,
+      evidence_for=body.evidence_for,
+      window=body.window,
+    )

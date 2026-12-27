@@ -12,9 +12,15 @@ from inkcre_core.database_contract.jobs import (
   LexicalMaintenanceOptions as LexicalMaintenanceOptions,
   LexicalMaintenanceJobParameters as LexicalMaintenanceJobParameters,
 )
+from inkcre_core.schemas.retrieval import EvidenceTarget, QueryText
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest, SearchCursor
+from inkcre_core.schemas.pagination import (
+  DEFAULT_SEARCH_LIMIT,
+  RankedRequest,
+  SearchCursor,
+  SearchLimit,
+)
 
 
 LexicalEvidence: typing.TypeAlias = typing.Literal[
@@ -103,20 +109,13 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
 
 
 class LexicalRetrievalRequest(RankedRequest):
-  query: str
-  limit: int = pydantic.Field(default=20, ge=1, le=SEARCH_PAGE_SIZE)
+  query: QueryText
+  limit: SearchLimit = DEFAULT_SEARCH_LIMIT
   filters: BlockQueryFilters | None = None
-
-  @pydantic.field_validator("query")
-  @classmethod
-  def non_empty_query(cls, value: str) -> str:
-    if not value.strip():
-      raise ValueError("query must not be empty")
-    return value.strip()
 
 
 class LexicalTargetsRequest(LexicalRetrievalRequest):
-  evidence_for: int | None = pydantic.Field(default=None, strict=True, gt=0, lt=2**31)
+  evidence_for: EvidenceTarget | None = None
 
   @pydantic.model_validator(mode="after")
   def _validate_evidence(self):

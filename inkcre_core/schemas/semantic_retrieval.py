@@ -11,7 +11,13 @@ from inkcre_core.schemas.ai import EmbeddingProfileID
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest, SearchCursor
+from inkcre_core.schemas.retrieval import Nonblank
+from inkcre_core.schemas.pagination import (
+  DEFAULT_SEARCH_LIMIT,
+  RankedRequest,
+  SearchCursor,
+  SearchLimit,
+)
 
 
 SemanticEntityType: typing.TypeAlias = typing.Literal["block", "relation"]
@@ -34,7 +40,7 @@ class VectorRetrievalOptions(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  limit: int = pydantic.Field(default=20, ge=1, le=SEARCH_PAGE_SIZE)
+  limit: SearchLimit = DEFAULT_SEARCH_LIMIT
   min_score: float | None = pydantic.Field(default=None, ge=-1, le=1)
   filters: BlockQueryFilters | None = None
   entity_types: frozenset[SemanticEntityType] = pydantic.Field(
@@ -51,22 +57,16 @@ class VectorRetrievalOptions(pydantic.BaseModel):
 
 
 class SemanticRetrievalRequest(RankedRequest):
-  query: str
+  query: Nonblank
   profile: EmbeddingProfileID | None = None
   options: VectorRetrievalOptions = pydantic.Field(default_factory=VectorRetrievalOptions)
 
-  def _conditions(self) -> dict:
-    conditions = super()._conditions()
-    conditions["options"].pop("limit")
+  def _ranking(self) -> tuple[int, dict]:
+    conditions = self.model_dump(
+      mode="json", exclude={"cursor": True, "options": {"limit"}}, exclude_none=True
+    )
     conditions["options"]["entity_types"] = sorted(self.options.entity_types)
-    return conditions
-
-  @pydantic.field_validator("query")
-  @classmethod
-  def non_empty_query(cls, value: str) -> str:
-    if not value.strip():
-      raise ValueError("query must not be empty")
-    return value
+    return self.options.limit, conditions
 
 
 class BlockSemanticRetrievalMatch(pydantic.BaseModel):

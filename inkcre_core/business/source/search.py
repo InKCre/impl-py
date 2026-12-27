@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 import pydantic
 
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor, StrictSearchLimit
 from inkcre_core.schemas.source import SourceModel
 
 
@@ -20,9 +20,7 @@ class SourceSearchInput(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-  limit: Annotated[int, pydantic.Field(strict=True, ge=1, le=MAX_SOURCE_SEARCH_RESULTS)] = (
-    10
-  )
+  limit: StrictSearchLimit = 10
 
 
 class SourceTextSearchInput(SourceSearchInput):
