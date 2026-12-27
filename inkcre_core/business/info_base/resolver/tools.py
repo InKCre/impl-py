@@ -8,6 +8,7 @@ from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.schemas.ai import JSONValue
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel, ResolverType
 from inkcre_core.libs.obsrv.telemetry import emit_event
 
@@ -40,7 +41,9 @@ class ResolverInvokeInput(pydantic.BaseModel):
   action: typing.Literal["invoke"]
   resolver_types: tuple[ResolverType, ...] = pydantic.Field(default=(), max_length=0)
   block_ids: tuple[BlockID, ...] = pydantic.Field(default=(), max_length=0)
-  calls: tuple[ResolverMethodCall, ...] = pydantic.Field(min_length=1, max_length=20)
+  calls: tuple[ResolverMethodCall, ...] = pydantic.Field(
+    min_length=1, max_length=SEARCH_PAGE_SIZE
+  )
 
 
 class ResolverMetaToolInput(
@@ -119,13 +122,16 @@ def _bound_input(
   invoke = pydantic.create_model(
     "BoundResolverInvokeInput",
     __base__=ResolverInvokeInput,
-    calls=(tuple[call_type, ...], pydantic.Field(min_length=1, max_length=20)),
+    calls=(
+      tuple[call_type, ...],
+      pydantic.Field(min_length=1, max_length=SEARCH_PAGE_SIZE),
+    ),
   )
   provider_envelope = pydantic.create_model(
     "ResolverEnvelope",
     __base__=ResolverDescribeInput,
     action=(typing.Literal["describe", "invoke"], ...),
-    calls=(tuple[call_type, ...], pydantic.Field(default=(), max_length=20)),
+    calls=(tuple[call_type, ...], pydantic.Field(default=(), max_length=SEARCH_PAGE_SIZE)),
   )
   method_contract = pydantic.RootModel[
     typing.Annotated[ResolverDescribeInput | invoke, pydantic.Field(discriminator="action")]

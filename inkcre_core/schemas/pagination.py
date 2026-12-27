@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 SEARCH_PAGE_SIZE = 100
@@ -37,3 +39,35 @@ class CursorScope:
     if not 0 < position < 2**63 or cursor != self.encode(position):
       raise InvalidCursor
     return position
+
+
+@dataclass(frozen=True)
+class RankWindow:
+  scope: CursorScope
+  offset: int
+
+  def next_cursor(self, size: int, more: bool) -> str | None:
+    return self.scope.encode(self.offset + size) if more else None
+
+
+class RankedRequest(BaseModel):
+  """Page a deterministic ranking. Page size and preview depth can change."""
+
+  model_config = ConfigDict(extra="forbid", frozen=True)
+  cursor: SearchCursor | None = None
+
+  def _conditions(self) -> dict:
+    return self.model_dump(
+      mode="json", exclude={"cursor", "limit", "matches_limit"}, exclude_none=True
+    )
+
+  @cached_property
+  def window(self) -> RankWindow:
+    scope = CursorScope(type(self).__name__, self._conditions())
+    return RankWindow(scope, scope.decode(self.cursor) or 0)
+
+  @model_validator(mode="after")
+  def _check_cursor(self):
+    if self.cursor is not None:
+      _ = self.window
+    return self

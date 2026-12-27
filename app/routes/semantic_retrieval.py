@@ -27,4 +27,5 @@ async def retrieve(body: SemanticRetrievalRequest) -> SemanticRetrievalResult:
     body.query,
     body.profile,
     body.options,
+    window=body.window,
   )

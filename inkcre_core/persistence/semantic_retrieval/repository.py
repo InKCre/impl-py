@@ -158,8 +158,6 @@ class SemanticRetrievalRepository(Repository):
         sqlalchemy.func.vector_dims(embedding) == profile.dimensions,
         sqlalchemy.func.vector_norm(embedding) > 0,
       )
-      .order_by(distance, col(BlockModel.id))
-      .limit(options.limit)
     )
     if options.min_score is not None:
       statement = statement.where(distance <= 1 - options.min_score)
@@ -202,56 +200,78 @@ class SemanticRetrievalRepository(Repository):
     options: VectorRetrievalOptions,
   ):
     statement, distance = self._fresh_relation_distances(profile, query_vector)
-    statement = statement.order_by(distance, col(RelationModel.id)).limit(options.limit)
     if options.min_score is not None:
       statement = statement.where(distance <= 1 - options.min_score)
     return statement, distance
+
+  def candidates(
+    self,
+    profile: EmbeddingProfileModel,
+    query_vector: Vector,
+    options: VectorRetrievalOptions,
+    *,
+    per_type_limit: int | None = None,
+  ):
+    """Keep ids and distances until after the global Block/Relation page is selected."""
+    vector = sqlalchemy.bindparam("query_vector", query_vector, type_=VECTOR())
+    branches = []
+    if "block" in options.entity_types:
+      blocks, distance = self._block_matches(profile, vector, options)
+      hits = blocks.with_only_columns(
+        col(BlockModel.id).label("block_id"),
+        sqlalchemy.cast(sqlalchemy.null(), sqlalchemy.Integer).label("relation_id"),
+        distance,
+      )
+      if per_type_limit is not None:
+        hits = hits.order_by(distance, col(BlockModel.id)).limit(per_type_limit)
+      branches.append(hits)
+    if "relation" in options.entity_types and not (
+      options.filters is not None and options.filters.has_conditions
+    ):
+      relations, distance = self._relation_matches(profile, vector, options)
+      hits = relations.with_only_columns(
+        sqlalchemy.cast(sqlalchemy.null(), sqlalchemy.Integer).label("block_id"),
+        col(RelationModel.id).label("relation_id"),
+        distance,
+      )
+      if per_type_limit is not None:
+        hits = hits.order_by(distance, col(RelationModel.id)).limit(per_type_limit)
+      branches.append(hits)
+    if not branches:
+      return None
+    return (
+      branches[0] if len(branches) == 1 else sqlalchemy.union_all(*branches)
+    ).subquery()
+
+  @staticmethod
+  def order(hits):
+    return (hits.c.distance, hits.c.block_id.nulls_last(), hits.c.relation_id)
 
   async def retrieve_matches(
     self,
     profile: EmbeddingProfileModel,
     query_vector: Vector,
     options: VectorRetrievalOptions,
+    *,
+    offset: int = 0,
   ) -> list[tuple[BlockModel | RelationModel, float]]:
-    blocks = "block" in options.entity_types
-    relations = "relation" in options.entity_types and not (
-      options.filters is not None and options.filters.has_conditions
-    )
-    if blocks and not relations:
-      statement, _ = self._block_matches(profile, query_vector, options)
-      return [
-        (block, distance) for block, distance in await self._session.execute(statement)
-      ]
-    if relations and not blocks:
-      statement, _ = self._relation_matches(profile, query_vector, options)
-      return [
-        (relation, distance)
-        for relation, distance in await self._session.execute(statement)
-      ]
-    if not (blocks or relations):
+    size = options.limit + 1
+    hits = self.candidates(profile, query_vector, options, per_type_limit=offset + size)
+    if hits is None:
       return []
-
-    # Keep the per-type rankings bounded before joining the winning entity rows.
-    vector = sqlalchemy.bindparam("query_vector", query_vector, type_=VECTOR())
-    block_matches, block_distance = self._block_matches(profile, vector, options)
-    relation_matches, relation_distance = self._relation_matches(profile, vector, options)
-    hits = sqlalchemy.union_all(
-      block_matches.with_only_columns(
-        col(BlockModel.id).label("block_id"),
-        sqlalchemy.null().label("relation_id"),
-        block_distance,
-      ),
-      relation_matches.with_only_columns(
-        sqlalchemy.null().label("block_id"),
-        col(RelationModel.id).label("relation_id"),
-        relation_distance,
-      ),
-    ).subquery()
+    page = (
+      sqlalchemy.select(hits)
+      .order_by(*self.order(hits))
+      .offset(offset)
+      .limit(size)
+      .subquery()
+    )
     statement = (
-      sqlmodel.select(BlockModel, RelationModel, hits.c.distance)
-      .select_from(hits)
-      .outerjoin(BlockModel, col(BlockModel.id) == hits.c.block_id)
-      .outerjoin(RelationModel, col(RelationModel.id) == hits.c.relation_id)
+      sqlmodel.select(BlockModel, RelationModel, page.c.distance)
+      .select_from(page)
+      .outerjoin(BlockModel, col(BlockModel.id) == page.c.block_id)
+      .outerjoin(RelationModel, col(RelationModel.id) == page.c.relation_id)
+      .order_by(*self.order(page))
     )
     return [
       (block if block is not None else relation, distance)

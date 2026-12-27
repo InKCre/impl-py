@@ -6,7 +6,7 @@ from pydantic.json_schema import SkipJsonSchema
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.feature_retrieval import QueryText
 from inkcre_core.schemas.retrieval import FeatureName
-from inkcre_core.schemas.pagination import SearchCursor
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -37,7 +37,16 @@ class QueryArguments(pydantic.BaseModel):
     | SkipJsonSchema[None]
   ) = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
-  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=100)] = 20
+  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)] = (
+    20
+  )
+  matches_limit: typing.Annotated[
+    pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)
+  ] = 8
+  evidence_for: (
+    typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, lt=2**31)]
+    | SkipJsonSchema[None]
+  ) = None
   cursor: typing.Annotated[str, pydantic.Field(max_length=16384)] | SkipJsonSchema[None] = (
     None
   )
@@ -45,7 +54,9 @@ class QueryArguments(pydantic.BaseModel):
   include_info_base: pydantic.StrictBool = True
   labels_only: pydantic.StrictBool = False
 
-  @pydantic.field_validator("query", "features", "filters", "cursor", mode="before")
+  @pydantic.field_validator(
+    "query", "features", "filters", "cursor", "evidence_for", mode="before"
+  )
   @classmethod
   def reject_null(cls, value: object) -> object:
     if value is None:

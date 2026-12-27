@@ -113,7 +113,11 @@ async def retrieve_lexical(
   body: LexicalRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> LexicalRetrievalResult:
   return await LexicalRetrievalManager.retrieve(
-    body.query, body.limit, filters=body.filters, route_to_peer=route_to_peer
+    body.query,
+    body.limit,
+    filters=body.filters,
+    route_to_peer=route_to_peer,
+    cursor=body.cursor,
   )
 
 
@@ -123,7 +127,11 @@ async def retrieve_semantic(
 ) -> dict[str, typing.Any]:
   try:
     result = await SemanticRetrievalManager.retrieve(
-      body.query, body.profile, body.options, route_to_peer=route_to_peer
+      body.query,
+      body.profile,
+      body.options,
+      route_to_peer=route_to_peer,
+      cursor=body.cursor,
     )
   except SemanticRetrievalNotConfiguredError as error:
     raise fastapi.HTTPException(409, str(error)) from error

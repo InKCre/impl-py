@@ -14,6 +14,7 @@ from inkcre_core.database_contract.jobs import (
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest, SearchCursor
 
 
 LexicalEvidence: typing.TypeAlias = typing.Literal[
@@ -101,11 +102,9 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
   )
 
 
-class LexicalRetrievalRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalRetrievalRequest(RankedRequest):
   query: str
-  limit: int = pydantic.Field(default=20, ge=1, le=20)
+  limit: int = pydantic.Field(default=20, ge=1, le=SEARCH_PAGE_SIZE)
   filters: BlockQueryFilters | None = None
 
   @pydantic.field_validator("query")
@@ -113,7 +112,17 @@ class LexicalRetrievalRequest(pydantic.BaseModel):
   def non_empty_query(cls, value: str) -> str:
     if not value.strip():
       raise ValueError("query must not be empty")
-    return value
+    return value.strip()
+
+
+class LexicalTargetsRequest(LexicalRetrievalRequest):
+  evidence_for: int | None = pydantic.Field(default=None, strict=True, gt=0, lt=2**31)
+
+  @pydantic.model_validator(mode="after")
+  def _validate_evidence(self):
+    if self.evidence_for is not None and self.filters and self.filters.has_conditions:
+      raise ValueError("Evidence lookup requires an unfiltered reading target")
+    return self
 
 
 class _LexicalMatch[T](pydantic.BaseModel):
@@ -152,6 +161,7 @@ class LexicalRetrievalResult(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   matches: tuple[LexicalRetrievalMatch, ...]
+  next_cursor: SearchCursor | None = None
 
 
 class LexicalTarget(pydantic.BaseModel):
@@ -167,6 +177,7 @@ class LexicalTarget(pydantic.BaseModel):
 
 class LexicalTargets(pydantic.BaseModel):
   groups: tuple[LexicalTarget, ...]
+  next_cursor: SearchCursor | None = None
 
 
 DEFERRED_HTTP_REASONS = ("http_403", "http_404", "http_410")

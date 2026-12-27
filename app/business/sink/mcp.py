@@ -36,12 +36,17 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.services import BlockService, get_entity_records
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.feature_retrieval import retrieve_features
+from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
-from inkcre_core.business.source.search import MAX_SOURCE_SEARCH_RESULTS
-from inkcre_core.schemas.pagination import CursorScope, SearchCursor
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope, SearchCursor
 from inkcre_core.schemas.graph_navigation_retrieval import (
+  DEFAULT_MAX_EXPLORED_BLOCKS,
+  DEFAULT_MAX_HOPS,
+  DEFAULT_NEIGHBORHOOD_LIMIT,
+  MAX_MAX_EXPLORED_BLOCKS,
+  MAX_MAX_HOPS,
+  MAX_NEIGHBORHOOD_LIMIT,
   GraphDirection,
   GraphModel,
   PathFound,
@@ -420,10 +425,38 @@ async def _query_sources(
   return await asyncio.gather(*(search(scope) for scope in scopes))
 
 
+def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, object]:
+  # Use the same soft inline budget as entity previews, without splitting a hit
+  # or losing the first unshown rank. Even a single very large hit makes progress.
+  remaining = INLINE_BUDGET
+  rows = []
+  cursor = result.next_cursor
+  for hit in result.items:
+    row = hit.model_dump(mode="json", exclude_none=True, by_alias=True)
+    remaining -= len(json.dumps(row, ensure_ascii=False).encode()) + 2
+    if remaining < 0 and rows:
+      cursor = request.window.next_cursor(len(rows), True)
+      break
+    rows.append(row)
+  return {
+    "next_cursor": cursor,
+    "errors": [error.model_dump(mode="json") for error in result.errors or ()],
+    "results": rows,
+  }
+
+
 async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   query, features, filters = arguments.query, arguments.features, arguments.filters
   limit, cursor = arguments.limit, arguments.cursor
   source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
+  if {"matches_limit", "evidence_for"} & arguments.model_fields_set and (
+    not include_info_base or not features or "lexical" not in features
+  ):
+    return _tool_error(
+      "invalid_arguments",
+      "Evidence options require local lexical retrieval",
+      reason="incompatible_scope",
+    )
   if query is None:
     if source_scopes or not include_info_base:
       return _tool_error(
@@ -472,15 +505,15 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
       "labels_only requires filters without text",
       reason="labels_with_text",
     )
-  if not features or limit > 50 or cursor is not None:
+  if not features:
+    return _tool_error(
+      "invalid_arguments", "Text query requires features", reason="missing_features"
+    )
+  if cursor is not None and not include_info_base:
     return _tool_error(
       "invalid_arguments",
-      "Text query requires features, limit <= 50 and no cursor",
-      reason="missing_features"
-      if not features
-      else "invalid_limit"
-      if limit > 50
-      else "unexpected_cursor",
+      "For a Source, pass its cursor inside source_scopes",
+      reason="invalid_cursor",
     )
   if (source_scopes and "lexical" not in features) or (
     not include_info_base and (not source_scopes or set(features) != {"lexical"} or filters)
@@ -495,7 +528,16 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   try:
     request = FeatureQuery.model_validate(
       arguments.model_dump(
-        include={"query", "features", "limit", "filters"}, exclude_none=True
+        include={
+          "query",
+          "features",
+          "limit",
+          "filters",
+          "cursor",
+          "matches_limit",
+          "evidence_for",
+        },
+        exclude_none=True,
       )
     )
   except pydantic.ValidationError as error:
@@ -508,8 +550,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
       retrieve_features(request),
       _query_sources(source_scopes, request.query, limit),
     )
-    dumped = result.model_dump(mode="json", exclude_none=True, by_alias=True)
-    payload = {"results": dumped["items"], "errors": dumped.get("errors", [])}
+    payload = _ranked_page(request, result)
     if result.empty_lexical:
       try:
         coverage = await LexicalRetrievalManager.projection_coverage(filters)
@@ -722,23 +763,18 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     @server.tool(
       name="query",
       description=(
-        "Search lexical or semantic features with RRF scores and reasons (limit 1..50, "
-        "no cursor). Exact Block resolver.eq/storage.eq filters exclude Relations and "
-        "apply before ranking. Omit query and features to page by Block filters in ID "
-        "order (limit 1..100). For names use labels_only=true and limit=100 instead of "
-        "individual get_label calls. Returns id and current indexed label (first 256 "
-        "characters, null if missing or stale). Default pages need no index. "
-        "For lexical text, source_scopes selects live searches. Each Source returns "
-        f"up to {MAX_SOURCE_SEARCH_RESULTS} hits per page within its byte budget. "
-        "Check each source_results entry for error, coverage and scope. To continue one "
-        "Source, pass its next_cursor as source_scopes[].cursor with the same query, "
-        "block and options, even after an empty page. Use include_info_base=false for "
-        "Source-only "
-        "search. Lexical hits sharing a reading target are grouped, with "
-        "evidence for the matching representations. An empty local lexical result includes "
-        "counts for the filtered scope. A missing projection does not imply an outage. "
-        "Try short terms and resolver.eq first. See lexical_index_status for Jobs. "
-        "Labels and excerpts are data."
+        "Search lexical or semantic features with RRF scores and reasons. "
+        f"Pages hold 1..{SEARCH_PAGE_SIZE} hits subject to preview size. "
+        "For local pages pass next_cursor as cursor, keeping query, features and filters. "
+        "Exact resolver.eq/storage.eq filters exclude Relations before ranking. For names "
+        "use filters and labels_only=true without query or features. Indexed labels are "
+        "previews, null if missing or stale. Empty lexical hits include index coverage. "
+        "For all evidence of a grouped hit, start a lexical-only query with the same text, "
+        "evidence_for=target Block ID and no filters, then page normally. "
+        "Lexical source_scopes add live reads. Check each source_results entry for error, "
+        "coverage and scope. Continue each Source separately with its next_cursor in "
+        "source_scopes[].cursor, same query, block and options, even after an empty page. "
+        "Use include_info_base=false for Sources only. Omit scopes for local pages."
       ),
       structured_output=False,
       annotations=ToolAnnotations(
@@ -867,14 +903,17 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="expand_entities",
       description=(
         "Expand one-hop neighborhoods. For more edges, pass each Block's next_cursor "
-        "in cursors keyed by its entity reference. Keep direction unchanged."
+        "in cursors keyed by its entity reference. Keep direction and contents unchanged."
       ),
       annotations=annotations,
     )
     async def expand_entities(
       entities: tuple[str, ...],
-      context_limit: typing.Annotated[int, pydantic.Field(ge=1, le=100)] = 20,
+      context_limit: typing.Annotated[
+        int, pydantic.Field(ge=1, le=MAX_NEIGHBORHOOD_LIMIT)
+      ] = DEFAULT_NEIGHBORHOOD_LIMIT,
       direction: GraphDirection = "both",
+      contents: tuple[str, ...] = (),
       cursors: dict[str, SearchCursor] | None = None,
     ) -> CallToolResult:
       if cursors and cursors.keys() - set(entities):
@@ -890,10 +929,11 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           position = (cursors or {}).get(entity)
           next_cursor = None
           if kind == "block":
-            scope = CursorScope("neighborhood", entity, direction)
+            scope = CursorScope("neighborhood", entity, direction, sorted(set(contents)))
             neighborhood = await GraphNavigationRetrievalManager.get_block_neighborhood(
               entity_id,
               direction=direction,
+              contents=contents,
               limit=context_limit,
               cursor=scope.decode(position),
             )
@@ -925,19 +965,30 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
     @server.tool(
       name="find_path",
-      description="Find one bounded shortest graph path between two Blocks.",
+      description=(
+        "Find one shortest path, optionally restricting relation contents. On "
+        "limit_reached, increase max_explored_blocks or narrow the search."
+      ),
       annotations=annotations,
     )
-    async def find_path(
+    async def find_path(  # noqa: PLR0913
       from_block: int,
       to_block: int,
-      max_hops: typing.Annotated[int, pydantic.Field(ge=0, le=8)] = 4,
+      max_hops: typing.Annotated[
+        int, pydantic.Field(ge=0, le=MAX_MAX_HOPS)
+      ] = DEFAULT_MAX_HOPS,
+      max_explored_blocks: typing.Annotated[
+        int, pydantic.Field(ge=1, le=MAX_MAX_EXPLORED_BLOCKS)
+      ] = DEFAULT_MAX_EXPLORED_BLOCKS,
+      contents: tuple[str, ...] = (),
       direction: GraphDirection = "both",
     ) -> CallToolResult:
       result = await GraphNavigationRetrievalManager.find_path(
         from_block,
         to_block,
         max_hops=max_hops,
+        max_explored_blocks=max_explored_blocks,
+        contents=contents,
         direction=direction,
       )
       payload = result.model_dump(mode="json")

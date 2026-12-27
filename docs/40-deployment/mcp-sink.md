@@ -8,6 +8,8 @@
 
 只需浏览名称时，给 `query` 提供精确的 `filters`、`labels_only=true` 和 `limit=100`，省略检索词和 `features`。按 `next_cursor` 翻页。每行保留 ID，标签最多 256 个字符。索引缺失或已过期的行返回空值。需要完整标签时可批量调用 `get_label`。
 
+文本检索的本地和外部结果各自返回 `next_cursor`，详见[检索分页和覆盖范围](../30-unit-tdd/mcp-sink.md)。`inkcre.mcp.next_page_count` 记录响应中仍可续查的结果集数量，含各来源或邻域。`mail.search` 的 `inkcre.mail.continuation` 标记本次是否为后续请求，`inkcre.mail.has_more` 标记是否还有未检查的候选。空页和覆盖不完整都不能单独说明候选已耗尽。
+
 ### 从一次请求定位问题
 
 1. 按时间窗和 Sink ID 找到 `mcp.tool`，也可查工具发现 `mcp.discovery` 和资源读取 `mcp.resource`。用 `inkcre.request.id` 关联 `http.server`，它与响应头 `X-trace-ID` 相同。多个并发请求可以共用同一条分布式 trace。若调用还未进入工具，先按路径模板 `/sinks/{sink_id}/mcp` 检查 HTTP 状态、认证和传输错误。

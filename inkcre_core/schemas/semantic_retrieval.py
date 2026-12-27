@@ -11,6 +11,7 @@ from inkcre_core.schemas.ai import EmbeddingProfileID
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest, SearchCursor
 
 
 SemanticEntityType: typing.TypeAlias = typing.Literal["block", "relation"]
@@ -33,7 +34,7 @@ class VectorRetrievalOptions(pydantic.BaseModel):
 
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
-  limit: int = pydantic.Field(default=20, ge=1, le=100)
+  limit: int = pydantic.Field(default=20, ge=1, le=SEARCH_PAGE_SIZE)
   min_score: float | None = pydantic.Field(default=None, ge=-1, le=1)
   filters: BlockQueryFilters | None = None
   entity_types: frozenset[SemanticEntityType] = pydantic.Field(
@@ -49,12 +50,16 @@ class VectorRetrievalOptions(pydantic.BaseModel):
     return value
 
 
-class SemanticRetrievalRequest(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SemanticRetrievalRequest(RankedRequest):
   query: str
   profile: EmbeddingProfileID | None = None
   options: VectorRetrievalOptions = pydantic.Field(default_factory=VectorRetrievalOptions)
+
+  def _conditions(self) -> dict:
+    conditions = super()._conditions()
+    conditions["options"].pop("limit")
+    conditions["options"]["entity_types"] = sorted(self.options.entity_types)
+    return conditions
 
   @pydantic.field_validator("query")
   @classmethod
@@ -92,6 +97,7 @@ class SemanticRetrievalResult(pydantic.BaseModel):
   profile: EmbeddingProfileID
   metric: typing.Literal["cosine"] = "cosine"
   matches: tuple[SemanticRetrievalMatch, ...]
+  next_cursor: SearchCursor | None = None
 
 
 class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel):

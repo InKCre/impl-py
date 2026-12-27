@@ -1,16 +1,19 @@
 from typing import Annotated
 
-from pydantic import AfterValidator, Field, field_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
+from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest
 from inkcre_core.schemas.retrieval import (
   FeatureName,
   _nonblank,
   ProfileID,
-  RetrievalContract,
   require_supplied_value,
 )
+
+
+RRF_K = 60
 
 
 def _strip_query(value: str) -> str:
@@ -20,11 +23,14 @@ def _strip_query(value: str) -> str:
 QueryText = Annotated[str, AfterValidator(_strip_query), AfterValidator(_nonblank)]
 
 
-class FeatureQuery(RetrievalContract):
+class FeatureQuery(RankedRequest):
   query: QueryText
   features: tuple[FeatureName, ...] = Field(min_length=1, max_length=2)
-  limit: int = Field(default=20, strict=True, ge=1, le=50)
-  matches_limit: int = Field(default=8, strict=True, ge=1, le=50)
+  limit: int = Field(default=20, strict=True, ge=1, le=SEARCH_PAGE_SIZE)
+  matches_limit: int = Field(default=8, strict=True, ge=1, le=SEARCH_PAGE_SIZE)
+  evidence_for: (
+    Annotated[int, Field(strict=True, gt=0, lt=2**31)] | SkipJsonSchema[None]
+  ) = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
   profile: ProfileID | SkipJsonSchema[None] = None
 
@@ -38,3 +44,11 @@ class FeatureQuery(RetrievalContract):
     if len(set(value)) != len(value):
       raise ValueError("Features must be unique")
     return value
+
+  @model_validator(mode="after")
+  def _validate_evidence(self):
+    if self.evidence_for is not None and (
+      self.features != ("lexical",) or (self.filters and self.filters.has_conditions)
+    ):
+      raise ValueError("Evidence lookup requires an unfiltered lexical query")
+    return self
