@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 import fastapi
 import httpx
 import pytest
@@ -59,9 +60,8 @@ def _generated_semantic_content_assets(semantic_content_assets: Path) -> None:
   assert semantic_content_assets == ASSETS
 
 
-class FeedHTTPDouble:
+class FeedHTTPDouble(TestServer):
   def __init__(self):
-    self.base_url = ""
     self.rss_revision = 1
     self.rss_etag = '"rss-v1"'
     self.omit_first_rss_item = False
@@ -71,9 +71,6 @@ class FeedHTTPDouble:
     self.enclosure_requests = 0
     self.webdav_objects: dict[str, bytes] = {}
     self._webdav_uploads_arrived = asyncio.Event()
-    self._runner: web.AppRunner | None = None
-
-  async def start(self) -> None:
     app = web.Application()
     app.router.add_get("/rss.xml", self._rss)
     app.router.add_get("/rss-alt.xml", self._rss)
@@ -82,17 +79,11 @@ class FeedHTTPDouble:
     app.router.add_get("/articles/{name}", self._article)
     app.router.add_get("/media/{name}", self._enclosure)
     app.router.add_route("*", "/webdav/{key}", self._webdav)
-    self._runner = web.AppRunner(app)
-    await self._runner.setup()
-    site = web.TCPSite(self._runner, "127.0.0.1", 0)
-    await site.start()
-    sockets = site._server.sockets  # type: ignore[union-attr]
-    port = sockets[0].getsockname()[1]
-    self.base_url = f"http://127.0.0.1:{port}"
+    super().__init__(app)
 
-  async def close(self) -> None:
-    if self._runner is not None:
-      await self._runner.cleanup()
+  @property
+  def base_url(self) -> str:
+    return str(self.make_url(""))
 
   def _rss_body(self, *, include_self: bool = True) -> str:
     updated_title = "First article updated" if self.rss_revision > 1 else "First article"
@@ -291,12 +282,8 @@ def _feed_items(feed_block_id: int) -> list[tuple[BlockModel, CanonicalFeedItem]
 
 @pytest.fixture
 async def server(feed_runtime):
-  http = FeedHTTPDouble()
-  await http.start()
-  try:
+  async with FeedHTTPDouble() as http:
     yield http
-  finally:
-    await http.close()
 
 
 async def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from aiohttp import BodyPartReader, web
+from aiohttp.test_utils import TestServer
 from fastapi import FastAPI
 import pytest
 from yarl import URL
@@ -182,18 +183,12 @@ async def _serve_drive(monkeypatch):
   app.router.add_patch(f"{upload}/{{file_id}}", drive.start_upload)
   app.router.add_put(upload, drive.finish_upload)
   app.router.add_put(f"{upload}/{{file_id}}", drive.finish_upload)
-  runner = web.AppRunner(app)
-  await runner.setup()
-  try:
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    drive.origin = URL(f"http://127.0.0.1:{runner.addresses[0][1]}")
+  async with TestServer(app) as server:
+    drive.origin = server.make_url("")
     monkeypatch.setattr(google_drive, "_TOKEN_URL", drive.origin.with_path("/token"))
     monkeypatch.setattr(google_drive, "_FILES_URL", drive.origin.with_path(files))
     monkeypatch.setattr(google_drive, "_UPLOAD_URL", drive.origin.with_path(upload))
     yield drive
-  finally:
-    await runner.cleanup()
 
 
 def _storage_record(config: dict, storage_id: int = 41) -> StorageModel:

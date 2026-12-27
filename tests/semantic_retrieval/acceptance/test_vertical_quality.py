@@ -12,6 +12,7 @@ import json
 import os
 
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from fastapi.testclient import TestClient
 import pytest
 import sqlmodel
@@ -101,31 +102,22 @@ class CorpusRun:
   roots: set[int] = field(default_factory=set)
 
 
-class CorpusHTTPDouble:
+class CorpusHTTPDouble(TestServer):
   """Serve approved RSS/Atom/article/media/HTML inputs over real HTTP."""
 
   def __init__(self, manifest: CorpusManifest):
     self.manifest = manifest
-    self.base_url = ""
-    self._runner: web.AppRunner | None = None
-
-  async def start(self) -> None:
     application = web.Application()
     application.router.add_get("/rss.xml", self._rss)
     application.router.add_get("/atom.xml", self._atom)
     application.router.add_get("/articles/{family}", self._article)
     application.router.add_get("/media/architecture.png", self._image)
     application.router.add_get("/sqlite-architecture.html", self._sqlite_architecture)
-    self._runner = web.AppRunner(application)
-    await self._runner.setup()
-    site = web.TCPSite(self._runner, "127.0.0.1", 0)
-    await site.start()
-    sockets = site._server.sockets  # type: ignore[union-attr]
-    self.base_url = f"http://127.0.0.1:{sockets[0].getsockname()[1]}"
+    super().__init__(application)
 
-  async def close(self) -> None:
-    if self._runner is not None:
-      await self._runner.cleanup()
+  @property
+  def base_url(self) -> str:
+    return str(self.make_url(""))
 
   async def _rss(self, _request: web.Request) -> web.Response:
     data = self.manifest.producer_inputs["rss.deep-modules"]
@@ -344,8 +336,7 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
 
   server = CorpusHTTPDouble(manifest)
   run = CorpusRun(manifest=manifest)
-  try:
-    await server.start()
+  async with server:
     memo_id, comment_id = await asyncio.to_thread(_ingest_memo, manifest)
     run.aliases["memo.design-capture"] = memo_id
     run.roots.update((memo_id, comment_id))
@@ -382,8 +373,6 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
     run.roots.add(sqlite_id)
     run.aliases["sqlite.architecture-source"] = sqlite_id
     yield run
-  finally:
-    await server.close()
 
 
 def _assert_ingested_graph(run: CorpusRun) -> None:

@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from tests.database import read_block, read_relations, seed_block, seed_relation
 
@@ -202,26 +203,16 @@ def webdav_attachment_storage(memo_client, create_storage):
     del objects[key]
     return web.Response(status=204)
 
-  async def start():
-    app = web.Application()
-    app.router.add_route("*", "/objects/{key}", handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    return runner, runner.addresses[0][1]
-
-  runner, port = memo_client.portal.call(start)
-  try:
+  app = web.Application()
+  app.router.add_route("*", "/objects/{key}", handle)
+  with memo_client.portal.wrap_async_context_manager(TestServer(app)) as server:
     storage_id = create_storage(
       "webdav",
-      endpoint=f"http://127.0.0.1:{port}/objects",
+      endpoint=str(server.make_url("/objects")),
       username="fixture",
       password="fixture",
     )
     yield storage_id, objects, failures
-  finally:
-    memo_client.portal.call(runner.cleanup)
 
 
 def _upload(client, filename, content, *, memo=None):
