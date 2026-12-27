@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from types import new_class
 import uuid
 
 import fastapi
@@ -299,7 +300,9 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
   from unittest.mock import AsyncMock, Mock, patch
 
   from extensions.github import Extension
+  from extensions.github.resolver import GitHubAccountResolver
   from extensions.github.stars import Source
+  from inkcre_core.context import can_execute
   from inkcre_core.business.job import JobManager
   from inkcre_core.persistence.job.repository import JobRepository
   from inkcre_core.business.source import SourceManager, SOURCE_COLLECT_JOB_TYPE
@@ -365,6 +368,9 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
       assert not await JobManager.run(before)
       pin = await first.enable(name, peer_id=peers[0])
       assert pin.config_schema
+      # Published extensions also generate Resolver subclasses at runtime.
+      generated = new_class("Reader", (GitHubAccountResolver,), {"rso_type": None})
+      assert can_execute(generated)
       assert await first.select(name, "python", version, peer_id=peers[0]) == pin
       entered, resume = asyncio.Event(), asyncio.Event()
       claim = JobRepository.claim
@@ -376,25 +382,29 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
 
       with patch.object(JobRepository, "claim", delayed_claim):
         work = asyncio.create_task(JobManager.run(before))
-        await asyncio.wait_for(entered.wait(), 5)
-        with patch.object(settings, "peer_http_timeout_seconds", 0.01):
-          with pytest.raises(ExtensionStateConflictError, match="active work"):
-            await first.disable(name, peer_id=peers[0])
-        assert first.running[name].phase == "active"
-        stopping = asyncio.create_task(first.disable(name, peer_id=peers[0]))
-        await asyncio.sleep(0)
-        assert not stopping.done()
-        stopping.cancel()
-        with pytest.raises(asyncio.CancelledError):
-          await stopping
-        assert first.running[name].phase == "active"
-        stopping = asyncio.create_task(first.disable(name, peer_id=peers[0]))
-        await asyncio.sleep(0)
-        assert not await asyncio.wait_for(JobManager.run(await submit()), 2)
-        resume.set()
+        try:
+          await asyncio.wait_for(entered.wait(), 5)
+          with patch.object(settings, "peer_http_timeout_seconds", 0.01):
+            with pytest.raises(ExtensionStateConflictError, match="active work"):
+              await first.disable(name, peer_id=peers[0])
+          assert first.running[name].phase == "active"
+          stopping = asyncio.create_task(first.disable(name, peer_id=peers[0]))
+          await asyncio.sleep(0)
+          assert not stopping.done()
+          stopping.cancel()
+          with pytest.raises(asyncio.CancelledError):
+            await stopping
+          assert first.running[name].phase == "active"
+          stopping = asyncio.create_task(first.disable(name, peer_id=peers[0]))
+          await asyncio.sleep(0)
+          assert not can_execute(generated)
+          assert not await asyncio.wait_for(JobManager.run(await submit()), 2)
+        finally:
+          resume.set()
         assert await work
         await stopping
       collect.assert_awaited_once()
+      assert not can_execute(generated)
       pending = await submit()
       assert not await JobManager.run(pending)
       with pytest.raises(SourceNotFoundError):

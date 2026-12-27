@@ -43,7 +43,7 @@ from inkcre_core.schemas.peer import CapabilityID, PeerProtocolResponse, PeerRef
 from app.business.peer.routes import peer_inbounds
 from app.business.extension_program.contract import ExtensionProgram
 from app.settings import settings
-from app.version import CORE_VERSION
+from app.version import CORE_VERSION, REVIEWED_READERS
 from app.runtime import request_process_restart
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
@@ -118,22 +118,6 @@ def _startup_step(step: str) -> Generator[None, None, None]:
     yield
   finally:
     timings[step] = timings.get(step, 0) + time.perf_counter() - started
-
-
-# Only audited decoder hooks can run without activating their distribution.
-# A Block's resolver string never supplies an import path.
-_REVIEWED_READERS = {
-  "inkcre/bilibili": "0.1.0",
-  "inkcre/caldav": "0.5.1",
-  "inkcre/github": "0.3.2",
-  "inkcre/learn-english": "0.2.1",
-  "inkcre/local-files": "0.3.0",
-  "inkcre/mail": "0.4.0",
-  "inkcre/memos": "0.4.1",
-  "inkcre/rss": "0.3.0",
-  "inkcre/telegram": "0.4.0",
-  "inkcre/twitter": "0.8.0",
-}
 
 
 class ExtensionDelegationError(RuntimeError):
@@ -352,24 +336,29 @@ class ExtensionHost:
   @contextlib.contextmanager
   def _admit(self, owner: type) -> Generator[bool]:
     """Reserve this exact instance from before claim until work has finished."""
-    root, _, module = owner.__module__.partition(".")
-    if root != "extensions":
+    # Generated classes in published wheels may belong to abc or types. Their
+    # nearest extension base still owns the work, even after a cold restore.
+    for base in owner.__mro__:
+      root, _, module = base.__module__.partition(".")
+      if root == "extensions":
+        break
+    else:
       yield True
       return
     package = module.partition(".")[0]
     running = next(
       (r for r in self.running.values() if r.association.entry_point.name == package), None
     )
+    if running is None:
+      yield False
+      return
     try:
       task = asyncio.current_task()
     except RuntimeError:  # Synchronous discovery outside the event loop.
       task = None
-    if task is None:
-      yield running is not None and running.phase == "active"
-      return
-    # A task admitted before draining may still resolve its Source.
-    if running is None or running.phase != "active" or task in running.users:
-      yield running is not None and task in running.users
+    # Nested work from an already admitted task survives draining.
+    if task is None or running.phase != "active" or task in running.users:
+      yield running.phase == "active" or (task is not None and task in running.users)
       return
     running.users.add(task)
     running.idle.clear()
@@ -1146,7 +1135,7 @@ class ExtensionHost:
     if (
       pin.distribution != "python"
       or pin.config_schema is None
-      or _REVIEWED_READERS.get(pin.name) != pin.version
+      or pin.version not in REVIEWED_READERS.get(pin.name, ())
       or pin.source_repository not in (None, "https://github.com/InKCre/impl-py")
     ):
       return

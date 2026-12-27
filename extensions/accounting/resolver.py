@@ -199,6 +199,6 @@ for _kind in TYPES:
     type(
       _kind.title().replace("_", "") + "Resolver",
       (RecordResolver,),
-      {},
+      {"__module__": __name__},
       rso_type=resolver(_kind),
     )

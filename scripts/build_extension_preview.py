@@ -12,6 +12,7 @@ from inkcre_extension_toolkit.preview import PreviewInventory, PythonPreviewDist
 from inkcre_extension_toolkit.python_distribution import finalize_wheel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.version import REVIEWED_READERS
 from scripts.extension_distribution import read_project, verify_wheel
 from scripts.release import discover_projects
 
@@ -37,6 +38,14 @@ def _build_distribution(source: Path, bundle: Path) -> PythonPreviewDistribution
       raise PreviewBuildError(f"{key} produced {len(wheels)} wheels instead of one")
     wheel = finalize_wheel(manifest, wheels[0], bundle / "wheels" / key)
     verify_wheel(project, wheel)
+    reviewed = REVIEWED_READERS.get(project.coordinate)
+    if reviewed and project.version not in reviewed:
+      print(
+        f"{project.coordinate}@{project.version} 尚未审查停用后的历史读取。"
+        "核对解码器及旧内容样本后更新 app/version.py，详见 "
+        "docs/40-deployment/first-party-extension-distribution.md。",
+        file=sys.stderr,
+      )
   except subprocess.CalledProcessError as error:
     raise PreviewBuildError(
       f"{key}: {error.stdout or ''}{error.stderr or error}"
