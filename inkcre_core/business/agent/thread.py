@@ -199,7 +199,7 @@ class Thread:
       raise asyncio.CancelledError
 
   def get_branch(self) -> tuple[SessionEntry, ...]:
-    return get_branch(self._state.entries, self._state.leaf_id)
+    return get_branch(self.entries, self.leaf_id)
 
   async def refresh(self) -> ThreadState:
     """Refresh the local view from the persistence authority."""
@@ -207,10 +207,10 @@ class Thread:
     return self._state
 
   async def append_custom(self, custom_type: str, data: JSONValue = None) -> CustomEntry:
-    existing = {entry.id for entry in self._state.entries}
+    existing = {entry.id for entry in self.entries}
     entry = CustomEntry(
       id=new_entry_id(existing),
-      parent_id=self._state.leaf_id,
+      parent_id=self.leaf_id,
       custom_type=custom_type,
       data=data,
     )
@@ -269,16 +269,16 @@ class Thread:
         abandoned = tuple(entry for entry in self.get_branch() if entry.id not in new_ids)
       if not abandoned:
         self._state = await self._persistence.set_leaf(self.id, entry_id)
-        return self._state.leaf_id
+        return self.leaf_id
 
       summary = await summarize_branch(
-        self._state.model,
+        self.model,
         abandoned,
         custom_instructions=custom_instructions,
         context_window_tokens=self.context_window_tokens,
         reserve_tokens=self._runtime.compaction.reserve_tokens,
       )
-      existing = {entry.id for entry in self._state.entries}
+      existing = {entry.id for entry in self.entries}
       summary_entry = BranchSummaryEntry(
         id=new_entry_id(existing),
         parent_id=entry_id,
@@ -286,7 +286,7 @@ class Thread:
         summary=summary,
       )
       self._state = await self._persistence.append_entries(self.id, (summary_entry,))
-      return self._state.leaf_id
+      return self.leaf_id
     finally:
       self._state_op_active = False
 
@@ -296,8 +296,8 @@ class Thread:
     *,
     runtime: AgentRuntimeConfig | None = None,
   ) -> Thread:
-    target_leaf = self._state.leaf_id if entry_id is None else entry_id
-    branch_entries = get_branch(self._state.entries, target_leaf)
+    target_leaf = self.leaf_id if entry_id is None else entry_id
+    branch_entries = get_branch(self.entries, target_leaf)
     state = self._state.with_history(
       branch_entries, target_leaf, self._branch_tool_outputs(branch_entries)
     )
@@ -319,7 +319,7 @@ class Thread:
     self._ensure_idle()
     self._state_op_active = True
     try:
-      llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
+      llm_messages = build_llm_messages(self.entries, self.leaf_id)
       tokens_before = estimate_messages_tokens(llm_messages)
       return await self._run_compaction(
         reason="manual",
@@ -381,6 +381,15 @@ class Thread:
 
     self._check_abort()
 
+  def _trace_call(self, event: str, **details: object) -> None:
+    trace(event, self.id, turn=self._turn_index, call=self._model_calls, **details)
+
+  def _turn_attributes(self) -> dict[str, str | int]:
+    return {"gen_ai.conversation.id": str(self.id), "inkcre.agent.turn": self._turn_index}
+
+  def _step_attributes(self) -> dict[str, str | int]:
+    return {**self._turn_attributes(), "inkcre.agent.model_call": self._model_calls}
+
   def _can_use_output_reader(self, *, has_output: bool) -> bool:
     mode = self._runtime.truncation.expose_reader
     return (
@@ -402,16 +411,19 @@ class Thread:
       choice = "auto"
     return (*self.tools, self._output_reader_tool.definition), choice
 
-  def _drain_queue(
+  async def _apply_queued(
     self,
     queue: deque[UserMessage],
     mode: typing.Literal["one-at-a-time", "all"],
-  ) -> tuple[UserMessage, ...]:
+    event: type[SteeringAppliedEvent | FollowUpAppliedEvent],
+  ) -> None:
     if mode == "one-at-a-time":
-      return (queue.popleft(),)
-    items = tuple(queue)
-    queue.clear()
-    return items
+      messages = (queue.popleft(),)
+    else:
+      messages = tuple(queue)
+      queue.clear()
+    self._state = await self._persistence.append(self.id, messages)
+    self._emit(lambda: event(thread_id=self.id, message_count=len(messages)))
 
   async def _run_compaction(
     self,
@@ -427,8 +439,8 @@ class Thread:
         self.context_window_tokens, self._runtime.compaction
       )
     plan = select_compaction_cut(
-      self._state.entries,
-      self._state.leaf_id,
+      self.entries,
+      self.leaf_id,
       keep_recent_tokens=effective_keep,
       min_messages_to_compact=min_messages_to_compact,
       tokens_before=tokens_before,
@@ -440,36 +452,36 @@ class Thread:
       CompactionStartEvent, thread_id=self.id, reason=reason, tokens_before=tokens_before
     )
 
-    def abort_compaction() -> None:
+    def finished(entry_id: str | None = None, tokens_after: int = tokens_before) -> None:
       self._emit(
         CompactionEndEvent,
         thread_id=self.id,
         reason=reason,
-        compacted=False,
+        compacted=entry_id is not None,
         tokens_before=tokens_before,
-        tokens_after=tokens_before,
-        entry_id=None,
+        tokens_after=tokens_after,
+        entry_id=entry_id,
       )
 
     summary_override: str | None = None
-    details_override: dict[str, JSONValue] | None = None
+    details = plan.details
     for extension in self._runtime.extensions:
       override = await _resolve(extension.before_compact(self, plan))
       if override is not None:
         if override.cancel:
-          abort_compaction()
+          finished()
           return None
         if override.summary is not None:
           summary_override = override.summary
         if override.details is not None:
-          details_override = override.details
+          details = override.details
 
     if summary_override is not None:
       summary: str | None = summary_override.strip() or None
     else:
       try:
         summary = await summarize_for_compaction(
-          self._state.model,
+          self.model,
           plan,
           custom_instructions=custom_instructions,
           context_window_tokens=self.context_window_tokens,
@@ -477,7 +489,7 @@ class Thread:
         )
       except Exception:
         if reason == "manual":
-          abort_compaction()
+          finished()
           raise
         logger.warning(
           "Auto compaction summarization failed; skipping compaction", exc_info=True
@@ -485,32 +497,22 @@ class Thread:
         summary = None
 
     if summary is None:
-      abort_compaction()
+      finished()
       return None
 
-    existing = {entry.id for entry in self._state.entries}
+    existing = {entry.id for entry in self.entries}
     entry = CompactionEntry(
       id=new_entry_id(existing),
-      parent_id=self._state.leaf_id,
+      parent_id=self.leaf_id,
       summary=summary,
       first_kept_entry_id=plan.first_kept_entry_id,
       tokens_before=tokens_before,
       compacted_count=len(plan.entries_to_summarize),
-      details=details_override if details_override is not None else plan.details,
+      details=details,
     )
     self._state = await self._persistence.append_entries(self.id, (entry,))
-    tokens_after = estimate_messages_tokens(
-      build_llm_messages(self._state.entries, self._state.leaf_id)
-    )
-    self._emit(
-      CompactionEndEvent,
-      thread_id=self.id,
-      reason=reason,
-      compacted=True,
-      tokens_before=tokens_before,
-      tokens_after=tokens_after,
-      entry_id=entry.id,
-    )
+    tokens_after = estimate_messages_tokens(build_llm_messages(self.entries, self.leaf_id))
+    finished(entry.id, tokens_after)
     trace(
       "agent.compaction.completed",
       self.id,
@@ -527,13 +529,7 @@ class Thread:
   ) -> TurnTermination:
     self._turn_index += 1
     self._model_calls = 0
-    with operation(
-      "agent.turn",
-      attributes={
-        "gen_ai.conversation.id": str(self.id),
-        "inkcre.agent.turn": self._turn_index,
-      },
-    ) as observation:
+    with operation("agent.turn", attributes=self._turn_attributes()) as observation:
       started = time.monotonic()
       trace(
         "agent.turn.started",
@@ -590,8 +586,8 @@ class Thread:
     self._state = await self._persistence.append(self.id, (effective_input,))
     self._emit(AgentStartEvent, thread_id=self.id, turn_index=self._turn_index)
 
-    while True:
-      llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
+    while self._model_calls < model_call_limit:
+      llm_messages = build_llm_messages(self.entries, self.leaf_id)
       if self._runtime.compaction.enabled and self.context_window_tokens is not None:
         tokens_before = estimate_messages_tokens(llm_messages)
         threshold, _, _ = effective_compaction_budgets(
@@ -604,7 +600,7 @@ class Thread:
             tokens_before=tokens_before,
           )
           if compacted is not None:
-            llm_messages = build_llm_messages(self._state.entries, self._state.leaf_id)
+            llm_messages = build_llm_messages(self.entries, self.leaf_id)
 
       for extension in self._runtime.extensions:
         transformed = await _resolve(extension.transform_context(self, llm_messages))
@@ -618,31 +614,16 @@ class Thread:
         turn_index=self._turn_index,
         step=self._model_calls,
       )
-      with operation(
-        "agent.step",
-        attributes={
-          "gen_ai.conversation.id": str(self.id),
-          "inkcre.agent.turn": self._turn_index,
-          "inkcre.agent.model_call": self._model_calls,
-        },
-      ):
-        trace(
-          "agent.model.started",
-          self.id,
-          turn=self._turn_index,
-          call=self._model_calls,
-        )
+      with operation("agent.step", attributes=self._step_attributes()):
+        self._trace_call("agent.model.started")
         self._emit(
           MessageStartEvent, thread_id=self.id, role="assistant", step=self._model_calls
         )
         started = time.monotonic()
         tools, choice = self._model_tools()
-        assistant = await AIManager.chat(self._state.model, llm_messages, tools, choice)
-        trace(
+        assistant = await AIManager.chat(self.model, llm_messages, tools, choice)
+        self._trace_call(
           "agent.model.completed",
-          self.id,
-          turn=self._turn_index,
-          call=self._model_calls,
           response=assistant,
           elapsed_seconds=time.monotonic() - started,
         )
@@ -657,17 +638,14 @@ class Thread:
             return TurnTermination.MAX_MODEL_CALLS
 
         if self._steering_queue:
-          steering = self._drain_queue(self._steering_queue, self._runtime.steering_mode)
-          self._state = await self._persistence.append(self.id, steering)
-          self._emit(SteeringAppliedEvent, thread_id=self.id, message_count=len(steering))
-        elif not assistant.tool_calls:
-          follow_ups = self._drain_queue(
-            self._follow_up_queue, self._runtime.follow_up_mode
+          await self._apply_queued(
+            self._steering_queue, self._runtime.steering_mode, SteeringAppliedEvent
           )
-          self._state = await self._persistence.append(self.id, follow_ups)
-          self._emit(FollowUpAppliedEvent, thread_id=self.id, message_count=len(follow_ups))
-        if self._model_calls >= model_call_limit:
-          return TurnTermination.MAX_MODEL_CALLS
+        elif not assistant.tool_calls:
+          await self._apply_queued(
+            self._follow_up_queue, self._runtime.follow_up_mode, FollowUpAppliedEvent
+          )
+    return TurnTermination.MAX_MODEL_CALLS
 
   async def _commit_step(
     self, assistant: AssistantMessage, on_step_committed: StepCommitted | None
@@ -721,8 +699,7 @@ class Thread:
       outcomes = await asyncio.gather(*tasks)
     except BaseException:
       for task in tasks:
-        if not task.done():
-          task.cancel()
+        task.cancel()
       await asyncio.gather(*tasks, return_exceptions=True)
       raise
     return (
@@ -737,9 +714,7 @@ class Thread:
       "agent.tool",
       attributes={
         "gen_ai.operation.name": "execute_tool",
-        "gen_ai.conversation.id": str(self.id),
-        "inkcre.agent.turn": self._turn_index,
-        "inkcre.agent.model_call": self._model_calls,
+        **self._step_attributes(),
         "inkcre.agent.tool_call.id_hash": hashlib.sha256(
           call.id.encode(errors="replace")
         ).hexdigest(),
@@ -748,11 +723,8 @@ class Thread:
       tool = self._resolve_tool(call.tool)
       if tool is not None:
         observation.set_attribute("gen_ai.tool.name", tool.definition.id)
-      trace(
+      self._trace_call(
         "agent.tool.started",
-        self.id,
-        turn=self._turn_index,
-        call=self._model_calls,
         tool_call=call,
       )
       self._emit(ToolExecutionStartEvent, thread_id=self.id, tool_call=call)
@@ -761,11 +733,8 @@ class Thread:
         execution, output = await self._invoke_tool_call(call, tool, allocate_output_id)
       except asyncio.CancelledError:
         observation.set_attribute("inkcre.agent.outcome", "cancelled")
-        trace(
+        self._trace_call(
           "agent.tool.cancelled",
-          self.id,
-          turn=self._turn_index,
-          call=self._model_calls,
           tool_call_id=call.id,
           tool=call.tool,
           elapsed_seconds=time.monotonic() - started,
@@ -773,11 +742,8 @@ class Thread:
         raise
       elapsed = time.monotonic() - started
       result = execution.result
-      trace(
+      self._trace_call(
         "agent.tool.completed",
-        self.id,
-        turn=self._turn_index,
-        call=self._model_calls,
         tool=call.tool,
         result=result,
         elapsed_seconds=elapsed,
@@ -814,81 +780,55 @@ class Thread:
     tool: BoundAgentTool[Input] | None,
     allocate_output_id: Callable[[], str],
   ) -> tuple[ToolExecution, StoredToolOutput | None]:
-    if tool is None:
-      result = ToolResult(
-        tool_call_id=call.id,
-        content={"error": "unknown_tool", "tool": call.tool},
-        is_error=True,
-      )
-      return ToolExecution(call, result), None
+    def failure(content: JSONValue) -> ToolResult:
+      return ToolResult(tool_call_id=call.id, content=content, is_error=True)
 
-    effective_call = call
+    if tool is None:
+      return ToolExecution(
+        call, failure({"error": "unknown_tool", "tool": call.tool})
+      ), None
+
     for extension in self._runtime.extensions:
-      decision = await _resolve(extension.before_tool_call(self, effective_call))
+      decision = await _resolve(extension.before_tool_call(self, call))
       if decision is None:
         continue
       if decision.action == "block":
-        result = ToolResult(
-          tool_call_id=effective_call.id,
-          content=decision.error
-          if decision.error is not None
-          else {"error": "blocked_by_extension", "tool": effective_call.tool},
-          is_error=True,
-        )
-        return ToolExecution(effective_call, result), None
+        reason: JSONValue = decision.error
+        if reason is None:
+          reason = {"error": "blocked_by_extension", "tool": call.tool}
+        return ToolExecution(call, failure(reason)), None
       if decision.action == "modify" and decision.arguments is not None:
-        effective_call = ToolCall(
-          id=effective_call.id,
-          tool=effective_call.tool,
-          arguments=decision.arguments,
-        )
+        call = ToolCall(id=call.id, tool=call.tool, arguments=decision.arguments)
 
     successful_input = None
     try:
-      tool_input = tool.input_model.model_validate(effective_call.arguments)
+      tool_input = tool.input_model.model_validate(call.arguments)
     except pydantic.ValidationError as error:
-      result = ToolResult(
-        tool_call_id=effective_call.id,
-        content=typing.cast(JSONValue, json.loads(error.json(include_input=False))),
-        is_error=True,
-      )
+      result = failure(json.loads(error.json(include_input=False)))
     else:
       try:
         content = await _resolve(tool.handler(tool_input))
-        result = ToolResult(tool_call_id=effective_call.id, content=content)
+        result = ToolResult(tool_call_id=call.id, content=content)
         successful_input = tool_input
       except ToolExecutionError as error:
-        result = ToolResult(
-          tool_call_id=effective_call.id,
-          content=error.content,
-          is_error=True,
-        )
+        result = failure(error.content)
       except Exception as error:
-        trace(
+        self._trace_call(
           "agent.tool.exception",
-          self.id,
-          turn=self._turn_index,
-          call=self._model_calls,
-          tool_call_id=effective_call.id,
-          tool=effective_call.tool,
+          tool_call_id=call.id,
+          tool=call.tool,
           error=error,
         )
-        logger.exception(
-          "Unexpected Agent Tool failure", extra={"tool": effective_call.tool}
-        )
-        result = ToolResult(
-          tool_call_id=effective_call.id,
-          content={"error": "tool_execution_failed"},
-          is_error=True,
-        )
+        logger.exception("Unexpected Agent Tool failure", extra={"tool": call.tool})
+        result = failure({"error": "tool_execution_failed"})
 
     for extension in self._runtime.extensions:
-      updated = await _resolve(extension.after_tool_call(self, effective_call, result))
+      updated = await _resolve(extension.after_tool_call(self, call, result))
       if updated is not None:
         result = updated
 
     result, output = truncate_tool_result(
-      effective_call.tool,
+      call.tool,
       result,
       allocate_output_id,
       self._runtime.truncation,
@@ -896,4 +836,4 @@ class Thread:
       # The notice describes the next model call, after this output is committed.
       reader_available=self._can_use_output_reader(has_output=True),
     )
-    return ToolExecution(effective_call, result, successful_input), output
+    return ToolExecution(call, result, successful_input), output
