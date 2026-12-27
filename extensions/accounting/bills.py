@@ -27,7 +27,7 @@ from .bill_matching import (
   manual_match,
   reconcile,
 )
-from .domain import ID, Input, Name, Voucher, fail, period_for
+from .domain import Category, ID, Input, Name, Voucher, fail, period_for
 from .graph import (
   Data,
   Graph,
@@ -289,13 +289,11 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
       ],
     ]
   )
-  receipt_id = row_id(blocks[0])
-  links = [(receipt_id, body.book, "book"), (receipt_id, file_id, "bill_file")]
-  for created in blocks[1:]:
-    links += [
-      (row_id(created), body.book, "book"),
-      (row_id(created), file_id, "bill_file"),
-    ]
+  links = [
+    (row_id(block), target, label)
+    for block in blocks
+    for target, label in ((body.book, "book"), (file_id, "bill_file"))
+  ]
   await graph.links([*links, *provenance])
   for batch in batches(refreshed):
     await graph.uow.blocks.save_many(batch)
@@ -311,15 +309,19 @@ def methods_from(context: catalog.BookContext, book: int) -> dict[str, int]:
   }
 
 
-def _eligible(context: catalog.BookContext, account: int, categories: set[str]) -> bool:
-  entry = context.accounts.get(account)
-  return bool(
-    entry
-    and entry["postable"]
-    and not entry["inactive"]
-    and entry["commodity_id"] == context.settings["base_currency_id"]
-    and entry["category"] in categories
-  )
+class _BillAccounts:
+  """Eligible base-currency accounts for one review of a book."""
+
+  def __init__(self, context: catalog.BookContext):
+    self.book = context
+    by_kind: defaultdict[Category, set[int]] = defaultdict(set)
+    base = context.settings["base_currency_id"]
+    for account, row in context.accounts.items():
+      if row["postable"] and not row["inactive"] and row["commodity_id"] == base:
+        by_kind[row["category"]].add(account)
+    self.funds = by_kind["asset"] | by_kind["liability"]
+    self.fees = by_kind["expense"] | by_kind["cost"]
+    self.categories = self.fees | by_kind["income"]
 
 
 async def save_methods(graph: Graph, body: PaymentMethods) -> Data:
@@ -328,10 +330,7 @@ async def save_methods(graph: Graph, body: PaymentMethods) -> Data:
   changed = {
     key: account for key, account in body.methods.items() if account != existing.get(key)
   }
-  if any(
-    account is not None and not _eligible(context, account, {"asset", "liability"})
-    for account in changed.values()
-  ):
+  if not set(changed.values()) <= _BillAccounts(context).funds | {None}:
     fail("methods", "支付方式必须对应本账簿可记账的本位币资产或负债科目")
   removals = [
     row_id(link)
@@ -430,7 +429,9 @@ def _refund(row: BillRow) -> bool:
   )
 
 
-def _category(body: Preview, item: Item, detail: BillRow | None, amount: Decimal):
+def _category(
+  body: Preview, item: Item, detail: BillRow | None, amount: Decimal
+) -> int | None:
   if item.id in body.overrides:
     return body.overrides[item.id]
   if rule := next((rule for rule in body.rules if rule.matches(item.row, detail)), None):
@@ -447,23 +448,34 @@ def _line(account: int, amount: Decimal, memo: str = "") -> Data:
   }
 
 
-def _entry(
-  group: Group, body: Preview, context: catalog.BookContext, move: Movement
-) -> tuple[Data | None, str]:
-  lines = [
-    _line(account, value) for account, value in sorted(move.funding.items()) if value
-  ]
+def _classify(
+  group: Group, body: Preview, move: Movement
+) -> list[tuple[int, Decimal, str]] | str:
+  """Use the same category and fee lines to propose and to review a voucher."""
+  lines = []
   for item, amount in move.categories:
     detail = group.detail_for(item)
     account = _category(body, item, detail, amount)
     if not account:
-      return None, f"账单行 {item.id} 缺少分类"
-    name = (detail or item.row).name[:250]
-    lines.append(_line(account, amount, name))
+      return f"账单行 {item.id} 缺少分类"
+    lines.append((account, amount, (detail or item.row).name[:250]))
   if move.fee:
     if not body.fee_account:
-      return None, "缺少手续费分类"
-    lines.append(_line(body.fee_account, move.fee, "支付手续费"))
+      return "缺少手续费分类"
+    lines.append((body.fee_account, move.fee, "支付手续费"))
+  return lines
+
+
+def _entry(
+  group: Group, body: Preview, context: catalog.BookContext, move: Movement
+) -> tuple[Data | None, str]:
+  categories = _classify(group, body, move)
+  if isinstance(categories, str):
+    return None, categories
+  lines = [
+    _line(account, value) for account, value in sorted(move.funding.items()) if value
+  ]
+  lines.extend(_line(*category) for category in categories)
   if len(lines) < 2 or not any(move.funding.values()):
     return None, "同一资金科目相互抵消，请检查映射"
   date_ = group.primary[0].row.day
@@ -493,15 +505,15 @@ class Existing:
   documents: dict[int, Data]
 
 
-async def _existing(graph: Graph, book: int) -> Existing:
-  blocks = {row_id(block): block for block in await graph.children(book, "transaction")}
+async def _existing(graph: Graph, transactions: list[BlockModel]) -> Existing:
+  blocks = {row_id(block): block for block in transactions}
   documents = {identity: content(block) for identity, block in blocks.items()}
-  reversed_ids = set()
-  reversals = await graph.outgoing(documents, "reverses")
-  for link in reversals:
-    if documents[link.from_block_id]["state"] == "posted":
-      reversed_ids.add(link.to_block_id)
-      reversed_ids.add(link.from_block_id)
+  reversed_ids = {
+    identity
+    for link in await graph.outgoing(documents, "reverses")
+    if documents[link.from_block_id]["state"] == "posted"
+    for identity in (link.to_block_id, link.from_block_id)
+  }
   live = {
     identity: doc
     for identity, doc in documents.items()
@@ -574,16 +586,6 @@ def _counts_as(row: Data, filtering: str) -> bool:
   )
 
 
-def _pending_reason(group: Group, missing: list[str]) -> str:
-  if group.pending:
-    return group.pending
-  if missing:
-    return (
-      "请用 funding_accounts 逐笔指定资金科目，或用 accounting_bill_map 保存支付方式映射"
-    )
-  return ""
-
-
 def _net_by_account(entries: list[Data]) -> dict[int, Decimal]:
   result: defaultdict[int, Decimal] = defaultdict(lambda: ZERO)
   for line in entries:
@@ -609,64 +611,34 @@ def _net(net: Data) -> dict[int, Decimal]:
   return {int(account): Decimal(value) for account, value in net.items()}
 
 
-def _allocations(group: Group, owners: set[int], existing: Existing) -> dict[int, set[int]]:
-  # Primary evidence and its merchant detail identify a share of a common debit.
-  # An owner holding only the bank row owns the whole debit.
-  all_parts = {item.id for item in group.primary}
-  detail_parts = {detail.id: primary.id for primary, detail in group.details}
-  shares = {}
-  for owner in owners:
-    evidence = existing.evidence[owner]
-    primary = all_parts & evidence
-    primary.update(detail_parts[item] for item in evidence & detail_parts.keys())
-    shares[owner] = primary or all_parts
-  return shares
-
-
 def _difference(  # noqa: PLR0913
   group: Group,
   actual: dict[int, Decimal],
-  context: catalog.BookContext,
+  accounts: _BillAccounts,
   args: Preview,
   move: Movement,
   baseline: Data | None,
 ) -> Data:
+  def amounts(net: dict[int, Decimal], allowed: set[int]) -> dict[int, Decimal]:
+    return {
+      account: value for account, value in net.items() if value and account in allowed
+    }
+
   expected = {account: value for account, value in move.funding.items() if value}
-  funds = {
-    account: value
-    for account, value in actual.items()
-    if value and _eligible(context, account, {"asset", "liability"})
-  }
+  funds = amounts(actual, accounts.funds)
   difference = (
     {"expected_funds": expected, "actual_funds": funds} if expected != funds else {}
   )
-  expense_kinds = {"expense", "cost", "income"}
-  recorded = {
-    account: value
-    for account, value in actual.items()
-    if value and _eligible(context, account, expense_kinds)
-  }
-  if baseline is not None:
-    categories = {
-      account: value
-      for account, value in _net(baseline).items()
-      if value and _eligible(context, account, expense_kinds)
-    }
+  recorded = amounts(actual, accounts.categories)
+  lines = _classify(group, args, move)
+  if isinstance(lines, str):
+    categories = (
+      amounts(_net(baseline), accounts.categories) if baseline is not None else None
+    )
   else:
-    categories = None
-  assignment = [
-    (_category(args, item, group.detail_for(item), amount), amount)
-    for item, amount in move.categories
-  ]
-  if all(account is not None for account, _ in assignment) and (
-    not move.fee or args.fee_account
-  ):
     expected_categories: defaultdict[int, Decimal] = defaultdict(lambda: ZERO)
-    for account, amount in assignment:
-      if account is not None:
-        expected_categories[account] += amount
-    if move.fee and args.fee_account:
-      expected_categories[args.fee_account] += move.fee
+    for account, amount, _ in lines:
+      expected_categories[account] += amount
     categories = {account: value for account, value in expected_categories.items() if value}
   if categories is not None and recorded != categories:
     difference.update(expected_categories=categories, actual_categories=recorded)
@@ -687,7 +659,7 @@ def _slice(group: Group, primary: set[int]) -> Group:
 def _plan_row(  # noqa: PLR0913
   group: Group,
   args: Preview,
-  context: catalog.BookContext,
+  accounts: _BillAccounts,
   mappings: dict[str, int],
   existing: Existing,
   postings: dict[int, dict[int, Decimal]],
@@ -702,8 +674,16 @@ def _plan_row(  # noqa: PLR0913
   first = group.primary[0]
   unclear_transfer = group.unclear_transfer
   explicit_transfer = args.transfer_accounts.get(first.id) if unclear_transfer else None
-  move, missing = movement(group, mappings, explicit_transfer, funding_accounts)
-  reason = _pending_reason(group, missing)
+
+  def calculate(part: Group) -> tuple[Movement, list[str]]:
+    return movement(part, mappings, explicit_transfer, funding_accounts)
+
+  move, missing = calculate(group)
+  reason = group.pending
+  if missing and not reason:
+    reason = (
+      "请用 funding_accounts 逐笔指定资金科目，或用 accounting_bill_map 保存支付方式映射"
+    )
   if (
     first.id in independent
     and first.id in funding_accounts
@@ -726,28 +706,32 @@ def _plan_row(  # noqa: PLR0913
   proposal = None
   additions = {}
   differences = {}
-  shares = _allocations(group, owners, existing)
-  unclaimed = {item.id for item in group.primary}
+  # A primary or its merchant detail identifies a share. Evidence of only
+  # the common bank debit claims the whole transaction.
+  primary = {item.id for item in group.primary}
+  unclaimed = primary.copy()
   overlap = False
   parts = {}
-  for owner, share in sorted(shares.items()):
+  for owner in sorted(owners):
+    evidence = existing.evidence[owner]
+    share = primary & evidence
+    share.update(item.id for item, detail in group.details if detail.id in evidence)
+    share = share or primary
     overlap |= not share <= unclaimed
     unclaimed -= share
     part = parts[owner] = _slice(group, share)
-    additions[owner] = sorted({item.id for item in part.items} - existing.evidence[owner])
+    additions[owner] = sorted({item.id for item in part.items} - evidence)
   complete = not (overlap or unclaimed or any(additions.values())) and all(
     existing.documents[owner]["state"] == "posted" for owner in owners
   )
   missing_share = False
   if not complete:
     for owner, part in parts.items():
-      part_move, part_missing = movement(
-        part, mappings, explicit_transfer, funding_accounts
-      )
+      part_move, part_missing = calculate(part)
       if difference := _difference(
         part,
         postings[owner],
-        context,
+        accounts,
         args,
         part_move,
         existing.documents[owner].get(EXPECTED),
@@ -779,16 +763,10 @@ def _plan_row(  # noqa: PLR0913
   elif reason:
     status = "pending"
   elif unclaimed:
-    remaining, other_missing = (
-      movement(proposed_group, mappings, explicit_transfer, funding_accounts)
-      if owners
-      else (move, missing)
-    )
-    if other_missing:
-      status, reason = "pending", _pending_reason(proposed_group, other_missing)
-    else:
-      proposal, reason = _entry(proposed_group, args, context, remaining)
-      status = "ready" if proposal else "pending"
+    # A subset uses only funding methods already resolved for the whole group.
+    remaining = calculate(proposed_group)[0] if owners else move
+    proposal, reason = _entry(proposed_group, args, accounts.book, remaining)
+    status = "ready" if proposal else "pending"
   elif any(additions.values()):
     status, reason = "link", "已有凭证资金一致，只补原始资料"
   else:
@@ -861,39 +839,34 @@ async def plan(
     fail("book", "个人账单要求人民币本位币账簿")
   if body.start and body.end and body.start > body.end:
     fail("start", "起始日期晚于结束日期")
+  accounts = _BillAccounts(context)
   classifications = {
     *body.overrides.values(),
     *(rule.account for rule in body.rules),
     body.default_expense,
     body.default_income,
   }
-  if any(
-    account is not None and not _eligible(context, account, {"income", "expense", "cost"})
-    for account in classifications
-  ):
+  if not classifications <= accounts.categories | {None}:
     fail("account", "分类必须对应本账簿可记账的本位币收入、成本或费用科目")
-  if body.fee_account and not _eligible(context, body.fee_account, {"expense", "cost"}):
+  if body.fee_account and body.fee_account not in accounts.fees:
     fail("fee_account", "手续费科目必须是本账簿可记账的本位币成本或费用科目")
   mappings = {
     method: account
     for method, account in methods_from(context, body.book).items()
-    if _eligible(context, account, {"asset", "liability"})
+    if account in accounts.funds
   }
-  if any(
-    not _eligible(context, account, {"asset", "liability"})
-    for account in [
-      *body.transfer_accounts.values(),
-      *body.funding_accounts.values(),
-      *(
-        rule.funding_account
-        for rule in body.resolutions
-        if rule.funding_account is not None
-      ),
-    ]
-  ):
+  funding = {
+    *body.transfer_accounts.values(),
+    *body.funding_accounts.values(),
+    *(rule.funding_account for rule in body.resolutions),
+  }
+  if not funding <= accounts.funds | {None}:
     fail("transfer_accounts", "转账对方必须是本账簿可记账的人民币资金科目")
+  records: defaultdict[str, list[BlockModel]] = defaultdict(list)
+  for block in await graph.children(body.book, "bill_row", "bill_import", "transaction"):
+    records[block.resolver].append(block)
   by_id = {}
-  for block in await graph.children(body.book, "bill_row"):
+  for block in records.pop(resolver("bill_row"), []):
     row = content(block)
     identity = row_id(block)
     by_id[identity] = Item(
@@ -902,13 +875,12 @@ async def plan(
       str(row.get("latest_status", row["status"])),
       row.get("status_file"),
     )
-  receipts = [content(block) for block in await graph.children(body.book, "bill_import")]
   coverage = [
     (row["bank_account"], row["start"], row["end"])
-    for row in receipts
+    for row in map(content, records[resolver("bill_import")])
     if row["bank_account"]
   ]
-  existing = await _existing(graph, body.book)
+  existing = await _existing(graph, records[resolver("transaction")])
   saved = _SavedDecisions(context.nodes[body.book])
   restore = set(body.restore)
   saved_matches = {bank: other for bank, other, _ in saved.matches}
@@ -923,7 +895,7 @@ async def plan(
   funding_accounts = {
     int(identity): link.to_block_id
     for identity, link in saved.funding.items()
-    if _eligible(context, link.to_block_id, {"asset", "liability"})
+    if link.to_block_id in accounts.funds
   } | body.funding_accounts
 
   def groups_for_review() -> list[Group]:
@@ -938,28 +910,19 @@ async def plan(
     )
 
   if body.resolutions:
-    eligible = [
-      item
-      for group in groups_for_review()
-      if group.pending
-      for item in group.primary
-      if item.id not in independent
-      and item.id not in omitted
-      and not existing.owners.get(item.id)
-    ]
-    for item in eligible:
-      for rule in body.resolutions:
-        if rule.matches(item.row, None):
-          (independent if rule.decision == "independent" else omitted).add(item.id)
-          if rule.funding_account is not None:
-            funding_accounts.setdefault(item.id, rule.funding_account)
-          break
-  named = (
-    set(body.independent)
-    | set(body.ignore)
-    | set(body.restore)
-    | body.funding_accounts.keys()
-  )
+    undecided = by_id.keys() - independent - omitted - existing.owners.keys()
+    pending = (
+      item for group in groups_for_review() if group.pending for item in group.primary
+    )
+    for item in pending:
+      if item.id not in undecided:
+        continue
+      rule = next((r for r in body.resolutions if r.matches(item.row, None)), None)
+      if rule:
+        (independent if rule.decision == "independent" else omitted).add(item.id)
+        if rule.funding_account is not None:
+          funding_accounts.setdefault(item.id, rule.funding_account)
+  named = {*body.independent, *body.ignore, *restore, *body.funding_accounts}
   if named - by_id.keys() or set(body.ignore) & existing.owners.keys():
     fail("rows", "只可处置本账簿的行，忽略前须删除草稿或冲销已有凭证")
   manual_ids = matches.keys() | set(matches.values())
@@ -967,19 +930,18 @@ async def plan(
     fail("matches", "指定账单行不属于本账簿")
   if len(manual_ids) != 2 * len(matches) or manual_ids & omitted or omitted & independent:
     fail("matches", "指定的证据重复或已被忽略")
-  accounts = bank_accounts(coverage, mappings)
+  bank_ids = bank_accounts(coverage, mappings)
   for bank, provider in body.matches.items():
     if by_id[provider].row.source != "ccb" and bank_counterparts(
-      by_id[bank].row, accounts, mappings
+      by_id[bank].row, bank_ids, mappings
     ):
       fail("matches", "此银行行是自有账户转账，请指定另一侧银行流水")
     if not manual_match(
       by_id[provider].row, by_id[bank].row, mappings, funding_accounts.get(provider)
     ):
       fail("matches", "指定流水的日期、金额、方向、账户或渠道不一致")
-  for identity in body.transfer_accounts:
-    if identity not in by_id or by_id[identity].row.source != "ccb":
-      fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
+  if any(i not in by_id or by_id[i].row.source != "ccb" for i in body.transfer_accounts):
+    fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
   # Match by card or mapped account. Except for credit, merchant details can
   # duplicate a same-day payment even when the funding account is unknown.
   signatures = {}
@@ -1085,7 +1047,7 @@ async def plan(
     _plan_row(
       group,
       body,
-      context,
+      accounts,
       mappings,
       existing,
       postings,
@@ -1097,23 +1059,23 @@ async def plan(
     for group in groups
   ]
   filtered = [row for row in rows if _counts_as(row, body.status)]
-  restored = restore & (saved.ignored | saved.independent)
-  for source, target, _ in (*saved.matches, *saved.separate):
-    restored.update(restore.intersection((source, target)))
-  actionable = [
-    row
-    for row in filtered
-    if row["status"] == "ready"
-    or row["attachments"]
-    or (row["confirmed_ignore"] and row["items"][0]["id"] not in saved.ignored)
-    or any(item["id"] in restored for item in row["items"])
-  ]
   if evidence_rows is not None:
     page, remaining = rows, 0
   elif body.detail:
     page = filtered[body.offset : body.offset + body.limit]
     remaining = 0
   else:
+    restored = restore & (saved.ignored | saved.independent)
+    for source, target, _ in (*saved.matches, *saved.separate):
+      restored.update(restore.intersection((source, target)))
+    actionable = [
+      row
+      for row in filtered
+      if row["status"] == "ready"
+      or row["attachments"]
+      or (row["confirmed_ignore"] and row["items"][0]["id"] not in saved.ignored)
+      or any(item["id"] in restored for item in row["items"])
+    ]
     limit = body.batch_size if isinstance(body, Generate) else 300
     page = actionable[:limit]
     remaining = max(0, len(actionable) - limit)

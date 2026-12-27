@@ -122,9 +122,9 @@ class Graph:
       fail(kind, "not found in this book", 404, id=block_id)
     return block
 
-  async def children(self, book: int, kind: str) -> tuple[BlockModel, ...]:
+  async def children(self, book: int, kind: str, *others: str) -> tuple[BlockModel, ...]:
     return await self.uow.blocks.get_incoming_blocks(
-      book, edge("book"), resolvers=(resolver(kind),)
+      book, edge("book"), resolvers=tuple(map(resolver, (kind, *others)))
     )
 
   async def nodes(
