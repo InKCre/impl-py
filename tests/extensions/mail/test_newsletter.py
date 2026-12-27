@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.schemas.info_base.block import BlockModel
-from extensions.mail.adapter import IMAPAdapter, _mailing_list, _walk_body_structure
+from extensions.mail.adapter import IMAPAdapter, _mailing_list
 from extensions.mail.newsletter import (
   NEWSLETTER_HTML_RESOLVER,
   NEWSLETTER_TEXT_RESOLVER,
@@ -20,7 +20,6 @@ from extensions.mail.resolver import reading_bodies
 from extensions.mail.schema import (
   ComponentRelation,
   IMAPParameters,
-  MimePartFact,
   SolvedBody,
 )
 
@@ -181,8 +180,13 @@ def test_beehiiv_requires_an_unambiguous_publication_declaration(headers, expect
 def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(monkeypatch):
   plain = (b"TEXT", b"PLAIN", (b"CHARSET", b"UTF-8"), None, None, b"8BIT", 20, 1)
   html = (b"TEXT", b"HTML", (b"CHARSET", b"UTF-8"), None, None, b"8BIT", 200, 1)
-  structure = ([([plain, html], b"ALTERNATIVE"), plain], b"MIXED")
-
+  nested = ([plain, ([([plain, html], b"ALTERNATIVE")], b"RELATED")], b"ALTERNATIVE")
+  attachment = (*html, None, (b"ATTACHMENT", None))
+  structures = {
+    1: ([([plain, html], b"ALTERNATIVE"), plain], b"MIXED"),
+    3: ([nested, plain], b"MIXED"),
+    4: ([([plain, attachment], b"MIXED"), plain], b"MIXED"),
+  }
   header_reads = []
 
   class Client:
@@ -194,25 +198,35 @@ def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(mo
         header_reads.append(tuple(uids))
         return {
           uid: {
-            b"BODY[HEADER]": (
-              b"List-ID: Weekly <weekly.example.org>\r\nSubject: Same title\r\n\r\n"
-            ),
-            b"BODYSTRUCTURE": structure,
+            b"BODY[HEADER]": b"List-ID: Weekly <weekly.example.org>\r\n\r\n",
+            b"BODYSTRUCTURE": structures.get(uid),
           }
-          for uid in (3, 1, 4)
+          for uid in (4, 3, 1, 5)
         }
       part = items[0].removeprefix("BODY.PEEK[").removesuffix("]")
+      assert not (part == "1.2" and 4 in uids), "Do not download the attachment"
       return {
-        uids[0]: {f"BODY[{part}]".encode(): HTML.encode() if part == "1.2" else b"Article"}
+        uid: {
+          f"BODY[{part}]".encode(): HTML.encode()
+          if part == "1.2"
+          else f"Article {uid}".encode()
+        }
+        for uid in uids
       }
 
   adapter = IMAPAdapter(
     IMAPParameters(host="test.invalid", username="test", password="test")
   )
   monkeypatch.setattr(adapter, "_connected", lambda: Client())
-  facts = adapter._fetch_messages(1, [3, 2, 1, 1])
-  assert header_reads == [(1, 2, 3)]
-  assert [fact.uid for fact in facts] == [1, 3]
+  facts = adapter._fetch_messages(1, [3, 2, 1, 1, 4])
+  assert header_reads == [(1, 2, 3, 4)]
+  assert [fact.uid for fact in facts] == [1, 3, 4]
+  assert [item.bodies[0].content for item in facts] == [
+    "Article 1",
+    "Article 3",
+    "Article 4",
+  ]
+  assert [p.part_id for p in facts[2].mime_parts] == ["1.2"]
   fact = facts[0]
   assert fact.mailing_list is not None
   assert fact.mailing_list.list_id == "weekly.example.org"
@@ -222,26 +236,26 @@ def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(mo
     ("1.2", ("1",)),
     ("2", ()),
   ]
-  bodies = tuple(
-    SolvedBody(
-      block=BlockModel(
-        id=index + 1,
-        resolver=NEWSLETTER_HTML_RESOLVER
-        if body.media_type == "text/html"
-        else NEWSLETTER_TEXT_RESOLVER,
-        content=body.content,
-      ),
-      solved_content=body.content,
-      relation=ComponentRelation(
-        role="body",
-        part_id=body.part_id,
-        alternative_groups=body.alternative_groups,
-      ),
-    )
-    for index, body in enumerate(fact.bodies)
-  )
-  assert [body.relation.part_id for body in reading_bodies(bodies)] == ["1.2", "2"]
-  assert len(_walk_body_structure(structure)) == 3
+  assert not fact.mime_parts
+  for item, text_id, html_id, expected in (
+    (fact, NEWSLETTER_TEXT_RESOLVER, NEWSLETTER_HTML_RESOLVER, ["1.2", "2"]),
+    (facts[1], "core.text.v1", "core.html.v1", ["1.2.1.2", "2"]),
+  ):
+    bodies = [
+      SolvedBody(
+        block=BlockModel(
+          id=i,
+          resolver=html_id if part.media_type == "text/html" else text_id,
+          content=part.content,
+        ),
+        solved_content=part.content,
+        relation=ComponentRelation(
+          role="body", part_id=part.part_id, alternative_groups=part.alternative_groups
+        ),
+      )
+      for i, part in enumerate(item.bodies, 1)
+    ]
+    assert [body.relation.part_id for body in reading_bodies(bodies)] == expected
 
 
 async def test_body_resolver_indexes_clean_text_and_keeps_original():
@@ -275,29 +289,6 @@ def test_image_share_controls_do_not_remove_image_articles():
   assert 'href="https://example.org/remove"' not in cleaned
   assert 'href="https://example.org/image"' in cleaned
   assert "Article about sharing" in cleaned
-
-
-def test_nested_alternatives_select_each_level_without_losing_mixed_parts():
-  plain = (b"TEXT", b"PLAIN", None, None, None, b"8BIT", 10, 1)
-  html = (b"TEXT", b"HTML", None, None, None, b"8BIT", 10, 1)
-  nested = ([plain, ([([plain, html], b"ALTERNATIVE")], b"RELATED")], b"ALTERNATIVE")
-  descriptors = _walk_body_structure(([nested, plain], b"MIXED"))
-  bodies = tuple(
-    SolvedBody(
-      block=BlockModel(
-        id=index + 1,
-        resolver="core.html.v1" if part.media_type == "text/html" else "core.text.v1",
-        content="article",
-      ),
-      solved_content="article",
-      relation=ComponentRelation(
-        role="body", part_id=part.part_id, alternative_groups=part.alternative_groups
-      ),
-    )
-    for index, part in enumerate(descriptors)
-    if not isinstance(part, MimePartFact)
-  )
-  assert [body.relation.part_id for body in reading_bodies(bodies)] == ["1.2.1.2", "2"]
 
 
 def test_management_requires_explicit_reading_mode_and_name_or_reset():

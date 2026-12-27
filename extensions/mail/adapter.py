@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import defaultdict
 import binascii
 import datetime
 import email
 import email.header
+from email.headerregistry import DateHeader
 import email.policy
 import email.utils
 from functools import wraps
@@ -85,15 +87,13 @@ def _normalized_internal_date(value: datetime.date) -> datetime.datetime:
 def _parameters(value: object) -> dict[str, str]:
   if not isinstance(value, (tuple, list)):
     return {}
-  result: dict[str, str] = {}
-  iterator = iter(value)
-  for key in iterator:
-    item = next(iterator, None)
-    key_text = _normalized_token(key)
-    item_text = _normalized_token(item)
-    if key_text and item_text is not None:
-      result[key_text.lower()] = item_text
-  return result
+  # IMAP encodes parameters as alternating keys and values.
+  tokens = map(_normalized_token, value)
+  return {
+    key.lower(): item
+    for key, item in zip(tokens, tokens, strict=False)
+    if key and item is not None
+  }
 
 
 def decode_part(content: bytes, charset: str | None) -> str:
@@ -114,9 +114,7 @@ def _decode_header(value: str | None) -> str | None:
 
 
 def _message_ids(value: str | None) -> tuple[str, ...]:
-  if not value:
-    return ()
-  return tuple(match.group(1).strip() for match in _MESSAGE_ID.finditer(value))
+  return tuple(_MESSAGE_ID.findall(value or ""))
 
 
 def _mailing_list(message: email.message.Message) -> CanonicalMailingList | None:
@@ -142,9 +140,11 @@ def _mailing_list(message: email.message.Message) -> CanonicalMailingList | None
 def _beehiiv_publication(message: email.message.Message) -> CanonicalMailingList | None:
   markers = message.get_all("X-Beehiiv-Type", [])
   identities = message.get_all("X-Newsletter-ID", [])
-  if len(markers) != 1 or str(markers[0]).strip().lower() != "newsletter":
-    return None
-  if len(identities) != 1:
+  if (
+    len(markers) != 1
+    or len(identities) != 1
+    or str(markers[0]).strip().lower() != "newsletter"
+  ):
     return None
   identity = str(identities[0]).strip()
   if re.search(r"\s", identity):
@@ -172,37 +172,24 @@ def _beehiiv_publication(message: email.message.Message) -> CanonicalMailingList
   return CanonicalMailingList(list_id=f"beehiiv:{canonical}", name=host)
 
 
-def _canonical_address(address: str) -> str:
-  local, separator, domain = address.strip().partition("@")
-  if not separator or not local or not domain:
-    raise ValueError(f"Invalid email address: {address!r}")
-  if domain.startswith("[") and domain.endswith("]"):
-    canonical_domain = domain.lower()
-  else:
-    canonical_domain = domain.encode("idna").decode("ascii").lower()
-  return f"{local}@{canonical_domain}"
-
-
-def _participants(message: email.message.Message) -> tuple[ParticipantFact, ...]:
-  result: list[ParticipantFact] = []
+def _participants(message: email.message.Message) -> typing.Iterator[ParticipantFact]:
   for role in PARTICIPANT_ROLES:
     values = message.get_all(role.replace("_", "-"), [])
     for order, (name, address) in enumerate(email.utils.getaddresses(values)):
-      if not address:
+      local, _, domain = address.strip().partition("@")
+      if not local or not domain:
         continue
-      try:
-        canonical = _canonical_address(address)
-      except ValueError:
-        continue
-      result.append(
-        ParticipantFact(
-          role=role,
-          order=order,
-          address=canonical,
-          display_name=_decode_header(name),
-        )
+      if not (domain.startswith("[") and domain.endswith("]")):
+        try:
+          domain = domain.encode("idna").decode("ascii")
+        except UnicodeError:
+          continue
+      yield ParticipantFact(
+        role=role,
+        order=order,
+        address=f"{local}@{domain.lower()}",
+        display_name=_decode_header(name),
       )
-  return tuple(result)
 
 
 def decode_transfer(payload: bytes, encoding: str | None) -> bytes:
@@ -239,21 +226,26 @@ def _parse_uid_set(value: object) -> tuple[int, ...]:
   return tuple(sorted(result))
 
 
+# Bound the wire data IMAPClient buffers before it can return individual literals.
+_BODY_BATCH_BYTES = 256 * 1024
+
+
 class _BodyPart(typing.NamedTuple):
   part_id: str
   media_type: typing.Literal["text/plain", "text/html"]
   charset: str | None
   transfer_encoding: str | None
   alternative_groups: tuple[str, ...]
+  encoded_size: int | None
 
 
 def _walk_body_structure(
   body: object,
   prefix: str = "",
   alternative_groups: tuple[str, ...] = (),
-) -> tuple[_BodyPart | MimePartFact, ...]:
+) -> typing.Iterator[_BodyPart | MimePartFact]:
   if not isinstance(body, (tuple, list)) or not body:
-    return ()
+    return
 
   def field(index: int) -> object:
     return body[index] if index < len(body) else None
@@ -261,13 +253,11 @@ def _walk_body_structure(
   if isinstance(body[0], list):
     if (_text(field(1)) or "").lower() == "alternative":
       alternative_groups = (*alternative_groups, prefix or "root")
-    return tuple(
-      part
-      for index, child in enumerate(body[0], start=1)
-      for part in _walk_body_structure(
+    for index, child in enumerate(body[0], start=1):
+      yield from _walk_body_structure(
         child, f"{prefix}.{index}" if prefix else str(index), alternative_groups
       )
-    )
+    return
 
   part_id = prefix or "1"
   media_type = (
@@ -280,24 +270,28 @@ def _walk_body_structure(
   raw_disposition = field(extension_start + 1)
   disposition: str | None = None
   disposition_params: dict[str, str] = {}
-  if isinstance(raw_disposition, (tuple, list)) and raw_disposition:
-    disposition = (_text(raw_disposition[0]) or "").lower() or None
-    disposition_params = _parameters(
-      raw_disposition[1] if len(raw_disposition) > 1 else None
-    )
+  match raw_disposition:
+    case [kind, *info]:
+      disposition = (_text(kind) or "").lower() or None
+      if info:
+        disposition_params = _parameters(info[0])
   filename = _decode_header(disposition_params.get("filename") or params.get("name"))
   charset = params.get("charset")
+  size = field(6)
+  encoded_size = size if isinstance(size, int) else None
   if (
     media_type in ("text/plain", "text/html")
     and disposition != "attachment"
     and filename is None
   ):
-    return (_BodyPart(part_id, media_type, charset, encoding, alternative_groups),)
+    yield _BodyPart(
+      part_id, media_type, charset, encoding, alternative_groups, encoded_size
+    )
+    return
 
   content_id = _normalized_token(field(3)) or None
   if content_id and content_id.startswith("<") and content_id.endswith(">"):
     content_id = content_id[1:-1].strip()
-  size = field(6)
   location = field(extension_start + 3)
   metadata = CanonicalMimePart(
     media_type=media_type,
@@ -306,17 +300,15 @@ def _walk_body_structure(
     content_id=content_id,
     description=_decode_header(_text(field(4))),
     transfer_encoding=encoding,
-    encoded_size=size if isinstance(size, int) else None,
+    encoded_size=encoded_size,
     content_location=_normalized_token(location)
     if isinstance(location, (bytes, str))
     else None,
   )
-  return (
-    MimePartFact(
-      part_id=part_id,
-      role="attachment" if disposition == "attachment" else "inline",
-      metadata=metadata,
-    ),
+  yield MimePartFact(
+    part_id=part_id,
+    role="attachment" if disposition == "attachment" else "inline",
+    metadata=metadata,
   )
 
 
@@ -341,9 +333,44 @@ def _message_flags(row: dict[bytes, typing.Any]) -> tuple[tuple[str, ...], int |
   return flags, int(modseq) if modseq else None
 
 
+def _fetch_bodies(
+  client: IMAPClient, parts: dict[int, tuple[_BodyPart | MimePartFact, ...]]
+) -> dict[tuple[int, str], BodyFact]:
+  # A section can be a body on one message and an attachment on another.
+  requests: dict[str, dict[int, _BodyPart]] = defaultdict(dict)
+  for uid, sections in parts.items():
+    for part in sections:
+      if isinstance(part, _BodyPart):
+        requests[part.part_id][uid] = part
+  bodies = {}
+  for section, group in requests.items():
+    largest = max(p.encoded_size or _BODY_BATCH_BYTES for p in group.values())
+    for ids in batched(group, max(1, _BODY_BATCH_BYTES // largest)):
+      rows = client.fetch(ids, [f"BODY.PEEK[{section}]"])
+      for uid in ids:
+        payload = _response_value(rows.get(uid, {}), f"BODY[{section}]".encode())
+        if isinstance(payload, bytes):
+          part = group[uid]
+          bodies[uid, section] = BodyFact(
+            part_id=section,
+            media_type=part.media_type,
+            content=decode_part(
+              decode_transfer(payload, part.transfer_encoding), part.charset
+            ),
+            alternative_groups=part.alternative_groups,
+          )
+  return bodies
+
+
+type _Header = dict[bytes, typing.Any]
+
+
 def _message_headers(
-  client: IMAPClient, uids: typing.Iterable[int]
-) -> typing.Iterator[tuple[int, dict[bytes, typing.Any]]]:
+  client: IMAPClient,
+  uids: typing.Iterable[int],
+  start: datetime.datetime | None,
+  end: datetime.datetime | None,
+) -> typing.Iterator[tuple[int, _Header, datetime.datetime | None]]:
   capabilities = _capabilities(client)
   items = ["BODY.PEEK[HEADER]", "BODYSTRUCTURE", "FLAGS", "INTERNALDATE"]
   if capabilities & {"CONDSTORE", "QRESYNC"}:
@@ -354,8 +381,14 @@ def _message_headers(
   for page in batched(sorted(set(uids)), 32):
     rows = client.fetch(page, items)
     for uid in page:
-      if row := rows.get(uid):
-        yield uid, row
+      if not (row := rows.get(uid)):
+        continue
+      date = row.get(b"INTERNALDATE")
+      if date is not None:
+        date = _normalized_internal_date(date)
+        if (start is not None and date < start) or (end is not None and date >= end):
+          continue
+      yield uid, row, date
 
 
 def _visible_mailboxes(
@@ -374,7 +407,7 @@ def _visible_mailboxes(
     if normalized_name.casefold() in excluded_names:
       continue
     rendered_attributes = {
-      _text(item) or "" for item in attributes if _text(item) is not None
+      value for item in attributes if (value := _text(item)) is not None
     }
     if not excluded_uses.isdisjoint(item.casefold() for item in rendered_attributes):
       continue
@@ -654,66 +687,40 @@ class IMAPAdapter:
     result: list[MessageFact] = []
     start = _normalized_internal_date(since) if since is not None else None
     end = _normalized_internal_date(before) if before is not None else None
-    for uid, fetched in _message_headers(client, uids):
-      internal_date = fetched.get(b"INTERNALDATE")
-      if internal_date is not None:
-        internal_date = _normalized_internal_date(internal_date)
-        if (start is not None and internal_date < start) or (
-          end is not None and internal_date >= end
-        ):
-          continue
-      header_bytes = _response_value(fetched, b"BODY[HEADER]") or b""
-      message = email.message_from_bytes(header_bytes, policy=email.policy.default)
-      bodies: list[BodyFact] = []
-      mime_parts: list[MimePartFact] = []
-      for part in _walk_body_structure(fetched.get(b"BODYSTRUCTURE")):
-        if isinstance(part, MimePartFact):
-          mime_parts.append(part)
-          continue
-        response = client.fetch([uid], [f"BODY.PEEK[{part.part_id}]"]).get(uid, {})
-        payload = _response_value(response, f"BODY[{part.part_id}]".encode())
-        if isinstance(payload, bytes):
-          bodies.append(
-            BodyFact(
-              part_id=part.part_id,
-              media_type=part.media_type,
-              content=decode_part(
-                decode_transfer(payload, part.transfer_encoding), part.charset
-              ),
-              alternative_groups=part.alternative_groups,
-            )
+    for page in batched(_message_headers(client, uids, start, end), 32):
+      parts = {
+        uid: tuple(_walk_body_structure(row.get(b"BODYSTRUCTURE"))) for uid, row, _ in page
+      }
+      bodies = _fetch_bodies(client, parts)
+      for uid, fetched, internal_date in page:
+        header = _response_value(fetched, b"BODY[HEADER]") or b""
+        message = email.message_from_bytes(header, policy=email.policy.default)
+        date = message.get("Date")
+        flags, modseq = _message_flags(fetched)
+        message_ids = _message_ids(str(message.get("Message-ID") or ""))
+        result.append(
+          MessageFact(
+            uid=uid,
+            uid_validity=uid_validity,
+            internal_date=internal_date,
+            root=CanonicalEmail(
+              message_id=message_ids[0] if message_ids else None,
+              email_id=_normalized_token(fetched.get(b"EMAILID")),
+              subject=_decode_header(str(message.get("Subject") or "")),
+              authored_at=date.datetime if isinstance(date, DateHeader) else None,
+            ),
+            participants=tuple(_participants(message)),
+            mailing_list=_mailing_list(message),
+            bodies=tuple(
+              body for p in parts[uid] if (body := bodies.get((uid, p.part_id))) is not None
+            ),
+            mime_parts=tuple(p for p in parts[uid] if isinstance(p, MimePartFact)),
+            in_reply_to=_message_ids(str(message.get("In-Reply-To") or "")),
+            references=_message_ids(str(message.get("References") or "")),
+            flags=flags,
+            modseq=modseq,
           )
-      flags, modseq = _message_flags(fetched)
-      message_ids = _message_ids(str(message.get("Message-ID") or ""))
-      email_id = _normalized_token(fetched.get(b"EMAILID"))
-      authored_at = None
-      raw_date = str(message.get("Date") or "")
-      if raw_date:
-        try:
-          authored_at = email.utils.parsedate_to_datetime(raw_date)
-        except (TypeError, ValueError, OverflowError):
-          authored_at = None
-      result.append(
-        MessageFact(
-          uid=uid,
-          uid_validity=uid_validity,
-          internal_date=internal_date,
-          root=CanonicalEmail(
-            message_id=message_ids[0] if message_ids else None,
-            email_id=email_id,
-            subject=_decode_header(str(message.get("Subject") or "")),
-            authored_at=authored_at,
-          ),
-          participants=_participants(message),
-          mailing_list=_mailing_list(message),
-          bodies=tuple(bodies),
-          mime_parts=tuple(mime_parts),
-          in_reply_to=_message_ids(str(message.get("In-Reply-To") or "")),
-          references=_message_ids(str(message.get("References") or "")),
-          flags=flags,
-          modseq=modseq,
         )
-      )
     return tuple(result)
 
   @_serialized
