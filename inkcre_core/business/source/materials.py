@@ -3,19 +3,23 @@
 from urllib.parse import urlsplit
 
 from inkcre_core.context import execution_scope
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.info_base import BlockForm, row_id
 
 from .linked import ReferenceSource
 from .main import SourceManager
-from .webpage import fetch_webpage
+from .webpage import Webpage, fetch_webpage
 
 
 class UnsupportedReference(ValueError):
   pass
 
 
-async def collect_reference(url: str, *, source_id: int | None) -> tuple[int, str]:
+type Original = tuple[int, str]
+type Target = Original | Webpage
+
+
+async def resolve_reference(url: str, *, source_id: int | None) -> Target:
   """Never choose a credentialed account implicitly, even for a recognized URL."""
   if source_id is not None:
     target = await SourceManager.get_source_ins(source_id)
@@ -35,13 +39,34 @@ async def collect_reference(url: str, *, source_id: int | None) -> tuple[int, st
   host = urlsplit(url).hostname or ""
   if host in {"youtu.be", "youtube.com"} or host.endswith(".youtube.com"):
     raise UnsupportedReference("video")
-  page = await fetch_webpage(url)
-  content = f"{page.title}\n{page.url}\n\n{page.text}"
+  return await fetch_webpage(url)
+
+
+async def store_webpages(
+  pages: dict[str, Webpage], uow: GraphUnitOfWork
+) -> dict[str, Original]:
+  """Different addresses can redirect to the same content."""
+  if not pages:
+    return {}
+  await uow.blocks.acquire_transaction_lock(
+    {f"source.webpage:{page.url}" for page in pages.values()}
+  )
+  text = {url: f"{page.title}\n{page.url}\n\n{page.text}" for url, page in pages.items()}
+  ids: dict[str, int] = {}
+  for match in await uow.blocks.matching_content("core.text.v1", text.values()):
+    ids.setdefault(match.content, row_id(match))
+  new = dict.fromkeys(value for value in text.values() if value not in ids)
+  blocks = await uow.blocks.create_many(
+    BlockForm(resolver="core.text.v1", content=s) for s in new
+  )
+  ids.update({b.content: row_id(b) for b in blocks})
+  return {url: (ids[value], pages[url].url) for url, value in text.items()}
+
+
+async def collect_reference(url: str, *, source_id: int | None) -> tuple[int, str]:
+  """Collect a standalone original without a referring Block."""
+  result = await resolve_reference(url, source_id=source_id)
+  if not isinstance(result, Webpage):
+    return result
   async with graph_uow() as uow:
-    matches = await uow.blocks.matching_content("core.text.v1", content)
-    block = (
-      matches[0]
-      if matches
-      else await uow.blocks.create(BlockForm(resolver="core.text.v1", content=content))
-    )
-    return row_id(block), page.url
+    return (await store_webpages({url: result}, uow))[url]

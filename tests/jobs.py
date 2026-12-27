@@ -5,8 +5,10 @@ from inkcre_core.schemas.job import JobModel, JobStatus
 from tests.database import TestSession, required_id
 
 
-async def run_job(job: JobModel, expected: JobStatus = JobStatus.FINISHED) -> JobModel:
-  identity = required_id(job.id)
+async def run_job(
+  job: JobModel | int, expected: JobStatus = JobStatus.FINISHED
+) -> JobModel:
+  identity = job if isinstance(job, int) else required_id(job.id)
   assert await JobManager.run(identity)
   with TestSession() as db:
     stored = db.get_one(JobModel, identity)

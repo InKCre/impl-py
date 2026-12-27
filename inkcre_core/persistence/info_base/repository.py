@@ -328,8 +328,12 @@ def _publication_member_projection(  # noqa: PLR0913
   )
 
 
-def _matches_content(resolver: ResolverType, content: str) -> sa.ColumnElement[bool]:
-  return (BLOCK_RESOLVER == resolver) & (sqlmodel.col(BlockModel.content) == content)
+def _matches_content(
+  resolver: ResolverType, content: str | typing.Collection[str]
+) -> sa.ColumnElement[bool]:
+  column = sqlmodel.col(BlockModel.content)
+  match = column == content if isinstance(content, str) else column.in_(content)
+  return (BLOCK_RESOLVER == resolver) & match
 
 
 def _has_outgoing(content: str, *, target: BlockID | None = None) -> sa.ColumnElement[bool]:
@@ -632,9 +636,11 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     statement = sqlmodel.select(BlockModel).where(_matches_content(resolver, content))
     return await self._one_or_none(statement, lock=False)
 
-  async def matching_content(self, resolver: str, content: str) -> tuple[BlockModel, ...]:
+  async def matching_content(
+    self, resolver: str, content: str | typing.Collection[str]
+  ) -> tuple[BlockModel, ...]:
     statement = sqlmodel.select(BlockModel).where(_matches_content(resolver, content))
-    return await self._rows(statement)
+    return await self._rows(statement, ordered=True)
 
   async def matching_content_ids(
     self, resolver: ResolverType, content: str
@@ -698,16 +704,21 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     statement = self._by_resolvers(resolvers).where(sa.or_(*matches))
     return await self._rows(statement, ordered=True, lock=lock)
 
-  async def acquire_transaction_lock(self, namespace: str, *, shared: bool = False) -> None:
-    """Serialize an owning use case until its surrounding transaction ends."""
-    function = (
-      sqlmodel.func.pg_advisory_xact_lock_shared
-      if shared
-      else sqlmodel.func.pg_advisory_xact_lock
-    )
-    await self._session.execute(
-      sqlmodel.select(function(sqlmodel.func.hashtextextended(namespace, 0)))
-    )
+  async def acquire_transaction_lock(
+    self, namespace: str | typing.Collection[str], *, shared: bool = False
+  ) -> None:
+    """Lock transaction keys in a consistent order, even across reversed batches."""
+    lock = sa.func.pg_advisory_xact_lock_shared if shared else sa.func.pg_advisory_xact_lock
+    if isinstance(namespace, str):
+      await self._session.execute(sa.select(lock(sa.func.hashtextextended(namespace, 0))))
+    elif namespace:
+      items = (
+        sa.func.unnest(sa.literal(list(namespace), type_=ARRAY(sa.Text())))
+        .table_valued("name")
+        .render_derived()
+      )
+      key = sa.func.hashtextextended(items.c.name, 0)
+      await self._session.execute(sa.select(lock(key)).order_by(key))
 
   async def get_related(
     self, block_id: BlockID, *, content: str, outgoing: bool = True

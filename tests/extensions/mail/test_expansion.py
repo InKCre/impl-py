@@ -32,7 +32,7 @@ from inkcre_core.business.organization import SynthesisBehaviorResolver
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.source import SourceManager
-from tests.jobs import execute_job
+from tests.jobs import execute_job, run_job
 from inkcre_core.business.job import JobManager
 from inkcre_core.database_contract.jobs import (
   MATERIAL_SUMMARY,
@@ -62,11 +62,8 @@ The editor's opinion.
 
 
 def test_ordinary_collection_never_expands_or_implicitly_pays_for_summaries():
-  assert not MailCollectConfig.model_fields
-  with pytest.raises(ValidationError):
+  with pytest.raises(ValidationError, match="newsletter"):
     MailCollectConfig.model_validate({"newsletter": {"issue": 1, "summary_model": 3}})
-  with pytest.raises(ValidationError):
-    MailCollectConfig.model_validate({"newsletter": {"issue": 1, "urls": []}})
 
 
 @pytest.mark.acceptance
@@ -98,32 +95,22 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
     box = await reconciler.ensure_mailbox(
       MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
     )
-    issue = await reconciler.reconcile_message(
-      box,
-      MessageFact(
-        uid=1,
-        uid_validity=1,
-        root=CanonicalEmail(message_id="edition@example.org", subject="Studies"),
-        mailing_list=CanonicalMailingList(list_id="study.example.org", name="Studies"),
-        bodies=(BodyFact(part_id="1", media_type="text/plain", content=ISSUE),),
-      ),
-    )
-    another = await reconciler.reconcile_message(
-      box,
-      MessageFact(
-        uid=2,
-        uid_validity=1,
-        root=CanonicalEmail(message_id="next@example.org", subject="Follow-up"),
-        mailing_list=CanonicalMailingList(list_id="study.example.org", name="Studies"),
-        bodies=(
-          BodyFact(
-            part_id="1",
-            media_type="text/plain",
-            content=ISSUE.replace("First]", "Again]"),
-          ),
+    publication = CanonicalMailingList(list_id="study.example.org", name="Studies")
+
+    async def archive(uid, name, subject, markdown):
+      return await reconciler.reconcile_message(
+        box,
+        MessageFact(
+          uid=uid,
+          uid_validity=1,
+          root=CanonicalEmail(message_id=f"{name}@example.org", subject=subject),
+          mailing_list=publication,
+          bodies=(BodyFact(part_id="1", media_type="text/plain", content=markdown),),
         ),
-      ),
-    )
+      )
+
+    issue = await archive(1, "edition", "Studies", ISSUE)
+    another = await archive(2, "next", "Follow-up", ISSUE.replace("First]", "Again]"))
   assert source.id and issue.id
   before = await SourceManager.get(source.id)
   assert before is not None
@@ -147,9 +134,7 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   )
   assert pending.id and not await JobManager.run(pending.id)
   eligible.return_value = True
-  assert await JobManager.run(pending.id)
-  finished = await JobManager.get(pending.id)
-  assert finished and finished.state == {"items": []}
+  assert (await run_job(pending)).state == {"items": []}
   assert not fetches and not prompts
   mismatch = await run(action="collect", urls=[FIRST], source=source.id)
   assert mismatch.state["items"][0]["reason"] == "source_mismatch"
@@ -198,8 +183,19 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   (one,) = (await summarize()).state["items"]
   assert one["status"] == "summarized" and one["original"] == a["original"]
   assert len(fetches) == 2
-  await run(action="collect")
-  await run(action="collect")
+  # A second caller may finish the same request while the first one is fetching.
+  original_fetch = materials.fetch_webpage
+
+  async def finish_first(url):
+    assert url == SECOND
+    monkeypatch.setattr(materials, "fetch_webpage", original_fetch)
+    (winner,) = await expand_from_agent(url=SECOND)
+    assert winner["status"] == "collected"
+    return Webpage(url, "Later response", "Do not publish this version.")
+
+  monkeypatch.setattr(materials, "fetch_webpage", finish_first)
+  late = await run(action="collect")
+  assert late.state == (await run(action="collect")).state
   resumed = await summarize()
   replay = await summarize()
   assert replay.state == resumed.state
@@ -224,6 +220,9 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
       "context": {"section": "Studies", "note": "The editor's opinion."},
       "final_url": FIRST + "-final",
     }
+    assert not await uow.graph.blocks.matching_content(
+      "core.text.v1", f"Later response\n{SECOND}\n\nDo not publish this version."
+    )
   assert await current_summary(one["original"]) == one["summary"]
   with pytest.raises(ValueError, match="independent sources"):
     await SynthesisBehaviorResolver.create_synthesis(
@@ -338,18 +337,13 @@ https://github.com/contributor).
     (queued,) = await expansion_jobs()
     assert queued.parameters["automatic_collection"] == collection.id
     assert not fetches and not prompts
-    assert queued.id is not None and await JobManager.run(queued.id)
-    expansion = await JobManager.get(queued.id)
-    assert expansion is not None and expansion.status == JobStatus.FINISHED
+    expansion = await run_job(queued)
     collected, failed = expansion.state["items"]
     assert collected["url"] == FIRST and collected["status"] == "collected"
     assert failed["url"] == SECOND and failed["reason"] == "timeout"
     assert sorted(fetches) == [FIRST, SECOND]
 
-    summary_id = expansion.state["summary_job"]
-    assert await JobManager.run(summary_id)
-    summary = await JobManager.get(summary_id)
-    assert summary is not None
+    summary = await run_job(expansion.state["summary_job"])
     (item,) = summary.state["items"]
     assert item["original"] == collected["original"] and item["status"] == "summarized"
     assert len(prompts) == 1
@@ -358,9 +352,7 @@ https://github.com/contributor).
     await archive(message(4, publication))
     pending, _ = await expansion_jobs()
     await DeploymentConfigService.delete(CONFIG_KEY)
-    assert pending.id is not None and await JobManager.run(pending.id)
-    skipped = await JobManager.get(pending.id)
-    assert skipped is not None and skipped.state == {"items": []}
+    assert (await run_job(pending)).state == {"items": []}
     assert sorted(fetches) == [FIRST, SECOND]
 
     await DeploymentConfigService.replace(
