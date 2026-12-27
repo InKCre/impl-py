@@ -208,15 +208,19 @@ async def test_sparse_counter_history_and_managed_edges(full_archive):
     assert _record(post["id"]).id == result.block_ids["posts"][post["id"]]
 
   root_id = result.block_ids["posts"][post["id"]]
-  user_link = seed_relation(
-    root_id, result.block_ids["users"][post["authorId"]], "my citation"
-  )
+  user_links = [
+    seed_relation(root_id, result.block_ids["users"][post["authorId"]], label)
+    for label in (
+      "my citation",
+      json.dumps({"schema": REFERENCE_SCHEMA, "type": ["author"]}),
+    )
+  ]
   old_media_id = post["mediaIds"][0]
   replacement = str(int(old_media_id) + 1000)
   update = ArchiveBatch.model_validate({"posts": [{**baseline, "mediaIds": [replacement]}]})
   await submit_archive(update)
   with TestSession() as db:
-    assert db.get(RelationModel, user_link.id) is not None
+    assert all(db.get(RelationModel, link.id) is not None for link in user_links)
     media_refs = []
     for relation in db.exec(
       sqlmodel.select(RelationModel).where(RelationModel.from_block_id == root_id)

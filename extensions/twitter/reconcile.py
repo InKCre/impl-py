@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 import json
 import typing
@@ -52,21 +52,64 @@ def _block_id(block: BlockModel) -> int:
   return block.id
 
 
-def _references(post: Record) -> tuple[tuple[str, Identity, int | None], ...]:
-  refs: list[tuple[str, Identity, int | None]] = []
-  article = post.get("article", {})
-  media_ids = list(post.get("mediaIds", ()))
-  if "coverMediaId" in article:
-    media_ids.append(article["coverMediaId"])
-  media_ids.extend(article.get("mediaIds", ()))
-  for position, media_id in enumerate(dict.fromkeys(media_ids)):
-    refs.append(("media", ("media", media_id), position))
+type PostLink = typing.Literal["reply", "quote", "repost"]
+type Reference = (
+  tuple[PostLink, tuple[typing.Literal["posts"], str], None]
+  | tuple[typing.Literal["media"], tuple[typing.Literal["media"], str], int]
+)
+
+
+def _media_ids(post: Record) -> list[str]:
+  ids = post.get("mediaIds", [])
+  if "article" not in post:
+    return ids
+  article = post["article"]
+  cover = [article["coverMediaId"]] if "coverMediaId" in article else []
+  return [*ids, *cover, *article.get("mediaIds", ())]
+
+
+def _post_links(post: Record) -> Iterable[tuple[PostLink, str]]:
   for field, kind in (("replyTo", "reply"), ("quote", "quote")):
     if field in post:
-      refs.append((kind, ("posts", post[field]["postId"]), None))
+      yield kind, post[field]["postId"]
   if "repostOf" in post:
-    refs.append(("repost", ("posts", post["repostOf"]), None))
-  return tuple(refs)
+    yield "repost", post["repostOf"]
+
+
+def _references(post: Record) -> Iterable[Reference]:
+  for position, media_id in enumerate(dict.fromkeys(_media_ids(post))):
+    yield "media", ("media", media_id), position
+  for kind, identity in _post_links(post):
+    yield kind, ("posts", identity), None
+
+
+def _record(item: TwitterRecord) -> Record:
+  return item.model_dump(mode="json", exclude_unset=True)
+
+
+def _selection(
+  batch: TwitterBatch, primary: tuple[str, ...]
+) -> tuple[list[Record], list[TwitterMedia]]:
+  """Walk only the selected Posts and their captured context, including cycles."""
+  index = {post.id: post for post in batch.posts}
+  pending = set(primary)
+  if not pending <= index.keys():
+    raise ValueError("Bookmark primary IDs must have captured Post records")
+  selected: dict[str, Record] = {}
+  while pending:
+    identity = pending.pop()
+    record = selected[identity] = _record(index[identity])
+    for _, target in _post_links(record):
+      if target in index and target not in selected:
+        pending.add(target)
+  # Traverse the last capture of an ID, but merge all its observations in input order.
+  chosen = [
+    selected[p.id] if p is index[p.id] else _record(p)
+    for p in batch.posts
+    if p.id in selected
+  ]
+  media = {identity for post in chosen for identity in _media_ids(post)}
+  return chosen, [item for item in batch.media if item.id in media]
 
 
 def _reference_content(kind: str, position: int | None) -> str:
@@ -89,7 +132,7 @@ def _is_reference(content: str, *, author_only: bool = False) -> bool:
   if kind == "media":
     position = value.pop("position", None)
     return not value and type(position) is int and position >= 0
-  return not value and kind in {"author", "reply", "quote", "repost"}
+  return not value and kind in ("author", "reply", "quote", "repost")
 
 
 async def _load_roots(
@@ -120,6 +163,7 @@ async def persist_twitter(
   *,
   text_policy: TextPolicy = "replace",
   user_identities: Collection[TwitterIdentity] = (),
+  primary_post_ids: tuple[str, ...] | None = None,
 ) -> TwitterWriteResult:
   """Merge a complete batch without committing the caller's graph transaction.
 
@@ -128,24 +172,34 @@ async def persist_twitter(
   Only a standalone profile write may modify users. A post carries its author's
   UID and links an existing User if available. Bookmark actors require roots.
   """
-  await uow.blocks.acquire_transaction_lock(TWITTER_WRITE_LOCK)
-  incoming: dict[Identity, Record] = {}
+  posts, media = (
+    _selection(batch, primary_post_ids)
+    if primary_post_ids is not None
+    else (map(_record, batch.posts), batch.media)
+  )
   profiles = () if batch.posts or batch.media else batch.users
-  for kind, group in (("users", profiles), ("posts", batch.posts), ("media", batch.media)):
+  incoming: dict[Identity, Record] = {}
+  for kind, group in (
+    ("users", map(_record, profiles)),
+    ("posts", posts),
+    ("media", map(_record, media)),
+  ):
     for record in group:
-      key = (kind, record.id)
-      incoming[key] = merge_archive_record(
-        incoming.get(key, {}), record.model_dump(mode="json", exclude_unset=True)
-      )
+      key = (kind, record["id"])
+      incoming[key] = merge_archive_record(incoming.get(key, {}), record)
+  await uow.blocks.acquire_transaction_lock(TWITTER_WRITE_LOCK)
   identities = set(incoming) | {("users", user.id) for user in user_identities}
-  authors: set[Identity] = set()
-  for (kind, _), record in incoming.items():
-    if kind == "posts":
-      authors.add(("users", record["authorId"]))
-      identities.update(target for _, target, _ in _references(record))
-  roots = await _load_roots(identities | authors, uow, include_legacy=True)
+  authors = {
+    key: ("users", record["authorId"])
+    for key, record in incoming.items()
+    if key[0] == "posts"
+  }
+  identities.update(
+    target for key in authors for _, target, _ in _references(incoming[key])
+  )
+  roots = await _load_roots(identities | set(authors.values()), uow, include_legacy=True)
   changed: set[Identity] = set()
-  records: dict[Identity, Record] = {}
+  references: dict[Identity, tuple[Reference, ...]] = {}
   new: list[tuple[Identity, BlockForm]] = []
   updated: list[BlockModel] = []
   for key in sorted(identities):
@@ -161,7 +215,8 @@ async def persist_twitter(
     merged = merge_archive_record(existing, value)
     if key in incoming:
       MODELS[key[0]].model_validate(merged)
-    records[key] = merged
+    if key[0] == "posts":
+      references[key] = tuple(_references(merged))
     if root is not None and key not in incoming:
       continue
     resolver = RESOLVERS[key[0]]
@@ -183,10 +238,7 @@ async def persist_twitter(
   await uow.blocks.save_many(updated)
 
   retained = {
-    target
-    for (kind, _), record in records.items()
-    if kind == "posts"
-    for _, target, _ in _references(record)
+    target for links in references.values() for _, target, _ in links
   } - roots.keys()
   if retained:
     roots.update(await _load_roots(retained, uow, include_legacy=True))
@@ -199,18 +251,15 @@ async def persist_twitter(
   desired: set[tuple[int, int, str]] = set()
   post_ids: set[int] = set()
   author_edge = _reference_content("author", None)
-  for key in incoming:
-    if key[0] == "posts":
-      root_id = _block_id(roots[key])
-      record = records[key]
-      post_ids.add(root_id)
-      author = roots.get(("users", record["authorId"]))
-      if author is not None:
-        desired.add((root_id, _block_id(author), author_edge))
-      desired.update(
-        (root_id, _block_id(roots[target]), _reference_content(kind, position))
-        for kind, target, position in _references(record)
-      )
+  for key, author in authors.items():
+    root_id = _block_id(roots[key])
+    post_ids.add(root_id)
+    if author in roots:
+      desired.add((root_id, _block_id(roots[author]), author_edge))
+    desired.update(
+      (root_id, _block_id(roots[target]), _reference_content(kind, position))
+      for kind, target, position in references[key]
+    )
   # Explicitly saving a profile after its posts makes those posts navigable.
   # Only reconcile the author edge of posts outside this write.
   profile_ids = {uid for kind, uid in incoming if kind == "users"}
@@ -238,25 +287,14 @@ async def persist_twitter(
     RelationCreateForm(from_block_id=source, to_block_id=target, content=content)
     for source, target, content in sorted(desired)
   )
-  if batch.media and uow.job_admission is not None:
+  block_ids: dict[str, dict[str, int]] = {kind: {} for kind in KINDS}
+  for (kind, identity), root in roots.items():
+    block_ids[kind][identity] = _block_id(root)
+  if media and uow.job_admission is not None:
     from .media_collection import enqueue_media_collection
 
-    await enqueue_media_collection(
-      batch.media,
-      {media.id: _block_id(roots["media", media.id]) for media in batch.media},
-      uow.job_admission,
-    )
-  return TwitterWriteResult(
-    changed=frozenset(changed),
-    block_ids={
-      kind: {
-        native_id: _block_id(root)
-        for (candidate_kind, native_id), root in roots.items()
-        if candidate_kind == kind
-      }
-      for kind in KINDS
-    },
-  )
+    await enqueue_media_collection(media, block_ids["media"], uow.job_admission)
+  return TwitterWriteResult(changed=frozenset(changed), block_ids=block_ids)
 
 
 async def write_twitter(batch: TwitterBatch) -> TwitterWriteResult:
