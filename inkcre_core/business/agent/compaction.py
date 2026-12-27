@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import json
-import math
 from typing import TypeGuard
 
 import pydantic
@@ -60,44 +60,43 @@ class CompactionPlan:
   details: dict[str, JSONValue]
 
 
+_MEDIA_TOKENS = {"image": 1000, "audio": 1500, "video": 3000}
+
+
+def _weight(text: str) -> int:
+  """Twelfths of a token. Estimation and transcript cuts use the same weights."""
+  ascii_count = len(text) if text.isascii() else len(text.encode("ascii", "ignore"))
+  return 3 * ascii_count + 8 * (len(text) - ascii_count)
+
+
 def estimate_text_tokens(text: str) -> int:
-  if not text:
-    return 0
-  ascii_chars = sum(1 for ch in text if ord(ch) < 128)
-  non_ascii = len(text) - ascii_chars
-  return max(1, math.ceil(ascii_chars / 4 + non_ascii / 1.5))
+  return (_weight(text) + 11) // 12
+
+
+def _body(content: JSONValue) -> str:
+  return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
 
 
 def estimate_message_tokens(message: Message) -> int:
   if isinstance(message, SystemMessage):
     return 4 + estimate_text_tokens(message.content)
   if isinstance(message, UserMessage):
-    tokens = 4
-    for part in message.content:
-      if part.type == "text":
-        tokens += estimate_text_tokens(part.text)
-      elif part.type == "image":
-        tokens += 1_000
-      elif part.type == "audio":
-        tokens += 1_500
-      else:
-        tokens += 3_000
-    return tokens
-  if isinstance(message, AssistantMessage):
-    tokens = 4 + estimate_text_tokens(message.content or "")
-    for call in message.tool_calls:
-      tokens += 8 + estimate_text_tokens(call.tool)
-      tokens += estimate_text_tokens(json.dumps(call.arguments, ensure_ascii=False))
-    return tokens
-  tokens = 4
-  for result in message.results:
-    rendered = (
-      result.content
-      if isinstance(result.content, str)
-      else json.dumps(result.content, ensure_ascii=False)
+    return 4 + sum(
+      estimate_text_tokens(part.text) if part.type == "text" else _MEDIA_TOKENS[part.type]
+      for part in message.content
     )
-    tokens += 6 + estimate_text_tokens(rendered)
-  return tokens
+  if isinstance(message, AssistantMessage):
+    return (
+      4
+      + estimate_text_tokens(message.content or "")
+      + sum(
+        8 + estimate_text_tokens(call.tool) + estimate_text_tokens(_body(call.arguments))
+        for call in message.tool_calls
+      )
+    )
+  return 4 + sum(
+    6 + estimate_text_tokens(_body(result.content)) for result in message.results
+  )
 
 
 def estimate_messages_tokens(messages: Sequence[Message]) -> int:
@@ -123,16 +122,14 @@ def extract_compaction_details(
     previous_count = 0
 
   for entry in entries:
-    if not isinstance(entry, MessageEntry):
-      continue
-    msg = entry.message
-    if isinstance(msg, AssistantMessage):
-      for call in msg.tool_calls:
-        tools_used[call.tool] = None
-    elif isinstance(msg, ToolResultMessage):
-      for result in msg.results:
-        if (output_id := truncated_output_id(result)) is not None:
-          output_ids[output_id] = None
+    match entry:
+      case MessageEntry(message=AssistantMessage(tool_calls=calls)):
+        for call in calls:
+          tools_used[call.tool] = None
+      case MessageEntry(message=ToolResultMessage(results=results)):
+        for result in results:
+          if (output_id := truncated_output_id(result)) is not None:
+            output_ids[output_id] = None
 
   return {
     "tools_used": [*tools_used],
@@ -159,52 +156,38 @@ def select_compaction_cut(
     get_branch(entries, leaf_id), can_start=_can_summarize
   )
   active_entries = tuple(e for e in retained if _can_summarize(e))
-  if len(active_entries) < min_messages_to_compact:
-    return None
 
   kept_tokens = 0
-  for idx in range(len(active_entries) - 1, -1, -1):
-    entry = active_entries[idx]
+  for cut_index in reversed(range(len(active_entries))):
+    entry = active_entries[cut_index]
     if isinstance(entry, MessageEntry):
       kept_tokens += estimate_message_tokens(entry.message)
+      # Tool results must stay with the assistant message that requested them.
+      if isinstance(entry.message, ToolResultMessage):
+        continue
     else:
       kept_tokens += 4 + estimate_text_tokens(entry.summary)
     if kept_tokens >= keep_recent_tokens:
-      cut_index = idx
       break
   else:
     cut_index = 0
-
-  # Never start the kept tail with a ToolResultMessage (would orphan its AssistantMessage).
-  while (
-    cut_index > 0
-    and isinstance(first := active_entries[cut_index], MessageEntry)
-    and isinstance(first.message, ToolResultMessage)
-  ):
-    cut_index -= 1
-
   if cut_index < min_messages_to_compact:
     return None
 
   to_summarize = active_entries[:cut_index]
   first_kept = active_entries[cut_index].id if cut_index < len(active_entries) else None
-  computed_tokens = (
-    tokens_before
-    if tokens_before is not None
-    else estimate_messages_tokens(
+  if tokens_before is None:
+    tokens_before = estimate_messages_tokens(
       [entry.message for entry in active_entries if isinstance(entry, MessageEntry)]
     )
-  )
-  details = extract_compaction_details(
-    to_summarize,
-    previous_details=last_compaction.details if last_compaction else None,
-  )
   return CompactionPlan(
     previous_summary=last_compaction.summary if last_compaction else None,
     entries_to_summarize=to_summarize,
     first_kept_entry_id=first_kept,
-    tokens_before=computed_tokens,
-    details=details,
+    tokens_before=tokens_before,
+    details=extract_compaction_details(
+      to_summarize, last_compaction.details if last_compaction else None
+    ),
   )
 
 
@@ -228,46 +211,40 @@ def _render_entries_for_summary(
         chunks.append(msg.content)
       if msg.tool_calls:
         calls = ", ".join(
-          f"{call.tool}({json.dumps(call.arguments, ensure_ascii=False)})"
-          for call in msg.tool_calls
+          f"{call.tool}({_body(call.arguments)})" for call in msg.tool_calls
         )
         chunks.append(f"tool_calls=[{calls}]")
       yield f"[assistant]: {' | '.join(chunks)}"
     elif isinstance(msg, ToolResultMessage):
-      rendered = []
-      for res in msg.results:
-        body = (
-          res.content
-          if isinstance(res.content, str)
-          else json.dumps(res.content, ensure_ascii=False)
-        )
-        rendered.append(f"{res.tool_call_id} (error={res.is_error}): {body}")
+      rendered = (
+        f"{res.tool_call_id} (error={res.is_error}): {_body(res.content)}"
+        for res in msg.results
+      )
       yield f"[tool_result]: {' ; '.join(rendered)}"
 
 
 def _take_summary_chunk(
   blocks: deque[str], offset: int, token_budget: int
 ) -> tuple[str, int]:
-  # Use the same character weights as estimate_text_tokens, in twelfths of a token.
   remaining = token_budget * 12
   pieces: list[str] = []
   while blocks:
     block = blocks[0]
-    end = offset
-    while end < len(block):
-      cost = 3 if block[end].isascii() else 8
-      if cost > remaining:
+    # Prefer whole messages. Split only a message that cannot fit an empty chunk.
+    limit = min(len(block), offset + remaining // 3)
+    cost = _weight(block[offset:limit])
+    if limit < len(block) or cost > remaining:
+      if pieces:
         break
-      remaining -= cost
-      end += 1
-
-    if end < len(block):
-      if not pieces:
-        pieces.append(block[offset:end])
-        offset = end
-      break
-    pieces.append(block[offset:])
-    blocks.popleft()
+      end = bisect_right(
+        range(1, limit + 1),
+        remaining,
+        lo=offset,
+        key=lambda i: _weight(block[offset:i]),
+      )
+      return block[offset:end], end
+    pieces.append(blocks.popleft()[offset:])
+    remaining -= cost
     offset = 0
   return "".join(pieces), offset
 
