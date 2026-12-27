@@ -39,11 +39,6 @@ STATE_FORMAT = 1
 PROFILE_FORMAT = 1
 OWNER_REPOSITORY = "InKCre/impl-py"
 DEVELOPMENT_PEER_ID = "00000000-0000-4000-8000-000000000002"
-DEVELOPMENT_CAPABILITIES = {
-  "core.extension.management.v2": "/extension-management/v2",
-  "core.organization.rumination.v1": "/organization/ruminate",
-  "core.semantic_retrieval.v1": "/semantic-retrieval",
-}
 INSTANCE_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 
 
@@ -304,62 +299,34 @@ def _wait_for_runtime(state: Mapping[str, Any], timeout: int = 180) -> None:
 
 
 def _peer_authorization(credentials: Mapping[str, Any]) -> str:
-  import jwt
+  from inkcre_core.auth import create_peer_jwt
 
-  from inkcre_core.database_contract.constants import (
-    JWT_ALGORITHM,
-    JWT_AUDIENCE,
-    JWT_ISSUER,
-    JWT_ROLE,
-  )
-
-  now = int(time.time())
-  token = jwt.encode(
-    {
-      "role": JWT_ROLE,
-      "iss": JWT_ISSUER,
-      "aud": JWT_AUDIENCE,
-      "iat": now,
-      "exp": now + 60,
-    },
-    str(credentials["JWT_SECRET"]),
-    algorithm=JWT_ALGORITHM,
-  )
-  return f"Bearer {token}"
+  return f"Bearer {create_peer_jwt(str(credentials['JWT_SECRET']))}"
 
 
 def _peer_snapshot_ready(peer: Mapping[str, Any], core_url: str) -> bool:
-  lease_expires_at = peer.get("lease_expires_at")
-  capabilities = peer.get("capabilities")
-  if not isinstance(lease_expires_at, str) or not isinstance(capabilities, list):
+  from scripts.configure_peer_runtime import (
+    DEVELOPMENT_CAPABILITIES,
+    expected_capability_snapshot,
+    published_capabilities,
+  )
+
+  expires = peer.get("lease_expires_at")
+  if not isinstance(expires, str):
     return False
   try:
-    lease = datetime.datetime.fromisoformat(lease_expires_at.replace("Z", "+00:00"))
+    lease = datetime.datetime.fromisoformat(expires.replace("Z", "+00:00"))
   except ValueError:
     return False
-  if lease <= datetime.datetime.now(datetime.UTC):
+  if lease.tzinfo is None or lease <= datetime.datetime.now(datetime.UTC):
     return False
-
-  base_url = core_url.rstrip("/")
-  advertisements = {
-    capability.get("id"): capability
-    for capability in capabilities
-    if isinstance(capability, dict)
-  }
-  if not set(DEVELOPMENT_CAPABILITIES).issubset(advertisements):
-    return False
-  for capability, path in DEVELOPMENT_CAPABILITIES.items():
-    inbound = advertisements[capability].get("inbound")
-    if (
-      not isinstance(inbound, dict)
-      or inbound.get("protocol") != "core.peer.protocol.http.v1"
+  # Development tolerates extra metadata. The deployed profile checks exact records.
+  published = published_capabilities(peer.get("capabilities")) or {}
+  for item in expected_capability_snapshot(core_url, DEVELOPMENT_CAPABILITIES):
+    inbound = published.get(item["id"], {}).get("inbound")
+    if not isinstance(inbound, dict) or any(
+      inbound.get(k) != v for k, v in item["inbound"].items()
     ):
-      return False
-    parameters = inbound.get("parameters")
-    if not isinstance(parameters, dict) or parameters != {
-      "method": "POST",
-      "url": f"{base_url}{path}",
-    }:
       return False
   return True
 

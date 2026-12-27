@@ -22,15 +22,20 @@ from inkcre_core.schemas.peer import CorePeerConfig, PEER_HTTP_PROTOCOL
 from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS, StartupProgress
 
 
-CAPABILITY_PATHS = {
+DEVELOPMENT_CAPABILITIES = {
   "core.extension.management.v2": "/extension-management/v2",
-  "core.feature_retrieval.lexical.v1": "/lexical-retrieval",
   "core.organization.rumination.v1": "/organization/ruminate",
   "core.semantic_retrieval.v1": "/semantic-retrieval",
 }
+CAPABILITY_PATHS = {
+  **DEVELOPMENT_CAPABILITIES,
+  "core.feature_retrieval.lexical.v1": "/lexical-retrieval",
+}
 
 
-def expected_capability_snapshot(base_url: str) -> list[dict[str, typing.Any]]:
+def expected_capability_snapshot(
+  base_url: str, paths: dict[str, str] = CAPABILITY_PATHS
+) -> list[dict[str, typing.Any]]:
   config = CorePeerConfig(http_public_base_url=base_url)
   normalized = config.http_public_base_url
   if normalized is None:  # pragma: no cover - non-null caller invariant
@@ -46,23 +51,31 @@ def expected_capability_snapshot(base_url: str) -> list[dict[str, typing.Any]]:
         },
       },
     }
-    for capability, path in sorted(CAPABILITY_PATHS.items())
+    for capability, path in sorted(paths.items())
   ]
 
 
+def published_capabilities(values: object) -> dict[str, dict[str, object]] | None:
+  if not isinstance(values, list):
+    return None
+  return {
+    row["id"]: row
+    for row in values
+    if isinstance(row, dict) and isinstance(row.get("id"), str)
+  }
+
+
 def snapshot_is_ready(
-  capabilities: typing.Any,
+  capabilities: object,
   lease_is_live: bool,
   expected: list[dict[str, typing.Any]],
 ) -> bool:
-  if not lease_is_live or not isinstance(capabilities, list):
-    return False
-  published = {
-    capability.get("id"): capability
-    for capability in capabilities
-    if isinstance(capability, dict) and isinstance(capability.get("id"), str)
-  }
-  return all(published.get(capability["id"]) == capability for capability in expected)
+  published = published_capabilities(capabilities)
+  return (
+    lease_is_live
+    and published is not None
+    and all(published.get(item["id"]) == item for item in expected)
+  )
 
 
 def read_runtime(base_url: str) -> dict[str, object]:
