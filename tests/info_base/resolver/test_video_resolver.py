@@ -575,18 +575,20 @@ async def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(scene,
   assert prepared.faithful_text.transcript
 
 
-async def test_file_metadata_filename_precedes_explicit_title(scene):
-  scene.root.storage = 10
-  scene.root.content = FileMetadata(filename="Owned name.mp4").wrap("storage pointer")
-  title = scene.seed_child("FILE NAME", "Other title")
-  prepared = await scene.resolver.prepare_for_interpretation()
-  assert prepared.title_hint == "Owned name.mp4"
-  scene.root.content = "storage pointer"
+async def test_video_title_prefers_file_metadata_then_newest_usable_title(scene):
+  scene.root.storage = -4
+  scene.root.content = FileMetadata(filename="Owned name.mp4").wrap("opaque")
+  scene.seed_child("title", "Earlier title")
+  scene.seed_child("FILE NAME", "Sintel")
+  assert (await scene.resolver.prepare_for_interpretation()).title_hint == "Owned name.mp4"
+
+  scene.root.content = "opaque"
+  generic = scene.seed_child("title", "opaque", resolver="core.file.v1", storage=-4)
   with TestSession.begin() as db:
-    for _ in range(21):
-      seed_relation(scene.root.id, title.id, "attachment", db)
-  prepared = await scene.resolver.prepare_for_interpretation()
-  assert prepared.title_hint == "Other title"
+    for _ in range(20):
+      seed_relation(scene.root.id, generic.id, "title", db)
+  scene.seed_child("attachment", "Unrelated.mp4")
+  assert (await scene.resolver.prepare_for_interpretation()).title_hint == "Sintel"
 
 
 async def test_partial_channels_retry_and_keep_complete_precedence(scene):
@@ -685,14 +687,6 @@ async def test_malformed_relation_and_blank_child_never_shadow_valid_channel(sce
   assert (await scene.resolver.get_faithful_text(materialize_missing=False)).subtitle == (
     "[00:01] External cue"
   )
-
-
-async def test_generic_file_label_is_not_used_as_title_hint(scene):
-  scene.root.content, scene.root.storage = "opaque", -4
-  scene.seed_child("title", "Sintel")
-  scene.seed_child("title", "opaque", resolver="core.file.v1", storage=-4)
-
-  assert (await scene.resolver.prepare_for_interpretation()).title_hint == "Sintel"
 
 
 @pytest.mark.parametrize(

@@ -228,8 +228,8 @@ class Neighborhood:
 
   @classmethod
   async def load(cls, focal: BlockID | BlockModel, view: ContextView) -> Neighborhood:
-    """Load the selected edges now, then resolve labels outside the transaction."""
-    async with graph_uow() as uow:
+    """Read edges and neighbors together, then resolve labels outside the transaction."""
+    async with graph_uow(repeatable_read=True) as uow:
       if isinstance(focal, int):
         key = focal
         neighbors: dict[BlockID, BlockModel] = {}
@@ -250,17 +250,13 @@ class Neighborhood:
         )
         relations = tuple(
           edge
-          for edge in outgoing
-          + tuple(edge for edge in incoming if edge.from_block_id != key)
+          for edge in chain(outgoing, (e for e in incoming if e.from_block_id != key))
           if not edge.content.startswith(DEFERRED_RELATION_PREFIX)
         )
       else:
         relations = tuple(sorted(await uow.relations.get(key), key=row_id))
-      ids = {key}
-      ids.update(
-        edge.to_block_id if edge.from_block_id == key else edge.from_block_id
-        for edge in relations
-      )
+      ids = {i for r in relations for i in (r.from_block_id, r.to_block_id)}
+      ids.add(key)
       neighbors.update(await uow.blocks.get_many_indexed(ids - neighbors.keys()))
       if key not in neighbors:
         raise OrganizationBlockNotFoundError(f"Block {key} does not exist")

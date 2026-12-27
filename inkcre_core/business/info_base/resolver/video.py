@@ -5,7 +5,7 @@ from av.video.stream import VideoStream
 import pydantic
 
 from inkcre_core.business.deployment_config import DeploymentConfig
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base import BlockForm, BlockID, BlockModel, row_id
 from inkcre_core.schemas.info_base.main import StarsGraphForm
@@ -130,7 +130,9 @@ class _Channel(NamedTuple):
     )
 
 
-_RELATION_LIMIT = 20
+_TITLE_PAGE_SIZE = 20
+# Python casefold also accepts the single "fi" ligature in these field names.
+_TITLE_FIELDS = ("title", "filename", "file name", "\ufb01lename", "\ufb01le name")
 
 
 def _inspect_video(content: bytes) -> VideoSolvedContent:
@@ -170,7 +172,7 @@ class VideoResolver(
   async def _read_faithful_children(
     self, *, refresh: bool = False
   ) -> tuple[dict[VideoTextRole, _Channel], tuple[BlockModel, ...]]:
-    async with graph_uow() as uow:
+    async with graph_read_uow() as uow:
       outgoing = await uow.relations.get_outgoing_blocks(
         (self.block_id,), *video_faithful.ROLE_SOURCES, include_prefixed=True
       )
@@ -228,26 +230,16 @@ class VideoResolver(
       return hint
     cursor = None
     while True:
-      async with graph_uow() as uow:
-        outgoing = await uow.relations.get_endpoint_page(
-          (self.block_id,), endpoint="from", limit=_RELATION_LIMIT, cursor=cursor
+      async with graph_read_uow() as uow:
+        titles = await uow.relations.named_targets(
+          self.block_id, _TITLE_FIELDS, cursor=cursor, limit=_TITLE_PAGE_SIZE
         )
-        title_ids = tuple(
-          edge.to_block_id
-          for edge in outgoing
-          if edge.to_block_id != self.block_id
-          and edge.content.casefold() in {"title", "filename", "file name"}
-        )
-        titles = await uow.blocks.get_many_indexed(title_ids)
-      for title_id in title_ids:
-        if title_id in titles and (
-          hint := await video_faithful.linked_title_hint(self.block_id, titles[title_id])
-        ):
+      for _, title in titles:
+        if hint := await video_faithful.linked_title_hint(self.block_id, title):
           return hint
-      if len(outgoing) < _RELATION_LIMIT:
+      if len(titles) < _TITLE_PAGE_SIZE:
         return None
-      cursor = outgoing[-1].id
-      assert cursor is not None
+      cursor = row_id(titles[-1][0])
 
   async def get_faithful_text(
     self,

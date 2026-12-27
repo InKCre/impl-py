@@ -1206,6 +1206,25 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       (content, block) for content, block in await self._session.execute(statement)
     )
 
+  async def named_targets(
+    self, source: BlockID, names: tuple[str, ...], *, cursor: RelationID | None, limit: int
+  ) -> tuple[tuple[RelationModel, BlockModel], ...]:
+    """Page non-self targets by newest edge, matching ASCII case independently of locale."""
+    statement = (
+      sqlmodel.select(RelationModel, BlockModel)
+      .join(BlockModel, TO_BLOCK == BLOCK_ID)
+      .where(
+        FROM_BLOCK == source,
+        TO_BLOCK != source,
+        sa.func.lower(RELATION_CONTENT.collate("C")).in_(names),
+      )
+      .order_by(RELATION_ID.desc())
+      .limit(limit)
+    )
+    if cursor is not None:
+      statement = statement.where(RELATION_ID < cursor)
+    return tuple((edge, target) for edge, target in await self._session.execute(statement))
+
   async def get_outgoing_blocks(
     self,
     from_ids: typing.Collection[BlockID],
