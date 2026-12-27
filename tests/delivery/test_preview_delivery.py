@@ -1,55 +1,33 @@
 """Exercise partial delivery reporting without provider credentials or shared state."""
 
 import json
-import os
-from pathlib import Path
-import subprocess
-
 import pytest
 
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def _run(script: str, command: str, environment: dict[str, str]):
-  return subprocess.run(  # noqa: S603 - runs a fixed repository script with isolated provider shims.
-    ["bash", str(ROOT / "scripts/automation" / script), command],
-    env=environment,
-    capture_output=True,
-    text=True,
-    check=False,
-  )
+from tests.delivery.command_stubs import run_script, stub
 
 
 def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_path):
-  binaries = tmp_path / "bin"
-  binaries.mkdir()
   observed = {
     "status": "error",
     "contract": {"revision": "candidate-contract"},
     "migration": {"current": ["removed-revision"], "expected": ["candidate-head"]},
     "database": {"status": "error"},
   }
-  docker = binaries / "docker"
-  docker.write_text(
+  stub(
+    tmp_path / "docker",
     "#!/bin/sh\n"
     'case "$*" in\n'
     f"  *' db ready '*) printf '%s\\n' '{json.dumps(observed)}' ;;\n"
     "  *' db init '*) echo 'missing revision' >&2; exit 17 ;;\n"
     "  *) echo 'unexpected provider operation' >&2; exit 88 ;;\n"
-    "esac\n"
+    "esac\n",
   )
-  docker.chmod(0o700)
-  heroku = binaries / "heroku"
   releases = json.dumps(
     [{"version": 7, "status": "succeeded", "description": "Previous web"}]
   )
-  heroku.write_text(f"#!/bin/sh\nprintf '%s\\n' '{releases}'\n")
-  heroku.chmod(0o700)
+  stub(tmp_path / "heroku", f"#!/bin/sh\nprintf '%s\\n' '{releases}'\n")
   output = tmp_path / "outputs"
   environment = {
-    **os.environ,
-    "PATH": f"{binaries}:{os.environ['PATH']}",
     "GITHUB_OUTPUT": str(output),
     "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
     "HEAD_SHA": "a" * 40,
@@ -58,17 +36,18 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
     "POSTGREST_DATABASE_PASSWORD": "secret-not-for-report",
     "MIGRATION_DATABASE_URL": "secret-not-for-report",
   }
-  failed = _run("preview_delivery.sh", "converge-database", environment)
+  failed = run_script(tmp_path, "preview_delivery.sh", "converge-database", env=environment)
   assert failed.returncode == 17
   values = dict(line.split("=", 1) for line in output.read_text().splitlines())
   assert json.loads(values["database_before"])["migration"] == observed["migration"]
   assert json.loads(values["database_after"])["migration"] == observed["migration"]
   assert "runtime_database_url" not in values
 
-  runtime_report = _run(
+  runtime_report = run_script(
+    tmp_path,
     "preview_delivery.sh",
     "summarize",
-    {
+    env={
       **environment,
       "DATABASE_BEFORE": values["database_before"],
       "DATABASE_AFTER": values["database_after"],
@@ -80,10 +59,11 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
     },
   )
   assert runtime_report.returncode == 0, runtime_report.stderr
-  candidate_report = _run(
+  candidate_report = run_script(
+    tmp_path,
     "preview_workflow.sh",
     "summarize",
-    {
+    env={
       **environment,
       "REGISTRY_RESULT": "success",
       "REGISTRY_SNAPSHOT": "https://snapshot.pages.dev",
@@ -136,24 +116,23 @@ def test_preview_skips_only_a_complete_stable_tests_only_diff(
   if scenario == "rename-from-app":
     pages[0][0]["previous_filename"] = "app/main.py"
   (tmp_path / "files.json").write_text(json.dumps(pages))
-  binary = tmp_path / "gh"
-  binary.write_text(
-    "#!/bin/sh\n"
-    'cd "$GH_SCOPE_FIXTURE" || exit 1\n'
-    'case "$*" in\n'
-    '  *"/files?"*) [ "$GH_SCOPE_FAILURE" = false ] || exit 17; cat files.json ;;\n'
-    "  *) if [ -e called ]; then cat after.json; "
-    "else touch called; cat before.json; fi ;;\n"
-    "esac\n"
+  stub(
+    tmp_path / "gh",
+    r"""
+    #!/bin/sh
+    cd "$GH_SCOPE_FIXTURE" || exit 1
+    case "$*" in
+      *"/files?"*) [ "$GH_SCOPE_FAILURE" = false ] || exit 17; cat files.json ;;
+      *) if [ -e called ]; then cat after.json; else touch called; cat before.json; fi ;;
+    esac
+  """,
   )
-  binary.chmod(0o700)
   output = tmp_path / "output"
-  result = _run(
+  result = run_script(
+    tmp_path,
     "preview_workflow.sh",
     "application-required",
-    {
-      **os.environ,
-      "PATH": f"{tmp_path}:{os.environ['PATH']}",
+    env={
       "GH_SCOPE_FIXTURE": str(tmp_path),
       "GH_SCOPE_FAILURE": str(scenario == "api-failure").lower(),
       "GH_TOKEN": "fixture-only",
@@ -227,25 +206,25 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   }
   for fixture, payload in fixtures.items():
     (tmp_path / fixture).write_text(json.dumps(payload))
-  binary = tmp_path / "gh"
-  binary.write_text(
-    "#!/bin/sh\n"
-    'cd "$PREVIEW_FIXTURES" || exit 1\n'
-    'case "$*" in\n'
-    '  *"actions/runs/42/artifacts"*) cat artifacts ;;\n'
-    '  *"actions/runs/42") cat run ;;\n'
-    '  *"/pulls "*) cat pulls ;;\n'
-    "  *) exit 89 ;;\n"
-    "esac\n"
+  stub(
+    tmp_path / "gh",
+    r"""
+    #!/bin/sh
+    cd "$PREVIEW_FIXTURES" || exit 1
+    case "$*" in
+      *"actions/runs/42/artifacts"*) cat artifacts ;;
+      *"actions/runs/42") cat run ;;
+      *"/pulls "*) cat pulls ;;
+      *) exit 89 ;;
+    esac
+  """,
   )
-  binary.chmod(0o700)
   output = tmp_path / "outputs"
-  result = _run(
+  result = run_script(
+    tmp_path,
     "preview_workflow.sh",
     "resolve-run",
-    {
-      **os.environ,
-      "PATH": f"{tmp_path}:{os.environ['PATH']}",
+    env={
       "PREVIEW_FIXTURES": str(tmp_path),
       "GITHUB_OUTPUT": str(output),
       "GH_TOKEN": "fixture-token",
@@ -300,21 +279,21 @@ def test_recheck_skips_only_a_confirmed_obsolete_preview(
   }
   pull = tmp_path / "pull.json"
   pull.write_text(json.dumps(fixture))
-  gh = tmp_path / "gh"
-  gh.write_text(
-    "#!/bin/sh\n"
-    'test "$1 $2" = "api repos/InKCre/impl-py/pulls/123" || exit 88\n'
-    '[ "$PREVIEW_CASE" != api-failure ] || exit 17\n'
-    'cat "$PREVIEW_PULL"\n'
+  stub(
+    tmp_path / "gh",
+    r"""
+    #!/bin/sh
+    test "$1 $2" = "api repos/InKCre/impl-py/pulls/123" || exit 88
+    [ "$PREVIEW_CASE" != api-failure ] || exit 17
+    cat "$PREVIEW_PULL"
+  """,
   )
-  gh.chmod(0o700)
   output = tmp_path / "output"
-  outcome = _run(
+  outcome = run_script(
+    tmp_path,
     "github_delivery.sh",
     "preview-current",
-    {
-      **os.environ,
-      "PATH": f"{tmp_path}:{os.environ['PATH']}",
+    env={
       "PREVIEW_CASE": scenario,
       "PREVIEW_MODE": "full" if scenario == "downgraded" else "core",
       "PREVIEW_PULL": str(pull),
@@ -349,34 +328,31 @@ def preview_checks(tmp_path):
       }
     )
   )
-  gh = tmp_path / "gh"
-  gh.write_text(
-    "#!/bin/sh\n"
-    'cd "$PREVIEW_FIXTURES" || exit 1\n'
-    'case "$*" in\n'
-    '  *"/commits/$HEAD_SHA/check-runs?per_page=100")\n'
-    "    if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi\n"
-    "    if [ -f waited ] && [ -f recovered.json ]; then\n"
-    "      cat recovered.json\n"
-    "    else\n"
-    "      cat checks.json\n"
-    "    fi ;;\n"
-    '  *"/pulls/123")\n'
-    "    if [ -f waited ] && [ -f updated-pull.json ]; then\n"
-    "      cat updated-pull.json\n"
-    "    else\n"
-    "      cat pull.json\n"
-    "    fi ;;\n"
-    "  *) exit 89 ;;\n"
-    "esac\n"
+  stub(
+    tmp_path / "gh",
+    r"""
+    #!/bin/sh
+    cd "$PREVIEW_FIXTURES" || exit 1
+    case "$*" in
+      *"/commits/$HEAD_SHA/check-runs?per_page=100")
+        if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi
+        if [ -f waited ] && [ -f recovered.json ]; then
+          cat recovered.json
+        else
+          cat checks.json
+        fi ;;
+      *"/pulls/123")
+        if [ -f waited ] && [ -f updated-pull.json ]; then
+          cat updated-pull.json
+        else
+          cat pull.json
+        fi ;;
+      *) exit 89 ;;
+    esac
+  """,
   )
-  gh.chmod(0o700)
-  sleep = tmp_path / "sleep"
-  sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$PREVIEW_FIXTURES/waited"\n')
-  sleep.chmod(0o700)
+  stub(tmp_path / "sleep", '#!/bin/sh\nprintf "%s\\n" "$1" >> "$PREVIEW_FIXTURES/waited"\n')
   return {
-    **os.environ,
-    "PATH": f"{tmp_path}:{os.environ['PATH']}",
     "PREVIEW_FIXTURES": str(tmp_path),
     "PREVIEW_MODE": "core",
     "GH_TOKEN": "fixture-only",
@@ -394,7 +370,7 @@ def test_preview_stops_waiting_after_a_new_commit(tmp_path, preview_checks):
   (tmp_path / "updated-pull.json").write_text(json.dumps(pull))
   (tmp_path / "checks.json").write_text(json.dumps({"check_runs": []}))
 
-  outcome = _run("github_delivery.sh", "preview", preview_checks)
+  outcome = run_script(tmp_path, "github_delivery.sh", "preview", env=preview_checks)
 
   assert outcome.returncode == 0, outcome.stderr
   assert (tmp_path / "waited").read_text().splitlines() == ["5"]
@@ -431,7 +407,7 @@ def test_preview_skips_failed_checks_and_accepts_a_rerun_on_the_same_head(
   output = tmp_path / "output"
   waited = tmp_path / "waited"
 
-  outcome = _run("github_delivery.sh", "preview", preview_checks)
+  outcome = run_script(tmp_path, "github_delivery.sh", "preview", env=preview_checks)
 
   assert outcome.returncode == 0, outcome.stderr
   assert not waited.exists()
@@ -453,7 +429,7 @@ def test_preview_skips_failed_checks_and_accepts_a_rerun_on_the_same_head(
     json.dumps({"check_runs": [*checks, _preview_check(8, "impl-py checks", "success")]})
   )
 
-  outcome = _run("github_delivery.sh", "preview", preview_checks)
+  outcome = run_script(tmp_path, "github_delivery.sh", "preview", env=preview_checks)
 
   assert outcome.returncode == 0, outcome.stderr
   assert waited.read_text().splitlines() == ["5"]
@@ -465,7 +441,7 @@ def test_preview_times_out_when_required_checks_never_finish(tmp_path, preview_c
     json.dumps({"check_runs": [_preview_check(1, "impl-py checks", None)]})
   )
 
-  outcome = _run("github_delivery.sh", "preview", preview_checks)
+  outcome = run_script(tmp_path, "github_delivery.sh", "preview", env=preview_checks)
 
   assert outcome.returncode == 1
   assert (
@@ -480,7 +456,7 @@ def test_preview_times_out_when_required_checks_never_finish(tmp_path, preview_c
 def test_preview_reports_check_api_permission_errors(tmp_path, preview_checks):
   (tmp_path / "forbidden").touch()
 
-  outcome = _run("github_delivery.sh", "preview", preview_checks)
+  outcome = run_script(tmp_path, "github_delivery.sh", "preview", env=preview_checks)
 
   assert outcome.returncode == 17
   assert "gh: HTTP 403" in outcome.stderr
@@ -492,24 +468,25 @@ def test_preview_reports_check_api_permission_errors(tmp_path, preview_checks):
 def test_heroku_preview_only_contacts_requested_apps(tmp_path, mode):
   commands = tmp_path / "calls"
   provider = tmp_path / "provider"
-  provider.write_text("""#!/bin/bash
-echo "${0##*/} $*" >> "$CALLS"
-case "$1" in
-  apps:info) echo '{"app":{"stack":{"name":"container"},
-                       "region":{"name":"us"},"web_url":"https://fixture.invalid/"}}' ;;
-  pipelines:info) echo '{"apps":[]}' ;;
-  releases) echo '[{"version":1,"status":"succeeded","description":"Deployed web"}]' ;;
-  login) cat >/dev/null ;;
-esac
-exit 0
-""")
-  provider.chmod(0o700)
+  stub(
+    provider,
+    r"""
+    #!/bin/bash
+    echo "${0##*/} $*" >> "$CALLS"
+    case "$1" in
+      apps:info) echo '{"app":{"stack":{"name":"container"},
+                           "region":{"name":"us"},"web_url":"https://fixture.invalid/"}}' ;;
+      pipelines:info) echo '{"apps":[]}' ;;
+      releases) echo '[{"version":1,"status":"succeeded","description":"Deployed web"}]' ;;
+      login) cat >/dev/null ;;
+    esac
+    exit 0
+  """,
+  )
   for binary in ("heroku", "docker", "curl", "pdm"):
     (tmp_path / binary).symlink_to(provider)
   output = tmp_path / "output"
   env = {
-    **os.environ,
-    "PATH": f"{tmp_path}:{os.environ['PATH']}",
     "CALLS": str(commands),
     "GITHUB_OUTPUT": str(output),
     "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
@@ -522,7 +499,7 @@ exit 0
     "EXTENSION_REGISTRY_URL": "fixture",
     "POSTGREST_DATABASE_URL": "fixture",
   }
-  result = _run("preview_delivery.sh", "resolve-apps", env)
+  result = run_script(tmp_path, "preview_delivery.sh", "resolve-apps", env=env)
   assert result.returncode == 0, result.stderr
   env.update(
     {
@@ -531,7 +508,7 @@ exit 0
     }
   )
   for stage in ("release", "probe", "summarize"):
-    result = _run("preview_delivery.sh", stage, env)
+    result = run_script(tmp_path, "preview_delivery.sh", stage, env=env)
     assert result.returncode == 0, result.stderr
   calls = commands.read_text()
   assert "ps:scale web=1:eco --app inkcre-core-py-pr-123" in calls

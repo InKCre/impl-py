@@ -1,12 +1,8 @@
 import json
-import os
-from pathlib import Path
-import subprocess
-
 import pytest
 
+from tests.delivery.command_stubs import run_script, stub
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts/automation/release_pr_checks.sh"
 HEAD = "a" * 40
 REPO = "example/core"
 WORKFLOWS = ("ci.yml", "branching-database.yml", "preview-build.yml")
@@ -30,8 +26,9 @@ def run_data(run_id, workflow, **fields):
 
 @pytest.fixture
 def fake_github(tmp_path):
-  cli = tmp_path / "gh"
-  cli.write_text("""#!/bin/sh
+  stub(
+    tmp_path / "gh",
+    """#!/bin/sh
 case "$*" in
   'pr list --base main --head release/next --state open '*)
     head="$PR_HEAD"
@@ -92,8 +89,8 @@ EOF
     test "${4#*/runs/}" != "${FAIL_ID:-never}/approve" ;;
   *) exit 88 ;;
 esac
-""")
-  cli.chmod(0o700)
+""",
+  )
   (tmp_path / "bash_env").write_text("""sleep() { SECONDS=$((SECONDS + 120)); }
 jq() {
   if [[ "${FAIL_WAITING_IDS:-}" == yes &&
@@ -125,10 +122,11 @@ def selected_runs():
 
 def approval(fake_dir, runs, **scenario):
   log = fake_dir / "approved"
-  result = subprocess.run(  # noqa: S603
-    ["bash", str(SCRIPT), HEAD],
+  result = run_script(
+    fake_dir,
+    "release_pr_checks.sh",
+    HEAD,
     env={
-      "PATH": f"{fake_dir}:{os.environ['PATH']}",
       "GH_REPO": REPO,
       "HEAD": HEAD,
       "PR_HEAD": HEAD,
@@ -138,9 +136,6 @@ def approval(fake_dir, runs, **scenario):
       "BASH_ENV": str(fake_dir / "bash_env"),
       **scenario,
     },
-    capture_output=True,
-    text=True,
-    check=False,
   )
   ids = (
     [path.split("/")[-2] for path in log.read_text().splitlines()] if log.exists() else []
@@ -154,11 +149,28 @@ def test_starts_only_waiting_original_pr_runs_for_current_head(fake_github):
   assert ids == ["2", "3"]
 
 
-def test_does_not_approve_if_open_pr_points_to_another_head(fake_github):
-  result, ids = approval(fake_github, selected_runs(), PR_HEAD="b" * 40)
+@pytest.mark.parametrize(
+  "scenario,reason,approved",
+  [
+    ({"PR_HEAD": "b" * 40}, "does not point", []),
+    ({"CHANGE_PR": "yes"}, "PR changed", ["2"]),
+    ({"OTHER_PR": "yes"}, "branching-database.yml: not found", []),
+    ({"OTHER_PR": "after_approval"}, "preview-build.yml: not found", ["2"]),
+    ({"STICKY": "yes"}, "leave approval", ["2", "3"]),
+  ],
+  ids=[
+    "wrong-head",
+    "new-head-after-approval",
+    "shared-head",
+    "shared-after-approval",
+    "still-waiting",
+  ],
+)
+def test_approval_stops_at_the_first_unsafe_run(fake_github, scenario, reason, approved):
+  result, ids = approval(fake_github, selected_runs(), **scenario)
   assert result.returncode != 0
-  assert "does not point" in result.stderr
-  assert ids == []
+  assert reason in result.stderr
+  assert ids == approved
 
 
 def test_missing_workflow_does_not_leave_a_partially_started_set(fake_github):
@@ -184,32 +196,11 @@ def test_reports_approval_api_rejection_without_starting_more_runs(fake_github):
   assert ids == ["2"]
 
 
-def test_approval_request_is_not_success_until_runs_leave_waiting(fake_github):
-  result, ids = approval(fake_github, selected_runs(), STICKY="yes")
-  assert result.returncode != 0
-  assert "leave approval" in result.stderr
-  assert ids == ["2", "3"]
-
-
 def test_progress_extends_the_wait_beyond_the_initial_window(fake_github):
   runs = [run_data(index, workflow) for index, workflow in enumerate(WORKFLOWS, 1)]
   result, ids = approval(fake_github, runs, STAGGER="yes")
   assert result.returncode == 0, result.stderr
   assert ids == ["1", "2", "3"]
-
-
-def test_revalidates_pr_before_each_approval(fake_github):
-  result, ids = approval(fake_github, selected_runs(), CHANGE_PR="yes")
-  assert result.returncode != 0
-  assert "PR changed" in result.stderr
-  assert ids == ["2"]
-
-
-def test_waits_for_pr_links_when_another_base_shares_the_head(fake_github):
-  result, ids = approval(fake_github, selected_runs(), OTHER_PR="yes")
-  assert result.returncode != 0
-  assert "branching-database.yml: not found" in result.stderr
-  assert ids == []
 
 
 def test_approves_runs_linked_to_main_pr_when_head_is_shared(fake_github):
@@ -221,13 +212,6 @@ def test_approves_runs_linked_to_main_pr_when_head_is_shared(fake_github):
   result, ids = approval(fake_github, runs, OTHER_PR="yes")
   assert result.returncode == 0, result.stderr
   assert ids == ["1", "2", "3"]
-
-
-def test_rechecks_unlinked_scope_before_each_approval(fake_github):
-  result, ids = approval(fake_github, selected_runs(), OTHER_PR="after_approval")
-  assert result.returncode != 0
-  assert "preview-build.yml: not found" in result.stderr
-  assert ids == ["2"]
 
 
 def test_stops_at_total_limit_even_when_state_keeps_changing(fake_github):

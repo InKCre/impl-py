@@ -45,37 +45,54 @@ def test_pending_extensions_checks_exact_enabled_runtime(monkeypatch, ready):
   ]
 
 
-@pytest.mark.parametrize("restores", [True, False])
-def test_verify_waits_and_reports_pending(monkeypatch, restores):
-  monkeypatch.setattr(
-    sys, "argv", ["verify", "verify", "--app", "preview", "--release", "7"]
-  )
-  monkeypatch.setattr(heroku, "validate_config", lambda config: None)
+@pytest.fixture
+def verify(monkeypatch):
+  """Run the real startup loop with a controlled deployment and clock."""
+  responses = {
+    "/config-vars": {"JWT_SECRET": "test", "INKCRE_MCP_SINK_ID": "sink"},
+    "": {"web_url": "https://preview.invalid"},
+  }
   dyno = {
     "type": "web",
     "state": "up",
     "release": {"version": 7},
     "command": "python /opt/inkcre-chatgpt/launcher.py",
-    "size": "basic",
-  }
-  responses = {
-    "/config-vars": {"JWT_SECRET": "test", "INKCRE_MCP_SINK_ID": "sink"},
-    "": {"web_url": "https://preview.invalid"},
   }
   now = 0
+
+  def run(*args: str, available_at: int = 0, limit: int = 0, size: str = "basic"):
+    dyno["size"] = size
+
+    def api(app, path):
+      if path == "/dynos":
+        return [dyno] if now >= available_at else []
+      return responses[path]
+
+    def sleep(seconds):
+      nonlocal now
+      now += seconds
+      assert now <= limit
+
+    monkeypatch.setattr(sys, "argv", ["verify", "verify", "--app", "preview", *args])
+    monkeypatch.setattr(heroku, "api", api)
+    monkeypatch.setattr(heroku.time, "sleep", sleep)
+    heroku.main()
+
+  monkeypatch.setattr(heroku, "validate_config", lambda config: None)
+  monkeypatch.setattr(heroku, "VERIFY_IDLE_SECONDS", 9)
+  monkeypatch.setattr(heroku.time, "monotonic", lambda: now)
+  monkeypatch.setattr(heroku, "sink_ready", lambda base, config: True)
+  monkeypatch.setattr(heroku, "tunnel_ready", lambda app, dyno: True)
+  return run
+
+
+@pytest.mark.parametrize("restores", [True, False])
+def test_verify_waits_and_reports_pending(monkeypatch, verify, restores):
   polls = []
   sink_probes = []
 
-  def api(app, path):
-    if path == "/dynos":
-      return [dyno] if now >= 3 else []
-    return responses[path]
-
-  def sleep(seconds):
-    nonlocal now
-    now += seconds
-
   def pending(base, secret):
+    now = heroku.time.monotonic()
     polls.append(now)
     return (
       (True, [], {"phase": "ready"})
@@ -84,39 +101,31 @@ def test_verify_waits_and_reports_pending(monkeypatch, restores):
     )
 
   def sink_ready(base, config):
-    sink_probes.append(now)
+    sink_probes.append(heroku.time.monotonic())
     return True
 
-  monkeypatch.setattr(heroku, "api", api)
-  monkeypatch.setattr(heroku, "VERIFY_IDLE_SECONDS", 9)
-  monkeypatch.setattr(heroku.time, "monotonic", lambda: now)
-  monkeypatch.setattr(heroku.time, "sleep", sleep)
   monkeypatch.setattr(heroku, "extension_status", pending)
   monkeypatch.setattr(heroku, "sink_ready", sink_ready)
-  monkeypatch.setattr(heroku, "tunnel_ready", lambda app, dyno: True)
+
+  def run():
+    verify("--release", "7", available_at=3, limit=9)
+
   if restores:
-    heroku.main()
+    run()
     assert sink_probes == [6]
   else:
     with pytest.raises(
       SystemExit, match="Extension recovery stalled; still pending: inkcre/stopped@1.2.0"
     ):
-      heroku.main()
+      run()
     assert not sink_probes
   assert polls == [3, 6]
 
 
 @pytest.mark.parametrize("report_extensions", [False, True])
-def test_verify_stops_on_failed_runtime_without_waiting(monkeypatch, report_extensions):
-  monkeypatch.setattr(sys, "argv", ["verify", "verify", "--app", "preview"])
-  monkeypatch.setattr(heroku, "validate_config", lambda config: None)
-  responses = {
-    "/config-vars": {"JWT_SECRET": "test"},
-    "": {"web_url": "https://preview.invalid"},
-    "/dynos": [
-      {"type": "web", "state": "up", "command": "python /opt/inkcre-chatgpt/launcher.py"}
-    ],
-  }
+def test_verify_stops_on_failed_runtime_without_waiting(
+  monkeypatch, verify, report_extensions
+):
   status: dict[str, object] = {
     "runtime": {"phase": "failed", "step": "extension_environment"}
   }
@@ -130,13 +139,9 @@ def test_verify_stops_on_failed_runtime_without_waiting(monkeypatch, report_exte
     body = io.BytesIO(json.dumps(status).encode())
     raise HTTPError(request.full_url, 503, "Not ready", Message(), body)
 
-  monkeypatch.setattr(heroku, "api", lambda app, path: responses[path])
   monkeypatch.setattr(heroku.urllib.request, "urlopen", respond)
-  monkeypatch.setattr(
-    heroku.time, "sleep", lambda seconds: pytest.fail("retried a failed runtime")
-  )
   with pytest.raises(SystemExit) as error:
-    heroku.main()
+    verify()
 
   failed = "inkcre/broken@1.2.0" if report_extensions else "none reported"
   assert str(error.value) == (
@@ -146,44 +151,10 @@ def test_verify_stops_on_failed_runtime_without_waiting(monkeypatch, report_exte
 
 @pytest.mark.parametrize("maximum", [15, 30])
 def test_verify_allows_running_extensions_to_advance_past_initial_deadline(
-  monkeypatch, maximum
+  monkeypatch, verify, maximum
 ):
-  monkeypatch.setattr(
-    sys,
-    "argv",
-    [
-      "verify",
-      "verify",
-      "--app",
-      "preview",
-      "--release",
-      "7",
-      "--total-wait-seconds",
-      str(maximum),
-    ],
-  )
-  monkeypatch.setattr(heroku, "validate_config", lambda config: None)
-  responses = {
-    "/config-vars": {"JWT_SECRET": "test", "INKCRE_MCP_SINK_ID": "sink"},
-    "": {"web_url": "https://preview.invalid"},
-    "/dynos": [
-      {
-        "type": "web",
-        "state": "up",
-        "command": "python /opt/inkcre-chatgpt/launcher.py",
-        "release": {"version": 7},
-        "size": "eco",
-      }
-    ],
-  }
-  now = 0
-
-  def sleep(seconds):
-    nonlocal now
-    now += seconds
-    assert now <= 21
-
   def status(base, secret):
+    now = heroku.time.monotonic()
     if now >= 21:
       return True, [], {"phase": "ready"}
     return (
@@ -192,20 +163,18 @@ def test_verify_allows_running_extensions_to_advance_past_initial_deadline(
       {"phase": "starting", "step": "extensions", "extensions_completed": now // 6},
     )
 
-  monkeypatch.setattr(heroku, "api", lambda app, path: responses[path])
-  monkeypatch.setattr(heroku, "VERIFY_IDLE_SECONDS", 9)
-  monkeypatch.setattr(heroku.time, "monotonic", lambda: now)
-  monkeypatch.setattr(heroku.time, "sleep", sleep)
   monkeypatch.setattr(heroku, "extension_status", status)
-  monkeypatch.setattr(heroku, "sink_ready", lambda base, config: True)
-  monkeypatch.setattr(heroku, "tunnel_ready", lambda app, dyno: True)
+
+  def run():
+    verify("--release", "7", "--total-wait-seconds", str(maximum), limit=21, size="eco")
+
   if maximum < 21:
     with pytest.raises(SystemExit, match="exceeded the total startup timeout"):
-      heroku.main()
-    assert now == maximum
+      run()
+    assert heroku.time.monotonic() == maximum
   else:
-    heroku.main()
-    assert now == 21
+    run()
+    assert heroku.time.monotonic() == 21
 
 
 def test_tunnel_and_deployment_check_mark_different_clients(monkeypatch):
