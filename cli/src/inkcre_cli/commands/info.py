@@ -22,7 +22,6 @@ from ..schema import request_schema
     "--content", type=click.Choice(["none", "raw", "hydrated"]), default="raw", show_default=True
 )
 @common
-@click.pass_obj
 def get(inv: Invocation, references, content):
     """批量取得 info-base Block / Relation 记录；引用为 block:42 / relation:8。"""
     result = inv.send(
@@ -39,8 +38,6 @@ def get(inv: Invocation, references, content):
 @click.command("update", cls=Command)
 @click.argument("reference")
 @input_options
-@common
-@click.pass_obj
 def update(inv: Invocation, reference, schema, input_file, input_json):
     """原地修改一个 info-base 实体；省略字段保持不变。"""
     ref = entity(reference)
@@ -52,7 +49,6 @@ def update(inv: Invocation, reference, schema, input_file, input_json):
 @click.command("delete", cls=Command)
 @click.argument("reference")
 @common
-@click.pass_obj
 def delete(inv: Invocation, reference):
     """删除明确的 info-base Block / Relation；不是删除 Source 或其它管理对象。"""
     ref = entity(reference)
@@ -68,7 +64,6 @@ def delete(inv: Invocation, reference):
 @click.option("--entity-type", multiple=True, type=click.Choice(["block", "relation"]))
 @click.option("--peer", help="明确的检索执行 Peer；不改变本机接入连接")
 @common
-@click.pass_obj
 def recall(inv: Invocation, query, mode, limit, profile, min_score, entity_type, peer):
     """显式选择检索模式；每个模式独立返回，不合并排名或自动重试。"""
     if "semantic" not in mode and (profile is not None or min_score is not None or entity_type):
@@ -112,8 +107,6 @@ def graph():
 @click.option("--direction", type=click.Choice(["both", "out", "in"]))
 @click.option("--content", "contents", multiple=True, help="重复传入关系 content 过滤值")
 @paging
-@common
-@click.pass_obj
 def neighborhood(inv: Invocation, reference, direction, contents, limit, cursor):
     """展开一个实体的一跳邻域。"""
     ref = entity(reference)
@@ -137,8 +130,6 @@ def neighborhood(inv: Invocation, reference, direction, contents, limit, cursor)
 @click.option("--from", "from_id", required=True, type=int)
 @click.option("--to", "to_id", required=True, type=int)
 @input_options
-@common
-@click.pass_obj
 def path(inv: Invocation, from_id, to_id, schema, input_file, input_json):
     """在边界内查找路径；JSON 可填写 direction、contents 和探索预算。"""
     if schema:
@@ -162,8 +153,6 @@ def path(inv: Invocation, from_id, to_id, schema, input_file, input_json):
 @graph.command()
 @click.argument("seeds", nargs=-1, type=int)
 @input_options
-@common
-@click.pass_obj
 def components(inv: Invocation, seeds, schema, input_file, input_json):
     """按 JSON 中明确的关系 contents 查询种子 Block 的连通分量。"""
     if schema:
@@ -185,8 +174,6 @@ def components(inv: Invocation, seeds, schema, input_file, input_json):
 
 @graph.command()
 @input_options
-@common
-@click.pass_obj
 def submit(inv: Invocation, schema, input_file, input_json):
     """追加 GraphForm；负数 ID 表达本次新实体之间的引用。"""
     if schema:
@@ -207,8 +194,6 @@ list_resolvers = resolver.list_command(
 @resolver.command()
 @click.argument("target")
 @paging
-@common
-@click.pass_obj
 def methods(inv: Invocation, target, limit, cursor):
     """TARGET 为 block:<id> 或 exact Resolver ID。"""
     route = (
@@ -223,8 +208,6 @@ def methods(inv: Invocation, target, limit, cursor):
 @click.argument("reference")
 @click.option("--method", required=True, help="准确的方法名，例如 get_solved_content")
 @input_options
-@common
-@click.pass_obj
 def invoke(inv: Invocation, reference, method, schema, input_file, input_json):
     """在指定 Block 的 Resolver 上调用一个方法；读取可能触发 materialization。"""
     route = f"/blocks/{entity(reference, block_only=True).id}/resolver/methods"

@@ -22,8 +22,6 @@ def extension():
 
 @extension.command("list", help="列出共享 Extension 身份与配置；Peer 运行状态见 status。")
 @paging
-@common
-@click.pass_obj
 @extension_http
 async def list_extensions(
     inv: Invocation, client: AsyncCoreRESTClient, limit: int | None, cursor: str | None
@@ -34,7 +32,6 @@ async def list_extensions(
 @extension.command()
 @click.argument("coordinate")
 @common
-@click.pass_obj
 @extension_http
 async def get(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
     """读取共享 Extension 身份与配置；不代表任一 Peer 已启用。"""
@@ -45,7 +42,6 @@ async def get(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
 @click.argument("coordinate", required=False)
 @click.option("--peer", help="目标 Peer，使用此选项时需指定扩展")
 @common
-@click.pass_obj
 @extension_http
 async def status(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """读取目标 Peer 的选择、运行版本、配置 schema 与重启状态。"""
@@ -64,7 +60,6 @@ async def status(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer)
 @click.option("--registry", is_flag=True, help="使用配置的 Registry 作为来源")
 @click.option("--peer", help="选择的目标 Peer；省略时为接入 Peer")
 @common
-@click.pass_obj
 @extension_http
 async def select(
     inv: Invocation,
@@ -97,7 +92,6 @@ async def select(
 @click.argument("coordinate")
 @click.option("--peer", help="取消选择的目标 Peer；省略时为接入 Peer")
 @common
-@click.pass_obj
 @extension_http
 async def unselect(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """取消已禁用 Peer 的选择；保留共享 Extension 配置和信息。"""
@@ -112,7 +106,6 @@ async def unselect(inv: Invocation, client: AsyncCoreRESTClient, coordinate, pee
 @click.argument("coordinate")
 @click.option("--peer", help="启用意图的目标 Peer；省略时为接入 Peer")
 @common
-@click.pass_obj
 @extension_http
 async def enable(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """在指定或当前 Peer 启用 Extension。"""
@@ -123,7 +116,6 @@ async def enable(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer)
 @click.argument("coordinate")
 @click.option("--peer", help="禁用意图的目标 Peer；省略时为接入 Peer")
 @common
-@click.pass_obj
 @extension_http
 async def disable(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer):
     """在指定或当前 Peer 禁用 Extension。"""
@@ -148,7 +140,6 @@ async def disable(inv: Invocation, client: AsyncCoreRESTClient, coordinate, peer
     help="整个升级的等待上限",
 )
 @common
-@click.pass_obj
 @extension_http
 async def upgrade(
     inv: Invocation,
@@ -190,7 +181,6 @@ def config():
 @config.command("get")
 @click.argument("coordinate")
 @common
-@click.pass_obj
 @extension_http
 async def get_config(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
     """从安装记录读取 config；不调用业务 schema 验证。"""
@@ -209,8 +199,6 @@ async def config_schema(client: AsyncCoreRESTClient, coordinate: str) -> dict:
 @config.command("replace")
 @click.argument("coordinate")
 @input_options
-@common
-@click.pass_obj
 @extension_http
 async def replace_config(
     inv: Invocation, client: AsyncCoreRESTClient, coordinate, schema, input_file, input_json
@@ -228,8 +216,6 @@ async def replace_config(
 @config.command("update")
 @click.argument("coordinate")
 @input_options
-@common
-@click.pass_obj
 @extension_http
 async def update_config(
     inv: Invocation, client: AsyncCoreRESTClient, coordinate, schema, input_file, input_json

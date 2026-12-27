@@ -11,7 +11,6 @@ def sink():
 
 @sink.command()
 @common
-@click.pass_obj
 def types(inv: Invocation):
     """列出当前 Core 注册的 Sink type。"""
     inv.show(inv.send("GET", "/sink-types"))
@@ -19,19 +18,12 @@ def types(inv: Invocation):
 
 @sink.command("list")
 @common
-@click.pass_obj
 def list_sinks(inv: Invocation):
     """列出 deployment 的 Sink 实例。"""
     inv.show(inv.send("GET", "/sinks"))
 
 
-@sink.command()
-@click.argument("sink_id", type=int)
-@common
-@click.pass_obj
-def get(inv: Invocation, sink_id):
-    """读取一个 Sink 实例。"""
-    inv.show(inv.send("GET", f"/sinks/{sink_id}"))
+get = sink.item_command("GET", "/sinks", "sink_id", "读取一个 Sink 实例。")
 
 
 create = create_command("sink", "创建 Sink；JSON 包含 nickname 与该 type 的 config。")
@@ -46,7 +38,6 @@ def config():
 @config.command("get")
 @click.argument("sink_id", type=int)
 @common
-@click.pass_obj
 def get_config(inv: Invocation, sink_id):
     """读取当前 config。"""
     inv.show(inv.send("GET", f"/sinks/{sink_id}")["config"])
@@ -55,8 +46,6 @@ def get_config(inv: Invocation, sink_id):
 @config.command("replace")
 @click.argument("sink_id", type=int)
 @input_options
-@common
-@click.pass_obj
 def replace_config(inv: Invocation, sink_id, schema, input_file, input_json):
     """按 Sink type 合同完整替换 config。"""
     if schema:
@@ -78,7 +67,6 @@ sink.add_command(config)
 @sink.command()
 @click.argument("sink_id", type=int)
 @common
-@click.pass_obj
 def enable(inv: Invocation, sink_id):
     """在当前连接的 Peer 上启用实例。"""
     inv.show(inv.send("POST", f"/sinks/{sink_id}/enable"))
@@ -87,19 +75,12 @@ def enable(inv: Invocation, sink_id):
 @sink.command()
 @click.argument("sink_id", type=int)
 @common
-@click.pass_obj
 def disable(inv: Invocation, sink_id):
     """在当前连接的 Peer 上禁用实例，不取消已领取 Job。"""
     inv.show(inv.send("POST", f"/sinks/{sink_id}/disable"))
 
 
-@sink.command()
-@click.argument("sink_id", type=int)
-@common
-@click.pass_obj
-def delete(inv: Invocation, sink_id):
-    """删除已禁用的 Sink 实例。"""
-    inv.show(inv.send("DELETE", f"/sinks/{sink_id}"), no_content=True)
+delete = sink.item_command("DELETE", "/sinks", "sink_id", "删除已禁用的 Sink 实例。")
 
 
 @click.command()
@@ -108,7 +89,6 @@ def delete(inv: Invocation, sink_id):
 @click.option("--timeout-seconds", type=click.IntRange(min=1))
 @click.option("--schema", is_flag=True, help="只查询当前启用实例的输入合同")
 @common
-@click.pass_obj
 def query(inv: Invocation, question, sink_id, timeout_seconds, schema):
     """通过一个已启用的 Agent Query Sink 创建 Job。"""
     route = f"/sinks/{sink_id}/query"

@@ -1,6 +1,8 @@
 import sys
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal
 from urllib.parse import quote
 
 import click
@@ -35,15 +37,42 @@ class Group(Command, click.Group):
     command_class = Command
     group_class = type
 
-    def list_command(self, path: str, help_text: str) -> click.Command:
-        @self.command("list", cls=Command, help=help_text)
+    def list_command(
+        self,
+        path: str,
+        help_text: str,
+        *,
+        name: str = "list",
+        key: str | None = None,
+        key_type: type[int] | type[str] = str,
+    ) -> click.Command:
         @paging
-        @common
-        @click.pass_obj
-        def page(inv: "Invocation", limit: int | None, cursor: str | None) -> None:
-            inv.page(path, limit, cursor)
+        def page(
+            inv: "Invocation", limit: int | None, cursor: str | None, **values: str | int | None
+        ) -> None:
+            inv.page(path, limit, cursor, values.get(key) if key else None)
 
-        return page
+        if key:
+            page = click.argument(key, type=key_type, required=False)(page)
+        return self.command(name, help=help_text)(page)
+
+    def item_command(
+        self,
+        method: Literal["GET", "DELETE"],
+        path: str,
+        key: str,
+        help_text: str,
+        *,
+        key_type: type[int] | type[str] = int,
+    ) -> click.Command:
+        @self.command(method.lower(), help=help_text)
+        @click.argument(key, type=key_type)
+        @common
+        def item(inv: "Invocation", **values: str | int) -> None:
+            result = inv.send(method, f"{path}/{segment(values[key])}")
+            inv.show(result, no_content=method == "DELETE")
+
+        return item
 
 
 class Entity(BaseModel):
@@ -155,25 +184,27 @@ def _option(ctx: click.Context, parameter: click.Parameter, value: Any) -> Any:
     return value
 
 
-def common(function):
-    options: list[tuple[tuple[str, ...], dict[str, Any]]] = [
-        (("--connection", "connection_name"), {"help": "本次使用的本机连接名"}),
-        (("--connections-file",), {"type": click.Path(path_type=Path), "help": "替换连接配置文件"}),
-        (
-            ("--output-dir",),
-            {"type": click.Path(path_type=Path), "help": "保存完整结果，返回入口文件"},
-        ),
-        (
-            ("--json", "json_mode"),
-            {"is_flag": True, "default": None, "is_eager": True, "help": "完整紧凑 JSON"},
-        ),
-    ]
-    for args, kwargs in options:
-        function = click.option(*args, callback=_option, expose_value=False, **kwargs)(function)
-    return function
+def common[**P, R](
+    callback: Callable[Concatenate[Invocation, P], R],
+) -> Callable[P, R]:
+    function = click.pass_obj(callback)
+    option = partial(click.option, callback=_option, expose_value=False)
+    function = option("--connection", "connection_name", help="本次使用的本机连接名")(function)
+    function = option(
+        "--connections-file", type=click.Path(path_type=Path), help="替换连接配置文件"
+    )(function)
+    function = option(
+        "--output-dir", type=click.Path(path_type=Path), help="保存完整结果，返回入口文件"
+    )(function)
+    return option(
+        "--json", "json_mode", is_flag=True, default=None, is_eager=True, help="完整紧凑 JSON"
+    )(function)
 
 
-def input_options(function):
+def input_options[**P, R](
+    callback: Callable[Concatenate[Invocation, P], R],
+) -> Callable[P, R]:
+    function = common(callback)
     function = click.option("--schema", is_flag=True, help="只查询输入 JSON Schema，不执行操作")(
         function
     )
@@ -183,7 +214,10 @@ def input_options(function):
     )(function)
 
 
-def paging(function):
+def paging[**P, R](
+    callback: Callable[Concatenate[Invocation, P], R],
+) -> Callable[P, R]:
+    function = common(callback)
     function = click.option("--cursor", help="前一页返回的 next_cursor；保留相同过滤条件")(function)
     return click.option(
         "--limit", type=click.IntRange(min=1), help="本次最多返回多少项；不自动翻页"
@@ -211,8 +245,6 @@ def create_command(kind: Literal["job", "source", "sink"], help_text: str) -> Co
     @click.command("create", cls=Command, help=help_text)
     @click.option("--type", "type_id", required=True)
     @input_options
-    @common
-    @click.pass_obj
     def create(
         inv: Invocation, type_id: str, schema: bool, input_file: Path | None, input_json: str | None
     ) -> None:

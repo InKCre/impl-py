@@ -15,7 +15,6 @@ def connection():
 
 @connection.command("list")
 @common
-@click.pass_obj
 def list_connections(inv: Invocation):
     """离线列出名称、地址与保存的默认名。"""
     data = store.load(inv.local_file)
@@ -32,7 +31,6 @@ def list_connections(inv: Invocation):
 @connection.command()
 @click.argument("name")
 @common
-@click.pass_obj
 def get(inv: Invocation, name):
     """离线读取指定连接，包括保存的 JWT secret。"""
     _, value = store.select(store.load(inv.local_file), name)
@@ -42,8 +40,6 @@ def get(inv: Invocation, name):
 @connection.command("set")
 @click.argument("name")
 @input_options
-@common
-@click.pass_obj
 def set_connection(inv: Invocation, name, schema, input_file, input_json):
     """创建或完整替换命名连接；输入 base_url 与 jwt_secret。"""
     if schema:
@@ -60,7 +56,6 @@ def set_connection(inv: Invocation, name, schema, input_file, input_json):
 @connection.command()
 @click.argument("name")
 @common
-@click.pass_obj
 def use(inv: Invocation, name):
     """修改本机默认连接。"""
     data = store.load(inv.local_file)
@@ -73,7 +68,6 @@ def use(inv: Invocation, name):
 @connection.command()
 @click.argument("name")
 @common
-@click.pass_obj
 def delete(inv: Invocation, name):
     """删除本机连接；不操作远端部署。"""
     data = store.load(inv.local_file)
@@ -86,7 +80,6 @@ def delete(inv: Invocation, name):
 
 @connection.command()
 @common
-@click.pass_obj
 def check(inv: Invocation):
     """分别检查公共 readyz 与受保护读取，不把就绪误当成认证成功。"""
     result: dict[str, Any] = {"endpoint": inv.client.base_url}

@@ -10,7 +10,6 @@ from ..errors import CommandError
 @click.command()
 @common
 @click.argument("files", nargs=-1, required=True, type=click.Path(path_type=Path))
-@click.pass_obj
 def upload(inv: Invocation, files: tuple[Path, ...]) -> None:
     """上传本机文件，逐项返回 Core 文件块 ID。"""
     client = inv.client

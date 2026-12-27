@@ -20,7 +20,6 @@ list_peers = peer.list_command(
 @peer.command()
 @click.argument("peer_id", default="self")
 @common
-@click.pass_obj
 def get(inv: Invocation, peer_id):
     """读取 UUID 或内置别名 self 所指向的接入 Peer。"""
     inv.show(inv.send("GET", "/peers/" + segment(peer_id)))
@@ -55,7 +54,6 @@ async def wait_ready(inv: Invocation, seconds: float):
 @peer.command()
 @click.option("--for", "wait_for", default="30s", show_default=True)
 @common
-@click.pass_obj
 def wake(inv: Invocation, wait_for):
     """在有界时间内请求当前 connection 的 /readyz；不发现或猜测其它 Peer 地址。"""
     inv.show(asyncio.run(wait_ready(inv, duration(wait_for))))

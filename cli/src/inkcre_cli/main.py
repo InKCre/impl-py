@@ -13,7 +13,7 @@ from .output import compact
 
 @click.group(cls=Group, context_settings={"help_option_names": ["-h", "--help"]})
 @common
-def cli():
+def cli(_invocation: Invocation):
     """InKCre 的 REST 命令行界面。用 --help 离线发现操作，用 --schema 查询当前输入合同。
 
     CLI 不是 Core/Peer，不访问数据库或执行 Job。connection 管本机接入，config 管远端配置。
