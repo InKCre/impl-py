@@ -3658,6 +3658,21 @@
         }
       }
     },
+    "/peers/self/wake": {
+      "post": {
+        "tags": [
+          "peer"
+        ],
+        "summary": "Wake Self",
+        "description": "Hint that an external writer committed. Never accepts SQL, IDs or parameters.",
+        "operationId": "wake_self_peers_self_wake_post",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          }
+        }
+      }
+    },
     "/peers/{peer_id}": {
       "get": {
         "tags": [

@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     default="core-py",
     description="Human-readable name for this Peer instance",
   )
+  scheduler_on_demand: bool = Field(
+    default=False,
+    description="Allow idle background work and this Peer's route lease to sleep.",
+  )
   peer_lease_ttl_seconds: int = Field(default=90, gt=0)
   peer_lease_renew_interval_seconds: int = Field(
     default=30,

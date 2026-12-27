@@ -18,6 +18,13 @@ class CronRepository(Repository):
       await self._session.execute(sqlmodel.select(sqlmodel.func.statement_timestamp()))
     ).scalar_one()
 
+  async def schedules(self) -> tuple[str, ...]:
+    return tuple(
+      await self._session.scalars(
+        sqlmodel.select(CronModel.schedule).where(sqlmodel.col(CronModel.enabled).is_(True))
+      )
+    )
+
   async def enabled_ids(self):
     return tuple(
       await self._session.scalars(

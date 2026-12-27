@@ -82,6 +82,19 @@ def _only_unchanged_http_failures(
 
 
 async def schedule_automatic_lexical_maintenance() -> JobModel | None:
+  result = await _automatic_batch()
+  return result if isinstance(result, JobModel) else None
+
+
+async def maintain_index(interval: int) -> float | None:
+  """Complete additional batches or deferred retries without empty periodic reads."""
+  result = await _automatic_batch()
+  if isinstance(result, datetime.timedelta):
+    return result.total_seconds()
+  return interval if result is not None else None
+
+
+async def _automatic_batch() -> JobModel | datetime.timedelta | None:
   """Queue one shared bounded batch and resume the previous sweep across restarts."""
   if not current_core().accepting_jobs or not ResolverManager.RESOLVER_CLS:
     return None
@@ -95,7 +108,7 @@ async def schedule_automatic_lexical_maintenance() -> JobModel | None:
 
   async with job_uow() as uow:
     if not await uow.jobs.try_admission_lock(LEXICAL_AUTO_MAINTAIN_JOB_TYPE):
-      return None
+      return datetime.timedelta(minutes=1)
     jobs, _ = await uow.jobs.list_jobs(
       limit=1, cursor=None, type_=LEXICAL_AUTO_MAINTAIN_JOB_TYPE, status=None
     )
@@ -103,7 +116,7 @@ async def schedule_automatic_lexical_maintenance() -> JobModel | None:
     if jobs:
       previous = jobs[0]
       if previous.status in (JobStatus.PENDING, JobStatus.RUNNING):
-        return None
+        return datetime.timedelta(minutes=1)
       if previous.status == JobStatus.FINISHED:
         after_block = previous.state.get("next_after_block") or 0
       else:
@@ -115,11 +128,11 @@ async def schedule_automatic_lexical_maintenance() -> JobModel | None:
       ):
         elapsed = await uow.jobs.database_now() - previous.closed_at
         if elapsed < _SWEEP_RETRY_DELAY:
-          return None
+          return _SWEEP_RETRY_DELAY - elapsed
         if elapsed < _EXTERNAL_RETRY_DELAY and _only_unchanged_http_failures(
           previous, pending
         ):
-          return None
+          return _EXTERNAL_RETRY_DELAY - elapsed
     parameters = LexicalMaintenanceJobParameters(
       options=LexicalMaintenanceOptions(after_block=after_block)
     )
