@@ -23,12 +23,12 @@ ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 BUILD_CONTEXT_PATHS = (
   Path("Dockerfile"),
+  Path(".dockerignore"),
   Path("README.md"),
   Path("LICENSE"),
   Path("alembic.ini"),
   Path("app"),
   Path("inkcre_core"),
-  Path("extensions"),
   Path("libs"),
   Path("migrations"),
   Path("pdm.lock"),
@@ -37,14 +37,6 @@ BUILD_CONTEXT_PATHS = (
   Path("scripts"),
   Path("utils"),
 )
-EXCLUDED_BUILD_PARTS = {
-  ".git",
-  ".mypy_cache",
-  ".pytest_cache",
-  ".ruff_cache",
-  ".venv",
-  "__pycache__",
-}
 
 
 @dataclass(frozen=True)
@@ -304,11 +296,11 @@ def _compose_failure(
   )
 
 
-def _included(path: Path) -> bool:
+def _included(name: str) -> bool:
   return (
-    EXCLUDED_BUILD_PARTS.isdisjoint(path.parts)
-    and not path.name.endswith((".pyc", ".pyo"))
-    and path.name != ".pdm-python"
+    not name.startswith(".")
+    and name not in {"__pycache__", "AGENTS.local.md"}
+    and not name.endswith((".pyc", ".pyo", ".pyd", ".egg-info"))
   )
 
 
@@ -321,9 +313,11 @@ def iter_build_context_files() -> Iterable[Path]:
     if path.is_file():
       yield path
       continue
-    for child in sorted(path.rglob("*")):
-      if child.is_file() and _included(child.relative_to(PROJECT_ROOT)):
-        yield child
+    for directory, folders, names in path.walk():
+      folders[:] = filter(_included, folders)
+      for name in names:
+        if _included(name) and (directory / name).is_file():
+          yield directory / name
 
 
 def _remote_payload(
@@ -335,7 +329,9 @@ def _remote_payload(
       raise ValueError("Compose arguments must be newline-free")
 
   payload = BytesIO()
-  with tarfile.open(fileobj=payload, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+  with tarfile.open(
+    fileobj=payload, mode="w:gz", compresslevel=1, format=tarfile.USTAR_FORMAT
+  ) as archive:
     archive.add(COMPOSE_FILE, arcname="database.compose.yml")
     archive.add(compose_environment, arcname="compose.env")
     archive.add(REMOTE_RUNNER, arcname="remote-compose.sh")
@@ -351,12 +347,8 @@ def _remote_payload(
     if needs_source and not (
       arguments and arguments[0] == "up" and "--no-build" in arguments
     ):
-      for path in BUILD_CONTEXT_PATHS:
-        archive.add(
-          PROJECT_ROOT / path,
-          arcname=str(Path("context") / path),
-          filter=lambda info: info if _included(Path(info.name)) else None,
-        )
+      for path in iter_build_context_files():
+        archive.add(path, arcname=f"context/{path.relative_to(PROJECT_ROOT)}")
   return payload.getvalue()
 
 
@@ -364,7 +356,7 @@ REMOTE_BOOTSTRAP = (
   "set -eu; "
   'payload_dir=$(mktemp -d "${TMPDIR:-/tmp}/inkcre-compose.XXXXXX"); '
   "trap 'rm -rf \"$payload_dir\"' EXIT HUP INT TERM; "
-  'tar -m -xf - -C "$payload_dir"; '
+  'tar -m -xzf - -C "$payload_dir"; '
   'chmod 700 "$payload_dir/remote-compose.sh"; '
   '"$payload_dir/remote-compose.sh" "$payload_dir"'
 )

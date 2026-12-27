@@ -25,6 +25,8 @@ svc dev up database --workspace .
 pdm run dev:database status
 ```
 
+初次启动会构建镜像，需能访问基础镜像和依赖源。后续只改 `inkcre_core/` 源码时复用第三方依赖层。扩展独立分发，单改 `extensions/` 不会重建 Core。SSH 目标需要 Docker Compose、tar 和 gzip。
+
 修改源码后，若状态报告显示 `source_matches=false`，在原 Python 工作树执行 `pdm run dev:database ensure`，重新构建并沿用现有卷。`svc dev up` 会复用已启动的服务，单独再运行它可能一直等到超时。
 
 **`svc dev down database --workspace .` 会删除该工作树的开发数据库卷。** 需要保留数据时，只停止消费者。
@@ -39,6 +41,8 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 ```
 
 直接运行 PDM 命令时，优先读取进程环境，再依次查当前工作树、主工作树的 `.svc.env.local` 和当前工作树的旧版 `svc.local.json`。SVC 启动服务时会先把配置文件里的值写入进程环境，当前工作树优先。用 `pdm run dev:database status` 核对配置来源和运行实例。
+
+若直接探测成功而 `svc dev status database` 显示 `ready=false`，先比对 `selection.configuration_sources` 与 `runtime.provider`。SVC 后续探测可能读不到启动终端临时导出的变量。将服务依赖的设置写入同一工作树的 `.svc.env.local`，包括非默认的 Docker 路径，再查看状态。外部服务的 `state=unknown` 表示进程由 Docker 管理，是否可用看 `ready`。
 
 ## 跨仓消费者
 

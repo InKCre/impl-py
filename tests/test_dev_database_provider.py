@@ -31,6 +31,8 @@ def test_only_builds_need_core_sources(tmp_path):
     names = set(archive.getnames())
   assert "context/inkcre_core/__init__.py" in names
   assert "context/LICENSE" in names
+  assert "context/.dockerignore" in names
+  assert not any(name.startswith("context/extensions/") for name in names)
 
 
 def test_compose_failure_keeps_both_streams_and_redacts_credentials(tmp_path):

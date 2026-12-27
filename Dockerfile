@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 ARG PYTHON_VERSION=3.12
 ARG SOURCE_REVISION=unknown
 
@@ -15,9 +13,13 @@ WORKDIR /app
 RUN pip install --no-cache-dir "pdm==${PDM_VERSION}" "unearth==0.18.3" "hishel==1.3.0" \
     && python -c "from pdm.models.session import PDMPyPIClient"
 
-COPY pyproject.toml pdm.lock README.md LICENSE ./
+COPY pyproject.toml pdm.lock ./
+RUN --mount=type=cache,target=/root/.cache/pdm,sharing=locked \
+    pdm install -G app --prod --no-editable --frozen-lockfile --no-self
+COPY README.md LICENSE ./
 COPY inkcre_core/ inkcre_core/
-RUN pdm install -G app --prod --no-editable --frozen-lockfile \
+RUN --mount=type=cache,target=/root/.cache/pdm,sharing=locked \
+    pdm install -G app --prod --no-editable --frozen-lockfile \
     && test -x /app/.venv/bin/monty
 
 

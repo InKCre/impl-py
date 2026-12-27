@@ -421,7 +421,8 @@ def ensure(instance: str) -> dict[str, Any]:
     state = _read_state(instance)
     if _provider_from_state(state) != configured_provider:
       raise RuntimeError(
-        f"database runtime {instance} belongs to another provider; stop it first"
+        f"database runtime {instance} belongs to another provider. "
+        "Restore the original INKCRE_DATABASE_* settings in .svc.env.local."
       )
     credentials = _read_json(directory / "credential.json")
     state["docker"] = _diagnose_provider(configured_provider, sources).as_dict()
@@ -434,6 +435,9 @@ def ensure(instance: str) -> dict[str, Any]:
   _write_runtime_files(state, credentials)
   previous_remote_ports = state.get("remote_ports")
   project = _project(state)
+  print(
+    f"Building and starting {project.name} ({configured_provider.kind})", file=sys.stderr
+  )
   project.run(
     "up",
     "--build",
@@ -471,6 +475,7 @@ def ensure(instance: str) -> dict[str, Any]:
     state["tunnel"].get("control_socket"),
   )
   _write_runtime_files(state, credentials)
+  print("Verifying Core, PostgREST and Peer capabilities", file=sys.stderr)
   _wait_for_runtime(state)
   _configure_peer_advertisement(state, credentials)
   readiness = _readiness(state)
@@ -523,7 +528,10 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
       profile=str(_runtime_directory(instance) / "profile.json"),
     )
     if not provider_matches:
-      result["reason"] = "configured provider differs from the running instance"
+      result["reason"] = (
+        "Configured provider differs from the running instance. "
+        "Check selection.configuration_sources and .svc.env.local."
+      )
     elif not source_matches:
       result["reason"] = (
         "Core source changed. Run pdm run dev:database ensure to update it in place."

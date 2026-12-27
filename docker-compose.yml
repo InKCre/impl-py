@@ -55,6 +55,8 @@ services:
 
   core:
     <<: *core-image
+    # init builds this worktree’s image before core starts.
+    pull_policy: never
     command: ["python", "scripts/container.py", "web"]
     depends_on:
       init:
