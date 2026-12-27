@@ -410,9 +410,9 @@ async def test_projection_lifetime_across_turns(graph_fixture, monkeypatch, post
 async def test_concurrent_turns_and_failed_turn_leave_one_latest_state(
   monkeypatch, post_program
 ):
-
-  opened = await post_program({"script": "marker = 0\nmarker"})
+  opened = await post_program({"script": "marker = 0\nmarker, 1"})
   assert opened.status_code == 200, opened.text
+  assert opened.json()["value"] == [0, 1]
   identity = opened.json()["session"]
   with TestSession() as db:
     before = db.get(RetrievalSession, UUID(identity))
@@ -435,8 +435,12 @@ async def test_concurrent_turns_and_failed_turn_leave_one_latest_state(
   assert success.json()["session"] == identity
   assert rejected.status_code == 409, rejected.text
   assert rejected.json()["kind"] == "session_conflict"
+  invalid = await turn("s='中文🙂'; ab + abc")
+  assert invalid.status_code == 422 and invalid.json()["column"] == 10
+  assert "retrieval.py:1:15:" in invalid.json()["message"]
   failed = await turn("marker = 99\n1 / 0")
   assert failed.status_code == 422, failed.text
+  assert (failed.json()["line"], failed.json()["column"]) == (2, 1)
   with TestSession() as db:
     current = db.get(RetrievalSession, UUID(identity))
     assert current is not None and current.turn == 2

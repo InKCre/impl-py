@@ -7,12 +7,15 @@ HTTP 的 `GET /retrieval/programs/help` 和工具帮助提供同一份文本。P
 `core.retrieval_program.v3`，同一端点继续公告 v2 供旧客户端使用。依赖分页或
 `hybrid` 的程序应选择 v3，避免在旧运行时执行不支持的脚本。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
 
-Monty 在任何脚本表达式求值前用存根完成类型检查。预检诊断用一基行列号。
+Monty 在任何脚本表达式求值前用存根完成类型检查。诊断中的行号和列号从 1 开始。
+预检返回多条错误时，`line` 和 `column` 指向第一处，其余位置在 `message` 中。
+运行时出错时，位置指向本轮脚本中的调用或表达式。
 Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行并返回当时的 Hit 列表。
 列表可作为会话变量保存；需要新结果时再次调用 `fetch`。Hit 的 `text()` 和
 `edges()` 每次读取当前数据。
 脚本末表达式是 Query 时自动执行一次，是 Hit 列表（包括空列表）时返回 `items`，
-其余 JSON 值返回 `value`。Graph 和 Feature 的独立 API 延续
+其余 JSON 值返回 `value`。末行写 `1, 2` 或 `(1, 2)` 都会得到数组 `[1, 2]`。
+Graph 和 Feature 的独立 API 延续
 `found`、`not_found`、`limit_reached` 和 `failed` 四种状态。脚本将耗尽的
 执行预算呈现为 `kind=limit`，按 `top(n)` 选前 n 条属于正常排序。
 
