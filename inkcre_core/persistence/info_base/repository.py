@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Executable
 import sqlmodel
 
-from inkcre_core.database_contract import INTERNAL_SCHEMA
+from inkcre_core.database_contract import INTERNAL_SCHEMA, PROTOCOL_SCHEMA
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.aggregation import (
@@ -1013,6 +1013,42 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     reached = reached.union(following)
     match = sa.select(reached.c.node).where(reached.c.node == target).exists()
     return bool(await self._session.scalar(sa.select(match)))
+
+  async def exclusive_tree(
+    self, root: BlockID, resolver: ResolverType, parent: str, target_prefix: str
+  ) -> tuple[tuple[BlockID, ...], set[BlockID]]:
+    """Breadth-first nodes and their exclusive targets, in one statement snapshot."""
+    # With one parent per child, a reachable cycle must pass through the root.
+    # OFFSET 1 tests for a second claim, including a duplicate from the same owner.
+    statement = sa.text(f"""
+      WITH RECURSIVE tree(id, depth) AS (
+        SELECT CAST(:root AS integer), 0
+        UNION ALL
+        SELECT b.id, t.depth + 1
+          FROM tree t
+          JOIN {PROTOCOL_SCHEMA}.relations r ON r.to_ = t.id AND r.content = :parent
+          JOIN {PROTOCOL_SCHEMA}.blocks b ON b.id = r.from_
+         WHERE b.id <> :root AND b.resolver = :resolver
+           AND NOT EXISTS (
+             SELECT FROM {PROTOCOL_SCHEMA}.relations
+              WHERE from_ = b.id AND content = :parent OFFSET 1
+           )
+      )
+      SELECT array_agg(t.id ORDER BY t.id), array_remove(array_agg(a.to_), NULL)
+        FROM tree t LEFT JOIN {PROTOCOL_SCHEMA}.relations a
+          ON a.from_ = t.id AND starts_with(a.content, :prefix)
+         AND NOT EXISTS (
+           SELECT FROM {PROTOCOL_SCHEMA}.relations
+            WHERE to_ = a.to_ AND starts_with(content, :prefix) OFFSET 1
+         )
+       GROUP BY t.depth ORDER BY t.depth
+    """)
+    params = dict(root=root, resolver=resolver, parent=parent, prefix=target_prefix)
+    levels = (await self._session.execute(statement, params)).all()
+    return (
+      tuple(node for nodes, _ in levels for node in set(nodes)),
+      {key for _, targets in levels for key in targets},
+    )
 
   async def missing_targets(self, source: BlockID, contents: set[str]) -> set[str]:
     """A relation with a null target does not supply content."""

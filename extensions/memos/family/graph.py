@@ -198,54 +198,15 @@ async def list_comment_roots(
 
 async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeletionPlan:
   """Traverse only exclusive parent/attachment ownership, never references."""
-  await require_root(root_id, uow, lock=True)
-
-  root_links = await uow.relations.get(root_id)
-  links = root_links
-  level = {root_id}
-  # Insertion order records breadth first, so reversing it visits descendants first.
-  tree = {root_id: None}
-  while level:
-    children = {
-      edge.from_block_id
-      for edge in links
-      if edge.content == PARENT_RELATION and edge.to_block_id in level
-    } - tree.keys()
-    links = await uow.relations.get_for_endpoints(children, contents=(PARENT_RELATION,))
-    parents: defaultdict[int, list[int]] = defaultdict(list)
-    for edge in links:
-      parents[edge.from_block_id].append(edge.to_block_id)
-    level = {
-      block.id
-      for block in (await uow.blocks.metadata(children)).values()
-      if block.resolver == MEMO_RESOLVER
-      and len(parents[block.id]) == 1
-      and parents[block.id][0] in level
-    }
-    tree.update(dict.fromkeys(level))
-
-  comments = tuple(tree)[1:]
-  candidates = {
-    edge.to_block_id
-    for edge in root_links
-    if edge.from_block_id == root_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
-  } | {
-    edge.to_block_id
-    for edge in await uow.relations.get_outgoing_many(
-      comments, content_prefix=ATTACHMENT_RELATION_PREFIX
-    )
-  }
+  if await uow.blocks.lock_resolver(root_id) != MEMO_RESOLVER:
+    raise MemoNotFoundError(f"Memo memos/{root_id} not found")
+  tree, candidates = await uow.relations.exclusive_tree(
+    root_id, MEMO_RESOLVER, PARENT_RELATION, ATTACHMENT_RELATION_PREFIX
+  )
   blocks = await attachment_blocks(uow, candidates)
-  owners = await attachment_owners(uow, set(blocks))
   return OwnedDeletionPlan(
-    comment_ids=comments[::-1],
-    attachment_ids=tuple(
-      key
-      for key, block in blocks.items()
-      if is_attachment(block)
-      and len(owners[key]) == 1
-      and owners[key][0].from_block_id in tree
-    ),
+    comment_ids=tree[:0:-1],
+    attachment_ids=tuple(key for key, block in blocks.items() if is_attachment(block)),
   )
 
 
