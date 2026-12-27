@@ -188,41 +188,37 @@ class VideoResolver(
   async def _read_faithful_children(
     self, *, refresh: bool = False
   ) -> tuple[dict[VideoTextRole, _Channel], tuple[BlockModel, ...]]:
-    candidates: dict[VideoTextRole, list[tuple[int, VideoChannelRelation, BlockModel]]] = {}
-    files: list[tuple[int, BlockModel]] = []
-    active_files: dict[BlockID, BlockModel] = {}
-    normalized_sources: set[BlockID] = set()
     async with graph_uow() as uow:
-      for role in video_faithful.ROLE_SOURCES:
-        outgoing = await uow.relations.get_outgoing_blocks(
-          (self.block_id,), role, include_prefixed=True
-        )
-        if role == "subtitle":
-          for edge, child in outgoing:
-            if (
-              child.resolver != "core.text.v1"
-              and edge.content == "subtitle"
-              and child.id is not None
-              and child.id != self.block_id
-            ):
-              files.append((edge.id or 0, child))
-              active_files[child.id] = child
-        candidates[role] = []
-        for edge, child in outgoing:
-          if child.resolver != "core.text.v1":
+      outgoing = await uow.relations.get_outgoing_blocks(
+        (self.block_id,), *video_faithful.ROLE_SOURCES, include_prefixed=True
+      )
+
+    # Linked text is current only while its original attachment and version match.
+    files = [
+      (edge.id or 0, child)
+      for edge, child in outgoing
+      if edge.content == "subtitle"
+      and child.resolver != "core.text.v1"
+      and child.id not in (None, self.block_id)
+    ]
+    active = {child.id: video_faithful.source_version(child) for _, child in files}
+    normalized: set[BlockID] = set()
+    candidates: dict[VideoTextRole, list[tuple[int, VideoChannelRelation, BlockModel]]] = {
+      role: [] for role in video_faithful.ROLE_SOURCES
+    }
+    for edge, child in outgoing:
+      if child.resolver != "core.text.v1":
+        continue
+      if relation := parse_video_channel_relation(edge.content):
+        if relation.source == "linked_subtitle" and relation.provenance is not None:
+          source = cast(BlockID, relation.provenance["source_block_id"])
+          if source not in active or active[source] != relation.provenance.get(
+            "source_updated_at"
+          ):
             continue
-          if relation := parse_video_channel_relation(edge.content):
-            if relation.source == "linked_subtitle" and relation.provenance is not None:
-              source_id = cast(BlockID, relation.provenance["source_block_id"])
-              active_source = active_files.get(source_id)
-              if active_source is None:
-                continue
-              recorded_version = relation.provenance.get("source_updated_at")
-              current_version = video_faithful.source_version(active_source)
-              if recorded_version != current_version:
-                continue
-              normalized_sources.add(source_id)
-            candidates[role].append((edge.id or 0, relation, child))
+          normalized.add(source)
+        candidates[relation.role].append((edge.id or 0, relation, child))
+
     # Hydration may read remote storage. Finish the graph transaction first.
     children: dict[VideoTextRole, _Channel] = {}
     for role, choices in candidates.items():
@@ -234,7 +230,7 @@ class VideoResolver(
     return children, tuple(
       child
       for _, child in sorted(files, key=lambda item: item[0])
-      if refresh or child.id not in normalized_sources
+      if refresh or child.id not in normalized
     )
 
   async def _child_text(self, role: str, child: BlockModel) -> str | None:

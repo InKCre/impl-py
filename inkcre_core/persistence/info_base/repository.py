@@ -1145,30 +1145,25 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     self,
     from_ids: typing.Collection[BlockID],
     content: str,
-    *,
+    *other_contents: str,
     target_field: tuple[typing.Collection[str], str, typing.Collection[str]] | None = None,
     lock: bool = False,
     include_prefixed: bool = False,
   ) -> tuple[tuple[RelationModel, BlockModel], ...]:
-    """Read outgoing edges with their targets, optionally matching inline JSON values."""
+    """Read the requested relations and their targets in one snapshot."""
     if not from_ids:
       return ()
-    content_match = RELATION_CONTENT == content
+    names = (content, *other_contents)
+    matches = RELATION_CONTENT.in_(names)
     if include_prefixed:
-      content_match = sa.or_(
-        content_match,
-        RELATION_CONTENT.startswith(f"{content}:", autoescape=True),
+      matches = sa.or_(
+        matches,
+        *(RELATION_CONTENT.startswith(f"{name}:", autoescape=True) for name in names),
       )
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
-      .join(
-        RelationModel,
-        TO_BLOCK == BLOCK_ID,
-      )
-      .where(
-        _in_ids(FROM_BLOCK, from_ids),
-        content_match,
-      )
+      .join(RelationModel, TO_BLOCK == BLOCK_ID)
+      .where(_in_ids(FROM_BLOCK, from_ids), matches)
     )
     if target_field is not None:
       resolvers, field, values = target_field
