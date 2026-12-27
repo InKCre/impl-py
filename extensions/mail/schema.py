@@ -202,7 +202,8 @@ class MailboxChanges(pydantic.BaseModel, extra="forbid", frozen=True):
 
   messages: tuple[MessageFact, ...] = ()
   flag_changes: tuple[FlagChangeFact, ...] = ()
-  removed_uids: tuple[int, ...] = ()
+  # None means the requested removal evidence is unavailable on this mailbox.
+  removed_uid_ranges: tuple[tuple[int, int], ...] | None = ()
   next_checkpoint: IMAPCheckpoint
 
 

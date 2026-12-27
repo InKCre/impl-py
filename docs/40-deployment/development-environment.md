@@ -74,6 +74,7 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 - 验证邮件图、刊物分组和自动展开用 `pdm run test:database --isolated tests/extensions/mail`。这些场景使用本地数据，不需要邮箱、Dovecot 或模型凭据。
 - 运行 `pdm run test:mail` 需要支持 IMAP 的 Dovecot 2.4（已用 2.4.5 验证）。将 `dovecot` 加入 `PATH`，或让 `INKCRE_DOVECOT_ACCEPTANCE_ROOT` 指向含 `install/sbin/dovecot` 的目录。命令启动临时实例和独占的 `inkcre_mail_acceptance` 库，只向回环地址发送测试邮件。可用 `INKCRE_ACCEPTANCE_WORK_ROOT` 指定已有的临时目录。手工选库时，邮件验收会核对实际库名含有 `mail_acceptance`，再允许清空图。
+- 只看 [IMAP → Job → 图 → 读取](../../tests/extensions/mail/acceptance/test_mail_vertical.py) 这一条路径时，用 `pdm run test:mail -k mail_collection_backfill_and_materialization`。加 `--collect-only` 可在启动数据库和邮箱前确认选择。排错时按 [Job 诊断范围](../30-unit-tdd/mail-extension.md#增量采集与排错) 区分同步、删除和已读回写。
 - `pdm run test:s3` 启动本机的内存对象存储。首次运行需要 Go 1.24 以上。已有 gofakes3 时可将 `INKCRE_TEST_GOFAKES3` 设为可执行文件路径。
 - 验证 IPFS 时将 `INKCRE_TEST_KUBO` 设为 Kubo 的 `ipfs` 可执行文件路径，运行 `pdm run test tests/info_base/integration/test_ipfs_storage.py`。测试使用独立的临时仓库和离线守护进程。
 

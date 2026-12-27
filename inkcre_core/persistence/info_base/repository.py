@@ -7,6 +7,7 @@ from functools import wraps
 import typing
 from typing import Optional as Opt
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1140,17 +1141,22 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     return await self._rows(statement, lock=lock)
 
   async def outgoing_integer_candidates(
-    self, source: BlockID, field: str, value: int
+    self, source: BlockID, field: str, ranges: tuple[tuple[int, int], ...]
   ) -> tuple[RelationModel, ...]:
-    """Exclude only different integers. The caller checks all remaining JSON facts."""
+    """Exclude other integers, leaving ambiguous JSON for the caller's exact check."""
     key = safe_jsonb(RELATION_CONTENT)[field].astext
-    # Keep missing or non-integer keys and payloads PostgreSQL cannot decode.
-    other = sa.func.nullif(key, str(value))
-    statement = sqlmodel.select(RelationModel).where(
-      FROM_BLOCK == source,
-      sa.func.pg_input_is_valid(other, "bigint").is_not(True),
+    if len(ranges) == 1 and ranges[0][0] == ranges[0][1]:
+      other = sa.func.nullif(key, str(ranges[0][0]))
+      match = sa.func.pg_input_is_valid(other, "bigint").is_not(True)
+    else:
+      numbers = sa.literal(
+        [pg.Range(lo, hi, bounds="[]") for lo, hi in ranges], type_=pg.INT8MULTIRANGE()
+      )
+      valid = sa.func.pg_input_is_valid(key, "bigint")
+      match = sa.case((valid, numbers.contains(sa.cast(key, sa.BigInteger))), else_=True)
+    return await self._rows(
+      sqlmodel.select(RelationModel).where(FROM_BLOCK == source, match)
     )
-    return await self._rows(statement)
 
   @staticmethod
   def content_revision(content: str) -> str:

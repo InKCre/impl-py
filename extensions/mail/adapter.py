@@ -69,9 +69,10 @@ def _normalized_token(value: object) -> str | None:
   return None if rendered is None else rendered.strip()
 
 
-def _number(value: typing.Any) -> int:
-  if isinstance(value, (tuple, list)) and len(value) == 1:
-    value = value[0]
+def _number(value: int | bytes | str | tuple[bytes, ...] | list[bytes]) -> int:
+  if isinstance(value, (tuple, list)):
+    (item,) = value
+    return int(item)
   return int(value)
 
 
@@ -211,19 +212,21 @@ def _response_value(response: dict[typing.Any, typing.Any], prefix: bytes):
   return None
 
 
-def _parse_uid_set(value: object) -> tuple[int, ...]:
-  rendered = (_text(value) or "").strip()
-  if rendered.startswith("(") and ")" in rendered:
-    rendered = rendered.partition(")")[2].strip()
-  result: set[int] = set()
-  for item in rendered.split(","):
-    start, separator, end = item.strip().partition(":")
-    if not start.isdecimal() or (separator and not end.isdecimal()):
+def _vanished(values: typing.Iterable[bytes | None]) -> tuple[tuple[int, int], ...]:
+  """Keep inclusive UID ranges compact, even after a server forgets its expunge log."""
+  ranges = []
+  for value in values:
+    if value is None:
       continue
-    first = int(start)
-    last = int(end) if separator else first
-    result.update(range(min(first, last), max(first, last) + 1))
-  return tuple(sorted(result))
+    line = value.upper().removeprefix(b"(EARLIER) ")
+    for item in line.split(b","):
+      if not re.fullmatch(rb"[1-9]\d{0,9}(?::[1-9]\d{0,9})?", item):
+        raise MailAdapterError("Invalid VANISHED UID set")
+      ends = tuple(map(int, item.split(b":")))
+      if max(ends) >= 2**32:
+        raise MailAdapterError("Invalid VANISHED UID")
+      ranges.append((min(ends), max(ends)))
+  return tuple(ranges)
 
 
 # Bound the wire data IMAPClient buffers before it can return individual literals.
@@ -314,11 +317,6 @@ def _walk_body_structure(
 
 def _capabilities(client: IMAPClient) -> set[str]:
   return {(_text(item) or "").upper() for item in client.capabilities()}
-
-
-def _highest_modseq(selected: typing.Mapping[bytes, object]) -> int | None:
-  value = selected.get(b"HIGHESTMODSEQ")
-  return _number(value) if value else None
 
 
 def _message_flags(row: dict[bytes, typing.Any]) -> tuple[tuple[str, ...], int | None]:
@@ -530,7 +528,15 @@ class IMAPAdapter:
     for normalized_name, rendered_attributes in _visible_mailboxes(
       client.list_folders(), excluded, None
     ):
-      selected = client.select_folder(normalized_name, readonly=True)
+      selected = {}
+      if "CONDSTORE" in capabilities and not self._qresync_enabled:
+        # STATUS enables mod-sequences before the first SELECT, even without ENABLE.
+        try:
+          selected = client.folder_status(normalized_name, ["UIDVALIDITY", "HIGHESTMODSEQ"])
+        except IMAPClientError:
+          pass  # A server may advertise CONDSTORE but reject this optional STATUS item.
+      if b"UIDVALIDITY" not in selected:
+        selected = client.select_folder(normalized_name, readonly=True)
       uid_validity = _number(selected[b"UIDVALIDITY"])
       mailbox_id = None
       if "OBJECTID" in capabilities:
@@ -560,18 +566,31 @@ class IMAPAdapter:
     mailbox: MailboxFact,
     checkpoint: IMAPCheckpoint | None,
     first_horizon: datetime.datetime,
+    *,
+    synchronize_deletions: bool = True,
   ) -> MailboxChanges:
     client = self._connected()
     if checkpoint and checkpoint.uid_validity != mailbox.uid_validity:
       checkpoint = None
-    selected, removed_uids = self._select(mailbox, checkpoint=checkpoint)
-    highest_modseq = _highest_modseq(selected)
+    selected = self._select(mailbox)
+    highest_modseq = _number(ms) if (ms := selected.get(b"HIGHESTMODSEQ")) else None
+    report_vanished = synchronize_deletions and self._qresync_enabled
+    removed = (
+      () if not synchronize_deletions or (report_vanished and highest_modseq) else None
+    )
+    uid_next = _number(selected[b"UIDNEXT"]) if b"UIDNEXT" in selected else None
     if checkpoint is None:
       # A new UID namespace starts at the selected frontier, even for an empty search.
-      frontier = max(0, _number(selected.get(b"UIDNEXT", 1)) - 1)
+      frontier = max(0, (uid_next or 1) - 1)
       new_uids = client.search(["SINCE", first_horizon.date()])
     else:
       frontier = checkpoint.last_uid
+      if (
+        highest_modseq is not None
+        and highest_modseq == checkpoint.highest_modseq
+        and uid_next == frontier + 1
+      ):
+        return MailboxChanges(next_checkpoint=checkpoint, removed_uid_ranges=removed)
       new_uids = [
         uid for uid in client.search(["UID", f"{frontier + 1}:*"]) if uid > frontier
       ]
@@ -580,30 +599,30 @@ class IMAPAdapter:
     messages = self._fetch_messages(
       uid_validity, new_uids, since=first_horizon if checkpoint is None else None
     )
-    flag_changes: list[FlagChangeFact] = []
+    flag_changes = []
     if checkpoint and checkpoint.highest_modseq is not None and highest_modseq is not None:
-      try:
-        changed = client.fetch(
-          "1:*",
-          ["FLAGS", "MODSEQ"],
-          modifiers=["CHANGEDSINCE", str(checkpoint.highest_modseq)],
-        )
-      except Exception:
-        changed = {}
+      # RFC 7162 §3.2.6: ask for flags and expunges together, after verifying UIDVALIDITY.
+      # Failure must leave the old checkpoint available for the next collection.
+      modifiers = ["CHANGEDSINCE", str(checkpoint.highest_modseq)]
+      if report_vanished:
+        modifiers.append("VANISHED")
+      changed = client.fetch("1:*", ["FLAGS", "MODSEQ"], modifiers=modifiers)
+      if report_vanished:
+        removed = _vanished(client._imap.response("VANISHED")[1])
       new_uid_set = set(new_uids)
       for uid, response in changed.items():
-        if int(uid) in new_uid_set:
+        if uid in new_uid_set:
           continue
+        if b"FLAGS" not in response:
+          raise MailAdapterError("Incomplete flag change response")
         flags, modseq = _message_flags(response)
         flag_changes.append(
-          FlagChangeFact(
-            uid=int(uid), uid_validity=uid_validity, flags=flags, modseq=modseq
-          )
+          FlagChangeFact(uid=uid, uid_validity=uid_validity, flags=flags, modseq=modseq)
         )
     return MailboxChanges(
       messages=messages,
       flag_changes=tuple(flag_changes),
-      removed_uids=removed_uids,
+      removed_uid_ranges=removed,
       next_checkpoint=IMAPCheckpoint(
         uid_validity=uid_validity,
         last_uid=max(frontier, max(new_uids, default=0)),
@@ -612,51 +631,12 @@ class IMAPAdapter:
     )
 
   def _select(
-    self,
-    mailbox: MailboxFact,
-    *,
-    checkpoint: IMAPCheckpoint | None = None,
-    readonly: bool = False,
-  ) -> tuple[dict[bytes, typing.Any], tuple[int, ...]]:
-    name = mailbox.mailbox.name
-    if self._qresync_enabled and checkpoint and checkpoint.highest_modseq is not None:
-      selected, vanished = self._select_qresync(name, checkpoint)
-    else:
-      selected = self._connected().select_folder(name, readonly=readonly)
-      vanished = ()
+    self, mailbox: MailboxFact, *, readonly: bool = False
+  ) -> dict[bytes, typing.Any]:
+    selected = self._connected().select_folder(mailbox.mailbox.name, readonly=readonly)
     if _number(selected[b"UIDVALIDITY"]) != mailbox.uid_validity:
       raise MailAdapterError("Mailbox UIDVALIDITY changed. Collect the mailbox again.")
-    return selected, vanished
-
-  def _select_qresync(
-    self,
-    mailbox_name: str,
-    checkpoint: IMAPCheckpoint,
-  ) -> tuple[dict[bytes, typing.Any], tuple[int, ...]]:
-    client = self._connected()
-    known_uids = f" 1:{checkpoint.last_uid}" if checkpoint.last_uid else ""
-    modifier = (
-      f"(QRESYNC ({checkpoint.uid_validity} {checkpoint.highest_modseq}{known_uids}))"
-    ).encode("ascii")
-    imap = client._imap
-    imap.untagged_responses = {}
-    imap.is_readonly = False
-    response_type, response = client._raw_command(
-      b"SELECT",
-      [client._normalise_folder(mailbox_name), modifier],
-      uid=False,
-    )
-    if response_type != "OK":
-      imap.state = "AUTH"
-    client._checkok("SELECT", response_type, response)
-    imap.state = "SELECTED"
-    vanished = tuple(
-      uid
-      for value in imap.untagged_responses.get("VANISHED", ())
-      for uid in _parse_uid_set(value)
-    )
-    selected = client._process_select_response(imap.untagged_responses)
-    return selected, vanished
+    return selected
 
   @_serialized
   def read_backfill(

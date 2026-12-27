@@ -1,10 +1,10 @@
 """PostgreSQL round trips for Mailbox-scoped snapshots and legacy applications."""
 
 import json
-from uuid import uuid4
 
 import pytest
 
+from tests.extensions.mail.graph import mail_graph, mailbox
 from inkcre_core.business.source import SourceManager
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.info_base.block import BlockForm
@@ -18,6 +18,7 @@ from extensions.mail.schema import (
   CanonicalEmail,
   CanonicalMailbox,
   MailboxFact,
+  MailboxChanges,
   MessageFact,
   SolvedEmail,
 )
@@ -30,20 +31,13 @@ async def test_mailbox_snapshots_replace_without_crossing_occurrences():
 
   async with source_uow() as uow:
     graph = uow.graph
-    anchor = await graph.blocks.create(
-      BlockForm(resolver="core.text.v1", content="Mail fixture")
-    )
-    mail = MailGraphReconciler(uow, anchor)
-    inbox, archive = [
-      await mail.ensure_mailbox(
-        MailboxFact(mailbox=CanonicalMailbox(name=name), uid_validity=4)
-      )
-      for name in ("INBOX", "Archive")
-    ]
+    mail, inbox = await mail_graph(uow)
+    anchor = mail.source_block
+    archive = await mailbox(mail, "Archive")
     message = MessageFact(
       uid_validity=4,
       uid=7,
-      root=CanonicalEmail(message_id=f"{uuid4()}@example.org"),
+      root=CanonicalEmail(message_id="snapshot@example.org"),
       flags=("\\recent", "\\SEEN", "Work", "work"),
     )
     email = await mail.reconcile_message(inbox, message)
@@ -82,8 +76,8 @@ async def test_mailbox_snapshots_replace_without_crossing_occurrences():
     [cleared] = await graph.relations.get_outgoing_many((inbox.id,), to_ids=(email.id,))
     assert cleared.id == original.id
     assert json.loads(cleared.content)["flags"] == []
-    assert await mail.remove_occurrence(inbox, 4, 7)
-    assert not await mail.remove_occurrence(inbox, 4, 7)
+    assert await mail.reconcile_delta(inbox.id, 4, {}, ((7, 7),)) == (0, 1)
+    assert await mail.reconcile_delta(inbox.id, 4, {}, ((7, 7),)) == (0, 0)
     [remaining] = await graph.relations.get(email.id)
     assert remaining.from_block_id == archive.id
     assert json.loads(remaining.content)["flags"][0]["name"] == "\\Draft"
@@ -96,16 +90,9 @@ async def test_retiring_a_legacy_tag_preserves_other_owners_and_references(actio
 
   async with source_uow() as uow:
     graph = uow.graph
-    note = await graph.blocks.create(
-      BlockForm(resolver="core.text.v1", content="User note")
-    )
-    mail = MailGraphReconciler(uow, note)
-    inbox, archive = [
-      await mail.ensure_mailbox(
-        MailboxFact(mailbox=CanonicalMailbox(name=name), uid_validity=4)
-      )
-      for name in ("INBOX", "Archive")
-    ]
+    mail, inbox = await mail_graph(uow)
+    note = mail.source_block
+    archive = await mailbox(mail, "Archive")
     email = await graph.blocks.create(
       BlockForm(resolver="extensions.mail.email.v1", content='{"subject":"Legacy"}')
     )
@@ -150,7 +137,7 @@ async def test_retiring_a_legacy_tag_preserves_other_owners_and_references(actio
       )
       assert json.loads(membership.content)["flags"] == []
     elif action == "expunge":
-      assert await mail.remove_occurrence(inbox, 4, 7)
+      assert await mail.reconcile_delta(inbox.id, 4, {}, ((7, 7),)) == (0, 1)
     else:
       await mail.clear_stale_epoch(inbox.id, 5)
     tags = await graph.relations.get(email.id, include_out=False, content="tags")
@@ -161,18 +148,11 @@ async def test_retiring_a_legacy_tag_preserves_other_owners_and_references(actio
     }
 
 
-async def test_source_lock_preserves_progress_and_detects_deletion():
-  await SourceManager.sync_source_types_async()
-  source = await SourceManager.create(
-    f"{Source.__module__}.{Source.__qualname__}",
-    config={
-      "parameters": {"host": "mail.invalid", "username": "reader", "password": "test"}
-    },
-  )
+async def test_source_lock_preserves_progress_and_detects_deletion(source):
   assert source.id
   reader = Source(_id=source.id)
   binding = MailAccessBinding(
-    protocol="imap", host="mail.invalid", port=993, security="tls", username="reader"
+    protocol="imap", host="mail.invalid", port=993, security="tls", username="me"
   )
   # A login that began under a different configuration cannot claim a fresh Source.
   other = binding.model_copy(update={"username": "someone-else"})
@@ -180,18 +160,16 @@ async def test_source_lock_preserves_progress_and_detects_deletion():
     await reader._bind(other)
   state = await reader._bind(binding)
   fact = MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=4)
-  mailbox_id = await reader._ensure_mailbox(source, fact, state)
+  mailbox_id = await reader._ensure_mailbox(fact, state)
   cursor = IMAPCheckpoint(uid_validity=4, last_uid=7)
-  await reader._merge_checkpoint(mailbox_id, None, cursor)
-  assert (await reader._bind(binding)).checkpoints[str(mailbox_id)] == cursor
+  await reader._merge_checkpoint(state, mailbox_id, MailboxChanges(next_checkpoint=cursor))
+  state = await reader._bind(binding)
+  assert state.checkpoints[str(mailbox_id)] == cursor
   with pytest.raises(MailSourceBindingError):
     await reader._bind(other)
 
   change = FlagChangeFact(uid=7, uid_validity=4, flags=())
-  assert not await reader._apply(source, mailbox_id, change)
+  assert not await reader._apply(state, mailbox_id, change)
   assert await SourceManager.delete(source.id)
-  assert not await reader._apply(source, mailbox_id, change)
-  with pytest.raises(ValueError, match="provenance"):
-    await reader._apply(
-      source, mailbox_id, MessageFact(uid=7, uid_validity=4, root=CanonicalEmail())
-    )
+  with pytest.raises(MailSourceBindingError):
+    await reader._apply(state, mailbox_id, change)

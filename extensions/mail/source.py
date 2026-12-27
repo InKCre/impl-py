@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from functools import partial
 import typing
 
 from inkcre_core.business.source import (
@@ -10,7 +11,6 @@ from inkcre_core.business.source import (
   SourceSearchError,
   SourceSearchPage,
 )
-from inkcre_core.business.source.main import SourceNotFoundError
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.job import JobModel
 from app.schemas.info_base import row_id
@@ -18,14 +18,14 @@ from app.schemas.source import SourceModel
 from libs.obsrv.main import get_logger
 
 from . import Extension
-from .adapter import IMAPAdapter, access_binding, create_mail_adapter
+from .adapter import access_binding, create_mail_adapter
 from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_session
 from .reconcile import MailGraphReconciler
 from .schema import (
   FlagChangeFact,
-  IMAPCheckpoint,
   MailAccessBinding,
   MailboxFact,
+  MailboxChanges,
   MessageFact,
   MailBackfillConfig,
   MailCollectConfig,
@@ -55,11 +55,6 @@ def _access(
   return config, state
 
 
-class _Expunge(typing.NamedTuple):
-  uid_validity: int
-  uid: int
-
-
 async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
   from app.business.extension import EXTENSION_HOST
 
@@ -70,6 +65,30 @@ async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
   persisted = await EXTENSION_HOST.store.get("inkcre/mail")
   config = Extension.validate_config({} if persisted is None else persisted.config)
   return config.default_excluded_mailboxes
+
+
+@contextmanager
+def _attempt(
+  diagnostics: list[dict[str, object]],
+  source: int,
+  action: str,
+  name: str,
+  uid: int | None = None,
+) -> typing.Generator[None]:
+  """A failed mailbox does not block the next. Marking seen never blocks progress."""
+  try:
+    yield
+  except Exception as error:
+    scope: dict[str, object]
+    if uid is None:
+      with suppress(Exception):
+        LOGGER.exception(
+          f"Mail mailbox {action} failed", extra={"source": source, "mailbox": name}
+        )
+      scope = {"scope": "mailbox"}
+    else:
+      scope = {"scope": "seen", "uid": uid}
+    diagnostics.append({**scope, "mailbox": name, "message": str(error)})
 
 
 class Source(
@@ -104,8 +123,8 @@ class Source(
     await self._sync(job, config)
 
   async def _sync(self, job: JobModel, interval: MailBackfillConfig | None) -> None:
-    source, setup = await self._load_effective_source()
-    diagnostics: list[dict[str, typing.Any]] = []
+    source, setup, exclusions = await self._load_effective_source()
+    diagnostics: list[dict[str, object]] = []
     counts = {"messages": 0, "flag_changes": 0, "removals": 0, "mailboxes": 0}
     if interval is None:
       job.state = {"diagnostics": diagnostics, "counts": counts}
@@ -115,52 +134,60 @@ class Source(
       job.state = {"diagnostics": diagnostics, "messages": 0}
       mark_seen = setup.backfill_mark_as_seen
       action = "backfill"
+
+    attempt = partial(_attempt, diagnostics, self._id, action)
     adapter = create_mail_adapter(setup.protocol, setup.parameters)
     async with adapter:
       state = await self._bind(adapter.binding)
-      exclusions = setup.excluded_mailboxes
-      if exclusions is None:  # pragma: no cover - materialization postcondition
-        raise RuntimeError("Mail Source exclusions were not materialized")
       for fact in await adapter.discover_mailboxes(exclusions):
         name = fact.mailbox.name
-        try:
-          mailbox_id = await self._ensure_mailbox(source, fact, state)
+        with attempt(name):
+          mailbox_id = await self._ensure_mailbox(fact, state)
           checkpoint = state.checkpoints.get(str(mailbox_id))
           if interval is None:
             changes = await adapter.read_ordinary_changes(
-              fact, checkpoint, source.created_at
+              fact,
+              checkpoint,
+              source.created_at,
+              synchronize_deletions=setup.synchronize_deletions,
             )
             messages = changes.messages
           else:
             changes = None
             messages = await adapter.read_backfill(fact, interval)
+          if checkpoint and checkpoint.uid_validity != fact.uid_validity:
+            # SELECT has now verified the UID namespace observed during discovery.
+            async with source_uow() as uow:
+              locked, _, _ = await self._current(uow, state, mailbox_id)
+              graph = await MailGraphReconciler.for_source(uow, locked)
+              await graph.clear_stale_epoch(mailbox_id, fact.uid_validity)
           for message in messages:
-            await self._apply(source, mailbox_id, message, organize=interval is None)
+            await self._apply(state, mailbox_id, message, organize=interval is None)
             counts["messages"] += 1
-            if mark_seen:
-              seen = await self._mark_seen(adapter, fact, message, diagnostics)
-              if seen is not None:
-                await self._apply(source, mailbox_id, seen)
+            if mark_seen and not any(flag.casefold() == "\\seen" for flag in message.flags):
+              with attempt(name, message.uid):
+                await adapter.mark_seen(fact, message.uid)
+                seen = FlagChangeFact(
+                  uid_validity=message.uid_validity,
+                  uid=message.uid,
+                  flags=(*message.flags, "\\Seen"),
+                )
+                await self._apply(state, mailbox_id, seen)
           if changes is None:
             continue
-          for change in changes.flag_changes:
-            if await self._apply(source, mailbox_id, change):
-              counts["flag_changes"] += 1
-          if setup.synchronize_deletions:
-            for uid in changes.removed_uids:
-              removed = _Expunge(changes.next_checkpoint.uid_validity, uid)
-              if await self._apply(source, mailbox_id, removed):
-                counts["removals"] += 1
-          await self._merge_checkpoint(mailbox_id, checkpoint, changes.next_checkpoint)
+          if changes.removed_uid_ranges is None:
+            diagnostics.append(
+              {
+                "scope": "removals",
+                "mailbox": name,
+                "message": "Cannot confirm removals without QRESYNC and HIGHESTMODSEQ",
+              }
+            )
+          flagged, removed = await self._merge_checkpoint(state, mailbox_id, changes)
+          counts["flag_changes"] += flagged
+          counts["removals"] += removed
           state.checkpoints[str(mailbox_id)] = changes.next_checkpoint
           counts["mailboxes"] += 1
-        except Exception as error:
-          with suppress(Exception):
-            LOGGER.exception(
-              f"Mail mailbox {action} failed",
-              extra={"source": self._id, "mailbox": name},
-            )
-          diagnostics.append({"scope": "mailbox", "mailbox": name, "message": str(error)})
     if interval is not None:
       job.state["messages"] = counts["messages"]
 
@@ -170,21 +197,23 @@ class Source(
       raise MailSourceBindingError("Mail Source no longer exists")
     return source
 
-  async def _load_effective_source(self) -> tuple[SourceModel, MailSourceConfig]:
+  async def _load_effective_source(
+    self,
+  ) -> tuple[SourceModel, MailSourceConfig, MailboxExclusionPolicy]:
     async with source_uow() as uow:
       source = await self._require_source(uow, lock=False)
       config, _ = _access(source)
     if config.excluded_mailboxes is not None:
-      return source, config
+      return source, config, config.excluded_mailboxes
     defaults = await _mail_extension_default_exclusions()
     async with source_uow() as uow:
       source = await self._require_source(uow, lock=True)
       config, _ = _access(source)
       if config.excluded_mailboxes is None:
-        config = config.model_copy(update={"excluded_mailboxes": defaults})
+        config.excluded_mailboxes = defaults
         source.config = config.model_dump(mode="json")
         await uow.sources.save(source)
-      return source, config
+      return source, config, config.excluded_mailboxes
 
   async def _bind(self, binding: MailAccessBinding) -> MailSourceState:
     # A checkpoint may have advanced while opening the IMAP connection.
@@ -197,88 +226,63 @@ class Source(
         await uow.sources.save(source)
       return state
 
-  @staticmethod
-  async def _ensure_mailbox(
-    source: SourceModel, fact: MailboxFact, state: MailSourceState
-  ) -> int:
+  async def _ensure_mailbox(self, fact: MailboxFact, base: MailSourceState) -> int:
     async with source_uow() as uow:
-      try:
-        reconciler = await MailGraphReconciler.for_source(uow, source)
-      except SourceNotFoundError as error:
-        raise ValueError("Mail Source no longer exists") from error
-      mailbox_id = row_id(await reconciler.ensure_mailbox(fact))
-      previous = state.checkpoints.get(str(mailbox_id))
-      if previous is not None and previous.uid_validity != fact.uid_validity:
-        await reconciler.clear_stale_epoch(mailbox_id, fact.uid_validity)
-      return mailbox_id
+      source = await self._require_source(uow, lock=True)
+      _access(source, base.binding)
+      reconciler = await MailGraphReconciler.for_source(uow, source)
+      return row_id(await reconciler.ensure_mailbox(fact))
 
-  @staticmethod
-  async def _mark_seen(
-    adapter: IMAPAdapter,
-    mailbox: MailboxFact,
-    message: MessageFact,
-    diagnostics: list[dict[str, typing.Any]],
-  ) -> FlagChangeFact | None:
-    if any(flag.casefold() == "\\seen" for flag in message.flags):
-      return None
-    try:
-      await adapter.mark_seen(mailbox, message.uid)
-    except Exception as error:
-      name = mailbox.mailbox.name
-      diagnostics.append(
-        {"scope": "seen", "mailbox": name, "uid": message.uid, "message": str(error)}
-      )
-      return None
-    return FlagChangeFact(
-      uid_validity=message.uid_validity, uid=message.uid, flags=(*message.flags, "\\Seen")
-    )
+  async def _current(
+    self, uow: SourceUnitOfWork, base: MailSourceState, mailbox_id: int
+  ) -> tuple[SourceModel, MailSourceConfig, MailSourceState]:
+    """Reject stale observations under the same lock used to apply each graph write."""
+    source = await self._require_source(uow, lock=True)
+    setup, state = _access(source, base.binding)
+    key = str(mailbox_id)
+    if state.checkpoints.get(key) != base.checkpoints.get(key):
+      raise MailSourceBindingError("Mailbox progress changed during collection")
+    return source, setup, state
 
-  @staticmethod
   async def _apply(
-    source: SourceModel,
+    self,
+    base: MailSourceState,
     mailbox_id: int,
-    change: MessageFact | FlagChangeFact | _Expunge,
+    change: MessageFact | FlagChangeFact,
     *,
     organize: bool = False,
   ) -> bool:
     async with source_uow() as uow:
+      source, _, _ = await self._current(uow, base, mailbox_id)
       mailbox = await uow.graph.blocks.get(mailbox_id)
-      # The host locks and reloads the source by ID, including on older SDKs.
-      try:
-        reconciler = (
-          await MailGraphReconciler.for_source(uow, source) if mailbox is not None else None
-        )
-      except SourceNotFoundError:
-        reconciler = None
-      if reconciler is None or mailbox is None:
-        if isinstance(change, MessageFact):
-          raise ValueError("Mail graph provenance is no longer available")
-        return False
-      match change:
-        case MessageFact():
-          await reconciler.reconcile_message(mailbox, change, organize=organize)
-          return True
-        case FlagChangeFact():
-          return await reconciler.reconcile_flag_change(
-            mailbox, change.uid_validity, change.uid, change.flags
-          )
-        case _Expunge():
-          return await reconciler.remove_occurrence(
-            mailbox, change.uid_validity, change.uid
-          )
+      if mailbox is None:
+        raise MailSourceBindingError("Mail graph provenance is no longer available")
+      reconciler = await MailGraphReconciler.for_source(uow, source)
+      if isinstance(change, MessageFact):
+        await reconciler.reconcile_message(mailbox, change, organize=organize)
+        return True
+      return await reconciler.reconcile_flag_change(
+        mailbox, change.uid_validity, change.uid, change.flags
+      )
 
   async def _merge_checkpoint(
-    self,
-    mailbox_id: int,
-    observed: IMAPCheckpoint | None,
-    proposed: IMAPCheckpoint,
-  ) -> None:
+    self, base: MailSourceState, mailbox_id: int, changes: MailboxChanges
+  ) -> tuple[int, int]:
     async with source_uow() as uow:
-      source = await self._require_source(uow, lock=True)
-      state = MailSourceState.model_validate(source.state or {})
-      current = state.checkpoints.get(str(mailbox_id))
-      if current != observed:
-        return
-      state.checkpoints[str(mailbox_id)] = proposed
-      source.state = state.model_dump(mode="json")
-      await uow.sources.save(source)
+      source, setup, state = await self._current(uow, base, mailbox_id)
+      counts = (0, 0)
+      proposed = changes.next_checkpoint
+      removed = (changes.removed_uid_ranges or ()) if setup.synchronize_deletions else ()
+      if changes.flag_changes or removed:
+        reconciler = await MailGraphReconciler.for_source(uow, source)
+        counts = await reconciler.reconcile_delta(
+          mailbox_id,
+          proposed.uid_validity,
+          {change.uid: change.flags for change in changes.flag_changes},
+          removed,
+        )
+      if proposed != state.checkpoints.get(str(mailbox_id)):
+        state.checkpoints[str(mailbox_id)] = proposed
+        source.state = state.model_dump(mode="json")
+        await uow.sources.save(source)
+      return counts

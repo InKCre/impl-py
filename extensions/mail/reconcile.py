@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 import json
 import re
@@ -158,21 +159,27 @@ class MailGraphReconciler:
   async def clear_stale_epoch(self, mailbox_id: int, uid_validity: int) -> None:
     """Remove locators and their scoped flag applications from an invalid epoch."""
     relations = await self.uow.graph.relations.get(mailbox_id, include_in=False)
-    legacy_email_ids: set[int] = set()
-    for relation in relations:
-      value = _membership(relation)
-      if value and value.get("uid_validity") != uid_validity:
-        if "flags" not in value:
-          legacy_email_ids.add(relation.to_block_id)
-        await self.uow.graph.relations.remove(relation)
-    if legacy_email_ids:
-      await self._delete_legacy_tags(mailbox_id, legacy_email_ids)
+    await self._remove(
+      mailbox_id,
+      [
+        r
+        for r in relations
+        if (value := _membership(r)) and value.get("uid_validity") != uid_validity
+      ],
+    )
+
+  async def _remove(self, mailbox_id: int, targets: list[RelationModel]) -> None:
+    legacy = {r.to_block_id for r in targets if "flags" not in json.loads(r.content)}
+    if legacy:
+      await self._delete_legacy_tags(mailbox_id, legacy)
+    await self.uow.graph.relations.delete_many([row_id(r) for r in targets])
 
   async def reconcile_message(
     self, mailbox: BlockModel, fact: MessageFact, *, organize: bool = False
   ) -> BlockModel:
     mailbox_id = row_id(mailbox)
-    matches = await self._occurrences(mailbox_id, fact.uid_validity, fact.uid)
+    found = await self._occurrences(mailbox_id, fact.uid_validity, ((fact.uid, fact.uid),))
+    matches = found.get(fact.uid)
     if matches:
       targets = {edge.to_block_id for edge in matches}
       if len(targets) != 1:
@@ -201,7 +208,7 @@ class MailGraphReconciler:
       )
       await self.uow.graph.relations.create(mailbox_id, email_id, compact_json(contains))
     elif len(matches) == 1:
-      await self._replace_flags(matches[0], fact.flags)
+      await self._replace_flags(mailbox_id, [(matches[0], fact.flags)])
 
     publication = await self._reconcile_mailing_list(email, fact)
     outgoing = await self.uow.graph.relations.get(email_id, include_in=False)
@@ -253,41 +260,56 @@ class MailGraphReconciler:
     uid: int,
     flags: tuple[str, ...],
   ) -> bool:
-    matches = await self._occurrences(row_id(mailbox), uid_validity, uid)
-    if len(matches) != 1:
-      return False
-    [target] = matches
-    email = await self.uow.graph.blocks.get(target.to_block_id)
-    if email is None or email.resolver != EMAIL_RESOLVER:
-      return False
-    await self._replace_flags(target, flags)
-    return True
+    changed, _ = await self.reconcile_delta(row_id(mailbox), uid_validity, {uid: flags}, ())
+    return bool(changed)
 
-  async def remove_occurrence(
+  async def reconcile_delta(
     self,
-    mailbox: BlockModel,
+    mailbox_id: int,
     uid_validity: int,
-    uid: int,
-  ) -> bool:
-    mailbox_id = row_id(mailbox)
-    matches = await self._occurrences(mailbox_id, uid_validity, uid)
-    if len(matches) != 1:
-      return False
-    [target] = matches
-    if "flags" not in json.loads(target.content):
-      await self._delete_legacy_tags(mailbox_id, {target.to_block_id})
-    await self.uow.graph.relations.remove(target)
-    return True
+    flags: dict[int, tuple[str, ...]],
+    removed: tuple[tuple[int, int], ...],
+  ) -> tuple[int, int]:
+    """Ambiguous UIDs never authorize a write. Bound work by local occurrences."""
+    ranges = (*removed, *((uid, uid) for uid in flags))
+    matches = await self._occurrences(mailbox_id, uid_validity, ranges)
+    unique = {uid: rows[0] for uid, rows in matches.items() if len(rows) == 1}
+    targets = {unique[uid].to_block_id for uid in flags.keys() & unique.keys()}
+    emails = await self.uow.graph.blocks.metadata(targets)
+    updates = [
+      (edge, observed)
+      for uid, observed in flags.items()
+      if (edge := unique.get(uid))
+      and (email := emails.get(edge.to_block_id))
+      and email.resolver == EMAIL_RESOLVER
+    ]
+    await self._replace_flags(mailbox_id, updates)
 
-  async def _replace_flags(self, relation: RelationModel, flags: tuple[str, ...]) -> None:
-    membership = ContainsRelation.model_validate_json(relation.content)
-    if "flags" not in membership.model_fields_set:
-      await self._delete_legacy_tags(relation.from_block_id, {relation.to_block_id})
-    membership.flags = _flag_snapshot(flags, membership.flags)
-    content = compact_json(membership)
-    if content != relation.content:
-      relation.content = content
-      await self.uow.graph.relations.save(relation)
+    # Intersect only local UIDs. Even overlapping ranges visit each match once.
+    vanished = []
+    if removed:
+      uids = sorted(unique)
+      end = 0
+      for lo, hi in sorted(removed):
+        start = bisect_left(uids, lo, end)
+        end = bisect_right(uids, hi, start)
+        vanished.extend(unique[uid] for uid in uids[start:end])
+      await self._remove(mailbox_id, vanished)
+    return len(updates), len(vanished)
+
+  async def _replace_flags(
+    self, mailbox_id: int, updates: list[tuple[RelationModel, tuple[str, ...]]]
+  ) -> None:
+    legacy = set()
+    for relation, flags in updates:
+      membership = ContainsRelation.model_validate_json(relation.content)
+      if "flags" not in membership.model_fields_set:
+        legacy.add(relation.to_block_id)
+      membership.flags = _flag_snapshot(flags, membership.flags)
+      # The UoW flushes all changed membership rows together.
+      relation.content = compact_json(membership)
+    if legacy:
+      await self._delete_legacy_tags(mailbox_id, legacy)
 
   async def _delete_legacy_tags(self, mailbox_id: int, email_ids: set[int]) -> None:
     """Retire only Mail-owned applications. Keep Flag Blocks and user references."""
@@ -391,19 +413,19 @@ class MailGraphReconciler:
       await self.uow.graph.blocks.save(block)
 
   async def _occurrences(
-    self,
-    mailbox_id: int,
-    uid_validity: int,
-    uid: int,
-  ) -> list[RelationModel]:
+    self, mailbox_id: int, uid_validity: int, selection: tuple[tuple[int, int], ...]
+  ) -> dict[int, list[RelationModel]]:
     repo = self.uow.graph.relations
-    return [
-      relation
-      for relation in await repo.outgoing_integer_candidates(mailbox_id, "uid", uid)
-      if (value := _membership(relation))
-      and value.get("uid_validity") == uid_validity
-      and value.get("uid") == uid
-    ]
+    matches: dict[int, list[RelationModel]] = defaultdict(list)
+    for row in await repo.outgoing_integer_candidates(mailbox_id, "uid", selection):
+      value = _membership(row)
+      if not value or value.get("uid_validity") != uid_validity:
+        continue
+      uid = value.get("uid")
+      # Count legacy numeric equivalents as well: a second match forbids deletion.
+      if isinstance(uid, int) or isinstance(uid, float) and uid.is_integer():
+        matches[int(uid)].append(row)
+    return matches
 
   async def _reconcile_components(
     self,

@@ -2,19 +2,18 @@
 
 import pytest
 
+from tests.extensions.mail.graph import mail_graph, mailbox
 from tests.database import TestSession, seed_blocks, seed_relation
 
-from inkcre_core.persistence.source.uow import SourceUnitOfWork, source_uow
+from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm
 from extensions.mail.reconcile import EMAIL_RESOLVER, MailGraphReconciler
 from extensions.mail.resolver import EmailResolver
 from extensions.mail.schema import (
   CanonicalEmail,
-  CanonicalMailbox,
   CanonicalMimePart,
   ComponentRelation,
-  MailboxFact,
   MessageFact,
   MimePartFact,
   ParticipantFact,
@@ -23,15 +22,6 @@ from extensions.mail.schema import (
 
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
-
-
-async def _mailbox(uow: SourceUnitOfWork) -> tuple[MailGraphReconciler, BlockModel]:
-  source = await uow.graph.blocks.create(BlockForm(resolver="core.text.v1", content="Mail"))
-  mail = MailGraphReconciler(uow, source)
-  inbox = await mail.ensure_mailbox(
-    MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=4)
-  )
-  return mail, inbox
 
 
 async def test_replay_retains_unchanged_edges_and_header_order():
@@ -51,7 +41,7 @@ async def test_replay_retains_unchanged_edges_and_header_order():
     references=refs,
   )
   async with source_uow() as uow:
-    mail, inbox = await _mailbox(uow)
+    mail, inbox = await mail_graph(uow)
     email = await mail.reconcile_message(inbox, message)
     assert email.id and mail.source_block.id
     await uow.graph.relations.create(email.id, mail.source_block.id, "user link")
@@ -127,7 +117,7 @@ async def test_reply_graph_refreshes_shared_ancestors_and_rejects_cycles():
 
 async def test_ambiguous_references_keep_their_own_anchors_on_replay():
   async with source_uow() as uow:
-    mail, inbox = await _mailbox(uow)
+    mail, inbox = await mail_graph(uow)
     graph = uow.graph
     ref = "ambiguous@example.org"
     candidates = await graph.blocks.create_many(
@@ -152,15 +142,14 @@ async def test_ambiguous_references_keep_their_own_anchors_on_replay():
     await graph.relations.create(inbox.id, email.id, membership.content)
     assert (await mail.reconcile_message(inbox, message)).id == email.id
     assert len(await graph.relations.get(inbox.id, include_in=False)) == 2
-    assert not await mail.reconcile_flag_change(inbox, 4, 9, ("\\Seen",))
-    assert not await mail.remove_occurrence(inbox, 4, 9)
+    assert await mail.reconcile_delta(inbox.id, 4, {9: ("\\Seen",)}, ((9, 9),)) == (0, 0)
     replay = await graph.relations.get(email.id, include_in=False)
     assert {r.id for r in replay} == {r.id for r in edges}
 
 
 async def test_uid_filter_keeps_ambiguous_legacy_memberships():
   async with source_uow() as uow:
-    mail, inbox = await _mailbox(uow)
+    mail, inbox = await mail_graph(uow)
     email = await mail.reconcile_message(
       inbox, MessageFact(uid=1, uid_validity=4, root=CanonicalEmail())
     )
@@ -174,22 +163,18 @@ async def test_uid_filter_keeps_ambiguous_legacy_memberships():
       r'{"uid":1,"type":"contains","uid_validity":4,"flags":[{"name":"x\u0000y"}]}',
     ):
       duplicate = await repo.create(inbox.id, email.id, content)
-      assert not await mail.remove_occurrence(inbox, 4, 1)
+      assert await mail.reconcile_delta(inbox.id, 4, {}, ((1, 2),)) == (0, 0)
       assert duplicate.id
       await repo.delete_many({duplicate.id})
-    assert await mail.remove_occurrence(inbox, 4, 1)
+    assert await mail.reconcile_delta(inbox.id, 4, {}, ((1, 9), (11, 2**32 - 1))) == (0, 1)
 
 
 async def test_email_id_stays_within_source_and_never_absorbs_a_second_uid():
   async with source_uow() as uow:
-    mail, inbox = await _mailbox(uow)
-    other, unrelated = await _mailbox(uow)
-    archive, sent = [
-      await mail.ensure_mailbox(
-        MailboxFact(mailbox=CanonicalMailbox(name=name), uid_validity=4)
-      )
-      for name in ("Archive", "Sent")
-    ]
+    mail, inbox = await mail_graph(uow)
+    other, unrelated = await mail_graph(uow)
+    archive = await mailbox(mail, "Archive")
+    sent = await mailbox(mail, "Sent")
 
     def observed(uid: int, message_id: str | None = None) -> MessageFact:
       root = CanonicalEmail(email_id="same-provider-id", message_id=message_id)
@@ -216,7 +201,7 @@ async def test_email_id_stays_within_source_and_never_absorbs_a_second_uid():
 
 async def test_mime_reuse_checks_membership_beyond_first_page():
   async with source_uow() as uow:
-    mail, inbox = await _mailbox(uow)
+    mail, inbox = await mail_graph(uow)
     graph = uow.graph
     root = CanonicalEmail(message_id="message@example.org")
     used, free = await graph.blocks.create_many(
@@ -243,6 +228,6 @@ async def test_mime_reuse_checks_membership_beyond_first_page():
       role="attachment", part_id="2"
     )
     # A later header-only observation cannot become a download source for this part.
-    other, archive = await _mailbox(uow)
+    other, archive = await mail_graph(uow)
     plain = MessageFact(uid=1, uid_validity=4, root=root)
     assert (await other.reconcile_message(archive, plain)).id == used.id
