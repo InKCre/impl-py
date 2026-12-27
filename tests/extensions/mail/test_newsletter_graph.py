@@ -155,9 +155,8 @@ async def test_publication_grouping_replay_and_historical_body_upgrade():
 @pytest.mark.usefixtures("job_execution")
 async def test_manage_existing_list_round_trip(monkeypatch):
   from app.business.extension import EXTENSION_HOST
-  from inkcre_core.business.job import JobManager
+  from tests.jobs import execute_job
   from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-  from inkcre_core.schemas.job import JobStatus
   from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
   from extensions.mail.management import ManageMailingList
   from extensions.mail.newsletter import NEWSLETTER_TEXT_RESOLVER
@@ -212,14 +211,10 @@ async def test_manage_existing_list_round_trip(monkeypatch):
     await uow.graph.relations.create(first.id, unrelated.id, '{"role":"attachment"}')
 
   async def manage(name, enabled):
-    job = await JobManager.create(
+    result = await execute_job(
       ManageMailingList.type,
       {"block": second.id, "display_name": name, "as_newsletter": enabled},
     )
-    assert job.id is not None
-    assert await JobManager.run(job.id)
-    result = await JobManager.get(job.id)
-    assert result is not None and result.status == JobStatus.FINISHED
     return result.state
 
   async def read(message):

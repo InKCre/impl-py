@@ -33,6 +33,7 @@ from inkcre_core.business.organization import SynthesisBehaviorResolver
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.source import SourceManager
+from tests.jobs import execute_job
 from inkcre_core.business.job import JobManager
 from inkcre_core.database_contract.jobs import (
   MATERIAL_SUMMARY,
@@ -143,17 +144,19 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch):
   before = await SourceManager.get(source.id)
   assert before is not None
 
-  async def run(**options):
-    return await _job(REFERENCE_EXPANSION.id, block=issue.id, **options)
+  async def run(*, expected=JobStatus.FINISHED, **options):
+    return await execute_job(
+      REFERENCE_EXPANSION.id, {"block": issue.id, **options}, expected=expected
+    )
 
   async def summarize():
-    return await _job(MATERIAL_SUMMARY.id, references_of=issue.id, model=3)
+    return await execute_job(MATERIAL_SUMMARY.id, {"references_of": issue.id, "model": 3})
 
   discovered = await run()
-  assert discovered.status == JobStatus.FINISHED
   assert [item["url"] for item in discovered.state["items"]] == [FIRST, SECOND, VIDEO]
-  invalid = await run(action="collect", urls=[FIRST, "https://elsewhere.example"])
-  assert invalid.status == JobStatus.FAILED
+  await run(
+    action="collect", urls=[FIRST, "https://elsewhere.example"], expected=JobStatus.FAILED
+  )
   eligible.return_value = False
   pending = await JobManager.create(
     MATERIAL_SUMMARY.id, {"references_of": issue.id, "model": 3}
@@ -189,14 +192,13 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch):
   collected = await expand_from_agent(url=FIRST)
   assert isinstance(collected, list) and len(collected) == 1
   assert fetches == [FIRST] and not prompts
-  again = await _job(
-    REFERENCE_EXPANSION.id, block=another.id, action="collect", urls=[FIRST]
+  again = await execute_job(
+    REFERENCE_EXPANSION.id, {"block": another.id, "action": "collect", "urls": [FIRST]}
   )
   (duplicate,) = again.state["items"]
   assert duplicate["title"] == "Again" and duplicate["original"] == collected[0]["original"]
   assert fetches == [FIRST]
   first = await run(action="collect")
-  assert first.status == JobStatus.FINISHED
   a, b, c = first.state["items"]
   assert a["status"] == "collected" and a["original"] == collected[0]["original"]
   assert b["status"] == "fetch_failed" and b["reason"] == "timeout"
@@ -254,20 +256,12 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch):
   async with source_uow() as uow:
     await uow.graph.blocks.edit_block(one["original"], content="Corrected fact")
   assert await current_summary(one["original"]) is None
-  updated = await _job(MATERIAL_SUMMARY.id, block=one["original"], model=3)
+  updated = await execute_job(MATERIAL_SUMMARY.id, {"block": one["original"], "model": 3})
   assert updated.state["items"][0]["summary"] != one["summary"]
   assert prompts[-1] == "Corrected fact"
   assert len(prompts) == 4
-  assert (await run()).status == JobStatus.FINISHED
+  await run()
   assert len(fetches) == 3
-
-
-async def _job(kind, **options):
-  job = await JobManager.create(kind, options)
-  assert job.id is not None and await JobManager.run(job.id)
-  stored = await JobManager.get(job.id)
-  assert stored is not None
-  return stored
 
 
 @pytest.mark.acceptance
@@ -343,8 +337,7 @@ https://github.com/contributor).
       messages=messages,
       next_checkpoint=IMAPCheckpoint(uid_validity=1, last_uid=messages[-1].uid),
     )
-    result = await _job(SOURCE_COLLECT.id, source=source.id)
-    assert result.status == JobStatus.FINISHED
+    result = await execute_job(SOURCE_COLLECT.id, {"source": source.id})
     assert not result.state["diagnostics"]
 
   async def expansion_jobs():

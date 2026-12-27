@@ -65,7 +65,8 @@ from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from tests.database import TestSession, read_relations, seed_blocks, seed_relation
 
 from tests.media import store_media
-from .media import execute_job, run_job, save_interpretation
+from tests.jobs import execute_job, run_job
+from .media import save_interpretation
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("media_graph")]
 

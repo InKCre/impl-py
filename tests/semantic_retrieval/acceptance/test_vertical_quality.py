@@ -35,6 +35,7 @@ from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
+from tests.jobs import run_source_job
 from tests.database import (
   TestSession,
   isolated_config,
@@ -66,7 +67,7 @@ from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
   VectorRetrievalOptions,
 )
-from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.memos import Extension as MemosExtension
@@ -269,19 +270,6 @@ def _create_source(source_type: str, config: FeedSourceConfig) -> int:
     return required_id(source.id)
 
 
-async def _collect_source(source_id: int) -> None:
-  job = await JobManager.create(
-    SOURCE_COLLECT_JOB_TYPE,
-    {"source": source_id, "config": {}},
-  )
-  job_id = required_id(job.id)
-  assert await JobManager.run(job_id)
-  with TestSession() as db:
-    closed = db.get(JobModel, job_id)
-  assert closed is not None
-  assert closed.status is JobStatus.FINISHED, closed.state
-
-
 def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
   with TestSession() as db:
     feed = next(
@@ -352,7 +340,7 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
           user_agent="InKCre semantic-retrieval acceptance/1",
         ),
       )
-      await _collect_source(source_id)
+      await run_source_job(SOURCE_COLLECT_JOB_TYPE, source_id)
       feed_id, item_id = _feed_entities(
         source_id,
         manifest.producer_inputs[alias]["item_title"],

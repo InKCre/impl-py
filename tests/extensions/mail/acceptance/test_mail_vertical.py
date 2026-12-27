@@ -21,12 +21,12 @@ from inkcre_core.business.source import (
   SOURCE_COLLECT_JOB_TYPE,
   SourceManager,
 )
+from tests.jobs import run_source_job
 from tests.database import TestSession
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
-from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.mail import Extension
@@ -109,23 +109,6 @@ async def _bootstrap_runtime_catalogs() -> None:
   await StorageManager.setup_builtin_storages_async()
   await SourceManager.sync_source_types_async()
   await JobManager.sync_job_types()
-
-
-async def _run_job(
-  job_type: str,
-  source_id: int,
-  config: dict | None = None,
-) -> JobModel:
-  job = await JobManager.create(
-    job_type,
-    {"source": source_id, "config": config or {}},
-  )
-  assert job.id is not None
-  assert await JobManager.run(job.id)
-  with TestSession() as db:
-    persisted = db.get(JobModel, job.id)
-    assert persisted is not None
-    return persisted
 
 
 def _email(message_id: str) -> BlockModel | None:
@@ -276,8 +259,7 @@ async def test_mail_collection_backfill_and_materialization(
     internal_date=current_date,
   )
 
-  first = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-  assert first.status == JobStatus.FINISHED
+  first = await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   assert first.state["diagnostics"] == []
   assert first.state["counts"]["messages"] == 2
   inbox = _mailbox("INBOX")
@@ -319,8 +301,7 @@ async def test_mail_collection_backfill_and_materialization(
   assert participant_roles == {"from", "to", "cc"}
 
   before_repeat = _graph_counts()
-  repeated = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-  assert repeated.status == JobStatus.FINISHED
+  repeated = await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   assert repeated.state["diagnostics"] == []
   assert _graph_counts() == before_repeat
 
@@ -330,8 +311,7 @@ async def test_mail_collection_backfill_and_materialization(
     internal_date=current_date + datetime.timedelta(seconds=2),
   )
   dovecot.replace_flags("INBOX", reply_uid, ("\\Answered",))
-  changed = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-  assert changed.status == JobStatus.FINISHED
+  await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   completed_parent = _email("deep-module-parent@inkcre.acceptance")
   assert completed_parent is not None and completed_parent.id == sparse_parent.id
   assert CanonicalEmail.model_validate_json(completed_parent.content).subject
@@ -404,12 +384,11 @@ async def test_mail_collection_backfill_and_materialization(
   _set_source_config(source.id, configured)
 
   checkpoint_before = MailSourceState.model_validate(_source(source.id).state)
-  backfill = await _run_job(
+  backfill = await run_source_job(
     SOURCE_BACKFILL_JOB_TYPE,
     source.id,
     {"since": "2026-08-01", "before": "2026-08-02"},
   )
-  assert backfill.status == JobStatus.FINISHED
   assert backfill.state["diagnostics"] == []
   historical = _email("safety-property-historical@inkcre.acceptance")
   assert historical is not None
@@ -417,44 +396,41 @@ async def test_mail_collection_backfill_and_materialization(
   assert MailSourceState.model_validate(_source(source.id).state) == checkpoint_before
 
   graph_after_backfill = _graph_counts()
-  repeated_backfill = await _run_job(
+  await run_source_job(
     SOURCE_BACKFILL_JOB_TYPE,
     source.id,
     {"since": "2026-08-01", "before": "2026-08-02"},
   )
-  assert repeated_backfill.status == JobStatus.FINISHED
   assert _graph_counts() == graph_after_backfill
-  empty = await _run_job(
+  empty = await run_source_job(
     SOURCE_BACKFILL_JOB_TYPE,
     source.id,
     {"since": "2026-08-02", "before": "2026-08-03"},
   )
-  assert empty.status == JobStatus.FINISHED and empty.state["messages"] == 0
+  assert empty.state["messages"] == 0
 
   inherited = MailSourceConfig.model_validate(_source(source.id).config)
   assert inherited.excluded_mailboxes is not None
   assert inherited.excluded_mailboxes.names == ["Excluded"]
   _set_extension_exclusion("Archive")
-  await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   unchanged = MailSourceConfig.model_validate(_source(source.id).config)
   assert unchanged.excluded_mailboxes is not None
   assert unchanged.excluded_mailboxes.names == ["Excluded"]
   _set_source_config(source.id, unchanged.model_copy(update={"excluded_mailboxes": None}))
-  await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   rematerialized = MailSourceConfig.model_validate(_source(source.id).config)
   assert rematerialized.excluded_mailboxes is not None
   assert rematerialized.excluded_mailboxes.names == ["Archive"]
 
   dovecot.expunge("INBOX", removal_uid)
-  ignored_removal = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-  assert ignored_removal.status == JobStatus.FINISHED
+  await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   assert _locator(inbox.id, removal_uid) is not None
 
   synchronized = rematerialized.model_copy(update={"synchronize_deletions": True})
   _set_source_config(source.id, synchronized)
   dovecot.expunge("INBOX", parent_uid)
-  applied_removal = await _run_job(SOURCE_COLLECT_JOB_TYPE, source.id)
-  assert applied_removal.status == JobStatus.FINISHED
+  await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
   assert _locator(inbox.id, parent_uid) is None
   assert _locator(inbox.id, removal_uid) is not None
   assert _email("deep-module-parent@inkcre.acceptance") is not None

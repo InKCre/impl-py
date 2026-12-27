@@ -68,7 +68,8 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
-from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.job import JobModel
+from tests.jobs import execute_job
 from tests.database import TestSession, isolated_config, required_id
 
 from .video_assets import CAPTURE_TOPICS, nasa_assets, render_slides, sintel_asset
@@ -491,17 +492,6 @@ async def _store(
     return required_id(video.id), edges
 
 
-async def _job(job_type: str, parameters: dict[str, Any]) -> JobModel:
-  job = await JobManager.create(job_type, parameters)
-  job_id = required_id(job.id)
-  assert await JobManager.run(job_id)
-  with TestSession() as db:
-    persisted = db.get(JobModel, job_id)
-  assert persisted is not None
-  assert persisted.status == JobStatus.FINISHED, (job_id, persisted.status)
-  return persisted
-
-
 def _job_report(job: JobModel) -> dict[str, Any]:
   return {"id": job.id, "type": job.type, "status": job.status.value}
 
@@ -553,7 +543,7 @@ async def test_embedded_subtitle_is_organized_and_recalled(nasa, calls, run_repo
   media = _inspect(video_path)
   assert {"video", "audio", "subtitle"} <= set(media["streams"])
   video, _ = await _store(video_path)
-  job = await _job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
+  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
   graph = await _graph(video)
   assert "flight software" in _faithful(graph, "subtitle").casefold()
   assert not graph["transcript"] and not calls.ai["asr"]
@@ -587,7 +577,7 @@ async def test_spoken_video_uses_real_asr_chunks(nasa, calls, run_report):
   chunks = extract_audio_chunks(video_path.read_bytes())
   assert len(chunks) >= 2
   video, _ = await _store(video_path)
-  job = await _job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
+  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
   graph = await _graph(video)
   assert not graph["subtitle"]
   transcript = _faithful(graph, "transcript")
@@ -614,7 +604,7 @@ async def test_silent_slides_run_deduplicated_ocr(tmp_path, calls, run_report):
   media = _inspect(video_path)
   assert media["streams"] == ["video"]
   video, _ = await _store(video_path)
-  job = await _job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
+  job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video})
   graph = await _graph(video)
   assert not graph["subtitle"] and not graph["transcript"] and not calls.ai["asr"]
   text = _faithful(graph, "text").casefold()
@@ -645,7 +635,7 @@ async def test_large_video_automatic_linked_srt_and_revision(
   decoy, _ = await _store(render_slides(tmp_path / "unmarked-briefing.mp4"))
   video, links = await _store(video_path, title="NASA GPM", srt=srt)
   candidate = await MediaInterpretationBehaviorResolver.record_candidate(video)
-  first = await _job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  first = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   initial = await _graph(video)
   assert "flight software" in _faithful(initial, "subtitle").casefold()
   assert _faithful(initial, "subtitle") == format_timestamped_subtitles(
@@ -669,12 +659,12 @@ async def test_large_video_automatic_linked_srt_and_revision(
   assert decoy < video and previous["id"] < unmarked["id"]
   before = {name: list(statuses) for name, statuses in calls.ai.items()}
   chat_before = list(calls.chat)
-  repeat = await _job(MEDIA_INTERPRETATION_JOB_TYPE, {})
+  repeat = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   assert await _graph(video) == initial and calls.ai == before
   assert await _graph(decoy) == discovered and calls.chat == chat_before
 
   assert repeat.state["selected"] == 0
-  revision = await _job(
+  revision = await execute_job(
     EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": video, "recompute": True}
   )
   updated = await _graph(video)
@@ -711,7 +701,7 @@ async def test_opensubtitles_real_download_and_personal_capture_rejection(
   assert "subtitle" not in movie_media["streams"]
   assert 880_000 <= movie_media["duration_ms"] <= 900_000
   movie, movie_links = await _store(movie_path, title="Sintel")
-  movie_job = await _job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": movie})
+  movie_job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": movie})
   movie_graph = await _graph(movie)
   assert len(TIMESTAMP.findall(_faithful(movie_graph, "subtitle"))) >= 10
   assert len(movie_graph["interpretation"]) == 1, calls.chat
@@ -757,7 +747,9 @@ async def test_opensubtitles_real_download_and_personal_capture_rejection(
   capture_media = _inspect(capture_path)
   assert capture_media["streams"] == ["video"] and capture_media["duration_ms"] < 60_000
   capture, capture_links = await _store(capture_path, title=capture_path.name)
-  capture_job = await _job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": capture})
+  capture_job = await execute_job(
+    EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": capture}
+  )
   capture_graph = await _graph(capture)
   assert not capture_graph["subtitle"]
   assert "meeting checklist" in _faithful(capture_graph, "text").casefold()

@@ -49,7 +49,8 @@ from inkcre_core.schemas.organization import MediaInterpretationRequest
 from tests.database import TestSession, read_relations, seed_block, seed_relation
 
 from tests.media import store_media
-from .media import execute_job, use_text_only_model
+from tests.jobs import execute_job
+from .media import use_text_only_model
 
 pytestmark = pytest.mark.database
 _SUBTITLE = "Flight software integration rehearsal"

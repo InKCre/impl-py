@@ -1,9 +1,7 @@
 """Media fixtures written and read through real storage and Jobs."""
 
-from inkcre_core.business.job import JobManager
 from inkcre_core.business.organization import SUBMIT_GRAPH_TOOL
 from inkcre_core.schemas.ai import AIModelModel, AssistantMessage, ChatCapability, ToolCall
-from inkcre_core.schemas.job import JobModel, JobStatus
 from tests.database import TestSession
 
 
@@ -12,18 +10,6 @@ TEXT_CHAT = ChatCapability(
   output_modalities=("text",),
   features=("tool_calling",),
 )
-
-
-async def execute_job(job_type: str, parameters: dict) -> JobModel:
-  return await run_job(await JobManager.create(job_type, parameters))
-
-
-async def run_job(job: JobModel) -> JobModel:
-  assert job.id is not None
-  assert await JobManager.run(job.id)
-  persisted = await JobManager.get(job.id)
-  assert persisted is not None and persisted.status == JobStatus.FINISHED, persisted
-  return persisted
 
 
 def save_interpretation(block: int, text: str) -> AssistantMessage:

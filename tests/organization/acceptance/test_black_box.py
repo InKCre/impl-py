@@ -30,8 +30,9 @@ from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import ChatCapability
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
+from tests.jobs import execute_job
 from tests.database import (
   TestSession,
   isolated_config,
@@ -122,18 +123,12 @@ async def _configure_agents(create_model, seed_record) -> None:
 async def _run_round(round_number: int) -> list[dict[str, object]]:
   results: list[dict[str, object]] = []
   for name, handler in _BEHAVIORS.items():
-    job = await JobManager.create(handler.contract().id, {"max_seeds": 100})
-    job_id = required_id(job.id)
-    claimed = await JobManager.run(job_id)
-    with TestSession() as db_session:
-      closed = db_session.get(JobModel, job_id)
-    assert claimed and closed is not None
-    assert closed.status is JobStatus.FINISHED, closed.state
+    closed = await execute_job(handler.contract().id, {"max_seeds": 100})
     results.append(
       {
         "round": round_number,
         "behavior": name,
-        "job": job_id,
+        "job": required_id(closed.id),
         "status": closed.status.value,
         "state": closed.state,
       }

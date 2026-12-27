@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -22,9 +23,11 @@ from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.source import SourceModel
+from tests.jobs import run_source_job
 from tests.database import (
   TestSession,
   read_block,
+  required_id,
   read_relations,
   seed_block,
   seed_relation,
@@ -35,6 +38,7 @@ from extensions.rss.reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
   ENCLOSURE_RESOLVER_ID,
+  FEED_ITEM_RESOLVER_ID,
   FEED_RELATION,
   FEED_RESOLVER_ID,
   FULL_TEXT_RELATION,
@@ -215,32 +219,30 @@ class FeedHTTPDouble(TestServer):
 
 
 def _create_source(source_type: str, config: FeedSourceConfig) -> int:
-  with TestSession() as db_session:
-    source = SourceModel(
-      type=source_type,
-      nickname="rss-integration-test",
-      config=config.model_dump(mode="json"),
-    )
-    db_session.add(source)
-    db_session.commit()
-    db_session.refresh(source)
-    assert source.id is not None
-    return source.id
-
-
-def _reload_job(job_id: int) -> JobModel:
-  with TestSession() as db_session:
-    return db_session.exec(sqlmodel.select(JobModel).where(JobModel.id == job_id)).one()
-
-
-async def _run_job(source_id: int, config: dict | None = None) -> JobModel:
-  job = await JobManager.create(
-    SOURCE_COLLECT_JOB_TYPE,
-    {"source": source_id, "config": config or {}},
+  source = SourceModel(
+    type=source_type, nickname="rss-integration-test", config=config.model_dump(mode="json")
   )
-  assert job.id is not None
-  assert await JobManager.run(job.id)
-  return _reload_job(job.id)
+  with TestSession() as db, db.begin():
+    db.add(source)
+  return required_id(source.id)
+
+
+def _set_feed_url(source_id: int, url: str) -> None:
+  with TestSession() as db, db.begin():
+    source = db.get_one(SourceModel, source_id)
+    source.config = {**source.config, "feed_url": url}
+
+
+def _counts(*, created=0, updated=0, unchanged=0, skipped=0):
+  return {
+    "created": created,
+    "updated": updated,
+    "unchanged": unchanged,
+    "skipped": skipped,
+  }
+
+
+_run_job = partial(run_source_job, SOURCE_COLLECT_JOB_TYPE)
 
 
 def _feed_roots(source_id: int) -> list[tuple[BlockModel, CanonicalFeed]]:
@@ -255,29 +257,36 @@ def _feed_roots(source_id: int) -> list[tuple[BlockModel, CanonicalFeed]]:
   return matches
 
 
-def _feed_root(source_id: int) -> tuple[BlockModel, CanonicalFeed]:
-  matches = _feed_roots(source_id)
-  assert len(matches) == 1
-  return matches[0]
-
-
 def _feed_items(feed_block_id: int) -> list[tuple[BlockModel, CanonicalFeedItem]]:
-  with TestSession() as db_session:
-    relations = db_session.exec(
-      sqlmodel.select(RelationModel).where(
-        RelationModel.to_block_id == feed_block_id,
-        RelationModel.content == FEED_RELATION,
+  with TestSession() as db:
+    members = read_relations(
+      feed_block_id, include_out=False, content=FEED_RELATION, db_session=db
+    )
+    items = []
+    for link in members:
+      block = db.get_one(BlockModel, link.from_block_id)
+      items.append((block, CanonicalFeedItem.model_validate_json(block.content)))
+    return items
+
+
+@pytest.fixture
+async def materialize():
+  api = fastapi.FastAPI()
+  router = fastapi.APIRouter(prefix="/rss")
+  register_api(router)
+  api.include_router(router)
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=api), base_url="http://test"
+  ) as client:
+
+    async def post(ids: list[int], **options):
+      response = await client.post(
+        "/rss/enclosures/materialize", json={"enclosure_block_ids": ids, **options}
       )
-    ).all()
-    return [
-      (
-        db_session.get_one(BlockModel, relation.from_block_id),
-        CanonicalFeedItem.model_validate_json(
-          db_session.get_one(BlockModel, relation.from_block_id).content
-        ),
-      )
-      for relation in relations
-    ]
+      assert response.status_code == 200, response.text
+      return response.json()["results"]
+
+    yield post
 
 
 @pytest.fixture
@@ -287,7 +296,7 @@ async def server(feed_runtime):
 
 
 async def test_rss_collection_reconciliation_watermark_conditional_and_manual_enclosure(
-  server, create_storage
+  server, create_storage, materialize
 ):
   source_id = _create_source(
     "extensions.rss.rss.Source",
@@ -304,18 +313,14 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
     JobManager.run(first_job.id),
   )
   assert sorted(claims) == [False, True]
-  first_job = _reload_job(first_job.id)
+  with TestSession() as db:
+    first_job = db.get_one(JobModel, first_job.id)
   assert first_job.status == JobStatus.FINISHED
-  assert first_job.state["items"] == {
-    "created": 2,
-    "updated": 0,
-    "unchanged": 0,
-    "skipped": 0,
-  }
+  assert first_job.state["items"] == _counts(created=2)
   assert any(item["code"] == "malformed_item" for item in first_job.state["diagnostics"])
   assert server.feed_requests == 1
 
-  feed_block, feed = _feed_root(source_id)
+  ((feed_block, feed),) = _feed_roots(source_id)
   assert feed.family == "rss"
   assert feed.declared_self_url == f"{server.base_url}/rss.xml"
   assert feed_block.id is not None
@@ -324,44 +329,28 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
   exact_item = next(item for item in items if item[1].source_native_id == "rss-guid-1")
   exact_item_id = exact_item[0].id
   assert exact_item_id is not None
-  full_text = read_relations(
-    exact_item_id,
-    include_in=False,
-    include_out=True,
-    content=FULL_TEXT_RELATION,
-  )
+  full_text = read_relations(exact_item_id, include_in=False, content=FULL_TEXT_RELATION)
   assert len(full_text) == 1
   assert "independently fetched main text" in (
     await ResolverManager.get(exact_item[0]).get_text(materialize_missing=False) or ""
   )
 
   not_modified_job = await _run_job(source_id)
-  assert not_modified_job.status == JobStatus.FINISHED
   assert not_modified_job.state["not_modified"] is True
   assert len(_feed_items(feed_block.id)) == 2
 
   server.rss_revision = 2
   server.rss_etag = '"rss-v2"'
   update_job = await _run_job(source_id)
-  assert update_job.status == JobStatus.FINISHED
-  assert update_job.state["items"] == {
-    "created": 1,
-    "updated": 1,
-    "unchanged": 0,
-    "skipped": 1,
-  }
-  assert len(_feed_items(feed_block.id)) == 3
-  updated_item = next(
-    item for item in _feed_items(feed_block.id) if item[1].source_native_id == "rss-guid-1"
-  )
+  assert update_job.state["items"] == _counts(created=1, updated=1, skipped=1)
+  updated = _feed_items(feed_block.id)
+  assert len(updated) == 3
+  updated_item = next(item for item in updated if item[1].source_native_id == "rss-guid-1")
   assert updated_item[0].id == exact_item_id
   assert updated_item[1].title == "First article updated"
 
   enclosure_relations = read_relations(
-    exact_item_id,
-    include_in=False,
-    include_out=True,
-    content=ENCLOSURE_RELATION,
+    exact_item_id, include_in=False, content=ENCLOSURE_RELATION
   )
   assert len(enclosure_relations) == 7
   enclosure_ids: dict[str, int] = {}
@@ -379,53 +368,29 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
     "archive.zip": "core.zip.v1",
     "unknown.bin": "core.file.v1",
   }
-  api = fastapi.FastAPI()
-  router = fastapi.APIRouter(prefix="/rss")
-  register_api(router)
-  api.include_router(router)
   webdav_storage_id = create_storage(
     "webdav", endpoint=f"{server.base_url}/webdav", username="fixture", password="fixture"
   )
   pool_id = create_storage("writable_pool", storage_ids=[webdav_storage_id])
 
-  async with httpx.AsyncClient(
-    transport=httpx.ASGITransport(app=api),
-    base_url="http://test",
-  ) as client:
-    for name, storage_id in (("image.png", -4), ("unknown.bin", pool_id)):
-      payload = {
-        "enclosure_block_ids": [enclosure_ids[name]],
-        "target_storage_id": storage_id,
-      }
-      first, second = await asyncio.gather(
-        client.post("/rss/enclosures/materialize", json=payload),
-        client.post("/rss/enclosures/materialize", json=payload),
-      )
-      results = (first.json()["results"][0], second.json()["results"][0])
-      assert {item["status"] for item in results} == {"created", "existing"}, results
-      assert results[0]["content_block_id"] == results[1]["content_block_id"]
-    ordered_names = tuple(expected_resolvers)
-    response = await client.post(
-      "/rss/enclosures/materialize",
-      json={
-        "enclosure_block_ids": [
-          *(enclosure_ids[name] for name in ordered_names),
-          2_147_000_000,
-        ]
-      },
+  for name, storage_id in (("image.png", -4), ("unknown.bin", pool_id)):
+    (first,), (second,) = await asyncio.gather(
+      materialize([enclosure_ids[name]], target_storage_id=storage_id),
+      materialize([enclosure_ids[name]], target_storage_id=storage_id),
     )
-  assert response.status_code == 200
-  results = response.json()["results"]
-  assert [result["resolver_id"] for result in results[:-1]] == [
-    expected_resolvers[name] for name in ordered_names
-  ]
+    assert {first["status"], second["status"]} == {"created", "existing"}
+    assert first["content_block_id"] == second["content_block_id"]
+
+  results = await materialize(
+    [*(enclosure_ids[name] for name in expected_resolvers), 2_147_000_000]
+  )
+  assert [result["resolver_id"] for result in results[:-1]] == list(
+    expected_resolvers.values()
+  )
   assert results[-1]["status"] == "failed"
-  for name in ordered_names:
+  for name in expected_resolvers:
     content_relations = read_relations(
-      enclosure_ids[name],
-      include_in=False,
-      include_out=True,
-      content=CONTENT_RELATION,
+      enclosure_ids[name], include_in=False, content=CONTENT_RELATION
     )
     assert len(content_relations) == 1
     content_block = read_block(content_relations[0].to_block_id)
@@ -439,12 +404,7 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
 
   server.rss_etag = '"rss-v3"'
   replay_job = await _run_job(source_id)
-  assert replay_job.state["items"] == {
-    "created": 0,
-    "updated": 0,
-    "unchanged": 2,
-    "skipped": 1,
-  }
+  assert replay_job.state["items"] == _counts(unchanged=2, skipped=1)
 
   assert (
     replay_job.state["primary_item_block_ids"] == update_job.state["primary_item_block_ids"]
@@ -452,18 +412,12 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
 
   server.omit_first_rss_item = True
   server.rss_etag = '"rss-v4"'
-  missing_old_job = await _run_job(source_id)
-  assert missing_old_job.status == JobStatus.FINISHED
+  await _run_job(source_id)
   assert len(_feed_items(feed_block.id)) == 3
 
   alternate_feed_url = f"{server.base_url}/rss-alt.xml"
-  with TestSession() as db_session:
-    source = db_session.get_one(SourceModel, source_id)
-    source.config = {**source.config, "feed_url": alternate_feed_url}
-    db_session.add(source)
-    db_session.commit()
+  _set_feed_url(source_id, alternate_feed_url)
   changed_url_job = await _run_job(source_id)
-  assert changed_url_job.status == JobStatus.FINISHED
   assert changed_url_job.state.get("not_modified") is not True
   assert len(_feed_items(feed_block.id)) == 3
   with TestSession() as db_session:
@@ -476,13 +430,8 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
   assert server.feed_requests == before_scheduled + 1
 
   no_self_feed_url = f"{server.base_url}/rss-no-self.xml"
-  with TestSession() as db_session:
-    source = db_session.get_one(SourceModel, source_id)
-    source.config = {**source.config, "feed_url": no_self_feed_url}
-    db_session.add(source)
-    db_session.commit()
-  new_feed_job = await _run_job(source_id)
-  assert new_feed_job.status == JobStatus.FINISHED
+  _set_feed_url(source_id, no_self_feed_url)
+  await _run_job(source_id)
   roots_after_identity_change = _feed_roots(source_id)
   assert len(roots_after_identity_change) == 2
   with TestSession() as db_session:
@@ -498,12 +447,7 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
     ),
   )
   discard_job = await _run_job(discard_source_id)
-  assert discard_job.state["items"] == {
-    "created": 1,
-    "updated": 0,
-    "unchanged": 0,
-    "skipped": 1,
-  }
+  assert discard_job.state["items"] == _counts(created=1, skipped=1)
 
   # The second article now has two membership edges. The first article must
   # commit, but the failed round cannot advance the subscription checkpoint.
@@ -512,21 +456,14 @@ async def test_rss_collection_reconciliation_watermark_conditional_and_manual_en
   feed_id = discard_job.state["feed"]["block_id"]
   (second_id,) = discard_job.state["primary_item_block_ids"]
   duplicate = seed_relation(second_id, feed_id, FEED_RELATION)
-  failed = await _run_job(discard_source_id)
-  assert failed.status == JobStatus.FAILED
+  failed = await _run_job(discard_source_id, expected=JobStatus.FAILED)
   assert failed.state["items"]["created"] == 1
   assert failed.state["diagnostics"][-1]["code"] == "primary_persistence_failed"
   with TestSession() as db, db.begin():
     assert db.get_one(SourceModel, discard_source_id).state["etag"] == '"rss-v4"'
     db.delete(duplicate)
   retry = await _run_job(discard_source_id)
-  assert retry.status == JobStatus.FINISHED
-  assert retry.state["items"] == {
-    "created": 0,
-    "updated": 0,
-    "unchanged": 2,
-    "skipped": 1,
-  }
+  assert retry.state["items"] == _counts(unchanged=2, skipped=1)
 
 
 async def test_atom_family_failure_and_automatic_enclosure_materialization(server):
@@ -539,40 +476,23 @@ async def test_atom_family_failure_and_automatic_enclosure_materialization(serve
     ),
   )
 
-  wrong_family_job = await _run_job(source_id)
-  assert wrong_family_job.status == JobStatus.FAILED
+  await _run_job(source_id, expected=JobStatus.FAILED)
   with TestSession() as db_session:
     source = db_session.get_one(SourceModel, source_id)
     assert source.state == {}
 
   server.atom_returns_wrong_family = False
-  atom_job = await _run_job(source_id)
-  assert atom_job.status == JobStatus.FINISHED
-  feed_block, feed = _feed_root(source_id)
+  await _run_job(source_id)
+  ((feed_block, feed),) = _feed_roots(source_id)
   assert feed.family == "atom"
   assert feed_block.id is not None
-  items = _feed_items(feed_block.id)
-  assert len(items) == 1
-  item_id = items[0][0].id
-  assert item_id is not None
-  assert not read_relations(
-    item_id,
-    include_in=False,
-    include_out=True,
-    content=FULL_TEXT_RELATION,
-  )
-  enclosure = read_relations(
-    item_id,
-    include_in=False,
-    include_out=True,
-    content=ENCLOSURE_RELATION,
-  )
+  ((item, _),) = _feed_items(feed_block.id)
+  item_id = required_id(item.id)
+  assert not read_relations(item_id, include_in=False, content=FULL_TEXT_RELATION)
+  enclosure = read_relations(item_id, include_in=False, content=ENCLOSURE_RELATION)
   assert len(enclosure) == 1
   content = read_relations(
-    enclosure[0].to_block_id,
-    include_in=False,
-    include_out=True,
-    content=CONTENT_RELATION,
+    enclosure[0].to_block_id, include_in=False, content=CONTENT_RELATION
   )
   assert len(content) == 1
   semantic = read_block(content[0].to_block_id)
@@ -599,25 +519,25 @@ async def test_replay_rechecks_membership_and_edits_between_item_commits():
 
   first_id = (await replay(first)).block_id
   second_id = (await replay(second)).block_id
-  with TestSession() as db, db.begin():
-    db.get_one(BlockModel, second_id).content = first.model_dump_json()
-  with pytest.raises(FeedGraphIntegrityError, match="duplicate exact item identity"):
-    await replay(first)
-  with TestSession() as db, db.begin():
-    db.get_one(BlockModel, second_id).content = '{"title":"bad","authors":42}'
-  with pytest.raises(FeedGraphIntegrityError, match="invalid canonical content"):
-    await replay(first)
+  for document, resolver, reason in [
+    (first.model_dump_json(), FEED_ITEM_RESOLVER_ID, "duplicate exact item identity"),
+    ('{"title":"bad","authors":42}', FEED_ITEM_RESOLVER_ID, "invalid canonical content"),
+    # The original content digest must not conceal a switch of resolver.
+    (second.model_dump_json(), "core.text.v1", "exact item root"),
+  ]:
+    with TestSession() as db, db.begin():
+      block = db.get_one(BlockModel, second_id)
+      block.content, block.resolver = document, resolver
+    with pytest.raises(FeedGraphIntegrityError, match=reason):
+      await replay(first)
+
   with TestSession() as db, db.begin():
     db.delete(db.get_one(BlockModel, second_id))
-    db.get_one(BlockModel, first_id).resolver = "core.text.v1"
-  with pytest.raises(FeedGraphIntegrityError, match="exact item root"):
-    await replay(first)
+  assert (await replay(first)).block_id == first_id
 
 
-async def test_materialize_preserves_missing_targets_and_per_item_results():
+async def test_materialize_preserves_missing_targets_and_per_item_results(materialize):
   Extension._init_resolvers()
-  api = fastapi.FastAPI()
-  register_api(api.router)
   content = CanonicalEnclosure(
     family="rss", url="https://example.org/file"
   ).model_dump_json()
@@ -626,15 +546,7 @@ async def test_materialize_preserves_missing_targets_and_per_item_results():
   child = seed_block(BlockForm(resolver="core.file.v1", content="file"))
   assert valid.id is not None and broken.id is not None and child.id is not None
 
-  async def materialize():
-    async with httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=api), base_url="http://test"
-    ) as client:
-      return await client.post(
-        "/enclosures/materialize",
-        json={"enclosure_block_ids": [valid.id, broken.id, valid.id]},
-      )
-
+  batch = [valid.id, broken.id, valid.id]
   seed_relation(valid.id, child.id, CONTENT_RELATION)
   with TestSession() as db, db.begin():
     db.connection().execute(
@@ -642,12 +554,12 @@ async def test_materialize_preserves_missing_targets_and_per_item_results():
         from_block_id=broken.id, to_block_id=None, content=CONTENT_RELATION
       )
     )
-  rows = (await materialize()).json()["results"]
+  rows = await materialize(batch)
   assert [row["status"] for row in rows] == ["existing", "failed", "existing"]
   assert rows[0] == rows[2] and rows[0]["content_block_id"] == child.id
-  assert rows[1]["error"]
+  assert "content child is missing" in rows[1]["error"]
   seed_relation(broken.id, child.id, CONTENT_RELATION)
-  assert "more than one" in (await materialize()).json()["results"][1]["error"]
+  assert "more than one" in (await materialize(batch))[1]["error"]
 
   from extensions.rss.resolver import EnclosureResolver
 
@@ -657,7 +569,7 @@ async def test_materialize_preserves_missing_targets_and_per_item_results():
     db.get_one(BlockModel, valid.id).content = "{}"
   with pytest.raises(pydantic.ValidationError):
     await retained.materialize_content(target_storage_id=-4)
-  assert (await materialize()).json()["results"][0]["status"] == "failed"
+  assert (await materialize(batch))[0]["status"] == "failed"
 
   with mock.patch.dict(ResolverManager.RESOLVER_CLS):
     del ResolverManager.RESOLVER_CLS[ENCLOSURE_RESOLVER_ID]
@@ -666,7 +578,7 @@ async def test_materialize_preserves_missing_targets_and_per_item_results():
       async def materialize_content(self, *, target_storage_id: int):
         raise RuntimeError(f"replacement received {target_storage_id}")
 
-    replaced = (await materialize()).json()["results"]
+    replaced = await materialize(batch)
     assert [row["error"] for row in replaced] == ["replacement received -4"] * 3
 
 
@@ -705,16 +617,16 @@ async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtim
     db.get_one(SourceModel, source_id).state = observed
   with mock.patch("extensions.rss.service.fetch_http_bytes", delayed_response):
     job = await _run_job(source_id)
-  assert job.status == JobStatus.FINISHED and job.state["not_modified"]
+  assert job.state["not_modified"]
   with TestSession() as db:
     assert db.get_one(SourceModel, source_id).state == advanced
 
 
 @pytest.fixture
-def replay_feed(feed_runtime):
+def replay_feed(server):
   from extensions.rss.http import HTTPBytesResponse
 
-  url = "https://example.org/feed"
+  url = f"{server.base_url}/feed"
   source_id = _create_source(
     "extensions.rss.rss.Source", FeedSourceConfig(feed_url=url, fetch_full_text=False)
   )
@@ -751,7 +663,6 @@ def replay_feed(feed_runtime):
       job = await _run_job(
         source_id, {"download_enclosures": download, "fetch_full_text": text}
       )
-    assert job.status == JobStatus.FINISHED
     return job
 
   return url, collect
