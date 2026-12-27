@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import time
 import uuid
+from unittest.mock import MagicMock, call
 
 import psycopg
 import pytest
@@ -157,56 +158,45 @@ def test_quiescence_gate_tracks_real_postgresql_session_states() -> None:
 
 
 def test_flush_lsn_is_read_only_and_validates_the_database_value() -> None:
-  class LsnCursor:
-    def __init__(self, value: str) -> None:
-      self.value = value
-      self.statements: list[str] = []
-
-    def execute(self, statement: str) -> None:
-      self.statements.append(statement)
-
-    def fetchone(self):
-      return (self.value,)
-
-  class LsnConnection:
-    def __init__(self, value: str) -> None:
-      self.fake_cursor = LsnCursor(value)
-
-    def transaction(self):
-      return nullcontext()
-
-    def cursor(self):
-      return self.fake_cursor
-
-  connection = LsnConnection("0/AB12CD34")
+  connection = MagicMock(spec=psycopg.Connection)
+  cursor = connection.cursor.return_value
+  cursor.fetchone.side_effect = [("0/AB12CD34",), ("not-an-lsn",)]
 
   assert read_flush_lsn(connection) == "0/AB12CD34"
-  assert connection.fake_cursor.statements == [
-    "SET TRANSACTION READ ONLY",
-    "SELECT pg_current_wal_flush_lsn()::text",
+  connection.transaction.assert_called_once_with()
+  assert cursor.execute.call_args_list == [
+    call("SET TRANSACTION READ ONLY"),
+    call("SELECT pg_current_wal_flush_lsn()::text"),
   ]
-
   with pytest.raises(RuntimeError, match="invalid WAL flush LSN"):
-    read_flush_lsn(LsnConnection("not-an-lsn"))
+    read_flush_lsn(connection)
+
+
+OWNER_URL = "postgresql://neondb_owner:owner-secret@ep-prod.neon.tech:5432/neondb"
+POSTGREST_CONFIG = json.dumps(
+  {
+    "PGRST_DB_URI": "postgresql://authenticator:postgrest-secret@ep-prod.neon.tech/neondb",
+    "PGRST_JWT_SECRET": "shared-jwt-secret",
+  }
+)
+
+
+def _core_config(
+  host: str = "ep-prod", peer: uuid.UUID = CORE_PEER_ID, *, driver: str = ""
+) -> str:
+  return json.dumps(
+    {
+      "DATABASE_URL": f"postgresql{driver}://inkcre_core:core-secret@{host}.neon.tech/neondb",
+      "JWT_SECRET": "shared-jwt-secret",
+      "PEER_ID": str(peer),
+    }
+  )
 
 
 def test_app_configuration_check_redacts_secrets_and_matches_roles_and_branch() -> None:
-  owner_url = "postgresql://neondb_owner:owner-secret@ep-prod.neon.tech:5432/neondb"
-  core_config = json.dumps(
-    {
-      "DATABASE_URL": "postgresql+psycopg://inkcre_core:core-secret@ep-prod.neon.tech/neondb",
-      "JWT_SECRET": "shared-jwt-secret",
-      "PEER_ID": str(CORE_PEER_ID),
-    }
+  report = verify_app_configuration(
+    OWNER_URL, _core_config(driver="+psycopg"), POSTGREST_CONFIG, CORE_APP_NAME
   )
-  postgrest_config = json.dumps(
-    {
-      "PGRST_DB_URI": "postgresql://authenticator:postgrest-secret@ep-prod.neon.tech/neondb",
-      "PGRST_JWT_SECRET": "shared-jwt-secret",
-    }
-  )
-
-  report = verify_app_configuration(owner_url, core_config, postgrest_config, CORE_APP_NAME)
 
   assert report == {
     "core_database_matches_neon_branch": True,
@@ -224,44 +214,14 @@ def test_app_configuration_check_redacts_secrets_and_matches_roles_and_branch() 
   assert "shared-jwt-secret" not in rendered
 
 
-def test_app_configuration_rejects_wrong_database_branch() -> None:
-  owner_url = "postgresql://neondb_owner:owner-secret@ep-prod.neon.tech/neondb"
-  core_config = json.dumps(
-    {
-      "DATABASE_URL": "postgresql://inkcre_core:core-secret@ep-other.neon.tech/neondb",
-      "JWT_SECRET": "shared-jwt-secret",
-      "PEER_ID": str(CORE_PEER_ID),
-    }
-  )
-  postgrest_config = json.dumps(
-    {
-      "PGRST_DB_URI": "postgresql://authenticator:postgrest-secret@ep-prod.neon.tech/neondb",
-      "PGRST_JWT_SECRET": "shared-jwt-secret",
-    }
-  )
-
+@pytest.mark.parametrize(
+  "core",
+  [_core_config(host="ep-other"), _core_config(peer=uuid.UUID(int=1))],
+  ids=["wrong-database-branch", "wrong-peer-id"],
+)
+def test_app_configuration_rejects_wrong_deployment_identity(core: str) -> None:
   with pytest.raises(ValueError, match="selected deployment identity"):
-    verify_app_configuration(owner_url, core_config, postgrest_config, CORE_APP_NAME)
-
-
-def test_app_configuration_rejects_peer_id_outside_canonical_app_identity() -> None:
-  owner_url = "postgresql://neondb_owner:owner-secret@ep-prod.neon.tech/neondb"
-  core_config = json.dumps(
-    {
-      "DATABASE_URL": "postgresql://inkcre_core:core-secret@ep-prod.neon.tech/neondb",
-      "JWT_SECRET": "shared-jwt-secret",
-      "PEER_ID": str(uuid.uuid4()),
-    }
-  )
-  postgrest_config = json.dumps(
-    {
-      "PGRST_DB_URI": "postgresql://authenticator:postgrest-secret@ep-prod.neon.tech/neondb",
-      "PGRST_JWT_SECRET": "shared-jwt-secret",
-    }
-  )
-
-  with pytest.raises(ValueError, match="selected deployment identity"):
-    verify_app_configuration(owner_url, core_config, postgrest_config, CORE_APP_NAME)
+    verify_app_configuration(OWNER_URL, core, POSTGREST_CONFIG, CORE_APP_NAME)
 
 
 def test_inventory_command_uses_heroku_peer_identity_without_checked_in_profile(
@@ -273,19 +233,8 @@ def test_inventory_command_uses_heroku_peer_identity_without_checked_in_profile(
     "MIGRATION_DATABASE_URL": database_url,
     "APP_DATABASE_IDENTITY_URL": database_url,
     "HEROKU_APP_NAME": CORE_APP_NAME,
-    "CORE_CONFIG_JSON": json.dumps(
-      {
-        "DATABASE_URL": "postgresql://inkcre_core:secret@ep-prod.neon.tech/neondb",
-        "JWT_SECRET": "shared-jwt-secret",
-        "PEER_ID": str(CORE_PEER_ID),
-      }
-    ),
-    "POSTGREST_CONFIG_JSON": json.dumps(
-      {
-        "PGRST_DB_URI": "postgresql://authenticator:secret@ep-prod.neon.tech/neondb",
-        "PGRST_JWT_SECRET": "shared-jwt-secret",
-      }
-    ),
+    "CORE_CONFIG_JSON": _core_config(),
+    "POSTGREST_CONFIG_JSON": POSTGREST_CONFIG,
     "HEAD_SHA": "source-revision",
     "CORE_IMAGE_DIGEST": "image-digest",
     "GITHUB_STEP_SUMMARY": str(summary_path),
@@ -305,22 +254,14 @@ def test_inventory_command_uses_heroku_peer_identity_without_checked_in_profile(
     },
   }
 
-  def database_connection(url: str):
-    assert url == database_url
-    return nullcontext(connection)
-
-  def collect_database_inventory(actual_connection, peer_id: uuid.UUID) -> dict:
-    assert actual_connection is connection
-    assert peer_id == CORE_PEER_ID
-    return inventory
-
   connection = object()
-  monkeypatch.setattr(production_preflight, "database_connection", database_connection)
-  monkeypatch.setattr(
-    production_preflight, "collect_database_inventory", collect_database_inventory
-  )
-
+  database = MagicMock(return_value=nullcontext(connection))
+  collect = MagicMock(return_value=inventory)
+  monkeypatch.setattr(production_preflight, "database_connection", database)
+  monkeypatch.setattr(production_preflight, "collect_database_inventory", collect)
   assert production_preflight.main() == 0
+  database.assert_called_once_with(database_url)
+  collect.assert_called_once_with(connection, CORE_PEER_ID)
   captured = capsys.readouterr()
   assert captured.err == ""
   report = json.loads(captured.out)

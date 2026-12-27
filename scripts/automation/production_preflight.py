@@ -3,7 +3,11 @@ import json
 import os
 import sys
 import uuid
+from typing import LiteralString
 from urllib.parse import unquote, urlsplit
+
+from psycopg import Connection
+from psycopg.rows import DictRow, dict_row
 
 from app.database_contract.connection import database_connection
 from inkcre_core.database_contract.constants import (
@@ -16,17 +20,6 @@ from inkcre_core.database_contract.constants import (
   PROTOCOL_SCHEMA,
 )
 from app.database_contract.migration import get_repository_heads, is_linear_upgrade
-
-
-def _json_value(value):
-  if isinstance(value, (datetime.date, datetime.datetime)):
-    return value.isoformat()
-  return value
-
-
-def _query(cursor, statement: str, parameters=()) -> list[tuple]:
-  cursor.execute(statement, parameters)
-  return list(cursor.fetchall())
 
 
 def _database_identity(value: str) -> tuple[str, int | None, str, str]:
@@ -89,246 +82,157 @@ def verify_app_configuration(
   }
 
 
-def collect_database_inventory(connection, core_peer_id: uuid.UUID) -> dict:
+def collect_database_inventory(connection: Connection, core_peer_id: uuid.UUID) -> dict:
   """Take one transactionally consistent, read-only operational snapshot."""
-  with connection.transaction():
-    cursor = connection.cursor()
+  with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
-    current_migrations = [
-      row[0]
-      for row in _query(
-        cursor,
-        "SELECT version_num FROM alembic_version ORDER BY version_num",
-      )
-    ]
-    contract_rows = _query(
-      cursor,
-      f"""
+    def query(statement: LiteralString, params: tuple = ()) -> list[DictRow]:
+      return [
+        {
+          key: value.isoformat() if isinstance(value, datetime.date) else value
+          for key, value in row.items()
+        }
+        for row in cursor.execute(statement, params)
+      ]
+
+    migrations = query("SELECT version_num FROM alembic_version ORDER BY version_num")
+    contract = query(f"""
       SELECT contract_revision, environment, owner_role
       FROM {INTERNAL_SCHEMA}.contract_state
       WHERE singleton
-      """,
-    )
-    if len(contract_rows) != 1:
+    """)
+    if len(contract) != 1:
       raise RuntimeError("database contract state is missing or ambiguous")
-    contract_revision, environment, owner_role = contract_rows[0]
+    current = contract[0]
 
-    peer_rows = _query(
-      cursor,
-      f"""
+    peers = query(f"""
       SELECT id::text, name, application_version, lease_expires_at,
-             COALESCE(lease_expires_at > transaction_timestamp(), false)
+             COALESCE(lease_expires_at > transaction_timestamp(), false) AS lease_active
       FROM {PROTOCOL_SCHEMA}.peers
       ORDER BY id
-      """,
-    )
-    peers = [
-      {
-        "id": row[0],
-        "name": row[1],
-        "application_version": row[2],
-        "lease_expires_at": _json_value(row[3]),
-        "lease_active": row[4],
-      }
-      for row in peer_rows
-    ]
+    """)
     if not any(row["id"] == str(core_peer_id) for row in peers):
       raise RuntimeError("configured Core Peer ID is not registered in the database")
 
-    has_installations, has_participations = _query(
-      cursor,
+    schema = query(
       """
       SELECT EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = %s AND table_name = 'extensions'
           AND column_name = 'installations'
-      ), to_regclass(%s) IS NOT NULL
+      ) AS installations, to_regclass(%s) IS NOT NULL AS participations
       """,
       (PROTOCOL_SCHEMA, f"{PROTOCOL_SCHEMA}.extension_peer_participations"),
     )[0]
-    if has_installations:
-      selection_rows = _query(
-        cursor,
-        f"""
-        SELECT extension.name, installation.peer_id, installation.data ->> 'distribution',
-               installation.data ->> 'version', (installation.data ->> 'enabled')::boolean,
-               installation.data ->> 'source_repository'
+    if schema["installations"]:
+      selection_source = "extension_installations"
+      selections = query(f"""
+        SELECT extension.name, installation.peer_id,
+               installation.data ->> 'distribution' AS distribution,
+               installation.data ->> 'version' AS version,
+               (installation.data ->> 'enabled')::boolean AS enabled,
+               installation.data ->> 'source_repository' AS source_repository
         FROM {PROTOCOL_SCHEMA}.extensions AS extension
         CROSS JOIN LATERAL
           jsonb_each(extension.installations) AS installation(peer_id, data)
         ORDER BY installation.peer_id, extension.name
-        """,
-      )
-      selection_source = "extension_installations"
-    elif has_participations:
-      selection_rows = _query(
-        cursor,
-        f"""
+      """)
+    elif schema["participations"]:
+      selection_source = "peer_participations"
+      selections = query(f"""
         SELECT name, peer_id::text, distribution, version, enabled,
-               to_jsonb(participation) ->> 'source_repository'
+               to_jsonb(participation) ->> 'source_repository' AS source_repository
         FROM {PROTOCOL_SCHEMA}.extension_peer_participations AS participation
         ORDER BY peer_id, name
-        """,
-      )
-      selection_source = "peer_participations"
+      """)
     else:
-      selection_rows = _query(
-        cursor,
-        f"""
-        SELECT extension.name, peer_id::text, NULL::text, extension.version, true,
-               NULL::text
+      selection_source = "legacy_extension_snapshot"
+      selections = query(f"""
+        SELECT extension.name, peer_id::text, NULL::text AS distribution,
+               extension.version, true AS enabled, NULL::text AS source_repository
         FROM {PROTOCOL_SCHEMA}.extensions AS extension
         CROSS JOIN LATERAL unnest(extension.enabled) AS peer_id
         ORDER BY peer_id, extension.name
-        """,
-      )
-      selection_source = "legacy_extension_snapshot"
-    selections = [
-      {
-        "name": row[0],
-        "peer_id": row[1],
-        "distribution": row[2],
-        "version": row[3],
-        "enabled": row[4],
-        "source_repository": row[5],
-      }
-      for row in selection_rows
-    ]
+      """)
 
-    active_jobs = [
-      {
-        "id": row[0],
-        "type": row[1],
-        "status": row[2],
-        "created_at": _json_value(row[3]),
-        "started_at": _json_value(row[4]),
-        "abort_requested": row[5],
-      }
-      for row in _query(
-        cursor,
-        f"""
-        SELECT id, type, status::text, created_at, started_at, abort_requested
-        FROM {PROTOCOL_SCHEMA}.jobs
-        WHERE status IN ('pending', 'running')
-        ORDER BY id
-        """,
-      )
+    active_jobs = query(f"""
+      SELECT id, type, status::text, created_at, started_at, abort_requested
+      FROM {PROTOCOL_SCHEMA}.jobs
+      WHERE status IN ('pending', 'running')
+      ORDER BY id
+    """)
+    role_names = [
+      ANONYMOUS_ROLE,
+      AUTHENTICATED_ROLE,
+      AUTHENTICATOR_ROLE,
+      CORE_RUNTIME_ROLE,
+      current["owner_role"],
     ]
-
-    role_names = list(
-      dict.fromkeys(
-        [
-          ANONYMOUS_ROLE,
-          AUTHENTICATED_ROLE,
-          AUTHENTICATOR_ROLE,
-          CORE_RUNTIME_ROLE,
-          owner_role,
-        ]
-      )
+    roles = query(
+      """
+      SELECT rolname AS name, rolcanlogin AS can_login, rolinherit AS inherits,
+             rolsuper AS superuser, rolcreatedb AS create_database,
+             rolcreaterole AS create_role, rolreplication AS replication,
+             rolbypassrls AS bypass_rls
+      FROM pg_roles
+      WHERE rolname = ANY(%s)
+      ORDER BY rolname
+      """,
+      (role_names,),
     )
-    roles = [
-      {
-        "name": row[0],
-        "can_login": row[1],
-        "inherits": row[2],
-        "superuser": row[3],
-        "create_database": row[4],
-        "create_role": row[5],
-        "replication": row[6],
-        "bypass_rls": row[7],
-      }
-      for row in _query(
-        cursor,
-        """
-        SELECT rolname, rolcanlogin, rolinherit, rolsuper, rolcreatedb,
-               rolcreaterole, rolreplication, rolbypassrls
-        FROM pg_roles
-        WHERE rolname = ANY(%s)
-        ORDER BY rolname
-        """,
-        (role_names,),
-      )
-    ]
-    role_memberships = [
-      {"member": row[0], "granted_role": row[1], "admin_option": row[2]}
-      for row in _query(
-        cursor,
-        """
-        SELECT member.rolname, granted.rolname, membership.admin_option
-        FROM pg_auth_members AS membership
-        JOIN pg_roles AS member ON member.oid = membership.member
-        JOIN pg_roles AS granted ON granted.oid = membership.roleid
-        WHERE member.rolname = ANY(%s) OR granted.rolname = ANY(%s)
-        ORDER BY member.rolname, granted.rolname
-        """,
-        (role_names, role_names),
-      )
-    ]
-    table_privileges = [
-      {
-        "role": row[0],
-        "table": row[1],
-        "schema_usage": row[2],
-        "select": row[3],
-        "insert": row[4],
-        "update": row[5],
-        "delete": row[6],
-      }
-      for row in _query(
-        cursor,
-        f"""
-        SELECT role.rolname, table_.relname,
-               has_schema_privilege(role.oid, namespace.oid, 'USAGE'),
-               has_table_privilege(role.oid, table_.oid, 'SELECT'),
-               has_table_privilege(role.oid, table_.oid, 'INSERT'),
-               has_table_privilege(role.oid, table_.oid, 'UPDATE'),
-               has_table_privilege(role.oid, table_.oid, 'DELETE')
-        FROM pg_roles AS role
-        CROSS JOIN pg_namespace AS namespace
-        JOIN pg_class AS table_ ON table_.relnamespace = namespace.oid
-        WHERE role.rolname = ANY(%s)
-          AND namespace.nspname = %s
-          AND table_.relkind IN ('r', 'p')
-          AND table_.relname = ANY(%s)
-        ORDER BY role.rolname, table_.relname
-        """,
-        (
-          role_names,
-          PROTOCOL_SCHEMA,
-          ["peers", "extensions", "extension_peer_participations", "jobs"],
-        ),
-      )
-    ]
-
-    sessions = [
-      {
-        "user": row[0],
-        "application": row[1],
-        "backend_type": row[2],
-        "state": row[3],
-        "transaction_started_at": _json_value(row[4]),
-      }
-      for row in _query(
-        cursor,
-        """
-        SELECT usename, application_name, backend_type, state, xact_start
-        FROM pg_stat_activity
-        WHERE datname = current_database() AND pid <> pg_backend_pid()
-        ORDER BY usename, application_name, backend_type
-        """,
-      )
-    ]
+    role_memberships = query(
+      """
+      SELECT member.rolname AS member, granted.rolname AS granted_role,
+             membership.admin_option
+      FROM pg_auth_members AS membership
+      JOIN pg_roles AS member ON member.oid = membership.member
+      JOIN pg_roles AS granted ON granted.oid = membership.roleid
+      WHERE member.rolname = ANY(%s) OR granted.rolname = ANY(%s)
+      ORDER BY member.rolname, granted.rolname
+      """,
+      (role_names, role_names),
+    )
+    table_privileges = query(
+      """
+      SELECT role.rolname AS role, table_.relname AS "table",
+             has_schema_privilege(role.oid, namespace.oid, 'USAGE') AS schema_usage,
+             has_table_privilege(role.oid, table_.oid, 'SELECT') AS "select",
+             has_table_privilege(role.oid, table_.oid, 'INSERT') AS "insert",
+             has_table_privilege(role.oid, table_.oid, 'UPDATE') AS "update",
+             has_table_privilege(role.oid, table_.oid, 'DELETE') AS "delete"
+      FROM pg_roles AS role
+      CROSS JOIN pg_namespace AS namespace
+      JOIN pg_class AS table_ ON table_.relnamespace = namespace.oid
+      WHERE role.rolname = ANY(%s)
+        AND namespace.nspname = %s
+        AND table_.relkind IN ('r', 'p')
+        AND table_.relname = ANY(%s)
+      ORDER BY role.rolname, table_.relname
+      """,
+      (
+        role_names,
+        PROTOCOL_SCHEMA,
+        ["peers", "extensions", "extension_peer_participations", "jobs"],
+      ),
+    )
+    sessions = query("""
+      SELECT usename AS "user", application_name AS application, backend_type,
+             state, xact_start AS transaction_started_at
+      FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid()
+      ORDER BY usename, application_name, backend_type
+    """)
 
     return {
       "snapshot_at": datetime.datetime.now(datetime.UTC).isoformat(),
-      "current_migration_heads": current_migrations,
+      "current_migration_heads": [row["version_num"] for row in migrations],
       "candidate_migration_heads": list(get_repository_heads()),
       "database_contract": {
-        "current_revision": contract_revision,
+        "current_revision": current["contract_revision"],
         "candidate_revision": CONTRACT_REVISION,
-        "environment": environment,
-        "owner_role": owner_role,
+        "environment": current["environment"],
+        "owner_role": current["owner_role"],
       },
       "core_peer_id": str(core_peer_id),
       "peers": peers,
