@@ -1,173 +1,197 @@
-from __future__ import annotations
+"""Layer and transaction rules for Ruff's runtime file set."""
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
-import subprocess
 import sys
 
+from _tooling import run_command
 
 ROOT = Path(__file__).resolve().parents[1]
-DB_MODULES = ("sqlalchemy", "sqlmodel", "psycopg")
-SQL_OPERATIONS = {"select", "insert", "update", "delete", "text"}
-SESSION_CONSTRUCTORS = {"Session", "AsyncSession", "sessionmaker", "async_sessionmaker"}
-ENGINE_CONSTRUCTORS = {"create_engine", "create_async_engine"}
+DB = ("sqlalchemy.", "sqlmodel.", "psycopg.")
+SESSIONS = {"Session", "AsyncSession", "sessionmaker", "async_sessionmaker"}
+FACTORIES = SESSIONS | {"create_engine", "create_async_engine"}
+QUERIES = SESSIONS | {"select", "insert", "update", "delete", "text"}
+LIFECYCLE = {"begin", "begin_nested", "commit", "rollback", "close"}
+BORROWED = "<borrowed session>"
+CORE = {"inkcre_core.Core", "inkcre_core.context.Core"}
+CORE_ACCESS = {
+  f"app.core.CORE.{field}" for field in ("engine", "sessions", "statement_sessions")
+}
+CURRENT = {"inkcre_core.current_core", "inkcre_core.context.current_core"} | CORE
 
 
-def inspect_source(path: str, source: str) -> list[str]:
-  tree = ast.parse(source)
-  imports: dict[str, str] = {}
-  errors: list[str] = []
-  persistence = path.startswith("inkcre_core/persistence/")
-  uow = persistence and path.endswith("/uow.py")
-  engine = path == "inkcre_core/context.py"
-  repository = persistence and not uow
-  business = path.startswith(("app/business/", "inkcre_core/business/", "extensions/"))
-  route = path.startswith("app/routes/")
+class Ownership(ast.NodeVisitor):
+  """Follow direct bindings. A class shares only its constructor's self attributes."""
 
-  def report(node: ast.stmt | ast.expr, message: str) -> None:
-    errors.append(f"{path}:{node.lineno}: {message}")
+  def __init__(self, path: Path):
+    self.path = path
+    self.package = ".".join(path.parts[:-1])
+    layer = ".".join(path.parts[:2])
+    shared = layer in ("inkcre_core.libs", "inkcre_core.utils")
+    persistence = layer in ("inkcre_core.persistence", "app.persistence")
+    uow = persistence and path.name == "uow.py"
+    self.repository = persistence and not uow
+    self.business = path.parts[0] == "extensions" or layer in (
+      "inkcre_core.business",
+      "app.business",
+      "app.routes",
+    )
+    self.blocked = set[str]()
+    if shared or layer == "app.routes":
+      self.blocked.update(("app.persistence", "inkcre_core.persistence"))
+    if shared or persistence:
+      self.blocked.update(("app.business", "inkcre_core.business"))
+    if not (uow or path == Path("run.py")):
+      self.blocked.add("app.engine")
+    self.names: dict[str, str] = {}
+    self.errors: set[tuple[int, str]] = set()
 
-  def qualified(node: ast.AST) -> str:
+  def resolve(self, node: ast.expr) -> str:
     if isinstance(node, ast.Name):
-      return imports.get(node.id, node.id)
+      return self.names.get(node.id, node.id)
     if isinstance(node, ast.Attribute):
-      return qualified(node.value) + "." + node.attr
+      name = f"{self.resolve(node.value)}.{node.attr}"
+      return BORROWED if name == "self._session" else self.names.get(name, name)
+    if isinstance(node, ast.Call) and self.resolve(node.func) in CURRENT:
+      return "app.core.CORE"
     return ""
 
-  for node in ast.walk(tree):
-    if isinstance(node, ast.Import):
-      for alias in node.names:
-        imports[alias.asname or alias.name.split(".")[0]] = (
-          alias.name if alias.asname else alias.name.split(".")[0]
-        )
-    elif isinstance(node, ast.ImportFrom):
-      module = node.module or ""
-      if node.level:
-        package = path.removesuffix(".py").split("/")[:-1]
-        module = ".".join(package[: len(package) - node.level + 1] + [module]).rstrip(".")
-      for alias in node.names:
-        imports[alias.asname or alias.name] = f"{module}.{alias.name}"
-    else:
-      continue
-    names = (
-      [alias.name for alias in node.names]
-      if isinstance(node, ast.Import)
-      else [imports[alias.asname or alias.name] for alias in node.names]
-    )
-    for name in names:
-      if path.startswith(("inkcre_core/libs/", "inkcre_core/utils/")) and (
-        name.startswith(("inkcre_core.persistence.", "inkcre_core.business."))
-        or name in {"inkcre_core.persistence", "inkcre_core.business"}
-      ):
-        report(node, "通用工具和库不能导入业务或持久化实现。")
-      if name.startswith("app.engine") and not (uow or path == "run.py"):
-        report(node, "数据库工厂只能由 UoW 使用；lifespan 仅拥有 engine 释放。")
-      if route and name.startswith(("inkcre_core.persistence", "app.persistence")):
-        report(node, "HTTP route 必须调用 business，不直接依赖 persistence。")
-      if persistence and name.startswith(("inkcre_core.business", "app.business")):
-        report(node, "persistence 不得反向依赖 business。")
-      if (business or route) and name.startswith(DB_MODULES):
-        if name.rsplit(".", 1)[-1] in SESSION_CONSTRUCTORS | SQL_OPERATIONS:
-          report(node, "业务与路由不持有 raw session 或直接 SQL 能力。")
-      if name.startswith("tests"):
-        report(node, "运行时代码不能导入测试数据库适配器。")
+  def check(self, node: ast.stmt | ast.expr, name: str) -> None:
+    module = ".".join(name.split(".")[:2])
+    if module in self.blocked:
+      self.errors.add((node.lineno, f"{self.package} 不能直接依赖 {module}。"))
+    if self.business and (
+      name.startswith(DB) and name.rsplit(".", 1)[-1] in QUERIES or name in CORE_ACCESS
+    ):
+      self.errors.add((node.lineno, "业务和路由通过仓储执行 SQL。"))
 
-  session_names = {"self._session"}
-  for node in ast.walk(tree):
-    if isinstance(node, ast.arg) and node.annotation is not None:
-      if qualified(node.annotation).endswith(".AsyncSession"):
-        session_names.add(node.arg)
-  for node in ast.walk(tree):
-    if isinstance(node, (ast.Assign, ast.AnnAssign)):
-      value = node.value
-      if value is not None and qualified(value) in session_names:
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        session_names.update(qualified(target) for target in targets)
+  def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+    prefix = ""
+    if isinstance(node, ast.ImportFrom):
+      try:
+        prefix = resolve_name("." * node.level + (node.module or ""), self.package) + "."
+      except ImportError:
+        self.errors.add((node.lineno, "相对导入越过了顶层包。"))
+        return
+    for alias in node.names:
+      name = prefix + alias.name
+      self.names[alias.asname or alias.name] = name
+      self.check(node, name)
 
-  for node in ast.walk(tree):
-    if not isinstance(node, ast.Call):
-      continue
-    name = qualified(node.func)
-    leaf = name.rsplit(".", 1)[-1]
-    if name.startswith(DB_MODULES):
-      if leaf in SESSION_CONSTRUCTORS | ENGINE_CONSTRUCTORS and not engine:
-        report(node, "Engine 和 session factory 只在 inkcre_core.context 创建。")
-      if (business or route) and leaf in SQL_OPERATIONS:
-        report(node, "SQL 查询与写入必须位于 persistence。")
-    if repository and isinstance(node.func, ast.Attribute):
-      if qualified(node.func.value) in session_names and node.func.attr in {
-        "begin",
-        "begin_nested",
-        "commit",
-        "rollback",
-        "close",
-      }:
-        report(node, "repository 不拥有 session 或事务生命周期。")
-  return errors
+  visit_ImportFrom = visit_Import
+
+  def visit_ClassDef(self, node: ast.ClassDef) -> None:
+    outer = self.names
+    self.names = outer.copy()
+    for stmt in sorted(node.body, key=lambda n: getattr(n, "name", "") != "__init__"):
+      self.visit(stmt)
+    self.names = outer
+
+  def annotation(self, node: ast.expr) -> str:
+    match node:
+      case ast.Constant(value=str(source)):
+        try:
+          return self.annotation(ast.parse(source, mode="eval").body)
+        except SyntaxError:
+          return ""
+      case ast.BinOp(left, ast.BitOr(), right):
+        return self.annotation(left) or self.annotation(right)
+      case ast.Subscript(wrapper, items):
+        kind = self.resolve(wrapper).rsplit(".", 1)[-1]
+        args = items.elts if isinstance(items, ast.Tuple) else [items]
+        if kind in ("Optional", "Annotated"):
+          return self.annotation(args[0]) if args else ""
+        if kind == "Union":
+          return next(filter(None, map(self.annotation, args)), "")
+    name = self.resolve(node)
+    if name.startswith(DB) and name.endswith(".AsyncSession"):
+      return BORROWED
+    return "app.core.CORE" if name in CORE else ""
+
+  def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    outer = self.names
+    args = node.args
+    params = {
+      arg.arg: self.annotation(arg.annotation) if arg.annotation else ""
+      for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+      if arg.arg != "self"
+    }
+    self.names = outer | params
+    self.generic_visit(node)
+    if node.name == "__init__":
+      outer.update((k, v) for k, v in self.names.items() if k.startswith("self."))
+    self.names = outer
+
+  visit_AsyncFunctionDef = visit_FunctionDef
+
+  def visit_Assign(self, node: ast.Assign | ast.AnnAssign) -> None:
+    self.generic_visit(node)
+    if node.value is not None:
+      value = self.resolve(node.value)
+      for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+        self.names[ast.unparse(target)] = value
+
+  visit_AnnAssign = visit_Assign
+
+  def visit_Call(self, node: ast.Call) -> None:
+    name = self.resolve(node.func)
+    if (
+      name.startswith(DB)
+      and name.rsplit(".", 1)[-1] in FACTORIES
+      and self.path != Path("inkcre_core/context.py")
+    ):
+      self.errors.add((node.lineno, "会话及其工厂只由 inkcre_core.context 创建。"))
+    self.generic_visit(node)
+
+  def visit_Attribute(self, node: ast.Attribute) -> None:
+    self.check(node, self.resolve(node))
+    if self.repository and node.attr in LIFECYCLE and self.resolve(node.value) == BORROWED:
+      self.errors.add((node.lineno, "会话或事务的生命周期归 UoW。"))
+    self.generic_visit(node)
+
+
+def inspect_source(path: Path, source: str) -> list[str]:
+  checker = Ownership(path)
+  try:
+    checker.visit(ast.parse(source, filename=str(path)))
+  except SyntaxError as error:
+    return [f"{path}:{error.lineno}: {error.msg}"]
+  return [f"{path}:{n}: {why}" for n, why in sorted(checker.errors)]
 
 
 def self_check() -> None:
-  assert inspect_source("inkcre_core/utils/example.py", "from ..business import source")
-  assert inspect_source("inkcre_core/libs/x.py", "import inkcre_core.persistence as p")
-  assert inspect_source("app/routes/example.py", "from ..persistence.info_base import uow")
-  assert inspect_source("app/business/example.py", "import sqlalchemy as sa\nsa.select(1)")
+  assert inspect_source(Path("inkcre_core/libs/a.py"), "from ..business import source")
+  assert inspect_source(Path("inkcre_core/utils/a.py"), "import inkcre_core.persistence")
+  assert inspect_source(Path("app/routes/a.py"), "from .. import persistence")
   assert inspect_source(
-    "inkcre_core/persistence/x/repository.py",
-    """
-from sqlalchemy.ext.asyncio import AsyncSession as Session
-async def save(session: Session):
-  alias = session
-  await alias.commit()
-""",
+    Path("app/business/a.py"), "import sqlalchemy as sa\nread=sa.select"
   )
-  assert not inspect_source(
-    "inkcre_core/persistence/x/repository.py",
-    """
-from sqlalchemy.ext.asyncio import AsyncSession
-async def save(session: AsyncSession):
-  await session.flush()
-""",
-  )
-  assert not inspect_source(
-    "inkcre_core/persistence/x/uow.py",
-    """
-from inkcre_core.context import current_core
-async def operation():
-  async with current_core().sessions.begin() as session:
-    yield session
-""",
-  )
+  repo = Path("inkcre_core/persistence/x/repository.py")
+  source = """from sqlalchemy.ext.asyncio import AsyncSession as S
+async def save(db: S | None):
+  alias = db
+  await alias.flush()
+"""
+  assert not inspect_source(repo, source)
+  commit = source.replace("flush", "commit")
+  assert inspect_source(repo, commit)
+  assert not inspect_source(repo.with_name("uow.py"), commit)
 
 
 def main() -> int:
   self_check()
-  result = subprocess.run(
-    [
-      sys.executable,
-      "-m",
-      "ruff",
-      "check",
-      "--config",
-      "ruff.database.toml",
-      "--show-files",
-    ],
-    cwd=ROOT,
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  paths = [Path(line) for line in result.stdout.splitlines()]
+  args = ("-m", "ruff", "check", "--config", "ruff.database.toml", "--show-files")
+  files = run_command(sys.executable, args, ROOT)
+  if not files or files.returncode:
+    raise SystemExit(files.stderr if files else "无法运行 Ruff，请先执行 pdm run doctor。")
   errors = []
-  for path in sorted(paths):
-    relative = path.relative_to(ROOT).as_posix()
-    if relative.startswith("app/database_contract/"):
-      continue
-    errors.extend(inspect_source(relative, path.read_text()))
+  for file in files.stdout.splitlines():
+    path = Path(file)
+    errors.extend(inspect_source(path.relative_to(ROOT), path.read_text()))
   if errors:
-    print("\n".join(errors))
-    return 1
-  print("Runtime database boundaries passed")
-  return 0
+    print(*errors, sep="\n")
+  return int(bool(errors))
 
 
 if __name__ == "__main__":

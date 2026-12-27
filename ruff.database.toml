@@ -6,6 +6,7 @@ extend-exclude = ["app/database_contract"]
 select = ["TID251"]
 
 [lint.flake8-tidy-imports.banned-api]
+"tests".msg = "运行时代码不能依赖测试适配器。"
 "sqlmodel.Session".msg = "运行时持久化使用绑定 UoW 的 AsyncSession。"
 "sqlalchemy.orm.Session".msg = "运行时持久化使用绑定 UoW 的 AsyncSession。"
 "sqlalchemy.orm.sessionmaker".msg = "运行时只允许 inkcre_core.context 的异步工厂。"

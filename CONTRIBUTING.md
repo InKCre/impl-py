@@ -15,6 +15,7 @@ pdm run pre-commit install
 
 用 `pdm run -l` 按命令名查用途。
 
+- 想先查代码和[数据库访问边界](docs/30-unit-tdd/business-pipeline-and-authority.md#业务与事务边界)，运行 `pdm run lint`，无需启动数据库。
 - 离线检查用 `pdm run check`。数据库回归用 `pdm run test:database --isolated`，需要 Docker Compose。
 - 测图写入、批量读取、账务导入和聚合用[隔离性能基准](docs/40-deployment/development-environment.md#隔离性能基准)。三个命令均可把 JSON 结果直接重定向到文件。
 - 用 [`pdm run test:mail`](docs/40-deployment/development-environment.md#邮件与存储验收) 验证邮件采集、回填、附件和刊物，需本机 Dovecot。

@@ -101,7 +101,7 @@ distribution = true
 "core:candidate" = { cmd = "bash scripts/automation/runtime_artifact.sh build-local", help = "在当前 Docker 构建候选镜像" }
 dev = { cmd = "bash scripts/automation/repository_check.sh dev {args}", help = "启动开发服务器" }
 doctor = { cmd = "python scripts/doctor.py", help = "核对 Python、PDM 和工具链" }
-lint = { help = "核对代码与检索类型声明", composite = ["lint:python", "check:retrieval-stub"] }
+lint = { help = "核对代码、数据库边界和检索类型声明", composite = ["lint:python", "lint:database-boundaries", "check:retrieval-stub"] }
 "lint:python" = { cmd = "ruff check --no-cache .", help = "用 Ruff 检查 Python" }
 "check:retrieval-stub" = { cmd = "python scripts/generate-retrieval-stub.py --check", help = "检查检索脚本类型声明是否过期" }
 format = { cmd = "ruff format .", help = "用 Ruff 格式化 Python 文件" }
@@ -146,10 +146,10 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "check:cli" = { cmd = "bash scripts/automation/cli_publication.sh check-build", help = "检查并打包独立 CLI" }
 "check:scope" = { cmd = "bash scripts/automation/repository_check.sh check-scope", help = "显示默认检查范围与验收入口" }
 "check:foundation" = { help = "核对工具、锁文件、迁移和脚本", composite = ["doctor", "check:lock", "check:migrations", "check:automation"] }
-"lint:database-imports" = { cmd = "ruff check --config ruff.database.toml .", help = "检查数据库依赖导入" }
+"lint:database-imports" = { cmd = "ruff check --config ruff.database.toml --ignore-noqa .", help = "检查数据库依赖导入" }
 "lint:database-ownership" = { cmd = "python scripts/check_database_boundaries.py", help = "检查数据库操作归属" }
 "lint:database-boundaries" = { help = "检查数据库访问边界", composite = ["lint:database-imports", "lint:database-ownership"] }
-"check" = { help = "运行 Core 离线检查和打包验证", composite = ["check:scope", "check:foundation", "format:check", "lint", "lint:database-boundaries", "typecheck", "check:core-package", "test:offline"] }
+"check" = { help = "运行 Core 离线检查和打包验证", composite = ["check:scope", "check:foundation", "format:check", "lint", "typecheck", "check:core-package", "test:offline"] }
 "db:revision" = { cmd = "alembic revision -m {args}", help = "创建空迁移，传入说明" }
 "db:generate" = { cmd = "alembic revision --autogenerate -m {args}", help = "从表结构差异生成迁移草稿" }
 "db:record" = { cmd = "python scripts/check_migration_history.py --record-new", help = "登记新迁移的校验值" }

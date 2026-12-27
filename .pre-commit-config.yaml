@@ -18,17 +18,17 @@ repos:
         exclude: ^(cli/|\.agents/|tasks/)
         pass_filenames: false
       - id: check-lint
-        name: Check Ruff lint
+        name: Check Python and database boundaries
         entry: bash scripts/automation/repository_check.sh hook ruff lint
         language: system
-        files: ^(.*\.py|pyproject\.toml|ruff\.toml|\.pre-commit-config\.yaml)$
+        files: ^(.*\.pyi?|.*/prelude\.monty|pyproject\.toml|ruff(\.database)?\.toml|\.pre-commit-config\.yaml)$
         exclude: ^(cli/|\.agents/|tasks/)
         pass_filenames: false
       - id: typecheck
         name: Check Pyrefly types
         entry: bash scripts/automation/repository_check.sh hook pyrefly typecheck
         language: system
-        files: ^(.*\.py|pyproject\.toml|pdm\.lock)$
+        files: ^(.*\.pyi?|pyproject\.toml|pdm\.lock)$
         exclude: ^(cli/|\.agents/|tasks/)
         pass_filenames: false
       - id: check-automation
