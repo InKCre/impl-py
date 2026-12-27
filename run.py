@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from inkcre_core import current_core
 from inkcre_core.libs.obsrv.main import DiagnosticLogger, setup_obsrv
 from inkcre_core.libs.obsrv.telemetry import observe_safely
 
@@ -106,12 +107,15 @@ async def pause_peer_execution() -> None:
   global _PEER_EXECUTION_OPEN
   _PEER_EXECUTION_OPEN = False
   await _REQUESTS_DRAINED.wait()
-  if scheduler.running:
-    scheduler.pause()
-  await JobManager.shutdown()
-  await drain_scheduler()
-  await SinkManager.shutdown()
+  await stop_workers()
   await EXTENSION_HOST.close_running_for_environment_application()
+
+
+async def stop_workers() -> None:
+  """Stop discovery before draining work and closing its destinations."""
+  await drain_scheduler()
+  await JobManager.shutdown()
+  await SinkManager.shutdown()
 
 
 EXTENSION_HOST.pause_peer_execution = pause_peer_execution
@@ -274,7 +278,8 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
   # Retrieval Programs can run semantic and lexical statements in parallel.
   # Hold both checkouts briefly so the second uses a separate connection.
   try:
-    async with asyncio.timeout(5), CORE.engine.connect(), CORE.engine.connect():
+    engine = current_core().engine
+    async with asyncio.timeout(5), engine.connect(), engine.connect():
       pass
   except (SQLAlchemyError, TimeoutError):
     logger.warning("Could not warm retrieval database connections", exc_info=True)
@@ -301,11 +306,7 @@ async def lifespan(app: fastapi.FastAPI):
       bootstrap_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await bootstrap_task
-      if scheduler.running:
-        scheduler.pause()
-      await JobManager.shutdown()
-      await drain_scheduler()
-      await SinkManager.shutdown()
+      await stop_workers()
       await EXTENSION_HOST.close_running()
       if scheduler.running:
         scheduler.shutdown(wait=True)
@@ -317,7 +318,7 @@ async def lifespan(app: fastapi.FastAPI):
         if program is not None:
           await program.close_retrieval_pool()
       finally:
-        await CORE.aclose()
+        await current_core().aclose()
 
 
 api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)

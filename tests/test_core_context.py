@@ -85,24 +85,28 @@ async def test_scheduler_drains_callbacks_independently_of_logging(monkeypatch):
   from app import scheduler
   from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 
-  monkeypatch.setattr(scheduler, "_accepting", True)
-  monkeypatch.setattr(scheduler, "_running", set())
-  entered = asyncio.Event()
+  service = Core(current_core().engine)
+  monkeypatch.setattr(scheduler.scheduler, "start", lambda: None)
+  entered = asyncio.get_running_loop().create_future()
   cleaned = asyncio.Event()
 
   async def work():
     assert TRACE_ID.get() == "poll" and not ENABLE_LOG_BACKEND.get()
-    entered.set()
+    entered.set_result(current_core())
     try:
       await asyncio.Event().wait()
     finally:
       cleaned.set()
 
   callback = scheduler.scheduled_callback("poll", work, enable_backend=False)
-  task = asyncio.ensure_future(callback())
-  await asyncio.wait_for(entered.wait(), 2)
-  await scheduler.drain_scheduler()
+  with service.bind():
+    scheduler.start_scheduler()
+  try:
+    task = asyncio.ensure_future(callback())
+    await asyncio.wait_for(entered, 2)
+  finally:
+    await scheduler.drain_scheduler()
+    await service.aclose()
+  assert entered.result() is service
   assert task.cancelled() and cleaned.is_set()
-  entered.clear()
-  await callback()
-  assert not entered.is_set()
+  await callback()  # late dispatch must not re-enter the closed Core

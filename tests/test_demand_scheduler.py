@@ -107,15 +107,12 @@ async def test_scheduler_uses_clock_and_does_not_extend_recovery_on_reads(monkey
 
 
 @pytest.mark.database
-async def test_cron_revalidates_current_minute_and_jobs_get_deadlines():
+async def test_cron_revalidates_current_minute_and_jobs_get_deadlines(empty_graph):
   from inkcre_core.business.lexical_retrieval.job import LEXICAL_MAINTAIN_JOB_TYPE
   from inkcre_core.schemas.cron import CronForm
   from inkcre_core.persistence.job.uow import job_uow
-  from inkcre_core.schemas.job import JobModel
 
   await JobManager.sync_job_types()
-  async with CORE.sessions.begin() as db:
-    await db.execute(sqlalchemy.text("TRUNCATE inkcre.jobs, inkcre.crons CASCADE"))
   changes = []
   with watch_changes(CORE, changes.append):
     form = CronForm(
@@ -139,16 +136,11 @@ async def test_cron_revalidates_current_minute_and_jobs_get_deadlines():
       assert remaining and 3500 < remaining <= 3600
     await CronManager.delete(cron.id)
     assert await CronManager.check_and_plan() is None
-    async with CORE.sessions.begin() as db:
-      await db.execute(
-        sqlalchemy.delete(JobModel).where(sqlmodel.col(JobModel.id) == job.id)
-      )
 
 
 @pytest.mark.database
-async def test_job_created_in_graph_wakes_worker_only_after_outer_commit():
+async def test_job_created_in_graph_wakes_worker_only_after_outer_commit(empty_graph):
   from inkcre_core.business.lexical_retrieval.job import LEXICAL_MAINTAIN_JOB_TYPE
-  from inkcre_core.schemas.job import JobModel
 
   await JobManager.sync_job_types()
   reasons = []
@@ -163,15 +155,9 @@ async def test_job_created_in_graph_wakes_worker_only_after_outer_commit():
     assert not reasons
     async with graph_uow(admit_jobs=True) as graph:
       assert graph.job_admission
-      job = await JobManager.create_in_uow(
-        LEXICAL_MAINTAIN_JOB_TYPE, {}, uow=graph.job_admission
-      )
+      await JobManager.create_in_uow(LEXICAL_MAINTAIN_JOB_TYPE, {}, uow=graph.job_admission)
       assert not reasons
     assert reasons == ["jobs"]
-    async with CORE.sessions.begin() as db:
-      await db.execute(
-        sqlalchemy.delete(JobModel).where(sqlmodel.col(JobModel.id) == job.id)
-      )
 
 
 async def test_wakeup_during_scan_and_failure_retry(monkeypatch):
@@ -235,7 +221,7 @@ async def test_database_time_across_a_dst_fold(monkeypatch):
 
 @pytest.mark.database
 async def test_sleeping_worker_discovers_a_second_connection_and_drains(
-  monkeypatch, job_execution
+  monkeypatch, empty_graph, job_execution
 ):
   from inkcre_core.business.lexical_retrieval.job import LEXICAL_MAINTAIN_JOB_TYPE
   from inkcre_core.business.info_base.resolver import register_core_resolvers
@@ -266,8 +252,6 @@ async def test_sleeping_worker_discovers_a_second_connection_and_drains(
   monkeypatch.setattr(runtime, "tick", observe)
 
   await JobManager.sync_job_types()
-  async with CORE.sessions.begin() as db:
-    await db.execute(sqlalchemy.text("TRUNCATE inkcre.jobs, inkcre.crons CASCADE"))
   task = asyncio.create_task(runtime.serve())
   try:
     assert await asyncio.wait_for(settled.get(), timeout=5) == 1200
@@ -297,33 +281,6 @@ async def test_sleeping_worker_discovers_a_second_connection_and_drains(
     await asyncio.gather(task, return_exceptions=True)
     await other.aclose()
   assert task.cancelled()
-
-
-@pytest.mark.database
-async def test_active_remote_peer_retains_renewal(monkeypatch):
-  import uuid
-  from dataclasses import replace
-  from inkcre_core.schemas.peer import PeerModel
-  from inkcre_core import Core
-
-  local, remote = uuid.uuid4(), uuid.uuid4()
-  monkeypatch.setattr(CORE, "options", replace(CORE.options, peer_id=local))
-  extra = Core(settings.database_url, options=replace(CORE.options, peer_id=remote))
-
-  try:
-    await PeerManager.register_self()
-    with extra.bind():
-      await PeerManager.register_self()
-      await PeerManager.refresh_self(90)
-    assert await PeerManager.maintain_on_demand(90)
-    with extra.bind():
-      await PeerManager.clear_self_lease()
-    async with CORE.sessions.begin() as db:
-      await db.execute(
-        sqlalchemy.delete(PeerModel).where(sqlmodel.col(PeerModel.id).in_([local, remote]))
-      )
-  finally:
-    await extra.aclose()
 
 
 def test_only_authenticated_peers_can_wake_the_scheduler(monkeypatch):

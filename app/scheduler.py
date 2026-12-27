@@ -3,26 +3,27 @@ __all__ = ["scheduler", "with_trace_id", "schedule_interval", "scheduled_callbac
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from app.core import CORE
 from app.demand import DemandScheduler
 from app.settings import Settings
 
 import apscheduler.schedulers.asyncio
 
+from inkcre_core import Core, current_core
 from inkcre_core.libs.obsrv.log_record import logging_scope
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 
 scheduler = apscheduler.schedulers.asyncio.AsyncIOScheduler()
 
-_accepting = False
+_service: Core | None = None
 _running: set[asyncio.Task] = set()
 
 
 def start_scheduler() -> None:
-  global _accepting
-  _accepting = True
+  global _service
+  service = current_core()
   if not scheduler.running:
     scheduler.start()
+  _service = service
 
 
 def start_on_demand(settings: Settings) -> DemandScheduler:
@@ -35,8 +36,8 @@ def start_on_demand(settings: Settings) -> DemandScheduler:
 
 async def drain_scheduler() -> None:
   """Stop new callbacks and await cancellation cleanup before disposing resources."""
-  global _accepting
-  _accepting = False
+  global _service
+  _service = None
   if scheduler.running:
     scheduler.pause()
   tasks = tuple(_running)
@@ -52,14 +53,15 @@ def scheduled_callback[T, **P](
   """Own admission, Core binding and draining for one scheduled callback."""
 
   async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T | None:
-    if not _accepting:
+    core = _service
+    if core is None:
       return None
     task = asyncio.current_task()
     assert task is not None
     _running.add(task)
     try:
       with (
-        CORE.bind(),
+        core.bind(),
         logging_scope(trace_id, enable_backend=enable_backend),
         database_traffic_scope("runtime", trace_id),
       ):

@@ -272,9 +272,7 @@ async def test_environment_application_drains_response_background_work(monkeypat
   monkeypatch.setattr(run, "_REQUESTS_DRAINED", asyncio.Event())
   monkeypatch.setattr(run.JobManager, "create", AsyncMock(return_value=job))
   monkeypatch.setattr(run.JobManager, "notify_worker", notify)
-  monkeypatch.setattr(run.JobManager, "shutdown", AsyncMock())
-  monkeypatch.setattr(run, "drain_scheduler", AsyncMock())
-  monkeypatch.setattr(run.SinkManager, "shutdown", AsyncMock())
+  monkeypatch.setattr(run, "stop_workers", AsyncMock())
   monkeypatch.setattr(
     run.EXTENSION_HOST, "close_running_for_environment_application", close
   )

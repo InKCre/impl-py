@@ -479,7 +479,7 @@ async def test_prepare_restarts_only_after_a_successful_write(monkeypatch, code)
 
   connection = AsyncMock()
   engine = SimpleNamespace(connect=Mock(side_effect=connect))
-  monkeypatch.setattr(run, "CORE", SimpleNamespace(engine=engine))
+  monkeypatch.setattr(run.CORE, "engine", engine)
   monkeypatch.setattr(run, "request_process_restart", restart)
   monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus())
   app = extension_main.fastapi.FastAPI()

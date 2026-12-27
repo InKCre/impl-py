@@ -15,7 +15,7 @@ from inkcre_core.business.lexical_retrieval.job import maintain_index
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
-from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+from inkcre_core.libs.obsrv.log_record import logging_scope
 from inkcre_core.persistence.changes import Work, watch_changes
 
 
@@ -88,28 +88,25 @@ class DemandScheduler:
   async def _dispatch(self, work: Work) -> None:
     operation = _OPERATIONS[work]
     started = self.clock()
-    token = TRACE_ID.set(operation)
-    backend = ENABLE_LOG_BACKEND.set(False)
-    scanning = _SCANNING.set(True)
-    try:
-      with database_traffic_scope("runtime", operation):
-        delay = await self._run(work)
-      if self.collaborating and work != "peer":
-        # Remote workers may write without a hint. Their existing traffic keeps
-        # the database active, so retain ordinary discovery until they leave.
-        interval = (
-          self.settings.lexical_maintenance_interval_seconds if work == "lexical" else 30
-        )
-        delay = interval if delay is None else min(interval, delay)
-      if delay is not None:
-        self._schedule(work, max(started + delay, self.clock() + 0.1))
-    except Exception:
-      _LOG.exception("On-demand check failed, retrying %s", operation)
-      self._schedule(work, self.clock() + 15)
-    finally:
-      _SCANNING.reset(scanning)
-      ENABLE_LOG_BACKEND.reset(backend)
-      TRACE_ID.reset(token)
+    with logging_scope(operation, enable_backend=False):
+      scanning = _SCANNING.set(True)
+      try:
+        with database_traffic_scope("runtime", operation):
+          delay = await self._run(work)
+        if self.collaborating and work != "peer":
+          # Remote workers may write without a hint. Their existing traffic keeps
+          # the database active, so retain ordinary discovery until they leave.
+          interval = (
+            self.settings.lexical_maintenance_interval_seconds if work == "lexical" else 30
+          )
+          delay = interval if delay is None else min(interval, delay)
+        if delay is not None:
+          self._schedule(work, max(started + delay, self.clock() + 0.1))
+      except Exception:
+        _LOG.exception("On-demand check failed, retrying %s", operation)
+        self._schedule(work, self.clock() + 15)
+      finally:
+        _SCANNING.reset(scanning)
 
   async def tick(self) -> float:
     now = self.clock()

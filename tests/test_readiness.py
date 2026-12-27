@@ -152,9 +152,7 @@ async def test_readyz_abandons_unresponsive_transport_on_timeout_and_shutdown(
   import run
 
   monkeypatch.setattr(run, "bootstrap_when_database_is_ready", AsyncMock())
-  monkeypatch.setattr(run.JobManager, "shutdown", AsyncMock())
-  monkeypatch.setattr(run, "drain_scheduler", AsyncMock())
-  monkeypatch.setattr(run.SinkManager, "shutdown", AsyncMock())
+  monkeypatch.setattr(run, "stop_workers", AsyncMock())
   monkeypatch.setattr(run.EXTENSION_HOST, "close_running", AsyncMock())
   monkeypatch.setattr(run.PeerManager, "clear_self_lease", AsyncMock())
   monkeypatch.setattr(run.CORE, "aclose", AsyncMock())

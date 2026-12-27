@@ -14,10 +14,12 @@ from sqlalchemy.orm import sessionmaker
 
 from app.settings import settings
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
+from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.storage import StorageBlobModel
 from inkcre_core.schemas.job import JobModel
+from inkcre_core.schemas.peer import PeerModel
 from inkcre_core.schemas.source import SourceModel
 
 
@@ -112,6 +114,22 @@ def isolated_corpus():
           db.connection().execute(
             sqlmodel.delete(model).where(sqlmodel.col(model.id).in_(ids))
           )
+
+
+@contextmanager
+def isolated_extension(name: str, *peers: PeerModel):
+  """Leave the first selection to the host. Remove Peers before their shared identity."""
+  with TestSession.begin() as db:
+    assert db.get(ExtensionModel, name) is None
+    db.add_all(peers)
+  try:
+    yield
+  finally:
+    with TestSession.begin() as db:
+      for peer in peers:
+        db.delete(peer)
+      db.flush()
+      db.connection().execute(sqlmodel.delete(ExtensionModel).filter_by(name=name))
 
 
 @contextmanager

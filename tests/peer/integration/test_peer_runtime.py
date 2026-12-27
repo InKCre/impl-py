@@ -1,5 +1,6 @@
 """Real PostgreSQL proof for Peer snapshots, database-time lease and discovery."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 import datetime
 import time
@@ -17,7 +18,7 @@ from app.version import APPLICATION_VERSION
 from inkcre_core import Core, CoreOptions
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, PeerModel
-from tests.database import TestSession
+from tests.database import TestSession, isolated_extension
 
 
 pytestmark = pytest.mark.database
@@ -116,6 +117,9 @@ async def test_real_snapshot_database_lease_and_candidate_filtering(
   await PeerManager.clear_self_lease()
   cleared = await PeerManager.get_async(local_peer.id)
   assert cleared and cleared.lease_expires_at is None
+  assert await PeerManager.maintain_on_demand(90)
+  renewed = await PeerManager.get_with_lease(local_peer.id)
+  assert renewed and renewed["lease_active"]
 
 
 async def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(local_peer):
@@ -167,39 +171,49 @@ async def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
   assert peer and peer["lease_active"] and peer["capabilities"] == []
 
 
-async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch):
-  """An unavailable Extension remains visible while the Core serves requests."""
+@contextmanager
+def serving_peer(monkeypatch, peer_id):
+  """Start the real ASGI lifespan, including discovery, and wait for publication."""
   from fastapi.testclient import TestClient
 
   import run
+  from app.core import create_core
+  from app.runtime import RuntimeStatus
   from inkcre_core.auth import create_peer_jwt
+
+  service = create_core()
+  service.options = replace(service.options, peer_id=peer_id)
+  monkeypatch.setattr(run, "RUNTIME_STATUS", RuntimeStatus())
+  monkeypatch.setattr(run.api_app, "middleware_stack", None)
+  (binding,) = (m for m in run.api_app.user_middleware if m.kwargs.get("core") is run.CORE)
+  monkeypatch.setitem(binding.kwargs, "core", service)
+
+  with TestClient(run.api_app) as client:
+    deadline = time.monotonic() + 10
+    while (response := client.get("/readyz")).status_code != 200:
+      runtime = response.json()["runtime"]
+      assert runtime["phase"] != "failed" and time.monotonic() < deadline, runtime
+      time.sleep(0.02)
+    client.headers["Authorization"] = f"Bearer {create_peer_jwt(run.settings.jwt_secret)}"
+    yield client
+
+
+async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch):
+  """An unavailable Extension remains visible while the Core serves requests."""
+  import run
+  from app.business.extension.state import ExtensionParticipation, ExtensionStateService
   from inkcre_core.schemas.extension import ExtensionModel
 
-  from app.business.extension.state import ExtensionParticipation, ExtensionStateService
-  from app.core import create_core
-
+  monkeypatch.setattr(run, "SKIP_EXTENSION_START", False)
   peer = uuid.uuid4()
   name = f"issue121/missing-{peer.hex}"
-  service_core = create_core()
-  service_core.options = replace(service_core.options, peer_id=peer)
-  original_core = run.CORE
-  monkeypatch.setattr(run, "CORE", service_core)
-  monkeypatch.setattr(run.api_app, "middleware_stack", None)
-  for middleware in run.api_app.user_middleware:
-    if middleware.kwargs.get("core") is original_core:
-      monkeypatch.setitem(middleware.kwargs, "core", service_core)
-  monkeypatch.setattr(run, "SKIP_EXTENSION_START", False)
-  with TestSession() as db:
-    db.add(
-      PeerModel(
-        id=peer,
-        name="failed-restore-test",
-        config={"extension_registry_url": "http://127.0.0.1:1"},
-      )
-    )
-    db.commit()
-  store = ExtensionStateService()
-  try:
+  record = PeerModel(
+    id=peer,
+    name="failed-restore-test",
+    config={"extension_registry_url": "http://127.0.0.1:1"},
+  )
+  with isolated_extension(name, record):
+    store = ExtensionStateService()
     await store.select_participation(
       ExtensionParticipation(
         peer_id=peer, name=name, distribution="python", version="0.0.0", enabled=False
@@ -207,21 +221,9 @@ async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypat
       "Failed restore test",
     )
     await store.set_participation_enabled(peer, name, True)
-    with TestClient(run.api_app) as client:
-      deadline = time.monotonic() + 10
-      while True:
-        response = client.get("/readyz")
-        runtime = response.json()["runtime"]
-        if response.status_code == 200:
-          break
-        assert runtime["phase"] != "failed", runtime
-        assert time.monotonic() < deadline, runtime
-        time.sleep(0.02)
-      headers = {"Authorization": f"Bearer {create_peer_jwt(run.settings.jwt_secret)}"}
+    with serving_peer(monkeypatch, peer) as client:
       status = client.post(
-        "/extension-management/v2",
-        headers=headers,
-        json={"action": "status", "extension": name},
+        "/extension-management/v2", json={"action": "status", "extension": name}
       )
       assert status.status_code == 200
       (extension_status,) = status.json()["extensions"]
@@ -229,110 +231,61 @@ async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypat
       assert not extension_status["running"]
       assert extension_status["error"]
       with TestSession() as db:
-        extension = db.get(ExtensionModel, name)
-        assert extension is not None and extension.installations[str(peer)]["enabled"]
-        registered = db.get(PeerModel, peer)
-        assert registered is not None and registered.lease_expires_at is not None
-  finally:
-    with TestSession() as db:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": peer}
-      )
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.extensions WHERE name = :name"),
-        {"name": name},
-      )
-      db.commit()
+        extension = db.get_one(ExtensionModel, name)
+        assert extension.installations[str(peer)]["enabled"]
+        assert db.get_one(PeerModel, peer).lease_expires_at is not None
 
 
-def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(monkeypatch):
-  from fastapi.testclient import TestClient
-
+async def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(
+  monkeypatch, seed_record, program_sessions
+):
   import run
-  from app import scheduler as app_scheduler
-  from app.core import create_core
   from app.settings import get_settings
-  from inkcre_core.auth import create_peer_jwt
 
   monkeypatch.setenv("PEER_LEASE_RENEW_INTERVAL_SECONDS", "0")
   monkeypatch.setenv("PEER_LEASE_TTL_SECONDS", "1")
-  settings = get_settings()
-  monkeypatch.setattr(run, "settings", settings)
+  monkeypatch.setattr(run, "settings", get_settings())
   peer = uuid.uuid4()
-  service_core = create_core()
-  service_core.options = replace(service_core.options, peer_id=peer)
-  original_core = run.CORE
-  monkeypatch.setattr(run, "CORE", service_core)
-  monkeypatch.setattr(app_scheduler, "CORE", service_core)
-  monkeypatch.setattr(run.api_app, "middleware_stack", None)
-  for middleware in run.api_app.user_middleware:
-    if middleware.kwargs.get("core") is original_core:
-      monkeypatch.setitem(middleware.kwargs, "core", service_core)
-
-  headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
-  try:
-    with TestSession() as db:
-      db.add(
-        PeerModel(
-          id=peer,
-          name="retrieval-snapshot-test",
-          config={"http_public_base_url": "https://peer.example/core/"},
-        )
-      )
-      db.commit()
-    with TestClient(run.api_app) as client:
-      deadline = time.monotonic() + 10
-      while True:
-        response = client.get("/readyz")
-        if response.status_code == 200:
-          break
-        runtime = response.json()["runtime"]
-        assert runtime["phase"] != "failed", runtime
-        assert time.monotonic() < deadline, runtime
-        time.sleep(0.02)
-
-      snapshot = client.get("/peers/self", headers=headers)
-      assert snapshot.status_code == 200
-      for version in ("v2", "v3"):
-        assert {
-          "id": f"core.retrieval_program.{version}",
-          "inbound": {
-            "protocol": PEER_HTTP_PROTOCOL,
-            "parameters": {
-              "method": "POST",
-              "url": "https://peer.example/core/retrieval/programs",
-            },
+  seed_record(
+    PeerModel(
+      id=peer,
+      name="retrieval-snapshot-test",
+      config={"http_public_base_url": "https://peer.example/core/"},
+    )
+  )
+  with serving_peer(monkeypatch, peer) as client:
+    snapshot = client.get("/peers/self")
+    assert snapshot.status_code == 200
+    for version in ("v2", "v3"):
+      assert {
+        "id": f"core.retrieval_program.{version}",
+        "inbound": {
+          "protocol": PEER_HTTP_PROTOCOL,
+          "parameters": {
+            "method": "POST",
+            "url": "https://peer.example/core/retrieval/programs",
           },
-        } in snapshot.json()["capabilities"]
-      result = client.post(
-        "/retrieval/programs",
-        headers=headers,
-        json={"script": "42"},
-      )
-      assert result.status_code == 200
-      assert result.json()["value"] == 42
-      assert result.json()["session"]
+        },
+      } in snapshot.json()["capabilities"]
+    result = client.post("/retrieval/programs", json={"script": "42"})
+    assert result.status_code == 200
+    assert result.json()["value"] == 42
+    program_sessions.add(uuid.UUID(result.json()["session"]))
 
-      assert client.portal is not None
-      job_ids = {job.id for job in client.portal.call(run.scheduler.get_jobs)}
-      assert "peer.refresh_self" not in job_ids
-      assert {"jobs.check", "jobs.check_abort_requests", "crons.check"} <= job_ids
+    assert client.portal is not None
+    job_ids = {job.id for job in client.portal.call(run.scheduler.get_jobs)}
+    assert "peer.refresh_self" not in job_ids
+    assert {"jobs.check", "jobs.check_abort_requests", "crons.check"} <= job_ids
 
-      deadline = time.monotonic() + 5
-      while True:
-        response = client.get("/peers/self", headers=headers)
-        assert response.status_code == 200
-        registered = response.json()
-        assert registered["id"] == str(peer)
-        assert registered["lease_expires_at"] is not None
-        if not registered["lease_active"]:
-          break
-        assert time.monotonic() < deadline, registered
-        time.sleep(0.02)
-      assert client.get("/readyz").status_code == 200
-  finally:
-    with TestSession() as db:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.peers WHERE id = :peer"), {"peer": peer}
-      )
-      db.commit()
+    deadline = time.monotonic() + 5
+    while True:
+      response = client.get("/peers/self")
+      assert response.status_code == 200
+      registered = response.json()
+      assert registered["id"] == str(peer)
+      assert registered["lease_expires_at"] is not None
+      if not registered["lease_active"]:
+        break
+      assert time.monotonic() < deadline, registered
+      time.sleep(0.02)
+    assert client.get("/readyz").status_code == 200
