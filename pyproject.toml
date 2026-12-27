@@ -117,6 +117,7 @@ fi
 INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
 """ }
 "test:database" = "python -m scripts.database_tests {args}"
+"test:accounting" = { composite = ["test:database --isolated tests/extensions/accounting/annual.py {args}"] }
 "test:acceptance" = "python -m pytest -q -rs -m acceptance tests/semantic_retrieval/acceptance"
 "test:organization-acceptance" = "python -m pytest -q -rs -s tests/organization/acceptance/test_black_box.py"
 "check:lock" = "python scripts/check_lock.py"

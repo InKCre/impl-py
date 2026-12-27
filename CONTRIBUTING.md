@@ -14,6 +14,7 @@ pdm run pre-commit install
 ```
 
 - 离线检查用 `pdm run check`。数据库回归用 `pdm run test:database --isolated`，需要 Docker Compose。
+- 核对 GnuCash 导入、年结和报表导出用 [`pdm run test:accounting`](docs/40-deployment/development-environment.md#会计全年验收)。
 - 只改 CLI 时运行 `bash scripts/automation/repository_check.sh prepare cli` 和 `pdm run check:cli`。
 - 启动 Core、选择本机或 SSH、跨仓联调和真实服务验收见[隔离开发与验收](docs/40-deployment/development-environment.md)。
 

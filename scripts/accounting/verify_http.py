@@ -3,6 +3,8 @@
 import argparse
 from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from functools import partial
 from datetime import date
 from fractions import Fraction
 import gzip
@@ -13,7 +15,6 @@ import random
 import re
 import sys
 from time import monotonic, sleep
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -26,7 +27,8 @@ PREFIX = "/accounting"
 
 class Peer:
   def __init__(self, origin: str):
-    assert urlsplit(origin).hostname in {"127.0.0.1", "localhost", "::1"}
+    if httpx.URL(origin).host not in {"127.0.0.1", "localhost", "::1"}:
+      raise ValueError("Accounting checks require a disposable loopback Peer")
     self.admission_seconds: list[float] = []
     self.client = httpx.Client(
       base_url=origin,
@@ -53,6 +55,10 @@ class Peer:
 
   def post(self, path, data=None, **kwargs):
     return self.call("POST", path, json=data, **kwargs).json()
+
+  def accounts(self, base, key="code"):
+    rows = self.get(base + "/accounts", params={"tree": False})
+    return {row[key]: row["id"] for row in rows}
 
   def submit(self, path, **kwargs):
     started = monotonic()
@@ -90,8 +96,8 @@ def at(month, day):
   return f"2026-{month:02d}-{day:02d}"
 
 
-def report_rows(report):
-  return {row["key"]: Fraction(row["value"]) for row in report["rows"]}
+def report_rows(report, column="value"):
+  return {row["key"]: Fraction(row[column]) for row in report["rows"]}
 
 
 def sample_checks(peer, folder):
@@ -135,7 +141,7 @@ def sample_checks(peer, folder):
       checks += len(got)
     if path.name == "xml-datafile.gnucash":
       assert sum(tx["kind"] == "profit_transfer" for tx in docs) == 1
-      selected = book, first["source_file_id"]
+      selected = book, first["source_file_id"], xml
   assert checks and selected
   print(f"官方 XML 逐科目逐期精确核对 {checks} 组")
   return selected
@@ -153,7 +159,7 @@ def add_book(peer, name, template=None):
   )["id"]
 
 
-def write_voucher(peer, book, day, lines, *, auto=True, **extra):
+def write_voucher(peer, book, day, *lines, auto=True, **extra):
   path = f"/books/{book}/transactions"
   draft = peer.post(path, {"date": day, "memo": f"验收凭证 {day}", "lines": lines, **extra})
   if not auto:
@@ -161,16 +167,17 @@ def write_voucher(peer, book, day, lines, *, auto=True, **extra):
   return peer.post(f"{path}/{draft['id']}/post")
 
 
-def line(account, side, amount, **extra):
+def line(side, account, amount, **extra):
   return {"account_id": account, "side": side, "value": str(amount), **extra}
+
+
+debit = partial(line, "debit")
+credit = partial(line, "credit")
 
 
 def imported_checks(peer, book, evidence):
   base = f"/books/{book}"
-  accounts = {
-    item["name"]: item["id"]
-    for item in peer.get(base + "/accounts", params={"tree": False})
-  }
+  accounts = peer.accounts(base, "name")
   income, bank, receivable = (accounts[name] for name in ("Income", "Bank", "AReceivable"))
   for identity in (income, receivable):
     peer.call(
@@ -184,11 +191,7 @@ def imported_checks(peer, book, evidence):
   )
 
   doc = write_voucher(
-    peer,
-    book,
-    "2025-05-01",
-    [line(bank, "debit", 50), line(income, "credit", 50)],
-    evidence=[evidence],
+    peer, book, "2025-05-01", debit(bank, 50), credit(income, 50), evidence=[evidence]
   )
   item = doc["lines"][0]["id"]
   reconciled = peer.post(
@@ -222,19 +225,11 @@ def imported_checks(peer, book, evidence):
       "GET", f"{base}/issued-reports/{issued['id']}", params={"format": "xlsx"}
     )
     assert downloaded.content.startswith(b"PK")
-  history = next(
-    entry
+  history, bank_line = next(
+    (entry, posting)
     for entry in peer.get(base + "/transactions")["rows"]
-    if entry["state"] == "posted"
-    and entry.get("external_guid")
-    and any(
-      posting["account_id"] == bank
-      for posting in peer.get(f"{base}/transactions/{entry['id']}")["lines"]
-    )
-  )
-  bank_line = next(
-    posting
-    for posting in peer.get(f"{base}/transactions/{history['id']}")["lines"]
+    if entry["state"] == "posted" and entry.get("external_guid")
+    for posting in peer.get(f"{base}/transactions/{entry['id']}")["lines"]
     if posting["account_id"] == bank
   )
   amended = peer.post(
@@ -252,10 +247,8 @@ def annual_checks(peer, evidence):
   documents = {
     k: peer.get(f"/books/{k}/report-definitions") for k in (book, general, empty)
   }
-  accounts = {
-    item["code"]: item["id"]
-    for item in peer.get(f"/books/{book}/accounts", params={"tree": False})
-  }
+  base = f"/books/{book}"
+  accounts = peer.accounts(base)
   assert len(accounts) == 66
   assert len(peer.get(f"/books/{general}/accounts")) == 7
   assert not documents[empty] and not peer.get(f"/books/{empty}/accounts")
@@ -263,7 +256,6 @@ def annual_checks(peer, evidence):
   peer.post(f"/books/{empty}/templates/general")
   assert len(peer.get(f"/books/{empty}/report-definitions")) == 4
   assert not peer.get(f"/books/{empty}/accounts")
-  base = f"/books/{book}"
   ids = {item["key"]: item["id"] for item in documents[book]}
   usd = peer.post(f"{base}/commodities", {"code": "USD"})["id"]
   bank = accounts["1002"]
@@ -283,14 +275,7 @@ def annual_checks(peer, evidence):
   # Other existing graph blocks are valid dimension objects.
   party_a, party_b = general, empty
 
-  def debit(account, value, **extra):
-    return line(account, "debit", value, **extra)
-
-  def credit(account, value, **extra):
-    return line(account, "credit", value, **extra)
-
-  def voucher(day, first, second, **extra):
-    return write_voucher(peer, book, day, [first, second], **extra)
+  voucher = partial(write_voucher, peer, book)
 
   def balances(expected, *, quantity=None):
     rows = peer.get(
@@ -308,7 +293,7 @@ def annual_checks(peer, evidence):
       f"{base}/reports/{ids[kind]}", params={"period": "2026", "trace": trace}
     )
     got = report_rows(report)
-    assert all(got[key] == value for key, value in expected.items()), (expected, got)
+    assert expected.items() <= got.items(), (expected, got)
     assert report["can_issue"], report["checks"]
     return report
 
@@ -321,23 +306,9 @@ def annual_checks(peer, evidence):
   )
   balances({ar: 1200, income: -1200})
   cash = voucher(at(4, 9), debit(bank, 700), credit(ar, 700, dimensions={"party": party_a}))
-  settlement = peer.post(
-    base + "/settlements",
-    {
-      "source_id": cash["lines"][1]["id"],
-      "target_id": invoice["lines"][0]["id"],
-      "amount": "700",
-    },
-  )
-  peer.post(
-    base + "/settlements",
-    {
-      "source_id": cash["lines"][1]["id"],
-      "target_id": invoice["lines"][0]["id"],
-      "amount": "1",
-    },
-    status=422,
-  )
+  settle = {"source_id": cash["lines"][1]["id"], "target_id": invoice["lines"][0]["id"]}
+  settlement = peer.post(base + "/settlements", {**settle, "amount": "700"})
+  peer.post(base + "/settlements", {**settle, "amount": "1"}, status=422)
   balances({bank: 10700, ar: 500})
   voucher(at(6, 20), debit(bank, 300), credit(ar, 300, dimensions={"party": party_b}))
   balances({bank: 11000, ar: 200})
@@ -437,29 +408,27 @@ def annual_checks(peer, evidence):
 
   from openpyxl import load_workbook  # pyrefly: ignore [missing-import, untyped-import]
 
-  for kind in ids:
-    preview = peer.get(f"{base}/reports/{ids[kind]}", params={"period": "2026"})
-    issued = peer.post(f"{base}/reports/{ids[kind]}/issue", params={"period": "2026"})
+  for identity in ids.values():
+    path = f"{base}/reports/{identity}"
+    preview = peer.get(path, params={"period": "2026"})
+    issued = peer.post(path + "/issue", params={"period": "2026"})
     issued_path = f"{base}/issued-reports/{issued['id']}"
     assert peer.get(issued_path)["rows"] == preview["rows"]
     csv = peer.call("GET", issued_path, params={"format": "csv"})
     assert csv.content.startswith(b"\xef\xbb\xbfbook,period,definition,version")
     xlsx = peer.call("GET", issued_path, params={"format": "xlsx"})
-    workbook = load_workbook(BytesIO(xlsx.content), data_only=False, read_only=True)
-    try:
+    with closing(load_workbook(BytesIO(xlsx.content), read_only=True)) as workbook:
       rows = list(workbook["报表"].values)[1:]
       assert all(isinstance(r[6], (int, float)) for r in rows)
       assert {r[4]: Fraction(str(r[6])) for r in rows} == report_rows(preview)
       if preview.get("comparison"):
-        assert {r[4]: Fraction(str(r[7])) for r in rows} == {
-          row["key"]: Fraction(row["comparison"]) for row in preview["rows"]
-        }
+        assert {r[4]: Fraction(str(r[7])) for r in rows} == report_rows(
+          preview, "comparison"
+        )
         for row in preview["rows"]:
           assert sum(
             Fraction(item["amount"]) for item in issued["comparison_trace"][row["key"]]
           ) == Fraction(row["comparison"])
-    finally:
-      workbook.close()
   print("全年手算账例 14 步、四张表三种格式、逐行溯源和定稿核对通过")
   return general
 
@@ -468,24 +437,20 @@ def properties(peer, book):
   path = f"/books/{book}"
   accounts = {row["code"]: row["id"] for row in peer.get(path + "/accounts")}
   randomizer = random.Random(20261223)
-  drafts = []
-  amount = Fraction()
-  for _ in range(12):
-    cents = randomizer.randrange(1, 10000)
-    value = f"{cents // 100}.{cents % 100:02}"
-    amount += Fraction(value)
-    drafts.append(
-      write_voucher(
-        peer,
-        book,
-        at(2, 1),
-        [
-          line(accounts["100"], "debit", value),
-          line(accounts["400"], "credit", value),
-        ],
-        auto=False,
-      )
+  sample = (randomizer.randrange(1, 10000) for _ in range(12))
+  amounts = [f"{cents // 100}.{cents % 100:02}" for cents in sample]
+  amount = sum(map(Fraction, amounts), Fraction())
+  drafts = [
+    write_voucher(
+      peer,
+      book,
+      at(2, 1),
+      debit(accounts["100"], value),
+      credit(accounts["400"], value),
+      auto=False,
     )
+    for value in amounts
+  ]
 
   def post(draft):
     return peer.post(f"{path}/transactions/{draft['id']}/post")
@@ -514,7 +479,9 @@ def properties(peer, book):
 def fractional_and_template(peer):
   groups = ("gnc", "book", "act", "cmdty", "trn", "ts", "split")
   ns = " ".join(f'xmlns:{group}="http://www.gnucash.org/XML/{group}"' for group in groups)
+  # Value is in CNY. A different quantity requires a distinct account commodity.
   currency = "<cmdty:space>ISO4217</cmdty:space><cmdty:id>CNY</cmdty:id>"
+  units = "<cmdty:space>FUND</cmdty:space><cmdty:id>UNIT</cmdty:id>"
 
   def part(identity, account, sign, quantity):
     return (
@@ -527,9 +494,9 @@ def fractional_and_template(peer):
     f"<gnc-v2 {ns}><gnc:book><book:id>exact-fraction-check</book:id>"
     "<gnc:template-transactions><gnc:transaction/></gnc:template-transactions>"
     "<gnc:account><act:id>a</act:id><act:name>Part</act:name><act:type>ASSET</act:type>"
-    f"<act:commodity>{currency}</act:commodity></gnc:account>"
+    f"<act:commodity>{units}</act:commodity></gnc:account>"
     "<gnc:account><act:id>b</act:id><act:name>Offset</act:name><act:type>EQUITY</act:type>"
-    f"<act:commodity>{currency}</act:commodity></gnc:account>"
+    f"<act:commodity>{units}</act:commodity></gnc:account>"
     f"<gnc:transaction><trn:id>fraction</trn:id><trn:currency>{currency}</trn:currency>"
     "<trn:date-posted><ts:date>2026-01-01 12:00:00 +0000</ts:date></trn:date-posted>"
     f"<trn:splits>{part('one', 'a', '', 7)}{part('two', 'b', '-', 11)}</trn:splits>"
@@ -537,6 +504,7 @@ def fractional_and_template(peer):
   ).encode()
   preview = peer.upload(gzip.compress(xml))
   assert preview["unsupported"]["template-transactions"] == 1
+  assert not preview["issues"], preview["issues"]
   book = peer.commit(preview)["book_id"]
   docs = peer.get(f"/books/{book}/transactions")["rows"]
   assert len(docs) == 1 and docs[0]["external_guid"] == "fraction"
@@ -550,10 +518,7 @@ def fractional_and_template(peer):
   print("不可整除的本位币和计量份额精确保留，模板交易只计数")
 
 
-def attacks(peer, folder):
-  raw = (folder / "xml-datafile.gnucash").read_bytes()
-  if raw.startswith(b"\x1f\x8b"):
-    raw = gzip.decompress(raw)
+def attacks(peer, raw: bytes):
   edited = raw.replace(
     b'<split:account type="guid">', b'<split:account type="guid">bad-', 1
   )
@@ -598,9 +563,7 @@ def attacks(peer, folder):
 def cash_classification(peer):
   book = add_book(peer, "收款扣费与代扣个税", "small-enterprise-cn")
   base = f"/books/{book}"
-  accounts = {
-    row["code"]: row["id"] for row in peer.get(base + "/accounts", params={"tree": False})
-  }
+  accounts = peer.accounts(base)
   bank, income, expense, payroll, tax = (
     accounts[key] for key in ("1002", "5001", "5602", "2211", "2221")
   )
@@ -612,36 +575,18 @@ def cash_classification(peer):
       peer.call("PATCH", f"{base}/accounts/{unused}", json={"cash": flag}).json()["cash"]
       == flag
     )
-  receipt = write_voucher(
-    peer,
-    book,
+  voucher = partial(write_voucher, peer, book)
+  receipt = voucher(
     at(1, 2),
-    [
-      line(bank, "debit", 100, cash_flow="sales"),
-      line(bank, "credit", 1, cash_flow="other-operating-out"),
-      line(income, "credit", 100, cash_flow="other-operating-in"),
-      line(expense, "debit", 1),
-    ],
+    debit(bank, 100, cash_flow="sales"),
+    credit(bank, 1, cash_flow="other-operating-out"),
+    credit(income, 100, cash_flow="other-operating-in"),
+    debit(expense, 1),
   )
-  wages = write_voucher(
-    peer,
-    book,
-    at(1, 3),
-    [
-      line(payroll, "debit", 100),
-      line(bank, "credit", 90, cash_flow="wages"),
-      line(tax, "credit", 10),
-    ],
+  wages = voucher(
+    at(1, 3), debit(payroll, 100), credit(bank, 90, cash_flow="wages"), credit(tax, 10)
   )
-  write_voucher(
-    peer,
-    book,
-    at(1, 4),
-    [
-      line(tax, "debit", 10),
-      line(bank, "credit", 10, cash_flow="tax"),
-    ],
-  )
+  voucher(at(1, 4), debit(tax, 10), credit(bank, 10, cash_flow="tax"))
   peer.call("PATCH", f"{base}/accounts/{bank}", json={"cash": False}, status=409)
   definition = next(
     d for d in peer.get(base + "/report-definitions") if d["kind"] == "cash-flow"
@@ -650,7 +595,7 @@ def cash_classification(peer):
   params = {"period": "2026-01"}
   before = peer.get(path, params=params)
   expected = {"1": 100, "2": 0, "4": 90, "5": 10, "6": 1, "20": -1, "22": -1}
-  assert {key: report_rows(before)[key] for key in expected} == expected
+  assert expected.items() <= report_rows(before).items()
   transfer = peer.post(
     f"{base}/periods/2026-01/profit-transfer", {"account_id": accounts["3104"]}
   )
@@ -676,7 +621,7 @@ def cash_classification(peer):
   assert peer.post(classify, body) == changed
   updated = peer.get(path, params=params)
   expected.update({"1": 0, "2": 100})
-  assert {key: report_rows(updated)[key] for key in expected} == expected
+  assert expected.items() <= report_rows(updated).items()
   trace = peer.get(path, params={**params, "trace": True})
   assert updated["rows"] == trace["rows"]
   assert trace["trace"]["2"][0]["posting_id"] == posting
@@ -693,26 +638,34 @@ def cash_classification(peer):
   print("收款扣手续费、发薪代扣税、闭期分类留痕、定稿冻结和现金标记保护通过")
 
 
+def verify(origin: str, fixtures: Path) -> None:
+  if not __debug__:
+    raise RuntimeError("Run without -O to enable accounting assertions")
+  if not (fixtures / "xml-datafile.gnucash").is_file():
+    raise FileNotFoundError(
+      "Expected the GnuCash xml-datafile.gnucash sample. Use pdm run test:accounting."
+    )
+  peer = Peer(origin)
+  with peer.client:
+    with httpx.Client(base_url=origin, trust_env=False) as unauthenticated:
+      assert unauthenticated.get(PREFIX + "/templates").status_code == 401
+    imported_book, evidence, xml = sample_checks(peer, fixtures)
+    imported_checks(peer, imported_book, evidence)
+    general = annual_checks(peer, evidence)
+    properties(peer, general)
+    attacks(peer, xml)
+    fractional_and_template(peer)
+    cash_classification(peer)
+    count, longest = len(peer.admission_seconds), max(peer.admission_seconds)
+    print(f"{count} 次本机导入受理，最长 {longest:.3f} 秒")
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("origin")
   parser.add_argument("fixtures", type=Path)
   args = parser.parse_args()
-  peer = Peer(args.origin)
-  try:
-    with httpx.Client(base_url=args.origin, trust_env=False) as unauthenticated:
-      assert unauthenticated.get(PREFIX + "/templates").status_code == 401
-    imported_book, evidence = sample_checks(peer, args.fixtures)
-    imported_checks(peer, imported_book, evidence)
-    general = annual_checks(peer, evidence)
-    properties(peer, general)
-    attacks(peer, args.fixtures)
-    fractional_and_template(peer)
-    cash_classification(peer)
-    count, longest = len(peer.admission_seconds), max(peer.admission_seconds)
-    print(f"{count} 次本机导入受理，最长 {longest:.3f} 秒")
-  finally:
-    peer.client.close()
+  verify(args.origin, args.fixtures)
 
 
 if __name__ == "__main__":
