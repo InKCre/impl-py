@@ -44,6 +44,7 @@ pdm run dev:database status
 | `source_matches=false` | 在这个 Python 工作树执行 `pdm run dev:database ensure`，更新源码并保留卷。 |
 | `converged=false` | 更新仍在进行时查看启动日志。若上次已中断，重新执行 `pdm run dev:database ensure`。 |
 | `provider_matches=false` 且已有实例 | 对照下文的配置来源，先恢复原有 Docker 主机与转发设置。 |
+| 配置匹配，SSH 断开或容器换了端口 | 执行 `pdm run dev:database ensure`。命令按实际端口重建隧道，保留开发库和本地地址。若提示控制路径被占用，先核对工作树和进程，切勿直接删除该文件。 |
 
 `svc dev up` 会复用已完成的启动任务。直接重跑它可能一直等到超时。同一实例一次只接受一次启动、重置或停止操作。发生冲突时，先查状态再决定是否重试。其他实例和只读探测不受影响。
 

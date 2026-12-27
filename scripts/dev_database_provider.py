@@ -459,7 +459,10 @@ def diagnose_database_provider(provider: DatabaseProvider) -> ProviderDiagnostic
 
 def control_socket(identity: str) -> Path:
   """Return the instance-owned OpenSSH control socket path."""
-  return RUNTIME_ROOT / "ssh" / identity
+  path = RUNTIME_ROOT / "ssh" / identity
+  if path.is_symlink() or (path.exists() and not path.is_socket()):
+    raise ValueError(f"SSH control path is occupied by a non-socket file: {path}")
+  return path
 
 
 def _tunnel_command(
@@ -467,20 +470,23 @@ def _tunnel_command(
 ) -> bool:
   if provider.kind == "local":
     return True
-  if provider.target is None or path is None:
+  if path is None:
     return False
-  socket_path = Path(path)
+  if provider.kind != "ssh" or not provider.target:
+    raise ValueError("SSH database provider is incomplete")
+  socket_path = control_socket(Path(path).name)
+  if socket_path != Path(path):
+    raise ValueError("SSH tunnel belongs to a different worktree")
   try:
     _run(
       ("ssh", "-S", socket_path.name, "-O", action, provider.target),
       cwd=socket_path.parent,
       timeout=5,
     )
-  except (OSError, subprocess.SubprocessError):
+  except subprocess.CalledProcessError:
     return False
-  finally:
-    if action == "exit":
-      socket_path.unlink(missing_ok=True)
+  except (OSError, subprocess.SubprocessError) as error:
+    raise RuntimeError(f"Could not {action} the development SSH tunnel") from error
   return True
 
 
@@ -502,12 +508,12 @@ def open_database_access(
     return None
   if provider.target is None or provider.forward_host is None:
     raise ValueError("SSH database provider is incomplete")
-  if database_access_ready(provider, current_socket):
-    return current_socket
-
   socket_path = control_socket(identity)
+  if current_socket == str(socket_path) and database_access_ready(provider, current_socket):
+    return current_socket
   socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-  socket_path.unlink(missing_ok=True)
+  if socket_path.exists():
+    close_database_access(provider, str(socket_path))
   forwards: list[str] = []
   for name in sorted(local_ports):
     forwards.extend(
@@ -541,4 +547,10 @@ def close_database_access(
   control_socket_path: str | None,
 ) -> None:
   """Close only the forwarding process named by the runtime descriptor."""
-  _tunnel_command(provider, control_socket_path, "exit")
+  if provider.kind == "local" or control_socket_path is None:
+    return
+  if not _tunnel_command(provider, control_socket_path, "exit") and database_access_ready(
+    provider, control_socket_path
+  ):
+    raise RuntimeError("Previous SSH tunnel is still active. Retry when it can be closed.")
+  control_socket(Path(control_socket_path).name).unlink(missing_ok=True)

@@ -24,6 +24,7 @@ from scripts.dev_database_provider import (
   ProviderDiagnostics,
   available_port,
   close_database_access,
+  control_socket,
   database_access_ready,
   diagnose_database_provider,
   iter_build_context_files,
@@ -198,6 +199,12 @@ def _read_state(instance: str) -> dict[str, Any]:
     )
   if state.get("owner_repository") != OWNER_REPOSITORY:
     raise ValueError(f"database runtime {instance} belongs to another repository")
+  tunnel = state.get("tunnel")
+  if not isinstance(tunnel, dict) or (
+    (saved := tunnel.get("control_socket")) is not None
+    and saved != str(control_socket(instance))
+  ):
+    raise ValueError(f"Check SSH tunnel ownership for database runtime {instance}")
   return state
 
 
@@ -259,9 +266,7 @@ def _fetch_status(url: str, expected: set[int], timeout: float = 3) -> bool:
 
 def _runtime_is_ready(state: Mapping[str, Any]) -> bool:
   provider = _provider_from_state(state)
-  tunnel = state.get("tunnel")
-  control_socket_path = tunnel.get("control_socket") if isinstance(tunnel, dict) else None
-  if not database_access_ready(provider, control_socket_path):
+  if not database_access_ready(provider, state["tunnel"].get("control_socket")):
     return False
   return _fetch_status(f"{state['urls']['core']}readyz", {200}) and _fetch_status(
     str(state["urls"]["postgrest"]),
@@ -432,7 +437,6 @@ def ensure(instance: str) -> dict[str, Any]:
   state["converging"] = True
   runtime_file = directory / "runtime.json"
   write_runtime_file(runtime_file, _stable_json(state))
-  previous_remote_ports = state.get("remote_ports")
   project = _configure_compose(state, credentials)
   print(
     f"Building and starting {project.name} ({configured_provider.kind})", file=sys.stderr
@@ -455,24 +459,20 @@ def ensure(instance: str) -> dict[str, Any]:
   }
   if state["provider"]["kind"] == "local":
     state["local_ports"] = remote_ports
-  elif previous_remote_ports != remote_ports:
-    close_database_access(
-      configured_provider,
-      state["tunnel"].get("control_socket"),
-    )
-    state["tunnel"]["control_socket"] = None
   state["urls"] = {
     name: f"http://127.0.0.1:{state['local_ports'][name]}/"
     for name in ("core", "postgrest")
   }
-  state["remote_ports"] = remote_ports
   state["tunnel"]["control_socket"] = open_database_access(
     configured_provider,
     instance,
     state["local_ports"],
     remote_ports,
-    state["tunnel"].get("control_socket"),
+    state["tunnel"].get("control_socket")
+    if state.get("remote_ports") == remote_ports
+    else None,
   )
+  state["remote_ports"] = remote_ports
   write_runtime_file(runtime_file, _stable_json(state))
   print("Verifying Core, PostgREST and Peer capabilities", file=sys.stderr)
   _wait_for_runtime(state)
