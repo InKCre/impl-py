@@ -10,7 +10,6 @@ authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 dependencies = [
   "authlib>=1.7.2,<2.0.0",
   "aiohttp>=3.14.1,<4.0.0",
-  "datadot>=1.0.0,<2.0.0",
   "fastapi>=0.139.2,<0.140.0",
   "httpx>=0.28.1,<0.29.0",
   "pydantic>=2.12.0,<3.0.0",

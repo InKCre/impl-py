@@ -67,18 +67,7 @@ class Source(
   API_BASE_URL = "https://api.x.com/2"
 
   async def collect(self, job: JobModel, config: CollectConfig) -> None:
-    """Collect all new bookmarks and its notes.
-
-    What is new bookmarks?
-    The tweets before the last collected tweet. The last collected tweet
-    is the latest created_at tweet block.
-    (Potential issue if bookmarks order changes)
-
-    What is bookmark note?
-    User can add a note to a bookmark by replying the bookmark tweet.
-
-    Docs https://docs.x.com/x-api/bookmarks/get-bookmarks
-    """
+    """Collect one page, stopping at the last known bookmark unless doing a full scan."""
     full = config.full
     result_limit = config.result_limit
 

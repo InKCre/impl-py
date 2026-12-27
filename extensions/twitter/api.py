@@ -318,16 +318,6 @@ class TwitterAPI(abc.ABC):
     self, max_results: int = 20, page: Opt[str] = None
   ) -> TwitterAPIResult: ...
 
-  @abc.abstractmethod
-  async def get_tweets(
-    self, query: str, max_results: int = 20, page: Opt[str] = None
-  ) -> TwitterAPIResult: ...
-
-  @abc.abstractmethod
-  async def get_replies(
-    self, *conversation_ids: str, from_: Opt[str] = None, max_results: int = 20
-  ) -> TwitterAPIResult: ...
-
 
 class OfficialAPI(TwitterAPI):
   """Official Twitter API client."""
@@ -553,45 +543,6 @@ class OfficialAPI(TwitterAPI):
       bookmark_user_id=actor_id,
     )
 
-  async def get_tweets(
-    self, query: str, max_results: int = 20, page: str | None = None
-  ) -> TwitterAPIResult:
-    res = await self._request(
-      "GET",
-      "/tweets/search/recent",
-      query={
-        "query": query,
-        "max_results": max_results,
-        "tweet.fields": (
-          "author_id,created_at,attachments,entities,lang,conversation_id,"
-          "referenced_tweets,public_metrics,possibly_sensitive,note_tweet"
-        ),
-        "media.fields": (
-          "alt_text,media_key,url,type,preview_image_url,width,height,duration_ms,variants"
-        ),
-        "expansions": "attachments.media_keys,referenced_tweets.id",
-      },
-    )
-    batch = self._resolve_tweets(res.get("data", []), res.get("includes", {}))
-    return TwitterAPIResult(
-      next_page=res.get("meta", {}).get("next_token"),
-      previous_page=res.get("meta", {}).get("previous_token"),
-      batch=batch,
-      primary_post_ids=tuple(post["id"] for post in res.get("data", ())),
-    )
-
-  async def get_replies(
-    self, *conversation_ids: str, from_: str | None = None, max_results: int = 20
-  ) -> TwitterAPIResult:
-    conversations = " OR ".join(
-      f"conversation_id:{conversation_id}" for conversation_id in conversation_ids
-    )
-    res = await self.get_tweets(
-      query=f"from:{from_} ({conversations})",
-      max_results=max_results,
-    )
-    return res
-
 
 class TwikitAPI(TwitterAPI):
   """Twikit API client."""
@@ -666,65 +617,4 @@ class TwikitAPI(TwitterAPI):
       previous_page=res.previous_cursor,
       batch=self._resolve_tweets(res),
       primary_post_ids=tuple(tweet.id for tweet in res),
-    )
-
-  async def get_tweets(
-    self, query: str, max_results: int = 20, page: str | None = None, tried: int = 0
-  ) -> TwitterAPIResult:
-    if not self._client._user_id:
-      await self._login()
-    try:
-      res = await self._client.search_tweet(
-        query=query, product="Latest", count=max_results, cursor=page
-      )
-    except twikit.errors.NotFound:
-      if tried < 3:
-        await asyncio.sleep(3)
-        return await self.get_tweets(query, max_results, page, tried + 1)
-      return TwitterAPIResult()
-    else:
-      return TwitterAPIResult(
-        next_page=res.next_cursor,
-        previous_page=res.previous_cursor,
-        batch=self._resolve_tweets(res),
-        primary_post_ids=tuple(tweet.id for tweet in res),
-      )
-
-  async def _get_a_reply_of(
-    self, from_: str, replies: twikit.utils.Result[twikit.Tweet]
-  ) -> twikit.Tweet | None:
-    if len(replies) == 0:
-      return None
-    for reply in replies:
-      if reply.user.screen_name == from_:
-        return reply
-    else:
-      await asyncio.sleep(5)
-      replies = await replies.next()
-      return await self._get_a_reply_of(from_, replies)
-
-  async def get_replies(
-    self, *conversation_ids: str, from_: str | None = None, max_results: int = 20
-  ) -> TwitterAPIResult:
-    res_tweets: list[twikit.Tweet] = []
-    for cid in conversation_ids:
-      await asyncio.sleep(3)
-      try:
-        tweet = await self._client.get_tweet_by_id(cid)
-      except twikit.errors.TweetNotAvailable:
-        continue
-      else:
-        replies = tweet.replies
-        if not replies:
-          continue
-        if from_:
-          the_reply = await self._get_a_reply_of(from_, replies)
-          if the_reply:
-            res_tweets.append(the_reply)
-        else:
-          res_tweets.extend(replies)
-
-    return TwitterAPIResult(
-      batch=self._resolve_tweets(res_tweets),
-      primary_post_ids=tuple(tweet.id for tweet in res_tweets),
     )
