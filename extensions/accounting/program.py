@@ -108,211 +108,76 @@ class RevokeSettlement(BookKey):
   body: Action
 
 
-class AccountingCall:
+class ProgramGraph(Graph):
+  """Share book admission and transaction locks across one script."""
+
   def __init__(self, context: ProgramContext) -> None:
-    self.context = context
-    self.graph = Graph(context.graph)
+    super().__init__(context.graph)
+    self.publish_download = context.publish_download
     self.books: set[int] = set()
     self.locked: set[int] = set()
 
   async def prepare_book(self, book: int, *, writes: bool) -> None:
     if writes and book not in self.locked:
-      await self.graph.lock_book(book)
+      await self.lock_book(book)
       self.locked.add(book)
     if book not in self.books:
-      await self.graph.block(book, "book")
+      await self.block(book, "book")
       self.books.add(book)
-
-
-type Handler[T: Input] = Callable[[AccountingCall, T], Awaitable[object]]
-_functions: list[Function] = []
-
-
-def expose[T: Input](
-  input_model: type[T],
-  output_model: type[object] | TypeAliasType,
-  description: str = "",
-  *,
-  writes: bool = False,
-) -> Callable[[Handler[T]], Handler[T]]:
-  def declare(handler: Handler[T]) -> Handler[T]:
-    async def invoke(context: ProgramContext, args: T) -> object:
-      call: AccountingCall | None = context.state.get("accounting")
-      if call is None:
-        call = context.state["accounting"] = AccountingCall(context)
-      try:
-        if isinstance(args, BookKey):
-          await call.prepare_book(args.book, writes=writes)
-        return await handler(call, args)
-      except Problem as error:
-        raise FunctionError(json.dumps(error.issues, ensure_ascii=False)) from error
-
-    _functions.append(
-      Function(
-        handler.__name__,
-        description,
-        input_model,
-        TypeAdapter(output_model),
-        invoke,
-        writes,
-      )
-    )
-    return handler
-
-  return declare
-
-
-@expose(Input, list[BookRecord], "Pass {}.")
-async def books(call: AccountingCall, args: Input):
-  return await catalog.list_books(call.graph)
-
-
-@expose(BookKey, list[AccountRecord], "Use postable accounts in voucher lines.")
-async def accounts(call: AccountingCall, args: BookKey):
-  return await catalog.list_accounts(call.graph, args.book)
-
-
-@expose(BookKey, list[NamedRecord])
-async def parties(call: AccountingCall, args: BookKey):
-  return await catalog.list_parties(call.graph, args.book)
-
-
-@expose(VoucherQuery, Vouchers)
-async def vouchers(call: AccountingCall, args: VoucherQuery):
-  return await ledger.search_vouchers(call.graph, args)
-
-
-@expose(VoucherKey, VoucherRecord)
-async def voucher(call: AccountingCall, args: VoucherKey):
-  return await journal.transaction(call.graph, args.book, args.tx)
-
-
-@expose(BalanceQuery, TrialBalance)
-async def balances(call: AccountingCall, args: BalanceQuery):
-  start, end = args.window()
-  return await ledger.trial_balance(
-    call.graph, args.book, start, end, quantity=args.quantity
-  )
-
-
-@expose(LedgerQuery, DetailPage)
-async def detail_ledger(call: AccountingCall, args: LedgerQuery):
-  return await ledger.detail(call.graph, args)
-
-
-@expose(BookKey, list[ReportDefinition])
-async def report_definitions(call: AccountingCall, args: BookKey):
-  return await catalog.definitions(call.graph, args.book)
-
-
-@expose(ReportQuery, Report, "Period: YYYY-MM or YYYY.")
-async def report(call: AccountingCall, args: ReportQuery):
-  return await reports.preview(
-    call.graph, args.book, args.definition, args.period, trace=args.trace
-  )
-
-
-@expose(
-  PeriodKey,
-  PeriodStatus,
-  "Period: YYYY-MM. Closing a month also stops postings to earlier months.",
-)
-async def period_status(call: AccountingCall, args: PeriodKey):
-  return await journal.period_status(call.graph, args.book, args.period)
-
-
-@expose(PendingQuery, PendingPage, "Postings with unsettled amounts.")
-async def open_items(call: AccountingCall, args: PendingQuery):
-  return await settlements.pending_items(
-    call.graph, args.book, offset=args.offset, limit=args.limit
-  )
-
-
-@expose(ExportQuery, Download, "Link valid for 15 minutes.")
-async def export(call: AccountingCall, args: ExportQuery):
-  report = await reports.preview(call.graph, args.book, args.definition, args.period)
-  file = await asyncio.to_thread(export_report, report, args.format)
-  return {"url": await call.context.publish_download(file.body, file.media_type, file.name)}
-
-
-@expose(
-  NewParty, NamedRecord, "Returns the existing party with this name, if any.", writes=True
-)
-async def create_party(call: AccountingCall, args: NewParty):
-  return await catalog.add_party(call.graph, args.book, args.party)
-
-
-@expose(NewDraft, VoucherRecord, writes=True)
-async def create_draft(call: AccountingCall, args: NewDraft):
-  return await journal.draft(call.graph, args.book, args.voucher)
-
-
-@expose(
-  EditDraft,
-  VoucherRecord,
-  "Replaces the draft. Keeps an omitted reference.",
-  writes=True,
-)
-async def edit_draft(call: AccountingCall, args: EditDraft):
-  return await journal.draft(call.graph, args.book, args.voucher, args.tx)
-
-
-@expose(VoucherKey, DeletedDraft, writes=True)
-async def delete_draft(call: AccountingCall, args: VoucherKey):
-  return await journal.delete_draft(call.graph, args.book, args.tx)
-
-
-@expose(
-  PostVoucher,
-  VoucherRecord,
-  "Show debit and credit lines to the user before posting.",
-  writes=True,
-)
-async def post(call: AccountingCall, args: PostVoucher):
-  return await journal.post(call.graph, args.book, args.tx, args.body.actor)
-
-
-@expose(
-  ReverseVoucher,
-  VoucherRecord,
-  "Use to correct a posted voucher.",
-  writes=True,
-)
-async def reverse(call: AccountingCall, args: ReverseVoucher):
-  return await journal.reverse(call.graph, args.book, args.body, args.tx)
-
-
-@expose(
-  Settle,
-  SettlementRecord,
-  "Match opposing open items for the same account and party.",
-  writes=True,
-)
-async def settle(call: AccountingCall, args: Settle):
-  return await settlements.add_settlement(call.graph, args.book, args.body)
-
-
-@expose(RevokeSettlement, SettlementRecord, writes=True)
-async def revoke_settlement(call: AccountingCall, args: RevokeSettlement):
-  return await settlements.revoke(call.graph, args.book, args.body, args.settlement)
 
 
 class NewPersonalBook(Input):
   name: Name
 
 
-@expose(NewPersonalBook, BookRecord, "Open a personal CNY book", writes=True)
-async def create_personal_book(call: AccountingCall, args: NewPersonalBook):
-  await call.graph.lock("personal-book:" + args.name)
-  existing = [
-    book for book in await catalog.list_books(call.graph) if book["name"] == args.name
-  ]
+def _operations(*, writes: bool):
+  def bind[T: Input](
+    name: str,
+    model: type[T],
+    result: type[object] | TypeAliasType,
+    handler: Callable[[ProgramGraph, T], Awaitable[object]],
+    description: str = "",
+  ) -> Function[T]:
+    async def invoke(context: ProgramContext, args: T) -> object:
+      graph: ProgramGraph | None = context.state.get("accounting")
+      if graph is None:
+        graph = context.state["accounting"] = ProgramGraph(context)
+      try:
+        if isinstance(args, BookKey):
+          await graph.prepare_book(args.book, writes=writes)
+        return await handler(graph, args)
+      except Problem as error:
+        raise FunctionError(json.dumps(error.issues, ensure_ascii=False)) from error
+
+    return Function(name, description, model, TypeAdapter(result), invoke, writes)
+
+  return bind
+
+
+read = _operations(writes=False)
+write = _operations(writes=True)
+
+
+async def balances(graph: ProgramGraph, args: BalanceQuery):
+  start, end = args.window()
+  return await ledger.trial_balance(graph, args.book, start, end, quantity=args.quantity)
+
+
+async def export(graph: ProgramGraph, args: ExportQuery):
+  report = await reports.preview(graph, args.book, args.definition, args.period)
+  file = await asyncio.to_thread(export_report, report, args.format)
+  return {"url": await graph.publish_download(file.body, file.media_type, file.name)}
+
+
+async def create_personal_book(graph: ProgramGraph, args: NewPersonalBook):
+  await graph.lock("personal-book:" + args.name)
+  existing = [book for book in await catalog.list_books(graph) if book["name"] == args.name]
   if existing:
     if len(existing) != 1:
       raise FunctionError("More than one book has this name. Choose a book ID.")
     return existing[0]
   return await catalog.create_book(
-    call.graph,
+    graph,
     Book(
       name=args.name,
       entity=args.name,
@@ -320,40 +185,6 @@ async def create_personal_book(call: AccountingCall, args: NewPersonalBook):
       template="personal-cn",
     ),
   )
-
-
-@expose(
-  bills.ImportBill, Data, "Validate and import one bill file or attachment", writes=True
-)
-async def bill_import(call: AccountingCall, args: bills.ImportBill):
-  return await bills.import_bill(call.graph, args)
-
-
-@expose(
-  bills.PaymentMethods, Data, "Save payment method to funding account mappings", writes=True
-)
-async def bill_map(call: AccountingCall, args: bills.PaymentMethods):
-  return await bills.save_methods(call.graph, args)
-
-
-@expose(bills.Preview, Data, "Preview reconciled bill rows and draft proposals")
-async def bill_preview(call: AccountingCall, args: bills.Preview):
-  return await bills.preview(call.graph, args)
-
-
-@expose(bills.Generate, Data, "Apply a reviewed bill preview", writes=True)
-async def bill_generate(call: AccountingCall, args: bills.Generate):
-  return await bills.generate(call.graph, args)
-
-
-@expose(
-  bills.PostBills,
-  Data,
-  "Post up to 500 reviewed bill drafts by date or voucher IDs",
-  writes=True,
-)
-async def bill_post(call: AccountingCall, args: bills.PostBills):
-  return await bills.post_bills(call.graph, args)
 
 
 PROGRAM = ExtensionProgram(
@@ -369,7 +200,160 @@ PROGRAM = ExtensionProgram(
   "ignored, link, inferred, suspected or all. The default summary includes a review token "
   "for the full filtered range. Group by party, name, kind or source. "
   "Set detail=True and use offset and limit to inspect exceptions and proposals.",
-  tuple(_functions),
+  (
+    read(
+      "books",
+      Input,
+      list[BookRecord],
+      lambda graph, _: catalog.list_books(graph),
+      "Pass {}.",
+    ),
+    read(
+      "accounts",
+      BookKey,
+      list[AccountRecord],
+      lambda graph, args: catalog.list_accounts(graph, args.book),
+      "Use postable accounts in voucher lines.",
+    ),
+    read(
+      "parties",
+      BookKey,
+      list[NamedRecord],
+      lambda graph, args: catalog.list_parties(graph, args.book),
+    ),
+    read("vouchers", VoucherQuery, Vouchers, ledger.search_vouchers),
+    read(
+      "voucher",
+      VoucherKey,
+      VoucherRecord,
+      lambda graph, args: journal.transaction(graph, args.book, args.tx),
+    ),
+    read("balances", BalanceQuery, TrialBalance, balances),
+    read("detail_ledger", LedgerQuery, DetailPage, ledger.detail),
+    read(
+      "report_definitions",
+      BookKey,
+      list[ReportDefinition],
+      lambda graph, args: catalog.definitions(graph, args.book),
+    ),
+    read(
+      "report",
+      ReportQuery,
+      Report,
+      lambda graph, args: reports.preview(
+        graph, args.book, args.definition, args.period, trace=args.trace
+      ),
+      "Period: YYYY-MM or YYYY.",
+    ),
+    read(
+      "period_status",
+      PeriodKey,
+      PeriodStatus,
+      lambda graph, args: journal.period_status(graph, args.book, args.period),
+      "Period: YYYY-MM. Closing a month also stops postings to earlier months.",
+    ),
+    read(
+      "open_items",
+      PendingQuery,
+      PendingPage,
+      lambda graph, args: settlements.pending_items(
+        graph, args.book, offset=args.offset, limit=args.limit
+      ),
+      "Postings with unsettled amounts.",
+    ),
+    read("export", ExportQuery, Download, export, "Link valid for 15 minutes."),
+    write(
+      "create_party",
+      NewParty,
+      NamedRecord,
+      lambda graph, args: catalog.add_party(graph, args.book, args.party),
+      "Returns the existing party with this name, if any.",
+    ),
+    write(
+      "create_draft",
+      NewDraft,
+      VoucherRecord,
+      lambda graph, args: journal.draft(graph, args.book, args.voucher),
+    ),
+    write(
+      "edit_draft",
+      EditDraft,
+      VoucherRecord,
+      lambda graph, args: journal.draft(graph, args.book, args.voucher, args.tx),
+      "Replaces the draft. Keeps an omitted reference.",
+    ),
+    write(
+      "delete_draft",
+      VoucherKey,
+      DeletedDraft,
+      lambda graph, args: journal.delete_draft(graph, args.book, args.tx),
+    ),
+    write(
+      "post",
+      PostVoucher,
+      VoucherRecord,
+      lambda graph, args: journal.post(graph, args.book, args.tx, args.body.actor),
+      "Show debit and credit lines to the user before posting.",
+    ),
+    write(
+      "reverse",
+      ReverseVoucher,
+      VoucherRecord,
+      lambda graph, args: journal.reverse(graph, args.book, args.body, args.tx),
+      "Use to correct a posted voucher.",
+    ),
+    write(
+      "settle",
+      Settle,
+      SettlementRecord,
+      lambda graph, args: settlements.add_settlement(graph, args.book, args.body),
+      "Match opposing open items for the same account and party.",
+    ),
+    write(
+      "revoke_settlement",
+      RevokeSettlement,
+      SettlementRecord,
+      lambda graph, args: settlements.revoke(graph, args.book, args.body, args.settlement),
+    ),
+    write(
+      "create_personal_book",
+      NewPersonalBook,
+      BookRecord,
+      create_personal_book,
+      "Open a personal CNY book",
+    ),
+    write(
+      "bill_import",
+      bills.ImportBill,
+      Data,
+      bills.import_bill,
+      "Validate and import one bill file or attachment",
+    ),
+    write(
+      "bill_map",
+      bills.PaymentMethods,
+      Data,
+      bills.save_methods,
+      "Save payment method to funding account mappings",
+    ),
+    read(
+      "bill_preview",
+      bills.Preview,
+      Data,
+      bills.preview,
+      "Preview reconciled bill rows and draft proposals",
+    ),
+    write(
+      "bill_generate", bills.Generate, Data, bills.generate, "Apply a reviewed bill preview"
+    ),
+    write(
+      "bill_post",
+      bills.PostBills,
+      Data,
+      bills.post_bills,
+      "Post up to 500 reviewed bill drafts by date or voucher IDs",
+    ),
+  ),
   write_guide="""\
 Use run_extension_action to look up accounts and create a draft. Set the book ID, date
 and account codes for your entry. The example uses Small Enterprise CN accounts.
