@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.34.0 - 2026-12-27
+
+### Added
+
+- 新增可选按需调度，空闲时停止固定查库，按事务提交、定时规则和作业超时唤醒。外部写入方可用已认证的 Peer 接口提示核对。 (#on-demand)
+
+
 ## 0.33.1 - 2026-12-26
 
 ### Changed
