@@ -1,25 +1,53 @@
 # 隔离开发与验收
 
-## 启动与识别 Core
-
-按[贡献入口](../../CONTRIBUTING.md#development-setup)准备当前工作树，使用 SVC schema 6 声明。
-
-```bash
-svc dev start database --workspace .
-pdm run dev:database status
-```
-
-状态报告显示当前工作树和提交、实际构建的 Core 来源、数据库 provider 与配置来源、Core 和 PostgREST 的访问地址以及停止命令。默认使用本机 Docker Compose。SSH 机器在主工作树或当前工作树的 `.svc.env.local` 中设置 `INKCRE_DATABASE_PROVIDER=ssh` 与 `INKCRE_DATABASE_SSH_TARGET`（主工作树的 `.svc.env.local` 会自动被 linked worktree 继承，当前工作树的同名文件可按需覆盖）；仅当远端 `docker` 不在默认 `PATH` 中时才设置 `INKCRE_DATABASE_SSH_DOCKER_BIN`。停止操作（`svc dev stop database --workspace .`）同时删除该实例的开发数据库卷，只在实例可以丢弃时执行。
-
-## 跨仓消费者
-
-在 Web 工作树运行 `pnpm dev --core-source <Python 工作树>`，用启动报告核对 Web 和 Core 各自的工作树、实例及实际 Core 提交。从一个消费者写入，再由另一个消费者读回。自动化验收复用 Web 工作树的 `pnpm test:e2e:core <Python 工作树>`，与 Python CI 的浏览器消费者入口相同。真实第三方与凭据使用已有授权的 [Preview](heroku.md#pull-request-previews) 或指定自部署。
+按[贡献入口](../../CONTRIBUTING.md#development-setup)安装依赖。回归会清空数据，联调会保留数据，两者使用不同的数据库。
 
 <a id="shared-runtime-boundary-diagnostics"></a>
 ## 独占 PostgreSQL 回归
 
-为回归使用一个可独占丢弃的数据库。使用工作树实例时，从状态报告指定的同一运行目录读取实际 PostgreSQL 端口和凭据文件。将运行角色连接设为 `INKCRE_TEST_DATABASE_URL`，将有建库权限的迁移角色连接设为 `MIGRATION_DATABASE_URL`，运行 `pdm run test:database`。命令先显示两个连接的目标，再报告用例及跳过原因。工作树共享的长期开发库应继续用于联调。
+在 Python 工作树根目录执行。可在 `--isolated` 后加 pytest 路径、`-k` 或 `-x`。
+
+```bash
+pdm run test:database --isolated
+pdm run test:database --isolated tests/test_readiness.py
+```
+
+命令用 Docker Compose 启动独立的 PostgreSQL 和 pgvector，完成迁移及角色初始化，再运行标记为 `database` 的测试。每次使用新端口和凭据，正常退出、测试失败或 Ctrl+C 时回收本次实例及卷。若进程被强制终止，按首行的 `inkcre-test-…` 项目名在对应 Docker 主机核对残留。
+
+已有一次性测试库时，可将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示目标主机、端口和库名。**别把联调库或日常库交给测试。**
+
+## 启动与识别 Core
+
+在声明 schema 6 的工作树使用 SVC。等 `up` 返回后，用状态报告核对实例、源码指纹、实际构建的提交、Core 和 PostgREST 地址。若未就绪，查看 `svc dev logs database`。
+
+```bash
+svc dev up database --workspace .
+pdm run dev:database status
+```
+
+修改源码后，若状态报告显示 `source_matches=false`，在原 Python 工作树执行 `pdm run dev:database ensure`，重新构建并沿用现有卷。`svc dev up` 会复用已启动的服务，单独再运行它可能一直等到超时。
+
+**`svc dev down database --workspace .` 会删除该工作树的开发数据库卷。** 需要保留数据时，只停止消费者。
+
+## 选择 Docker 主机
+
+回归和联调都默认使用本机 Docker Compose。通过 SSH 运行时，在 `.svc.env.local` 写入以下两项，替换 SSH 别名。仅在远端找不到 `docker` 时指定 `INKCRE_DATABASE_SSH_DOCKER_BIN`。
+
+```dotenv
+INKCRE_DATABASE_PROVIDER=ssh
+INKCRE_DATABASE_SSH_TARGET=my-dev-host
+```
+
+直接运行 PDM 命令时，优先读取进程环境，再依次查当前工作树、主工作树的 `.svc.env.local` 和当前工作树的旧版 `svc.local.json`。SVC 启动服务时会先把配置文件里的值写入进程环境，当前工作树优先。用 `pdm run dev:database status` 核对配置来源和运行实例。
+
+## 跨仓消费者
+
+在 Web 工作树运行 `pnpm dev --core-source <Python 工作树>`。核对启动报告中的两个实例和实际 Core 提交，从一个消费者写入，再由另一个消费者读回。自动化验收使用 `pnpm test:e2e:core <干净的 Python 工作树> both`。真实第三方与凭据使用已授权的 [Preview](heroku.md#pull-request-previews) 或指定自部署。
+
+## 编写数据库测试
 
 需要跨事务核对写入的用例可同时标记 `pytest.mark.database` 和 `pytest.mark.usefixtures("empty_graph")`。[empty_graph](../../tests/conftest.py) 在每个用例前后清空块、存储内容和任务，连带清空关系、来源、定时任务及相关索引。此类用例独占数据库，同一库内串行运行。用 `seed_record` 插入的前置记录和 `create_storage`、`create_model` 创建的目标只回收本次新增的行。清空图后，按插入顺序的逆序逐条删除，避免留下外键引用。验证删除、回滚或共享引用时，在测试正文中执行操作并读回结果，避免依赖清理顺序。
+
+## 真实服务验收
 
 语义检索和 Organization 的真实服务场景分别用 `pdm run test:acceptance` 和 `pdm run test:organization-acceptance`。语义检索验收会把整张图中可投影的内容交给模型，请使用空的独占测试库。若已有 Block，真实模型用例会在采集和请求模型前停止。验收记录包含实际执行用例、运行身份和跳过原因。

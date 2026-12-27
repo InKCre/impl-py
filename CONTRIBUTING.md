@@ -1,11 +1,21 @@
 # 参与贡献
 
-遵循[组织治理](https://github.com/InKCre/.github/blob/main/GOVERNANCE.md)和[验证政策](https://github.com/InKCre/.github/blob/main/TESTING.md)。用 Python 3.12 和 PDM 2.28.0，在当前工作树执行 `bash scripts/automation/repository_check.sh prepare core`。首次安装提交钩子用 `pdm run pre-commit install`。
+遵循[组织治理](https://github.com/InKCre/.github/blob/main/GOVERNANCE.md)和[验证政策](https://github.com/InKCre/.github/blob/main/TESTING.md)。
 
 <a id="development-setup"></a>
-## 验证改动
+## 准备和验证
 
-本仓库的离线检查用 `pdm run check`。只改 CLI 时，先运行 `bash scripts/automation/repository_check.sh prepare cli`，然后用 `pdm run check:cli` 检查独立分发。启动 Core、跨仓联调以及真实依赖验收见[隔离开发与验收](docs/40-deployment/development-environment.md)。
+在工作树根目录使用 Python 3.12 和 PDM 2.28.0。需要[共享文档](docs/_shared/00-meta/submodule-operations.md)时先运行 `git submodule update --init -- docs/_shared`。
+
+```bash
+bash scripts/automation/repository_check.sh prepare core
+pdm run doctor
+pdm run pre-commit install
+```
+
+- 离线检查用 `pdm run check`。数据库回归用 `pdm run test:database --isolated`，需要 Docker Compose。
+- 只改 CLI 时运行 `bash scripts/automation/repository_check.sh prepare cli` 和 `pdm run check:cli`。
+- 启动 Core、选择本机或 SSH、跨仓联调和真实服务验收见[隔离开发与验收](docs/40-deployment/development-environment.md)。
 
 <a id="database-migrations"></a>
 ## 修改数据库

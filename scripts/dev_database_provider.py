@@ -9,7 +9,7 @@ import shlex
 import socket
 import subprocess
 import tarfile
-import tempfile
+from typing import Literal
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -45,9 +45,6 @@ EXCLUDED_BUILD_PARTS = {
   ".venv",
   "__pycache__",
 }
-SSH_ALIAS_CHARACTERS = frozenset(
-  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-)
 
 
 @dataclass(frozen=True)
@@ -104,15 +101,10 @@ def _main_worktree_root(worktree_root: Path) -> Path | None:
   raw = result.stdout.strip()
   if not raw:
     return None
-  common_dir = Path(raw)
-  if not common_dir.is_absolute():
-    common_dir = (worktree_root / common_dir).resolve()
-  else:
-    common_dir = common_dir.resolve()
-  if common_dir.name != ".git":
-    return None
-  main_root = common_dir.parent.resolve()
-  return main_root if main_root != worktree_root.resolve() else None
+  common_dir = (worktree_root / raw).resolve()
+  if common_dir.name == ".git" and common_dir.parent != worktree_root.resolve():
+    return common_dir.parent
+  return None
 
 
 def _parse_env_value(raw: str, path: Path, line_number: int) -> str:
@@ -166,25 +158,20 @@ def _optional_env_file(path: Path) -> dict[str, str]:
 
 
 def _provider_environment(config: dict, path: Path) -> dict[str, str]:
-  schema_version = config.get("schema_version")
-  if schema_version == 6 or "services" in config:
-    try:
-      environment = config["services"]["database"]["external"]["start"].get("env", {})
-    except KeyError:
-      return {}
-    except (AttributeError, TypeError) as error:
-      raise ValueError(
-        f"{path.name} has an invalid database service start command"
-      ) from error
+  if config.get("schema_version") == 6 or "services" in config:
+    fields = ("services", "database", "external", "start")
+    label = "database service start command"
   else:
-    try:
-      environment = config["dev"]["resources"]["database"]["actions"]["ensure"].get(
-        "env", {}
-      )
-    except KeyError:
-      return {}
-    except (AttributeError, TypeError) as error:
-      raise ValueError(f"{path.name} has an invalid database ensure action") from error
+    fields = ("dev", "resources", "database", "actions", "ensure")
+    label = "database ensure action"
+  try:
+    for field in fields:
+      config = config[field]
+    environment = config.get("env", {})
+  except KeyError:
+    return {}
+  except (AttributeError, TypeError) as error:
+    raise ValueError(f"{path.name} has an invalid {label}") from error
   if not isinstance(environment, dict) or not all(
     isinstance(name, str) and isinstance(value, str) for name, value in environment.items()
   ):
@@ -193,12 +180,7 @@ def _provider_environment(config: dict, path: Path) -> dict[str, str]:
 
 
 def _validate_ssh_alias(value: str, label: str) -> str:
-  if (
-    not value
-    or len(value) > 128
-    or not value[0].isalnum()
-    or any(character not in SSH_ALIAS_CHARACTERS for character in value)
-  ):
+  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
     raise ValueError(f"{label} must be one SSH-config host alias")
   return value
 
@@ -268,11 +250,6 @@ def resolve_database_provider() -> tuple[DatabaseProvider, dict[str, str]]:
   return provider, sources
 
 
-def same_database_provider(left: DatabaseProvider, right: DatabaseProvider) -> bool:
-  """Compare provider authority without relying on display strings."""
-  return left == right
-
-
 def available_port() -> int:
   """Reserve and release one collision-safe local loopback port."""
   with socket.socket() as listener:
@@ -299,13 +276,13 @@ def _run(
 
 def _compose_failure(
   error: subprocess.CalledProcessError,
-  compose_environment: Path,
+  compose_environment: Path | None,
   provider: DatabaseProvider,
 ) -> RuntimeError:
   raw_diagnostics = b"\n".join(value for value in (error.stderr, error.stdout) if value)
   diagnostics = raw_diagnostics.decode(errors="replace")
   try:
-    for line in compose_environment.read_text().splitlines():
+    for line in compose_environment.read_text().splitlines() if compose_environment else ():
       tokens = shlex.split(line, comments=False, posix=True)
       if len(tokens) != 1 or "=" not in tokens[0]:
         continue
@@ -327,13 +304,12 @@ def _compose_failure(
   )
 
 
-def _build_context_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-  parts = Path(info.name).parts
-  if any(part in EXCLUDED_BUILD_PARTS for part in parts):
-    return None
-  if info.name.endswith((".pyc", ".pyo")) or info.name.endswith("/.pdm-python"):
-    return None
-  return info
+def _included(path: Path) -> bool:
+  return (
+    EXCLUDED_BUILD_PARTS.isdisjoint(path.parts)
+    and not path.name.endswith((".pyc", ".pyo"))
+    and path.name != ".pdm-python"
+  )
 
 
 def iter_build_context_files() -> Iterable[Path]:
@@ -346,11 +322,8 @@ def iter_build_context_files() -> Iterable[Path]:
       yield path
       continue
     for child in sorted(path.rglob("*")):
-      if child.is_file() and not any(
-        part in EXCLUDED_BUILD_PARTS for part in child.relative_to(PROJECT_ROOT).parts
-      ):
-        if not child.name.endswith((".pyc", ".pyo")) and child.name != ".pdm-python":
-          yield child
+      if child.is_file() and _included(child.relative_to(PROJECT_ROOT)):
+        yield child
 
 
 def _remote_payload(
@@ -373,12 +346,17 @@ def _remote_payload(
     argument_info.mode = 0o600
     archive.addfile(argument_info, BytesIO(encoded_arguments))
 
-    for path in BUILD_CONTEXT_PATHS:
-      archive.add(
-        PROJECT_ROOT / path,
-        arcname=str(Path("context") / path),
-        filter=_build_context_filter,
-      )
+    # A port lookup, teardown or an explicit --no-build never builds the Core.
+    needs_source = not arguments or arguments[0] not in {"port", "down"}
+    if needs_source and not (
+      arguments and arguments[0] == "up" and "--no-build" in arguments
+    ):
+      for path in BUILD_CONTEXT_PATHS:
+        archive.add(
+          PROJECT_ROOT / path,
+          arcname=str(Path("context") / path),
+          filter=lambda info: info if _included(Path(info.name)) else None,
+        )
   return payload.getvalue()
 
 
@@ -392,66 +370,76 @@ REMOTE_BOOTSTRAP = (
 )
 
 
-def run_database_compose(
-  provider: DatabaseProvider,
-  project: str,
-  compose_environment: Path,
-  arguments: Sequence[str],
-  *,
-  timeout: int = 180,
-) -> str:
-  """Run one bounded Compose operation through the selected provider."""
-  try:
-    if provider.kind == "local":
-      result = _run(
-        (
-          "docker",
-          "compose",
-          "--file",
-          str(COMPOSE_FILE),
-          "--env-file",
-          str(compose_environment),
-          "--project-name",
-          project,
-          *arguments,
-        ),
-        timeout=timeout,
-      )
-    else:
-      if provider.target is None:
-        raise ValueError("SSH database provider target is missing")
-      result = _run(
-        (
-          "ssh",
-          "-T",
-          "-o",
-          "BatchMode=yes",
-          provider.target,
-          REMOTE_BOOTSTRAP,
-        ),
-        input_bytes=_remote_payload(compose_environment, arguments),
-        timeout=timeout,
-      )
-  except subprocess.CalledProcessError as error:
-    raise _compose_failure(error, compose_environment, provider) from error
-  return result.stdout.decode()
-
-
-def _temporary_provider_environment(provider: DatabaseProvider) -> Path:
-  directory = Path(tempfile.mkdtemp(prefix="inkcre-provider-"))
-  path = directory / "compose.env"
-  docker_bin = provider.docker_bin or "docker"
-  path.write_text(
-    "\n".join(
-      (
-        "INKCRE_COMPOSE_PROJECT_NAME='inkcre-provider-check'",
-        f"INKCRE_REMOTE_DOCKER_BIN={quote_environment_value(docker_bin)}",
-        "",
-      )
-    )
+def _ssh(provider: DatabaseProvider, command: str, payload: bytes, timeout: int):
+  if provider.target is None:
+    raise ValueError("SSH database provider target is missing")
+  return _run(
+    ("ssh", "-T", "-o", "BatchMode=yes", provider.target, command),
+    input_bytes=payload,
+    timeout=timeout,
   )
-  path.chmod(0o600)
-  return path
+
+
+@dataclass(frozen=True)
+class ComposeProject:
+  provider: DatabaseProvider
+  name: str
+  env_file: Path
+
+  def configure(self, values: dict[str, str]) -> None:
+    env = {
+      "INKCRE_COMPOSE_PROJECT_NAME": self.name,
+      "INKCRE_REMOTE_DOCKER_BIN": self.provider.docker_bin or "docker",
+      **values,
+    }
+    self.env_file.write_text(
+      "".join(f"{name}={quote_environment_value(value)}\n" for name, value in env.items())
+    )
+    self.env_file.chmod(0o600)
+
+  def port(self, service: str, target: int) -> int:
+    output = self.run("port", service, str(target), timeout=20).strip()
+    match = re.search(r":([0-9]+)$", output)
+    if match is None:
+      raise RuntimeError(f"could not resolve published port for {service}:{target}")
+    return int(match.group(1))
+
+  def run(self, *arguments: str, timeout: int = 180) -> str:
+    try:
+      if self.provider.kind == "local":
+        result = _run(
+          (
+            "docker",
+            "compose",
+            "--file",
+            str(COMPOSE_FILE),
+            "--env-file",
+            str(self.env_file),
+            "--project-name",
+            self.name,
+            *arguments,
+          ),
+          timeout=timeout,
+        )
+      else:
+        result = _ssh(
+          self.provider,
+          REMOTE_BOOTSTRAP,
+          _remote_payload(self.env_file, arguments),
+          timeout,
+        )
+    except subprocess.CalledProcessError as error:
+      raise _compose_failure(error, self.env_file, self.provider) from error
+    return result.stdout.decode()
+
+
+# The configured executable is data on stdin, never part of the remote shell command.
+REMOTE_DIAGNOSIS = """
+set -eu
+IFS= read -r docker_bin
+"$docker_bin" info --format '{{.ID}}{{println}}{{.Name}}{{println}}{{.ServerVersion}}'
+"$docker_bin" compose version --short
+"""
 
 
 def diagnose_database_provider(provider: DatabaseProvider) -> ProviderDiagnostics:
@@ -471,19 +459,15 @@ def diagnose_database_provider(provider: DatabaseProvider) -> ProviderDiagnostic
     if provider.target is None:
       raise ValueError("SSH database provider target is missing")
     _run(("ssh", "-G", provider.target), timeout=5)
-    temporary_environment = _temporary_provider_environment(provider)
+    binary = _validate_remote_value(
+      provider.docker_bin or "docker", "remote Docker executable"
+    )
     try:
-      output = run_database_compose(
-        provider,
-        "inkcre-provider-check",
-        temporary_environment,
-        ("__provider-check__",),
-        timeout=20,
-      )
-    finally:
-      for child in temporary_environment.parent.iterdir():
-        child.unlink()
-      temporary_environment.parent.rmdir()
+      output = _ssh(
+        provider, REMOTE_DIAGNOSIS, (binary + "\n").encode(), 20
+      ).stdout.decode()
+    except subprocess.CalledProcessError as error:
+      raise _compose_failure(error, None, provider) from error
     *identity_lines, compose = output.strip().splitlines()
     identity = "\n".join(identity_lines)
 
@@ -505,31 +489,32 @@ def control_socket(identity: str) -> Path:
   return RUNTIME_ROOT / "ssh" / identity
 
 
-def database_access_ready(
-  provider: DatabaseProvider,
-  control_socket_path: str | None,
+def _tunnel_command(
+  provider: DatabaseProvider, path: str | None, action: Literal["check", "exit"]
 ) -> bool:
-  """Check whether an SSH runtime still owns its forwarding process."""
   if provider.kind == "local":
     return True
-  if provider.target is None or control_socket_path is None:
+  if provider.target is None or path is None:
     return False
+  socket_path = Path(path)
   try:
     _run(
-      (
-        "ssh",
-        "-S",
-        Path(control_socket_path).name,
-        "-O",
-        "check",
-        provider.target,
-      ),
-      cwd=Path(control_socket_path).parent,
+      ("ssh", "-S", socket_path.name, "-O", action, provider.target),
+      cwd=socket_path.parent,
       timeout=5,
     )
   except (OSError, subprocess.SubprocessError):
     return False
+  finally:
+    if action == "exit":
+      socket_path.unlink(missing_ok=True)
   return True
+
+
+def database_access_ready(
+  provider: DatabaseProvider, control_socket_path: str | None
+) -> bool:
+  return _tunnel_command(provider, control_socket_path, "check")
 
 
 def open_database_access(
@@ -583,21 +568,4 @@ def close_database_access(
   control_socket_path: str | None,
 ) -> None:
   """Close only the forwarding process named by the runtime descriptor."""
-  if provider.kind == "local" or provider.target is None or control_socket_path is None:
-    return
-  try:
-    _run(
-      (
-        "ssh",
-        "-S",
-        Path(control_socket_path).name,
-        "-O",
-        "exit",
-        provider.target,
-      ),
-      cwd=Path(control_socket_path).parent,
-      timeout=5,
-    )
-  except (OSError, subprocess.SubprocessError):
-    pass
-  Path(control_socket_path).unlink(missing_ok=True)
+  _tunnel_command(provider, control_socket_path, "exit")

@@ -28,10 +28,8 @@ from scripts.dev_database_provider import (
   diagnose_database_provider,
   iter_build_context_files,
   open_database_access,
-  quote_environment_value,
   resolve_database_provider,
-  run_database_compose,
-  same_database_provider,
+  ComposeProject,
 )
 
 
@@ -160,13 +158,11 @@ def _write_runtime_files(
     else {"postgres": 0, "core": 0, "postgrest": 0}
   )
   environment = {
-    "INKCRE_COMPOSE_PROJECT_NAME": state["project"],
     "INKCRE_BUILD_CONTEXT": (
       str(PROJECT_ROOT) if state["provider"]["kind"] == "local" else "./context"
     ),
     "INKCRE_CORE_IMAGE": state["core_image"],
     "INKCRE_SOURCE_REVISION": state["source_revision"],
-    "INKCRE_REMOTE_DOCKER_BIN": state["provider"].get("docker_bin") or "docker",
     "POSTGRES_PORT": str(published_ports["postgres"]),
     "CORE_PORT": str(published_ports["core"]),
     "POSTGREST_PORT": str(published_ports["postgrest"]),
@@ -178,13 +174,7 @@ def _write_runtime_files(
   credential_path = directory / "credential.json"
   credential_path.write_text(_stable_json(credentials))
   credential_path.chmod(0o600)
-  compose_environment = directory / "compose.env"
-  compose_environment.write_text(
-    "".join(
-      f"{name}={quote_environment_value(value)}\n" for name, value in environment.items()
-    )
-  )
-  compose_environment.chmod(0o600)
+  _project(state).configure(environment)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -243,28 +233,12 @@ def _new_state(
   return state, credentials
 
 
-def _compose(
-  state: Mapping[str, Any],
-  arguments: tuple[str, ...],
-  *,
-  timeout: int = 180,
-) -> str:
-  instance = str(state["identity"])
-  return run_database_compose(
+def _project(state: Mapping[str, Any]) -> ComposeProject:
+  return ComposeProject(
     _provider_from_state(state),
-    str(state["project"]),
-    _runtime_directory(instance) / "compose.env",
-    arguments,
-    timeout=timeout,
+    state["project"],
+    _runtime_directory(state["identity"]) / "compose.env",
   )
-
-
-def _published_port(state: Mapping[str, Any], service: str, target: int) -> int:
-  output = _compose(state, ("port", service, str(target)), timeout=20).strip()
-  match = re.search(r":([0-9]+)$", output)
-  if match is None:
-    raise RuntimeError(f"could not resolve published port for {service}:{target}")
-  return int(match.group(1))
 
 
 def _fetch_status(url: str, expected: set[int], timeout: float = 3) -> bool:
@@ -383,21 +357,18 @@ def _configure_peer_advertisement(
 
 def _readiness(state: Mapping[str, Any]) -> dict[str, Any]:
   result = json.loads(
-    _compose(
-      state,
-      (
-        "run",
-        "--rm",
-        "--no-deps",
-        "init",
-        "python",
-        "scripts/container.py",
-        "db",
-        "ready",
-        "--profile",
-        "development",
-        "--json",
-      ),
+    _project(state).run(
+      "run",
+      "--rm",
+      "--no-deps",
+      "init",
+      "python",
+      "scripts/container.py",
+      "db",
+      "ready",
+      "--profile",
+      "development",
+      "--json",
       timeout=45,
     )
   )
@@ -423,7 +394,7 @@ def _describe_instance(instance: str) -> dict[str, Any]:
     "worktree": str(PROJECT_ROOT),
     "checkout_revision": _source_revision(),
     "runtime_file": str(directory / "runtime.json"),
-    "stop_command": ["svc", "dev", "stop", "database", "--workspace", str(PROJECT_ROOT)],
+    "stop_command": ["svc", "dev", "down", "database", "--workspace", str(PROJECT_ROOT)],
     "stop_data_effect": "deletes the development database volume",
   }
 
@@ -448,10 +419,7 @@ def ensure(instance: str) -> dict[str, Any]:
 
   if (directory / "runtime.json").is_file():
     state = _read_state(instance)
-    if not same_database_provider(
-      _provider_from_state(state),
-      configured_provider,
-    ):
+    if _provider_from_state(state) != configured_provider:
       raise RuntimeError(
         f"database runtime {instance} belongs to another provider; stop it first"
       )
@@ -465,24 +433,22 @@ def ensure(instance: str) -> dict[str, Any]:
   state["converging"] = True
   _write_runtime_files(state, credentials)
   previous_remote_ports = state.get("remote_ports")
-  _compose(
-    state,
-    (
-      "up",
-      "--build",
-      "--detach",
-      "--remove-orphans",
-      "postgres",
-      "init",
-      "core",
-      "postgrest",
-    ),
+  project = _project(state)
+  project.run(
+    "up",
+    "--build",
+    "--detach",
+    "--remove-orphans",
+    "postgres",
+    "init",
+    "core",
+    "postgrest",
     timeout=600,
   )
   remote_ports = {
-    "postgres": _published_port(state, "postgres", 5432),
-    "core": _published_port(state, "core", 8000),
-    "postgrest": _published_port(state, "postgrest", 3000),
+    "postgres": project.port("postgres", 5432),
+    "core": project.port("core", 8000),
+    "postgrest": project.port("postgrest", 3000),
   }
   if state["provider"]["kind"] == "local":
     state["local_ports"] = remote_ports
@@ -543,9 +509,7 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
     configured_provider, sources = resolve_database_provider()
     selection.update(provider=configured_provider.kind, configuration_sources=sources)
     state = _read_state(instance)
-    provider_matches = same_database_provider(
-      _provider_from_state(state), configured_provider
-    )
+    provider_matches = _provider_from_state(state) == configured_provider
     source_matches = state.get("source_fingerprint") == _source_fingerprint()
     ready = provider_matches and _runtime_is_ready(state)
     converged = not state.get("converging", False)
@@ -561,13 +525,15 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
     if not provider_matches:
       result["reason"] = "configured provider differs from the running instance"
     elif not source_matches:
-      result["reason"] = "running Core does not match the working source"
+      result["reason"] = (
+        "Core source changed. Run pdm run dev:database ensure to update it in place."
+      )
     elif not converged:
       result["reason"] = "runtime setup has not finished"
     elif not ready:
       result["reason"] = "Core or PostgREST is not reachable on the runtime endpoints"
   except FileNotFoundError:
-    result["reason"] = "runtime files are missing; run svc dev start database --workspace ."
+    result["reason"] = "runtime files are missing; run svc dev up database --workspace ."
   except (ValueError, RuntimeError) as error:
     result["reason"] = str(error)
   return (0 if result["status"] == "ok" or not probe else 1), result
@@ -578,20 +544,17 @@ def reset(instance: str, confirmed: bool) -> dict[str, Any]:
   if not confirmed:
     raise ValueError("reset requires --yes")
   state = _read_state(_validate_instance(instance))
-  _compose(
-    state,
-    (
-      "run",
-      "--rm",
-      "--no-deps",
-      "init",
-      "python",
-      "scripts/container.py",
-      "db",
-      "reset-dev",
-      "--confirm",
-      "reset-development-data",
-    ),
+  _project(state).run(
+    "run",
+    "--rm",
+    "--no-deps",
+    "init",
+    "python",
+    "scripts/container.py",
+    "db",
+    "reset-dev",
+    "--confirm",
+    "reset-development-data",
     timeout=120,
   )
   readiness = _readiness(state)
@@ -603,15 +566,11 @@ def stop(instance: str) -> dict[str, Any]:
   """Remove only the exact Compose project, volume, state, and tunnel."""
   instance = _validate_instance(instance)
   state = _read_state(instance)
-  provider = _provider_from_state(state)
+  project = _project(state)
   try:
-    _compose(
-      state,
-      ("down", "--volumes", "--remove-orphans"),
-      timeout=180,
-    )
+    project.run("down", "--volumes", "--remove-orphans")
   finally:
-    close_database_access(provider, state["tunnel"].get("control_socket"))
+    close_database_access(project.provider, state["tunnel"].get("control_socket"))
   shutil.rmtree(_runtime_directory(instance))
   return {
     "status": "ok",
@@ -625,43 +584,31 @@ def stop(instance: str) -> dict[str, Any]:
 
 
 def _svc_instance() -> str:
-  try:
-    result = subprocess.run(  # noqa: S603
-      ("svc", "status", str(PROJECT_ROOT), "--json"),
-      cwd=PROJECT_ROOT,
-      check=False,
-      capture_output=True,
-      text=True,
-    )
-  except FileNotFoundError as error:
-    raise RuntimeError(
-      "SVC is required to select this worktree's database instance; "
-      "see https://github.com/xiaoland/svc or pass the known instance ID for status."
-    ) from error
-  if result.returncode in (0, 3):
+  for command, valid_codes in (
+    (("status", str(PROJECT_ROOT)), (0, 3)),
+    (("dev", "identity", "--repo", str(PROJECT_ROOT)), (0,)),
+  ):
     try:
-      status_payload = json.loads(result.stdout)
-      return _validate_instance(status_payload["workspace"]["instance"])
-    except (KeyError, TypeError, ValueError):
-      pass
-  try:
-    legacy = subprocess.run(  # noqa: S603
-      ("svc", "dev", "identity", "--repo", str(PROJECT_ROOT), "--json"),
-      cwd=PROJECT_ROOT,
-      check=True,
-      capture_output=True,
-      text=True,
-    )
-  except subprocess.CalledProcessError as error:
-    raise RuntimeError(
-      "SVC could not determine the worktree identity; run "
-      "svc status . --json to inspect the error."
-    ) from error
-  try:
-    identity = json.loads(legacy.stdout)
-    return _validate_instance(identity["workspace"]["instance"])
-  except (KeyError, TypeError, ValueError) as error:
-    raise RuntimeError("SVC did not return a valid database worktree instance") from error
+      result = subprocess.run(  # noqa: S603
+        ("svc", *command, "--json"),
+        cwd=PROJECT_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+      )
+    except FileNotFoundError as error:
+      raise RuntimeError(
+        "SVC is required to select this worktree's database instance; "
+        "see https://github.com/xiaoland/svc or pass the known instance ID for status."
+      ) from error
+    if result.returncode in valid_codes:
+      try:
+        return _validate_instance(json.loads(result.stdout)["workspace"]["instance"])
+      except (KeyError, TypeError, ValueError):
+        continue
+  raise RuntimeError(
+    "SVC could not determine this worktree's instance. Run svc status . --json."
+  )
 
 
 def _parser() -> argparse.ArgumentParser:

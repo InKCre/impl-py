@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+# shellcheck source=scripts/automation/_common.sh
 source "$(dirname "$0")/_common.sh"
 
 export PDM_IGNORE_ACTIVE_VENV=1 PDM_CHECK_UPDATE=false
@@ -64,31 +65,11 @@ case "${1:-}" in
   check-scope)
     echo "Offline Core checks: toolchain, format, lint, types, Core wheel and offline tests."
     echo "Additional checks: pdm run check:cli (independent CLI distribution), pdm run check:extension-wheels,"
-    echo "pdm run test:database (disposable PostgreSQL) and explicit acceptance scenarios."
+    echo "pdm run test:database --isolated (disposable PostgreSQL) and explicit acceptance scenarios."
     ;;
   database-tests)
     shift
-    if [ -z "${INKCRE_TEST_DATABASE_URL:-}" ] || [ -z "${MIGRATION_DATABASE_URL:-}" ]; then
-      echo "Set INKCRE_TEST_DATABASE_URL and MIGRATION_DATABASE_URL for the same disposable database." >&2
-      echo "See docs/40-deployment/development-environment.md for the isolated acceptance path." >&2
-      exit 1
-    fi
-    pdm run python - <<'PYTHON'
-import os
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError
-
-for label, variable in (
-    ("Runtime database", "INKCRE_TEST_DATABASE_URL"),
-    ("Migration database", "MIGRATION_DATABASE_URL"),
-):
-    try:
-        url = make_url(os.environ[variable])
-    except (ArgumentError, ValueError):
-        raise SystemExit(f"{variable} must be a valid database URL") from None
-    print(f"{label} selected by {variable}: host={url.host!r}, port={url.port}, database={url.database!r}")
-PYTHON
-    pdm run python -m pytest -q -rs -m database "$@"
+    pdm run test:database "$@"
     ;;
   release-intent)
     arguments=()

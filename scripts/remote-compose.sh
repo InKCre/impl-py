@@ -3,6 +3,8 @@ set -eu
 
 payload_dir=$1
 set -a
+# Generated for this invocation by ComposeProject.configure.
+# shellcheck source=/dev/null
 . "$payload_dir/compose.env"
 set +a
 
@@ -12,12 +14,6 @@ while IFS= read -r argument || [ -n "$argument" ]; do
 done < "$payload_dir/compose.args"
 
 docker_bin=${INKCRE_REMOTE_DOCKER_BIN:-docker}
-if [ "${1:-}" = "__provider-check__" ]; then
-  "$docker_bin" info --format '{{.ID}}{{println}}{{.Name}}{{println}}{{.ServerVersion}}'
-  "$docker_bin" compose version --short
-  exit 0
-fi
-
 compose_file="$payload_dir/database.compose.yml"
 environment_file="$payload_dir/compose.env"
 case "$docker_bin" in

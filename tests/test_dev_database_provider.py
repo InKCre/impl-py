@@ -18,10 +18,15 @@ def _clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(key, raising=False)
 
 
-def test_remote_build_context_carries_the_sdk_and_required_license(tmp_path):
+def test_only_builds_need_core_sources(tmp_path):
   environment = tmp_path / "compose.env"
   environment.write_text("INKCRE_COMPOSE_PROJECT_NAME='test-context'\n")
-  payload = provider._remote_payload(environment, ("__provider-check__",))
+  for args in (("port", "core", "8000"), ("down",), ("up", "--no-build", "postgres")):
+    with tarfile.open(
+      fileobj=BytesIO(provider._remote_payload(environment, args))
+    ) as small:
+      assert not any(name.startswith("context/") for name in small.getnames())
+  payload = provider._remote_payload(environment, ("up", "--build"))
   with tarfile.open(fileobj=BytesIO(payload)) as archive:
     names = set(archive.getnames())
   assert "context/inkcre_core/__init__.py" in names
