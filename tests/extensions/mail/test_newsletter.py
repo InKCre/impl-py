@@ -210,7 +210,7 @@ def test_imap_fetch_preserves_list_identity_original_content_and_alternatives(mo
     IMAPParameters(host="test.invalid", username="test", password="test")
   )
   monkeypatch.setattr(adapter, "_connected", lambda: Client())
-  facts = adapter._fetch_messages("INBOX", 1, [3, 2, 1, 1])
+  facts = adapter._fetch_messages(1, [3, 2, 1, 1])
   assert header_reads == [(1, 2, 3)]
   assert [fact.uid for fact in facts] == [1, 3]
   fact = facts[0]

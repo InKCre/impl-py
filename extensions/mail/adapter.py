@@ -8,6 +8,7 @@ import email
 import email.header
 import email.policy
 import email.utils
+from functools import wraps
 from heapq import nlargest
 from itertools import batched
 import quopri
@@ -327,6 +328,23 @@ def _capabilities(client: IMAPClient) -> set[str]:
   return {(_text(item) or "").upper() for item in client.capabilities()}
 
 
+def _highest_modseq(selected: typing.Mapping[bytes, object]) -> int | None:
+  value = selected.get(b"HIGHESTMODSEQ")
+  return _number(value) if value else None
+
+
+def _message_flags(row: dict[bytes, typing.Any]) -> tuple[tuple[str, ...], int | None]:
+  flags = tuple(
+    flag
+    for value in row.get(b"FLAGS", ())
+    if (flag := _text(value)) and flag.casefold() != "\\recent"
+  )
+  modseq = row.get(b"MODSEQ")
+  if isinstance(modseq, (tuple, list)) and modseq:
+    modseq = modseq[0]
+  return flags, int(modseq) if modseq else None
+
+
 def _message_headers(
   client: IMAPClient, uids: typing.Iterable[int]
 ) -> typing.Iterator[tuple[int, dict[bytes, typing.Any]]]:
@@ -367,6 +385,40 @@ def _visible_mailboxes(
     yield normalized_name, rendered_attributes
 
 
+def _serialized[T, **P](
+  function: typing.Callable[typing.Concatenate[IMAPAdapter, P], T],
+) -> typing.Callable[
+  typing.Concatenate[IMAPAdapter, P], typing.Coroutine[object, object, T]
+]:
+  """Never hand off the IMAP socket until its blocking operation has stopped."""
+
+  @wraps(function)
+  async def run(self: IMAPAdapter, /, *args: P.args, **kwargs: P.kwargs) -> T:
+    async with self._lock:
+      operation = asyncio.create_task(asyncio.to_thread(function, self, *args, **kwargs))
+      cancellation: asyncio.CancelledError | None = None
+      while not operation.done():
+        try:
+          await asyncio.shield(operation)
+        except asyncio.CancelledError as error:
+          cancellation = error
+        except Exception:
+          break
+      try:
+        result = operation.result()
+      except Exception as error:
+        if cancellation is not None:
+          raise cancellation from error
+        if isinstance(error, (IMAPClientError, OSError)):
+          raise MailAdapterError(str(error)) from error
+        raise
+      if cancellation is not None:
+        raise cancellation
+      return result
+
+  return run
+
+
 class IMAPAdapter:
   """One short-lived, serialized async facade over IMAPClient."""
 
@@ -388,39 +440,17 @@ class IMAPAdapter:
 
   async def __aenter__(self) -> "IMAPAdapter":
     try:
-      await self._run(self._connect)
+      await self._connect()
     except BaseException:
-      await self._run(self._disconnect)
+      await self._disconnect()
       raise
     return self
 
   async def __aexit__(self, exc_type, exc, traceback) -> None:
     del exc_type, exc, traceback
-    await self._run(self._disconnect)
+    await self._disconnect()
 
-  async def _run(self, function, *args):
-    async with self._lock:
-      operation = asyncio.create_task(asyncio.to_thread(function, *args))
-      cancellation: asyncio.CancelledError | None = None
-      while not operation.done():
-        try:
-          await asyncio.shield(operation)
-        except asyncio.CancelledError as error:
-          cancellation = error
-        except Exception:
-          break
-      try:
-        result = operation.result()
-      except Exception as error:
-        if cancellation is not None:
-          raise cancellation from error
-        if isinstance(error, (IMAPClientError, OSError)):
-          raise MailAdapterError(str(error)) from error
-        raise
-      if cancellation is not None:
-        raise cancellation
-      return result
-
+  @_serialized
   def _connect(self) -> None:
     use_tls = self.parameters.security == "tls"
     client = IMAPClient(
@@ -441,6 +471,7 @@ class IMAPAdapter:
       client.shutdown()
       raise
 
+  @_serialized
   def _disconnect(self) -> None:
     client, self._client = self._client, None
     if client is None:
@@ -455,13 +486,8 @@ class IMAPAdapter:
       raise MailAdapterError("Mail adapter is not connected")
     return self._client
 
-  async def discover_mailboxes(
-    self,
-    excluded: MailboxExclusionPolicy,
-  ) -> tuple[MailboxFact, ...]:
-    return await self._run(self._discover_mailboxes, excluded)
-
-  def _discover_mailboxes(
+  @_serialized
+  def discover_mailboxes(
     self,
     excluded: MailboxExclusionPolicy,
   ) -> tuple[MailboxFact, ...]:
@@ -665,70 +691,38 @@ class IMAPAdapter:
       scope=name[: 512 - len(suffix)] + suffix,
     )
 
-  async def read_ordinary_changes(
-    self,
-    mailbox: MailboxFact,
-    checkpoint: IMAPCheckpoint | None,
-    first_horizon: datetime.datetime,
-  ) -> MailboxChanges:
-    return await self._run(
-      self._read_ordinary_changes,
-      mailbox,
-      checkpoint,
-      first_horizon,
-    )
-
-  def _read_ordinary_changes(
+  @_serialized
+  def read_ordinary_changes(
     self,
     mailbox: MailboxFact,
     checkpoint: IMAPCheckpoint | None,
     first_horizon: datetime.datetime,
   ) -> MailboxChanges:
     client = self._connected()
-    selected = client.select_folder(mailbox.mailbox.name, readonly=False)
+    name = mailbox.mailbox.name
+    selected = client.select_folder(name, readonly=False)
     uid_validity = _number(selected[b"UIDVALIDITY"])
-    highest_modseq = selected.get(b"HIGHESTMODSEQ")
-    highest_modseq = _number(highest_modseq) if highest_modseq else None
-    if checkpoint is None or checkpoint.uid_validity != uid_validity:
-      candidates = client.search(["SINCE", first_horizon.date()])
-      message_facts = self._fetch_messages(
-        mailbox.mailbox.name,
-        uid_validity,
-        candidates,
-        since=first_horizon,
-      )
-      selected_frontier = max(0, _number(selected.get(b"UIDNEXT", 1)) - 1)
-      last_uid = max((selected_frontier, *candidates))
-      return MailboxChanges(
-        messages=message_facts,
-        next_checkpoint=IMAPCheckpoint(
-          uid_validity=uid_validity,
-          last_uid=last_uid,
-          highest_modseq=highest_modseq,
-        ),
-      )
-
+    highest_modseq = _highest_modseq(selected)
     removed_uids: tuple[int, ...] = ()
-    if self._qresync_enabled and checkpoint.highest_modseq is not None:
-      selected, removed_uids = self._select_qresync(
-        mailbox.mailbox.name,
-        checkpoint,
-      )
-      highest_modseq = selected.get(b"HIGHESTMODSEQ")
-      highest_modseq = _number(highest_modseq) if highest_modseq else None
+    if checkpoint is None or checkpoint.uid_validity != uid_validity:
+      # A new UID namespace starts at the selected frontier, even for an empty search.
+      checkpoint = None
+      frontier = max(0, _number(selected.get(b"UIDNEXT", 1)) - 1)
+      new_uids = client.search(["SINCE", first_horizon.date()])
+    else:
+      if self._qresync_enabled and checkpoint.highest_modseq is not None:
+        selected, removed_uids = self._select_qresync(name, checkpoint)
+        highest_modseq = _highest_modseq(selected)
+      frontier = checkpoint.last_uid
+      new_uids = [
+        uid for uid in client.search(["UID", f"{frontier + 1}:*"]) if uid > frontier
+      ]
 
-    new_uids = [
-      uid
-      for uid in client.search(["UID", f"{checkpoint.last_uid + 1}:*"])
-      if uid > checkpoint.last_uid
-    ]
     messages = self._fetch_messages(
-      mailbox.mailbox.name,
-      uid_validity,
-      new_uids,
+      uid_validity, new_uids, since=first_horizon if checkpoint is None else None
     )
     flag_changes: list[FlagChangeFact] = []
-    if checkpoint.highest_modseq is not None and highest_modseq is not None:
+    if checkpoint and checkpoint.highest_modseq is not None and highest_modseq is not None:
       try:
         changed = client.fetch(
           "1:*",
@@ -741,20 +735,10 @@ class IMAPAdapter:
       for uid, response in changed.items():
         if int(uid) in new_uid_set:
           continue
-        flags = tuple(
-          flag
-          for value in response.get(b"FLAGS", ())
-          if (flag := _text(value)) and flag.casefold() != "\\recent"
-        )
-        modseq = response.get(b"MODSEQ")
-        if isinstance(modseq, (tuple, list)) and modseq:
-          modseq = modseq[0]
+        flags, modseq = _message_flags(response)
         flag_changes.append(
           FlagChangeFact(
-            uid=int(uid),
-            uid_validity=uid_validity,
-            flags=flags,
-            modseq=int(modseq) if modseq else None,
+            uid=int(uid), uid_validity=uid_validity, flags=flags, modseq=modseq
           )
         )
     return MailboxChanges(
@@ -763,7 +747,7 @@ class IMAPAdapter:
       removed_uids=removed_uids,
       next_checkpoint=IMAPCheckpoint(
         uid_validity=uid_validity,
-        last_uid=max((checkpoint.last_uid, *new_uids)),
+        last_uid=max(frontier, max(new_uids, default=0)),
         highest_modseq=highest_modseq,
       ),
     )
@@ -798,14 +782,8 @@ class IMAPAdapter:
     selected = client._process_select_response(imap.untagged_responses)
     return selected, vanished
 
-  async def read_backfill(
-    self,
-    mailbox: MailboxFact,
-    interval: MailBackfillConfig,
-  ) -> tuple[MessageFact, ...]:
-    return await self._run(self._read_backfill, mailbox, interval)
-
-  def _read_backfill(
+  @_serialized
+  def read_backfill(
     self,
     mailbox: MailboxFact,
     interval: MailBackfillConfig,
@@ -817,7 +795,6 @@ class IMAPAdapter:
     if interval.before is not None:
       criteria.extend(["BEFORE", interval.before])
     return self._fetch_messages(
-      mailbox.mailbox.name,
       uid_validity,
       client.search(criteria),
       since=interval.since,
@@ -826,7 +803,6 @@ class IMAPAdapter:
 
   def _fetch_messages(
     self,
-    mailbox_name: str,
     uid_validity: int,
     uids: typing.Iterable[int],
     *,
@@ -866,14 +842,7 @@ class IMAPAdapter:
               alternative_groups=part.alternative_groups,
             )
           )
-      flags = tuple(
-        flag
-        for value in fetched.get(b"FLAGS", ())
-        if (flag := _text(value)) and flag.casefold() != "\\recent"
-      )
-      modseq = fetched.get(b"MODSEQ")
-      if isinstance(modseq, (tuple, list)) and modseq:
-        modseq = modseq[0]
+      flags, modseq = _message_flags(fetched)
       message_ids = _message_ids(str(message.get("Message-ID") or ""))
       email_id = _normalized_token(fetched.get(b"EMAILID"))
       authored_at = None
@@ -901,23 +870,19 @@ class IMAPAdapter:
           in_reply_to=_message_ids(str(message.get("In-Reply-To") or "")),
           references=_message_ids(str(message.get("References") or "")),
           flags=flags,
-          modseq=int(modseq) if modseq else None,
+          modseq=modseq,
         )
       )
     return tuple(result)
 
-  async def mark_seen(self, mailbox_name: str, uid: int) -> None:
-    await self._run(self._mark_seen, mailbox_name, uid)
-
-  def _mark_seen(self, mailbox_name: str, uid: int) -> None:
+  @_serialized
+  def mark_seen(self, mailbox_name: str, uid: int) -> None:
     client = self._connected()
     client.select_folder(mailbox_name, readonly=False)
     client.add_flags([uid], [b"\\Seen"], silent=True)
 
-  async def fetch_part(self, mailbox_name: str, uid: int, part_id: str) -> bytes:
-    return await self._run(self._fetch_part, mailbox_name, uid, part_id)
-
-  def _fetch_part(self, mailbox_name: str, uid: int, part_id: str) -> bytes:
+  @_serialized
+  def fetch_part(self, mailbox_name: str, uid: int, part_id: str) -> bytes:
     client = self._connected()
     client.select_folder(mailbox_name, readonly=True)
     response = client.fetch([uid], [f"BODY.PEEK[{part_id}]"]).get(uid, {})
