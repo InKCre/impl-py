@@ -93,6 +93,65 @@ class _Frontier:
     return blocks, relations
 
 
+type NeighborhoodKey = tuple[typing.Literal["block", "relation"], int, RelationID | None]
+
+
+class Neighborhood[T](typing.NamedTuple):
+  blocks: tuple[T, ...]
+  relations: tuple[RelationModel, ...]
+  next_cursor: RelationID | None
+
+
+async def _blocks(uow: GraphUnitOfWork, ids: set[int]) -> dict[int, BlockModel]:
+  return {row.id: row for row in await uow.blocks.get_many(ids) if row.id is not None}
+
+
+async def neighborhoods[T](
+  keys: typing.Collection[NeighborhoodKey],
+  read_blocks: typing.Callable[[GraphUnitOfWork, set[int]], typing.Awaitable[dict[int, T]]],
+  *,
+  direction: GraphDirection = "both",
+  contents: typing.Collection[str] = (),
+  limit: int = DEFAULT_NEIGHBORHOOD_LIMIT,
+) -> dict[NeighborhoodKey, Neighborhood[T]]:
+  """Read one-hop pages and close their endpoints using the caller's projection."""
+  if not 1 <= limit <= MAX_NEIGHBORHOOD_LIMIT:
+    raise ValueError(f"limit must be between 1 and {MAX_NEIGHBORHOOD_LIMIT}")
+  async with graph_uow(repeatable_read=True) as uow:
+    pages = await uow.relations.get_endpoint_pages(
+      ((key, after) for kind, key, after in keys if kind == "block"),
+      endpoint="both" if direction == "both" else _ENDPOINTS[direction][0],
+      contents=contents,
+      limit=limit + 1,
+    )
+    requested = {key for kind, key, _ in keys if kind == "relation"}
+    edges: dict[NeighborhoodKey, tuple[list[RelationModel], RelationID | None]] = {
+      ("block", key, after): keyset_page(rows, limit, lambda r: r.id)
+      for (key, after), rows in pages.items()
+    }
+    for row in await uow.relations.get_many(requested):
+      if row.id is not None:
+        edges["relation", row.id, None] = [row], None
+    ids = {key for key, _ in pages}
+    for rows, _ in edges.values():
+      ids.update(i for r in rows for i in (r.from_block_id, r.to_block_id))
+    blocks = await read_blocks(uow, ids)
+
+  result: dict[NeighborhoodKey, Neighborhood[T]] = {}
+  for key, (rows, cursor) in edges.items():
+    closed = tuple(r for r in rows if r.from_block_id in blocks and r.to_block_id in blocks)
+    kind, focal, _ = key
+    members = {i for r in closed for i in (r.from_block_id, r.to_block_id)}
+    if kind == "block":
+      if focal not in blocks:
+        continue
+      members.add(focal)
+    elif not closed:
+      continue
+    result[key] = Neighborhood(tuple(blocks[i] for i in members), closed, cursor)
+  return result
+
+
 class GraphNavigationRetrievalManager:
   """Own bounded graph-navigation queries over persisted entities."""
 
@@ -113,33 +172,15 @@ class GraphNavigationRetrievalManager:
     limit: int = DEFAULT_NEIGHBORHOOD_LIMIT,
     cursor: RelationID | None = None,
   ) -> BlockNeighborhood | None:
-    if not 1 <= limit <= MAX_NEIGHBORHOOD_LIMIT:
-      raise ValueError(f"limit must be between 1 and {MAX_NEIGHBORHOOD_LIMIT}")
-    async with graph_uow() as uow:
-      rows = await uow.relations.get_endpoint_page(
-        (focal_block,),
-        endpoint="both" if direction == "both" else _ENDPOINTS[direction][0],
-        contents=contents,
-        cursor=cursor,
-        limit=limit + 1,
-      )
-      page, next_cursor = keyset_page(list(rows), limit, lambda row: row.id)
-      endpoint_ids = {focal_block}
-      for relation in page:
-        endpoint_ids.update((relation.from_block_id, relation.to_block_id))
-      blocks = await uow.blocks.get_many(endpoint_ids)
-      existing_ids = {block.id for block in blocks}
-      if focal_block not in existing_ids:
-        return None
-      closed_relations = tuple(
-        relation
-        for relation in page
-        if relation.from_block_id in existing_ids and relation.to_block_id in existing_ids
-      )
+    key: NeighborhoodKey = ("block", focal_block, cursor)
+    pages = await neighborhoods(
+      [key], _blocks, direction=direction, contents=contents, limit=limit
+    )
+    if page := pages.get(key):
       return BlockNeighborhood(
         focal_block=focal_block,
-        graph=GraphModel(blocks=blocks, relations=closed_relations),
-        next_cursor=next_cursor,
+        graph=GraphModel(blocks=page.blocks, relations=page.relations),
+        next_cursor=page.next_cursor,
       )
 
   @classmethod
@@ -147,16 +188,12 @@ class GraphNavigationRetrievalManager:
     cls,
     focal_relation: RelationID,
   ) -> RelationNeighborhood | None:
-    async with graph_uow() as uow:
-      relation = await uow.relations.get_by_id(focal_relation)
-      if relation is None:
-        return None
-      blocks = await uow.blocks.get_many((relation.from_block_id, relation.to_block_id))
-      if {block.id for block in blocks} != {relation.from_block_id, relation.to_block_id}:
-        return None
+    key: NeighborhoodKey = ("relation", focal_relation, None)
+    pages = await neighborhoods([key], _blocks)
+    if page := pages.get(key):
       return RelationNeighborhood(
         focal_relation=focal_relation,
-        graph=GraphModel(blocks=blocks, relations=(relation,)),
+        graph=GraphModel(blocks=page.blocks, relations=page.relations),
       )
 
   @classmethod

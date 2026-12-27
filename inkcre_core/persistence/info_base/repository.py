@@ -41,6 +41,10 @@ from inkcre_core.persistence.info_base.graph import (
   RELATION_CONTENT,
   RELATION_ID,
   endpoints,
+  endpoint_page,
+  neighborhood_query,
+  RelationEndpoint,
+  BlockPosition,
   component_edges_query,
   incident_edges_query,
   path_neighbors_query,
@@ -874,9 +878,6 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     return await self._rows(statement)
 
 
-type RelationEndpoint = typing.Literal["from", "to", "both"]
-
-
 def _accept_legacy_endpoints[**P](
   write: Callable[P, Awaitable[RelationModel]],
 ) -> Callable[P, typing.Coroutine[object, object, RelationModel]]:
@@ -1577,20 +1578,33 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     """Page by descending relation ID, counting each edge once across endpoints."""
     if not block_ids or limit <= 0:
       return ()
-    page = sqlmodel.select(RelationModel).order_by(RELATION_ID.desc()).limit(limit)
-    if contents:
-      page = page.where(RELATION_CONTENT.in_(tuple(contents)))
-    if cursor is not None:
-      page = page.where(RELATION_ID < cursor)
-    outgoing = page.where(in_ids(FROM_BLOCK, block_ids))
-    incoming = page.where(in_ids(TO_BLOCK, block_ids))
-    if endpoint == "both":
-      # Bound each index scan before merging. UNION counts a self-loop only once.
-      merged = outgoing.union(incoming).order_by(RELATION_ID.desc()).limit(limit)
-      return tuple(
-        await self._session.scalars(sa.select(RelationModel).from_statement(merged))
-      )
-    return tuple(await self._session.scalars(outgoing if endpoint == "from" else incoming))
+    page = endpoint_page(
+      lambda col: in_ids(col, block_ids), endpoint, tuple(contents) or None, cursor, limit
+    )
+    return tuple(await self._session.scalars(sa.select(RelationModel).from_statement(page)))
+
+  async def get_endpoint_pages(
+    self,
+    positions: typing.Iterable[BlockPosition],
+    *,
+    endpoint: RelationEndpoint,
+    contents: typing.Collection[str],
+    limit: int,
+  ) -> dict[BlockPosition, list[RelationModel]]:
+    """Separate pages, including empty pages and different cursors on the same block."""
+    pages: dict[BlockPosition, list[RelationModel]] = {key: [] for key in positions}
+    if pages:
+      ids, cursors = zip(*pages, strict=True)
+      query = neighborhood_query(endpoint, bool(contents))
+      args = {
+        "block_ids": ids,
+        "cursors": cursors,
+        "contents": tuple(contents),
+        "edge_limit": limit,
+      }
+      for block, before, row in await self._session.execute(query, args):
+        pages[block, before].append(row)
+    return pages
 
   @staticmethod
   def _exact(

@@ -564,8 +564,20 @@ async def _check_expansion(call, events, mapping):
   assert first["graph"]["relations"][0]["content"] == "also"
   assert events[-1]["inkcre.mcp.next_page_count"] == 1
   cursors = {focal: first["next_cursor"]}
-  tail = await call("expand_entities", entities=[focal], cursors=cursors)
-  last = tail["results"][0]
+  also = first["graph"]["relations"][0]
+  refs = [
+    focal,
+    f"relation:{also['id']}",
+    "block:2147483648",
+    f"block:{mapping[-5]}",
+    focal,
+  ]
+  tail = await call("expand_entities", entities=refs, cursors=cursors)
+  assert [row["entity"] for row in tail["results"]] == refs
+  last, edge, invalid, other, repeated = tail["results"]
+  assert last == repeated
+  assert edge["graph"]["relations"] == other["graph"]["relations"] == [also]
+  assert invalid["error"]["code"] == "invalid_arguments"
   assert [r["content"] for r in last["graph"]["relations"]] == ["supports"]
   assert last["next_cursor"] is None
   mismatch = await call(

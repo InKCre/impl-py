@@ -29,6 +29,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
+from inkcre_core.business.graph_retrieval.navigation import (
+  Neighborhood,
+  NeighborhoodKey,
+  neighborhoods,
+)
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -55,7 +60,7 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
   PathFound,
 )
 from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
 from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
@@ -213,10 +218,13 @@ def _parse_entity(value: str) -> EntityRef:
   kind, separator, raw_id = value.partition(":")
   if separator != ":" or kind not in ("block", "relation"):
     raise ValueError("Entity must use block:<id> or relation:<id>")
-  return kind, int(raw_id)
+  key = int(raw_id)
+  if not -(2**31) <= key < 2**31:
+    raise ValueError("Entity ID is outside the supported range")
+  return kind, key
 
 
-def _graph_preview(graph: GraphModel) -> dict[str, object]:
+def _graph_preview(graph: GraphModel | Neighborhood[BlockMetadata]) -> dict[str, object]:
   return {
     "blocks": [block_preview(row) for row in graph.blocks],
     "relations": [relation_preview(row) for row in graph.relations],
@@ -894,46 +902,48 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
           "Cursor keys must be requested entities",
           reason="invalid_cursor",
         )
-      results = []
-      for entity in entities:
+      keys: dict[str, NeighborhoodKey] = {}
+      results: dict[str, dict[str, object]] = {}
+      scopes = {}
+      filters = sorted(set(contents))
+      for entity in dict.fromkeys(entities):
         try:
           kind, entity_id = _parse_entity(entity)
           position = (cursors or {}).get(entity)
-          next_cursor = None
-          if kind == "block":
-            scope = CursorScope("neighborhood", entity, direction, sorted(set(contents)))
-            neighborhood = await GraphNavigationRetrievalManager.get_block_neighborhood(
-              entity_id,
-              direction=direction,
-              contents=contents,
-              limit=context_limit,
-              cursor=scope.decode(position),
-            )
-            if neighborhood is not None and neighborhood.next_cursor is not None:
-              next_cursor = scope.encode(neighborhood.next_cursor)
-          else:
-            if position is not None:
-              raise ValueError("Relation endpoints have no next page")
-            neighborhood = await GraphNavigationRetrievalManager.get_relation_neighborhood(
-              entity_id
-            )
-          if neighborhood is None:
-            results.append(
-              {"entity": entity, **_error("not_found", "Entity does not exist")}
-            )
-          else:
-            results.append(
-              {
-                "entity": entity,
-                "graph": _graph_preview(neighborhood.graph),
-                "next_cursor": next_cursor,
-              }
-            )
-        except (ValueError, TypeError) as error:
-          results.append({"entity": entity, **_error("invalid_arguments", str(error))})
-        except Exception as error:
-          results.append({"entity": entity, **_error("failed", str(error))})
-      return _tool_result({"results": results})
+          if kind == "relation" and position is not None:
+            raise ValueError("Relation endpoints have no next page")
+          scope = scopes[entity] = CursorScope("neighborhood", entity, direction, filters)
+          keys[entity] = kind, entity_id, scope.decode(position)
+        except ValueError as error:
+          results[entity] = _error("invalid_arguments", str(error))
+      try:
+        pages = await neighborhoods(
+          keys.values(),
+          lambda uow, ids: uow.blocks.metadata(ids),
+          direction=direction,
+          contents=filters,
+          limit=context_limit,
+        )
+      except Exception as error:
+        logger.error("Neighborhood lookup failed (%s)", type(error).__name__)
+        missing = _error("failed", "Could not load the neighborhood")
+      else:
+        missing = _error("not_found", "Entity does not exist")
+        for entity, key in keys.items():
+          if page := pages.get(key):
+            results[entity] = {
+              "graph": _graph_preview(page),
+              "next_cursor": scopes[entity].encode(page.next_cursor)
+              if page.next_cursor is not None
+              else None,
+            }
+      return _tool_result(
+        {
+          "results": [
+            {"entity": entity, **results.get(entity, missing)} for entity in entities
+          ]
+        }
+      )
 
     @server.tool(
       name="find_path",

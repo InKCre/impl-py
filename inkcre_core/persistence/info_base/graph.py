@@ -1,5 +1,6 @@
 """Parameterized graph reads. Only statement shapes are cached, never graph data."""
 
+from collections.abc import Callable, Collection
 from functools import cache
 from typing import Literal
 
@@ -33,6 +34,56 @@ _FRONTIER = (
 def endpoints(*, outgoing: bool):
   """Return the anchor and neighbor columns for one edge direction."""
   return (FROM_BLOCK, TO_BLOCK) if outgoing else (TO_BLOCK, FROM_BLOCK)
+
+
+type RelationEndpoint = Literal["from", "to", "both"]
+type BlockPosition = tuple[int, int | None]
+
+
+def endpoint_page(
+  matches: Callable[[sa.SQLColumnExpression[int | None]], sa.ColumnElement[bool]],
+  endpoint: RelationEndpoint,
+  contents: Collection[str] | sa.BindParameter | None,
+  cursor: int | sa.ColumnElement[int] | None,
+  limit: int | sa.BindParameter,
+):
+  """Limit both index scans before merging. UNION counts a self-loop once."""
+  page = sa.select(RelationModel).order_by(RELATION_ID.desc()).limit(limit)
+  if contents is not None:
+    page = page.where(RELATION_CONTENT.in_(contents))
+  if cursor is not None:
+    page = page.where(RELATION_ID < cursor)
+  outgoing = page.where(matches(FROM_BLOCK))
+  incoming = page.where(matches(TO_BLOCK))
+  if endpoint == "both":
+    return outgoing.union(incoming).order_by(RELATION_ID.desc()).limit(limit)
+  return outgoing if endpoint == "from" else incoming
+
+
+@cache
+def neighborhood_query(endpoint: RelationEndpoint, filtered: bool):
+  """Each ID and its cursor define an independent index scan."""
+  roots = (
+    sa.func.unnest(
+      sa.bindparam("block_ids", type_=ARRAY(sa.Integer)),
+      sa.bindparam("cursors", type_=ARRAY(sa.BigInteger)),
+    )
+    .table_valued("block", "before")
+    .render_derived()
+  )
+  # The first page starts above every serial ID.
+  edges = endpoint_page(
+    lambda col: col == roots.c.block,
+    endpoint,
+    _CONTENTS if filtered else None,
+    sa.func.coalesce(roots.c.before, 2**31),
+    _EDGE_LIMIT,
+  ).lateral()
+  return (
+    sa.select(roots.c.block, roots.c.before, aliased(RelationModel, edges))
+    .select_from(roots.join(edges, sa.true()))
+    .order_by(edges.c.id.desc())
+  )
 
 
 @cache

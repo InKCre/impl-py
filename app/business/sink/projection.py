@@ -50,7 +50,9 @@ def relation_preview(relation: RelationModel) -> dict[str, pydantic.JsonValue]:
     "from_block_id": relation.from_block_id,
     "to_block_id": relation.to_block_id,
     "content": relation.content,
-    "updated_at": relation.updated_at.isoformat(),
+    "updated_at": relation.updated_at.isoformat()
+    if relation.updated_at is not None
+    else None,
   }
 
 
