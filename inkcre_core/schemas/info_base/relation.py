@@ -6,6 +6,7 @@ import sqlalchemy
 from sqlalchemy import event
 import sqlmodel
 
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.info_base.block import BlockID
 
 RelationID: typing.TypeAlias = int
@@ -44,9 +45,7 @@ class RelationForm(sqlmodel.SQLModel):
     ),
   }
 
-  content: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
+  content: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
 
 
 class RelationCreateForm(RelationForm):
@@ -71,17 +70,8 @@ class RelationModel(RelationForm, table=True):
     ),
   )
 
-  id: Opt[RelationID] = sqlmodel.Field(
-    sa_column=sqlmodel.Column(sqlmodel.Integer, primary_key=True, autoincrement=True),
-    default=None,
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  id: Opt[RelationID] = fields.serial_id()
+  updated_at: datetime.datetime = fields.current_timestamp(nullable=True)
   from_block_id: BlockID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       "from_",

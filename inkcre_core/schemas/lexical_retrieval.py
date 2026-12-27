@@ -12,6 +12,7 @@ from inkcre_core.database_contract.jobs import (
   LexicalMaintenanceOptions as LexicalMaintenanceOptions,
   LexicalMaintenanceJobParameters as LexicalMaintenanceJobParameters,
 )
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.info_base.main import BlockRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
@@ -64,41 +65,18 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
       primary_key=True,
     )
   )
-  label: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False))
-  text: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
+  label: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  text: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
   search_vector: str = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.TSVECTOR,
       nullable=False,
     )
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  projected_block_updated_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
-  shallow_projection_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
+  projected_block_updated_at: datetime.datetime | None = fields.optional_timestamp()
+  shallow_projection_at: datetime.datetime | None = fields.optional_timestamp()
 
 
 class LexicalRetrievalRequest(pydantic.BaseModel, extra="forbid", frozen=True):

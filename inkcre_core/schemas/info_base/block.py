@@ -5,6 +5,7 @@ import sqlalchemy
 import sqlmodel
 from pydantic import PrivateAttr
 from typing import Optional as Opt
+from inkcre_core.schemas import fields
 from .storage import StorageID
 
 ResolverType: typing.TypeAlias = str
@@ -73,12 +74,8 @@ class BlockForm(sqlmodel.SQLModel):
       nullable=True,
     ),
   )
-  resolver: ResolverType = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  content: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
+  resolver: ResolverType = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  content: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
   """Content of the block.
 
   Block content stored as text in database.
@@ -116,24 +113,9 @@ class BlockModel(BlockForm, table=True):
     sqlalchemy.Index("blocks_storage_id_idx", "storage", "id"),
   )
 
-  id: Opt[BlockID] = sqlmodel.Field(
-    sa_column=sqlmodel.Column(sqlmodel.Integer, primary_key=True, autoincrement=True),
-    default=None,
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  id: Opt[BlockID] = fields.serial_id()
+  created_at: datetime.datetime = fields.current_timestamp(nullable=True)
+  updated_at: datetime.datetime = fields.current_timestamp(nullable=True)
 
   _hydrated_content: HydratedContent | None = PrivateAttr(default=None)
   _hydrated_content_source: tuple[StorageID | None, str] | None = PrivateAttr(default=None)

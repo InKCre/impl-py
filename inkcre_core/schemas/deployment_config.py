@@ -6,6 +6,8 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
+from inkcre_core.schemas import fields
+
 
 DeploymentConfigKey: typing.TypeAlias = str
 DeploymentConfigSchemaID: typing.TypeAlias = str
@@ -16,9 +18,7 @@ class DeploymentConfigModel(sqlmodel.SQLModel, table=True):
 
   __tablename__ = "configs"  # type: ignore
 
-  key: DeploymentConfigKey = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True)
-  )
+  key: DeploymentConfigKey = sqlmodel.Field(primary_key=True, sa_type=sqlalchemy.Text)
   schema_id: DeploymentConfigSchemaID = sqlmodel.Field(
     sa_column=sqlalchemy.Column("schema", sqlalchemy.Text, nullable=False)
   )
@@ -29,22 +29,8 @@ class DeploymentConfigModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     ),
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
 
 class DeploymentConfigReplaceForm(pydantic.BaseModel):

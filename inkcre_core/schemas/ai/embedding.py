@@ -4,6 +4,7 @@ import pgvector.sqlalchemy
 import sqlalchemy
 import sqlmodel
 
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.info_base.main import Vector
 
 from .main import EmbeddingProfileID
@@ -31,22 +32,8 @@ class BlockEmbeddingModel(sqlmodel.SQLModel, table=True):
   embedding: Vector = sqlmodel.Field(
     sa_column=sqlalchemy.Column(pgvector.sqlalchemy.VECTOR(), nullable=False)
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
 
 class RelationEmbeddingModel(sqlmodel.SQLModel, table=True):
@@ -71,19 +58,5 @@ class RelationEmbeddingModel(sqlmodel.SQLModel, table=True):
   embedding: Vector = sqlmodel.Field(
     sa_column=sqlalchemy.Column(pgvector.sqlalchemy.VECTOR(), nullable=False)
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()

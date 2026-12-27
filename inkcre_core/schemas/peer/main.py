@@ -8,6 +8,7 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.ai import JSONValue
 
 
@@ -104,11 +105,8 @@ class PeerModel(sqlmodel.SQLModel, table=True):
       default=uuid.uuid4,
     ),
   )
-  name: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False))
-  application_version: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
+  name: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  application_version: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
   labels: list[str] = sqlmodel.Field(
     default_factory=list,
     sa_column=sqlalchemy.Column(
@@ -117,22 +115,8 @@ class PeerModel(sqlmodel.SQLModel, table=True):
       server_default=sqlalchemy.text("'{}'::text[]"),
     ),
   )
-  config: dict[str, JSONValue] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
-  config_schema: dict[str, JSONValue] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
+  config: dict[str, JSONValue] = fields.json_object()
+  config_schema: dict[str, JSONValue] = fields.json_object()
   capabilities: list[dict[str, JSONValue]] = sqlmodel.Field(
     default_factory=list,
     sa_column=sqlalchemy.Column(
@@ -141,29 +125,9 @@ class PeerModel(sqlmodel.SQLModel, table=True):
       server_default=sqlalchemy.text("'[]'::jsonb"),
     ),
   )
-  lease_expires_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=True,
-    ),
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  lease_expires_at: datetime.datetime | None = fields.optional_timestamp()
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
   def capability_snapshot(self) -> tuple[PeerCapabilityAdvertisement, ...]:
     """Validate a possibly externally edited persisted snapshot at use time."""

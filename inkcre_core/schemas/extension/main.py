@@ -3,8 +3,9 @@ import uuid
 
 import pydantic
 import sqlalchemy
-import sqlalchemy.dialects.postgresql
 import sqlmodel
+
+from inkcre_core.schemas import fields
 
 
 ExtensionName: typing.TypeAlias = str
@@ -130,34 +131,8 @@ class ExtensionModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  name: ExtensionName = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True)
-  )
-  nickname: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  config: dict = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-  )
-  state: dict = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-  )
-  installations: dict[str, ExtensionInstallation] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-  )
+  name: ExtensionName = sqlmodel.Field(primary_key=True, sa_type=sqlalchemy.Text)
+  nickname: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
+  config: dict = fields.json_object()
+  state: dict = fields.json_object()
+  installations: dict[str, ExtensionInstallation] = fields.json_object()

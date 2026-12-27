@@ -3,9 +3,9 @@ import typing
 
 import pydantic
 import sqlalchemy
-import sqlalchemy.dialects.postgresql
 import sqlmodel
 
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.job import JobID, JobTypeID
 from inkcre_core.schemas.patch import MISSING, Omittable
 
@@ -25,26 +25,12 @@ class CronModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: CronID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
+  id: CronID | None = fields.bigint_identity()
   schedule: str = sqlmodel.Field(
     min_length=1,
     sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False),
   )
-  enabled: bool = sqlmodel.Field(
-    default=True,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean,
-      nullable=False,
-      server_default=sqlalchemy.true(),
-    ),
-  )
+  enabled: bool = fields.flag(default=True)
   job_type: JobTypeID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.Text,
@@ -52,14 +38,7 @@ class CronModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     )
   )
-  job_parameters: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
+  job_parameters: dict[str, typing.Any] = fields.json_object()
   job_timeout_seconds: int | None = sqlmodel.Field(
     default=None,
     gt=0,
@@ -73,26 +52,9 @@ class CronModel(sqlmodel.SQLModel, table=True):
       nullable=True,
     ),
   )
-  last_scheduled_for: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  last_scheduled_for: datetime.datetime | None = fields.optional_timestamp()
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
 
 class CronForm(pydantic.BaseModel, extra="forbid"):

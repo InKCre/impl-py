@@ -6,6 +6,7 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.ai import AIModelID, ToolChoice
 from inkcre_core.schemas.patch import MISSING, Omittable
 
@@ -99,18 +100,9 @@ class AgentDefinitionModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: AgentID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
-  name: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False))
-  system_prompt: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
+  id: AgentID | None = fields.bigint_identity()
+  name: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  system_prompt: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
   tools: tuple[str, ...] = sqlmodel.Field(
     default=(),
     sa_column=sqlalchemy.Column(
@@ -133,22 +125,8 @@ class AgentDefinitionModel(sqlmodel.SQLModel, table=True):
   max_model_calls_per_turn: int = sqlmodel.Field(
     sa_column=sqlalchemy.Column(sqlalchemy.Integer, nullable=False)
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
   @pydantic.field_validator("tools", mode="before")
   @classmethod
