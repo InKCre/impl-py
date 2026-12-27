@@ -6,7 +6,6 @@ import logging
 import math
 import typing
 
-import pydantic
 
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.deployment_config import DeploymentConfigManager
@@ -16,7 +15,10 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
-from inkcre_core.business.peer import PeerManager
+from inkcre_core.business.retrieval_delegation import (
+  RetrievalDelegationError,
+  delegate_retrieval,
+)
 from inkcre_core.persistence.semantic_retrieval.uow import (
   semantic_read_uow,
   semantic_retrieval_uow,
@@ -31,7 +33,7 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.schemas.pagination import RankWindow
 from inkcre_core.schemas.semantic_retrieval import (
@@ -72,8 +74,8 @@ class InvalidSemanticVectorError(SemanticRetrievalError):
   pass
 
 
-class SemanticRetrievalDelegationError(SemanticRetrievalError):
-  pass
+class SemanticRetrievalDelegationError(RetrievalDelegationError, SemanticRetrievalError):
+  feature = "Semantic"
 
 
 class _ProjectionUnavailable(Exception):
@@ -231,36 +233,24 @@ class SemanticRetrievalManager:
       cursor=cursor,
       options=options or VectorRetrievalOptions(),
     )
-    if route_to_peer is None or route_to_peer == PeerManager.get_current_peer_ref():
-      return await cls.retrieve_local(
-        request.query,
-        request.profile,
-        request.options,
-        window=request.window,
-      )
+    return await cls.retrieve_request(request, route_to_peer=route_to_peer)
 
-    payload = PeerProtocolRequest(
-      body=typing.cast(
-        typing.Any,
-        request.model_dump(mode="json", exclude_none=True),
-      )
+  @classmethod
+  async def retrieve_request(
+    cls, request: SemanticRetrievalRequest, *, route_to_peer: PeerRef | None = None
+  ) -> SemanticRetrievalResult:
+    delegated = await delegate_retrieval(
+      request,
+      route_to_peer,
+      capability=SEMANTIC_RETRIEVAL_CAPABILITY,
+      result_type=SemanticRetrievalResult,
+      failure=SemanticRetrievalDelegationError,
     )
-    result = await PeerManager.delegate(
-      SEMANTIC_RETRIEVAL_CAPABILITY,
-      typing.cast(typing.Any, payload.model_dump(mode="json", exclude_unset=True)),
-      route_to_peer=route_to_peer,
+    if delegated is not None:
+      return delegated
+    return await cls.retrieve_local(
+      request.query, request.profile, request.options, window=request.window
     )
-    try:
-      response = PeerProtocolResponse.model_validate(result)
-      if response.status != 200 or "body" not in response.model_fields_set:
-        raise SemanticRetrievalDelegationError(
-          f"Semantic retrieval Peer returned HTTP {response.status}"
-        )
-      return SemanticRetrievalResult.model_validate(response.body)
-    except pydantic.ValidationError as error:
-      raise SemanticRetrievalDelegationError(
-        "Semantic retrieval Peer returned an invalid response"
-      ) from error
 
   @classmethod
   async def retrieve_local(
@@ -293,9 +283,9 @@ class SemanticRetrievalManager:
     profile_id = cls._profile_id(selected)
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.retrieve_matches(
-        selected, query_vector, options, offset=window.offset
+        selected, query_vector, options, window=window
       )
-    return cls.match_page(rows, profile_id, window, options.limit)
+    return cls.match_page(rows, profile_id, window)
 
   @classmethod
   async def prepare_query(cls, query: str, profile: EmbeddingProfileID | None):
@@ -303,19 +293,18 @@ class SemanticRetrievalManager:
     return selected, await cls._embed_query(selected, query, records=(model, provider))
 
   @classmethod
-  def match_page(
-    cls, rows, profile_id: int, window: RankWindow, limit: int
-  ) -> SemanticRetrievalResult:
+  def match_page(cls, rows, profile_id: int, window: RankWindow) -> SemanticRetrievalResult:
+    page, cursor = window.page(rows)
     matches: list[SemanticRetrievalMatch] = [
       BlockSemanticRetrievalMatch(entity=entity, score=cls.score(distance))
       if isinstance(entity, BlockModel)
       else RelationSemanticRetrievalMatch(entity=entity, score=cls.score(distance))
-      for entity, distance in rows[:limit]
+      for entity, distance in page
     ]
     return SemanticRetrievalResult(
       profile=profile_id,
       matches=tuple(matches),
-      next_cursor=window.next_cursor(limit, len(rows) > limit),
+      next_cursor=cursor,
     )
 
   @classmethod

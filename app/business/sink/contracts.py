@@ -4,9 +4,14 @@ import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.feature_retrieval import QueryText
-from inkcre_core.schemas.retrieval import FeatureName
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor
+from inkcre_core.schemas.feature_retrieval import FeatureQuery, FeatureSelection
+from inkcre_core.schemas.retrieval import EvidenceTarget, QueryText, require_supplied_value
+from inkcre_core.schemas.pagination import (
+  DEFAULT_MATCHES_LIMIT,
+  DEFAULT_SEARCH_LIMIT,
+  SearchCursor,
+  StrictSearchLimit,
+)
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -32,21 +37,11 @@ class QueryArguments(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   query: QueryText | SkipJsonSchema[None] = None
-  features: (
-    typing.Annotated[tuple[FeatureName, ...], pydantic.Field(min_length=1, max_length=2)]
-    | SkipJsonSchema[None]
-  ) = None
+  features: FeatureSelection | SkipJsonSchema[None] = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
-  limit: typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)] = (
-    20
-  )
-  matches_limit: typing.Annotated[
-    pydantic.StrictInt, pydantic.Field(ge=1, le=SEARCH_PAGE_SIZE)
-  ] = 8
-  evidence_for: (
-    typing.Annotated[pydantic.StrictInt, pydantic.Field(ge=1, lt=2**31)]
-    | SkipJsonSchema[None]
-  ) = None
+  limit: StrictSearchLimit = DEFAULT_SEARCH_LIMIT
+  matches_limit: StrictSearchLimit = DEFAULT_MATCHES_LIMIT
+  evidence_for: EvidenceTarget | SkipJsonSchema[None] = None
   cursor: typing.Annotated[str, pydantic.Field(max_length=16384)] | SkipJsonSchema[None] = (
     None
   )
@@ -54,11 +49,11 @@ class QueryArguments(pydantic.BaseModel):
   include_info_base: pydantic.StrictBool = True
   labels_only: pydantic.StrictBool = False
 
-  @pydantic.field_validator(
+  _require_values = pydantic.field_validator(
     "query", "features", "filters", "cursor", "evidence_for", mode="before"
-  )
-  @classmethod
-  def reject_null(cls, value: object) -> object:
-    if value is None:
-      raise ValueError("Omit the field or provide a value of the required type")
-    return value
+  )(require_supplied_value)
+
+  def feature_query(self) -> FeatureQuery:
+    return FeatureQuery.model_validate(
+      self.model_dump(include=set(FeatureQuery.model_fields), exclude_none=True)
+    )

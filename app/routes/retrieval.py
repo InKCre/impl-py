@@ -30,6 +30,7 @@ from inkcre_core.schemas.retrieval_program import (
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalRequest
 
 from .entities import relation_record
+from .validation import ranked_retrieval
 
 
 ROUTER = fastapi.APIRouter(tags=["retrieval"])
@@ -114,13 +115,8 @@ ROUTER.include_router(_PROGRAM_ROUTER)
 async def retrieve_lexical(
   body: LexicalRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> LexicalRetrievalResult:
-  return await LexicalRetrievalManager.retrieve(
-    body.query,
-    body.limit,
-    filters=body.filters,
-    route_to_peer=route_to_peer,
-    cursor=body.cursor,
-  )
+  with ranked_retrieval():
+    return await LexicalRetrievalManager.retrieve_request(body, route_to_peer=route_to_peer)
 
 
 @ROUTER.post("/retrieval/semantic")
@@ -128,13 +124,10 @@ async def retrieve_semantic(
   body: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> dict[str, typing.Any]:
   try:
-    result = await SemanticRetrievalManager.retrieve(
-      body.query,
-      body.profile,
-      body.options,
-      route_to_peer=route_to_peer,
-      cursor=body.cursor,
-    )
+    with ranked_retrieval():
+      result = await SemanticRetrievalManager.retrieve_request(
+        body, route_to_peer=route_to_peer
+      )
   except SemanticRetrievalNotConfiguredError as error:
     raise fastapi.HTTPException(409, str(error)) from error
   except EmbeddingProfileNotFoundError as error:

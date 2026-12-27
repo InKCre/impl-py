@@ -14,6 +14,7 @@ from inkcre_core.schemas.info_base.block import BlockModel, ResolverType
 from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.info_base.relation import RelationModel
+from inkcre_core.schemas.pagination import RankWindow
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 
 from inkcre_core.schemas.ai import (
@@ -253,17 +254,18 @@ class SemanticRetrievalRepository(Repository):
     query_vector: Vector,
     options: VectorRetrievalOptions,
     *,
-    offset: int = 0,
+    window: RankWindow,
   ) -> list[tuple[BlockModel | RelationModel, float]]:
-    size = options.limit + 1
-    hits = self.candidates(profile, query_vector, options, per_type_limit=offset + size)
+    hits = self.candidates(
+      profile, query_vector, options, per_type_limit=window.offset + window.fetch_size
+    )
     if hits is None:
       return []
     page = (
       sqlalchemy.select(hits)
       .order_by(*self.order(hits))
-      .offset(offset)
-      .limit(size)
+      .offset(window.offset)
+      .limit(window.fetch_size)
       .subquery()
     )
     statement = (

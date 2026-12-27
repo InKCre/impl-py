@@ -9,6 +9,7 @@ from sqlmodel import col
 
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.repository import Repository
+from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
@@ -181,7 +182,7 @@ class LexicalRepository(Repository):
     *,
     compact: bool,
     offset: int = 0,
-    matches_limit: int = 8,
+    matches_limit: int = DEFAULT_MATCHES_LIMIT,
     rank_evidence: bool = False,
     evidence_for: int | None = None,
   ):

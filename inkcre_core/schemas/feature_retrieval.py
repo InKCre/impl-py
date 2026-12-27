@@ -1,13 +1,19 @@
 from typing import Annotated
 
-from pydantic import AfterValidator, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, RankedRequest
+from inkcre_core.schemas.pagination import (
+  DEFAULT_MATCHES_LIMIT,
+  DEFAULT_SEARCH_LIMIT,
+  RankedRequest,
+  StrictSearchLimit,
+)
 from inkcre_core.schemas.retrieval import (
+  EvidenceTarget,
   FeatureName,
-  _nonblank,
+  QueryText as QueryText,
   ProfileID,
   require_supplied_value,
 )
@@ -16,21 +22,15 @@ from inkcre_core.schemas.retrieval import (
 RRF_K = 60
 
 
-def _strip_query(value: str) -> str:
-  return value.strip()
-
-
-QueryText = Annotated[str, AfterValidator(_strip_query), AfterValidator(_nonblank)]
+FeatureSelection = Annotated[tuple[FeatureName, ...], Field(min_length=1, max_length=2)]
 
 
 class FeatureQuery(RankedRequest):
   query: QueryText
-  features: tuple[FeatureName, ...] = Field(min_length=1, max_length=2)
-  limit: int = Field(default=20, strict=True, ge=1, le=SEARCH_PAGE_SIZE)
-  matches_limit: int = Field(default=8, strict=True, ge=1, le=SEARCH_PAGE_SIZE)
-  evidence_for: (
-    Annotated[int, Field(strict=True, gt=0, lt=2**31)] | SkipJsonSchema[None]
-  ) = None
+  features: FeatureSelection
+  limit: StrictSearchLimit = DEFAULT_SEARCH_LIMIT
+  matches_limit: StrictSearchLimit = DEFAULT_MATCHES_LIMIT
+  evidence_for: EvidenceTarget | SkipJsonSchema[None] = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
   profile: ProfileID | SkipJsonSchema[None] = None
 
@@ -46,7 +46,9 @@ class FeatureQuery(RankedRequest):
     return value
 
   @model_validator(mode="after")
-  def _validate_evidence(self):
+  def _validate_local_query(self):
+    if self.cursor is not None:
+      _ = self.window
     if self.evidence_for is not None and (
       self.features != ("lexical",) or (self.filters and self.filters.has_conditions)
     ):

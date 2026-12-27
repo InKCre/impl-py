@@ -6,6 +6,9 @@ import pydantic
 import psycopg.errors
 from sqlalchemy.exc import IntegrityError
 
+from inkcre_core.business.retrieval_delegation import RetrievalDelegationError
+from inkcre_core.schemas.pagination import InvalidCursor
+
 
 @contextlib.contextmanager
 def database_write():
@@ -55,4 +58,20 @@ def request_input(*path: str | int, strip: tuple[str | int, ...] = ()):
           "input": error.instance,
         }
       ]
+    ) from error
+
+
+@contextlib.contextmanager
+def ranked_retrieval():
+  """Translate errors at the executing Peer, including when routers are mounted alone."""
+  try:
+    yield
+  except InvalidCursor as error:
+    raise fastapi.exceptions.RequestValidationError(
+      [{"loc": ("body", "cursor"), "msg": str(error), "type": "value_error"}]
+    ) from error
+  except RetrievalDelegationError as error:
+    # Preserve input rejections without forwarding a Peer's private diagnostics.
+    raise fastapi.exceptions.HTTPException(
+      422 if error.status == 422 else 502, str(error)
     ) from error
