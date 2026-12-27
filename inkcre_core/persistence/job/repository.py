@@ -131,6 +131,21 @@ class JobRepository(Repository):
     )
     return typing.cast(sqlalchemy.CursorResult, result).rowcount or 0
 
+  async def next_timeout_seconds(self) -> float | None:
+    """Use the same database clock and deadline as expire_overdue."""
+    remaining = (
+      sqlalchemy.extract(
+        "epoch", _JOBS.c.started_at - sqlalchemy.func.statement_timestamp()
+      )
+      + _JOBS.c.timeout_seconds
+    )
+    seconds = await self._session.scalar(
+      sqlalchemy.select(sqlalchemy.func.min(remaining)).where(
+        _JOBS.c.status == JobStatus.RUNNING
+      )
+    )
+    return max(0.0, float(seconds)) if seconds is not None else None
+
   async def pending(self):
     return tuple(
       await self._session.scalars(

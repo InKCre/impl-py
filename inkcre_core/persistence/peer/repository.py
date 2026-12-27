@@ -125,6 +125,18 @@ class PeerRepository(Repository):
       .values(lease_expires_at=None)
     )
 
+  async def has_other_lease(self, self_id: PeerRef) -> bool:
+    return bool(
+      await self._session.scalar(
+        sqlalchemy.select(
+          sqlalchemy.exists().where(
+            sqlmodel.col(PeerModel.id) != self_id,
+            PeerModel.lease_expires_at > sqlalchemy.func.statement_timestamp(),
+          )
+        )
+      )
+    )
+
   async def candidates(
     self, self_id: PeerRef, route_to_peer: PeerRef | None
   ) -> tuple[PeerModel, ...]:

@@ -91,7 +91,13 @@ from app.runtime import (
 )
 
 
-from app.scheduler import drain_scheduler, scheduler, start_scheduler, with_trace_id
+from app.scheduler import (
+  drain_scheduler,
+  scheduler,
+  start_scheduler,
+  start_on_demand,
+  with_trace_id,
+)
 
 
 _REQUEST_CONDITION = asyncio.Condition()
@@ -182,6 +188,20 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
 
   RUNTIME_STATUS.step = "scheduler"
   start_scheduler()
+  scheduler.add_job(
+    with_trace_id(
+      "JobManager.check_abort_requests",
+      JobManager.check_abort_requests,
+      enable_backend=False,
+    ),
+    "interval",
+    seconds=2,
+    id="jobs.check_abort_requests",
+    replace_existing=True,
+  )
+  if settings.scheduler_on_demand:
+    app.state.demand_scheduler = start_on_demand(settings)
+    return
 
   if settings.peer_lease_renew_interval_seconds > 0:
     scheduler.add_job(
@@ -201,17 +221,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     seconds=30,
     next_run_time=datetime.datetime.now(datetime.timezone.utc),
     id="jobs.check",
-    replace_existing=True,
-  )
-  scheduler.add_job(
-    with_trace_id(
-      "JobManager.check_abort_requests",
-      JobManager.check_abort_requests,
-      enable_backend=False,
-    ),
-    "interval",
-    seconds=2,
-    id="jobs.check_abort_requests",
     replace_existing=True,
   )
   scheduler.add_job(
@@ -312,6 +321,7 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
 async def lifespan(app: fastapi.FastAPI):
   logger.info("Application startup")
   RUNTIME_STATUS.set(RuntimePhase.STARTING, "runtime_bootstrap_pending")
+  app.state.demand_scheduler = None
   app.state.database_readiness = None
   app.state.database_readiness_probe = ReadinessProbe()
   app.state.database_probe = None
