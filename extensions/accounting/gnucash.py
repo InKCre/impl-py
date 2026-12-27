@@ -16,7 +16,7 @@ from inkcre_core.business.info_base.files import (
   store_file,
 )
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base import BlockModel, row_id
 
 from .catalog import create_book, get_book, install_template, list_accounts, load_book
 from .domain import (
@@ -35,18 +35,19 @@ from .domain import (
   period_for,
 )
 from .gnucash_xml import MAX_UPLOAD, Parsed, parse
-from .graph import row_id, Data, Graph, batches, content, encoded, fingerprint, resolver
+from .graph import Data, Graph, Node, batches, content, encoded, fingerprint, resolver
 from .journal import PostingBatch, amount_issues, write_vouchers
 from .monthly import accepts_postings
+
+
+Rates = Annotated[dict[Code, Amount], Field(max_length=10000)]
 
 
 class ImportOptions(Input):
   book_id: ID | None = None
   name: Name = "GnuCash"
   base_currency: Code | None = None
-  rates: Annotated[dict[Code, Amount], Field(max_length=10000)] = Field(
-    default_factory=dict
-  )
+  rates: Rates = Field(default_factory=dict)
   retain_source: bool = True
 
 
@@ -260,10 +261,17 @@ async def stage_source(graph: Graph, raw: bytes, options: ImportOptions) -> int:
   return row_id(receipt)
 
 
-async def inspect_preview(graph: Graph, identity: int) -> Data:
-  receipt = await graph.block(identity, "import")
-  state = content(receipt)
-  source = await source_block(graph, identity)
+async def receipt_node(graph: Graph, identity: int | Node) -> Node:
+  """Load a receipt and its source links together, or reuse the worker's locked read."""
+  if isinstance(identity, Node):
+    return identity
+  return await graph.node(identity, "import", prefix="source_file")
+
+
+async def inspect_preview(graph: Graph, identity: int | Node) -> Data:
+  receipt = await receipt_node(graph, identity)
+  state = content(receipt.block)
+  source = await source_block(graph, receipt)
   parsed = await asyncio.to_thread(parse, await source_bytes(graph, source))
   overview, _, _, _ = await assess(
     graph, parsed, ImportOptions.model_validate(state["options"])
@@ -271,16 +279,15 @@ async def inspect_preview(graph: Graph, identity: int) -> Data:
   if any(item["field"] == "file" for item in overview["issues"]):
     raise Problem(422, *overview["issues"])
   preview = {"source_file_id": row_id(source), **overview}
-  await graph.write(receipt, {**state, "preview": preview})
-  return {"id": identity, **preview}
+  await graph.write(receipt.block, {**state, "preview": preview})
+  return {"id": row_id(receipt.block), **preview}
 
 
-async def source_block(graph: Graph, job: int):
-  await graph.block(job, "import")
-  files = await graph.outgoing((job,), "source_file")
+async def source_block(graph: Graph, job: int | Node) -> BlockModel:
+  files = (await receipt_node(graph, job)).targets("source_file")
   if not files:
     fail("source_file", "source file was discarded", 404)
-  source = await graph.uow.blocks.get(files[0].to_block_id)
+  source = await graph.uow.blocks.get(files[0])
   if source is None or source.resolver not in {FILE_RESOLVER, resolver("source_file")}:
     fail("source_file", "source file is missing", 404)
   return source
@@ -481,14 +488,14 @@ async def import_transactions(  # noqa: PLR0913
   await posting.save(graph, [])
 
 
-async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
-  receipt = await graph.block(job, "import")
-  state = content(receipt)
+async def commit(graph: Graph, job: int | Node, rates: dict[str, str]) -> Data:
+  receipt = await receipt_node(graph, job)
+  state = content(receipt.block)
   if state["result"] is not None:
     if rates and rates != state["commit_rates"]:
       fail("rates", "this import was already committed with different rates", 409)
     return state["result"]
-  source = await source_block(graph, job)
+  source = await source_block(graph, receipt)
   raw = await source_bytes(graph, source)
   parsed = await asyncio.to_thread(parse, raw)
   options = ImportOptions.model_validate(
@@ -548,10 +555,10 @@ async def commit(graph: Graph, job: int, rates: dict[str, str]) -> Data:
     await graph.uow.storage.delete_blob(_source_blob(source))
     await graph.uow.blocks.delete(row_id(source))
   result = {
-    "id": job,
+    "id": row_id(receipt.block),
     **overview,
     "book_id": book,
     "source_file_id": row_id(source) if options.retain_source else None,
   }
-  await graph.write(receipt, {**state, "result": result, "commit_rates": rates})
+  await graph.write(receipt.block, {**state, "result": result, "commit_rates": rates})
   return result

@@ -601,7 +601,7 @@ async def preview_import(  # noqa: PLR0913
 
   async def submit(graph: Graph):
     identity = await gnucash.stage_source(graph, raw, options)
-    return await import_jobs.enqueue(graph, identity, phase="preview")
+    return await import_jobs.enqueue(graph, identity, action="preview")
 
   return await accepted_import(
     await mutate(
@@ -620,25 +620,26 @@ async def import_result(identity: ID):
 
 
 async def submit_import_attempt(
-  identity: int, body: import_jobs.CommitOptions, key: str | None, *, retry: bool
+  action: Literal["commit", "retry"],
+  identity: int,
+  body: import_jobs.CommitOptions,
+  key: str | None,
 ):
-  action = "retry" if retry else "commit"
   return await accepted_import(
     await mutate(
       lambda graph: import_jobs.enqueue(
         graph,
         identity,
-        phase=None if retry else "commit",
+        action=action,
         rates=body.rates if "rates" in body.model_fields_set else None,
-        retry=retry,
       ),
       scope=f"imports/gnucash/{identity}/{action}",
       lock=f"import-request:{identity}",
       key=key,
       # Missing rates reuse a previous attempt. An explicit {} replaces them.
       # Keep the existing digest readable by older extensions in both cases.
-      args=body.model_dump(exclude_unset=retry),
-      supplied=None if retry else sorted(body.model_fields_set),
+      args=body.model_dump(exclude_unset=action == "retry"),
+      supplied=sorted(body.model_fields_set) if action == "commit" else None,
       admit_jobs=True,
     )
   )
@@ -650,7 +651,7 @@ async def commit_import(
   body: import_jobs.CommitOptions = import_jobs.CommitOptions(),
   key: Key = None,
 ):
-  return await submit_import_attempt(identity, body, key, retry=False)
+  return await submit_import_attempt("commit", identity, body, key)
 
 
 @api.post("/imports/gnucash/{identity}/retry", status_code=202)
@@ -659,7 +660,7 @@ async def retry_import(
   body: import_jobs.CommitOptions = import_jobs.CommitOptions(),
   key: Key = None,
 ):
-  return await submit_import_attempt(identity, body, key, retry=True)
+  return await submit_import_attempt("retry", identity, body, key)
 
 
 @api.get("/imports/gnucash/{identity}/source")
