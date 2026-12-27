@@ -130,7 +130,11 @@ def isolated_extension(name: str, *peers: PeerModel):
       for peer in peers:
         db.delete(peer)
       db.flush()
-      db.connection().execute(sqlmodel.delete(ExtensionModel).filter_by(name=name))
+      if extension := db.get(ExtensionModel, name):
+        if extension.state:
+          extension.state = {}
+          db.flush()
+        db.delete(extension)
 
 
 @contextmanager

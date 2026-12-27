@@ -100,8 +100,8 @@ async def _database_pool():
 
 
 @pytest.fixture(scope="session")
-def disposable_database() -> str:
-  """Check the effective target before any test can clear committed application data."""
+def _test_cluster() -> str:
+  """Check both roles on the selected cluster, even for historical migration tests."""
   from secrets import randbits
 
   from sqlalchemy import text
@@ -120,8 +120,31 @@ def disposable_database() -> str:
       with database_connection(owner_url) as owner:
         probe = owner.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,))
         if probe.fetchone() != (False,):
-          pytest.fail("Runtime and migration roles must use the same disposable database")
+          pytest.exit(
+            "测试和迁移角色必须连接同一独占库。可改用 pdm run test:database --isolated",
+            returncode=pytest.ExitCode.USAGE_ERROR,
+          )
   return name
+
+
+@pytest.fixture(scope="session")
+def disposable_database(_test_cluster: str) -> str:
+  """Fail once before a stale or uninitialized database can be cleared."""
+  from alembic.runtime.migration import MigrationContext
+  from app.database_contract.migration import get_repository_heads
+  from tests.database import TEST_ENGINE
+
+  with TEST_ENGINE.connect() as db:
+    current = tuple(sorted(MigrationContext.configure(db).get_current_heads()))
+  expected = get_repository_heads()
+  if current != expected:
+    pytest.exit(
+      f"测试库 {_test_cluster!r} 的迁移版本与源码不符。"
+      f"实际为 {', '.join(current) or '未初始化'}，需要 {', '.join(expected)}。"
+      "可改用 pdm run test:database --isolated",
+      returncode=pytest.ExitCode.USAGE_ERROR,
+    )
+  return _test_cluster
 
 
 @pytest.fixture(autouse=True)
@@ -129,7 +152,9 @@ def application_core_scope(request: pytest.FixtureRequest):
   if request.node.get_closest_marker("database"):
     if not os.getenv("MIGRATION_DATABASE_URL"):
       pytest.skip("run pdm run test:database --isolated for disposable PostgreSQL")
-    request.getfixturevalue("disposable_database")
+    # Historical fixtures migrate a new database from an explicit revision.
+    historical = "historical_database" in request.fixturenames
+    request.getfixturevalue("_test_cluster" if historical else "disposable_database")
   from app.core import CORE
 
   with CORE.bind():

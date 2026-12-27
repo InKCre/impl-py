@@ -18,7 +18,7 @@ from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.extension.main import SelectExtensionCommand
 from inkcre_core.schemas.peer import PeerModel
 from scripts.automation.production_preflight import collect_database_inventory
-from tests.database import TestSession
+from tests.database import TestSession, isolated_extension
 
 
 pytestmark = pytest.mark.database
@@ -138,24 +138,10 @@ def test_upgrade_preserves_shared_state_and_exact_unresolved_legacy_pin(
 def extension_identity():
   peer = uuid.uuid4()
   name = f"inkcre/test-{peer.hex}"
-  with TestSession() as session:
-    session.add(PeerModel(id=peer, name="participation-test"))
-    session.add(ExtensionModel(name=name, config={"shared": True}))
-    session.commit()
-  try:
+  with isolated_extension(name, PeerModel(id=peer, name="participation-test")):
+    with TestSession.begin() as session:
+      session.add(ExtensionModel(name=name, config={"shared": True}))
     yield peer, name
-  finally:
-    with TestSession() as session:
-      row = session.get(PeerModel, peer)
-      if row is not None:
-        session.delete(row)
-        session.flush()
-      extension = session.get(ExtensionModel, name)
-      if extension is not None:
-        extension.state = {}
-        session.flush()
-        session.delete(extension)
-      session.commit()
 
 
 @pytest.fixture
