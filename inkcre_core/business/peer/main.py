@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import datetime
 import json
@@ -9,7 +11,6 @@ import typing
 import pydantic
 
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
-from inkcre_core.configuration import ConfigContract
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import (
   PEER_HTTP_PROTOCOL,
@@ -31,7 +32,8 @@ from .contracts import (
   PeerRequestNotExecuted,
 )
 from .http import PeerHTTPOutbound
-from inkcre_core.persistence.peer.uow import peer_uow
+from inkcre_core.persistence.peer.repository import PeerRepository
+from inkcre_core.persistence.peer.uow import peer_statement, peer_uow
 
 
 logger = DiagnosticLogger(__name__)
@@ -50,21 +52,26 @@ class _ConfirmedPublication:
   capabilities_json: str
 
 
+def _validate_config(raw: dict[str, JSONValue]) -> CorePeerConfig:
+  try:
+    return CorePeerConfig.model_validate(raw)
+  except pydantic.ValidationError as error:
+    raise ValueError("Current Peer config is invalid") from error
+
+
 class PeerManager:
   """Own Peer facts, local inbound registry, discovery, and one-shot routing."""
 
   _random: random.Random = random.SystemRandom()
-  _config_contract = ConfigContract(CorePeerConfig)
 
   @classmethod
   async def register_self(cls) -> PeerModel:
     """Upsert runtime-owned identity/schema without changing owner configuration."""
+    options = current_core().options
+    schema = CorePeerConfig.model_json_schema()
     async with peer_uow() as peers:
       peer = await peers.register(
-        current_core().options.peer_id,
-        current_core().options.peer_name,
-        current_core().options.application_version,
-        cls._config_contract.json_schema(),
+        options.peer_id, options.peer_name, options.application_version, schema
       )
     logger.info("Peer registered", extra={"peer": str(peer.id), "peer_name": peer.name})
     return peer
@@ -75,27 +82,23 @@ class PeerManager:
 
   @classmethod
   async def get_current_config_async(cls) -> CorePeerConfig:
-    peer = await cls.get_async(cls.get_current_peer_ref())
-    if peer is None:
-      raise RuntimeError("Current Peer must be registered before reading config")
-    try:
-      return cls._config_contract.validate(peer.config)
-    except pydantic.ValidationError as error:
-      raise ValueError("Current Peer config is invalid") from error
+    async with peer_statement() as peers:
+      config = await peers.require_config(cls.get_current_peer_ref())
+    return _validate_config(config)
 
   @classmethod
   async def get_async(cls, peer: PeerRef) -> PeerModel | None:
-    async with peer_uow() as peers:
+    async with peer_statement() as peers:
       return await peers.get(peer)
 
   @classmethod
   async def get_all(cls) -> tuple[PeerModel, ...]:
-    async with peer_uow() as peers:
+    async with peer_statement() as peers:
       return await peers.get_all()
 
   @classmethod
   async def get_with_lease(cls, peer: PeerRef) -> dict[str, typing.Any] | None:
-    async with peer_uow() as peers:
+    async with peer_statement() as peers:
       rows, _ = await peers.with_leases(peer_id=peer)
     return rows[0] if rows else None
 
@@ -103,7 +106,7 @@ class PeerManager:
   async def list_with_leases(
     cls, *, limit: int | None = None, cursor: PeerRef | None = None
   ) -> tuple[list[dict[str, typing.Any]], PeerRef | None]:
-    async with peer_uow() as peers:
+    async with peer_statement() as peers:
       return await peers.with_leases(limit=limit, cursor=cursor)
 
   @classmethod
@@ -144,10 +147,7 @@ class PeerManager:
 
   @classmethod
   def _advertise(cls, raw_config: dict[str, JSONValue]) -> list[dict[str, JSONValue]]:
-    try:
-      config = cls._config_contract.validate(raw_config)
-    except pydantic.ValidationError as error:
-      raise ValueError("Current Peer config is invalid") from error
+    config = _validate_config(raw_config)
     advertisements = normalize_capability_snapshot(
       advertisement
       for inbound in current_core().inbounds.values()
@@ -161,24 +161,18 @@ class PeerManager:
   @classmethod
   async def publish_self(cls) -> PeerModel:
     """Replace this Peer-owned capability snapshot from current config/registry."""
-    async with peer_uow() as peers:
-      peer = await peers.get(current_core().options.peer_id, for_update=True)
-      if peer is None:
-        raise RuntimeError("Current Peer must be registered before publication")
-      normalized = cls._advertise(peer.config)
-      if peer.capabilities != normalized:
-        peer.capabilities = normalized
-        await peers.save(peer)
-    return peer
+    async with cls._publication() as peers:
+      peer = await peers.get(cls.get_current_peer_ref())
+      assert peer is not None  # Publication holds the row lock.
+      return peer
 
   @classmethod
   async def renew_self_lease(cls, ttl_seconds: int) -> datetime.datetime:
     """Renew liveness through the database-time helper."""
     if ttl_seconds <= 0:
       raise ValueError("Peer lease TTL must be positive")
-    async with peer_uow() as peers:
-      expiry = await peers.renew_lease(current_core().options.peer_id, ttl_seconds)
-    return expiry
+    async with peer_statement() as peers:
+      return await peers.renew_lease(cls.get_current_peer_ref(), ttl_seconds)
 
   @classmethod
   async def refresh_self(cls, ttl_seconds: int) -> PeerModel:
@@ -188,8 +182,9 @@ class PeerManager:
     return peer
 
   @classmethod
-  async def maintain_self(cls, ttl_seconds: int) -> None:
-    """Reconcile the published capabilities and renew the lease in one transaction."""
+  @asynccontextmanager
+  async def _publication(cls) -> AsyncGenerator[PeerRepository]:
+    """Compare using JSONB semantics. A failed renewal cannot confirm a snapshot."""
     core = current_core()
     peer_id = core.options.peer_id
     async with peer_uow() as peers:
@@ -205,19 +200,26 @@ class PeerManager:
         updated_fingerprint = await peers.sync_capabilities(peer_id, capabilities_json)
         if updated_fingerprint is not None:
           observed = replace(observed, fingerprint=updated_fingerprint)
-      await peers.renew_lease(peer_id, ttl_seconds)
+      yield peers
     core._confirmed_peer_publication = observed
+
+  @classmethod
+  async def maintain_self(cls, ttl_seconds: int) -> None:
+    """Reconcile the published capabilities and renew the lease in one transaction."""
+    async with cls._publication() as peers:
+      await peers.renew_lease(cls.get_current_peer_ref(), ttl_seconds)
 
   @classmethod
   async def maintain_on_demand(cls, ttl_seconds: int) -> bool:
     """Retain normal renewal while another live Peer can route work to us."""
+    # Publish before looking for collaborators so two waking Peers cannot both miss.
     await cls.maintain_self(ttl_seconds)
-    async with peer_uow() as peers:
+    async with peer_statement() as peers:
       return await peers.has_other_lease(current_core().options.peer_id)
 
   @classmethod
   async def clear_self_lease(cls) -> None:
-    async with peer_uow() as peers:
+    async with peer_statement() as peers:
       await peers.clear_lease(current_core().options.peer_id)
 
   @classmethod
@@ -259,7 +261,7 @@ class PeerManager:
     capability: CapabilityID,
     route_to_peer: PeerRef | None,
   ) -> tuple[_Candidate, ...]:
-    async with peer_uow() as peers_repository:
+    async with peer_statement() as peers_repository:
       peers = await peers_repository.candidates(
         current_core().options.peer_id, route_to_peer
       )

@@ -17,7 +17,11 @@ from app.routes.extension import ROUTER
 from app.version import APPLICATION_VERSION
 from inkcre_core import Core, CoreOptions
 from inkcre_core.business.peer import PeerManager
-from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, PeerModel
+from inkcre_core.schemas.peer import (
+  PEER_HTTP_PROTOCOL,
+  PeerCapabilityAdvertisement,
+  PeerModel,
+)
 from tests.database import TestSession, isolated_extension
 
 
@@ -169,6 +173,24 @@ async def test_periodic_peer_maintenance_reconciles_routes_and_renews_the_lease(
   await PeerManager.maintain_self(90)
   peer = await PeerManager.get_with_lease(local_peer.id)
   assert peer and peer["lease_active"] and peer["capabilities"] == []
+
+  # A custom protocol can distinguish a flag from a number even though True == 1.
+  class Flag:
+    capability = "flag"
+    enabled: int | bool = 1
+
+    def advertise(self, config):
+      inbound = {"protocol": "custom", "parameters": {"enabled": self.enabled}}
+      return PeerCapabilityAdvertisement.model_validate(
+        {"id": self.capability, "inbound": inbound}
+      )
+
+  flag = Flag()
+  PeerManager.register_inbound(flag)
+  await PeerManager.maintain_self(90)
+  flag.enabled = True
+  (published,) = (await PeerManager.publish_self()).capability_snapshot()
+  assert published.inbound.parameters["enabled"] is True
 
 
 @contextmanager

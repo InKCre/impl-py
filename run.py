@@ -179,7 +179,7 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     JobManager.start()
 
   with bootstrap_step("peer_publication"):
-    await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+    await PeerManager.maintain_self(settings.peer_lease_ttl_seconds)
 
   RUNTIME_STATUS.step = "scheduler"
   start_scheduler()

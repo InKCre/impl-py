@@ -143,7 +143,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
     async def refresh(_ttl):
       announcements.append(core.inbounds.get(inbound.capability))
 
-    monkeypatch.setattr(PeerManager, "refresh_self", refresh)
+    monkeypatch.setattr(PeerManager, "maintain_self", refresh)
 
     class Config(pydantic.BaseModel):
       left: int = 0

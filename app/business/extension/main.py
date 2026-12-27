@@ -1067,7 +1067,7 @@ class ExtensionHost:
       publish = online and bool(running.extension_class.published_peer_capabilities())
       if publish:
         try:
-          await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+          await PeerManager.maintain_self(settings.peer_lease_ttl_seconds)
         except Exception as error:
           publication_error = error
         current = await self._require_enabled(pin)
@@ -1078,7 +1078,7 @@ class ExtensionHost:
         finally:
           if publish:
             try:
-              await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+              await PeerManager.maintain_self(settings.peer_lease_ttl_seconds)
             except Exception:
               LOGGER.exception("Could not withdraw %s capability", name)
       raise
@@ -1142,7 +1142,7 @@ class ExtensionHost:
           return await self.store.set_participation_enabled(peer_id, name, False)
         finally:
           if published:
-            await PeerManager.refresh_self(settings.peer_lease_ttl_seconds)
+            await PeerManager.maintain_self(settings.peer_lease_ttl_seconds)
     finally:
       if running.phase == "draining":
         running.phase = previous

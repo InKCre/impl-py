@@ -22,6 +22,13 @@ def _capabilities_fingerprint() -> sqlalchemy.ColumnElement[bytes]:
   )
 
 
+def _other_live_peers(self_id: PeerRef) -> sqlalchemy.ColumnElement[bool]:
+  return sqlalchemy.and_(
+    sqlmodel.col(PeerModel.id) != self_id,
+    sqlmodel.col(PeerModel.lease_expires_at) > sqlalchemy.func.statement_timestamp(),
+  )
+
+
 class PeerRepository(Repository):
   async def register(
     self,
@@ -49,6 +56,13 @@ class PeerRepository(Repository):
   async def get(self, peer_id: PeerRef, *, for_update: bool = False) -> PeerModel | None:
     statement = sqlmodel.select(PeerModel).where(PeerModel.id == peer_id)
     return await self._one_or_none(statement, lock=for_update)
+
+  async def require_config(self, peer_id: PeerRef) -> dict[str, JSONValue]:
+    statement = sqlmodel.select(PeerModel.config).where(PeerModel.id == peer_id)
+    row = (await self._session.execute(statement)).one_or_none()
+    if row is None:
+      raise RuntimeError("Current Peer must be registered before reading config")
+    return row[0]
 
   async def get_all(self) -> tuple[PeerModel, ...]:
     return tuple((await self._session.scalars(sqlmodel.select(PeerModel))).all())
@@ -124,24 +138,13 @@ class PeerRepository(Repository):
     )
 
   async def has_other_lease(self, self_id: PeerRef) -> bool:
-    return bool(
-      await self._session.scalar(
-        sqlalchemy.select(
-          sqlalchemy.exists().where(
-            sqlmodel.col(PeerModel.id) != self_id,
-            PeerModel.lease_expires_at > sqlalchemy.func.statement_timestamp(),
-          )
-        )
-      )
-    )
+    statement = sqlalchemy.select(sqlalchemy.exists().where(_other_live_peers(self_id)))
+    return bool(await self._session.scalar(statement))
 
   async def candidates(
     self, self_id: PeerRef, route_to_peer: PeerRef | None
   ) -> tuple[PeerModel, ...]:
-    statement = sqlmodel.select(PeerModel).where(
-      PeerModel.id != self_id,
-      PeerModel.lease_expires_at > sqlalchemy.func.statement_timestamp(),
-    )
+    statement = sqlmodel.select(PeerModel).where(_other_live_peers(self_id))
     if route_to_peer is not None:
       statement = statement.where(PeerModel.id == route_to_peer)
     return tuple((await self._session.scalars(statement)).all())
