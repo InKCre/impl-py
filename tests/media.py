@@ -6,7 +6,9 @@ from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.info_base.resolver.audio import AUDIO_RESOLVER_CONFIG_KEY
 from inkcre_core.business.info_base.resolver.image import IMAGE_RESOLVER_CONFIG_KEY
 from inkcre_core.business.info_base.resolver.video import VIDEO_RESOLVER_CONFIG_KEY
-from inkcre_core.business.info_base.storage import StorageManager
+from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
+from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.business.organization import (
   MEDIA_INTERPRETATION_CONFIG_KEY,
   register_core_organization_behaviors,
@@ -28,3 +30,18 @@ async def media_graph(empty_graph):
   await StorageManager.setup_builtin_storages_async()
   with isolated_config(*CONFIG_KEYS):
     yield
+
+
+async def store_media(
+  resolver: str, data: bytes, *, filename: str | None = None
+) -> BlockModel:
+  async with graph_uow() as uow:
+    storage = StorageManager.from_record(await uow.storage.get(-4))
+    assert isinstance(storage, WritableStorage)
+    pointer = await storage.create_content(data, uow.storage)
+    content = FileMetadata(filename=filename).wrap(pointer) if filename else pointer
+    block = await uow.blocks.create(
+      BlockForm(resolver=resolver, storage=-4, content=content)
+    )
+    assert block.id is not None
+    return block

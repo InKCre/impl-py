@@ -1,11 +1,8 @@
 """Media fixtures written and read through real storage and Jobs."""
 
-from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.organization import SUBMIT_GRAPH_TOOL
-from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import AIModelModel, AssistantMessage, ChatCapability, ToolCall
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.job import JobModel, JobStatus
 from tests.database import TestSession
 
@@ -15,21 +12,6 @@ TEXT_CHAT = ChatCapability(
   output_modalities=("text",),
   features=("tool_calling",),
 )
-
-
-async def store_media(
-  resolver: str, data: bytes, *, filename: str | None = None
-) -> BlockModel:
-  async with graph_uow() as uow:
-    storage = StorageManager.from_record(await uow.storage.get(-4))
-    assert isinstance(storage, WritableStorage)
-    pointer = await storage.create_content(data, uow.storage)
-    content = FileMetadata(filename=filename).wrap(pointer) if filename else pointer
-    block = await uow.blocks.create(
-      BlockForm(resolver=resolver, storage=-4, content=content)
-    )
-    assert block.id is not None
-    return block
 
 
 async def execute_job(job_type: str, parameters: dict) -> JobModel:

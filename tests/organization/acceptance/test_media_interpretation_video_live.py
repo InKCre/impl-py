@@ -14,7 +14,6 @@ import av
 import httpx
 import openai
 import pytest
-import sqlalchemy
 
 from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AIOutputContractError, AIManager
@@ -70,7 +69,7 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
 from inkcre_core.schemas.job import JobModel, JobStatus
-from tests.database import TestSession
+from tests.database import TestSession, isolated_config, required_id
 
 from .video_assets import CAPTURE_TOPICS, nasa_assets, render_slides, sintel_asset
 
@@ -286,20 +285,8 @@ def run_report(models) -> Iterator[dict[str, Any]]:
     Path(output).write_text(rendered, encoding="utf-8")
 
 
-def _reset_graph() -> None:
-  with TestSession() as db:
-    db.connection().execute(
-      sqlalchemy.text(
-        "TRUNCATE TABLE inkcre.block_lexical_records, inkcre.jobs, inkcre.crons, "
-        "inkcre.relations, inkcre.blocks, inkcre.storage_blobs CASCADE"
-      )
-    )
-    db.commit()
-
-
 @pytest.fixture
-async def video_agent(models):
-  _reset_graph()
+async def video_agent(models, empty_graph, seed_record):
   register_core_resolvers()
   register_core_organization_behaviors()
   await StorageManager.setup_builtin_storages_async()
@@ -310,7 +297,9 @@ async def video_agent(models):
   )
   with TestSession() as db:
     assert all(db.get(DeploymentConfigModel, key) is None for key in keys)
-    provider = AIProviderModel(
+
+  studio = seed_record(
+    AIProviderModel(
       name="L3 live video Model Studio",
       dialect="core.alibaba-model-studio.v1",
       config={
@@ -318,58 +307,54 @@ async def video_agent(models):
         "base_url": os.environ["INKCRE_ACCEPTANCE_AI_BASE_URL"],
       },
     )
-    db.add(provider)
-    db.flush()
-    assert provider.id is not None
-    capabilities = {
-      "chat": ChatCapability(
-        input_modalities=("text", "image"),
-        output_modalities=("text",),
-        features=("tool_calling",),
-      ),
-      "asr": TranscriptionCapability(
-        input_modalities=("audio",), output_modalities=("text",)
-      ),
-      "ocr": OCRCapability(input_modalities=("image",), output_modalities=("text",)),
+  )
+  capabilities = {
+    "chat": ChatCapability(
+      input_modalities=("text", "image"),
+      output_modalities=("text",),
+      features=("tool_calling",),
+    ),
+    "asr": TranscriptionCapability(
+      input_modalities=("audio",), output_modalities=("text",)
+    ),
+    "ocr": OCRCapability(input_modalities=("image",), output_modalities=("text",)),
+  }
+  chat_provider = studio
+  if api_key := os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
+    config = {
+      "api_key": api_key,
+      "reasoning_effort": os.getenv("INKCRE_ACCEPTANCE_OPENAI_REASONING_EFFORT", "high"),
     }
-    providers = {"studio": provider}
-    if api_key := os.getenv("INKCRE_ACCEPTANCE_OPENAI_API_KEY"):
-      config = {
-        "api_key": api_key,
-        "reasoning_effort": os.getenv("INKCRE_ACCEPTANCE_OPENAI_REASONING_EFFORT", "high"),
-      }
-      if base_url := os.getenv("INKCRE_ACCEPTANCE_OPENAI_BASE_URL"):
-        config["base_url"] = base_url
-      providers["responses"] = AIProviderModel(
+    if base_url := os.getenv("INKCRE_ACCEPTANCE_OPENAI_BASE_URL"):
+      config["base_url"] = base_url
+    chat_provider = seed_record(
+      AIProviderModel(
         name="L3 live video OpenAI Responses",
         dialect="core.openai-responses.v1",
         config=config,
       )
-      db.add(providers["responses"])
-      db.flush()
+    )
 
-    model_groups = {}
-    for role, native_id in models.items():
-      provider_key = (
-        "responses" if role == "chat" and "responses" in providers else "studio"
-      )
-      model_groups.setdefault((provider_key, native_id), []).append(role)
+  capabilities_by_model: dict[tuple[int, str], list[str]] = {}
+  for role, native_id in models.items():
+    provider = chat_provider if role == "chat" else studio
+    capabilities_by_model.setdefault((required_id(provider.id), native_id), []).append(role)
 
-    rows: dict[str, AIModelModel] = {}
-    model_rows = []
-    for (provider_key, native_id), roles in model_groups.items():
-      row = AIModelModel(
-        provider=_id(providers[provider_key].id),
+  model_ids: dict[str, int] = {}
+  for (provider_id, native_id), roles in capabilities_by_model.items():
+    model = seed_record(
+      AIModelModel(
+        provider=provider_id,
         native_model_id=native_id,
         capabilities=tuple(capabilities[role] for role in roles),
       )
-      db.add(row)
-      model_rows.append(row)
-      rows.update((role, row) for role in roles)
-    db.flush()
-    agent = AgentDefinitionModel(
+    )
+    model_ids.update(dict.fromkeys(roles, required_id(model.id)))
+
+  agent = seed_record(
+    AgentDefinitionModel(
       name="L3 live video organization",
-      model=_id(rows["chat"].id),
+      model=model_ids["chat"],
       system_prompt=(
         "You are a media interpretation Agent. Always use tools to complete the task; "
         "plain text replies alone are not saved. First, read each faithful_text_channels "
@@ -398,10 +383,10 @@ async def video_agent(models):
       tool_choice="auto",
       max_model_calls_per_turn=12,
     )
-    db.add(agent)
-    db.commit()
+  )
+  agent_id = required_id(agent.id)
 
-  try:
+  with isolated_config(*keys):
     username = os.getenv("INKCRE_ACCEPTANCE_OPENSUBTITLES_USERNAME")
     password = os.getenv("INKCRE_ACCEPTANCE_OPENSUBTITLES_PASSWORD")
     assert bool(username) == bool(password), (
@@ -411,17 +396,17 @@ async def video_agent(models):
       MEDIA_INTERPRETATION_CONFIG_KEY,
       MEDIA_INTERPRETATION_CONFIG_SCHEMA,
       {
-        "image_agent": _id(agent.id),
-        "audio_agent": _id(agent.id),
-        "video_agent": _id(agent.id),
+        "image_agent": agent_id,
+        "audio_agent": agent_id,
+        "video_agent": agent_id,
       },
     )
     await DeploymentConfigService.replace(
       VIDEO_RESOLVER_CONFIG_KEY,
       VIDEO_RESOLVER_CONFIG_SCHEMA,
       {
-        "transcript_model": _id(rows["asr"].id),
-        "text_model": _id(rows["ocr"].id),
+        "transcript_model": model_ids["asr"],
+        "text_model": model_ids["ocr"],
         "subtitle_lookup": {
           "api_key": os.environ["INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY"],
           "username": username,
@@ -431,31 +416,12 @@ async def video_agent(models):
       },
     )
     assert await MediaInterpretationBehaviorResolver.can_handle_automatic()
-    yield _id(agent.id)
-  finally:
-    _reset_graph()
-    with TestSession() as db:
-      for key in keys:
-        if (record := db.get(DeploymentConfigModel, key)) is not None:
-          db.delete(record)
-      db.delete(agent)
-      db.flush()
-      for row in model_rows:
-        db.delete(row)
-      db.flush()
-      for provider_row in providers.values():
-        db.delete(provider_row)
-      db.commit()
+    yield agent_id
 
 
 @pytest.fixture(scope="module")
 def nasa(tmp_path_factory):
   return nasa_assets(tmp_path_factory.mktemp("nasa"))
-
-
-def _id(value: int | None) -> int:
-  assert value is not None
-  return value
 
 
 def _inspect(path: Path) -> dict[str, Any]:
@@ -486,7 +452,9 @@ async def _store(
       parent = await uow.blocks.create(
         BlockForm(resolver="core.text.v1", content="Shared attachment collection")
       )
-      parent_edge = await uow.relations.create(_id(parent.id), _id(video.id), "attachment")
+      parent_edge = await uow.relations.create(
+        required_id(parent.id), required_id(video.id), "attachment"
+      )
       edges.append(
         {"id": parent_edge.id, "from": parent.id, "to": video.id, "role": "attachment"}
       )
@@ -507,7 +475,9 @@ async def _store(
             content=FileMetadata(filename=filename).wrap(pointer),
           )
         )
-        relation = await uow.relations.create(_id(source.id), _id(attachment.id), role)
+        relation = await uow.relations.create(
+          required_id(source.id), required_id(attachment.id), role
+        )
         edges.append(
           {
             "id": relation.id,
@@ -518,12 +488,12 @@ async def _store(
             "storage": attachment.storage,
           }
         )
-    return _id(video.id), edges
+    return required_id(video.id), edges
 
 
 async def _job(job_type: str, parameters: dict[str, Any]) -> JobModel:
   job = await JobManager.create(job_type, parameters)
-  job_id = _id(job.id)
+  job_id = required_id(job.id)
   assert await JobManager.run(job_id)
   with TestSession() as db:
     persisted = db.get(JobModel, job_id)
@@ -552,7 +522,7 @@ async def _graph(video: int) -> dict[str, list[dict[str, Any]]]:
           "resolver": child.resolver,
           "content": child.content,
         }
-        for edge, child in sorted(rows, key=lambda row: _id(row[0].id))
+        for edge, child in sorted(rows, key=lambda row: required_id(row[0].id))
       ]
   return graph
 

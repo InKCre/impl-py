@@ -29,7 +29,8 @@ from inkcre_core.schemas.info_base.block import BlockForm
 from tests.agent.runtime import script_model
 from tests.database import read_relations, seed_block, seed_relation
 
-from .media import save_interpretation, store_media, use_text_only_model
+from tests.media import store_media
+from .media import save_interpretation, use_text_only_model
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("configured_media")]
 
