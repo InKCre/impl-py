@@ -196,6 +196,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
   class RepositorySearch(SourceTextSearchInput):
     organization: str
 
+  source_limits = []
+
   class TestSource(SourceBase, SearchableSource, config_cls=Config):
     """An independent Source with repository-shaped arguments and locators."""
 
@@ -205,6 +207,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
       raise AssertionError("Discovery must not collect")
 
     async def search(self, source, arguments):
+      source_limits.append(arguments.limit)
       scope = arguments.organization
       if scope == "unavailable":
         raise RuntimeError("Source provider failure")
@@ -627,6 +630,24 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert events[-1]["inkcre.mcp.source_hit_count"] == 1
             assert "lexical_index_coverage" not in remote
             assert remote["source_results"] == [native["result"]]
+            for limit, include_local, expected in (
+              (1, True, 1),
+              (20, True, 20),
+              (21, False, 20),
+              (50, True, 20),
+            ):
+              page = await call(
+                "query",
+                query=NEEDLE,
+                features=["lexical"],
+                limit=limit,
+                source_scopes=[scope],
+                include_info_base=include_local,
+              )
+              assert page["source_results"] == [native["result"]]
+              assert source_limits[-1] == expected
+              assert bool(page["results"]) == include_local
+              assert events[-1]["outcome"] == "success"
             failed_sources = await call(
               "query",
               query=NEEDLE,

@@ -68,6 +68,7 @@ type SearchPhase = Literal[
 class LiveSearchSession:
   def __init__(self, parameters: IMAPParameters):
     self.parameters = parameters
+    self.qq_search = parameters.host.lower().removesuffix(".") == "imap.qq.com"
     self.expires_at = asyncio.get_running_loop().time() + SESSION_LIFETIME
     self._mailbox: tuple[str, int] | None = None
     self._text_supported: dict[bytes, bool] = {}
@@ -188,9 +189,17 @@ class LiveSearchSession:
   def search(self, client: IMAPClient, field: str, query: str) -> set[int]:
     quoted = _quoted(query)
     charset = () if query.isascii() else ("CHARSET", "UTF-8")
-    criteria = (*charset, field)
     wire = client._imap
 
+    if field == "TEXT" and self.qq_search:
+      # QQ ignores TEXT but supports this union in one round trip. Use it for
+      # both queries and probes. A single trailing literal cannot encode all
+      # three operands, so rejection goes directly to verified header search.
+      return _search_uids(
+        wire, *charset, "OR", "BODY", quoted, "OR", "SUBJECT", quoted, "FROM", quoted
+      )
+
+    criteria = (*charset, field)
     # IMAPClient rewrites 8-bit bytes as literals. Some servers accept quoted UTF-8
     # but finish the command before sending a literal continuation.
     if not charset or not self._utf8_literal:

@@ -35,6 +35,7 @@ class SearchServer(socketserver.ThreadingTCPServer):
   def __init__(self, mode, delays):
     super().__init__(("127.0.0.1", 0), SearchHandler)
     self.mode = mode
+    self.host = "127.0.0.1"
     self.delays = delays
     self.commands = []
     self.literals = []
@@ -87,6 +88,13 @@ class SearchHandler(socketserver.StreamRequestHandler):
 
   def search(self, criteria):
     server = cast(SearchServer, self.server)
+    combined = re.fullmatch(
+      rb'(CHARSET UTF-8 )?OR BODY (".*") OR SUBJECT \2 FROM \2', criteria
+    )
+    if combined:
+      if server.mode == "reject-combined":
+        return b"BAD unsupported OR"
+      criteria = (combined[1] or b"") + b"TEXT " + combined[2]
     match = SEARCH.fullmatch(criteria)
     if match is None or server.mode == "unsupported":
       return b"BAD search criteria: " + criteria
@@ -117,15 +125,19 @@ class SearchHandler(socketserver.StreamRequestHandler):
       else:
         word = re.sub(rb'\\(["\\])', rb"\1", quoted[1]).decode()
 
-    if server.mode == "broad-headers" or (
-      field == b"TEXT"
-      and (
-        server.mode in {"broken", "subject-only", "sender-only"}
-        or (
-          server.mode == "shape"
-          and not word.isascii()
-          and len(word) == 5
-          and word[2] == " "
+    if (
+      server.mode == "broad-headers"
+      or (combined and server.mode == "ignore-combined")
+      or (
+        field == b"TEXT"
+        and (
+          server.mode in {"broken", "subject-only", "sender-only"}
+          or (
+            server.mode == "shape"
+            and not word.isascii()
+            and len(word) == 5
+            and word[2] == " "
+          )
         )
       )
     ):
@@ -184,7 +196,7 @@ async def query_mail(
     type="mail",
     config={
       "parameters": {
-        "host": "127.0.0.1",
+        "host": server.host,
         "port": port,
         "security": "plain",
         "username": USERNAME,
@@ -408,6 +420,72 @@ def pooled_server(monkeypatch, mode="broken"):
       yield server
     finally:
       pool.close()
+
+
+@pytest.fixture
+def local_imap(monkeypatch):
+  # Exercise the configured hostname and actual wire protocol without external DNS.
+  monkeypatch.setattr(
+    live_search, "IMAPClient", lambda host, **kw: IMAPClient("127.0.0.1", **kw)
+  )
+
+
+def test_qq_combines_body_and_headers_without_trusting_coverage(
+  async_runner, monkeypatch, local_imap
+):
+  from inkcre_core.libs.obsrv import telemetry
+
+  events = []
+
+  def record(name, attributes, **_):
+    if name == "mail.search":
+      events.append(attributes)
+
+  monkeypatch.setattr(telemetry, "record_event", record)
+  with pooled_server(monkeypatch, "normal") as server:
+    server.host = "IMAP.QQ.COM."
+
+    def qq(term):
+      return search(async_runner, server, term)
+
+    page = qq("账单")
+    assert [hit.locator["uid"] for hit in page.hits] == [3, 1]
+    assert page.scope == "INBOX (server search: body, subject, sender)"
+    assert page.coverage == "partial"
+    assert events[-1]["inkcre.mail.mode"] == "qq_body_subject_sender"
+    assert events[-1]["inkcre.mail.probe_count"] == 0
+    assert sum(b"OR BODY " in cmd for cmd in server.commands) == 2
+    server.commands.clear()
+    missing = qq("无此")
+    assert not missing.hits and missing.coverage == "partial"
+    assert [hit.locator["uid"] for hit in qq("账单").hits] == [3, 1]
+    assert sum(b"OR BODY " in cmd for cmd in server.commands) == 2
+    assert "inkcre.mail.probe_count" not in events[-1]
+    assert [hit.locator["uid"] for hit in qq("bill").hits] == [2]
+    assert [hit.locator["uid"] for hit in qq(r'"quote" \ tail').hits] == [5]
+    assert not any(b" TEXT " in cmd for cmd in server.commands)
+    assert not server.literals
+
+
+@pytest.mark.parametrize("mode", ["reject-combined", "ignore-combined"])
+def test_qq_unusable_combination_verifies_headers(async_runner, local_imap, mode):
+  with imap_server(mode) as server:
+    server.host = "imap.qq.com"
+    page = search(async_runner, server, "账单")
+    assert page.scope == "INBOX (subject and sender only)"
+    assert page.coverage == "partial"
+    assert [hit.locator["uid"] for hit in page.hits] == [1]
+    assert any(b"OR BODY " in cmd for cmd in server.commands)
+    assert not server.literals
+
+
+def test_qq_host_match_is_exact(async_runner, local_imap):
+  with imap_server("normal") as server:
+    server.host = "imap.qq.com.example.test"
+    page = search(async_runner, server, "bodytoken")
+    assert page.coverage == "complete"
+    assert any(b" TEXT " in cmd for cmd in server.commands)
+    assert not any(b"OR BODY " in cmd for cmd in server.commands)
 
 
 def test_reuse_omits_login_and_probe_but_reads_fresh_headers(async_runner, monkeypatch):

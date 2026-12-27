@@ -5,6 +5,8 @@ from mcp.server.context import HandlerResult, ServerRequestContext
 from mcp.server.extension import Extension, MethodBinding
 from mcp_types import RequestParams
 
+from inkcre_core.business.source.search import MAX_SOURCE_SEARCH_RESULTS
+
 
 SKILL_URI = "skill://inkcre/use-inkcre/SKILL.md"
 SKILL_FRONTMATTER = {
@@ -26,7 +28,9 @@ description: {SKILL_FRONTMATTER["description"]}
 
 - **特征检索**：用 `query` 的 `features` 选择 `lexical`、`semantic` 或两者。
   保存命中实体、融合分数和各特征理由。搜索指定 Source 时可用其外部读取方法，或在词法查询中
-  提供 `source_scopes`。保留 Source locator。空结果时查看当前筛选范围内的总数、缺失数和
+  提供 `source_scopes`。本地最多 50 条，每个来源最多 {MAX_SOURCE_SEARCH_RESULTS} 条。
+  逐个检查 `source_results` 的 error、coverage 和 scope，保留 Source locator。
+  空结果时查看当前筛选范围内的总数、缺失数和
   过期数。个别块缺索引不代表检索不可用。先用精确的 Resolver 筛选和较短的关键词重试。
   如需浏览名称，省略 query 和 features，按 filters 设置 labels_only=true 和 limit=100，
   沿 next_cursor 翻页。仅对缺少标签或需要完整内容的候选单独读取。

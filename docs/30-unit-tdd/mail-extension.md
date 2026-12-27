@@ -8,6 +8,8 @@
 
 ## 实时搜索
 
+个人 QQ 邮箱（`imap.qq.com`）会忽略 IMAP `TEXT` 条件。Mail 在这个端点用一次 `OR BODY … OR SUBJECT … FROM …` 查询正文、主题和发件人，探测也使用相同的组合。匹配由服务器判定，预览仍只读取主题和发件人。服务端可能漏掉已知匹配，因此即使结果为空或未到上限也返回 `coverage=partial`。重要检索可同时查已归档正文。其他端点继续使用 `TEXT`。
+
 `coverage=partial` 表示搜索的范围或返回结果有限。先看 `scope`。标明仅主题或发件人时，正文未得到可靠检索，零命中也不能排除正文里有匹配内容。全文检索正常时，超过返回上限或有候选未取回也会产生部分覆盖。
 
 连续搜索时，Mail 每个来源保留一条空闲的只读连接，整个扩展最多保留 8 条。空闲 60 秒或连接已使用 5 分钟后丢弃。并发请求独占各自的连接。每次都重新检查访问参数、可见文件夹和邮箱的 UIDVALIDITY。连接在空闲期间断开时，允许在原有超时预算内重新连接并重试一次。超时、取消或搜索失败的连接直接丢弃。
@@ -16,7 +18,7 @@
 
 按 `inkcre.request.id` 查同一次调用中的 `mail.search`，每次邮箱搜索一条。一次批量调用可以并行搜索多个来源，不能把它们的时长直接相加。以下字段共用 `inkcre.mail.` 前缀。
 
-- `text_count` 和 `probe_count` 是全文搜索和随机探测的候选数。探测也有命中时，`fallback=probe_matched`，改用邮件头并核验匹配。协议拒绝及连接中断重连分别标记为 `text_rejected` 和 `literal_abort`。
+- `text_count` 和 `probe_count` 是内容搜索和随机探测的候选数。QQ 组合搜索成功时 `mode=qq_body_subject_sender`。组合被拒绝时 `fallback=qq_combination_rejected`，探测也有命中时 `fallback=probe_matched`，均改用邮件头并核验匹配。通用 TEXT 被拒绝及字面量传输中断重连分别标记为 `text_rejected` 和 `literal_abort`。
 - `mode` 说明实际查了哪些字段。对比 `candidate_count`、`checked_count`、`hit_count` 和 `limit` 判断是否达到上限。邮件头模式最多核验最近 60 个候选，每次取 20 个，每封只取有界的主题和发件人预览。
 - `connect_ms`、`login_ms`、`folders_ms` 和 `select_ms` 是建立连接、登录、列目录和只读打开邮箱的等待时间。`text_ms`、`probe_ms`、`headers_ms`、`fetch_ms` 分别统计全文、探测、邮件头查找和取回预览的等待时间。同一阶段多次执行时累加。时间含线程调度、网络和服务器处理，未执行的阶段没有对应字段。
 
