@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.0 - 2026-12-27
+
+### Added
+
+- 实时邮件搜索可以按 UID 继续翻页。长邮件头、连续核验未命中及 QQ 组合检索均保留后续候选。需要 Python Host SDK 0.3.22。 (#live-search-pages)
+
+
 ## 0.8.5 - 2026-12-27
 
 ### Fixed
