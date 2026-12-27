@@ -7,6 +7,7 @@ The private schema lives exclusively in the explicitly selected disposable datab
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
 from unittest.mock import patch
 import datetime
@@ -48,6 +49,9 @@ from inkcre_core.business.source import (
   SourceSearchPage,
   SourceTextSearchInput,
 )
+from inkcre_core.libs.obsrv.log_record import TRACE_ID
+from inkcre_core.libs.obsrv.runtime import _METADATA
+from inkcre_core.persistence.lexical_retrieval.repository import LexicalRepository
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.ai import (
@@ -94,16 +98,16 @@ UNINDEXED_NEEDLE = "mcpmaintenanceonly"
 async def _check_ranked_pages(call):
   rankings = {}
   for features in (["lexical"], ["semantic"], ["lexical", "semantic"]):
-    args = {"query": NEEDLE, "features": features}
-    full = await call("query", **args, limit=100)
+    query = partial(call, "query", query=NEEDLE, features=features)
+    full = await query(limit=100)
     assert not full["errors"] and not full["next_cursor"]
     assert len(full["results"]) > 4
-    first = await call("query", **args, limit=1)
+    first = await query(limit=1)
     cursor = first["next_cursor"]
     assert cursor and NEEDLE not in cursor
     rows = list(first["results"])
     while cursor:
-      page = await call("query", **args, limit=3, cursor=cursor)
+      page = await query(limit=3, cursor=cursor)
       assert page["results"] and not page["errors"]
       rows.extend(page["results"])
       assert len(rows) <= len(full["results"])
@@ -125,9 +129,18 @@ async def _check_ranked_pages(call):
   return first["next_cursor"]
 
 
-def _seed_peer(
-  owner: sqlalchemy.Engine, peer_id: uuid.UUID, source_secret: str
-) -> tuple[int, int, list[int]]:
+@dataclass(frozen=True)
+class _Peer:
+  id: uuid.UUID
+  profile: int
+  source_id: int
+  collection_ids: list[int]
+  source_secret: str
+  pat: str
+
+
+def _seed_peer(owner: sqlalchemy.Engine, peer_id: uuid.UUID) -> _Peer:
+  source_secret = uuid.uuid4().hex
   with sqlmodel.Session(owner) as db, db.begin():
 
     def insert(
@@ -171,12 +184,7 @@ def _seed_peer(
     )
     db.add(ExtensionModel(name="test/unselected"))
     telegram_type = "extensions.telegram.source.Source"
-    db.add(
-      SourceTypesModel(
-        id=telegram_type,
-        description="Telegram Source",
-      )
-    )
+    db.add(SourceTypesModel(id=telegram_type, description="Telegram Source"))
     db.flush()
     source = SourceModel(
       type=telegram_type,
@@ -201,7 +209,9 @@ def _seed_peer(
         },
       )
       collection_ids.append(insert(job))
-    return profile, source_id, collection_ids
+    return _Peer(
+      peer_id, profile, source_id, collection_ids, source_secret, uuid.uuid4().hex
+    )
 
 
 async def _call(client, tool, **arguments):
@@ -333,6 +343,7 @@ async def _check_maintenance(client, owner, events, unavailable_label, unindexed
 
 
 async def _check_source_search(call, events, anchor, mapping, source_limits):
+  query = partial(call, "query", query=NEEDLE, features=["lexical"])
   anchor_page = await call("query", filters={"resolver": {"eq": "core.source.v1"}})
   assert [row["id"] for row in anchor_page["results"]] == [anchor.id]
   methods = await call(
@@ -359,56 +370,32 @@ async def _check_source_search(call, events, anchor, mapping, source_limits):
   assert "resource" not in native
   assert native["result"]["hits"][0]["locator"] == {"repository": 42}
   scope = {"block": anchor.id, "options": options}
-  remote = await call(
-    "query",
-    query=f"  {NEEDLE}  ",
-    features=["lexical"],
-    source_scopes=[scope],
-    include_info_base=False,
+  remote = await query(
+    query=f"  {NEEDLE}  ", source_scopes=[scope], include_info_base=False
   )
   assert remote["results"] == []
   assert events[-1]["outcome"] == "success"
   assert events[-1]["inkcre.mcp.source_hit_count"] == 1
   assert "lexical_index_coverage" not in remote
   assert remote["source_results"] == [native["result"]]
-  for limit, include_local, expected in (
-    (1, True, 1),
-    (20, True, 20),
-    (21, False, 21),
-    (50, True, 50),
-  ):
-    page = await call(
-      "query",
-      query=NEEDLE,
-      features=["lexical"],
-      limit=limit,
-      source_scopes=[scope],
-      include_info_base=include_local,
-    )
+  for limit, include_local in ((1, True), (20, True), (21, False), (50, True)):
+    page = await query(limit=limit, source_scopes=[scope], include_info_base=include_local)
     assert page["source_results"] == [native["result"]]
-    assert source_limits[-1] == expected
+    assert source_limits[-1] == limit
     assert bool(page["results"]) == include_local
     assert events[-1]["outcome"] == "success"
   paged = {"block": anchor.id, "options": {"organization": "paged"}}
-  more = await call(
-    "query", query=NEEDLE, features=["lexical"], source_scopes=[scope, paged]
-  )
+  more = await query(source_scopes=[scope, paged])
   assert more["source_results"][0]["next_cursor"] is None
   token = more["source_results"][1]["next_cursor"]
   assert token and events[-1]["inkcre.mcp.next_page_count"] == 1
-  last = await call(
-    "query",
-    query=NEEDLE,
-    features=["lexical"],
+  last = await query(
     source_scopes=[{**paged, "cursor": token}],
     include_info_base=False,
   )
   assert last["source_results"][0]["hits"] == native["result"]["hits"]
   assert last["source_results"][0]["next_cursor"] is None
-  failed_sources = await call(
-    "query",
-    query=NEEDLE,
-    features=["lexical"],
+  failed_sources = await query(
     source_scopes=[
       {"block": mapping[-1]},
       {"block": anchor.id, "options": {"organization": "unavailable"}},
@@ -423,10 +410,7 @@ async def _check_source_search(call, events, anchor, mapping, source_limits):
     "unavailable",
     "unavailable",
   ]
-  combined = await call(
-    "query",
-    query=NEEDLE,
-    features=["lexical"],
+  combined = await query(
     source_scopes=[scope, {"block": -1}],
   )
   assert combined["results"]
@@ -435,12 +419,12 @@ async def _check_source_search(call, events, anchor, mapping, source_limits):
   assert events[-1]["inkcre.mcp.error_code"] == "not_found"
   assert combined["source_results"][0] == native["result"]
   assert combined["source_results"][1]["error"]["code"] == "not_found"
-  local = await call("query", query=NEEDLE, features=["lexical"])
+  local = await query()
   assert "source_results" not in local
   return scope
 
 
-async def _check_programs(client, call, base, tools):
+async def _check_programs(client, call, http, tools):
   script = "21 * 2"
   executed = await call("run_retrieval_program", script=script)
   assert executed["value"] == 42
@@ -449,70 +433,47 @@ async def _check_programs(client, call, base, tools):
   )
   assert continued["session"] == executed["session"]
   assert continued["value"] == 42
-  async with httpx.AsyncClient(trust_env=False) as http:
-    response = await http.post(f"{base}/retrieval/programs", json={"script": script})
-    assert response.status_code == 200
-    assert response.json()["value"] == executed["value"]
-    help_response = await http.get(f"{base}/retrieval/programs/help")
-    assert help_response.status_code == 200
-    assert help_response.text in (tools["run_retrieval_program"].description or "")
-    invalid = "for item in lexical('q'):\n  pass"
-    response = await http.post(f"{base}/retrieval/programs", json={"script": invalid})
-    assert response.status_code == 422
-    assert response.json()["kind"] == "preflight"
-    assert response.json()["line"] == 1
-    bad_script = await client.call_tool("run_retrieval_program", {"script": invalid})
-    assert bad_script.is_error
-    assert bad_script.structured_content == response.json()
+  response = await http.post("/retrieval/programs", json={"script": script})
+  assert response.status_code == 200
+  assert response.json()["value"] == executed["value"]
+  help_response = await http.get("/retrieval/programs/help")
+  assert help_response.status_code == 200
+  assert help_response.text in (tools["run_retrieval_program"].description or "")
+  invalid = "for item in lexical('q'):\n  pass"
+  response = await http.post("/retrieval/programs", json={"script": invalid})
+  assert response.status_code == 422
+  assert response.json()["kind"] == "preflight"
+  assert response.json()["line"] == 1
+  bad_script = await client.call_tool("run_retrieval_program", {"script": invalid})
+  assert bad_script.is_error
+  assert bad_script.structured_content == response.json()
 
 
 async def _check_invalid_queries(client, events, and_filter, scope, labels):
-  mixed_cursor = await _check_ranked_pages(partial(_call, client))
+  cursor = await _check_ranked_pages(partial(_call, client))
+  lexical = {"query": NEEDLE, "features": ["lexical"]}
+  hybrid = {"query": NEEDLE, "features": ["lexical", "semantic"], "cursor": cursor}
   for arguments in (
     {},
-    {"query": NEEDLE, "features": ["lexical"], "cursor": mixed_cursor},
-    {
-      "query": "different",
-      "features": ["lexical", "semantic"],
-      "cursor": mixed_cursor,
-    },
-    {
-      "query": NEEDLE,
-      "features": ["lexical", "semantic"],
-      "cursor": mixed_cursor,
-      "filters": and_filter,
-    },
-    {"query": NEEDLE, "features": ["lexical"], "cursor": "bogus"},
-    {
-      "query": NEEDLE,
-      "features": ["lexical"],
-      "evidence_for": 1,
-      "filters": and_filter,
-    },
+    {**lexical, "cursor": cursor},
+    {**hybrid, "query": "different"},
+    {**hybrid, "filters": and_filter},
+    {**lexical, "cursor": "bogus"},
+    {**lexical, "evidence_for": 1, "filters": and_filter},
     {"query": NEEDLE, "features": ["semantic"], "evidence_for": 1},
-    {
-      "query": NEEDLE,
-      "features": ["lexical"],
-      "cursor": "bad",
-      "include_info_base": False,
-      "source_scopes": [scope],
-    },
+    {**lexical, "cursor": "bad", "include_info_base": False, "source_scopes": [scope]},
     {"filters": {}},
     {"filters": and_filter, "features": []},
     {"query": NEEDLE},
     {"query": NEEDLE, "features": []},
-    {"query": NEEDLE, "features": ["lexical"], "limit": 101},
+    {**lexical, "limit": 101},
     {"query": NEEDLE, "features": '["lexical"]'},
-    {"query": NEEDLE, "features": ["lexical"], "modes": ["lexical"]},
-    {"query": NEEDLE, "features": ["lexical"], "source_scopes": [scope] * 5},
-    {
-      "query": NEEDLE,
-      "features": ["lexical"],
-      "source_scopes": [{**scope, "extra": True}],
-    },
-    {"query": NEEDLE, "features": ["lexical"], "include_info_base": "false"},
+    {**lexical, "modes": ["lexical"]},
+    {**lexical, "source_scopes": [scope] * 5},
+    {**lexical, "source_scopes": [{**scope, "extra": True}]},
+    {**lexical, "include_info_base": "false"},
     {"query": "   ", "filters": and_filter},
-    {"query": NEEDLE, "features": ["lexical"], "labels_only": True},
+    {**lexical, "labels_only": True},
     {"filters": and_filter, "cursor": labels["next_cursor"]},
     {"filters": and_filter, "cursor": None},
     {"filters": {"storage": {"eq": True}}},
@@ -561,10 +522,10 @@ async def _check_expansion(call, events, mapping):
   focal = f"block:{mapping[-3]}"
   expanded = await call("expand_entities", entities=[focal], context_limit=1)
   first = expanded["results"][0]
-  assert first["graph"]["relations"][0]["content"] == "also"
+  also = first["graph"]["relations"][0]
+  assert also["content"] == "also"
   assert events[-1]["inkcre.mcp.next_page_count"] == 1
   cursors = {focal: first["next_cursor"]}
-  also = first["graph"]["relations"][0]
   refs = [
     focal,
     f"relation:{also['id']}",
@@ -596,53 +557,413 @@ async def _check_expansion(call, events, mapping):
     "to_block": mapping[-5],
     "contents": ["also"],
   }
-  assert (await call("find_path", **path, max_explored_blocks=1))[
-    "status"
-  ] == "limit_reached"
-  assert (await call("find_path", **path, max_explored_blocks=2000))["status"] == "found"
+  for limit, status in ((1, "limit_reached"), (2000, "found")):
+    result = await call("find_path", **path, max_explored_blocks=limit)
+    assert result["status"] == status
 
 
-async def _check_http_routes(base, filters_to_check, target_ids):
-  async with httpx.AsyncClient(base_url=base, trust_env=False) as http:
-    for path, limit_options in (
-      ("/lexical-retrieval", {"limit": 2}),
-      ("/retrieval/lexical", {"limit": 2}),
-      ("/semantic-retrieval", {"options": {"limit": 2}}),
-      ("/retrieval/semantic", {"options": {"limit": 2}}),
+async def _check_http_routes(http, filters_to_check, target_ids):
+  for path, limit_options in (
+    ("/lexical-retrieval", {"limit": 2}),
+    ("/retrieval/lexical", {"limit": 2}),
+    ("/semantic-retrieval", {"options": {"limit": 2}}),
+    ("/retrieval/semantic", {"options": {"limit": 2}}),
+  ):
+    args = {"query": NEEDLE, **limit_options}
+    page = await http.post(path, json=args)
+    assert page.status_code == 200
+    token = page.json()["next_cursor"]
+    assert token
+    more = await http.post(path, json={**args, "cursor": token})
+    assert more.status_code == 200
+    assert more.json()["matches"] != page.json()["matches"]
+    bad = await http.post(path, json={**args, "query": "different", "cursor": token})
+    assert bad.status_code == 422
+  for filters in filters_to_check:
+    typed = BlockQueryFilters.model_validate(filters)
+    lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
+    semantic_request = SemanticRetrievalRequest(
+      query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
+    )
+    for mode, request, key in (
+      ("lexical", lexical_request, "block"),
+      ("semantic", semantic_request, "entity"),
     ):
-      args = {"query": NEEDLE, **limit_options}
-      page = await http.post(path, json=args)
-      assert page.status_code == 200
-      token = page.json()["next_cursor"]
-      assert token
-      more = await http.post(path, json={**args, "cursor": token})
-      assert more.status_code == 200
-      assert more.json()["matches"] != page.json()["matches"]
-      bad = await http.post(path, json={**args, "query": "different", "cursor": token})
-      assert bad.status_code == 422
-    for filters in filters_to_check:
-      typed = BlockQueryFilters.model_validate(filters)
-      lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
-      semantic_request = SemanticRetrievalRequest(
-        query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
+      for path in (f"/retrieval/{mode}", f"/{mode}-retrieval"):
+        response = await http.post(path, json=request.model_dump(mode="json"))
+        assert response.status_code == 200, response.text
+        assert {row[key]["id"] for row in response.json()["matches"]} == target_ids
+
+
+@dataclass(frozen=True)
+class _Corpus:
+  storage: int
+  contents: list[str]
+  mapping: dict[int, int]
+  unindexed: int
+
+  @property
+  def targets(self) -> set[int]:
+    return {self.mapping[-1], self.mapping[-2]}
+
+
+async def _seed_corpus() -> _Corpus:
+  storages = await StorageManager.discover_instances(limit=100)
+  storage_id = next(row["id"] for row in storages if row["type"] == "postgresql_binary")
+  assert storage_id < 0
+  storage = await StorageManager.get_storage_async(storage_id)
+  assert isinstance(storage, WritableStorage)
+  contents = [f"Target evidence {i} " + "context " * 40 + NEEDLE for i in range(2)]
+  async with graph_uow() as uow:
+    pointers = [
+      await storage.create_content(text.encode(), uow.storage) for text in contents
+    ]
+  targets = [
+    GraphBlockForm(id=-(i + 1), resolver="core.text.v1", storage=storage_id, content=ptr)
+    for i, ptr in enumerate(pointers)
+  ]
+  distractors = [
+    GraphBlockForm(
+      id=-(i + 3), resolver="test.distractor.v1", content=f"{NEEDLE} distractor {i}"
+    )
+    for i in range(5)
+  ]
+  graph = GraphForm(
+    blocks=(
+      *targets,
+      *distractors,
+      GraphBlockForm(id=-8, resolver="legacy/unloaded", content="historical evidence"),
+      GraphBlockForm(id=-9, resolver="core.text.v1", content="Other storage"),
+      GraphBlockForm(
+        id=-10, resolver="test.distractor.v1", storage=storage_id, content=pointers[0]
+      ),
+    ),
+    relations=(GraphRelationForm(from_block_id=-3, to_block_id=-4, content="supports"),),
+  )
+  mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
+  lexical = await LexicalRetrievalManager.maintain()
+  semantic = await SemanticRetrievalManager.maintain()
+  assert lexical.indexed == 9 and semantic.embedded == 10
+  async with graph_uow() as uow:
+    unindexed_pointer = await storage.create_content(UNINDEXED_NEEDLE.encode(), uow.storage)
+  pending = GraphBlockForm(
+    id=-1, resolver="core.text.v1", storage=storage_id, content=unindexed_pointer
+  )
+  created = await submit_graph(GraphForm(blocks=(pending,)))
+  return _Corpus(storage_id, contents, mapping, created.blocks[0].id)
+
+
+@asynccontextmanager
+async def _mounted_sink(core, caplog):
+  from app.middleware import LoggingMiddleware
+
+  @asynccontextmanager
+  async def lifespan(app):
+    with core.bind():
+      await SinkManager.startup(app, core.options.peer_id)
+      try:
+        yield
+      finally:
+        await SinkManager.shutdown()
+
+  app = fastapi.FastAPI(lifespan=lifespan)
+  app.add_middleware(LoggingMiddleware)
+  app.add_middleware(CoreMiddleware, core=core)
+  app.include_router(retrieval.ROUTER)
+  config = uvicorn.Config(app, log_level="error", lifespan="on")
+  transport_logger = logging.getLogger("uvicorn.error")
+  transport_logger.addHandler(caplog.handler)
+  try:
+    async with (
+      serve(config) as base,
+      httpx.AsyncClient(base_url=base, trust_env=False) as http,
+    ):
+      yield http
+  finally:
+    transport_logger.removeHandler(caplog.handler)
+    await SinkManager.shutdown()
+
+
+async def _check_discovery(client, events, resources, discoveries):
+  tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+  assert set(tools) == TOOLS
+  assert "features" in tools["query"].input_schema["properties"]
+  assert "modes" not in tools["query"].input_schema["properties"]
+  assert "class Query:" in (tools["run_retrieval_program"].description or "")
+  for name in ("query", "run_retrieval_program"):
+    assert tools[name].input_schema["additionalProperties"] is False
+    annotations = tools[name].annotations
+    assert annotations is not None and annotations.read_only_hint is True
+    assert annotations.open_world_hint is True
+    assert annotations.destructive_hint is False
+  assert discoveries[-1]["inkcre.mcp.result_count"] == len(tools)
+  rejected = await client.call_tool("read_blocks", {"blocks": "sensitive-string"})
+  assert rejected.is_error
+  assert events[-1]["reason"] == "invalid_blocks"
+  assert "sensitive-string" not in str(events[-1])
+  skill = await client.read_resource(SKILL_URI)
+  assert resources[-1]["outcome"] == "success"
+  assert SKILL_URI not in str(resources)
+  (resource,) = skill.contents
+  content = resource.model_dump()["text"]
+  assert all(
+    token in content for token in ("run_retrieval_program", "features", "retrieval.pyi")
+  )
+  return tools
+
+
+async def _check_system_resources(client, events, peer: _Peer, sink_id, local_source_id):
+  read = partial(_call, client, "system_resources")
+  sources = await read(collection="sources")
+  assert [row["id"] for row in sources["results"]] == [peer.source_id, local_source_id]
+  (telegram,) = (await read(collection="sources", id=str(peer.source_id)))["results"]
+  assert telegram["config"] == {"bound_user_id": 17}
+  assert telegram["state"] == {"bot_id": 91, "last_update_id": 200}
+  assert telegram["registered_locally"] is False
+  for field in ("id", "cursor"):
+    invalid = await client.call_tool(
+      "system_resources", {"collection": "sources", field: str(2**31)}
+    )
+    assert invalid.is_error and events[-1]["reason"] == "invalid_selector"
+  filters = {"source": peer.source_id, "status": "finished"}
+  jobs = partial(read, collection="jobs", limit=1, job_filters=filters)
+  first_page = await jobs()
+  (first_job,) = first_page["results"]
+  assert first_job["id"] == peer.collection_ids[1]
+  assert first_job["state"] == {
+    "counts": {"saved": 0, "failed": 0},
+    "diagnostics": [{"update_id": 200, "scope": "acknowledgement"}],
+  }
+  second_page = await jobs(cursor=first_page["next_cursor"])
+  assert [row["id"] for row in second_page["results"]] == [peer.collection_ids[0]]
+  assert second_page["next_cursor"] is None
+  sinks = await read(collection="sinks", id=str(sink_id))
+  assert sinks["results"][0]["running_locally"]
+  extensions = await read(collection="extensions", limit=1)
+  assert extensions["results"] == [
+    {
+      "id": "test/telegram",
+      "nickname": "Telegram fixture",
+      "local_selection": {
+        "peer_id": str(peer.id),
+        "distribution": "python",
+        "version": "1.0.0",
+        "enabled": True,
+      },
+      "running_version_locally": None,
+    }
+  ]
+  assert extensions["next_cursor"] == "test/telegram"
+  page = await read(collection="extensions", cursor=extensions["next_cursor"])
+  assert page["next_cursor"] is None
+  (unselected,) = page["results"]
+  assert unselected["id"] == "test/unselected"
+  assert unselected["local_selection"] is None
+  assert page == await read(collection="extensions", id="test/unselected")
+  for value in (sources, telegram, first_page, second_page, sinks, extensions):
+    serialized = json.dumps(value)
+    assert all(secret not in serialized for secret in (peer.source_secret, peer.pat))
+  for collection in (
+    "crons",
+    "peers",
+    "extensions",
+    "agents",
+    "ai_models",
+    "embedding_profiles",
+  ):
+    assert "results" in await read(collection=collection)
+  status = await _call(client, "lexical_index_status")
+  assert status["has_missing_or_stale_projection"] is True
+  assert status["coverage"]["missing"] and not status["coverage"]["stale"]
+  assert 0 < status["coverage"]["missing_count"] < status["coverage"]["total"]
+  assert status["maintain"]["job_type_installed"] is True
+  assert status["maintain"]["latest"] is None
+
+
+async def _all_rows(call, tool, **arguments):
+  seen = set()
+  rows = []
+  while True:
+    page = await call(tool, limit=1, **arguments)
+    rows.extend(page["results"])
+    cursor = page["next_cursor"]
+    if cursor is None:
+      return rows
+    assert cursor not in seen, (tool, cursor)
+    seen.add(cursor)
+    arguments["cursor"] = cursor
+
+
+async def _discover_storage(call):
+  catalogs = {
+    name: await _all_rows(call, "meta_discover", collection=name, cursor=None)
+    for name in ("resolvers", "source_types", "storage_types", "storages")
+  }
+  resolvers = {row["id"] for row in catalogs["resolvers"]}
+  assert "core.text.v1" in resolvers and "legacy/unloaded" not in resolvers
+  assert catalogs["source_types"] and catalogs["storage_types"]
+  return next(
+    row["id"] for row in catalogs["storages"] if row["type"] == "postgresql_binary"
+  )
+
+
+async def _check_coverage(call, events, trace_ids, sink_id, and_filter):
+  query = partial(call, "query", query=UNINDEXED_NEEDLE, features=["lexical"])
+  missing = await query(filters=and_filter)
+  event = events[-1]
+  assert event.keys() <= _METADATA
+  assert event["inkcre.tool.id"] == "query"
+  assert trace_ids[-1] is not None
+  query_trace = trace_ids[-1]
+  assert event["inkcre.request.id"] == query_trace
+  query_duration = event["duration_ms"]
+  assert event["inkcre.sink.id"] == sink_id
+  assert event["inkcre.retrieval.method"] == "lexical"
+  assert event["inkcre.mcp.total"] == 3
+  assert event["inkcre.mcp.missing_count"] == 1
+  assert event["inkcre.mcp.stale_count"] == event["inkcre.mcp.result_count"] == 0
+  assert event["duration_ms"] >= 0 and event["outcome"] == "success"
+  assert UNINDEXED_NEEDLE not in str(event)
+  assert missing == {
+    "next_cursor": None,
+    "results": [],
+    "errors": [],
+    "lexical_index_coverage": {
+      "missing": True,
+      "stale": False,
+      "total": 3,
+      "missing_count": 1,
+      "stale_count": 0,
+    },
+  }
+  covered = await query(filters={"resolver": {"eq": "test.distractor.v1"}})
+  assert covered["results"] == []
+  assert covered["lexical_index_coverage"] == {
+    "missing": False,
+    "stale": False,
+    "total": 6,
+    "missing_count": 0,
+    "stale_count": 0,
+  }
+  return query_trace, query_duration
+
+
+async def _check_filters(call, events, corpus: _Corpus, conditions, calls):
+  mapping = corpus.mapping
+  storage_filter, resolver_filter, and_filter = conditions
+  expected_condition_ids = corpus.targets | {corpus.unindexed}
+  query_labels = partial(call, "query", filters=and_filter, labels_only=True, limit=2)
+  labels = await query_labels()
+  tail = await query_labels(cursor=labels["next_cursor"])
+  assert events[-1]["inkcre.retrieval.method"] == "labels"
+  assert tail["next_cursor"] is None
+  page_rows = labels["results"] + tail["results"]
+  assert [row["id"] for row in page_rows] == sorted(expected_condition_ids)
+  assert all(set(row) == {"id", "label"} for row in page_rows)
+  assert {row["id"] for row in page_rows if row["label"]} == corpus.targets
+  batch = await call(
+    "invoke_resolver_methods",
+    calls=[{"block": mapping[-9], "method": "get_label"} for _ in range(38)],
+  )
+  assert len(batch["results"]) == 38
+  event = events[-1]
+  assert event.keys() <= _METADATA
+  assert event["inkcre.tool.id"] == "invoke_resolver_methods"
+  assert event["inkcre.mcp.batch_size"] == event["inkcre.mcp.label_count"] == 38
+  assert event["inkcre.mcp.result_count"] == 38
+  assert event["inkcre.mcp.error_count"] == 0
+  assert batch["results"][0]["result"] not in str(event)
+  assert (await call("lexical_index_status"))["maintain"]["latest"] is None
+  provider_calls = len(calls)
+  for filters, expected_ids in (
+    (storage_filter, expected_condition_ids | {mapping[-10]}),
+    (resolver_filter, expected_condition_ids | {mapping[-9]}),
+    (and_filter, expected_condition_ids),
+  ):
+    rows = await _all_rows(call, "query", filters=filters)
+    assert all("score" not in row and "evidence" not in row for row in rows)
+    assert [row["id"] for row in rows] == sorted(expected_ids)
+    assert len({row["id"] for row in rows}) == len(rows)
+  assert len(calls) == provider_calls
+  historical = await call("query", filters={"resolver": {"eq": "legacy/unloaded"}})
+  assert [row["id"] for row in historical["results"]] == [mapping[-8]]
+  return labels
+
+
+async def _check_prefiltered_ranking(call, profile, corpus: _Corpus, conditions, calls):
+  mapping = corpus.mapping
+  target_ids = corpus.targets
+  refs = [f"block:{identity}" for identity in sorted(target_ids)]
+  opened = await call("open_entities", entities=refs)
+  assert [row["entity"] for row in opened["results"]] == refs
+  read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
+  assert {row["content"] for row in read["results"]} == set(corpus.contents)
+  query = partial(call, "query", query=NEEDLE, limit=2)
+  explicit = await query(features=["semantic"], profile=profile)
+  assert explicit["results"] and not explicit["errors"]
+  assert explicit["results"][0]["reasons"][0]["profile"] == profile
+  distractors = {f"block:{mapping[-i]}" for i in range(3, 8)}
+  for mode in ("lexical", "semantic"):
+    unfiltered = await query(features=[mode])
+    assert unfiltered["errors"] == []
+    top = {row["entity"] for row in unfiltered["results"]}
+    assert top.isdisjoint(refs)
+    wide = await query(features=[mode], limit=6)
+    alternatives = {row["entity"]: row for row in wide["results"]}
+    assert distractors <= alternatives.keys()
+    assert set(refs).isdisjoint(row["entity"] for row in wide["results"][:5])
+    if mode == "lexical":
+      assert top <= distractors
+    else:
+      relation = next(
+        row for ref, row in alternatives.items() if ref.startswith("relation:")
       )
-      for mode, request, key in (
-        ("lexical", lexical_request, "block"),
-        ("semantic", semantic_request, "entity"),
-      ):
-        for path in (f"/retrieval/{mode}", f"/{mode}-retrieval"):
-          response = await http.post(path, json=request.model_dump(mode="json"))
-          assert response.status_code == 200, response.text
-          assert {row[key]["id"] for row in response.json()["matches"]} == target_ids
+      assert relation["label"] == f"block:{mapping[-3]} → supports → block:{mapping[-4]}"
+      missing = alternatives[f"block:{mapping[-3]}"]
+      assert missing["label"] == f"block:{mapping[-3]}"
+      assert missing["reasons"][0]["feature"] == "semantic"
+      assert "score" in missing["reasons"][0]
+      assert "distractor" in alternatives[f"block:{mapping[-4]}"]["label"]
+    for filters in conditions:
+      result = await query(features=[mode], filters=filters)
+      assert result["errors"] == []
+      assert {row["entity"] for row in result["results"]} == set(refs)
+      assert len(result["results"]) == 2
+
+  hybrid = partial(call, "query", query=NEEDLE, features=["lexical", "semantic"])
+  combined = await hybrid(query=f"  {NEEDLE}\n", filters=conditions[-1], limit=2)
+  assert calls[-1] == NEEDLE
+  assert combined["errors"] == []
+  assert {row["entity"] for row in combined["results"]} == set(refs)
+  assert len(combined["results"]) == len(refs)
+  for row in combined["results"]:
+    assert "Target evidence" in row["label"]
+    assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
+
+  page = partial(hybrid, filters=conditions[-1])
+  with patch("app.business.sink.mcp.INLINE_BUDGET", 1):
+    tiny = await page()
+    assert len(tiny["results"]) == 1 and tiny["next_cursor"]
+    rest = await page(cursor=tiny["next_cursor"])
+    assert not rest["next_cursor"]
+    assert tiny["results"] + rest["results"] == combined["results"]
+
+  # A failed feature must not hide the other or charge a second embedding.
+  for feature, manager, method, embeddings in (
+    ("lexical", LexicalRepository, "target_items", 1),
+    ("semantic", SemanticRetrievalManager, "prepare_query", 0),
+  ):
+    before = len(calls)
+    with patch.object(manager, method, side_effect=RuntimeError("unavailable")):
+      degraded = await hybrid(limit=2)
+    assert [error["feature"] for error in degraded["errors"]] == [feature]
+    assert len(degraded["results"]) == 2 and degraded["next_cursor"]
+    assert len(calls) == before + embeddings
 
 
 async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
   monkeypatch, caplog
 ):
-  from app.middleware import LoggingMiddleware
-  from inkcre_core.libs.obsrv.log_record import TRACE_ID
-  from inkcre_core.libs.obsrv.runtime import _METADATA
-
   events = []
   http_events = {}
   resources = []
@@ -695,10 +1016,8 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   source_limits = []
 
-  class TestSource(SourceBase, SearchableSource, config_cls=Config):
+  class TestSource(SourceBase[Config], SearchableSource[RepositorySearch]):
     """An independent Source with repository-shaped arguments and locators."""
-
-    search_input = RepositorySearch
 
     async def collect(self, job, config):
       raise AssertionError("Discovery must not collect")
@@ -722,8 +1041,8 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   calls = []
 
-  @AIManager.register_dialect("test.mcp-journey.v1", config_model=Config)
-  class DeterministicEmbedding(AIDialectAdapter):
+  @AIManager.register_dialect("test.mcp-journey.v1")
+  class DeterministicEmbedding(AIDialectAdapter[Config]):
     supported_input_modalities = {"embedding": frozenset({"text"})}
 
     async def embed(self, config, native_model_id, inputs, dimensions):
@@ -744,489 +1063,100 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     async def chat(self, *args, **kwargs):
       raise AssertionError("No chat in discovery/query")
 
-  pat = uuid.uuid4().hex
-  source_secret = uuid.uuid4().hex
   async with mcp_database(read_only=False) as (owner, core):
+    peer_id = core.options.peer_id
+    await StorageManager.setup_builtin_storages_async()
+    await SourceManager.sync_source_types_async()
+    await JobManager.sync_job_types()
+    peer = _seed_peer(owner, peer_id)
+    pat = peer.pat
+    await DeploymentConfigService.replace(
+      "semantic_retrieval",
+      "core.semantic_retrieval.config.v1",
+      {"default_profile": peer.profile},
+    )
+    corpus = await _seed_corpus()
+    unavailable_label = corpus.mapping[-3]
+    test_source = await SourceManager.create(
+      f"{TestSource.__module__}.{TestSource.__qualname__}", nickname="Test repositories"
+    )
+    async with source_uow() as uow:
+      anchor = await SourceManager.ensure_block_async(test_source, uow)
 
-    @asynccontextmanager
-    async def lifespan(app):
-      with core.bind():
-        await SinkManager.startup(app, core.options.peer_id)
-        try:
-          yield
-        finally:
-          await SinkManager.shutdown()
-
-    app = fastapi.FastAPI(lifespan=lifespan)
-    app.add_middleware(LoggingMiddleware)
-    app.add_middleware(CoreMiddleware, core=core)
-    app.include_router(retrieval.ROUTER)
-    config = uvicorn.Config(app, log_level="error", lifespan="on")
-    transport_logger = logging.getLogger("uvicorn.error")
-    transport_logger.addHandler(caplog.handler)
-    try:
-      await StorageManager.setup_builtin_storages_async()
-      await SourceManager.sync_source_types_async()
-      await JobManager.sync_job_types()
-      profile, source_id, collection_ids = _seed_peer(
-        owner, core.options.peer_id, source_secret
-      )
-      await DeploymentConfigService.replace(
-        "semantic_retrieval",
-        "core.semantic_retrieval.config.v1",
-        {"default_profile": profile},
-      )
-      storages = await StorageManager.discover_instances(limit=100)
-      storage_id = next(row["id"] for row in storages if row["type"] == "postgresql_binary")
-      assert storage_id < 0
-      storage = await StorageManager.get_storage_async(storage_id)
-      assert isinstance(storage, WritableStorage)
-      contents = [f"Target evidence {i} " + "context " * 40 + NEEDLE for i in range(2)]
-      async with graph_uow() as uow:
-        pointers = [
-          await storage.create_content(text.encode(), uow.storage) for text in contents
-        ]
-      targets = [
-        GraphBlockForm(
-          id=-(i + 1), resolver="core.text.v1", storage=storage_id, content=ptr
+    async with _mounted_sink(core, caplog) as http:
+      sink = await SinkManager.create("core.mcp.v1", config={"pat": pat})
+      assert sink.id is not None
+      sink_id = sink.id
+      url = str(http.base_url.join(f"/sinks/{sink_id}/mcp"))
+      auth = {"Authorization": f"Bearer {pat}"}
+      assert (await http.post(url, headers=auth, json={})).status_code == 404
+      await SinkManager.enable(sink_id, peer_id)
+      maintenance_request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+          "name": "submit_lexical_maintenance",
+          "arguments": {"operation": "maintain"},
+        },
+      }
+      for headers in ({}, {"Authorization": "Bearer wrong"}):
+        response = await http.post(url, headers=headers, json=maintenance_request)
+        assert response.status_code == 401
+      async with connect_mcp(url, pat) as client:
+        call = partial(_call, client)
+        tools = await _check_discovery(client, events, resources, discoveries)
+        await _check_system_resources(client, events, peer, sink_id, test_source.id)
+        discovered_storage = await _discover_storage(call)
+        scope = await _check_source_search(
+          call, events, anchor, corpus.mapping, source_limits
         )
-        for i, ptr in enumerate(pointers)
-      ]
-      distractors = [
-        GraphBlockForm(
-          id=-(i + 3), resolver="test.distractor.v1", content=f"{NEEDLE} distractor {i}"
+        assert discovered_storage == corpus.storage
+        storage_filter = {"storage": {"eq": discovered_storage}}
+        resolver_filter = {"resolver": {"eq": "core.text.v1"}}
+        and_filter = {**storage_filter, **resolver_filter}
+        conditions = (storage_filter, resolver_filter, and_filter)
+        query_trace, query_duration = await _check_coverage(
+          call, events, trace_ids, sink_id, and_filter
         )
-        for i in range(5)
-      ]
-      graph = GraphForm(
-        blocks=(
-          *targets,
-          *distractors,
-          GraphBlockForm(id=-8, resolver="legacy/unloaded", content="historical evidence"),
-          GraphBlockForm(id=-9, resolver="core.text.v1", content="Other storage"),
-          GraphBlockForm(
-            id=-10, resolver="test.distractor.v1", storage=storage_id, content=pointers[0]
-          ),
-        ),
-        relations=(
-          GraphRelationForm(from_block_id=-3, to_block_id=-4, content="supports"),
-        ),
-      )
-      mapping = {row.local_id: row.id for row in (await submit_graph(graph)).blocks}
-      target_ids = {mapping[-1], mapping[-2]}
-      distractor_ids = {mapping[-i] for i in range(3, 8)}
-      lexical = await LexicalRetrievalManager.maintain()
-      semantic = await SemanticRetrievalManager.maintain()
-      assert lexical.indexed == 9 and semantic.embedded == 10
-      unavailable_label = mapping[-3]
-      async with graph_uow() as uow:
-        unindexed_pointer = await storage.create_content(
-          UNINDEXED_NEEDLE.encode(), uow.storage
-        )
-      pending = GraphBlockForm(
-        id=-1, resolver="core.text.v1", storage=storage_id, content=unindexed_pointer
-      )
-      created = await submit_graph(GraphForm(blocks=(pending,)))
-      unindexed = created.blocks[0].id
-      expected_condition_ids = target_ids | {unindexed}
-      test_source = await SourceManager.create(
-        f"{TestSource.__module__}.{TestSource.__qualname__}", nickname="Test repositories"
-      )
-      async with source_uow() as uow:
-        anchor = await SourceManager.ensure_block_async(test_source, uow)
+        labels = await _check_filters(call, events, corpus, conditions, calls)
+        await _check_programs(client, call, http, tools)
+        await _check_prefiltered_ranking(call, peer.profile, corpus, conditions, calls)
+        await _check_invalid_queries(client, events, and_filter, scope, labels)
+        await _check_expansion(call, events, corpus.mapping)
 
-      async with serve(config) as base:
-        sink = await SinkManager.create("core.mcp.v1", config={"pat": pat})
-        assert sink.id is not None
-        sink_id = sink.id
-        url = f"{base}/sinks/{sink_id}/mcp"
-        async with httpx.AsyncClient(trust_env=False) as http:
-          assert (
-            await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
-          ).status_code == 404
-        await SinkManager.enable(sink_id, core.options.peer_id)
-        maintenance_request = {
-          "jsonrpc": "2.0",
-          "id": 1,
-          "method": "tools/call",
-          "params": {
-            "name": "submit_lexical_maintenance",
-            "arguments": {"operation": "maintain"},
-          },
-        }
-        async with httpx.AsyncClient(trust_env=False) as http:
-          for headers in ({}, {"Authorization": "Bearer wrong"}):
-            response = await http.post(url, headers=headers, json=maintenance_request)
-            assert response.status_code == 401
-        async with connect_mcp(url, pat) as client:
-          tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-          assert set(tools) == TOOLS
-          assert "features" in tools["query"].input_schema["properties"]
-          assert "modes" not in tools["query"].input_schema["properties"]
-          assert "class Query:" in (tools["run_retrieval_program"].description or "")
-          for name in ("query", "run_retrieval_program"):
-            assert tools[name].input_schema["additionalProperties"] is False
-            annotations = tools[name].annotations
-            assert annotations is not None and annotations.read_only_hint is True
-            assert annotations.open_world_hint is True
-            assert annotations.destructive_hint is False
-          assert discoveries[-1]["inkcre.mcp.result_count"] == len(tools)
-          rejected = await client.call_tool("read_blocks", {"blocks": "sensitive-string"})
-          assert rejected.is_error
-          assert events[-1]["reason"] == "invalid_blocks"
-          assert "sensitive-string" not in str(events[-1])
-          skill = await client.read_resource(SKILL_URI)
-          assert resources[-1]["outcome"] == "success"
-          assert SKILL_URI not in str(resources)
-          (resource,) = skill.contents
-          content = resource.model_dump()["text"]
-          assert all(
-            token in content
-            for token in ("run_retrieval_program", "features", "retrieval.pyi")
-          )
+      await _check_http_routes(http, conditions, corpus.targets)
+      async with connect_mcp(url, pat) as client:
+        await _check_maintenance(client, owner, events, unavailable_label, corpus.unindexed)
 
-          call = partial(_call, client)
-          sources = await call("system_resources", collection="sources")
-          assert [row["id"] for row in sources["results"]] == [source_id, test_source.id]
-          (telegram,) = (
-            await call("system_resources", collection="sources", id=str(source_id))
-          )["results"]
-          assert telegram["config"] == {"bound_user_id": 17}
-          assert telegram["state"] == {"bot_id": 91, "last_update_id": 200}
-          assert telegram["registered_locally"] is False
-          for field in ("id", "cursor"):
-            invalid = await client.call_tool(
-              "system_resources", {"collection": "sources", field: str(2**31)}
-            )
-            assert invalid.is_error and events[-1]["reason"] == "invalid_selector"
-          filters = {"source": source_id, "status": "finished"}
-          first_page = await call(
-            "system_resources", collection="jobs", limit=1, job_filters=filters
-          )
-          (first_job,) = first_page["results"]
-          assert first_job["id"] == collection_ids[1]
-          assert first_job["state"] == {
-            "counts": {"saved": 0, "failed": 0},
-            "diagnostics": [{"update_id": 200, "scope": "acknowledgement"}],
-          }
-          second_page = await call(
-            "system_resources",
-            collection="jobs",
-            limit=1,
-            job_filters=filters,
-            cursor=first_page["next_cursor"],
-          )
-          assert [row["id"] for row in second_page["results"]] == [collection_ids[0]]
-          assert second_page["next_cursor"] is None
-          sinks = await call("system_resources", collection="sinks", id=str(sink_id))
-          assert sinks["results"][0]["running_locally"]
-          extensions = await call("system_resources", collection="extensions", limit=1)
-          assert extensions["results"] == [
-            {
-              "id": "test/telegram",
-              "nickname": "Telegram fixture",
-              "local_selection": {
-                "peer_id": str(core.options.peer_id),
-                "distribution": "python",
-                "version": "1.0.0",
-                "enabled": True,
-              },
-              "running_version_locally": None,
-            }
-          ]
-          assert extensions["next_cursor"] == "test/telegram"
-          page = await call(
-            "system_resources", collection="extensions", cursor=extensions["next_cursor"]
-          )
-          assert page["next_cursor"] is None
-          (unselected,) = page["results"]
-          assert unselected["id"] == "test/unselected"
-          assert unselected["local_selection"] is None
-          assert page == await call(
-            "system_resources", collection="extensions", id="test/unselected"
-          )
-          for value in (sources, telegram, first_page, second_page, sinks, extensions):
-            serialized = json.dumps(value)
-            assert all(secret not in serialized for secret in (source_secret, pat))
-          for collection in (
-            "crons",
-            "peers",
-            "extensions",
-            "agents",
-            "ai_models",
-            "embedding_profiles",
-          ):
-            assert "results" in await call("system_resources", collection=collection)
-          status = await call("lexical_index_status")
-          assert status["has_missing_or_stale_projection"] is True
-          assert status["coverage"]["missing"] and not status["coverage"]["stale"]
-          assert 0 < status["coverage"]["missing_count"] < status["coverage"]["total"]
-          assert status["maintain"]["job_type_installed"] is True
-          assert status["maintain"]["latest"] is None
+      await SinkManager.disable(sink_id, peer_id)
+      assert (await http.post(url, headers=auth, json={})).status_code == 404
+      healthy = await http.get(f"/embedding-profiles/{peer.profile}")
+      assert healthy.status_code == 200 and healthy.json()["id"] == peer.profile
+      await SinkManager.enable(sink_id, peer_id)
+      async with connect_mcp(url, pat) as reconnected:
+        assert {tool.name for tool in (await reconnected.list_tools()).tools} == TOOLS
 
-          catalogs = {}
-          for collection in ("resolvers", "source_types", "storage_types", "storages"):
-            rows, cursor = [], None
-            while True:
-              page = await call(
-                "meta_discover", collection=collection, limit=1, cursor=cursor
-              )
-              rows.extend(page["results"])
-              cursor = page["next_cursor"]
-              if cursor is None:
-                break
-            catalogs[collection] = rows
-          assert "core.text.v1" in {row["id"] for row in catalogs["resolvers"]}
-          assert "legacy/unloaded" not in {row["id"] for row in catalogs["resolvers"]}
-          assert catalogs["source_types"] and catalogs["storage_types"]
-          scope = await _check_source_search(call, events, anchor, mapping, source_limits)
+      shutdown_start = len(caplog.records)
 
-          discovered_storage = next(
-            row["id"] for row in catalogs["storages"] if row["type"] == "postgresql_binary"
-          )
-          assert discovered_storage == storage_id
-          storage_filter = {"storage": {"eq": discovered_storage}}
-          resolver_filter = {"resolver": {"eq": "core.text.v1"}}
-          and_filter = {**storage_filter, **resolver_filter}
-          missing = await call(
-            "query", query=UNINDEXED_NEEDLE, features=["lexical"], filters=and_filter
-          )
-          event = events[-1]
-          assert event.keys() <= _METADATA
-          assert event["inkcre.tool.id"] == "query"
-          assert trace_ids[-1] is not None
-          query_trace = trace_ids[-1]
-          assert event["inkcre.request.id"] == query_trace
-          query_duration = event["duration_ms"]
-          assert event["inkcre.sink.id"] == sink_id
-          assert event["inkcre.retrieval.method"] == "lexical"
-          assert event["inkcre.mcp.total"] == 3
-          assert event["inkcre.mcp.missing_count"] == 1
-          assert event["inkcre.mcp.stale_count"] == event["inkcre.mcp.result_count"] == 0
-          assert event["duration_ms"] >= 0 and event["outcome"] == "success"
-          assert UNINDEXED_NEEDLE not in str(event) and pat not in str(event)
-          assert missing == {
-            "next_cursor": None,
-            "results": [],
-            "errors": [],
-            "lexical_index_coverage": {
-              "missing": True,
-              "stale": False,
-              "total": 3,
-              "missing_count": 1,
-              "stale_count": 0,
-            },
-          }
-          covered = await call(
-            "query",
-            query=UNINDEXED_NEEDLE,
-            features=["lexical"],
-            filters={"resolver": {"eq": "test.distractor.v1"}},
-          )
-          assert covered["results"] == []
-          assert covered["lexical_index_coverage"] == {
-            "missing": False,
-            "stale": False,
-            "total": 6,
-            "missing_count": 0,
-            "stale_count": 0,
-          }
-          labels = await call("query", filters=and_filter, labels_only=True, limit=2)
-          tail = await call(
-            "query",
-            filters=and_filter,
-            labels_only=True,
-            limit=2,
-            cursor=labels["next_cursor"],
-          )
-          assert events[-1]["inkcre.retrieval.method"] == "labels"
-          assert tail["next_cursor"] is None
-          page_rows = labels["results"] + tail["results"]
-          assert [row["id"] for row in page_rows] == sorted(expected_condition_ids)
-          assert all(set(row) == {"id", "label"} for row in page_rows)
-          assert {row["id"] for row in page_rows if row["label"]} == target_ids
-          batch = await call(
-            "invoke_resolver_methods",
-            calls=[{"block": mapping[-9], "method": "get_label"} for _ in range(38)],
-          )
-          assert len(batch["results"]) == 38
-          event = events[-1]
-          assert event.keys() <= _METADATA
-          assert event["inkcre.tool.id"] == "invoke_resolver_methods"
-          assert event["inkcre.mcp.batch_size"] == event["inkcre.mcp.label_count"] == 38
-          assert event["inkcre.mcp.result_count"] == 38
-          assert event["inkcre.mcp.error_count"] == 0
-          assert batch["results"][0]["result"] not in str(event)
-          assert (await call("lexical_index_status"))["maintain"]["latest"] is None
-          provider_calls = len(calls)
-          for filters, expected_ids in (
-            (storage_filter, expected_condition_ids | {mapping[-10]}),
-            (resolver_filter, expected_condition_ids | {mapping[-9]}),
-            (and_filter, expected_condition_ids),
-          ):
-            rows, cursor = [], None
-            while True:
-              after = {} if cursor is None else {"cursor": cursor}
-              page = await call("query", filters=filters, limit=1, **after)
-              assert all(
-                "score" not in row and "evidence" not in row for row in page["results"]
-              )
-              rows.extend(page["results"])
-              cursor = page["next_cursor"]
-              if cursor is None:
-                break
-            assert [row["id"] for row in rows] == sorted(expected_ids)
-            assert len({row["id"] for row in rows}) == len(rows)
-          assert len(calls) == provider_calls
-          historical = await call("query", filters={"resolver": {"eq": "legacy/unloaded"}})
-          assert [row["id"] for row in historical["results"]] == [mapping[-8]]
-          refs = [f"block:{identity}" for identity in sorted(target_ids)]
-          await _check_programs(client, call, base, tools)
-
-          opened = await call("open_entities", entities=refs)
-          assert [row["entity"] for row in opened["results"]] == refs
-          read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
-          assert {row["content"] for row in read["results"]} == set(contents)
-          explicit = await call(
-            "query", query=NEEDLE, features=["semantic"], profile=profile, limit=2
-          )
-          assert explicit["results"] and not explicit["errors"]
-          assert explicit["results"][0]["reasons"][0]["profile"] == profile
-          for mode in ("lexical", "semantic"):
-            unfiltered = await call("query", query=NEEDLE, features=[mode], limit=2)
-            assert unfiltered["errors"] == []
-            assert not set(refs).intersection(
-              row["entity"] for row in unfiltered["results"]
-            )
-            wide = await call("query", query=NEEDLE, features=[mode], limit=6)
-            higher_ranked = {row["entity"] for row in wide["results"][:5]}
-            assert {f"block:{identity}" for identity in distractor_ids}.issubset(
-              {row["entity"] for row in wide["results"]}
-            )
-            assert not set(refs).intersection(higher_ranked)
-            if mode == "lexical":
-              assert all(
-                int(row["entity"].split(":")[1]) in distractor_ids
-                for row in unfiltered["results"]
-              )
-            else:
-              alternatives = {row["entity"]: row for row in wide["results"]}
-              relation = next(
-                row for ref, row in alternatives.items() if ref.startswith("relation:")
-              )
-              assert (
-                relation["label"] == f"block:{mapping[-3]} → supports → block:{mapping[-4]}"
-              )
-              missing = alternatives[f"block:{unavailable_label}"]
-              assert missing["label"] == f"block:{unavailable_label}"
-              assert missing["reasons"][0]["feature"] == "semantic"
-              assert "score" in missing["reasons"][0]
-              assert "distractor" in alternatives[f"block:{mapping[-4]}"]["label"]
-            for filters in (storage_filter, resolver_filter, and_filter):
-              result = await call(
-                "query", query=NEEDLE, features=[mode], filters=filters, limit=2
-              )
-              assert result["errors"] == []
-              assert {row["entity"] for row in result["results"]} == set(refs)
-              assert len(result["results"]) == 2
-
-          combined = await call(
-            "query",
-            query=f"  {NEEDLE}\n",
-            features=["lexical", "semantic"],
-            filters=and_filter,
-            limit=2,
-          )
-          assert calls[-1] == NEEDLE
-          assert combined["errors"] == []
-          assert {row["entity"] for row in combined["results"]} == set(refs)
-          assert len(combined["results"]) == len(refs)
-          for row in combined["results"]:
-            assert "Target evidence" in row["label"]
-            assert {part["feature"] for part in row["reasons"]} == {"lexical", "semantic"}
-
-          with monkeypatch.context() as patch:
-            patch.setattr("app.business.sink.mcp.INLINE_BUDGET", 1)
-            args = {
-              "query": NEEDLE,
-              "features": ["lexical", "semantic"],
-              "filters": and_filter,
-            }
-            tiny = await call("query", **args)
-            assert len(tiny["results"]) == 1 and tiny["next_cursor"]
-            rest = await call("query", **args, cursor=tiny["next_cursor"])
-            assert not rest["next_cursor"]
-            assert tiny["results"] + rest["results"] == combined["results"]
-
-          # A failed lexical projection must not mask semantic results, or
-          # charge a second embedding for the same request.
-          from inkcre_core.persistence.lexical_retrieval.repository import (
-            LexicalRepository,
-          )
-
-          def failed_lexical(*args, **kwargs):
-            raise RuntimeError("unavailable lexical projection")
-
-          with monkeypatch.context() as patch:
-            patch.setattr(LexicalRepository, "target_items", failed_lexical)
-            before = len(calls)
-            degraded = await call(
-              "query", query=NEEDLE, features=["lexical", "semantic"], limit=2
-            )
-            assert [error["feature"] for error in degraded["errors"]] == ["lexical"]
-            assert len(degraded["results"]) == 2 and degraded["next_cursor"]
-            assert len(calls) == before + 1
-          with monkeypatch.context() as patch:
-            patch.setattr(SemanticRetrievalManager, "prepare_query", failed_lexical)
-            degraded = await call(
-              "query", query=NEEDLE, features=["lexical", "semantic"], limit=2
-            )
-            assert [error["feature"] for error in degraded["errors"]] == ["semantic"]
-            assert len(degraded["results"]) == 2 and degraded["next_cursor"]
-          await _check_invalid_queries(client, events, and_filter, scope, labels)
-
-          await _check_expansion(call, events, mapping)
-
-        await _check_http_routes(
-          base, (storage_filter, resolver_filter, and_filter), target_ids
-        )
-
-        async with connect_mcp(url, pat) as client:
-          await _check_maintenance(client, owner, events, unavailable_label, unindexed)
-
-        await SinkManager.disable(sink_id, core.options.peer_id)
-        async with httpx.AsyncClient(trust_env=False) as http:
-          assert (
-            await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
-          ).status_code == 404
-          healthy = await http.get(f"{base}/embedding-profiles/{profile}")
-          assert healthy.status_code == 200 and healthy.json()["id"] == profile
-        await SinkManager.enable(sink_id, core.options.peer_id)
-        async with connect_mcp(url, pat) as reconnected:
-          assert {tool.name for tool in (await reconnected.list_tools()).tools} == TOOLS
-
-        shutdown_start = len(caplog.records)
-
-      request = http_events[query_trace]
-      assert request["inkcre.request.id"] == query_trace
-      assert len({event["inkcre.request.id"] for event in events}) == len(events)
-      assert all(event.keys() <= _METADATA for event in events)
-      assert all(
-        event["inkcre.request.id"] in http_events
-        for event in events + resources + discoveries
-      )
-      assert request["http.route"] == "/sinks/{sink_id}/mcp"
-      assert request["http.response.status_code"] == 200
-      assert request["duration_ms"] >= query_duration
-      async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
-        with pytest.raises(httpx.ConnectError):
-          await http.post(url, headers={"Authorization": f"Bearer {pat}"}, json={})
-      shutdown_errors = [
-        record.getMessage()
-        for record in caplog.records[shutdown_start:]
-        if record.levelno >= logging.ERROR
-      ]
-      assert not shutdown_errors, shutdown_errors
-    finally:
-      transport_logger.removeHandler(caplog.handler)
-      await SinkManager.shutdown()
+    assert pat not in str(events)
+    request = http_events[query_trace]
+    assert request["inkcre.request.id"] == query_trace
+    assert len({event["inkcre.request.id"] for event in events}) == len(events)
+    assert all(event.keys() <= _METADATA for event in events)
+    assert all(
+      event["inkcre.request.id"] in http_events
+      for event in events + resources + discoveries
+    )
+    assert request["http.route"] == "/sinks/{sink_id}/mcp"
+    assert request["http.response.status_code"] == 200
+    assert request["duration_ms"] >= query_duration
+    async with httpx.AsyncClient(trust_env=False, timeout=2) as http:
+      with pytest.raises(httpx.ConnectError):
+        await http.post(url, headers=auth, json={})
+    shutdown_errors = [
+      record.getMessage()
+      for record in caplog.records[shutdown_start:]
+      if record.levelno >= logging.ERROR
+    ]
+    assert not shutdown_errors, shutdown_errors
