@@ -81,6 +81,9 @@ async def test_plan_checks_the_installed_contract_only_for_maintenance(
 ):
   stub(tmp_path / "heroku", '#!/bin/sh\ntest "$1" = config && echo "{}"\n')
   stub(tmp_path / "docker", '#!/bin/sh\necho "$REPORT"\n')
+  # Keep curl's real retry against the local 503, shortening only its first delay.
+  shell = tmp_path / "bash_env"
+  shell.write_text('curl() { command curl "$@" --retry-delay 0; }\n')
   data = inventory()
   if mode == "regular":
     data["candidate_migration_heads"] = data["current_migration_heads"]
@@ -114,6 +117,7 @@ async def test_plan_checks_the_installed_contract_only_for_maintenance(
       "read-only-inventory",
       timeout=20,
       env={
+        "BASH_ENV": str(shell),
         "HEROKU_API_KEY": "test",
         "HEROKU_APP_NAME": "core",
         "POSTGREST_APP_NAME": "rest",

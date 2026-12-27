@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tests.delivery.command_stubs import run_script, stub
+from tests.delivery.command_stubs import isolated_env, run_script, stub
 
 REPOSITORY = "InKCre/impl-py"
 SERVER = "https://github.com"
@@ -14,7 +14,10 @@ SERVER = "https://github.com"
 
 def _git(repository: Path, *args: str) -> str:
   return subprocess.check_output(  # noqa: S603 - fixed Git executable in a temporary repository.
-    ["git", *args], cwd=repository, text=True
+    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+    cwd=repository,
+    env=isolated_env(repository.parent),
+    text=True,
   ).strip()
 
 
@@ -35,9 +38,6 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
   repository = tmp_path / "source"
   repository.mkdir()
   _git(repository, "init", "--quiet")
-  _git(repository, "config", "user.name", "Test")
-  _git(repository, "config", "user.email", "test@example.com")
-  _git(repository, "config", "commit.gpgsign", "false")
   (repository / "docs").mkdir()
   (repository / "runtime.py").write_text("old runtime\n")
   _git(repository, "add", ".")
