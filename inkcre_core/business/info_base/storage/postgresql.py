@@ -1,17 +1,15 @@
 import uuid
 
 import pydantic
-import sqlmodel
 
+from inkcre_core.database_contract.storage import (
+  PostgreSQLBinaryStorageConfig as PostgreSQLBinaryStorageConfig,
+)
 from .main import WritableStorage
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 
 _BLOB_ID = pydantic.TypeAdapter(uuid.UUID)
-
-
-class PostgreSQLBinaryStorageConfig(sqlmodel.SQLModel):
-  pass
 
 
 class PostgreSQLBlobPointer(pydantic.BaseModel, extra="ignore"):

@@ -2,45 +2,17 @@ from abc import abstractmethod
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import ClassVar
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
-import pydantic
-import sqlmodel
 from yarl import URL
 
+from inkcre_core.database_contract.storage import RemoteStorageConfig as RemoteStorageConfig
 from inkcre_core.persistence.info_base.storage import StorageRepository
 from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import (
-  DEFAULT_MAX_RESPONSE_BYTES,
-  StorageContentTooLargeError,
-  read_response_bytes,
-)
-
-
-class RemoteStorageConfig(sqlmodel.SQLModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-  endpoint: str = pydantic.Field(
-    min_length=1, description="HTTP(S) collection URL including any object prefix."
-  )
-  timeout: int = pydantic.Field(default=30, gt=0, strict=True)
-  max_bytes: int = pydantic.Field(default=DEFAULT_MAX_RESPONSE_BYTES, gt=0, strict=True)
-
-  @pydantic.field_validator("endpoint")
-  @classmethod
-  def validate_endpoint(cls, value: str) -> str:
-    if value != value.strip() or any(char in value for char in "?#\\\r\n\t"):
-      raise ValueError(
-        "Storage endpoint must be an HTTP(S) URL without a query or fragment"
-      )
-    url = URL(value)
-    if url.scheme not in ("http", "https") or not url.host or "@" in urlsplit(value).netloc:
-      raise ValueError("Storage endpoint must be an absolute HTTP(S) URL without userinfo")
-    return str(url).rstrip("/")
+from .http import StorageContentTooLargeError, read_response_bytes
 
 
 class StorageRequestError(OSError):

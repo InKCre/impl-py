@@ -1,26 +1,14 @@
 from typing import ClassVar
 
 import aiohttp
-import pydantic
 from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 from yarl import URL
 
-from .remote import RemoteHTTPStorage, RemoteStorageConfig
+from inkcre_core.database_contract.storage import S3StorageConfig as S3StorageConfig
 
-
-class S3StorageConfig(RemoteStorageConfig):
-  region: str = pydantic.Field(min_length=1)
-  access_key_id: str = pydantic.Field(min_length=1)
-  secret_access_key: pydantic.SecretStr = pydantic.Field(min_length=1)
-  session_token: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
-
-  @pydantic.field_validator("endpoint")
-  @classmethod
-  def encode_s3_endpoint_path(cls, value: str) -> str:
-    url = URL(value, encoded=True)
-    return str(url.with_path(url.raw_path.replace("+", "%2B"), encoded=True)).rstrip("/")
+from .remote import RemoteHTTPStorage
 
 
 class S3Storage(

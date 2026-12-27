@@ -7,22 +7,16 @@ from uuid import uuid4
 import aiohttp
 import pydantic
 
+from inkcre_core.database_contract.storage import IPFSStorageConfig as IPFSStorageConfig
 from inkcre_core.persistence.info_base.storage import StorageRepository
 from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
 from .http import StorageContentTooLargeError, read_response_bytes
-from .remote import RemoteStorageConfig, StorageRequestError
+from .remote import StorageRequestError
 
 
 _RPC_METADATA_LIMIT = 4096
-
-
-class IPFSStorageConfig(RemoteStorageConfig):
-  endpoint: str = pydantic.Field(
-    min_length=1, description="Private Kubo HTTP RPC base URL before /api/v0."
-  )
-  bearer_token: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
 
 
 class _ObjectPointer(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):

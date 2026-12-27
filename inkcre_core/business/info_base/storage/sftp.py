@@ -2,57 +2,20 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
-from typing import Self
 from uuid import uuid4
 
 import asyncssh
-import pydantic
-import sqlmodel
 
+from inkcre_core.database_contract.storage import SFTPStorageConfig as SFTPStorageConfig
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import DEFAULT_MAX_RESPONSE_BYTES, StorageContentTooLargeError
+from .http import StorageContentTooLargeError
 
 
 logger = DiagnosticLogger(__name__)
 _NOT_FOUND = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)
-
-
-class SFTPStorageConfig(sqlmodel.SQLModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-  host: str = pydantic.Field(min_length=1)
-  port: int = pydantic.Field(default=22, ge=1, le=65535, strict=True)
-  username: str = pydantic.Field(min_length=1)
-  known_hosts: str = pydantic.Field(min_length=1)
-  directory: str = pydantic.Field(min_length=1)
-  password: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
-  private_key: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
-  private_key_passphrase: pydantic.SecretStr | None = pydantic.Field(
-    default=None, min_length=1
-  )
-  timeout: int = pydantic.Field(default=30, gt=0, strict=True)
-  max_bytes: int = pydantic.Field(default=DEFAULT_MAX_RESPONSE_BYTES, gt=0, strict=True)
-
-  @pydantic.field_validator("directory")
-  @classmethod
-  def validate_directory(cls, value: str) -> str:
-    directory = PurePosixPath(value)
-    if not directory.is_absolute() or ".." in directory.parts or "\x00" in value:
-      raise ValueError("SFTP storage directory must be an absolute path without traversal")
-    return str(directory)
-
-  @pydantic.model_validator(mode="after")
-  def validate_authentication(self) -> Self:
-    if (self.password is None) == (self.private_key is None):
-      raise ValueError("Configure either an SFTP password or a private key")
-    if self.private_key_passphrase is not None and self.private_key is None:
-      raise ValueError("An SFTP passphrase requires a private key")
-    if not self.known_hosts.strip():
-      raise ValueError("Configure a trusted SSH host key in known_hosts")
-    return self
 
 
 class SFTPStorage(

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import aiohttp
-import pydantic
-import sqlmodel
 
+from inkcre_core.database_contract.storage import (
+  HTTPStorageConfig as HTTPStorageConfig,
+  DEFAULT_MAX_RESPONSE_BYTES as DEFAULT_MAX_RESPONSE_BYTES,
+)
 from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from .main import Storage
@@ -16,19 +18,7 @@ __all__ = [
 ]
 
 
-DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
-
-
-class HTTPStorageConfig(sqlmodel.SQLModel):
-  """Configuration for bounded HTTP byte retrieval."""
-
-  timeout: int = pydantic.Field(default=30, gt=0)
-  follow_redirects: bool = True
-  max_response_bytes: int = pydantic.Field(
-    default=DEFAULT_MAX_RESPONSE_BYTES,
-    gt=0,
-  )
 
 
 class StorageContentTooLargeError(ValueError):
