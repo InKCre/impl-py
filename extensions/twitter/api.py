@@ -16,15 +16,14 @@ import pydantic
 import sqlmodel
 import twikit
 import twikit.media
-from typing import Optional as Opt
 from utils.datetime_ import get_timestamp
 from .model import TwitterBatch, TwitterID, TwitterIdentity
 from . import Extension
 
 
 class TwitterAPIResult(sqlmodel.SQLModel):
-  next_page: Opt[str] = None
-  previous_page: Opt[str] = None
+  next_page: str | None = None
+  previous_page: str | None = None
   batch: TwitterBatch = pydantic.Field(default_factory=TwitterBatch)
   primary_post_ids: tuple[str, ...] = ()
   bookmark_user_id: TwitterID | None = None
@@ -239,7 +238,7 @@ class TwitterAPI(abc.ABC):
   Should be singleton.
   """
 
-  SINGLETON: Opt["TwitterAPI"] = None
+  SINGLETON: TwitterAPI | None = None
 
   @classmethod
   async def close_singleton(cls) -> None:
@@ -280,7 +279,7 @@ class TwitterAPI(abc.ABC):
       return cls.SINGLETON
     raise ValueError(f"Unknown backend type: {backend_type}")
 
-  async def close(self): ...
+  async def close(self) -> None: ...
 
   @property
   @abc.abstractmethod
@@ -296,33 +295,29 @@ class TwitterAPI(abc.ABC):
 
   @abc.abstractmethod
   async def get_bookmarks(
-    self, max_results: int = 20, page: Opt[str] = None
+    self, max_results: int = 20, page: str | None = None
   ) -> TwitterAPIResult: ...
 
 
 class OfficialAPI(TwitterAPI):
   """Official Twitter API client."""
 
-  request_records: dict[str, tuple[int, datetime.datetime]] = {}
-  """How many requests made to each endpoint for last 15 mins.
-    """
-  rate_limit_reset: dict[str, int] = {}
-  """When the rate limit for each endpoint will reset.
-    """
+  rate_limit_reset: typing.ClassVar[dict[str, int]] = {}
 
   def __init__(  # noqa: PLR0913
     self,
     client_id: str,
     client_secret: str,
     *,
-    token: dict[str, typing.Any],
+    token: Mapping[str, object] | None = None,
     user_id: str,
     user_handle: str,
     authorization_id: str,
   ):
     self.__client_id = client_id
     self.__client_secret = client_secret
-    self.__token = token
+    # Older callers supplied a snapshot. Read the current token at request time.
+    del token
     self.__user_id = user_id
     self.__user_handle = user_handle
     self.__authorization_id = authorization_id
@@ -348,7 +343,6 @@ class OfficialAPI(TwitterAPI):
     return cls(
       config.client_id,
       config.client_secret,
-      token=dict(account.token),
       user_id=account.user_id,
       user_handle=account.handle,
       authorization_id=account.authorization_id,
@@ -366,52 +360,24 @@ class OfficialAPI(TwitterAPI):
       raise ValueError("User ID is not set. Please authorize first.")
     return self.__user_id
 
-  async def _request(  # noqa: PLR0913
-    self,
-    method: str,
-    endpoint: str,
-    path_params: Opt[dict] = None,
-    query: Opt[dict] = None,
-    body: Opt[dict] = None,
-    retried: int = 0,
-  ) -> dict:
-    from .setup_flow import TwitterExtensionState, TwitterSetupConflict
-
-    rate_limit_reset_at = self.rate_limit_reset.get(endpoint)
-    if rate_limit_reset_at is not None:
-      await asyncio.sleep(max(0, (rate_limit_reset_at - get_timestamp()) + 5))
-      self.rate_limit_reset.pop(endpoint, None)
-      self.request_records.pop(endpoint, None)
+  async def _client(self) -> httpx.AsyncClient:
+    from .setup_flow import TOKEN_URL, TwitterExtensionState, TwitterSetupConflict
 
     latest = await Extension.get_state_async()
     account = latest.connected_account(Extension.get_config())
     if account is None or account.authorization_id != self.__authorization_id:
       raise TwitterSetupConflict("Twitter authorization changed before provider access")
-    self.__token = dict(account.token)
-    request_token = dict(self.__token)
-    endpoint_with_params = endpoint.format(**path_params) if path_params else endpoint
+    request_token = dict(account.token)
 
-    async def update_token(token: dict[str, typing.Any], **_: typing.Any) -> None:
+    async def update_token(token: Mapping[str, object], **_: object) -> None:
       def update(state: TwitterExtensionState) -> TwitterExtensionState:
         if (
           state.account is None or state.account.authorization_id != self.__authorization_id
         ):
           raise TwitterSetupConflict("Twitter authorization changed during refresh")
-        if dict(state.account.token) != request_token:
+        if state.account.token != request_token:
           raise TwitterSetupConflict("Twitter token changed during refresh")
         state.account.token = dict(token)
-        return state
-
-      await Extension.mutate_state_async(update)
-      self.__token = dict(token)
-
-    async def require_reconnect() -> None:
-      def update(state: TwitterExtensionState) -> TwitterExtensionState:
-        if (
-          state.account is not None
-          and state.account.authorization_id == self.__authorization_id
-        ):
-          state.account.reconnect_required = True
         return state
 
       await Extension.mutate_state_async(update)
@@ -419,55 +385,57 @@ class OfficialAPI(TwitterAPI):
     client = AsyncOAuth2Client(
       client_id=self.__client_id,
       client_secret=self.__client_secret,
-      token=self.__token,
-      token_endpoint="https://api.x.com/2/oauth2/token",
+      token=dict(request_token),
+      token_endpoint=TOKEN_URL,
       token_endpoint_auth_method="client_secret_basic",
       update_token=update_token,
       timeout=10,
     )
-    try:
-      response = await client.request(
-        method,
-        f"https://api.x.com/2{endpoint_with_params}",
-        params=query,
-        json=body,
-      )
-      if response.status_code == 429:
-        x_rate_limit_reset = response.headers.get("x-rate-limit-reset")
-        if x_rate_limit_reset:
-          self.rate_limit_reset[endpoint] = int(x_rate_limit_reset)
+    return typing.cast(httpx.AsyncClient, client)
 
-        if retried < 3:
-          return await self._request(
-            method, endpoint, path_params, query, body, retried + 1
-          )
-        raise RuntimeError("Twitter API rate limit exceeded after retries")
-      response.raise_for_status()
-      payload = response.json()
-      if not isinstance(payload, dict):
-        raise RuntimeError("Twitter API returned an invalid response")
-      return payload
-    except OAuthError:
-      await require_reconnect()
-      raise RuntimeError("Twitter authorization requires reconnection") from None
-    except httpx.HTTPStatusError as error:
-      if error.response.status_code == 401:
-        await require_reconnect()
-        raise RuntimeError("Twitter authorization requires reconnection") from None
-      raise RuntimeError("Twitter API request failed") from error
-    except httpx.HTTPError as error:
-      raise RuntimeError("Twitter API request failed") from error
-    finally:
-      await typing.cast(httpx.AsyncClient, client).aclose()
+  async def _request(
+    self,
+    method: str,
+    endpoint: str,
+    *,
+    path_params: Mapping[str, str] | None = None,
+    query: Mapping[str, str | int] | None = None,
+  ) -> dict:
+    from .setup_flow import TwitterExtensionState
 
-  async def close(self) -> None:
-    """Official clients are operation-scoped and hold no open transport."""
+    def require_reconnect(state: TwitterExtensionState) -> TwitterExtensionState:
+      if state.account and state.account.authorization_id == self.__authorization_id:
+        state.account.reconnect_required = True
+      return state
+
+    url = "https://api.x.com/2" + endpoint.format(**(path_params or {}))
+    for _ in range(4):
+      if (reset := self.rate_limit_reset.get(endpoint)) is not None:
+        await asyncio.sleep(max(0, reset - get_timestamp() + 5))
+        self.rate_limit_reset.pop(endpoint, None)
+      async with await self._client() as client:
+        try:
+          response = await client.request(method, url, params=query)
+          if response.status_code == 429:
+            if value := response.headers.get("x-rate-limit-reset"):
+              self.rate_limit_reset[endpoint] = int(value)
+            continue
+          response.raise_for_status()
+        except (OAuthError, httpx.HTTPError) as error:
+          if isinstance(error, OAuthError) or (
+            isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 401
+          ):
+            await Extension.mutate_state_async(require_reconnect)
+            raise RuntimeError("Twitter authorization requires reconnection") from None
+          raise RuntimeError("Twitter API request failed") from error
+        payload = response.json()
+        if not isinstance(payload, dict):
+          raise RuntimeError("Twitter API returned an invalid response")
+        return payload
+    raise RuntimeError("Twitter API rate limit exceeded after retries")
 
   async def get_user(self) -> tuple[str, str]:
-    """Get the user info the token represents and store to state.
-
-    :returns: (user ID, user handle)
-    """
+    """Refresh the account identity cached by this client."""
     user_info = await self._request("GET", "/users/me")
     user_id = user_info.get("data", {}).get("id")
     if not user_id:
@@ -480,22 +448,10 @@ class OfficialAPI(TwitterAPI):
     self.__user_handle = user_handle
     return user_id, user_handle
 
-  def _resolve_tweets(
-    self, raw_tweets: list[dict], includes: dict[str, list[dict]]
-  ) -> TwitterBatch:
-    return _official_archive(raw_tweets, includes, _observed_at())
-
   async def get_bookmarks(
     self, max_results: int = 20, page: str | None = None
   ) -> TwitterAPIResult:
-    """Get user bookmarks.
-
-    Rate limit:
-    - Free: 1 req per 15 minutes
-    - Basic: 5 req per 15 minutes
-    - Pro: 50 req per 15 minutes
-    """
-    bookmarks_query = {
+    bookmarks_query: dict[str, str | int] = {
       "max_results": max_results,
       "tweet.fields": (
         "author_id,created_at,attachments,entities,lang,conversation_id,"
@@ -515,7 +471,7 @@ class OfficialAPI(TwitterAPI):
       path_params={"id": actor_id},
       query=bookmarks_query,
     )
-    batch = self._resolve_tweets(res.get("data", []), res.get("includes", {}))
+    batch = _official_archive(res.get("data", []), res.get("includes", {}), _observed_at())
     return TwitterAPIResult(
       next_page=res.get("meta", {}).get("next_token"),
       previous_page=res.get("meta", {}).get("previous_token"),
@@ -540,9 +496,9 @@ class TwikitAPI(TwitterAPI):
     email: str,
     username: str,
     password: str,
-    totp_secret: Opt[str] = None,
-    language: Opt[str] = None,
-    proxy: Opt[str] = None,
+    totp_secret: str | None = None,
+    language: str | None = None,
+    proxy: str | None = None,
   ):
     """
     :param language: The language code to use in API requests.
@@ -580,10 +536,6 @@ class TwikitAPI(TwitterAPI):
       cookies_file=str(self.COOKIES_FILE),
     )
 
-  @staticmethod
-  def _resolve_tweets(result: typing.Iterable[twikit.Tweet]) -> TwitterBatch:
-    return _twikit_archive(result, _observed_at())
-
   async def get_authenticated_user_id(self) -> str:
     return TwitterIdentity(id=await self._client.user_id()).id
 
@@ -596,6 +548,6 @@ class TwikitAPI(TwitterAPI):
     return TwitterAPIResult(
       next_page=res.next_cursor,
       previous_page=res.previous_cursor,
-      batch=self._resolve_tweets(res),
+      batch=_twikit_archive(res, _observed_at()),
       primary_post_ids=tuple(tweet.id for tweet in res),
     )
