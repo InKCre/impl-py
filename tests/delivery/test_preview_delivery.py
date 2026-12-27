@@ -6,6 +6,79 @@ import pytest
 from tests.delivery.command_stubs import run_script, stub
 
 
+HEAD = "a" * 40
+BASE = "b" * 40
+REPOSITORY = {"full_name": "InKCre/impl-py"}
+
+
+def _pull(scenario="current"):
+  return {
+    "state": "closed" if scenario == "closed" else "open",
+    "head": {
+      "sha": BASE if scenario == "superseded" else HEAD,
+      "repo": {"full_name": "other/repository"}
+      if scenario == "wrong-repository"
+      else REPOSITORY,
+    },
+    "base": {"ref": "other" if scenario == "wrong-base" else "main", "repo": REPOSITORY},
+    "labels": []
+    if scenario in {"no-label", "removed"}
+    else [{"name": "preview-postgrest" if scenario == "full" else "preview"}],
+  }
+
+
+def _github(tmp_path):
+  stub(
+    tmp_path / "gh",
+    r"""
+    #!/bin/sh
+    cd "$TMPDIR" || exit 1
+    case "$*" in
+      "api repos/InKCre/impl-py/pulls/123")
+        [ ! -f pull-error ] || exit 17
+        if [ -f updated-pull.json ] && { [ -f waited ] || [ -f listed ]; }; then
+          cat updated-pull.json
+        else
+          cat pull.json
+        fi ;;
+      *"/pulls/123/files?per_page=100")
+        [ ! -f files-error ] || exit 17
+        touch listed
+        cat files.json ;;
+      *"/commits/$HEAD_SHA/check-runs?per_page=100")
+        if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi
+        if [ -f waited ] && [ -f recovered.json ]; then
+          cat recovered.json
+        else
+          cat checks.json
+        fi ;;
+      *"actions/runs/42/artifacts"*) cat artifacts ;;
+      *"actions/runs/42") cat run ;;
+      *"/pulls "*) cat pulls ;;
+      *) exit 89 ;;
+    esac
+    """,
+  )
+  return {
+    "GITHUB_REPOSITORY": REPOSITORY["full_name"],
+    "GH_TOKEN": "fixture-only",
+    "GITHUB_OUTPUT": str(tmp_path / "output"),
+  }
+
+
+@pytest.fixture
+def preview_checks(tmp_path):
+  (tmp_path / "pull.json").write_text(json.dumps(_pull()))
+  stub(tmp_path / "sleep", '#!/bin/sh\necho "$1" >> "$TMPDIR/waited"\n')
+  return {
+    **_github(tmp_path),
+    "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    "PREVIEW_MODE": "core",
+    "HEAD_SHA": HEAD,
+    "PR_NUMBER": "123",
+  }
+
+
 def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_path):
   observed = {
     "status": "error",
@@ -30,7 +103,7 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
   environment = {
     "GITHUB_OUTPUT": str(output),
     "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
-    "HEAD_SHA": "a" * 40,
+    "HEAD_SHA": HEAD,
     "PR_NUMBER": "123",
     "CORE_DATABASE_PASSWORD": "secret-not-for-report",
     "POSTGREST_DATABASE_PASSWORD": "secret-not-for-report",
@@ -98,54 +171,33 @@ def test_failed_migration_keeps_observed_heads_and_reports_partial_delivery(tmp_
 def test_preview_skips_only_a_complete_stable_tests_only_diff(
   tmp_path, paths, changed_files, scenario, required
 ):
-  pull = {
-    "state": "open",
-    "head": {"sha": "a" * 40, "repo": {"full_name": "InKCre/impl-py"}},
-    "base": {
-      "sha": "b" * 40,
-      "ref": "main",
-      "repo": {"full_name": "InKCre/impl-py"},
-    },
-    "changed_files": changed_files,
-  }
-  (tmp_path / "before.json").write_text(json.dumps(pull))
+  pull = _pull()
+  pull["base"]["sha"] = BASE
+  pull["changed_files"] = changed_files
+  (tmp_path / "pull.json").write_text(json.dumps(pull))
   if scenario in ("head", "base"):
     pull[scenario]["sha"] = "c" * 40
-  (tmp_path / "after.json").write_text(json.dumps(pull))
+    (tmp_path / "updated-pull.json").write_text(json.dumps(pull))
+  if scenario == "api-failure":
+    (tmp_path / "files-error").touch()
   pages = [[{"filename": path}] for path in paths]
   if scenario == "rename-from-app":
     pages[0][0]["previous_filename"] = "app/main.py"
   (tmp_path / "files.json").write_text(json.dumps(pages))
-  stub(
-    tmp_path / "gh",
-    r"""
-    #!/bin/sh
-    cd "$GH_SCOPE_FIXTURE" || exit 1
-    case "$*" in
-      *"/files?"*) [ "$GH_SCOPE_FAILURE" = false ] || exit 17; cat files.json ;;
-      *) if [ -e called ]; then cat after.json; else touch called; cat before.json; fi ;;
-    esac
-  """,
-  )
-  output = tmp_path / "output"
   result = run_script(
     tmp_path,
     "preview_workflow.sh",
     "application-required",
     env={
-      "GH_SCOPE_FIXTURE": str(tmp_path),
-      "GH_SCOPE_FAILURE": str(scenario == "api-failure").lower(),
-      "GH_TOKEN": "fixture-only",
-      "GITHUB_REPOSITORY": "InKCre/impl-py",
-      "GITHUB_OUTPUT": str(output),
+      **_github(tmp_path),
       "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
-      "HEAD_SHA": "a" * 40,
-      "BASE_SHA": "b" * 40,
+      "HEAD_SHA": HEAD,
+      "BASE_SHA": BASE,
       "PR_NUMBER": "123",
     },
   )
   assert result.returncode == 0, result.stderr
-  assert output.read_text() == f"required={required}\n"
+  assert (tmp_path / "output").read_text() == f"required={required}\n"
 
 
 @pytest.mark.parametrize(
@@ -163,9 +215,9 @@ def test_preview_skips_only_a_complete_stable_tests_only_diff(
 def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   tmp_path, scenario, expected
 ):
-  head = "a" * 40
-  name = f"python-preview-{head}-2"
-  repository = {"full_name": "InKCre/impl-py"}
+  name = f"python-preview-{HEAD}-2"
+  pull = _pull(scenario)
+  pull["head"]["ref"] = "candidate"
   fixtures = {
     "run": {
       "name": "Preview application build",
@@ -173,31 +225,15 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
       "event": "pull_request",
       "conclusion": "success",
       "run_attempt": 2,
-      "head_sha": head,
+      "head_sha": HEAD,
       "head_branch": "candidate",
-      "repository": repository,
-      "head_repository": repository
-      if scenario != "fork"
-      else {"full_name": "fork/impl-py"},
+      "repository": REPOSITORY,
+      "head_repository": {"full_name": "fork/impl-py"}
+      if scenario == "fork"
+      else REPOSITORY,
       "pull_requests": [],
     },
-    "pulls": [
-      [
-        {
-          "number": 123,
-          "labels": []
-          if scenario == "no-label"
-          else [{"name": "preview-postgrest" if scenario == "full" else "preview"}],
-          "state": "closed" if scenario == "closed" else "open",
-          "head": {
-            "sha": "b" * 40 if scenario == "superseded" else head,
-            "ref": "candidate",
-            "repo": repository,
-          },
-          "base": {"ref": "main", "repo": repository},
-        }
-      ]
-    ],
+    "pulls": [[{"number": 123, **pull}]],
     "artifacts": {
       "artifacts": [{"name": name, "expired": False}]
       if scenario not in ("without-artifact", "closed")
@@ -206,33 +242,12 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   }
   for fixture, payload in fixtures.items():
     (tmp_path / fixture).write_text(json.dumps(payload))
-  stub(
-    tmp_path / "gh",
-    r"""
-    #!/bin/sh
-    cd "$PREVIEW_FIXTURES" || exit 1
-    case "$*" in
-      *"actions/runs/42/artifacts"*) cat artifacts ;;
-      *"actions/runs/42") cat run ;;
-      *"/pulls "*) cat pulls ;;
-      *) exit 89 ;;
-    esac
-  """,
-  )
-  output = tmp_path / "outputs"
+  output = tmp_path / "output"
   result = run_script(
     tmp_path,
     "preview_workflow.sh",
     "resolve-run",
-    env={
-      "PREVIEW_FIXTURES": str(tmp_path),
-      "GITHUB_OUTPUT": str(output),
-      "GH_TOKEN": "fixture-token",
-      "GITHUB_REPOSITORY": repository["full_name"],
-      "RUN_ID": "42",
-      "RUN_ATTEMPT": "2",
-      "PR_NUMBER": "",
-    },
+    env={**_github(tmp_path), "RUN_ID": "42", "RUN_ATTEMPT": "2", "PR_NUMBER": ""},
   )
   assert result.returncode == 0, result.stderr
   if expected is None:
@@ -242,7 +257,7 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
   expected_values = {"operation": expected, "pull_number": "123"}
   if expected == "deploy":
     expected_values.update(
-      head_sha=head,
+      head_sha=HEAD,
       artifact_name=name,
       preview_mode="full" if scenario == "full" else "core",
     )
@@ -265,42 +280,18 @@ def test_preview_resolution_follows_github_pr_state_and_exact_artifact(
 def test_recheck_skips_only_a_confirmed_obsolete_preview(
   tmp_path, scenario, exit_code, selected
 ):
-  repository = {"full_name": "InKCre/impl-py"}
-  fixture = {
-    "labels": [] if scenario == "removed" else [{"name": "preview"}],
-    "state": "closed" if scenario == "closed" else "open",
-    "head": {
-      "sha": ("b" if scenario == "superseded" else "a") * 40,
-      "repo": {"full_name": "other/repository"}
-      if scenario == "wrong-repository"
-      else repository,
-    },
-    "base": {"ref": "other" if scenario == "wrong-base" else "main", "repo": repository},
-  }
-  pull = tmp_path / "pull.json"
-  pull.write_text(json.dumps(fixture))
-  stub(
-    tmp_path / "gh",
-    r"""
-    #!/bin/sh
-    test "$1 $2" = "api repos/InKCre/impl-py/pulls/123" || exit 88
-    [ "$PREVIEW_CASE" != api-failure ] || exit 17
-    cat "$PREVIEW_PULL"
-  """,
-  )
+  (tmp_path / "pull.json").write_text(json.dumps(_pull(scenario)))
+  if scenario == "api-failure":
+    (tmp_path / "pull-error").touch()
   output = tmp_path / "output"
   outcome = run_script(
     tmp_path,
     "github_delivery.sh",
     "preview-current",
     env={
-      "PREVIEW_CASE": scenario,
+      **_github(tmp_path),
       "PREVIEW_MODE": "full" if scenario == "downgraded" else "core",
-      "PREVIEW_PULL": str(pull),
-      "GH_TOKEN": "fixture-only",
-      "GITHUB_REPOSITORY": repository["full_name"],
-      "GITHUB_OUTPUT": str(output),
-      "HEAD_SHA": "a" * 40,
+      "HEAD_SHA": HEAD,
       "PR_NUMBER": "123",
     },
   )
@@ -314,59 +305,8 @@ def test_recheck_skips_only_a_confirmed_obsolete_preview(
     assert output.read_text() == f"selected={selected}\n"
 
 
-@pytest.fixture
-def preview_checks(tmp_path):
-  repository = {"full_name": "InKCre/impl-py"}
-  head = "a" * 40
-  (tmp_path / "pull.json").write_text(
-    json.dumps(
-      {
-        "state": "open",
-        "labels": [{"name": "preview"}],
-        "base": {"ref": "main", "repo": repository},
-        "head": {"sha": head, "repo": repository},
-      }
-    )
-  )
-  stub(
-    tmp_path / "gh",
-    r"""
-    #!/bin/sh
-    cd "$PREVIEW_FIXTURES" || exit 1
-    case "$*" in
-      *"/commits/$HEAD_SHA/check-runs?per_page=100")
-        if [ -f forbidden ]; then echo 'gh: HTTP 403' >&2; exit 17; fi
-        if [ -f waited ] && [ -f recovered.json ]; then
-          cat recovered.json
-        else
-          cat checks.json
-        fi ;;
-      *"/pulls/123")
-        if [ -f waited ] && [ -f updated-pull.json ]; then
-          cat updated-pull.json
-        else
-          cat pull.json
-        fi ;;
-      *) exit 89 ;;
-    esac
-  """,
-  )
-  stub(tmp_path / "sleep", '#!/bin/sh\nprintf "%s\\n" "$1" >> "$PREVIEW_FIXTURES/waited"\n')
-  return {
-    "PREVIEW_FIXTURES": str(tmp_path),
-    "PREVIEW_MODE": "core",
-    "GH_TOKEN": "fixture-only",
-    "GITHUB_REPOSITORY": repository["full_name"],
-    "GITHUB_OUTPUT": str(tmp_path / "output"),
-    "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
-    "HEAD_SHA": head,
-    "PR_NUMBER": "123",
-  }
-
-
 def test_preview_stops_waiting_after_a_new_commit(tmp_path, preview_checks):
-  pull = json.loads((tmp_path / "pull.json").read_text())
-  pull["head"]["sha"] = "b" * 40
+  pull = _pull("superseded")
   (tmp_path / "updated-pull.json").write_text(json.dumps(pull))
   (tmp_path / "checks.json").write_text(json.dumps({"check_runs": []}))
 
@@ -492,7 +432,7 @@ def test_heroku_preview_only_contacts_requested_apps(tmp_path, mode):
     "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
     "PREVIEW_MODE": mode,
     "PR_NUMBER": "123",
-    "HEAD_SHA": "a" * 40,
+    "HEAD_SHA": HEAD,
     "HEROKU_API_KEY": "fixture",
     "JWT_SECRET": "fixture",
     "DATABASE_URL": "fixture",
