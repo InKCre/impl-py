@@ -257,39 +257,38 @@ def _content_delivery(
   value: object, read: Read
 ) -> tuple[pydantic.JsonValue, list[ContentBlock], str]:
   prefix, title = resource_info(read)
-  if isinstance(value, bytes):
-    uri = f"{prefix}/blob/root"
-    descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": len(value)}
-    if isinstance(read, BlockRead):
-      return descriptor, [], uri
-    return descriptor, [ResourceLink(name=title, uri=uri, size=len(value))], uri
-
   projected, resources = project_value(value, prefix=prefix)
+  if isinstance(value, bytes):
+    (blob,) = resources
+    links: list[ContentBlock] = (
+      [] if isinstance(read, BlockRead) else [ResourceLink(name=title, **blob)]
+    )
+    return projected, links, blob["uri"]
+
   uri = f"{prefix}/text/root"
   text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
   size = len(text.encode())
+  if size > INLINE_BUDGET:
+    reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
+    if isinstance(read, BlockRead) and read.mode == "solved" and not isinstance(value, str):
+      files: dict[int, pydantic.JsonValue] = {}
+      compact, _ = project_value(value, prefix=prefix, compact_files=files)
+      if len(json.dumps(compact, ensure_ascii=False).encode()) <= INLINE_BUDGET:
+        return compact, [], uri
+      if files:
+        reference["files"] = list(files.values())
+    projected = reference
   if isinstance(read, BlockRead):
-    if size > INLINE_BUDGET:
-      if read.mode == "solved" and not isinstance(value, str):
-        files: dict[int, pydantic.JsonValue] = {}
-        compact, _ = project_value(value, prefix=prefix, limit_text=True, files=files)
-        if len(json.dumps(compact, ensure_ascii=False).encode()) <= INLINE_BUDGET:
-          return compact, [], uri
-        if files:
-          return {"resource": uri, "size": size, "files": list(files.values())}, [], uri
-      return {"resource": uri, "size": size}, [], uri
     return projected, [], uri
 
   root: ContentBlock
-  if size <= INLINE_BUDGET:
+  if size > INLINE_BUDGET:
+    root = ResourceLink(name=title, uri=uri, size=size)
+  else:
     mime = "text/plain" if isinstance(value, str) else "application/json"
     root = EmbeddedResource(
       resource=TextResourceContents(uri=uri, text=text, mime_type=mime)
     )
-  else:
-    root = ResourceLink(name=title, uri=uri, size=size)
-    reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
-    projected = reference
   parts = [ResourceLink(name=f"{title} part", **part) for part in resources]
   return projected, [root, *parts], uri
 

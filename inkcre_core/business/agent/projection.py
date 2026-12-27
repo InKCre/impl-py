@@ -22,19 +22,22 @@ def project_json(value: object) -> JSONValue:
   return _JSON_ADAPTER.validate_python(projected)
 
 
+def projection_fields(value: object) -> dict[object, object] | None:
+  """Read the declared fields before serialization, retaining raw binary values."""
+  if isinstance(value, dict):
+    return value
+  if isinstance(value, pydantic.BaseModel):
+    return {key: getattr(value, key) for key in type(value).model_fields}
+  if dataclasses.is_dataclass(value) and not isinstance(value, type):
+    return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
+  return None
+
+
 def _contains_bytes(value: object) -> bool:
   if isinstance(value, bytes):
     return True
-  if isinstance(value, pydantic.BaseModel):
-    return any(
-      _contains_bytes(getattr(value, field)) for field in value.__class__.model_fields
-    )
-  if dataclasses.is_dataclass(value) and not isinstance(value, type):
-    return any(
-      _contains_bytes(getattr(value, field.name)) for field in dataclasses.fields(value)
-    )
-  if isinstance(value, dict):
-    return any(_contains_bytes(item) for item in value.values())
+  if (fields := projection_fields(value)) is not None:
+    return any(_contains_bytes(item) for item in fields.values())
   if isinstance(value, list | tuple | set | frozenset):
     return any(_contains_bytes(item) for item in value)
   return False

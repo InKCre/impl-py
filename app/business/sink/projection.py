@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import dataclasses
 import datetime
 import enum
 import json
@@ -9,6 +8,7 @@ import typing
 
 import pydantic
 
+from inkcre_core.business.agent.projection import projection_fields
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -112,17 +112,12 @@ async def read_content(block: BlockModel, mode: ContentMode) -> object:
 
 def select_value(value: object, path: Selector) -> object:
   for part in path:
-    match value, part:
-      case pydantic.BaseModel(), str():
-        value = getattr(value, part)
-      case _, str() if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        value = getattr(value, part)
-      case dict(), _:
-        value = value[part]
-      case list() | tuple(), int():
-        value = value[part]
-      case _:
-        raise ValueError("Content selector no longer matches the live value")
+    if isinstance(part, int) and isinstance(value, list | tuple):
+      value = value[part]
+    elif (fields := projection_fields(value)) is not None:
+      value = fields[part]
+    else:
+      raise ValueError("Content selector no longer matches the live value")
   return value
 
 
@@ -130,10 +125,9 @@ def project_value(
   value: object,
   *,
   prefix: str,
-  limit_text: bool = False,
-  files: dict[int, pydantic.JsonValue] | None = None,
+  compact_files: dict[int, pydantic.JsonValue] | None = None,
 ) -> tuple[pydantic.JsonValue, list[Resource]]:
-  """Convert one value to JSON facts and collect live Resources in traversal order."""
+  """Collect binary resources in traversal order. Compact reads also index files."""
   resources: list[Resource] = []
   text_bytes = 0
 
@@ -147,7 +141,7 @@ def project_value(
         link["mime_type"] = descriptor["mime_type"] = mime
       resources.append(link)
       return descriptor
-    if limit_text and isinstance(item, str):
+    if compact_files is not None and isinstance(item, str):
       size = len(item.encode())
       if text_bytes + size > INLINE_BUDGET:
         uri = f"{prefix}/text/{encode_selector(path)}"
@@ -161,29 +155,27 @@ def project_value(
       return item.isoformat()
     if isinstance(item, enum.Enum):
       return project(item.value, path, mime)
-    file_metadata = None
-    if isinstance(item, BlockModel) and files is not None and item.storage is not None:
-      metadata = item.file_metadata
-      file_metadata = metadata.model_dump(mode="json") if metadata else None
-      if item.id is not None:
-        preview = block_preview(item)
-        if file_metadata is not None:
-          preview["file_metadata"] = file_metadata
-        files[item.id] = preview
-    if isinstance(item, pydantic.BaseModel):
-      item = {key: getattr(item, key) for key in type(item).model_fields}
-    elif dataclasses.is_dataclass(item) and not isinstance(item, type):
-      item = {field.name: getattr(item, field.name) for field in dataclasses.fields(item)}
-    if isinstance(item, dict):
-      types = (item.get(key) for key in ("detected_media_type", "media_type", "mime_type"))
+    if (fields := projection_fields(item)) is not None:
+      types = (
+        fields.get(key) for key in ("detected_media_type", "media_type", "mime_type")
+      )
       mime = next((value for value in types if isinstance(value, str)), mime)
       result: dict[str, pydantic.JsonValue] = {}
-      for key, child in item.items():
+      for key, child in fields.items():
         if not isinstance(key, str):
           raise TypeError("Projected mappings must have string keys")
         result[key] = project(child, (*path, key), mime)
-      if file_metadata is not None:
-        result["file_metadata"] = file_metadata
+      if (
+        compact_files is not None
+        and isinstance(item, BlockModel)
+        and item.storage is not None
+      ):
+        attributes = {}
+        if (metadata := item.file_metadata) is not None:
+          attributes["file_metadata"] = metadata.model_dump(mode="json")
+          result.update(attributes)
+        if item.id is not None:
+          compact_files[item.id] = {**block_preview(item), **attributes}
       return result
     if isinstance(item, list | tuple):
       return [project(child, (*path, i), mime) for i, child in enumerate(item)]

@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 
+from mcp import MCPError
 from mcp.client import Client
 import pydantic
 import pytest
@@ -13,6 +14,7 @@ import sqlalchemy.event
 import sqlmodel
 
 from app.business.sink.mcp import MCPSink
+from app.business.sink.projection import encode_selector
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverMethodError,
@@ -66,6 +68,9 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
         def read_local(self) -> str:
           self._block.content += "!"
           return self._block.content
+
+        def read_record(self) -> BlockModel:
+          return self._block
 
         def read_broken(self) -> str:
           raise UnknownResolverMethodError("missing nested read")
@@ -290,3 +295,13 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
       assert content.contents[0].model_dump()["text"] == "Changed"
       content = await client.read_resource(first["resource"])
       assert content.contents[0].model_dump()["text"] == "Changed!"
+
+      # A live resource follows published fields, not arbitrary attributes of the result.
+      batch = await call(
+        "invoke_resolver_methods", calls=[{**read, "method": "read_record"}]
+      )
+      uri = batch["results"][0]["resource"].removesuffix("root")
+      content = await client.read_resource(uri + encode_selector(("content",)))
+      assert content.contents[0].model_dump()["text"] == "Changed"
+      with pytest.raises(MCPError):
+        await client.read_resource(uri + encode_selector(("storage_pointer",)))
