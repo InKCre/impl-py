@@ -76,16 +76,17 @@ class Node:
   def targets(self, label: str) -> list[int]:
     return [link.to_block_id for link in self.links if link.content == edge(label)]
 
+  def tagged(self, label: str) -> Iterable[tuple[str, RelationModel]]:
+    prefix = edge(label)
+    for link in self.links:
+      if link.content.startswith(prefix):
+        yield link.content.removeprefix(prefix), link
+
   def posting(self, *, dimensions: bool) -> Data:
-    prefix = edge("dimension:")
     return {
       **view(self.block),
       "account_id": self.targets("account")[0],
-      "dimensions": {
-        link.content.removeprefix(prefix): link.to_block_id
-        for link in self.links
-        if link.content.startswith(prefix)
-      }
+      "dimensions": {name: link.to_block_id for name, link in self.tagged("dimension:")}
       if dimensions
       else {},
     }

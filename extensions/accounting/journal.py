@@ -335,18 +335,14 @@ async def draft(  # noqa: PLR0913
   doc = prepare_voucher(context, body, kind, referenced - context.nodes.keys(), extra)
   if body.reference is not None:
     await require_unused_reference(graph, book, body.reference, tx)
-  bill_evidence = _possible_bill_evidence(context, body.evidence)
-  if bill_evidence:
-    from .bills import require_unclaimed
+  from .bills import EXPECTED, remember_entries, require_unclaimed
 
-    await require_unclaimed(graph, book, {tx or 0: bill_evidence}, proposing=True)
+  await require_unclaimed(graph, context, {tx or 0: body.evidence}, proposing=True)
   if tx is None:
     await write_vouchers(graph, book, [doc])
     return doc
   node = draft_node(context.nodes, book, tx)
   stored = content(node.block)
-  from .bills import EXPECTED, remember_entries
-
   if EXPECTED in stored:
     remember_entries(doc, stored[EXPECTED])
   doc["kind"] = stored["kind"]
@@ -460,15 +456,6 @@ class PostingBatch:
     )
 
 
-def _possible_bill_evidence(context: BookContext, evidence: list[int]) -> set[int]:
-  return {
-    identity
-    for identity in evidence
-    if identity not in context.nodes
-    or context.nodes[identity].block.resolver == resolver("bill_row")
-  }
-
-
 async def post_many(
   graph: Graph, book: int, ids: list[int], actor: str | None
 ) -> list[Data]:
@@ -478,11 +465,9 @@ async def post_many(
   nodes = {identity: draft_node(context.nodes, book, identity) for identity in ids}
   postings = await graph.postings(ids, nodes=nodes)
   docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
-  evidence = {doc["id"]: _possible_bill_evidence(context, doc["evidence"]) for doc in docs}
-  if any(evidence.values()):
-    from .bills import require_unclaimed
+  from .bills import require_unclaimed
 
-    await require_unclaimed(graph, book, evidence)
+  await require_unclaimed(graph, context, {doc["id"]: doc["evidence"] for doc in docs})
   batch = PostingBatch(context)
   updated = []
   for doc in docs:

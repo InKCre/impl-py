@@ -1125,6 +1125,9 @@ async def test_compact_bill_summary_and_bulk_decisions(mcp):
       },
     ],
   }
+  invalid = {**chosen, "matches": {book: empty_id}}
+  error = await mcp.query(f"accounting_bill_preview({invalid!r})", error=True)
+  assert "指定账单行不属于本账簿" in error["message"]
   page = await _review_preview(mcp, chosen)
   assert {row["status"] for row in page["rows"]} == {"ignored", "ready"}
   result = await _review_generate(mcp, chosen, page)
