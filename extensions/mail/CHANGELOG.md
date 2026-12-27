@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.1 - 2026-12-27
+
+### Fixed
+
+- 实时检索会在超时前交付已检查的邮件，后续批次超时或断线时仍可从原位置继续。登录后立即断线时，允许在原有期限内重新连接并重试一次只读查询。 (#partial-fetch)
+
+
 ## 0.9.0 - 2026-12-27
 
 ### Added
