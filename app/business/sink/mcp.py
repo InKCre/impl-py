@@ -102,6 +102,7 @@ from .projection import (
   decode_selector,
   method_read,
   project_value,
+  text_size,
   read_content,
   relation_preview,
   resource_info,
@@ -200,10 +201,9 @@ def _tool_result(
   *,
   is_error: bool = False,
 ) -> CallToolResult:
-  blocks = content or []
-  if not blocks:
-    blocks.append(TextContent(text=json.dumps(payload, ensure_ascii=False, default=str)))
-  return CallToolResult(content=blocks, structured_content=payload, is_error=is_error)
+  if not content:
+    content = [TextContent(text=json.dumps(payload, ensure_ascii=False, default=str))]
+  return CallToolResult(content=content, structured_content=payload, is_error=is_error)
 
 
 def _tool_error(code: str, message: str, *, reason: str | None = None) -> CallToolResult:
@@ -285,13 +285,13 @@ def _content_delivery(
 
   uri = f"{prefix}/text/root"
   text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
-  size = len(text.encode())
+  size = text_size(text)
   if size > INLINE_BUDGET:
     reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
     if isinstance(read, BlockRead) and read.mode == "solved" and not isinstance(value, str):
       files: dict[int, pydantic.JsonValue] = {}
       compact, _ = project_value(value, prefix=prefix, compact_files=files)
-      if len(json.dumps(compact, ensure_ascii=False).encode()) <= INLINE_BUDGET:
+      if text_size(json.dumps(compact, ensure_ascii=False)) <= INLINE_BUDGET:
         return compact, [], uri
       if files:
         reference["files"] = list(files.values())
@@ -332,16 +332,6 @@ async def _external_read(
 type _ReadResult = tuple[dict[str, object], list[ContentBlock]]
 
 
-async def _collect_reads(
-  reads: typing.Iterable[Awaitable[_ReadResult]],
-) -> CallToolResult:
-  items = await asyncio.gather(*reads)
-  return _tool_result(
-    {"results": [result for result, _ in items]},
-    [part for _, parts in items for part in parts],
-  )
-
-
 async def _query_sources(
   scopes: tuple[LexicalSourceScope, ...], query: str, limit: int
 ) -> list[dict[str, object]]:
@@ -369,7 +359,7 @@ async def _query_sources(
       arguments["cursor"] = scope.cursor
     try:
       return await ResolverManager.invoke_external_method(
-        BlockModel.model_validate(block),
+        block.copy_for_read(),
         SOURCE_SEARCH_METHOD,
         arguments,
         require_text_query=True,
@@ -395,7 +385,7 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
   cursor = result.next_cursor
   for hit in result.items:
     row = hit.model_dump(mode="json", exclude_none=True, by_alias=True)
-    remaining -= len(json.dumps(row, ensure_ascii=False).encode()) + 2
+    remaining -= text_size(json.dumps(row, ensure_ascii=False)) + 2
     if remaining < 0 and rows:
       cursor = request.window.cursor_after(len(rows))
       break
@@ -853,19 +843,15 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     ) -> CallToolResult:
       rows = await BlockService.get_many_indexed(set(blocks))
 
-      async def read(key: int) -> _ReadResult:
-        block = rows.get(key)
-        if block is None:
-          return {"block": key, **_error("not_found", "Block does not exist")}, []
+      async def read(key: int, block: BlockModel) -> dict[str, object]:
         try:
           value = await read_content(block, content)
-          projected, parts, uri = _content_delivery(value, BlockRead(key, content))
+          projected, _, uri = _content_delivery(value, BlockRead(key, content))
         except (UnknownResolverError, UnsupportedResolverCapability) as error:
-          return {"block": key, **_error("unavailable", str(error))}, []
+          return _error("unavailable", str(error))
         except Exception as error:
-          return {"block": key, **_error("failed", str(error))}, []
+          return _error("failed", str(error))
         result: dict[str, object] = {
-          "block": key,
           "resolver": block.resolver,
           "storage": block.storage,
           "content": projected,
@@ -873,9 +859,15 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         }
         if (metadata := block.file_metadata) is not None:
           result["file_metadata"] = metadata.model_dump(mode="json")
-        return result, parts
+        return result
 
-      return await _collect_reads(read(key) for key in blocks)
+      # A solved read can materialize an attachment. Read each saved row only once.
+      values = await asyncio.gather(*(read(key, block) for key, block in rows.items()))
+      by_id = dict(zip(rows, values, strict=True))
+      missing = _error("not_found", "Block does not exist")
+      return _tool_result(
+        {"results": [{"block": key, **by_id.get(key, missing)} for key in blocks]}
+      )
 
     @server.tool(
       name="expand_entities",
@@ -1063,8 +1055,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         if row is None:
           return {**ref, **_error("not_found", "Block does not exist")}, []
         try:
-          # Each call owns its Block and hydration cache, even for repeated IDs.
-          block = BlockModel.model_validate(row)
+          block = row.copy_for_read()
           method = ResolverManager.get_method_contract(block.resolver, call.method)
           if method is None:
             return {**ref, **await _external_read(block, call, len(calls))}, []
@@ -1078,7 +1069,11 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         except Exception as error:
           return {**ref, **_error("failed", str(error))}, []
 
-      return await _collect_reads(invoke(i, call) for i, call in enumerate(calls))
+      items = await asyncio.gather(*(invoke(i, call) for i, call in enumerate(calls)))
+      return _tool_result(
+        {"results": [result for result, _ in items]},
+        [part for _, parts in items for part in parts],
+      )
 
   def _register_management_tools(self, server: MCPServer) -> None:
     @server.tool(

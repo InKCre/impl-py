@@ -11,7 +11,6 @@ import pydantic
 import pytest
 import sqlalchemy
 import sqlalchemy.event
-import sqlmodel
 
 from app.business.sink.mcp import MCPSink
 from app.business.sink.projection import encode_selector
@@ -64,7 +63,13 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
       register_core_resolvers()
       StorageManager._STORAGE_CLASSES.update(storage_classes)
 
+      solves = []
+
       class LocalText(TextResolver, rso_type="test.read.v1"):
+        async def _get_solved_content(self, **options: bool) -> str:
+          solves.append(self.block_id)
+          return await super()._get_solved_content(**options)
+
         def read_local(self) -> str:
           self._block.content += "!"
           return self._block.content
@@ -130,7 +135,7 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
           ],
         )
         connection.execute(
-          sqlalchemy.insert(BlockModel),
+          sqlalchemy.insert(BlockModel).values(created_at=None, updated_at=None),
           [
             {
               "id": 1,
@@ -146,11 +151,6 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
             },
             {"id": 3, "resolver": "legacy/unloaded", "content": secret, "storage": -1},
           ],
-        )
-        connection.execute(
-          sqlalchemy.update(BlockModel)
-          .where(sqlmodel.col(BlockModel.id).in_([2, 3]))
-          .values(created_at=None, updated_at=None)
         )
 
       def forbidden(*_args, **_kwargs):
@@ -276,6 +276,7 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
       batch = await call("read_blocks", blocks=[1, -1, 3, 2**31, 1], content="solved")
       solved, absent, unloaded, overflow, repeated = batch["results"]
       assert overflow["block"] == 2**31 and overflow["error"]["code"] == "not_found"
+      assert solves == [1]
       assert solved == repeated
       assert solved == {
         "block": 1,
@@ -294,6 +295,7 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
         )
       content = await client.read_resource(solved["resource"])
       assert content.contents[0].model_dump()["text"] == "Changed"
+      assert solves == [1, 1]
       content = await client.read_resource(first["resource"])
       assert content.contents[0].model_dump()["text"] == "Changed!"
 

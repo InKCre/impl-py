@@ -50,7 +50,7 @@ class FileMetadata(pydantic.BaseModel, extra="forbid", frozen=True, strict=True)
 
 class _FileContent(pydantic.BaseModel, extra="forbid", strict=True):
   pointer: str
-  file_metadata: dict[str, typing.Any]
+  file_metadata: dict[str, object]
 
 
 class BlockMetadata(typing.NamedTuple):
@@ -106,6 +106,9 @@ class BlockForm(sqlmodel.SQLModel):
     return file.pointer if file is not None else self.content
 
 
+type _Hydration = tuple[tuple[StorageID | None, str], HydratedContent]
+
+
 class BlockModel(BlockForm, table=True):
   __tablename__ = "blocks"  # type: ignore
   __table_args__ = (
@@ -117,8 +120,7 @@ class BlockModel(BlockForm, table=True):
   created_at: datetime.datetime = fields.current_timestamp(nullable=True)
   updated_at: datetime.datetime = fields.current_timestamp(nullable=True)
 
-  _hydrated_content: HydratedContent | None = PrivateAttr(default=None)
-  _hydrated_content_source: tuple[StorageID | None, str] | None = PrivateAttr(default=None)
+  _hydrated: _Hydration | None = PrivateAttr(default=None)
 
   @classmethod
   def from_form(cls, form: BlockForm) -> typing.Self:
@@ -129,6 +131,10 @@ class BlockModel(BlockForm, table=True):
       content=form.content,
     )
 
+  def copy_for_read(self) -> "BlockModel":
+    """Preserve nullable timestamps. Each call owns its ORM state and byte cache."""
+    return BlockModel(**self.model_dump())
+
   async def get_hydrated_content(self, *, refresh: bool = False) -> HydratedContent:
     """Return inline content or bytes loaded through the configured storage.
 
@@ -136,16 +142,10 @@ class BlockModel(BlockForm, table=True):
     storage pointer fields and is replaced when ``refresh`` is requested.
     """
     source = (self.storage, self.storage_pointer)
-    private_state = self.__pydantic_private__
-    if private_state is None:
-      private_state = {}
-      object.__setattr__(self, "__pydantic_private__", private_state)
-    if (
-      not refresh
-      and private_state.get("_hydrated_content_source") == source
-      and private_state.get("_hydrated_content") is not None
-    ):
-      return typing.cast(HydratedContent, private_state["_hydrated_content"])
+    # SQLAlchemy loads rows without running the model initializer.
+    cached: _Hydration | None = (self.__pydantic_private__ or {}).get("_hydrated")
+    if not refresh and cached is not None and cached[0] == source:
+      return cached[1]
 
     if self.storage is None:
       hydrated_content: HydratedContent = self.content
@@ -161,8 +161,7 @@ class BlockModel(BlockForm, table=True):
         )
       hydrated_content = stored_content
 
-    private_state["_hydrated_content"] = hydrated_content
-    private_state["_hydrated_content_source"] = source
+    self._hydrated = source, hydrated_content
     return hydrated_content
 
   async def get_context_as_text(self) -> str | None:

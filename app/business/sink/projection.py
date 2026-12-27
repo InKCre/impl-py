@@ -123,6 +123,10 @@ def select_value(value: object, path: Selector) -> object:
   return value
 
 
+def text_size(text: str) -> int:
+  return len(text) if text.isascii() else len(text.encode())
+
+
 def project_value(
   value: object,
   *,
@@ -144,7 +148,7 @@ def project_value(
       resources.append(link)
       return descriptor
     if compact_files is not None and isinstance(item, str):
-      size = len(item.encode())
+      size = text_size(item)
       if text_bytes + size > INLINE_BUDGET:
         uri = f"{prefix}/text/{encode_selector(path)}"
         descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}

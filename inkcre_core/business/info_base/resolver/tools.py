@@ -148,8 +148,7 @@ async def _invoke(
       "available_methods": list[JSONValue](methods),
     }
   try:
-    # Repeated calls share one read, never a mutable Block or its hydration cache.
-    value = await contract.invoke(BlockModel.model_validate(block), call.arguments)
+    value = await contract.invoke(block.copy_for_read(), call.arguments)
     projected = project_json(value)
   except pydantic.ValidationError as error:
     return {
