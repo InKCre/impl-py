@@ -1,0 +1,62 @@
+import asyncio
+from uuid import uuid4
+
+import pytest
+
+from inkcre_core.business.ai.budget import AIQuotaExceeded, reserve, settle
+from inkcre_core.schemas.ai.cost import TokenTariff
+
+pytestmark = pytest.mark.database
+
+
+async def test_concurrent_reservations_and_ambiguous_charges():
+  tariff = TokenTariff(uuid4().hex, "test", 1, 10, 35, 32)
+
+  async def attempt():
+    try:
+      return await reserve(tariff, "document", 1)
+    except AIQuotaExceeded:
+      return None
+
+  results = await asyncio.gather(*(attempt() for _ in range(12)))
+  accepted = [row for row in results if row is not None]
+  assert len(accepted) == 3
+  await settle(accepted[0], 2)
+  with pytest.raises(RuntimeError):
+    await settle(accepted[0], 1)
+  # Two uncertain dispatches still count. Ten units remain in the trial.
+  final = await reserve(tariff, "query", 1)
+  assert await attempt() is None
+  with pytest.raises(RuntimeError):
+    await settle(final, 11)
+  with pytest.raises(AIQuotaExceeded):
+    await reserve(TokenTariff(tariff.account, "other", 1, 1, 500, 500), "query", 1)
+
+
+async def test_monthly_and_trial_limits_are_independent():
+  account = uuid4().hex
+  await reserve(TokenTariff(account, "one", 1, 10, 10, 30), "query", 1)
+  with pytest.raises(AIQuotaExceeded):
+    await reserve(TokenTariff(account, "two", 1, 10, 10, 30), "document", 1)
+
+
+async def test_unconfirmed_cost_survives_month_change():
+  import sqlalchemy as sa
+  from tests.database import TestSession
+
+  tariff = TokenTariff(uuid4().hex, "test", 1, 10, 10, 100)
+  pending = await reserve(tariff, "query", 1)
+  with TestSession.begin() as db:
+    db.connection().execute(
+      sa.text("""
+      UPDATE inkcre_internal.ai_cost_reservations
+      SET period = period - interval '1 month'
+      WHERE attempt = :attempt
+    """),
+      {"attempt": pending.attempt},
+    )
+  with pytest.raises(AIQuotaExceeded):
+    await reserve(tariff, "document", 1)
+  await settle(pending, 1)
+  with pytest.raises(AIQuotaExceeded):
+    await reserve(tariff, "document", 1)

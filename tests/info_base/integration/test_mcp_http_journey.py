@@ -1075,6 +1075,11 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           assert [row["entity"] for row in opened["results"]] == refs
           read = await call("read_blocks", blocks=sorted(target_ids), content="solved")
           assert {row["content"] for row in read["results"]} == set(contents)
+          explicit = await call(
+            "query", query=NEEDLE, features=["semantic"], profile=profile, limit=2
+          )
+          assert explicit["results"] and not explicit["errors"]
+          assert explicit["results"][0]["reasons"][0]["profile"] == profile
           for mode in ("lexical", "semantic"):
             unfiltered = await call("query", query=NEEDLE, features=[mode], limit=2)
             assert unfiltered["errors"] == []

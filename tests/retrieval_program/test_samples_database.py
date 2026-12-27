@@ -134,7 +134,7 @@ def models(monkeypatch, graph_fixture, embedding_profile):
       )
     )
 
-  async def embed(_cls, model, inputs, dimensions, *, records=None):
+  async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
     assert model == model_id and dimensions == 3
     return tuple((1.0, 0.0, 0.0) for _ in inputs)
 

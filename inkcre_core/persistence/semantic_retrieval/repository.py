@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 from sqlmodel import col
 
-from inkcre_core.persistence.repository import Repository
+from inkcre_core.persistence.repository import Repository, in_ids
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockModel, ResolverType
 from inkcre_core.schemas.info_base.main import Vector
@@ -192,10 +192,47 @@ class SemanticRetrievalRepository(Repository):
     )
     return _Index(RelationModel, RelationEmbeddingModel, statement, (from_block, to_block))
 
-  async def candidate_blocks(self, profile_id: int, cursor: int, page_size: int):
-    return (
-      await self._session.execute(self._blocks(profile_id).page(cursor, page_size))
-    ).all()
+  async def candidate_blocks(
+    self,
+    profile_id: int,
+    cursor: int,
+    page_size: int,
+    *,
+    selected: tuple[int, ...] | None = None,
+  ):
+    statement = self._blocks(profile_id).page(cursor, page_size)
+    if selected is not None:
+      statement = statement.where(in_ids(col(BlockModel.id), selected))
+    return (await self._session.execute(statement)).all()
+
+  async def selected_blocks(
+    self, profile: EmbeddingProfileModel, selected: tuple[int, ...]
+  ):
+    index = self._blocks(profile.id)
+    statement = (
+      index.page(0, len(selected))
+      .where(in_ids(col(BlockModel.id), selected))
+      .with_only_columns(BlockModel, index.current(profile))
+    )
+    return (await self._session.execute(statement)).all()
+
+  async def lock_selected(
+    self, profile: EmbeddingProfileModel, expected: dict[int, datetime.datetime]
+  ) -> bool:
+    # A late provider response must not make an older projection look current.
+    version = await self._session.scalar(
+      sqlalchemy.select(col(EmbeddingProfileModel.updated_at))
+      .where(col(EmbeddingProfileModel.id) == profile.id)
+      .with_for_update(read=True)
+    )
+    statement = (
+      sqlalchemy.select(col(BlockModel.id), col(BlockModel.updated_at))
+      .where(in_ids(col(BlockModel.id), expected.keys()))
+      .order_by(col(BlockModel.id))
+      .with_for_update(read=True)
+    )
+    actual = {key: value for key, value in await self._session.execute(statement)}
+    return version == profile.updated_at and actual == expected
 
   async def candidate_relations(self, profile_id: int, cursor: int, page_size: int):
     return (

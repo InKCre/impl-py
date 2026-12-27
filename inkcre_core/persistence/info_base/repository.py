@@ -14,7 +14,7 @@ from sqlalchemy.sql import Executable
 import sqlmodel
 
 from inkcre_core.database_contract import INTERNAL_SCHEMA, PROTOCOL_SCHEMA
-from inkcre_core.persistence.repository import Repository
+from inkcre_core.persistence.repository import Repository, any_id, in_ids
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base.aggregation import (
   RelationAggregate,
@@ -323,19 +323,6 @@ def _publication_member_projection(  # noqa: PLR0913
   )
 
 
-def _any_id(ids: typing.Collection[int]) -> sa.ColumnElement[bool]:
-  return sa.any_(sa.literal(list(ids), type_=ARRAY(sa.Integer())))
-
-
-def _in_ids(
-  column: sa.SQLColumnExpression[int | None], ids: typing.Collection[int]
-) -> sa.ColumnElement[bool]:
-  """Keep small IN lists visible to the planner. Bind large sets as one array."""
-  if len(ids) <= 32:
-    return column.in_(ids)
-  return column == _any_id(ids)
-
-
 def _matches_content(resolver: ResolverType, content: str) -> sa.ColumnElement[bool]:
   return (BLOCK_RESOLVER == resolver) & (sqlmodel.col(BlockModel.content) == content)
 
@@ -397,7 +384,7 @@ class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel
   async def _by_ids(self, ids: typing.Collection[int], *, lock: bool) -> tuple[Row, ...]:
     if not ids:
       return ()
-    statement = sqlmodel.select(self.model).where(_in_ids(sqlmodel.col(self.model.id), ids))
+    statement = sqlmodel.select(self.model).where(in_ids(sqlmodel.col(self.model.id), ids))
     return await self._rows(statement, lock=lock)
 
   async def _patch(
@@ -428,7 +415,7 @@ class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel
 
   async def _delete_many(self, ids: typing.Collection[int]) -> None:
     if ids:
-      match = _in_ids(sqlmodel.col(self.model.id), ids)
+      match = in_ids(sqlmodel.col(self.model.id), ids)
       await self._session.execute(sa.delete(self.model).where(match))
 
   async def _delete(self, identity: int) -> bool:
@@ -451,14 +438,14 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
   ) -> dict[BlockID, BlockMetadata]:
     if not block_ids:
       return {}
-    statement = _BLOCK_METADATA.where(_in_ids(BLOCK_ID, block_ids))
+    statement = _BLOCK_METADATA.where(in_ids(BLOCK_ID, block_ids))
     return {row.id: BlockMetadata(*row) for row in await self._session.execute(statement)}
 
   async def existing_ids(self, block_ids: typing.Collection[BlockID]) -> set[BlockID]:
     """Check membership without transferring Block contents."""
     if not block_ids:
       return set()
-    statement = sqlmodel.select(BLOCK_ID).where(_in_ids(BLOCK_ID, block_ids))
+    statement = sqlmodel.select(BLOCK_ID).where(in_ids(BLOCK_ID, block_ids))
     return {value for value in await self._session.scalars(statement) if value is not None}
 
   async def without_outgoing_ids(
@@ -466,7 +453,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
   ) -> set[BlockID]:
     """Find requested sources without the given kind of edge."""
     statement = sa.select(BLOCK_ID).where(
-      _in_ids(BLOCK_ID, block_ids), ~_has_outgoing(content)
+      in_ids(BLOCK_ID, block_ids), ~_has_outgoing(content)
     )
     return {value for value in await self._session.scalars(statement) if value is not None}
 
@@ -483,7 +470,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       .scalar_subquery()
     )
     statement = sqlmodel.select(BLOCK_ID, BLOCK_RESOLVER, BlockModel.content, links).where(
-      _in_ids(BLOCK_ID, block_ids)
+      in_ids(BLOCK_ID, block_ids)
     )
     return {
       source: (resolver, raw, tuple(targets or ()))
@@ -638,7 +625,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
   ) -> dict[BlockID, bool]:
     """Keep non-matching blocks distinguishable from missing ones."""
     statement = sa.select(BLOCK_ID, _matches_content(resolver, content)).where(
-      _in_ids(BLOCK_ID, block_ids)
+      in_ids(BLOCK_ID, block_ids)
     )
     return {
       block_id: exact
@@ -661,7 +648,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       find_by_json_field(BlockModel.content, field, value),
     )
     if block_ids is not None:
-      statement = statement.where(_in_ids(BLOCK_ID, block_ids))
+      statement = statement.where(in_ids(BLOCK_ID, block_ids))
     return await self._rows(statement)
 
   async def find_json_field_many(  # noqa: PLR0913
@@ -765,7 +752,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       sa.select(BLOCK_ID)
       .join(RelationModel, BLOCK_ID == FROM_BLOCK)
       .where(
-        _in_ids(TO_BLOCK, targets),
+        in_ids(TO_BLOCK, targets),
         RELATION_CONTENT == label,
         BLOCK_RESOLVER.in_(tuple(resolvers)),
       )
@@ -773,7 +760,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       if targets
     ]
     if block_ids:
-      selections.append(sa.select(BLOCK_ID).where(_in_ids(BLOCK_ID, block_ids)))
+      selections.append(sa.select(BLOCK_ID).where(in_ids(BLOCK_ID, block_ids)))
     if not selections:
       return ()
     selection = selections[0] if len(selections) == 1 else sa.union(*selections)
@@ -930,7 +917,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       FROM_BLOCK,
       TO_BLOCK,
       sqlmodel.col(RelationModel.updated_at),
-    ).where(_in_ids(RELATION_ID, relation_ids))
+    ).where(in_ids(RELATION_ID, relation_ids))
     return {
       row.id: RelationMetadata(*row) for row in await self._session.execute(statement)
     }
@@ -942,7 +929,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     endpoint: RelationEndpoint = "both",
   ) -> sa.Select[tuple[RelationModel]]:
     # One array is shared by both directions of an unordered scan.
-    ids = _any_id(block_ids)
+    ids = any_id(block_ids)
     outgoing = FROM_BLOCK == ids
     incoming = TO_BLOCK == ids
     if endpoint == "both":
@@ -1114,7 +1101,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       block_ids, None if content is None else (content,), endpoint="from"
     )
     if to_ids is not None:
-      statement = statement.where(_in_ids(TO_BLOCK, to_ids))
+      statement = statement.where(in_ids(TO_BLOCK, to_ids))
     if content_prefix is not None:
       statement = statement.where(
         RELATION_CONTENT.startswith(content_prefix, autoescape=True)
@@ -1178,7 +1165,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     if not ids:
       return set()
     statement = sa.select(BLOCK_ID).where(
-      _in_ids(BLOCK_ID, ids),
+      in_ids(BLOCK_ID, ids),
       _matches_content(resolver, content),
       _has_outgoing(relation, target=target),
     )
@@ -1221,7 +1208,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
       .join(RelationModel, TO_BLOCK == BLOCK_ID)
-      .where(_in_ids(FROM_BLOCK, from_ids), matches)
+      .where(in_ids(FROM_BLOCK, from_ids), matches)
     )
     if target_field is not None:
       resolvers, field, values = target_field
@@ -1244,7 +1231,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
         TO_BLOCK == BLOCK_ID,
       )
       .select_from(BlockModel)
-      .where(_in_ids(FROM_BLOCK, from_ids), RELATION_CONTENT == content)
+      .where(in_ids(FROM_BLOCK, from_ids), RELATION_CONTENT == content)
       .group_by(FROM_BLOCK)
     )
     return {
@@ -1595,8 +1582,8 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       page = page.where(RELATION_CONTENT.in_(tuple(contents)))
     if cursor is not None:
       page = page.where(RELATION_ID < cursor)
-    outgoing = page.where(_in_ids(FROM_BLOCK, block_ids))
-    incoming = page.where(_in_ids(TO_BLOCK, block_ids))
+    outgoing = page.where(in_ids(FROM_BLOCK, block_ids))
+    incoming = page.where(in_ids(TO_BLOCK, block_ids))
     if endpoint == "both":
       # Bound each index scan before merging. UNION counts a self-loop only once.
       merged = outgoing.union(incoming).order_by(RELATION_ID.desc()).limit(limit)

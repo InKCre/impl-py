@@ -4,6 +4,7 @@ import sys
 
 import pytest
 import sqlalchemy
+from sqlmodel import col
 
 from inkcre_core.business.ai import OpenAICompatibleDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -16,9 +17,13 @@ from inkcre_core.business.semantic_retrieval import (
   SEMANTIC_RETRIEVAL_CONFIG_KEY,
   SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
   EmbeddingProfileNotFoundError,
+  SemanticRetrievalError,
+  SemanticRetrievalNotConfiguredError,
   SemanticRetrievalManager,
 )
 from inkcre_core.schemas.ai import (
+  AIModelModel,
+  AIProviderModel,
   BlockEmbeddingModel,
   EmbeddingProfileModel,
   RelationEmbeddingModel,
@@ -352,3 +357,67 @@ async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch, embedding
   lexical_result = await LexicalRetrievalManager.retrieve_local(sentinel)
   assert [hit.block.id for hit in lexical_result.matches] == [private_id]
   assert all(sentinel not in text for text in batches)
+
+
+async def test_selected_batches_revalidate_before_dispatch_and_on_write(
+  monkeypatch, embedding_profile
+):
+  register_core_resolvers()
+  with TestSession.begin() as db:
+    first, second = (
+      seed_block(BlockForm(resolver="core.text.v1", content=value), db).id
+      for value in (ALPHA, BETA)
+    )
+  sent = []
+
+  async def embed(_self, _config, _model, inputs, _dimensions):
+    sent.append(inputs)
+    if inputs == (BETA,):
+      with TestSession.begin() as db:
+        db.connection().execute(
+          sqlalchemy.text("UPDATE inkcre.blocks SET content='new version' WHERE id=:id"),
+          {"id": second},
+        )
+    return tuple(_vector(value) for value in inputs)
+
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
+
+  def index(batch, allowed=True):
+    return SemanticRetrievalManager.index_selected_blocks(
+      embedding_profile.id, batch, eligible=lambda row: allowed
+    )
+
+  with pytest.raises(SemanticRetrievalError):
+    await index({first: ALPHA}, False)
+  with pytest.raises(SemanticRetrievalError):
+    await index({first: ALPHA, second: "outdated"})
+  assert not sent
+  assert await index({first: ALPHA}) == 1
+  assert await index({first: ALPHA}) == 0
+  with pytest.raises(SemanticRetrievalError, match="during embedding"):
+    await index({second: BETA})
+  assert sent == [(ALPHA,), (BETA,)]
+  with TestSession() as db:
+    assert db.scalars(
+      sqlalchemy.select(col(BlockEmbeddingModel.block)).where(
+        col(BlockEmbeddingModel.profile) == embedding_profile.id
+      )
+    ).all() == [first]
+
+
+async def test_manual_trial_never_schedules_an_unscoped_projection(embedding_profile):
+  with TestSession.begin() as db:
+    model = db.get(AIModelModel, embedding_profile.ai_model)
+    assert model is not None
+    provider = db.get(AIProviderModel, model.provider)
+    assert provider is not None
+    provider.dialect = "core.heroku-inference.v1"
+    provider.config = {}
+  for selection in (None, embedding_profile.id):
+    assert not await SemanticRetrievalManager.can_maintain(selection)
+    with pytest.raises(SemanticRetrievalNotConfiguredError):
+      await SemanticRetrievalManager.maintain(selection)
+    with pytest.raises(SemanticRetrievalNotConfiguredError):
+      await SemanticRetrievalManager.rebuild(selection)
+  with pytest.raises(SemanticRetrievalNotConfiguredError):
+    await SemanticRetrievalManager.prepare_query("private", None)

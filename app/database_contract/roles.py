@@ -131,6 +131,11 @@ def _reconcile_roles(cursor: Cursor, secrets: RoleSecrets) -> None:
       )
 
 
+# TRUNCATE blocks CASCADE checks the privilege on every dependent table.
+CORE_TABLE_PRIVILEGES: dict[str, tuple[LiteralString, ...]] = {
+  "publication_snapshots": ("SELECT", "INSERT", "DELETE", "TRUNCATE"),
+  "ai_cost_reservations": ("SELECT", "INSERT", "UPDATE"),
+}
 INTERNAL_FUNCTIONS = ("check_jwt()", "update_updated_at_column()", "memo_v1_key(text)")
 
 
@@ -176,12 +181,12 @@ def _reconcile_object_privileges(cursor: Cursor) -> None:
     "ON TABLE {internal}.retrieval_program_sessions TO {core}"
   )
   apply("GRANT SELECT ON TABLE {internal}.contract_state TO {authenticated}")
-  apply("REVOKE ALL ON TABLE {internal}.publication_snapshots FROM {core}")
-  # TRUNCATE blocks CASCADE checks the privilege on every dependent table.
-  apply(
-    "GRANT SELECT, INSERT, DELETE, TRUNCATE "
-    "ON TABLE {internal}.publication_snapshots TO {core}"
-  )
+  for table, privileges in CORE_TABLE_PRIVILEGES.items():
+    target = sql.Identifier(INTERNAL_SCHEMA, table)
+    core = sql.Identifier(CORE_RUNTIME_ROLE)
+    cursor.execute(sql.SQL("REVOKE ALL ON TABLE {} FROM {}").format(target, core))
+    rights = sql.SQL(", ").join(map(sql.SQL, privileges))
+    cursor.execute(sql.SQL("GRANT {} ON TABLE {} TO {}").format(rights, target, core))
   apply("GRANT SELECT ON TABLE public.alembic_version TO {authenticated}")
   apply("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA {internal} FROM {denied}")
   for function in INTERNAL_FUNCTIONS:

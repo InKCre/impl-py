@@ -26,6 +26,11 @@ class Settings(BaseSettings):
   host: str = Field(default="0.0.0.0", description="Server host address")
   port: int = Field(default=8000, description="Server port")
 
+  local_e5_query_directory: str | None = Field(
+    default=None,
+    min_length=1,
+    description="Trusted query-only E5 runtime directory on this Peer",
+  )
   database_url: str = Field(
     ...,
     description="PostgreSQL database connection URL",

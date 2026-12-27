@@ -15,7 +15,7 @@ from psycopg.pq import TransactionStatus
 from inkcre_core.libs.obsrv.database_traffic import observe_direct_connection
 
 from .catalog import BUILTIN_CATALOGS, DEVELOPMENT_PEER_CREATED, DEVELOPMENT_PEER_LABELS
-from .roles import INTERNAL_FUNCTIONS, ROLES, query_roles, read_roles
+from .roles import CORE_TABLE_PRIVILEGES, INTERNAL_FUNCTIONS, ROLES, query_roles, read_roles
 from .connection import database_connection, psycopg_database_url
 from .constants import (
   ANONYMOUS_ROLE,
@@ -255,17 +255,12 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
     for signature in INTERNAL_FUNCTIONS:
       check("internal_function", signature.partition("(")[0], {"EXECUTE"})
 
-    history = "publication_snapshots"
-    if grants.get(("internal_table", history, CORE_RUNTIME_ROLE)) != {
-      "SELECT",
-      "INSERT",
-      "DELETE",
-      "TRUNCATE",
-    }:
-      problems.append(f"internal_table_acl:{history}:{CORE_RUNTIME_ROLE}")
-    for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-      if grants.get(("internal_table", history, denied)):
-        problems.append(f"internal_table_acl:{history}:{denied}")
+    for table, privileges in CORE_TABLE_PRIVILEGES.items():
+      if grants.get(("internal_table", table, CORE_RUNTIME_ROLE)) != set(privileges):
+        problems.append(f"internal_table_acl:{table}:{CORE_RUNTIME_ROLE}")
+      for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
+        if grants.get(("internal_table", table, denied)):
+          problems.append(f"internal_table_acl:{table}:{denied}")
 
     if schema_privileges.fetchone() != (True,):
       problems.append("schema_acl")

@@ -148,6 +148,10 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   await observe_safely(initialize_telemetry)
 
   with bootstrap_step("core_registration"):
+    if settings.local_e5_query_directory:
+      from inkcre_core.business.ai.dialects.multilingual_e5 import register_multilingual_e5
+
+      register_multilingual_e5(Path(settings.local_e5_query_directory), query_only=True)
     register_core_resolvers()
     register_core_organization_behaviors()
     register_core_agent_tools()

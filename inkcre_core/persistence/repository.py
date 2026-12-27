@@ -1,12 +1,26 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import datetime
 
+import sqlalchemy as sa
 from sqlalchemy import Select, or_
-from sqlalchemy.dialects.postgresql import Insert, insert
+from sqlalchemy.dialects.postgresql import ARRAY, Insert, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 import sqlmodel
 
 from inkcre_core.utils.pagination import keyset_page
+
+
+def any_id(ids: Collection[int]) -> sa.ColumnElement[bool]:
+  return sa.any_(sa.literal(list(ids), type_=ARRAY(sa.Integer())))
+
+
+def in_ids(
+  column: sa.SQLColumnExpression[int | None], ids: Collection[int]
+) -> sa.ColumnElement[bool]:
+  """Keep small IN lists visible to the planner. Bind large sets as one array."""
+  if len(ids) <= 32:
+    return column.in_(ids)
+  return column == any_id(ids)
 
 
 def publish_by_id(statement: Insert, *columns: str) -> Insert:
