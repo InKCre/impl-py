@@ -72,6 +72,8 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 这项验收单独运行。它从 [GnuCash 仓库](https://github.com/Gnucash/gnucash)下载三份固定版本的公开样本，先核对文件摘要，再检查 300 组余额和[全年账例](../../scripts/accounting/annual-example.md)。离线时，设置 `INKCRE_TEST_GNUCASH_DIR` 指向含[这三份原文件](../../tests/extensions/accounting/annual.py)的目录。脚本只读取指定文件，校验失败会在上传前停止。
 
+余额不符时，按断言中的样本名、截止日和科目 GUID 查原账。报表断言会标出报表名和期间，溯源金额不符时还会给出行号或行键。加 `-vv` 可以展开完整差异。
+
 ## 隔离性能基准
 
 在 Python 工作树根目录运行，使用与[数据库回归](#独占-postgresql-回归)相同的 Docker 配置。每次创建独占库，结束后回收。启动和迁移日志写入标准错误，标准输出只有一份 JSON。加 `--help` 查看参数，不启动容器。

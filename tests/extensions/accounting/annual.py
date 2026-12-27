@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from scripts.accounting.verify_http import verify
+pytest.register_assert_rewrite("scripts.accounting.verify_http")
 
 
 REVISION = "14043b80008a61e11ab630cadcbba28b157776b9"
@@ -31,6 +31,8 @@ SAMPLES = (
 
 @pytest.mark.database
 async def test_public_books_and_annual_ledger(job_execution, accounting, tmp_path):
+  from scripts.accounting.verify_http import verify
+
   local = os.getenv("INKCRE_TEST_GNUCASH_DIR")
   async with httpx.AsyncClient(base_url=SOURCE, timeout=30, trust_env=False) as client:
     for path, digest in SAMPLES:

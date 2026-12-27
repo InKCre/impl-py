@@ -60,6 +60,12 @@ class Peer:
     rows = self.get(base + "/accounts", params={"tree": False})
     return {row[key]: row["id"] for row in rows}
 
+  def definitions(self, base):
+    rows = self.get(base + "/report-definitions")
+    ids = {row["key"]: row["id"] for row in rows}
+    assert len(ids) == len(rows), base
+    return ids
+
   def submit(self, path, **kwargs):
     started = monotonic()
     response = self.call("POST", path, status=202, **kwargs)
@@ -96,8 +102,23 @@ def at(month, day):
   return f"2026-{month:02d}-{day:02d}"
 
 
-def report_rows(report, column="value"):
-  return {row["key"]: Fraction(row[column]) for row in report["rows"]}
+def report_rows(report, column="value", *, trace=False):
+  rows = report["rows"]
+  label = report["definition"]["key"], report["period"], column
+  values = {row["key"]: Fraction(row[column]) for row in rows}
+  assert values and len(values) == len(rows), label
+  if trace:
+    entries = report["trace" if column == "value" else "comparison_trace"]
+    for key, value in values.items():
+      assert sum(Fraction(item["amount"]) for item in entries[key]) == value, (*label, key)
+  return values
+
+
+def check_report(report, expected, *, trace=False):
+  key = report["definition"]["key"], report["period"]
+  values = report_rows(report, trace=trace)
+  assert {k: values.get(k) for k in expected} == expected, key
+  assert report["can_issue"], (*key, report["checks"])
 
 
 def sample_checks(peer, folder):
@@ -130,14 +151,15 @@ def sample_checks(peer, folder):
         f"/books/{book}/ledgers/trial-balance", params={"end": cutoff, "quantity": True}
       )["rows"]
       got = {item["external_guid"]: Fraction(item["quantity"]["closing"]) for item in rows}
+      assert len(got) == len(rows), (path.name, cutoff)
       assert got == {
-        key: Fraction(str(value)) for key, value in expected["quantity_by_account"].items()
-      }
+        key: Fraction(value) for key, value in expected["quantity_by_account"].items()
+      }, (path.name, cutoff, "quantity")
       totals = {item["external_guid"]: Fraction(item["closing"]) for item in rows}
       expected_values = dict.fromkeys(got, Fraction())
       for account, _space, _code, value in expected["value_by_account_and_currency"]:
-        expected_values[account] += Fraction(str(value))
-      assert totals == expected_values
+        expected_values[account] += Fraction(value)
+      assert totals == expected_values, (path.name, cutoff, "value")
       checks += len(got)
     if path.name == "xml-datafile.gnucash":
       assert sum(tx["kind"] == "profit_transfer" for tx in docs) == 1
@@ -180,11 +202,8 @@ def imported_checks(peer, book, evidence):
   accounts = peer.accounts(base, "name")
   income, bank, receivable = (accounts[name] for name in ("Income", "Bank", "AReceivable"))
   for identity in (income, receivable):
-    peer.call(
-      "PATCH",
-      f"{base}/accounts/{identity}",
-      json={"cash_flow": "operating-receipts"},
-    )
+    url = f"{base}/accounts/{identity}"
+    peer.call("PATCH", url, json={"cash_flow": "operating-receipts"})
   before = peer.get(base + "/ledgers/open-items")["rows"]
   assert any(
     row["party_id"] and Fraction(row["balance"]) == Fraction(97, 50) for row in before
@@ -204,21 +223,19 @@ def imported_checks(peer, book, evidence):
     f"{base}/transactions/{doc['id']}/reverse",
     {"date": "2025-05-02", "reason": "复核冲销"},
   )
-  definitions = peer.get(base + "/report-definitions")
+  definitions = peer.definitions(base)
   expected = {
     "balance-sheet": ("assets", Fraction("201.94")),
     "income-statement": ("profit", Fraction("201.94")),
     "cash-flow": ("closing", Fraction(200)),
   }
   params = {"period": "2025", "trace": True}
-  for definition in definitions:
-    if definition["key"] not in expected:
-      continue
-    key, value = expected[definition["key"]]
-    path = f"{base}/reports/{definition['id']}"
+  missing = expected.keys() - definitions.keys()
+  assert not missing, f"{base} 2025 缺少报表 {sorted(missing)}"
+  for kind, (key, value) in expected.items():
+    path = f"{base}/reports/{definitions[kind]}"
     report = peer.get(path, params=params)
-    assert report_rows(report)[key] == value and report["can_issue"]
-    assert sum(Fraction(item["amount"]) for item in report["trace"][key]) == value
+    check_report(report, {key: value}, trace=True)
     assert any(evidence in item["evidence"] for item in report["trace"][key])
     issued = peer.post(path + "/issue", params={"period": "2025"})
     downloaded = peer.call(
@@ -244,19 +261,20 @@ def annual_checks(peer, evidence):
   book = add_book(peer, "华星商贸", "small-enterprise-cn")
   general = add_book(peer, "通用账簿", "general")
   empty = add_book(peer, "无模板账簿")
-  documents = {
-    k: peer.get(f"/books/{k}/report-definitions") for k in (book, general, empty)
-  }
   base = f"/books/{book}"
+  ids = peer.definitions(base)
+  other = peer.definitions(f"/books/{general}")
   accounts = peer.accounts(base)
   assert len(accounts) == 66
   assert len(peer.get(f"/books/{general}/accounts")) == 7
-  assert not documents[empty] and not peer.get(f"/books/{empty}/accounts")
-  assert len({item["id"] for item in documents[general] + documents[book]}) == 8
-  peer.post(f"/books/{empty}/templates/general")
-  assert len(peer.get(f"/books/{empty}/report-definitions")) == 4
-  assert not peer.get(f"/books/{empty}/accounts")
-  ids = {item["key"]: item["id"] for item in documents[book]}
+  reports = {"balance-sheet", "income-statement", "cash-flow", "trial-balance"}
+  assert ids.keys() == other.keys() == reports
+  assert len(set(ids.values()) | set(other.values())) == 8
+  blank = f"/books/{empty}"
+  assert not peer.definitions(blank) and not peer.get(blank + "/accounts")
+  peer.post(blank + "/templates/general")
+  assert peer.definitions(blank).keys() == other.keys()
+  assert not peer.get(blank + "/accounts")
   usd = peer.post(f"{base}/commodities", {"code": "USD"})["id"]
   bank = accounts["1002"]
   usd_account = peer.post(
@@ -292,9 +310,7 @@ def annual_checks(peer, evidence):
     report = peer.get(
       f"{base}/reports/{ids[kind]}", params={"period": "2026", "trace": trace}
     )
-    got = report_rows(report)
-    assert expected.items() <= got.items(), (expected, got)
-    assert report["can_issue"], report["checks"]
+    check_report(report, expected, trace=trace)
     return report
 
   initial = voucher(
@@ -373,15 +389,10 @@ def annual_checks(peer, evidence):
   balance = financial(
     "balance-sheet", {"30": 11900, "34": 300, "52": 11600, "53": 11900}, trace=True
   )
-  profit = financial("income-statement", {"1": 1920, "14": 320, "32": 1600}, trace=True)
-  cash = financial(
+  financial("income-statement", {"1": 1920, "14": 320, "32": 1600}, trace=True)
+  financial(
     "cash-flow", {"7": 1400, "13": 0, "19": 10000, "20": 11400, "22": 11400}, trace=True
   )
-  for report in (balance, profit, cash):
-    for row in report["rows"]:
-      assert sum(Fraction(it["amount"]) for it in report["trace"][row["key"]]) == Fraction(
-        row["value"]
-      ), row
   evidence_trace = balance["trace"]["1"]
   assert any(
     item["transaction_id"] == initial["id"] and evidence in item["evidence"]
@@ -413,44 +424,31 @@ def annual_checks(peer, evidence):
     preview = peer.get(path, params={"period": "2026"})
     issued = peer.post(path + "/issue", params={"period": "2026"})
     issued_path = f"{base}/issued-reports/{issued['id']}"
-    assert peer.get(issued_path)["rows"] == preview["rows"]
+    assert peer.get(issued_path)["rows"] == issued["rows"] == preview["rows"]
     csv = peer.call("GET", issued_path, params={"format": "csv"})
     assert csv.content.startswith(b"\xef\xbb\xbfbook,period,definition,version")
     xlsx = peer.call("GET", issued_path, params={"format": "xlsx"})
     with closing(load_workbook(BytesIO(xlsx.content), read_only=True)) as workbook:
       rows = list(workbook["报表"].values)[1:]
-      assert all(isinstance(r[6], (int, float)) for r in rows)
-      assert {r[4]: Fraction(str(r[6])) for r in rows} == report_rows(preview)
-      if preview.get("comparison"):
-        assert {r[4]: Fraction(str(r[7])) for r in rows} == report_rows(
-          preview, "comparison"
-        )
-        for row in preview["rows"]:
-          assert sum(
-            Fraction(item["amount"]) for item in issued["comparison_trace"][row["key"]]
-          ) == Fraction(row["comparison"])
-  print("全年手算账例 14 步、四张表三种格式、逐行溯源和定稿核对通过")
+      columns = ("value", "comparison") if preview.get("comparison") else ("value",)
+      assert len(rows) == len(issued["rows"])
+      for index, column in enumerate(columns, start=6):
+        assert all(isinstance(r[index], (int, float)) for r in rows)
+        amounts = {r[4]: Fraction(str(r[index])) for r in rows}
+        assert amounts == report_rows(issued, column, trace=True)
+  print("全年手算账例、四张表三种格式、逐行溯源和定稿核对通过")
   return general
 
 
 def properties(peer, book):
   path = f"/books/{book}"
-  accounts = {row["code"]: row["id"] for row in peer.get(path + "/accounts")}
+  accounts = peer.accounts(path)
   randomizer = random.Random(20261223)
   sample = (randomizer.randrange(1, 10000) for _ in range(12))
   amounts = [f"{cents // 100}.{cents % 100:02}" for cents in sample]
   amount = sum(map(Fraction, amounts), Fraction())
-  drafts = [
-    write_voucher(
-      peer,
-      book,
-      at(2, 1),
-      debit(accounts["100"], value),
-      credit(accounts["400"], value),
-      auto=False,
-    )
-    for value in amounts
-  ]
+  draft = partial(write_voucher, peer, book, at(2, 1), auto=False)
+  drafts = [draft(debit(accounts["100"], v), credit(accounts["400"], v)) for v in amounts]
 
   def post(draft):
     return peer.post(f"{path}/transactions/{draft['id']}/post")
@@ -592,14 +590,11 @@ def cash_classification(peer):
   )
   voucher(at(1, 4), debit(tax, 10), credit(bank, 10, cash_flow="tax"))
   peer.call("PATCH", f"{base}/accounts/{bank}", json={"cash": False}, status=409)
-  definition = next(
-    d for d in peer.get(base + "/report-definitions") if d["kind"] == "cash-flow"
-  )
-  path = f"{base}/reports/{definition['id']}"
+  path = f"{base}/reports/{peer.definitions(base)['cash-flow']}"
   params = {"period": "2026-01"}
   before = peer.get(path, params=params)
   expected = {"1": 100, "2": 0, "4": 90, "5": 10, "6": 1, "20": -1, "22": -1}
-  assert expected.items() <= report_rows(before).items()
+  check_report(before, expected)
   transfer = peer.post(
     f"{base}/periods/2026-01/profit-transfer", {"account_id": accounts["3104"]}
   )
@@ -608,14 +603,11 @@ def cash_classification(peer):
   issued = peer.post(path + "/issue", params=params)
   frozen_path = f"{base}/issued-reports/{issued['id']}"
   frozen = peer.get(frozen_path)
+  postings = f"{base}/transactions/{receipt['id']}/postings"
+  wrong = f"{postings}/{wages['lines'][0]['id']}/cash-flow"
+  peer.post(wrong, {"cash_flow": "other-operating-in", "reason": "错误凭证"}, status=404)
   posting = receipt["lines"][0]["id"]
-  classify = f"{base}/transactions/{receipt['id']}/postings/{posting}/cash-flow"
-  peer.call(
-    "POST",
-    classify.replace(f"postings/{posting}", f"postings/{wages['lines'][0]['id']}"),
-    json={"cash_flow": "other-operating-in", "reason": "错误凭证"},
-    status=404,
-  )
+  classify = f"{postings}/{posting}/cash-flow"
   body = {"cash_flow": "other-operating-in", "reason": "补正历史分类", "actor": "会计"}
   changed = peer.post(classify, body)
   assert (
@@ -625,7 +617,7 @@ def cash_classification(peer):
   assert peer.post(classify, body) == changed
   updated = peer.get(path, params=params)
   expected.update({"1": 0, "2": 100})
-  assert expected.items() <= report_rows(updated).items()
+  check_report(updated, expected)
   trace = peer.get(path, params={**params, "trace": True})
   assert updated["rows"] == trace["rows"]
   assert trace["trace"]["2"][0]["posting_id"] == posting
