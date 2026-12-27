@@ -79,19 +79,45 @@ async def test_fetch_reference_validates_url_before_loading_config(monkeypatch):
     await stars.Source.find_reference(url)
 
 
-async def test_fetch_repository_preserves_other_graphql_errors():
-
-  transport = httpx.MockTransport(
-    lambda request: httpx.Response(
-      200,
-      json={
-        "data": {"repository": None},
-        "errors": [{"type": "FORBIDDEN", "path": ["repository"], "message": "Forbidden"}],
-      },
-    )
-  )
+@pytest.fixture
+async def github():
+  payload = {}
+  transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
   async with httpx.AsyncClient(
     base_url="https://api.github.com", transport=transport
   ) as client:
-    with pytest.raises(GitHubGraphQLError, match="Forbidden"):
-      await GitHubGraphQLAdapter("fixture", client=client).fetch_repository("Owner", "Repo")
+    yield GitHubGraphQLAdapter("fixture", client=client), payload
+
+
+async def test_fetch_repository_preserves_other_graphql_errors(github):
+  adapter, payload = github
+  payload.update(
+    data={"repository": None},
+    errors=[{"type": "FORBIDDEN", "path": ["repository"], "message": "Forbidden"}],
+  )
+  with pytest.raises(GitHubGraphQLError, match="Forbidden"):
+    await adapter.fetch_repository("Owner", "Repo")
+
+
+async def test_empty_stars_are_authoritative_only_after_complete_pagination(github):
+  adapter, payload = github
+  page = {
+    "nodes": [],
+    "pageInfo": {"hasNextPage": False, "endCursor": None},
+    "isOverLimit": False,
+    "totalCount": 0,
+  }
+  viewer = {
+    "node_id": "viewer",
+    "login": "me",
+    "url": "https://github.com/me",
+    "page": page,
+  }
+  payload["data"] = {"parent": viewer}
+  assert not (await adapter.fetch_snapshot()).starred_repository_node_ids
+  page["isOverLimit"] = True
+  with pytest.raises(GitHubGraphQLError):
+    await adapter.fetch_snapshot()
+  page.update(isOverLimit=False, totalCount=1)
+  with pytest.raises(GitHubGraphQLError):
+    await adapter.fetch_snapshot()

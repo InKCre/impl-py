@@ -30,15 +30,15 @@ def github_requests(monkeypatch):
     requests.append(payload["variables"])
     name = payload["variables"]["name"]
     project = {
-      "id": "repository-node",
-      "nameWithOwner": f"Team/{name}",
+      "node_id": "repository-node",
+      "name_with_owner": f"Team/{name}",
       "url": f"https://github.com/Team/{name}",
-      "isPrivate": False,
-      "isArchived": False,
+      "is_private": False,
+      "is_archived": False,
       "repositoryTopics": {"nodes": []},
       "owner": {
         "__typename": "Organization",
-        "id": "Team",
+        "node_id": "Team",
         "login": "Team",
         "url": "https://github.com/Team",
       },
