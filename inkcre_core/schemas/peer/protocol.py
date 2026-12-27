@@ -5,6 +5,12 @@ from urllib.parse import urlsplit
 import pydantic
 
 from inkcre_core.schemas.ai import JSONValue
+from .main import (
+  CapabilityID,
+  PeerCapabilityAdvertisement,
+  PeerInboundInterface,
+  is_peer_http_url,
+)
 
 
 PEER_HTTP_PROTOCOL = "core.peer.protocol.http.v1"
@@ -72,15 +78,16 @@ class PeerHTTPInboundParameters(pydantic.BaseModel, extra="forbid", frozen=True)
   @pydantic.field_validator("url")
   @classmethod
   def valid_absolute_url(cls, value: str) -> str:
-    parts = urlsplit(value)
-    if (
-      parts.scheme not in {"http", "https"}
-      or not parts.netloc
-      or parts.username is not None
-      or parts.password is not None
-      or parts.fragment
-    ):
+    if not is_peer_http_url(urlsplit(value)):
       raise ValueError(
         "Peer HTTP inbound URL must be absolute HTTP(S) without credentials or fragment"
       )
     return value
+
+  def advertise(self, capability: CapabilityID) -> PeerCapabilityAdvertisement:
+    return PeerCapabilityAdvertisement(
+      id=capability,
+      inbound=PeerInboundInterface(
+        protocol=PEER_HTTP_PROTOCOL, parameters=self.model_dump(mode="json")
+      ),
+    )

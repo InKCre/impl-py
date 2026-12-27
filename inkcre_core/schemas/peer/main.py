@@ -1,6 +1,6 @@
 import datetime
 import typing
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, urlsplit
 import uuid
 
 import pydantic
@@ -45,6 +45,24 @@ def normalize_capability_snapshot(
   return tuple(sorted(capabilities, key=lambda capability: capability.id))
 
 
+def is_peer_http_url(parts: SplitResult) -> bool:
+  """Peer URLs admit neither user info nor fragments. Inbound routes may use a query."""
+  return (
+    parts.scheme in {"http", "https"}
+    and bool(parts.netloc)
+    and parts.username is None
+    and parts.password is None
+    and not parts.fragment
+  )
+
+
+def normalize_registry_origin(value: str, *, label: str = "Extension Registry URL") -> str:
+  parts = urlsplit(value.strip())
+  if not is_peer_http_url(parts) or parts.path not in {"", "/"} or parts.query:
+    raise ValueError(f"{label} must be one HTTP(S) origin")
+  return parts.geturl().removesuffix("/")
+
+
 class CorePeerConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """impl-py-owned values stored in this Peer row's config object."""
 
@@ -59,38 +77,19 @@ class CorePeerConfig(pydantic.BaseModel, extra="forbid", frozen=True):
     if value is None:
       return None
     parts = urlsplit(value)
-    if (
-      parts.scheme not in {"http", "https"}
-      or not parts.netloc
-      or parts.username is not None
-      or parts.password is not None
-      or parts.query
-      or parts.fragment
-    ):
+    if not is_peer_http_url(parts) or parts.query:
       raise ValueError(
         "http_public_base_url must be an absolute HTTP(S) URL without "
         "credentials, query, or fragment"
       )
-    path = parts.path.rstrip("/")
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return parts.geturl().rstrip("/")
 
   @pydantic.field_validator("extension_registry_url")
   @classmethod
   def valid_extension_registry_origin(cls, value: str | None) -> str | None:
     if value is None or not value.strip():
       return None
-    parts = urlsplit(value.strip())
-    if (
-      parts.scheme not in {"http", "https"}
-      or not parts.netloc
-      or parts.username is not None
-      or parts.password is not None
-      or parts.path not in {"", "/"}
-      or parts.query
-      or parts.fragment
-    ):
-      raise ValueError("extension_registry_url must be one HTTP(S) origin")
-    return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+    return normalize_registry_origin(value, label="extension_registry_url")
 
 
 class PeerModel(sqlmodel.SQLModel, table=True):

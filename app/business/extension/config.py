@@ -1,29 +1,13 @@
-from urllib.parse import urlsplit, urlunsplit
-
 import pydantic
 
 from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.peer import PeerManager
+from inkcre_core.schemas.peer.main import normalize_registry_origin
 from app.settings import settings
 
 
 EXTENSION_REGISTRY_CONFIG_KEY = "extension.registry"
 EXTENSION_REGISTRY_CONFIG_SCHEMA = "extension.registry.config.v1"
-
-
-def normalize_registry_origin(value: str) -> str:
-  parts = urlsplit(value.strip())
-  if (
-    parts.scheme not in {"http", "https"}
-    or not parts.netloc
-    or parts.username is not None
-    or parts.password is not None
-    or parts.path not in {"", "/"}
-    or parts.query
-    or parts.fragment
-  ):
-    raise ValueError("Extension Registry URL must be one HTTP(S) origin")
-  return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
 class ExtensionRegistryDeploymentConfig(pydantic.BaseModel, extra="forbid", frozen=True):

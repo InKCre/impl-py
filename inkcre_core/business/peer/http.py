@@ -12,13 +12,13 @@ from inkcre_core.auth import create_peer_jwt
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import (
   PEER_EXECUTION_HEADER,
-  PEER_HTTP_PROTOCOL,
+  PEER_HTTP_PROTOCOL as PEER_HTTP_PROTOCOL,
+  PeerInboundInterface as PeerInboundInterface,
   PEER_NOT_EXECUTED,
   CapabilityID,
   CorePeerConfig,
   PeerCapabilityAdvertisement,
   PeerHTTPInboundParameters,
-  PeerInboundInterface,
   PeerModel,
   PeerProtocolRequest,
   PeerProtocolResponse,
@@ -71,20 +71,9 @@ class PeerHTTPInbound:
   ) -> PeerCapabilityAdvertisement | None:
     if config.http_public_base_url is None:
       return None
-    parameters = PeerHTTPInboundParameters(
-      method=self.method,
-      url=f"{config.http_public_base_url}{self.path}",
-    )
-    return PeerCapabilityAdvertisement(
-      id=self.capability,
-      inbound=PeerInboundInterface(
-        protocol=PEER_HTTP_PROTOCOL,
-        parameters=typing.cast(
-          dict[str, JSONValue],
-          parameters.model_dump(mode="json"),
-        ),
-      ),
-    )
+    return PeerHTTPInboundParameters(
+      method=self.method, url=f"{config.http_public_base_url}{self.path}"
+    ).advertise(self.capability)
 
 
 class PeerHTTPOutbound:
