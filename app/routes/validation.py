@@ -1,10 +1,62 @@
+from collections.abc import Sequence
+from typing import Annotated
+from uuid import UUID
 import contextlib
 
+import fastapi
 import fastapi.exceptions
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 import psycopg.errors
 from sqlalchemy.exc import IntegrityError
+
+
+PageLimit = Annotated[int | None, fastapi.Query(gt=0)]
+
+
+def page(
+  key: str, result: tuple[Sequence[object], int | str | UUID | None]
+) -> dict[str, object]:
+  rows, cursor = result
+  return {key: rows, "next_cursor": cursor}
+
+
+def deleted(removed: bool, detail: str) -> None:
+  if not removed:
+    raise fastapi.HTTPException(404, detail)
+
+
+def found[T](value: T | None, detail: str) -> T:
+  if value is None:
+    raise fastapi.HTTPException(404, detail)
+  return value
+
+
+@contextlib.contextmanager
+def http_error(status: int, *expected: type[Exception], detail: str | None = None):
+  """Translate only the named failures of the enclosed operation."""
+  try:
+    yield
+  except expected as error:
+    raise fastapi.HTTPException(status, str(error) if detail is None else detail) from error
+
+
+async def bounded_body(
+  request: fastapi.Request,
+  limit: int,
+  detail: str,
+  *,
+  content_length: int | None = None,
+) -> bytes:
+  """Do not buffer a chunk that would exceed the route's limit."""
+  if content_length is not None and content_length > limit:
+    raise fastapi.HTTPException(413, detail)
+  body = bytearray()
+  async for chunk in request.stream():
+    if len(body) + len(chunk) > limit:
+      raise fastapi.HTTPException(413, detail)
+    body.extend(chunk)
+  return bytes(body)
 
 
 @contextlib.contextmanager

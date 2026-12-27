@@ -12,6 +12,8 @@ from inkcre_core.schemas.graph_navigation_retrieval import (
 )
 from inkcre_core.schemas.info_base.rest import GraphPathForm, GraphComponentsForm
 
+from .validation import found
+
 
 ROUTER = fastapi.APIRouter(tags=["graph-navigation"])
 
@@ -27,17 +29,15 @@ async def block_neighborhood(
   result = await GraphNavigationRetrievalManager.get_block_neighborhood(
     block_id, direction=direction, contents=contents, limit=limit, cursor=cursor
   )
-  if result is None:
-    raise fastapi.HTTPException(404, f"Block {block_id} not found")
-  return result
+  return found(result, f"Block {block_id} not found")
 
 
 @ROUTER.get("/relations/{relation_id}/neighborhood")
 async def relation_neighborhood(relation_id: int) -> RelationNeighborhood:
-  result = await GraphNavigationRetrievalManager.get_relation_neighborhood(relation_id)
-  if result is None:
-    raise fastapi.HTTPException(404, f"Relation {relation_id} not found")
-  return result
+  return found(
+    await GraphNavigationRetrievalManager.get_relation_neighborhood(relation_id),
+    f"Relation {relation_id} not found",
+  )
 
 
 @ROUTER.post("/graph/path")

@@ -9,6 +9,8 @@ from pydantic import BaseModel
 from inkcre_core.business.info_base.files import MAX_FILE_BYTES, upload_file
 from inkcre_core.business.info_base.resolver.inspection import detect_media_type
 
+from .validation import bounded_body
+
 ROUTER = APIRouter(prefix="/files", tags=["file"])
 # Python 3.12 omits these from its type map, and content detection cannot tell them apart.
 OFFICE_TYPES = {
@@ -65,16 +67,12 @@ async def file_upload(
   ):
     raise HTTPException(422, "Invalid Content-Type")
 
-  too_large = HTTPException(413, f"File exceeds {MAX_FILE_BYTES} bytes")
-  if content_length is not None and content_length > MAX_FILE_BYTES:
-    raise too_large
-  body = bytearray()
-  async for chunk in request.stream():
-    if len(body) + len(chunk) > MAX_FILE_BYTES:
-      raise too_large
-    body.extend(chunk)
-
-  data = bytes(body)
+  data = await bounded_body(
+    request,
+    MAX_FILE_BYTES,
+    f"File exceeds {MAX_FILE_BYTES} bytes",
+    content_length=content_length,
+  )
   if media_type is None:
     media_type = (
       OFFICE_TYPES.get(PurePath(filename).suffix.lower())

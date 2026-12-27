@@ -1,5 +1,3 @@
-import typing
-
 import fastapi
 from fastapi.exceptions import RequestValidationError
 
@@ -14,15 +12,14 @@ from inkcre_core.business.info_base.resolver import (
 )
 
 from .content import CONTENT_RESPONSES, content_response
+from .validation import PageLimit, found, http_error
 
 
 ROUTER = fastapi.APIRouter(tags=["resolver"])
 
 
 @ROUTER.get("/resolvers")
-def list_resolvers(
-  limit: int | None = fastapi.Query(None, gt=0), cursor: str | None = None
-) -> dict[str, typing.Any]:
+def list_resolvers(limit: PageLimit = None, cursor: str | None = None) -> dict[str, object]:
   ids, after = name_page(ResolverManager.RESOLVER_CLS, limit, cursor, str)
   return {
     "resolvers": [
@@ -34,9 +31,9 @@ def list_resolvers(
 
 
 def _methods(resolver_id: str, limit: int | None, cursor: str | None) -> dict:
-  table = ResolverManager.method_table(resolver_id)
-  if table is None:
-    raise fastapi.HTTPException(404, f"Resolver {resolver_id!r} not registered")
+  table = found(
+    ResolverManager.method_table(resolver_id), f"Resolver {resolver_id!r} not registered"
+  )
   methods, after = name_page(table.values(), limit, cursor, lambda item: item.name)
   return {
     "resolver": resolver_id,
@@ -48,7 +45,7 @@ def _methods(resolver_id: str, limit: int | None, cursor: str | None) -> dict:
 @ROUTER.get("/resolvers/{resolver_id}/methods")
 def resolver_methods(
   resolver_id: str,
-  limit: int | None = fastapi.Query(None, gt=0),
+  limit: PageLimit = None,
   cursor: str | None = None,
 ) -> dict:
   return _methods(resolver_id, limit, cursor)
@@ -57,12 +54,12 @@ def resolver_methods(
 @ROUTER.get("/blocks/{block_id}/resolver/methods")
 async def block_resolver_methods(
   block_id: int,
-  limit: int | None = fastapi.Query(None, gt=0),
+  limit: PageLimit = None,
   cursor: str | None = None,
 ) -> dict:
-  block = (await BlockService.metadata((block_id,))).get(block_id)
-  if block is None:
-    raise fastapi.HTTPException(404, f"Block {block_id} not found")
+  block = found(
+    (await BlockService.metadata((block_id,))).get(block_id), f"Block {block_id} not found"
+  )
   return _methods(block.resolver, limit, cursor)
 
 
@@ -70,17 +67,15 @@ async def block_resolver_methods(
 async def invoke_resolver_method(
   block_id: int, method: str, body: dict = fastapi.Body(default_factory=dict)
 ) -> fastapi.Response:
-  block = await BlockService.get(block_id)
-  if block is None:
-    raise fastapi.HTTPException(404, f"Block {block_id} not found")
+  block = found(await BlockService.get(block_id), f"Block {block_id} not found")
   try:
-    value = await ResolverManager.invoke_method(block, method, body)
+    with (
+      http_error(404, UnknownResolverError, UnknownResolverMethodError),
+      http_error(409, UnsupportedResolverCapability),
+    ):
+      value = await ResolverManager.invoke_method(block, method, body)
   except ResolverMethodInputError as error:
     raise RequestValidationError(
       [{**item, "loc": ("body", *item["loc"])} for item in error.errors(include_url=False)]
     ) from error
-  except (UnknownResolverError, UnknownResolverMethodError) as error:
-    raise fastapi.HTTPException(404, str(error)) from error
-  except UnsupportedResolverCapability as error:
-    raise fastapi.HTTPException(409, str(error)) from error
   return await content_response(value)

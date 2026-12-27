@@ -27,7 +27,7 @@ from inkcre_core.schemas.extension import (
 from inkcre_core.schemas.peer import PeerRef
 
 from .peer import peer_errors
-from .validation import request_input
+from .validation import PageLimit, page, request_input
 
 
 ROUTER = fastapi.APIRouter(tags=["extension"])
@@ -63,10 +63,12 @@ async def _manage_extension(
 
 @ROUTER.get("/extensions")
 async def list_extensions(
-  limit: int | None = fastapi.Query(None, gt=0), cursor: str | None = None
-) -> dict[str, typing.Any]:
-  rows, after = name_page(await EXTENSION_HOST.list(), limit, cursor, lambda row: row.name)
-  return {"extensions": rows, "next_cursor": after}
+  limit: PageLimit = None, cursor: str | None = None
+) -> dict[str, object]:
+  return page(
+    "extensions",
+    name_page(await EXTENSION_HOST.list(), limit, cursor, lambda row: row.name),
+  )
 
 
 @ROUTER.get("/extensions/{namespace}/{name}")
@@ -116,7 +118,7 @@ async def unselect_extension(
 async def update_extension_config(
   namespace: str,
   name: str,
-  body: dict[str, typing.Any] = fastapi.Body(...),
+  body: dict[str, object] = fastapi.Body(...),
 ) -> InstalledExtension:
   with _host_errors(), request_input():
     return await EXTENSION_HOST.update_config(
@@ -128,7 +130,7 @@ async def update_extension_config(
 
 @ROUTER.patch("/extensions/{namespace}/{name}/config")
 async def patch_extension_config(
-  namespace: str, name: str, body: dict[str, typing.Any] = fastapi.Body(...)
+  namespace: str, name: str, body: dict[str, object] = fastapi.Body(...)
 ) -> InstalledExtension:
   with _host_errors(), request_input():
     return await EXTENSION_HOST.patch_config(
@@ -165,7 +167,7 @@ async def manage_extension_v2(
 ) -> ExtensionPeerStatus | JSONResponse:
   startup = getattr(request.state, "extension_startup", None)
   if startup is not None:
-    content: dict[str, typing.Any] = {"detail": "Peer runtime is not ready"}
+    content: dict[str, object] = {"detail": "Peer runtime is not ready"}
     if isinstance(body, ExtensionStatusCommand):
       status = await EXTENSION_HOST.status(
         PeerManager.get_current_peer_ref(), body.extension, startup=True

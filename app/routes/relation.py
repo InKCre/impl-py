@@ -7,7 +7,7 @@ from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.schemas.info_base.rest import RelationUpdateForm
 
-from .validation import database_write
+from .validation import database_write, deleted, http_error
 
 
 ROUTER = fastapi.APIRouter(
@@ -29,15 +29,11 @@ async def get_relations_by_block(block_id: int) -> tuple[RelationModel, ...]:
 
 @ROUTER.patch("/{relation_id}")
 async def update_relation(relation_id: int, body: RelationUpdateForm) -> dict:
-  try:
-    with database_write():
-      updated = await RelationService.update(relation_id, **body.model_dump())
-  except ValueError as error:
-    raise fastapi.HTTPException(404, str(error)) from error
+  with http_error(404, ValueError), database_write():
+    updated = await RelationService.update(relation_id, **body.model_dump())
   return {"type": "relation", **updated.model_dump(mode="json")}
 
 
 @ROUTER.delete("/{relation_id}", status_code=204)
 async def delete_relation(relation_id: int) -> None:
-  if not await RelationService.delete(relation_id):
-    raise fastapi.HTTPException(404, f"Relation {relation_id} not found")
+  deleted(await RelationService.delete(relation_id), f"Relation {relation_id} not found")

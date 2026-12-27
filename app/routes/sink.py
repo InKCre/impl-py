@@ -1,4 +1,4 @@
-import typing
+from contextlib import contextmanager
 
 import fastapi
 import pydantic
@@ -13,20 +13,32 @@ from app.business.sink import (
 )
 from inkcre_core.schemas.sink import SinkCreateForm, SinkID, SinkModel, SinkTypeModel
 
+from .validation import found
+
 
 ROUTER = fastapi.APIRouter(tags=["sink"])
+_SINK_ERRORS = {
+  SinkNotFoundError: 404,
+  UnknownSinkTypeError: 422,
+  SinkStateConflictError: 409,
+}
 
 
-def _raise_sink_error(error: SinkError) -> typing.NoReturn:
-  if isinstance(error, SinkNotFoundError):
-    status = fastapi.status.HTTP_404_NOT_FOUND
-  elif isinstance(error, UnknownSinkTypeError):
-    status = fastapi.status.HTTP_422_UNPROCESSABLE_CONTENT
-  elif isinstance(error, SinkStateConflictError):
-    status = fastapi.status.HTTP_409_CONFLICT
-  else:
-    status = fastapi.status.HTTP_500_INTERNAL_SERVER_ERROR
-  raise fastapi.HTTPException(status_code=status, detail=str(error)) from error
+@contextmanager
+def _sink_errors(*, config: bool = False):
+  try:
+    yield
+  except pydantic.ValidationError as error:
+    if not config:
+      raise
+    raise fastapi.HTTPException(
+      422, error.errors(include_url=False, include_context=False)
+    ) from error
+  except SinkError as error:
+    code = next(
+      (code for kind, code in _SINK_ERRORS.items() if isinstance(error, kind)), 500
+    )
+    raise fastapi.HTTPException(code, str(error)) from error
 
 
 @ROUTER.get("/sink-types")
@@ -36,10 +48,7 @@ async def list_sink_types() -> tuple[SinkTypeModel, ...]:
 
 @ROUTER.get("/sink-types/{type_}")
 async def get_sink_type(type_: str) -> SinkTypeModel:
-  result = await SinkManager.get_type(type_)
-  if result is None:
-    raise fastapi.HTTPException(404, f"Sink type {type_!r} not found")
-  return result
+  return found(await SinkManager.get_type(type_), f"Sink type {type_!r} not found")
 
 
 @ROUTER.get("/sinks")
@@ -49,61 +58,39 @@ async def list_sinks() -> tuple[SinkModel, ...]:
 
 @ROUTER.post("/sinks", status_code=201)
 async def create_sink(body: SinkCreateForm) -> SinkModel:
-  try:
+  with _sink_errors(config=True):
     return await SinkManager.create(body.type, nickname=body.nickname, config=body.config)
-  except pydantic.ValidationError as error:
-    raise fastapi.HTTPException(
-      status_code=fastapi.status.HTTP_422_UNPROCESSABLE_CONTENT,
-      detail=error.errors(include_url=False, include_context=False),
-    ) from error
-  except SinkError as error:
-    _raise_sink_error(error)
 
 
 @ROUTER.get("/sinks/{sink_id}")
 async def get_sink(sink_id: SinkID) -> SinkModel:
-  try:
+  with _sink_errors():
     return await SinkManager.get(sink_id)
-  except SinkError as error:
-    _raise_sink_error(error)
 
 
 @ROUTER.put("/sinks/{sink_id}/config")
 async def update_sink_config(
   sink_id: SinkID,
-  body: dict[str, typing.Any] = fastapi.Body(...),
+  body: dict[str, object] = fastapi.Body(...),
 ) -> SinkModel:
-  try:
+  with _sink_errors(config=True):
     return await SinkManager.update_config(sink_id, body)
-  except pydantic.ValidationError as error:
-    raise fastapi.HTTPException(
-      status_code=fastapi.status.HTTP_422_UNPROCESSABLE_CONTENT,
-      detail=error.errors(include_url=False, include_context=False),
-    ) from error
-  except SinkError as error:
-    _raise_sink_error(error)
 
 
 @ROUTER.post("/sinks/{sink_id}/enable")
 async def enable_sink(sink_id: SinkID) -> SinkModel:
-  try:
+  with _sink_errors():
     return await SinkManager.enable(sink_id, PeerManager.get_current_peer_ref())
-  except SinkError as error:
-    _raise_sink_error(error)
 
 
 @ROUTER.post("/sinks/{sink_id}/disable")
 async def disable_sink(sink_id: SinkID) -> SinkModel:
-  try:
+  with _sink_errors():
     return await SinkManager.disable(sink_id, PeerManager.get_current_peer_ref())
-  except SinkError as error:
-    _raise_sink_error(error)
 
 
 @ROUTER.delete("/sinks/{sink_id}", status_code=204)
 async def delete_sink(sink_id: SinkID) -> fastapi.Response:
-  try:
+  with _sink_errors():
     await SinkManager.delete(sink_id)
-  except SinkError as error:
-    _raise_sink_error(error)
   return fastapi.Response(status_code=fastapi.status.HTTP_204_NO_CONTENT)

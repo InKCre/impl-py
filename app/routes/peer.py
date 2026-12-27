@@ -1,6 +1,5 @@
 from collections.abc import Generator
 from contextlib import contextmanager
-import typing
 
 import fastapi
 
@@ -11,6 +10,8 @@ from inkcre_core.business.peer import (
 )
 from inkcre_core.business.peer.delegation import ERROR_HEADER, PeerCall
 from inkcre_core.schemas.peer import PeerRef
+
+from .validation import PageLimit, found, page
 
 
 ROUTER = fastapi.APIRouter(prefix="/peers", tags=["peer"])
@@ -44,10 +45,9 @@ def peer_errors(call: PeerCall, target: PeerRef | None = None) -> Generator[None
 
 @ROUTER.get("")
 async def list_peers(
-  limit: int | None = fastapi.Query(None, gt=0), cursor: PeerRef | None = None
-) -> dict[str, typing.Any]:
-  peers, next_cursor = await PeerManager.list_with_leases(limit=limit, cursor=cursor)
-  return {"peers": peers, "next_cursor": next_cursor}
+  limit: PageLimit = None, cursor: PeerRef | None = None
+) -> dict[str, object]:
+  return page("peers", await PeerManager.list_with_leases(limit=limit, cursor=cursor))
 
 
 @ROUTER.get("/self")
@@ -57,7 +57,4 @@ async def get_self_peer() -> dict:
 
 @ROUTER.get("/{peer_id}")
 async def get_peer(peer_id: PeerRef) -> dict:
-  result = await PeerManager.get_with_lease(peer_id)
-  if result is None:
-    raise fastapi.HTTPException(404, f"Peer {peer_id} not found")
-  return result
+  return found(await PeerManager.get_with_lease(peer_id), f"Peer {peer_id} not found")

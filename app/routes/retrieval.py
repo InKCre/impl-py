@@ -32,6 +32,7 @@ from inkcre_core.schemas.retrieval_program import (
 )
 
 from .peer import peer_errors
+from .validation import PageLimit, found, page
 
 
 ROUTER = fastapi.APIRouter()
@@ -191,17 +192,16 @@ async def semantic_local(body: SemanticRetrievalRequest) -> SemanticRetrievalRes
 
 @ROUTER.get("/embedding-profiles", tags=["retrieval"])
 async def list_embedding_profiles(
-  limit: int | None = fastapi.Query(None, gt=0), cursor: int | None = None
-) -> dict[str, typing.Any]:
-  rows, next_cursor = await SemanticRetrievalManager.list_profiles(
-    limit=limit, cursor=cursor
+  limit: PageLimit = None, cursor: int | None = None
+) -> dict[str, object]:
+  return page(
+    "profiles", await SemanticRetrievalManager.list_profiles(limit=limit, cursor=cursor)
   )
-  return {"profiles": rows, "next_cursor": next_cursor}
 
 
 @ROUTER.get("/embedding-profiles/{profile_id}", tags=["retrieval"])
 async def get_embedding_profile(profile_id: int) -> EmbeddingProfileModel:
-  result = await SemanticRetrievalManager.get_profile(profile_id)
-  if result is None:
-    raise fastapi.HTTPException(404, f"Embedding profile {profile_id} not found")
-  return result
+  return found(
+    await SemanticRetrievalManager.get_profile(profile_id),
+    f"Embedding profile {profile_id} not found",
+  )
