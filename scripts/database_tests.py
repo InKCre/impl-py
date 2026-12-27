@@ -12,9 +12,14 @@ pdm run test:database
   手工选库。INKCRE_TEST_DATABASE_URL 和 MIGRATION_DATABASE_URL 须指向同一个
   可丢弃的独占库。回归会清空数据，禁止使用共享联调库。
 
+真实模型验收可能产生费用。用 pdm run -l 查看各场景命令，传 --isolated
+自动创建临时库，或指定 INKCRE_TEST_DATABASE_URL 使用已初始化的空独占库。
+凭据说明见 docs/40-deployment/development-environment.md。
+
 只列出用例可加 --collect-only，无需启动数据库。
 """
 
+import argparse
 from contextlib import AsyncExitStack, ExitStack
 import os
 from pathlib import Path
@@ -111,21 +116,31 @@ def run_tests(args: list[str]) -> int:
 
 
 def main(args: list[str]) -> int:
-  mail = args[:1] == ["--mail"]
-  isolated = mail or args[:1] == ["--isolated"]
-  selection = ["tests/extensions/mail"] if mail else ["-m", "database"]
-  filters = args[1:] if isolated else args
-  if {"-h", "--help"}.intersection(filters):
-    print(__doc__)
-    return 0
-  tests = [*selection, *filters]
-  if {"--co", "--collect-only"}.intersection(filters):
-    return pytest.main(["-q", *tests])
-  if not isolated:
+  parser = argparse.ArgumentParser(
+    description=__doc__,
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    allow_abbrev=False,
+  )
+  parser.add_argument("--isolated", action="store_true", help="临时创建并回收独占数据库")
+  group = parser.add_mutually_exclusive_group()
+  group.add_argument("--mail", action="store_true", help="邮件验收，自动使用临时库")
+  group.add_argument("--live", metavar="PATH", help="真实模型验收路径，可能产生费用")
+  options, filters = parser.parse_known_args(args)
+  if options.live:
+    tests = ["-m", "acceptance", options.live, *filters]
+  elif options.mail:
+    tests = ["tests/extensions/mail", *filters]
+  else:
+    tests = ["-m", "database", *filters]
+  if {"--co", "--collect-only"}.intersection(filters) or (
+    options.live and not options.isolated
+  ):
+    return pytest.main(["-q", "-rs", *tests])
+  if not (options.isolated or options.mail):
     return run_tests(tests)
   try:
     with ExitStack() as cleanup:
-      start_isolated(cleanup, "inkcre_mail_acceptance" if mail else "inkcre")
+      start_isolated(cleanup, "inkcre_mail_acceptance" if options.mail else "inkcre")
       return run_tests(tests)
   except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
     raise SystemExit(f"Isolated database failed: {error}") from None

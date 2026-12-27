@@ -60,14 +60,12 @@ from inkcre_core.schemas.ai import (
   ToolResultMessage,
   UserMessage,
 )
-from inkcre_core.schemas.info_base.storage import StorageBlobModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
   VectorRetrievalOptions,
 )
-from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.memos import Extension as MemosExtension
@@ -95,11 +93,6 @@ pytestmark = pytest.mark.usefixtures("corpus_rows", "job_execution")
 PAT = "memos_pat_" + "A" * 32
 TINY_PNG = base64.b64decode(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
-PROVIDER_ENVIRONMENT = (
-  "INKCRE_ACCEPTANCE_AI_API_KEY",
-  "INKCRE_ACCEPTANCE_EMBEDDING_MODEL",
-  "INKCRE_ACCEPTANCE_CHAT_MODEL",
 )
 
 
@@ -294,12 +287,8 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
 
 
 @pytest.fixture
-def corpus_rows(request: pytest.FixtureRequest):
-  with isolated_corpus(JobModel, SourceModel, BlockModel, StorageBlobModel) as initial:
-    if request.node.get_closest_marker("acceptance") and initial[BlockModel]:
-      pytest.fail(
-        "Real-provider embedding scans all blocks. Use an empty disposable graph."
-      )
+def corpus_rows():
+  with isolated_corpus():
     yield
 
 
@@ -410,12 +399,6 @@ async def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall():
     chinese = await LexicalRetrievalManager.retrieve_local("链路故障注入")
     assert chinese.matches[0].block.id == target
     assert distractor not in {match.block.id for match in chinese.matches}
-
-
-def _provider_environment_available() -> bool:
-  return bool(os.getenv("INKCRE_TEST_DATABASE_URL")) and all(
-    os.getenv(name) for name in PROVIDER_ENVIRONMENT
-  )
 
 
 async def _exercise_quality(
@@ -683,13 +666,10 @@ async def test_vertical_quality_control_flow_with_deterministic_ai(monkeypatch):
   assert model_calls == 4
 
 
-@pytest.mark.acceptance
-@pytest.mark.skipif(
-  not _provider_environment_available(),
-  reason=(
-    "set INKCRE_TEST_DATABASE_URL and the INKCRE_ACCEPTANCE_AI_* model/key values "
-    "to run real-provider semantic quality"
-  ),
+@pytest.mark.acceptance(
+  "INKCRE_ACCEPTANCE_AI_API_KEY",
+  "INKCRE_ACCEPTANCE_EMBEDDING_MODEL",
+  "INKCRE_ACCEPTANCE_CHAT_MODEL",
 )
 async def test_real_provider_quality_and_rumination_gain():
   await _exercise_quality(

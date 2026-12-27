@@ -127,8 +127,10 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "test:mail" = { cmd = "python -m scripts.database_tests --mail {args}", help = "用临时库和 Dovecot 验收邮件" }
 "test:accounting" = { help = "验收账务全流程与 GnuCash 导入", composite = ["test:database --isolated tests/extensions/accounting/annual.py {args}"] }
 "test:bill-scale" = { help = "用临时库测量 3500 行账单", env = { INKCRE_MEASURE_BILLS = "1" }, composite = ["test:database --isolated -s tests/extensions/accounting/test_bills.py::test_bill_scale_measurement {args}"] }
-"test:acceptance" = { cmd = "python -m pytest -q -rs -m acceptance tests/semantic_retrieval/acceptance", help = "语义检索验收，会调用真实模型" }
-"test:organization-acceptance" = { cmd = "python -m pytest -q -rs -s tests/organization/acceptance/test_black_box.py", help = "整理验收，会调用真实模型" }
+"test:acceptance" = { cmd = "python -m scripts.database_tests --live tests/semantic_retrieval/acceptance {args}", help = "语义检索验收，会调用真实模型，可加 --isolated" }
+"test:organization-acceptance" = { cmd = "python -m scripts.database_tests --live tests/organization/acceptance/test_black_box.py -s {args}", help = "自动整理验收，会调用真实模型，可加 --isolated" }
+"test:multimodal-acceptance" = { cmd = "python -m scripts.database_tests --live tests/lexical_retrieval/acceptance/test_multimodal_live.py {args}", help = "多模态词法检索验收，会调用真实模型，可加 --isolated" }
+"test:video-acceptance" = { cmd = "python -m scripts.database_tests --live tests/organization/acceptance/test_media_interpretation_video_live.py -s {args}", help = "视频解读验收，会调用真实模型，可加 --isolated" }
 "check:lock" = { cmd = "python scripts/check_lock.py", help = "核对项目依赖和锁文件" }
 "lint:migrations" = { cmd = "ruff check --no-cache migrations/env.py migrations/metadata.py migrations/settings.py scripts/_tooling.py scripts/doctor.py scripts/check_lock.py scripts/check_migration_history.py scripts/database_manifest.py scripts/sanitize_preview_base.py tests/migrations", help = "检查迁移和数据库脚本" }
 "test:migrations" = { cmd = "python -m pytest -q tests/migrations", help = "运行迁移测试，需独占库" }
@@ -194,7 +196,7 @@ filterwarnings = [
     "ignore:co_lnotab is deprecated, use co_lines instead\\.:DeprecationWarning:js2py_\\.utils\\.injector",
 ]
 markers = [
-    "acceptance: explicit credentialed Human-reviewed acceptance",
+    "acceptance(*provider_env): opt-in acceptance. Provider cases require an empty test database",
     "database: runs on the explicitly selected disposable PostgreSQL cluster",
 ]
 

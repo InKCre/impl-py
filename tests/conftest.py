@@ -23,6 +23,42 @@ os.environ.update(
 )
 
 
+def pytest_configure() -> None:
+  from app.settings import settings
+
+  if settings.database_url != settings.use_psycopg_driver(database_url):
+    raise pytest.UsageError(
+      "App loaded another database. Restart pytest without preloading app.settings."
+    )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+  """Check a live model's inputs before even module-scoped downloads can start."""
+  marker = item.get_closest_marker("acceptance")
+  if not marker or not marker.args:
+    return
+  required = ("INKCRE_TEST_DATABASE_URL", *marker.args)
+  if missing := [name for name in required if not os.getenv(name)]:
+    pytest.skip("Missing " + ", ".join(missing))
+
+  from sqlalchemy import text
+  from tests.database import TEST_ENGINE
+
+  with TEST_ENGINE.connect() as db:
+    occupied = db.scalar(
+      text("""
+        SELECT EXISTS(TABLE inkcre.blocks) OR EXISTS(TABLE inkcre.storage_blobs)
+            OR EXISTS(TABLE inkcre.jobs) OR EXISTS(TABLE inkcre.sources)
+            OR EXISTS(TABLE inkcre.crons)
+      """)
+    )
+  if occupied:
+    pytest.fail(
+      "Real model acceptance requires an empty disposable database. Use --isolated."
+    )
+
+
 @pytest.fixture(scope="session")
 def semantic_content_assets() -> Path:
   """Generate ignored real-format samples only when a test module needs them."""
@@ -211,10 +247,15 @@ def create_model(seed_record):
 
 
 @pytest.fixture
-def empty_graph(seed_record):
+def empty_graph(seed_record, request: pytest.FixtureRequest):
   """Isolate committed graph effects in the explicitly disposable test database."""
   from sqlalchemy import text
-  from tests.database import TestSession
+  from tests.database import TestSession, isolated_corpus
+
+  if (marker := request.node.get_closest_marker("acceptance")) and marker.args:
+    with isolated_corpus():
+      yield
+    return
 
   def clear():
     with TestSession.begin() as db:

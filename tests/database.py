@@ -97,12 +97,13 @@ def required_id(value: int | None) -> int:
 
 
 @contextmanager
-def isolated_corpus(*models: type[JobModel | SourceModel | BlockModel | StorageBlobModel]):
+def isolated_corpus():
   """A single writer owns this test database. Never follow links to earlier rows."""
+  models = JobModel, SourceModel, BlockModel, StorageBlobModel
   with TestSession() as db:
     initial = {model: set(db.exec(sqlmodel.select(model.id))) for model in models}
   try:
-    yield initial
+    yield
   finally:
     with TestSession.begin() as db:
       for model, existing in initial.items():

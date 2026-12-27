@@ -41,20 +41,11 @@ from tests.media import media_graph as media_graph, store_media
 from .prepare_media_assets import prepare_assets
 
 
-REQUIRED_ENVIRONMENT = (
-  "INKCRE_TEST_DATABASE_URL",
+pytestmark = pytest.mark.acceptance(
   "INKCRE_ACCEPTANCE_AI_API_KEY",
   "INKCRE_ACCEPTANCE_AI_BASE_URL",
   "INKCRE_ACCEPTANCE_MULTIMODAL_MODEL",
 )
-
-pytestmark = [
-  pytest.mark.acceptance,
-  pytest.mark.skipif(
-    not all(os.getenv(name) for name in REQUIRED_ENVIRONMENT),
-    reason="requires an explicit database and real multimodal Model Studio model",
-  ),
-]
 
 
 @pytest.fixture(scope="module")

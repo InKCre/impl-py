@@ -4,13 +4,17 @@
 
 ## 运行
 
-按[独占 PostgreSQL 回归](../../../docs/40-deployment/development-environment.md#独占-postgresql-回归)启动一个专用、可丢弃的 pgvector 实例，用迁移角色执行 `pdm run db:init --profile development`。用该实例的 `inkcre_core` 连接运行验收。用例会清空该实例的图谱、二进制 Storage、Job 和检索数据。
+用 [临时 PostgreSQL](../../../docs/40-deployment/development-environment.md#真实服务验收) 执行以下命令。验收会下载素材、请求字幕和调用真实模型，可能产生费用。加 `--collect-only` 只列出六组用例，无需下载、建库或提供凭据。
+
+```sh
+pdm run test:video-acceptance --isolated
+```
 
 通过运行环境提供凭据。
 
 | 变量 | 用途 |
 | --- | --- |
-| `INKCRE_TEST_DATABASE_URL` | 已初始化的独占 PostgreSQL 业务角色连接 |
+| `INKCRE_TEST_DATABASE_URL` | 去掉 `--isolated` 时必填，指向已初始化的空独占测试库，使用业务角色连接 |
 | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL` | Model Studio API key 与 OpenAI-compatible API 根地址 |
 | `INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY` | OpenSubtitles REST API v1 的应用 key |
 | `INKCRE_ACCEPTANCE_OPENSUBTITLES_USERNAME`、`INKCRE_ACCEPTANCE_OPENSUBTITLES_PASSWORD` | 可选的 OpenSubtitles 登录凭据，成对提供 |
@@ -22,13 +26,7 @@
 | `INKCRE_ACCEPTANCE_VIDEO_ASR_MODEL`、`INKCRE_ACCEPTANCE_VIDEO_OCR_MODEL` | ASR、OCR 模型，默认均为 `qwen3.5-omni-flash`。账号具备权限时也可指定 `qwen3-asr-flash` 和 `qwen-vl-ocr` |
 | `INKCRE_ACCEPTANCE_VIDEO_EVIDENCE_PATH` | 可选 JSON 输出路径，记录已通过场景的图谱正文、字幕及提取边的 `relation_content`、完整 Markdown。序列化时检查凭据泄漏 |
 
-```sh
-pdm run pytest tests/organization/acceptance/test_media_interpretation_video_live.py -q -s
-```
-
-验收将 Model Studio 请求间隔设为至少两秒，整套执行需数分钟。
-
-六组用例均通过后，按需在同一独占实例上运行 `pdm run test:database`，并同时提供该实例的 `MIGRATION_DATABASE_URL`。完成后销毁该测试实例和卷。
+验收将 Model Studio 请求间隔设为至少两秒。只验证单个场景可在命令末尾加 `-k long_subtitle` 等筛选条件。临时库随命令退出回收。自行指定的测试库由运行者回收。
 
 ## 覆盖
 

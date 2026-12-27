@@ -5,7 +5,7 @@
 <a id="shared-runtime-boundary-diagnostics"></a>
 ## 独占 PostgreSQL 回归
 
-在 Python 工作树根目录执行。可在 `--isolated` 后加 pytest 路径、`-k` 或 `-x`。只想找用例时，用 `pdm run test:database --collect-only`。数据库、邮件和会计命令加 `--help` 或 `--collect-only` 都不会启动数据库。
+在 Python 工作树根目录执行。可在 `--isolated` 后加 pytest 路径、`-k` 或 `-x`。只想找用例时，用 `pdm run test:database --collect-only`。下列测试命令加 `--help` 或 `--collect-only` 都不会启动数据库。
 
 ```bash
 pdm run test:database --isolated
@@ -96,4 +96,19 @@ pdm run bench:aggregate --postings 2000 --repetitions 5
 
 ## 真实服务验收
 
-语义检索和 Organization 的真实服务场景分别用 `pdm run test:acceptance` 和 `pdm run test:organization-acceptance`。语义检索验收会把整张图中可投影的内容交给模型，请使用空的独占测试库。若已有 Block，真实模型用例会在采集和请求模型前停止。验收记录包含实际执行用例、运行身份和跳过原因。
+下列四个命令会向模型服务发送测试资料，可能产生费用。先加 `--collect-only` 查看用例。凭据只从进程环境读取，缺少必填项会跳过并列出变量名。每个命令仅运行所选场景。
+
+| 场景 | 使用临时库 | 需要的环境变量 |
+| --- | --- | --- |
+| [语义检索与整理前后对照](../../tests/semantic_retrieval/acceptance/test_vertical_quality.py) | `pdm run test:acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_EMBEDDING_MODEL`、`INKCRE_ACCEPTANCE_CHAT_MODEL` |
+| [自动整理与人工复核](../../tests/organization/acceptance/test_black_box.py) | `pdm run test:organization-acceptance --isolated` | `INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY`、`INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL` |
+| [多模态词法检索](../../tests/lexical_retrieval/acceptance/README.md) | `pdm run test:multimodal-acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL`、`INKCRE_ACCEPTANCE_MULTIMODAL_MODEL` |
+| [视频解读](../../tests/organization/acceptance/README.md) | `pdm run test:video-acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL`、`INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY` |
+
+语义检索可另设 `INKCRE_ACCEPTANCE_AI_BASE_URL` 和 `INKCRE_ACCEPTANCE_EMBEDDING_DIMENSIONS`，默认 256 维。自动整理可另设 `INKCRE_ORGANIZATION_ACCEPTANCE_AI_BASE_URL`。人工复核时在输出中找 `ORGANIZATION_ACCEPTANCE_EVIDENCE`。
+
+自行选库时去掉 `--isolated`，将 `INKCRE_TEST_DATABASE_URL` 指向已初始化、可丢弃的空独占库。这四个命令只需要运行角色。模型可能处理整张图，运行前会检查块、二进制内容、来源、任务和定时任务。有任一条记录时会停止，请换用临时库。测试期间不要连接其他写入者。
+
+若 pytest 提示应用已载入另一数据库，请关闭提前导入 `app.settings` 的插件或交互式会话，再从新进程运行。
+
+只想验证检索流程，可运行 `pdm run test:database --isolated tests/semantic_retrieval/acceptance`。这会执行语料入库和确定性模型两项测试，无需真实模型凭据。

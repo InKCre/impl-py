@@ -75,12 +75,6 @@ from tests.database import TestSession, isolated_config, required_id
 from .video_assets import CAPTURE_TOPICS, nasa_assets, render_slides, sintel_asset
 
 
-REQUIRED_ENVIRONMENT = (
-  "INKCRE_TEST_DATABASE_URL",
-  "INKCRE_ACCEPTANCE_AI_API_KEY",
-  "INKCRE_ACCEPTANCE_AI_BASE_URL",
-  "INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY",
-)
 MODEL_DEFAULTS = {
   "chat": "qwen3.5-omni-flash",
   "asr": "qwen3.5-omni-flash",
@@ -91,12 +85,12 @@ TIMESTAMP = re.compile(r"^\[\d{2,}:[0-5]\d\] ", re.MULTILINE)
 GPM_CONCEPTS = ("flight software", "spacecraft", "gpm", "goddard", "tanegashima")
 
 pytestmark = [
-  pytest.mark.acceptance,
-  pytest.mark.usefixtures("job_execution"),
-  pytest.mark.skipif(
-    not all(os.getenv(name) for name in REQUIRED_ENVIRONMENT),
-    reason="requires disposable PostgreSQL and Model Studio and OpenSubtitles credentials",
+  pytest.mark.acceptance(
+    "INKCRE_ACCEPTANCE_AI_API_KEY",
+    "INKCRE_ACCEPTANCE_AI_BASE_URL",
+    "INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY",
   ),
+  pytest.mark.usefixtures("job_execution", "video_agent"),
 ]
 
 
@@ -536,7 +530,6 @@ def _successful_recognition(calls: list[str]) -> None:
   assert calls and set(calls) <= {"text", "empty"}, calls
 
 
-@pytest.mark.usefixtures("video_agent")
 async def test_embedded_subtitle_is_organized_and_recalled(nasa, calls, run_report):
 
   video_path = nasa[0]
@@ -568,7 +561,6 @@ async def test_embedded_subtitle_is_organized_and_recalled(nasa, calls, run_repo
   }
 
 
-@pytest.mark.usefixtures("video_agent")
 async def test_spoken_video_uses_real_asr_chunks(nasa, calls, run_report):
 
   video_path = nasa[1]
@@ -597,7 +589,6 @@ async def test_spoken_video_uses_real_asr_chunks(nasa, calls, run_report):
   }
 
 
-@pytest.mark.usefixtures("video_agent")
 async def test_silent_slides_run_deduplicated_ocr(tmp_path, calls, run_report):
 
   video_path = render_slides(tmp_path / "briefing.mp4")
@@ -623,7 +614,6 @@ async def test_silent_slides_run_deduplicated_ocr(tmp_path, calls, run_report):
   }
 
 
-@pytest.mark.usefixtures("video_agent")
 async def test_large_video_automatic_linked_srt_and_revision(
   nasa, tmp_path, calls, run_report
 ):
@@ -691,7 +681,6 @@ async def test_large_video_automatic_linked_srt_and_revision(
   }
 
 
-@pytest.mark.usefixtures("video_agent")
 async def test_opensubtitles_real_download_and_personal_capture_rejection(
   tmp_path, calls, run_report
 ):
@@ -779,7 +768,6 @@ async def test_opensubtitles_real_download_and_personal_capture_rejection(
   }
 
 
-@pytest.mark.usefixtures("video_agent")
 async def test_long_subtitle_paginated_reading(tmp_path, calls, run_report, monkeypatch):
   opening = "tidal pressure calibration"
   decision = "QUARTZ-LANTERN"

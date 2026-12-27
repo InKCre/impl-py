@@ -1,27 +1,13 @@
-# Live multimodal lexical acceptance
+# 多模态词法检索验收
 
-This opt-in journey uses NASA's public `GPM: Meet the Team: Dave McComas`
-asset as one coherent image, audio, video, and authored-subtitle authority. The
-downloaded and derived files live in ignored `.assets/`; production code sees
-only ordinary bytes through PostgreSQL binary Storage and exact Resolvers.
+本用例下载 NASA 的《GPM: Meet the Team: Dave McComas》，将画面、音轨、视频和原作字幕写入 PostgreSQL 的二进制存储，检查多模态提取、解读和词法召回。运行会把测试材料发送给阿里云百炼，可能产生费用。
 
-The preparation script pins the NASA asset URLs, observed ETags, and SHA-256
-digests. It extracts one real frame and the real audio track, then remuxes the
-authored WebVTT into Matroska without changing the source streams. NASA's media
-usage guidance remains the license and attribution authority:
-<https://www.nasa.gov/nasa-brand-center/images-and-media/>.
+在 Python 工作树根目录执行。先加 `--collect-only` 可只列用例。正式运行前从环境提供 `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL` 和 `INKCRE_ACCEPTANCE_MULTIMODAL_MODEL`。用例只读取这些变量，不读取本地凭据别名。
 
-Run against an explicitly selected disposable, fully migrated PostgreSQL
-database and a real Alibaba Model Studio model:
-
-```shell
-INKCRE_TEST_DATABASE_URL='...' \
-INKCRE_ACCEPTANCE_AI_API_KEY='...' \
-INKCRE_ACCEPTANCE_AI_BASE_URL='https://dashscope.aliyuncs.com/compatible-mode/v1' \
-INKCRE_ACCEPTANCE_MULTIMODAL_MODEL='qwen3.5-omni-flash' \
-pdm run pytest tests/lexical_retrieval/acceptance/test_multimodal_live.py -q
+```sh
+pdm run test:multimodal-acceptance --isolated
 ```
 
-The test deliberately does not read project-local credential aliases. CI or a
-human operator must opt in with the canonical acceptance environment names.
+临时库随命令退出回收。手工选库和其他模型场景见[真实服务验收](../../../docs/40-deployment/development-environment.md#真实服务验收)。
 
+[素材准备脚本](prepare_media_assets.py) 固定源地址、ETag 和 SHA-256。脚本提取一帧和原始音轨，把作者提供的 WebVTT 字幕封装进 Matroska，保留原始音视频流。原文件和派生文件均缓存在 Git 忽略的 `.assets/`。授权和署名请查阅 [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。

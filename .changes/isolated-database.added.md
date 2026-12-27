@@ -2,4 +2,6 @@
 
 用 `pdm run -l` 查看每个命令的用途。`pdm run test:bill-scale` 独立测量 3,500 笔模拟账单。查看数据库测试帮助或收集用例无需启动 Docker。
 
+真实模型验收可加 `--isolated`。运行前会列出缺少的凭据，或在测试库已有资料或任务时停止。命令和环境变量见 `docs/40-deployment/development-environment.md` 的“真实服务验收”。
+
 开发数据库更新中断后可用 `pdm run dev:database ensure` 保留原卷重试。同一工作树的同一实例会拒绝重叠的启动、停止和重置操作，状态命令仍能使用。

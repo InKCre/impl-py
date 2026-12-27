@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Container
 from pathlib import Path
 
 import pytest
@@ -30,13 +29,11 @@ from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import ChatCapability
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from tests.jobs import execute_job
 from tests.database import (
   TestSession,
   isolated_config,
-  isolated_corpus,
   required_id,
   seed_block,
   seed_relation,
@@ -45,13 +42,14 @@ from tests.database import (
 from .corpus import Artifact, CorpusManifest, load_manifest, read_artifact
 
 
-pytestmark = [pytest.mark.acceptance, pytest.mark.usefixtures("job_execution")]
+pytestmark = [
+  pytest.mark.acceptance(
+    "INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY",
+    "INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL",
+  ),
+  pytest.mark.usefixtures("empty_graph", "job_execution"),
+]
 
-_REQUIRED_ENVIRONMENT = (
-  "INKCRE_TEST_DATABASE_URL",
-  "INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY",
-  "INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL",
-)
 _BEHAVIORS = {
   "rumination": jobs.RuminationJobHandler,
   "supersession": jobs.SupersessionJobHandler,
@@ -144,15 +142,14 @@ def _apply_upstream_change(manifest: CorpusManifest, aliases: dict[str, int]) ->
   aliases[change.alias] = block_id
 
 
-async def _use_readback(previous: Container[int]) -> dict[str, object]:
+async def _use_readback() -> dict[str, object]:
   with TestSession() as db:
     blocks = db.exec(sqlmodel.select(BlockModel)).all()
     relations = db.exec(sqlmodel.select(RelationModel)).all()
-  added = {key: block for block in blocks if (key := required_id(block.id)) not in previous}
   graph = {
     "blocks": [
-      {"id": key, "resolver": block.resolver, "content": block.content}
-      for key, block in added.items()
+      {"id": required_id(block.id), "resolver": block.resolver, "content": block.content}
+      for block in blocks
     ],
     "relations": [
       {
@@ -162,7 +159,6 @@ async def _use_readback(previous: Container[int]) -> dict[str, object]:
         "to": link.to_block_id,
       }
       for link in relations
-      if link.from_block_id in added or link.to_block_id in added
     ],
   }
 
@@ -217,12 +213,6 @@ async def _use_readback(previous: Container[int]) -> dict[str, object]:
   }
 
 
-@pytest.mark.skipif(
-  not all(os.getenv(name) for name in _REQUIRED_ENVIRONMENT),
-  reason=(
-    "requires a migrated PostgreSQL database and Organization acceptance chat provider"
-  ),
-)
 async def test_two_information_worlds_are_organized_for_human_review(
   create_model, seed_record
 ) -> None:
@@ -232,7 +222,7 @@ async def test_two_information_worlds_are_organized_for_human_review(
   register_core_organization_behaviors()
   await JobManager.sync_job_types()
   keys = [handler.behavior.agent_config.key for handler in _BEHAVIORS.values()]
-  with isolated_corpus(JobModel, BlockModel) as initial, isolated_config(*keys):
+  with isolated_config(*keys):
     aliases = _ingest(manifest)
     await _maintain_lexical_projection()
     await _configure_agents(create_model, seed_record)
@@ -244,6 +234,6 @@ async def test_two_information_worlds_are_organized_for_human_review(
     evidence = {
       "aliases": aliases,
       "jobs": job_results,
-      **await _use_readback(initial[BlockModel]),
+      **await _use_readback(),
     }
     print("ORGANIZATION_ACCEPTANCE_EVIDENCE=" + json.dumps(evidence, ensure_ascii=False))

@@ -5,7 +5,7 @@
 <a id="development-setup"></a>
 ## 准备和验证
 
-在工作树根目录使用 Python 3.12 和 PDM 2.28.0。需要[共享文档](docs/_shared/00-meta/submodule-operations.md)时先运行 `git submodule update --init -- docs/_shared`。
+在工作树根目录使用 Python 3.12 和 PDM 2.28.0。在线可直接查看[共享文档](https://github.com/InKCre/docs)。要在本机阅读当前实现选定的版本，先运行 `git submodule update --init -- docs/_shared`。
 
 ```bash
 bash scripts/automation/repository_check.sh prepare core
@@ -22,7 +22,8 @@ pdm run pre-commit install
 - 改动宿主或扩展后，用 [`pdm run check:extension-sdk origin/main`](docs/40-deployment/first-party-extension-distribution.md#核对宿主兼容范围) 检查旧宿主能否提供扩展所用的接口。
 - 核对可安装的扩展包用 [`pdm run check:extension-wheels`](docs/40-deployment/first-party-extension-distribution.md#本地构建和检查)。只想保留一个包时，可以按扩展目录名构建。
 - 只改 CLI 时运行 `bash scripts/automation/repository_check.sh prepare cli` 和 `pdm run check:cli`。
-- 启动 Core、选择本机或 SSH、跨仓联调和真实服务验收见[隔离开发与验收](docs/40-deployment/development-environment.md)。
+- [真实模型验收](docs/40-deployment/development-environment.md#真实服务验收)需显式提供凭据，会产生外部请求。加 `--collect-only` 可先查看场景。
+- 启动 Core、选择本机或 SSH、跨仓联调见[隔离开发与验收](docs/40-deployment/development-environment.md)。
 
 <a id="database-migrations"></a>
 ## 修改数据库
