@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.35.1 - 2026-12-27
+
+### Fixed
+
+- 跨 Peer 的词法和语义检索会把游标交回执行查询的 Peer 校验，解决 Python 转发到 Rust 后第二页被误拒的问题。无效游标仍返回 422，不会被当作空页。词法、语义和混合检索共用分页逻辑，原有游标可继续使用。 (#retrieval-peer-cursor)
+
+
 ## 0.35.0 - 2026-12-27
 
 ### Added
