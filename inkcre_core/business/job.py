@@ -70,14 +70,12 @@ class JobHandler(abc.ABC, typing.Generic[ParametersTV]):
       spec = job_type or declared
       if not isinstance(spec, JobDefinition):
         raise TypeError("A Job handler requires a definition")
-      if job_type is not None:
-        input_model(cls, JobHandler, spec.parameters_model)
+      input_model(cls, JobHandler, spec.parameters_model)
       if (description, parameters_model, default_timeout_seconds) != (None, None, None):
         raise TypeError("A Job definition already specifies all catalog fields")
     if spec.default_timeout_seconds <= 0:
       raise ValueError("default_timeout_seconds must be positive")
-    if job_type is not None:
-      setattr(cls, "definition", spec)
+    setattr(cls, "definition", spec)
     # Compatibility attributes for SDK consumers. Dispatch reads only the contract.
     cls.type = spec.id
     cls.description = spec.description

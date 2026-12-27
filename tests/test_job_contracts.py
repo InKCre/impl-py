@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from types import new_class
 from typing import assert_type
 
 import jsonschema  # pyrefly: ignore[untyped-import]
@@ -50,10 +51,10 @@ def test_custom_job_rejects_a_conflicting_model():
   class Input(pydantic.BaseModel):
     count: int
 
-  with pytest.raises(TypeError, match="expects Input"):
-
-    class Mismatch(JobHandler[Input], job_type=AGENT_QUERY):
-      pass
+  # A dynamically built extension can bypass the type check at declaration time.
+  for options, body in (({"job_type": AGENT_QUERY}, {}), ({}, {"definition": AGENT_QUERY})):
+    with pytest.raises(TypeError, match="expects Input"):
+      new_class("Mismatch", (JobHandler[Input],), options, lambda ns: ns.update(body))
 
 
 @pytest.fixture
