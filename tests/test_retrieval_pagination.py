@@ -20,7 +20,11 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalTargetsRequest,
 )
 from inkcre_core.schemas.pagination import InvalidCursor
-from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalRequest
+from inkcre_core.schemas.semantic_retrieval import (
+  SemanticRetrievalRequest,
+  VectorRetrievalOptions,
+)
+from inkcre_core.utils.pagination import keyset_page
 from run import api_app, settings
 
 
@@ -169,3 +173,31 @@ def test_evidence_cursor_requires_same_owner():
   )
   with pytest.raises(InvalidCursor):
     _ = second.window
+
+
+@pytest.mark.parametrize(
+  "model, options, resize",
+  [
+    (LexicalRetrievalRequest, {}, {"limit": 5}),
+    (LexicalTargetsRequest, {"evidence_for": 7}, {"limit": 5}),
+    (SemanticRetrievalRequest, {}, {"options": VectorRetrievalOptions(limit=5)}),
+    (FeatureQuery, {"features": ["semantic"]}, {"limit": 5}),
+  ],
+)
+def test_copying_a_used_request_resolves_its_new_page(model, options, resize):
+  original = model.model_validate({"query": "needle", **options})
+  after = original.window.cursor_after(20)
+  continued = original.model_copy(update={"cursor": after, **resize})
+  assert (continued.window.offset, continued.window.limit) == (20, 5)
+  assert original.window.offset == 0
+  with pytest.raises(InvalidCursor):
+    _ = continued.model_copy(update={"query": "different"}).window
+
+
+@pytest.mark.parametrize("limit", [None, 2, 3, 4])
+def test_keyset_boundary_uses_original_order_and_the_last_included_key(limit):
+  rows = [("same", 1), ("same", 0), ("earlier", 7)]
+  page, cursor = keyset_page(rows, limit, key=lambda row: row[1])
+  assert page == rows[:limit]
+  assert cursor == (0 if limit == 2 else None)
+  assert len(rows) == 3

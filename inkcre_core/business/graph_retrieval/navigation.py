@@ -1,6 +1,7 @@
 from itertools import batched
 import typing
 
+from inkcre_core.utils.pagination import keyset_page
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.graph_navigation_retrieval import (
   DEFAULT_NEIGHBORHOOD_LIMIT,
@@ -129,8 +130,9 @@ class GraphNavigationRetrievalManager:
           limit=limit + 1,
         )
         by_id.update((row.id, row) for row in rows if row.id is not None)
-      ids = sorted(by_id, reverse=True)
-      page = [by_id[key] for key in ids[:limit]]
+      page, next_cursor = keyset_page(
+        [by_id[key] for key in sorted(by_id, reverse=True)], limit, lambda row: row.id
+      )
       endpoint_ids = {focal_block}
       for relation in page:
         endpoint_ids.update((relation.from_, relation.to_))
@@ -141,7 +143,6 @@ class GraphNavigationRetrievalManager:
         for relation in page
         if relation.from_ in existing_ids and relation.to_ in existing_ids
       )
-      next_cursor = ids[limit - 1] if len(ids) > limit else None
       return BlockNeighborhood(
         focal_block=focal_block,
         graph=GraphModel(blocks=blocks, relations=closed_relations),
