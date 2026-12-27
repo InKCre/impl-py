@@ -40,6 +40,7 @@ from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.business.source.search import MAX_SOURCE_SEARCH_RESULTS
+from inkcre_core.schemas.pagination import CursorScope, SearchCursor
 from inkcre_core.schemas.graph_navigation_retrieval import (
   GraphDirection,
   GraphModel,
@@ -379,8 +380,6 @@ async def _query_sources(
 ) -> list[dict[str, object]]:
   if not scopes:
     return []
-  # Local feature retrieval has its own, larger window.
-  source_limit = min(limit, MAX_SOURCE_SEARCH_RESULTS)
   # Preserve per-scope errors for IDs outside the database range without querying them.
   ids = {scope.block for scope in scopes if -(2**31) <= scope.block < 2**31}
   try:
@@ -398,11 +397,14 @@ async def _query_sources(
     block = anchors.get(scope.block)
     if block is None:
       return {"source": source, **_error("not_found", "Source anchor does not exist")}
+    arguments = {**scope.options, "query": query, "limit": limit}
+    if scope.cursor is not None:
+      arguments["cursor"] = scope.cursor
     try:
       return await ResolverManager.invoke_external_method(
         BlockModel.model_validate(block),
         SOURCE_SEARCH_METHOD,
-        {**scope.options, "query": query, "limit": source_limit},
+        arguments,
         require_text_query=True,
       )
     except UnknownResolverMethodError:
@@ -727,8 +729,11 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "individual get_label calls. Returns id and current indexed label (first 256 "
         "characters, null if missing or stale). Default pages need no index. "
         "For lexical text, source_scopes selects live searches. Each Source returns "
-        f"up to min(limit, {MAX_SOURCE_SEARCH_RESULTS}) hits. Check each source_results "
-        "entry for error, coverage and scope. Use include_info_base=false for Source-only "
+        f"up to {MAX_SOURCE_SEARCH_RESULTS} hits per page within its byte budget. "
+        "Check each source_results entry for error, coverage and scope. To continue one "
+        "Source, pass its next_cursor as source_scopes[].cursor with the same query, "
+        "block and options, even after an empty page. Use include_info_base=false for "
+        "Source-only "
         "search. Lexical hits sharing a reading target are grouped, with "
         "evidence for the matching representations. An empty local lexical result includes "
         "counts for the filtered scope. A missing projection does not imply an outage. "
@@ -860,25 +865,43 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
     @server.tool(
       name="expand_entities",
-      description="Expand bounded one-hop graph neighborhoods around Blocks or Relations.",
+      description=(
+        "Expand one-hop neighborhoods. For more edges, pass each Block's next_cursor "
+        "in cursors keyed by its entity reference. Keep direction unchanged."
+      ),
       annotations=annotations,
     )
     async def expand_entities(
       entities: tuple[str, ...],
       context_limit: typing.Annotated[int, pydantic.Field(ge=1, le=100)] = 20,
       direction: GraphDirection = "both",
+      cursors: dict[str, SearchCursor] | None = None,
     ) -> CallToolResult:
+      if cursors and cursors.keys() - set(entities):
+        return _tool_error(
+          "invalid_arguments",
+          "Cursor keys must be requested entities",
+          reason="invalid_cursor",
+        )
       results = []
       for entity in entities:
         try:
           kind, entity_id = _parse_entity(entity)
+          position = (cursors or {}).get(entity)
+          next_cursor = None
           if kind == "block":
+            scope = CursorScope("neighborhood", entity, direction)
             neighborhood = await GraphNavigationRetrievalManager.get_block_neighborhood(
               entity_id,
               direction=direction,
               limit=context_limit,
+              cursor=scope.decode(position),
             )
+            if neighborhood is not None and neighborhood.next_cursor is not None:
+              next_cursor = scope.encode(neighborhood.next_cursor)
           else:
+            if position is not None:
+              raise ValueError("Relation endpoints have no next page")
             neighborhood = await GraphNavigationRetrievalManager.get_relation_neighborhood(
               entity_id
             )
@@ -887,7 +910,13 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
               {"entity": entity, **_error("not_found", "Entity does not exist")}
             )
           else:
-            results.append({"entity": entity, "graph": _graph_preview(neighborhood.graph)})
+            results.append(
+              {
+                "entity": entity,
+                "graph": _graph_preview(neighborhood.graph),
+                "next_cursor": next_cursor,
+              }
+            )
         except (ValueError, TypeError) as error:
           results.append({"entity": entity, **_error("invalid_arguments", str(error))})
         except Exception as error:

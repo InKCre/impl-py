@@ -195,6 +195,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   class RepositorySearch(SourceTextSearchInput):
     organization: str
+    cursor: str | None = None
 
   source_limits = []
 
@@ -213,6 +214,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         raise RuntimeError("Source provider failure")
       if arguments.query != NEEDLE:
         return SourceSearchPage(scope=scope, hits=())
+      if scope == "paged":
+        if arguments.cursor is None:
+          return SourceSearchPage(scope=scope, hits=(), next_cursor="remaining")
+        if arguments.cursor != "remaining":
+          raise AssertionError("unexpected cursor")
       return SourceSearchPage(
         scope=scope,
         hits=(SourceSearchHit(label="External repository", locator={"repository": 42}),),
@@ -633,8 +639,8 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             for limit, include_local, expected in (
               (1, True, 1),
               (20, True, 20),
-              (21, False, 20),
-              (50, True, 20),
+              (21, False, 21),
+              (50, True, 50),
             ):
               page = await call(
                 "query",
@@ -648,6 +654,22 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert source_limits[-1] == expected
               assert bool(page["results"]) == include_local
               assert events[-1]["outcome"] == "success"
+            paged = {"block": anchor.id, "options": {"organization": "paged"}}
+            more = await call(
+              "query", query=NEEDLE, features=["lexical"], source_scopes=[scope, paged]
+            )
+            assert more["source_results"][0]["next_cursor"] is None
+            token = more["source_results"][1]["next_cursor"]
+            assert token and events[-1]["inkcre.mcp.next_page_count"] == 1
+            last = await call(
+              "query",
+              query=NEEDLE,
+              features=["lexical"],
+              source_scopes=[{**paged, "cursor": token}],
+              include_info_base=False,
+            )
+            assert last["source_results"][0]["hits"] == native["result"]["hits"]
+            assert last["source_results"][0]["next_cursor"] is None
             failed_sources = await call(
               "query",
               query=NEEDLE,
@@ -911,6 +933,28 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 assert events[-1]["reason"] == "missing_features"
               if "modes" in arguments:
                 assert events[-1]["reason"] == "invalid_modes"
+
+            await submit_graph(
+              GraphForm(
+                relations=(
+                  GraphRelationForm(from_=mapping[-3], to_=mapping[-5], content="also"),
+                )
+              )
+            )
+            focal = f"block:{mapping[-3]}"
+            expanded = await call("expand_entities", entities=[focal], context_limit=1)
+            first = expanded["results"][0]
+            assert first["graph"]["relations"][0]["content"] == "also"
+            assert events[-1]["inkcre.mcp.next_page_count"] == 1
+            cursors = {focal: first["next_cursor"]}
+            tail = await call("expand_entities", entities=[focal], cursors=cursors)
+            last = tail["results"][0]
+            assert [r["content"] for r in last["graph"]["relations"]] == ["supports"]
+            assert last["next_cursor"] is None
+            mismatch = await call(
+              "expand_entities", entities=[focal], direction="out", cursors=cursors
+            )
+            assert mismatch["results"][0]["error"]["code"] == "invalid_arguments"
 
             async def broken_metadata(*_args, **_kwargs):
               raise ValueError("database failure details")

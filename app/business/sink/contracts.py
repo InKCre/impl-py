@@ -6,6 +6,7 @@ from pydantic.json_schema import SkipJsonSchema
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.feature_retrieval import QueryText
 from inkcre_core.schemas.retrieval import FeatureName
+from inkcre_core.schemas.pagination import SearchCursor
 
 
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
@@ -23,6 +24,7 @@ class LexicalSourceScope(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: pydantic.StrictInt
+  cursor: SearchCursor | None = None
   options: dict[str, object] = pydantic.Field(default_factory=dict)
 
 

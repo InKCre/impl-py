@@ -11,7 +11,6 @@ from inkcre_core.business.source import (
   SourceSearchError,
   SourceSearchInput,
   SourceSearchPage,
-  SourceTextSearchInput,
 )
 from app.persistence.source.uow import source_uow
 from app.schemas.job import JobModel
@@ -20,7 +19,7 @@ from libs.obsrv.main import get_logger
 
 from . import Extension
 from .adapter import create_mail_adapter
-from .live_search import MAIL_SEARCH_TIMEOUT, search_session
+from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_session
 from .reconcile import MailGraphReconciler
 from .schema import (
   IMAPCheckpoint,
@@ -37,16 +36,6 @@ LOGGER = get_logger().getChild(__name__)
 
 class MailSourceBindingError(RuntimeError):
   """A configured Source no longer points at its accepted access context."""
-
-
-class MailSearchInput(SourceTextSearchInput):
-  query: typing.Annotated[
-    str,
-    pydantic.StringConstraints(
-      strip_whitespace=True, min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$"
-    ),
-  ]
-  mailbox: str = pydantic.Field(default="INBOX", min_length=1, max_length=512)
 
 
 async def _mail_extension_default_exclusions() -> MailboxExclusionPolicy:
@@ -89,9 +78,7 @@ class Source(
         with search_session(
           Extension.search_sessions, self._id, setup.parameters
         ) as session:
-          return await adapter.search_mailbox(
-            session, options.mailbox, options.query, options.limit, exclusions
-          )
+          return await adapter.search_mailbox(session, self._id, options, exclusions)
     except TimeoutError as error:
       LOGGER.warning("Mail search failed: %s (timeout)", type(error).__qualname__)
       raise SourceSearchError(
