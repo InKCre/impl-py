@@ -201,6 +201,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           transport=httpx.ASGITransport(app=app), base_url="http://race.test"
         ) as client:
           assert (await client.get(probe)).status_code == 404
+          lifespan = app.router.lifespan_context
           startup = asyncio.create_task(
             host.start_enabled(app)
             if startup_restore
@@ -256,6 +257,8 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           assert PeerManager.register_inbound(inbound)
           await host.enable(name, peer_id=peer, app=app)
           await host.disable(name, peer_id=peer)
+          # A withdrawn route must not remain referenced by the ASGI lifespan.
+          assert app.router.lifespan_context is lifespan
           assert core.inbounds[inbound.capability] is inbound
           assert announcements == [inbound, None]
       finally:

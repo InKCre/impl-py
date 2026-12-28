@@ -4,7 +4,7 @@ import typing
 
 import fastapi
 import pydantic
-from starlette.routing import BaseRoute
+from app.business.extension.routing import ExtensionRouteMount
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.database_contract.jobs import AgentQueryJobParameters
@@ -19,7 +19,6 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.job import JobModel
-from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.libs.obsrv.telemetry import emit_event, record_safely
 
 from .base import SinkBase
@@ -70,10 +69,7 @@ async def submit_query_result(input: AgentQueryResult) -> JSONValue:
 class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE):
   """Answer information needs by composing registered info-base read tools."""
 
-  def __init__(self, model: SinkModel) -> None:
-    super().__init__(model)
-    self._app: fastapi.FastAPI | None = None
-    self._routes: tuple[BaseRoute, ...] = ()
+  _mount: ExtensionRouteMount | None = None
 
   async def on_start(self, app: fastapi.FastAPI) -> None:
     sink_id = self.id
@@ -99,21 +95,13 @@ class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE
       background.add_task(JobManager.notify_worker)
       return job
 
-    existing = {id(route) for route in app.router.routes}
-    app.include_router(router)
-    self._routes = tuple(route for route in app.router.routes if id(route) not in existing)
-    app.openapi_schema = None
-    self._app = app
+    self._mount = ExtensionRouteMount(app, router)
+    self._mount.publish()
 
   async def on_close(self) -> None:
-    if self._app is not None and self._routes:
-      owned = {id(route) for route in self._routes}
-      self._app.router.routes[:] = [
-        route for route in self._app.router.routes if id(route) not in owned
-      ]
-      self._app.openapi_schema = None
-    self._routes = ()
-    self._app = None
+    if self._mount is not None:
+      self._mount.unpublish()
+      self._mount = None
 
   async def can_execute(self) -> bool:
     return await AgentManager.can_execute(self.config.agent, "text")

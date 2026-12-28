@@ -84,6 +84,7 @@ from .release import (
   require_python_association,
   validate_coordinate,
 )
+from .routing import runtime_routes
 from .runtime import (
   ExtensionPublication,
   PublicHTTPRoute,
@@ -188,7 +189,9 @@ class ExtensionBase(RuntimeExtensionBase[ConfigT, StateT], ext_id="_facade"):
     @classmethod
     @contextlib.contextmanager
     def _publication_scope(cls, app: fastapi.FastAPI) -> Generator[ExtensionPublication]:
-      with super()._publication_scope(app) as publication:
+      with contextlib.ExitStack() as cleanup:
+        with runtime_routes(app):
+          publication = cleanup.enter_context(super()._publication_scope(app))
         for inbound in cls.route_inbounds(publication.routes):
           if PeerManager.register_inbound(inbound):
             publication.peer_inbounds += (inbound.capability,)
