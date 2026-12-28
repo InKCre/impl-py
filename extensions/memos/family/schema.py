@@ -97,6 +97,7 @@ class CanonicalMemoPatch(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   body: str | None = None
+  created_at: datetime.datetime | None = None
   updated_at: datetime.datetime | None = None
   archived: bool | None = None
   visibility: MemoVisibility | None = None
@@ -111,7 +112,7 @@ class CanonicalMemoPatch(pydantic.BaseModel):
       raise ValueError("memo patch must select at least one root field")
     return self
 
-  @pydantic.field_validator("updated_at")
+  @pydantic.field_validator("created_at", "updated_at")
   @classmethod
   def require_utc(cls, value: datetime.datetime | None) -> datetime.datetime | None:
     return CanonicalMemo.require_utc(value)

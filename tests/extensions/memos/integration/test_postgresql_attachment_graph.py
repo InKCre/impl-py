@@ -1263,3 +1263,46 @@ def test_concurrent_memos_cannot_claim_the_same_attachment(async_runner):
     async_runner.run(scenario())
   finally:
     _cleanup(tracked_block_ids, tracked_blob_ids)
+
+
+def test_moememos_offline_create_then_change_creation_time(memo_client):
+  headers = {"Authorization": f"Bearer {PAT}"}
+  route = "/memos/api/v1/memos"
+  payload = {
+    "content": "from iPad",
+    "createTime": "2026-12-26T11:00:00Z",
+    "updateTime": "2026-12-27T19:00:00+08:00",
+    "attachments": [],
+    "visibility": "PRIVATE",
+  }
+  created = memo_client.post(route, headers=headers, json=payload)
+  assert created.status_code == 200, created.text
+  name = created.json()["name"]
+  path = f"/memos/api/v1/{name}"
+  try:
+    assert created.json()["updateTime"] == "2026-12-27T11:00:00Z"
+    edited = memo_client.patch(
+      path,
+      headers=headers,
+      params={
+        "updateMask": (
+          "update_time,content,visibility,pinned,attachments,create_time,location"
+        )
+      },
+      json={
+        **payload,
+        "pinned": True,
+        "createTime": "2026-12-25T11:00:00Z",
+        "updateTime": "2026-12-28T11:00:00Z",
+      },
+    )
+    assert edited.status_code == 200, edited.text
+    listed = memo_client.get(
+      route, headers=headers, params={"filter": 'creator == "users/inkcre"'}
+    )
+    (saved,) = (row for row in listed.json()["memos"] if row["name"] == name)
+    assert saved["createTime"] == "2026-12-25T11:00:00Z"
+    assert saved["updateTime"] == "2026-12-28T11:00:00Z"
+    assert saved["pinned"] is True
+  finally:
+    memo_client.delete(path, headers=headers)
