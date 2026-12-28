@@ -44,6 +44,17 @@ case "${1:-}" in
     stage_schema_evidence
     ;;
   build-local)
+    if [ "$#" -eq 2 ] && [[ "$2" = --help || "$2" = -h ]]; then
+      echo 'pdm run core:candidate
+在当前 Docker 主机构建候选镜像。包含已跟踪文件的本地修改，新构建输入须先 git add。
+标准输出是 JSON 回执。保存后在 impl-ts 使用 pnpm test:e2e:core --core-receipt <回执路径> both 复用镜像。'
+      exit 0
+    fi
+    if [ "$#" -ne 1 ]; then
+      echo '不支持构建参数。请查看 pdm run core:candidate --help' >&2
+      exit 2
+    fi
+    jq --version >/dev/null
     paths="$(python3 -c 'from scripts.dev_database_provider import BUILD_CONTEXT_PATHS; print(*BUILD_CONTEXT_PATHS)')"
     read -r -a source_paths <<< "$paths"
     untracked="$(git ls-files --others --exclude-standard -- "${source_paths[@]}")"
@@ -58,16 +69,18 @@ case "${1:-}" in
     HEAD_SHA="$(git stash create 'InKCre Core candidate')"
     HEAD_SHA="${HEAD_SHA:-$(git rev-parse HEAD)}"
     mkdir "$scratch/source"
-    git archive "$HEAD_SHA" | tar -xf - -C "$scratch/source"
+    git archive "$HEAD_SHA" -- "${source_paths[@]}" release/database-contract |
+      tar -xf - -C "$scratch/source"
     daemon_id="$(docker info --format '{{.ID}}')"
     test -n "$daemon_id"
     printf 'Building Core source %s on Docker daemon %s\n' "$HEAD_SHA" "$daemon_id" >&2
-    cd "$scratch/source"
+    cd "$scratch/source" || exit
     export RUNNER_TEMP="$scratch" SOURCE_REVISION="$HEAD_SHA"
     export CORE_DATABASE_PASSWORD=candidate-core-database-password-at-least-32-bytes
     export POSTGREST_DATABASE_PASSWORD=candidate-postgrest-password-at-least-32-bytes
     build_runtime_image runtime --load --iidfile "$scratch/runtime.id" >&2
-    export IMAGE_TAG="$(cat "$scratch/runtime.id")"
+    IMAGE_TAG="$(cat "$scratch/runtime.id")"
+    export IMAGE_TAG
     bash scripts/automation/runtime_contract.sh export >&2
     stage_schema_evidence
     build_runtime_image service --load --iidfile "$scratch/service.id" >&2

@@ -67,7 +67,17 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 ## 跨仓消费者
 
-在 Web 工作树运行 `pnpm dev --core-source <Python 工作树>`。核对启动报告中的两个实例和实际 Core 提交，从一个消费者写入，再由另一个消费者读回。自动化验收使用 `pnpm test:e2e:core <干净的 Python 工作树> both`。真实第三方与凭据使用已授权的 [Preview](heroku.md#pull-request-previews) 或指定自部署。
+在 Web 工作树运行 `pnpm dev --core-source <Python 工作树>`。核对启动报告中的两个实例和实际 Core 提交，从一个消费者写入，再由另一个消费者读回。真实第三方与凭据使用已授权的 [Preview](heroku.md#pull-request-previews) 或指定自部署。
+
+浏览器验收在 Web 工作树运行 `pnpm test:e2e:core <Python 工作树> both`。需要追溯到某次提交时，使用干净的工作树。也可以在 Python 工作树单独运行以下命令，记下最后一行输出的回执路径（需要 Git、Docker 和 jq）。
+
+```bash
+receipt="$(mktemp)" && pdm run core:candidate > "$receipt" && echo "$receipt"
+```
+
+构建会包含已跟踪文件的本地修改，新增的构建输入先用 `git add` 暂存。构建不会切换分支或改写暂存区。
+
+只改前端时，复用上次命令输出的回执路径，执行 `pnpm test:e2e:core --core-receipt <回执路径> both`。回执指向构建时的镜像。两端须使用同一个 Docker 主机。改过 Core 或清理过镜像后，重新构建。
 
 ## 编写数据库测试
 
