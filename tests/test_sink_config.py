@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 import uuid
 
@@ -14,14 +15,13 @@ async def test_sink_restores_valid_changes_but_honors_later_disable(monkeypatch)
   monkeypatch.setattr(SinkManager, "_app", app)
   monkeypatch.setattr(SinkManager, "_running", {})
   monkeypatch.setattr(SinkManager, "_locks", {})
-  monkeypatch.setattr(MCPSink, "on_start", AsyncMock())
-  monkeypatch.setattr(MCPSink, "on_close", AsyncMock())
 
   await SinkManager.sync_sink_types()
   sink = await SinkManager.create("core.mcp.v1", config={"pat": "initial"})
   assert sink.id is not None
   try:
-    old = await SinkManager.enable(sink.id, peer)
+    # Management requests run on different tasks, even for the same sink.
+    old = await asyncio.create_task(SinkManager.enable(sink.id, peer))
     running = SinkManager.get_running(sink.id)
     assert isinstance(running, MCPSink)
     changed = await SinkManager.update_config(sink.id, {"pat": "new"})
@@ -31,7 +31,7 @@ async def test_sink_restores_valid_changes_but_honors_later_disable(monkeypatch)
     assert running.config.pat == "new"
     assert (await SinkManager.get(sink.id)).config == changed.config
     monkeypatch.setattr(SinkManager, "list", AsyncMock(return_value=(old,)))
-    await SinkManager.shutdown()
+    await asyncio.create_task(SinkManager.shutdown())
     await SinkManager.startup(app, peer)
     running = SinkManager.get_running(sink.id)
     assert isinstance(running, MCPSink) and running.config.pat == "new"

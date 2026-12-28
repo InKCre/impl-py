@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 from collections.abc import Awaitable, Callable
 import json
 import typing
 
+from asgi_lifespan import LifespanManager
 import fastapi
 from fastapi.responses import JSONResponse
 import jsonschema  # pyrefly: ignore[untyped-import]
@@ -76,6 +78,7 @@ from inkcre_core.schemas.retrieval_program import (
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
+from app.business.extension.runtime import ExtensionPublication
 from app.business.extension_program.runner import (
   ExtensionProgramError,
   describe_extensions,
@@ -624,7 +627,7 @@ class _SinkMCPServer(MCPServer):
 class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
   """Expose InKCre evidence and graph navigation through MCP."""
 
-  _close: Callable[[], Awaitable[None]] | None = None
+  _resources: AsyncExitStack | None = None
 
   def _extension_grants(self) -> dict[str, bool]:
     return {name: access.write for name, access in self.config.extensions.items()}
@@ -654,48 +657,26 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       stateless_http=True,
       transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    session_ready = asyncio.get_running_loop().create_future()
-    session_stop = asyncio.Event()
-
-    async def run_session_manager() -> None:
-      try:
-        async with server.session_manager.run():
-          session_ready.set_result(None)
-          await session_stop.wait()
-      except BaseException as error:
-        if not session_ready.done():
-          session_ready.set_exception(error)
-        raise
-
-    session_task = asyncio.create_task(
-      run_session_manager(), name=f"mcp-sink-{self.id}-sessions"
-    )
-    try:
-      await session_ready
-    except BaseException:
-      session_stop.set()
-      await asyncio.gather(session_task, return_exceptions=True)
-      raise
-    mount = Mount(
-      f"/sinks/{self.id}",
-      app=_BearerPAT(child, lambda: self.config.pat),
-      name=f"sink-{self.id}-mcp",
-    )
-    app.router.routes.append(mount)
-    app.openapi_schema = None
-
-    async def close() -> None:
-      app.router.routes[:] = [route for route in app.router.routes if route is not mount]
+    async with AsyncExitStack() as resources:
+      # The MCP app owns the session manager. Its lifespan runs on one task,
+      # even if different HTTP requests enable and disable the sink.
+      await resources.enter_async_context(
+        LifespanManager(child, startup_timeout=None, shutdown_timeout=None)
+      )
+      mount = Mount(
+        f"/sinks/{self.id}",
+        app=_BearerPAT(child, lambda: self.config.pat),
+        name=f"sink-{self.id}-mcp",
+      )
+      app.router.routes.append(mount)
       app.openapi_schema = None
-      session_stop.set()
-      await session_task
-
-    self._close = close
+      resources.callback(ExtensionPublication(app, (mount,)).withdraw)
+      self._resources = resources.pop_all()
 
   async def on_close(self) -> None:
-    if self._close is not None:
-      await self._close()
-      self._close = None
+    if self._resources is not None:
+      await self._resources.aclose()
+      self._resources = None
 
   def _register_extension_tools(self, server: _SinkMCPServer) -> None:
     async def execute(request: ExtensionQuery) -> CallToolResult:

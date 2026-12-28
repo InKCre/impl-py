@@ -11,8 +11,8 @@ from packaging.requirements import Requirement
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_PACKAGES = {"fastapi", "starlette", "apscheduler"}
-APP_MODULES = APP_PACKAGES | {"app"}
+APP_PACKAGES = {"fastapi", "starlette", "apscheduler", "asgi-lifespan"}
+APP_MODULES = {"app", *(name.replace("-", "_") for name in APP_PACKAGES)}
 PROBE = """
 import asyncio
 import importlib.abc
