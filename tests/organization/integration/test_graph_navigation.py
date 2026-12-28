@@ -13,20 +13,25 @@ from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.relation import RelationModel
-from tests.database import TestSession, delete_blocks, seed_blocks, seed_relation
+from tests.database import (
+  TestSession,
+  delete_blocks,
+  seed_blocks,
+  seed_incomplete_relation,
+  seed_relation,
+)
 
 pytestmark = pytest.mark.database
 
 
 @contextmanager
 def _blocks(count: int):
-  with TestSession() as session:
+  with TestSession.begin() as session:
     blocks = seed_blocks(
       (BlockForm(resolver="core.text.v1", content=f"node {i}") for i in range(count)),
       session,
     )
     ids = [block.id for block in blocks if block.id is not None]
-    session.commit()
   try:
     yield blocks[0], ids
   finally:
@@ -35,12 +40,11 @@ def _blocks(count: int):
 
 async def test_incident_edges_preserve_frontier_order_and_rebind_filters():
   with _blocks(3) as (_, (a, b, c)):
-    with TestSession() as session:
+    with TestSession.begin() as session:
       first = seed_relation(a, b, "cites", session)
       second = seed_relation(a, b, "supports", session)
       seed_relation(b, b, "supports", session)
       third = seed_relation(c, b, "cites", session)
-      session.commit()
 
     async def read(
       nodes, direction: GraphDirection = "both", contents=None, disabled=(), limit=20
@@ -78,9 +82,10 @@ async def test_incident_edges_preserve_frontier_order_and_rebind_filters():
 
 async def test_path_budget_counts_neighbors_even_behind_parallel_edges():
   with _blocks(4) as (_, (start, end, left, right)):
-    with TestSession() as session:
+    with TestSession.begin() as session:
       older = seed_relation(start, end, "supports", session)
       newer = seed_relation(start, end, "edited", session)
+      session.flush()
       session.connection().execute(
         sqlalchemy.text(
           "INSERT INTO inkcre.relations (from_, to_, content) "
@@ -89,7 +94,6 @@ async def test_path_budget_counts_neighbors_even_behind_parallel_edges():
         ),
         {"start": start, "end": end, "left": left, "right": right},
       )
-      session.commit()
 
     find = GraphNavigationRetrievalManager.find_path
     for source, target, direction in (
@@ -112,7 +116,7 @@ async def test_path_budget_counts_neighbors_even_behind_parallel_edges():
 
 async def test_path_joins_the_two_searches_with_the_newest_same_depth_proof():
   with _blocks(7) as (_, (start, left, right, middle, other, extra, end)):
-    with TestSession() as session:
+    with TestSession.begin() as session:
       seed_relation(start, left, "r", session)
       first = seed_relation(start, right, "r", session)
       seed_relation(left, middle, "r", session)
@@ -120,7 +124,6 @@ async def test_path_joins_the_two_searches_with_the_newest_same_depth_proof():
       last = seed_relation(middle, end, "r", session)
       seed_relation(other, end, "r", session)
       seed_relation(extra, end, "r", session)
-      session.commit()
 
     find = GraphNavigationRetrievalManager.find_path
     path = await find(start, end, direction="out", max_hops=3)
@@ -134,7 +137,7 @@ async def test_path_joins_the_two_searches_with_the_newest_same_depth_proof():
 async def test_wide_component_preserves_cycle_evidence_in_both_directions():
   with _blocks(203) as (focal, ids):
     root, *leaves, tail = ids
-    with TestSession() as session:
+    with TestSession.begin() as session:
       parallel = seed_relation(root, leaves[0], "supersedes", session)
       tree = [
         RelationModel(from_block_id=root, to_block_id=leaf, content="supersedes")
@@ -148,7 +151,6 @@ async def test_wide_component_preserves_cycle_evidence_in_both_directions():
       )
       session.add_all(tree)
       cycle = seed_relation(leaves[0], leaves[1], "supersedes", session)
-      session.commit()
 
     result = await GraphNavigationRetrievalManager.get_connected_components(
       (root, leaves[-1], leaves[0], root), contents=("supersedes",)
@@ -167,13 +169,12 @@ async def test_wide_component_preserves_cycle_evidence_in_both_directions():
 
 async def test_component_budget_preserves_breadth_first_order_and_reserves_seeds():
   with _blocks(6) as (_, (root, left, right, child, other, isolated)):
-    with TestSession() as session:
+    with TestSession.begin() as session:
       first = seed_relation(root, left, "supersedes", session)
       second = seed_relation(right, root, "supersedes", session)
       third = seed_relation(left, child, "supersedes", session)
       seed_relation(right, other, "supersedes", session)
       seed_relation(root, isolated, "irrelevant", session)
-      session.commit()
 
     components = GraphNavigationRetrievalManager.get_connected_components
     seeds = (root, isolated, -1, right)
@@ -218,16 +219,10 @@ async def test_exact_incidence_budget_and_cycle_in_lineage():
 
 async def test_incomplete_relations_do_not_consume_graph_budgets():
   with _blocks(2) as (focal, (start, end)):
-    with TestSession() as session:
+    with TestSession.begin() as session:
       edge = seed_relation(start, end, "supersedes", session)
-      session.connection().execute(
-        sqlalchemy.text(
-          "INSERT INTO inkcre.relations (from_, to_, content) VALUES "
-          "(:start, NULL, 'supersedes'), (NULL, :start, 'supersedes')"
-        ),
-        {"start": start},
-      )
-      session.commit()
+      seed_incomplete_relation(start, None, "supersedes", session)
+      seed_incomplete_relation(None, start, "supersedes", session)
 
     path = await GraphNavigationRetrievalManager.find_path(
       start, end, max_explored_blocks=2
@@ -247,11 +242,10 @@ async def test_component_uses_one_snapshot_when_a_bridge_is_deleted(monkeypatch)
     read = RelationRepository.get_component_edges
 
     def delete_bridge():
-      with TestSession() as session:
+      with TestSession.begin() as session:
         session.connection().execute(
           sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = :id"), {"id": bridge}
         )
-        session.commit()
 
     async def delete_after_first_read(self, *args, **kwargs):
       rows = await read(self, *args, **kwargs)

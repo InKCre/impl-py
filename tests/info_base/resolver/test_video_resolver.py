@@ -144,9 +144,9 @@ class _Scene:
       child = seed_block(BlockForm(resolver=resolver, content=text, storage=storage), db)
       assert self.root.id is not None and child.id is not None
       edge = seed_relation(self.root.id, child.id, role, db)
-      assert edge.id is not None
-      self.seeded.add(edge.id)
-      return child
+    assert edge.id is not None
+    self.seeded.add(edge.id)
+    return child
 
   @property
   def writes(self):

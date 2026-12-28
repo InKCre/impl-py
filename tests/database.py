@@ -64,13 +64,30 @@ def seed_relation(
   content: str,
   db_session: sqlmodel.Session | None = None,
 ) -> RelationModel:
+  """A caller-owned session assigns IDs to all pending edges at flush or commit."""
   with _fixture_transaction(db_session) as db:
     row = RelationModel(
       from_block_id=from_block_id, to_block_id=to_block_id, content=content
     )
     db.add(row)
-    db.flush()
     return row
+
+
+def seed_incomplete_relation(
+  from_block_id: int | None,
+  to_block_id: int | None,
+  content: str,
+  db_session: sqlmodel.Session | None = None,
+) -> int:
+  """Insert a historical NULL endpoint outside the current Relation model."""
+  with _fixture_transaction(db_session) as db:
+    db.flush()
+    insert = (
+      sqlmodel.insert(RelationModel)
+      .values(from_block_id=from_block_id, to_block_id=to_block_id, content=content)
+      .returning(sqlmodel.col(RelationModel.id))
+    )
+    return required_id(db.connection().scalar(insert))
 
 
 def read_relations(

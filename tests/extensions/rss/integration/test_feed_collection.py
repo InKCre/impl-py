@@ -20,7 +20,6 @@ from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.source import SourceModel
 from tests.jobs import run_source_job
@@ -30,6 +29,7 @@ from tests.database import (
   required_id,
   read_relations,
   seed_block,
+  seed_incomplete_relation,
   seed_relation,
 )
 from extensions.rss import Extension
@@ -544,12 +544,7 @@ async def test_materialize_preserves_missing_targets_and_per_item_results(materi
 
   batch = [valid.id, broken.id, valid.id]
   seed_relation(valid.id, child.id, CONTENT_RELATION)
-  with TestSession.begin() as db:
-    db.connection().execute(
-      sqlmodel.insert(RelationModel).values(
-        from_block_id=broken.id, to_block_id=None, content=CONTENT_RELATION
-      )
-    )
+  seed_incomplete_relation(broken.id, None, CONTENT_RELATION)
   rows = await materialize(batch)
   assert [row["status"] for row in rows] == ["existing", "failed", "existing"]
   assert rows[0] == rows[2] and rows[0]["content_block_id"] == child.id
@@ -720,11 +715,7 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
 
   with TestSession.begin() as db:
     seed_relation(ids[0], child.id, FULL_TEXT_RELATION, db)
-    db.connection().execute(
-      sqlmodel.insert(RelationModel).values(
-        from_block_id=ids[3], to_block_id=None, content=FULL_TEXT_RELATION
-      )
-    )
+    seed_incomplete_relation(ids[3], None, FULL_TEXT_RELATION, db)
     seed_relation(ids[5], child.id, FULL_TEXT_RELATION, db)
   duplicate = await collect(False, text=True, changed=1)
   (error,) = duplicate.state["diagnostics"]
@@ -761,11 +752,6 @@ async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
   assert single.keys() < original.keys() and list(single.values()) == ["five"]
   assert await replay() == {}
   (owner,) = read_relations(feed.id, content=FEED_RELATION)
-  with TestSession.begin() as db:
-    db.connection().execute(
-      sqlmodel.insert(RelationModel).values(
-        from_block_id=owner.from_block_id, to_block_id=None, content=ENCLOSURE_RELATION
-      )
-    )
+  seed_incomplete_relation(owner.from_block_id, None, ENCLOSURE_RELATION)
   with pytest.raises(FeedGraphIntegrityError, match="exact metadata"):
     await replay()

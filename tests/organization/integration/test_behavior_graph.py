@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Iterable
 
 import pytest
-import sqlalchemy
 from sqlalchemy.exc import MultipleResultsFound
 from sqlmodel import Session
 
@@ -27,7 +26,13 @@ from inkcre_core.business.organization import (
   register_core_organization_behaviors,
 )
 from inkcre_core.schemas.info_base.block import BlockForm
-from tests.database import TestSession, delete_blocks, seed_blocks, seed_relation
+from tests.database import (
+  TestSession,
+  delete_blocks,
+  seed_blocks,
+  seed_incomplete_relation,
+  seed_relation,
+)
 
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
@@ -193,13 +198,7 @@ async def test_neighborhood_pages_across_both_directions():
   empty = await read(b, direction="out", contents=("skip",))
   assert empty and not empty.graph.relations and [x.id for x in empty.graph.blocks] == [b]
 
-  with TestSession.begin() as db:
-    partial = db.connection().scalar(
-      sqlalchemy.text(
-        "INSERT INTO inkcre.relations(from_, content) VALUES (:id, 'x') RETURNING id"
-      ),
-      {"id": center},
-    )
+  partial = seed_incomplete_relation(center, None, "x")
   incomplete = await read(center, limit=1)
   assert incomplete and not incomplete.graph.relations and incomplete.next_cursor == partial
   delete_blocks([center])

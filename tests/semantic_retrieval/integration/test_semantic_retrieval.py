@@ -73,8 +73,8 @@ async def test_real_maintenance_freshness_and_global_retrieval(
     alpha_id, beta_id = alpha.id, beta.id
     assert alpha_id is not None and beta_id is not None
     relation = seed_relation(alpha_id, beta_id, "owns", db)
-    relation_id = relation.id
-    assert relation_id is not None
+  relation_id = relation.id
+  assert relation_id is not None
 
   async def embed(_self, _config, _model, inputs, dimensions):
     assert dimensions == 3
@@ -300,8 +300,8 @@ async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch, embedding
     assert private_id is not None and public_id is not None
     incoming = seed_relation(public_id, private_id, "incoming edge", db)
     outgoing = seed_relation(private_id, public_id, "outgoing edge", db)
-    assert incoming.id is not None and outgoing.id is not None
-    edge_ids = incoming.id, outgoing.id
+  assert incoming.id is not None and outgoing.id is not None
+  edge_ids = incoming.id, outgoing.id
 
   await SemanticRetrievalManager.maintain(profile_id)
   assert "default indexing" in batches
