@@ -138,7 +138,7 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "test:migrations" = { cmd = "python -m pytest -q tests/migrations", help = "运行迁移测试，需独占库" }
 "check:migrations" = { help = "核对迁移代码和历史", composite = ["lint:migrations", "check:migration-history"] }
 "check:automation" = { help = "检查自动化脚本的 Bash 语法", shell = 'for script in scripts/automation/*.sh; do bash -n "$script" || exit; done' }
-"check:migration-history" = { cmd = "python scripts/check_migration_history.py {args}", help = "核对迁移历史完整性" }
+"check:migration-history" = { cmd = "python scripts/check_migration_history.py {args}", help = "离线核对迁移历史，可传入 Git 基线" }
 "check:releases" = { cmd = "python scripts/release.py check {args}", help = "核对独立发行范围和变更说明" }
 "build:extension-preview" = { cmd = "python scripts/build_extension_preview.py {args}", help = "构建扩展预览 wheel" }
 "release:prepare" = { cmd = "python scripts/release.py prepare {args}", help = "写入待发布版本和变更日志" }
@@ -154,7 +154,7 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "check" = { help = "运行 Core 离线检查和打包验证", composite = ["check:scope", "check:foundation", "format:check", "lint", "typecheck", "check:core-package", "test:offline"] }
 "db:revision" = { cmd = "alembic revision -m {args}", help = "创建空迁移，传入说明" }
 "db:generate" = { cmd = "alembic revision --autogenerate -m {args}", help = "从表结构差异生成迁移草稿" }
-"db:record" = { cmd = "python scripts/check_migration_history.py --record-new", help = "登记新迁移的校验值" }
+"db:record" = { cmd = "python scripts/check_migration_history.py --record-new", help = "检查迁移链后登记新迁移，保留历史校验值" }
 "db:migrate" = { cmd = "alembic upgrade head", help = "把目标库迁移到最新版本" }
 "db:init" = { cmd = "python scripts/database.py init {args}", help = "按 --profile 初始化目标库" }
 "db:provision-roles" = { cmd = "python scripts/database.py provision-roles", help = "配置数据库角色及口令" }

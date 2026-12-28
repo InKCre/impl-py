@@ -1,245 +1,162 @@
+"""Check migration history offline or record new revisions after reviewing them."""
+
+import argparse
 from hashlib import sha256
-from dataclasses import dataclass
-import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from tempfile import TemporaryDirectory
+from typing import Annotated
+import warnings
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from alembic.util import CommandError
+from pydantic import BaseModel, Field
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-VERSIONS_DIRECTORY = PROJECT_ROOT / "migrations" / "versions"
-MANIFEST_PATH = Path("migrations/revision-integrity.json")
-MANIFEST_FILE = PROJECT_ROOT / MANIFEST_PATH
-MANIFEST_FORMAT = 2
+MANIFEST = Path("migrations/revision-integrity.json")
+type Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+type Filename = Annotated[str, Field(pattern=r"^[^/\\]+\.py$")]
 
 
-@dataclass(frozen=True)
-class RevisionManifest:
-  format: int
-  revisions: dict[str, str]
-  baseline: str | None = None
-  previous_manifest_sha256: str | None = None
+class RevisionManifest(BaseModel, strict=True, extra="allow", hide_input_in_errors=True):
+  format: int = Field(ge=1, le=2)
+  baseline: str | None = Field(default=None, min_length=1)
+  previous_manifest_sha256: Digest | None = None
+  revisions: dict[Filename, Digest]
 
 
-def _load_manifest(content: str, source: str) -> RevisionManifest:
+def load_manifest(content: bytes, source: str) -> RevisionManifest:
   try:
-    document: Any = json.loads(content)
-    revision_hashes = document["revisions"]
-  except (json.JSONDecodeError, KeyError, TypeError) as error:
-    raise ValueError(f"{source} is not a valid revision manifest") from error
+    manifest = RevisionManifest.model_validate_json(content)
+  except ValueError as error:
+    raise ValueError(f"{source}: {error}") from error
+  if manifest.format == 2 and not (manifest.baseline and manifest.previous_manifest_sha256):
+    raise ValueError(f"{source} has invalid hard-cut metadata")
+  return manifest
 
-  manifest_format = document.get("format")
-  if manifest_format not in {1, MANIFEST_FORMAT} or not isinstance(revision_hashes, dict):
-    raise ValueError(f"{source} has an unsupported revision manifest format")
 
-  if not all(
-    isinstance(name, str)
-    and Path(name).name == name
-    and name.endswith(".py")
-    and isinstance(digest, str)
-    and len(digest) == 64
-    for name, digest in revision_hashes.items()
+def git(*args: str) -> bytes:
+  try:
+    return subprocess.check_output(["git", *args], cwd=PROJECT_ROOT, stderr=subprocess.PIPE)  # noqa: S603
+  except subprocess.CalledProcessError as error:
+    detail = error.stderr.decode(errors="replace").strip()
+    raise ValueError(f"git {' '.join(args)}: {detail}") from error
+
+
+def compare_base(current: RevisionManifest, ref: str) -> str:
+  """Only a new manifest format may intentionally replace the entire baseline."""
+  no_manifest = f"Migration integrity baseline bootstrapped; {ref} has no manifest"
+  if ref and not ref.strip("0"):
+    return no_manifest
+  commit = (
+    git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+  )
+  if not git("ls-tree", commit, "--", MANIFEST.as_posix()):
+    return no_manifest
+
+  raw = git("cat-file", "blob", f"{commit}:{MANIFEST.as_posix()}")
+  base = load_manifest(raw, f"{ref}:{MANIFEST}")
+  if (
+    current.format == base.format + 1
+    and current.previous_manifest_sha256 == sha256(raw).hexdigest()
   ):
-    raise ValueError(f"{source} contains an invalid revision entry")
-
-  baseline = document.get("baseline")
-  previous_manifest_sha256 = document.get("previous_manifest_sha256")
-  if manifest_format == MANIFEST_FORMAT:
-    if (
-      not isinstance(baseline, str)
-      or not baseline
-      or not isinstance(previous_manifest_sha256, str)
-      or len(previous_manifest_sha256) != 64
-    ):
-      raise ValueError(f"{source} has invalid hard-cut metadata")
-
-  return RevisionManifest(
-    format=manifest_format,
-    revisions=revision_hashes,
-    baseline=baseline,
-    previous_manifest_sha256=previous_manifest_sha256,
-  )
-
-
-def _worktree_manifest() -> RevisionManifest:
-  return _load_manifest(MANIFEST_FILE.read_text(), str(MANIFEST_PATH))
-
-
-def _revision_files() -> dict[str, Path]:
-  return {path.name: path for path in VERSIONS_DIRECTORY.glob("*.py") if path.is_file()}
-
-
-def _protected_revision_violations(
-  expected: dict[str, str],
-  revision_files: dict[str, Path],
-) -> list[str]:
-  violations: list[str] = []
-
-  missing = set(expected) - set(revision_files)
-  violations.extend(f"missing revision: {name}" for name in sorted(missing))
-
-  for name, expected_digest in sorted(expected.items()):
-    revision = revision_files.get(name)
-    if revision is None:
-      continue
-    actual_digest = sha256(revision.read_bytes()).hexdigest()
-    if actual_digest != expected_digest:
-      violations.append(f"modified revision: {name}")
-
-  return violations
-
-
-def validate_worktree_manifest() -> list[str]:
-  """Return integrity violations for the checked-out revision files."""
-  expected = _worktree_manifest()
-  revision_files = _revision_files()
-  violations = _protected_revision_violations(expected.revisions, revision_files)
-  unrecorded = set(revision_files) - set(expected.revisions)
-  violations.extend(f"unrecorded revision: {name}" for name in sorted(unrecorded))
-  return violations
-
-
-def validate_revision_graph() -> list[str]:
-  """Return structural violations in the checked-out Alembic graph."""
-  config = Config(PROJECT_ROOT / "alembic.ini")
-  scripts = ScriptDirectory.from_config(config)
-  violations: list[str] = []
-  bases = scripts.get_bases()
-  heads = scripts.get_heads()
-  if len(bases) != 1:
-    violations.append(f"expected one migration base, found {len(bases)}")
-  if len(heads) != 1:
-    violations.append(f"expected one migration head, found {len(heads)}")
-  revisions = list(scripts.walk_revisions(base="base", head="heads"))
-  revision_ids = [revision.revision for revision in revisions]
-  if not revisions:
-    violations.append("migration graph is empty")
-  if len(revision_ids) != len(set(revision_ids)):
-    violations.append("migration graph contains duplicate revision identifiers")
-  return violations
-
-
-def record_new_revisions() -> int:
-  """Append new revision digests without changing the protected baseline."""
-  manifest = _worktree_manifest()
-  current = manifest.revisions
-  revision_files = _revision_files()
-  violations = _protected_revision_violations(current, revision_files)
-  if violations:
-    print(
-      "ERROR: refusing to record while protected revisions have changed:",
-      file=sys.stderr,
+    return f"Migration hard cut {current.baseline} is linked to {ref}"
+  if current.model_dump(exclude={"revisions"}) != base.model_dump(exclude={"revisions"}):
+    raise ValueError(f"migration baseline is not linked to the base manifest at {ref}")
+  changed = sorted(base.revisions.items() - current.revisions.items())
+  if changed:
+    raise ValueError(
+      "changed protected manifest entry: " + ", ".join(name for name, _ in changed)
     )
-    for violation in violations:
-      print(f"  {violation}", file=sys.stderr)
-    return 1
+  return f"Migration history is append-only relative to {ref}"
 
-  new_names = sorted(set(revision_files) - set(current))
-  if not new_names:
-    print("No new migration revisions to record")
-    return 0
 
-  updated = dict(current)
-  for name in new_names:
-    updated[name] = sha256(revision_files[name].read_bytes()).hexdigest()
+def check_graph(sources: dict[str, bytes]) -> None:
+  try:
+    # Check precisely the hashed source, even after a same-size edit within one second.
+    with TemporaryDirectory() as snapshot, warnings.catch_warnings():
+      for name, data in sources.items():
+        (Path(snapshot) / name).write_bytes(data)
+      scripts = ScriptDirectory(snapshot, version_locations=[snapshot])
+      # Alembic warns before overwriting a duplicate or failing on a missing parent.
+      warnings.filterwarnings(
+        "error", category=UserWarning, module=r"alembic\.script\.revision"
+      )
+      revisions = list(scripts.walk_revisions())
+  except Exception as error:
+    raise ValueError(f"cannot load migration graph: {error}") from error
+  for script in revisions:
+    if not isinstance(script.revision, str) or not script.revision.strip():
+      raise ValueError(f"invalid revision identifier: {Path(script.path).name}")
+  for label, ids in (("base", scripts.get_bases()), ("head", scripts.get_heads())):
+    if len(ids) != 1:
+      raise ValueError(
+        f"expected one migration {label}, found {len(ids)}: {', '.join(ids)}"
+      )
+  unseen = sources.keys() - {Path(s.path).name for s in revisions}
+  if unseen:
+    raise ValueError("not in Alembic graph: " + ", ".join(sorted(unseen)))
 
-  document = {
-    "format": manifest.format,
-    "baseline": manifest.baseline,
-    "previous_manifest_sha256": manifest.previous_manifest_sha256,
-    "revisions": dict(sorted(updated.items())),
+
+def check(record: bool, base_ref: str | None) -> str:
+  path = PROJECT_ROOT / MANIFEST
+  current = load_manifest(path.read_bytes(), str(MANIFEST))
+  scripts = ScriptDirectory.from_config(Config(PROJECT_ROOT / "alembic.ini"))
+  sources = {
+    p.name: p.read_bytes()
+    for p in sorted(Path(scripts.versions).glob("*.py"))
+    if p.is_file()
   }
-  MANIFEST_FILE.write_text(f"{json.dumps(document, indent=2)}\n")
-  print(f"Recorded {len(new_names)} new migration revision(s):")
-  for name in new_names:
-    print(f"  {name}")
-  return 0
-
-
-def _base_manifest(base_ref: str) -> tuple[RevisionManifest, str] | None:
-  if base_ref and set(base_ref) == {"0"}:
-    return None
-
-  ref_check = subprocess.run(  # noqa: S603
-    ["git", "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
-    cwd=PROJECT_ROOT,
-    check=False,
-    capture_output=True,
-    text=True,
-  )
-  if ref_check.returncode != 0:
-    raise ValueError(f"cannot resolve Git base ref {base_ref!r}")
-
-  result = subprocess.run(  # noqa: S603
-    ["git", "show", f"{base_ref}:{MANIFEST_PATH.as_posix()}"],
-    cwd=PROJECT_ROOT,
-    check=False,
-    capture_output=True,
-    text=True,
-  )
-  if result.returncode != 0:
-    return None
-  return (
-    _load_manifest(result.stdout, f"{base_ref}:{MANIFEST_PATH}"),
-    sha256(result.stdout.encode()).hexdigest(),
-  )
+  files = {name: sha256(src).hexdigest() for name, src in sources.items()}
+  violations = [
+    f"{'modified' if name in files else 'missing'} revision: {name}"
+    for name, digest in sorted(current.revisions.items())
+    if files.get(name) != digest
+  ]
+  if violations:
+    raise ValueError("\n".join(violations))
+  check_graph(sources)
+  new = sorted(files.keys() - current.revisions.keys())
+  if not record:
+    if new:
+      raise ValueError(
+        "unrecorded revision: "
+        + ", ".join(new)
+        + "\nReview the new revisions, then run pdm run db:record."
+      )
+    if base_ref is not None:
+      return compare_base(current, base_ref)
+    return "Migration revision integrity manifest is current"
+  if not new:
+    return "No new migration revisions to record"
+  current.revisions = files
+  path.write_text(current.model_dump_json(indent=2, exclude_unset=True) + "\n")
+  return f"Recorded {len(new)} new migration revision(s):\n  " + "\n  ".join(new)
 
 
 def main() -> int:
-  """Validate the worktree and preserve every manifest entry from the base."""
-  if sys.argv[1:] == ["--record-new"]:
-    return record_new_revisions()
-
-  if len(sys.argv) > 2:
-    print(
-      "usage: python scripts/check_migration_history.py [--record-new | base-ref]",
-      file=sys.stderr,
-    )
-    return 2
-
+  parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument(
+    "--record-new",
+    action="store_true",
+    help="Append new revisions without changing protected ones.",
+  )
+  mode.add_argument(
+    "base_ref",
+    nargs="?",
+    metavar="BASE_REF",
+    help="Also compare the manifest with a Git commit, e.g. origin/main.",
+  )
+  args = parser.parse_args()
   try:
-    current = _worktree_manifest()
-    violations = validate_worktree_manifest()
-    violations.extend(validate_revision_graph())
-    base_ref = sys.argv[1] if len(sys.argv) == 2 else None
-    base_result = _base_manifest(base_ref) if base_ref is not None else None
-  except (OSError, ValueError) as error:
+    print(check(args.record_new, args.base_ref))
+  except (OSError, ValueError, CommandError) as error:
     print(f"ERROR: {error}", file=sys.stderr)
     return 1
-
-  if base_result is not None:
-    base, base_digest = base_result
-    same_baseline = current.format == base.format and current.baseline == base.baseline
-    authorized_hard_cut = (
-      current.format == base.format + 1 and current.previous_manifest_sha256 == base_digest
-    )
-    if same_baseline:
-      for name, digest in sorted(base.revisions.items()):
-        if current.revisions.get(name) != digest:
-          violations.append(f"changed protected manifest entry: {name}")
-    elif not authorized_hard_cut:
-      violations.append("migration hard cut is not linked to the base manifest")
-
-  if violations:
-    print("ERROR: migration history integrity failed:", file=sys.stderr)
-    for violation in violations:
-      print(f"  {violation}", file=sys.stderr)
-    return 1
-
-  if base_ref is not None and base_result is None:
-    print(f"Migration integrity baseline bootstrapped; {base_ref} has no manifest")
-  elif base_ref is not None and base_result is not None:
-    base, _base_digest = base_result
-    if current.format == base.format + 1:
-      print(f"Migration hard cut {current.baseline} is linked to {base_ref}")
-    else:
-      print(f"Migration history is append-only relative to {base_ref}")
-  else:
-    print("Migration revision integrity manifest is current")
   return 0
 
 

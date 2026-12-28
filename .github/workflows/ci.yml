@@ -33,6 +33,8 @@ jobs:
 
   repository:
     name: impl-py checks
+    env:
+      BASE_REVISION: ${{ github.event.pull_request.base.sha }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -50,10 +52,12 @@ jobs:
       - name: Install locked dependencies
         run: bash scripts/automation/repository_check.sh prepare core
 
+      - name: Enforce append-only migration history
+        if: github.event_name == 'pull_request'
+        run: pdm run check:migration-history "$BASE_REVISION"
+
       - name: Enforce release intent
         env:
-          BASE_REVISION: >-
-            ${{ github.event.pull_request.base.sha }}
           RELEASE_PR: >-
             ${{ github.event.pull_request.head.repo.full_name == github.repository &&
                 (github.event.pull_request.head.ref == 'release/next' ||
@@ -70,10 +74,6 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: "315532800"
         run: pdm run check:extension-wheels
-
-      - name: Enforce append-only migration history
-        if: github.event_name == 'pull_request'
-        run: pdm run check:migration-history "origin/${{ github.base_ref }}"
 
       - name: Validate GitHub Actions definitions
         run: pdm run pre-commit run actionlint --all-files

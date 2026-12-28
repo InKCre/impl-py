@@ -53,7 +53,7 @@ repos:
         name: Check migration integrity
         entry: pdm run check:migration-history
         language: system
-        files: ^(alembic\.ini|migrations/|tests/migrations/)
+        files: ^(alembic\.ini|migrations/|scripts/check_migration_history\.py|tests/migrations/)
         pass_filenames: false
       - id: check-cli
         name: Check independent CLI project
