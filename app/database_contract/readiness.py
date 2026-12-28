@@ -31,7 +31,7 @@ from .constants import (
   PROTOCOL_SCHEMA,
 )
 from .migration import get_repository_heads
-from .protocol import PROTOCOL_FUNCTIONS, protocol_database_function_signatures
+from .protocol import protocol_database_function_signatures
 
 
 TABLE_PRIVILEGES = {
@@ -244,9 +244,10 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
       name: (tuple(args or ()), tuple(types), returns, many, volatility)
       for name, args, types, returns, many, volatility in functions
     }
-    if names != sorted(PROTOCOL_FUNCTIONS):
+    expected = protocol_database_function_signatures()
+    if names != sorted(expected):
       problems.append("protocol_functions")
-    elif signatures != protocol_database_function_signatures():
+    elif signatures != expected:
       problems.append("protocol_function_signatures")
     for name in names:
       check("function", name, {"EXECUTE"})
