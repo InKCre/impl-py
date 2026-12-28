@@ -62,6 +62,8 @@ from inkcre_core.schemas.info_base.query import BlockQueryFilters, fits_postgres
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 
 
+type _TextRanges = tuple[str, typing.Collection[tuple[str, str]]]
+
 _PUBLICATION_HISTORY_LIMIT = 16
 _PUBLICATION_SNAPSHOTS = sa.Table(
   "publication_snapshots",
@@ -570,6 +572,14 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     self._session.add_all(blocks)
     await self._session.flush()
 
+  async def update_contents(self, updates: typing.Mapping[BlockID, str]) -> None:
+    """Update only text, in ID order. A missing block aborts the transaction."""
+    if updates:
+      await self._session.execute(
+        sa.update(BlockModel),
+        [{"id": key, "content": updates[key]} for key in sorted(updates)],
+      )
+
   async def get_random_many(self, count: int) -> tuple[BlockModel, ...]:
     """Return up to count distinct random Blocks."""
     if count <= 0:
@@ -738,18 +748,14 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     )
     return (await self._session.scalars(statement)).first()
 
-  async def get_incoming_blocks(
-    self,
+  @staticmethod
+  def _incoming(
     to_id: BlockID,
     content: str,
-    *,
     resolvers: typing.Collection[str],
-    json_ranges: tuple[str, typing.Collection[tuple[str, str]]] | None = None,
-  ) -> tuple[BlockModel, ...]:
-    """Read source Blocks of a named edge to one target, limited by resolver.
-
-    If specified, the inline JSON text field must match at least one inclusive range.
-    """
+    json_ranges: _TextRanges | None,
+  ) -> sa.Select[tuple[BlockModel]] | None:
+    """Match a named edge and optionally one of the inclusive JSON field ranges."""
     statement = (
       sqlmodel.select(BlockModel)
       .join(RelationModel, BLOCK_ID == FROM_BLOCK)
@@ -763,12 +769,72 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     if json_ranges is not None:
       field, ranges = json_ranges
       if not ranges:
-        return ()
+        return None
       value = _inline_json_text(resolvers, field).collate("C")
       statement = statement.where(
         sa.or_(*(sa.and_(value >= first, value <= last) for first, last in ranges))
       )
-    return await self._rows(statement)
+    return statement
+
+  async def get_incoming_blocks(
+    self,
+    to_id: BlockID,
+    content: str,
+    *,
+    resolvers: typing.Collection[str],
+    json_ranges: _TextRanges | None = None,
+  ) -> tuple[BlockModel, ...]:
+    statement = self._incoming(to_id, content, resolvers, json_ranges)
+    return await self._rows(statement) if statement is not None else ()
+
+  async def get_incoming_contents(
+    self,
+    to_id: BlockID,
+    content: str,
+    *,
+    resolvers: typing.Collection[str],
+    json_ranges: _TextRanges | None = None,
+  ) -> typing.Sequence[tuple[BlockID, ResolverType, str]]:
+    """Return stored text in block order without putting every row in the session."""
+    statement = self._incoming(to_id, content, resolvers, json_ranges)
+    if statement is None:
+      return ()
+    query = statement.with_only_columns(
+      sa.type_coerce(BLOCK_ID, sa.Integer), BLOCK_RESOLVER, sqlmodel.col(BlockModel.content)
+    )
+    return (await self._session.execute(query)).tuples().all()
+
+  @staticmethod
+  def _with_outgoing(content_prefix: str):
+    return (
+      sqlmodel.select(BlockModel, RelationModel)
+      .outerjoin(
+        RelationModel,
+        sa.and_(
+          FROM_BLOCK == BLOCK_ID,
+          RELATION_CONTENT.startswith(content_prefix, autoescape=True),
+        ),
+      )
+      .order_by(BLOCK_ID, RELATION_ID)
+    )
+
+  async def content_with_targets(
+    self, block_ids: typing.Collection[BlockID], content_prefix: str
+  ) -> dict[BlockID, tuple[str, dict[str, list[BlockID]]]]:
+    """Keep each source's stored text, even when it has no matching target."""
+    ids = _lookup_ids(block_ids)
+    if not ids:
+      return {}
+    query = self._with_outgoing(content_prefix).where(in_ids(BLOCK_ID, ids))
+    rows = query.with_only_columns(
+      BLOCK_ID, sqlmodel.col(BlockModel.content), RELATION_CONTENT, TO_BLOCK
+    )
+    found: dict[int, tuple[str, dict[str, list[int]]]] = {}
+    for key, text, label, target in await self._session.execute(rows):
+      _, links = found.setdefault(key, (text, {}))
+      if target is not None:
+        links.setdefault(label, []).append(target)
+    return found
 
   async def get_with_outgoing(
     self,
@@ -800,18 +866,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     if not selections:
       return ()
     selection = selections[0] if len(selections) == 1 else sa.union(*selections)
-    statement = (
-      sqlmodel.select(BlockModel, RelationModel)
-      .outerjoin(
-        RelationModel,
-        sa.and_(
-          FROM_BLOCK == BLOCK_ID,
-          RELATION_CONTENT.startswith(content_prefix, autoescape=True),
-        ),
-      )
-      .where(BLOCK_ID.in_(selection))
-      .order_by(BLOCK_ID, RELATION_ID)
-    )
+    statement = self._with_outgoing(content_prefix).where(BLOCK_ID.in_(selection))
     return tuple(
       (block, relation) for block, relation in await self._session.execute(statement)
     )
@@ -1109,6 +1164,22 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       .order_by(RELATION_ID)
     )
     return await self._rows(statement)
+
+  async def outgoing_targets(
+    self, block_ids: typing.Collection[BlockID], *contents: str
+  ) -> dict[str, dict[BlockID, list[BlockID]]]:
+    """Preserve parallel edges in ID order for each edge name and source."""
+    result: dict[str, dict[int, list[int]]] = {name: {} for name in contents}
+    ids = _lookup_ids(block_ids)
+    if ids and contents:
+      edges = self._for_endpoints(ids, contents, "from").with_only_columns(
+        RELATION_CONTENT, FROM_BLOCK, TO_BLOCK
+      )
+      for name, source, target in await self._session.execute(
+        edges.where(TO_BLOCK.is_not(None)).order_by(RELATION_ID)
+      ):
+        result[name].setdefault(source, []).append(target)
+    return result
 
   async def get_outgoing_many(
     self,

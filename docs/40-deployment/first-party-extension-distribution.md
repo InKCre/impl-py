@@ -41,6 +41,16 @@ class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ex
 
 处理图记录时，`inkcre_core.schemas.info_base.row_id(row)` 返回块或关系的整数 ID。新建对象在写入前可能还没有 ID，此时调用会报错。按 ID 查多条记录可用 `await uow.blocks.get_many_indexed(ids)` 或 `await uow.relations.get_many_indexed(ids)`，不存在的 ID 不出现在结果中。需要加锁时在同一个工作单元内传 `lock=True`，完成读写后再退出。
 
+做整批统计时，可以像[会计扩展](../../extensions/accounting/graph.py)一样直接读取需要的字段，减少数据库传输和内存开销。
+
+| 需要的数据 | 0.3.23 起提供的接口 |
+| --- | --- |
+| 指向某块的来源编号、解析器和原始正文 | `uow.blocks.get_incoming_contents(target, relation, resolvers=names)` |
+| 每个来源的原始正文和按关系名分组的目标 | `uow.blocks.content_with_targets(ids, prefix)`，按字面前缀匹配 |
+| 按关系名、来源编号分组的目标编号 | `uow.relations.outgoing_targets(ids, *names)`，按完整关系名匹配 |
+
+这些异步接口返回存储的文本和编号。外部文件的正文仍要通过存储服务读取。目标编号按关系 ID 升序排列，重复关系保留，没有目标的关系不计入列表。批量替换正文用 `await uow.blocks.update_contents({block_id: text})`。调用方仍要负责业务锁，例如会计扩展先锁定账簿。编号不存在时让异常传出工作单元，整批回滚。
+
 ## 声明输入和能力
 
 同一版本的 SDK 也支持在执行器上声明各自的输入。以 [Mail](../../extensions/mail/source.py) 为例。

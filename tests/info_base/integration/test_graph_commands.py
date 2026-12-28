@@ -295,6 +295,15 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
       endpoints, contents=("stars",), visit=found.append
     )
     assert [row.id for row in found] == [edge.id]
+    await graph.blocks.update_contents({right.id: "end", left.id: "start"})
+    assert (left.content, right.content) == ("start", "end")
+    assert await graph.blocks.content_with_targets([*endpoints, 2**63], "star") == {
+      left.id: ("start", {"stars": [right.id]}),
+      right.id: ("end", {}),
+    }
+    assert await graph.relations.outgoing_targets(endpoints, "stars") == {
+      "stars": {left.id: [right.id]}
+    }
     await graph.relations.delete_many([edge.id, *range(-70000, 0)])
     assert not await graph.relations.get_for_endpoints(endpoints, contents=("stars",))
     await graph.blocks.delete_many(endpoints)

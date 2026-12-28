@@ -1,7 +1,6 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from fractions import Fraction
-
-from inkcre_core.schemas.info_base.block import BlockModel
 
 from .catalog import BookContext, list_accounts, load_book
 from .domain import (
@@ -25,7 +24,6 @@ from .graph import (
   Graph,
   Node,
   content,
-  encoded,
   edge,
   posting_links,
   posting_rows,
@@ -34,8 +32,6 @@ from .graph import (
   row_id,
   view,
 )
-
-
 from .monthly import (
   SUMMARY,
   Monthly,
@@ -78,7 +74,7 @@ def voucher_with_lines(node: Node, lines: list[Data]) -> Data:
 
 async def read_voucher(graph: Graph, node: Node) -> Data:
   tx = row_id(node.block)
-  return voucher_with_lines(node, (await graph.postings((tx,), nodes={tx: node}))[tx])
+  return voucher_with_lines(node, (await graph.postings({tx: node.targets("posting")}))[tx])
 
 
 async def transaction(graph: Graph, book: int, tx: int) -> Data:
@@ -243,30 +239,31 @@ def voucher_links(doc: Data, tx: int) -> list[tuple[int, int, str]]:
 async def write_vouchers(
   graph: Graph,
   book: int,
-  docs: list[Data],
+  docs: Sequence[Data],
   *,
-  links: list[tuple[int, int, str]] | None = None,
-  new_period: Data | None = None,
+  links: Sequence[tuple[int, int, str]] = (),
+  periods: Sequence[Data] = (),
 ) -> None:
-  """Allocate headers and posting IDs together, then connect them in document order."""
+  """Allocate vouchers, postings and new periods together, then connect them in order."""
   forms = [("transaction", voucher_header(doc)) for doc in docs if "id" not in doc]
   forms.extend(("posting", row) for doc in docs for row in posting_rows(doc["lines"]))
-  if new_period is not None:
-    forms.append(("period", new_period))
-  blocks = await graph.add_blocks(forms)
-  created = iter(blocks)
-  edges = list(dict.fromkeys(links or ()))
+  forms.extend(("period", row) for row in periods)
+  created = iter(await graph.add_blocks(forms))
+  edges = list(dict.fromkeys(links))
   for doc in docs:
     if "id" not in doc:
       doc["id"] = row_id(next(created))
       edges.append((doc["id"], book, "book"))
     edges.extend(voucher_links(doc, doc["id"]))
-  if new_period is not None:
-    edges.append((row_id(blocks[-1]), book, "book"))
+  header_end = len(edges)
   for doc in docs:
     for position, line in enumerate(doc["lines"], 1):
       line.update(id=row_id(next(created)), position=position)
       edges.extend(posting_links(doc["id"], line["id"], line))
+  # Preserve graph order. A reversal opens its month with its header, while
+  # batch imports have always linked their new months after the postings.
+  position = header_end if docs and docs[0].get("reverses_id") else len(edges)
+  edges[position:position] = [(row_id(period), book, "book") for period in created]
   await graph.links(edges)
 
 
@@ -385,8 +382,9 @@ class PostingBatch:
     self.cash = {i for i, account in context.accounts.items() if account["cash"]}
     self.periods: dict[str, Data] = {}
     self.summaries: dict[str, Monthly] = {}
+    self.updates: dict[int, Data] = {}
 
-  def record(self, doc: Data, actor: str | None = None) -> Data:
+  def record(self, doc: Data, actor: str | None = None) -> None:
     # Imported postings already carry their original state and no local author.
     if doc["state"] == "draft":
       doc.update(state="posted", posted_by=actor)
@@ -400,27 +398,34 @@ class PostingBatch:
     doc["number"] = numbers[series] = numbers.get(series, 0) + 1
     if key in self.summaries:
       self.summaries[key].add(doc, doc["lines"], self.cash)
-    return period
+    if "id" in doc:
+      self.updates[doc["id"]] = voucher_header(doc)
 
   def summarize(self) -> None:
+    self.context.periods.update(self.periods)
     for key, summary in self.summaries.items():
       self.periods[key][SUMMARY] = summary.dump()
 
-  async def save(self, graph: Graph, updated: list[BlockModel]) -> None:
+  async def save(
+    self,
+    graph: Graph,
+    vouchers: Sequence[Data] = (),
+    *,
+    links: Sequence[tuple[int, int, str]] = (),
+  ) -> None:
     self.summarize()
     new = []
     for period in self.periods.values():
       if "id" in period:
-        block = self.context.nodes[period["id"]].block
-        block.content = encoded(
-          {key: value for key, value in period.items() if key != "id"}
-        )
-        updated.append(block)
+        self.updates[period["id"]] = {
+          key: value for key, value in period.items() if key != "id"
+        }
       else:
         new.append(period)
-    if updated:
-      await graph.uow.blocks.save_many(updated)
-    await graph.add_many("period", new, self.context.settings["id"])
+    await graph.write_many(self.updates)
+    await write_vouchers(
+      graph, self.context.settings["id"], vouchers, links=links, periods=new
+    )
 
 
 async def post_many(
@@ -430,23 +435,23 @@ async def post_many(
     return []
   context = await load_book(graph, book, ids=ids)
   nodes = {identity: draft_node(context.nodes, book, identity) for identity in ids}
-  postings = await graph.postings(ids, nodes=nodes)
+  postings = await graph.postings(
+    {tx: node.targets("posting") for tx, node in nodes.items()}
+  )
   docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
   from .bills import require_unclaimed
 
   await require_unclaimed(graph, context, {doc["id"]: doc["evidence"] for doc in docs})
   batch = PostingBatch(context)
-  updated = []
   for doc in docs:
-    # A closing transfer has to see earlier postings in the same command.
-    if doc["kind"] == "profit_transfer":
+    if doc["kind"] == "profit_transfer" and batch.updates:
+      # Closing reads new months from the summaries and legacy months from the graph.
       batch.summarize()
+      await graph.write_many(batch.updates)
+      batch.updates.clear()
     (await check_voucher(graph, context, doc)).require_valid()
     batch.record(doc, actor)
-    block = nodes[doc["id"]].block
-    block.content = encoded(voucher_header(doc))
-    updated.append(block)
-  await batch.save(graph, updated)
+  await batch.save(graph)
   return docs
 
 
@@ -512,15 +517,8 @@ async def reverse(graph: Graph, book: int, body: Reverse, tx: int) -> Data:
   doc["reverses_id"] = tx
   (await check_voucher(graph, context, doc)).require_valid()
   batch = PostingBatch(context)
-  period = batch.record(doc, body.actor)
-  batch.summarize()
-  if "id" in period:
-    await graph.write(
-      context.nodes[period["id"]].block,
-      {key: value for key, value in period.items() if key != "id"},
-    )
-    period = None
-  await write_vouchers(graph, book, [doc], new_period=period)
+  batch.record(doc, body.actor)
+  await batch.save(graph, [doc])
   return doc
 
 
@@ -706,9 +704,9 @@ async def change_period(
     if sum(item.closing for item in closing.values()):
       issues.add("period", "trial balance differs from zero")
     drafts = [
-      row_id(row)
-      for row in await graph.children(book, "transaction")
-      if (data := content(row))["state"] == "draft" and period_for(data["date"]) <= key
+      identity
+      for identity, _, row in await graph.records(book, "transaction")
+      if row["state"] == "draft" and period_for(row["date"]) <= key
     ]
     if drafts:
       issues.add("transactions", "period still has draft vouchers", ids=drafts)

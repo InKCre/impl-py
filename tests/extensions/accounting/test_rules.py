@@ -7,7 +7,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 import pytest
 
-from extensions.accounting import catalog, gnucash, settlements
+from extensions.accounting import catalog, gnucash, journal, settlements
 from extensions.accounting.domain import Book, Commodity, Definition, Problem
 from extensions.accounting.gnucash_xml import Parsed
 from extensions.accounting.graph import Graph, content
@@ -175,6 +175,18 @@ async def test_period_status_agrees_with_posting(rest: Rest):
   assert reopened["accepts_postings"]
   assert (await rest("GET", "/periods/2026-11"))["accepts_postings"]
   await rest("POST", f"/transactions/{draft['id']}/post", {})
+
+  # Posting a previously empty month changes the amount to close in this batch.
+  closing = await rest(
+    "POST", "/periods/2026-12/profit-transfer", {"account_id": rest.accounts["retained"]}
+  )
+  late = await rest(
+    "POST", "/transactions", rest.entry("2026-10-05", "cash", "income", "2")
+  )
+  with pytest.raises(Problem, match="profit transfer draft is stale"):
+    async with graph_uow() as uow:
+      await journal.post_many(Graph(uow), rest.book, [late["id"], closing["id"]], None)
+  assert (await rest("GET", f"/transactions/{late['id']}"))["state"] == "draft"
 
 
 @pytest.mark.database

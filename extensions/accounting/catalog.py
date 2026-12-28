@@ -33,17 +33,16 @@ def templates() -> dict[str, Data]:
 
 async def add_commodity(graph: Graph, book: int, request: Commodity) -> Data:
   body = request.model_dump()
-  for row in await graph.children(book, "commodity"):
-    existing = content(row)
+  for existing in await graph.views(book, "commodity"):
     if (existing["namespace"], existing["code"]) == (request.namespace, request.code):
       if existing["unit"] != request.unit:
         fail("unit", "commodity already exists with a different unit", 409)
-      return view(row)
+      return existing
   return view(await graph.add("commodity", body, book))
 
 
 async def list_parties(graph: Graph, book: int) -> list[Data]:
-  return [view(row) for row in await graph.children(book, "party")]
+  return await graph.views(book, "party")
 
 
 async def add_party(graph: Graph, book: int, request: Party) -> Data:
@@ -200,7 +199,7 @@ async def patch_account(graph: Graph, book: int, body: AccountPatch, identity: i
 
 
 async def definitions(graph: Graph, book: int) -> list[Data]:
-  return [view(row) for row in await graph.children(book, "report_definition")]
+  return await graph.views(book, "report_definition")
 
 
 async def write_definition(

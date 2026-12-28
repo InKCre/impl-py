@@ -213,7 +213,7 @@ async def install(book: ID, template: str, definitions_only: bool = True, key: K
 @api.get("/books/{book}/commodities")
 async def commodities(book: ID):
   async def list_(graph):
-    return [view(row) for row in await graph.children(book, "commodity")]
+    return await graph.views(book, "commodity")
 
   return await read(list_, book=book)
 

@@ -1,6 +1,6 @@
 """Accounting types and graph access inside the caller's unit of work."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 import hashlib
 from itertools import batched
@@ -76,15 +76,6 @@ class Node:
       if link.content.startswith(prefix):
         yield link.content.removeprefix(prefix), link
 
-  def posting(self, *, dimensions: bool) -> Data:
-    return {
-      **view(self.block),
-      "account_id": self.targets("account")[0],
-      "dimensions": {name: link.to_block_id for name, link in self.tagged("dimension:")}
-      if dimensions
-      else {},
-    }
-
 
 def require_node(
   nodes: dict[int, Node], identity: int, kind: str, book: int | None = None
@@ -118,6 +109,26 @@ class Graph:
   async def children(self, book: int, kind: str, *others: str) -> tuple[BlockModel, ...]:
     return await self.uow.blocks.get_incoming_blocks(
       book, edge("book"), resolvers=tuple(map(resolver, (kind, *others)))
+    )
+
+  async def records(
+    self, book: int, *kinds: str, dates: Collection[tuple[str, str]] | None = None
+  ) -> Iterator[tuple[int, str, Data]]:
+    names = {resolver(kind): kind for kind in kinds}
+    rows = await self.uow.blocks.get_incoming_contents(
+      book,
+      edge("book"),
+      resolvers=names.keys(),
+      json_ranges=("date", dates) if dates is not None else None,
+    )
+    return ((identity, names[name], json.loads(raw)) for identity, name, raw in rows)
+
+  async def views(self, book: int, kind: str) -> list[Data]:
+    return [{"id": identity, **row} for identity, _, row in await self.records(book, kind)]
+
+  async def write_many(self, documents: dict[int, Data]) -> None:
+    await self.uow.blocks.update_contents(
+      {key: encoded(data) for key, data in documents.items()}
     )
 
   async def nodes(
@@ -181,25 +192,33 @@ class Graph:
       content_prefix=edge(label + ":") if prefixed else None,
     )
 
+  async def targets(
+    self, origins: Collection[int], *labels: str
+  ) -> tuple[dict[int, list[int]], ...]:
+    targets = await self.uow.relations.outgoing_targets(origins, *map(edge, labels))
+    return tuple(targets[edge(label)] for label in labels)
+
   async def postings(
-    self,
-    transactions: Sequence[int],
-    *,
-    dimensions: bool = True,
-    nodes: dict[int, Node] | None = None,
+    self, related: dict[int, list[int]], *, dimensions: bool = True
   ) -> dict[int, list[Data]]:
-    if nodes is None:
-      nodes = await self.nodes(transactions)
-    owners = {
-      posting: tx
-      for tx in transactions
-      if tx in nodes
-      for posting in nodes[tx].targets("posting")
-    }
-    result: dict[int, list[Data]] = {tx: [] for tx in transactions}
+    owners = {posting: tx for tx, posts in related.items() for posting in posts}
+    result: dict[int, list[Data]] = {tx: [] for tx in related}
+    prefix = edge("dimension:")
     for batch in batches(owners):
-      for identity, node in (await self.nodes(batch)).items():
-        result[owners[identity]].append(node.posting(dimensions=dimensions))
+      rows = await self.uow.blocks.content_with_targets(batch, PREFIX)
+      for identity, (text, targets) in rows.items():
+        tags = {
+          key.removeprefix(prefix): values[-1]
+          for key, values in targets.items()
+          if dimensions and key.startswith(prefix)
+        }
+        line = {
+          "id": identity,
+          **json.loads(text),
+          "account_id": targets[edge("account")][0],
+          "dimensions": tags,
+        }
+        result[owners[identity]].append(line)
     for lines in result.values():
       lines.sort(key=lambda line: line["position"])
     return result

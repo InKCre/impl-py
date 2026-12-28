@@ -114,8 +114,8 @@ async def assess(graph: Graph, parsed: Parsed, options: ImportOptions):
     booked = {guid: unit(row["commodity_id"]) for guid, row in accounts.items()}
     existing = {
       tx["external_guid"]: tx
-      for row in await graph.children(book, "transaction")
-      if (tx := content(row)).get("external_guid")
+      for _, _, tx in await graph.records(book, "transaction")
+      if tx.get("external_guid")
     }
   if base is None and not parsed.issues:
     problems.add(
@@ -315,9 +315,9 @@ async def import_commodities(
   graph: Graph, book: int, parsed: Parsed
 ) -> dict[tuple[str, str], int]:
   current = {
-    (data["namespace"], data["code"]): row_id(row)
-    for row in await graph.children(book, "commodity")
-    if (data := content(row))
+    (data["namespace"], data["code"]): identity
+    for identity, _, data in await graph.records(book, "commodity")
+    if data
   }
   missing = [
     (unit, count)
@@ -392,9 +392,9 @@ async def import_accounts(
 
 async def import_parties(graph: Graph, book: int, parsed: Parsed) -> dict[str, int]:
   parties = {
-    data["guid"]: row_id(row)
-    for row in await graph.children(book, "party")
-    if "guid" in (data := content(row))
+    row["guid"]: identity
+    for identity, _, row in await graph.records(book, "party")
+    if "guid" in row
   }
   pending = [item for key, item in parsed.parties.items() if key not in parties]
   rows = await graph.add_many("party", pending, book)
@@ -485,7 +485,7 @@ async def import_transactions(  # noqa: PLR0913
         posting.record(voucher)
       vouchers.append(voucher)
     await write_vouchers(graph, book, vouchers)
-  await posting.save(graph, [])
+  await posting.save(graph)
 
 
 async def commit(graph: Graph, job: int | Node, rates: dict[str, str]) -> Data:

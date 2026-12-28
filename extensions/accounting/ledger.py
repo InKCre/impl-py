@@ -12,7 +12,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 
 from .catalog import list_accounts, load_book
 from .domain import LedgerQuery, VoucherQuery, exact, fail, is_transfer, period_for, signed
-from .graph import Data, Graph, batches, edge, resolver, view
+from .graph import Data, Graph, batches, edge, resolver
 from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
 
@@ -216,21 +216,13 @@ async def headers(  # noqa: PLR0913
   state: str | None = "posted",
   ranges: Collection[DateRange] | None = None,
 ) -> list[Data]:
-  rows = await graph.uow.blocks.get_incoming_blocks(
-    book,
-    edge("book"),
-    resolvers=(resolver("transaction"),),
-    json_ranges=("date", ranges) if ranges is not None else None,
-  )
-  result = []
-  for row in rows:
-    doc = view(row)
-    if (
-      (state is None or doc["state"] == state)
-      and (start is None or doc["date"] >= start)
-      and (end is None or doc["date"] <= end)
-    ):
-      result.append(doc)
+  result = [
+    {"id": identity, **doc}
+    for identity, _, doc in await graph.records(book, "transaction", dates=ranges)
+    if (state is None or doc["state"] == state)
+    and (start is None or doc["date"] >= start)
+    and (end is None or doc["date"] <= end)
+  ]
   return sorted(
     result, key=lambda doc: (doc["date"], doc["series"], doc["number"] or 0, doc["id"])
   )
@@ -250,12 +242,13 @@ async def entries(
 ):
   for batch in batches(docs):
     ids = [doc["id"] for doc in batch]
-    nodes = await graph.nodes(ids)
-    postings = await graph.postings(ids, dimensions=dimensions, nodes=nodes)
+    links, files = await graph.targets(ids, "posting", "evidence")
+    postings = await graph.postings(
+      {tx: links.get(tx, []) for tx in ids}, dimensions=dimensions
+    )
     for doc in batch:
-      identity = doc["id"]
-      files = sorted(nodes[identity].targets("evidence")) if evidence else []
-      yield doc, postings[identity], files
+      tx = doc["id"]
+      yield doc, postings[tx], sorted(files.get(tx, ())) if evidence else []
 
 
 async def detail(graph: Graph, query: LedgerQuery, *, cash_only: bool = False) -> Data:

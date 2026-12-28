@@ -14,7 +14,6 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from inkcre_core.business.info_base.files import FileError, read_file, resolve_file
-from inkcre_core.schemas.info_base.block import BlockModel
 
 from . import catalog, journal
 from .bill_formats import BillError, BillRow, BillSource, CARD, ZERO, parse_statement
@@ -196,10 +195,9 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
       "unmapped": sorted(set(receipt["methods"]) - mapped - {"微信支付", "支付宝支付"}),
     }
 
-  linked = await graph.uow.blocks.get_incoming_blocks(
-    file_id, edge("bill_file"), resolvers=(resolver("bill_import"),)
+  existing = await graph.nodes(
+    (), members=[((file_id,), "bill_file", ("bill_import",))], prefix="book"
   )
-  existing = await graph.nodes(row_id(row) for row in linked)
   for node in existing.values():
     if body.book in node.targets("book"):
       receipt = content(node.block)
@@ -209,21 +207,22 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     statement = await asyncio.to_thread(parse_statement, await read_file(graph.uow, block))
   except (FileError, BillError) as error:
     fail("file", str(error), file=file_id)
+  keys = {row.key for row in statement.rows}
   current = {
-    data["key"]: block
-    for block in await graph.children(body.book, "bill_row")
-    if (data := content(block))
+    data["key"]: (identity, data)
+    for identity, _, data in await graph.records(body.book, "bill_row")
+    if data and data["key"] in keys
   }
   rows = []
   provenance = []
   status_changes = 0
-  refreshed = []
+  refreshed = {}
   for row in statement.rows:
     previous = current.get(row.key)
     if previous is None:
       rows.append(row)
     else:
-      old = content(previous)
+      identity, old = previous
       if any(
         old[field] != getattr(row, field)
         for field in (
@@ -245,16 +244,11 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
         )
       status_changes += old.get("latest_status", old["status"]) != row.status
       if statement.exported_at and statement.exported_at > old.get("exported_at", ""):
-        previous.content = encoded(
-          {
-            **old,
-            "latest_status": row.status,
-            "exported_at": statement.exported_at,
-            "status_file": file_id,
-          }
+        old.update(
+          latest_status=row.status, exported_at=statement.exported_at, status_file=file_id
         )
-        refreshed.append(previous)
-      provenance.append((row_id(previous), file_id, "bill_file"))
+        refreshed[identity] = old
+      provenance.append((identity, file_id, "bill_file"))
 
   receipt = {
     "source": statement.source,
@@ -295,8 +289,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     for target, label in ((body.book, "book"), (file_id, "bill_file"))
   ]
   await graph.links([*links, *provenance])
-  if refreshed:
-    await graph.uow.blocks.save_many(refreshed)
+  await graph.write_many(refreshed)
   return report(receipt, len(rows), len(provenance), status_changes)
 
 
@@ -488,37 +481,34 @@ class Existing:
   evidence: dict[int, set[int]]
   owners: dict[int, set[int]]
   references: set[str]
-  blocks: dict[int, BlockModel]
   documents: dict[int, Data]
 
   def owners_of(self, ids: set[int]) -> set[int]:
     return {owner for identity in ids for owner in self.owners.get(identity, ())}
 
 
-async def _existing(graph: Graph, transactions: list[BlockModel]) -> Existing:
-  blocks = {row_id(block): block for block in transactions}
-  documents = {identity: content(block) for identity, block in blocks.items()}
+async def _existing(graph: Graph, documents: dict[int, Data]) -> Existing:
+  reversals, attached = await graph.targets(documents.keys(), "reverses", "evidence")
   reversed_ids = {
     identity
-    for link in await graph.outgoing(documents, "reverses")
-    if documents[link.from_block_id]["state"] == "posted"
-    for identity in (link.to_block_id, link.from_block_id)
+    for owner, targets in reversals.items()
+    if documents[owner]["state"] == "posted"
+    for identity in (owner, *targets)
   }
   live = {
     identity: doc
     for identity, doc in documents.items()
     if doc["state"] != "void" and identity not in reversed_ids
   }
-  evidence: defaultdict[int, set[int]] = defaultdict(set)
+  evidence = {tx: set(items) for tx, items in attached.items() if tx in live}
   owners: defaultdict[int, set[int]] = defaultdict(set)
-  for link in await graph.outgoing(live, "evidence"):
-    evidence[link.from_block_id].add(link.to_block_id)
-    owners[link.to_block_id].add(link.from_block_id)
+  for owner, items in evidence.items():
+    for item in items:
+      owners[item].add(owner)
   return Existing(
     evidence,
     owners,
     {doc["reference"] for doc in live.values() if doc.get("reference")},
-    blocks,
     live,
   )
 
@@ -866,25 +856,22 @@ async def _review(
   }
   if not funding <= accounts.funds | {None}:
     fail("transfer_accounts", "转账对方必须是本账簿可记账的人民币资金科目")
-  records: defaultdict[str, list[BlockModel]] = defaultdict(list)
-  for block in await graph.children(body.book, "bill_row", "bill_import", "transaction"):
-    records[block.resolver].append(block)
-  by_id = {}
-  for block in records.pop(resolver("bill_row"), []):
-    row = content(block)
-    identity = row_id(block)
-    by_id[identity] = Item(
-      identity,
-      BillRow(**{key: row[key] for key in BILL_FIELDS}),
-      str(row.get("latest_status", row["status"])),
-      row.get("status_file"),
-    )
-  coverage = [
-    (row["bank_account"], row["start"], row["end"])
-    for row in map(content, records[resolver("bill_import")])
-    if row["bank_account"]
-  ]
-  existing = await _existing(graph, records[resolver("transaction")])
+  by_id, transactions, coverage = {}, {}, []
+  for identity, kind, row in await graph.records(
+    body.book, "bill_row", "bill_import", "transaction"
+  ):
+    if kind == "bill_row":
+      by_id[identity] = Item(
+        identity,
+        BillRow(**{key: row[key] for key in BILL_FIELDS}),
+        str(row.get("latest_status", row["status"])),
+        row.get("status_file"),
+      )
+    elif kind == "transaction":
+      transactions[identity] = row
+    elif row["bank_account"]:
+      coverage.append((row["bank_account"], row["start"], row["end"]))
+  existing = await _existing(graph, transactions)
   saved = _SavedDecisions(book)
   restore = set(body.restore)
   saved_matches = {bank: other for bank, other, _ in saved.matches}
@@ -1048,12 +1035,9 @@ async def plan(graph: Graph, body: Preview) -> Plan:
     if ACTUAL in existing.documents[owner]
   }
   for batch in batches(sorted(checking - postings.keys())):
-    postings.update(
-      {
-        owner: _net_by_account(lines)
-        for owner, lines in (await graph.postings(batch, dimensions=False)).items()
-      }
-    )
+    (linked,) = await graph.targets(batch, "posting")
+    lines = await graph.postings(linked, dimensions=False)
+    postings.update({tx: _net_by_account(lines.get(tx, [])) for tx in batch})
 
   # Preserve the canonical {"args":...,"rows":[...]} review token. Hash every
   # row before filtering, retaining duplicate evidence only on a requested page.
@@ -1183,7 +1167,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
     for target in peers:
       if source in included or target in included:
         confirm(f"{DISTINCT}{source}", target)
-  headers = {}
+  linked = set()
   for row in page:
     identity = row["items"][0]["id"]
     if row["confirmed_independent"] and row["status"] in {"ready", "draft", "posted"}:
@@ -1192,7 +1176,8 @@ async def generate(graph: Graph, body: Generate) -> Data:
       confirm("bill_ignore", identity)
     for owner, evidence in row["attachments"].items():
       links.extend((owner, item, "evidence") for item in evidence)
-      header = headers.setdefault(owner, review.existing.documents[owner])
+      linked.add(owner)
+      header = review.existing.documents[owner]
       names = [
         item["name"]
         for item in row["items"]
@@ -1202,6 +1187,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
         and item["name"] not in header["memo"]
       ]
       if names:
+        batch.updates[owner] = header
         header["memo"] = "；".join(filter(None, [header["memo"], *dict.fromkeys(names)]))[
           :4000
         ]
@@ -1224,24 +1210,16 @@ async def generate(graph: Graph, body: Generate) -> Data:
       recorded.append(doc)
   if replaced:
     await graph.uow.relations.delete_many(replaced)
-  await journal.write_vouchers(graph, body.book, recorded, links=links)
+  await batch.save(graph, recorded, links=links)
   new = [{"id": doc["id"], "evidence": doc["evidence"]} for doc in recorded]
-  updated = []
-  for identity, header in headers.items():
-    block = review.existing.blocks[identity]
-    updated_content = encoded(header)
-    if updated_content != block.content:
-      block.content = updated_content
-      updated.append(block)
-  await batch.save(graph, updated)
   if body.detail:
-    return {"drafts": new, "linked": sorted(headers)} | (
+    return {"drafts": new, "linked": sorted(linked)} | (
       {"posted": len(new)} if body.post else {}
     )
   next_token = (await plan(graph, body)).token if more else None
   return {
     "generated": len(new),
-    "linked": len(headers),
+    "linked": len(linked),
     "posted": len(new) if body.post else 0,
     "next_token": next_token,
   }
@@ -1323,9 +1301,9 @@ async def post_bills(graph: Graph, body: PostBills) -> Data:
     fail("start", "请指定账单日期范围或已复核的凭证 ID")
   start, end = _window(body)
   candidates = {
-    row_id(block): row["date"]
-    for block in await graph.children(body.book, "transaction")
-    if (row := content(block))["state"] == "draft"
+    identity: row["date"]
+    for identity, _, row in await graph.records(body.book, "transaction")
+    if row["state"] == "draft"
     and (row.get("reference") or "").startswith("bill:")
     and start <= row["date"] <= end
   }
