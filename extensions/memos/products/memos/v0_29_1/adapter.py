@@ -24,14 +24,11 @@ def canonical_from_create(
   now: datetime.datetime | None = None,
 ) -> CanonicalMemo:
   timestamp = request.create_time or now or datetime.datetime.now(datetime.UTC)
-  if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-    raise ValueError("createTime must include an RFC3339 timezone")
-  timestamp = timestamp.astimezone(datetime.UTC)
   visibility = MemoVisibility((request.visibility or "PRIVATE").lower())
   return CanonicalMemo(
     body=request.content,
     created_at=timestamp,
-    updated_at=timestamp,
+    updated_at=request.update_time or timestamp,
     archived=False,
     visibility=visibility,
     pinned=False,
@@ -103,21 +100,22 @@ _UPDATE_FIELDS = {
   "visibility",
   "state",
   "pinned",
+  "createTime",
   "updateTime",
   "attachments",
 }
-_MASK_ALIASES = {"update_time": "updateTime"}
+_MASK_ALIASES = {"create_time": "createTime", "update_time": "updateTime"}
 
 
 def update_plan(
   request: UpdateMemoRequest,
   *,
-  raw_keys: set[str],
   update_mask: str | None,
   now: datetime.datetime | None = None,
 ) -> MemoUpdatePlan:
+  supplied = request.model_dump(by_alias=True, exclude_unset=True)
   if update_mask is None:
-    selected = raw_keys
+    selected = set(supplied)
   else:
     if not update_mask:
       raise ValueError("updateMask must not be empty")
@@ -128,17 +126,15 @@ def update_plan(
       raise ValueError("updateMask contains an empty path")
     # MoeMemos lists location even when it sends no coordinates. The wire model
     # rejects actual location data, so this mask entry has nothing to clear.
-    if "location" not in raw_keys:
-      selected.discard("location")
+    selected.discard("location")
   unknown = selected - _UPDATE_FIELDS
   if unknown:
     raise ValueError(f"Unsupported updateMask path: {sorted(unknown)[0]}")
   if not selected:
     raise ValueError("updateMask must select at least one field")
 
-  values = request.model_dump(by_alias=True)
-  for field in selected & raw_keys:
-    if values[field] is None:
+  for field in selected & supplied.keys():
+    if supplied[field] is None:
       raise ValueError(f"Selected memo field cannot be null: {field}")
 
   patch: dict[str, object] = {}
@@ -150,9 +146,12 @@ def update_plan(
     patch["archived"] = request.state == "ARCHIVED"
   if "pinned" in selected:
     patch["pinned"] = request.pinned or False
+  if "createTime" in selected:
+    if request.create_time is None:
+      raise ValueError("createTime is required when selected")
+    patch["created_at"] = request.create_time
   if "updateTime" in selected:
-    timestamp = request.update_time if "updateTime" in raw_keys else None
-    patch["updated_at"] = timestamp or now or datetime.datetime.now(datetime.UTC)
+    patch["updated_at"] = request.update_time or now or datetime.datetime.now(datetime.UTC)
 
   return MemoUpdatePlan(
     root_patch=CanonicalMemoPatch.model_validate(patch) if patch else None,
