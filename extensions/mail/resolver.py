@@ -4,12 +4,13 @@ import asyncio
 import typing
 
 from bs4 import BeautifulSoup
+from pydantic import BaseModel
 
 from inkcre_core.context import execution_scope
 from app.business.info_base.services import BlockService
 from app.business.info_base.commands import get_related_block
 from app.business.info_base.resolver import (
-  JSONResolver,
+  DocumentResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -402,63 +403,35 @@ class EmailResolver(
     return format_label("email", root.subject or root.message_id)
 
 
-class MailboxResolver(
-  JSONResolver[CanonicalMailbox],
-  rso_type=MAILBOX_RESOLVER,
-):
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh=False,
-    materialize_missing=True,
-  ) -> str:
-    del context, materialize_missing
-    mailbox = await self.get_solved_content(refresh=refresh)
+class _MailMetadata[Record: BaseModel](DocumentResolver[Record, str], rso_type=None):
+  # Keep these projections local to the reader and indexer.
+  local_methods = Resolver.local_methods | {"get_text", "get_label"}
+
+
+class MailboxResolver(_MailMetadata[CanonicalMailbox], rso_type=MAILBOX_RESOLVER):
+  def text_from(self, mailbox: CanonicalMailbox) -> str:
     roles = ", ".join(mailbox.special_uses)
     return mailbox.name if not roles else f"{mailbox.name}\nSpecial uses: {roles}"
 
-  async def get_label(self, *, refresh=False) -> str:
-    mailbox = await self.get_solved_content(refresh=refresh)
+  def label_from(self, mailbox: CanonicalMailbox) -> str:
     return format_label("mailbox", mailbox.name)
 
 
 class EmailAddressResolver(
-  JSONResolver[CanonicalEmailAddress],
-  rso_type=EMAIL_ADDRESS_RESOLVER,
+  _MailMetadata[CanonicalEmailAddress], rso_type=EMAIL_ADDRESS_RESOLVER
 ):
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh=False,
-    materialize_missing=True,
-  ) -> str:
-    del context, materialize_missing
-    return (await self.get_solved_content(refresh=refresh)).address
+  def text_from(self, address: CanonicalEmailAddress) -> str:
+    return address.address
 
-  async def get_label(self, *, refresh=False) -> str:
-    address = await self.get_solved_content(refresh=refresh)
+  def label_from(self, address: CanonicalEmailAddress) -> str:
     return format_label("email address", address.address)
 
 
-class MailFlagResolver(
-  JSONResolver[CanonicalMailFlag],
-  rso_type=MAIL_FLAG_RESOLVER,
-):
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh=False,
-    materialize_missing=True,
-  ) -> str:
-    del context, materialize_missing
-    flag = await self.get_solved_content(refresh=refresh)
+class MailFlagResolver(_MailMetadata[CanonicalMailFlag], rso_type=MAIL_FLAG_RESOLVER):
+  def text_from(self, flag: CanonicalMailFlag) -> str:
     return flag.name if flag.description is None else f"{flag.name}: {flag.description}"
 
-  async def get_label(self, *, refresh=False) -> str:
-    flag = await self.get_solved_content(refresh=refresh)
+  def label_from(self, flag: CanonicalMailFlag) -> str:
     return format_label("mail flag", flag.name)
 
 

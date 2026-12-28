@@ -9,7 +9,7 @@ from threading import RLock
 from types import MappingProxyType
 import typing
 from typing import Optional as Opt
-from weakref import WeakSet, WeakValueDictionary, ref
+from weakref import WeakValueDictionary, ref
 
 import pydantic
 
@@ -141,7 +141,6 @@ class _BoundRead(ResolverMethodContract):
 _declarations: WeakValueDictionary[
   tuple[ref[Callable[..., object]], str], ResolverMethodContract
 ] = WeakValueDictionary()
-_unsupported: WeakSet[Callable[..., object]] = WeakSet()
 
 
 def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
@@ -398,6 +397,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   has_external_methods: typing.ClassVar[bool] = False
   # Lexical text is independent of whether this read creates child blocks.
   materializes_lexical_children: typing.ClassVar[bool] = False
+  # Internal operations stay local even when every parameter has a JSON schema.
+  local_methods: typing.ClassVar[frozenset[str]] = frozenset({"get_existing_async"})
   _read_methods: typing.ClassVar[Mapping[str, _BoundRead] | None] = None
   _discovery_lock = RLock()
 
@@ -410,7 +411,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       methods: dict[str, _BoundRead] = {}
       complete = True
       for name, function in inspect.getmembers(cls, predicate=inspect.isfunction):
-        if not name.startswith(("get_", "read_")) or function in _unsupported:
+        if not name.startswith(("get_", "read_")) or name in cls.local_methods:
           continue
         try:
           methods[name] = _read_contract(cls, name, function)
@@ -418,7 +419,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
           # A deferred annotation may resolve once its module finishes loading.
           complete = False
         except (TypeError, pydantic.PydanticSchemaGenerationError):
-          _unsupported.add(function)
+          continue
       table = MappingProxyType(methods)
       if complete:
         cls._read_methods = table

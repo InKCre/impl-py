@@ -28,7 +28,10 @@ async def test_method_contract_follows_loaded_class(monkeypatch):
   assert original.input_schema == original.input_model.model_json_schema()
 
   class Second(First, rso_type="test.second.v1"):
-    pass
+    local_methods = First.local_methods | {"get_label"}
+
+  assert lookup(key, "get_label") is not None
+  assert lookup(Second.__rsotype__, "get_label") is None
 
   block = BlockModel(id=1, resolver=Second.__rsotype__, content="")
   with pytest.raises(ResolverMethodInputError):
