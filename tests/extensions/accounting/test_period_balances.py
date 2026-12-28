@@ -5,7 +5,7 @@ from random import Random
 
 import pytest
 
-from tests.extensions.accounting.measure import record_sql
+from tests.sql_trace import record_sql
 from extensions.accounting import catalog, journal, ledger, reports
 from extensions.accounting.domain import (
   Account,

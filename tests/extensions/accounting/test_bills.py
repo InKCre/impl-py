@@ -7,40 +7,33 @@ import re
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
-from functools import cache
 from io import BytesIO
-from pathlib import Path
 
 import pytest
 from pyzipper import WZ_AES, AESZipFile
 
-from tests.asgi import peer_headers, router_client
 from extensions.accounting.bill_formats import BillError, BillRow, parse_statement
 from extensions.accounting.bill_matching import Item, flow, reconcile
-from extensions.accounting.graph import Graph, row_id
+from extensions.accounting.graph import Graph, content, row_id
 from extensions.mail.resolver import MailMimePartResolver
 from extensions.mail.schema import CanonicalMimePart
 from inkcre_core.business.info_base.files import store_file
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm
+from tests.asgi import peer_headers, router_client
 from tests.extension_program.harness import ACTION, ProgramClient, serve_extension
-
-SAMPLES = Path(__file__).parent / "fixtures" / "bills"
-WECHAT = "wechat_sample.xlsx"
-ALIPAY = "alipay_sample.csv"
-MEITUAN = "meituan_sample.csv"
-BANK_A = "ccb_account_a_sample.xls"
-BANK_B = "ccb_account_b_sample.xls"
-
-
-def _fixture(name: str) -> bytes:
-  return (SAMPLES / name).read_bytes()
-
-
-@cache
-def _rows(name: str) -> tuple[BillRow, ...]:
-  return tuple(parse_statement(_fixture(name)).rows)
+from tests.extensions.accounting.bill_samples import (
+  ALIPAY,
+  BANK_A,
+  BANK_B,
+  BILLS,
+  MEITUAN,
+  WECHAT,
+  row as sample,
+  rows as _rows,
+)
+from tests.sql_trace import record_sql
 
 
 @pytest.fixture
@@ -50,19 +43,19 @@ def mcp(accounting: ProgramClient) -> ProgramClient:
 
 
 async def _chart(mcp: ProgramClient, book: int) -> dict[str, int]:
-  rows = await mcp.query(f"accounting_accounts({{'book': {book}}})")
+  rows = await mcp.query("accounting_accounts", book=book)
   return {row["code"]: row["id"] for row in rows}
 
 
 async def _personal_book(mcp: ProgramClient, name: str) -> tuple[int, dict[str, int]]:
-  result = await mcp.action(f"accounting_create_personal_book({{'name': {name!r}}})")
+  result = await mcp.action("accounting_create_personal_book", name=name)
   book = result["id"]
   return book, await _chart(mcp, book)
 
 
 def test_formats_validate_before_reconciling():
   statements = [
-    parse_statement(_fixture(name)) for name in (WECHAT, ALIPAY, MEITUAN, BANK_A, BANK_B)
+    parse_statement(name.read_bytes()) for name in (WECHAT, ALIPAY, MEITUAN, BANK_A, BANK_B)
   ]
   assert [len(statement.rows) for statement in statements] == [11, 10, 8, 15, 5]
   rows = [row for statement in statements for row in statement.rows]
@@ -99,20 +92,23 @@ def test_formats_validate_before_reconciling():
   assert charged.bank[0].row.direction == "支出"
 
   unknown = (
-    _fixture(ALIPAY).decode("gb18030").replace("等待确认收货", "未知状态").encode("gb18030")
+    ALIPAY.read_bytes()
+    .decode("gb18030")
+    .replace("等待确认收货", "未知状态")
+    .encode("gb18030")
   )
   with pytest.raises(BillError, match="未知状态"):
     parse_statement(unknown)
-  wrong_total = _fixture(ALIPAY).replace(b"7.50", b"7.51", 1)
+  wrong_total = ALIPAY.read_bytes().replace(b"7.50", b"7.51", 1)
   with pytest.raises(BillError, match="支出金额不符"):
     parse_statement(wrong_total)
 
 
 def test_bank_balance_chain_and_alipay_partial_refund():
-  bank = _fixture(BANK_A).replace(b"5,987.66", b"5,987.67", 1)
+  bank = BANK_A.read_bytes().replace(b"5,987.66", b"5,987.67", 1)
   with pytest.raises(BillError, match="余额链不符"):
     parse_statement(bank)
-  alipay = _fixture(ALIPAY).decode("gb18030")
+  alipay = ALIPAY.read_bytes().decode("gb18030")
   amended = (
     alipay.replace("支出：7笔 77.64元", "支出：7笔 92.64元")
     .replace("不计收支：3笔 174.00元", "不计收支：3笔 159.00元")
@@ -126,8 +122,8 @@ def test_bank_balance_chain_and_alipay_partial_refund():
 
 @pytest.mark.parametrize("count", [2, 1750])
 def test_same_day_same_amount_requires_balanced_multiplicity(count):
-  platform = _rows(WECHAT)[7]
-  bank = _rows(BANK_A)[8]
+  platform = sample(WECHAT, "商户消费", "15.00")
+  bank = sample(BANK_A, "消费", "15.00")
   assert platform.value == bank.value and platform.day == bank.day
   rows = [
     Item(index + start, replace(row, number=f"虚构-{index}"))
@@ -144,8 +140,8 @@ def _aes_zip() -> bytes:
   data = BytesIO()
   with AESZipFile(data, "w", encryption=WZ_AES) as archive:
     archive.setpassword(b"fictional-zip-password")
-    archive.writestr("文件夹/微信明细.xlsx", _fixture(WECHAT))
-    archive.writestr("文件夹/建行明细.xls", _fixture(BANK_A))
+    archive.writestr("文件夹/微信明细.xlsx", WECHAT.read_bytes())
+    archive.writestr("文件夹/建行明细.xls", BANK_A.read_bytes())
   return data.getvalue()
 
 
@@ -164,7 +160,7 @@ def test_aes_zip_and_limits():
     "微信明细.xlsx",
     "建行明细.xls",
   ]
-  classic = unzip(_fixture("classic.zip"), b"fictional-classic-password")
+  classic = unzip((BILLS / "classic.zip").read_bytes(), b"fictional-classic-password")
   assert [(item.name, item.data) for item in classic] == [
     ("fictional.txt", b"fictional bank export\n")
   ]
@@ -185,7 +181,7 @@ def test_aes_zip_and_limits():
 
 
 def _meituan_overlap() -> bytes:
-  text = _fixture(MEITUAN).decode("utf-8-sig")
+  text = MEITUAN.read_bytes().decode("utf-8-sig")
   preface, header_and_rows = text.split("交易创建时间,", 1)
   header, *rows = header_and_rows.splitlines()
   preface = re.sub(r"共：\d+笔记录", "共：1笔记录", preface)
@@ -197,54 +193,18 @@ def _meituan_overlap() -> bytes:
   )
 
 
-@pytest.mark.database
-async def test_zip_bills_to_posted_vouchers(monkeypatch, caplog, empty_graph):
+@pytest.fixture
+async def mail_mcp(monkeypatch):
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy())
   ResolverManager.register_resolver(MailMimePartResolver)
-  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-    await _journey(mcp, caplog)
-
-
-@pytest.mark.database
-async def test_large_attachment_read_keeps_file_metadata(monkeypatch):
-  monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy())
-  ResolverManager.register_resolver(MailMimePartResolver)
-  body = "虚构账单内容\n" * 4000
-  async with graph_uow() as graph:
-    file = await store_file(graph, body.encode(), "明细.txt", "text/plain")
-    assert file.id is not None
-    await graph.blocks.edit_block(file.id, resolver="core.text.v1")
-    attachment = await graph.blocks.create(
-      BlockForm(
-        resolver="extensions.mail.mime_part.v1",
-        content=CanonicalMimePart(
-          filename="明细.txt", media_type="text/plain"
-        ).model_dump_json(),
-      )
-    )
-    assert attachment.id is not None
-    await graph.relations.create(attachment.id, file.id, "content")
-
-  async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-    read = await mcp.client.call_tool("read_blocks", {"blocks": [attachment.id]})
-    assert not read.is_error and read.structured_content is not None
-    assert [item.type for item in read.content] == ["text"]
-    (row,) = read.structured_content["results"]
-    content = row["content"]
-    assert content["root"]["filename"] == "明细.txt"
-    child = content["content"]
-    assert child["block"]["id"] == file.id
-    assert child["block"]["file_metadata"]["filename"] == "明细.txt"
-    assert child["block"]["file_metadata"]["media_type"] == "text/plain"
-    assert body not in read.content[0].model_dump()["text"]
-    resource = await mcp.client.read_resource(child["solved_content"]["resource"])
-    assert resource.contents[0].model_dump()["text"] == body
+  async with serve_extension(monkeypatch, "inkcre/accounting") as client:
+    yield client
 
 
 async def _upload_alipay():
   from run import core_router
 
-  raw = _fixture(ALIPAY)
+  raw = ALIPAY.read_bytes()
   name = "虚构支付宝账单.csv"
   headers = peer_headers()
   async with router_client(core_router) as rest:
@@ -267,7 +227,9 @@ async def _upload_alipay():
   return first.json()["id"]
 
 
-async def _journey(mcp, caplog):
+@pytest.mark.database
+async def test_zip_bills_to_posted_vouchers(empty_graph, mail_mcp, caplog):
+  mcp = mail_mcp
   query, action = mcp.query, mcp.action
   password = "fictional-zip-password"  # noqa: S105
   incorrect = "fictional-incorrect-no-echo"
@@ -298,11 +260,11 @@ async def _journey(mcp, caplog):
     bill_attachment = await graph.blocks.create(attachment_form)
     archive_bytes = _aes_zip()
     archive = await store_file(graph, archive_bytes, "示例加密文件.zip")
-    meituan = await store_file(graph, _fixture(MEITUAN), "随意命名.data")
-    bank_b = await store_file(graph, _fixture(BANK_B), "随意命名.data")
+    meituan = await store_file(graph, MEITUAN.read_bytes(), "随意命名.data")
+    bank_b = await store_file(graph, BANK_B.read_bytes(), "随意命名.data")
     overlap = await store_file(graph, _meituan_overlap(), "相邻美团账单.csv")
     broken = await store_file(
-      graph, _fixture(ALIPAY).replace(b"7.50", b"7.51", 1), "false.xlsx"
+      graph, ALIPAY.read_bytes().replace(b"7.50", b"7.51", 1), "false.xlsx"
     )
   assert attachment.id and ambiguous.id and archive.id and broken.id and bill_attachment.id
   script = f'core_extract_zip({{"file": {attachment.id}}})'
@@ -316,7 +278,7 @@ async def _journey(mcp, caplog):
     await graph.relations.create(bill_attachment.id, alipay, "content")
     await graph.relations.create(ambiguous.id, archive.id, "content")
     await graph.relations.create(ambiguous.id, broken.id, "content")
-  multiple = await action(f'core_extract_zip({{"file": {ambiguous.id}}})', error=True)
+  multiple = await action("core_extract_zip", file=ambiguous.id, error=True)
   assert "multiple files" in multiple["message"]
   assert all(str(i) in multiple["message"] for i in (archive.id, broken.id))
   read = await mcp.client.call_tool("read_blocks", {"blocks": [attachment.id, archive.id]})
@@ -346,7 +308,7 @@ async def _journey(mcp, caplog):
   assert extraction["complete"]
   members = extraction["files"]
   assert [row["filename"] for row in members] == ["微信明细.xlsx", "建行明细.xls"]
-  assert await action(f'core_extract_zip({{"file": {archive.id}}})') == extraction
+  assert await action("core_extract_zip", file=archive.id) == extraction
   async with graph_uow() as graph:
     assert await graph.blocks.delete(members[1]["id"])
   incomplete = await action(script)
@@ -363,27 +325,18 @@ async def _journey(mcp, caplog):
 
   async def prepare_book(name, files):
     book, chart = await _personal_book(mcp, name)
-    args = {"book": book}
-    reports = []
-    for identity in files:
-      reports.append(
-        await action(f"accounting_bill_import({{**{args!r}, 'file': {identity}}})")
-      )
-    bank_a_method = next(
-      method
+    reports = [
+      await action("accounting_bill_import", book=book, file=identity) for identity in files
+    ]
+    accounts = {
+      method.removesuffix(")")[-4:]: method
       for report in reports
       for method in report["methods"]
-      if method.startswith("建行账户(") and method.endswith("1111)")
-    )
-    bank_b_method = next(
-      method
-      for report in reports
-      for method in report["methods"]
-      if method.startswith("建行账户(") and method.endswith("2222)")
-    )
+      if method.startswith("建行账户(")
+    }
     codes = {
-      bank_a_method: "1002",
-      bank_b_method: "1003",
+      accounts["1111"]: "1002",
+      accounts["2222"]: "1003",
       "建设银行储蓄卡(1111)": "1002",
       "建设银行储蓄卡(2222)": "1003",
       "中国银行储蓄卡(3333)": "1008",
@@ -392,19 +345,17 @@ async def _journey(mcp, caplog):
       "美团月付": "2002",
     }
     mapping = {method: chart[code] for method, code in codes.items()}
-    await action(f"accounting_bill_map({{**{args!r}, 'methods': {mapping!r}}})")
+    await action("accounting_bill_map", book=book, methods=mapping)
     return book, chart, reports
 
   files = [members[0]["id"], members[1]["id"], bill_attachment.id, meituan.id, bank_b.id]
   book, chart, reports = await prepare_book("虚构账簿", files)
   assert [report["added"] for report in reports] == [11, 15, 10, 8, 5]
   assert reports[2]["file"] == alipay
-  retry = await action(f'accounting_bill_import({{"book": {book}, "file": {alipay}}})')
+  retry = await action("accounting_bill_import", book=book, file=alipay)
   assert retry["duplicates"] == 10 and retry["added"] == 0
 
-  rejected = await action(
-    f"accounting_bill_import({{'book': {book}, 'file': {broken.id}}})", error=True
-  )
+  rejected = await action("accounting_bill_import", book=book, file=broken.id, error=True)
   assert "支出金额不符" in rejected["message"]
 
   def preview_args(book, chart):
@@ -420,11 +371,9 @@ async def _journey(mcp, caplog):
     }
 
   args = preview_args(book, chart)
-  page = await query(f"accounting_bill_preview({args!r})")
+  page = await query("accounting_bill_preview", **args)
   second, second_chart, _ = await prepare_book("倒序虚构账簿", files[::-1])
-  second_page = await query(
-    f"accounting_bill_preview({preview_args(second, second_chart)!r})"
-  )
+  second_page = await query("accounting_bill_preview", **preview_args(second, second_chart))
 
   def comparable(page, chart):
     names = {identity: code for code, identity in chart.items()}
@@ -455,63 +404,50 @@ async def _journey(mcp, caplog):
     chart["5009"]: "0.10",
   }
   assert any(row["status"] == "pending" and "美团" in row["reason"] for row in page["rows"])
-  generated = await action(
-    f"accounting_bill_generate({{**{args!r}, 'token': {page['token']!r}}})"
-  )
+  generated = await _review_generate(mcp, args, page)
   draft_ids = [row["id"] for row in generated["drafts"]]
   assert len(draft_ids) == sum(row["status"] == "ready" for row in page["rows"])
   assert not generated["linked"]
   for tx in draft_ids:
-    posted = await action(f"accounting_post({{'book': {book}, 'tx': {tx}}})")
+    posted = await action("accounting_post", book=book, tx=tx)
     assert posted["state"] == "posted"
 
-  balances = await query(f"accounting_balances({{'book': {book}}})")
+  balances = await query("accounting_balances", book=book)
   by_code = {row["code"]: Decimal(row["closing"]) for row in balances["rows"]}
   for code, name in [("1002", BANK_A), ("1003", BANK_B)]:
-    rows = parse_statement(_fixture(name)).rows
+    rows = _rows(name)
     assert by_code[code] == sum(
       (row.value if row.direction == "收入" else -row.value for row in rows), Decimal(0)
     )
 
   for identity in files:
-    repeated = await action(
-      f"accounting_bill_import({{'book': {book}, 'file': {identity}}})"
-    )
+    repeated = await action("accounting_bill_import", book=book, file=identity)
     assert repeated["added"] == 0 and repeated["count"] == repeated["duplicates"]
-  adjacent = await action(
-    f"accounting_bill_import({{'book': {book}, 'file': {overlap.id}}})"
-  )
+  adjacent = await action("accounting_bill_import", book=book, file=overlap.id)
   assert adjacent["added"] == 0 and adjacent["duplicates"] == 1
-  repeated = await query(f"accounting_bill_preview({args!r})")
+  repeated = await query("accounting_bill_preview", **args)
   assert repeated["total"] == page["total"]
   assert all(row["status"] != "ready" for row in repeated["rows"])
-  assert await query(f"accounting_balances({{'book': {book}}})") == balances
-
-  async def native(tool, **args):
-    result = await mcp.client.call_tool(tool, args)
-    assert not result.is_error, result
-    return result.structured_content["results"][0]
-
-  async def read(identity):
-    return (await native("read_blocks", blocks=[identity]))["content"]
+  assert await query("accounting_balances", book=book) == balances
 
   draft = next(
     draft
     for draft in generated["drafts"]
     if set(draft["evidence"]) == set(fees["evidence"])
   )
-  voucher = await read(draft["id"])
+  voucher = await mcp.read(draft["id"])
   row = next(item for item in page["rows"] if item["proposal"] == fees)
   wechat_id = next(item["id"] for item in row["items"] if item["source"] == "wechat")
   assert wechat_id in voucher["evidence"]
-  bill_row = await read(wechat_id)
+  bill_row = await mcp.read(wechat_id)
   assert any(
     link["relation"] == "bill_file" and link["id"] == members[0]["id"]
     for link in bill_row["links"]
   )
-  member = await native(
+  expansion = await mcp.tool(
     "expand_entities", entities=[f"block:{members[0]['id']}"], direction="out"
   )
+  (member,) = expansion["results"]
   assert any(
     rel["content"] == "core.zip.member" and rel["to_block_id"] == archive.id
     for rel in member["graph"]["relations"]
@@ -519,43 +455,71 @@ async def _journey(mcp, caplog):
 
 
 @pytest.mark.database
+async def test_large_attachment_read_keeps_file_metadata(mail_mcp):
+  mcp = mail_mcp
+  body = "虚构账单内容\n" * 4000
+  async with graph_uow() as graph:
+    file = await store_file(graph, body.encode(), "明细.txt", "text/plain")
+    assert file.id is not None
+    await graph.blocks.edit_block(file.id, resolver="core.text.v1")
+    attachment = await graph.blocks.create(
+      BlockForm(
+        resolver="extensions.mail.mime_part.v1",
+        content=CanonicalMimePart(
+          filename="明细.txt", media_type="text/plain"
+        ).model_dump_json(),
+      )
+    )
+    assert attachment.id is not None
+    await graph.relations.create(attachment.id, file.id, "content")
+
+  read = await mcp.client.call_tool("read_blocks", {"blocks": [attachment.id]})
+  assert not read.is_error and read.structured_content is not None
+  assert [item.type for item in read.content] == ["text"]
+  (row,) = read.structured_content["results"]
+  content = row["content"]
+  assert content["root"]["filename"] == "明细.txt"
+  child = content["content"]
+  assert child["block"]["id"] == file.id
+  assert child["block"]["file_metadata"]["filename"] == "明细.txt"
+  assert child["block"]["file_metadata"]["media_type"] == "text/plain"
+  assert body not in read.content[0].model_dump()["text"]
+  resource = await mcp.client.read_resource(child["solved_content"]["resource"])
+  assert resource.contents[0].model_dump()["text"] == body
+
+
+@pytest.mark.database
 async def test_late_bank_file_adds_evidence_to_posted_voucher(mcp):
   query, action = mcp.query, mcp.action
   async with graph_uow() as graph:
-    platform = await store_file(graph, _fixture(WECHAT), "虚构平台明细")
-    bank = await store_file(graph, _fixture(BANK_B), "虚构银行明细")
+    platform = await store_file(graph, WECHAT.read_bytes(), "虚构平台明细")
+    bank = await store_file(graph, BANK_B.read_bytes(), "虚构银行明细")
   book, chart = await _personal_book(mcp, "补导对账验收")
-  await action(f"accounting_bill_import({{'book': {book}, 'file': {platform.id}}})")
+  await action("accounting_bill_import", book=book, file=platform.id)
   methods = {"建设银行储蓄卡(2222)": chart["1003"], "零钱": chart["1004"]}
-  await action(f"accounting_bill_map({{'book': {book}, 'methods': {methods!r}}})")
+  await action("accounting_bill_map", book=book, methods=methods)
   day = {"book": book, "detail": True, "start": "2031-06-09", "end": "2031-06-09"}
-  result = await query(f"accounting_bill_preview({day!r})")
+  result = await query("accounting_bill_preview", **day)
   (item,) = [
     item for row in result["rows"] for item in row["items"] if item["name"] == "示例双人餐"
   ]
   args = {**day, "rows": [item["id"]], "overrides": {item["id"]: chart["5001"]}}
-  before = await query(f"accounting_bill_preview({args!r})")
+  before = await query("accounting_bill_preview", **args)
   assert before["rows"][0]["status"] == "ready"
-  draft = await action(
-    f"accounting_bill_generate({{**{args!r}, 'token': {before['token']!r}}})"
-  )
-  tx = draft["drafts"][0]["id"]
-  await action(f"accounting_post({{'book': {book}, 'tx': {tx}}})")
-  balances = await query(f"accounting_balances({{'book': {book}}})")
+  tx = await _issue_one(mcp, args, before, post=True)
+  balances = await query("accounting_balances", book=book)
 
-  await action(f"accounting_bill_import({{'book': {book}, 'file': {bank.id}}})")
-  after = await query(f"accounting_bill_preview({args!r})")
+  await action("accounting_bill_import", book=book, file=bank.id)
+  after = await query("accounting_bill_preview", **args)
   assert after["rows"][0]["status"] == "link" and after["rows"][0]["voucher"] == tx
   stale = await action(
-    f"accounting_bill_generate({{**{args!r}, 'token': {before['token']!r}}})", error=True
+    "accounting_bill_generate", **args, token=before["token"], error=True
   )
   assert "预览内容已变" in stale["message"]
-  linked = await action(
-    f"accounting_bill_generate({{**{args!r}, 'token': {after['token']!r}}})"
-  )
+  linked = await _review_generate(mcp, args, after)
   assert linked == {"drafts": [], "linked": [tx]}
-  assert await query(f"accounting_balances({{'book': {book}}})") == balances
-  voucher = await query(f"accounting_voucher({{'book': {book}, 'tx': {tx}}})")
+  assert await query("accounting_balances", book=book) == balances
+  voucher = await query("accounting_voucher", book=book, tx=tx)
   assert len(voucher["evidence"]) == 2
 
 
@@ -567,11 +531,9 @@ async def test_late_bank_file_adds_evidence_to_posted_voucher(mcp):
 async def test_bill_scale_measurement(mcp):
   """One functional run at the stated size. Count statements at the DB boundary."""
   from time import perf_counter
+  from json import dumps
 
   from openpyxl import Workbook  # pyrefly: ignore[untyped-import]
-  from sqlalchemy import event
-
-  from app.engine import ASYNC_DB_ENGINE
   from extensions.accounting.bill_formats import WECHAT as HEADER
 
   def statement(size, prefix):
@@ -614,20 +576,13 @@ async def test_bill_scale_measurement(mcp):
       for size, prefix in [(2000, "假账单A"), (1500, "假账单B")]
     ]
   book, chart = await _personal_book(mcp, "3500行测量")
-  await mcp.action(
-    f"accounting_bill_map({{'book': {book}, 'methods': {{'零钱': {chart['1004']}}}}})"
-  )
-  calls = 0
+  await mcp.action("accounting_bill_map", book=book, methods={"零钱": chart["1004"]})
 
-  def count(*_):
-    nonlocal calls
-    calls += 1
-
-  async def measure(name, invoke, script):
-    nonlocal calls
-    calls = 0
-    start = perf_counter()
-    result = await invoke(script)
+  async def measure(name, invoke, operation, **params):
+    with record_sql(transactions=False) as statements:
+      start = perf_counter()
+      result = await invoke(operation, **params)
+    calls = len(statements)
     elapsed = perf_counter() - start
     print(
       f"BILL_MEASURE {name} SQL={calls} local={elapsed:.3f}s "
@@ -636,50 +591,43 @@ async def test_bill_scale_measurement(mcp):
     assert elapsed + calls * 0.2 < 15
     return result
 
-  engine = ASYNC_DB_ENGINE.sync_engine
-  event.listen(engine, "before_cursor_execute", count)
-  try:
-    for file, size in zip(files, [2000, 1500], strict=True):
-      receipt = await measure(
-        f"import-{size}",
-        mcp.action,
-        f"accounting_bill_import({{'book': {book}, 'file': {file.id}}})",
-      )
-      assert receipt["added"] == size
-    args = {"book": book, "status": "ready", "default_expense": chart["5001"]}
-    page = await measure("preview-3500", mcp.query, f"accounting_bill_preview({args!r})")
-    assert page["total"] == 3500
-    from json import dumps
+  for file, size in zip(files, [2000, 1500], strict=True):
+    receipt = await measure(
+      f"import-{size}", mcp.action, "accounting_bill_import", book=book, file=file.id
+    )
+    assert receipt["added"] == size
+  args = {"book": book, "status": "ready", "default_expense": chart["5001"]}
+  page = await measure("preview-3500", mcp.query, "accounting_bill_preview", **args)
+  assert page["total"] == 3500
 
-    payload = len(dumps(page, ensure_ascii=False).encode())
-    token, generated, batches = page["token"], 0, 0
-    while token:
-      batch = await measure(
-        f"generate-post-{batches + 1}",
-        mcp.action,
-        f"accounting_bill_generate({{**{args!r}, 'token': {token!r}, 'post': True}})",
-      )
-      batches += 1
-      assert batch["generated"] == batch["posted"] == min(300, 3500 - generated)
-      generated += batch["generated"]
-      payload += len(dumps(batch, ensure_ascii=False).encode())
-      token = batch["next_token"]
-    assert (generated, batches) == (3500, 12)
-    print(f"BILL_MEASURE review and generation payload={payload} bytes")
-    assert payload < 300_000
-    from extensions.accounting.graph import Graph, content
-
-    async with graph_uow() as uow:
-      vouchers = await Graph(uow).children(book, "transaction")
-      assert sorted(content(block)["number"] for block in vouchers) == list(range(1, 3501))
-  finally:
-    event.remove(engine, "before_cursor_execute", count)
+  payload = len(dumps(page, ensure_ascii=False).encode())
+  token, generated, batches = page["token"], 0, 0
+  while token:
+    batch = await measure(
+      f"generate-post-{batches + 1}",
+      mcp.action,
+      "accounting_bill_generate",
+      **args,
+      token=token,
+      post=True,
+    )
+    batches += 1
+    assert batch["generated"] == batch["posted"] == min(300, 3500 - generated)
+    generated += batch["generated"]
+    payload += len(dumps(batch, ensure_ascii=False).encode())
+    token = batch["next_token"]
+  assert (generated, batches) == (3500, 12)
+  print(f"BILL_MEASURE review and generation payload={payload} bytes")
+  assert payload < 300_000
+  async with graph_uow() as uow:
+    vouchers = await Graph(uow).children(book, "transaction")
+    assert sorted(content(row)["number"] for row in vouchers) == list(range(1, 3501))
 
 
 def test_sparse_xls_is_rejected_before_cells_are_materialized():
   from struct import pack
 
-  raw = _fixture(BANK_A)
+  raw = BANK_A.read_bytes()
   cell = pack("<HHHH", 0xFD, 10, 4, 8)
   assert raw.count(cell) == 1
   for row, column in [(65500, 8), (4, 250)]:
@@ -689,8 +637,8 @@ def test_sparse_xls_is_rejected_before_cells_are_materialized():
 
 
 def test_masked_bank_matching_and_unknown_wallet_funding():
-  platform = _rows(WECHAT)[7]
-  bank = _rows(BANK_A)[8]
+  platform = sample(WECHAT, "商户消费", "15.00")
+  bank = sample(BANK_A, "消费", "15.00")
   masked = replace(bank, note="***")
   grouped = reconcile([Item(1, platform), Item(2, masked)], {}, [])
   assert len(grouped) == 1 and "银行附言缺少渠道佐证" in grouped[0].inferred
@@ -719,11 +667,8 @@ def test_masked_bank_matching_and_unknown_wallet_funding():
   )
   assert all(len(group.items) == 1 and group.pending for group in ambiguous_account)
 
-  alipay = parse_statement(_fixture(ALIPAY))
-  wallet = next(row for row in alipay.rows if row.transfer == "支付宝余额")
-  recharge = next(
-    row for row in _rows(BANK_A) if row.kind == "充值" and row.note.startswith("支付宝")
-  )
+  wallet = sample(ALIPAY, "账户存取", "50.00")
+  recharge = sample(BANK_A, "充值", "50.00")
   for rows in [[Item(1, wallet), Item(2, recharge)], [Item(2, recharge), Item(1, wallet)]]:
     assert len(reconcile(rows, {}, [])) == 1
   full_peer = replace(self_transfer, bank_peer="6299999999999992222")
@@ -761,7 +706,7 @@ async def _seed_bill_rows(book: int, rows: list[BillRow]) -> list[int]:
 
 def _meituan_order(payment: BillRow, delay: int) -> BillRow:
   return replace(
-    next(row for row in _rows(MEITUAN) if row.method == "微信支付"),
+    sample(MEITUAN, "退款", "15.00"),
     at=(datetime.fromisoformat(payment.at) + timedelta(seconds=delay)).isoformat(),
     amount=payment.amount,
     direction=payment.direction,
@@ -774,7 +719,7 @@ async def _review_book(mcp, methods):
 
   book, chart = await _personal_book(mcp, f"审查复验 {uuid4()}")
   mapping = {method: chart[code] for method, code in methods.items()}
-  await mcp.action(f"accounting_bill_map({{'book': {book}, 'methods': {mapping!r}}})")
+  await mcp.action("accounting_bill_map", book=book, methods=mapping)
   return {
     "book": book,
     "status": "all",
@@ -785,22 +730,20 @@ async def _review_book(mcp, methods):
 
 
 async def _review_preview(mcp, args):
-  return await mcp.query(f"accounting_bill_preview({args!r})")
+  return await mcp.query("accounting_bill_preview", **args)
 
 
 async def _review_generate(mcp, args, page=None):
   if page is None:
     page = await _review_preview(mcp, args)
-  return await mcp.action(
-    f"accounting_bill_generate({{**{args!r}, 'token': {page['token']!r}}})"
-  )
+  return await mcp.action("accounting_bill_generate", **args, token=page["token"])
 
 
 async def _issue_one(mcp: ProgramClient, args, page=None, *, post: bool) -> int:
   (draft,) = (await _review_generate(mcp, args, page))["drafts"]
   tx = draft["id"]
   if post:
-    await mcp.action(f"accounting_post({{'book': {args['book']}, 'tx': {tx}}})")
+    await mcp.action("accounting_post", book=args["book"], tx=tx)
   return tx
 
 
@@ -808,8 +751,8 @@ async def _issue_one(mcp: ProgramClient, args, page=None, *, post: bool) -> int:
 @pytest.mark.parametrize("posted", [False, True])
 @pytest.mark.parametrize("bank_first", [False, True])
 async def test_review_ambiguous_bank_keeps_existing_ownership(mcp, posted, bank_first):
-  platform = _rows(WECHAT)[7]
-  bank = replace(_rows(BANK_A)[8], note="***")
+  platform = sample(WECHAT, "商户消费", "15.00")
+  bank = replace(sample(BANK_A, "消费", "15.00"), note="***")
   second = replace(platform, number="虚构同额交易二")
 
   args = await _review_book(mcp, {platform.method: "1002", bank.method: "1002"})
@@ -874,8 +817,8 @@ async def test_review_transfer_single_side_and_legacy_classification(
   posted,
   incoming_first,
 ):
-  outgoing = next(row for row in _rows(BANK_A) if row.kind == "转账支取")
-  incoming = next(row for row in _rows(BANK_B) if row.kind == "转账存入")
+  outgoing = sample(BANK_A, "转账支取", "100.00")
+  incoming = sample(BANK_B, "转账存入", "100.00")
   pair = [incoming, outgoing] if incoming_first else [outgoing, incoming]
 
   account_codes = {outgoing.method: "1002", incoming.method: "1003"}
@@ -907,9 +850,7 @@ async def test_review_transfer_single_side_and_legacy_classification(
   chart = await _chart(mcp, legacy_book)
   other_account = chart[account_codes[pair[1].method]]
   mapping = {pair[1].method: other_account}
-  await mcp.action(
-    f"accounting_bill_map({{'book': {legacy_book}, 'methods': {mapping!r}}})"
-  )
+  await mcp.action("accounting_bill_map", book=legacy_book, methods=mapping)
   report = await _review_preview(mcp, {**legacy, "rows": [late_id]})
   (problem,) = report["rows"]
   assert problem["status"] == "pending" and problem["voucher"] == old_tx
@@ -918,8 +859,8 @@ async def test_review_transfer_single_side_and_legacy_classification(
     revision = dict(first["rows"][0]["proposal"])
     revision["lines"] = [{**line, "value": "99.00"} for line in revision["lines"]]
     edited = {"book": legacy_book, "tx": old_tx, "voucher": revision}
-    await mcp.action(f"accounting_edit_draft({edited!r})")
-    result = await mcp.action(f"accounting_post({{'book': {legacy_book}, 'tx': {old_tx}}})")
+    await mcp.action("accounting_edit_draft", **edited)
+    result = await mcp.action("accounting_post", book=legacy_book, tx=old_tx)
     assert result["state"] == "posted"
     report = await _review_preview(mcp, {**legacy, "rows": [late_id]})
     assert report["rows"][0]["differences"][str(old_tx)]["actual_funds"]
@@ -927,28 +868,18 @@ async def test_review_transfer_single_side_and_legacy_classification(
 
 @pytest.mark.database
 async def test_bill_order_preserves_funds_and_classification(mcp):
-  wx = _rows(WECHAT)
-  ali = _rows(ALIPAY)
-  bank_a = _rows(BANK_A)
-  bank_b = _rows(BANK_B)
-  mapped = replace(
-    next(row for row in wx if row.method == "建设银行储蓄卡(2222)"), party="美团"
-  )
-  masked = next(
-    row for row in bank_b if row.day == mapped.day and row.value == mapped.value
-  )
+  mapped = replace(sample(WECHAT, "商户消费", "66.60"), party="美团")
+  masked = sample(BANK_B, "消费", "66.60")
   detail = _meituan_order(mapped, 10)
-  source_transfer = next(row for row in bank_a if row.kind == "转账支取")
-  target_transfer = next(row for row in bank_b if row.kind == "转账存入")
-  combined_bank = next(
-    row for row in bank_a if row.note.startswith("支付宝") and row.value == Decimal("12.50")
-  )
-  orders = [row for row in ali if row.day == combined_bank.day and row.direction == "支出"]
+  source_transfer = sample(BANK_A, "转账支取", "100.00")
+  target_transfer = sample(BANK_B, "转账存入", "100.00")
+  combined_bank = sample(BANK_A, "消费", "12.50")
+  orders = [
+    row for row in _rows(ALIPAY) if row.day == combined_bank.day and row.direction == "支出"
+  ]
   assert len(orders) == 2 and sum(row.value for row in orders) == combined_bank.value
-  recharge = next(
-    row for row in bank_a if row.kind == "充值" and row.note.startswith("支付宝")
-  )
-  wallet = next(row for row in ali if row.transfer == "支付宝余额")
+  recharge = sample(BANK_A, "充值", "50.00")
+  wallet = sample(ALIPAY, "账户存取", "50.00")
   pocket = replace(
     wallet,
     number="虚构小荷包",
@@ -1001,13 +932,13 @@ async def test_bill_order_preserves_funds_and_classification(mcp):
   async def apply(args):
     await _review_generate(mcp, args)
     batch = {"book": args["book"], "start": "2031-06-01", "end": "2031-06-30"}
-    await mcp.action(f"accounting_bill_post({batch!r})")
+    await mcp.action("accounting_bill_post", **batch)
 
   async def finish(args):
     await apply(args)
     remaining = await _review_preview(mcp, args)
     assert all(row["status"] == "posted" for row in remaining["rows"]), remaining
-    balances = await mcp.query(f"accounting_balances({{'book': {args['book']}}})")
+    balances = await mcp.query("accounting_balances", book=args["book"])
     return {row["code"]: row["closing"] for row in balances["rows"]}
 
   async def settle(initial, later=(), *, drafts=False):
@@ -1065,22 +996,16 @@ async def test_bill_order_preserves_funds_and_classification(mcp):
 
 @pytest.mark.database
 async def test_compact_bill_summary_and_bulk_decisions(mcp):
-  merchant = next(
-    row for row in _rows(MEITUAN) if row.method == "微信支付" and row.direction == "支出"
-  )
+  merchant = sample(MEITUAN, "支付", "15.00")
   second = replace(merchant, number="虚构忽略项", name="虚构忽略项")
-  alipay = next(
-    row
-    for row in _rows(ALIPAY)
-    if row.direction == "支出" and not row.mixed and row.status != "交易关闭"
-  )
+  alipay = sample(ALIPAY, "日用百货", "30.00")
   empty = replace(alipay, number="虚构未指明付款", method="")
 
   args = await _review_book(mcp, {})
   book = args["book"]
   _, ignored_id, empty_id = await _seed_bill_rows(book, [merchant, second, empty])
   chart = await _chart(mcp, book)
-  summary = await mcp.query(f"accounting_bill_preview({{'book': {book}}})")
+  summary = await mcp.query("accounting_bill_preview", book=book)
   assert summary["summary"]["statuses"]["groups"][0]["count"] == 3
   assert "rows" not in summary and len(summary["token"]) == 64
   chosen = {
@@ -1096,7 +1021,7 @@ async def test_compact_bill_summary_and_bulk_decisions(mcp):
     ],
   }
   invalid = {**chosen, "matches": {book: empty_id}}
-  error = await mcp.query(f"accounting_bill_preview({invalid!r})", error=True)
+  error = await mcp.query("accounting_bill_preview", **invalid, error=True)
   assert "指定账单行不属于本账簿" in error["message"]
   page = await _review_preview(mcp, chosen)
   assert {row["status"] for row in page["rows"]} == {"ignored", "ready"}
@@ -1107,7 +1032,7 @@ async def test_compact_bill_summary_and_bulk_decisions(mcp):
     for row in (await _review_preview(mcp, args))["rows"]
   )
   batch = {"book": book, "vouchers": [item["id"] for item in result["drafts"]]}
-  assert (await mcp.action(f"accounting_bill_post({batch!r})"))["posted"] == 2
+  assert (await mcp.action("accounting_bill_post", **batch))["posted"] == 2
   restore = {**args, "rows": [ignored_id], "restore": [ignored_id]}
   await _review_generate(mcp, restore)
   restored = await _review_preview(mcp, {**args, "rows": [ignored_id]})
@@ -1140,8 +1065,8 @@ def test_alipay_pocket_direction_is_taken_from_the_transfer():
 
 @pytest.mark.database
 async def test_latest_bill_status_keeps_export_provenance(mcp):
-  text = _fixture(ALIPAY).decode("gb18030")
-  original = parse_statement(_fixture(ALIPAY))
+  text = ALIPAY.read_bytes().decode("gb18030")
+  original = parse_statement(ALIPAY.read_bytes())
   target = next(
     row for row in original.rows if row.status == "交易成功" and row.direction == "支出"
   )
@@ -1157,13 +1082,13 @@ async def test_latest_bill_status_keeps_export_provenance(mcp):
   assert parse_statement(newer).exported_at > original.exported_at
 
   async with graph_uow() as graph:
-    old = await store_file(graph, _fixture(ALIPAY), "旧支付宝样本")
+    old = await store_file(graph, ALIPAY.read_bytes(), "旧支付宝样本")
     new = await store_file(graph, newer, "新支付宝样本")
   for files in [(old, new), (new, old)]:
     args = await _review_book(mcp, {})
     book = args["book"]
     for file in files:
-      await mcp.action(f"accounting_bill_import({{'book': {book}, 'file': {file.id}}})")
+      await mcp.action("accounting_bill_import", book=book, file=file.id)
     page = await _review_preview(mcp, args)
     assert any(
       item["name"] == target.name
@@ -1176,11 +1101,7 @@ async def test_latest_bill_status_keeps_export_provenance(mcp):
 
 @pytest.mark.database
 async def test_shared_debit_releases_only_reversed_order(mcp):
-  bank = next(
-    row
-    for row in _rows(BANK_A)
-    if row.note.startswith("支付宝") and row.value == Decimal("12.50")
-  )
+  bank = sample(BANK_A, "消费", "12.50")
   orders = [row for row in _rows(ALIPAY) if row.day == bank.day and row.direction == "支出"]
 
   args = await _review_book(mcp, {orders[0].method: "1002", bank.method: "1002"})
@@ -1188,33 +1109,28 @@ async def test_shared_debit_releases_only_reversed_order(mcp):
   identities = await _seed_bill_rows(book, orders)
   result = await _review_generate(mcp, args)
   for item in result["drafts"]:
-    await mcp.action(f"accounting_post({{'book': {book}, 'tx': {item['id']}}})")
+    await mcp.action("accounting_post", book=book, tx=item["id"])
   (bank_id,) = await _seed_bill_rows(book, [bank])
   await _review_generate(mcp, args)
-  different_category = next(
-    account["id"]
-    for account in await mcp.query(f"accounting_accounts({{'book': {book}}})")
-    if account["code"] == "5002"
-  )
+  different_category = (await _chart(mcp, book))["5002"]
   (complete,) = (
     await _review_preview(mcp, {**args, "default_expense": different_category})
   )["rows"]
   assert complete["status"] == "posted" and not complete["differences"]
   assert set(complete["vouchers"]) == {item["id"] for item in result["drafts"]}
-  old = result["drafts"][0]
-  survivor = result["drafts"][1]
-  request = {
-    "book": book,
-    "tx": old["id"],
-    "body": {"date": bank.day, "reason": "重建一笔订单"},
-  }
-  await mcp.action(f"accounting_reverse({request!r})")
+  old, survivor = result["drafts"]
+  await mcp.action(
+    "accounting_reverse",
+    book=book,
+    tx=old["id"],
+    body={"date": bank.day, "reason": "重建一笔订单"},
+  )
   (row,) = (page := await _review_preview(mcp, args))["rows"]
   assert row["status"] == "ready"
   assert row["vouchers"] == [survivor["id"]]
   (new,) = (await _review_generate(mcp, args, page))["drafts"]
   assert set(new["evidence"]) == {old["evidence"][0], bank_id}
-  await mcp.action(f"accounting_post({{'book': {book}, 'tx': {new['id']}}})")
+  await mcp.action("accounting_post", book=book, tx=new["id"])
   assert (await _review_preview(mcp, args))["rows"][0]["status"] == "posted"
   assert len(identities) == 2
 
@@ -1222,26 +1138,10 @@ async def test_shared_debit_releases_only_reversed_order(mcp):
 @pytest.mark.database
 @pytest.mark.parametrize("posted", [False, True])
 async def test_mixed_payment_does_not_reuse_a_booked_bank_line(mcp, posted):
-  order = next(
-    row
-    for row in _rows(ALIPAY)
-    if row.direction == "支出" and row.method == "建设银行储蓄卡(1111)"
-  )
-  bank = next(
-    row
-    for row in _rows(BANK_A)
-    if row.note.startswith("支付宝") and row.direction == "支出"
-  )
-  bank = replace(bank, at=order.at, amount="3.00", kind="消费")
-  order = replace(order, amount="8.00", mixed=True)
-
+  order = replace(sample(ALIPAY, "家居家装", "25.00"), amount="8.00", mixed=True)
+  bank = replace(sample(BANK_A, "消费", "12.34"), at=order.at, amount="3.00")
   args = await _review_book(
-    mcp,
-    {
-      order.method: "1002",
-      bank.method: "1002",
-      "支付宝余额": "1006",
-    },
+    mcp, {order.method: "1002", bank.method: "1002", "支付宝余额": "1006"}
   )
   book = args["book"]
   (bank_id,) = await _seed_bill_rows(book, [bank])
@@ -1259,14 +1159,14 @@ async def test_mixed_payment_does_not_reuse_a_booked_bank_line(mcp, posted):
     "memo": "不应重复拆分",
   }
   result = await mcp.action(
-    f"accounting_create_draft({{'book': {book}, 'voucher': {voucher!r}}})", error=True
+    "accounting_create_draft", book=book, voucher=voucher, error=True
   )
   assert "账单行已由有效凭证引用" in result["message"]
 
 
 @pytest.mark.database
 async def test_summary_token_covers_unseen_rows_and_continues(mcp):
-  order = next(row for row in _rows(WECHAT) if row.method == "零钱")
+  order = sample(WECHAT, "示例商户-退款", "3.00")
 
   args = {
     **await _review_book(mcp, {"零钱": "1004"}),
@@ -1277,13 +1177,13 @@ async def test_summary_token_covers_unseen_rows_and_continues(mcp):
   review = await _review_preview(mcp, args)
   await _seed_bill_rows(args["book"], [replace(order, number="未复核的第四行")])
   stale = {**args, "token": review["token"], "batch_size": 1}
-  error = await mcp.action(f"accounting_bill_generate({stale!r})", error=True)
+  error = await mcp.action("accounting_bill_generate", **stale, error=True)
   assert "预览内容已变" in error["message"]
   fresh = await _review_preview(mcp, args)
   token = fresh["token"]
   for size, remaining in [(2, True), (2, False)]:
     batch = {**args, "token": token, "batch_size": 2, "post": True}
-    applied = await mcp.action(f"accounting_bill_generate({batch!r})")
+    applied = await mcp.action("accounting_bill_generate", **batch)
     assert applied["generated"] == applied["posted"] == size
     token = applied["next_token"]
     assert bool(token) == remaining
@@ -1301,8 +1201,10 @@ async def test_summary_token_covers_unseen_rows_and_continues(mcp):
 async def test_merchant_review_finds_same_amount_on_other_accounts(
   mcp, first, party, delay
 ):
-  platform = replace(_rows(WECHAT)[7], name="虚构平台流水", party=party, kind="商户消费")
-  bank = _rows(BANK_A)[8]
+  platform = replace(
+    sample(WECHAT, "商户消费", "15.00"), name="虚构平台流水", party=party, kind="商户消费"
+  )
+  bank = sample(BANK_A, "消费", "15.00")
   merchant = _meituan_order(platform, delay)
 
   args = await _review_book(mcp, {platform.method: "1002", bank.method: "1002"})
@@ -1328,9 +1230,7 @@ async def test_merchant_review_finds_same_amount_on_other_accounts(
     assert suspect["duplicates"] == [{"row": merchant_id, "vouchers": [merchant_tx]}]
     assert not (await _review_generate(mcp, funds, page))["drafts"]
     if first == "merchant_draft":
-      rejected = await mcp.action(
-        f"accounting_post({{'book': {book}, 'tx': {merchant_tx}}})", error=True
-      )
+      rejected = await mcp.action("accounting_post", book=book, tx=merchant_tx, error=True)
       assert "归属冲突" in rejected["message"]
     await _seed_bill_rows(book, [platform])
     (suspect,) = (await _review_preview(mcp, funds))["rows"]
@@ -1364,7 +1264,7 @@ async def test_merchant_review_finds_same_amount_on_other_accounts(
 @pytest.mark.parametrize("bank_arrival", ["together", "after_draft", "after_post"])
 async def test_meituan_credit_purchase_and_repayment_are_distinct(mcp, bank_arrival):
   bank = replace(
-    _rows(BANK_B)[0],
+    sample(BANK_B, "消费", "23.40"),
     amount="14.35",
     direction="支出",
     kind="还款",
@@ -1372,7 +1272,7 @@ async def test_meituan_credit_purchase_and_repayment_are_distinct(mcp, bank_arri
     bank_peer="",
   )
   purchase = replace(
-    _rows(MEITUAN)[0],
+    sample(MEITUAN, "退款", "15.00"),
     at=bank.at,
     amount=bank.amount,
     direction=bank.direction,
@@ -1420,8 +1320,8 @@ async def test_meituan_credit_purchase_and_repayment_are_distinct(mcp, bank_arri
   assert len(result["drafts"]) == (2 if bank_arrival == "together" else 1)
   vouchers.extend(draft["id"] for draft in result["drafts"])
   batch = {"book": book, "vouchers": vouchers}
-  assert (await mcp.action(f"accounting_bill_post({batch!r})"))["posted"] == len(vouchers)
-  balances = await mcp.query(f"accounting_balances({{'book': {book}}})")
+  assert (await mcp.action("accounting_bill_post", **batch))["posted"] == len(vouchers)
+  balances = await mcp.query("accounting_balances", book=book)
   closing = {row["code"]: Decimal(row["closing"]) for row in balances["rows"]}
   assert (closing["1003"], closing["2002"], closing["5001"]) == (
     -Decimal(bank.amount),
@@ -1433,7 +1333,7 @@ async def test_meituan_credit_purchase_and_repayment_are_distinct(mcp, bank_arri
 @pytest.mark.database
 @pytest.mark.parametrize("decision", ["overrides", "transfer_accounts"])
 async def test_posted_transfer_does_not_need_previous_decision(mcp, decision):
-  bank = next(row for row in _rows(BANK_A) if row.kind == "转账支取")
+  bank = sample(BANK_A, "转账支取", "100.00")
 
   args = await _review_book(mcp, {bank.method: "1002"})
   book = args["book"]

@@ -12,7 +12,6 @@ import pytest
 import sqlalchemy
 import sqlmodel
 import twikit
-from sqlalchemy import event
 
 from extensions.twitter.api import (
   TwitterAPI,
@@ -53,6 +52,7 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 from inkcre_core.schemas.source import SourceModel
 from tests.database import TestSession, seed_block, seed_relation
+from tests.sql_trace import record_sql
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
@@ -417,8 +417,6 @@ async def test_media_metadata_roundtrips_without_content_blocks(full_archive):
 
 
 async def test_representative_batch_keeps_database_round_trips_bounded(full_archive):
-  from app.engine import ASYNC_DB_ENGINE
-
   base = int(full_archive["posts"][0]["id"])
   raw: dict[str, list[dict[str, typing.Any]]] = {"users": [], "posts": [], "media": []}
   for index in range(200):
@@ -443,18 +441,10 @@ async def test_representative_batch_keeps_database_round_trips_bounded(full_arch
         "url": f"https://pbs.twimg.com/batch-{base}-{index}.jpg",
       }
     )
-  calls: list[str] = []
-
-  def count_round_trip(_connection, _cursor, statement, _parameters, _context, _many):
-    calls.append(statement.split(None, 1)[0])
-
-  event.listen(ASYNC_DB_ENGINE.sync_engine, "before_cursor_execute", count_round_trip)
-  try:
+  with record_sql(transactions=False) as calls:
     result = await submit_archive(ArchiveBatch.model_validate(raw))
-  finally:
-    event.remove(ASYNC_DB_ENGINE.sync_engine, "before_cursor_execute", count_round_trip)
   assert result.summary.accepted == 400 and result.summary.unchanged == 200
-  assert len(calls) < 20, {kind: calls.count(kind) for kind in set(calls)}
+  assert len(calls) < 20, [sql.split()[0] for sql, _ in calls]
   with TestSession() as db:
     blocks = db.exec(sqlmodel.select(BlockModel.resolver)).all()
     assert USER_RESOLVER not in blocks and blocks.count(POST_RESOLVER) == 400

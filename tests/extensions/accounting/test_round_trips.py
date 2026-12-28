@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.extensions.accounting.measure import record_sql
+from tests.sql_trace import record_sql
 from app.engine import ASYNC_DB_ENGINE
 
 

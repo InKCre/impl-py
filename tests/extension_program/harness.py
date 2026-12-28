@@ -32,6 +32,11 @@ QUERY = "query_extensions"
 ACTION = "run_extension_action"
 
 
+def _script(code: str, fields: dict[str, object]) -> str:
+  """Pass through scripts, or call one exported function with a Python dictionary."""
+  return f"{code}({fields!r})" if fields else code
+
+
 @dataclass
 class ProgramClient:
   client: Client
@@ -50,17 +55,27 @@ class ProgramClient:
   async def tools(self) -> dict[str, Any]:
     return {tool.name: tool for tool in (await self.client.list_tools()).tools}
 
-  async def _call(self, tool: str, arguments: dict, error: bool) -> Any:
+  async def tool(self, tool: str, *, error: bool = False, **arguments: object):
     result = await self.client.call_tool(tool, arguments)
     assert result.is_error == error, result
     assert result.structured_content is not None
-    return result.structured_content if error else result.structured_content["value"]
+    return result.structured_content
 
-  async def query(self, script: str, *, error: bool = False) -> Any:
-    return await self._call(QUERY, {"script": script}, error)
+  async def read(self, block: int):
+    (row,) = (await self.tool("read_blocks", blocks=[block]))["results"]
+    return row["content"]
 
-  async def action(self, script: str, *, error: bool = False) -> Any:
-    return await self._call(ACTION, {"script": script, "summary": "验收。"}, error)
+  async def _call(self, tool: str, arguments: dict, error: bool) -> Any:
+    response = await self.tool(tool, error=error, **arguments)
+    return response if error else response["value"]
+
+  async def query(self, script: str, *, error: bool = False, **fields: object) -> Any:
+    return await self._call(QUERY, {"script": _script(script, fields)}, error)
+
+  async def action(self, script: str, *, error: bool = False, **fields: object) -> Any:
+    return await self._call(
+      ACTION, {"script": _script(script, fields), "summary": "验收。"}, error
+    )
 
 
 @asynccontextmanager
