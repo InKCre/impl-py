@@ -3,9 +3,11 @@ from collections.abc import Callable, Iterable
 import asyncio
 import codecs
 import re
-from typing import Literal, Protocol
+from typing import Protocol
 
 import puremagic
+
+from inkcre_core.schemas.info_base.block import MediaModality
 
 from .contracts import (
   ResolverContentError,
@@ -26,9 +28,7 @@ class ByteContentFacts:
   def lexical_facts(self, kind: str, *facts: tuple[str, str | float | None]) -> str:
     return format_lexical_facts(kind, (("media type", self.detected_media_type), *facts))
 
-  def media_type(
-    self, family: Literal["audio", "image", "video"], subtype: str | None
-  ) -> str | None:
+  def media_type(self, family: MediaModality, subtype: str | None) -> str | None:
     return self.detected_media_type or (
       f"{family}/{subtype}" if subtype is not None else None
     )

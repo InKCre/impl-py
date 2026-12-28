@@ -15,6 +15,7 @@ Extension resolvers should follows `extensions.{extension_id}.{resolver_name}` p
 """
 BlockID: typing.TypeAlias = int
 HydratedContent: typing.TypeAlias = str | bytes
+MediaModality: typing.TypeAlias = typing.Literal["image", "audio", "video"]
 ResolverTV = typing.TypeVar("ResolverTV", bound="ResolverType")
 """Resolver type variable"""
 

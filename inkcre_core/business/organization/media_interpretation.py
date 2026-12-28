@@ -19,6 +19,7 @@ from inkcre_core.business.info_base.resolver import (
 )
 from inkcre_core.business.info_base.resolver.audio import AudioSolvedContent
 from inkcre_core.business.info_base.resolver.image import ImageSolvedContent
+from inkcre_core.business.info_base.resolver.main import MEDIA_MODALITIES
 from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.business.info_base.resolver.video import VideoResolver
 from inkcre_core.business.peer import PeerManager
@@ -32,10 +33,12 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 from inkcre_core.schemas.info_base import BlockID, BlockModel, row_id
+from inkcre_core.schemas.info_base.block import MediaModality
 from inkcre_core.schemas.info_base.main import GraphForm, GraphRelationForm
 from inkcre_core.schemas.organization import (
   MediaInterpretationConfig,
   MediaInterpretationDiagnostic,
+  MediaInterpretationFailure,
   MediaInterpretationReport,
   MediaInterpretationRequest,
   SubmitGraphInput,
@@ -137,13 +140,7 @@ _VIDEO_ATTRIBUTION_GUIDANCE = (
   "than frame-by-frame video coverage (refer to sampled_keyframe_count and ocr_status "
   "in focal_block.facts). Abstain if missing evidence prevents a reliable interpretation."
 )
-_Modality = typing.Literal["image", "audio", "video"]
 _AgentRunOutcome = typing.Literal["unavailable", "abstained", "completed"]
-_RESOLVER_MODALITIES: dict[str, _Modality] = {
-  "core.image.v1": "image",
-  "core.audio.v1": "audio",
-  "core.video.v1": "video",
-}
 
 
 _CONFIG = DeploymentConfig(
@@ -155,7 +152,7 @@ _CONFIG = DeploymentConfig(
 
 def _agent(
   config: MediaInterpretationConfig,
-  modality: _Modality,
+  modality: MediaModality,
 ) -> int:
   return {
     "image": config.image_agent,
@@ -217,7 +214,7 @@ async def _candidates(
     )
     descriptor_id = descriptor.id if descriptor else None
     return await uow.blocks.without_outgoing_relation(
-      tuple(_RESOLVER_MODALITIES),
+      tuple(MEDIA_MODALITIES),
       _INTERPRETATION,
       limit=_CANDIDATE_LIMIT if after_block is None else _CANDIDATE_LIMIT + 1,
       prefer_outgoing_to=(CANDIDATE_RELATION, descriptor_id)
@@ -237,7 +234,7 @@ async def _latest_interpretation(block_id: BlockID, uow: GraphUnitOfWork) -> Blo
   return relations[0].to_block_id if relations else None
 
 
-async def _can_execute(agent: int, modality: _Modality) -> bool:
+async def _can_execute(agent: int, modality: MediaModality) -> bool:
   return await AgentManager.can_execute(agent, "text" if modality == "video" else modality)
 
 
@@ -430,7 +427,7 @@ class MediaInterpretationBehaviorResolver(
   async def can_handle_automatic(cls) -> bool:
     config = await _CONFIG.get()
     if config is not None:
-      for modality in _RESOLVER_MODALITIES.values():
+      for modality in MEDIA_MODALITIES.values():
         if await _can_execute(_agent(config, modality), modality):
           return True
     return False
@@ -442,7 +439,7 @@ class MediaInterpretationBehaviorResolver(
       return False
     async with graph_uow() as uow:
       block = await uow.blocks.get(block_id)
-    modality = _RESOLVER_MODALITIES.get(block.resolver) if block is not None else None
+    modality = MEDIA_MODALITIES.get(block.resolver) if block is not None else None
     return modality is not None and await _can_execute(_agent(config, modality), modality)
 
   @classmethod
@@ -462,7 +459,7 @@ class MediaInterpretationBehaviorResolver(
       block = await uow.blocks.get(block_id)
       if block is None:
         raise OrganizationBlockNotFoundError(f"Block {block_id} does not exist")
-      modality = _RESOLVER_MODALITIES.get(block.resolver)
+      modality = MEDIA_MODALITIES.get(block.resolver)
       if modality is None:
         raise ValueError(f"Block {block_id} must be image, audio, or video")
       previous = await _latest_interpretation(block_id, uow)
@@ -511,11 +508,11 @@ async def _interpret_candidate(
 ) -> MediaInterpretationDiagnostic | None:
   """Return one diagnostic unless a saved interpretation is visible."""
   block_id = row_id(block)
-  modality = _RESOLVER_MODALITIES[block.resolver]
+  modality = MEDIA_MODALITIES[block.resolver]
   agent = _agent(config, modality)
 
   def diagnostic(
-    outcome: typing.Literal["unavailable", "failed", "no_output"], reason: str
+    outcome: MediaInterpretationFailure, reason: str
   ) -> MediaInterpretationDiagnostic:
     return MediaInterpretationDiagnostic(
       block=block_id, modality=modality, outcome=outcome, reason=reason

@@ -18,7 +18,12 @@ from inkcre_core.configuration import declared_models, input_model
 from inkcre_core.context import can_execute, execution_scope
 from inkcre_core.validation import validation_lines
 from inkcre_core.schemas.info_base.main import StarsGraphForm
-from inkcre_core.schemas.info_base.block import BlockID, ResolverType, BlockModel
+from inkcre_core.schemas.info_base.block import (
+  BlockID,
+  BlockModel,
+  MediaModality,
+  ResolverType,
+)
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 from inkcre_core.persistence.info_base.repository import BlockRepository
@@ -186,6 +191,25 @@ def _declare(
   return method
 
 
+MEDIA_MODALITIES: dict[ResolverType, MediaModality] = {
+  "core.image.v1": "image",
+  "core.audio.v1": "audio",
+  "core.video.v1": "video",
+}
+
+_MEDIA_TYPES: dict[str, ResolverType] = {
+  "text/plain": "core.text.v1",
+  "text/markdown": "core.markdown.v1",
+  "text/html": "core.html.v1",
+  "application/xhtml+xml": "core.html.v1",
+  "application/pdf": "core.pdf.v1",
+  "application/epub+zip": "core.epub.v1",
+  "application/zip": "core.zip.v1",
+  "application/x-zip-compressed": "core.zip.v1",
+  **{modality: key for key, modality in MEDIA_MODALITIES.items()},
+}
+
+
 class ResolverManager:
   RESOLVER_CLS: dict[ResolverType, type["Resolver"]] = {}
   """Global resolver registry.
@@ -333,39 +357,17 @@ class ResolverManager:
 
     Evidence precedence and generic/file fallback remain extension-owned.
     """
-    if media_type is None:
-      return None
-    normalized = media_type.partition(";")[0].strip().lower()
-    if not normalized or normalized in {
-      "application/octet-stream",
-      "binary/octet-stream",
-      "application/binary",
-    }:
-      return None
-
-    exact = {
-      "text/plain": "core.text.v1",
-      "text/markdown": "core.markdown.v1",
-      "text/html": "core.html.v1",
-      "application/xhtml+xml": "core.html.v1",
-      "application/pdf": "core.pdf.v1",
-      "application/epub+zip": "core.epub.v1",
-      "application/zip": "core.zip.v1",
-      "application/x-zip-compressed": "core.zip.v1",
-    }
-    resolver_id = exact.get(normalized)
-    if resolver_id is None:
-      family = normalized.partition("/")[0]
-      resolver_id = {
-        "image": "core.image.v1",
-        "audio": "core.audio.v1",
-        "video": "core.video.v1",
-      }.get(family)
+    mime = (media_type or "").partition(";")[0].strip().lower()
+    resolver_id = _MEDIA_TYPES.get(mime) or _MEDIA_TYPES.get(mime.partition("/")[0])
     return resolver_id if resolver_id in cls.RESOLVER_CLS else None
 
 
 SolvedContentTV = typing.TypeVar("SolvedContentTV")
 RawContentTV = typing.TypeVar("RawContentTV")
+_Refresh = typing.Annotated[bool, pydantic.Field(description="Reread current content.")]
+_MaterializeMissing = typing.Annotated[
+  bool, pydantic.Field(description="Allow creation of missing derived information.")
+]
 _UNSET = object()
 
 
@@ -465,9 +467,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   async def get_raw_content(
     self,
     *,
-    refresh: typing.Annotated[
-      bool, pydantic.Field(description="Reread current content.")
-    ] = False,
+    refresh: _Refresh = False,
   ) -> RawContentTV:
     """Read hydrated content: text or bytes, not a storage pointer."""
     return typing.cast(
@@ -487,12 +487,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   async def get_solved_content(
     self,
     *,
-    refresh: typing.Annotated[
-      bool, pydantic.Field(description="Reread current content.")
-    ] = False,
-    materialize_missing: typing.Annotated[
-      bool, pydantic.Field(description="Allow creation of missing derived information.")
-    ] = True,
+    refresh: _Refresh = False,
+    materialize_missing: _MaterializeMissing = True,
   ) -> SolvedContentTV:
     """Read the Resolver's typed interpretation of content."""
     if refresh or self.__solved_content is _UNSET:
@@ -562,12 +558,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       TextProjectionContext,
       pydantic.Field(description="Lexical projection is Block-local and non-recursive."),
     ] = "default",
-    refresh: typing.Annotated[
-      bool, pydantic.Field(description="Reread current content.")
-    ] = False,
-    materialize_missing: typing.Annotated[
-      bool, pydantic.Field(description="Allow creation of missing derived information.")
-    ] = True,
+    refresh: _Refresh = False,
+    materialize_missing: _MaterializeMissing = True,
   ) -> str | None:
     """Read a text projection; unsupported, absent and empty are distinct."""
     ...

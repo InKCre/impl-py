@@ -8,7 +8,7 @@ from inkcre_core.database_contract.jobs import (
   RuminationRequest as RuminationRequest,
 )
 from inkcre_core.schemas.ai import JSONValue
-from inkcre_core.schemas.info_base.block import BlockID as BlockID
+from inkcre_core.schemas.info_base.block import BlockID as BlockID, MediaModality
 from inkcre_core.schemas.info_base.main import GraphForm, NegativeBlockID
 
 
@@ -26,10 +26,15 @@ class MediaInterpretationConfig(pydantic.BaseModel, extra="forbid", frozen=True)
   video_agent: int
 
 
+MediaInterpretationFailure: typing.TypeAlias = typing.Literal[
+  "unavailable", "failed", "no_output"
+]
+
+
 class MediaInterpretationDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
-  modality: typing.Literal["image", "audio", "video"]
-  outcome: typing.Literal["unavailable", "failed", "no_output"]
+  modality: MediaModality
+  outcome: MediaInterpretationFailure
   reason: str
 
 

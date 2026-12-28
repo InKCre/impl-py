@@ -223,11 +223,14 @@ def select_enclosure_resolver(
   first, second = enclosure.declared_media_type, observed_content_type
   if enclosure.family == "atom":
     first, second = second, first
-  filename_type = mimetypes.guess_type(urlparse(enclosure.url).path)[0]
-  for candidate in (first, second, filename_type, detect_media_type(body)):
-    if (resolver := ResolverManager.match_media_type(candidate)) is not None:
-      return resolver
-  return "core.file.v1"
+  match = ResolverManager.match_media_type
+  return (
+    match(first)
+    or match(second)
+    or match(mimetypes.guess_type(urlparse(enclosure.url).path)[0])
+    or match(detect_media_type(body))
+    or "core.file.v1"
+  )
 
 
 class EnclosureMaterializationService:
