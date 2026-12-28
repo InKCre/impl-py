@@ -11,11 +11,11 @@ from inkcre_core.business.organization import SupersessionBehaviorResolver
 from inkcre_core.persistence.info_base.repository import RelationRepository
 from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
-from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.relation import RelationModel
 from tests.database import (
   TestSession,
   delete_blocks,
+  required_id,
   seed_blocks,
   seed_incomplete_relation,
   seed_relation,
@@ -26,12 +26,8 @@ pytestmark = pytest.mark.database
 
 @contextmanager
 def _blocks(count: int):
-  with TestSession.begin() as session:
-    blocks = seed_blocks(
-      (BlockForm(resolver="core.text.v1", content=f"node {i}") for i in range(count)),
-      session,
-    )
-    ids = [block.id for block in blocks if block.id is not None]
+  blocks = seed_blocks(f"node {i}" for i in range(count))
+  ids = [required_id(block.id) for block in blocks]
   try:
     yield blocks[0], ids
   finally:

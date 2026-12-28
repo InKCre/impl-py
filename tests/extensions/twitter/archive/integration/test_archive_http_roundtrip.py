@@ -10,15 +10,15 @@ import sqlmodel
 from extensions.twitter.archive_session import SESSION_COOKIE_NAME, _issue_session_token
 from extensions.twitter.reconcile import POST_RESOLVER, USER_RESOLVER
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from tests.database import TestSession, read_block, read_relations, seed_block
+from tests.database import TestSession, read_block, read_relations, seed_blocks
 
 pytestmark = pytest.mark.database
 
 
 async def test_real_http_submit_query_preserves_native_wire_payload(client, full_archive):
   simple_post_id, shared_author_id = str(10**30), str(10**30 + 1)
-  author = seed_block(
-    BlockForm(resolver=USER_RESOLVER, content=json.dumps({"id": shared_author_id}))
+  (author,) = seed_blocks(
+    [BlockForm(resolver=USER_RESOLVER, content=json.dumps({"id": shared_author_id}))]
   )
   assert author.id is not None
   token, _ = _issue_session_token()

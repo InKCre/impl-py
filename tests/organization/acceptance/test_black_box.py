@@ -27,7 +27,7 @@ from inkcre_core.business.organization import (
 )
 from inkcre_core.schemas import AgentDefinitionModel
 from inkcre_core.schemas.ai import ChatCapability
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from tests.jobs import execute_job
@@ -35,11 +35,12 @@ from tests.database import (
   TestSession,
   isolated_config,
   required_id,
-  seed_block,
+  seed_block_id,
+  seed_block_ids,
   seed_relation,
 )
 
-from .corpus import Artifact, CorpusManifest, load_manifest, read_artifact
+from .corpus import CorpusManifest, load_manifest, read_artifact
 
 
 pytestmark = [
@@ -61,17 +62,13 @@ _BEHAVIORS = {
 }
 
 
-def _add_text(db: sqlmodel.Session, artifact: Artifact) -> int:
-  form = BlockForm(resolver="core.text.v1", content=read_artifact(artifact.path))
-  return required_id(seed_block(form, db).id)
-
-
 def _ingest(manifest: CorpusManifest) -> dict[str, int]:
   aliases: dict[str, int] = {}
   with TestSession.begin() as db:
     for world in manifest.worlds:
-      for item in world.artifacts:
-        aliases[item.alias] = _add_text(db, item)
+      artifacts = world.artifacts
+      ids = seed_block_ids((read_artifact(item.path) for item in artifacts), db)
+      aliases.update(zip((item.alias for item in artifacts), ids, strict=True))
       for link in world.relations:
         seed_relation(aliases[link.from_], aliases[link.to], link.content, db)
   return aliases
@@ -137,7 +134,7 @@ async def _run_round(round_number: int) -> list[dict[str, object]]:
 def _apply_upstream_change(manifest: CorpusManifest, aliases: dict[str, int]) -> None:
   change = manifest.upstream_change
   with TestSession.begin() as db:
-    block_id = _add_text(db, change)
+    block_id = seed_block_id(read_artifact(change.path), db)
     seed_relation(aliases[change.predecessor], block_id, change.relation, db)
   aliases[change.alias] = block_id
 

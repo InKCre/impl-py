@@ -28,7 +28,8 @@ from tests.database import (
   read_block,
   required_id,
   read_relations,
-  seed_block,
+  seed_block_id,
+  seed_blocks,
   seed_incomplete_relation,
   seed_relation,
 )
@@ -503,9 +504,7 @@ async def test_atom_family_failure_and_automatic_enclosure_materialization(serve
 
 
 async def test_replay_rechecks_membership_and_edits_between_item_commits():
-  feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
-  feed_id = feed.id
-  assert feed_id is not None
+  feed_id = seed_block_id(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
   first = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
   second = CanonicalFeedItem(alternate_url="https://example.org/2")
   by_digest: dict[str, ItemMetadata] = {}
@@ -538,8 +537,9 @@ async def test_materialize_preserves_missing_targets_and_per_item_results(materi
     family="rss", url="https://example.org/file"
   ).model_dump_json()
   form = BlockForm(resolver=ENCLOSURE_RESOLVER_ID, content=content)
-  valid, broken = seed_block(form), seed_block(form)
-  child = seed_block(BlockForm(resolver="core.file.v1", content="file"))
+  valid, broken, child = seed_blocks(
+    [form, form, BlockForm(resolver="core.file.v1", content="file")]
+  )
   assert valid.id is not None and broken.id is not None and child.id is not None
 
   batch = [valid.id, broken.id, valid.id]
@@ -686,10 +686,9 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
   url, collect = replay_feed
   ids = (await collect(False)).state["primary_item_block_ids"]
   with TestSession.begin() as db:
-    child = seed_block(BlockForm(resolver="core.text.v1", content="cached"), db)
-    assert child.id is not None
+    child = seed_block_id("cached", db)
     for key in ids:
-      seed_relation(key, child.id, FULL_TEXT_RELATION, db)
+      seed_relation(key, child, FULL_TEXT_RELATION, db)
 
   cached = await collect(False, text=True)
   assert cached.state["enrichment"]["results"]["full_text_existing"] == len(ids)
@@ -714,9 +713,9 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
   assert job.state["enrichment"]["results"]["full_text_existing"] == 5
 
   with TestSession.begin() as db:
-    seed_relation(ids[0], child.id, FULL_TEXT_RELATION, db)
+    seed_relation(ids[0], child, FULL_TEXT_RELATION, db)
     seed_incomplete_relation(ids[3], None, FULL_TEXT_RELATION, db)
-    seed_relation(ids[5], child.id, FULL_TEXT_RELATION, db)
+    seed_relation(ids[5], child, FULL_TEXT_RELATION, db)
   duplicate = await collect(False, text=True, changed=1)
   (error,) = duplicate.state["diagnostics"]
   assert error["item_index"] == 0 and "more than one" in error["message"]
@@ -724,8 +723,7 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
 
 
 async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
-  feed = seed_block(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
-  assert feed.id is not None
+  feed = seed_block_id(BlockForm(resolver=FEED_RESOLVER_ID, content="{}"))
   item = CanonicalFeedItem(source_native_id="1", source_native_id_kind="rss_guid")
 
   async def replay(*titles: str) -> dict[int, str | None]:
@@ -733,7 +731,7 @@ async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
       CanonicalEnclosure(family="rss", url="https://example.org/file", title=title)
       for title in titles
     )
-    result = await FeedGraphReconciler.reconcile_item(feed.id, item, attachments)
+    result = await FeedGraphReconciler.reconcile_item(feed, item, attachments)
     links = read_relations(result.block_id, content=ENCLOSURE_RELATION)
     with TestSession() as db:
       return {
@@ -751,7 +749,7 @@ async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():
   single = await replay("five")
   assert single.keys() < original.keys() and list(single.values()) == ["five"]
   assert await replay() == {}
-  (owner,) = read_relations(feed.id, content=FEED_RELATION)
+  (owner,) = read_relations(feed, content=FEED_RELATION)
   seed_incomplete_relation(owner.from_block_id, None, ENCLOSURE_RELATION)
   with pytest.raises(FeedGraphIntegrityError, match="exact metadata"):
     await replay()

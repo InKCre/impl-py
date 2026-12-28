@@ -45,7 +45,8 @@ from tests.database import (
   TestSession,
   read_block,
   read_relations,
-  seed_block,
+  seed_block_ids,
+  seed_blocks,
   seed_relation,
 )
 from tests.info_base.resolver.test_video_media import _make_video
@@ -108,7 +109,9 @@ class _Scene:
     self.frames = tuple(
       VideoKeyframe(i * 1000, bytes([i]), "image/jpeg") for i in range(11)
     )
-    self.root = seed_block(BlockForm(resolver="core.video.v1", content="Briefing.mp4"))
+    (self.root,) = seed_blocks(
+      [BlockForm(resolver="core.video.v1", content="Briefing.mp4")]
+    )
     self.seeded: set[int] = set()
     self.frame_extractions = 0
     self.ocr_text_override: str | None = None
@@ -141,7 +144,9 @@ class _Scene:
 
   def seed_child(self, role: str, text: str, *, resolver="core.text.v1", storage=None):
     with TestSession.begin() as db:
-      child = seed_block(BlockForm(resolver=resolver, content=text, storage=storage), db)
+      (child,) = seed_blocks(
+        [BlockForm(resolver=resolver, content=text, storage=storage)], db
+      )
       assert self.root.id is not None and child.id is not None
       edge = seed_relation(self.root.id, child.id, role, db)
     assert edge.id is not None
@@ -564,11 +569,11 @@ async def test_projected_channels_use_persisted_identity(scene):
 @pytest.mark.parametrize("direct", [True, False])
 async def test_non_subtitle_edges_do_not_supply_subtitles_or_parent_title(scene, direct):
   scene.root.content = "storage pointer"
-  parent = seed_block(BlockForm(resolver="core.text.v1", content='{"title":"Wrong title"}'))
-  caption = seed_block(BlockForm(resolver="core.file.v1", content=_SRT))
-  assert parent.id is not None and caption.id is not None
-  seed_relation(parent.id, scene.root.id, "attachment")
-  seed_relation(scene.root.id if direct else parent.id, caption.id, "Captions.srt")
+  parent, caption = seed_block_ids(
+    ['{"title":"Wrong title"}', BlockForm(resolver="core.file.v1", content=_SRT)]
+  )
+  seed_relation(parent, scene.root.id, "attachment")
+  seed_relation(scene.root.id if direct else parent, caption, "Captions.srt")
 
   prepared = await scene.resolver.prepare_for_interpretation()
   assert prepared.title_hint is None and prepared.faithful_text.subtitle is None

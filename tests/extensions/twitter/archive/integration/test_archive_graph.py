@@ -51,7 +51,7 @@ from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceOptions,
 )
 from inkcre_core.schemas.source import SourceModel
-from tests.database import TestSession, seed_block, seed_relation
+from tests.database import TestSession, seed_block_ids, seed_blocks, seed_relation
 from tests.sql_trace import record_sql
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
@@ -227,18 +227,21 @@ async def test_bookmark_joins_legacy_and_native_identity_without_overwriting_tex
   full_archive,
 ):
   post = full_archive["posts"][0]
-  legacy = seed_block(
-    TweetResolver.create_block(Tweet(id=int(post["id"]), text="旧加工 [photo]"))
-  )
-  citation = seed_block(BlockForm(resolver="core.text.v1", content="user citation"))
-  assert legacy.id is not None and citation.id is not None
-  reference = seed_relation(citation.id, legacy.id, "reference")
-  old_attachment = seed_relation(legacy.id, citation.id, "attachment:photo:legacy")
+  with TestSession.begin() as db:
+    legacy, citation = seed_block_ids(
+      [
+        TweetResolver.create_block(Tweet(id=int(post["id"]), text="旧加工 [photo]")),
+        "user citation",
+      ],
+      db,
+    )
+    reference = seed_relation(citation, legacy, "reference", db)
+    old_attachment = seed_relation(legacy, citation, "attachment:photo:legacy", db)
   result = await write_twitter(TwitterBatch.model_validate(full_archive))
-  assert result.block_ids["posts"][post["id"]] == legacy.id
+  assert result.block_ids["posts"][post["id"]] == legacy
   with TestSession() as db:
     persisted_reference = db.get(RelationModel, reference.id)
-    assert persisted_reference is not None and persisted_reference.to_block_id == legacy.id
+    assert persisted_reference is not None and persisted_reference.to_block_id == legacy
     assert db.get(RelationModel, old_attachment.id) is not None
 
   source_type = f"{Source.__module__}.{Source.__qualname__}"
@@ -350,13 +353,15 @@ async def test_batch_lookup_tolerates_non_json_and_reports_locatable_corruption(
   batch = ArchiveBatch.model_validate(full_archive)
   await submit_archive(batch)
   unknown = str(int(batch.posts[0].id) + 1000)
-  seed_block(BlockForm(resolver="core.text.v1", content="ordinary non-JSON text"))
-  seed_block(BlockForm(resolver=POST_RESOLVER, content="broken JSON {"))
-  seed_block(
-    BlockForm(
-      resolver=POST_RESOLVER,
-      content=json.dumps({"id": unknown, "authorId": batch.posts[0].authorId}),
-    )
+  seed_blocks(
+    [
+      "ordinary non-JSON text",
+      BlockForm(resolver=POST_RESOLVER, content="broken JSON {"),
+      BlockForm(
+        resolver=POST_RESOLVER,
+        content=json.dumps({"id": unknown, "authorId": batch.posts[0].authorId}),
+      ),
+    ]
   )
   response = await query_archive(ArchiveQuery(posts=[batch.posts[0].id, unknown]))
   assert [item.status for item in response.posts] == ["found", "failed"]

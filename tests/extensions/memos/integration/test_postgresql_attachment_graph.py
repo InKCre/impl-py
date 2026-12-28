@@ -13,7 +13,7 @@ from tests.database import (
   TestSession,
   read_block,
   read_relations,
-  seed_block,
+  seed_block_id,
   seed_relation,
 )
 
@@ -73,7 +73,7 @@ def _seed_legacy_attachment(filename: str, data: bytes) -> tuple[int, int, UUID]
   with TestSession.begin() as session:
     blob = StorageBlobModel(data=data)
     session.add(blob)
-    content = seed_block(
+    content = seed_block_id(
       BlockForm(
         resolver="core.image.v1",
         storage=-4,
@@ -81,12 +81,11 @@ def _seed_legacy_attachment(filename: str, data: bytes) -> tuple[int, int, UUID]
       ),
       session,
     )
-    attachment = seed_block(
+    attachment = seed_block_id(
       BlockForm(resolver=ATTACHMENT_RESOLVER, content=metadata.to_block_content()), session
     )
-    assert attachment.id is not None and content.id is not None
-    seed_relation(attachment.id, content.id, "content", session)
-  return attachment.id, content.id, blob.id
+    seed_relation(attachment, content, "content", session)
+  return attachment, content, blob.id
 
 
 @pytest.fixture
@@ -323,7 +322,7 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
   with TestSession.begin() as session:
     foreign_blob = StorageBlobModel(data=b"foreign")
     session.add(foreign_blob)
-    foreign = seed_block(
+    foreign = seed_block_id(
       BlockForm(
         resolver="core.image.v1",
         storage=-4,
@@ -333,8 +332,7 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
       ),
       session,
     )
-    assert foreign.id is not None
-  foreign_name = f"attachments/{foreign.id}"
+  foreign_name = f"attachments/{foreign}"
 
   listed = client.get("/memos/api/v1/attachments")
   assert listed.status_code == 200, listed.text
@@ -374,7 +372,7 @@ def test_attachment_protocol_mixes_direct_and_legacy_ids_and_excludes_other_orig
   assert client.delete(f"/memos/api/v1/{foreign_name}").status_code == 404
   with TestSession() as session:
     assert read_block(target_id, session) is None
-    assert read_block(foreign.id, session) is not None
+    assert read_block(foreign, session) is not None
     assert session.get(StorageBlobModel, foreign_blob.id) is not None
 
 
@@ -611,9 +609,7 @@ async def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data
   Extension._init_resolvers()
 
   def add(content: str) -> int:
-    block = seed_block(BlockForm(resolver=MEMO_RESOLVER, content=content))
-    assert block.id is not None
-    return block.id
+    return seed_block_id(BlockForm(resolver=MEMO_RESOLVER, content=content))
 
   when = datetime.datetime(2099, 1, 1, tzinfo=datetime.UTC)
   raw = CanonicalMemo(body="memo", created_at=when, updated_at=None).to_block_content()
@@ -763,9 +759,8 @@ async def test_generic_reference_preserves_direct_attachment_when_detached():
     CanonicalMemo(body="Owner", created_at=None, updated_at=None),
     attachment_ids=(attachment.block_id,),
   )
-  reference = seed_block(BlockForm(resolver="core.text.v1", content="Reference"))
-  assert reference.id is not None
-  seed_relation(reference.id, attachment.block_id, "reference")
+  reference = seed_block_id("Reference")
+  seed_relation(reference, attachment.block_id, "reference")
 
   with pytest.raises(AttachmentOwnershipError, match="is referenced"):
     await AttachmentApplicationService.delete(attachment.block_id)
@@ -782,7 +777,7 @@ async def test_generic_reference_preserves_direct_attachment_when_detached():
   with TestSession() as session:
     assert session.get(StorageBlobModel, blob_id) is not None
     assert [
-      relation.to_block_id for relation in read_relations(reference.id, db_session=session)
+      relation.to_block_id for relation in read_relations(reference, db_session=session)
     ] == [attachment.block_id]
 
 
@@ -896,22 +891,11 @@ def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(
       updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
     ),
   )
-  with TestSession() as db_session:
-    unknown = seed_block(
-      BlockModel(
-        resolver="extensions.memos.unknown.future",
-        content="opaque",
-      ),
-      db_session,
+  with TestSession.begin() as db:
+    unknown = seed_block_id(
+      BlockForm(resolver="extensions.memos.unknown.future", content="opaque"), db
     )
-    assert unknown.id is not None
-    seed_relation(
-      memo.block_id,
-      unknown.id,
-      "attachment:0",
-      db_session,
-    )
-    db_session.commit()
+    seed_relation(memo.block_id, unknown, "attachment:0", db)
 
   response = client.get(
     "/memos/api/v1/memos",

@@ -33,17 +33,29 @@ def _fixture_transaction(session: sqlmodel.Session | None):
 
 
 def seed_blocks(
-  forms: Iterable[BlockForm], session: sqlmodel.Session
+  forms: Iterable[BlockForm | str], session: sqlmodel.Session | None = None
 ) -> tuple[BlockModel, ...]:
-  rows = tuple(BlockModel.from_form(form) for form in forms)
-  session.add_all(rows)
-  session.flush()
+  """Insert a batch in order. A string denotes a core text block."""
+  rows = tuple(
+    BlockModel.from_form(
+      BlockForm(resolver="core.text.v1", content=form) if isinstance(form, str) else form
+    )
+    for form in forms
+  )
+  with _fixture_transaction(session) as db:
+    db.add_all(rows)
+    db.flush()
   return rows
 
 
-def seed_block(form: BlockForm, session: sqlmodel.Session | None = None) -> BlockModel:
-  with _fixture_transaction(session) as db:
-    return seed_blocks((form,), db)[0]
+def seed_block_ids(
+  forms: Iterable[BlockForm | str], session: sqlmodel.Session | None = None
+) -> list[int]:
+  return [required_id(row.id) for row in seed_blocks(forms, session)]
+
+
+def seed_block_id(form: BlockForm | str, session: sqlmodel.Session | None = None) -> int:
+  return seed_block_ids((form,), session)[0]
 
 
 def delete_blocks(block_ids: list[int]) -> None:

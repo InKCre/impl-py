@@ -9,7 +9,6 @@ from tests.asgi import router_client
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
 from inkcre_core.persistence.info_base.uow import graph_uow
-from tests.database import seed_block, seed_blocks
 
 
 import pytest
@@ -25,7 +24,7 @@ from inkcre_core.business.lexical_retrieval import (
   LexicalRetrievalManager,
 )
 from inkcre_core.business.lexical_retrieval import job as lexical_job
-from tests.database import TestSession
+from tests.database import TestSession, seed_block_id, seed_block_ids, seed_relation
 from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
 from inkcre_core.schemas.cron import CronForm
 from inkcre_core.schemas.job import JobModel, JobStatus
@@ -41,12 +40,6 @@ pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 @pytest.fixture(autouse=True)
 def resolvers():
   register_core_resolvers()
-
-
-def _text(content: str) -> int:
-  block = seed_block(BlockForm(resolver="core.text.v1", content=content))
-  assert block.id is not None
-  return block.id
 
 
 async def test_original_filename_and_body_find_the_same_block():
@@ -75,10 +68,14 @@ async def test_original_filename_and_body_find_the_same_block():
 
 
 async def test_literal_chinese_ranking_freshness_and_cascade():
-  phrase = _text("alpha beta is one continuous technical identifier")
-  terms_only = _text("alpha appears here while unrelated details separate beta")
-  chinese = _text("这段材料记录了星间链路故障注入的完整过程")
-  deleted = _text("ephemeral deletion clue")
+  phrase, terms_only, chinese, deleted = seed_block_ids(
+    [
+      "alpha beta is one continuous technical identifier",
+      "alpha appears here while unrelated details separate beta",
+      "这段材料记录了星间链路故障注入的完整过程",
+      "ephemeral deletion clue",
+    ]
+  )
 
   report = await LexicalRetrievalManager.maintain(
     LexicalMaintenanceOptions(max_records=20, scan_page_size=2)
@@ -118,8 +115,7 @@ async def test_literal_chinese_ranking_freshness_and_cascade():
 
 
 async def test_unknown_resolver_is_bounded_unavailable_diagnostic():
-  block = seed_block(BlockForm(resolver="unknown.lexical.v1", content="opaque"))
-  assert block.id is not None
+  block = seed_block_id(BlockForm(resolver="unknown.lexical.v1", content="opaque"))
 
   report = await LexicalRetrievalManager.maintain(
     LexicalMaintenanceOptions(max_records=1, diagnostic_limit=1)
@@ -127,14 +123,14 @@ async def test_unknown_resolver_is_bounded_unavailable_diagnostic():
 
   assert report.indexed == report.failed == 0
   assert report.unavailable == 1
-  assert report.diagnostics[0].block == block.id
+  assert report.diagnostics[0].block == block
   assert report.diagnostics[0].reason == "unknown_resolver"
 
 
 async def test_direct_and_cron_created_jobs_share_exact_handler_path(
   job_execution,
 ):
-  _text("scheduled lexical maintenance clue")
+  seed_block_id("scheduled lexical maintenance clue")
   await JobManager.sync_job_types()
 
   direct = await JobManager.create(
@@ -190,16 +186,10 @@ async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   monkeypatch,
 ):
   monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
-  with TestSession.begin() as db:
-    unavailable = seed_blocks(
-      [
-        BlockForm(resolver="unknown.lexical.v1", content="not indexable")
-        for _ in range(101)
-      ],
-      db,
-    )
-  first_unavailable = unavailable[0].id
-  assert first_unavailable is not None
+  unavailable = seed_block_ids(
+    [BlockForm(resolver="unknown.lexical.v1", content="not indexable")] * 101
+  )
+  first_unavailable = unavailable[0]
 
   await JobManager.sync_job_types()
   block = await BlockService.create(
@@ -218,7 +208,7 @@ async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   assert len(pending) == 1 and pending[0].id is not None
   first = await _finish_automatic_batch(pending[0].id)
   assert first.state["unavailable"] == 100
-  assert first.state["next_after_block"] == unavailable[99].id
+  assert first.state["next_after_block"] == unavailable[99]
 
   followup = await lexical_job.schedule_automatic_lexical_maintenance()
   assert followup is not None and followup.id is not None
@@ -253,7 +243,7 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
   from aiohttp import ClientResponseError, RequestInfo
   from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
-  blocked = _text("initial projection")
+  blocked = seed_block_id("initial projection")
   status = 403
   project = LexicalRetrievalManager._project
 
@@ -301,7 +291,7 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
 
 
 async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatch):
-  block_id = _text("old contents during projection")
+  block_id = seed_block_id("old contents during projection")
   project = LexicalRetrievalManager._project
 
   async def project_while_editing(block, *, materialize_missing):
@@ -319,13 +309,13 @@ async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatc
 
 
 async def test_bounded_rebuild_reuses_cutoff_and_finishes_at_exact_limit():
-  first, second = _text("first existing"), _text("second existing")
+  first, second = seed_block_ids(("first existing", "second existing"))
   assert (await LexicalRetrievalManager.maintain()).indexed == 2
   options = LexicalMaintenanceOptions(max_records=1)
   first_batch = await LexicalRetrievalManager.rebuild(options)
   assert first_batch.next_after_block == first
   assert first_batch.rebuild_cutoff is not None
-  _text("created after cutoff")
+  seed_block_id("created after cutoff")
   second_batch = await LexicalRetrievalManager.rebuild(
     options.model_copy(
       update={
@@ -346,29 +336,33 @@ async def test_targets_rank_before_limit_keep_evidence_and_follow_the_current_gr
   from inkcre_core.schemas.info_base.query import BlockQueryFilters
   from sqlmodel import col
   from inkcre_core.schemas.info_base.relation import RelationModel
-  from tests.database import seed_relation
 
   ResolverManager.register_resolver(EmailResolver)
-
-  def block(kind, content):
-    value = seed_block(BlockForm(resolver=kind, content=content))
-    assert value.id is not None
-    return value.id
 
   async def search(query, limit=20, **filters):
     return (await LexicalRetrievalManager.retrieve_targets(query, limit, **filters)).groups
 
-  email = block(EmailResolver.__rsotype__, '{"subject":"One message"}')
-  html = block("core.html.v1", "<p>sharedneedle richonly</p>")
-  plain = _text("first line\nsharedneedle")
-  attachment = block("core.html.v1", "<p>sharedneedle</p>")
-  seed_relation(email, html, '{"role":"body","part_id":"2","alternative_groups":["1"]}')
-  seed_relation(email, plain, '{"role":"body","part_id":"1","alternative_groups":["1"]}')
-  seed_relation(email, attachment, '{"role":"attachment","part_id":"3"}')
-  seed_relation(email, attachment, "not json")
-  body = block("core.html.v1", "<p>webneedle</p>")
-  original = block("core.html.v1", "<p>webneedle asideonly</p>")
-  edge = seed_relation(body, original, "core.representation.original")
+  with TestSession.begin() as db:
+    email, html, plain, attachment, body, original = seed_block_ids(
+      [
+        BlockForm(resolver=EmailResolver.__rsotype__, content='{"subject":"One message"}'),
+        BlockForm(resolver="core.html.v1", content="<p>sharedneedle richonly</p>"),
+        "first line\nsharedneedle",
+        BlockForm(resolver="core.html.v1", content="<p>sharedneedle</p>"),
+        BlockForm(resolver="core.html.v1", content="<p>webneedle</p>"),
+        BlockForm(resolver="core.html.v1", content="<p>webneedle asideonly</p>"),
+      ],
+      db,
+    )
+    seed_relation(
+      email, html, '{"role":"body","part_id":"2","alternative_groups":["1"]}', db
+    )
+    seed_relation(
+      email, plain, '{"role":"body","part_id":"1","alternative_groups":["1"]}', db
+    )
+    seed_relation(email, attachment, '{"role":"attachment","part_id":"3"}', db)
+    seed_relation(email, attachment, "not json", db)
+    edge = seed_relation(body, original, "core.representation.original", db)
   assert (await LexicalRetrievalManager.rebuild()).indexed == 6
   groups = await search("sharedneedle", 2)
   assert {g.block.id for g in groups} == {email, attachment}
@@ -416,7 +410,6 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
   from inkcre_core.business.agent import AgentManager, register_core_agent_tools
   from inkcre_core.business.info_base.resolver import ResolverManager
   from inkcre_core.business.info_base.resolver.text import TextResolver
-  from tests.database import seed_relation
 
   register_core_agent_tools()
   owner_kind, relation = "core.text.v1", "core.representation.original"
@@ -429,15 +422,12 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
     relation = '{"role":"reading-copy","detail":"extension"}'
     monkeypatch.setitem(ResolverManager.RESOLVER_CLS, owner_kind, CustomReadingTarget)
   with TestSession.begin() as db:
-    owner, *parts = seed_blocks(
-      [BlockForm(resolver=owner_kind, content="Reading target")]
-      + [BlockForm(resolver="core.text.v1", content="groupedneedle")] * 24,
+    owner, *parts = seed_block_ids(
+      [BlockForm(resolver=owner_kind, content="Reading target")] + ["groupedneedle"] * 24,
       db,
     )
-    assert owner.id is not None
     for part in parts:
-      assert part.id is not None
-      seed_relation(owner.id, part.id, relation, db)
+      seed_relation(owner, part, relation, db)
   assert (await LexicalRetrievalManager.rebuild()).indexed == 25
 
   def capture(_connection, cursor, statement, _parameters, _context, _many):
@@ -460,19 +450,17 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
       assert response.status_code == 200, response.text
       (group,) = response.json()["groups"]
       assert group["matches_total"] == 24
-      assert [row["block"]["id"] for row in group["matches"]] == [
-        part.id for part in parts[:8]
-      ]
+      assert [row["block"]["id"] for row in group["matches"]] == parts[:8]
 
     response = tool.handler(request)
     assert inspect.isawaitable(response)
     feature = cast(dict, await response)
     (item,) = feature["items"]
-    assert item["entity"] == f"block:{owner.id}"
+    assert item["entity"] == f"block:{owner}"
     assert item["label"] == "text <Reading target>"
     assert item["score"] == 1 / 61
     assert [reason["evidence"]["entity"] for reason in item["reasons"]] == [
-      f"block:{part.id}" for part in parts[:8]
+      f"block:{part}" for part in parts[:8]
     ]
     assert {reason["summary"] for reason in item["reasons"]} == {"共 24 条，显示 8 条"}
 
@@ -482,7 +470,7 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
     program_sessions.add(result.session)
     assert result.items is not None
     (item,) = result.items
-    assert item.entity == f"block:{owner.id}"
+    assert item.entity == f"block:{owner}"
     assert len(item.reasons) == 3
     assert {reason.summary for reason in item.reasons if reason.kind == "feature"} == {
       "共 24 条，显示 3 条"
@@ -495,17 +483,11 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
 
 async def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks():
   from app.routes.retrieval import ROUTER
-  from tests.database import seed_relation
 
   with TestSession.begin() as db:
-    owner, *parts = seed_blocks(
-      [BlockForm(resolver="core.text.v1", content="Owner")]
-      + [BlockForm(resolver="core.text.v1", content="manymatches")] * 127,
-      db,
-    )
+    owner, *parts = seed_block_ids(["Owner"] + ["manymatches"] * 127, db)
     for part in parts[:70]:
-      assert owner.id is not None and part.id is not None
-      seed_relation(owner.id, part.id, "core.representation.original", db)
+      seed_relation(owner, part, "core.representation.original", db)
   assert (
     await LexicalRetrievalManager.rebuild(LexicalMaintenanceOptions(max_records=150))
   ).indexed == 128
@@ -530,7 +512,6 @@ async def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks():
   from inkcre_core.business.info_base.main import InfoBaseManager
   from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
 
-  all_ids = [part.id for part in parts]
   first = (await InfoBaseManager.retrieve("manymatches", "lexical", 100))["lexical"].result
   assert isinstance(first, LexicalRetrievalResult) and first.next_cursor
   tail = (
@@ -539,24 +520,22 @@ async def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks():
     )
   )["lexical"].result
   assert isinstance(tail, LexicalRetrievalResult) and not tail.next_cursor
-  assert [m.block.id for m in (*first.matches, *tail.matches)] == all_ids
-  await check("/lexical-retrieval", {}, all_ids)
+  assert [m.block.id for m in (*first.matches, *tail.matches)] == parts
+  await check("/lexical-retrieval", {}, parts)
   targets = "/lexical-retrieval/targets"
-  await check(targets, {}, [owner.id, *all_ids[70:]])
-  await check(targets, {"evidence_for": owner.id}, all_ids[:70])
+  await check(targets, {}, [owner, *parts[70:]])
+  await check(targets, {"evidence_for": owner}, parts[:70])
 
 
 async def test_compact_targets_only_replace_evidence_blocks_with_references():
 
   from app.routes.retrieval import ROUTER
-  from tests.database import seed_relation
 
-  target = _text("needle in the reading target")
-  original = seed_block(
+  target = seed_block_id("needle in the reading target")
+  original = seed_block_id(
     BlockForm(resolver="core.html.v1", content="<p>needle</p>" + " detail" * 2_000)
   )
-  assert original.id is not None
-  seed_relation(target, original.id, "core.representation.original")
+  seed_relation(target, original, "core.representation.original")
   assert (await LexicalRetrievalManager.rebuild()).indexed == 2
 
   async with router_client(ROUTER) as client:
@@ -567,9 +546,9 @@ async def test_compact_targets_only_replace_evidence_blocks_with_references():
       assert full.status_code == small.status_code == 200
       expected = full.json()
       (group,) = expected["groups"]
-      assert group["block"]["id"] == (original.id if filters else target)
+      assert group["block"]["id"] == (original if filters else target)
       assert [m["block"]["id"] for m in group["matches"]] == (
-        [original.id] if filters else [target, original.id]
+        [original] if filters else [target, original]
       )
       for hit in group["matches"]:
         assert "content" in hit["block"]

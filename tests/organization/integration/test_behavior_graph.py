@@ -1,11 +1,9 @@
 """Real PostgreSQL journey across exact Organization graph effects."""
 
 import asyncio
-from collections.abc import Iterable
 
 import pytest
 from sqlalchemy.exc import MultipleResultsFound
-from sqlmodel import Session
 
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
@@ -25,22 +23,16 @@ from inkcre_core.business.organization import (
   SynthesisBehaviorResolver,
   register_core_organization_behaviors,
 )
-from inkcre_core.schemas.info_base.block import BlockForm
 from tests.database import (
   TestSession,
   delete_blocks,
-  seed_blocks,
+  seed_block_ids,
   seed_incomplete_relation,
   seed_relation,
 )
 
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
-
-
-def _texts(db: Session, contents: Iterable[str]) -> list[int]:
-  rows = seed_blocks((BlockForm(resolver="core.text.v1", content=s) for s in contents), db)
-  return [row.id for row in rows if row.id is not None]
 
 
 async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
@@ -55,8 +47,7 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
     "copied report",
     "relayed copy",
   )
-  with TestSession.begin() as db:
-    old, new, detail, evidence, referent, copied, relayed = _texts(db, labels)
+  old, new, detail, evidence, referent, copied, relayed = seed_block_ids(labels)
 
   supersede = SupersessionBehaviorResolver.record_supersession
   refine = RefinementBehaviorResolver.record_refinement
@@ -141,13 +132,13 @@ async def test_exact_behaviors_compose_into_replayable_graph_use() -> None:
 )
 async def test_predecessor_checks_reachability_by_kind_on_cyclic_data(record, kind):
   with TestSession.begin() as db:
-    ids = _texts(db, map(str, range(12)))
+    ids = seed_block_ids(map(str, range(12)), db)
     for left, right in zip(ids[:-2], ids[1:-1], strict=True):
       seed_relation(left, right, kind, db)
     seed_relation(ids[2], ids[1], kind, db)
     seed_relation(ids[0], ids[1], kind, db)
     seed_relation(ids[-2], ids[-1], "other", db)
-    a, b = _texts(db, ("another source", "another target"))
+    a, b = seed_block_ids(("another source", "another target"), db)
     seed_relation(a, b, kind, db)
   with pytest.raises(ValueError, match=f"existing {kind} path"):
     await record(ids[-2], ids[0])
@@ -178,7 +169,7 @@ async def test_relation_guards_preserve_input_order():
 async def test_neighborhood_pages_across_both_directions():
   read = GraphNavigationRetrievalManager.get_block_neighborhood
   with TestSession.begin() as db:
-    center, a, b = _texts(db, ("center", "a", "b"))
+    center, a, b = seed_block_ids(("center", "a", "b"), db)
     older = seed_relation(center, a, "match", db)
     incoming = seed_relation(b, center, "match", db)
     loop = seed_relation(center, center, "match", db)
@@ -208,8 +199,8 @@ async def test_neighborhood_pages_across_both_directions():
 async def test_anchor_keeps_first_matching_path():
   anchor = ExistingReferentAnchoringBehaviorResolver.anchor_existing_referent
   with TestSession.begin() as db:
-    source, target, other, *fragments = _texts(
-      db, ("source", "target", "other", "name", "name", "name")
+    source, target, other, *fragments = seed_block_ids(
+      ("source", "target", "other", "name", "name", "name"), db
     )
     matches = fragments[:2]
     for fragment in fragments:
@@ -239,7 +230,7 @@ async def test_anchor_keeps_first_matching_path():
 async def test_synthesis_reuses_only_the_exact_basis():
   marker = "synthesis"
   with TestSession.begin() as db:
-    a, b, extra, previous, exact = _texts(db, [marker] * 5)
+    a, b, extra, previous, exact = seed_block_ids([marker] * 5, db)
     seed_relation(a, previous, SYNTHESIS_RELATION, db)
     seed_relation(a, exact, SYNTHESIS_RELATION, db)
     seed_relation(b, previous, SYNTHESIS_RELATION, db)
@@ -260,8 +251,7 @@ async def test_synthesis_rolls_back_block_and_basis_on_write_failure(monkeypatch
 
   marker = "synthesis"
 
-  with TestSession.begin() as db:
-    ids = _texts(db, ("first", "second"))
+  ids = seed_block_ids(("first", "second"))
   original = RelationRepository.create_many
 
   async def fail_after_insert(self, forms):

@@ -62,7 +62,13 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.cron import CronForm
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
-from tests.database import TestSession, read_relations, seed_blocks, seed_relation
+from tests.database import (
+  TestSession,
+  read_relations,
+  seed_block_ids,
+  seed_blocks,
+  seed_relation,
+)
 
 from tests.media import store_media
 from tests.jobs import execute_job, run_job
@@ -149,11 +155,9 @@ async def test_transcript_uses_segments_and_preserves_history_on_refresh(
 
 async def test_first_concurrent_candidates_share_one_descriptor():
   media = MediaInterpretationBehaviorResolver
-  with TestSession.begin() as db:
-    records = seed_blocks(
-      (BlockForm(resolver="core.image.v1", content=str(i)) for i in range(3)), db
-    )
-    ids = [row.id for row in records if row.id is not None]
+  ids = seed_block_ids(
+    BlockForm(resolver="core.image.v1", content=str(i)) for i in range(3)
+  )
 
   assert await _shared.candidate_seed_ids(media.__rsotype__, 3) == ()
   async with graph_uow() as uow:
@@ -364,28 +368,23 @@ async def test_media_job_scan_advances_past_failed_first_batch(
 ):
   url = URL("https://media.invalid/image?signature=secret-value")
   request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
-  with TestSession.begin() as db:
-    *images, video = seed_blocks(
-      [
-        *(BlockForm(resolver="core.image.v1", content=f"image {i}") for i in range(20)),
-        BlockForm(resolver="core.video.v1", content="video"),
-      ],
-      db,
-    )
-    (interpretation,) = seed_blocks(
-      [BlockForm(resolver="core.text.v1", content="interpretation")], db
-    )
-  assert video.id is not None and interpretation.id is not None
-  await MediaInterpretationBehaviorResolver.record_candidate(video.id)
+  *images, video, interpretation = seed_block_ids(
+    [
+      *(BlockForm(resolver="core.image.v1", content=f"image {i}") for i in range(20)),
+      BlockForm(resolver="core.video.v1", content="video"),
+      "interpretation",
+    ]
+  )
+  await MediaInterpretationBehaviorResolver.record_candidate(video)
 
   async def run_agent(block, agent):
-    if block.id == video.id:
-      seed_relation(video.id, interpretation.id, "interpretation")
+    if block.id == video:
+      seed_relation(video, interpretation, "interpretation")
       return "completed"
-    if block.id == images[2].id:
+    if block.id == images[2]:
       raise ValueError("corrupt image")
     raise aiohttp.ClientResponseError(
-      request, (), status=403 if block.id == images[1].id else 404
+      request, (), status=403 if block.id == images[1] else 404
     )
 
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
@@ -395,13 +394,13 @@ async def test_media_job_scan_advances_past_failed_first_batch(
   monkeypatch.setattr(media_interpretation, "logger", logger)
 
   default = await media_interpretation._candidates(None)
-  assert [block.id for block in default] == [video.id, *(b.id for b in images[:-1])]
+  assert [block.id for block in default] == [video, *images[:-1]]
 
   await JobManager.sync_job_types()
   first = (await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {"after_block": 0})).state
   assert first["selected"] == first["failed"] == 20
-  assert first["next_after_block"] == images[-1].id
-  assert [d["block"] for d in first["diagnostics"]] == [b.id for b in images]
+  assert first["next_after_block"] == images[-1]
+  assert [d["block"] for d in first["diagnostics"]] == images
   assert [d["reason"] for d in first["diagnostics"][:3]] == [
     "http_404",
     "http_403",
@@ -419,7 +418,7 @@ async def test_media_job_scan_advances_past_failed_first_batch(
   ).state
   assert second["selected"] == second["interpreted"] == 1
   assert second["failed"] == 0 and "next_after_block" not in second
-  assert [block.id for block in _related(video.id, "interpretation")] == [interpretation.id]
+  assert [block.id for block in _related(video, "interpretation")] == [interpretation]
 
 
 async def test_automatic_media_job_defers_permanent_and_abstained_items(
@@ -427,19 +426,16 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
 ):
   url = URL("https://media.invalid/item")
   request = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
-  with TestSession.begin() as db:
-    dead_404, transient_503, abstained_video, _, interp_ok, interp_retried = seed_blocks(
-      [
-        BlockForm(resolver="core.image.v1", content="dead"),
-        BlockForm(resolver="core.image.v1", content="transient"),
-        BlockForm(resolver="core.video.v1", content="abstained"),
-        BlockForm(resolver="core.image.v1", content="ok"),
-        BlockForm(resolver="core.text.v1", content="ok interpretation"),
-        BlockForm(resolver="core.text.v1", content="retried interpretation"),
-      ],
-      db,
-    )
-  assert dead_404.id and transient_503.id and abstained_video.id
+  dead_404, transient_503, abstained_video, _, interp_ok, interp_retried = seed_block_ids(
+    [
+      BlockForm(resolver="core.image.v1", content="dead"),
+      BlockForm(resolver="core.image.v1", content="transient"),
+      BlockForm(resolver="core.video.v1", content="abstained"),
+      BlockForm(resolver="core.image.v1", content="ok"),
+      "ok interpretation",
+      "retried interpretation",
+    ]
+  )
 
   succeed_abstained = False
   attempts: list[int] = []
@@ -448,15 +444,14 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
     del agent, recompute, previous
     assert block.id is not None
     attempts.append(block.id)
-    if block.id == dead_404.id:
+    if block.id == dead_404:
       raise aiohttp.ClientResponseError(request, (), status=404)
-    if block.id == transient_503.id:
+    if block.id == transient_503:
       raise aiohttp.ClientResponseError(request, (), status=503)
-    if block.id == abstained_video.id and not succeed_abstained:
+    if block.id == abstained_video and not succeed_abstained:
       return "abstained"
-    target = interp_retried if block.id == abstained_video.id else interp_ok
-    assert target.id is not None
-    seed_relation(block.id, target.id, "interpretation")
+    target = interp_retried if block.id == abstained_video else interp_ok
+    seed_relation(block.id, target, "interpretation")
     return "completed"
 
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
@@ -480,19 +475,19 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
   attempts.clear()
   second = (await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})).state
   assert second["selected"] == 1 and second["failed"] == 1
-  assert attempts == [transient_503.id]
+  assert attempts == [transient_503]
 
   # Re-marking releases the abstained item for one more automatic attempt.
-  await MediaInterpretationBehaviorResolver.record_candidate(abstained_video.id)
+  await MediaInterpretationBehaviorResolver.record_candidate(abstained_video)
   attempts.clear()
   await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
-  assert attempts == [abstained_video.id, transient_503.id]
+  assert attempts == [abstained_video, transient_503]
 
   # Editing a dead link releases it without reopening the fresh abstention.
-  await BlockService.edit_block(dead_404.id, content="replacement")
+  await BlockService.edit_block(dead_404, content="replacement")
   attempts.clear()
   await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
-  assert set(attempts) == {dead_404.id, transient_503.id}
+  assert set(attempts) == {dead_404, transient_503}
 
   # Explicit retry_deferred includes deferred items; succeeding clears deferral.
   succeed_abstained = True
@@ -500,12 +495,12 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
   retried = (
     await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {"retry_deferred": True})
   ).state
-  assert set(attempts) == {dead_404.id, transient_503.id, abstained_video.id}
+  assert set(attempts) == {dead_404, transient_503, abstained_video}
   assert retried["interpreted"] == 1
-  assert _related(abstained_video.id, "interpretation")
+  assert _related(abstained_video, "interpretation")
   assert not any(
     edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
-    for edge in read_relations(abstained_video.id, include_in=False)
+    for edge in read_relations(abstained_video, include_in=False)
   )
 
 
@@ -708,12 +703,12 @@ async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
 async def test_other_candidate_relations_cannot_hide_a_new_media_request():
   from inkcre_core.schemas.organization import MediaInterpretationDiagnostic
 
-  with TestSession.begin() as db:
-    media, *others = seed_blocks(
-      [BlockForm(resolver="core.image.v1", content="image")]
-      + [BlockForm(resolver="core.text.v1", content=f"other {i}") for i in range(6)],
-      db,
-    )
+  media, *others = seed_blocks(
+    [
+      BlockForm(resolver="core.image.v1", content="image"),
+      *(f"other {i}" for i in range(6)),
+    ]
+  )
   assert media.id is not None and media.updated_at is not None
   await MediaInterpretationBehaviorResolver.record_candidate(media.id)
   with TestSession.begin() as db:

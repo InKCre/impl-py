@@ -35,7 +35,7 @@ from tests.database import (
   TestSession,
   read_block,
   read_relations,
-  seed_block,
+  seed_block_id,
   seed_relation,
 )
 
@@ -312,34 +312,33 @@ async def test_download_on_receive_and_retry_legacy_attachment(bot, migrated):
     )
   else:
     payload = dict(file, kind="document", filename="legacy.txt")
-  legacy = seed_block(
+  legacy = seed_block_id(
     BlockForm(
       resolver=MESSAGE_RESOLVER if migrated else ATTACHMENT_RESOLVER,
       content=json.dumps(payload),
     )
   )
-  assert legacy.id is not None
-  seed_relation(source.block, legacy.id, SOURCE_RELATION)
+  seed_relation(source.block, legacy, SOURCE_RELATION)
   auth = peer_headers()
   async with _client() as client:
     bot.file_available = False
-    failed = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
+    failed = await client.post(SAVE, json={"block": legacy}, headers=auth)
     assert failed.status_code == 409
-    assert read_relations(legacy.id, content="content") == ()
+    assert read_relations(legacy, content="content") == ()
     bot.file_available = True
-    success = await client.post(SAVE, json={"block": legacy.id}, headers=auth)
+    success = await client.post(SAVE, json={"block": legacy}, headers=auth)
   assert success.status_code == 200, success.text
   materialized = json.loads(success.json()["content"])
   assert materialized["file_metadata"]["filename"] == "legacy.txt"
   assert bot.requested_files == ["file", "file", "file"]
   if migrated:
-    root = read_block(legacy.id)
+    root = read_block(legacy)
     assert root is not None
     saved = TelegramMessage.model_validate_json(root.content)
     assert saved.message_id is None and saved.date is None
     assert saved.file_unique_id == "legacy" and saved.pending_file is None
-    assert len(read_relations(legacy.id, content="content")) == 1
-    assert len(read_relations(legacy.id, content=SOURCE_RELATION)) == 1
+    assert len(read_relations(legacy, content="content")) == 1
+    assert len(read_relations(legacy, content=SOURCE_RELATION)) == 1
 
 
 @pytest.mark.database

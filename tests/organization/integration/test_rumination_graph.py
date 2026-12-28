@@ -19,13 +19,13 @@ from inkcre_core.schemas.ai import (
   ToolResultMessage,
   UserMessage,
 )
-from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.info_base.main import SubmitGraphResult
 from tests.database import (
   TestSession,
   read_block,
   read_relations,
-  seed_block,
+  seed_block_id,
+  seed_blocks,
   seed_relation,
 )
 
@@ -36,9 +36,7 @@ async def test_neighborhood_limits_and_self_loops():
   from inkcre_core.business.organization._shared import Neighborhood
 
   register_core_resolvers()
-  focal = seed_block(BlockForm(resolver="core.text.v1", content="seed"))
-  other = seed_block(BlockForm(resolver="core.text.v1", content="neighbor"))
-  outgoing = seed_block(BlockForm(resolver="core.text.v1", content="value"))
+  focal, other, outgoing = seed_blocks(["seed", "neighbor", "value"])
   assert focal.id and other.id and outgoing.id
   with TestSession.begin() as db:
     reply = seed_relation(other.id, focal.id, "reply", db)
@@ -92,8 +90,7 @@ async def test_rumination_drafts_submits_and_retains_both_interpretations(
   monkeypatch, configured_rumination
 ):
   register_core_resolvers()
-  focal = seed_block(BlockForm(resolver="core.text.v1", content="Coarse source document"))
-  assert focal.id is not None
+  focal = seed_block_id("Coarse source document")
   insights = iter(["First insight", "Another insight"])
   submitted = []
 
@@ -104,7 +101,7 @@ async def test_rumination_drafts_submits_and_retains_both_interpretations(
     last = messages[-1]
     if isinstance(last, UserMessage):
       assert isinstance(last.content[0], TextContentPart)
-      assert json.loads(last.content[0].text)["focal_block"]["id"] == focal.id
+      assert json.loads(last.content[0].text)["focal_block"]["id"] == focal
       call = ToolCall(
         id="draft",
         tool=DRAFT_GRAPH_TOOL,
@@ -126,7 +123,7 @@ async def test_rumination_drafts_submits_and_retains_both_interpretations(
       assert result.tool_call_id == "draft" and isinstance(result.content, dict)
       relation = {
         "content": "interpretation",
-        "from_block_id": focal.id,
+        "from_block_id": focal,
         "to_block_id": -11,
       }
       call = ToolCall(
@@ -137,11 +134,11 @@ async def test_rumination_drafts_submits_and_retains_both_interpretations(
     return AssistantMessage(tool_calls=(call,))
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-  await RuminationBehaviorResolver.ruminate(focal.id)
-  await RuminationBehaviorResolver.ruminate(focal.id)
+  await RuminationBehaviorResolver.ruminate(focal)
+  await RuminationBehaviorResolver.ruminate(focal)
 
   first, second = (read_block(identity) for identity in submitted)
   assert first and first.content == "First insight"
   assert second and second.content == "Another insight"
-  relations = read_relations(focal.id, include_in=False, content="interpretation")
+  relations = read_relations(focal, include_in=False, content="interpretation")
   assert sorted(rel.to_block_id for rel in relations) == sorted(submitted)

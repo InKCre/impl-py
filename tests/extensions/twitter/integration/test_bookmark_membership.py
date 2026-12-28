@@ -31,7 +31,7 @@ from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.source import SourceModel
-from tests.database import TestSession, seed_block, seed_relation
+from tests.database import TestSession, seed_block_id, seed_relation
 
 
 pytestmark = pytest.mark.database
@@ -210,22 +210,21 @@ async def test_distinct_accounts_share_post_and_keep_historical_bookmarks(
     )
   )
   actor_a = result.block_ids["users"][native(40)]
-  actor_b = seed_block(
+  actor_b = seed_block_id(
     BlockForm(resolver=USER_RESOLVER, content=json.dumps({"id": native(41)}))
   )
-  assert actor_b.id is not None
   first, second = (await create()), (await create())
   await collect(first, page([1], [post(1)]))
   await collect(second, page([1], [post(1)], actor=41))
   target = roots()[native(1)]
-  assert set(evidence(actor_a)) == set(evidence(actor_b.id)) == {(target, "bookmarks")}
-  assert roots(USER_RESOLVER)[native(41)] == actor_b.id
+  assert set(evidence(actor_a)) == set(evidence(actor_b)) == {(target, "bookmarks")}
+  assert roots(USER_RESOLVER)[native(41)] == actor_b
   assert json.loads(block_row(actor_a).content)["name"] == "Known account"
   provider.user_id = native(42)
   await collect(first, page([1], [post(1)], actor=41), full=True)
   assert native(42) not in roots(USER_RESOLVER)
   assert_no_source_provenance(first, second)
-  assert set(evidence(actor_a)) == set(evidence(actor_b.id)) == {(target, "bookmarks")}
+  assert set(evidence(actor_a)) == set(evidence(actor_b)) == {(target, "bookmarks")}
 
 
 async def test_concurrent_sources_converge_on_one_account_bookmark(provider):
@@ -267,19 +266,18 @@ async def test_concurrent_sources_converge_on_one_account_bookmark(provider):
 async def test_history_requires_selected_reobservation_and_preserves_marker(
   collect, provider
 ):
-  legacy = seed_block(
+  legacy = seed_block_id(
     BlockForm(
       resolver=LEGACY_POST_RESOLVER,
       content=json.dumps({"id": int(native(1)), "text": "historical body"}),
     )
   )
-  citation = seed_block(BlockForm(resolver="core.text.v1", content="old bookmark note"))
-  assert citation.id is not None and legacy.id is not None
+  citation = seed_block_id("old bookmark note")
   await write_twitter(
     TwitterBatch.model_validate({"posts": [post(2, mediaIds=[native(31)]), post(7)]})
   )
   ids = roots()
-  old_note = seed_relation(ids[native(2)], citation.id, "bookmarked for")
+  old_note = seed_relation(ids[native(2)], citation, "bookmarked for")
   source_id = await create()
   await bookmark.Source(source_id).set_state({"latest_tweet_id": int(native(1))})
   await collect(source_id, page([1], [post(1)]))
@@ -298,8 +296,8 @@ async def test_history_requires_selected_reobservation_and_preserves_marker(
   provider.get_bookmarks.return_value = response
   job = JobModel(type="core.source.backfill.v1")
   await bookmark.Source(source_id).backfill(job, bookmark.BackfillConfig(skip=1, limit=1))
-  assert roots()[native(1)] == legacy.id
-  assert (legacy.id, "bookmarks") in evidence(actor)
+  assert roots()[native(1)] == legacy
+  assert (legacy, "bookmarks") in evidence(actor)
   assert (ids[native(2)], "bookmarks") not in evidence(actor)
   assert (ids[native(7)], "bookmarks") not in evidence(actor)
   assert job.state["saved"] == 1
@@ -333,14 +331,14 @@ async def test_bookmark_commands_do_not_refresh_or_rewrite_historical_source_gra
     anchor.content = json.dumps(
       {"id": source_id, "type": source.type, "nickname": "Stale historical nickname"}
     )
-    old_actor = seed_block(
+    old_actor = seed_block_id(
       BlockForm(resolver=USER_RESOLVER, content=json.dumps({"id": native(41)})), db
     )
-    assert anchor.id is not None and old_actor.id is not None
+    assert anchor.id is not None
     db.add(anchor)
     seed_relation(anchor.id, history.block_ids["posts"][native(9)], "bookmarks", db)
     seed_relation(anchor.id, history.block_ids["users"][native(20)], "collects", db)
-    seed_relation(anchor.id, old_actor.id, "collects", db)
+    seed_relation(anchor.id, old_actor, "collects", db)
     db.commit()
   before_anchor = block_row(anchor.id).model_dump()
   before_relations = evidence(anchor.id)
@@ -354,7 +352,7 @@ async def test_bookmark_commands_do_not_refresh_or_rewrite_historical_source_gra
     )
   actor = roots(USER_RESOLVER)[native(40)]
   assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
-  assert evidence(old_actor.id) == {}
+  assert evidence(old_actor) == {}
   assert source_row(source_id).block == anchor.id
   assert block_row(anchor.id).model_dump() == before_anchor
   assert evidence(anchor.id) == before_relations

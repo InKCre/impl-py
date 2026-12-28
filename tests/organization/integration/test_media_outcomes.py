@@ -27,7 +27,13 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.block import BlockForm
 from tests.agent.runtime import script_model
-from tests.database import read_relations, seed_block, seed_relation
+from tests.database import (
+  TestSession,
+  read_relations,
+  seed_block_id,
+  seed_block_ids,
+  seed_relation,
+)
 
 from tests.media import store_media
 from .media import save_interpretation, use_text_only_model
@@ -79,20 +85,20 @@ async def test_raw_media_is_sent_once_until_recompute(
 async def test_video_channels_preserve_partial_coverage_and_only_send_supported_frames(
   monkeypatch, configured_media, inputs
 ):
-  block = seed_block(BlockForm(resolver="core.video.v1", content="video"))
-  parent = seed_block(BlockForm(resolver="core.text.v1", content="Collection"))
-  assert block.id and parent.id
-  seed_relation(parent.id, block.id, "attachment")
+  with TestSession.begin() as db:
+    block, parent = seed_block_ids(
+      [BlockForm(resolver="core.video.v1", content="video"), "Collection"], db
+    )
+    seed_relation(parent, block, "attachment", db)
   if inputs == "text":
     use_text_only_model(configured_media)
   channels = ()
   if inputs != "frames":
-    transcript = seed_block(BlockForm(resolver="core.text.v1", content="Transcript"))
-    assert transcript.id
+    transcript = seed_block_id("Transcript")
     channels = (
       VideoTextChannel(
         role="transcript",
-        block_id=transcript.id,
+        block_id=transcript,
         total_chars=10,
         source="asr",
         complete=False,
@@ -117,7 +123,7 @@ async def test_video_channels_preserve_partial_coverage_and_only_send_supported_
   monkeypatch.setattr(VideoResolver, "prepare_for_interpretation", prepare)
   chat = script_model(
     monkeypatch,
-    save_interpretation(block.id, "A clip"),
+    save_interpretation(block, "A clip"),
     AssistantMessage(content="Saved."),
   )
   report = await Media.interpret_missing_media()

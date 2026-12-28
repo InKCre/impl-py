@@ -24,12 +24,9 @@ async def test_empty_text_is_distinct_from_missing_resolver_and_unsupported_text
 
 @pytest.mark.database
 async def test_directional_reads_follow_the_latest_complete_snapshot(empty_graph):
-  from inkcre_core.schemas.info_base.block import BlockForm
-  from tests.database import seed_block, seed_relation
+  from tests.database import seed_blocks, seed_relation
 
-  source, target = (
-    seed_block(BlockForm(resolver="core.text.v1", content=text)) for text in ("a", "b")
-  )
+  source, target = seed_blocks(["a", "b"])
   assert source.id and target.id
   outgoing = seed_relation(source.id, target.id, "body")
   reader = TextResolver(source, (outgoing,))

@@ -28,10 +28,9 @@ from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
-from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, CorePeerConfig, PeerModel
 from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalResult
-from tests.database import seed_block
+from tests.database import seed_blocks
 
 
 @pytest.fixture
@@ -146,7 +145,7 @@ async def test_unrelated_404_is_not_a_missing_profile(monkeypatch):
 @pytest.mark.database
 async def test_lexical_result_restores_block_types(remote, empty_graph):
   register_core_resolvers()
-  source = seed_block(BlockForm(resolver="core.text.v1", content="reference match"))
+  (source,) = seed_blocks(["reference match"])
   await LexicalRetrievalManager.maintain()
   result = await LexicalRetrievalManager.retrieve("reference", route_to_peer=remote)
   (match,) = result.matches

@@ -43,10 +43,9 @@ from inkcre_core.schemas.ai import (
   TranscriptionResult,
   UserMessage,
 )
-from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.job import JobTypeModel
 from inkcre_core.schemas.organization import MediaInterpretationRequest
-from tests.database import TestSession, read_relations, seed_block, seed_relation
+from tests.database import TestSession, read_relations, seed_block_id, seed_relation
 
 from tests.media import store_media
 from tests.jobs import execute_job
@@ -254,16 +253,14 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   subtitled_id = await _store_video(embedded)
   spoken_id = await _store_video(spoken, filename="Telemetry.mp4")
   linked_id = await _store_video(silent)
-  parent = seed_block(
-    BlockForm(resolver="core.text.v1", content='{"title":"Recovery drill"}')
-  )
+  parent = seed_block_id('{"title":"Recovery drill"}')
   srt = await store_media(
     "core.file.v1",
     b"1\n00:00:01,000 --> 00:00:02,000\nExplicit linked cue\n",
     filename="Explicit.srt",
   )
-  assert parent.id is not None and srt.id is not None
-  seed_relation(parent.id, linked_id, "attachment")
+  assert srt.id is not None
+  seed_relation(parent, linked_id, "attachment")
   seed_relation(linked_id, srt.id, "subtitle")
   sibling = await store_media(
     "core.file.v1",
@@ -271,7 +268,7 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
     filename="Recovery drill.srt",
   )
   assert sibling.id is not None
-  seed_relation(parent.id, sibling.id, "Recovery drill.srt")
+  seed_relation(parent, sibling.id, "Recovery drill.srt")
   seed_relation(linked_id, sibling.id, "attachment")
 
   # Prefix matching must preserve the colon delimiter and escape LIKE wildcards.
@@ -359,9 +356,8 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   long_video = await _store_video(silent)
   long_text = (_OPENING + " and sensor inspection. " + "sensor logs " * 8 + "\n") * 230
   assert len(long_text) > 24_000
-  subtitle = seed_block(BlockForm(resolver="core.text.v1", content=long_text + _TAIL))
-  assert subtitle.id is not None
-  seed_relation(long_video, subtitle.id, "subtitle")
+  subtitle = seed_block_id(long_text + _TAIL)
+  seed_relation(long_video, subtitle, "subtitle")
   await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": long_video})
   assert (
     len(read_pages) >= 3

@@ -48,7 +48,7 @@ from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.retrieval_program import ProgramError
 from inkcre_core.schemas.retrieval_session import RetrievalSession
 from inkcre_core.schemas.sink import SinkModel
-from tests.database import TestSession, seed_blocks, seed_relation
+from tests.database import TestSession, seed_block_ids, seed_relation
 
 pytestmark = pytest.mark.database
 SAMPLES = Path(__file__).parent / "samples"
@@ -60,7 +60,7 @@ async def graph_fixture(monkeypatch, empty_graph):
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, "pdf", TextResolver)
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, "memos", TextResolver)
   with TestSession.begin() as db:
-    seed, target, memo = seed_blocks(
+    source, dest, note = seed_block_ids(
       [
         BlockForm(resolver="pdf", content="迁移 回滚 步骤 发布事故复盘"),
         BlockForm(resolver="pdf", content="决定 PostgreSQL 升级采用滚动发布"),
@@ -68,8 +68,6 @@ async def graph_fixture(monkeypatch, empty_graph):
       ],
       db,
     )
-    assert seed.id and target.id and memo.id
-    source, dest, note = seed.id, target.id, memo.id
     cites = seed_relation(source, dest, "cites", db)
     seed_relation(source, dest, "supersedes", db)
     seed_relation(dest, note, "derived_from", db)
@@ -602,15 +600,13 @@ async def test_program_pages_across_seed_evidence_and_scan_boundaries(
   resolver = "test.paged.v1"
   monkeypatch.setitem(ResolverManager.RESOLVER_CLS, resolver, TextResolver)
   with TestSession.begin() as db:
-    blocks = seed_blocks(
+    ids = seed_block_ids(
       (
         BlockForm(resolver=resolver, content="pageable" if i else "一" * 12000 + "尾页")
         for i in range(503)
       ),
       db,
     )
-    ids = [block.id or 0 for block in blocks]
-    assert all(ids)
     for target in ids[1:104]:
       seed_relation(ids[0], target, "fan", db)
     seed_relation(ids[50], ids[-1], "unique", db)

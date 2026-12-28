@@ -35,7 +35,7 @@ from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
   VectorRetrievalOptions,
 )
-from tests.database import TestSession, seed_block, seed_blocks, seed_relation
+from tests.database import TestSession, seed_block_id, seed_block_ids, seed_relation
 
 pytestmark = pytest.mark.database
 
@@ -61,17 +61,15 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   register_core_resolvers()
   profile_id = embedding_profile.id
   with TestSession.begin() as db:
-    _, alpha, beta, _ = seed_blocks(
+    _, alpha_id, beta_id, _ = seed_block_ids(
       [
         BlockForm(resolver="core.image.v1", content="not-read"),
-        BlockForm(resolver="core.text.v1", content=f"{ALPHA} systems"),
-        BlockForm(resolver="core.text.v1", content=f"{BETA} knowledge"),
-        BlockForm(resolver="core.text.v1", content=f"{DISTRACTOR} unrelated"),
+        f"{ALPHA} systems",
+        f"{BETA} knowledge",
+        f"{DISTRACTOR} unrelated",
       ],
       db,
     )
-    alpha_id, beta_id = alpha.id, beta.id
-    assert alpha_id is not None and beta_id is not None
     relation = seed_relation(alpha_id, beta_id, "owns", db)
   relation_id = relation.id
   assert relation_id is not None
@@ -207,10 +205,7 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   )
   assert rebuilt.embedded == 4
 
-  failure_block_id = seed_block(
-    BlockForm(resolver="core.text.v1", content="semantic-provider-failure-019fad3c")
-  ).id
-  assert failure_block_id is not None
+  failure_block_id = seed_block_id("semantic-provider-failure-019fad3c")
 
   async def provider_failure(_self, _config, _model, inputs, dimensions):
     raise RuntimeError("provider unavailable")
@@ -224,10 +219,7 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   with TestSession() as db:
     assert db.get(BlockEmbeddingModel, (profile_id, failure_block_id)) is None
 
-  second_failure_block_id = seed_block(
-    BlockForm(resolver="core.text.v1", content="semantic-cardinality-failure-019fad3c")
-  ).id
-  assert second_failure_block_id is not None
+  second_failure_block_id = seed_block_id("semantic-cardinality-failure-019fad3c")
 
   async def wrong_cardinality(_self, _config, _model, inputs, dimensions):
     assert len(inputs) == 2
@@ -289,15 +281,13 @@ async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch, embedding
   monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
   profile_id = embedding_profile.id
   with TestSession.begin() as db:
-    private, public = seed_blocks(
+    private_id, public_id = seed_block_ids(
       [
         BlockForm(resolver=LocalTextResolver.__rsotype__, content=sentinel),
-        BlockForm(resolver="core.text.v1", content="default indexing"),
+        "default indexing",
       ],
       db,
     )
-    private_id, public_id = private.id, public.id
-    assert private_id is not None and public_id is not None
     incoming = seed_relation(public_id, private_id, "incoming edge", db)
     outgoing = seed_relation(private_id, public_id, "outgoing edge", db)
   assert incoming.id is not None and outgoing.id is not None
@@ -363,11 +353,7 @@ async def test_selected_batches_revalidate_before_dispatch_and_on_write(
   monkeypatch, embedding_profile
 ):
   register_core_resolvers()
-  with TestSession.begin() as db:
-    first, second = (
-      seed_block(BlockForm(resolver="core.text.v1", content=value), db).id
-      for value in (ALPHA, BETA)
-    )
+  first, second = seed_block_ids((ALPHA, BETA))
   sent = []
 
   async def embed(_self, _config, _model, inputs, _dimensions):

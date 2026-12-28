@@ -28,9 +28,9 @@ from inkcre_core.schemas.ai import (
   ToolCall,
   UserMessage,
 )
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockModel
 from tests.agent.runtime import script_model
-from tests.database import TestSession, read_block, read_relations, seed_block
+from tests.database import TestSession, read_block, read_relations, seed_block_id
 
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
@@ -42,9 +42,7 @@ REPLY = AssistantMessage(content='{"summary": "作者仅在四月主张限流。
 @pytest.fixture
 def material() -> int:
   register_core_resolvers()
-  block = seed_block(BlockForm(resolver="core.text.v1", content=SOURCE))
-  assert block.id is not None
-  return block.id
+  return seed_block_id(SOURCE)
 
 
 def _only_source(block: int):
