@@ -274,6 +274,9 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
       return _user(message.content[0].text + " [rewritten]")
 
     def before_tool_call(self, thread, call):
+      if call.id == "stop":
+        assert thread.abort()
+        return None
       if call.tool == "blocked":
         return BeforeToolCallDecision(action="block", error={"reason": "denied"})
       if call.tool == "echo":
@@ -296,7 +299,7 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
         ended.append(event.tool_call)
 
   hook = _Hook()
-  blocked = Mock()
+  blocked = Mock(return_value="unexpected execution")
   request = AssistantMessage(
     tool_calls=(
       ToolCall(id="e1", tool="echo", arguments={"value": "orig"}),
@@ -339,6 +342,14 @@ async def test_steering_followup_abort_and_extension_hooks(monkeypatch):
   assert next(call for call in ended if call.id == "e1").arguments == {"value": "modified"}
   assert "agent_start" in hook.events and "agent_end" in hook.events
   assert await thread.compact(min_messages_to_compact=1) is None
+
+  script_model(
+    monkeypatch,
+    AssistantMessage(tool_calls=(ToolCall(id="stop", tool="blocked", arguments={}),)),
+  )
+  with pytest.raises(asyncio.CancelledError):
+    await thread.start_turn(_user("stop before tool"))
+  blocked.assert_not_called()
 
 
 async def test_subscriptions_receive_independent_snapshots(monkeypatch):
@@ -432,19 +443,32 @@ async def test_abort_during_synchronous_delivery(monkeypatch, at, stored, outcom
   assert [message.type for message in thread.messages] == stored
 
 
-async def test_committed_step_can_stop_follow_up_without_an_observer(monkeypatch):
-  answer = AssistantMessage(content="done")
-  chat = script_model(monkeypatch, answer, answer)
+async def test_abort_without_observers_preserves_only_committed_steps(monkeypatch):
   thread = await make_thread(())
-  thread.follow_up(_user("next"))
+  queued = _user("next")
+  thread.follow_up(queued)
+  answer = AssistantMessage(content="done")
+
+  async def late_reply(*_):
+    assert thread.abort()
+    return answer
+
+  monkeypatch.setattr(AIManager, "chat", late_reply)
+  with pytest.raises(asyncio.CancelledError):
+    await thread.start_turn(_user("cancel before commit"))
+  assert [message.type for message in thread.messages] == ["system", "user"]
 
   def stop(message, executions):
     assert thread.abort()
 
+  chat = script_model(monkeypatch, answer, answer, answer)
   with pytest.raises(asyncio.CancelledError):
-    await thread.start_turn(_user("run"), on_step_committed=stop)
+    await thread.start_turn(_user("cancel after commit"), on_step_committed=stop)
   chat.assert_awaited_once()
-  assert [message.type for message in thread.messages] == ["system", "user", "assistant"]
+  assert thread.messages[-1] == answer
+
+  await thread.start_turn(_user("resume"))
+  assert thread.messages[-2:] == (queued, answer)
 
 
 def test_json_line_limit_distinguishes_escaped_newlines_from_literal_text():

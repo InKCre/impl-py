@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 import json
 from typing import TypeGuard
@@ -20,6 +20,7 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 
+from .contracts import check_cancelled
 from .session import (
   BranchSummaryEntry,
   MessageEntry,
@@ -259,6 +260,7 @@ async def _fold_summary(  # noqa: PLR0913
   reserve_tokens: int,
   custom_instructions: str | None,
   running_summary: str | None = None,
+  check_abort: Callable[[], None] = check_cancelled,
 ) -> str | None:
   blocks = deque(
     block if index == 0 else "\n" + block
@@ -294,6 +296,7 @@ async def _fold_summary(  # noqa: PLR0913
       (),
       None,
     )
+    check_abort()
     running_summary = (response.content or "").strip()
     if not running_summary:
       return None
@@ -301,13 +304,14 @@ async def _fold_summary(  # noqa: PLR0913
   return running_summary
 
 
-async def summarize_for_compaction(
+async def summarize_for_compaction(  # noqa: PLR0913
   model: AIModelID,
   plan: CompactionPlan,
   *,
   custom_instructions: str | None = None,
   context_window_tokens: int | None = None,
   reserve_tokens: int = 16_384,
+  check_abort: Callable[[], None] = check_cancelled,
 ) -> str | None:
   return await _fold_summary(
     model,
@@ -325,6 +329,7 @@ async def summarize_for_compaction(
     reserve_tokens=reserve_tokens,
     custom_instructions=custom_instructions,
     running_summary=plan.previous_summary,
+    check_abort=check_abort,
   )
 
 

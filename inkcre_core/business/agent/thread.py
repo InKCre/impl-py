@@ -43,6 +43,7 @@ from .contracts import (
   BoundAgentTool,
   ToolExecution,
   ToolExecutionError,
+  check_cancelled,
 )
 from .debug import trace
 from .events import (
@@ -90,10 +91,6 @@ logger = DiagnosticLogger("inkcre.agent.thread")
 type StepCommitted = Callable[[AssistantMessage, tuple[ToolExecution, ...]], None]
 
 
-async def _resolve[T](value: typing.Awaitable[T] | T) -> T:
-  return await value if inspect.isawaitable(value) else value
-
-
 class TurnTermination(StrEnum):
   COMPLETED = "completed"
   MAX_MODEL_CALLS = "max_model_calls"
@@ -121,8 +118,7 @@ class Thread:
     self._steering_queue: deque[UserMessage] = deque()
     self._follow_up_queue: deque[UserMessage] = deque()
     self.current_turn: asyncio.Task[TurnTermination] | None = None
-    self._accepting_abort = False
-    self._state_op_active = False
+    self._activity: typing.Literal["editing", "running", "aborting"] | None = None
     self._turn_index = 0
     self._model_calls = 0
 
@@ -188,15 +184,23 @@ class Thread:
 
   def abort(self) -> bool:
     """Stop a running turn. Its outcome is final before agent_end is delivered."""
-    return (
-      self._accepting_abort and self.current_turn is not None and self.current_turn.cancel()
-    )
+    task = self.current_turn
+    if self._activity not in ("running", "aborting") or task is None or not task.cancel():
+      return False
+    self._activity = "aborting"
+    return True
 
   def _check_abort(self) -> None:
-    # A synchronous callback can request cancellation without yielding to asyncio.
-    task = asyncio.current_task()
-    if self._accepting_abort and task is not None and task.cancelling():
+    # A synchronous callback need not yield, and a provider can swallow cancellation.
+    if self._activity == "aborting":
       raise asyncio.CancelledError
+    if self._activity is not None:
+      check_cancelled()
+
+  async def _resolve[T](self, value: typing.Awaitable[T] | T) -> T:
+    result = await value if inspect.isawaitable(value) else value
+    self._check_abort()
+    return result
 
   def get_branch(self) -> tuple[SessionEntry, ...]:
     return get_branch(self.entries, self.leaf_id)
@@ -247,7 +251,7 @@ class Thread:
     return read_output_page(self._branch_tool_outputs(), input, self._runtime.truncation)
 
   def _ensure_idle(self) -> None:
-    if self._state_op_active or (
+    if self._activity == "editing" or (
       self.current_turn is not None and not self.current_turn.done()
     ):
       raise AgentTurnActiveError(f"Thread {self.id} has an active Turn or state update")
@@ -260,7 +264,7 @@ class Thread:
     custom_instructions: str | None = None,
   ) -> str | None:
     self._ensure_idle()
-    self._state_op_active = True
+    self._activity = "editing"
     try:
       target = get_branch(self.entries, entry_id)
       abandoned = ()
@@ -288,7 +292,7 @@ class Thread:
       self._state = await self._persistence.append_entries(self.id, (summary_entry,))
       return self.leaf_id
     finally:
-      self._state_op_active = False
+      self._activity = None
 
   async def fork(
     self,
@@ -317,7 +321,7 @@ class Thread:
     min_messages_to_compact: int = 1,
   ) -> CompactionEntry | None:
     self._ensure_idle()
-    self._state_op_active = True
+    self._activity = "editing"
     try:
       llm_messages = build_llm_messages(self.entries, self.leaf_id)
       tokens_before = estimate_messages_tokens(llm_messages)
@@ -328,7 +332,7 @@ class Thread:
         custom_instructions=custom_instructions,
       )
     finally:
-      self._state_op_active = False
+      self._activity = None
 
   def start_turn(
     self,
@@ -348,21 +352,24 @@ class Thread:
       if model_call_limit < 1:
         raise ValueError("Turn model-call limit must be positive")
       limit = min(limit, model_call_limit)
-    self._accepting_abort = True
+    self._activity = "running"
     self.current_turn = asyncio.create_task(
       self._run_turn(input, limit, on_step_committed),
       name=f"agent-thread-{self.id}",
     )
     return self.current_turn
 
-  def _emit[**P](
+  def _checkpoint[**P](
     self, build: Callable[P, AgentEvent], /, *args: P.args, **kwargs: P.kwargs
   ) -> None:
-    if not self._listeners and not self._runtime.extensions:
-      return
-    event = record_safely(build, *args, **kwargs)
-    if event is None:
-      return
+    """Check cancellation at the same turn boundaries with or without observers."""
+    if self._listeners or self._runtime.extensions:
+      event = record_safely(build, *args, **kwargs)
+      if event is not None:
+        self._notify(event)
+    self._check_abort()
+
+  def _notify(self, event: AgentEvent) -> None:
     extensions = (partial(hook.on_event, self) for hook in self._runtime.extensions)
     for listener in (*self._listeners.values(), *extensions):
       try:
@@ -378,8 +385,6 @@ class Thread:
         logger.warning("Agent listeners must be synchronous. Use queue.put_nowait.")
       except (Exception, asyncio.CancelledError):
         logger.exception("Agent event listener failed", extra={"event": event.type})
-
-    self._check_abort()
 
   def _trace_call(self, event: str, **details: object) -> None:
     trace(event, self.id, turn=self._turn_index, call=self._model_calls, **details)
@@ -422,7 +427,7 @@ class Thread:
     # New input may have arrived during the write. Remove only the committed prefix.
     for _ in messages:
       queue.popleft()
-    self._emit(lambda: event(thread_id=self.id, message_count=len(messages)))
+    self._checkpoint(lambda: event(thread_id=self.id, message_count=len(messages)))
 
   async def _run_compaction(
     self,
@@ -447,12 +452,12 @@ class Thread:
     if plan is None:
       return None
 
-    self._emit(
+    self._checkpoint(
       CompactionStartEvent, thread_id=self.id, reason=reason, tokens_before=tokens_before
     )
 
     def finished(entry_id: str | None = None, tokens_after: int = tokens_before) -> None:
-      self._emit(
+      self._checkpoint(
         CompactionEndEvent,
         thread_id=self.id,
         reason=reason,
@@ -465,7 +470,7 @@ class Thread:
     summary_override: str | None = None
     details = plan.details
     for extension in self._runtime.extensions:
-      override = await _resolve(extension.before_compact(self, plan))
+      override = await self._resolve(extension.before_compact(self, plan))
       if override is not None:
         if override.cancel:
           finished()
@@ -485,6 +490,7 @@ class Thread:
           custom_instructions=custom_instructions,
           context_window_tokens=self.context_window_tokens,
           reserve_tokens=self._runtime.compaction.reserve_tokens,
+          check_abort=self._check_abort,
         )
       except Exception:
         if reason == "manual":
@@ -540,9 +546,9 @@ class Thread:
       )
 
       def finish(outcome: str, **details: object) -> None:
-        self._accepting_abort = False
+        self._activity = None
         observation.set_attribute("inkcre.agent.outcome", outcome)
-        self._emit(
+        self._checkpoint(
           AgentEndEvent,
           thread_id=self.id,
           turn_index=self._turn_index,
@@ -575,15 +581,16 @@ class Thread:
     self, input: UserMessage, model_call_limit: int, on_step_committed: StepCommitted | None
   ) -> TurnTermination:
     self._state = await self._persistence.discard_trailing_incomplete_tool_calls(self.id)
+    self._check_abort()
 
     effective_input = input
     for extension in self._runtime.extensions:
-      updated = await _resolve(extension.before_agent_start(self, effective_input))
+      updated = await self._resolve(extension.before_agent_start(self, effective_input))
       if updated is not None:
         effective_input = updated
 
     self._state = await self._persistence.append(self.id, (effective_input,))
-    self._emit(AgentStartEvent, thread_id=self.id, turn_index=self._turn_index)
+    self._checkpoint(AgentStartEvent, thread_id=self.id, turn_index=self._turn_index)
 
     while self._model_calls < model_call_limit:
       llm_messages = build_llm_messages(self.entries, self.leaf_id)
@@ -602,12 +609,12 @@ class Thread:
             llm_messages = build_llm_messages(self.entries, self.leaf_id)
 
       for extension in self._runtime.extensions:
-        transformed = await _resolve(extension.transform_context(self, llm_messages))
+        transformed = await self._resolve(extension.transform_context(self, llm_messages))
         if transformed is not None:
           llm_messages = transformed
 
       self._model_calls += 1
-      self._emit(
+      self._checkpoint(
         TurnStartEvent,
         thread_id=self.id,
         turn_index=self._turn_index,
@@ -615,7 +622,7 @@ class Thread:
       )
       with operation("agent.step", attributes=self._step_attributes()):
         self._trace_call("agent.model.started")
-        self._emit(
+        self._checkpoint(
           MessageStartEvent, thread_id=self.id, role="assistant", step=self._model_calls
         )
         started = time.monotonic()
@@ -626,7 +633,7 @@ class Thread:
           response=assistant,
           elapsed_seconds=time.monotonic() - started,
         )
-        self._emit(
+        self._checkpoint(
           MessageEndEvent, thread_id=self.id, message=assistant, step=self._model_calls
         )
         await self._commit_step(assistant, on_step_committed)
@@ -660,7 +667,7 @@ class Thread:
     if on_step_committed is not None:
       on_step_committed(assistant, executions)
       self._check_abort()
-    self._emit(
+    self._checkpoint(
       TurnEndEvent,
       thread_id=self.id,
       turn_index=self._turn_index,
@@ -726,7 +733,7 @@ class Thread:
         "agent.tool.started",
         tool_call=call,
       )
-      self._emit(ToolExecutionStartEvent, thread_id=self.id, tool_call=call)
+      self._checkpoint(ToolExecutionStartEvent, thread_id=self.id, tool_call=call)
       started = time.monotonic()
       try:
         execution, output = await self._invoke_tool_call(call, tool, allocate_output_id)
@@ -747,7 +754,7 @@ class Thread:
         result=result,
         elapsed_seconds=elapsed,
       )
-      self._emit(
+      self._checkpoint(
         ToolExecutionEndEvent,
         thread_id=self.id,
         tool_call=execution.call,
@@ -788,7 +795,7 @@ class Thread:
       ), None
 
     for extension in self._runtime.extensions:
-      decision = await _resolve(extension.before_tool_call(self, call))
+      decision = await self._resolve(extension.before_tool_call(self, call))
       if decision is None:
         continue
       if decision.action == "block":
@@ -806,7 +813,7 @@ class Thread:
       result = failure(json.loads(error.json(include_input=False)))
     else:
       try:
-        content = await _resolve(tool.handler(tool_input))
+        content = await self._resolve(tool.handler(tool_input))
         result = ToolResult(tool_call_id=call.id, content=content)
         successful_input = tool_input
       except ToolExecutionError as error:
@@ -822,7 +829,7 @@ class Thread:
         result = failure({"error": "tool_execution_failed"})
 
     for extension in self._runtime.extensions:
-      updated = await _resolve(extension.after_tool_call(self, call, result))
+      updated = await self._resolve(extension.after_tool_call(self, call, result))
       if updated is not None:
         result = updated
 

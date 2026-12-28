@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -37,6 +38,11 @@ class MissingAgentToolError(AgentToolBindingError):
 
 class AgentTurnActiveError(AgentError):
   pass
+
+
+def check_cancelled() -> None:
+  if (task := asyncio.current_task()) is not None and task.cancelling():
+    raise asyncio.CancelledError
 
 
 class ToolExecutionError(Exception):
