@@ -188,12 +188,11 @@ class MaterialSummaryJobHandler(JobHandler[contracts.MaterialSummaryParameters])
       targets = [selection.block]
     else:
       references = await collected_references(selection.references_of)
-      if selection.urls is not None:
-        if set(selection.urls).difference(references):
-          raise ValueError("Summarize only collected references of this Block")
-        targets = list(dict.fromkeys(references[url] for url in selection.urls))
-      else:
-        targets = list(dict.fromkeys(references.values()))
+      urls = selection.urls or references
+      try:
+        targets = list(dict.fromkeys(references[url] for url in urls))
+      except KeyError:
+        raise ValueError("Summarize only collected references of this Block") from None
 
     slots = asyncio.Semaphore(3)
 

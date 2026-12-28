@@ -64,7 +64,10 @@ async def _select(
 
 async def _linked(uow: GraphUnitOfWork, block_id: int) -> dict[str, int]:
   edges = await uow.relations.get_outgoing_many([block_id], content_prefix=REFERENCE_PREFIX)
-  return {json.loads(edge.content)["url"]: edge.to_block_id for edge in edges}
+  # Whole-collection summaries follow the saved links, independent of the query plan.
+  return {
+    json.loads(edge.content)["url"]: edge.to_block_id for edge in sorted(edges, key=row_id)
+  }
 
 
 async def collected_references(block_id: int) -> dict[str, int]:

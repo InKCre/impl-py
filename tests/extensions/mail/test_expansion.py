@@ -121,8 +121,10 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
       REFERENCE_EXPANSION.id, {"block": issue.id, **options}, expected=expected
     )
 
-  async def summarize():
-    return await execute_job(MATERIAL_SUMMARY.id, {"references_of": issue.id, "model": 3})
+  async def summarize(urls=None):
+    return await execute_job(
+      MATERIAL_SUMMARY.id, {"references_of": issue.id, "model": 3, "urls": urls}
+    )
 
   discovered = await run()
   assert [item["url"] for item in discovered.state["items"]] == [FIRST, SECOND, VIDEO]
@@ -200,10 +202,13 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   resumed = await summarize()
   replay = await summarize()
   assert replay.state == resumed.state
-  assert [item["status"] for item in replay.state["items"]] == [
-    "summarized",
-    "summarized",
-  ]
+  first, second = replay.state["items"]
+  assert first == one
+  assert (
+    second["status"] == "summarized"
+    and second["original"] == late.state["items"][1]["original"]
+  )
+  assert (await summarize([SECOND, FIRST, SECOND])).state["items"] == [second, first]
   assert sorted(fetches) == [FIRST, SECOND, SECOND]
   assert len(prompts) == 3
   after = await SourceManager.get(source.id)
