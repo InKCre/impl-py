@@ -1,3 +1,5 @@
+import asyncio
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -90,7 +92,7 @@ def participation(
   name: str,
   version: str,
   *,
-  enabled: bool,
+  enabled: bool = True,
   distribution: typing.Literal["python", "module_federation"] | None = "python",
 ) -> ExtensionParticipation:
   return ExtensionParticipation(
@@ -117,8 +119,8 @@ async def test_startup_provisions_only_enabled_exact_python_selections(
   wheels: DistributionConsumer,
   distribution: typing.Literal["python"] | None,
 ) -> None:
-  selected = participation("inkcre/mail", "0.3.3", enabled=True, distribution=distribution)
-  rss = participation("inkcre/rss", "0.2.2", enabled=True)
+  selected = participation("inkcre/mail", "0.3.3", distribution=distribution)
+  rss = participation("inkcre/rss", "0.2.2")
   disabled = participation("inkcre/disabled", "0.2.2", enabled=False)
   pins = [selected, rss]
   expected = [(pin.name, pin.version) for pin in pins]
@@ -140,7 +142,7 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
   extension_site: Path,
   installed_by_selected_repository: bool,
 ) -> None:
-  selected = participation("inkcre/mail", "0.4.0", enabled=True).model_copy(
+  selected = participation("inkcre/mail", "0.4.0").model_copy(
     update={"source_repository": "https://github.com/InKCre/impl-py"}
   )
   descriptor = release(selected.name, selected.version)
@@ -184,8 +186,8 @@ async def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
   wheels: DistributionConsumer,
   change_during: typing.Literal["download", "apply"],
 ) -> None:
-  selected = participation("inkcre/mail", "0.3.3", enabled=True)
-  replacement = participation("inkcre/mail", "0.3.2", enabled=True)
+  selected = participation("inkcre/mail", "0.3.3")
+  replacement = participation("inkcre/mail", "0.3.2")
   store = SelectionStore(selected)
   setattr(
     wheels,
@@ -209,6 +211,50 @@ async def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
 
 
 @pytest.fixture
+def online_selection(wheels, monkeypatch):
+  candidate = release("inkcre/mail", "0.3.3")
+  store = Mock(spec=ExtensionStore, get_participation=AsyncMock(return_value=None))
+  host = ExtensionHost(
+    store=store, release_client=ReleaseReader(candidate), distribution_consumer=wheels
+  )
+  host.pause_peer_execution = AsyncMock()
+  restart = Mock()
+  monkeypatch.setattr(extension_main, "request_process_restart", restart)
+  select = partial(
+    host.select, candidate.name, "python", candidate.version, peer_id=PEER_ID
+  )
+  return select, store.select_participation, restart
+
+
+@pytest.mark.parametrize("phase", ["download", "apply"])
+async def test_cancelled_selection_finishes_using_the_wheel_before_cleanup(
+  phase, wheels, online_selection
+):
+  select, save, restart = online_selection
+  loop = asyncio.get_running_loop()
+  entered, release_worker = asyncio.Event(), threading.Event()
+
+  def hold_wheel(_release):
+    loop.call_soon_threadsafe(entered.set)
+    assert release_worker.wait(5)
+
+  setattr(wheels, f"on_{phase}", hold_wheel)
+  selection = asyncio.create_task(select())
+  try:
+    await asyncio.wait_for(entered.wait(), 5)
+    selection.cancel()
+    await asyncio.sleep(0)
+    assert wheels.download_dirs[0].is_dir()
+  finally:
+    release_worker.set()
+    with pytest.raises(asyncio.CancelledError):
+      await selection
+  assert not wheels.download_dirs[0].exists()
+  save.assert_not_awaited()
+  assert restart.call_count == int(phase == "apply")
+
+
+@pytest.fixture
 def started(monkeypatch) -> list[str]:
   names = []
 
@@ -224,8 +270,8 @@ def started(monkeypatch) -> list[str]:
 async def test_cold_start_keeps_serving_when_one_registry_pin_is_unavailable(
   wheels, started
 ) -> None:
-  unavailable = participation("inkcre/caldav", "0.3.0", enabled=True, distribution=None)
-  healthy = participation("inkcre/mail", "0.3.3", enabled=True)
+  unavailable = participation("inkcre/caldav", "0.3.0", distribution=None)
+  healthy = participation("inkcre/mail", "0.3.3")
   store = SelectionStore(unavailable, healthy)
   resolver = ReleaseReader(release("inkcre/mail", "0.3.3"))
   host = ExtensionHost(
@@ -246,9 +292,9 @@ async def test_cold_start_prepares_concurrently_and_rechecks_intent_before_order
   extension_site,
   started,
 ) -> None:
-  first = participation("inkcre/accounting", "0.2.1", enabled=True)
-  changed = participation("inkcre/caldav", "0.7.0", enabled=True)
-  last = participation("inkcre/mail", "0.8.2", enabled=True)
+  first = participation("inkcre/accounting", "0.2.1")
+  changed = participation("inkcre/caldav", "0.7.0")
+  last = participation("inkcre/mail", "0.8.2")
   store = SelectionStore(first, changed, last)
   ready = threading.Event()
   resolver = ReleaseReader(*(release(pin.name, pin.version) for pin in store.selections))
@@ -282,9 +328,7 @@ async def test_cold_start_prepares_concurrently_and_rechecks_intent_before_order
 
 
 async def test_startup_rejects_enabled_module_federation_without_mutation() -> None:
-  selected = participation(
-    "inkcre/mail", "0.3.3", enabled=True, distribution="module_federation"
-  )
+  selected = participation("inkcre/mail", "0.3.3", distribution="module_federation")
   store = SelectionStore(selected)
   host = ExtensionHost(store=store)
 
@@ -292,6 +336,15 @@ async def test_startup_rejects_enabled_module_federation_without_mutation() -> N
     await host.provision_enabled_distributions()
 
   assert store.selections == [selected]
+
+
+def startup_host(monkeypatch, wheels, selections):
+  resolver = ReleaseReader(*(release(pin.name, pin.version) for pin in selections))
+  host = ExtensionHost(store=SelectionStore(*selections), release_client=resolver)
+  monkeypatch.setattr(
+    host, "_operation_consumers", AsyncMock(return_value=(resolver, wheels))
+  )
+  return host, resolver
 
 
 @pytest.mark.parametrize(
@@ -302,23 +355,14 @@ async def test_default_startup_applies_or_isolates_staged_wheels(
   monkeypatch, wheels, started, rejected, partial_write
 ) -> None:
   selections = (
-    participation("inkcre/mail", "0.3.3", enabled=True),
-    participation("inkcre/rss", "0.2.2", enabled=True),
-    participation("inkcre/caldav", "0.3.0", enabled=True),
+    participation("inkcre/mail", "0.3.3"),
+    participation("inkcre/rss", "0.2.2"),
+    participation("inkcre/caldav", "0.3.0"),
   )
-  resolver = ReleaseReader(*(release(pin.name, pin.version) for pin in selections))
+  host, resolver = startup_host(monkeypatch, wheels, selections)
   existing = selections[-1]
   install_release(wheels.site, resolver.releases[existing.name, existing.version])
   install_release(wheels.site, release("inkcre/mail", "0.3.2"))
-  host = ExtensionHost(
-    store=SelectionStore(*selections),
-    release_client=resolver,
-  )
-
-  async def registry():
-    return resolver, wheels
-
-  monkeypatch.setattr(host, "_operation_consumers", registry)
   calls = []
   reason = "pip exited with status 1"
   successful_writes = []
@@ -378,7 +422,7 @@ async def test_default_startup_applies_or_isolates_staged_wheels(
 async def test_restored_schema_compares_json_types_and_ignores_key_order(
   schema_value, writes
 ):
-  pin = participation("inkcre/mail", "0.3.3", enabled=True).model_copy(
+  pin = participation("inkcre/mail", "0.3.3").model_copy(
     update={"config_schema": {"enum": [True], "title": "Options"}}
   )
   new_schema = {"title": "Options", "enum": [schema_value]}
@@ -416,34 +460,26 @@ def test_container_web_hands_listening_socket_to_runner_with_preparation_enabled
     container._web()
 
 
-def test_environment_application_rejects_core_runtime_or_base_downgrade(
-  monkeypatch: pytest.MonkeyPatch,
-) -> None:
-  snapshots = iter(
-    [
-      {
-        "inkcre-core": "0.7.2",
-        "inkcre-extension-runtime-core-py": "0.2.0",
-        "fastapi": "0.139.2",
-      },
-      {
-        "inkcre-core": "0.7.2",
-        "inkcre-extension-runtime-core-py": "0.1.5",
-        "fastapi": "0.139.2",
-        "inkcre-ext-mail": "0.3.3",
-      },
-    ]
-  )
-  monkeypatch.setattr(
-    ExtensionHost,
-    "_environment_package_versions",
-    classmethod(lambda _cls: next(snapshots)),
-  )
+async def test_environment_application_rejects_core_runtime_or_base_downgrade(
+  wheels, online_selection
+):
+  select, save, restart = online_selection
+  metadata = wheels.site / "runtime-0.2.0.dist-info" / "METADATA"
+  metadata.parent.mkdir()
 
-  with pytest.raises(ExtensionCompatibilityError, match="inkcre-extension-runtime-core-py"):
-    ExtensionHost._assert_environment_packages_preserved(
-      ExtensionHost._environment_package_versions(), "inkcre-ext-mail"
-    )
+  def publish(version):
+    metadata.write_text(f"Name: inkcre-extension-runtime-core-py\nVersion: {version}\n")
+
+  publish("0.2.0")
+  wheels.on_apply = lambda _: publish("0.1.5")
+  with pytest.raises(
+    extension_main.ExtensionEnvironmentApplicationRequiredError,
+    match="remains paused.*inkcre-extension-runtime-core-py",
+  ) as failure:
+    await select()
+  assert isinstance(failure.value.__cause__, ExtensionCompatibilityError)
+  save.assert_not_awaited()
+  restart.assert_not_called()
 
 
 @pytest.mark.parametrize("code", [0, 20, 1, -15])
@@ -547,21 +583,9 @@ async def test_disabled_reader_requires_saved_data_exact_selection_and_local_own
   assert not host.running and host._loaded[pin.name] == pin.artifact
 
 
-def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path, wheels):
-  selections = tuple(
-    participation(f"inkcre/broken-{index}", "1.0.0", enabled=True) for index in range(8)
-  )
-  host = ExtensionHost(store=SelectionStore(*selections))
-  staged = []
-  for index, pin in enumerate(selections):
-    descriptor = release(pin.name, pin.version)
-    association = extension_main.require_python_association(descriptor)
-    staged.append(
-      (
-        pin,
-        extension_main.Staged(descriptor, association, wheels, tmp_path / f"{index}.whl"),
-      )
-    )
+async def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, wheels):
+  selections = tuple(participation(f"inkcre/broken-{index}", "1.0.0") for index in range(8))
+  host, _ = startup_host(monkeypatch, wheels, selections)
   calls = []
 
   def install(wheels, constraints, protected):
@@ -569,7 +593,7 @@ def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, tmp_path
     raise extension_main.StartupWheelPlanError("dependency conflict")
 
   monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
-  assert host._apply_startup_batch(tuple(staged), tmp_path, lambda: None) == (set(), False)
-  assert calls.count(1) == len(staged)
-  assert len(calls) <= len(staged) + len(staged) // 2
+  assert not await host.provision_enabled_distributions()
+  assert calls.count(1) == len(selections)
+  assert len(calls) <= len(selections) + len(selections) // 2
   assert set(host.startup_install_failures) == {p.name for p in selections}

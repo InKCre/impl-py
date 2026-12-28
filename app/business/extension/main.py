@@ -27,6 +27,7 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.configuration import declared_models
 from inkcre_core.context import current_core
+from inkcre_core.utils.threads import finish_in_thread
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.extension import (
@@ -550,6 +551,12 @@ class ExtensionHost:
       pin.check_replacement(current)
       restart_required = self._loaded.get(name) not in (None, pin.artifact)
       applied = False
+
+      def install(staged: Staged) -> None:
+        nonlocal applied
+        self._apply(staged)
+        applied = True
+
       try:
         with tempfile.TemporaryDirectory(prefix="inkcre-extension-wheel-") as directory:
           prepared = await self._prepare_python(pin, Path(directory))
@@ -557,9 +564,13 @@ class ExtensionHost:
             assert self.pause_peer_execution is not None
             self._environment_application_pending = True
             self._operations[name] = "applying"
-            await self.pause_peer_execution()
-            await asyncio.to_thread(self._apply, prepared)
-            applied = True
+            try:
+              await self.pause_peer_execution()
+            except asyncio.CancelledError:
+              # The pause may already have closed workers. No install has started.
+              request_process_restart()
+              raise
+            await finish_in_thread(install, prepared)
         selected = await self.store.select_participation(pin, prepared.release.nickname)
       except (Exception, asyncio.CancelledError) as error:
         self._operations[name] = Failure("install", str(error) or "Selection cancelled")
@@ -745,7 +756,7 @@ class ExtensionHost:
       if restore and installed and installed_from_repository(installed, source_repository):
         release = release_from_record(installed.record)
       else:
-        release, wheel = await asyncio.to_thread(
+        release, wheel = await finish_in_thread(
           stage_github_distribution,
           source_repository,
           name,
@@ -758,7 +769,7 @@ class ExtensionHost:
     association = require_python_association(release)
     if installed is None and source_repository is None:
       assert wheel_dir is not None
-      wheel = await asyncio.to_thread(
+      wheel = await finish_in_thread(
         consumer.download, release, association, CORE_VERSION, wheel_dir
       )
     if wheel is not None:
@@ -839,13 +850,13 @@ class ExtensionHost:
       started = time.monotonic()
       write_failed = False
       if self.distribution_consumer is None:
-        applied, write_failed = await asyncio.to_thread(
+        applied, write_failed = await finish_in_thread(
           self._apply_startup_batch, staged, wheel_dir, on_progress
         )
       else:
         for selection, result in staged:
           await self._require_enabled(selection)
-          await asyncio.to_thread(self._apply, result)
+          await finish_in_thread(self._apply, result)
           await self._require_enabled(selection)
           on_progress()
         applied = {selection.name for selection, _ in staged}

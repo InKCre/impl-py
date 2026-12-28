@@ -21,6 +21,7 @@ from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientError
 from imapclient.imapclient import SocketTimeout
 
+from inkcre_core.utils.threads import finish_in_thread
 from libs.obsrv.main import get_logger
 
 from .schema import (
@@ -422,26 +423,10 @@ def _serialized[T, **P](
   @wraps(function)
   async def run(self: IMAPAdapter, /, *args: P.args, **kwargs: P.kwargs) -> T:
     async with self._lock:
-      operation = asyncio.create_task(asyncio.to_thread(function, self, *args, **kwargs))
-      cancellation: asyncio.CancelledError | None = None
-      while not operation.done():
-        try:
-          await asyncio.shield(operation)
-        except asyncio.CancelledError as error:
-          cancellation = error
-        except Exception:
-          break
       try:
-        result = operation.result()
-      except Exception as error:
-        if cancellation is not None:
-          raise cancellation from error
-        if isinstance(error, (IMAPClientError, OSError)):
-          raise MailAdapterError(str(error)) from error
-        raise
-      if cancellation is not None:
-        raise cancellation
-      return result
+        return await finish_in_thread(function, self, *args, **kwargs)
+      except (IMAPClientError, OSError) as error:
+        raise MailAdapterError(str(error)) from error
 
   return run
 
