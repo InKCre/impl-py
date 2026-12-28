@@ -417,12 +417,11 @@ class Thread:
     mode: typing.Literal["one-at-a-time", "all"],
     event: type[SteeringAppliedEvent | FollowUpAppliedEvent],
   ) -> None:
-    if mode == "one-at-a-time":
-      messages = (queue.popleft(),)
-    else:
-      messages = tuple(queue)
-      queue.clear()
+    messages = (queue[0],) if mode == "one-at-a-time" else tuple(queue)
     self._state = await self._persistence.append(self.id, messages)
+    # New input may have arrived during the write. Remove only the committed prefix.
+    for _ in messages:
+      queue.popleft()
     self._emit(lambda: event(thread_id=self.id, message_count=len(messages)))
 
   async def _run_compaction(

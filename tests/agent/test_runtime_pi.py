@@ -473,15 +473,28 @@ def test_json_line_limit_distinguishes_escaped_newlines_from_literal_text():
 
 async def test_follow_up_survives_turn_budget_exhaustion(monkeypatch):
   answer = AssistantMessage(content="ok")
-  script_model(monkeypatch, answer, answer, answer)
-  thread = await make_thread(())
+  script_model(monkeypatch, *([answer] * 4))
   queued = _user("queued-after-budget")
+
+  class Interrupted(InMemoryThreadPersistenceBackend):
+    interrupt = True
+
+    async def append(self, thread_id, messages, **options):
+      if messages == (queued,) and self.interrupt:
+        self.interrupt = False
+        raise OSError("write failed")
+      return await super().append(thread_id, messages, **options)
+
+  thread = await make_thread((), backend=Interrupted())
   thread.follow_up(queued)
   assert (
     await thread.start_turn(_user("first"), model_call_limit=1)
     == TurnTermination.MAX_MODEL_CALLS
   )
   assert queued not in thread.messages
+
+  with pytest.raises(OSError, match="write failed"):
+    await thread.start_turn(_user("resume"))
   assert await thread.start_turn(_user("next")) == TurnTermination.COMPLETED
   assert thread.messages[-2:] == (queued, answer)
 
