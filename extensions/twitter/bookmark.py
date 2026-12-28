@@ -29,8 +29,6 @@ class BackfillConfig(pydantic.BaseModel, extra="forbid"):
 class Source(SourceBase[SourceConfig, CollectConfig, BackfillConfig]):
   """Twitter Bookmark as Source"""
 
-  API_BASE_URL = "https://api.x.com/2"
-
   async def collect(self, job: JobModel, config: CollectConfig) -> None:
     """Collect one page, stopping at the last known bookmark unless doing a full scan."""
     page = (job.state or {}).get("page")

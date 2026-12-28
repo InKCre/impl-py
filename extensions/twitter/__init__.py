@@ -57,22 +57,13 @@ class Extension(
     SourceManager.add_source_type(BookmarkSource)
 
   @classmethod
-  async def on_close(cls):
+  async def on_close(cls) -> None:
     from .api import TwitterAPI
 
-    failures: list[Exception] = []
     try:
       await TwitterAPI.close_singleton()
-    except Exception as error:
-      failures.append(error)
-    try:
+    finally:
       await super().on_close()
-    except Exception as error:
-      failures.append(error)
-    if len(failures) == 1:
-      raise failures[0]
-    if failures:
-      raise ExceptionGroup("Twitter Extension close failed", failures)
 
   @classmethod
   async def on_start_async(cls, app):

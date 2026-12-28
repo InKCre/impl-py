@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 import html
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import typing
 from authlib.integrations.httpx_client import AsyncOAuth2Client, OAuthError  # pyrefly: ignore[untyped-import]
 import httpx
@@ -233,12 +234,9 @@ def _twikit_archive(
 
 
 class TwitterAPI(abc.ABC):
-  """Twitter API client.
+  """Official requests follow their authorization. Twikit shares one active session."""
 
-  Should be singleton.
-  """
-
-  SINGLETON: TwitterAPI | None = None
+  SINGLETON: typing.ClassVar[TwikitAPI | None] = None
 
   @classmethod
   async def close_singleton(cls) -> None:
@@ -255,19 +253,12 @@ class TwitterAPI(abc.ABC):
     *,
     expected_authorization_id: str | None = None,
   ) -> "TwitterAPI":
-    """Create an instance of the Twitter API client.
-
-    Use `config.backend` to determine which backend to use.
-    """
     config = Extension.get_config()
-    backend_type = config.backend
-    if backend_type == "official":
+    if config.backend == "official":
       return await OfficialAPI.from_extension(
         expected_authorization_id=expected_authorization_id
       )
-    if cls.SINGLETON is not None:
-      return cls.SINGLETON
-    if backend_type == "twikit":
+    if cls.SINGLETON is None:
       cls.SINGLETON = TwikitAPI(
         email=config.email,
         username=config.username,
@@ -276,8 +267,7 @@ class TwitterAPI(abc.ABC):
         language=config.api_language,
         proxy=config.proxy,
       )
-      return cls.SINGLETON
-    raise ValueError(f"Unknown backend type: {backend_type}")
+    return cls.SINGLETON
 
   async def close(self) -> None: ...
 
@@ -505,10 +495,19 @@ class TwikitAPI(TwitterAPI):
     self._username = username
     self._password = password
     self._totp_secret = totp_secret
+    self._login_lock = asyncio.Lock()
+    self._session_ready = False
 
-  async def close(self):
-    self._prepare_data_directory()
-    self._client.save_cookies(str(self.COOKIES_FILE))
+  async def close(self) -> None:
+    if self._session_ready:
+      # If persistence fails the host retains the live client and can retry shutdown.
+      self._prepare_data_directory()
+      with TemporaryDirectory(dir=self.DATA_DIRECTORY) as directory:
+        saved = Path(directory) / self.COOKIES_FILE.name
+        saved.touch(mode=0o600)
+        self._client.save_cookies(str(saved))
+        saved.replace(self.COOKIES_FILE)
+    await self._client.http.aclose()
 
   @property
   def user_handle(self) -> str:
@@ -520,7 +519,7 @@ class TwikitAPI(TwitterAPI):
       raise ValueError("User ID is not set. Please login first.")
     return self._client._user_id
 
-  async def _login(self):
+  async def _login(self) -> None:
     self._prepare_data_directory()
     await self._client.login(
       auth_info_1=self._email,
@@ -536,8 +535,11 @@ class TwikitAPI(TwitterAPI):
   async def get_bookmarks(
     self, max_results: int = 20, page: str | None = None
   ) -> TwitterAPIResult:
-    if not self._client._user_id:
-      await self._login()
+    # A cookie login can succeed without looking up the actor.
+    async with self._login_lock:
+      if not self._session_ready:
+        await self._login()
+        self._session_ready = True
     res = await self._client.get_bookmarks(count=max_results, cursor=page)
     return TwitterAPIResult(
       next_page=res.next_cursor,

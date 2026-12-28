@@ -63,6 +63,8 @@ async def test_twikit_cookie_page_does_not_require_actor_resolution(
     assert result.primary_post_ids == ()
     assert result.bookmark_user_id is None
     bookmarks.assert_awaited_once()
+    client._client.http.cookies.set("session-marker", "updated")
+    await client.get_bookmarks(page="next")
     settings.assert_not_awaited()
     lookup.assert_not_awaited()
     if resolve_actor:
@@ -70,4 +72,6 @@ async def test_twikit_cookie_page_does_not_require_actor_resolution(
       lookup.assert_awaited_once_with("actual")
     assert client.user_handle == "not_the_actor"
   finally:
-    await client._client.http.aclose()
+    await client.close()
+  assert client._client.http.is_closed
+  assert json.loads(cookies.read_bytes())["session-marker"] == "updated"
