@@ -22,6 +22,7 @@ if typing.TYPE_CHECKING:
   from . import Extension, TwitterExtensionConfig
 
 
+CALLBACK_PATH = "/auth/callback"
 AUTHORIZE_URL = "https://x.com/i/oauth2/authorize"
 TOKEN_URL = "https://api.x.com/2/oauth2/token"  # noqa: S105
 CURRENT_USER_URL = "https://api.x.com/2/users/me"
@@ -141,14 +142,14 @@ def _fingerprint(config: TwitterExtensionConfig) -> str:
   return hashlib.sha256(material).hexdigest()
 
 
-async def _redirect_uri() -> str:
+async def _public_base() -> str:
   try:
     base = (await PeerManager.get_current_config_async()).http_public_base_url
   except (RuntimeError, ValueError) as error:
     raise TwitterSetupError("Core Peer public HTTP URL is unavailable") from error
   if base is None:
     raise TwitterSetupError("Core Peer public HTTP URL is not configured")
-  return f"{base.rstrip('/')}/twitter/auth/callback"
+  return base
 
 
 def _transaction_view(
@@ -191,12 +192,14 @@ async def get_setup_status() -> TwitterSetupStatus:
 async def _setup_status(
   config: TwitterExtensionConfig, state: TwitterExtensionState
 ) -> TwitterSetupStatus:
-  from .archive_session import x_monkey_base_url
+  from .archive_session import archive_url
+
+  base = await _public_base()
 
   account = state.connected_account(config)
   return TwitterSetupStatus(
-    callback_url=await _redirect_uri(),
-    x_monkey_base_url=await x_monkey_base_url(),
+    callback_url=f"{base}/twitter{CALLBACK_PATH}",
+    x_monkey_base_url=archive_url(base),
     connected=account is not None,
     user_id=account.user_id if account else None,
     handle=account.handle if account else None,
@@ -238,7 +241,7 @@ async def begin_oauth() -> OAuthTransactionView:
   transaction_id = str(uuid.uuid4())
   provider_state = secrets.token_urlsafe(32)
   verifier = secrets.token_urlsafe(48)
-  redirect_uri = await _redirect_uri()
+  redirect_uri = f"{await _public_base()}/twitter{CALLBACK_PATH}"
   # Preparing the redirect is local. Only the callback needs an HTTP connection.
   client = OAuth2Client(
     session=None,
@@ -509,11 +512,8 @@ def register_setup_routes(router: fastapi.APIRouter) -> None:
 
   router.include_router(protected)
   router.add_api_route(
-    "/auth/callback",
+    CALLBACK_PATH,
     oauth_callback,
     methods=["GET"],
     response_class=HTMLResponse,
   )
-  from .archive_session import router as archive_session_router
-
-  router.include_router(archive_session_router, prefix="/x-monkey")

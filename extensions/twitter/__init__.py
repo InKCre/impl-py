@@ -87,11 +87,12 @@ class Extension(
   def _register_apis(cls, router: APIRouter):
     from .setup_flow import register_setup_routes
     from .archive_http import router as archive_http_router
+    from .archive_session import ARCHIVE_PREFIX
     from .media_storage import register_media_route
 
     register_setup_routes(router)
     register_media_route(router)
-    router.include_router(archive_http_router, prefix="/x-monkey")
+    router.include_router(archive_http_router, prefix=ARCHIVE_PREFIX)
 
   @classmethod
   def api_dependencies(cls) -> list[params.Depends]:
