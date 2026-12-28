@@ -1,10 +1,10 @@
-"""Each test gets its own client. MCP grants are explicit in the scenario."""
+"""Start each ledger scenario on an empty graph, including reruns by node ID."""
 
 import pytest
 
 
 @pytest.fixture
-async def accounting(monkeypatch):
+async def accounting(empty_graph, monkeypatch):
   from tests.extension_program.harness import serve_extension
 
   async with serve_extension(monkeypatch, "inkcre/accounting") as client:
@@ -12,7 +12,7 @@ async def accounting(monkeypatch):
 
 
 @pytest.fixture
-async def accounting_api():
+async def accounting_api(empty_graph):
   from extensions.accounting.api import api
   from tests.asgi import router_client
 

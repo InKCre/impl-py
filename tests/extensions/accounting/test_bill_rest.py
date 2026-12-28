@@ -54,7 +54,7 @@ async def test_bill_rest_full_flow_and_contract(accounting):
     assert operation["responses"]["200"]["content"]["application/json"]["schema"]
 
   body = {
-    "name": f"REST 账单验收 {uuid4()}",
+    "name": "REST 账单验收",
     "entity": "REST 账单验收",
     "base_currency": {"code": "CNY"},
     "template": "personal-cn",
@@ -64,8 +64,8 @@ async def test_bill_rest_full_flow_and_contract(accounting):
   chart = {
     row["code"]: row["id"] for row in await rest("GET", base + "/accounts?tree=false")
   }
-  file_id = await _upload(ALIPAY, f"虚构支付宝账单-{uuid4().hex}.csv")
-  bank_id = await _upload(BANK_A, f"虚构建行账单-{uuid4().hex}.xls")
+  file_id = await _upload(ALIPAY, "虚构支付宝账单.csv")
+  bank_id = await _upload(BANK_A, "虚构建行账单.xls")
   bills = base + "/bills/"
 
   async def preview(args, *, status=200):

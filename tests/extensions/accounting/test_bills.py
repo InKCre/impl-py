@@ -22,7 +22,7 @@ from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.info_base.block import BlockForm
 from tests.asgi import peer_headers, router_client
-from tests.extension_program.harness import ACTION, ProgramClient, serve_extension
+from tests.extension_program.harness import ACTION, ProgramClient
 from tests.extensions.accounting.bill_samples import (
   ALIPAY,
   BANK_A,
@@ -194,11 +194,10 @@ def _meituan_overlap() -> bytes:
 
 
 @pytest.fixture
-async def mail_mcp(monkeypatch):
+def mail_mcp(accounting: ProgramClient, monkeypatch) -> ProgramClient:
   monkeypatch.setattr(ResolverManager, "RESOLVER_CLS", ResolverManager.RESOLVER_CLS.copy())
   ResolverManager.register_resolver(MailMimePartResolver)
-  async with serve_extension(monkeypatch, "inkcre/accounting") as client:
-    yield client
+  return accounting
 
 
 async def _upload_alipay():
@@ -228,7 +227,7 @@ async def _upload_alipay():
 
 
 @pytest.mark.database
-async def test_zip_bills_to_posted_vouchers(empty_graph, mail_mcp, caplog):
+async def test_zip_bills_to_posted_vouchers(mail_mcp, caplog):
   mcp = mail_mcp
   query, action = mcp.query, mcp.action
   password = "fictional-zip-password"  # noqa: S105

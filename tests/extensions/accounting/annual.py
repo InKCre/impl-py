@@ -30,7 +30,7 @@ SAMPLES = (
 
 
 @pytest.mark.database
-async def test_public_books_and_annual_ledger(job_execution, accounting, tmp_path):
+async def test_public_books_and_annual_ledger(accounting, job_execution, tmp_path):
   from scripts.accounting.verify_http import verify
 
   local = os.getenv("INKCRE_TEST_GNUCASH_DIR")

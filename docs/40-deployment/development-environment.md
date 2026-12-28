@@ -129,6 +129,8 @@ pdm run bench:aggregate --postings 2000 --repetitions 5
 
 ## 账单批量测量
 
+账务数据库用例使用上文的 [empty_graph](#编写数据库测试)。单独重跑也会在用例前后清空图、任务和关联数据，避免沿用上一次的账簿和凭证。调试单个用例时把完整 pytest 节点 ID 传给 `pdm run test:database --isolated`，不要指定保有联调数据的数据库。
+
 运行 `pdm run test:bill-scale`，在独占库导入两份合成账单，预览后分批生成并过账 3,500 笔凭证。无需下载 GnuCash 样本。要把这项测量纳入整套数据库回归，可用 `INKCRE_MEASURE_BILLS=1 pdm run test:database --isolated`。
 
 在输出中查找 `BILL_MEASURE`。`SQL` 是驱动执行次数，`local` 是实测耗时，`projected` 是在实测基础上按每次执行另加 200 毫秒的估算。验收要求每个操作或批次的估算低于 15 秒，复核和生成回执的 JSON 合计小于 300,000 字节，并核对连续的凭证编号。详见[批量用例](../../tests/extensions/accounting/test_bills.py)。

@@ -9,7 +9,7 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 
 
 @pytest.mark.database
-async def test_gnucash_source_compatibility():
+async def test_gnucash_source_compatibility(empty_graph):
 
   raw = b"<?xml version='1.0'?>\n<gnc-v2/>"
   async with graph_uow() as uow:

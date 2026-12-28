@@ -10,7 +10,7 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 
 
 @pytest.mark.database
-async def test_imported_parties_join_parties_created_by_hand():
+async def test_imported_parties_join_parties_created_by_hand(empty_graph):
 
   async with graph_uow() as uow:
     graph = Graph(uow)
