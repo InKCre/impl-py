@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import date
 from fractions import Fraction
@@ -513,12 +513,16 @@ async def _existing(graph: Graph, documents: dict[int, Data]) -> Existing:
   )
 
 
-class _SavedDecisions:
-  """A pair can be restored from either row. Funding survives a restore."""
+class _Decisions:
+  """Apply this review's changes to saved evidence. Restoring keeps funding."""
 
-  def __init__(self, book: Node):
-    self.ignored = set(book.targets("bill_ignore"))
-    self.independent = set(book.targets("bill_independent"))
+  def __init__(self, book: Node, body: Preview):
+    restore = set(body.restore)
+    self.saved_ignored = set(book.targets("bill_ignore"))
+    self.omitted = (self.saved_ignored - restore) | set(body.ignore)
+    self.independent = (set(book.targets("bill_independent")) - restore) | set(
+      body.independent
+    )
     self.links = {
       (link.content, link.to_block_id): row_id(link)
       for link in book.links
@@ -534,13 +538,26 @@ class _SavedDecisions:
         if label.startswith(edge(prefix))
       ]
 
-    self.matches = pairs(MATCH)
-    self.separate = pairs(DISTINCT)
-    self.by_row: defaultdict[int, set[int]] = defaultdict(set)
-    for (_, target), relation in self.links.items():
-      self.by_row[target].add(relation)
-    for source, _, relation in (*self.matches, *self.separate):
-      self.by_row[source].add(relation)
+    self.saved_matches = pairs(MATCH)
+    saved = {a: b for a, b, _ in self.saved_matches}
+    self.matches = {
+      a: b for a, b in saved.items() if restore.isdisjoint((a, b))
+    } | body.matches
+    self.distinct: defaultdict[int, set[int]] = defaultdict(set)
+    separate = pairs(DISTINCT)
+    for a, b, _ in separate:
+      if restore.isdisjoint((a, b)):
+        self.distinct[a].add(b)
+        self.distinct[b].add(a)
+
+    # Either endpoint can restore a pair, including a link outside this view.
+    self.restored: defaultdict[int, set[int]] = defaultdict(set)
+    for (_, target), link in self.links.items():
+      if target in restore:
+        self.restored[target].add(link)
+    for source, _, link in (*self.saved_matches, *separate):
+      if source in restore:
+        self.restored[source].add(link)
 
 
 def _counts_as(row: Data, filtering: str) -> bool:
@@ -660,11 +677,13 @@ class _Review:
   accounts: _BillAccounts
   methods: dict[str, int]
   funding_accounts: dict[int, int]
-  independent: set[int]
   existing: Existing
-  saved: _SavedDecisions
-  claims: list[_Claim]
+  decisions: _Decisions
+  groups: list[Group]
   suspects: Callable[[set[int]], set[int]]
+
+  def claims(self) -> Iterator[_Claim]:
+    return (_Claim(group, self.existing, self.decisions.omitted) for group in self.groups)
 
 
 def _plan_row(
@@ -691,7 +710,7 @@ def _plan_row(
       "请用 funding_accounts 逐笔指定资金科目，或用 accounting_bill_map 保存支付方式映射"
     )
   if (
-    first.id in review.independent
+    first.id in review.decisions.independent
     and first.id in review.funding_accounts
     and first.row.transfer
     and not first.row.mixed
@@ -795,7 +814,7 @@ def _plan_row(
       for peer in sorted(suspects)
     ],
     "vouchers": sorted(owners),
-    "confirmed_independent": first.id in review.independent and len(items) == 1,
+    "confirmed_independent": first.id in review.decisions.independent and len(items) == 1,
     "confirmed_ignore": claim.omitted,
     "proposal": proposal,
     "inferred": sorted(group.inferred),
@@ -872,24 +891,12 @@ async def _review(
     elif row["bank_account"]:
       coverage.append((row["bank_account"], row["start"], row["end"]))
   existing = await _existing(graph, transactions)
-  saved = _SavedDecisions(book)
-  restore = set(body.restore)
-  saved_matches = {bank: other for bank, other, _ in saved.matches}
-  matches = {
-    bank: other
-    for bank, other in saved_matches.items()
-    if restore.isdisjoint((bank, other))
-  } | body.matches
-  distinct: defaultdict[int, set[int]] = defaultdict(set)
-  for a, b, _ in saved.separate:
-    if restore.isdisjoint((a, b)):
-      distinct[a].add(b)
-      distinct[b].add(a)
-  independent = (saved.independent - restore) | set(body.independent)
-  omitted = (saved.ignored - restore) | set(body.ignore)
+  decisions = _Decisions(book, body)
+  independent, omitted = decisions.independent, decisions.omitted
+  matches, distinct = decisions.matches, decisions.distinct
   funding_accounts = {
     int(identity): link.to_block_id
-    for identity, link in saved.funding.items()
+    for identity, link in decisions.funding.items()
     if link.to_block_id in accounts.funds
   } | body.funding_accounts
 
@@ -904,7 +911,7 @@ async def _review(
       distinct=distinct,
     )
 
-  named = {*body.independent, *body.ignore, *restore, *body.funding_accounts}
+  named = {*body.independent, *body.ignore, *body.restore, *body.funding_accounts}
   if named - by_id.keys() or set(body.ignore) & existing.owners.keys():
     fail("rows", "只可处置本账簿的行，忽略前须删除草稿或冲销已有凭证")
   manual_ids = matches.keys() | set(matches.values())
@@ -1003,14 +1010,14 @@ async def _review(
       result.update(possible - distinct.get(identity, set()))
     return result - omitted
 
-  claims = [
-    _Claim(group, existing, omitted)
+  groups = [
+    group
     for group in reconciled
     if start <= group.primary[0].row.day <= end
     and (not selected or any(item.id in selected for item in group.items))
   ]
   return _Review(
-    accounts, mappings, funding_accounts, independent, existing, saved, claims, suspects
+    accounts, mappings, funding_accounts, existing, decisions, groups, suspects
   )
 
 
@@ -1020,14 +1027,15 @@ class Plan:
   rows: list[Data]
   total: int
   token: str
+  summary: Data | None
 
 
-async def plan(graph: Graph, body: Preview) -> Plan:
+async def plan(graph: Graph, body: Preview, *, batch_size: int | None = None) -> Plan:
   context = await catalog.load_book(graph, body.book)
   review = await _review(graph, context, body, set(body.rows))
   existing = review.existing
   checking = {
-    owner for claim in review.claims if not claim.complete for owner in claim.owners
+    owner for claim in review.claims() if not claim.complete for owner in claim.owners
   }
   postings = {
     owner: _net(existing.documents[owner][ACTUAL])
@@ -1043,34 +1051,59 @@ async def plan(graph: Graph, body: Preview) -> Plan:
   # row before filtering, retaining duplicate evidence only on a requested page.
   args = body.model_dump(mode="json", exclude={"token", "batch_size", "post"})
   digest = hashlib.sha256(b'{"args":' + encoded(args).encode() + b',"rows":[')
-  page = []
   total = 0
-  for index, claim in enumerate(review.claims):
-    row = _plan_row(claim, body, review, postings)
-    if index:
-      digest.update(b",")
-    digest.update(encoded(row).encode())
-    if _counts_as(row, body.status):
-      if not body.detail:
-        del row["duplicates"]
-      if not body.detail or body.offset <= total < body.offset + body.limit:
-        page.append(row)
-      total += 1
+
+  def matching_rows() -> Iterator[Data]:
+    nonlocal total
+    for index, claim in enumerate(review.claims()):
+      row = _plan_row(claim, body, review, postings)
+      if index:
+        digest.update(b",")
+      digest.update(encoded(row).encode())
+      if _counts_as(row, body.status):
+        total += 1
+        if not body.detail:
+          del row["duplicates"]
+        yield row
+
+  # Exhaust every scan so the receipt covers all rows. Keep one additional
+  # action to decide whether another batch is available.
+  summary = None
+  if body.detail:
+    page = [
+      row
+      for i, row in enumerate(matching_rows())
+      if body.offset <= i < body.offset + body.limit
+    ]
+  elif batch_size is not None:
+    decisions = review.decisions
+    actionable = (
+      row
+      for row in matching_rows()
+      if row["status"] == "ready"
+      or row["attachments"]
+      or (row["confirmed_ignore"] and row["items"][0]["id"] not in decisions.saved_ignored)
+      or any(item["id"] in decisions.restored for item in row["items"])
+    )
+    page = [row for i, row in enumerate(actionable) if i <= batch_size]
+  else:
+    summary = _summarize(matching_rows(), body.group_by, body.offset)
+    page = []
   digest.update(b"]}")
-  return Plan(review, page, total, digest.hexdigest())
+  return Plan(review, page, total, digest.hexdigest(), summary)
 
 
-def _summarize(rows: list[Data], by: str, offset: int) -> Data:
-  def bucket():
-    return [0, ZERO]
+type _Groups = dict[str, tuple[int, Decimal]]
 
-  statuses = defaultdict(bucket)
-  reasons = defaultdict(bucket)
-  subjects = defaultdict(bucket)
 
-  def add(target, key, value):
-    target[key][0] += 1
-    target[key][1] += value
+def _summarize(rows: Iterable[Data], by: str, offset: int) -> Data:
+  statuses: _Groups = {}
+  reasons: _Groups = {}
+  subjects: _Groups = {}
+
+  def add(target: _Groups, key: str, value: Decimal) -> None:
+    count, amount = target.get(key, (0, ZERO))
+    target[key] = (count + 1, amount + value)
 
   inferred = 0
   for row in rows:
@@ -1086,18 +1119,17 @@ def _summarize(rows: list[Data], by: str, offset: int) -> Data:
       for item in items:
         add(subjects, item[by] or item["name"], Decimal(item["amount"]))
 
-  def top(values, limit, start=0):
+  def top(values: _Groups, limit: int, start: int = 0) -> Data:
     ordered = sorted(values.items(), key=lambda item: (-item[1][0], item[0]))
+    tail = ordered[start + limit :]
     return {
       "groups": [
         {"key": key, "count": count, "amount": str(amount)}
         for key, (count, amount) in ordered[start : start + limit]
       ],
       "total_groups": len(ordered),
-      "other_count": sum(count for _, (count, _) in ordered[start + limit :]),
-      "other_amount": str(
-        sum((amount for _, (_, amount) in ordered[start + limit :]), ZERO)
-      ),
+      "other_count": sum(count for _, (count, _) in tail),
+      "other_amount": str(sum((amount for _, (_, amount) in tail), ZERO)),
     }
 
   return {
@@ -1118,45 +1150,35 @@ async def preview(graph: Graph, body: Preview) -> Data:
       "total": result.total,
       "methods": result.review.methods,
     }
-  summary = _summarize(result.rows, body.group_by, body.offset)
-  return {"total": result.total, "summary": summary, "token": result.token}
+  return {"total": result.total, "summary": result.summary, "token": result.token}
 
 
 async def generate(graph: Graph, body: Generate) -> Data:
-  result = await plan(graph, body)
+  result = await plan(graph, body, batch_size=body.batch_size)
   if result.token != body.token:
     fail("token", "预览内容已变，请重新预览", 409)
   review = result.review
-  context, saved = review.accounts.book, review.saved
-  restored = saved.by_row.keys() & set(body.restore)
-  more = False
+  context, decisions = review.accounts.book, review.decisions
   if body.detail:
     page = result.rows
     included = {item["id"] for row in page for item in row["items"]}
   else:
-    actionable = [
-      row
-      for row in result.rows
-      if row["status"] == "ready"
-      or row["attachments"]
-      or (row["confirmed_ignore"] and row["items"][0]["id"] not in saved.ignored)
-      or any(item["id"] in restored for item in row["items"])
-    ]
-    page = actionable[: body.batch_size]
-    more = len(page) < len(actionable)
-    included = {identity for claim in review.claims for identity in claim.ids}
+    page = result.rows[: body.batch_size]
+    included = {item.id for group in review.groups for item in group.items}
   recorded = []
   batch = journal.PostingBatch(context)
   links = []
-  replaced = {link for identity in restored & included for link in saved.by_row[identity]}
+  replaced = {
+    link for key in decisions.restored.keys() & included for link in decisions.restored[key]
+  }
   replaced.update(
     relation
-    for source, target, relation in saved.matches
+    for source, target, relation in decisions.saved_matches
     if source in included and body.matches.get(source, target) != target
   )
 
   def confirm(label: str, target: int) -> None:
-    previous = saved.links.get((edge(label), target))
+    previous = decisions.links.get((edge(label), target))
     if previous is None or previous in replaced:
       links.append((body.book, target, label))
 
@@ -1194,7 +1216,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
     if row["status"] == "ready":
       for identity in row["proposal"]["evidence"]:
         target = review.funding_accounts.get(identity)
-        previous = saved.funding.get(str(identity))
+        previous = decisions.funding.get(str(identity))
         if target and (previous is None or target != previous.to_block_id):
           if previous is not None:
             replaced.add(row_id(previous))
@@ -1216,7 +1238,8 @@ async def generate(graph: Graph, body: Generate) -> Data:
     return {"drafts": new, "linked": sorted(linked)} | (
       {"posted": len(new)} if body.post else {}
     )
-  next_token = (await plan(graph, body)).token if more else None
+  more = len(result.rows) > body.batch_size
+  next_token = (await plan(graph, body, batch_size=0)).token if more else None
   return {
     "generated": len(new),
     "linked": len(linked),
@@ -1251,9 +1274,10 @@ async def require_unclaimed(
     return
   review = await _review(graph, context, Preview(book=context.settings["id"]), selected)
   existing = review.existing
+  claims = list(review.claims())
   shared = {
     claim.shared_bank: claim.owners
-    for claim in review.claims
+    for claim in claims
     if claim.shared_bank and not claim.overlap
   }
   for tx, ids in evidence.items():
@@ -1267,7 +1291,7 @@ async def require_unclaimed(
           row=identity,
           vouchers=sorted(owners),
         )
-  for claim in review.claims:
+  for claim in claims:
     owners, ids = claim.owners, claim.ids
     suspects = review.suspects(ids)
     if (
