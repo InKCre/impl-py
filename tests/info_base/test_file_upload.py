@@ -56,11 +56,11 @@ async def test_upload_identifies_office_files_by_name(monkeypatch, client):
 
 @pytest.mark.database
 @pytest.mark.parametrize("change", ["pointer", "filename", "media_type"])
-async def test_upload_rechecks_edited_candidates(change, client):
+async def test_upload_rechecks_edited_candidates(change, client, empty_graph):
   from inkcre_core.business.info_base.files import store_file
   from inkcre_core.persistence.info_base.uow import graph_uow
 
-  filename = f"review-{change}.csv"
+  filename = "review.csv"
   data = b"first,1"
 
   async def upload():

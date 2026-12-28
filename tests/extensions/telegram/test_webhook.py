@@ -3,7 +3,6 @@
 import asyncio
 import datetime
 import json
-import uuid
 
 import fastapi
 import httpx
@@ -28,7 +27,6 @@ from inkcre_core.business.info_base.resolver import ResolverManager, register_co
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.persistence.source.repository import SourceRepository
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.info_base.storage import StorageModel
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.source import SourceUpdateForm
 from tests.database import (
@@ -76,7 +74,7 @@ def _update(update_id: int, user_id: int = 17, **content) -> dict:
 
 
 @pytest.fixture
-def bot(monkeypatch):
+def bot(monkeypatch, empty_graph):
   class BotDouble:
     id = 91
     reactions: list[int] = []
@@ -150,11 +148,11 @@ def _copies(content: str) -> int:
 
 
 @pytest.mark.database
-async def test_webhook_authentication_replay_order_and_attachment(bot):
+async def test_webhook_authentication_replay_order_and_attachment(bot, create_storage):
 
   source_id = await _new_source()
   url = f"/telegram/webhook?source_id={source_id}"
-  text = f"telegram webhook {uuid.uuid4()}"
+  text = "telegram webhook"
   async with _client() as client:
     assert (await client.post(url, json=_update(12, text=text))).status_code == 401
     assert (
@@ -179,7 +177,7 @@ async def test_webhook_authentication_replay_order_and_attachment(bot):
     assert all(response.status_code == 204 for response in responses)
     assert _copies(text) == 1 and bot.reactions == [12]
 
-  caption = f"telegram caption {uuid.uuid4()}"
+  caption = "telegram caption"
   photo = _update(
     11,
     message_id=800,
@@ -228,50 +226,39 @@ async def test_webhook_authentication_replay_order_and_attachment(bot):
   assert bot.reactions == [12, 800]
   assert _copies(text) == 1
 
-  with TestSession() as session:
-    pool = StorageModel(type="writable_pool", config={"storage_ids": [-4]})
-    session.add(pool)
-    session.commit()
-    pool_id = pool.id
-    assert pool_id is not None
+  pool_id = create_storage("writable_pool", storage_ids=[-4])
   await SourceManager.update(source_id, SourceUpdateForm(storage=pool_id))
-  try:
-    auth = peer_headers()
-    async with _client() as client:
-      response = await client.post(
-        SAVE, json={"block": message_link.to_block_id}, headers=auth
-      )
-      assert response.status_code == 200, response.text
-      repeated = await client.post(
-        SAVE, json={"block": message_link.to_block_id}, headers=auth
-      )
-    assert repeated.status_code == 200 and repeated.json()["id"] == response.json()["id"]
-    (content_link,) = read_relations(message_link.to_block_id, content="content")
-    content = read_block(content_link.to_block_id)
-    assert content is not None and content.id == response.json()["id"]
-    assert content.storage == -4
-    assert content.resolver == "core.image.v1"
-    assert content.file_metadata is not None
-    assert content.file_metadata.size == len(PHOTO_BYTES)
-    assert content.file_metadata.origin == "inkcre/telegram"
-    result = response.json()
-    assert "file_metadata" not in result
-    assert json.loads(result["content"]) == {
-      "pointer": content.storage_pointer,
-      "file_metadata": {"size": len(PHOTO_BYTES), "origin": "inkcre/telegram"},
-    }
-    assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
-    assert bot.requested_files == ["file"]
-    materialized_root = read_block(message_link.to_block_id)
-    assert materialized_root is not None
-    assert json.loads(materialized_root.content) == {
-      key: value for key, value in saved.items() if key != "pending_file"
-    }
-  finally:
-    await SourceManager.update(source_id, SourceUpdateForm(storage=None))
-    with TestSession() as session:
-      session.delete(session.get_one(StorageModel, pool_id))
-      session.commit()
+  auth = peer_headers()
+  async with _client() as client:
+    response = await client.post(
+      SAVE, json={"block": message_link.to_block_id}, headers=auth
+    )
+    assert response.status_code == 200, response.text
+    repeated = await client.post(
+      SAVE, json={"block": message_link.to_block_id}, headers=auth
+    )
+  assert repeated.status_code == 200 and repeated.json()["id"] == response.json()["id"]
+  (content_link,) = read_relations(message_link.to_block_id, content="content")
+  content = read_block(content_link.to_block_id)
+  assert content is not None and content.id == response.json()["id"]
+  assert content.storage == -4
+  assert content.resolver == "core.image.v1"
+  assert content.file_metadata is not None
+  assert content.file_metadata.size == len(PHOTO_BYTES)
+  assert content.file_metadata.origin == "inkcre/telegram"
+  result = response.json()
+  assert "file_metadata" not in result
+  assert json.loads(result["content"]) == {
+    "pointer": content.storage_pointer,
+    "file_metadata": {"size": len(PHOTO_BYTES), "origin": "inkcre/telegram"},
+  }
+  assert await ResolverManager.get(content).get_raw_content() == PHOTO_BYTES
+  assert bot.requested_files == ["file"]
+  materialized_root = read_block(message_link.to_block_id)
+  assert materialized_root is not None
+  assert json.loads(materialized_root.content) == {
+    key: value for key, value in saved.items() if key != "pending_file"
+  }
 
 
 @pytest.mark.database
@@ -348,7 +335,7 @@ async def test_webhook_retries_rolled_back_delivery_and_polling_can_resume(
 
   source_id = await _new_source()
   url = f"/telegram/webhook?source_id={source_id}"
-  text = f"telegram retry {uuid.uuid4()}"
+  text = "telegram retry"
   payload = _update(53, text=text)
   async with _client() as client:
 
@@ -372,7 +359,7 @@ async def test_webhook_retries_rolled_back_delivery_and_polling_can_resume(
 
     await SourceManager.update(source_id, SourceUpdateForm(config=SETUP))
     assert (await client.post(url, json=payload, headers=HEADERS)).status_code == 401
-    next_text = f"telegram polling {uuid.uuid4()}"
+    next_text = "telegram polling"
     next_payload = _update(54, text=next_text)
     for pending_payload in (payload, next_payload):
       update = telegram.Update.de_json(pending_payload, None)

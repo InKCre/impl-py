@@ -3,7 +3,6 @@
 import json
 import sys
 from unittest.mock import Mock
-from uuid import uuid4
 
 import pytest
 from sqlalchemy import event
@@ -22,6 +21,7 @@ from .harness import ACTION, QUERY, serve_extension
 from . import notes
 from .notes import LOCK, RESOLVER
 
+pytestmark = pytest.mark.database
 NAME = "tests/notes"
 
 
@@ -35,8 +35,9 @@ def add(text: str) -> str:
   return f"notes_add({{'text': {text!r}}})"
 
 
-@pytest.mark.database
-async def test_grants_decide_which_tools_and_functions_are_available(monkeypatch):
+async def test_grants_decide_which_tools_and_functions_are_available(
+  monkeypatch, empty_graph
+):
 
   async with serve_extension(monkeypatch, NAME) as mcp:
     baseline = set(await mcp.tools())
@@ -71,15 +72,11 @@ async def test_grants_decide_which_tools_and_functions_are_available(monkeypatch
     assert (await mcp.action(add("a"), error=True))["kind"] == "permission_denied"
 
 
-@pytest.mark.database
-async def test_actions_are_atomic(monkeypatch):
+async def test_actions_are_atomic(monkeypatch, empty_graph):
 
   async with serve_extension(monkeypatch, NAME) as mcp:
     mcp.grant(write=True)
-    mark = uuid4().hex
-
-    async def saved():
-      return [text for text in await mcp.query("notes_texts({})") if mark in text]
+    mark = "atomic note"
 
     # A business error must abort even when the script tries to catch it.
     caught = "try:\n    notes_reject({'text': 'x'})\nexcept Exception:\n    pass"
@@ -91,10 +88,10 @@ async def test_actions_are_atomic(monkeypatch):
     nested = "v = []\nfor _ in range(80):\n    v = [v]\nv"
     failed = await mcp.action(f"{add(mark)}\n{nested}", error=True)
     assert "nested too deeply" in failed["message"]
-    assert await saved() == []
+    assert await mcp.query("notes_texts({})") == []
 
     await mcp.action(add(mark))
-    assert await saved() == [mark]
+    assert await mcp.query("notes_texts({})") == [mark]
 
     # A held lock ends as a retryable error, and the retry then succeeds.
     async with program_transaction(writable=True) as graph:
@@ -106,9 +103,9 @@ async def test_actions_are_atomic(monkeypatch):
         patch.setattr(runner, "REQUEST_SECONDS", 0.5)
         failed = await mcp.action(add(mark), error=True)
       assert failed["message"] == "Program request timed out"
-    assert await saved() == [mark]
+    assert await mcp.query("notes_texts({})") == [mark]
     await mcp.action(add(mark))
-    assert await saved() == [mark, mark]
+    assert await mcp.query("notes_texts({})") == [mark, mark]
 
     # A failed commit may still have saved, so the caller is told to check.
     engine = CORE.engine.sync_engine
@@ -122,7 +119,6 @@ async def test_actions_are_atomic(monkeypatch):
     assert failed["kind"] == "outcome_unknown"
 
 
-@pytest.mark.database
 async def test_exports_are_served_by_the_peer(monkeypatch, capfd):
 
   async with serve_extension(monkeypatch, NAME) as mcp:
@@ -161,7 +157,6 @@ async def test_exports_are_served_by_the_peer(monkeypatch, capfd):
     assert len(downloads.DOWNLOADS._files) == held
 
 
-@pytest.mark.database
 async def test_query_transactions_are_read_only():
 
   with pytest.raises(DBAPIError) as caught:
@@ -170,8 +165,9 @@ async def test_query_transactions_are_read_only():
   assert getattr(caught.value.orig, "sqlstate", None) == "25006"
 
 
-@pytest.mark.database
-async def test_extension_traffic_uses_registered_names_for_serial_calls(monkeypatch):
+async def test_extension_traffic_uses_registered_names_for_serial_calls(
+  monkeypatch, empty_graph
+):
   from contextlib import ExitStack
   from itertools import count
   from types import SimpleNamespace

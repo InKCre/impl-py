@@ -39,7 +39,6 @@ from tests.jobs import run_source_job
 from tests.database import (
   TestSession,
   isolated_config,
-  isolated_corpus,
   required_id,
   read_block,
   read_relations,
@@ -66,7 +65,6 @@ from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
   VectorRetrievalOptions,
 )
-from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.memos import Extension as MemosExtension
 from extensions.rss import Extension as RSSExtension
@@ -88,7 +86,7 @@ from .corpus import (
 )
 
 
-pytestmark = pytest.mark.usefixtures("corpus_rows", "job_execution")
+pytestmark = pytest.mark.usefixtures("empty_graph", "job_execution")
 
 PAT = "memos_pat_" + "A" * 32
 TINY_PNG = base64.b64decode(
@@ -100,7 +98,6 @@ TINY_PNG = base64.b64decode(
 class CorpusRun:
   manifest: CorpusManifest
   aliases: dict[str, int] = field(default_factory=dict)
-  roots: set[int] = field(default_factory=set)
 
 
 class CorpusHTTPDouble(TestServer):
@@ -194,7 +191,7 @@ def _memos_client() -> TestClient:
   ).client
 
 
-def _ingest_memo(manifest: CorpusManifest) -> tuple[int, int]:
+def _ingest_memo(manifest: CorpusManifest) -> int:
   data = manifest.producer_inputs["memo.design-capture"]
   headers = {"Authorization": f"Bearer {PAT}"}
   with _memos_client() as client:
@@ -232,7 +229,8 @@ def _ingest_memo(manifest: CorpusManifest) -> tuple[int, int]:
       },
     )
     assert comment.status_code == 200, comment.text
-    return memo_id, _resource_id(comment.json()["name"])
+    assert _resource_id(comment.json()["name"]) != memo_id
+    return memo_id
 
 
 def _ingest_text_memo(content: str) -> int:
@@ -263,7 +261,7 @@ def _create_source(source_type: str, config: FeedSourceConfig) -> int:
     return required_id(source.id)
 
 
-def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
+def _feed_item_id(source_id: int, item_title: str) -> int:
   with TestSession() as db:
     feed = next(
       block
@@ -283,13 +281,7 @@ def _feed_entities(source_id: int, item_title: str) -> tuple[int, int]:
       for block in items
       if CanonicalFeedItem.model_validate_json(block.content).title == item_title
     )
-    return feed_id, required_id(item.id)
-
-
-@pytest.fixture
-def corpus_rows():
-  with isolated_corpus():
-    yield
+    return required_id(item.id)
 
 
 @asynccontextmanager
@@ -307,9 +299,7 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
   server = CorpusHTTPDouble(manifest)
   run = CorpusRun(manifest=manifest)
   async with server:
-    memo_id, comment_id = await asyncio.to_thread(_ingest_memo, manifest)
-    run.aliases["memo.design-capture"] = memo_id
-    run.roots.update((memo_id, comment_id))
+    run.aliases["memo.design-capture"] = await asyncio.to_thread(_ingest_memo, manifest)
 
     source_types = {
       "rss": "extensions.rss.rss.Source",
@@ -330,18 +320,14 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
         ),
       )
       await run_source_job(SOURCE_COLLECT_JOB_TYPE, source_id)
-      feed_id, item_id = _feed_entities(
+      run.aliases[alias] = _feed_item_id(
         source_id,
         manifest.producer_inputs[alias]["item_title"],
       )
-      run.roots.add(feed_id)
-      run.aliases[alias] = item_id
 
     sqlite_url = f"{server.base_url}/sqlite-architecture.html"
     root = await submit_stars(HTMLResolver.create_graph(sqlite_url))
-    sqlite_id = required_id(root.id)
-    run.roots.add(sqlite_id)
-    run.aliases["sqlite.architecture-source"] = sqlite_id
+    run.aliases["sqlite.architecture-source"] = required_id(root.id)
     yield run
 
 
@@ -382,15 +368,9 @@ async def test_real_producer_corpus_supports_exact_and_chinese_lexical_recall():
       _ingest_text_memo,
       "部署演练记录了卫星通信异常的排查过程。",
     )
-    run.roots.update((target, distractor))
 
-    report = await LexicalRetrievalManager.maintain(
-      LexicalMaintenanceOptions(max_records=500)
-    )
-    assert not any(
-      diagnostic.block in run.roots and diagnostic.outcome == "failed"
-      for diagnostic in report.diagnostics
-    )
+    report = await LexicalRetrievalManager.maintain()
+    assert report.failed == 0, report.diagnostics
 
     technical = await LexicalRetrievalManager.retrieve_local("sqlite3_prepare_v2")
     assert technical.matches[0].block.id == run.aliases["sqlite.architecture-source"]

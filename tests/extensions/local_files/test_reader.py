@@ -3,7 +3,7 @@
 import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 
@@ -16,7 +16,6 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.services import BlockService, RelationService
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
-from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 
 
 def test_location_retains_machine_path_without_remote_file_access():
@@ -155,10 +154,12 @@ async def test_file_projection_needs_no_neighbors(local_file, monkeypatch):
 
 
 @pytest.mark.database
-async def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file):
+async def test_body_edit_replaces_the_only_hit_without_rewriting_file(
+  local_file, empty_graph
+):
   from tests.database import TestSession, seed_blocks, seed_relation
 
-  old, new = uuid4().hex, uuid4().hex
+  old, new = "old-contract", "new-agreement"
   with TestSession.begin() as db:
     root, body = seed_blocks([local_file, old], db)
     assert root.id is not None and body.id is not None
@@ -168,16 +169,11 @@ async def test_body_edit_replaces_the_only_hit_without_rewriting_file(local_file
     result = await LexicalRetrievalManager.retrieve_local(term)
     return [match.block.id for match in result.matches]
 
-  window = LexicalMaintenanceOptions(after_block=min(root.id, body.id) - 1)
-  try:
-    await LexicalRetrievalManager.maintain(window)
-    assert await hits(old) == [body.id]
-    await BlockService.edit_block(body.id, content=new)
-    await LexicalRetrievalManager.maintain(window)
-    assert await hits(old) == []
-    assert await hits(new) == [body.id]
-    text = await ResolverManager.get(root).get_text()
-    assert text and new in text
-  finally:
-    await BlockService.delete(root.id)
-    await BlockService.delete(body.id)
+  await LexicalRetrievalManager.maintain()
+  assert await hits(old) == [body.id]
+  await BlockService.edit_block(body.id, content=new)
+  await LexicalRetrievalManager.maintain()
+  assert await hits(old) == []
+  assert await hits(new) == [body.id]
+  text = await ResolverManager.get(root).get_text()
+  assert text and new in text

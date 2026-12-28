@@ -220,7 +220,9 @@ def serving_peer(monkeypatch, peer_id):
     yield client
 
 
-async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypatch):
+async def test_failed_cold_restore_preserves_intent_and_core_readiness(
+  monkeypatch, empty_graph
+):
   """An unavailable Extension remains visible while the Core serves requests."""
   import run
   from app.business.extension.state import ExtensionParticipation, ExtensionStateService
@@ -259,7 +261,7 @@ async def test_failed_cold_restore_preserves_intent_and_core_readiness(monkeypat
 
 
 async def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(
-  monkeypatch, seed_record, program_sessions
+  monkeypatch, seed_record, program_sessions, empty_graph
 ):
   import run
   from app.settings import get_settings
