@@ -16,7 +16,6 @@ from inkcre_core.schemas.ai import (
   JSONValue,
   Message,
   SystemMessage,
-  TextContentPart,
   ToolResultMessage,
   UserMessage,
 )
@@ -290,7 +289,7 @@ async def _fold_summary(  # noqa: PLR0913
       model,
       (
         SystemMessage(content=system_prompt),
-        UserMessage(content=(TextContentPart(text=prefix + chunk),)),
+        UserMessage.from_text(prefix + chunk),
       ),
       (),
       None,

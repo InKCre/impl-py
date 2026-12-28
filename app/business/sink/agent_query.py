@@ -15,7 +15,6 @@ from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   JSONValue,
-  TextContentPart,
   UserMessage,
 )
 from inkcre_core.schemas.job import JobModel
@@ -122,7 +121,7 @@ class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE
 
     try:
       termination = await thread.start_turn(
-        UserMessage(content=(TextContentPart(text=query),)), on_step_committed=accept_result
+        UserMessage.from_text(query), on_step_committed=accept_result
       )
     finally:
       if result is not None:

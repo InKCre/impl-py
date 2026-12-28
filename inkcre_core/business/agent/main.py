@@ -66,12 +66,13 @@ class _ToolRegistration[Input: pydantic.BaseModel]:
     previous = self._template
     if previous is not None and previous.input_model is model:
       return previous
-    definition = FunctionTool(
-      id=tool_id,
+    prepared = BoundAgentTool.from_handler(
+      tool_id,
+      model,
+      self.handler,
       description=self.resolved_description,
-      input_schema=model.model_json_schema(),
+      truncate_output=self.truncate_output,
     )
-    prepared = BoundAgentTool(definition, model, self.handler, self.truncate_output)
     if self.input_model_factory is None or self.cache_by_input_model:
       self._template = prepared
     return prepared

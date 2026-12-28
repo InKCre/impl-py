@@ -22,7 +22,6 @@ from inkcre_core.schemas.ai import (
   JSONValue,
   NamedToolChoice,
   SystemMessage,
-  TextContentPart,
   UserMessage,
 )
 
@@ -105,7 +104,7 @@ async def test_agent_definition_round_trip_and_active_thread_snapshot(
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
   thread = await _IntegrationAgentManager.run(
     agent_id,
-    UserMessage(content=(TextContentPart(text="initial input"),)),
+    UserMessage.from_text("initial input"),
   )
   assert thread.context_window_tokens == 2_048
   persisted = await _IntegrationAgentManager._persistence.read(thread.id)

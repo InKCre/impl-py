@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import uuid
-from unittest.mock import AsyncMock
 
 import pydantic
 import pytest
@@ -17,16 +16,14 @@ from inkcre_core.business.agent import (
 from inkcre_core.business.ai import AIManager
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  FunctionTool,
   ToolCall,
   ToolResultMessage,
   UserMessage,
-  TextContentPart,
 )
 from inkcre_core.schemas.ai.chat import AssistantContinuation
 from inkcre_core import Core, CoreOptions, current_core
 from inkcre_core.libs.obsrv.log_record import TRACE_ID
-from tests.agent.runtime import make_thread
+from tests.agent.runtime import make_thread, script_model
 
 
 @asynccontextmanager
@@ -63,26 +60,14 @@ async def test_trace_retains_tool_errors_and_actual_budget_outcome(
       ToolCall(id="failure", tool="sample", arguments={"value": 7}),
     ),
   )
-  monkeypatch.setattr(
-    AIManager,
-    "chat",
-    AsyncMock(side_effect=[request, AssistantMessage(content="finished")]),
-  )
+  script_model(monkeypatch, request, AssistantMessage(content="finished"))
 
-  tool = BoundAgentTool(
-    definition=FunctionTool(
-      id="sample", description="sample", input_schema=_Input.model_json_schema()
-    ),
-    input_model=_Input,
-    handler=handler,
-  )
+  tool = BoundAgentTool.from_handler("sample", _Input, handler, description="sample")
   async with debug_trace():
     thread = await make_thread((tool,), budget=budget)
     token = TRACE_ID.set("job.debug-example")
     try:
-      outcome = await thread.start_turn(
-        UserMessage(content=(TextContentPart(text="input"),))
-      )
+      outcome = await thread.start_turn(UserMessage.from_text("input"))
     finally:
       TRACE_ID.reset(token)
   ident = str(thread.id)
@@ -121,7 +106,7 @@ async def test_trace_records_cancellation_without_turn_recovery(monkeypatch, cap
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
   async with debug_trace():
     thread = await make_thread((), tool_choice=None, budget=2)
-    task = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
+    task = thread.start_turn(UserMessage.from_text("input"))
     await asyncio.wait_for(entered.wait(), 2)
     assert thread.abort()
     with pytest.raises(asyncio.CancelledError):
@@ -163,7 +148,7 @@ async def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
     thread = await make_thread((), tool_choice=None, budget=1)
     trace("malformed", thread.id, unsupported=object())
     try:
-      turn = thread.start_turn(UserMessage(content=(TextContentPart(text="input"),)))
+      turn = thread.start_turn(UserMessage.from_text("input"))
       assert await asyncio.wait_for(turn, 2) == TurnTermination.COMPLETED
       assert not delivered
     finally:

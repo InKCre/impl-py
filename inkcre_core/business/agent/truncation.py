@@ -177,19 +177,13 @@ def read_output_page(
 def build_read_tool_output_bound_tool(
   read_tool_output: Callable[[ReadToolOutputInput], JSONValue],
 ) -> BoundAgentTool[ReadToolOutputInput]:
-  from inkcre_core.schemas.ai import FunctionTool
-
-  definition = FunctionTool(
-    id=READ_TOOL_OUTPUT_TOOL,
+  return BoundAgentTool.from_handler(
+    READ_TOOL_OUTPUT_TOOL,
+    ReadToolOutputInput,
+    read_tool_output,
     description=(
       "Read a paginated character slice of a truncated tool output using its output_id "
       "and offset."
     ),
-    input_schema=ReadToolOutputInput.model_json_schema(),
-  )
-  return BoundAgentTool(
-    definition=definition,
-    input_model=ReadToolOutputInput,
-    handler=read_tool_output,
     truncate_output=False,
   )

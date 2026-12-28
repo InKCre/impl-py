@@ -35,7 +35,7 @@ _TOOL = FunctionTool(
   description="Look up an item",
   input_schema={"type": "object", "properties": {"item": {"type": "string"}}},
 )
-_USER = UserMessage(content=(TextContentPart(text="Find it"),))
+_USER = UserMessage.from_text("Find it")
 _USAGE = {
   "input_tokens": 12,
   "input_tokens_details": {"cached_tokens": 5},

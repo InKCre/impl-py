@@ -57,7 +57,6 @@ from inkcre_core.schemas.ai import (
   ImageContentPart,
   OCRCapability,
   OCRResult,
-  TextContentPart,
   ToolCall,
   TranscriptionCapability,
   TranscriptionResult,
@@ -245,7 +244,7 @@ async def test_chat_checks_the_whole_history_and_effective_tools(catalog, monkey
   monkeypatch.setattr(AgentRepository, "thread_inputs", inputs)
   send = AsyncMock(return_value=AssistantMessage(content="done"))
   monkeypatch.setattr(AIManager._registration(OPENAI).adapter, "chat", send)
-  text = UserMessage(content=(TextContentPart(text="question"),))
+  text = UserMessage.from_text("question")
   history = (UserMessage(content=(IMAGE,)), AssistantMessage(content="seen"), text)
   assert await AgentManager.can_execute(1, "text")
   assert not await AgentManager.can_execute(1, "image")
@@ -540,7 +539,7 @@ async def test_alibaba_chat_requests_text_modalities(model):
 
   client = _client(handle)
   dialect = AlibabaModelStudioDialect(lambda _: client)
-  message = UserMessage(content=(TextContentPart(text="Record video 42."),))
+  message = UserMessage.from_text("Record video 42.")
   result = await dialect.chat(CONFIG, model, (message,), (tool,), None)
   assert result.tool_calls == (
     ToolCall(id="first", tool=tool.id, arguments={"video_block_id": 42}),
@@ -557,7 +556,7 @@ async def test_alibaba_unidentified_fragment_cannot_complete_another_tool_call()
     _tool_delta(1, None, None, "31}"),
   )
   client = _client(lambda _: stream)
-  message = UserMessage(content=(TextContentPart(text="hi"),))
+  message = UserMessage.from_text("hi")
   with pytest.raises(AIOutputContractError):
     await AlibabaModelStudioDialect(lambda _: client).chat(
       CONFIG, "qwen3.5-omni-flash", (message,), (), None

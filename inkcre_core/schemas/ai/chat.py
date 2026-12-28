@@ -138,6 +138,10 @@ class UserMessage(pydantic.BaseModel):
   type: typing.Literal["user"] = "user"
   content: tuple[UserContentPart, ...] = pydantic.Field(min_length=1)
 
+  @classmethod
+  def from_text(cls, text: str) -> typing.Self:
+    return cls(content=(TextContentPart(text=text),))
+
 
 class AssistantContinuation(pydantic.BaseModel, extra="forbid", frozen=True):
   """Opaque provider items retained in history for stateless continuation."""

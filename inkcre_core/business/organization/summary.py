@@ -6,7 +6,7 @@ from hashlib import sha256
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
-from inkcre_core.schemas.ai import SystemMessage, TextContentPart, UserMessage
+from inkcre_core.schemas.ai import SystemMessage, UserMessage
 from inkcre_core.schemas.info_base import BlockForm, BlockModel, row_id
 
 from ._shared import BehaviorResolver
@@ -41,7 +41,7 @@ class MaterialSourceTooLongError(OrganizationExecutionError):
 async def _generate_summary(text: str, *, block_id: int, model: int) -> str:
   response = await AIManager.chat(
     model,
-    (_SYSTEM_MESSAGE, UserMessage(content=(TextContentPart(text=text),))),
+    (_SYSTEM_MESSAGE, UserMessage.from_text(text)),
     tools=(),
   )
   try:

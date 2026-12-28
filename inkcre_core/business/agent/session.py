@@ -10,7 +10,6 @@ from inkcre_core.schemas.ai import (
   JSONValue,
   Message,
   SystemMessage,
-  TextContentPart,
   UserMessage,
   validate_message_history,
 )
@@ -147,12 +146,12 @@ def _format_compaction_message(entry: CompactionEntry) -> UserMessage:
   if isinstance(output_ids, list) and output_ids:
     joined = ", ".join(str(item) for item in output_ids)
     lines.append(f"Retained truncated tool output IDs: {joined}")
-  return UserMessage(content=(TextContentPart(text="\n\n".join(lines)),))
+  return UserMessage.from_text("\n\n".join(lines))
 
 
 def _format_branch_summary_message(entry: BranchSummaryEntry) -> UserMessage:
   text = f"[Branch Summary from {entry.from_entry_id}]\n\n{entry.summary.strip()}"
-  return UserMessage(content=(TextContentPart(text=text),))
+  return UserMessage.from_text(text)
 
 
 def retained_history(

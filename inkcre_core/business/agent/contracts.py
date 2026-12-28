@@ -56,6 +56,22 @@ class BoundAgentTool[Input: pydantic.BaseModel]:
   handler: AgentToolHandler[Input]
   truncate_output: bool = True
 
+  @classmethod
+  def from_handler(
+    cls,
+    name: str,
+    inputs: type[Input],
+    handler: AgentToolHandler[Input],
+    *,
+    description: str,
+    truncate_output: bool = True,
+  ) -> BoundAgentTool[Input]:
+    """Derive the advertised schema from the model that will validate calls."""
+    definition = FunctionTool(
+      id=name, description=description, input_schema=inputs.model_json_schema()
+    )
+    return cls(definition, inputs, handler, truncate_output)
+
 
 @dataclass(frozen=True, slots=True)
 class ToolExecution:

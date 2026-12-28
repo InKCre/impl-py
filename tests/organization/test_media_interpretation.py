@@ -27,7 +27,6 @@ from inkcre_core.business.organization import (
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  TextContentPart,
   ToolCall,
   ToolResult,
   UserMessage,
@@ -119,7 +118,7 @@ async def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_s
     return SubmitGraphResult(blocks=(GraphBlockIDMapping(local_id=-1, id=77),))
 
   async def fake_message(b, a, *, recompute, previous):
-    return UserMessage(content=(TextContentPart(text='{"focal_block": {"id": 1}}'),))
+    return UserMessage.from_text('{"focal_block": {"id": 1}}')
 
   monkeypatch.setattr(tools, "persist_submitted_graph", submit)
   monkeypatch.setattr(media_interpretation, "_message", fake_message)

@@ -41,7 +41,6 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   AudioContentPart,
-  FunctionTool,
   ImageContentPart,
   NamedToolChoice,
   SystemMessage,
@@ -60,25 +59,14 @@ class _TextInput(pydantic.BaseModel):
 
 
 def _tool(
-  name: str,
-  handler,
-  *,
-  truncate_output: bool = True,
-) -> BoundAgentTool:
-  return BoundAgentTool(
-    definition=FunctionTool(
-      id=name,
-      description=name,
-      input_schema=_TextInput.model_json_schema(),
-    ),
-    input_model=_TextInput,
-    handler=handler,
-    truncate_output=truncate_output,
+  name: str, handler, *, truncate_output: bool = True
+) -> BoundAgentTool[_TextInput]:
+  return BoundAgentTool.from_handler(
+    name, _TextInput, handler, description=name, truncate_output=truncate_output
   )
 
 
-def _user(text: str) -> UserMessage:
-  return UserMessage(content=(TextContentPart(text=text),))
+_user = UserMessage.from_text
 
 
 async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
@@ -562,31 +550,42 @@ async def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch
     await asyncio.sleep(0)
     return full_text + input.value
 
-  async def chat(cls, model, messages, tools, tool_choice):
-    user = messages[-1]
-    assert isinstance(user, UserMessage)
-    part = user.content[0]
-    assert isinstance(part, TextContentPart)
-    prefix = part.text
-    if prefix in ("reloaded", "forked"):
-      assert [tool.id for tool in tools] == ["emit", READ_TOOL_OUTPUT_TOOL]
-      assert tool_choice == "auto"
-      if prefix == "reloaded":
-        return AssistantMessage(content="ok")
-    else:
-      assert [tool.id for tool in tools] == ["emit"]
-      assert tool_choice == NamedToolChoice(tool="emit")
-    calls = ("first", "second") if prefix == "abandoned" else ("first",)
+  def outputs(*ids: str) -> AssistantMessage:
     return AssistantMessage(
       tool_calls=tuple(
-        ToolCall(id=call, tool="emit", arguments={"value": call}) for call in calls
+        ToolCall(id=key, tool="emit", arguments={"value": key}) for key in ids
       )
     )
 
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
+  chat = script_model(
+    monkeypatch,
+    outputs("first", "second"),
+    AssistantMessage(content="ok"),
+    outputs("first"),
+    outputs("first"),
+  )
   tools = (_tool("emit", emit),)
   forced = NamedToolChoice(tool="emit")
+
+  async def turn(thread: Thread, text: str, *, reader: bool = False):
+    message = _user(text)
+    await thread.start_turn(message)
+    _, messages, offered, choice = chat.await_args_list[-1].args
+    assert messages[-1] == message
+    assert [tool.id for tool in offered] == (
+      ["emit", READ_TOOL_OUTPUT_TOOL] if reader else ["emit"]
+    )
+    assert choice == ("auto" if reader else forced)
+
+  def unavailable(thread: Thread, key: str, *available: str) -> None:
+    with pytest.raises(ToolExecutionError) as failure:
+      thread.read_tool_output(output_id=key)
+    assert failure.value.content == {
+      "error": "unknown_output_id",
+      "output_id": key,
+      "available_output_ids": list(available),
+    }
+
   thread = await make_thread(
     tools,
     backend=backend,
@@ -598,11 +597,11 @@ async def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch
   root = thread.leaf_id
   assert root is not None
   stale = Thread(thread.id, await backend.read(thread.id), backend, tools)
-  await thread.start_turn(_user("abandoned"))
+  await turn(thread, "abandoned")
   abandoned = thread.leaf_id
   assert abandoned is not None
   stored = await backend.read(thread.id)
-  assert {output.output_id for output in stored.tool_outputs} == {"out_1", "out_2"}
+  assert [output.output_id for output in stored.tool_outputs] == ["out_1", "out_2"]
   assert ThreadState.model_validate_json(stored.model_dump_json()) == stored
   reloaded = Thread(thread.id, stored, backend, tools, runtime=thread.runtime)
   for output in stored.tool_outputs:
@@ -615,19 +614,13 @@ async def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch
   assert stale.read_tool_output(output_id="out_1") == reloaded.read_tool_output(
     output_id="out_1"
   )
-  await reloaded.start_turn(_user("reloaded"))
+  await turn(reloaded, "reloaded", reader=True)
 
   await reloaded.branch(root)
   assert reloaded.tool_outputs == stored.tool_outputs
-  with pytest.raises(ToolExecutionError) as unknown:
-    reloaded.read_tool_output(output_id="out_1")
-  assert unknown.value.content == {
-    "error": "unknown_output_id",
-    "output_id": "out_1",
-    "available_output_ids": [],
-  }
+  unavailable(reloaded, "out_1")
 
-  await reloaded.start_turn(_user("active"))
+  await turn(reloaded, "active")
   await reloaded.append_custom("checkpoint")
   forked = await reloaded.fork()
   fork_state = await backend.read(forked.id)
@@ -637,23 +630,13 @@ async def test_persisted_tool_outputs_reload_refresh_branch_and_fork(monkeypatch
   page = forked.read_tool_output(output_id="out_3", limit=100)
   assert isinstance(page, dict)
   assert page["content"] == full_text[:100]
-  await forked.start_turn(_user("forked"))
+  await turn(forked, "forked", reader=True)
   assert [output.output_id for output in forked.tool_outputs] == ["out_3", "out_4"]
 
   await stale.refresh()
-  assert [output.output_id for output in stale.tool_outputs] == [
-    "out_1",
-    "out_2",
-    "out_3",
-  ]
+  assert stale.tool_outputs == (*stored.tool_outputs, *fork_state.tool_outputs)
   await stale.branch(abandoned)
-  with pytest.raises(ToolExecutionError) as hidden:
-    stale.read_tool_output(output_id="out_3")
-  assert hidden.value.content == {
-    "error": "unknown_output_id",
-    "output_id": "out_3",
-    "available_output_ids": ["out_1", "out_2"],
-  }
+  unavailable(stale, "out_3", "out_1", "out_2")
 
   before = await backend.read(forked.id)
   with pytest.raises(pydantic.ValidationError, match="tool output IDs must be unique"):

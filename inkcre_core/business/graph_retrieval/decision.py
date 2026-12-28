@@ -10,7 +10,6 @@ from inkcre_core.schemas.ai import (
   FunctionTool,
   NamedToolChoice,
   SystemMessage,
-  TextContentPart,
   UserMessage,
 )
 from inkcre_core.schemas.retrieval import EntityRef, RetrievalContract
@@ -102,7 +101,7 @@ async def decide(model: int, request: DecisionInput) -> DecisionOutput | None:
             "once. Only use relations from the candidate list. Omitted weights are 1."
           )
         ),
-        UserMessage(content=(TextContentPart(text=json.dumps(request.model_dump())),)),
+        UserMessage.from_text(json.dumps(request.model_dump())),
       ),
       tools=(tool,),
       tool_choice=NamedToolChoice(tool=tool.id),
