@@ -412,23 +412,36 @@ def _diagnose_provider(provider: DatabaseProvider, sources: Mapping[str, str]):
     ) from error
 
 
+def _owned_state(instance: str) -> tuple[dict[str, Any], dict[str, str]]:
+  """Check ownership before using credentials or running Compose."""
+  state = _read_state(instance)
+  provider, sources = resolve_database_provider()
+  if _provider_from_state(state) != provider:
+    raise RuntimeError(
+      f"database runtime {instance} belongs to another provider. "
+      "Restore the original INKCRE_DATABASE_* settings in .svc.env.local."
+    )
+  saved = state.get("docker")
+  current = _diagnose_provider(provider, sources)
+  if not isinstance(saved, dict) or saved.get("daemon_id") != current.daemon_id:
+    raise RuntimeError(
+      f"Docker daemon for database runtime {instance} has changed. "
+      "Restore the original Docker context or SSH target before continuing."
+    )
+  state["docker"] = current.as_dict()
+  return state, sources
+
+
 def ensure(instance: str) -> dict[str, Any]:
   """Create or converge the exact runtime owned by this core-py worktree."""
   instance = _validate_instance(instance)
-  configured_provider, sources = resolve_database_provider()
   directory = _runtime_directory(instance)
-
   if (directory / "runtime.json").is_file():
-    state = _read_state(instance)
-    if _provider_from_state(state) != configured_provider:
-      raise RuntimeError(
-        f"database runtime {instance} belongs to another provider. "
-        "Restore the original INKCRE_DATABASE_* settings in .svc.env.local."
-      )
+    state, sources = _owned_state(instance)
     credentials = _read_json(directory / "credential.json")
-    state["docker"] = _diagnose_provider(configured_provider, sources).as_dict()
     _refresh_artifact_state(state)
   else:
+    configured_provider, sources = resolve_database_provider()
     diagnostics = _diagnose_provider(configured_provider, sources)
     state, credentials = _new_state(instance, configured_provider, diagnostics)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -438,9 +451,7 @@ def ensure(instance: str) -> dict[str, Any]:
   runtime_file = directory / "runtime.json"
   write_runtime_file(runtime_file, _stable_json(state))
   project = _configure_compose(state, credentials)
-  print(
-    f"Building and starting {project.name} ({configured_provider.kind})", file=sys.stderr
-  )
+  print(f"Building and starting {project.name} ({project.provider.kind})", file=sys.stderr)
   project.run(
     "up",
     "--build",
@@ -457,14 +468,14 @@ def ensure(instance: str) -> dict[str, Any]:
     "core": project.port("core", 8000),
     "postgrest": project.port("postgrest", 3000),
   }
-  if state["provider"]["kind"] == "local":
+  if project.provider.kind == "local":
     state["local_ports"] = remote_ports
   state["urls"] = {
     name: f"http://127.0.0.1:{state['local_ports'][name]}/"
     for name in ("core", "postgrest")
   }
   state["tunnel"]["control_socket"] = open_database_access(
-    configured_provider,
+    project.provider,
     instance,
     state["local_ports"],
     remote_ports,
@@ -492,7 +503,7 @@ def ensure(instance: str) -> dict[str, Any]:
     "readiness": str(directory / "readiness.json"),
     "selection": {
       **_describe_instance(instance),
-      "provider": configured_provider.kind,
+      "provider": project.provider.kind,
       "configuration_sources": sources,
     },
   }
@@ -553,7 +564,7 @@ def reset(instance: str, confirmed: bool) -> dict[str, Any]:
   """Reset only this owner-controlled development database."""
   if not confirmed:
     raise ValueError("reset requires --yes")
-  state = _read_state(_validate_instance(instance))
+  state, _ = _owned_state(_validate_instance(instance))
   _project(state).run(
     "run",
     "--rm",
@@ -577,7 +588,7 @@ def reset(instance: str, confirmed: bool) -> dict[str, Any]:
 def stop(instance: str) -> dict[str, Any]:
   """Remove only the exact Compose project, volume, state, and tunnel."""
   instance = _validate_instance(instance)
-  state = _read_state(instance)
+  state, _ = _owned_state(instance)
   project = _project(state)
   try:
     project.run("down", "--volumes", "--remove-orphans")
@@ -681,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
       exit_code, result = status(instance, probe=arguments.command == "probe")
     else:
       result = (
-        _readiness(_read_state(instance))
+        _readiness(_owned_state(instance)[0])
         if arguments.command == "ready"
         else _change(arguments.command, instance, arguments.yes)
       )

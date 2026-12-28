@@ -44,6 +44,7 @@ pdm run dev:database status
 | `source_matches=false` | 在这个 Python 工作树执行 `pdm run dev:database ensure`，更新源码并保留卷。 |
 | `converged=false` | 更新仍在进行时查看启动日志。若上次已中断，重新执行 `pdm run dev:database ensure`。 |
 | `provider_matches=false` 且已有实例 | 对照下文的配置来源，先恢复原有 Docker 主机与转发设置。 |
+| 命令报告 Docker 引擎已更换 | 对照 `runtime.docker.daemon_id` 与原 Docker 上下文或 SSH 目标。先恢复原主机。即使别名相同，换过引擎也会拒绝更新、清空和删除。 |
 | 配置匹配，SSH 断开或容器换了端口 | 执行 `pdm run dev:database ensure`。命令按实际端口重建隧道，保留开发库和本地地址。若提示控制路径被占用，先核对工作树和进程，切勿直接删除该文件。 |
 
 `svc dev up` 会复用已完成的启动任务。直接重跑它可能一直等到超时。同一实例一次只接受一次启动、重置或停止操作。发生冲突时，先查状态再决定是否重试。其他实例和只读探测不受影响。
@@ -61,7 +62,7 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 直接运行 PDM 命令时，优先读取进程环境，再依次查当前工作树、主工作树的 `.svc.env.local` 和当前工作树的旧版 `svc.local.json`。SVC 启动服务时会先把配置文件里的值写入进程环境，当前工作树优先。用 `pdm run dev:database status` 核对配置来源和运行实例。
 
-配置按变量逐项覆盖。引号后的注释可以保留，例如 `INKCRE_DATABASE_SSH_TARGET="dev-box" # 本机 SSH 别名`。留空会阻止继承该值，缺少必需的别名时命令会报错。希望沿用主工作树设置时，删除当前工作树里对应的那一行。更新工作树后若缺少 `dotenv`，按[准备步骤](../../CONTRIBUTING.md#development-setup)同步依赖。
+实例生成的 Compose 配置优先于终端里的同名变量，包括镜像、端口和凭据。主机选择则按变量逐项覆盖。引号后的注释可以保留，例如 `INKCRE_DATABASE_SSH_TARGET="dev-box" # 本机 SSH 别名`。留空会阻止继承该值，缺少必需的别名时命令会报错。希望沿用主工作树设置时，删除当前工作树里对应的那一行。更新工作树后若缺少 `dotenv`，按[准备步骤](../../CONTRIBUTING.md#development-setup)同步依赖。
 
 若直接探测成功而 `svc dev status database` 显示 `ready=false`，先比对 `selection.configuration_sources` 与 `runtime.provider`。SVC 后续探测可能读不到启动终端临时导出的变量。将服务依赖的设置写入同一工作树的 `.svc.env.local`，包括非默认的 Docker 路径，再查看状态。外部服务的 `state=unknown` 表示进程由 Docker 管理，是否可用看 `ready`。
 

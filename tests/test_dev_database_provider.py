@@ -1,4 +1,5 @@
 from io import BytesIO
+import json
 import subprocess
 import tarfile
 
@@ -17,6 +18,33 @@ def _clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     "INKCRE_DATABASE_SSH_FORWARD_HOST",
   ):
     monkeypatch.delenv(key, raising=False)
+
+
+def test_stop_refuses_a_different_docker_daemon(tmp_path, monkeypatch):
+  instance = "0123456789abcdef"
+  monkeypatch.setattr(dev_database, "PROJECT_ROOT", tmp_path)
+  monkeypatch.setenv("INKCRE_DATABASE_PROVIDER", "local")
+  directory = dev_database._runtime_directory(instance)
+  directory.mkdir(parents=True)
+  record = {
+    "format": 1,
+    "identity": instance,
+    "profile": "development",
+    "owner_repository": dev_database.OWNER_REPOSITORY,
+    "project": dev_database._project_name(instance),
+    "provider": {"kind": "local"},
+    "docker": {"daemon_id": "original"},
+    "tunnel": {},
+  }
+  path = directory / "runtime.json"
+  path.write_text(json.dumps(record))
+  current = provider.ProviderDiagnostics("local", "28", "2", "other", "local")
+  monkeypatch.setattr(dev_database, "diagnose_database_provider", lambda _: current)
+  monkeypatch.setattr(provider.ComposeProject, "run", lambda *_: pytest.fail("ran Compose"))
+
+  with pytest.raises(RuntimeError, match="Docker daemon"):
+    dev_database.stop(instance)
+  assert json.loads(path.read_text()) == record
 
 
 def test_only_builds_need_core_sources(tmp_path):

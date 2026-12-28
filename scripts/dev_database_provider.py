@@ -227,12 +227,14 @@ def _run(
   *,
   cwd: Path = PROJECT_ROOT,
   input_bytes: bytes | None = None,
+  env: Mapping[str, str] | None = None,
   timeout: int = 180,
 ) -> subprocess.CompletedProcess:
   return subprocess.run(  # noqa: S603
     list(arguments),
     cwd=cwd,
     input=input_bytes,
+    env=env,
     check=True,
     capture_output=True,
     timeout=timeout,
@@ -380,6 +382,10 @@ class ComposeProject:
   def run(self, *arguments: str, timeout: int = 180) -> str:
     try:
       if self.provider.kind == "local":
+        # Host variables override Compose --env-file, including test credentials.
+        env = os.environ.copy()
+        for line in self.env_file.read_text().splitlines():
+          env.pop(line.partition("=")[0], None)
         result = _run(
           (
             "docker",
@@ -392,6 +398,7 @@ class ComposeProject:
             self.name,
             *arguments,
           ),
+          env=env,
           timeout=timeout,
         )
       else:
