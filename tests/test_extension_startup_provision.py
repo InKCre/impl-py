@@ -3,6 +3,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+from subprocess import CompletedProcess
 import socket
 import threading
 from types import SimpleNamespace
@@ -210,6 +211,35 @@ async def test_startup_stops_when_exact_enabled_pin_changes_during_restore(
   )
 
 
+async def test_dependency_conflict_keeps_serving_without_exposing_pip_credentials(
+  extension_site, monkeypatch
+):
+  from app.business.extension import distribution
+
+  candidate = release("inkcre/mail", "0.3.3")
+  host = ExtensionHost(
+    store=SelectionStore(),
+    release_client=ReleaseReader(candidate),
+    registry_origin_resolver=AsyncMock(return_value="https://registry.example"),
+  )
+  host.pause_peer_execution = AsyncMock()
+  monkeypatch.setattr(
+    distribution.PeerPip, "download", lambda *args: extension_site / "mail.whl"
+  )
+
+  def conflict(command, **_):
+    assert "--dry-run" in command
+    return CompletedProcess(
+      command, 1, "", "ResolutionImpossible: https://user:secret@repo.invalid"
+    )
+
+  monkeypatch.setattr(distribution.subprocess, "run", conflict)
+  with pytest.raises(distribution.WheelPlanError) as error:
+    await host.select(candidate.name, "python", candidate.version, peer_id=PEER_ID)
+  assert str(error.value) == "pip exited with status 1 (dependency conflict)"
+  host.pause_peer_execution.assert_not_awaited()
+
+
 @pytest.fixture
 def online_selection(wheels, monkeypatch):
   candidate = release("inkcre/mail", "0.3.3")
@@ -380,17 +410,18 @@ async def test_default_startup_applies_or_isolates_staged_wheels(
     assert ("inkcre-ext-mail" in protected) == ("inkcre/mail" not in selected)
     fails = rejected in selected
     if fails and not partial_write:
-      raise extension_main.StartupWheelPlanError(reason)
+      raise extension_main.WheelPlanError(reason)
     for pin in pins:
       if pin.name == rejected:
-        raise extension_main.StartupWheelInstallError(reason)
+        raise extension_main.WheelInstallError(reason)
       if pin.name not in successful_writes:
         if pin.name == "inkcre/mail":
           (wheels.site / "inkcre_ext_mail-0.3.2.dist-info").rename(wheels.site / "replaced")
         successful_writes.append(pin.name)
         install_release(wheels.site, resolver.releases[pin.name, pin.version])
+    return SimpleNamespace(install=lambda: None)
 
-  monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
+  monkeypatch.setattr(extension_main, "plan_wheels", install)
   milestones = []
   assert (
     await host.provision_enabled_distributions(on_progress=lambda: milestones.append(True))
@@ -590,9 +621,9 @@ async def test_startup_resolution_budget_bounds_an_all_bad_batch(monkeypatch, wh
 
   def install(wheels, constraints, protected):
     calls.append(len(wheels))
-    raise extension_main.StartupWheelPlanError("dependency conflict")
+    raise extension_main.WheelPlanError("dependency conflict")
 
-  monkeypatch.setattr(extension_main, "apply_startup_wheels", install)
+  monkeypatch.setattr(extension_main, "plan_wheels", install)
   assert not await host.provision_enabled_distributions()
   assert calls.count(1) == len(selections)
   assert len(calls) <= len(selections) + len(selections) // 2

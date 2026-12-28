@@ -54,10 +54,11 @@ from .distribution import (
   DistributionConsumer,
   DistributionModules,
   InstalledPackage,
-  PipDistributionConsumer,
-  StartupWheelInstallError,
-  StartupWheelPlanError,
-  apply_startup_wheels,
+  PeerPip,
+  WheelInstallError,
+  WheelPlanError,
+  constraints_for,
+  plan_wheels,
 )
 from .config import resolve_extension_registry_origin
 from .errors import (
@@ -694,7 +695,7 @@ class ExtensionHost:
     return (
       self.release_client
       or RegistryReleaseClient(origin, settings.extension_registry_timeout_seconds),
-      self.distribution_consumer or PipDistributionConsumer(origin),
+      self.distribution_consumer or PeerPip(origin),
     )
 
   async def _registry_release(
@@ -752,7 +753,7 @@ class ExtensionHost:
       self._operations[name] = "downloading"
     wheel = None
     if source_repository is not None:
-      consumer = self.distribution_consumer or PipDistributionConsumer(source_repository)
+      consumer = self.distribution_consumer or PeerPip(source_repository)
       if restore and installed and installed_from_repository(installed, source_repository):
         release = release_from_record(installed.record)
       else:
@@ -773,6 +774,11 @@ class ExtensionHost:
         consumer.download, release, association, CORE_VERSION, wheel_dir
       )
     if wheel is not None:
+      if restore is None and isinstance(consumer, PeerPip):
+        versions = await asyncio.to_thread(self._environment_package_versions)
+        consumer = await finish_in_thread(
+          consumer.prepare, wheel, association.project, versions
+        )
       return Staged(release, association, consumer, wheel)
     assert installed is not None
     self._validate_installed_association(installed, association)
@@ -895,7 +901,6 @@ class ExtensionHost:
     write_failed = False
     # Split rejected plans in order, then try each wheel once the budget runs out.
     budget = max(1, len(staged) // 2)
-    constraints = directory / "startup-constraints.txt"
     before = self._environment_package_versions()
     pending = [staged]
     while pending:
@@ -904,21 +909,15 @@ class ExtensionHost:
         pending.extend((item,) for item in reversed(batch))
         continue
       projects = {canonicalize_name(item.association.project) for _, item in batch}
-      protected = {
-        name: version for name, version in before.items() if name not in projects
-      }
-      constraints.write_text(
-        "".join(f"{name}==={version}\n" for name, version in sorted(protected.items())),
-        encoding="utf-8",
-      )
       failure = None
       try:
-        apply_startup_wheels(
-          tuple(item.wheel for _, item in batch), constraints, set(protected)
-        )
-      except (StartupWheelPlanError, StartupWheelInstallError) as error:
+        plan_wheels(
+          tuple(item.wheel for _, item in batch),
+          *constraints_for(directory, before, projects),
+        ).install()
+      except (WheelPlanError, WheelInstallError) as error:
         failure = error
-      if not isinstance(failure, StartupWheelPlanError):
+      if not isinstance(failure, WheelPlanError):
         # Even a failed install may have written files. Protect the resulting
         # environment on the next attempt without rescanning it twice.
         importlib.invalidate_caches()
@@ -932,7 +931,7 @@ class ExtensionHost:
         LOGGER.warning(
           "Could not install enabled Extension %s@%s: %s", pin.name, pin.version, failure
         )
-      elif isinstance(failure, StartupWheelInstallError):
+      elif isinstance(failure, WheelInstallError):
         pending.extend((item,) for item in reversed(batch))
         continue
       else:

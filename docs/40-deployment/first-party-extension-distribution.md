@@ -77,6 +77,20 @@ class Source(
 
 安装时，共享扩展名称、昵称与本 Peer 的版本选择一起提交。数据库写入失败会一起回滚。此前已应用到 Python 环境的制品不会随数据库回滚，仍按安装流程处理进程重启。
 
+### 定位依赖冲突
+
+默认安装器把当前 Peer 已安装的其他包及版本交给 pip 作为约束。在线选择缺包版本时，先解析依赖，再暂停接单。只含 wheel 的计划会在暂停前下载远端依赖，核对 SHA-256，安装时按本地清单执行。私有源的索引地址和凭据沿用 pip 的配置。宿主忽略 `PIP_TARGET`、`PIP_REQUIREMENT`、`PIP_DRY_RUN` 等能改变安装目标和内容的环境变量。
+
+按上文[构建 RSS](#本地构建和检查)后，可以离线检查当前工作树能否直接满足这个 wheel 的依赖。
+
+```bash
+pdm run python -m pip install --dry-run --no-index --only-binary=:all: .runtime/rss-preview/wheels/rss/*.whl
+```
+
+- 离线检查找不到新依赖时，核对目标 Peer 的包源和平台。若出现 `dependency conflict`，查看 pip 列出的要求，调整扩展依赖或选择兼容的宿主。不要直接在共享环境中降级。
+- 冷恢复仅安装 wheel。在线选择保持对源码依赖的支持，这类计划在安装时仍由 pip 根据同一组版本约束解析和构建，可能需要网络。即便只做[元数据准备](https://pip.pypa.io/en/stable/reference/build-system/#metadata-generation)，构建后端也可以运行代码。仅选择可信发布者和包源。
+- `artifact hash mismatch` 表示下载内容与计划不符。检查制品与镜像同步状态，不要跳过摘要校验。面向调用者的诊断不回显可能带凭据的 pip 日志。
+
 ### 取消安装后怎样恢复
 
 先查目标 Peer 的扩展状态，核对版本、来源、`operation`、`error` 和 `restart_required`。请求中断后不要从客户端超时推断安装结果。下载和安装都要等当前线程退出才清理临时目录。

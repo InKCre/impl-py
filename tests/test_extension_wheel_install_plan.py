@@ -28,25 +28,36 @@ def extension(tmp_path):
 
 @pytest.fixture
 def install(monkeypatch, tmp_path, extension):
-  def run(*entries, write=None, conflict=b""):
+  def run(*entries, write=None, download=None, online=False):
     calls = []
 
-    def pip(*args):
+    def pip(command, *, env, **_):
+      args = command[3:]
+      assert "PIP_TARGET" not in env
       calls.append(args)
       if len(calls) == 1:
         assert {"--dry-run", "--quiet", str(extension)} <= set(args)
         assert args[args.index("--report") + 1] == "-"
-        plan = json.dumps({"version": "1", "install": entries}).encode()
-        return CompletedProcess(args, int(bool(conflict)), plan, conflict)
-      assert write is not None and len(calls) == 2
-      assert {"--no-deps", "--no-index", "--require-hashes"} <= set(args)
-      requirements = Path(args[args.index("--requirement") + 1])
-      failure = write(requirements.read_text().splitlines()) or b""
-      return CompletedProcess(args, int(bool(failure)), b"", failure)
+        plan = json.dumps({"version": "1", "install": entries})
+        return CompletedProcess(args, 0, plan, "")
+      assert {"--no-deps", "--require-hashes"} <= set(args)
+      lines = Path(args[args.index("--requirement") + 1]).read_text().splitlines()
+      if args[0] == "download":
+        assert download is not None and "--no-index" not in args
+        failure = download(lines, Path(args[args.index("--dest") + 1]))
+      else:
+        assert args[0] == "install" and "--no-index" in args
+        assert write is not None
+        failure = write(lines)
+      return CompletedProcess(args, int(bool(failure)), "", failure)
 
-    monkeypatch.setattr(distribution, "_pip_startup_install", pip)
-    distribution.apply_startup_wheels((extension,), tmp_path / "constraints", {"core-dep"})
-    assert len(calls) == 2
+    monkeypatch.setenv("PIP_TARGET", str(tmp_path / "ignored"))
+    monkeypatch.setattr(distribution.subprocess, "run", pip)
+    plan = distribution.plan_wheels(
+      (extension,), tmp_path / "constraints", {"core-dep"}, online=online
+    )
+    plan.install()
+    assert len(calls) == 2 + int(download is not None)
 
   return run
 
@@ -54,39 +65,43 @@ def install(monkeypatch, tmp_path, extension):
 @pytest.mark.parametrize("version", ["1.0+other", "1.0"])
 def test_startup_rejects_protected_replacements_before_install(install, version):
   url = f"https://repo.invalid/Core_Dep-{version}-py3-none-any.whl"
-  with pytest.raises(
-    distribution.StartupWheelPlanError, match="protected package core-dep"
-  ):
+  with pytest.raises(distribution.WheelPlanError, match="protected package core-dep"):
     install(wheel("Core_Dep", version, url))
 
 
-def test_startup_replays_only_approved_wheels_without_resolving_again(install, extension):
-  dep_url = "https://repo.invalid/new_dep-2.0-py3-none-any.whl"
+@pytest.mark.parametrize("online", [True, False])
+def test_install_uses_only_the_approved_local_wheels(install, extension, online):
+  filename = "new_dep-2.0-py3-none-any.whl"
+  dep_url = "https://repo.invalid/" + filename
+  local = []
+
+  def stage(lines, directory):
+    assert lines == [f"new-dep @ {dep_url} --hash=sha256:{SHA256}"]
+    directory.mkdir(exist_ok=True)
+    target = directory / filename
+    target.touch()
+    local.append(target.as_uri())
 
   def check(requirements):
     assert requirements == [
       f"my-ext @ {extension.as_uri()} --hash=sha256:{SHA256}",
-      f"new-dep @ {dep_url} --hash=sha256:{SHA256}",
+      f"new-dep @ {local[0]} --hash=sha256:{SHA256}",
     ]
 
   install(
     wheel("my-ext", "1.0", extension.as_uri()),
     wheel("new-dep", "2.0", dep_url + "#sha256=" + "b" * 64),
     write=check,
+    download=stage,
+    online=online,
   )
-
-
-def test_startup_summarizes_pip_stderr_without_echoing_credentials(install):
-  with pytest.raises(distribution.StartupWheelPlanError) as error:
-    install(conflict=b"ERROR: ResolutionImpossible: https://user:secret@repo.invalid")
-  assert str(error.value) == "pip exited with status 1 (dependency conflict)"
 
 
 @pytest.mark.parametrize(
   "archive", [None, {"hashes": {"sha256": None}}, {"hashes": {"sha256": "invalid"}}]
 )
 def test_install_rejects_report_without_valid_sha256(install, extension, archive):
-  with pytest.raises(distribution.StartupWheelPlanError, match="valid wheel SHA-256"):
+  with pytest.raises(distribution.WheelPlanError, match="valid wheel SHA-256"):
     install(wheel("my-ext", "1.0", extension.as_uri(), archive_info=archive))
 
 
@@ -105,12 +120,12 @@ def test_failed_install_removes_only_new_incomplete_metadata(
     complete.mkdir()
     unrelated.mkdir()
     (complete / "RECORD").touch()
-    return b"record_text.splitlines"
+    return "record_text.splitlines"
 
-  with pytest.raises(distribution.StartupWheelInstallError, match="missing wheel RECORD"):
+  with pytest.raises(distribution.WheelInstallError, match="missing wheel RECORD"):
     install(
       wheel("my-ext", "1.0", extension.as_uri()),
-      wheel("some-dep", "2.0", "https://repo.invalid/some_dep-2.0-py3-none-any.whl"),
+      wheel("some-dep", "2.0", (tmp_path / "some_dep-2.0-py3-none-any.whl").as_uri()),
       write=write,
     )
   assert not fresh.exists()
