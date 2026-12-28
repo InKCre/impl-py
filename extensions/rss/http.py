@@ -4,12 +4,14 @@ import dataclasses
 
 import aiohttp
 
-from utils.base import AIOHTTP_CONNECTOR_GETTER
+from inkcre_core.business.info_base.storage.http import (
+  READ_CHUNK_BYTES as READ_CHUNK_BYTES,
+  StorageContentTooLargeError,
+  read_response_bytes,
+)
+from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from .schema import FeedSourceConfig
-
-
-READ_CHUNK_BYTES = 64 * 1024
 
 
 class ResponseBodyTooLargeError(ValueError):
@@ -53,49 +55,34 @@ async def fetch_http_bytes(
     headers["If-Modified-Since"] = last_modified
 
   timeout = aiohttp.ClientTimeout(total=options.timeout_seconds)
-  async with aiohttp.ClientSession(
-    connector=AIOHTTP_CONNECTOR_GETTER(),
-    timeout=timeout,
-    headers=headers,
-  ) as session:
-    async with session.get(url, allow_redirects=True) as response:
-      if response.status == 304:
-        return HTTPBytesResponse(
-          status=304,
-          body=b"",
-          effective_url=str(response.url),
-          etag=response.headers.get("ETag") or etag,
-          last_modified=response.headers.get("Last-Modified") or last_modified,
-          content_type=response.headers.get("Content-Type"),
-          headers={key.lower(): value for key, value in response.headers.items()},
-        )
-      response.raise_for_status()
-      declared_length = response.content_length
-      if declared_length is not None and declared_length > options.max_response_bytes:
-        raise ResponseBodyTooLargeError(
-          f"HTTP response declares {declared_length} bytes; "
-          f"limit is {options.max_response_bytes}"
-        )
+  async with (
+    aiohttp.ClientSession(
+      connector=AIOHTTP_CONNECTOR_GETTER(), timeout=timeout, headers=headers
+    ) as session,
+    session.get(url, allow_redirects=True) as response,
+  ):
+    response.raise_for_status()
+    modified = response.headers.get("Last-Modified")
+    tag = response.headers.get("ETag")
+    if response.status == 304:
+      body = b""
+      modified = modified or last_modified
+      tag = tag or etag
+    else:
+      try:
+        body = await read_response_bytes(response, options.max_response_bytes)
+      except StorageContentTooLargeError as error:
+        raise ResponseBodyTooLargeError(str(error)) from error
 
-      chunks: list[bytes] = []
-      received = 0
-      async for chunk in response.content.iter_chunked(READ_CHUNK_BYTES):
-        received += len(chunk)
-        if received > options.max_response_bytes:
-          raise ResponseBodyTooLargeError(
-            f"HTTP response exceeded {options.max_response_bytes} bytes"
-          )
-        chunks.append(chunk)
-
-      return HTTPBytesResponse(
-        status=response.status,
-        body=b"".join(chunks),
-        effective_url=str(response.url),
-        etag=response.headers.get("ETag"),
-        last_modified=response.headers.get("Last-Modified"),
-        content_type=response.headers.get("Content-Type"),
-        headers={key.lower(): value for key, value in response.headers.items()},
-      )
+    return HTTPBytesResponse(
+      status=response.status,
+      body=body,
+      effective_url=str(response.url),
+      etag=tag,
+      last_modified=modified,
+      content_type=response.headers.get("Content-Type"),
+      headers={key.lower(): value for key, value in response.headers.items()},
+    )
 
 
 __all__ = [
