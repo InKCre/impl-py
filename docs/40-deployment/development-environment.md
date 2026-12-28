@@ -75,7 +75,11 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 receipt="$(mktemp)" && pdm run core:candidate > "$receipt" && echo "$receipt"
 ```
 
-构建会包含已跟踪文件的本地修改，新增的构建输入先用 `git add` 暂存。构建不会切换分支或改写暂存区。
+构建会包含已跟踪文件的本地修改，新增的构建输入先用 `git add` 暂存。构建不会切换分支或改写暂存区。查看源码声明的运行协议用 `pdm run db:contract`。`db schema` 需要服务镜像内随附的 SQL 和清单。在刚才的终端运行下列命令，核对输出的 `source_revision` 和 `schema.sha256` 与回执一致。
+
+```bash
+docker run --rm --pull never "$(jq -er .image "$receipt")" python scripts/container.py db schema --json
+```
 
 只改前端时，复用上次命令输出的回执路径，执行 `pnpm test:e2e:core --core-receipt <回执路径> both`。回执指向构建时的镜像。两端须使用同一个 Docker 主机。改过 Core 或清理过镜像后，重新构建。
 

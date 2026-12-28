@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any
 
 from .constants import CONTRACT_REVISION
 
@@ -18,25 +17,20 @@ SCHEMA_ARTIFACT_FORMAT = 1
 SOURCE_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
-def _read_json_object(path: Path) -> dict[str, Any]:
-  document = json.loads(path.read_text())
+def _json_object(filename: str, data: bytes) -> dict[str, object]:
+  document = json.loads(data.decode())
   if not isinstance(document, dict):
-    raise ValueError(f"{path.name} must contain a JSON object")
+    raise ValueError(f"{filename} must contain a JSON object")
   return document
 
 
-def _artifact_digest(path: Path) -> str:
-  content = path.read_bytes()
-  if not content.strip():
-    raise ValueError(f"{path.name} must not be empty")
-  return sha256(content).hexdigest()
-
-
-def _file_metadata(path: Path, file_name: str) -> dict[str, object]:
+def _file_metadata(filename: str, data: bytes) -> dict[str, object]:
+  if not data.strip():
+    raise ValueError(f"{filename} must not be empty")
   return {
-    "path": f"/app/database-contract/{file_name}",
-    "sha256": _artifact_digest(path),
-    "size": path.stat().st_size,
+    "path": f"/app/database-contract/{filename}",
+    "sha256": sha256(data).hexdigest(),
+    "size": len(data),
   }
 
 
@@ -45,12 +39,13 @@ def create_schema_manifest(
   roles_path: Path,
   runtime_contract_path: Path,
   source_revision: str,
-) -> dict[str, Any]:
+) -> dict[str, object]:
   """Bind a database dump to the exact runtime contract that produced it."""
   if SOURCE_REVISION_PATTERN.fullmatch(source_revision) is None:
     raise ValueError("source revision must be a 40-character lowercase commit SHA")
 
-  runtime_contract = _read_json_object(runtime_contract_path)
+  raw = runtime_contract_path.read_bytes()
+  runtime_contract = _json_object(runtime_contract_path.name, raw)
   if runtime_contract.get("source_revision") != source_revision:
     raise ValueError("runtime contract source revision does not match the release")
 
@@ -62,34 +57,19 @@ def create_schema_manifest(
     "format": SCHEMA_ARTIFACT_FORMAT,
     "contract_revision": contract_revision,
     "source_revision": source_revision,
-    "schema": _file_metadata(schema_path, SCHEMA_FILE_NAME),
-    "roles": _file_metadata(roles_path, ROLES_FILE_NAME),
-    "runtime_contract": _file_metadata(runtime_contract_path, RUNTIME_CONTRACT_FILE_NAME),
+    "schema": _file_metadata(SCHEMA_FILE_NAME, schema_path.read_bytes()),
+    "roles": _file_metadata(ROLES_FILE_NAME, roles_path.read_bytes()),
+    "runtime_contract": _file_metadata(RUNTIME_CONTRACT_FILE_NAME, raw),
   }
 
 
-def write_schema_manifest(
-  schema_path: Path,
-  roles_path: Path,
-  runtime_contract_path: Path,
-  output_path: Path,
-  source_revision: str,
-) -> None:
-  manifest = create_schema_manifest(
-    schema_path,
-    roles_path,
-    runtime_contract_path,
-    source_revision,
-  )
-  output_path.write_text(f"{json.dumps(manifest, indent=2, sort_keys=True)}\n")
-
-
-def read_schema_manifest(
-  artifact_root: Path = SCHEMA_ARTIFACT_ROOT,
-) -> dict[str, Any]:
+def read_schema_manifest(artifact_root: Path = SCHEMA_ARTIFACT_ROOT) -> dict[str, object]:
   """Verify and return the schema evidence embedded in this service image."""
-  manifest = _read_json_object(artifact_root / MANIFEST_FILE_NAME)
-  if manifest.get("format") != SCHEMA_ARTIFACT_FORMAT:
+  manifest = _json_object(
+    MANIFEST_FILE_NAME, (artifact_root / MANIFEST_FILE_NAME).read_bytes()
+  )
+  version = manifest.get("format")
+  if isinstance(version, bool) or version != SCHEMA_ARTIFACT_FORMAT:
     raise ValueError("unsupported database schema artifact format")
   if manifest.get("contract_revision") != CONTRACT_REVISION:
     raise ValueError("database schema artifact contract revision does not match runtime")
@@ -103,25 +83,27 @@ def read_schema_manifest(
   if runtime_source_revision not in {"unknown", source_revision}:
     raise ValueError("database schema artifact source revision does not match runtime")
 
-  for key, label, filename in (
-    ("schema", "schema", SCHEMA_FILE_NAME),
-    ("roles", "role", ROLES_FILE_NAME),
-    ("runtime_contract", "runtime contract", RUNTIME_CONTRACT_FILE_NAME),
-  ):
+  def verify(key: str, filename: str, label: str) -> bytes:
     metadata = manifest.get(key)
     prefix = f"database {label} artifact"
     if not isinstance(metadata, dict):
       raise ValueError(f"{prefix} metadata is missing")
-    if metadata.get("path") != f"/app/database-contract/{filename}":
+    data = (artifact_root / filename).read_bytes()
+    expected = _file_metadata(filename, data)
+    if metadata.get("path") != expected["path"]:
       raise ValueError(f"{prefix} path is invalid")
-    path = artifact_root / filename
     suffix = "" if key == "runtime_contract" else " its manifest"
-    if metadata.get("sha256") != _artifact_digest(path):
+    if metadata.get("sha256") != expected["sha256"]:
       raise ValueError(f"{prefix} digest does not match{suffix}")
-    if metadata.get("size") != path.stat().st_size:
+    size = metadata.get("size")
+    if isinstance(size, bool) or size != expected["size"]:
       raise ValueError(f"{prefix} size does not match{suffix}")
+    return data
 
-  runtime_contract = _read_json_object(artifact_root / RUNTIME_CONTRACT_FILE_NAME)
+  verify("schema", SCHEMA_FILE_NAME, "schema")
+  verify("roles", ROLES_FILE_NAME, "role")
+  data = verify("runtime_contract", RUNTIME_CONTRACT_FILE_NAME, "runtime contract")
+  runtime_contract = _json_object(RUNTIME_CONTRACT_FILE_NAME, data)
   if runtime_contract.get("revision") != manifest["contract_revision"]:
     raise ValueError("embedded runtime and schema contract revisions differ")
   if runtime_contract.get("source_revision") != source_revision:
