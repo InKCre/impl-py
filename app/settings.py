@@ -1,27 +1,22 @@
-import os
 import uuid
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
+from pydantic_settings import SettingsConfigDict
 
 from inkcre_core.database_contract.constants import JWT_MINIMUM_SECRET_BYTES
+from inkcre_core.environment import EnvironmentSettings
 from inkcre_core.libs.obsrv.setting import ObsrvSetting
+from migrations.settings import DatabaseURL, use_psycopg_driver
 
 
-class Settings(BaseSettings):
+class Settings(EnvironmentSettings):
   """Application settings loaded from environment variables.
 
   All settings have type validation and optional defaults.
   Pydantic-settings automatically loads values from environment variables.
   """
 
-  model_config = SettingsConfigDict(
-    env_file=os.getenv("INKCRE_ENV_FILE", ".env") or None,
-    env_file_encoding="utf-8",
-    case_sensitive=False,
-    extra="ignore",
-    hide_input_in_errors=True,
-    env_nested_delimiter="__",
-  )
+  model_config = SettingsConfigDict(env_nested_delimiter="__")
+  use_psycopg_driver = staticmethod(use_psycopg_driver)
 
   host: str = Field(default="0.0.0.0", description="Server host address")
   port: int = Field(default=8000, description="Server port")
@@ -31,7 +26,7 @@ class Settings(BaseSettings):
     min_length=1,
     description="Trusted query-only E5 runtime directory on this Peer",
   )
-  database_url: str = Field(
+  database_url: DatabaseURL = Field(
     ...,
     description="PostgreSQL database connection URL",
   )
@@ -109,28 +104,9 @@ class Settings(BaseSettings):
     description="Bounded timeout for public Extension Registry requests",
   )
 
-  @field_validator("database_url")
-  @classmethod
-  def use_psycopg_driver(cls, v: str) -> str:
-    """Normalize generic and legacy PostgreSQL URLs to the installed driver."""
-    if v.startswith("postgres://"):
-      return v.replace("postgres://", "postgresql+psycopg://", 1)
-    if v.startswith("postgresql+psycopg2://"):
-      return v.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
-    if v.startswith("postgresql://"):
-      return v.replace("postgresql://", "postgresql+psycopg://", 1)
-    return v
-
 
 def get_settings() -> Settings:
-  """Get or create the global settings instance.
-
-  This function can be used as a dependency in FastAPI endpoints.
-
-  Returns:
-      Settings instance
-  """
-  return Settings()  # type: ignore
+  return Settings.from_environment()
 
 
 settings = get_settings()

@@ -1,6 +1,6 @@
 # 隔离开发与验收
 
-按[贡献入口](../../CONTRIBUTING.md#development-setup)安装依赖。回归会清空数据，联调会保留数据，两者使用不同的数据库。
+按[贡献入口](../../CONTRIBUTING.md#development-setup)安装依赖。回归会清空数据，联调会保留数据，两者使用不同的数据库。直接运行迁移或维护命令前先[确认环境文件和连接选择](../../migrations/README.md#选择数据库连接)。
 
 <a id="shared-runtime-boundary-diagnostics"></a>
 ## 独占 PostgreSQL 回归

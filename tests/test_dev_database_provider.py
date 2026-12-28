@@ -145,3 +145,27 @@ def test_svc_instance_accepts_svc_status_exit_0_and_3(monkeypatch):
       ),
     )
     assert dev_database._svc_instance() == "0123456789abcdef"
+
+
+def test_migration_uses_the_selected_file_even_when_default_has_an_owner_url(
+  tmp_path, monkeypatch
+):
+  from app.settings import get_settings
+  from migrations.settings import get_migration_database_url
+
+  monkeypatch.chdir(tmp_path)
+  monkeypatch.delenv("MIGRATION_DATABASE_URL", raising=False)
+  monkeypatch.setenv("DATABASE_URL", "postgres://localhost/runtime")
+  (tmp_path / ".env").write_text("MIGRATION_DATABASE_URL=postgres://localhost/other")
+  (tmp_path / "chosen").write_text(
+    "MIGRATION_DATABASE_URL=postgresql+psycopg2://localhost/owner"
+  )
+
+  monkeypatch.setenv("INKCRE_ENV_FILE", "chosen")
+  assert get_migration_database_url() == "postgresql+psycopg://localhost/owner"
+  monkeypatch.setenv("INKCRE_ENV_FILE", "")
+  assert (
+    get_migration_database_url()
+    == get_settings().database_url
+    == "postgresql+psycopg://localhost/runtime"
+  )

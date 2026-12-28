@@ -6,13 +6,13 @@ from dataclasses import dataclass, field
 from functools import partial
 import logging
 import math
-import os
 import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypeGuard
 from urllib.parse import urlsplit
 import uuid
 
+from inkcre_core.environment import env_file
 from .runtime import record_event
 from .log_record import TRACE_ID
 
@@ -136,7 +136,7 @@ def start_telemetry(
 
   _configure_diagnostics()
   try:
-    config = _ExportSettings(_env_file=os.getenv("INKCRE_ENV_FILE", ".env") or None)
+    config = _ExportSettings(_env_file=env_file())
   except Exception:
     _diagnostic("invalid runtime export configuration; telemetry is disabled")
     return

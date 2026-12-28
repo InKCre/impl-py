@@ -5,25 +5,19 @@ import sys
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from alembic.config import Config
-from alembic.script import ScriptDirectory
+from app.database_contract.migration import get_repository_heads
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
 from migrations.metadata import get_target_metadata
-from migrations.settings import MigrationSettings
+from migrations.settings import use_psycopg_driver
 from inkcre_core.database_contract import INTERNAL_SCHEMA, PROTOCOL_SCHEMA
 
 
 SANITIZE_GUARD = "ALLOW_PREVIEW_BASE_SANITIZE"
 EXPECTED_BRANCH_NAME = "preview-base"
 LINEAGE_TABLE = "alembic_version"
-
-
-def _repository_heads() -> tuple[str, ...]:
-  config = Config(PROJECT_ROOT / "alembic.ini")
-  return tuple(sorted(ScriptDirectory.from_config(config).get_heads()))
 
 
 def validate_application_tables(actual: set[str], expected: set[str]) -> None:
@@ -54,12 +48,9 @@ def sanitize_preview_base(database_url: str) -> tuple[str, ...]:
   if os.getenv("PREVIEW_BASE_BRANCH_NAME") != EXPECTED_BRANCH_NAME:
     raise ValueError(f"PREVIEW_BASE_BRANCH_NAME must be {EXPECTED_BRANCH_NAME}")
 
-  normalized_url = MigrationSettings(database_url=database_url).database_url
-  if normalized_url is None:
-    raise ValueError("DATABASE_URL is required")
   expected_tables = {table.name for table in get_target_metadata().tables.values()}
-  expected_heads = _repository_heads()
-  engine = create_engine(normalized_url, poolclass=NullPool)
+  expected_heads = get_repository_heads()
+  engine = create_engine(use_psycopg_driver(database_url), poolclass=NullPool)
 
   try:
     with engine.begin() as connection:
