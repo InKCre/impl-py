@@ -26,7 +26,12 @@ async def test_only_thread_snapshots_can_end_with_a_pending_call():
     validate_message_history(state.messages)
   assert not (await backend.discard_trailing_incomplete_tool_calls(tid)).messages
 
-  assert snapshot(pending, result).messages == validate_message_history([pending, result])
+  tid, complete = await backend.create(snapshot(pending, result))
+  assert complete.messages == validate_message_history([pending, result])
+  await backend.set_leaf(tid, complete.entries[0].id)
+  resumed = await backend.discard_trailing_incomplete_tool_calls(tid)
+  assert not resumed.messages
+  assert (await backend.set_leaf(tid, complete.leaf_id)).messages == complete.messages
 
   with pytest.raises(pydantic.ValidationError, match="must be unique"):
     snapshot({"type": "assistant", "tool_calls": [call, call]})

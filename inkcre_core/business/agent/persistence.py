@@ -16,11 +16,13 @@ from inkcre_core.schemas.ai import (
 )
 
 from .session import (
+  CustomEntry,
   MessageEntry,
   SessionEntry,
   entries_from_messages,
   get_branch,
   messages_from_branch,
+  new_entry_id,
 )
 
 from .truncation import StoredToolOutput
@@ -212,16 +214,21 @@ class InMemoryThreadPersistenceBackend(ThreadPersistenceBackend):
     self, thread_id: ThreadID
   ) -> ThreadState:
     current = self._get(thread_id)
-    if not current.messages:
-      return current
-    last = current.messages[-1]
+    last = current.messages[-1] if current.messages else None
     if not isinstance(last, AssistantMessage) or not last.tool_calls:
       return current
     branch = get_branch(current.entries, current.leaf_id)
     pending = next(entry for entry in reversed(branch) if isinstance(entry, MessageEntry))
-    entries = current.entries
-    # A null leaf selects the last entry. Never remove a root that has children.
-    if pending.parent_id is None and not any(e.parent_id == pending.id for e in entries):
-      entries = tuple(e for e in entries if e.id != pending.id)
-    updated = current.with_history(entries, pending.parent_id, current.tool_outputs)
-    return self._save(thread_id, updated)
+    if pending.parent_id is not None:
+      return await self.set_leaf(thread_id, pending.parent_id)
+    if len(current.entries) == 1:
+      return self._save(thread_id, current.with_history((), None, current.tool_outputs))
+
+    # None would select the last entry, possibly on a different branch. Start a
+    # message-free root without deleting a call needed by its completed descendants.
+    reset = CustomEntry(
+      id=new_entry_id({entry.id for entry in current.entries}),
+      custom_type="discarded_tool_call",
+      data=pending.id,
+    )
+    return self._append(thread_id, current, (reset,), ())
