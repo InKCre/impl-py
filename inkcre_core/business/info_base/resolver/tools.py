@@ -13,6 +13,7 @@ from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel, ResolverType
 from inkcre_core.libs.obsrv.telemetry import emit_event
 
+from .contracts import ResolverMethodInputError, read_failure_message
 from .main import ResolverManager, ResolverMethodContract
 
 
@@ -150,17 +151,17 @@ async def _invoke(
   try:
     value = await contract.invoke(block.copy_for_read(), call.arguments)
     projected = project_json(value)
-  except pydantic.ValidationError as error:
+  except ResolverMethodInputError as error:
     return {
       "error": "invalid_arguments",
-      "fields": typing.cast(
-        JSONValue,
-        error.errors(include_url=False, include_context=False, include_input=False),
-      ),
+      "fields": [
+        {"type": code, "loc": list(path), "msg": message}
+        for path, code, message in error.issues()
+      ],
       "input_schema": contract.input_schema,
     }
   except Exception as error:
-    return {"error": type(error).__name__, "message": str(error)}
+    return {"error": type(error).__name__, "message": read_failure_message(error)}
   emit_event(
     "inkcre.entity.read",
     {

@@ -39,10 +39,12 @@ from inkcre_core.business.graph_retrieval.navigation import (
 )
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
+  ResolverMethodInputError,
   UnknownResolverError,
   UnknownResolverMethodError,
   UnsupportedResolverCapability,
 )
+from inkcre_core.business.info_base.resolver.contracts import read_failure_message
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
@@ -324,7 +326,7 @@ async def _external_read(
     return {"result": value}
   except UnknownResolverMethodError:
     return _error("unavailable", "Resolver method is not available")
-  except pydantic.ValidationError:
+  except ResolverMethodInputError:
     return _error("invalid_arguments", "Invalid arguments")
   except SourceSearchError as error:
     return _error(error.code, str(error))
@@ -369,12 +371,14 @@ async def _query_sources(
       )
     except UnknownResolverMethodError:
       return {"source": source, **_error("unavailable", "Text search is unavailable")}
-    except pydantic.ValidationError:
+    except ResolverMethodInputError:
       return {"source": source, **_error("invalid_arguments", "Invalid Source options")}
     except SourceSearchError as error:
       return {"source": source, **_error(error.code, str(error))}
-    except Exception:
-      logger.exception("MCP Source search unavailable for Block %s", scope.block)
+    except Exception as error:
+      logger.error(
+        "MCP Source search unavailable for Block %s (%s)", scope.block, type(error).__name__
+      )
       return {"source": source, **_error("unavailable", "Source search unavailable")}
 
   return await asyncio.gather(*(search(scope) for scope in scopes))
@@ -831,7 +835,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         except (UnknownResolverError, UnsupportedResolverCapability) as error:
           return _error("unavailable", str(error))
         except Exception as error:
-          return _error("failed", str(error))
+          return _error("failed", read_failure_message(error))
         result: dict[str, object] = {
           "resolver": block.resolver,
           "storage": block.storage,
@@ -1045,10 +1049,11 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
           return {**ref, "result": result, "resource": uri}, parts
         except UnsupportedResolverCapability as error:
           return {**ref, **_error("unavailable", str(error))}, []
-        except pydantic.ValidationError as error:
-          return {**ref, **_error("invalid_arguments", str(error))}, []
         except Exception as error:
-          return {**ref, **_error("failed", str(error))}, []
+          code = (
+            "invalid_arguments" if isinstance(error, ResolverMethodInputError) else "failed"
+          )
+          return {**ref, **_error(code, read_failure_message(error))}, []
 
       items = await asyncio.gather(*(invoke(i, call) for i, call in enumerate(calls)))
       return _tool_result(

@@ -16,6 +16,7 @@ import pydantic
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.configuration import declared_models, input_model
 from inkcre_core.context import can_execute, execution_scope
+from inkcre_core.validation import validation_lines
 from inkcre_core.schemas.info_base.main import StarsGraphForm
 from inkcre_core.schemas.info_base.block import BlockID, ResolverType, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -58,6 +59,18 @@ class ResolverMethodContract[Input: pydantic.BaseModel]:
   name: str
   description: str
   input_model: type[Input]
+
+  @property
+  def title(self) -> str:
+    return self.input_model.__name__
+
+  def validate(self, arguments: Mapping[str, object]) -> Input:
+    try:
+      return self.input_model.model_validate(arguments)
+    except pydantic.ValidationError as error:
+      raise ResolverMethodInputError.from_exception_data(
+        self.title, validation_lines(error), hide_input=True
+      ) from error
 
   @cached_property
   def _schema(self) -> dict[str, pydantic.JsonValue]:
@@ -111,14 +124,8 @@ class _BoundRead(ResolverMethodContract):
     return schema
 
   async def invoke(self, block: BlockModel, arguments: Mapping[str, object]) -> object:
+    validated = self.validate(arguments)
     resolver = self.owner(block)
-    try:
-      validated = self.input_model.model_validate(arguments)
-    except pydantic.ValidationError as error:
-      raise ResolverMethodInputError.from_exception_data(
-        self.title,
-        typing.cast(typing.Any, error.errors(include_url=False)),
-      ) from error
     value = getattr(resolver, self.name)(
       **{field: getattr(validated, field) for field in self.input_model.model_fields}
     )
@@ -299,7 +306,7 @@ class ResolverManager:
   ) -> typing.Any:
     for method in await cls.get_external_methods(block):
       if method.name == name and (not require_text_query or method.accepts_text_query):
-        return await method.invoke(method.input_model.model_validate(arguments))
+        return await method.invoke(method.validate(arguments))
     raise UnknownResolverMethodError(f"Block has no available external method {name!r}")
 
   @classmethod

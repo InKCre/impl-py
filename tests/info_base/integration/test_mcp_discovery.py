@@ -150,6 +150,7 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
               "storage": None,
             },
             {"id": 3, "resolver": "legacy/unloaded", "content": secret, "storage": -1},
+            {"id": 4, "resolver": "core.source.v1", "content": secret, "storage": None},
           ],
         )
 
@@ -249,18 +250,22 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
       read = {"block": 1, "method": "read_local"}
       batch = await call(
         "invoke_resolver_methods",
-        calls=[read, {**read, "block": -1}, {**read, "arguments": {"extra": 1}}, read],
+        calls=[
+          read,
+          {**read, "block": -1},
+          {**read, "arguments": {"extra": secret}},
+          {"block": 4, "method": "get_label"},
+          {"block": 1, "method": "read_broken"},
+          read,
+        ],
       )
-      first, missing, invalid, last = batch["results"]
-      assert [item["index"] for item in batch["results"]] == [0, 1, 2, 3]
+      first, missing, invalid, malformed, broken, last = batch["results"]
+      assert [item["index"] for item in batch["results"]] == list(range(6))
       assert first["result"] == last["result"] == "Readable evidence!"
       assert missing["error"]["code"] == "not_found"
       assert invalid["error"]["code"] == "invalid_arguments"
-      # Failure inside a local method must never trigger external discovery.
-      broken = await call(
-        "invoke_resolver_methods", calls=[{"block": 1, "method": "read_broken"}]
-      )
-      assert broken["results"][0]["error"]["code"] == "failed"
+      # Neither malformed content nor an unknown nested read is a caller error.
+      assert malformed["error"]["code"] == broken["error"]["code"] == "failed"
       searches = await call(
         "query",
         query="test",
@@ -273,8 +278,9 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
         "failed",
         "not_found",
       ]
-      batch = await call("read_blocks", blocks=[1, -1, 3, 2**31, 1], content="solved")
-      solved, absent, unloaded, overflow, repeated = batch["results"]
+      batch = await call("read_blocks", blocks=[1, -1, 3, 2**31, 4, 1], content="solved")
+      solved, absent, unloaded, overflow, malformed, repeated = batch["results"]
+      assert malformed["error"]["code"] == "failed"
       assert overflow["block"] == 2**31 and overflow["error"]["code"] == "not_found"
       assert solves == [1]
       assert solved == repeated
